@@ -1,6 +1,9 @@
 //! The engine's own D3D12 backend (backlog G-1), growing next to wgpu one subsystem at a time: so far the device with
-//! its direct queue and fence, command lists, render textures with the state each is left in, clears and read-back.
-//! Nothing draws through it yet.
+//! its direct queue and fence, command lists, render textures with the state each is left in, clears, read-back and
+//! draws of graphics pipelines made from DXIL, with constants per draw. Nothing in the engine draws through it yet.
+//!
+//! Every draw has the same root signature, after the engine's binding model (`dxc.rs`): constant buffers `b0..b15`
+//! are root descriptors, so each draw can point each of them anywhere in the list's upload memory.
 //!
 //! Resource states are tracked per texture as the lists are recorded, so lists must be submitted in the order they
 //! were recorded (one thread records for now).
@@ -8,8 +11,8 @@
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
@@ -17,16 +20,24 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-use windows::core::{Interface, PCWSTR};
+use windows::core::{IUnknown, Interface, PCWSTR};
+
+use crate::dxc::MAX_CB_SLOTS;
+
+/// Upload memory is taken in chunks of this size (or the size of a larger write).
+const UPLOAD_CHUNK: u64 = 64 * 1024;
+/// Where constant buffers may start, and the size they are rounded up to.
+const CB_ALIGN: u64 = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64;
 
 fn check<T>(what: &str, r: windows::core::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("D3D12 {what}: {e}"))
 }
 
-/// A resource pointer for a barrier or a copy location: no AddRef, and the struct holding it is never dropped.
-fn borrowed(r: &ID3D12Resource) -> ManuallyDrop<Option<ID3D12Resource>> {
-    // SAFETY: `Option<ID3D12Resource>` is a nullable COM pointer with the layout of `ID3D12Resource`; ManuallyDrop
-    // keeps the copy from releasing the reference it does not own.
+/// An interface pointer for a barrier, a copy location or a pipeline description: no AddRef, and the struct holding
+/// it is never dropped.
+fn borrowed<T: Interface>(r: &T) -> ManuallyDrop<Option<T>> {
+    // SAFETY: `Option<T>` of a COM interface is a nullable pointer with the layout of `T`; ManuallyDrop keeps the
+    // copy from releasing the reference it does not own.
     unsafe { std::mem::transmute_copy(r) }
 }
 
@@ -49,6 +60,71 @@ fn transition(
     }
 }
 
+/// A buffer of `size` bytes on a heap of type `heap`, created in `state`.
+fn create_buffer(
+    device: &ID3D12Device,
+    heap: D3D12_HEAP_TYPE,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+) -> Result<ID3D12Resource, String> {
+    let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Alignment: 0,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_UNKNOWN,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: descriptors and the out pointer are locals that outlive the call.
+    unsafe {
+        check("buffer", device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut buffer))?;
+    }
+    buffer.ok_or_else(|| "D3D12: buffer not created".into())
+}
+
+/// The root signature of every draw: constant buffers `b0..b15` as root descriptors (wgpu allowed 8 buffers with
+/// offsets per draw).
+fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let params: Vec<D3D12_ROOT_PARAMETER> = (0..MAX_CB_SLOTS)
+        .map(|b| D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: b, RegisterSpace: 0 },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        })
+        .collect();
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        ..Default::default()
+    };
+    // SAFETY: the description points into `params`, alive for the call; the blob is read while it is alive.
+    unsafe {
+        let (mut blob, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
+        if let Err(e) = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut error)) {
+            let text = error.map(|b| blob_bytes(&b).to_vec()).unwrap_or_default();
+            return Err(format!("D3D12 root signature: {e} {}", String::from_utf8_lossy(&text)));
+        }
+        let blob = blob.ok_or("D3D12: root signature not serialized")?;
+        check("root signature", device.CreateRootSignature(0, blob_bytes(&blob)))
+    }
+}
+
+/// # Safety
+/// The bytes are only valid while `blob` is.
+unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
+    // SAFETY: a blob's pointer and size describe its buffer.
+    unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
+}
+
 /// A D3D12 device on the high-performance adapter, with one direct queue.
 pub struct Device {
     device: ID3D12Device,
@@ -59,6 +135,8 @@ pub struct Device {
     event: HANDLE,
     /// Lists the GPU may still be executing, by the fence value that ends them.
     in_flight: RefCell<Vec<(u64, CommandList)>>,
+    /// See [`root_signature`].
+    root: ID3D12RootSignature,
     /// The debug layer's messages (with `debug`).
     info: Option<ID3D12InfoQueue>,
     /// The adapter's name.
@@ -129,6 +207,7 @@ impl Device {
                 };
                 check("debug message filter", q.PushStorageFilter(&filter))?;
             }
+            let root = root_signature(&device)?;
             Ok(Device {
                 device,
                 queue,
@@ -136,6 +215,7 @@ impl Device {
                 signalled: Cell::new(0),
                 event,
                 in_flight: RefCell::new(Vec::new()),
+                root,
                 info,
                 name,
             })
@@ -195,9 +275,69 @@ impl Device {
         }
     }
 
+    /// A pipeline drawing triangles into one RGBA8 target with vertex and pixel shader DXIL (see
+    /// [`crate::dxc::compile_dxil_stage`]); no vertex buffers, depth, blending or culling yet.
+    pub fn create_pipeline(&self, vs: &[u8], ps: &[u8]) -> Result<Pipeline, String> {
+        let write_all = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: false.into(),
+            LogicOpEnable: false.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ZERO,
+            BlendOp: D3D12_BLEND_OP_ADD,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ZERO,
+            BlendOpAlpha: D3D12_BLEND_OP_ADD,
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+        };
+        let keep = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_KEEP,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: borrowed(&self.root),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+            BlendState: D3D12_BLEND_DESC {
+                AlphaToCoverageEnable: false.into(),
+                IndependentBlendEnable: false.into(),
+                RenderTarget: [write_all; 8],
+            },
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: false.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
+                DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                StencilEnable: false.into(),
+                StencilReadMask: 0xff,
+                StencilWriteMask: 0xff,
+                FrontFace: keep,
+                BackFace: keep,
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: formats,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // SAFETY: the description points into `vs`, `ps` and the root signature, all alive for the call.
+        let state = unsafe { check("graphics pipeline", self.device.CreateGraphicsPipelineState(&desc))? };
+        Ok(Pipeline { state })
+    }
+
     /// A list to record into; [`Device::submit`] runs it.
     pub fn command_list(&self) -> Result<CommandList, String> {
-        // SAFETY: plain creation calls.
+        // SAFETY: plain creation calls; the root signature outlives the list (the device waits for its lists).
         unsafe {
             let allocator: ID3D12CommandAllocator =
                 check("command allocator", self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT))?;
@@ -205,7 +345,16 @@ impl Device {
                 "command list",
                 self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None),
             )?;
-            Ok(CommandList { _allocator: allocator, list })
+            list.SetGraphicsRootSignature(&self.root);
+            list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            Ok(CommandList {
+                device: self.device.clone(),
+                _allocator: allocator,
+                list,
+                uploads: Vec::new(),
+                keep: Vec::new(),
+                pipeline: None,
+            })
         }
     }
 
@@ -259,32 +408,7 @@ impl Device {
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut total = 0u64;
             self.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-            let buffer_desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Alignment: 0,
-                Width: total,
-                Height: 1,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: DXGI_FORMAT_UNKNOWN,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                Flags: D3D12_RESOURCE_FLAG_NONE,
-            };
-            let mut buffer: Option<ID3D12Resource> = None;
-            check(
-                "read-back buffer",
-                self.device.CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &buffer_desc,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    None,
-                    &mut buffer,
-                ),
-            )?;
-            let buffer = buffer.ok_or("D3D12: read-back buffer not created")?;
+            let buffer = create_buffer(&self.device, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST)?;
             list.transition(t, D3D12_RESOURCE_STATE_COPY_SOURCE);
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: borrowed(&buffer),
@@ -364,11 +488,30 @@ pub struct Texture {
     rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
 }
 
+/// Shaders and fixed-function state for draws; see [`Device::create_pipeline`].
+pub struct Pipeline {
+    state: ID3D12PipelineState,
+}
+
+/// Upload memory of a list, mapped for as long as it lives.
+struct UploadChunk {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    size: u64,
+    used: u64,
+}
+
 /// Commands recorded for [`Device::submit`].
 pub struct CommandList {
+    device: ID3D12Device,
     /// Must outlive the GPU's use of the list (the device keeps submitted lists until then).
     _allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
+    /// The constants the draws read.
+    uploads: Vec<UploadChunk>,
+    /// What the recorded commands use, alive until the GPU is done with the list.
+    keep: Vec<IUnknown>,
+    pipeline: Option<ID3D12PipelineState>,
 }
 
 impl CommandList {
@@ -384,7 +527,79 @@ impl CommandList {
     /// Fills `t` with a colour (linear RGBA, as stored).
     pub fn clear(&mut self, t: &Texture, rgba: [f32; 4]) {
         self.transition(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        self.keep.push(t.resource.clone().into());
         // SAFETY: the view belongs to `t`, which is in the render target state.
         unsafe { self.list.ClearRenderTargetView(t.rtv, &rgba, None) };
+    }
+
+    /// The next draws go to all of `t`, which stays a render target until other commands of the list use it.
+    pub fn set_target(&mut self, t: &Texture) {
+        self.transition(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        self.keep.push(t.resource.clone().into());
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: t.width as f32,
+            Height: t.height as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        // SAFETY: the view belongs to `t`, which is in the render target state.
+        unsafe {
+            self.list.OMSetRenderTargets(1, Some(&t.rtv), false, None);
+            self.list.RSSetViewports(&[viewport]);
+            self.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: t.width as i32, bottom: t.height as i32 }]);
+        }
+    }
+
+    /// The pipeline of the next draws.
+    pub fn set_pipeline(&mut self, p: &Pipeline) {
+        if self.pipeline.as_ref() != Some(&p.state) {
+            // SAFETY: the list keeps the pipeline alive.
+            unsafe { self.list.SetPipelineState(&p.state) };
+            self.keep.push(p.state.clone().into());
+            self.pipeline = Some(p.state.clone());
+        }
+    }
+
+    /// Constant buffer `b<slot>` of the next draws reads a copy of `data`; other draws keep theirs.
+    pub fn set_constants(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
+        assert!(slot < MAX_CB_SLOTS, "constant buffer b{slot}");
+        let address = self.upload(data)?;
+        // SAFETY: the address points into upload memory the list keeps.
+        unsafe { self.list.SetGraphicsRootConstantBufferView(slot, address) };
+        Ok(())
+    }
+
+    /// Draws `vertices` vertices (`SV_VertexID` from 0) `instances` times as a triangle list.
+    pub fn draw(&mut self, vertices: u32, instances: u32) {
+        // SAFETY: the target, pipeline and constants were set by the list's own methods.
+        unsafe { self.list.DrawInstanced(vertices, instances, 0, 0) };
+    }
+
+    /// Copies `data` into the list's upload memory at a constant buffer's alignment; the copy's GPU address. The
+    /// space is rounded up to the alignment, so a shader reading a whole 256-byte block stays inside the buffer.
+    fn upload(&mut self, data: &[u8]) -> Result<u64, String> {
+        let len = (data.len() as u64).max(1).next_multiple_of(CB_ALIGN);
+        if !self.uploads.last().is_some_and(|c| c.used + len <= c.size) {
+            let size = len.max(UPLOAD_CHUNK);
+            let buffer = create_buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: an upload buffer stays mapped for its lifetime; the CPU never reads it (empty read range).
+            unsafe {
+                check(
+                    "mapping upload memory",
+                    buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut mapped)),
+                )?
+            };
+            self.uploads.push(UploadChunk { buffer, data: mapped.cast(), size, used: 0 });
+        }
+        let chunk = self.uploads.last_mut().expect("an upload chunk");
+        let offset = chunk.used;
+        // SAFETY: `offset + len` fits the mapped chunk, and the GPU reads this part only after the list is submitted.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), chunk.data.add(offset as usize), data.len()) };
+        chunk.used = offset + len;
+        // SAFETY: reading a buffer's address.
+        Ok(unsafe { chunk.buffer.GetGPUVirtualAddress() } + offset)
     }
 }

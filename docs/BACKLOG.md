@@ -200,12 +200,22 @@
 
 0. Сделано (2026-11-06): редактор и плеер не трогают wgpu (`Renderer::for_window`, `Renderer::resize_render_target`,
    `Gpu::description`); подтреки `CPU.Submit.*` — цифры выше.
-1. D3D12 рядом с wgpu (`rust/crates/zengine-render/src/d3d12.rs`; есть устройство, очередь и fence, списки команд,
-   текстуры-цели с отслеживанием состояния, очистка, read-back, тест под отладочным слоем `tests/it/d3d12.rs`). RHI-слой растёт вместе с бэкендом, по подсистемам: устройство и swapchain → очистка и
-   present → UI → меши → тени → пост → compute и отсечение → GI и запекание → ray query (DXR 1.1). Шейдеры — DXC
-   прямо в DXIL, отражение без naga, WGSL-ядра — на HLSL. Root signature из отражения, CBV — root descriptors (без
-   лимита 8), кольца дескрипторов, кэш PSO на диске, барьеры на границах проходов, ExecuteIndirect; в тестах —
-   отладочный слой D3D12.
+1. D3D12 рядом с wgpu, `rust/crates/zengine-render/src/d3d12.rs`. Уже есть:
+   - устройство, очередь и fence, списки команд;
+   - текстуры-цели с отслеживанием состояния, очистка, read-back;
+   - графические пайплайны из DXIL (`dxc::compile_dxil_stage`, регистры как в HLSL);
+   - общая root signature с `b0..b15` как root descriptors;
+   - константы на каждую отрисовку из upload-памяти списка.
+
+   Тесты под отладочным слоем — `tests/it/d3d12.rs`, каждый в своём процессе.
+
+   Дальше RHI-слой растёт вместе с бэкендом, по подсистемам: swapchain и present → UI → меши → тени → пост →
+   compute и отсечение → GI и запекание → ray query (DXR 1.1). Шейдеры — DXC прямо в DXIL, отражение без naga,
+   WGSL-ядра — на HLSL. Таблицы SRV/UAV и сэмплеров идут в ту же root signature, кольца дескрипторов, кэш PSO на
+   диске, барьеры на границах проходов, ExecuteIndirect; в тестах — отладочный слой D3D12.
+
+   Известная развилка: `$Globals` в SPIR-V привязан к `b15` (`-fvk-bind-globals`), а в DXIL DXC отдаёт ему первый
+   свободный `b`. Шейдерам с глобальными переменными вне cbuffer нужен свой способ закрепить регистр.
 2. Vulkan на `ash` — тот же RHI.
 3. WebGL 2 на `glow`.
 4. wgpu и naga — из зависимостей.

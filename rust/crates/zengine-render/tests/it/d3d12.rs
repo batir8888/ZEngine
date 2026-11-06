@@ -6,6 +6,7 @@
 
 use std::time::{Duration, Instant};
 use zengine_render::d3d12::Device;
+use zengine_render::dxc::{Stage, compile_dxil_stage};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
@@ -82,4 +83,61 @@ fn clears_a_texture_and_reads_it_back() {
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
     assert!(!device.name.is_empty());
+}
+
+/// A rectangle from `left` to `right` in clip space over the full height, in one colour.
+const RECT_SHADER: &str = r#"
+cbuffer Place : register(b0) { float left; float right; };
+cbuffer Tint : register(b2) { float4 tint; };
+static const float2 corners[6] = { float2(0, 0), float2(0, 1), float2(1, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 c = corners[id];
+    return float4(lerp(left, right, c.x), c.y * 2 - 1, 0, 1);
+}
+float4 ps() : SV_Target { return tint; }
+"#;
+
+fn bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+}
+
+#[test]
+fn draws_with_constants_of_their_own() {
+    if !alone("d3d12::draws_with_constants_of_their_own") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let vs = compile_dxil_stage(RECT_SHADER, "vs", Stage::Vertex, &[]).unwrap();
+    let ps = compile_dxil_stage(RECT_SHADER, "ps", Stage::Fragment, &[]).unwrap();
+    let pipeline = device.create_pipeline(&vs, &ps).unwrap();
+    let t = device.create_render_texture(8, 4).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.clear(&t, [0.0, 0.0, 1.0, 1.0]);
+    list.set_target(&t);
+    list.set_pipeline(&pipeline);
+    // The left half 300 times: more constants than one upload chunk holds.
+    for i in 0..300 {
+        list.set_constants(0, &bytes(&[-1.0, 0.0])).unwrap();
+        list.set_constants(2, &bytes(&[1.0, i as f32 / 299.0, 0.0, 1.0])).unwrap();
+        list.draw(6, 1);
+    }
+    list.set_constants(0, &bytes(&[0.0, 0.5])).unwrap();
+    list.set_constants(2, &bytes(&[0.0, 1.0, 0.0, 1.0])).unwrap();
+    list.draw(6, 1);
+    device.submit(list).unwrap();
+
+    let px = device.read_back(&t).unwrap();
+    for y in 0..4 {
+        for x in 0..8 {
+            let p = &px[(y * 8 + x) * 4..][..4];
+            let want = match x {
+                0..4 => [255, 255, 0, 255], // the last of the 300
+                4..6 => [0, 255, 0, 255],
+                _ => [0, 0, 255, 255], // the clear
+            };
+            assert_eq!(p, want, "pixel {x},{y}");
+        }
+    }
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
