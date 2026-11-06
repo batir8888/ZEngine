@@ -37,6 +37,8 @@ fn alone(test: &str) -> bool {
     };
     let output = std::fs::read_to_string(log.path()).unwrap_or_default();
     assert!(status.success(), "{test} failed in its own process:\n{output}");
+    // A wrong name runs no test and passes too.
+    assert!(output.contains("test result: ok. 1 passed"), "{test} did not run in its own process:\n{output}");
     output.lines().filter(|l| l.starts_with("SKIP")).for_each(|l| eprintln!("{l}"));
     false
 }
