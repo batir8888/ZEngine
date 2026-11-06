@@ -78,9 +78,16 @@ opt-level = 3
 [profile.release]
 debug = "line-tables-only"
 
-# Shipped binaries (scripts/dist.ps1): whole-program LTO in a single codegen unit, 5-25% faster than release (up to 2x
-# on hot calls across crates) and a smaller executable, at several minutes per build.
+# The player that ships in games (scripts/dist.ps1, players.ps1): whole-program LTO in a single codegen unit, 5-25%
+# faster than release (up to 2x on hot calls across crates) and a smaller executable. The LTO step is single-threaded:
+# ~3 min for the player, ~4 min for the editor.
 [profile.dist]
 inherits = "release"
 lto = "fat"
 codegen-units = 1
+
+# The editor and the command line in dist (and the player with dist.ps1 -Fast): parallel thin LTO, 2-3x quicker to
+# link than fat. Against fat on 2026-11-06: editor frames -6..+6%, player frames +1..9%, getComponent 2.4x slower.
+[profile.dist-thin]
+inherits = "release"
+lto = "thin"

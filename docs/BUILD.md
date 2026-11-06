@@ -36,7 +36,10 @@ powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\
 ```
 
 Управляемый слой (ZEngine.dll и Roslyn) по умолчанию прекомпилируется ReadyToRun — редактор стартует и впервые
-компилирует скрипты быстрее; `-NoReadyToRun` даёт обычную IL-сборку (быстрее собирается). При запуске из
+компилирует скрипты быстрее; `-NoReadyToRun` даёт обычную IL-сборку (быстрее собирается). Rust-часть собирается двумя параллельными `cargo`:
+плеер — с fat LTO (профиль `dist`), редактор и `zengine` — с thin LTO (`dist-thin`); после правки в движке это
+~3,5 мин вместо прежних 5. `-Fast` собирает с thin LTO и плеер (~2,5 мин, плеер на 1–9% медленнее) — чтобы
+попробовать dist, а не выпускать игры. При запуске из
 `rust\target` без `dist` путь к управляемому слою задаёт переменная `ZENGINE_MANAGED_DIR`.
 
 ## Сборка на Linux
@@ -174,7 +177,8 @@ powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web    rem и�
 |---|---|---|
 | `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, зависимости `opt-level = 3`; отладочная информация — только номера строк (бэктрейсы, крэш-репорты) |
 | `release` (`--release`) | бенчмарки, тесты в release | обычный release, быстро пересобирается |
-| `dist` (`--profile dist`) | `scripts\dist.ps1 -Config Release` | fat LTO, `codegen-units = 1`: на 5–25% быстрее release, сборка — минуты |
+| `dist` (`--profile dist`) | плеер в `scripts\dist.ps1 -Config Release` и `players.ps1` (он уходит в игры) | fat LTO, `codegen-units = 1`: на 5–25% быстрее release; LTO однопоточная, ~3 мин на плеер |
+| `dist-thin` (`--profile dist-thin`) | редактор и `zengine` в `dist.ps1`; с `-Fast` — и плеер | thin LTO: линкуется в 2–3 раза быстрее fat, плеер на 1–9% медленнее fat |
 
 На Windows линкует `rust-lld` из тулчейна (быстрее `link.exe`). Чтобы пройти крейт отладчиком без «optimized out»,
 временно добавьте `[profile.dev.package.<крейт>]` с `opt-level = 0` и `debug = "full"`.

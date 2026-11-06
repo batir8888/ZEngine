@@ -1,4 +1,5 @@
-# Usage: scripts/dist.ps1 [-Config Release|Debug] [-Prefix <folder>] [-NoReadyToRun] [-Players linux-x64,win-x64,web]
+# Usage: scripts/dist.ps1 [-Config Release|Debug] [-Prefix <folder>] [-NoReadyToRun] [-Fast]
+#                         [-Players linux-x64,win-x64,web]
 # Builds the editor and the player and lays out a relocatable folder (default: dist/) the way the editor and the
 # player look for their files next to the executable:
 #   zengine-editor(.exe), zengine-player(.exe)   the Rust binaries
@@ -16,6 +17,7 @@ param(
     [ValidateSet("Release", "Debug")][string]$Config = "Release",
     [string]$Prefix = "",
     [switch]$NoReadyToRun,
+    [switch]$Fast,
     [string[]]$Players = @()
 )
 
@@ -26,20 +28,36 @@ $isWin = [System.Environment]::OSVersion.Platform -eq "Win32NT"
 $exe = if ($isWin) { ".exe" } else { "" }
 $rid = if ($isWin) { "win-x64" } elseif ($IsMacOS) { "osx-arm64" } else { "linux-x64" }
 
-Write-Host "=== Rust: zengine-editor, zengine-player, zengine ($Config)"
-$cargoArgs = @("build", "-p", "zengine-editor", "-p", "zengine-player", "-p", "zengine-cli")
-# Release uses the dist profile (fat LTO, see rust/Cargo.toml).
-if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
-Push-Location (Join-Path $root "rust")
-try {
-    & cargo @cargoArgs
-    if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-} finally { Pop-Location }
-$target = Join-Path $root ("rust/target/" + $(if ($Config -eq "Release") { "dist" } else { "debug" }))
+Write-Host "=== Rust: zengine-editor, zengine-player, zengine ($Config$(if ($Fast) { ', fast' }))"
+$rust = Join-Path $root "rust"
+# Release: the player that ships in games gets fat LTO (profile dist), the editor and the command line thin LTO
+# (dist-thin); the two profiles have separate target folders and locks, so both cargo runs go at once and the build
+# takes as long as the player's single-threaded LTO (~3.5 min after an engine edit, against 5 min with all three
+# fat). -Fast builds the player with thin LTO too (~2.5 min), for trying a dist out rather than shipping games.
+# Debug builds everything with the dev profile.
+$builds = if ($Config -eq "Debug") {
+    @{ "debug" = @("zengine-editor", "zengine-player", "zengine-cli") }
+} elseif ($Fast) {
+    @{ "dist-thin" = @("zengine-editor", "zengine-player", "zengine-cli") }
+} else {
+    @{ "dist" = @("zengine-player"); "dist-thin" = @("zengine-editor", "zengine-cli") }
+}
+$procs = foreach ($prof in $builds.Keys) {
+    $cargoArgs = @("build") + ($builds[$prof] | ForEach-Object { "-p", $_ })
+    if ($prof -ne "debug") { $cargoArgs += "--profile", $prof }
+    $p = Start-Process cargo -ArgumentList $cargoArgs -WorkingDirectory $rust -NoNewWindow -PassThru
+    $null = $p.Handle # keeps ExitCode readable after the process exits
+    $p
+}
+$procs | ForEach-Object { $_.WaitForExit() }
+if ($procs | Where-Object { $_.ExitCode -ne 0 }) { throw "cargo build failed" }
 
 New-Item -ItemType Directory -Force $Prefix | Out-Null
-foreach ($name in "zengine-editor", "zengine-player", "zengine") {
-    Copy-Item -Force (Join-Path $target "$name$exe") $Prefix
+foreach ($prof in $builds.Keys) {
+    foreach ($package in $builds[$prof]) {
+        $name = if ($package -eq "zengine-cli") { "zengine" } else { $package }
+        Copy-Item -Force (Join-Path $rust "target/$prof/$name$exe") $Prefix
+    }
 }
 
 Write-Host "=== Managed runtime (C# 14 / .NET 10)"
