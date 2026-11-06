@@ -109,6 +109,16 @@ pub fn compile_dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[St
     dxil(source, entry, stage.profile(), defines).map(|(code, _)| code)
 }
 
+/// [`compile_dxil_stage`] with DXC's listing (its resource binding table).
+pub fn compile_dxil_stage_listed(
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    dxil(source, entry, stage.profile(), defines)
+}
+
 fn dxil(source: &str, entry: &str, profile: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     if dxc_path().as_os_str().is_empty() {
         return Err(off_error(entry));
