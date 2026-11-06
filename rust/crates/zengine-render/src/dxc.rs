@@ -100,13 +100,14 @@ pub fn compile_ray_query(source: &str, entry: &str, defines: &[String]) -> Resul
 /// A compute kernel to DXIL (shader model 6.5: ray queries), with DXC's listing (its resource binding table).
 /// Registers are DXC's own (space 0); dxil.dll next to DXC signs the code.
 pub fn compile_dxil(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
-    dxil(source, entry, "cs_6_5", defines)
+    dxil(source, entry, "cs_6_5", defines, &[])
 }
 
 /// A stage to DXIL (shader model 6.0) for the engine's own D3D12 backend (backlog G-1). The registers stay as the
-/// HLSL writes them: the backend's root signature takes `b<n>` as it is.
+/// HLSL writes them: the backend's root signature takes `b<n>` as it is. `$Globals` (variables outside a cbuffer)
+/// goes to the last constant buffer slot, as in SPIR-V (`-fvk-bind-globals`).
 pub fn compile_dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
-    dxil(source, entry, stage.profile(), defines).map(|(code, _)| code)
+    dxil_stage(source, entry, stage, defines).map(|(code, _)| code)
 }
 
 /// [`compile_dxil_stage`] with DXC's listing (its resource binding table).
@@ -116,10 +117,44 @@ pub fn compile_dxil_stage_listed(
     stage: Stage,
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
-    dxil(source, entry, stage.profile(), defines)
+    dxil_stage(source, entry, stage, defines)
 }
 
-fn dxil(source: &str, entry: &str, profile: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
+/// The register of DXC's listing that `$Globals` took, if the code has it.
+pub fn globals_register(listing: &str) -> Option<u32> {
+    listing.lines().find_map(|line| {
+        let cols: Vec<&str> = line.trim_start_matches(';').split_whitespace().collect();
+        if cols.len() < 7 || cols[0] != "$Globals" || cols[1] != "cbuffer" {
+            return None;
+        }
+        cols[cols.len() - 2].strip_prefix("cb")?.split(',').next()?.parse().ok()
+    })
+}
+
+/// DXIL gives `$Globals` the first free `b` register (`cb2` next to `b0` and `b1`), which another stage of the same
+/// program may use: then the stage compiles again with every slot below the last one declared, and DXC's legacy
+/// reservation keeps declared slots taken even where the code does not use them (a second cbuffer on a used slot is
+/// allowed while it is unused).
+fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<(Vec<u8>, String), String> {
+    let last = CB_BASE + MAX_CB_SLOTS - 1;
+    let (code, listing) = dxil(source, entry, stage.profile(), defines, &[])?;
+    if globals_register(&listing).is_none_or(|r| r == last) {
+        return Ok((code, listing));
+    }
+    let mut reserved = format!("{source}\n");
+    for b in CB_BASE..last {
+        reserved += &format!("cbuffer ZEngineReserved{b} : register(b{b}) {{ float4 zengineReserved{b}; }};\n");
+    }
+    dxil(&reserved, entry, stage.profile(), defines, &["-flegacy-resource-reservation"])
+}
+
+fn dxil(
+    source: &str,
+    entry: &str,
+    profile: &str,
+    defines: &[String],
+    extra: &[&str],
+) -> Result<(Vec<u8>, String), String> {
     if dxc_path().as_os_str().is_empty() {
         return Err(off_error(entry));
     }
@@ -133,6 +168,7 @@ fn dxil(source: &str, entry: &str, profile: &str, defines: &[String]) -> Result<
     std::fs::write(&hlsl, source).map_err(|e| e.to_string())?;
     let mut args: Vec<String> =
         ["-T", profile, "-E", entry, "-HV", "2018", "-O3"].iter().map(|s| s.to_string()).collect();
+    args.extend(extra.iter().map(|s| s.to_string()));
     args.extend(defines.iter().map(|d| format!("-D{d}")));
     args.extend([
         "-Fo".into(),
