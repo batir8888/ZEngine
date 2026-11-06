@@ -1134,6 +1134,31 @@ pub const BUILTIN_STAGES: [(&str, Stage); 37] = [
     ("PSFxaa", Stage::Fragment),
 ];
 
+/// The compute kernels of GPU culling ([`occlusion`], [`instance_cull`]): HLSL sources and their entry points,
+/// compiled without defines when first used (and precompiled by builds).
+pub fn culling_kernels() -> [(String, &'static str); 7] {
+    let test = include_str!("../shaders/occlusion_test.hlsl");
+    let hi_z = include_str!("../shaders/hi_z.hlsl");
+    let cull = include_str!("../shaders/instance_cull.hlsl");
+    let items = format!("{test}\n{}", include_str!("../shaders/occlusion_items.hlsl"));
+    let instances = format!("{test}\n{}", include_str!("../shaders/occlusion_instances.hlsl"));
+    [
+        (hi_z.to_owned(), "CSHiZFromDepth"),
+        (hi_z.to_owned(), "CSHiZDownsample"),
+        (cull.to_owned(), "CSInstanceCull"),
+        (items.clone(), "CSOcclusionItemsEarly"),
+        (items, "CSOcclusionItemsLate"),
+        (instances.clone(), "CSOcclusionBatchEarly"),
+        (instances, "CSOcclusionBatchLate"),
+    ]
+}
+
+/// The shader module of culling kernel `entry` (of [`culling_kernels`]); panics when it cannot be compiled.
+fn culling_kernel(device: &wgpu::Device, entry: &str) -> wgpu::ShaderModule {
+    let (source, _) = culling_kernels().into_iter().find(|(_, e)| *e == entry).expect("a culling kernel");
+    build_stage(device, &source, entry, Stage::Compute, &[]).unwrap_or_else(|e| panic!("{e}")).module
+}
+
 impl Renderer {
     /// A renderer on `gpu`. Fails when the built-in shaders cannot be compiled (DXC missing or broken).
     pub fn new(gpu: Arc<Gpu>) -> Result<Renderer, String> {

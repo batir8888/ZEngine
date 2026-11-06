@@ -215,12 +215,15 @@
      граней, wireframe, топологии, до 8 целей) и compute PSO; UAV-барьер перед draw/dispatch с записью после
      предыдущего; ExecuteIndirect для indexed draw и dispatch; scissor, viewport, stencil ref.
 
-   Тесты под отладочным слоем — `tests/it/d3d12.rs` (11), каждый в своём процессе. Ошибки слоя печатаются сразу: о
+   Тесты под отладочным слоем — `tests/it/d3d12.rs` (12), каждый в своём процессе. Ошибки слоя печатаются сразу: о
    некоторых он сообщает исключением 0x87D, которое роняет процесс. Среди них:
    - `builtin_programs_make_d3d12_pipelines`: все 41 встроенная программа `Renderer::new` собираются в DXIL и
      создаются как PSO, их регистры укладываются в root signature;
-   - `the_ui_pass_draws_the_same_on_d3d12`: кадр UI-прохода (`Renderer::draw_ui` на wgpu против VSUI/PSUI в DXIL с
-     теми же байтами вершин и констант на своём бэкенде) совпадает с точностью до 1 в каждом канале.
+   - `the_ui_pass_draws_the_same_on_d3d12`: кадр UI-прохода (`Renderer::draw_ui` на wgpu против VSUI/PSUI в DXIL на
+     своём бэкенде, вершины и слоты текстур — из общей `merge_ui_batches`, девять текстур, два draw) совпадает с
+     точностью до 1 в каждом канале;
+   - `culling_kernels_run_on_d3d12`: ядра отсечения собираются в compute PSO; отсечение инстансов и пирамида
+     глубины на известных данных дают ожидаемое (мутация ядра ловится).
 
    Чего нет и что не проверено:
    - рендерер на RHI не переведён: `wgpu::` — 1091 упоминание в 25 файлах (2026-11-07), из них 209 в `renderer.rs`;
@@ -243,9 +246,14 @@
    возможно. Варианты: переписывать глобальные переменные в `cbuffer ... : register(b15)` до компиляции в DXIL или
    root descriptors по стадиям.
 
-   WGSL: 6 встроенных ядер (`shaders/bake.wgsl`, `hi_z.wgsl`, `instance_cull.wgsl`, `occlusion_*.wgsl`) и
-   пользовательские compute-шейдеры на WGSL (`#pragma language wgsl`, `ComputeShaderAsset::wgsl` в `shader.rs`) своим бэкендам
-   недоступны: встроенные переписать на HLSL, для пользовательских решить — переводить или убрать WGSL из API.
+   WGSL: ядра отсечения (Hi-Z, отсечение инстансов, окклюзия) с 2026-11-07 на HLSL (`shaders/hi_z.hlsl`,
+   `instance_cull.hlsl`, `occlusion_*.hlsl`, список — `renderer::culling_kernels`, сборки их предкомпилируют). На
+   WGSL остались запекатель `shaders/bake.wgsl` (`gpu_bake.rs`, ~500 строк) и пользовательские compute-шейдеры
+   (`#pragma language wgsl`, `ComputeShaderAsset::wgsl` в `shader.rs`): своим бэкендам они недоступны; запекатель
+   переписать на HLSL, для пользовательских решить — переводить или убрать WGSL из API.
+   Обратная сторона: WGSL-ядра собирались всегда, а `renderer::culling_kernel` паникует, если ядра нет ни в кэше
+   сборки, ни у DXC (сборки их предкомпилируют, так что это только испорченный кэш). Мягче — выключать GPU-отсечение
+   с предупреждением.
 2. Vulkan на `ash` — тот же RHI. Не начат.
 3. WebGL 2 на `glow`. Не начат.
 4. wgpu и naga — из зависимостей.

@@ -1,11 +1,11 @@
 //! Shader variants compiled ahead of time (FR-GFX-04): what a build ships in `Library/ShaderCache`, so that the
 //! player finds its stages there ([`crate::program::add_shipped_cache`]) instead of running DXC.
 //!
-//! Compiled: the built-in programs; for every `.shader` and shader graph that materials use, each pass that is
-//! drawn (forward and ShadowCaster) in every keyword combination the materials can select: all keywords of the
-//! multi_compile sets, and of the shader_feature sets only those some material enables (the other variants are
-//! stripped, as in Unity); shaders no material uses as a material without keywords would (`Shader.Find`); the
-//! kernels of the `.compute` assets.
+//! Compiled: the built-in programs and culling kernels; for every `.shader` and shader graph that materials use,
+//! each pass that is drawn (forward and ShadowCaster) in every keyword combination the materials can select: all
+//! keywords of the multi_compile sets, and of the shader_feature sets only those some material enables (the other
+//! variants are stripped, as in Unity); shaders no material uses as a material without keywords would
+//! (`Shader.Find`); the kernels of the `.compute` assets.
 //!
 //! A manifest ([`MANIFEST`]) lists the variants of each pass. A player draws a pass only with them: for keywords
 //! that were stripped it takes the closest shipped variant ([`shipped_variant`]); release builds have no compiler.
@@ -22,7 +22,7 @@ use crate::compute::{KERNEL_DEFINES, kernel_source};
 use crate::custom;
 use crate::dxc::Stage;
 use crate::program::precompile_stage;
-use crate::renderer::BUILTIN_STAGES;
+use crate::renderer::{BUILTIN_STAGES, culling_kernels};
 use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
 use crate::shaders::ShaderLibrary;
 use crate::vfx::{VFX_DEFINES, VFX_STAGES, VfxAsset, effect_source};
@@ -122,6 +122,9 @@ pub fn precompile_with(
     let builtin = Arc::new(format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}"));
     for (entry, stage) in BUILTIN_STAGES {
         jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
+    }
+    for (source, entry) in culling_kernels() {
+        jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, Vec::new(), false));
     }
     let mut library = ShaderLibrary::default();
     let mut by_shader: BTreeMap<&str, Vec<&Material>> = BTreeMap::new();

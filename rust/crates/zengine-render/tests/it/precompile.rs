@@ -9,7 +9,7 @@ use zengine_core::files;
 use zengine_math::{Color, Mat4, Quat, Vec3};
 use zengine_render::precompile::{nearest_variant, pass_variants, precompile};
 use zengine_render::program::{add_shipped_cache, remove_shipped_cache, shipped_misses};
-use zengine_render::renderer::BUILTIN_STAGES;
+use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
 use zengine_render::shader::ShaderAsset;
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
@@ -207,7 +207,7 @@ fn builds_ship_the_variants_their_materials_use() {
 
     // ---- the build: built-in stages, 2 x 3 forward and 2 ShadowCaster variants, 2 of the unused shader and 1 of the
     // lit one (3 stages each, the lit one 2 more fragment stages with the g-buffer targets, and the same 5 again for
-    // lightmapped objects), 1 kernel, the stages of the effect and the manifest
+    // lightmapped objects), 1 kernel, the stages of the effect, the manifest and the culling kernels
     let cache = root.join("Build").join("ShaderCache");
     let mats: Vec<Arc<Material>> = refs.iter().map(|r| db.load_material(r).unwrap()).collect();
     let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
@@ -215,7 +215,7 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!((report.variants, report.stripped), (11, 6));
     assert_eq!(
         report.files.len(),
-        BUILTIN_STAGES.len() + 11 * 3 + 2 + 5 + 1 + zengine_render::vfx::VFX_STAGES.len() + 1
+        BUILTIN_STAGES.len() + 11 * 3 + 2 + 5 + 1 + zengine_render::vfx::VFX_STAGES.len() + 1 + culling_kernels().len()
     );
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
     let manifest: serde_json::Value =
