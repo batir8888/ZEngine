@@ -1179,7 +1179,7 @@ mode: offline · writes the project
 | Argument | | Description |
 |---|---|---|
 | `<SCENE>` |  | Scene: an Assets/... path or a GUID (default: the project's start scene) |
-| `--samples <N>` |  | Rays per probe (default 512) |
+| `--samples <N>` |  | Rays per probe (default 2048) |
 | `--lightmap-samples <N>` |  | Rays per lightmap texel (default 256) |
 | `--bounces <N>` |  | Bounces after the first hit (default 2) |
 | `--max-bounced <LIGHT>` |  | Most light a ray brings back from the surface it hits, in its brightest channel: keeps bright specks (the ceiling right above a lamp) out of the probes, and their light with them (default 0: no limit) |

@@ -37,7 +37,7 @@ pub struct BakeSettings {
 impl Default for BakeSettings {
     fn default() -> Self {
         BakeSettings {
-            probe_samples: 512,
+            probe_samples: 2048,
             lightmap_samples: 256,
             bounces: 2,
             passes: 4,
