@@ -1483,8 +1483,14 @@ pub fn generate_shader(
     s.extend(sh.includes.iter().map(|inc| format!("#include \"{inc}\"\n")));
     s += &format!("// Generated from {path}\n");
     s += "struct ZEngineSGInputs { float3 posOS; float3 wpos; float3 nrm; float3 nrmOS; float2 uv; float4 spos; };\n";
+    // Lit graphs take the lightmap of a lightmapped object (the ZENGINE_LIGHTMAP variant of the forward pass).
+    let lightmap = !unlit;
     s += "struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; float2 uv : TEXCOORD2; float4 spos : TEXCOORD3; \
-          float3 posOS : TEXCOORD4; float3 nrmOS : TEXCOORD5; };\n";
+          float3 posOS : TEXCOORD4; float3 nrmOS : TEXCOORD5; ";
+    if lightmap {
+        s += "ZENGINE_LIGHTMAP_COORDS(6) ";
+    }
+    s += "};\n";
     s += "#define _ZEngineSGPreviewTexture(t) t.Sample(sampler##t, inp.uv).rgb\n";
     if sh.helpers.contains("noise") {
         s += NOISE_HELPERS;
@@ -1502,11 +1508,18 @@ pub fn generate_shader(
     s += &vs.body;
     s += &format!("    float3 posOS = v.positionOS + {offset};\n");
     s += "    V2F o;\n    o.posOS = posOS;\n    o.nrmOS = v.normalOS;\n    o.wpos = ZEngineObjectToWorld(posOS);\n    o.pos = ZEngineWorldToClip(o.wpos);\n";
-    s += "    o.nrm = ZEngineObjectToWorldNormal(v.normalOS);\n    o.uv = v.uv;\n    o.spos = o.pos;\n    return o;\n}\n";
+    s += "    o.nrm = ZEngineObjectToWorldNormal(v.normalOS);\n    o.uv = v.uv;\n    o.spos = o.pos;\n";
+    if lightmap {
+        s += "    ZENGINE_TRANSFER_LIGHTMAP(v, o);\n";
+    }
+    s += "    return o;\n}\n";
     // Fragment stage.
     s += "#undef ZENGINE_SG_SAMPLE\n#define ZENGINE_SG_SAMPLE(t, uv) t.Sample(sampler##t, uv)\n";
     s += &ps.functions;
     s += "float4 frag(V2F i, bool front : SV_IsFrontFace) : SV_Target {\n";
+    if lightmap {
+        s += "    ZENGINE_SETUP_LIGHTMAP(i);\n";
+    }
     s += "    ZEngineSGInputs inp;\n    inp.posOS = i.posOS;\n    inp.nrmOS = i.nrmOS;\n    inp.wpos = i.wpos;\n    inp.nrm = normalize(i.nrm);\n";
     s += "    inp.uv = i.uv;\n    inp.spos = i.spos;\n";
     s += &sub_defaults;

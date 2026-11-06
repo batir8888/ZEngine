@@ -76,21 +76,26 @@ float4 frag() : SV_Target { return 1; }
 ENDHLSL
 "#;
 
-/// Lit with ZEnginePBR: its forward pass also ships the fragment stages that write the g-buffer targets.
+/// Lit with ZEnginePBR, reading lightmaps: its forward pass also ships the fragment stages that write the g-buffer
+/// targets, and the lightmap variants.
 const LIT: &str = r#"Shader "Test/Lit"
 HLSLPROGRAM
 #pragma vertex vert
 #pragma fragment frag
 #include "ZEngine.hlsl"
-struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; };
+struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; ZENGINE_LIGHTMAP_COORDS(2) };
 V2F vert(ZEngineAttributes v) {
     V2F o;
     o.wpos = ZEngineObjectToWorld(v.positionOS);
     o.pos = ZEngineWorldToClip(o.wpos);
     o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+    ZENGINE_TRANSFER_LIGHTMAP(v, o);
     return o;
 }
-float4 frag(V2F i) : SV_Target { return float4(ZEnginePBR(float3(1, 1, 1), 0, 1, 1, 0.25, normalize(i.nrm), i.wpos), 1); }
+float4 frag(V2F i) : SV_Target {
+    ZENGINE_SETUP_LIGHTMAP(i);
+    return float4(ZEnginePBR(float3(1, 1, 1), 0, 1, 1, 0.25, normalize(i.nrm), i.wpos), 1);
+}
 ENDHLSL
 "#;
 
@@ -201,14 +206,17 @@ fn builds_ship_the_variants_their_materials_use() {
     let effects = [db.ref_from_path("Assets/Sparks.vfx")];
 
     // ---- the build: built-in stages, 2 x 3 forward and 2 ShadowCaster variants, 2 of the unused shader and 1 of the
-    // lit one (3 stages each, the lit one 2 more fragment stages with the g-buffer targets), 1 kernel, the stages of
-    // the effect and the manifest
+    // lit one (3 stages each, the lit one 2 more fragment stages with the g-buffer targets, and the same 5 again for
+    // lightmapped objects), 1 kernel, the stages of the effect and the manifest
     let cache = root.join("Build").join("ShaderCache");
     let mats: Vec<Arc<Material>> = refs.iter().map(|r| db.load_material(r).unwrap()).collect();
     let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!((report.variants, report.stripped), (11, 6));
-    assert_eq!(report.files.len(), BUILTIN_STAGES.len() + 11 * 3 + 2 + 1 + zengine_render::vfx::VFX_STAGES.len() + 1);
+    assert_eq!(
+        report.files.len(),
+        BUILTIN_STAGES.len() + 11 * 3 + 2 + 5 + 1 + zengine_render::vfx::VFX_STAGES.len() + 1
+    );
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cache.join("variants.json")).unwrap()).unwrap();
@@ -270,7 +278,27 @@ fn builds_ship_the_variants_their_materials_use() {
     r.render_scene(&mut db, &mut scene(std::slice::from_ref(&lit)), &vp, &mut rt);
     vp.post.ssrtgi = false;
     vp.post.ssr = true;
-    r.render_scene(&mut db, &mut scene(&[lit]), &vp, &mut rt);
+    r.render_scene(&mut db, &mut scene(std::slice::from_ref(&lit)), &vp, &mut rt);
     assert_eq!(r.shader_error("Assets/Lit.shader"), "");
     assert_eq!(shipped_misses() - before, 0, "the g-buffer variants are not compiled");
+
+    // A static cube with the lit shader and a baked lightmap: its lightmap variants were shipped.
+    let mut sc = scene(&[lit]);
+    let cube = sc.iter::<MeshRenderer>().filter_map(|(id, _)| sc.component_owner(id)).nth(1).unwrap();
+    sc.get_mut(cube).unwrap().static_flags = zengine_scene::static_flags::CONTRIBUTE_GI;
+    let targets = zengine_gi::lightmap_targets(&mut db, &sc);
+    assert_eq!(targets.len(), 1);
+    let settings = zengine_gi::BakeSettings { lightmap_samples: 8, passes: 1, ..Default::default() };
+    let mut job = zengine_gi::BakeJob::start(zengine_gi::BakeScene::from_scene(&mut db, &sc), &[], &targets, settings);
+    job.wait();
+    write(root, "Assets/Main.lighting", &job.take_result().unwrap().to_json().to_string());
+    db.refresh();
+    sc.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+    for (ssr, ssrtgi) in [(false, false), (true, false), (false, true)] {
+        vp.post.ssr = ssr;
+        vp.post.ssrtgi = ssrtgi;
+        r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    }
+    assert_eq!(r.shader_error("Assets/Lit.shader"), "");
+    assert_eq!(shipped_misses() - before, 0, "the lightmap variants are not compiled");
 }

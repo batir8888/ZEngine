@@ -506,6 +506,13 @@ fn custom_shaders_with_the_lightmap_macros_take_the_baked_light() {
     // Without ZENGINE_TRANSFER_LIGHTMAP a pass has no lightmap variant: the probes light it.
     let probed = LIGHTMAPPED.replace("ZENGINE_TRANSFER_LIGHTMAP(v, o);", "").replace("Test/Lightmapped", "Test/Probed");
     std::fs::write(dir.path().join("Assets/Probed.shader"), probed).unwrap();
+    // Lit Shader Graphs read lightmaps too.
+    let graph = {
+        use zengine_render::shadergraph::{ShaderGraph, generate_shader, no_subgraphs};
+        let g = ShaderGraph::new_graph(false);
+        generate_shader(&g, "Test/Graph", "Assets/Graph.shadergraph", None, 0, &no_subgraphs).shader_text
+    };
+    std::fs::write(dir.path().join("Assets/Graph.shader"), graph).unwrap();
     let mut db = AssetDatabase::new();
     db.set_project_root(dir.path());
     db.refresh();
@@ -513,7 +520,8 @@ fn custom_shaders_with_the_lightmap_macros_take_the_baked_light() {
         "test:white",
         Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
     );
-    for (name, path) in [("test:lightmapped", "Assets/Lightmapped.shader"), ("test:probed", "Assets/Probed.shader")] {
+    let shaders = ["Assets/Lightmapped.shader", "Assets/Probed.shader", "Assets/Graph.shader"];
+    for (name, path) in ["test:lightmapped", "test:probed", "test:graph"].into_iter().zip(shaders) {
         let shader = db.ref_from_path(path);
         db.register_transient_material(name, Some(Arc::new(Material { shader, ..Default::default() })));
     }
@@ -545,7 +553,12 @@ fn custom_shaders_with_the_lightmap_macros_take_the_baked_light() {
     scene.get_as_mut::<MeshRenderer>(floor).unwrap().material = "test:probed".into();
     let (dark, _, _) = shot(&mut db, &mut scene, &vp);
     assert!(dark < under / 4, "the floor without the macros takes no baked light: {dark} vs {under}");
-    for path in ["Assets/Lightmapped.shader", "Assets/Probed.shader"] {
+
+    scene.get_as_mut::<MeshRenderer>(floor).unwrap().material = "test:graph".into();
+    // (Its default base colour is grey.)
+    let (under, lit, shadow) = shot(&mut db, &mut scene, &vp);
+    assert!(under > 80 && lit < under && shadow < lit / 2, "a Lit graph: {under} {lit} {shadow}");
+    for path in shaders {
         assert_eq!(r.shader_error(path), "", "{path}");
     }
 }

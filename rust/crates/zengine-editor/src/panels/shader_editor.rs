@@ -73,6 +73,7 @@ struct V2F {
     float3 wpos : TEXCOORD0;
     float3 nrm : TEXCOORD1;
     float2 uv : TEXCOORD2;
+    ZENGINE_LIGHTMAP_COORDS(3)   // baked lightmap UVs of static objects
 };
 
 V2F vert(ZEngineAttributes v) {
@@ -81,10 +82,12 @@ V2F vert(ZEngineAttributes v) {
     o.pos = ZEngineWorldToClip(o.wpos);
     o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
     o.uv = TRANSFORM_TEX(v.uv, _MainTex);
+    ZENGINE_TRANSFER_LIGHTMAP(v, o);
     return o;
 }
 
 float4 frag(V2F i) : SV_Target {
+    ZENGINE_SETUP_LIGHTMAP(i);   // a lightmapped object takes its ambient light from the lightmap
     float3 N = normalize(i.nrm);
     float3 albedo = ToLinear(_MainTex.Sample(sampler_MainTex, i.uv).rgb * _Color.rgb * tint.rgb);
     float3 color = ZEngineLit(albedo, N, i.wpos, _Specular, _Shininess);
