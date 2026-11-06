@@ -4569,6 +4569,7 @@ dependencies = [
  "image",
  "naga",
  "pollster 1.0.1",
+ "raw-window-handle",
  "serde_json",
  "smallvec",
  "tempfile",

@@ -141,3 +141,52 @@ fn draws_with_constants_of_their_own() {
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
+
+#[test]
+fn presents_to_a_window_and_resizes() {
+    if !alone("d3d12::presents_to_a_window_and_resizes") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    // A real (hidden) window: needs a desktop session, like zengine-platform's window test.
+    let window = match zengine_platform::Window::create("ZEngine D3D12 test", 64, 32, false) {
+        Ok(w) => w,
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let mut chain = device.create_swapchain(&window).unwrap();
+    let mut buffers = std::collections::HashSet::new();
+    for frame in 0..4 {
+        let back = chain.back_buffer();
+        assert_eq!((back.width, back.height), (64, 32));
+        buffers.insert(back as *const _ as usize);
+        let c = frame as f32 / 3.0;
+        let mut list = device.command_list().unwrap();
+        list.clear(back, [c, 0.0, 1.0 - c, 1.0]);
+        device.submit(list).unwrap();
+        let px = device.read_back(back).unwrap();
+        let want = [(c * 255.0).round() as u8, 0, ((1.0 - c) * 255.0).round() as u8, 255];
+        assert!(
+            px.chunks(4).all(|p| p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1)),
+            "frame {frame}: {:?}",
+            &px[..4]
+        );
+        device.present(&chain, device.command_list().unwrap(), false).unwrap();
+    }
+    assert_eq!(buffers.len(), 2, "the two back buffers take turns");
+
+    device.resize_swapchain(&mut chain, 48, 16).unwrap();
+    let back = chain.back_buffer();
+    assert_eq!((back.width, back.height), (48, 16));
+    let mut list = device.command_list().unwrap();
+    list.clear(back, [0.0, 1.0, 0.0, 1.0]);
+    device.submit(list).unwrap();
+    assert!(device.read_back(back).unwrap().chunks(4).all(|p| p == [0, 255, 0, 255]));
+    device.present(&chain, device.command_list().unwrap(), true).unwrap();
+    device.wait_idle().unwrap();
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
