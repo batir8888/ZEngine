@@ -87,6 +87,25 @@ static float4x4 worldInvT;
 #define ZENGINE_INSTANCE_INPUT
 #define ZENGINE_SETUP_INSTANCE(v)
 #endif
+// Baked lightmaps: a static object with a lightmap draws the ZENGINE_LIGHTMAP variant of the passes whose own code
+// (not an include) has ZENGINE_TRANSFER_LIGHTMAP. The vertex input declares ZENGINE_LIGHTMAP_INPUT (ZEngineAttributes
+// does), the interpolants ZENGINE_LIGHTMAP_COORDS(n) with a free TEXCOORDn, the vertex entry calls
+// ZENGINE_TRANSFER_LIGHTMAP(v, o) and the fragment entry starts with ZENGINE_SETUP_LIGHTMAP(i): ZEngineAmbientAt (so
+// ZEnginePBR) then takes the ambient light from the lightmap instead of the light probes.
+Texture2D lightmapTex : register(t24);   // baked light of lightmapped objects (linear)
+static bool zengineLightmapped = false;
+static float2 zengineLightmapCoord = 0;
+#ifdef ZENGINE_LIGHTMAP
+#define ZENGINE_LIGHTMAP_INPUT float2 zengineLightmapUV : ZENGINE_LIGHTMAP_UV;
+#define ZENGINE_LIGHTMAP_COORDS(n) float2 zengineLightmapUV : TEXCOORD##n;
+#define ZENGINE_TRANSFER_LIGHTMAP(v, o) o.zengineLightmapUV = v.zengineLightmapUV * lightmapST.xy + lightmapST.zw
+#define ZENGINE_SETUP_LIGHTMAP(i) zengineLightmapped = lodFade.w > 0.5; zengineLightmapCoord = i.zengineLightmapUV
+#else
+#define ZENGINE_LIGHTMAP_INPUT
+#define ZENGINE_LIGHTMAP_COORDS(n)
+#define ZENGINE_TRANSFER_LIGHTMAP(v, o)
+#define ZENGINE_SETUP_LIGHTMAP(i)
+#endif
 cbuffer BoneCB : register(b4) {
     row_major float4x4 bones[256];
 };
@@ -143,7 +162,9 @@ SamplerState samProbe : register(s3);
 
 float3 ToLinear(float3 c) { return pow(max(c, 0.0), 2.2); }
 
-struct ZEngineAttributes { float3 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; ZENGINE_INSTANCE_INPUT };
+struct ZEngineAttributes {
+    float3 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; ZENGINE_INSTANCE_INPUT ZENGINE_LIGHTMAP_INPUT
+};
 
 float3 ZEngineObjectToWorld(float3 p) { return mul(float4(p, 1.0), world).xyz; }
 float4 ZEngineWorldToClip(float3 p) { return mul(float4(p, 1.0), viewProj); }
@@ -464,8 +485,15 @@ float ZEngineProbes(float3 N, float3 wpos, out float4 r, out float4 g, out float
 static float zenginePixelProbes = -1.0;
 static float4 zenginePixelR, zenginePixelG, zenginePixelB;
 
-// The ambient light at wpos: from the light probes around it, else the scene's ambient light.
+// The ambient light at wpos: from the lightmap of a lightmapped object (ZENGINE_SETUP_LIGHTMAP), else from the light
+// probes around it, else the scene's ambient light.
 float3 ZEngineAmbientAt(float3 N, float3 wpos) {
+#ifdef ZENGINE_LIGHTMAP
+    if (zengineLightmapped) {
+        zenginePixelProbes = -1.0;
+        return lightmapTex.Sample(samProbe, zengineLightmapCoord).rgb;
+    }
+#endif
     float4 r, g, b;
     float w = ZEngineProbes(N, wpos, r, g, b);
     zenginePixelProbes = giCount.x > 0.5 ? w : -1.0;
@@ -664,7 +692,9 @@ void ZEngineSurfaceTargets(out float4 gbuf, out float4 indirect, out float4 diff
     float fog = FogFactor(length(cameraPos.xyz - zengineSurfacePos));
     gbuf = float4(ZEngineEncodeNormal(zengineSurfaceN), (1.0 - zengineSurfaceRoughness) * (1.0 - fog), zengineSurfaceF0);
     indirect = float4(zengineSurfaceIndirect * (1.0 - fog), zengineSurfaceSpecShare);
-    diffuse = float4(zengineSurfaceDiffuse * (1.0 - fog), dot(zengineSurfacePos - cameraPos.xyz, cameraFwd.xyz));
+    // The view depth, negative when the ambient light came from a lightmap (as the built-in materials write it).
+    float viewZ = dot(zengineSurfacePos - cameraPos.xyz, cameraFwd.xyz);
+    diffuse = float4(zengineSurfaceDiffuse * (1.0 - fog), zengineLightmapped ? -viewZ : viewZ);
 }
 #endif
 #endif

@@ -10,12 +10,16 @@ use zengine_core::Json;
 use crate::dxc::Stage;
 use crate::program::{
     LayoutOverrides, Program, build_stage, compile_cached_reflect, input_semantics, instance_input_locations,
-    mesh_input_locations,
+    lightmap_input_location, mesh_input_locations,
 };
 use crate::shader::{PropertyType, ShaderAsset, ShaderPass, expand_includes, resolve_include, shader_globals};
 
 /// The keyword of the variants drawn as instanced runs (`#pragma multi_compile_instancing`).
 pub const INSTANCING: &str = "ZENGINE_INSTANCING";
+/// The keyword of the variants that light a static object with its baked lightmap ([`takes_lightmap`] passes).
+pub const LIGHTMAP: &str = "ZENGINE_LIGHTMAP";
+/// The macro that marks a pass able to draw lightmapped objects: its vertex entry passes the lightmap UVs on.
+const LIGHTMAP_MACRO: &str = "ZENGINE_TRANSFER_LIGHTMAP";
 
 /// The keyword of the fragment variants that also write the g-buffer target of the main pass (normal, smoothness and
 /// reflectance of screen-space reflections) for the surface the fragment lit with ZEnginePBR.
@@ -36,6 +40,16 @@ pub struct CustomProgram {
     pub inputs: [u8; 3],
     /// Locations of the instance rows in an instanced variant.
     pub instance: Option<[u8; 7]>,
+    /// Location of the lightmap UVs in a [`LIGHTMAP`] variant.
+    pub lightmap: Option<u8>,
+}
+
+/// Whether pass `p` of `s` draws lightmapped objects with their lightmap: a forward pass whose own code (its program
+/// or the shader's HLSLINCLUDE blocks, not an included file) has ZENGINE_TRANSFER_LIGHTMAP.
+pub fn takes_lightmap(s: &ShaderAsset, p: &ShaderPass) -> bool {
+    let includes = p.origin.as_ref().map_or(&s.includes, |(_, includes)| includes);
+    p.is_forward()
+        && (p.program.contains(LIGHTMAP_MACRO) || includes.iter().any(|(_, code)| code.contains(LIGHTMAP_MACRO)))
 }
 
 /// What DXC compiles for a variant of pass `pass`: the full source (generated property declarations, HLSLINCLUDE
@@ -262,6 +276,14 @@ pub fn build(
     let semantics = input_semantics(&compile_cached_reflect(&source, &p.vertex_entry, Stage::Vertex, &defines)?);
     let inputs = mesh_input_locations(&semantics).map_err(|e| format!("Shader '{}': {e}", s.name))?;
     let instance = instance_input_locations(&semantics);
+    let lightmap = lightmap_input_location(&semantics);
+    if lightmap.is_none() && plain.iter().any(|k| k == LIGHTMAP) {
+        return Err(format!(
+            "Shader '{}': a lightmapped pass needs ZENGINE_LIGHTMAP_INPUT in the vertex input (ZEngineAttributes has it) \
+             read by ZENGINE_TRANSFER_LIGHTMAP(v, o) in the vertex entry",
+            s.name
+        ));
+    }
     if instance.is_none() && plain.iter().any(|k| k == INSTANCING) {
         return Err(format!(
             "Shader '{}': multi_compile_instancing needs ZENGINE_INSTANCE_INPUT in the vertex input and \
@@ -275,7 +297,7 @@ pub fn build(
     let fs = build_stage(device, &fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
     let name = if p.name.is_empty() { s.name.clone() } else { format!("{} ({})", s.name, p.name) };
     let program = Arc::new(Program::new(device, &name, vs, Some(fs), &LayoutOverrides::default()));
-    Ok(CustomProgram { program, inputs, instance })
+    Ok(CustomProgram { program, inputs, instance, lightmap })
 }
 
 /// The program key: shader reference, file stamp, pass and active keywords.

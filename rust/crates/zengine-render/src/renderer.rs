@@ -329,6 +329,8 @@ struct CustomMaterial {
     textures: CustomTextures,
     /// GrabPasses: (index into `passes` they come before, texture, for every object).
     grabs: Vec<(usize, String, bool)>,
+    /// Whether a pass draws with the lightmap (its draws take the lightmap mesh, UVs and atlas).
+    lightmap: bool,
 }
 
 /// Register, view and sampler of each texture property of a custom shader.
@@ -796,8 +798,9 @@ pub struct Renderer {
     post_time: f32,
     shaders: ShaderLibrary,
     custom: HashMap<String, Option<Arc<CustomProgram>>>,
-    /// This frame's custom shader materials: (material, shader, shadow caster pass) -> per renderer keyword list.
-    custom_frame: FastMap<(usize, usize, bool, bool), Vec<CustomVariant>>,
+    /// This frame's custom shader materials: (material, shader, shadow caster pass, instanced, lightmapped) -> per
+    /// renderer keyword list.
+    custom_frame: FastMap<(usize, usize, bool, bool, bool), Vec<CustomVariant>>,
     encoder_thread: EncoderThread,
     instance_cull: instance_cull::InstanceCull,
     /// Draws of this frame's shadow passes so far.
@@ -3118,7 +3121,18 @@ impl Renderer {
                 && draw_mode != DrawMode::Wireframe
             {
                 let run: SmallVec<[usize; 16]> = items[at..at + n].iter().map(|it| it.rec).collect();
-                if this.prepare_custom(db, shader, &it.mat, &run, main_format, &shared, transparent_pass, out) {
+                let lightmaps = draw_mode == DrawMode::Shaded;
+                if this.prepare_custom(
+                    db,
+                    shader,
+                    &it.mat,
+                    &run,
+                    main_format,
+                    &shared,
+                    transparent_pass,
+                    lightmaps,
+                    out,
+                ) {
                     return;
                 }
             }
@@ -4180,6 +4194,7 @@ impl Renderer {
     ) -> Option<Arc<CustomProgram>> {
         let key = custom::variant_key(shader_ref, self.shaders.stamp(db, shader_ref), pass, active);
         let targets = active.iter().any(|k| k == custom::GBUFFER_TARGETS);
+        let lightmap = active.iter().any(|k| k == custom::LIGHTMAP);
         if let Some(p) = self.custom.get(&key) {
             return p.clone();
         }
@@ -4197,6 +4212,11 @@ impl Renderer {
                 }
                 None
             }
+            // So are the lightmap variants: lightmapped objects then take the probes' light.
+            Err(e) if lightmap => {
+                log_warn!("Shader '{}' draws lightmapped objects without their lightmaps:\n{e}", s.name);
+                None
+            }
             Err(e) => {
                 log_error!("Shader '{}' failed to compile:\n{e}", s.name);
                 self.shader_errors.insert(s.path.clone(), e);
@@ -4209,7 +4229,9 @@ impl Renderer {
 
     /// What draws of material `mat` with shader `s` and renderer keywords `keywords` share in a frame: programs and
     /// pipelines of the passes drawn into `color` (None: of the ShadowCaster pass into shadow maps), property
-    /// constants and textures. None when the shader cannot be used.
+    /// constants and textures. None when the shader cannot be used. `lightmapped`: for an object with a lightmap,
+    /// drawn with it by the passes that take one ([`custom::takes_lightmap`]).
+    #[allow(clippy::too_many_arguments)]
     fn custom_material(
         &mut self,
         db: &mut AssetDatabase,
@@ -4218,6 +4240,7 @@ impl Renderer {
         keywords: &[String],
         color: Option<wgpu::TextureFormat>,
         instanced: bool,
+        lightmapped: bool,
     ) -> Option<Arc<CustomMaterial>> {
         let indices: Vec<usize> = match color {
             Some(_) => s.forward_passes().map(|(i, _)| i).collect(),
@@ -4250,24 +4273,37 @@ impl Renderer {
                 active.push(custom::INSTANCING.into());
             }
             let p = &s.passes[i];
-            // Into the main pass: the variant that writes the surface's g-buffer targets where the pass has one.
-            let mut gbuffer = None;
-            if color.is_some() && self.gbuffer_pass && custom::takes_gbuffer(p) {
-                let mut with = active.clone();
-                with.push(custom::GBUFFER_TARGETS.into());
-                if self.gi_pass {
-                    with.push(custom::GI_TARGETS.into());
+            // A lightmapped object: the lightmap variant, the plain one when it does not build.
+            let tries: &[bool] =
+                if lightmapped && color.is_some() && custom::takes_lightmap(s, p) { &[true, false] } else { &[false] };
+            let mut cp = None;
+            for &lightmap in tries {
+                let mut base = active.clone();
+                if lightmap {
+                    base.push(custom::LIGHTMAP.into());
                 }
-                gbuffer = self.custom_program(db, &mat.shader, s, i, &with);
+                // Into the main pass: the variant that writes the surface's g-buffer targets where the pass has one.
+                if color.is_some() && self.gbuffer_pass && custom::takes_gbuffer(p) {
+                    let mut with = base.clone();
+                    with.push(custom::GBUFFER_TARGETS.into());
+                    if self.gi_pass {
+                        with.push(custom::GI_TARGETS.into());
+                    }
+                    cp = self.custom_program(db, &mat.shader, s, i, &with);
+                }
+                if cp.is_none() {
+                    cp = self.custom_program(db, &mat.shader, s, i, &base);
+                }
+                if cp.is_some() {
+                    break;
+                }
             }
-            let cp = match gbuffer {
-                Some(cp) => cp,
-                None => self.custom_program(db, &mat.shader, s, i, &active)?,
-            };
+            let cp = cp?;
             let depth = if color.is_some() { DEPTH_FORMAT } else { SHADOW_FORMAT };
-            let vertex = match cp.instance.filter(|_| instanced) {
-                Some(rows) => VertexKind::MeshMappedInstanced(cp.inputs, rows),
-                None => VertexKind::MeshMapped(cp.inputs),
+            let vertex = match (cp.instance.filter(|_| instanced), cp.lightmap) {
+                (Some(rows), _) => VertexKind::MeshMappedInstanced(cp.inputs, rows),
+                (None, Some(uv)) => VertexKind::MeshMappedLightmapped(cp.inputs, uv),
+                (None, None) => VertexKind::MeshMapped(cp.inputs),
             };
             let mut key = PipelineKey::new(&cp.program, vertex, color, Some(depth));
             key.cull = match p.cull {
@@ -4320,10 +4356,12 @@ impl Renderer {
         let (mut values, textures) = custom::property_values(s, mat, None);
         let textures = self.custom_textures(db, s, &textures, &mut values);
         let props = self.uniforms.push(&self.gpu.device, bytemuck::cast_slice(&values), 0);
-        Some(Arc::new(CustomMaterial { passes, props, textures, grabs }))
+        let lightmap = passes.iter().any(|(cp, _, _)| cp.lightmap.is_some());
+        Some(Arc::new(CustomMaterial { passes, props, textures, grabs, lightmap }))
     }
 
     /// [`Self::custom_material`] of draw `rec`, once per material, shader, renderer keywords and target per frame.
+    #[allow(clippy::too_many_arguments)]
     fn frame_custom_material(
         &mut self,
         db: &mut AssetDatabase,
@@ -4332,8 +4370,9 @@ impl Renderer {
         rec: usize,
         color: Option<wgpu::TextureFormat>,
         instanced: bool,
+        lightmapped: bool,
     ) -> Option<Arc<CustomMaterial>> {
-        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, color.is_none(), instanced);
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, color.is_none(), instanced, lightmapped);
         let keywords = &self.draws[rec].keywords;
         let cached =
             self.custom_frame.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)).map(|e| e.1.clone());
@@ -4341,15 +4380,15 @@ impl Renderer {
             Some(c) => c,
             None => {
                 let keywords = keywords.clone();
-                let c = self.custom_material(db, s, mat, &keywords, color, instanced);
+                let c = self.custom_material(db, s, mat, &keywords, color, instanced, lightmapped);
                 self.custom_frame.entry(key).or_default().push((keywords, c.clone()));
                 c
             }
         }
     }
 
-    /// The constants of draw `rec` with a custom shader: object constants, and the property constants and textures
-    /// of its renderer block (the material's without one).
+    /// The constants of draw `rec` with a custom shader: object constants (with the lightmap rectangle of a
+    /// lightmapped draw), and the property constants and textures of its renderer block (the material's without one).
     fn custom_object(
         &mut self,
         db: &mut AssetDatabase,
@@ -4357,13 +4396,17 @@ impl Renderer {
         mat: &Material,
         rec: usize,
         cm: &CustomMaterial,
+        lightmap: Option<[f32; 4]>,
     ) -> (UniformRef, UniformRef, Option<CustomTextures>) {
         let r = &self.draws[rec];
         let mut o = ObjectCb::zeroed();
         o.world = cb::mat(&r.world);
         o.world_inv_t = cb::mat(&r.normal);
         o.tint = cb::color(r.tint);
-        o.lod_fade = [1.0, 0.0, if r.receive_shadows { 0.0 } else { 1.0 }, 0.0];
+        o.lod_fade = [1.0, 0.0, if r.receive_shadows { 0.0 } else { 1.0 }, if lightmap.is_some() { 1.0 } else { 0.0 }];
+        if let Some(st) = lightmap {
+            o.lightmap_st = st;
+        }
         let obj_ref = self.push_cb(&o);
         // A per-renderer property block: this draw's own constants and textures.
         let own = self.draws[rec].block.as_ref().map(|block| custom::property_values(s, mat, Some(block)));
@@ -4459,12 +4502,12 @@ impl Renderer {
                 continue;
             }
             let instanced = self.draws[i].block.is_none() && s.shadow_caster().is_some_and(|(_, p)| p.instancing);
-            let Some(material) = self.frame_custom_material(db, &s, &mat, i, None, instanced) else { continue };
+            let Some(material) = self.frame_custom_material(db, &s, &mat, i, None, instanced, false) else { continue };
             let caster = if instanced {
                 let props = material.props;
                 CasterDraw { material, object: None, props, textures: None }
             } else {
-                let (object, props, textures) = self.custom_object(db, &s, &mat, i, &material);
+                let (object, props, textures) = self.custom_object(db, &s, &mat, i, &material, None);
                 CasterDraw { material, object: Some(object), props, textures }
             };
             self.casters.insert(i, caster);
@@ -4554,7 +4597,8 @@ impl Renderer {
     }
 
     /// One draw with a material's own shader (each of its forward passes); false when the shader cannot be used
-    /// (the built-in path draws it).
+    /// (the built-in path draws it). `lightmaps`: whether a lightmapped object is drawn with its lightmap (shaded
+    /// views).
     #[allow(clippy::too_many_arguments)]
     fn prepare_custom(
         &mut self,
@@ -4565,14 +4609,35 @@ impl Renderer {
         color: wgpu::TextureFormat,
         shared: &dyn Fn(Binds) -> Binds,
         transparent: bool,
+        lightmaps: bool,
         out: &mut Vec<Prepared>,
     ) -> bool {
         let rec = run[0];
         let n = run.len();
         let instanced = n > 1;
-        let Some(cm) = self.frame_custom_material(db, s, mat, rec, Some(color), instanced) else { return false };
-        let (gpu, tris) = (self.draws[rec].gpu.clone(), (self.draws[rec].mesh.indices.len() / 3) as i32);
+        // Static objects baked with lightmaps (never instanced: each has its own lightmap rectangle).
+        let r = &self.draws[rec];
+        let lightmapped = if lightmaps && n == 1 && r.instances.is_none() && r.skin.is_none() {
+            let (go, mesh) = (r.go, r.mesh.clone());
+            self.lightmap_of(db, go, &mesh)
+        } else {
+            None
+        };
+        let Some(cm) = self.frame_custom_material(db, s, mat, rec, Some(color), instanced, lightmapped.is_some())
+        else {
+            return false;
+        };
+        // Drawn with the lightmap only when a pass takes it (the lightmap mesh splits vertices at the UV seams).
+        let lightmapped = lightmapped.filter(|_| cm.lightmap);
+        let tris = (self.draws[rec].mesh.indices.len() / 3) as i32;
+        let gpu = match &lightmapped {
+            Some(lm) => lm.mesh.gpu.clone(),
+            None => self.draws[rec].gpu.clone(),
+        };
         let mut vbs: SmallVec<[(wgpu::Buffer, u64); 3]> = smallvec![(gpu.vb.clone(), 0)];
+        if let Some(lm) = &lightmapped {
+            vbs.push((lm.mesh.uv2.clone(), 0));
+        }
         // Culled only when its order and depth state do not matter.
         let (indirect, stream) = if s.occludable(transparent) {
             self.occlusion_run(run.iter().copied(), gpu.index_count, transparent)
@@ -4587,13 +4652,16 @@ impl Renderer {
             vbs.push(stream);
             (self.push_run_object(rec), cm.props, None)
         } else {
-            self.custom_object(db, s, mat, rec, &cm)
+            self.custom_object(db, s, mat, rec, &cm, lightmapped.as_ref().map(|lm| lm.scale_offset))
         };
         let mut binds = shared(Binds::default())
             .cb(1, obj_ref)
             .cb(2, props_ref)
             .sam(0, &self.samplers.linear.clone())
             .sam(1, &self.samplers.shadow.clone());
+        if let Some(lm) = &lightmapped {
+            binds = binds.tex(24, &lm.atlas);
+        }
         for (reg, view, sampler) in own_textures.as_ref().unwrap_or(&cm.textures) {
             binds = binds.tex(*reg, view).sam(*reg, sampler);
         }

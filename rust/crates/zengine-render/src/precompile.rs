@@ -170,6 +170,15 @@ pub fn precompile_with(
                         .collect();
                     sets.extend(instanced);
                 }
+                // Lightmapped objects take the lightmap variants of the passes that read lightmaps (never instanced).
+                if custom::takes_lightmap(&s, p) {
+                    let lightmapped: Vec<Vec<String>> = sets
+                        .iter()
+                        .filter(|set| !set.iter().any(|k| k == custom::INSTANCING))
+                        .map(|set| set.iter().cloned().chain([custom::LIGHTMAP.to_owned()]).collect())
+                        .collect();
+                    sets.extend(lightmapped);
+                }
                 let mut ok = true;
                 for set in &sets {
                     let (source, defines) = match custom::variant_input(db, &s, pass, set) {

@@ -378,25 +378,13 @@ fn normal_bias_follows_the_probe_spacing_along_each_axis() {
     assert!(light > 0.1 && light < 0.45, "a quarter of the light, not all of it: {light} ({red} {blue})");
 }
 
-#[test]
-fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
-    use zengine_gi::{BakeJob, BakeScene, BakeSettings, lightmap_targets};
+/// A floor of material `floor` and a white cube on it, both static, under a Baked point light above the middle of
+/// the floor; seen straight down (+X to the right, +Z up the image).
+fn lamp_scene(floor: &str) -> (Scene, ViewParams<'static>) {
     use zengine_scene::components::Light;
-    register_builtin_components();
-    let Some(mut r) = renderer() else { return };
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
-    let mut db = AssetDatabase::new();
-    db.set_project_root(dir.path());
-    db.refresh();
-    db.register_transient_material(
-        "test:white",
-        Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
-    );
     let mut scene = Scene::new();
     scene.settings.ambient = Color::BLACK;
-    // A white floor and a cube on it, both static; a Baked point light above the middle of the floor.
-    let floor = object(&mut scene, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
+    let floor = object(&mut scene, "builtin:Plane", floor, Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0));
     let block = object(&mut scene, "builtin:Cube", "test:white", Vec3::new(2.0, 0.5, 0.0), Vec3::new(1.0, 1.0, 1.0));
     for go in [floor, block] {
         scene.get_mut(go).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
@@ -412,7 +400,6 @@ fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
         l.color = Color::WHITE;
         l.lightmapping = 2;
     }
-    // Looking straight down: +X to the right, +Z up the image.
     let eye = Vec3::new(0.0, 10.0, 0.0);
     let vp = ViewParams {
         camera_pos: eye,
@@ -424,28 +411,54 @@ fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
         shadows: false,
         ..Default::default()
     };
-    let mut rt = r.create_render_target(W, W);
-    let red_at = |px: &[u8], x: f32, z: f32| {
-        let (cx, cy) = (((x / 12.0 + 0.5) * W as f32) as usize, ((0.5 - z / 12.0) * W as f32) as usize);
-        px[(cy * W as usize + cx) * 4] as i32
-    };
-    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
-    let dark = r.readback_rgba(&rt).unwrap();
-    assert!(red_at(&dark, -1.0, 0.0) < 10, "a Baked light does not light in real time");
+    (scene, vp)
+}
 
-    let targets = lightmap_targets(&mut db, &scene);
+/// Bakes the lightmaps of the floor and the cube of a [`lamp_scene`] into Assets/Main.lighting of project `dir`,
+/// the scene's lighting data.
+fn bake_lightmaps(db: &mut AssetDatabase, scene: &mut Scene, dir: &std::path::Path) {
+    use zengine_gi::{BakeJob, BakeScene, BakeSettings, lightmap_targets};
+    let targets = lightmap_targets(db, scene);
     assert_eq!(targets.len(), 2);
     let mut job = BakeJob::start(
-        BakeScene::from_scene(&mut db, &scene),
+        BakeScene::from_scene(db, scene),
         &[],
         &targets,
         BakeSettings { lightmap_samples: 32, passes: 1, texels_per_unit: 6.0, ..Default::default() },
     );
     job.wait();
     let data = job.take_result().unwrap();
-    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    std::fs::write(dir.join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
     db.refresh();
     scene.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+}
+
+/// Red of the pixel at (x, z) of a [`lamp_scene`] view.
+fn red_at(px: &[u8], x: f32, z: f32) -> i32 {
+    let (cx, cy) = (((x / 12.0 + 0.5) * W as f32) as usize, ((0.5 - z / 12.0) * W as f32) as usize);
+    px[(cy * W as usize + cx) * 4] as i32
+}
+
+#[test]
+fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    db.register_transient_material(
+        "test:white",
+        Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
+    );
+    let (mut scene, vp) = lamp_scene("test:white");
+    let mut rt = r.create_render_target(W, W);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let dark = r.readback_rgba(&rt).unwrap();
+    assert!(red_at(&dark, -1.0, 0.0) < 10, "a Baked light does not light in real time");
+
+    bake_lightmaps(&mut db, &mut scene, dir.path());
     r.render_scene(&mut db, &mut scene, &vp, &mut rt);
     let px = r.readback_rgba(&rt).unwrap();
     let (under, lit, shadow) = (red_at(&px, -0.5, 0.0), red_at(&px, -3.2, 0.0), red_at(&px, 3.2, 0.0));
@@ -453,4 +466,86 @@ fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
     assert!(lit > 60 && lit < under, "farther from the lamp: {lit}");
     assert!(shadow < lit / 2, "behind the cube: {shadow} vs {lit} on the open side");
     assert!(red_at(&px, 2.0, 0.0) > 100, "the cube's top is lit too");
+}
+
+/// A white surface lit by ZEnginePBR that reads the lightmap of lightmapped objects.
+const LIGHTMAPPED: &str = r#"Shader "Test/Lightmapped" {
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; ZENGINE_LIGHTMAP_COORDS(2) };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                o.wpos = ZEngineObjectToWorld(v.positionOS);
+                o.pos = ZEngineWorldToClip(o.wpos);
+                o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+                ZENGINE_TRANSFER_LIGHTMAP(v, o);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                ZENGINE_SETUP_LIGHTMAP(i);
+                float3 lit = ZEnginePBR(float3(1, 1, 1), 0.0, 1.0, 1.0, 0.25, normalize(i.nrm), i.wpos);
+                return float4(ZEngineApplyFog(lit, i.wpos), 1);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+#[test]
+fn custom_shaders_with_the_lightmap_macros_take_the_baked_light() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    std::fs::write(dir.path().join("Assets/Lightmapped.shader"), LIGHTMAPPED).unwrap();
+    // Without ZENGINE_TRANSFER_LIGHTMAP a pass has no lightmap variant: the probes light it.
+    let probed = LIGHTMAPPED.replace("ZENGINE_TRANSFER_LIGHTMAP(v, o);", "").replace("Test/Lightmapped", "Test/Probed");
+    std::fs::write(dir.path().join("Assets/Probed.shader"), probed).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    db.register_transient_material(
+        "test:white",
+        Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
+    );
+    for (name, path) in [("test:lightmapped", "Assets/Lightmapped.shader"), ("test:probed", "Assets/Probed.shader")] {
+        let shader = db.ref_from_path(path);
+        db.register_transient_material(name, Some(Arc::new(Material { shader, ..Default::default() })));
+    }
+    let (mut scene, mut vp) = lamp_scene("test:lightmapped");
+    bake_lightmaps(&mut db, &mut scene, dir.path());
+    let floor = scene.iter::<MeshRenderer>().map(|(id, _)| id).next().unwrap();
+    let mut rt = r.create_render_target(W, W);
+    let mut shot = |db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams| {
+        r.render_scene(db, scene, vp, &mut rt);
+        let px = r.readback_rgba(&rt).unwrap();
+        (red_at(&px, -0.5, 0.0), red_at(&px, -3.2, 0.0), red_at(&px, 3.2, 0.0))
+    };
+    let (under, lit, shadow) = shot(&mut db, &mut scene, &vp);
+    assert!(under > 150, "under the lamp: {under}");
+    assert!(lit > 60 && lit < under, "farther from the lamp: {lit}");
+    assert!(shadow < lit / 2, "behind the cube: {shadow} vs {lit} on the open side");
+
+    // The variants with the g-buffer targets (screen-space reflections, then with global illumination) too.
+    vp.post.ssr = true;
+    let ssr = shot(&mut db, &mut scene, &vp);
+    vp.post.ssrtgi = true;
+    let gi = shot(&mut db, &mut scene, &vp);
+    for (what, (u, l, _)) in [("reflections", ssr), ("global illumination", gi)] {
+        assert!((u - under).abs() < under / 8 && (l - lit).abs() < lit / 4, "with {what}: {u} {l} vs {under} {lit}");
+    }
+    vp.post.ssr = false;
+    vp.post.ssrtgi = false;
+
+    scene.get_as_mut::<MeshRenderer>(floor).unwrap().material = "test:probed".into();
+    let (dark, _, _) = shot(&mut db, &mut scene, &vp);
+    assert!(dark < under / 4, "the floor without the macros takes no baked light: {dark} vs {under}");
+    for path in ["Assets/Lightmapped.shader", "Assets/Probed.shader"] {
+        assert_eq!(r.shader_error(path), "", "{path}");
+    }
 }

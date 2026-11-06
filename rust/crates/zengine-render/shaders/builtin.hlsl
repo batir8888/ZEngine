@@ -9,7 +9,6 @@ cbuffer MaterialCB : register(b2) {
     float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map
 };
 Texture2D emissionTex : register(t19);   // colour (sRGB), multiplies the emission colour
-Texture2D lightmapTex : register(t24);   // baked light of lightmapped objects (linear)
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut {
     float4 pos : SV_POSITION;
