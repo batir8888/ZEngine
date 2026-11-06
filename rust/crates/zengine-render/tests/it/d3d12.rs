@@ -17,7 +17,7 @@ use zengine_render::rhi::{
     VertexAttribute, VertexBufferLayout, VertexFormat, ViewDesc, ViewDimension,
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
-use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex};
+use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, merge_ui_batches};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
@@ -894,17 +894,6 @@ fn builtin_programs_make_d3d12_pipelines() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// A [`zengine_render::UiVertex`] as the UI shader reads it (the renderer's `UiGpuVertex`): with the clip rectangle
-/// and the texture slot (255: untextured).
-fn ui_gpu_vertex(v: &UiVertex, clip: [f32; 4], slot: u32) -> Vec<u8> {
-    let mut out = bytes(&v.pos);
-    out.extend(bytes(&v.uv));
-    out.extend(bytes(&v.color));
-    out.extend(bytes(&clip));
-    out.extend(slot.to_le_bytes());
-    out
-}
-
 /// Two triangles from (x, y) to (x + w, y + h), uv 0..1, colours by corner (top left, top right, bottom right,
 /// bottom left).
 fn ui_quad(
@@ -927,29 +916,46 @@ fn ui_quad(
     ui.batches.push(UiBatch { first, count: 6, texture, view: None, clip });
 }
 
-/// The frame of [`the_ui_pass_draws_the_same_on_d3d12`]: the UI geometry and its texture.
-fn ui_frame() -> (UiDrawData, Arc<Texture>) {
-    let texture = Arc::new(Texture {
-        name: "checker".into(),
-        width: 2,
-        height: 2,
-        source_width: 2,
-        source_height: 2,
+/// An sRGB texture of `width` x `height` texels.
+fn ui_texture(name: &str, width: i32, height: i32, rgba: Vec<u8>) -> Arc<Texture> {
+    Arc::new(Texture {
+        name: name.into(),
+        width,
+        height,
+        source_width: width,
+        source_height: height,
         srgb: true,
         mipmaps: false,
-        rgba: [[250u8, 40, 30, 255], [20, 200, 60, 255], [30, 60, 220, 255], [240, 230, 40, 255]].concat(),
+        rgba,
         ..Default::default()
-    });
+    })
+}
+
+/// The colour of swatch `i` of [`ui_frame`].
+fn ui_swatch(i: usize) -> [u8; 4] {
+    [(i * 30 + 20) as u8, (230 - i * 25) as u8, ((i * 70) % 256) as u8, 255]
+}
+
+/// The frame of [`the_ui_pass_draws_the_same_on_d3d12`]: the UI geometry and its textures.
+fn ui_frame() -> (UiDrawData, Vec<Arc<Texture>>) {
+    let checker = [[250u8, 40, 30, 255], [20, 200, 60, 255], [30, 60, 220, 255], [240, 230, 40, 255]].concat();
+    let mut textures = vec![ui_texture("checker", 2, 2, checker)];
     let mut ui = UiDrawData { width: UI_W, height: UI_H, ..Default::default() };
     let navy = [0.05, 0.08, 0.2, 1.0];
     ui_quad(&mut ui, [0.0, 0.0, UI_W as f32, UI_H as f32], [navy; 4], None, None);
     // A gradient, the texture filtered over 24 pixels, and a half-transparent quad clipped at a fractional edge.
     let gradient = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 1.0, 1.0]];
     ui_quad(&mut ui, [2.0, 2.0, 20.0, 28.0], gradient, None, None);
-    ui_quad(&mut ui, [26.0, 4.0, 24.0, 24.0], [[1.0; 4]; 4], Some(texture.clone()), None);
+    ui_quad(&mut ui, [26.0, 4.0, 24.0, 24.0], [[1.0; 4]; 4], Some(textures[0].clone()), None);
     let veil = [1.0, 0.9, 0.8, 0.5];
     ui_quad(&mut ui, [10.0, 10.0, 50.0, 12.0], [veil; 4], None, Some([12.3, 0.0, 57.6, 32.0]));
-    (ui, texture)
+    // Eight one-texel swatches: with the checker, more textures than one draw has slots, so the pass splits.
+    for i in 0..8 {
+        let swatch = ui_texture(&format!("swatch {i}"), 1, 1, ui_swatch(i).to_vec());
+        ui_quad(&mut ui, [26.0 + i as f32 * 4.0, 28.0, 4.0, 4.0], [[1.0; 4]; 4], Some(swatch.clone()), None);
+        textures.push(swatch);
+    }
+    (ui, textures)
 }
 
 const UI_W: u32 = 64;
@@ -983,9 +989,10 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
     }
     let Some(device) = device() else { return };
     let want = std::fs::read(std::env::var_os(UI_WANT).expect("the wgpu image")).unwrap();
-    let (ui, texture) = ui_frame();
+    let (ui, textures) = ui_frame();
 
-    // The same draw on D3D12: one merged draw (one texture), vertices as the renderer streams them.
+    // The same draws on D3D12, merged by the renderer's own code: vertices as the renderer streams them, textures
+    // by slot.
     let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
     let vs = compile_dxil_stage(&source, "VSUI", Stage::Vertex, &[]).unwrap();
     let ps = compile_dxil_stage(&source, "PSUI", Stage::Fragment, &[]).unwrap();
@@ -1020,16 +1027,13 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
         })
         .unwrap();
     let mut vertices = Vec::new();
-    for b in &ui.batches {
-        let clip = match b.clip {
-            Some(c) => [c[0].floor(), c[1].floor(), c[2].ceil(), c[3].ceil()],
-            None => [0.0, 0.0, W as f32, H as f32],
-        };
-        let slot = if b.texture.is_some() { 0 } else { 255 };
-        for v in &ui.vertices[b.first as usize..][..b.count as usize] {
-            vertices.extend(ui_gpu_vertex(v, clip, slot));
-        }
-    }
+    let texture_of = |b: &UiBatch| {
+        let i = textures.iter().position(|t| b.texture.as_ref().is_some_and(|x| Arc::ptr_eq(t, x)))?;
+        Some((i, i as u64, false))
+    };
+    let draws = merge_ui_batches(&ui, W, H, true, texture_of, &mut vertices);
+    assert_eq!(draws.len(), 2, "nine textures make two draws");
+    assert_eq!(draws.iter().map(|d| d.views.len()).collect::<Vec<_>>(), [8, 1]);
     let mut desc = TextureDesc::d2(W, H, Format::Rgba8Unorm, Usage::RENDER_TARGET | Usage::SAMPLED);
     desc.other_format = true;
     let target = device.create_texture(&desc).unwrap();
@@ -1039,20 +1043,28 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
             &ViewDesc { dimension: ViewDimension::D2, format: Some(Format::Rgba8UnormSrgb), mips: 0..1, layers: 0..1 },
         )
         .unwrap();
-    let checker = device.create_texture(&TextureDesc::d2(2, 2, Format::Rgba8UnormSrgb, Usage::SAMPLED)).unwrap();
     let mut sampler = SamplerDesc::new(Filter::Linear, Address::Clamp);
     sampler.mip = Filter::Linear;
     let sampler = device.create_sampler(&sampler).unwrap();
     let mut list = device.command_list().unwrap();
-    list.write_texture(&checker, 0, 0, &texture.rgba).unwrap();
+    let mut views = Vec::new();
+    for t in &textures {
+        let desc = TextureDesc::d2(t.width as u32, t.height as u32, Format::Rgba8UnormSrgb, Usage::SAMPLED);
+        let view = device.create_texture(&desc).unwrap();
+        list.write_texture(&view, 0, 0, &t.rgba).unwrap();
+        views.push(view);
+    }
     list.clear(&srgb_target, [0.0; 4]);
     list.set_target(&srgb_target);
     list.set_pipeline(&pipeline);
     list.set_constants(3, &bytes(&[W as f32, H as f32, 0.0, 0.0])).unwrap();
-    list.set_textures(&[Some(&checker)]).unwrap();
     list.set_samplers(&[sampler, sampler, sampler]).unwrap();
-    list.set_vertex_data(0, &vertices).unwrap();
-    list.draw((vertices.len() / 52) as u32, 1);
+    list.set_vertex_data(0, bytemuck::cast_slice(&vertices)).unwrap();
+    for d in &draws {
+        let slots: Vec<Option<&d3d12::View>> = d.views.iter().map(|&i| Some::<&d3d12::View>(&views[i])).collect();
+        list.set_textures(&slots).unwrap();
+        list.draw_from(d.count, 1, d.first, 0);
+    }
     device.submit(list).unwrap();
     let got = device.read_back(&target).unwrap();
 
@@ -1071,6 +1083,11 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
     assert!(px(3, 3)[0] > 200 && px(3, 3)[2] < 100, "{:?}", px(3, 3));
     assert!(px(28, 6)[0] > 200 && px(28, 6)[1] < 80, "{:?}", px(28, 6));
     assert!(px(58, 15)[0] < 80 && px(56, 15)[0] > 150, "{:?} {:?}", px(58, 15), px(56, 15));
+    // Each swatch from its own slot: seven in the first draw, the last one in the second.
+    for i in 0..8 {
+        let (got, want) = (px(27 + i as u32 * 4, 30), ui_swatch(i));
+        assert!((0..3).all(|c| got[c].abs_diff(want[c]) <= 2), "swatch {i}: {got:?} vs {want:?}");
+    }
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }

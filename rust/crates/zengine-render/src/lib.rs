@@ -35,8 +35,8 @@ pub mod vfx;
 pub use capture::FrameEvent;
 pub use gpu::{Gpu, GraphicsApi};
 pub use renderer::{
-    DrawMode, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDrawData, UiVertex, ViewParams,
-    VirtualTextureStats,
+    DrawMode, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDraw, UiDrawData, UiGpuVertex,
+    UiVertex, ViewParams, VirtualTextureStats, merge_ui_batches,
 };
 pub use renderer::occlusion::OcclusionCounts;
 pub use target::RenderTarget;
