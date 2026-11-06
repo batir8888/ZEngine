@@ -8,8 +8,7 @@
 //! lighting getting better while it bakes. A cancelled bake resumes where it stopped.
 
 use zengine_gi::{BakeJob, BakeScene, BakeSettings, VolumeSpec};
-use zengine_math::{Aabb, Vec2};
-use zengine_scene::components::ProbeVolume;
+use zengine_math::Vec2;
 
 use crate::app::EditorApp;
 
@@ -38,24 +37,6 @@ impl EditorApp {
         );
     }
 
-    /// The probe volumes of the open scene (enabled, on active objects).
-    pub fn probe_volume_specs(&self) -> Vec<VolumeSpec> {
-        let scene = self.scene();
-        let mut out = Vec::new();
-        for &cid in scene.view::<ProbeVolume>().iter() {
-            let Some(go) = scene.component_owner(cid) else { continue };
-            let Some(e) = scene.component(cid) else { continue };
-            let Some(v) = e.data.downcast_ref::<ProbeVolume>() else { continue };
-            if !e.enabled || !scene.active_in_hierarchy(go) {
-                continue;
-            }
-            let c = scene.position(go) + v.center;
-            let half = zengine_math::Vec3::new(v.size.x.abs(), v.size.y.abs(), v.size.z.abs()) * 0.5;
-            out.push(VolumeSpec { object: go, bounds: Aabb { min: c - half, max: c + half }, spacing: v.spacing });
-        }
-        out
-    }
-
     /// Lighting > Generate Lighting: starts baking the scene's probe volumes.
     pub fn generate_lighting(&mut self) {
         let scene_path = self.scene().path.clone();
@@ -63,7 +44,7 @@ impl EditorApp {
             self.set_status("Save the scene first: its baked lighting is stored next to it", 2);
             return;
         }
-        let volumes = self.probe_volume_specs();
+        let volumes = VolumeSpec::of_scene(&self.scene());
         let (bake_scene, lightmapped) = {
             let e = self.engine.clone();
             let scene = e.scene().borrow();

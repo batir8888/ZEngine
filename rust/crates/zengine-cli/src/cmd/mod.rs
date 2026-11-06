@@ -3,6 +3,7 @@
 mod asset;
 mod batch;
 mod bench;
+mod lighting;
 pub(crate) mod live;
 mod meta;
 mod package;
@@ -78,6 +79,7 @@ fn dispatch(cli: &Cli, out: &Out) -> CliResult<Report> {
         Cmd::Schema(c) => schema::run(g, c, out),
         Cmd::Package(c) => package::run(g, c),
         Cmd::Shader(c) => shader::run(g, c, out),
+        Cmd::Lighting(c) => lighting::run(g, c, out),
         Cmd::Bench(c) => bench::run(g, c, out),
         Cmd::Skill(c) => skill::run(g, c),
     }

@@ -136,6 +136,9 @@ pub enum Cmd {
     /// Compile and check shaders with DXC
     #[command(subcommand)]
     Shader(ShaderCmd),
+    /// Baked lighting: probe volumes and lightmaps (Lighting > Generate Lighting)
+    #[command(subcommand)]
+    Lighting(LightingCmd),
     /// Frame-time benchmarks of the game, and comparing runs
     #[command(subcommand)]
     Bench(BenchCmd),
@@ -168,6 +171,7 @@ impl Cmd {
             Cmd::Schema(c) => ("schema", Some(c.name())),
             Cmd::Package(c) => ("package", Some(c.name())),
             Cmd::Shader(c) => ("shader", Some(c.name())),
+            Cmd::Lighting(c) => ("lighting", Some(c.name())),
             Cmd::Bench(c) => ("bench", Some(c.name())),
             Cmd::Skill(c) => ("skill", Some(c.name())),
         };
@@ -1401,6 +1405,42 @@ impl ShaderCmd {
             ShaderCmd::Compile { .. } => "compile",
             ShaderCmd::Check => "check",
             ShaderCmd::Cache(ShaderCacheCmd::Clear { .. }) => "cache clear",
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ lighting
+
+#[derive(Subcommand, Debug)]
+pub enum LightingCmd {
+    /// Bake the scene's probe volumes and the lightmaps of its static objects into
+    /// <scene folder>/<scene name>/LightingData.lighting and point the scene at it, as Generate Lighting does
+    Bake {
+        /// Scene: an Assets/... path or a GUID (default: the project's start scene)
+        scene: Option<String>,
+        /// Rays per probe (default 512)
+        #[arg(long, value_name = "N")]
+        samples: Option<u32>,
+        /// Rays per lightmap texel (default 256)
+        #[arg(long, value_name = "N")]
+        lightmap_samples: Option<u32>,
+        /// Bounces after the first hit (default 2)
+        #[arg(long, value_name = "N")]
+        bounces: Option<u32>,
+        /// Most light a ray brings back from the surface it hits, in its brightest channel: keeps bright specks
+        /// (the ceiling right above a lamp) out of the probes, and their light with them (default 0: no limit)
+        #[arg(long, value_name = "LIGHT")]
+        max_bounced: Option<f32>,
+        /// Trace on the CPU instead of the GPU
+        #[arg(long)]
+        cpu: bool,
+    },
+}
+
+impl LightingCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            LightingCmd::Bake { .. } => "bake",
         }
     }
 }

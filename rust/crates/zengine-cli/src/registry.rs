@@ -280,6 +280,12 @@ pub const META: &[Meta] = &[
     Meta { path: "shader check", mode: Offline, writes: false, errors: &[P, CompileErrors, ToolMissing] },
     Meta { path: "shader cache clear", mode: Offline, writes: false, errors: &[] },
     Meta {
+        path: "lighting bake",
+        mode: Offline,
+        writes: true,
+        errors: &[P, ProjectInvalid, ProjectLocked, NotFound],
+    },
+    Meta {
         path: "editor start",
         mode: Launch,
         writes: false,

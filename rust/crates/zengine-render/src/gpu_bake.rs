@@ -47,7 +47,8 @@ struct Params {
     bounces: u32,
     node_count: u32,
     light_count: u32,
-    pad: [u32; 2],
+    max_bounced: f32,
+    pad: u32,
     ambient: [f32; 3],
     pad1: u32,
 }
@@ -104,7 +105,9 @@ struct GpuLight {
     mode: u32,
     inverse_square: u32,
     cos_inner: f32,
-    pad: [u32; 3],
+    /// `BakeLight::bounces`.
+    bounces: u32,
+    pad: [u32; 2],
 }
 
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -145,6 +148,8 @@ struct Run<'a> {
     pass: u32,
     batch: u32,
     bounces: u32,
+    /// `TracePass::max_bounced`.
+    max_bounced: f32,
     cancel: Option<&'a std::sync::atomic::AtomicBool>,
     advance: Option<&'a dyn Fn(usize)>,
 }
@@ -255,7 +260,8 @@ impl GpuBaker {
                 },
                 inverse_square: l.inverse_square as u32,
                 cos_inner: l.cos_inner,
-                pad: [0; 3],
+                bounces: l.bounces as u32,
+                pad: [0; 2],
             })
             .collect();
         let most_binding = device.limits().max_storage_buffer_binding_size;
@@ -353,7 +359,8 @@ impl GpuBaker {
                 bounces: 0,
                 node_count: nodes.len() as u32,
                 light_count: lights.len() as u32,
-                pad: [0; 2],
+                max_bounced: f32::INFINITY,
+                pad: 0,
                 ambient: scene.ambient,
                 pad1: 0,
             },
@@ -382,6 +389,7 @@ impl GpuBaker {
                 pass: 0,
                 batch: 0,
                 bounces: 0,
+                max_bounced: f32::INFINITY,
                 cancel: None,
                 advance: None,
             },
@@ -456,6 +464,7 @@ impl GpuBaker {
                     pass_index: run.pass,
                     batch: run.batch,
                     bounces: run.bounces,
+                    max_bounced: run.max_bounced,
                     ..self.base
                 };
                 self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
@@ -517,6 +526,7 @@ impl RayTracer for GpuBaker {
             pass: pass.pass,
             batch: pass.batch,
             bounces: pass.bounces,
+            max_bounced: pass.max_bounced,
             cancel: Some(pass.cancel),
             advance: Some(pass.advance),
         };
@@ -567,6 +577,7 @@ impl RayTracer for GpuBaker {
             pass: pass.pass,
             batch: pass.batch,
             bounces: pass.bounces,
+            max_bounced: pass.max_bounced,
             cancel: Some(pass.cancel),
             advance: Some(pass.advance),
         };

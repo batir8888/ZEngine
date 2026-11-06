@@ -18,6 +18,7 @@ zengine-anim.workspace = true
 zengine-assets.workspace = true
 zengine-core.workspace = true
 zengine-engine.workspace = true
+zengine-gi.workspace = true
 zengine-math.workspace = true
 zengine-project.workspace = true
 zengine-remote.workspace = true

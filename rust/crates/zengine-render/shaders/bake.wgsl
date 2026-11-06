@@ -13,6 +13,8 @@ struct Params {
     bounces: u32,
     node_count: u32,
     light_count: u32,
+    // TracePass::max_bounced: most light reflected at the first hit, in its brightest channel.
+    max_bounced: f32,
     ambient: vec3<f32>,
 }
 
@@ -61,7 +63,8 @@ struct Light {
     mode: u32,
     inverse_square: u32,
     cos_inner: f32,
-    pad0: u32,
+    // BakeLight::bounces: lights static geometry for bounces.
+    bounces: u32,
     pad1: u32,
     pad2: u32,
 }
@@ -83,8 +86,7 @@ const EPS: f32 = 1e-3;
 const FAR: f32 = 1e30;
 const TAU: f32 = 6.2831853;
 const NONE: u32 = 0xffffffffu;
-// LightMode in scene.rs.
-const REALTIME: u32 = 0u;
+// LightMode::Baked in scene.rs.
 const BAKED: u32 = 2u;
 // Points or directions of a sized light for the direct light of baked lights.
 const DIRECT_SAMPLES: u32 = 64u;
@@ -308,8 +310,7 @@ fn light_at(l: Light, p: vec3<f32>, n: vec3<f32>, samples: u32) -> vec3<f32> {
 fn direct(p: vec3<f32>, n: vec3<f32>, baked_only: bool, samples: u32) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
     for (var i = 0u; i < params.light_count; i++) {
-        let mode = lights[i].mode;
-        if (mode == BAKED || (!baked_only && mode != REALTIME)) {
+        if ((baked_only && lights[i].mode == BAKED) || (!baked_only && lights[i].bounces != 0u)) {
             sum += light_at(lights[i], p, n, samples);
         }
     }
@@ -320,8 +321,11 @@ fn sky(d: vec3<f32>) -> vec3<f32> {
     return params.ambient * (0.8 + 0.3 * d.y);
 }
 
-// Light arriving at `origin` from `dir`, as BakeScene::radiance; w 1 when the ray hit the back of a surface.
+// Light arriving at `origin` from `dir`, as BakeScene::radiance; w 1 when the ray hit the back of a surface. The light
+// reflected at the first hit is scaled down to `max_bounced` in its brightest channel; what that surface emits and the
+// ambient light of a ray that hit nothing are not.
 fn radiance(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
+    var emitted = vec3<f32>(0.0);
     var light = vec3<f32>(0.0);
     var through = vec3<f32>(1.0);
     var o = origin;
@@ -331,6 +335,9 @@ fn radiance(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
     loop {
         let h = walk(o, d, FAR, false);
         if (h.tri == NONE) {
+            if (first) {
+                return vec4<f32>(sky(d), 0.0);
+            }
             light += through * sky(d);
             break;
         }
@@ -343,7 +350,11 @@ fn radiance(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
             }
             break;
         }
-        light += through * s.emission;
+        if (first) {
+            emitted = s.emission;
+        } else {
+            light += through * s.emission;
+        }
         if (all(s.albedo <= vec3<f32>(0.0))) {
             break;
         }
@@ -365,7 +376,11 @@ fn radiance(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
         d = cosine(n, u, rand());
         first = false;
     }
-    return vec4<f32>(light, 0.0);
+    let brightest = max(light.x, max(light.y, light.z));
+    if (brightest > params.max_bounced) {
+        light *= params.max_bounced / brightest;
+    }
+    return vec4<f32>(emitted + light, 0.0);
 }
 
 @compute @workgroup_size(32)

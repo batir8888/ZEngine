@@ -1170,6 +1170,23 @@ mode: offline
 
 Errors: `USAGE`, `INTERNAL`
 
+### `zengine lighting bake`
+
+Bake the scene's probe volumes and the lightmaps of its static objects into <scene folder>/<scene name>/LightingData.lighting and point the scene at it, as Generate Lighting does
+
+mode: offline · writes the project
+
+| Argument | | Description |
+|---|---|---|
+| `<SCENE>` |  | Scene: an Assets/... path or a GUID (default: the project's start scene) |
+| `--samples <N>` |  | Rays per probe (default 512) |
+| `--lightmap-samples <N>` |  | Rays per lightmap texel (default 256) |
+| `--bounces <N>` |  | Bounces after the first hit (default 2) |
+| `--max-bounced <LIGHT>` |  | Most light a ray brings back from the surface it hits, in its brightest channel: keeps bright specks (the ceiling right above a lamp) out of the probes, and their light with them (default 0: no limit) |
+| `--cpu` |  | Trace on the CPU instead of the GPU |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_INVALID`, `PROJECT_LOCKED`, `NOT_FOUND`
+
 ### `zengine editor start`
 
 Start the editor on the project with its control server; returns once it answers (--wait: once it is ready)

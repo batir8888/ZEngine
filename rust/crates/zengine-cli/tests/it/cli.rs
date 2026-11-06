@@ -680,6 +680,39 @@ fn agent_guide_and_reference() {
 }
 
 #[test]
+fn lighting_bake_writes_next_to_the_scene() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path());
+    let r = p(&root);
+    // The template has no probe volume and no lightmapped objects: nothing to bake.
+    let (code, env) = zengine(&["-p", &r, "lighting", "bake", "--cpu"]);
+    assert_eq!(code, 11, "{env}");
+
+    let (code, env) = zengine(&["-p", &r, "scene", "create", "Probes"]);
+    assert_eq!(code, 0, "{env}");
+    let props = r#"{"size":[6,3,6],"spacing":2}"#;
+    let (code, env) = zengine(&["-p", &r, "scene", "component", "add", "Probes", "ProbeVolume", "--props", props]);
+    assert_eq!(code, 0, "{env}");
+    let bake = || zengine(&["-p", &r, "lighting", "bake", "Assets/Scenes/Main.scene", "--cpu", "--samples", "64"]);
+    let (code, env) = bake();
+    assert_eq!(code, 0, "{env}");
+    let data = &env["data"];
+    assert_eq!(data["lightingData"], "Assets/Scenes/Main/LightingData.lighting");
+    assert_eq!(data["probes"], 4 * 3 * 4);
+    assert_eq!(data["sceneChanged"], true);
+    let text = std::fs::read_to_string(root.join("Assets/Scenes/Main/LightingData.lighting")).unwrap();
+    let baked = zengine_gi::LightingData::from_json(&serde_json::from_str(&text).unwrap()).expect("lighting data");
+    assert_eq!(baked.probe_grids[0].counts, [4, 3, 4]);
+    // The scene points at the file; baking again leaves the scene alone.
+    let scene: Json =
+        serde_json::from_str(&std::fs::read_to_string(root.join("Assets/Scenes/Main.scene")).unwrap()).unwrap();
+    assert_eq!(scene["settings"]["lightingData"], data["guid"]);
+    let (code, env) = bake();
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["sceneChanged"], false);
+}
+
+#[test]
 fn bench_compare() {
     let tmp = tempfile::tempdir().unwrap();
     let run = |dir: &str, avg: f64, fps: f64| {

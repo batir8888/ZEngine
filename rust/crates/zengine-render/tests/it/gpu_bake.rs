@@ -134,10 +134,10 @@ fn the_traversal_finds_what_the_cpu_finds() {
 
 /// A whole bake of `s`.
 fn bake(db: &mut AssetDatabase, s: &Scene, gpu: bool) -> Arc<LightingData> {
-    bake_with(db, s, 2, gpu)
+    bake_with(db, s, 2, f32::INFINITY, gpu)
 }
 
-fn bake_with(db: &mut AssetDatabase, s: &Scene, bounces: u32, gpu: bool) -> Arc<LightingData> {
+fn bake_with(db: &mut AssetDatabase, s: &Scene, bounces: u32, max_bounced: f32, gpu: bool) -> Arc<LightingData> {
     let settings = BakeSettings {
         probe_samples: 4096,
         lightmap_samples: 1024,
@@ -145,6 +145,7 @@ fn bake_with(db: &mut AssetDatabase, s: &Scene, bounces: u32, gpu: bool) -> Arc<
         passes: 2,
         texels_per_unit: 2.0,
         max_lightmap_size: 512,
+        max_bounced,
     };
     let bounds = Aabb { min: Vec3::new(-4.0, -1.5, -4.0), max: Vec3::new(4.0, 1.5, 4.0) };
     let volumes = [VolumeSpec { object: 0, bounds, spacing: 1.5 }];
@@ -213,6 +214,7 @@ fn a_bake_on_the_gpu_comes_out_as_on_the_cpu() {
         passes: 3,
         texels_per_unit: 2.0,
         max_lightmap_size: 512,
+        max_bounced: f32::INFINITY,
     };
     let mut job = BakeJob::start(scene, &volumes, &targets, settings);
     job.wait();
@@ -227,9 +229,18 @@ fn a_bake_on_the_gpu_comes_out_as_on_the_cpu() {
     assert!(probe < 0.05, "probes: {probe}, noise {noise_probe}");
     assert!(texel < 0.005, "texels: {texel}, noise {noise_texel}");
     assert!(total < 0.005, "the light in all: {total}, noise {noise_total}");
-    let (.., fewer) = difference(&cpu, &bake_with(&mut db, &s, 1, false));
+    let (.., fewer) = difference(&cpu, &bake_with(&mut db, &s, 1, f32::INFINITY, false));
     println!("a bounce less: totals {fewer}");
     assert!(fewer > 0.005, "these limits would see a difference in the transport: {fewer}");
+
+    // The light reflected at the first hit, limited low enough to cut much of it, is cut alike.
+    let low = 0.05;
+    let cpu_low = bake_with(&mut db, &s, 2, low, false);
+    let (probe, texel, total) = difference(&cpu_low, &bake_with(&mut db, &s, 2, low, true));
+    let (.., cut) = difference(&cpu, &cpu_low);
+    println!("limited to {low}: cpu vs gpu probes {probe}, texels {texel}, totals {total}; cut {cut}");
+    assert!(cut > 0.05, "the limit takes light away here: {cut}");
+    assert!(probe < 0.05 && texel < 0.005 && total < 0.005, "{probe} {texel} {total}");
 }
 
 #[test]
@@ -239,7 +250,15 @@ fn a_cancelled_pass_changes_nothing_and_leaves_the_rest_to_a_resume() {
     let scene = BakeScene::from_scene(&mut db, &s);
     let Some(mut gpu) = baker(&scene) else { return };
     let cancel = AtomicBool::new(true);
-    let pass = TracePass { pass: 0, rays: 16, bounces: 1, batch: 0, cancel: &cancel, advance: &|_| {} };
+    let pass = TracePass {
+        pass: 0,
+        rays: 16,
+        bounces: 1,
+        max_bounced: f32::INFINITY,
+        batch: 0,
+        cancel: &cancel,
+        advance: &|_| {},
+    };
     let at = [Vec3::ZERO; 4];
     let mut sums = [zengine_gi::ProbeSum { sum: [0.0; 12], back: 0, rays: 0, direct: [0.0; 12] }; 4];
     assert!(!gpu.trace_probes(&at, &pass, &mut sums).unwrap());

@@ -200,6 +200,60 @@ fn area_lights_light_one_side_and_soften_baked_shadows() {
     assert!(soft[0] > hard[0] + 0.05, "a large light reaches around the blocker: {soft:?}");
 }
 
+#[test]
+fn a_tiny_bright_lamp_at_a_sign_leaves_no_specks_in_the_probes() {
+    let mut db = AssetDatabase::new();
+    let white = Material { color: Color::WHITE, ..Default::default() };
+    let green = Material { color: Color::rgba(0.0, 1.0, 0.0, 1.0), ..Default::default() };
+    db.register_transient_material("test:white", Some(Arc::new(white)));
+    db.register_transient_material("test:green", Some(Arc::new(green)));
+    let mut s = scene();
+    s.settings.ambient = Color::BLACK;
+    s.settings.light_falloff = 1;
+    // A white floor lit by the sun: the light of the room, the same in all channels.
+    object(&mut s, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::new(0.6, 1.0, 0.6));
+    let sun = s.create("Sun", None);
+    s.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(90.0, 0.0, 0.0));
+    let lid = s.add_component(sun, "Light").unwrap();
+    s.get_as_mut::<Light>(lid).unwrap().lightmapping = 1;
+    // An exit sign (30 x 15 cm, its front to -X) with a strong lamp 16.5 cm in front that lights only the sign.
+    let sign = object(&mut s, "builtin:Quad", "test:green", Vec3::new(0.0, 1.5, 0.0), Vec3::new(0.3, 0.15, 1.0));
+    s.transform_mut(sign).local_rotation = Quat::euler(Vec3::new(0.0, 90.0, 0.0));
+    let lamp = s.create("Lamp", None);
+    s.transform_mut(lamp).local_position = Vec3::new(-0.165, 1.5, 0.0);
+    let lid = s.add_component(lamp, "Light").unwrap();
+    {
+        let l = s.get_as_mut::<Light>(lid).unwrap();
+        (l.light_type, l.intensity, l.range, l.lightmapping, l.shadows) = (1, 29.3, 0.252, 1, false);
+        l.color = Color::rgba(0.45, 1.0, 0.38, 1.0);
+    }
+    let bake = |db: &mut AssetDatabase, spacing: f32, max_bounced: f32| {
+        let bounds = Aabb { min: Vec3::new(-3.0, 0.25, -3.0), max: Vec3::new(3.0, 2.75, 3.0) };
+        let settings = BakeSettings { probe_samples: 512, bounces: 2, passes: 1, max_bounced, ..Default::default() };
+        let mut job =
+            BakeJob::start(BakeScene::from_scene(db, &s), &[VolumeSpec { object: 0, bounds, spacing }], &[], settings);
+        job.wait();
+        let data = job.take_result().expect("result");
+        let probes = &data.probe_grids[0].probes;
+        // The most green above red of a probe, and the red (the sunlight off the floor) of all.
+        let green = probes.iter().map(|p| p[4] - p[0]).fold(0.0f32, f32::max);
+        let red = probes.iter().map(|p| p[0]).sum::<f32>() / probes.len() as f32;
+        (green, red)
+    };
+    // The lamp reaches less than the probe spacing: the grid keeps none of its light, the sunlight stays.
+    let (green, _) = bake(&mut db, 0.5, f32::INFINITY);
+    // Probes as close as the lamp reaches: the light the sign reflects comes in specks.
+    let (green_all, red_all) = bake(&mut db, 0.25, f32::INFINITY);
+    // Unless the light a ray brings back is limited.
+    let (green_limited, red_limited) = bake(&mut db, 0.25, 10.0);
+    println!("most green over red: {green}, at a finer spacing {green_all}, limited {green_limited}");
+    assert!(green < 0.02, "no green specks: {green}");
+    assert!(green_all > 1.0, "the sign bounces specks of the lamp's light at a finer spacing: {green_all}");
+    assert!(green_limited < 0.1 * green_all, "a limit keeps the specks out: {green_limited}");
+    let red = (red_all, red_limited);
+    assert!((red.0 - red.1).abs() < 0.01 * red.0, "the limit leaves the sunlight off the floor: {red:?}");
+}
+
 /// Adds a constant to its probes for a pass, then fails as it is told to.
 struct FailingTracer {
     passes_left: u32,
