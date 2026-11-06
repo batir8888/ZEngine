@@ -220,3 +220,179 @@ impl SamplerDesc {
         SamplerDesc { min: filter, mag: filter, mip: filter, address: [address; 3], compare: None, anisotropy: 1 }
     }
 }
+
+/// How a buffer may be used (combine with `|`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub struct BufferUsage(u32);
+
+impl BufferUsage {
+    pub const VERTEX: BufferUsage = BufferUsage(1);
+    pub const INDEX: BufferUsage = BufferUsage(2);
+    /// Read by shaders (`t` registers).
+    pub const READ: BufferUsage = BufferUsage(4);
+    /// Written by shaders (`u` registers).
+    pub const STORAGE: BufferUsage = BufferUsage(8);
+    /// Arguments of indirect draws and dispatches.
+    pub const INDIRECT: BufferUsage = BufferUsage(16);
+    /// Read back by the CPU (only a copy destination on the GPU).
+    pub const MAP_READ: BufferUsage = BufferUsage(32);
+
+    pub fn contains(self, other: BufferUsage) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl BitOr for BufferUsage {
+    type Output = BufferUsage;
+    fn bitor(self, rhs: BufferUsage) -> BufferUsage {
+        BufferUsage(self.0 | rhs.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VertexFormat {
+    Float32,
+    Float32x2,
+    Float32x3,
+    Float32x4,
+    Uint32,
+    Uint8x4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VertexAttribute {
+    /// The shader input's location (SPIR-V) or the position of its semantic in the program's inputs (D3D).
+    pub location: u32,
+    pub format: VertexFormat,
+    pub offset: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct VertexBufferLayout {
+    pub stride: u32,
+    /// Advances per instance rather than per vertex.
+    pub instance: bool,
+    pub attributes: Vec<VertexAttribute>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlendFactor {
+    Zero,
+    One,
+    SrcAlpha,
+    OneMinusSrcAlpha,
+    DstAlpha,
+    OneMinusDstAlpha,
+    SrcColor,
+    OneMinusSrcColor,
+    DstColor,
+    OneMinusDstColor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlendOp {
+    Add,
+    Subtract,
+    ReverseSubtract,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlendComponent {
+    pub src: BlendFactor,
+    pub dst: BlendFactor,
+    pub op: BlendOp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlendState {
+    pub color: BlendComponent,
+    pub alpha: BlendComponent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ColorTarget {
+    pub format: Format,
+    pub blend: Option<BlendState>,
+    /// Channels written: R 1, G 2, B 4, A 8.
+    pub write_mask: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StencilOp {
+    Keep,
+    Zero,
+    Replace,
+    IncrementClamp,
+    DecrementClamp,
+    Invert,
+    IncrementWrap,
+    DecrementWrap,
+}
+
+/// The stencil test and writes, front and back faces alike; the reference value is set per draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StencilState {
+    pub compare: Compare,
+    pub fail: StencilOp,
+    pub depth_fail: StencilOp,
+    pub pass: StencilOp,
+    pub read_mask: u8,
+    pub write_mask: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthState {
+    pub format: Format,
+    pub write: bool,
+    pub compare: Compare,
+    pub stencil: Option<StencilState>,
+    /// Constant depth bias, in units of the format's smallest step.
+    pub bias: i32,
+    pub slope_bias: f32,
+    pub bias_clamp: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Topology {
+    TriangleList,
+    TriangleStrip,
+    LineList,
+    LineStrip,
+    PointList,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cull {
+    None,
+    /// Clockwise faces are the front (D3D's order).
+    Front,
+    Back,
+}
+
+/// A graphics pipeline: shader code in the backend's own form (DXIL for D3D12) and fixed-function state.
+#[derive(Clone, Debug)]
+pub struct PipelineDesc<'a> {
+    pub vs: &'a [u8],
+    /// None: depth only.
+    pub ps: Option<&'a [u8]>,
+    pub vertex: &'a [VertexBufferLayout],
+    /// The vertex shader's input semantics by location (`program::input_semantics`); a location left out is read
+    /// as `TEXCOORD<location>`.
+    pub semantics: &'a [(String, u32)],
+    pub targets: &'a [ColorTarget],
+    pub depth: Option<DepthState>,
+    pub topology: Topology,
+    pub cull: Cull,
+    pub wireframe: bool,
+}
+
+/// A part of a buffer bound to a register: `stride` 0 is a `ByteAddressBuffer` (raw), any other a
+/// `StructuredBuffer` of elements of that size (the offset a multiple of it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BufferRange {
+    pub offset: u64,
+    pub size: u64,
+    pub stride: u32,
+}

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
-use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
+use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
@@ -37,7 +37,8 @@ use windows::core::{IUnknown, Interface, PCSTR, PCWSTR};
 
 use crate::dxc::MAX_CB_SLOTS;
 use crate::rhi::{
-    Address, Compare, Dimension, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc, ViewDimension,
+    Address, BlendFactor, BlendOp, BufferRange, BufferUsage, ColorTarget, Compare, Cull, Dimension, Filter, Format,
+    PipelineDesc, SamplerDesc, StencilOp, TextureDesc, Topology, Usage, VertexFormat, ViewDesc, ViewDimension,
 };
 
 /// Upload memory is taken in chunks of this size (or the size of a larger write).
@@ -55,6 +56,7 @@ pub const UAV_SLOTS: u32 = 16;
 /// Root parameters after the constant buffers.
 const ROOT_SRV: u32 = MAX_CB_SLOTS;
 const ROOT_SAMPLER: u32 = MAX_CB_SLOTS + 1;
+const ROOT_UAV: u32 = MAX_CB_SLOTS + 2;
 /// Descriptors of the shader-visible ring the draws' tables are copied into.
 const RING_DESCRIPTORS: u32 = 1 << 18;
 /// The most samplers a shader-visible heap holds.
@@ -101,6 +103,16 @@ fn create_buffer(
     size: u64,
     state: D3D12_RESOURCE_STATES,
 ) -> Result<ID3D12Resource, String> {
+    buffer_with_flags(device, heap, size, state, D3D12_RESOURCE_FLAG_NONE)
+}
+
+fn buffer_with_flags(
+    device: &ID3D12Device,
+    heap: D3D12_HEAP_TYPE,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> Result<ID3D12Resource, String> {
     let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -112,7 +124,7 @@ fn create_buffer(
         Format: DXGI_FORMAT_UNKNOWN,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: D3D12_RESOURCE_FLAG_NONE,
+        Flags: flags,
     };
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: descriptors and the out pointer are locals that outlive the call.
@@ -304,6 +316,170 @@ fn sampler_desc(s: &SamplerDesc) -> D3D12_SAMPLER_DESC {
     }
 }
 
+fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
+    if code.is_empty() {
+        D3D12_SHADER_BYTECODE::default()
+    } else {
+        D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
+    }
+}
+
+/// "TEXCOORD3" -> ("TEXCOORD", 3).
+fn split_semantic(s: &str) -> (String, u32) {
+    let digits = s.len() - s.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (name, index) = s.split_at(s.len() - digits);
+    (name.to_string(), index.parse().unwrap_or(0))
+}
+
+fn vertex_format(f: VertexFormat) -> DXGI_FORMAT {
+    match f {
+        VertexFormat::Float32 => DXGI_FORMAT_R32_FLOAT,
+        VertexFormat::Float32x2 => DXGI_FORMAT_R32G32_FLOAT,
+        VertexFormat::Float32x3 => DXGI_FORMAT_R32G32B32_FLOAT,
+        VertexFormat::Float32x4 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+        VertexFormat::Uint32 => DXGI_FORMAT_R32_UINT,
+        VertexFormat::Uint8x4 => DXGI_FORMAT_R8G8B8A8_UINT,
+    }
+}
+
+/// A blend factor; `alpha`: of the alpha component, where colour factors read alpha.
+fn blend_factor(f: BlendFactor, alpha: bool) -> D3D12_BLEND {
+    match f {
+        BlendFactor::Zero => D3D12_BLEND_ZERO,
+        BlendFactor::One => D3D12_BLEND_ONE,
+        BlendFactor::SrcAlpha => D3D12_BLEND_SRC_ALPHA,
+        BlendFactor::OneMinusSrcAlpha => D3D12_BLEND_INV_SRC_ALPHA,
+        BlendFactor::DstAlpha => D3D12_BLEND_DEST_ALPHA,
+        BlendFactor::OneMinusDstAlpha => D3D12_BLEND_INV_DEST_ALPHA,
+        BlendFactor::SrcColor if alpha => D3D12_BLEND_SRC_ALPHA,
+        BlendFactor::SrcColor => D3D12_BLEND_SRC_COLOR,
+        BlendFactor::OneMinusSrcColor if alpha => D3D12_BLEND_INV_SRC_ALPHA,
+        BlendFactor::OneMinusSrcColor => D3D12_BLEND_INV_SRC_COLOR,
+        BlendFactor::DstColor if alpha => D3D12_BLEND_DEST_ALPHA,
+        BlendFactor::DstColor => D3D12_BLEND_DEST_COLOR,
+        BlendFactor::OneMinusDstColor if alpha => D3D12_BLEND_INV_DEST_ALPHA,
+        BlendFactor::OneMinusDstColor => D3D12_BLEND_INV_DEST_COLOR,
+    }
+}
+
+fn blend_op(o: BlendOp) -> D3D12_BLEND_OP {
+    match o {
+        BlendOp::Add => D3D12_BLEND_OP_ADD,
+        BlendOp::Subtract => D3D12_BLEND_OP_SUBTRACT,
+        BlendOp::ReverseSubtract => D3D12_BLEND_OP_REV_SUBTRACT,
+        BlendOp::Min => D3D12_BLEND_OP_MIN,
+        BlendOp::Max => D3D12_BLEND_OP_MAX,
+    }
+}
+
+fn target_blend(t: &ColorTarget) -> D3D12_RENDER_TARGET_BLEND_DESC {
+    let mut d = D3D12_RENDER_TARGET_BLEND_DESC {
+        BlendEnable: false.into(),
+        LogicOpEnable: false.into(),
+        SrcBlend: D3D12_BLEND_ONE,
+        DestBlend: D3D12_BLEND_ZERO,
+        BlendOp: D3D12_BLEND_OP_ADD,
+        SrcBlendAlpha: D3D12_BLEND_ONE,
+        DestBlendAlpha: D3D12_BLEND_ZERO,
+        BlendOpAlpha: D3D12_BLEND_OP_ADD,
+        LogicOp: D3D12_LOGIC_OP_NOOP,
+        RenderTargetWriteMask: t.write_mask & 15,
+    };
+    if let Some(b) = t.blend {
+        d.BlendEnable = true.into();
+        d.SrcBlend = blend_factor(b.color.src, false);
+        d.DestBlend = blend_factor(b.color.dst, false);
+        d.BlendOp = blend_op(b.color.op);
+        d.SrcBlendAlpha = blend_factor(b.alpha.src, true);
+        d.DestBlendAlpha = blend_factor(b.alpha.dst, true);
+        d.BlendOpAlpha = blend_op(b.alpha.op);
+    }
+    d
+}
+
+fn stencil_op(o: StencilOp) -> D3D12_STENCIL_OP {
+    match o {
+        StencilOp::Keep => D3D12_STENCIL_OP_KEEP,
+        StencilOp::Zero => D3D12_STENCIL_OP_ZERO,
+        StencilOp::Replace => D3D12_STENCIL_OP_REPLACE,
+        StencilOp::IncrementClamp => D3D12_STENCIL_OP_INCR_SAT,
+        StencilOp::DecrementClamp => D3D12_STENCIL_OP_DECR_SAT,
+        StencilOp::Invert => D3D12_STENCIL_OP_INVERT,
+        StencilOp::IncrementWrap => D3D12_STENCIL_OP_INCR,
+        StencilOp::DecrementWrap => D3D12_STENCIL_OP_DECR,
+    }
+}
+
+/// The input assembler's topology and the pipeline's topology type.
+fn topology(t: Topology) -> (D3D_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE) {
+    match t {
+        Topology::TriangleList => (D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+        Topology::TriangleStrip => (D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+        Topology::LineList => (D3D_PRIMITIVE_TOPOLOGY_LINELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE),
+        Topology::LineStrip => (D3D_PRIMITIVE_TOPOLOGY_LINESTRIP, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE),
+        Topology::PointList => (D3D_PRIMITIVE_TOPOLOGY_POINTLIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT),
+    }
+}
+
+/// A view of part of a buffer: raw (`stride` 0) or structured.
+fn buffer_srv(r: &BufferRange) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let raw = r.stride == 0;
+    let element = if raw { 4 } else { r.stride as u64 };
+    debug_assert_eq!(r.offset % element, 0, "buffer view offset");
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: if raw { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_UNKNOWN },
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: r.offset / element,
+                NumElements: (r.size / element) as u32,
+                StructureByteStride: r.stride,
+                Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
+            },
+        },
+    }
+}
+
+fn buffer_uav(r: &BufferRange) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let raw = r.stride == 0;
+    let element = if raw { 4 } else { r.stride as u64 };
+    debug_assert_eq!(r.offset % element, 0, "buffer view offset");
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: if raw { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_UNKNOWN },
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                FirstElement: r.offset / element,
+                NumElements: (r.size / element) as u32,
+                StructureByteStride: r.stride,
+                CounterOffsetInBytes: 0,
+                Flags: if raw { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
+            },
+        },
+    }
+}
+
+fn command_signature(
+    device: &ID3D12Device,
+    kind: D3D12_INDIRECT_ARGUMENT_TYPE,
+    stride: u32,
+) -> Result<ID3D12CommandSignature, String> {
+    let argument = D3D12_INDIRECT_ARGUMENT_DESC { Type: kind, ..Default::default() };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: stride,
+        NumArgumentDescs: 1,
+        pArgumentDescs: &argument,
+        NodeMask: 0,
+    };
+    let mut signature: Option<ID3D12CommandSignature> = None;
+    // SAFETY: the description points at a local alive for the call.
+    unsafe {
+        check("command signature", device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature))?
+    };
+    signature.ok_or_else(|| "D3D12: command signature not created".into())
+}
+
 /// Shader reads of any stage.
 const SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
@@ -454,8 +630,13 @@ struct Inner {
     dsv_heap: Arc<CpuHeap>,
     /// A null texture view for the table entries a draw leaves empty.
     null_srv: CpuDescriptor,
+    /// A null storage view.
+    null_uav: CpuDescriptor,
     /// Below resource binding tier 3 every entry of a table must be valid, not only the ones shaders read.
     full_tables: bool,
+    /// Argument layouts of indirect indexed draws and dispatches.
+    draw_indexed_signature: ID3D12CommandSignature,
+    dispatch_signature: ID3D12CommandSignature,
 }
 
 // SAFETY: the event handle is only waited on and closed; D3D12 objects are free-threaded.
@@ -712,11 +893,36 @@ impl Device {
                 },
             };
             device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_desc), null_srv.handle);
+            let null_uav = srv_heap.alloc()?;
+            let null_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+            };
+            device.CreateUnorderedAccessView(
+                None::<&ID3D12Resource>,
+                None::<&ID3D12Resource>,
+                Some(&null_desc),
+                null_uav.handle,
+            );
+            let draw_indexed_signature = command_signature(
+                &device,
+                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                size_of::<D3D12_DRAW_INDEXED_ARGUMENTS>() as u32,
+            )?;
+            let dispatch_signature = command_signature(
+                &device,
+                D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+                size_of::<D3D12_DISPATCH_ARGUMENTS>() as u32,
+            )?;
             let inner = Inner {
                 rtv_heap: CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
                 dsv_heap: CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV),
                 srv_heap,
                 null_srv,
+                null_uav,
+                draw_indexed_signature,
+                dispatch_signature,
                 full_tables: options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_3.0,
                 device,
                 queue,
@@ -948,10 +1154,48 @@ impl Device {
             } else {
                 None
             };
+            let uav = if d.usage.contains(Usage::STORAGE) && mips.len() == 1 {
+                let (dimension, anon) = match (d.dimension, v.dimension) {
+                    (Dimension::D3, _) => (
+                        D3D12_UAV_DIMENSION_TEXTURE3D,
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture3D: D3D12_TEX3D_UAV { MipSlice: mips.start, FirstWSlice: 0, WSize: u32::MAX },
+                        },
+                    ),
+                    (_, ViewDimension::D2) => (
+                        D3D12_UAV_DIMENSION_TEXTURE2D,
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_UAV { MipSlice: mips.start, PlaneSlice: 0 },
+                        },
+                    ),
+                    _ => (
+                        D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                        D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                                MipSlice: mips.start,
+                                FirstArraySlice: layers.start,
+                                ArraySize: layers.len() as u32,
+                                PlaneSlice: 0,
+                            },
+                        },
+                    ),
+                };
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: dxgi(format),
+                    ViewDimension: dimension,
+                    Anonymous: anon,
+                };
+                let uav = i.srv_heap.alloc()?;
+                i.device.CreateUnorderedAccessView(&tex.resource, None::<&ID3D12Resource>, Some(&desc), uav.handle);
+                Some(uav)
+            } else {
+                None
+            };
             let (width, height) = d.mip_size(mips.start);
             Ok(View {
                 texture: tex.clone(),
                 srv,
+                uav,
                 target,
                 mips,
                 layers: if depth3 { 0..1 } else { layers },
@@ -1058,63 +1302,177 @@ impl Device {
     }
 
     /// A pipeline drawing triangles into one RGBA8 target with vertex and pixel shader DXIL (see
-    /// [`crate::dxc::compile_dxil_stage`]); no vertex buffers, depth, blending or culling yet.
+    /// [`crate::dxc::compile_dxil_stage`]), without vertex buffers, depth, blending or culling.
     pub fn create_pipeline(&self, vs: &[u8], ps: &[u8]) -> Result<Pipeline, String> {
-        let write_all = D3D12_RENDER_TARGET_BLEND_DESC {
-            BlendEnable: false.into(),
-            LogicOpEnable: false.into(),
-            SrcBlend: D3D12_BLEND_ONE,
-            DestBlend: D3D12_BLEND_ZERO,
-            BlendOp: D3D12_BLEND_OP_ADD,
-            SrcBlendAlpha: D3D12_BLEND_ONE,
-            DestBlendAlpha: D3D12_BLEND_ZERO,
-            BlendOpAlpha: D3D12_BLEND_OP_ADD,
-            LogicOp: D3D12_LOGIC_OP_NOOP,
-            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
-        };
-        let keep = D3D12_DEPTH_STENCILOP_DESC {
-            StencilFailOp: D3D12_STENCIL_OP_KEEP,
-            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
-            StencilPassOp: D3D12_STENCIL_OP_KEEP,
-            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        let target = ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 15 };
+        self.create_render_pipeline(&PipelineDesc {
+            vs,
+            ps: Some(ps),
+            vertex: &[],
+            semantics: &[],
+            targets: &[target],
+            depth: None,
+            topology: Topology::TriangleList,
+            cull: Cull::None,
+            wireframe: false,
+        })
+    }
+
+    /// A graphics pipeline of `d` (shaders in DXIL).
+    pub fn create_render_pipeline(&self, d: &PipelineDesc) -> Result<Pipeline, String> {
+        // Input elements by the semantics of their locations; the names stay alive for the call.
+        let mut names = Vec::new();
+        let mut elements = Vec::new();
+        for (slot, layout) in d.vertex.iter().enumerate() {
+            for a in &layout.attributes {
+                let (name, index) = d
+                    .semantics
+                    .iter()
+                    .find(|(_, l)| *l == a.location)
+                    .map_or_else(|| ("TEXCOORD".to_string(), a.location), |(s, _)| split_semantic(s));
+                names.push(std::ffi::CString::new(name).map_err(|e| format!("D3D12: semantic {e}"))?);
+                elements.push(D3D12_INPUT_ELEMENT_DESC {
+                    SemanticName: PCSTR::null(),
+                    SemanticIndex: index,
+                    Format: vertex_format(a.format),
+                    InputSlot: slot as u32,
+                    AlignedByteOffset: a.offset,
+                    InputSlotClass: if layout.instance {
+                        D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA
+                    } else {
+                        D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA
+                    },
+                    InstanceDataStepRate: layout.instance as u32,
+                });
+            }
+        }
+        for (e, n) in elements.iter_mut().zip(&names) {
+            e.SemanticName = PCSTR(n.as_ptr().cast());
+        }
+        assert!(d.targets.len() <= 8, "{} colour targets", d.targets.len());
+        let opaque = ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 15 };
+        let mut blend = D3D12_BLEND_DESC {
+            AlphaToCoverageEnable: false.into(),
+            IndependentBlendEnable: (d.targets.len() > 1).into(),
+            RenderTarget: [target_blend(&opaque); 8],
         };
         let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
-        formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        for (i, t) in d.targets.iter().enumerate() {
+            formats[i] = dxgi(t.format);
+            blend.RenderTarget[i] = target_blend(t);
+        }
+        let face = |s: &Option<crate::rhi::StencilState>| match s {
+            Some(s) => D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp: stencil_op(s.fail),
+                StencilDepthFailOp: stencil_op(s.depth_fail),
+                StencilPassOp: stencil_op(s.pass),
+                StencilFunc: compare(s.compare),
+            },
+            None => D3D12_DEPTH_STENCILOP_DESC {
+                StencilFailOp: D3D12_STENCIL_OP_KEEP,
+                StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+                StencilPassOp: D3D12_STENCIL_OP_KEEP,
+                StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            },
+        };
+        let stencil = d.depth.and_then(|z| z.stencil);
+        let depth_stencil = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: d.depth.is_some().into(),
+            DepthWriteMask: if d.depth.is_some_and(|z| z.write) {
+                D3D12_DEPTH_WRITE_MASK_ALL
+            } else {
+                D3D12_DEPTH_WRITE_MASK_ZERO
+            },
+            DepthFunc: compare(d.depth.map_or(Compare::Always, |z| z.compare)),
+            StencilEnable: stencil.is_some().into(),
+            StencilReadMask: stencil.map_or(0xff, |s| s.read_mask),
+            StencilWriteMask: stencil.map_or(0xff, |s| s.write_mask),
+            FrontFace: face(&stencil),
+            BackFace: face(&stencil),
+        };
+        let rasterizer = D3D12_RASTERIZER_DESC {
+            FillMode: if d.wireframe { D3D12_FILL_MODE_WIREFRAME } else { D3D12_FILL_MODE_SOLID },
+            CullMode: match d.cull {
+                Cull::None => D3D12_CULL_MODE_NONE,
+                Cull::Front => D3D12_CULL_MODE_FRONT,
+                Cull::Back => D3D12_CULL_MODE_BACK,
+            },
+            FrontCounterClockwise: false.into(),
+            DepthBias: d.depth.map_or(0, |z| z.bias),
+            DepthBiasClamp: d.depth.map_or(0.0, |z| z.bias_clamp),
+            SlopeScaledDepthBias: d.depth.map_or(0.0, |z| z.slope_bias),
+            DepthClipEnable: true.into(),
+            ..Default::default()
+        };
+        let (ia, kind) = topology(d.topology);
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             pRootSignature: borrowed(&self.inner.root),
-            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
-            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
-            BlendState: D3D12_BLEND_DESC {
-                AlphaToCoverageEnable: false.into(),
-                IndependentBlendEnable: false.into(),
-                RenderTarget: [write_all; 8],
-            },
+            VS: bytecode(d.vs),
+            PS: bytecode(d.ps.unwrap_or(&[])),
+            BlendState: blend,
             SampleMask: u32::MAX,
-            RasterizerState: D3D12_RASTERIZER_DESC {
-                FillMode: D3D12_FILL_MODE_SOLID,
-                CullMode: D3D12_CULL_MODE_NONE,
-                DepthClipEnable: true.into(),
-                ..Default::default()
+            RasterizerState: rasterizer,
+            DepthStencilState: depth_stencil,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: elements.as_ptr(),
+                NumElements: elements.len() as u32,
             },
-            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
-                DepthEnable: false.into(),
-                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ZERO,
-                DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-                StencilEnable: false.into(),
-                StencilReadMask: 0xff,
-                StencilWriteMask: 0xff,
-                FrontFace: keep,
-                BackFace: keep,
-            },
-            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
-            NumRenderTargets: 1,
+            PrimitiveTopologyType: kind,
+            NumRenderTargets: d.targets.len() as u32,
             RTVFormats: formats,
+            DSVFormat: d.depth.map_or(DXGI_FORMAT_UNKNOWN, |z| dxgi(z.format)),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        // SAFETY: the description points into `vs`, `ps` and the root signature, all alive for the call.
+        // SAFETY: the description points into the shader code, the elements and their names, and the root
+        // signature, all alive for the call.
         let state = unsafe { check("graphics pipeline", self.inner.device.CreateGraphicsPipelineState(&desc))? };
-        Ok(Pipeline { state })
+        Ok(Pipeline { state, compute: false, strides: d.vertex.iter().map(|v| v.stride).collect(), topology: ia })
+    }
+
+    /// A compute pipeline of compute shader DXIL.
+    pub fn create_compute_pipeline(&self, cs: &[u8]) -> Result<Pipeline, String> {
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: borrowed(&self.inner.root),
+            CS: bytecode(cs),
+            ..Default::default()
+        };
+        // SAFETY: the description points into the code and the root signature, alive for the call.
+        let state = unsafe { check("compute pipeline", self.inner.device.CreateComputePipelineState(&desc))? };
+        let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        Ok(Pipeline { state, compute: true, strides: Vec::new(), topology })
+    }
+
+    /// A buffer of `size` bytes: in GPU memory, or for [`BufferUsage::MAP_READ`] in memory the CPU reads back
+    /// ([`Device::read_buffer`]).
+    pub fn create_buffer(&self, size: u64, usage: BufferUsage) -> Result<Buffer, String> {
+        let size = size.max(4).next_multiple_of(4);
+        let resource = if usage.contains(BufferUsage::MAP_READ) {
+            create_buffer(&self.inner.device, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST)?
+        } else {
+            let flags = if usage.contains(BufferUsage::STORAGE) {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            } else {
+                D3D12_RESOURCE_FLAG_NONE
+            };
+            buffer_with_flags(&self.inner.device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON, flags)?
+        };
+        Ok(Buffer { resource, size, usage })
+    }
+
+    /// The contents of a [`BufferUsage::MAP_READ`] buffer. Waits for the GPU.
+    pub fn read_buffer(&self, b: &Buffer) -> Result<Vec<u8>, String> {
+        assert!(b.usage.contains(BufferUsage::MAP_READ), "reading back a buffer without MAP_READ");
+        self.wait_idle()?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the GPU is done with the buffer; the mapping is read within its size and closed.
+        unsafe {
+            let read = D3D12_RANGE { Begin: 0, End: b.size as usize };
+            check("mapping a read-back buffer", b.resource.Map(0, Some(&read), Some(&mut data)))?;
+            let out = std::slice::from_raw_parts(data as *const u8, b.size as usize).to_vec();
+            b.resource.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            Ok(out)
+        }
     }
 
     /// A list to record into; [`Device::submit`] runs it.
@@ -1128,6 +1486,7 @@ impl Device {
                 check("command list", i.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None))?;
             list.SetDescriptorHeaps(&[Some(i.ring.heap.clone()), Some(i.samplers.gpu.clone())]);
             list.SetGraphicsRootSignature(&i.root);
+            list.SetComputeRootSignature(&i.root);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             Ok(CommandList {
                 inner: i.clone(),
@@ -1137,8 +1496,16 @@ impl Device {
                 keep: Vec::new(),
                 textures: Vec::new(),
                 pipeline: None,
+                compute: false,
+                topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+                strides: Vec::new(),
                 ring_end: 0,
-                last_srvs: Vec::new(),
+                last_srvs: [Vec::new(), Vec::new()],
+                buffer_states: HashMap::new(),
+                vertex_buffers: Vec::new(),
+                vertex_dirty: false,
+                storage: [false; 2],
+                uav_written: false,
             })
         }
     }
@@ -1302,6 +1669,8 @@ impl TextureResource {
 pub struct View {
     texture: Arc<TextureResource>,
     srv: Option<CpuDescriptor>,
+    /// Storage view (one mip).
+    uav: Option<CpuDescriptor>,
     /// Render target or depth-stencil view (one mip).
     target: Option<CpuDescriptor>,
     mips: Range<u32>,
@@ -1349,9 +1718,40 @@ impl Swapchain {
     }
 }
 
-/// Shaders and fixed-function state for draws; see [`Device::create_pipeline`].
+/// Shaders and fixed-function state for draws or dispatches; see [`Device::create_render_pipeline`] and
+/// [`Device::create_compute_pipeline`].
 pub struct Pipeline {
     state: ID3D12PipelineState,
+    compute: bool,
+    /// Of each vertex buffer slot.
+    strides: Vec<u32>,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+}
+
+/// Memory for vertices, indices, shader data or indirect arguments; see [`Device::create_buffer`].
+pub struct Buffer {
+    resource: ID3D12Resource,
+    pub size: u64,
+    usage: BufferUsage,
+}
+
+impl Buffer {
+    fn address(&self) -> u64 {
+        // SAFETY: reading the buffer's address.
+        unsafe { self.resource.GetGPUVirtualAddress() }
+    }
+
+    fn key(&self) -> usize {
+        self.resource.as_raw() as usize
+    }
+}
+
+/// What a register of a table holds.
+#[derive(Clone, Copy)]
+pub enum Bind<'a> {
+    None,
+    Texture(&'a View),
+    Buffer(&'a Buffer, BufferRange),
 }
 
 /// Upload memory of a list, mapped for as long as it lives.
@@ -1365,21 +1765,36 @@ struct UploadChunk {
 // SAFETY: the mapping is written only by the list owning the chunk.
 unsafe impl Send for UploadChunk {}
 
-/// Commands recorded for [`Device::submit`].
+/// Commands recorded for [`Device::submit`]. Constants, tables and vertex buffers set apply to the draws (or, after a
+/// compute pipeline is set, the dispatches) that follow.
 pub struct CommandList {
     inner: Arc<Inner>,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    /// Constants and texture data the commands read.
+    /// Constants, vertices and texture or buffer data the commands read.
     uploads: Vec<UploadChunk>,
     /// What the recorded commands use, alive until the GPU is done with the list.
     keep: Vec<IUnknown>,
     textures: Vec<Arc<TextureResource>>,
     pipeline: Option<ID3D12PipelineState>,
+    /// The pipeline set is a compute pipeline: bindings go to dispatches.
+    compute: bool,
+    topology: D3D_PRIMITIVE_TOPOLOGY,
+    /// Vertex buffer strides of the graphics pipeline.
+    strides: Vec<u32>,
     /// See [`Submitted::ring_end`].
     ring_end: u64,
-    /// The views of the last texture table, to reuse it.
-    last_srvs: Vec<usize>,
+    /// The last texture table of draws and of dispatches, to reuse it.
+    last_srvs: [Vec<[u64; 4]>; 2],
+    /// Buffers decay to the common state when a list ends, so each list tracks them from there.
+    buffer_states: HashMap<usize, D3D12_RESOURCE_STATES>,
+    /// Address and size of each vertex buffer slot, set before the next draw when `vertex_dirty`.
+    vertex_buffers: Vec<Option<(u64, u32)>>,
+    vertex_dirty: bool,
+    /// Storage is bound for draws, for dispatches.
+    storage: [bool; 2],
+    /// A draw or dispatch with storage ran since the last UAV barrier.
+    uav_written: bool,
 }
 
 impl CommandList {
@@ -1494,7 +1909,7 @@ impl CommandList {
         }
     }
 
-    /// The pipeline of the next draws.
+    /// The pipeline of the next draws or dispatches.
     pub fn set_pipeline(&mut self, p: &Pipeline) {
         if self.pipeline.as_ref() != Some(&p.state) {
             // SAFETY: the list keeps the pipeline alive.
@@ -1502,60 +1917,284 @@ impl CommandList {
             self.keep.push(p.state.clone().into());
             self.pipeline = Some(p.state.clone());
         }
+        self.compute = p.compute;
+        if !p.compute {
+            if self.topology != p.topology {
+                // SAFETY: plain state call.
+                unsafe { self.list.IASetPrimitiveTopology(p.topology) };
+                self.topology = p.topology;
+            }
+            if self.strides != p.strides {
+                self.strides = p.strides.clone();
+                self.vertex_dirty = true;
+            }
+        }
     }
 
     /// Constant buffer `b<slot>` of the next draws reads a copy of `data`; other draws keep theirs.
     pub fn set_constants(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
         assert!(slot < MAX_CB_SLOTS, "constant buffer b{slot}");
         let address = self.upload(data)?;
-        // SAFETY: the address points into upload memory the list keeps.
-        unsafe { self.list.SetGraphicsRootConstantBufferView(slot, address) };
+        self.root_cbv(slot, address);
         Ok(())
+    }
+
+    /// Constant buffer `b<slot>` reads `b` from `offset` (a multiple of 256).
+    pub fn set_constant_buffer(&mut self, slot: u32, b: &Buffer, offset: u64) {
+        assert!(slot < MAX_CB_SLOTS, "constant buffer b{slot}");
+        self.transition_buffer(b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        self.root_cbv(slot, b.address() + offset);
+    }
+
+    fn root_cbv(&mut self, slot: u32, address: u64) {
+        // SAFETY: the address points into memory the list keeps.
+        unsafe {
+            if self.compute {
+                self.list.SetComputeRootConstantBufferView(slot, address)
+            } else {
+                self.list.SetGraphicsRootConstantBufferView(slot, address)
+            }
+        }
+    }
+
+    fn root_table(&mut self, parameter: u32, table: D3D12_GPU_DESCRIPTOR_HANDLE) {
+        // SAFETY: the table lies in one of the list's descriptor heaps.
+        unsafe {
+            if self.compute {
+                self.list.SetComputeRootDescriptorTable(parameter, table)
+            } else {
+                self.list.SetGraphicsRootDescriptorTable(parameter, table)
+            }
+        }
     }
 
     /// Texture registers `t0..` of the next draws read `views` (None: nothing there). Each view moves to the
     /// shader-read state.
     pub fn set_textures(&mut self, views: &[Option<&View>]) -> Result<(), String> {
-        assert!(views.len() as u32 <= SRV_SLOTS, "{} textures", views.len());
-        let null = self.inner.null_srv.handle.ptr;
-        let handles: Vec<usize> =
-            views.iter().map(|v| v.map_or(null, |v| v.srv.as_ref().expect("a sampled texture").handle.ptr)).collect();
-        for v in views.iter().flatten() {
-            self.transition(v, SHADER_READ);
+        let binds: Vec<Bind> = views.iter().map(|v| v.map_or(Bind::None, Bind::Texture)).collect();
+        self.set_resources(&binds)
+    }
+
+    /// Registers `t0..` of the next draws or dispatches: textures and buffers moved to the shader-read state.
+    pub fn set_resources(&mut self, binds: &[Bind]) -> Result<(), String> {
+        assert!(binds.len() as u32 <= SRV_SLOTS, "{} resources", binds.len());
+        let mut key = Vec::with_capacity(binds.len());
+        for b in binds {
+            key.push(match *b {
+                Bind::None => [0; 4],
+                Bind::Texture(v) => {
+                    self.transition(v, SHADER_READ);
+                    [v.srv.as_ref().expect("a sampled texture").handle.ptr as u64, 0, 0, 0]
+                }
+                Bind::Buffer(buf, r) => {
+                    self.transition_buffer(buf, SHADER_READ);
+                    [buf.key() as u64, r.offset, r.size, r.stride as u64 + 1]
+                }
+            });
         }
-        if handles == self.last_srvs {
+        if key == self.last_srvs[self.compute as usize] {
             return Ok(());
         }
-        let count = if self.inner.full_tables { SRV_SLOTS } else { handles.len().max(1) as u32 };
-        let i = self.inner.clone();
-        let start = i.ring_alloc(count)?;
-        self.ring_end = i.ring.pos.lock().unwrap().0;
-        for n in 0..count {
-            let src = handles.get(n as usize).copied().unwrap_or(null);
-            // SAFETY: both handles point at descriptors that exist; the ring entry is the list's until it retires.
-            unsafe {
-                i.device.CopyDescriptorsSimple(
-                    1,
-                    i.ring.cpu(start + n),
-                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src },
-                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                )
-            };
-        }
-        // SAFETY: the table lies in the list's descriptor heap.
-        unsafe { self.list.SetGraphicsRootDescriptorTable(ROOT_SRV, i.ring.gpu(start)) };
-        self.last_srvs = handles;
+        let table = self.table(binds, SRV_SLOTS, false)?;
+        self.root_table(ROOT_SRV, table);
+        self.last_srvs[self.compute as usize] = key;
         Ok(())
     }
 
-    /// Sampler registers `s0..` of the next draws.
+    /// Registers `u0..` of the next draws or dispatches: storage textures (views of one mip) and buffers, moved to
+    /// the storage state. Draws and dispatches with storage wait for the storage writes of the ones before.
+    pub fn set_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
+        assert!(binds.len() as u32 <= UAV_SLOTS, "{} storage bindings", binds.len());
+        for b in binds {
+            match *b {
+                Bind::None => {}
+                Bind::Texture(v) => self.transition(v, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                Bind::Buffer(buf, _) => self.transition_buffer(buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            }
+        }
+        let table = self.table(binds, UAV_SLOTS, true)?;
+        self.root_table(ROOT_UAV, table);
+        self.storage[self.compute as usize] = true;
+        Ok(())
+    }
+
+    /// A table of `binds` in the ring (`slots` long below binding tier 3): views of textures copied, of buffers
+    /// made in place; `storage`: storage views.
+    fn table(&mut self, binds: &[Bind], slots: u32, storage: bool) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, String> {
+        let i = self.inner.clone();
+        let count = if i.full_tables { slots } else { binds.len().max(1) as u32 };
+        let start = i.ring_alloc(count)?;
+        self.ring_end = i.ring.pos.lock().unwrap().0;
+        let null = if storage { i.null_uav.handle } else { i.null_srv.handle };
+        for n in 0..count {
+            let dst = i.ring.cpu(start + n);
+            let copy = |src: D3D12_CPU_DESCRIPTOR_HANDLE| {
+                // SAFETY: both handles point at descriptors that exist; the ring entry is the list's until it
+                // retires.
+                unsafe { i.device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) }
+            };
+            match binds.get(n as usize).copied().unwrap_or(Bind::None) {
+                Bind::None => copy(null),
+                Bind::Texture(v) => {
+                    let d = if storage { &v.uav } else { &v.srv };
+                    copy(d.as_ref().expect(if storage { "a storage texture" } else { "a sampled texture" }).handle)
+                }
+                // SAFETY: a view of a buffer the list keeps, written into the list's ring entry.
+                Bind::Buffer(b, r) => unsafe {
+                    if storage {
+                        let desc = buffer_uav(&r);
+                        i.device.CreateUnorderedAccessView(&b.resource, None::<&ID3D12Resource>, Some(&desc), dst);
+                    } else {
+                        i.device.CreateShaderResourceView(&b.resource, Some(&buffer_srv(&r)), dst);
+                    }
+                },
+            }
+        }
+        Ok(i.ring.gpu(start))
+    }
+
+    /// Sampler registers `s0..` of the next draws or dispatches.
     pub fn set_samplers(&mut self, samplers: &[Sampler]) -> Result<(), String> {
         assert!(samplers.len() as u32 <= SAMPLER_SLOTS, "{} samplers", samplers.len());
         let ids: Vec<u32> = samplers.iter().map(|s| s.id).collect();
         let table = self.inner.sampler_table(&ids)?;
-        // SAFETY: the table lies in the list's sampler heap.
-        unsafe { self.list.SetGraphicsRootDescriptorTable(ROOT_SAMPLER, table) };
+        self.root_table(ROOT_SAMPLER, table);
         Ok(())
+    }
+
+    /// Moves `b` into state `to` (buffers in upload or read-back memory stay in theirs).
+    fn transition_buffer(&mut self, b: &Buffer, to: D3D12_RESOURCE_STATES) {
+        if b.usage.contains(BufferUsage::MAP_READ) {
+            return;
+        }
+        match self.buffer_states.insert(b.key(), to) {
+            None => {
+                self.keep.push(b.resource.clone().into());
+                if to != D3D12_RESOURCE_STATE_COMMON {
+                    let barrier = transition(&b.resource, 0, D3D12_RESOURCE_STATE_COMMON, to);
+                    // SAFETY: the barrier borrows a buffer the list keeps.
+                    unsafe { self.list.ResourceBarrier(&[barrier]) };
+                }
+            }
+            Some(from) if from != to => {
+                let barrier = transition(&b.resource, 0, from, to);
+                // SAFETY: as above.
+                unsafe { self.list.ResourceBarrier(&[barrier]) };
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Vertex buffer `slot` of the next draws reads `b` from `offset`, at the stride of the pipeline's layout.
+    pub fn set_vertex_buffer(&mut self, slot: u32, b: &Buffer, offset: u64) {
+        self.transition_buffer(b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+        self.vertex_slot(slot, b.address() + offset, (b.size - offset) as u32);
+    }
+
+    /// Vertex buffer `slot` of the next draws reads a copy of `data`.
+    pub fn set_vertex_data(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
+        let (buffer, offset, dst) = self.upload_space(data.len().max(4) as u64, 16)?;
+        // SAFETY: the space holds `data.len()` bytes; the GPU reads it only after the list is submitted.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        // SAFETY: reading a buffer's address.
+        let address = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+        self.vertex_slot(slot, address, data.len() as u32);
+        Ok(())
+    }
+
+    fn vertex_slot(&mut self, slot: u32, address: u64, size: u32) {
+        let slot = slot as usize;
+        if self.vertex_buffers.len() <= slot {
+            self.vertex_buffers.resize(slot + 1, None);
+        }
+        self.vertex_buffers[slot] = Some((address, size));
+        self.vertex_dirty = true;
+    }
+
+    /// The index buffer of the next indexed draws: `b` from `offset`, 32-bit indices or 16-bit.
+    pub fn set_index_buffer(&mut self, b: &Buffer, offset: u64, wide: bool) {
+        self.transition_buffer(b, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        let view = D3D12_INDEX_BUFFER_VIEW {
+            BufferLocation: b.address() + offset,
+            SizeInBytes: (b.size - offset) as u32,
+            Format: if wide { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R16_UINT },
+        };
+        // SAFETY: the view points into a buffer the list keeps.
+        unsafe { self.list.IASetIndexBuffer(Some(&view)) };
+    }
+
+    /// The stencil reference value of the next draws.
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        // SAFETY: plain state call.
+        unsafe { self.list.OMSetStencilRef(reference) };
+    }
+
+    /// Clips the next draws to a rectangle of the targets.
+    pub fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        let rect = RECT { left: x as i32, top: y as i32, right: (x + width) as i32, bottom: (y + height) as i32 };
+        // SAFETY: plain state call.
+        unsafe { self.list.RSSetScissorRects(&[rect]) };
+    }
+
+    /// Maps the next draws to part of the targets (and of the depth range).
+    pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, depth: Range<f32>) {
+        let viewport = D3D12_VIEWPORT {
+            TopLeftX: x,
+            TopLeftY: y,
+            Width: width,
+            Height: height,
+            MinDepth: depth.start,
+            MaxDepth: depth.end,
+        };
+        // SAFETY: plain state call.
+        unsafe { self.list.RSSetViewports(&[viewport]) };
+    }
+
+    /// Copies `data` into `b` at `offset` (a multiple of 4).
+    pub fn write_buffer(&mut self, b: &Buffer, offset: u64, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let (upload, at, dst) = self.upload_space(data.len() as u64, 4)?;
+        // SAFETY: the space holds `data.len()` bytes; the GPU reads it only after the list is submitted.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        self.transition_buffer(b, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: both buffers are kept by the list; the ranges lie inside them.
+        unsafe { self.list.CopyBufferRegion(&b.resource, offset, &upload, at, data.len() as u64) };
+        Ok(())
+    }
+
+    /// Zeroes `size` bytes of `b` from `offset`.
+    pub fn clear_buffer(&mut self, b: &Buffer, offset: u64, size: u64) -> Result<(), String> {
+        self.write_buffer(b, offset, &vec![0; size as usize])
+    }
+
+    /// Copies `size` bytes of `src` from `src_offset` to `dst` at `dst_offset`.
+    pub fn copy_buffer(&mut self, src: &Buffer, src_offset: u64, dst: &Buffer, dst_offset: u64, size: u64) {
+        self.transition_buffer(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        self.transition_buffer(dst, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: both buffers are kept by the list; the ranges lie inside them.
+        unsafe { self.list.CopyBufferRegion(&dst.resource, dst_offset, &src.resource, src_offset, size) };
+    }
+
+    /// Copies the first mip and layer of `src` to those of `dst` (same size and format family).
+    pub fn copy_texture(&mut self, src: &View, dst: &View) {
+        let (s, d) = (src.texture.clone(), dst.texture.clone());
+        let (sm, sl, dm, dl) = (src.mips.start, src.layers.start, dst.mips.start, dst.layers.start);
+        self.transition_range(&s, sm..sm + 1, sl..sl + 1, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        self.transition_range(&d, dm..dm + 1, dl..dl + 1, D3D12_RESOURCE_STATE_COPY_DEST);
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: borrowed(&s.resource),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: s.subresource(sm, sl) },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: borrowed(&d.resource),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: d.subresource(dm, dl) },
+        };
+        // SAFETY: both textures are kept by the list.
+        unsafe { self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
 
     /// Copies `data` (tightly packed rows of pixels or blocks, layer after layer of a 3D mip) into mip `mip` of layer
@@ -1611,10 +2250,101 @@ impl CommandList {
         Ok(())
     }
 
-    /// Draws `vertices` vertices (`SV_VertexID` from 0) `instances` times as a triangle list.
+    /// Vertex buffers set since the last draw, and a UAV barrier after writes to storage.
+    fn before_draw(&mut self) {
+        if self.vertex_dirty {
+            let views: Vec<D3D12_VERTEX_BUFFER_VIEW> = self
+                .vertex_buffers
+                .iter()
+                .enumerate()
+                .map(|(slot, b)| {
+                    let (address, size) = b.unwrap_or((0, 0));
+                    D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: address,
+                        SizeInBytes: size,
+                        StrideInBytes: self.strides.get(slot).copied().unwrap_or(0),
+                    }
+                })
+                .collect();
+            // SAFETY: the views point into memory the list keeps.
+            unsafe { self.list.IASetVertexBuffers(0, Some(&views)) };
+            self.vertex_dirty = false;
+        }
+        self.storage_barrier();
+    }
+
+    /// Storage written by earlier draws or dispatches is complete before the next one with storage.
+    fn storage_barrier(&mut self) {
+        if !self.storage[self.compute as usize] {
+            return;
+        }
+        if self.uav_written {
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: ManuallyDrop::new(None) }),
+                },
+            };
+            // SAFETY: a barrier on all storage.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
+        self.uav_written = true;
+    }
+
+    /// Draws `vertices` vertices (`SV_VertexID` from 0) `instances` times.
     pub fn draw(&mut self, vertices: u32, instances: u32) {
-        // SAFETY: the target, pipeline and constants were set by the list's own methods.
-        unsafe { self.list.DrawInstanced(vertices, instances, 0, 0) };
+        self.draw_from(vertices, instances, 0, 0);
+    }
+
+    /// Draws `vertices` vertices from `first_vertex`, `instances` times from `first_instance`.
+    pub fn draw_from(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        self.before_draw();
+        // SAFETY: the state was set by the list's own methods.
+        unsafe { self.list.DrawInstanced(vertices, instances, first_vertex, first_instance) };
+    }
+
+    /// Draws `indices` indices of the index buffer from `first_index` (plus `base_vertex`), `instances` times from
+    /// `first_instance`.
+    pub fn draw_indexed(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) {
+        self.before_draw();
+        // SAFETY: the state was set by the list's own methods.
+        unsafe { self.list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance) };
+    }
+
+    /// An indexed draw with its arguments (index count, instance count, first index, base vertex, first instance:
+    /// five 32-bit values) read from `args` at `offset`.
+    pub fn draw_indexed_indirect(&mut self, args: &Buffer, offset: u64) {
+        self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.before_draw();
+        let signature = self.inner.draw_indexed_signature.clone();
+        // SAFETY: the arguments lie in a buffer the list keeps.
+        unsafe { self.list.ExecuteIndirect(&signature, 1, &args.resource, offset, None::<&ID3D12Resource>, 0) };
+    }
+
+    /// Runs the compute pipeline on `x` x `y` x `z` thread groups.
+    pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        debug_assert!(self.compute, "dispatch without a compute pipeline");
+        self.storage_barrier();
+        // SAFETY: the state was set by the list's own methods.
+        unsafe { self.list.Dispatch(x, y, z) };
+    }
+
+    /// A dispatch with its group counts (three 32-bit values) read from `args` at `offset`.
+    pub fn dispatch_indirect(&mut self, args: &Buffer, offset: u64) {
+        debug_assert!(self.compute, "dispatch without a compute pipeline");
+        self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.storage_barrier();
+        let signature = self.inner.dispatch_signature.clone();
+        // SAFETY: the arguments lie in a buffer the list keeps.
+        unsafe { self.list.ExecuteIndirect(&signature, 1, &args.resource, offset, None::<&ID3D12Resource>, 0) };
     }
 
     /// `len` bytes of the list's upload memory at `align`: the buffer, the offset in it and the mapped address.
