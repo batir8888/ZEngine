@@ -12,7 +12,7 @@ license = "MIT"
 zengine-math = { path = "crates/zengine-math" }
 zengine-core = { path = "crates/zengine-core" }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 zengine-platform = { path = "crates/zengine-platform" }
 zengine-scene = { path = "crates/zengine-scene" }
 zengine-project = { path = "crates/zengine-project" }

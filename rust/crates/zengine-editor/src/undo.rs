@@ -1,14 +1,24 @@
-//! Snapshot-based undo/redo of the whole scene (C++ `UndoStack` in EditorApp.h / .cpp).
+//! Snapshot-based undo/redo of the whole scene (C++ `UndoStack` in EditorApp.h / .cpp). The states are kept as
+//! compact JSON text: a scene as a `serde_json::Value` takes about 13 times the memory of its text (10k objects:
+//! 44 MB against 3.4 MB per step, docs/BACKLOG.md A-3).
 
 use zengine_core::Json;
 
 #[derive(Default)]
 pub struct UndoStack {
-    undo: Vec<Json>,
-    redo: Vec<Json>,
+    undo: Vec<Box<str>>,
+    redo: Vec<Box<str>>,
     undo_labels: Vec<String>,
     redo_labels: Vec<String>,
-    current: Json,
+    current: Box<str>,
+}
+
+fn text(state: &Json) -> Box<str> {
+    state.to_string().into_boxed_str()
+}
+
+fn parse(text: &str) -> Json {
+    serde_json::from_str(text).expect("an undo state is JSON text")
 }
 
 impl UndoStack {
@@ -24,11 +34,12 @@ impl UndoStack {
         self.redo.clear();
         self.undo_labels.clear();
         self.redo_labels.clear();
-        self.current = state;
+        self.current = text(&state);
     }
 
     /// Records `state` as a new undo step if it differs from the last recorded state.
     pub fn commit(&mut self, state: Json, label: &str) -> bool {
+        let state = text(&state);
         if state == self.current {
             return false;
         }
@@ -61,23 +72,24 @@ impl UndoStack {
     pub fn redo_labels(&self) -> &[String] {
         &self.redo_labels
     }
-    pub fn current(&self) -> &Json {
+    /// The last recorded state as JSON text.
+    pub fn current(&self) -> &str {
         &self.current
     }
 
     /// Steps back; returns the state to restore.
-    pub fn undo(&mut self) -> Option<&Json> {
+    pub fn undo(&mut self) -> Option<Json> {
         let prev = self.undo.pop()?;
         self.redo.push(std::mem::replace(&mut self.current, prev));
         self.redo_labels.push(self.undo_labels.pop().unwrap_or_default());
-        Some(&self.current)
+        Some(parse(&self.current))
     }
 
     /// Steps forward; returns the state to restore.
-    pub fn redo(&mut self) -> Option<&Json> {
+    pub fn redo(&mut self) -> Option<Json> {
         let next = self.redo.pop()?;
         self.undo.push(std::mem::replace(&mut self.current, next));
         self.undo_labels.push(self.redo_labels.pop().unwrap_or_default());
-        Some(&self.current)
+        Some(parse(&self.current))
     }
 }
