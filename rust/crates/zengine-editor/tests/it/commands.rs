@@ -101,11 +101,11 @@ fn undo_stack_records_changes_only_and_caps_history() {
     assert!(u.commit(json!(1), "one"));
     assert!(u.commit(json!(2), "two"));
     assert_eq!(u.undo_label(), "two");
-    assert_eq!(u.undo().cloned(), Some(json!(1)));
+    assert_eq!(u.undo(), Some(json!(1)));
     assert_eq!(u.redo_labels(), ["two"]);
-    assert_eq!(u.undo().cloned(), Some(json!(0)));
+    assert_eq!(u.undo(), Some(json!(0)));
     assert!(u.undo().is_none());
-    assert_eq!(u.redo().cloned(), Some(json!(1)));
+    assert_eq!(u.redo(), Some(json!(1)));
     assert_eq!(u.undo_labels(), ["one"]);
     // A new change drops the redo steps.
     assert!(u.commit(json!(5), "five"));
@@ -116,6 +116,45 @@ fn undo_stack_records_changes_only_and_caps_history() {
     assert_eq!(u.undo_labels().len(), UndoStack::MAX_STEPS);
     // "one", "five", s0..s149: the last 100 remain.
     assert_eq!(u.undo_labels()[0], "s50");
+}
+
+/// The stack keeps its states as text: a scene restored from a step and saved again is the same text (numbers kept
+/// as JSON, like script fields, included), so that taking the snapshot again records no step.
+#[test]
+fn undo_states_read_back_to_the_same_scene() {
+    use zengine_assets::{AssetDatabase, prefab};
+    use zengine_scene::Scene;
+    use zengine_scene::components::{MeshRenderer, ScriptComponent, register_builtin_components};
+
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let mut scene = Scene::new();
+    for i in 0..50 {
+        let go = scene.create(&format!("O{i}"), None);
+        scene.transform_mut(go).local_position = zengine_math::Vec3::new(i as f32 * 0.1, 1.0 / 3.0, -0.7);
+        scene.add(go, MeshRenderer { mesh: "builtin:Cube".into(), ..Default::default() });
+        let c = scene.add_component(go, "Script").unwrap();
+        let f = i as f64;
+        scene.get_as_mut::<ScriptComponent>(c).unwrap().fields = json!({
+            "speed": 0.1 + f * 0.37,
+            "third": f / 3.0,
+            "single": (0.1f32 * f as f32) as f64,
+            "tiny": std::f64::consts::PI * 1e-300 * f,
+            "huge": 1e300 / (f + 7.0),
+        });
+    }
+    let mut u = UndoStack::new();
+    u.reset(prefab::save_scene(&mut db, &mut scene));
+    assert!(!u.commit(prefab::save_scene(&mut db, &mut scene), "nothing"));
+    let go = scene.find_by_name("O3").unwrap();
+    scene.transform_mut(go).local_position.y += 0.25;
+    assert!(u.commit(prefab::save_scene(&mut db, &mut scene), "move"));
+    for back in [true, false] {
+        let state = if back { u.undo() } else { u.redo() }.unwrap();
+        assert!(prefab::load_scene(&mut db, &mut scene, &state));
+        assert_eq!(prefab::save_scene(&mut db, &mut scene).to_string(), u.current());
+        assert!(!u.commit(prefab::save_scene(&mut db, &mut scene), "nothing"));
+    }
 }
 
 /// Menu code over some state, as the editor writes it.

@@ -198,7 +198,7 @@ impl EditorApp {
         if !self.editing() {
             return;
         }
-        if let Some(s) = self.undo.undo().cloned() {
+        if let Some(s) = self.undo.undo() {
             self.restore_scene(&s);
             if !self.scene().is_alive(self.selected) {
                 self.selected = 0;
@@ -211,7 +211,7 @@ impl EditorApp {
         if !self.editing() {
             return;
         }
-        if let Some(s) = self.undo.redo().cloned() {
+        if let Some(s) = self.undo.redo() {
             self.restore_scene(&s);
             if !self.scene().is_alive(self.selected) {
                 self.selected = 0;
