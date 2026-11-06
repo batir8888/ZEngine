@@ -122,19 +122,24 @@ pub fn compile_dxil_stage_listed(
 
 /// The register of DXC's listing that `$Globals` took, if the code has it.
 pub fn globals_register(listing: &str) -> Option<u32> {
-    listing.lines().find_map(|line| {
+    cbuffers(listing).find(|&(name, _)| name == "$Globals").map(|(_, register)| register)
+}
+
+/// The cbuffers of DXC's listing (its resource binding table) with their `b` registers.
+fn cbuffers(listing: &str) -> impl Iterator<Item = (&str, u32)> {
+    listing.lines().filter_map(|line| {
         let cols: Vec<&str> = line.trim_start_matches(';').split_whitespace().collect();
-        if cols.len() < 7 || cols[0] != "$Globals" || cols[1] != "cbuffer" {
+        if cols.len() < 7 || cols[1] != "cbuffer" {
             return None;
         }
-        cols[cols.len() - 2].strip_prefix("cb")?.split(',').next()?.parse().ok()
+        Some((cols[0], cols[cols.len() - 2].strip_prefix("cb")?.split(',').next()?.parse().ok()?))
     })
 }
 
 /// DXIL gives `$Globals` the first free `b` register (`cb2` next to `b0` and `b1`), which another stage of the same
 /// program may use: then the stage compiles again with every slot below the last one declared, and DXC's legacy
 /// reservation keeps declared slots taken even where the code does not use them (a second cbuffer on a used slot is
-/// allowed while it is unused).
+/// allowed while it is unused). A cbuffer without `register()` then has no slot left in the root signature.
 fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     let last = CB_BASE + MAX_CB_SLOTS - 1;
     let (code, listing) = dxil(source, entry, stage.profile(), defines, &[])?;
@@ -145,7 +150,11 @@ fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Re
     for b in CB_BASE..last {
         reserved += &format!("cbuffer ZEngineReserved{b} : register(b{b}) {{ float4 zengineReserved{b}; }};\n");
     }
-    dxil(&reserved, entry, stage.profile(), defines, &["-flegacy-resource-reservation"])
+    let (code, listing) = dxil(&reserved, entry, stage.profile(), defines, &["-flegacy-resource-reservation"])?;
+    if let Some((name, _)) = cbuffers(&listing).find(|&(_, register)| register > last) {
+        return Err(format!("{entry}: cbuffer {name} needs register(b<n>) next to variables outside a cbuffer"));
+    }
+    Ok((code, listing))
 }
 
 fn dxil(
