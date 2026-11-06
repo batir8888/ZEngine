@@ -184,6 +184,10 @@ fn globals_take_the_last_constant_slot() {
     let (ps, ps_listing) = dxc::compile_dxil_stage_listed(GLOBALS_SHADER, "ps", Stage::Fragment, &[]).unwrap();
     assert_eq!(dxc::globals_register(&vs_listing), None);
     assert_eq!(dxc::globals_register(&ps_listing), Some(15), "{ps_listing}");
+    // A cbuffer of no register of its own would land past the last slot.
+    let bare = GLOBALS_SHADER.replace("cbuffer Bias : register(b1)", "cbuffer Bias");
+    let e = compile_dxil_stage(&bare, "ps", Stage::Fragment, &[]).unwrap_err();
+    assert!(e.contains("cbuffer Bias needs register"), "{e}");
     let pipeline = device.create_pipeline(&vs, &ps).unwrap();
     let t = device.create_render_texture(8, 4).unwrap();
     let mut list = device.command_list().unwrap();
