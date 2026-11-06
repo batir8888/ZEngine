@@ -1,6 +1,7 @@
 //! The engine's own D3D12 backend (backlog G-1), growing next to wgpu one subsystem at a time: so far the device with
-//! its direct queue and fence, command lists, render textures with the state each is left in, clears, read-back and
-//! draws of graphics pipelines made from DXIL, with constants per draw. Nothing in the engine draws through it yet.
+//! its direct queue and fence, command lists, render textures with the state each is left in, clears, read-back,
+//! draws of graphics pipelines made from DXIL with constants per draw, and swap chains presenting to windows. Nothing
+//! in the engine draws through it yet.
 //!
 //! Every draw has the same root signature, after the engine's binding model (`dxc.rs`): constant buffers `b0..b15`
 //! are root descriptors, so each draw can point each of them anywhere in the list's upload memory.
@@ -11,16 +12,24 @@
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, IDXGIAdapter1, IDXGIFactory6,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIAdapter1, IDXGIFactory6, IDXGIOutput, IDXGISwapChain3,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_DEBUG_DXGI, DXGI_INFO_QUEUE_MESSAGE, DXGI_INFO_QUEUE_MESSAGE_SEVERITY_WARNING, DXGIGetDebugInterface1,
+    IDXGIInfoQueue,
 };
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
-use windows::core::{IUnknown, Interface, PCWSTR};
+use windows::core::{IUnknown, Interface, PCSTR, PCWSTR};
 
 use crate::dxc::MAX_CB_SLOTS;
 
@@ -28,6 +37,8 @@ use crate::dxc::MAX_CB_SLOTS;
 const UPLOAD_CHUNK: u64 = 64 * 1024;
 /// Where constant buffers may start, and the size they are rounded up to.
 const CB_ALIGN: u64 = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64;
+/// Buffers of a swap chain: one shown while the next is drawn.
+const BACK_BUFFERS: u32 = 2;
 
 fn check<T>(what: &str, r: windows::core::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("D3D12 {what}: {e}"))
@@ -125,8 +136,34 @@ unsafe fn blob_bytes(blob: &ID3DBlob) -> &[u8] {
     unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) }
 }
 
+/// Prints the debug layer's errors as they happen: some end the process (an exception the layer raises), and then
+/// only what was printed tells why.
+unsafe extern "system" fn print_debug_error(
+    _category: D3D12_MESSAGE_CATEGORY,
+    severity: D3D12_MESSAGE_SEVERITY,
+    _id: D3D12_MESSAGE_ID,
+    description: PCSTR,
+    _context: *mut std::ffi::c_void,
+) {
+    if severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+        // SAFETY: the layer passes a null-terminated string.
+        eprintln!("D3D12 debug layer: {}", unsafe { description.to_string() }.unwrap_or_default());
+    }
+}
+
+/// The window's Win32 handle.
+fn hwnd(window: &zengine_platform::Window) -> Result<HWND, String> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = window.native().window_handle().map_err(|e| format!("D3D12: no window handle: {e}"))?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Ok(HWND(h.hwnd.get() as *mut std::ffi::c_void)),
+        other => Err(format!("D3D12: not a Win32 window: {other:?}")),
+    }
+}
+
 /// A D3D12 device on the high-performance adapter, with one direct queue.
 pub struct Device {
+    factory: IDXGIFactory6,
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
@@ -139,6 +176,8 @@ pub struct Device {
     root: ID3D12RootSignature,
     /// The debug layer's messages (with `debug`).
     info: Option<ID3D12InfoQueue>,
+    /// DXGI's (swap chains), with `debug`.
+    dxgi_info: Option<IDXGIInfoQueue>,
     /// The adapter's name.
     pub name: String,
 }
@@ -206,9 +245,20 @@ impl Device {
                     ..Default::default()
                 };
                 check("debug message filter", q.PushStorageFilter(&filter))?;
+                // Windows 11 and newer debug layers.
+                if let Ok(q1) = q.cast::<ID3D12InfoQueue1>() {
+                    let mut cookie = 0;
+                    let flags = D3D12_MESSAGE_CALLBACK_FLAG_NONE;
+                    check(
+                        "debug message callback",
+                        q1.RegisterMessageCallback(Some(print_debug_error), flags, std::ptr::null_mut(), &mut cookie),
+                    )?;
+                }
             }
+            let dxgi_info = if debug { DXGIGetDebugInterface1::<IDXGIInfoQueue>(0).ok() } else { None };
             let root = root_signature(&device)?;
             Ok(Device {
+                factory,
                 device,
                 queue,
                 fence,
@@ -217,6 +267,7 @@ impl Device {
                 in_flight: RefCell::new(Vec::new()),
                 root,
                 info,
+                dxgi_info,
                 name,
             })
         }
@@ -254,6 +305,15 @@ impl Device {
                 ),
             )?;
             let resource = resource.ok_or("D3D12: render texture not created")?;
+            self.render_texture(resource, D3D12_RESOURCE_STATE_COMMON)
+        }
+    }
+
+    /// A texture of `resource` (2D, RGBA8), which is in `state`, with a render target view.
+    fn render_texture(&self, resource: ID3D12Resource, state: D3D12_RESOURCE_STATES) -> Result<Texture, String> {
+        // SAFETY: the view is written into a heap the texture keeps.
+        unsafe {
+            let desc = resource.GetDesc();
             let rtv_heap: ID3D12DescriptorHeap = check(
                 "render target view heap",
                 self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -266,13 +326,80 @@ impl Device {
             self.device.CreateRenderTargetView(&resource, None, rtv);
             Ok(Texture {
                 resource,
-                width,
-                height,
-                state: Cell::new(D3D12_RESOURCE_STATE_COMMON),
+                width: desc.Width as u32,
+                height: desc.Height,
+                state: Cell::new(state),
                 _rtv_heap: rtv_heap,
                 rtv,
             })
         }
+    }
+
+    /// A swap chain showing frames in `window`, at the window's size.
+    pub fn create_swapchain(&self, window: &zengine_platform::Window) -> Result<Swapchain, String> {
+        let hwnd = hwnd(window)?;
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: window.width().max(1),
+            Height: window.height().max(1),
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: BACK_BUFFERS,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            ..Default::default()
+        };
+        // SAFETY: the description is a local; the window outlives the call (and the caller keeps it for the chain).
+        let chain = unsafe {
+            let chain = check(
+                "swap chain",
+                self.factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None::<&IDXGIOutput>),
+            )?;
+            // Alt+Enter is the engine's to handle (Screen.fullScreen), not DXGI's.
+            check("window association", self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER))?;
+            check("swap chain", chain.cast::<IDXGISwapChain3>())?
+        };
+        let mut s = Swapchain { chain, buffers: Vec::new() };
+        self.take_back_buffers(&mut s)?;
+        Ok(s)
+    }
+
+    fn take_back_buffers(&self, s: &mut Swapchain) -> Result<(), String> {
+        s.buffers = (0..BACK_BUFFERS)
+            .map(|i| {
+                // SAFETY: asking the chain for one of its buffers.
+                let r = unsafe { check("back buffer", s.chain.GetBuffer::<ID3D12Resource>(i))? };
+                self.render_texture(r, D3D12_RESOURCE_STATE_PRESENT)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(())
+    }
+
+    /// Ends a frame: `list` (usually empty by now) moves the back buffer to the present state and is submitted, then
+    /// the chain shows the buffer, at the next vertical blank with `vsync`. The fence value ends the presentation too.
+    pub fn present(&self, s: &Swapchain, mut list: CommandList, vsync: bool) -> Result<u64, String> {
+        list.transition(s.back_buffer(), D3D12_RESOURCE_STATE_PRESENT);
+        self.submit(list)?;
+        // SAFETY: the queue has the commands that leave the buffer in the present state.
+        unsafe { check("present", s.chain.Present(vsync as u32, DXGI_PRESENT(0)).ok())? };
+        // The queue reads the buffer for the presentation: waits (a resize) must cover it.
+        self.signal()
+    }
+
+    /// Gives the chain's buffers a new size (the window's, after it was resized). Waits for the GPU.
+    pub fn resize_swapchain(&self, s: &mut Swapchain, width: u32, height: u32) -> Result<(), String> {
+        // DXGI needs every reference to the old buffers gone, the submitted lists' too.
+        self.wait_idle()?;
+        s.buffers.clear();
+        // SAFETY: nothing refers to the buffers any more.
+        unsafe {
+            check(
+                "resizing the swap chain",
+                s.chain.ResizeBuffers(0, width.max(1), height.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)),
+            )?
+        };
+        self.take_back_buffers(s)
     }
 
     /// A pipeline drawing triangles into one RGBA8 target with vertex and pixel shader DXIL (see
@@ -361,16 +488,23 @@ impl Device {
     /// Closes `list` and queues it; the returned fence value is reached when the GPU is done with it.
     pub fn submit(&self, list: CommandList) -> Result<u64, String> {
         self.retire();
-        let value = self.signalled.get() + 1;
-        // SAFETY: the list stays alive in `in_flight` until the fence passes `value`.
+        // SAFETY: the list stays alive in `in_flight` until the fence passes the value signalled after it.
         unsafe {
             check("closing a command list", list.list.Close())?;
             let lists = [Some(check("command list", list.list.cast::<ID3D12CommandList>())?)];
             self.queue.ExecuteCommandLists(&lists);
-            check("signal", self.queue.Signal(&self.fence, value))?;
         }
-        self.signalled.set(value);
+        let value = self.signal()?;
         self.in_flight.borrow_mut().push((value, list));
+        Ok(value)
+    }
+
+    /// Has the queue signal the next fence value after the work queued so far; that value.
+    fn signal(&self) -> Result<u64, String> {
+        let value = self.signalled.get() + 1;
+        // SAFETY: plain queue call.
+        unsafe { check("signal", self.queue.Signal(&self.fence, value))? };
+        self.signalled.set(value);
         Ok(value)
     }
 
@@ -463,6 +597,29 @@ impl Device {
             }
             q.ClearStoredMessages();
         }
+        if let Some(q) = &self.dxgi_info {
+            // SAFETY: as above, with DXGI's messages.
+            unsafe {
+                for i in 0..q.GetNumStoredMessages(DXGI_DEBUG_DXGI) {
+                    let mut len = 0usize;
+                    if q.GetMessage(DXGI_DEBUG_DXGI, i, None, &mut len).is_err() || len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u64; len.div_ceil(8)];
+                    let msg = buf.as_mut_ptr() as *mut DXGI_INFO_QUEUE_MESSAGE;
+                    if q.GetMessage(DXGI_DEBUG_DXGI, i, Some(msg), &mut len).is_err() {
+                        continue;
+                    }
+                    let m = &*msg;
+                    if m.Severity.0 > DXGI_INFO_QUEUE_MESSAGE_SEVERITY_WARNING.0 {
+                        continue;
+                    }
+                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                    out.push(String::from_utf8_lossy(text).into_owned());
+                }
+                q.ClearStoredMessages(DXGI_DEBUG_DXGI);
+            }
+        }
         out
     }
 }
@@ -486,6 +643,20 @@ pub struct Texture {
     /// Keeps the heap of `rtv` alive.
     _rtv_heap: ID3D12DescriptorHeap,
     rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+/// Frames shown in a window: a flip-model swap chain of RGBA8 buffers; see [`Device::create_swapchain`].
+pub struct Swapchain {
+    chain: IDXGISwapChain3,
+    buffers: Vec<Texture>,
+}
+
+impl Swapchain {
+    /// The buffer this frame draws into, until [`Device::present`].
+    pub fn back_buffer(&self) -> &Texture {
+        // SAFETY: reading the chain's index.
+        &self.buffers[unsafe { self.chain.GetCurrentBackBufferIndex() } as usize]
+    }
 }
 
 /// Shaders and fixed-function state for draws; see [`Device::create_pipeline`].
