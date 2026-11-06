@@ -5,6 +5,8 @@ mod custom_instancing;
 mod auto_lighting;
 mod builtin_shaders;
 mod cameras;
+#[cfg(windows)]
+mod d3d12;
 mod draw_list;
 mod frame_debugger;
 mod gpu_bake;

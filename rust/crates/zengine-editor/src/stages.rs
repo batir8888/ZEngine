@@ -298,7 +298,7 @@ impl EditorApp {
         let px = (size as u32).max(32);
         let renderer = self.renderer.as_mut().expect("renderer");
         let mut rt = self.preview.target.take().unwrap_or_else(|| renderer.create_render_target(px, px));
-        rt.resize(&renderer.gpu().device, px, px);
+        renderer.resize_render_target(&mut rt, px, px);
         let rot = Quat::euler(Vec3::new(self.preview.pitch, self.preview.yaw, 0.0));
         let fwd = rot.rotate(Vec3::new(0.0, 0.0, 1.0));
         let radius = self.preview.radius;

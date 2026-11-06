@@ -4573,6 +4573,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "wgpu",
+ "windows",
  "zengine-assets",
  "zengine-core",
  "zengine-gi",

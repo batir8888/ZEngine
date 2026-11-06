@@ -21,7 +21,7 @@ use crate::capture::{Capture, FrameEvent, GpuTimers, cpu_track};
 use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::custom::{self, CustomProgram};
 use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
-use crate::gpu::Gpu;
+use crate::gpu::{Gpu, GraphicsApi};
 use crate::program::{
     BindKind, Blend, DepthMode, LayoutOverrides, PipelineCache, PipelineKey, Program, VertexKind, build_stage,
 };
@@ -1276,6 +1276,23 @@ impl Renderer {
         rt.readback(&self.gpu.device, &self.gpu.queue)
     }
 
+    /// Gives `rt` (from [`Renderer::create_render_target`]) a new size; the same size keeps it as it is.
+    pub fn resize_render_target(&self, rt: &mut RenderTarget, width: u32, height: u32) {
+        rt.resize(&self.gpu.device, width, height);
+    }
+
+    /// A renderer presenting to `window`, on the first API of `order` that works (see [`Gpu::with_priority`]).
+    pub fn for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<Renderer, String> {
+        let (gpu, surface) = Gpu::with_priority(order, |instance| {
+            instance
+                .create_surface(window.native().clone())
+                .map_err(|e| format!("Cannot create the window surface: {e}"))
+        })?;
+        let mut r = Renderer::new(gpu)?;
+        r.set_surface(Some(surface), window.width(), window.height());
+        Ok(r)
+    }
+
     /// Presents to `surface` (a window). Without one the back buffer is an offscreen target (headless runs).
     pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) {
         self.surface = surface.and_then(|s| {
@@ -1626,13 +1643,22 @@ impl Renderer {
 
     /// Uploads the frame's constants and streams and submits `enc`.
     fn submit(&mut self, mut enc: wgpu::CommandEncoder) {
+        // Parts of every submit of the frame, to tell the API's cost from ours (backlog G-1).
+        let start = std::time::Instant::now();
         self.uniforms.flush(&self.gpu.queue);
         self.streams.flush(&self.gpu.queue);
+        cpu_track("CPU.Submit.Write", start);
+        let start = std::time::Instant::now();
         self.timers.resolve(&mut enc);
         let last = enc.finish();
+        cpu_track("CPU.Submit.Finish", start);
+        let start = std::time::Instant::now();
         let mut buffers = self.encoder_thread.take();
+        cpu_track("CPU.Submit.Wait", start);
         buffers.push(last);
+        let start = std::time::Instant::now();
         self.gpu.queue.submit(buffers);
+        cpu_track("CPU.Submit.Queue", start);
         self.timers.submitted();
         self.uniforms.reset();
         self.zero_cbs.clear();
