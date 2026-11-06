@@ -1,23 +1,27 @@
 //! The engine's own D3D12 backend (backlog G-1), growing next to wgpu one subsystem at a time: so far the device with
-//! its direct queue and fence, command lists, render textures with the state each is left in, clears, read-back,
-//! draws of graphics pipelines made from DXIL with constants per draw, and swap chains presenting to windows. Nothing
-//! in the engine draws through it yet.
+//! its direct queue and fence, command lists, textures of every format the renderer uses with views, mips and the
+//! state of each subresource, samplers, uploads, clears, read-back, draws of graphics pipelines made from DXIL with
+//! constants, textures and samplers per draw, and swap chains presenting to windows. Nothing in the engine draws
+//! through it yet.
 //!
 //! Every draw has the same root signature, after the engine's binding model (`dxc.rs`): constant buffers `b0..b15`
-//! are root descriptors, so each draw can point each of them anywhere in the list's upload memory.
+//! are root descriptors, so each draw can point each of them anywhere in the list's upload memory; textures
+//! (`t0..`), samplers (`s0..`) and storage (`u0..`) are descriptor tables. Table entries are copied per draw into
+//! one shader-visible heap used as a ring, which the fence frees; sampler tables are made once per combination.
 //!
-//! Resource states are tracked per texture as the lists are recorded, so lists must be submitted in the order they
-//! were recorded (one thread records for now).
+//! Resource states are tracked per subresource as the lists are recorded, so lists must be submitted in the order
+//! they were recorded and take descriptors from the ring in that order (one thread records at a time).
 
-use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+use std::ops::{Deref, Range};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
-};
+use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
     DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH,
@@ -32,6 +36,9 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::core::{IUnknown, Interface, PCSTR, PCWSTR};
 
 use crate::dxc::MAX_CB_SLOTS;
+use crate::rhi::{
+    Address, Compare, Dimension, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc, ViewDimension,
+};
 
 /// Upload memory is taken in chunks of this size (or the size of a larger write).
 const UPLOAD_CHUNK: u64 = 64 * 1024;
@@ -39,6 +46,21 @@ const UPLOAD_CHUNK: u64 = 64 * 1024;
 const CB_ALIGN: u64 = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64;
 /// Buffers of a swap chain: one shown while the next is drawn.
 const BACK_BUFFERS: u32 = 2;
+/// Texture registers `t0..` a draw can use.
+pub const SRV_SLOTS: u32 = 48;
+/// Sampler registers `s0..`.
+pub const SAMPLER_SLOTS: u32 = 32;
+/// Storage registers `u0..`.
+pub const UAV_SLOTS: u32 = 16;
+/// Root parameters after the constant buffers.
+const ROOT_SRV: u32 = MAX_CB_SLOTS;
+const ROOT_SAMPLER: u32 = MAX_CB_SLOTS + 1;
+/// Descriptors of the shader-visible ring the draws' tables are copied into.
+const RING_DESCRIPTORS: u32 = 1 << 18;
+/// The most samplers a shader-visible heap holds.
+const GPU_SAMPLERS: u32 = 2048;
+/// Descriptors per non-shader-visible heap block.
+const CPU_BLOCK: u32 = 256;
 
 fn check<T>(what: &str, r: windows::core::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("D3D12 {what}: {e}"))
@@ -54,6 +76,7 @@ fn borrowed<T: Interface>(r: &T) -> ManuallyDrop<Option<T>> {
 
 fn transition(
     r: &ID3D12Resource,
+    subresource: u32,
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) -> D3D12_RESOURCE_BARRIER {
@@ -63,7 +86,7 @@ fn transition(
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
                 pResource: borrowed(r),
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                Subresource: subresource,
                 StateBefore: before,
                 StateAfter: after,
             }),
@@ -99,10 +122,30 @@ fn create_buffer(
     buffer.ok_or_else(|| "D3D12: buffer not created".into())
 }
 
+fn table(range: &D3D12_DESCRIPTOR_RANGE) -> D3D12_ROOT_PARAMETER {
+    D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: range },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
 /// The root signature of every draw: constant buffers `b0..b15` as root descriptors (wgpu allowed 8 buffers with
-/// offsets per draw).
+/// offsets per draw), then tables of textures, samplers and storage.
 fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
-    let params: Vec<D3D12_ROOT_PARAMETER> = (0..MAX_CB_SLOTS)
+    let range = |kind, count| D3D12_DESCRIPTOR_RANGE {
+        RangeType: kind,
+        NumDescriptors: count,
+        BaseShaderRegister: 0,
+        RegisterSpace: 0,
+        OffsetInDescriptorsFromTableStart: 0,
+    };
+    let srvs = range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRV_SLOTS);
+    let samplers = range(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, SAMPLER_SLOTS);
+    let uavs = range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, UAV_SLOTS);
+    let mut params: Vec<D3D12_ROOT_PARAMETER> = (0..MAX_CB_SLOTS)
         .map(|b| D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -111,13 +154,15 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         })
         .collect();
+    params.extend([table(&srvs), table(&samplers), table(&uavs)]);
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
         pParameters: params.as_ptr(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
         ..Default::default()
     };
-    // SAFETY: the description points into `params`, alive for the call; the blob is read while it is alive.
+    // SAFETY: the description points into `params` and the ranges, alive for the call; the blob is read while it is
+    // alive.
     unsafe {
         let (mut blob, mut error): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
         if let Err(e) = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut error)) {
@@ -161,19 +206,389 @@ fn hwnd(window: &zengine_platform::Window) -> Result<HWND, String> {
     }
 }
 
-/// A D3D12 device on the high-performance adapter, with one direct queue.
-pub struct Device {
-    factory: IDXGIFactory6,
+/// The format of views and copies.
+fn dxgi(f: Format) -> DXGI_FORMAT {
+    match f {
+        Format::R8Unorm => DXGI_FORMAT_R8_UNORM,
+        Format::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+        Format::Rgba8UnormSrgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        Format::Bgra8Unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format::Bgra8UnormSrgb => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        Format::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format::R32Float => DXGI_FORMAT_R32_FLOAT,
+        Format::Rg32Float => DXGI_FORMAT_R32G32_FLOAT,
+        Format::R32Uint => DXGI_FORMAT_R32_UINT,
+        Format::Bc1 => DXGI_FORMAT_BC1_UNORM,
+        Format::Bc1Srgb => DXGI_FORMAT_BC1_UNORM_SRGB,
+        Format::Bc3 => DXGI_FORMAT_BC3_UNORM,
+        Format::Bc3Srgb => DXGI_FORMAT_BC3_UNORM_SRGB,
+        Format::Depth32Float => DXGI_FORMAT_D32_FLOAT,
+        Format::Depth24Stencil8 => DXGI_FORMAT_D24_UNORM_S8_UINT,
+    }
+}
+
+/// The format of the resource: typeless where views read it in another format (the sRGB twin, depth as colour).
+fn resource_format(desc: &TextureDesc) -> DXGI_FORMAT {
+    let f = desc.format;
+    if f.is_depth() && desc.usage.contains(Usage::SAMPLED) || desc.other_format {
+        match f {
+            Format::Rgba8Unorm | Format::Rgba8UnormSrgb => return DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            Format::Bgra8Unorm | Format::Bgra8UnormSrgb => return DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            Format::Bc1 | Format::Bc1Srgb => return DXGI_FORMAT_BC1_TYPELESS,
+            Format::Bc3 | Format::Bc3Srgb => return DXGI_FORMAT_BC3_TYPELESS,
+            Format::Depth32Float => return DXGI_FORMAT_R32_TYPELESS,
+            Format::Depth24Stencil8 => return DXGI_FORMAT_R24G8_TYPELESS,
+            _ => {}
+        }
+    }
+    dxgi(f)
+}
+
+/// The format shaders read a texture of `f` through.
+fn srv_format(f: Format) -> DXGI_FORMAT {
+    match f {
+        Format::Depth32Float => DXGI_FORMAT_R32_FLOAT,
+        Format::Depth24Stencil8 => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        f => dxgi(f),
+    }
+}
+
+fn filter(f: Filter) -> i32 {
+    match f {
+        Filter::Nearest => 0,
+        Filter::Linear => 1,
+    }
+}
+
+fn address(a: Address) -> D3D12_TEXTURE_ADDRESS_MODE {
+    match a {
+        Address::Repeat => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        Address::Mirror => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        Address::Clamp => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        Address::Border => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+    }
+}
+
+pub(crate) fn compare(c: Compare) -> D3D12_COMPARISON_FUNC {
+    match c {
+        Compare::Never => D3D12_COMPARISON_FUNC_NEVER,
+        Compare::Less => D3D12_COMPARISON_FUNC_LESS,
+        Compare::Equal => D3D12_COMPARISON_FUNC_EQUAL,
+        Compare::LessEqual => D3D12_COMPARISON_FUNC_LESS_EQUAL,
+        Compare::Greater => D3D12_COMPARISON_FUNC_GREATER,
+        Compare::NotEqual => D3D12_COMPARISON_FUNC_NOT_EQUAL,
+        Compare::GreaterEqual => D3D12_COMPARISON_FUNC_GREATER_EQUAL,
+        Compare::Always => D3D12_COMPARISON_FUNC_ALWAYS,
+    }
+}
+
+fn sampler_desc(s: &SamplerDesc) -> D3D12_SAMPLER_DESC {
+    // D3D12_ENCODE_BASIC_FILTER / D3D12_ENCODE_ANISOTROPIC_FILTER.
+    let reduction = if s.compare.is_some() { 1 << 7 } else { 0 };
+    let filter = if s.anisotropy > 1 {
+        0x55 | reduction
+    } else {
+        (filter(s.min) << 4) | (filter(s.mag) << 2) | filter(s.mip) | reduction
+    };
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(filter),
+        AddressU: address(s.address[0]),
+        AddressV: address(s.address[1]),
+        AddressW: address(s.address[2]),
+        MipLODBias: 0.0,
+        MaxAnisotropy: s.anisotropy.max(1) as u32,
+        ComparisonFunc: compare(s.compare.unwrap_or(Compare::Never)),
+        BorderColor: [0.0; 4],
+        MinLOD: 0.0,
+        MaxLOD: f32::MAX,
+    }
+}
+
+/// Shader reads of any stage.
+const SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
+
+/// Non-shader-visible descriptors of one type, handed out one at a time and returned when their view is dropped.
+struct CpuHeap {
+    device: ID3D12Device,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    increment: usize,
+    state: Mutex<CpuHeapState>,
+}
+
+#[derive(Default)]
+struct CpuHeapState {
+    blocks: Vec<ID3D12DescriptorHeap>,
+    free: Vec<usize>,
+    next: usize,
+    end: usize,
+}
+
+impl CpuHeap {
+    fn new(device: &ID3D12Device, kind: D3D12_DESCRIPTOR_HEAP_TYPE) -> Arc<CpuHeap> {
+        // SAFETY: plain query.
+        let increment = unsafe { device.GetDescriptorHandleIncrementSize(kind) } as usize;
+        Arc::new(CpuHeap { device: device.clone(), kind, increment, state: Mutex::default() })
+    }
+
+    fn alloc(self: &Arc<CpuHeap>) -> Result<CpuDescriptor, String> {
+        let mut s = self.state.lock().unwrap();
+        let ptr = match s.free.pop() {
+            Some(p) => p,
+            None => {
+                if s.next == s.end {
+                    // SAFETY: plain creation call.
+                    let block: ID3D12DescriptorHeap = unsafe {
+                        check(
+                            "descriptor heap",
+                            self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                                Type: self.kind,
+                                NumDescriptors: CPU_BLOCK,
+                                ..Default::default()
+                            }),
+                        )?
+                    };
+                    // SAFETY: reading the heap's start.
+                    s.next = unsafe { block.GetCPUDescriptorHandleForHeapStart() }.ptr;
+                    s.end = s.next + CPU_BLOCK as usize * self.increment;
+                    s.blocks.push(block);
+                }
+                let p = s.next;
+                s.next += self.increment;
+                p
+            }
+        };
+        Ok(CpuDescriptor { handle: D3D12_CPU_DESCRIPTOR_HANDLE { ptr }, heap: self.clone() })
+    }
+}
+
+/// A descriptor of a [`CpuHeap`], freed when dropped.
+struct CpuDescriptor {
+    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
+    heap: Arc<CpuHeap>,
+}
+
+impl Drop for CpuDescriptor {
+    fn drop(&mut self) {
+        self.heap.state.lock().unwrap().free.push(self.handle.ptr);
+    }
+}
+
+/// The shader-visible heap the draws' tables are copied into, used as a ring: `head` and `tail` count descriptors
+/// handed out and freed since the start.
+struct Ring {
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    increment: usize,
+    pos: Mutex<(u64, u64)>,
+}
+
+impl Ring {
+    /// Index of `n` consecutive descriptors, or None until the GPU frees some.
+    fn alloc(&self, n: u32) -> Option<u32> {
+        let (n, size) = (n as u64, RING_DESCRIPTORS as u64);
+        let mut pos = self.pos.lock().unwrap();
+        let (head, tail) = *pos;
+        let at = head % size;
+        let skip = if at + n > size { size - at } else { 0 };
+        if head + skip + n - tail > size {
+            return None;
+        }
+        pos.0 = head + skip + n;
+        Some(((head + skip) % size) as u32)
+    }
+
+    fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.increment }
+    }
+
+    fn gpu(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + index as u64 * self.increment as u64 }
+    }
+}
+
+/// Samplers, each made once, and the tables of combinations the draws used, in one shader-visible heap.
+struct Samplers {
+    /// Where samplers are made (copy sources).
+    cpu: ID3D12DescriptorHeap,
+    gpu: ID3D12DescriptorHeap,
+    increment: usize,
+    state: Mutex<SamplerState>,
+}
+
+#[derive(Default)]
+struct SamplerState {
+    made: HashMap<SamplerDesc, u32>,
+    tables: HashMap<Vec<u32>, u32>,
+    /// The next free entry of the shader-visible heap.
+    next_table: u32,
+}
+
+/// What a submitted list's commands still use: alive until the fence passes.
+struct Submitted {
+    _allocator: ID3D12CommandAllocator,
+    _list: ID3D12GraphicsCommandList,
+    _uploads: Vec<UploadChunk>,
+    _keep: Vec<IUnknown>,
+    _textures: Vec<Arc<TextureResource>>,
+    /// The ring's head after the list's last table.
+    ring_end: u64,
+}
+
+/// The device's state shared with its lists and views.
+struct Inner {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value the queue was asked to signal.
-    signalled: Cell<u64>,
+    signalled: AtomicU64,
     event: HANDLE,
-    /// Lists the GPU may still be executing, by the fence value that ends them.
-    in_flight: RefCell<Vec<(u64, CommandList)>>,
-    /// See [`root_signature`].
+    in_flight: Mutex<Vec<(u64, Submitted)>>,
     root: ID3D12RootSignature,
+    ring: Ring,
+    samplers: Samplers,
+    srv_heap: Arc<CpuHeap>,
+    rtv_heap: Arc<CpuHeap>,
+    dsv_heap: Arc<CpuHeap>,
+    /// A null texture view for the table entries a draw leaves empty.
+    null_srv: CpuDescriptor,
+    /// Below resource binding tier 3 every entry of a table must be valid, not only the ones shaders read.
+    full_tables: bool,
+}
+
+// SAFETY: the event handle is only waited on and closed; D3D12 objects are free-threaded.
+unsafe impl Send for Inner {}
+// SAFETY: as above; the mutable parts are behind mutexes and atomics.
+unsafe impl Sync for Inner {}
+
+impl Inner {
+    /// Has the queue signal the next fence value after the work queued so far; that value.
+    fn signal(&self) -> Result<u64, String> {
+        let value = self.signalled.fetch_add(1, Ordering::SeqCst) + 1;
+        // SAFETY: plain queue call.
+        unsafe { check("signal", self.queue.Signal(&self.fence, value))? };
+        Ok(value)
+    }
+
+    fn wait(&self, value: u64) -> Result<(), String> {
+        // SAFETY: the event lives as long as the device.
+        unsafe {
+            if self.fence.GetCompletedValue() < value {
+                check("fence wait", self.fence.SetEventOnCompletion(value, self.event))?;
+                WaitForSingleObject(self.event, INFINITE);
+            }
+        }
+        self.retire();
+        Ok(())
+    }
+
+    /// Drops what the lists the GPU has finished used, and frees their part of the ring.
+    fn retire(&self) {
+        // SAFETY: reading the fence's value.
+        let done = unsafe { self.fence.GetCompletedValue() };
+        let mut in_flight = self.in_flight.lock().unwrap();
+        let mut tail = None;
+        in_flight.retain(|(v, s)| {
+            let finished = *v <= done;
+            if finished {
+                tail = Some(tail.unwrap_or(0).max(s.ring_end));
+            }
+            !finished
+        });
+        if let Some(t) = tail {
+            let mut pos = self.ring.pos.lock().unwrap();
+            pos.1 = pos.1.max(t);
+        }
+    }
+
+    /// `n` consecutive descriptors of the ring, waiting for the GPU when it is full.
+    fn ring_alloc(&self, n: u32) -> Result<u32, String> {
+        loop {
+            if let Some(i) = self.ring.alloc(n) {
+                return Ok(i);
+            }
+            let oldest = self.in_flight.lock().unwrap().first().map(|(v, _)| *v);
+            match oldest {
+                Some(v) => self.wait(v)?,
+                None => return Err(format!("D3D12: one list uses more than {RING_DESCRIPTORS} descriptors")),
+            }
+        }
+    }
+
+    /// The shader-visible table of samplers `ids` (made once per combination).
+    fn sampler_table(&self, ids: &[u32]) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, String> {
+        let s = &self.samplers;
+        let mut state = s.state.lock().unwrap();
+        let start = match state.tables.get(ids) {
+            Some(&start) => start,
+            None => {
+                let start = state.next_table;
+                // Tables are read SAMPLER_SLOTS long: keep that much room after the last.
+                if start + ids.len() as u32 + SAMPLER_SLOTS > GPU_SAMPLERS {
+                    return Err(format!("D3D12: more than {GPU_SAMPLERS} samplers in the draws' tables"));
+                }
+                // SAFETY: both handles point into the sampler heaps, at entries that exist.
+                unsafe {
+                    let cpu = s.cpu.GetCPUDescriptorHandleForHeapStart().ptr;
+                    let gpu = s.gpu.GetCPUDescriptorHandleForHeapStart().ptr;
+                    for (i, &id) in ids.iter().enumerate() {
+                        self.device.CopyDescriptorsSimple(
+                            1,
+                            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: gpu + (start as usize + i) * s.increment },
+                            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + id as usize * s.increment },
+                            D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                        );
+                    }
+                }
+                state.next_table += ids.len() as u32;
+                state.tables.insert(ids.to_vec(), start);
+                start
+            }
+        };
+        // SAFETY: reading the heap's start.
+        let base = unsafe { s.gpu.GetGPUDescriptorHandleForHeapStart() }.ptr;
+        Ok(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: base + start as u64 * s.increment as u64 })
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let _ = self.wait(self.signalled.load(Ordering::SeqCst));
+        // SAFETY: the event was created by `Device::new` and nothing waits on it any more.
+        unsafe {
+            let _ = CloseHandle(self.event);
+        }
+    }
+}
+
+fn descriptor_heap(
+    device: &ID3D12Device,
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    count: u32,
+    shader_visible: bool,
+) -> Result<ID3D12DescriptorHeap, String> {
+    let flags =
+        if shader_visible { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE };
+    // SAFETY: plain creation call.
+    unsafe {
+        check(
+            "descriptor heap",
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: count,
+                Flags: flags,
+                NodeMask: 0,
+            }),
+        )
+    }
+}
+
+/// A D3D12 device on the high-performance adapter, with one direct queue.
+pub struct Device {
+    factory: IDXGIFactory6,
+    inner: Arc<Inner>,
     /// The debug layer's messages (with `debug`).
     info: Option<ID3D12InfoQueue>,
     /// DXGI's (swap chains), with `debug`.
@@ -183,8 +598,9 @@ pub struct Device {
 }
 
 impl Device {
-    /// The first hardware adapter that makes a feature level 11.0 device, by GPU preference. `debug` turns on the
-    /// D3D12 debug layer for the whole process (from then on every device has it); see [`Device::debug_messages`].
+    /// The first hardware adapter that makes a feature level 11.0 device of resource binding tier 2 or more, by GPU
+    /// preference. `debug` turns on the D3D12 debug layer for the whole process (from then on every device has it);
+    /// see [`Device::debug_messages`].
     pub fn new(debug: bool) -> Result<Device, String> {
         // SAFETY: plain D3D12/DXGI calls; every out pointer is a local that outlives the call.
         unsafe {
@@ -219,6 +635,19 @@ impl Device {
                 }
             }
             let (device, name) = found.ok_or("D3D12: no hardware adapter makes a device")?;
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            check(
+                "feature query",
+                device.CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS,
+                    &mut options as *mut _ as *mut std::ffi::c_void,
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32,
+                ),
+            )?;
+            // Tier 1 reads 16 samplers per stage at most.
+            if options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_2.0 {
+                return Err(format!("D3D12: {name} has resource binding tier 1"));
+            }
             let queue: ID3D12CommandQueue = check(
                 "command queue",
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -257,82 +686,305 @@ impl Device {
             }
             let dxgi_info = if debug { DXGIGetDebugInterface1::<IDXGIInfoQueue>(0).ok() } else { None };
             let root = root_signature(&device)?;
-            Ok(Device {
-                factory,
+
+            let ring_heap = descriptor_heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, RING_DESCRIPTORS, true)?;
+            let ring = Ring {
+                cpu: ring_heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: ring_heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+                heap: ring_heap,
+                pos: Mutex::new((0, 0)),
+            };
+            let samplers = Samplers {
+                cpu: descriptor_heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, GPU_SAMPLERS, false)?,
+                gpu: descriptor_heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, GPU_SAMPLERS, true)?,
+                increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize,
+                state: Mutex::default(),
+            };
+            let srv_heap = CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            let null_srv = srv_heap.alloc()?;
+            let null_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            };
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&null_desc), null_srv.handle);
+            let inner = Inner {
+                rtv_heap: CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+                dsv_heap: CpuHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV),
+                srv_heap,
+                null_srv,
+                full_tables: options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_3.0,
                 device,
                 queue,
                 fence,
-                signalled: Cell::new(0),
+                signalled: AtomicU64::new(0),
                 event,
-                in_flight: RefCell::new(Vec::new()),
+                in_flight: Mutex::new(Vec::new()),
                 root,
-                info,
-                dxgi_info,
-                name,
-            })
+                ring,
+                samplers,
+            };
+            Ok(Device { factory, inner: Arc::new(inner), info, dxgi_info, name })
         }
     }
 
-    /// An RGBA8 texture to draw into, in the common state.
-    pub fn create_render_texture(&self, width: u32, height: u32) -> Result<Texture, String> {
-        let (width, height) = (width.max(1), height.max(1));
+    /// A texture of `desc`, in the common state, with the default view ([`TextureDesc::view_dimension`]).
+    pub fn create_texture(&self, desc: &TextureDesc) -> Result<Texture, String> {
+        let mut flags = D3D12_RESOURCE_FLAG_NONE;
+        if desc.usage.contains(Usage::RENDER_TARGET) {
+            flags |= D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        }
+        if desc.usage.contains(Usage::DEPTH) {
+            flags |= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            if !desc.usage.contains(Usage::SAMPLED) {
+                flags |= D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+            }
+        }
+        if desc.usage.contains(Usage::STORAGE) {
+            flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        }
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        let rdesc = D3D12_RESOURCE_DESC {
+            Dimension: match desc.dimension {
+                Dimension::D1 => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+                Dimension::D2 => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Dimension::D3 => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            },
             Alignment: 0,
-            Width: width as u64,
-            Height: height,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Width: desc.width.max(1) as u64,
+            Height: if desc.dimension == Dimension::D1 { 1 } else { desc.height.max(1) },
+            DepthOrArraySize: desc.layers.max(1) as u16,
+            MipLevels: desc.mips.max(1) as u16,
+            Format: resource_format(desc),
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            Flags: flags,
         };
-        // SAFETY: descriptors and out pointers are locals that outlive the calls; the view is written into a heap
-        // the texture keeps.
+        let mut resource: Option<ID3D12Resource> = None;
+        // SAFETY: descriptors and out pointers are locals that outlive the call.
         unsafe {
-            let mut resource: Option<ID3D12Resource> = None;
             check(
-                "render texture",
-                self.device.CreateCommittedResource(
+                "texture",
+                self.inner.device.CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
-                    &desc,
+                    &rdesc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut resource,
                 ),
             )?;
-            let resource = resource.ok_or("D3D12: render texture not created")?;
-            self.render_texture(resource, D3D12_RESOURCE_STATE_COMMON)
+        }
+        let resource = resource.ok_or("D3D12: texture not created")?;
+        self.wrap_texture(resource, desc.clone(), D3D12_RESOURCE_STATE_COMMON)
+    }
+
+    fn wrap_texture(
+        &self,
+        resource: ID3D12Resource,
+        mut desc: TextureDesc,
+        state: D3D12_RESOURCE_STATES,
+    ) -> Result<Texture, String> {
+        desc.width = desc.width.max(1);
+        desc.height = desc.height.max(1);
+        desc.layers = desc.layers.max(1);
+        desc.mips = desc.mips.max(1);
+        let subresources = desc.mips * if desc.dimension == Dimension::D3 { 1 } else { desc.layers };
+        let shared = Arc::new(TextureResource {
+            resource,
+            states: Mutex::new(vec![state; subresources as usize]),
+            planes: if desc.format.has_stencil() { 2 } else { 1 },
+            desc,
+        });
+        let d = &shared.desc;
+        let full = ViewDesc { dimension: d.view_dimension(), format: None, mips: 0..d.mips, layers: 0..d.layers };
+        let view = self.view(&shared, &full)?;
+        Ok(Texture { view })
+    }
+
+    /// Another view of `t` (other mips or layers, a cube, the sRGB or linear twin).
+    pub fn create_view(&self, t: &Texture, desc: &ViewDesc) -> Result<View, String> {
+        self.view(&t.view.texture, desc)
+    }
+
+    fn view(&self, tex: &Arc<TextureResource>, v: &ViewDesc) -> Result<View, String> {
+        let d = &tex.desc;
+        let format = v.format.unwrap_or(d.format);
+        let (mips, layers) = (v.mips.clone(), v.layers.clone());
+        assert!(mips.end <= d.mips && !mips.is_empty(), "view mips {mips:?} of {}", d.mips);
+        let depth3 = d.dimension == Dimension::D3;
+        assert!(depth3 || layers.end <= d.layers && !layers.is_empty(), "view layers {layers:?} of {}", d.layers);
+        let i = &self.inner;
+        // SAFETY: views of a resource the view keeps, written into descriptors it owns.
+        unsafe {
+            let srv = if d.usage.contains(Usage::SAMPLED) {
+                let (mip0, nmips, l0, nl) = (mips.start, mips.len() as u32, layers.start, layers.len() as u32);
+                let (dimension, anon) = match v.dimension {
+                    ViewDimension::D1 => (
+                        D3D12_SRV_DIMENSION_TEXTURE1D,
+                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture1D: D3D12_TEX1D_SRV {
+                                MostDetailedMip: mip0,
+                                MipLevels: nmips,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    ViewDimension::D2 => (
+                        D3D12_SRV_DIMENSION_TEXTURE2D,
+                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MostDetailedMip: mip0,
+                                MipLevels: nmips,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    ViewDimension::D2Array => (
+                        D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                MostDetailedMip: mip0,
+                                MipLevels: nmips,
+                                FirstArraySlice: l0,
+                                ArraySize: nl,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    ViewDimension::Cube => (
+                        D3D12_SRV_DIMENSION_TEXTURECUBE,
+                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            TextureCube: D3D12_TEXCUBE_SRV {
+                                MostDetailedMip: mip0,
+                                MipLevels: nmips,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    ViewDimension::CubeArray => (
+                        D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV {
+                                MostDetailedMip: mip0,
+                                MipLevels: nmips,
+                                First2DArrayFace: l0,
+                                NumCubes: nl / 6,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                    ViewDimension::D3 => (
+                        D3D12_SRV_DIMENSION_TEXTURE3D,
+                        D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture3D: D3D12_TEX3D_SRV {
+                                MostDetailedMip: mip0,
+                                MipLevels: nmips,
+                                ..Default::default()
+                            },
+                        },
+                    ),
+                };
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: srv_format(format),
+                    ViewDimension: dimension,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: anon,
+                };
+                let srv = i.srv_heap.alloc()?;
+                i.device.CreateShaderResourceView(&tex.resource, Some(&desc), srv.handle);
+                Some(srv)
+            } else {
+                None
+            };
+            // Targets: one mip.
+            let target = if mips.len() != 1 {
+                None
+            } else if d.usage.contains(Usage::RENDER_TARGET) {
+                let (dimension, anon) = match d.dimension {
+                    Dimension::D3 => (
+                        D3D12_RTV_DIMENSION_TEXTURE3D,
+                        D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture3D: D3D12_TEX3D_RTV { MipSlice: mips.start, FirstWSlice: 0, WSize: u32::MAX },
+                        },
+                    ),
+                    _ => (
+                        D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+                        D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                            Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                                MipSlice: mips.start,
+                                FirstArraySlice: layers.start,
+                                ArraySize: layers.len() as u32,
+                                PlaneSlice: 0,
+                            },
+                        },
+                    ),
+                };
+                let desc =
+                    D3D12_RENDER_TARGET_VIEW_DESC { Format: dxgi(format), ViewDimension: dimension, Anonymous: anon };
+                let rtv = i.rtv_heap.alloc()?;
+                i.device.CreateRenderTargetView(&tex.resource, Some(&desc), rtv.handle);
+                Some(rtv)
+            } else if d.usage.contains(Usage::DEPTH) {
+                let desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: dxgi(format),
+                    ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2DARRAY,
+                    Flags: D3D12_DSV_FLAG_NONE,
+                    Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                        Texture2DArray: D3D12_TEX2D_ARRAY_DSV {
+                            MipSlice: mips.start,
+                            FirstArraySlice: layers.start,
+                            ArraySize: layers.len() as u32,
+                        },
+                    },
+                };
+                let dsv = i.dsv_heap.alloc()?;
+                i.device.CreateDepthStencilView(&tex.resource, Some(&desc), dsv.handle);
+                Some(dsv)
+            } else {
+                None
+            };
+            let (width, height) = d.mip_size(mips.start);
+            Ok(View {
+                texture: tex.clone(),
+                srv,
+                target,
+                mips,
+                layers: if depth3 { 0..1 } else { layers },
+                width,
+                height,
+            })
         }
     }
 
-    /// A texture of `resource` (2D, RGBA8), which is in `state`, with a render target view.
-    fn render_texture(&self, resource: ID3D12Resource, state: D3D12_RESOURCE_STATES) -> Result<Texture, String> {
-        // SAFETY: the view is written into a heap the texture keeps.
-        unsafe {
-            let desc = resource.GetDesc();
-            let rtv_heap: ID3D12DescriptorHeap = check(
-                "render target view heap",
-                self.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: 1,
-                    ..Default::default()
-                }),
-            )?;
-            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
-            self.device.CreateRenderTargetView(&resource, None, rtv);
-            Ok(Texture {
-                resource,
-                width: desc.Width as u32,
-                height: desc.Height,
-                state: Cell::new(state),
-                _rtv_heap: rtv_heap,
-                rtv,
-            })
+    /// An RGBA8 texture to draw into and sample, in the common state.
+    pub fn create_render_texture(&self, width: u32, height: u32) -> Result<Texture, String> {
+        let usage = Usage::RENDER_TARGET | Usage::SAMPLED;
+        self.create_texture(&TextureDesc::d2(width, height, Format::Rgba8Unorm, usage))
+    }
+
+    /// The sampler of `desc` (made once).
+    pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, String> {
+        let s = &self.inner.samplers;
+        let mut state = s.state.lock().unwrap();
+        if let Some(&id) = state.made.get(desc) {
+            return Ok(Sampler { id });
         }
+        let id = state.made.len() as u32;
+        if id >= GPU_SAMPLERS {
+            return Err(format!("D3D12: more than {GPU_SAMPLERS} samplers"));
+        }
+        // SAFETY: the entry exists in the heap.
+        unsafe {
+            let at = s.cpu.GetCPUDescriptorHandleForHeapStart().ptr + id as usize * s.increment;
+            self.inner.device.CreateSampler(&sampler_desc(desc), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at });
+        }
+        state.made.insert(*desc, id);
+        Ok(Sampler { id })
     }
 
     /// A swap chain showing frames in `window`, at the window's size.
@@ -354,7 +1006,7 @@ impl Device {
         let chain = unsafe {
             let chain = check(
                 "swap chain",
-                self.factory.CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None::<&IDXGIOutput>),
+                self.factory.CreateSwapChainForHwnd(&self.inner.queue, hwnd, &desc, None, None::<&IDXGIOutput>),
             )?;
             // Alt+Enter is the engine's to handle (Screen.fullScreen), not DXGI's.
             check("window association", self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER))?;
@@ -370,7 +1022,10 @@ impl Device {
             .map(|i| {
                 // SAFETY: asking the chain for one of its buffers.
                 let r = unsafe { check("back buffer", s.chain.GetBuffer::<ID3D12Resource>(i))? };
-                self.render_texture(r, D3D12_RESOURCE_STATE_PRESENT)
+                // SAFETY: reading the description.
+                let d = unsafe { r.GetDesc() };
+                let desc = TextureDesc::d2(d.Width as u32, d.Height, Format::Rgba8Unorm, Usage::RENDER_TARGET);
+                self.wrap_texture(r, desc, D3D12_RESOURCE_STATE_PRESENT)
             })
             .collect::<Result<_, _>>()?;
         Ok(())
@@ -384,7 +1039,7 @@ impl Device {
         // SAFETY: the queue has the commands that leave the buffer in the present state.
         unsafe { check("present", s.chain.Present(vsync as u32, DXGI_PRESENT(0)).ok())? };
         // The queue reads the buffer for the presentation: waits (a resize) must cover it.
-        self.signal()
+        self.inner.signal()
     }
 
     /// Gives the chain's buffers a new size (the window's, after it was resized). Waits for the GPU.
@@ -426,7 +1081,7 @@ impl Device {
         let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
         formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-            pRootSignature: borrowed(&self.root),
+            pRootSignature: borrowed(&self.inner.root),
             VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
             PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
             BlendState: D3D12_BLEND_DESC {
@@ -458,101 +1113,95 @@ impl Device {
             ..Default::default()
         };
         // SAFETY: the description points into `vs`, `ps` and the root signature, all alive for the call.
-        let state = unsafe { check("graphics pipeline", self.device.CreateGraphicsPipelineState(&desc))? };
+        let state = unsafe { check("graphics pipeline", self.inner.device.CreateGraphicsPipelineState(&desc))? };
         Ok(Pipeline { state })
     }
 
     /// A list to record into; [`Device::submit`] runs it.
     pub fn command_list(&self) -> Result<CommandList, String> {
-        // SAFETY: plain creation calls; the root signature outlives the list (the device waits for its lists).
+        let i = &self.inner;
+        // SAFETY: plain creation calls; the root signature and heaps outlive the list (the device waits for its lists).
         unsafe {
             let allocator: ID3D12CommandAllocator =
-                check("command allocator", self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT))?;
-            let list: ID3D12GraphicsCommandList = check(
-                "command list",
-                self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None),
-            )?;
-            list.SetGraphicsRootSignature(&self.root);
+                check("command allocator", i.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT))?;
+            let list: ID3D12GraphicsCommandList =
+                check("command list", i.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None))?;
+            list.SetDescriptorHeaps(&[Some(i.ring.heap.clone()), Some(i.samplers.gpu.clone())]);
+            list.SetGraphicsRootSignature(&i.root);
             list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             Ok(CommandList {
-                device: self.device.clone(),
-                _allocator: allocator,
+                inner: i.clone(),
+                allocator,
                 list,
                 uploads: Vec::new(),
                 keep: Vec::new(),
+                textures: Vec::new(),
                 pipeline: None,
+                ring_end: 0,
+                last_srvs: Vec::new(),
             })
         }
     }
 
     /// Closes `list` and queues it; the returned fence value is reached when the GPU is done with it.
     pub fn submit(&self, list: CommandList) -> Result<u64, String> {
-        self.retire();
-        // SAFETY: the list stays alive in `in_flight` until the fence passes the value signalled after it.
+        let i = &self.inner;
+        i.retire();
+        // SAFETY: what the list uses stays alive in `in_flight` until the fence passes the value signalled after it.
         unsafe {
             check("closing a command list", list.list.Close())?;
             let lists = [Some(check("command list", list.list.cast::<ID3D12CommandList>())?)];
-            self.queue.ExecuteCommandLists(&lists);
+            i.queue.ExecuteCommandLists(&lists);
         }
-        let value = self.signal()?;
-        self.in_flight.borrow_mut().push((value, list));
-        Ok(value)
-    }
-
-    /// Has the queue signal the next fence value after the work queued so far; that value.
-    fn signal(&self) -> Result<u64, String> {
-        let value = self.signalled.get() + 1;
-        // SAFETY: plain queue call.
-        unsafe { check("signal", self.queue.Signal(&self.fence, value))? };
-        self.signalled.set(value);
+        let value = i.signal()?;
+        let submitted = Submitted {
+            _allocator: list.allocator,
+            _list: list.list,
+            _uploads: list.uploads,
+            _keep: list.keep,
+            _textures: list.textures,
+            ring_end: list.ring_end,
+        };
+        i.in_flight.lock().unwrap().push((value, submitted));
         Ok(value)
     }
 
     /// Waits until the GPU has reached fence `value`.
     pub fn wait(&self, value: u64) -> Result<(), String> {
-        // SAFETY: the event lives as long as the device.
-        unsafe {
-            if self.fence.GetCompletedValue() < value {
-                check("fence wait", self.fence.SetEventOnCompletion(value, self.event))?;
-                WaitForSingleObject(self.event, INFINITE);
-            }
-        }
-        self.retire();
-        Ok(())
+        self.inner.wait(value)
     }
 
     /// Waits for everything submitted.
     pub fn wait_idle(&self) -> Result<(), String> {
-        self.wait(self.signalled.get())
+        self.inner.wait(self.inner.signalled.load(Ordering::SeqCst))
     }
 
-    /// Drops the lists the GPU has finished.
-    fn retire(&self) {
-        // SAFETY: reading the fence's value.
-        let done = unsafe { self.fence.GetCompletedValue() };
-        self.in_flight.borrow_mut().retain(|(v, _)| *v > done);
-    }
-
-    /// The texture's pixels as RGBA8 rows, top row first. Waits for the GPU.
-    pub fn read_back(&self, t: &Texture) -> Result<Vec<u8>, String> {
+    /// The pixels of the view's first mip and layer as tightly packed rows (blocks for compressed formats), top row
+    /// first. Waits for the GPU.
+    pub fn read_back(&self, v: &View) -> Result<Vec<u8>, String> {
+        let i = &self.inner;
         let mut list = self.command_list()?;
+        let tex = &v.texture;
+        let sub = tex.subresource(v.mips.start, v.layers.start);
         // SAFETY: descriptors and out pointers are locals; the buffer is mapped only after the GPU is done with it.
         unsafe {
-            let desc = t.resource.GetDesc();
+            let desc = tex.resource.GetDesc();
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut total = 0u64;
-            self.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
-            let buffer = create_buffer(&self.device, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST)?;
-            list.transition(t, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            i.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut footprint), None, None, Some(&mut total));
+            let buffer = create_buffer(&i.device, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST)?;
+            list.transition_range(tex, v.mips.start..v.mips.start + 1, v.layers.start..v.layers.start + 1, {
+                D3D12_RESOURCE_STATE_COPY_SOURCE
+            });
             let dst = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: borrowed(&buffer),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             let src = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: borrowed(&t.resource),
+                pResource: borrowed(&tex.resource),
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
             };
             list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             let value = self.submit(list)?;
@@ -560,11 +1209,12 @@ impl Device {
             let mut data = std::ptr::null_mut();
             let read = D3D12_RANGE { Begin: 0, End: total as usize };
             check("mapping the read-back buffer", buffer.Map(0, Some(&read), Some(&mut data)))?;
-            let row = t.width as usize * 4;
+            let (row, rows) = tex.desc.format.rows(v.width, v.height);
+            let (row, rows) = (row as usize, rows as usize);
             let pitch = footprint.Footprint.RowPitch as usize;
             let base = (data as *const u8).add(footprint.Offset as usize);
-            let mut out = Vec::with_capacity(row * t.height as usize);
-            for y in 0..t.height as usize {
+            let mut out = Vec::with_capacity(row * rows);
+            for y in 0..rows {
                 out.extend_from_slice(std::slice::from_raw_parts(base.add(y * pitch), row));
             }
             buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
@@ -574,28 +1224,29 @@ impl Device {
 
     /// The debug layer's warnings, errors and corruption reports since the last call (empty without the layer).
     pub fn debug_messages(&self) -> Vec<String> {
-        let Some(q) = &self.info else { return Vec::new() };
         let mut out = Vec::new();
-        // SAFETY: each message is read into a buffer of the length the first call reports, 8-byte aligned.
-        unsafe {
-            for i in 0..q.GetNumStoredMessages() {
-                let mut len = 0usize;
-                if q.GetMessage(i, None, &mut len).is_err() || len == 0 {
-                    continue;
+        if let Some(q) = &self.info {
+            // SAFETY: each message is read into a buffer of the length the first call reports, 8-byte aligned.
+            unsafe {
+                for i in 0..q.GetNumStoredMessages() {
+                    let mut len = 0usize;
+                    if q.GetMessage(i, None, &mut len).is_err() || len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u64; len.div_ceil(8)];
+                    let msg = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
+                    if q.GetMessage(i, Some(msg), &mut len).is_err() {
+                        continue;
+                    }
+                    let m = &*msg;
+                    if m.Severity.0 > D3D12_MESSAGE_SEVERITY_WARNING.0 {
+                        continue; // info and messages
+                    }
+                    let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
+                    out.push(String::from_utf8_lossy(text).into_owned());
                 }
-                let mut buf = vec![0u64; len.div_ceil(8)];
-                let msg = buf.as_mut_ptr() as *mut D3D12_MESSAGE;
-                if q.GetMessage(i, Some(msg), &mut len).is_err() {
-                    continue;
-                }
-                let m = &*msg;
-                if m.Severity.0 > D3D12_MESSAGE_SEVERITY_WARNING.0 {
-                    continue; // info and messages
-                }
-                let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength.saturating_sub(1));
-                out.push(String::from_utf8_lossy(text).into_owned());
+                q.ClearStoredMessages();
             }
-            q.ClearStoredMessages();
         }
         if let Some(q) = &self.dxgi_info {
             // SAFETY: as above, with DXGI's messages.
@@ -627,22 +1278,61 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         let _ = self.wait_idle();
-        // SAFETY: the event was created by `Device::new` and nothing waits on it any more.
-        unsafe {
-            let _ = CloseHandle(self.event);
-        }
     }
 }
 
-/// A 2D texture with the state the recorded lists leave it in.
-pub struct Texture {
+/// A texture's resource and the state the recorded lists leave each subresource in.
+struct TextureResource {
     resource: ID3D12Resource,
+    desc: TextureDesc,
+    /// By subresource: mip + layer * mips (3D textures: by mip).
+    states: Mutex<Vec<D3D12_RESOURCE_STATES>>,
+    /// Depth and stencil are two planes, moved together.
+    planes: u32,
+}
+
+impl TextureResource {
+    fn subresource(&self, mip: u32, layer: u32) -> u32 {
+        let layer = if self.desc.dimension == Dimension::D3 { 0 } else { layer };
+        mip + layer * self.desc.mips
+    }
+}
+
+/// Part of a texture as shaders read it ([`CommandList::set_textures`]) and, for one mip, as a target.
+pub struct View {
+    texture: Arc<TextureResource>,
+    srv: Option<CpuDescriptor>,
+    /// Render target or depth-stencil view (one mip).
+    target: Option<CpuDescriptor>,
+    mips: Range<u32>,
+    layers: Range<u32>,
+    /// Of the first mip.
     pub width: u32,
     pub height: u32,
-    state: Cell<D3D12_RESOURCE_STATES>,
-    /// Keeps the heap of `rtv` alive.
-    _rtv_heap: ID3D12DescriptorHeap,
-    rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+impl View {
+    pub fn desc(&self) -> &TextureDesc {
+        &self.texture.desc
+    }
+}
+
+/// A texture, and its default view (every mip and layer) through `Deref`.
+pub struct Texture {
+    view: View,
+}
+
+impl Deref for Texture {
+    type Target = View;
+    fn deref(&self) -> &View {
+        &self.view
+    }
+}
+
+/// A sampler state, made once per description ([`Device::create_sampler`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Sampler {
+    id: u32,
 }
 
 /// Frames shown in a window: a flip-model swap chain of RGBA8 buffers; see [`Device::create_swapchain`].
@@ -672,54 +1362,135 @@ struct UploadChunk {
     used: u64,
 }
 
+// SAFETY: the mapping is written only by the list owning the chunk.
+unsafe impl Send for UploadChunk {}
+
 /// Commands recorded for [`Device::submit`].
 pub struct CommandList {
-    device: ID3D12Device,
-    /// Must outlive the GPU's use of the list (the device keeps submitted lists until then).
-    _allocator: ID3D12CommandAllocator,
+    inner: Arc<Inner>,
+    allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    /// The constants the draws read.
+    /// Constants and texture data the commands read.
     uploads: Vec<UploadChunk>,
     /// What the recorded commands use, alive until the GPU is done with the list.
     keep: Vec<IUnknown>,
+    textures: Vec<Arc<TextureResource>>,
     pipeline: Option<ID3D12PipelineState>,
+    /// See [`Submitted::ring_end`].
+    ring_end: u64,
+    /// The views of the last texture table, to reuse it.
+    last_srvs: Vec<usize>,
 }
 
 impl CommandList {
-    /// Moves `t` into state `to` (nothing when it is there already).
-    fn transition(&mut self, t: &Texture, to: D3D12_RESOURCE_STATES) {
-        let from = t.state.replace(to);
-        if from != to {
-            // SAFETY: the barrier borrows a resource the texture keeps alive.
-            unsafe { self.list.ResourceBarrier(&[transition(&t.resource, from, to)]) };
+    /// Moves every subresource of `v` into state `to`.
+    fn transition(&mut self, v: &View, to: D3D12_RESOURCE_STATES) {
+        let (mips, layers) = (v.mips.clone(), v.layers.clone());
+        self.transition_range(&v.texture.clone(), mips, layers, to);
+    }
+
+    /// Moves the subresources `mips` x `layers` of `tex` into state `to` (barriers only where they are elsewhere).
+    fn transition_range(
+        &mut self,
+        tex: &Arc<TextureResource>,
+        mips: Range<u32>,
+        layers: Range<u32>,
+        to: D3D12_RESOURCE_STATES,
+    ) {
+        let mut states = tex.states.lock().unwrap();
+        let mut barriers = Vec::new();
+        if states.iter().all(|&s| s == states[0]) && mips.len() as u32 == tex.desc.mips && {
+            tex.desc.dimension == Dimension::D3 || layers.len() as u32 == tex.desc.layers
+        } {
+            if states[0] != to {
+                barriers.push(transition(&tex.resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, states[0], to));
+                states.iter_mut().for_each(|s| *s = to);
+            }
+        } else {
+            let per_plane = states.len() as u32;
+            for layer in layers {
+                for mip in mips.clone() {
+                    let sub = tex.subresource(mip, layer);
+                    let from = std::mem::replace(&mut states[sub as usize], to);
+                    if from != to {
+                        for plane in 0..tex.planes {
+                            barriers.push(transition(&tex.resource, sub + plane * per_plane, from, to));
+                        }
+                    }
+                }
+            }
+        }
+        if !barriers.is_empty() {
+            // SAFETY: the barriers borrow a resource the list keeps alive.
+            unsafe { self.list.ResourceBarrier(&barriers) };
+        }
+        drop(states);
+        self.use_texture(tex);
+    }
+
+    fn use_texture(&mut self, tex: &Arc<TextureResource>) {
+        if !self.textures.last().is_some_and(|t| Arc::ptr_eq(t, tex)) {
+            self.textures.push(tex.clone());
         }
     }
 
-    /// Fills `t` with a colour (linear RGBA, as stored).
-    pub fn clear(&mut self, t: &Texture, rgba: [f32; 4]) {
-        self.transition(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        self.keep.push(t.resource.clone().into());
-        // SAFETY: the view belongs to `t`, which is in the render target state.
-        unsafe { self.list.ClearRenderTargetView(t.rtv, &rgba, None) };
+    /// Fills `v` (a colour target view) with a colour (linear RGBA, as stored).
+    pub fn clear(&mut self, v: &View, rgba: [f32; 4]) {
+        let rtv = v.target.as_ref().expect("a render target view").handle;
+        self.transition(v, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        // SAFETY: the view belongs to `v`, which is in the render target state.
+        unsafe { self.list.ClearRenderTargetView(rtv, &rgba, None) };
     }
 
-    /// The next draws go to all of `t`, which stays a render target until other commands of the list use it.
-    pub fn set_target(&mut self, t: &Texture) {
-        self.transition(t, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        self.keep.push(t.resource.clone().into());
+    /// Fills the depth view `v` with `depth` (and its stencil with `stencil`).
+    pub fn clear_depth(&mut self, v: &View, depth: f32, stencil: u8) {
+        let dsv = v.target.as_ref().expect("a depth-stencil view").handle;
+        self.transition(v, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+        let mut flags = D3D12_CLEAR_FLAG_DEPTH;
+        if v.desc().format.has_stencil() {
+            flags |= D3D12_CLEAR_FLAG_STENCIL;
+        }
+        // SAFETY: the view belongs to `v`, which is in the depth-write state.
+        unsafe { self.list.ClearDepthStencilView(dsv, flags, depth, stencil, None) };
+    }
+
+    /// The next draws go to all of `t` (one mip), which stays a render target until other commands of the list use
+    /// it.
+    pub fn set_target(&mut self, t: &View) {
+        self.set_targets(&[t], None);
+    }
+
+    /// The next draws go to `colors` and `depth` (views of one mip each, of one size), with the viewport and scissor
+    /// covering them.
+    pub fn set_targets(&mut self, colors: &[&View], depth: Option<&View>) {
+        let mut rtvs = Vec::with_capacity(colors.len());
+        for &v in colors {
+            rtvs.push(v.target.as_ref().expect("a render target view").handle);
+            self.transition(v, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        }
+        let dsv = depth.map(|v| {
+            self.transition(v, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            v.target.as_ref().expect("a depth-stencil view").handle
+        });
+        let size = colors.first().copied().or(depth).map_or((1, 1), |v| (v.width, v.height));
         let viewport = D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
-            Width: t.width as f32,
-            Height: t.height as f32,
+            Width: size.0 as f32,
+            Height: size.1 as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        // SAFETY: the view belongs to `t`, which is in the render target state.
+        // SAFETY: the views belong to targets in the right states, kept by the list.
         unsafe {
-            self.list.OMSetRenderTargets(1, Some(&t.rtv), false, None);
+            self.list.OMSetRenderTargets(
+                rtvs.len() as u32,
+                Some(rtvs.as_ptr()),
+                false,
+                dsv.as_ref().map(|d| d as *const _),
+            );
             self.list.RSSetViewports(&[viewport]);
-            self.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: t.width as i32, bottom: t.height as i32 }]);
+            self.list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 }]);
         }
     }
 
@@ -742,19 +1513,117 @@ impl CommandList {
         Ok(())
     }
 
+    /// Texture registers `t0..` of the next draws read `views` (None: nothing there). Each view moves to the
+    /// shader-read state.
+    pub fn set_textures(&mut self, views: &[Option<&View>]) -> Result<(), String> {
+        assert!(views.len() as u32 <= SRV_SLOTS, "{} textures", views.len());
+        let null = self.inner.null_srv.handle.ptr;
+        let handles: Vec<usize> =
+            views.iter().map(|v| v.map_or(null, |v| v.srv.as_ref().expect("a sampled texture").handle.ptr)).collect();
+        for v in views.iter().flatten() {
+            self.transition(v, SHADER_READ);
+        }
+        if handles == self.last_srvs {
+            return Ok(());
+        }
+        let count = if self.inner.full_tables { SRV_SLOTS } else { handles.len().max(1) as u32 };
+        let i = self.inner.clone();
+        let start = i.ring_alloc(count)?;
+        self.ring_end = i.ring.pos.lock().unwrap().0;
+        for n in 0..count {
+            let src = handles.get(n as usize).copied().unwrap_or(null);
+            // SAFETY: both handles point at descriptors that exist; the ring entry is the list's until it retires.
+            unsafe {
+                i.device.CopyDescriptorsSimple(
+                    1,
+                    i.ring.cpu(start + n),
+                    D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src },
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                )
+            };
+        }
+        // SAFETY: the table lies in the list's descriptor heap.
+        unsafe { self.list.SetGraphicsRootDescriptorTable(ROOT_SRV, i.ring.gpu(start)) };
+        self.last_srvs = handles;
+        Ok(())
+    }
+
+    /// Sampler registers `s0..` of the next draws.
+    pub fn set_samplers(&mut self, samplers: &[Sampler]) -> Result<(), String> {
+        assert!(samplers.len() as u32 <= SAMPLER_SLOTS, "{} samplers", samplers.len());
+        let ids: Vec<u32> = samplers.iter().map(|s| s.id).collect();
+        let table = self.inner.sampler_table(&ids)?;
+        // SAFETY: the table lies in the list's sampler heap.
+        unsafe { self.list.SetGraphicsRootDescriptorTable(ROOT_SAMPLER, table) };
+        Ok(())
+    }
+
+    /// Copies `data` (tightly packed rows of pixels or blocks, layer after layer of a 3D mip) into mip `mip` of layer
+    /// `layer` of `t`.
+    pub fn write_texture(&mut self, t: &Texture, mip: u32, layer: u32, data: &[u8]) -> Result<(), String> {
+        let tex = t.view.texture.clone();
+        let d = &tex.desc;
+        let sub = tex.subresource(mip, layer);
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        // SAFETY: plain query into locals.
+        unsafe {
+            let desc = tex.resource.GetDesc();
+            self.inner.device.GetCopyableFootprints(
+                &desc,
+                sub,
+                1,
+                0,
+                Some(&mut footprint),
+                None,
+                None,
+                Some(&mut total),
+            )
+        };
+        let (w, h) = d.mip_size(mip);
+        let (row, rows) = d.format.rows(w, h);
+        let slices = footprint.Footprint.Depth;
+        let need = row as usize * rows as usize * slices as usize;
+        if data.len() < need {
+            return Err(format!("D3D12: {} bytes for a texture level of {need}", data.len()));
+        }
+        let (buffer, offset, dst) = self.upload_space(total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64)?;
+        let pitch = footprint.Footprint.RowPitch as usize;
+        for y in 0..(rows * slices) as usize {
+            let src = &data[y * row as usize..][..row as usize];
+            // SAFETY: the row lies inside the space just taken (`total` covers rows x pitch of every slice).
+            unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(y * pitch), row as usize) };
+        }
+        footprint.Offset = offset;
+        self.transition_range(&tex, mip..mip + 1, layer..layer + 1, D3D12_RESOURCE_STATE_COPY_DEST);
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: borrowed(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: borrowed(&tex.resource),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        // SAFETY: both resources are kept by the list (the upload chunk, the texture).
+        unsafe { self.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None) };
+        Ok(())
+    }
+
     /// Draws `vertices` vertices (`SV_VertexID` from 0) `instances` times as a triangle list.
     pub fn draw(&mut self, vertices: u32, instances: u32) {
         // SAFETY: the target, pipeline and constants were set by the list's own methods.
         unsafe { self.list.DrawInstanced(vertices, instances, 0, 0) };
     }
 
-    /// Copies `data` into the list's upload memory at a constant buffer's alignment; the copy's GPU address. The
-    /// space is rounded up to the alignment, so a shader reading a whole 256-byte block stays inside the buffer.
-    fn upload(&mut self, data: &[u8]) -> Result<u64, String> {
-        let len = (data.len() as u64).max(1).next_multiple_of(CB_ALIGN);
-        if !self.uploads.last().is_some_and(|c| c.used + len <= c.size) {
+    /// `len` bytes of the list's upload memory at `align`: the buffer, the offset in it and the mapped address.
+    fn upload_space(&mut self, len: u64, align: u64) -> Result<(ID3D12Resource, u64, *mut u8), String> {
+        let fits = |c: &UploadChunk| c.used.next_multiple_of(align) + len <= c.size;
+        if !self.uploads.last().is_some_and(fits) {
             let size = len.max(UPLOAD_CHUNK);
-            let buffer = create_buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+            let buffer =
+                create_buffer(&self.inner.device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let mut mapped = std::ptr::null_mut();
             // SAFETY: an upload buffer stays mapped for its lifetime; the CPU never reads it (empty read range).
             unsafe {
@@ -766,11 +1635,20 @@ impl CommandList {
             self.uploads.push(UploadChunk { buffer, data: mapped.cast(), size, used: 0 });
         }
         let chunk = self.uploads.last_mut().expect("an upload chunk");
-        let offset = chunk.used;
-        // SAFETY: `offset + len` fits the mapped chunk, and the GPU reads this part only after the list is submitted.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), chunk.data.add(offset as usize), data.len()) };
+        let offset = chunk.used.next_multiple_of(align);
         chunk.used = offset + len;
+        // SAFETY: `offset + len` lies inside the mapped chunk.
+        Ok((chunk.buffer.clone(), offset, unsafe { chunk.data.add(offset as usize) }))
+    }
+
+    /// Copies `data` into the list's upload memory at a constant buffer's alignment; the copy's GPU address. The
+    /// space is rounded up to the alignment, so a shader reading a whole 256-byte block stays inside the buffer.
+    fn upload(&mut self, data: &[u8]) -> Result<u64, String> {
+        let len = (data.len() as u64).max(1).next_multiple_of(CB_ALIGN);
+        let (buffer, offset, dst) = self.upload_space(len, CB_ALIGN)?;
+        // SAFETY: the space holds `len >= data.len()` bytes; the GPU reads it only after the list is submitted.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
         // SAFETY: reading a buffer's address.
-        Ok(unsafe { chunk.buffer.GetGPUVirtualAddress() } + offset)
+        Ok(unsafe { buffer.GetGPUVirtualAddress() } + offset)
     }
 }

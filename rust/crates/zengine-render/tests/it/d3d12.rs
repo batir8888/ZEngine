@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 use zengine_render::d3d12::Device;
 use zengine_render::dxc::{Stage, compile_dxil_stage};
+use zengine_render::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc, ViewDimension};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
@@ -187,6 +188,145 @@ fn presents_to_a_window_and_resizes() {
     assert!(device.read_back(back).unwrap().chunks(4).all(|p| p == [0, 255, 0, 255]));
     device.present(&chain, device.command_list().unwrap(), true).unwrap();
     device.wait_idle().unwrap();
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+/// One pixel per case, by x: what textures, views and samplers give.
+const SAMPLE_SHADER: &str = r#"
+Texture2D mips : register(t0);
+Texture2D pair : register(t3); // t1 and t2 stay empty
+Texture2D srgb : register(t4);
+Texture2D mip1 : register(t5);
+Texture2D<float> depth : register(t7);
+SamplerState point_clamp : register(s0);
+SamplerState linear_clamp : register(s1);
+static const float2 corners[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+float4 vs(uint id : SV_VertexID) : SV_Position { return float4(corners[id], 0, 1); }
+float4 ps(float4 pos : SV_Position) : SV_Target {
+    int x = (int)pos.x;
+    float2 mid = float2(0.5, 0.5);
+    if (x < 3) return mips.SampleLevel(point_clamp, mid, x);
+    if (x == 3) return pair.SampleLevel(linear_clamp, mid, 0);
+    if (x == 4) return srgb.SampleLevel(point_clamp, mid, 0);
+    if (x == 5) return mip1.SampleLevel(point_clamp, mid, 0);
+    return float4(depth.SampleLevel(point_clamp, mid, 0), 0, 0, 1);
+}
+"#;
+
+#[test]
+fn samples_textures_through_tables() {
+    if !alone("d3d12::samples_textures_through_tables") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let vs = compile_dxil_stage(SAMPLE_SHADER, "vs", Stage::Vertex, &[]).unwrap();
+    let ps = compile_dxil_stage(SAMPLE_SHADER, "ps", Stage::Fragment, &[]).unwrap();
+    let pipeline = device.create_pipeline(&vs, &ps).unwrap();
+
+    // Three mips of 4x4, 2x2 and 1x1: red, green, blue.
+    let mut desc = TextureDesc::d2(4, 4, Format::Rgba8Unorm, Usage::SAMPLED);
+    desc.mips = 3;
+    let mips = device.create_texture(&desc).unwrap();
+    let pair = device.create_texture(&TextureDesc::d2(2, 1, Format::Rgba8Unorm, Usage::SAMPLED)).unwrap();
+    let mut desc = TextureDesc::d2(1, 1, Format::Rgba8Unorm, Usage::SAMPLED);
+    desc.other_format = true;
+    let linear = device.create_texture(&desc).unwrap();
+    let srgb = device
+        .create_view(
+            &linear,
+            &ViewDesc { dimension: ViewDimension::D2, format: Some(Format::Rgba8UnormSrgb), mips: 0..1, layers: 0..1 },
+        )
+        .unwrap();
+    let mip1 =
+        device.create_view(&mips, &ViewDesc { dimension: ViewDimension::D2, format: None, mips: 1..2, layers: 0..1 });
+    let mip1 = mip1.unwrap();
+    let depth =
+        device.create_texture(&TextureDesc::d2(2, 2, Format::Depth32Float, Usage::DEPTH | Usage::SAMPLED)).unwrap();
+    let point = device.create_sampler(&SamplerDesc::new(Filter::Nearest, Address::Clamp)).unwrap();
+    let linear_sampler = device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp)).unwrap();
+    assert_eq!(device.create_sampler(&SamplerDesc::new(Filter::Nearest, Address::Clamp)).unwrap(), point);
+
+    let target = device.create_render_texture(7, 1).unwrap();
+    let mut list = device.command_list().unwrap();
+    for (mip, rgba) in [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]].into_iter().enumerate() {
+        let n = (4 >> mip) * (4 >> mip);
+        list.write_texture(&mips, mip as u32, 0, &rgba.repeat(n)).unwrap();
+    }
+    list.write_texture(&pair, 0, 0, &[0, 0, 0, 255, 255, 255, 255, 255]).unwrap();
+    list.write_texture(&linear, 0, 0, &[128, 128, 128, 255]).unwrap();
+    list.clear_depth(&depth, 0.25, 0);
+    list.set_target(&target);
+    list.set_pipeline(&pipeline);
+    list.set_textures(&[Some(&mips), None, None, Some(&pair), Some(&srgb), Some(&mip1), None, Some(&depth)]).unwrap();
+    list.set_samplers(&[point, linear_sampler]).unwrap();
+    list.draw(3, 1);
+    device.submit(list).unwrap();
+
+    let px = device.read_back(&target).unwrap();
+    let want: [[u8; 4]; 7] = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 0, 255, 255],
+        [128, 128, 128, 255], // halfway between black and white
+        [55, 55, 55, 255],    // 128 decoded from sRGB
+        [0, 255, 0, 255],
+        [64, 0, 0, 255], // the depth clear
+    ];
+    for (x, w) in want.iter().enumerate() {
+        let p = &px[x * 4..][..4];
+        assert!(p.iter().zip(w).all(|(a, b)| a.abs_diff(*b) <= 1), "pixel {x}: {p:?}, want {w:?}");
+    }
+    let d = device.read_back(&depth).unwrap();
+    assert_eq!(f32::from_le_bytes(d[..4].try_into().unwrap()), 0.25);
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+const PICK_SHADER: &str = r#"
+Texture2D a : register(t0);
+Texture2D b : register(t1);
+SamplerState s : register(s0);
+cbuffer Pick : register(b0) { float which; };
+static const float2 corners[3] = { float2(-1, -1), float2(-1, 3), float2(3, -1) };
+float4 vs(uint id : SV_VertexID) : SV_Position { return float4(corners[id], 0, 1); }
+float4 ps() : SV_Target { return which < 0.5 ? a.SampleLevel(s, 0.5, 0) : b.SampleLevel(s, 0.5, 0); }
+"#;
+
+#[test]
+fn the_descriptor_ring_wraps_behind_the_gpu() {
+    if !alone("d3d12::the_descriptor_ring_wraps_behind_the_gpu") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let vs = compile_dxil_stage(PICK_SHADER, "vs", Stage::Vertex, &[]).unwrap();
+    let ps = compile_dxil_stage(PICK_SHADER, "ps", Stage::Fragment, &[]).unwrap();
+    let pipeline = device.create_pipeline(&vs, &ps).unwrap();
+    let red = device.create_texture(&TextureDesc::d2(1, 1, Format::Rgba8Unorm, Usage::SAMPLED)).unwrap();
+    let green = device.create_texture(&TextureDesc::d2(1, 1, Format::Rgba8Unorm, Usage::SAMPLED)).unwrap();
+    let sampler = device.create_sampler(&SamplerDesc::new(Filter::Nearest, Address::Clamp)).unwrap();
+    let target = device.create_render_texture(1, 1).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.write_texture(&red, 0, 0, &[255, 0, 0, 255]).unwrap();
+    list.write_texture(&green, 0, 0, &[0, 255, 0, 255]).unwrap();
+    device.submit(list).unwrap();
+    // 40 lists of 5000 draws, each with a table of its own (the order of the two textures alternates): 400 000
+    // descriptors go round the ring of 262 144 one and a half times.
+    for _ in 0..40 {
+        let mut list = device.command_list().unwrap();
+        list.set_target(&target);
+        list.set_pipeline(&pipeline);
+        list.set_samplers(&[sampler]).unwrap();
+        for i in 0..5000 {
+            let (a, b) = if i % 2 == 0 { (&red, &green) } else { (&green, &red) };
+            list.set_textures(&[Some(a), Some(b)]).unwrap();
+            list.set_constants(0, &bytes(&[(i % 2) as f32])).unwrap();
+            list.draw(3, 1);
+        }
+        device.submit(list).unwrap();
+    }
+    // The last draw: odd, "b" of the odd order = red.
+    assert_eq!(device.read_back(&target).unwrap(), [255, 0, 0, 255]);
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }

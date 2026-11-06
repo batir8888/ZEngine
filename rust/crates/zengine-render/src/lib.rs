@@ -22,6 +22,7 @@ pub mod program;
 pub mod raytracing;
 pub mod renderer;
 pub mod resources;
+pub mod rhi;
 pub mod shader;
 pub mod shadergraph;
 pub mod shaders;
