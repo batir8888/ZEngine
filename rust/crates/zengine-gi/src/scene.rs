@@ -82,6 +82,9 @@ pub struct BakeLight {
     pub inverse_square: bool,
     pub shadows: bool,
     pub mode: LightMode,
+    /// Lights the static geometry for bounces (Mixed and Baked lights unless they reach less than the probe grids
+    /// resolve: [`BakeScene::keep_small_lights_direct`]).
+    pub bounces: bool,
 }
 
 pub struct BakeScene {
@@ -195,12 +198,29 @@ impl BakeScene {
                 inverse_square: scene.settings.light_falloff == 1,
                 shadows: l.shadows,
                 mode: light_mode(l),
+                bounces: light_mode(l) != LightMode::Realtime,
             });
         }
         let st = &scene.settings;
         let i = st.ambient_intensity;
         let ambient = [to_linear(st.ambient.r * i), to_linear(st.ambient.g * i), to_linear(st.ambient.b * i)];
         BakeScene { bvh: Bvh::new(tris), normals, surface_of, surfaces, lights, ambient }
+    }
+
+    /// Point and spot lights whose range is shorter than `spacing` light no surfaces for bounces (their direct light
+    /// stays as it is): a lamp that lights only the sign it stands at, made very bright for that, would otherwise
+    /// flood the rooms around with the light the sign reflects, in specks a probe spacing wide, as the few rays that
+    /// hit the sign bring it to their probes. Light that reaches that little cannot be told apart by the grids anyway.
+    /// The lights left out, by index.
+    pub fn keep_small_lights_direct(&mut self, spacing: f32) -> Vec<usize> {
+        let mut out = Vec::new();
+        for (i, l) in self.lights.iter_mut().enumerate() {
+            if l.bounces && (l.kind == 1 || l.kind == 2) && l.range < spacing {
+                l.bounces = false;
+                out.push(i);
+            }
+        }
+        out
     }
 
     /// Everything the baker can hit.

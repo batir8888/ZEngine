@@ -154,15 +154,11 @@ impl BakeScene {
     }
 
     /// Direct light at a surface point from the lights whose direct light is baked (`baked_only`) or that light
-    /// static geometry for bounces (Mixed and Baked); sized lights with `samples` shadow rays.
+    /// static geometry for bounces (Mixed and Baked, [`BakeLight::bounces`]); sized lights with `samples` shadow rays.
     pub fn direct(&self, p: Vec3, n: Vec3, baked_only: bool, samples: u32, rng: &mut Rng) -> Rgb {
         let mut sum = [0.0; 3];
         for l in &self.lights {
-            let take = match l.mode {
-                LightMode::Realtime => false,
-                LightMode::Mixed => !baked_only,
-                LightMode::Baked => true,
-            };
+            let take = if baked_only { l.mode == LightMode::Baked } else { l.bounces };
             if take {
                 let c = self.light_at(l, p, n, samples, rng);
                 for k in 0..3 {
@@ -175,7 +171,12 @@ impl BakeScene {
 
     /// Light arriving at `origin` from `dir`: what the surface there emits and reflects (its direct light and
     /// `bounces` further bounces), or the ambient light. None when the ray hit the back of a surface.
-    pub fn radiance(&self, origin: Vec3, dir: Vec3, bounces: u32, rng: &mut Rng) -> Option<Rgb> {
+    ///
+    /// The reflected light is scaled down to `max_reflected` in its brightest channel (the hue stays): a small
+    /// surface lit very brightly (a wall a hand's breadth from a lamp) is hit by a few rays of a probe only, and
+    /// those few make it a bright blotch about a probe spacing wide. What the surface emits and the ambient light
+    /// are not limited.
+    pub fn radiance(&self, origin: Vec3, dir: Vec3, bounces: u32, max_reflected: f32, rng: &mut Rng) -> Option<Rgb> {
         let Some(h) = self.hit(origin, dir) else { return Some(self.sky(dir)) };
         if h.back {
             return None;
@@ -187,14 +188,17 @@ impl BakeScene {
             let direct = self.direct(p, h.normal, false, 1, rng);
             let indirect = if bounces > 0 {
                 let d = cosine(h.normal, rng.float(), rng.float());
-                self.radiance(p, d, bounces - 1, rng).unwrap_or([0.0; 3])
+                self.radiance(p, d, bounces - 1, f32::INFINITY, rng).unwrap_or([0.0; 3])
             } else {
                 // The bounces left out: the unshadowed ambient light as a surface facing `normal` gets it.
                 let k = 0.8 + 0.2 * h.normal.y;
                 self.ambient.map(|c| c * k)
             };
+            let reflected: Rgb = std::array::from_fn(|k| s.albedo[k] * (direct[k] + indirect[k]));
+            let brightest = reflected[0].max(reflected[1]).max(reflected[2]);
+            let scale = if brightest > max_reflected { max_reflected / brightest } else { 1.0 };
             for k in 0..3 {
-                out[k] += s.albedo[k] * (direct[k] + indirect[k]);
+                out[k] += reflected[k] * scale;
             }
         }
         Some(out)

@@ -1596,6 +1596,17 @@ impl EditorApp {
             |a| a.lighting_window.settings.bounces as f64,
             |a, v| a.lighting_window.settings.bounces = v.clamp(0.0, 8.0) as u32,
         );
+        // Bright specks a few rays hit (the ceiling right above a lamp) stay out of the probes, and their light with
+        // them; 0 (the default) keeps all of it.
+        f.number(
+            "Max bounced light",
+            false,
+            |a| {
+                let m = a.lighting_window.settings.max_bounced;
+                if m.is_finite() { m as f64 } else { 0.0 }
+            },
+            |a, v| a.lighting_window.settings.max_bounced = if v > 0.0 { v as f32 } else { f32::INFINITY },
+        );
         f.number(
             "Lightmap texels per unit",
             false,

@@ -27,6 +27,11 @@ pub struct BakeSettings {
     /// Lightmap texels along a world unit, and the largest atlas side.
     pub texels_per_unit: f32,
     pub max_lightmap_size: u32,
+    /// Most light a ray brings back from the surface it hits first, in its brightest channel (what the surface
+    /// emits and the ambient light aside): bright specks a few rays hit (the ceiling right above a lamp) stay out of
+    /// the probes, and so does their light. Infinity (the default) keeps all of it: a lamp a few centimetres under a
+    /// ceiling puts half its light into a spot a hand wide, and that is most of the bounced light of its room.
+    pub max_bounced: f32,
 }
 
 impl Default for BakeSettings {
@@ -38,6 +43,7 @@ impl Default for BakeSettings {
             passes: 4,
             texels_per_unit: 8.0,
             max_lightmap_size: 1024,
+            max_bounced: f32::INFINITY,
         }
     }
 }
@@ -49,6 +55,26 @@ pub struct VolumeSpec {
     pub object: zengine_core::ObjectId,
     pub bounds: Aabb,
     pub spacing: f32,
+}
+
+impl VolumeSpec {
+    /// The probe volumes of `scene` to bake (enabled, on active objects).
+    pub fn of_scene(scene: &zengine_scene::Scene) -> Vec<VolumeSpec> {
+        use zengine_scene::components::ProbeVolume;
+        let mut out = Vec::new();
+        for &cid in scene.view::<ProbeVolume>().iter() {
+            let Some(go) = scene.component_owner(cid) else { continue };
+            let Some(e) = scene.component(cid) else { continue };
+            let Some(v) = e.data.downcast_ref::<ProbeVolume>() else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            let c = scene.position(go) + v.center;
+            let half = Vec3::new(v.size.x.abs(), v.size.y.abs(), v.size.z.abs()) * 0.5;
+            out.push(VolumeSpec { object: go, bounds: Aabb { min: c - half, max: c + half }, spacing: v.spacing });
+        }
+        out
+    }
 }
 
 /// Probes along an axis of `extent` with at most `spacing` between them (2..=64).
@@ -88,6 +114,8 @@ pub struct TracePass<'a> {
     pub rays: u32,
     /// Bounces after the first hit.
     pub bounces: u32,
+    /// [`BakeSettings::max_bounced`].
+    pub max_bounced: f32,
     /// Told apart from other batches of the same pass for the random numbers (the grid's index).
     pub batch: u32,
     /// Stop as soon as it is set.
@@ -160,13 +188,13 @@ impl BakeJob {
 
     /// [`BakeJob::start`], tracing with what `tracer` makes (None: on the CPU).
     pub fn start_on(
-        scene: BakeScene,
+        mut scene: BakeScene,
         volumes: &[VolumeSpec],
         lightmapped: &[LightmapTarget],
         settings: BakeSettings,
         tracer: Option<TracerFactory>,
     ) -> BakeJob {
-        let grids = volumes
+        let grids: Vec<GridSums> = volumes
             .iter()
             .map(|v| {
                 let d = v.bounds.max - v.bounds.min;
@@ -178,6 +206,24 @@ impl BakeJob {
                 }
             })
             .collect();
+        // The finest spacing of the grids as they come out (at most 64 probes along an axis).
+        let spacing = grids
+            .iter()
+            .flat_map(|g| {
+                let d = g.grid.bounds.max - g.grid.bounds.min;
+                let c = g.grid.counts;
+                [d.x / (c[0] - 1) as f32, d.y / (c[1] - 1) as f32, d.z / (c[2] - 1) as f32]
+            })
+            .fold(f32::INFINITY, f32::min);
+        if spacing.is_finite() {
+            let small = scene.keep_small_lights_direct(spacing);
+            if !small.is_empty() {
+                zengine_core::log_info!(
+                    "{} light(s) reach less than the probe spacing ({spacing:.2}): their light is not bounced",
+                    small.len()
+                );
+            }
+        }
         let lightmaps = (!lightmapped.is_empty()).then(|| {
             let layout = layout(lightmapped, settings.texels_per_unit, settings.max_lightmap_size);
             let texels = vec![TexelSum::default(); layout.texels.len()];
@@ -402,7 +448,9 @@ fn trace_grid(shared: &Shared, g: &mut GridSums, grid_index: usize, pass: u32, p
     let on_gpu = on_tracer(shared, |t| {
         let advance = |n: usize| progress.add(shared, n);
         let bounces = shared.settings.bounces;
-        let p = TracePass { pass, rays, bounces, batch: grid_index as u32, cancel: &shared.cancel, advance: &advance };
+        let max_bounced = shared.settings.max_bounced;
+        let batch = grid_index as u32;
+        let p = TracePass { pass, rays, bounces, max_bounced, batch, cancel: &shared.cancel, advance: &advance };
         t.trace_probes(&positions, &p, &mut sums)
     });
     if let Some(done) = on_gpu {
@@ -434,7 +482,9 @@ fn trace_texels(shared: &Shared, l: &mut LightmapSums, pass: u32, progress: &Pro
     let on_gpu = on_tracer(shared, |t| {
         let advance = |n: usize| progress.add(shared, n);
         let bounces = shared.settings.bounces.saturating_sub(1);
-        let p = TracePass { pass, rays, bounces, batch: u32::MAX, cancel: &shared.cancel, advance: &advance };
+        let max_bounced = shared.settings.max_bounced;
+        let p =
+            TracePass { pass, rays, bounces, max_bounced, batch: u32::MAX, cancel: &shared.cancel, advance: &advance };
         t.trace_texels(&l.layout.texels, &p, &mut sums)
     });
     if let Some(done) = on_gpu {
@@ -457,7 +507,8 @@ fn trace_texels(shared: &Shared, l: &mut LightmapSums, pass: u32, progress: &Pro
         for _ in 0..rays {
             let d = cosine(t.normal, rng.float(), rng.float());
             s.rays += 1;
-            match scene.radiance(origin, d, shared.settings.bounces.saturating_sub(1), &mut rng) {
+            let bounces = shared.settings.bounces.saturating_sub(1);
+            match scene.radiance(origin, d, bounces, shared.settings.max_bounced, &mut rng) {
                 Some(c) => {
                     for (k, v) in c.iter().enumerate() {
                         s.sum[k] += *v as f64;
@@ -534,7 +585,7 @@ fn trace_probe(scene: &BakeScene, pos: Vec3, p: &mut ProbeSum, pass: u32, rays: 
         let (cu, cv) = (r % side, (r / side) % side);
         let dir = sphere((cu as f32 + rng.float()) / side as f32, (cv as f32 + rng.float()) / side as f32);
         p.rays += 1;
-        match scene.radiance(pos, dir, s.bounces, &mut rng) {
+        match scene.radiance(pos, dir, s.bounces, s.max_bounced, &mut rng) {
             Some(l) => {
                 for (ch, &v) in l.iter().enumerate() {
                     let v = v as f64;

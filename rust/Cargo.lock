@@ -4370,6 +4370,7 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-engine",
+ "zengine-gi",
  "zengine-math",
  "zengine-project",
  "zengine-remote",
