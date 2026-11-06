@@ -10,7 +10,7 @@ use zengine_assets::Texture;
 use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
 use zengine_render::program::input_semantics;
-use zengine_render::renderer::BUILTIN_STAGES;
+use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
 use zengine_render::rhi::{
     Address, BlendComponent, BlendFactor, BlendOp, BlendState, BufferRange, BufferUsage, ColorTarget, Compare, Cull,
     DepthState, Filter, Format, PipelineDesc, SamplerDesc, StencilOp, StencilState, TextureDesc, Topology, Usage,
@@ -1088,6 +1088,113 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
         let (got, want) = (px(27 + i as u32 * 4, 30), ui_swatch(i));
         assert!((0..3).all(|c| got[c].abs_diff(want[c]) <= 2), "swatch {i}: {got:?} vs {want:?}");
     }
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+/// Little-endian bytes of `f32`s laid out as `u32`s.
+fn f32s(v: &[f32]) -> Vec<u8> {
+    bytes(v)
+}
+
+/// An instance of `instance_cull.hlsl` (cb.rs: InstanceData): identity rotation at `x`.
+fn instance_at(x: f32) -> Vec<f32> {
+    let mut v = vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, 0.0, 0.0, 1.0];
+    v.extend([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+    v
+}
+
+/// The culling kernels of the renderer (`culling_kernels`) as DXIL on the engine's D3D12 backend: each fits the root
+/// signature and makes a compute PSO, the frustum culling of a batch keeps the instances inside, and the depth pyramid
+/// keeps the farthest depth level by level.
+#[test]
+fn culling_kernels_run_on_d3d12() {
+    if !alone("d3d12::culling_kernels_run_on_d3d12") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let mut failures = Vec::new();
+    let mut globals = Vec::new();
+    let mut pipelines = std::collections::HashMap::new();
+    for (source, entry) in culling_kernels() {
+        match dxc::compile_dxil_stage_listed(&source, entry, Stage::Compute, &[]) {
+            Ok((dxil, listing)) => {
+                failures.extend(binding_problems(entry, &listing, &mut globals));
+                match device.create_compute_pipeline(&dxil) {
+                    Ok(p) => {
+                        pipelines.insert(entry, p);
+                    }
+                    Err(e) => failures.push(format!("{entry}: {e}")),
+                }
+            }
+            Err(e) => failures.push(format!("{entry}: {e}")),
+        }
+    }
+    assert!(failures.is_empty() && globals.is_empty(), "{failures:#?} {globals:?}");
+
+    // Frustum culling: the planes keep -15 < x < 15 (the other four keep everything); spheres of radius 1.
+    let xs = [-10.0, 0.0, 10.0, 100.0, -14.5, -16.5];
+    let mut params = f32s(&[1.0, 0.0, 0.0, 15.0, -1.0, 0.0, 0.0, 15.0]);
+    params.extend(f32s(&[0.0, 0.0, 0.0, 1.0].repeat(4)));
+    params.extend(f32s(&[0.0, 0.0, 0.0, 1.0]));
+    params.extend(u32s(&[xs.len() as u32, 0, 0, 0]));
+    let instances: Vec<f32> = xs.iter().flat_map(|&x| instance_at(x)).collect();
+    let input = device.create_buffer(instances.len() as u64 * 4, BufferUsage::READ).unwrap();
+    let visible = device.create_buffer(instances.len() as u64 * 4, BufferUsage::STORAGE).unwrap();
+    let args = device.create_buffer(20, BufferUsage::STORAGE | BufferUsage::INDIRECT).unwrap();
+    let visible_back = device.create_buffer(instances.len() as u64 * 4, BufferUsage::MAP_READ).unwrap();
+    let args_back = device.create_buffer(20, BufferUsage::MAP_READ).unwrap();
+
+    // The depth pyramid of a 4 x 4 depth image: 2 x 2, then 1 x 1.
+    let depth: Vec<f32> = (0..16).map(|i| [0.1, 0.5, 0.3, 0.2][i % 4] * if i == 13 { 1.5 } else { 1.0 }).collect();
+    let usage = Usage::SAMPLED;
+    let depth_image = device.create_texture(&TextureDesc::d2(4, 4, Format::R32Float, usage)).unwrap();
+    let mut desc = TextureDesc::d2(2, 2, Format::R32Float, Usage::SAMPLED | Usage::STORAGE);
+    desc.mips = 2;
+    let pyramid = device.create_texture(&desc).unwrap();
+    let level = |mip| {
+        let dims = ViewDesc { dimension: ViewDimension::D2, format: None, mips: mip..mip + 1, layers: 0..1 };
+        device.create_view(&pyramid, &dims).unwrap()
+    };
+    let (level0, level1) = (level(0), level(1));
+
+    let mut list = device.command_list().unwrap();
+    list.write_buffer(&input, 0, &f32s(&instances)).unwrap();
+    list.write_buffer(&args, 0, &u32s(&[36, 0, 0, 0, 0])).unwrap();
+    list.write_texture(&depth_image, 0, 0, &f32s(&depth)).unwrap();
+    list.set_pipeline(&pipelines["CSInstanceCull"]);
+    list.set_constants(0, &params).unwrap();
+    list.set_resources(&[Bind::Buffer(&input, BufferRange { offset: 0, size: input.size, stride: 112 })]).unwrap();
+    list.set_storage(&[
+        Bind::Buffer(&visible, BufferRange { offset: 0, size: visible.size, stride: 112 }),
+        Bind::Buffer(&args, BufferRange { offset: 0, size: 20, stride: 0 }),
+    ])
+    .unwrap();
+    list.dispatch(1, 1, 1);
+    list.copy_buffer(&visible, 0, &visible_back, 0, visible.size);
+    list.copy_buffer(&args, 0, &args_back, 0, 20);
+
+    list.set_pipeline(&pipelines["CSHiZFromDepth"]);
+    list.set_textures(&[Some(&depth_image)]).unwrap();
+    list.set_storage(&[Bind::Texture(&level0)]).unwrap();
+    list.dispatch(1, 1, 1);
+    list.set_pipeline(&pipelines["CSHiZDownsample"]);
+    list.set_textures(&[None, Some(&level0)]).unwrap();
+    list.set_storage(&[Bind::Texture(&level1)]).unwrap();
+    list.dispatch(1, 1, 1);
+    device.submit(list).unwrap();
+
+    let words = |b: Vec<u8>| -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let floats = |b: Vec<u8>| -> Vec<f32> { b.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+    assert_eq!(words(device.read_buffer(&args_back).unwrap()), [36, 4, 0, 0, 0]);
+    let out = floats(device.read_buffer(&visible_back).unwrap());
+    let mut kept: Vec<f32> = out.chunks(28).take(4).map(|inst| inst[12]).collect();
+    kept.sort_by(f32::total_cmp);
+    assert_eq!(kept, [-14.5, -10.0, 0.0, 10.0]);
+
+    // Level 0: the farthest of each 2 x 2 block; texel (0, 1) holds the 1.5 times deeper pixel 13 (x 1, y 3).
+    assert_eq!(floats(device.read_back(&level0).unwrap()), [0.5, 0.3, 0.75, 0.3]);
+    assert_eq!(floats(device.read_back(&level1).unwrap()), [0.75]);
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }

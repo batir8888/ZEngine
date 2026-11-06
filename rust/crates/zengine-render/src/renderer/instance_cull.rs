@@ -5,14 +5,10 @@
 //! web builds have no compute shaders. The main pass of a camera with occlusion culling goes through
 //! [`super::occlusion`] instead, with these buffers.
 
-use std::borrow::Cow;
-
 use bytemuck::Pod;
 use zengine_math::{Frustum, Mat4};
 
 use super::*;
-
-const SOURCE: &str = include_str!("../../shaders/instance_cull.wgsl");
 
 /// Batches below this many instances are drawn as chunks: a pass over them would cost more than it saves.
 const MIN_INSTANCES: u32 = 4096;
@@ -74,16 +70,12 @@ fn create_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindG
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let module = naga::front::wgsl::parse_str(SOURCE).expect("instance_cull.wgsl");
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("instance cull"),
-        source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-    });
+    let shader = culling_kernel(device, "CSInstanceCull");
     let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("instance cull"),
         layout: Some(&pipeline_layout),
         module: &shader,
-        entry_point: Some("main"),
+        entry_point: Some("CSInstanceCull"),
         compilation_options: Default::default(),
         cache: None,
     });

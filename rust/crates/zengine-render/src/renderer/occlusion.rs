@@ -24,18 +24,12 @@
 //! needs every draw, and shadow maps have a view of their own, so they all do without it, and so do frames with few
 //! triangles ([`MIN_TRIANGLES`]).
 
-use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use bytemuck::Pod;
 use zengine_math::{Frustum, Mat4};
 
 use super::*;
-
-const TEST: &str = include_str!("../../shaders/occlusion_test.wgsl");
-const ITEMS: &str = include_str!("../../shaders/occlusion_items.wgsl");
-const INSTANCES: &str = include_str!("../../shaders/occlusion_instances.wgsl");
-const HI_Z: &str = include_str!("../../shaders/hi_z.wgsl");
 
 const WORKGROUP: u32 = 64;
 const HI_Z_WORKGROUP: u32 = 8;
@@ -49,7 +43,7 @@ const MIN_TRIANGLES: u64 = 1_000_000;
 /// Cameras of a target with state of their own.
 const VIEWS_PER_TARGET: usize = 8;
 
-/// An object, or one instance of an instanced draw (occlusion_items.wgsl: Item).
+/// An object, or one instance of an instanced draw (occlusion_items.hlsl: Item).
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 struct CullItem {
@@ -216,18 +210,10 @@ fn storage(read_only: bool) -> wgpu::BufferBindingType {
 }
 
 fn create_pipelines(device: &wgpu::Device) -> Pipelines {
-    let module = |label, source: &str| {
-        let parsed =
-            naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{label}: {}", e.emit_to_string(source)));
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Naga(Cow::Owned(parsed)),
-        })
-    };
     let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
     };
-    let pipeline = |label, group: &wgpu::BindGroupLayout, shader: &wgpu::ShaderModule, entry| {
+    let pipeline = |label, group: &wgpu::BindGroupLayout, entry| {
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
             bind_group_layouts: &[Some(group)],
@@ -236,7 +222,7 @@ fn create_pipelines(device: &wgpu::Device) -> Pipelines {
         device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
             label: Some(label),
             layout: Some(&pipeline_layout),
-            module: shader,
+            module: &culling_kernel(device, entry),
             entry_point: Some(entry),
             compilation_options: Default::default(),
             cache: None,
@@ -246,16 +232,17 @@ fn create_pipelines(device: &wgpu::Device) -> Pipelines {
         binding: 2,
         visibility: wgpu::ShaderStages::COMPUTE,
         ty: wgpu::BindingType::StorageTexture {
-            access: wgpu::StorageTextureAccess::WriteOnly,
+            // HLSL's RWTexture2D: read-write in SPIR-V even when only written.
+            access: wgpu::StorageTextureAccess::ReadWrite,
             format: wgpu::TextureFormat::R32Float,
             view_dimension: wgpu::TextureViewDimension::D2,
         },
         count: None,
     };
     let unfilterable = wgpu::TextureSampleType::Float { filterable: false };
-    let from_depth_layout = layout("hi-z from depth", &[texture_entry(0, wgpu::TextureSampleType::Depth), level]);
+    // The depth buffer read with Load, as post-processing reads it.
+    let from_depth_layout = layout("hi-z from depth", &[texture_entry(0, unfilterable), level]);
     let downsample_layout = layout("hi-z downsample", &[texture_entry(1, unfilterable), level]);
-    let hi_z = module("hi-z", HI_Z);
     let items_layout = layout(
         "occlusion items",
         &[
@@ -268,7 +255,6 @@ fn create_pipelines(device: &wgpu::Device) -> Pipelines {
             texture_entry(6, unfilterable),
         ],
     );
-    let items = module("occlusion items", &format!("{TEST}\n{ITEMS}"));
     let batch_layout = layout(
         "occlusion instances",
         &[
@@ -280,14 +266,13 @@ fn create_pipelines(device: &wgpu::Device) -> Pipelines {
             texture_entry(5, unfilterable),
         ],
     );
-    let instances = module("occlusion instances", &format!("{TEST}\n{INSTANCES}"));
     Pipelines {
-        from_depth: pipeline("hi-z from depth", &from_depth_layout, &hi_z, "from_depth"),
-        downsample: pipeline("hi-z downsample", &downsample_layout, &hi_z, "downsample"),
-        items_early: pipeline("occlusion items", &items_layout, &items, "early"),
-        items_late: pipeline("occlusion items", &items_layout, &items, "late"),
-        batch_early: pipeline("occlusion instances", &batch_layout, &instances, "early"),
-        batch_late: pipeline("occlusion instances", &batch_layout, &instances, "late"),
+        from_depth: pipeline("hi-z from depth", &from_depth_layout, "CSHiZFromDepth"),
+        downsample: pipeline("hi-z downsample", &downsample_layout, "CSHiZDownsample"),
+        items_early: pipeline("occlusion items", &items_layout, "CSOcclusionItemsEarly"),
+        items_late: pipeline("occlusion items", &items_layout, "CSOcclusionItemsLate"),
+        batch_early: pipeline("occlusion instances", &batch_layout, "CSOcclusionBatchEarly"),
+        batch_late: pipeline("occlusion instances", &batch_layout, "CSOcclusionBatchLate"),
         from_depth_layout,
         downsample_layout,
         items_layout,
