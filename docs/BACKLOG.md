@@ -191,30 +191,16 @@
 
 ## Освещение
 
-### L-1. Лайтмапы для пользовательских шейдеров
+### L-1. Альбедо пользовательских шейдеров в запекании
 
-Статус: открыто (2026-11-06, от сессии про запекание света). Блокирует перевод SnowLevel (NNS) с зондов на лайтмапы.
+Статус: открыто (2026-11-06). Лайтмапы пользовательские шейдеры получают с макросами `ZENGINE_LIGHTMAP_*`
+(`docs/SCRIPTING.md`, раздел «Шейдеры»); осталось запекание.
 
-- Запечённую лайтмапу видят только объекты со встроенным шейдером: в `rust/crates/zengine-render/src/renderer.rs`
-  она подключается при `it.shader.is_none()` (а также `n == 1`, без чанков и скина, `DrawMode::Shaded`).
-- Шейдеры с `#include "ZEngine.hlsl"` (ZEnginePBR) берут ambient только из `ZEngineAmbientAt`
-  (`rust/crates/zengine-render/shaders/zengine.hlsl`): сетки ProbeVolume или ambient сцены. В `ZEngineAttributes`
-  нет UV лайтмапы (`TEXCOORD3`); `lightmapTex` (`t24`) и выбор по `lodFade.w` есть только в `builtin.hlsl`.
-- При этом `zengine lighting bake` и `lightmap_targets` (`rust/crates/zengine-gi/src/lightmap.rs`) строят лайтмапы и
-  таким объектам, если у них Contribute GI и `scaleInLightmap > 0`: место в атласе тратится впустую.
-- В SnowLevel около 130 стен, полов и снег двора нарисованы `Assets/Shaders/SnowBlend.shader`. Без ProbeVolume они
-  теряют весь отражённый свет (ambient сцены 0, в тени черно).
-
-Что делать:
-
-1. Вариант программы пользовательского шейдера с вершинным потоком UV лайтмапы (по образцу `VSMeshLM` и
-   `VertexKind::MeshLightmapped`).
-2. Макросы в `ZEngine.hlsl` в духе Unity: объявить UV лайтмапы и передать их в V2F; `ZEnginePBR` /
-   `ZEngineAmbientAt` берут ambient из `lightmapTex` при `lodFade.w = 1`.
-3. Снять условие `it.shader.is_none()`, добавить тест в `zengine-render`.
-4. Побочное: `Surface::of` (`rust/crates/zengine-gi/src/scene.rs`) берёт альбедо из `mat.color` и `albedo_map`,
-   которых у материалов пользовательских шейдеров обычно нет. Альбедо в запекании выходит ~0,98 (белая стена) и
-   пересвечивает отражённый свет. Брать `_BaseColor` / `_BaseMap` из свойств шейдера.
+- `Surface::of` (`rust/crates/zengine-gi/src/scene.rs`) берёт альбедо из `mat.color` и `albedo_map`, которых у
+  материалов пользовательских шейдеров обычно нет. Альбедо в запекании выходит ~0,98 (белая стена) и пересвечивает
+  отражённый свет. Брать `_BaseColor` / `_BaseMap` из свойств шейдера.
+- `lightmap_targets` (`rust/crates/zengine-gi/src/lightmap.rs`) строит лайтмапы и объектам, чьи шейдеры не читают их
+  (нет `ZENGINE_TRANSFER_LIGHTMAP`, `custom::takes_lightmap`): место в атласе тратится впустую.
 
 ### Не подтверждено
 

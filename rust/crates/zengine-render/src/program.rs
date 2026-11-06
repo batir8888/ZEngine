@@ -165,7 +165,7 @@ pub fn input_semantics(words: &[u32]) -> Vec<(String, u32)> {
 pub fn mesh_input_locations(semantics: &[(String, u32)]) -> Result<[u8; 3], String> {
     let mut loc = [255u8; 3];
     for (sem, l) in semantics {
-        if sem.starts_with(INSTANCE_SEMANTIC) {
+        if sem.starts_with(INSTANCE_SEMANTIC) || sem.starts_with(LIGHTMAP_SEMANTIC) {
             continue;
         }
         let slot = match sem.as_str() {
@@ -181,6 +181,13 @@ pub fn mesh_input_locations(semantics: &[(String, u32)]) -> Result<[u8; 3], Stri
 
 /// Semantic of ZENGINE_INSTANCE_INPUT, followed by the number of the row.
 const INSTANCE_SEMANTIC: &str = "ZENGINE_INSTANCE";
+/// Semantic of ZENGINE_LIGHTMAP_INPUT (the lightmap UVs).
+const LIGHTMAP_SEMANTIC: &str = "ZENGINE_LIGHTMAP_UV";
+
+/// Location of ZENGINE_LIGHTMAP_INPUT (None: the vertex entry does not read it).
+pub fn lightmap_input_location(semantics: &[(String, u32)]) -> Option<u8> {
+    semantics.iter().find(|(sem, _)| sem.starts_with(LIGHTMAP_SEMANTIC)).map(|(_, l)| *l as u8)
+}
 
 /// Locations of the rows of ZENGINE_INSTANCE_INPUT (255: a row the shader does not use, which the compiler removed;
 /// None: no row at all, the vertex entry does not read them).
@@ -564,6 +571,8 @@ pub enum VertexKind {
     Skinned,
     /// Mesh vertices plus a second stream of lightmap UVs (location 3).
     MeshLightmapped,
+    /// [`VertexKind::MeshMapped`] plus the second stream of lightmap UVs, read at the given location.
+    MeshMappedLightmapped([u8; 3], u8),
     /// Position, colour.
     Line,
     /// Position, uv, colour (sprites, particles).
@@ -620,6 +629,9 @@ impl VertexKind {
             ],
             VertexKind::Skinned => vec![vertex(32, &MESH_ATTRS), vertex(20, &SKIN_ATTRS)],
             VertexKind::MeshLightmapped => vec![vertex(32, &MESH_ATTRS), vertex(8, &UV2_ATTRS)],
+            VertexKind::MeshMappedLightmapped(loc, uv2) => {
+                vec![vertex(32, mapped_attributes(loc)), vertex(8, lightmap_uv_attributes(uv2))]
+            }
             VertexKind::Line => vec![vertex(28, &LINE_ATTRS)],
             VertexKind::Particle => vec![vertex(36, &PARTICLE_ATTRS)],
             VertexKind::ParticleInstance => vec![wgpu::VertexBufferLayout {
@@ -651,6 +663,16 @@ fn mapped_instance_attributes(loc: [u8; 7]) -> &'static [wgpu::VertexAttribute] 
             .collect();
         Box::leak(attrs.into_boxed_slice())
     })
+}
+
+/// The lightmap UV attribute at location `loc` (one per location, kept for the life of the process).
+fn lightmap_uv_attributes(loc: u8) -> &'static [wgpu::VertexAttribute] {
+    static ALL: std::sync::LazyLock<Vec<[wgpu::VertexAttribute; 1]>> = std::sync::LazyLock::new(|| {
+        (0..=255u32)
+            .map(|l| [wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: l }])
+            .collect()
+    });
+    &ALL[loc as usize]
 }
 
 /// Mesh attributes at the given locations (kept for the life of the process: one per distinct mapping).

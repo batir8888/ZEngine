@@ -448,8 +448,8 @@ Lightmapper в том же окне выбирает, где трассиров�
 требует повторного запекания: так через тонкую стену меньше протекает свет зондов с другой её стороны. Значение 0
 даёт более точное положение света, но возвращает протечки.
 
-Lightmap получают встроенный материал; объекты с пользовательскими шейдерами берут свет из зондов. Режим источника
-задаёт `Light.lightmapBakeType`:
+Lightmap получают встроенный материал и пользовательские шейдеры с макросами lightmap (раздел «Шейдеры»); остальные
+пользовательские шейдеры берут свет из зондов. Режим источника задаёт `Light.lightmapBakeType`:
 
 * Realtime — только в реальном времени, в запекание не входит;
 * Mixed — прямой свет в реальном времени, отражённый запекается;
@@ -573,7 +573,32 @@ ENDHLSL
 * цвет на выходе — результат `ZEnginePBR`, к которому можно прибавить свечение и применить `ZEngineApplyFog`, но не
   умножать его: эффект вычитает из цвета тот непрямой свет, который посчитал `ZEnginePBR`.
 
-Lightmap-ов пользовательские шейдеры не получают: окружающий свет им дают зонды (`ZEngineAmbientAt`).
+**Lightmap.** Статический объект с запечённым lightmap рисуется вариантом `ZENGINE_LIGHTMAP` тех проходов, в чьём
+коде есть `ZENGINE_TRANSFER_LIGHTMAP`: тогда `ZEngineAmbientAt` (а с ним `ZEnginePBR`) берёт окружающий свет из
+lightmap, а не из зондов. Нужны четыре строки: вход с UV lightmap (`ZEngineAttributes` уже содержит его, в своей
+структуре вершины добавьте `ZENGINE_LIGHTMAP_INPUT`), поле в `V2F` со свободным номером `TEXCOORDn`, перенос UV в
+вершинной функции и настройка в начале фрагментной:
+
+```hlsl
+struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; ZENGINE_LIGHTMAP_COORDS(2) };
+V2F vert(ZEngineAttributes v) {
+    V2F o;
+    o.wpos = ZEngineObjectToWorld(v.positionOS);
+    o.pos = ZEngineWorldToClip(o.wpos);
+    o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+    ZENGINE_TRANSFER_LIGHTMAP(v, o);
+    return o;
+}
+float4 frag(V2F i) : SV_Target {
+    ZENGINE_SETUP_LIGHTMAP(i);
+    return float4(ZEnginePBR(albedo, metallic, roughness, ao, 0.25, normalize(i.nrm), i.wpos), 1);
+}
+```
+
+`ZENGINE_TRANSFER_LIGHTMAP` должен стоять в самом файле шейдера (в программе прохода или в `HLSLINCLUDE`), а не во
+включаемом `.hlsl`: по нему движок решает, собирать ли вариант с lightmap. Без lightmap (динамический объект, другой
+режим отображения) и в других вариантах макросы пустые. Проходы без этих строк берут свет из зондов, хотя lightmap
+объекту запекается.
 
 **Проходы.** Форма ShaderLab задаёт несколько проходов, у каждого свои состояния и программа; состояния вне
 проходов действуют на все, код из `HLSLINCLUDE` ставится перед программой каждого прохода:
