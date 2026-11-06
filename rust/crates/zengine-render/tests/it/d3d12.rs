@@ -5,9 +5,13 @@
 //! removes a device created before.
 
 use std::time::{Duration, Instant};
-use zengine_render::d3d12::Device;
+use zengine_render::d3d12::{Bind, Device};
 use zengine_render::dxc::{Stage, compile_dxil_stage};
-use zengine_render::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc, ViewDimension};
+use zengine_render::rhi::{
+    Address, BlendComponent, BlendFactor, BlendOp, BlendState, BufferRange, BufferUsage, ColorTarget, Compare, Cull,
+    DepthState, Filter, Format, PipelineDesc, SamplerDesc, StencilOp, StencilState, TextureDesc, Topology, Usage,
+    VertexAttribute, VertexBufferLayout, VertexFormat, ViewDesc, ViewDimension,
+};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
@@ -327,6 +331,304 @@ fn the_descriptor_ring_wraps_behind_the_gpu() {
     }
     // The last draw: odd, "b" of the odd order = red.
     assert_eq!(device.read_back(&target).unwrap(), [255, 0, 0, 255]);
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+/// Vertices with a colour, shifted per instance; `shift` has no semantic of its own (TEXCOORD2).
+const VERTEX_SHADER: &str = r#"
+struct In { float3 pos : POSITION; float4 color : COLOR; float2 shift : TEXCOORD2; };
+struct Out { float4 pos : SV_Position; float4 color : COLOR; };
+Out vs(In v) { Out o; o.pos = float4(v.pos.xy + v.shift, v.pos.z, 1); o.color = v.color; return o; }
+float4 ps(Out o) : SV_Target { return o.color; }
+"#;
+
+fn u32s(v: &[u32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// Four corners of a rectangle from x0 to x1 (all of y) at depth `z`, with colour `rgba`.
+fn quad(x0: f32, x1: f32, z: f32, rgba: [f32; 4]) -> Vec<f32> {
+    let mut v = Vec::new();
+    for (x, y) in [(x0, -1.0), (x0, 1.0), (x1, -1.0), (x1, 1.0)] {
+        v.extend([x, y, z]);
+        v.extend(rgba);
+    }
+    v
+}
+
+fn vertex_layouts() -> Vec<VertexBufferLayout> {
+    vec![
+        VertexBufferLayout {
+            stride: 28,
+            instance: false,
+            attributes: vec![
+                VertexAttribute { location: 0, format: VertexFormat::Float32x3, offset: 0 },
+                VertexAttribute { location: 1, format: VertexFormat::Float32x4, offset: 12 },
+            ],
+        },
+        VertexBufferLayout {
+            stride: 8,
+            instance: true,
+            attributes: vec![VertexAttribute { location: 2, format: VertexFormat::Float32x2, offset: 0 }],
+        },
+    ]
+}
+
+fn semantics() -> Vec<(String, u32)> {
+    vec![("POSITION".into(), 0), ("COLOR".into(), 1)]
+}
+
+#[test]
+fn draws_indexed_vertices_with_depth_and_blending() {
+    if !alone("d3d12::draws_indexed_vertices_with_depth_and_blending") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let vs = compile_dxil_stage(VERTEX_SHADER, "vs", Stage::Vertex, &[]).unwrap();
+    let ps = compile_dxil_stage(VERTEX_SHADER, "ps", Stage::Fragment, &[]).unwrap();
+    let layouts = vertex_layouts();
+    let semantics = semantics();
+    let depth_state = DepthState {
+        format: Format::Depth32Float,
+        write: true,
+        compare: Compare::Less,
+        stencil: None,
+        bias: 0,
+        slope_bias: 0.0,
+        bias_clamp: 0.0,
+    };
+    let mut desc = PipelineDesc {
+        vs: &vs,
+        ps: Some(&ps),
+        vertex: &layouts,
+        semantics: &semantics,
+        targets: &[ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 15 }],
+        depth: Some(depth_state),
+        topology: Topology::TriangleList,
+        cull: Cull::Back,
+        wireframe: false,
+    };
+    let opaque = device.create_render_pipeline(&desc).unwrap();
+    let over = BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add };
+    let alpha = BlendComponent { src: BlendFactor::One, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add };
+    let blend_target =
+        [ColorTarget { format: Format::Rgba8Unorm, blend: Some(BlendState { color: over, alpha }), write_mask: 15 }];
+    desc.targets = &blend_target;
+    desc.depth = Some(DepthState { write: false, ..depth_state });
+    let blended = device.create_render_pipeline(&desc).unwrap();
+
+    // Screen-wide quads: red in front of green, half-transparent blue in front of both, and one facing away.
+    let mut vertices = quad(-1.0, 1.0, 0.5, [1.0, 0.0, 0.0, 1.0]);
+    vertices.extend(quad(-1.0, 1.0, 0.75, [0.0, 1.0, 0.0, 1.0]));
+    vertices.extend(quad(-1.0, 1.0, 0.25, [0.0, 0.0, 1.0, 0.5]));
+    vertices.extend(quad(1.0, -1.0, 0.1, [1.0, 1.0, 1.0, 1.0]));
+    let vertex_buffer = device.create_buffer(vertices.len() as u64 * 4, BufferUsage::VERTEX).unwrap();
+    let indices: Vec<u8> = [0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect();
+    let index_buffer = device.create_buffer(indices.len() as u64, BufferUsage::INDEX).unwrap();
+    // Indirect arguments of the blue quad: 6 indices, 1 instance, from index 0, base vertex 8, instance 0.
+    let args = device.create_buffer(20, BufferUsage::INDIRECT).unwrap();
+
+    let target = device.create_render_texture(4, 1).unwrap();
+    let depth =
+        device.create_texture(&TextureDesc::d2(4, 1, Format::Depth32Float, Usage::DEPTH | Usage::SAMPLED)).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.write_buffer(&vertex_buffer, 0, &bytes(&vertices)).unwrap();
+    list.write_buffer(&index_buffer, 0, &indices).unwrap();
+    list.write_buffer(&args, 0, &u32s(&[6, 1, 0, 8, 0])).unwrap();
+    list.clear(&target, [0.0; 4]);
+    list.clear_depth(&depth, 1.0, 0);
+    list.set_targets(&[&target], Some(&depth));
+    list.set_pipeline(&opaque);
+    list.set_vertex_buffer(0, &vertex_buffer, 0);
+    list.set_vertex_data(1, &bytes(&[0.0, 0.0])).unwrap();
+    list.set_index_buffer(&index_buffer, 0, false);
+    list.draw_indexed(6, 1, 0, 0, 0);
+    list.draw_indexed(6, 1, 0, 4, 0); // behind the red: hidden
+    list.draw_indexed(6, 1, 0, 12, 0); // facing away: culled
+    list.set_pipeline(&blended);
+    list.set_scissor(2, 0, 2, 1);
+    list.draw_indexed_indirect(&args, 0);
+    device.submit(list).unwrap();
+
+    let px = device.read_back(&target).unwrap();
+    let want: [[u8; 4]; 4] = [[255, 0, 0, 255], [255, 0, 0, 255], [128, 0, 128, 255], [128, 0, 128, 255]];
+    for (x, w) in want.iter().enumerate() {
+        let p = &px[x * 4..][..4];
+        assert!(p.iter().zip(w).all(|(a, b)| a.abs_diff(*b) <= 1), "pixel {x}: {p:?}, want {w:?}");
+    }
+    // The blended quad does not write depth.
+    let d = device.read_back(&depth).unwrap();
+    for x in 0..4 {
+        assert_eq!(f32::from_le_bytes(d[x * 4..][..4].try_into().unwrap()), 0.5, "depth {x}");
+    }
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+#[test]
+fn masks_draws_with_stencil_and_instances() {
+    if !alone("d3d12::masks_draws_with_stencil_and_instances") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let vs = compile_dxil_stage(VERTEX_SHADER, "vs", Stage::Vertex, &[]).unwrap();
+    let ps = compile_dxil_stage(VERTEX_SHADER, "ps", Stage::Fragment, &[]).unwrap();
+    let layouts = vertex_layouts();
+    let semantics = semantics();
+    let stencil = |compare, pass| StencilState {
+        compare,
+        fail: StencilOp::Keep,
+        depth_fail: StencilOp::Keep,
+        pass,
+        read_mask: 0xff,
+        write_mask: 0xff,
+    };
+    let depth = |s| DepthState {
+        format: Format::Depth24Stencil8,
+        write: false,
+        compare: Compare::Always,
+        stencil: Some(s),
+        bias: 0,
+        slope_bias: 0.0,
+        bias_clamp: 0.0,
+    };
+    let mut desc = PipelineDesc {
+        vs: &vs,
+        ps: Some(&ps),
+        vertex: &layouts,
+        semantics: &semantics,
+        targets: &[ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 0 }],
+        depth: Some(depth(stencil(Compare::Always, StencilOp::Replace))),
+        topology: Topology::TriangleStrip,
+        cull: Cull::None,
+        wireframe: false,
+    };
+    let mark = device.create_render_pipeline(&desc).unwrap();
+    let colour = [ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 15 }];
+    desc.targets = &colour;
+    desc.depth = Some(depth(stencil(Compare::Equal, StencilOp::Keep)));
+    let masked = device.create_render_pipeline(&desc).unwrap();
+
+    let target = device.create_render_texture(4, 1).unwrap();
+    let ds = device.create_texture(&TextureDesc::d2(4, 1, Format::Depth24Stencil8, Usage::DEPTH)).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.clear(&target, [0.0; 4]);
+    list.clear_depth(&ds, 1.0, 0);
+    list.set_targets(&[&target], Some(&ds));
+    // Marks pixel 0, and pixel 2 by the second instance's shift, with stencil 7.
+    list.set_pipeline(&mark);
+    list.set_vertex_data(0, &bytes(&quad(-1.0, -0.5, 0.5, [1.0; 4]))).unwrap();
+    list.set_vertex_data(1, &bytes(&[0.0, 0.0, 1.0, 0.0])).unwrap();
+    list.set_stencil_reference(7);
+    list.draw(4, 2);
+    // Green where the stencil is 7.
+    list.set_pipeline(&masked);
+    list.set_vertex_data(0, &bytes(&quad(-1.0, 1.0, 0.5, [0.0, 1.0, 0.0, 1.0]))).unwrap();
+    list.set_vertex_data(1, &bytes(&[0.0, 0.0])).unwrap();
+    list.draw(4, 1);
+    device.submit(list).unwrap();
+
+    let px = device.read_back(&target).unwrap();
+    let want: [[u8; 4]; 4] = [[0, 255, 0, 255], [0, 0, 0, 0], [0, 255, 0, 255], [0, 0, 0, 0]];
+    for (x, w) in want.iter().enumerate() {
+        assert_eq!(&px[x * 4..][..4], w, "pixel {x}");
+    }
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+const COMPUTE_SHADER: &str = r#"
+StructuredBuffer<uint> input : register(t0);
+ByteAddressBuffer raw : register(t1);
+RWStructuredBuffer<uint> output : register(u0);
+RWTexture2D<float4> image : register(u1);
+cbuffer Add : register(b0) { uint add; };
+[numthreads(4, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    output[id.x] = input[id.x] * 2 + raw.Load(id.x * 4) + add;
+    image[uint2(id.x, 0)] = float4(id.x / 3.0, 0, 0, 1);
+}
+"#;
+
+const INCREMENT_SHADER: &str = r#"
+RWStructuredBuffer<uint> data : register(u0);
+[numthreads(4, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) { data[id.x] = data[id.x] * 10 + 1; }
+"#;
+
+#[test]
+fn computes_into_storage_buffers_and_textures() {
+    if !alone("d3d12::computes_into_storage_buffers_and_textures") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let cs = compile_dxil_stage(COMPUTE_SHADER, "main", Stage::Compute, &[]).unwrap();
+    let compute = device.create_compute_pipeline(&cs).unwrap();
+    let cs = compile_dxil_stage(INCREMENT_SHADER, "main", Stage::Compute, &[]).unwrap();
+    let increment = device.create_compute_pipeline(&cs).unwrap();
+
+    // The structured view starts 16 bytes in.
+    let input = device.create_buffer(32, BufferUsage::READ).unwrap();
+    let raw = device.create_buffer(16, BufferUsage::READ).unwrap();
+    let output = device.create_buffer(16, BufferUsage::STORAGE).unwrap();
+    let args = device.create_buffer(12, BufferUsage::INDIRECT).unwrap();
+    let readback = device.create_buffer(16, BufferUsage::MAP_READ).unwrap();
+    let image = device.create_texture(&TextureDesc::d2(4, 1, Format::Rgba8Unorm, Usage::STORAGE)).unwrap();
+
+    let mut list = device.command_list().unwrap();
+    list.write_buffer(&input, 0, &u32s(&[9, 9, 9, 9, 1, 2, 3, 4])).unwrap();
+    list.write_buffer(&raw, 0, &u32s(&[10, 20, 30, 40])).unwrap();
+    list.write_buffer(&args, 0, &u32s(&[1, 1, 1])).unwrap();
+    list.clear_buffer(&output, 0, 16).unwrap();
+    list.set_pipeline(&compute);
+    list.set_constants(0, &u32s(&[100])).unwrap();
+    list.set_resources(&[
+        Bind::Buffer(&input, BufferRange { offset: 16, size: 16, stride: 4 }),
+        Bind::Buffer(&raw, BufferRange { offset: 0, size: 16, stride: 0 }),
+    ])
+    .unwrap();
+    let all = BufferRange { offset: 0, size: 16, stride: 4 };
+    list.set_storage(&[Bind::Buffer(&output, all), Bind::Texture(&image)]).unwrap();
+    list.dispatch(1, 1, 1);
+    // Reads what the first dispatch wrote.
+    list.set_pipeline(&increment);
+    list.set_storage(&[Bind::Buffer(&output, all)]).unwrap();
+    list.dispatch_indirect(&args, 0);
+    list.copy_buffer(&output, 0, &readback, 0, 16);
+    device.submit(list).unwrap();
+
+    let out = device.read_buffer(&readback).unwrap();
+    let got: Vec<u32> = out.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(got, [1121, 1241, 1361, 1481]);
+    let px = device.read_back(&image).unwrap();
+    let red: Vec<u8> = px.chunks(4).map(|p| p[0]).collect();
+    assert_eq!(red, [0, 85, 170, 255]);
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+#[test]
+fn copies_textures_and_buffers() {
+    if !alone("d3d12::copies_textures_and_buffers") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let a = device.create_render_texture(2, 2).unwrap();
+    let b = device.create_render_texture(2, 2).unwrap();
+    let src = device.create_buffer(8, BufferUsage::READ).unwrap();
+    let dst = device.create_buffer(8, BufferUsage::READ).unwrap();
+    let readback = device.create_buffer(8, BufferUsage::MAP_READ).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.clear(&a, [0.0, 0.0, 1.0, 1.0]);
+    list.copy_texture(&a, &b);
+    list.write_buffer(&src, 0, &u32s(&[5, 6])).unwrap();
+    list.copy_buffer(&src, 4, &dst, 0, 4);
+    list.copy_buffer(&src, 0, &dst, 4, 4);
+    list.copy_buffer(&dst, 0, &readback, 0, 8);
+    device.submit(list).unwrap();
+    assert_eq!(device.read_back(&b).unwrap(), [0, 0, 255, 255].repeat(4));
+    assert_eq!(device.read_buffer(&readback).unwrap(), u32s(&[6, 5]));
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
