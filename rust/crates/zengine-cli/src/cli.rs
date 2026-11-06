@@ -1418,7 +1418,7 @@ pub enum LightingCmd {
     Bake {
         /// Scene: an Assets/... path or a GUID (default: the project's start scene)
         scene: Option<String>,
-        /// Rays per probe (default 512)
+        /// Rays per probe (default 2048)
         #[arg(long, value_name = "N")]
         samples: Option<u32>,
         /// Rays per lightmap texel (default 256)
