@@ -100,6 +100,16 @@ pub fn compile_ray_query(source: &str, entry: &str, defines: &[String]) -> Resul
 /// A compute kernel to DXIL (shader model 6.5: ray queries), with DXC's listing (its resource binding table).
 /// Registers are DXC's own (space 0); dxil.dll next to DXC signs the code.
 pub fn compile_dxil(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
+    dxil(source, entry, "cs_6_5", defines)
+}
+
+/// A stage to DXIL (shader model 6.0) for the engine's own D3D12 backend (backlog G-1). The registers stay as the
+/// HLSL writes them: the backend's root signature takes `b<n>` as it is.
+pub fn compile_dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
+    dxil(source, entry, stage.profile(), defines).map(|(code, _)| code)
+}
+
+fn dxil(source: &str, entry: &str, profile: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     if dxc_path().as_os_str().is_empty() {
         return Err(off_error(entry));
     }
@@ -112,7 +122,7 @@ pub fn compile_dxil(source: &str, entry: &str, defines: &[String]) -> Result<(Ve
         (dir.join(format!("{stem}.hlsl")), dir.join(format!("{stem}.dxil")), dir.join(format!("{stem}.txt")));
     std::fs::write(&hlsl, source).map_err(|e| e.to_string())?;
     let mut args: Vec<String> =
-        ["-T", "cs_6_5", "-E", entry, "-HV", "2018", "-O3"].iter().map(|s| s.to_string()).collect();
+        ["-T", profile, "-E", entry, "-HV", "2018", "-O3"].iter().map(|s| s.to_string()).collect();
     args.extend(defines.iter().map(|d| format!("-D{d}")));
     args.extend([
         "-Fo".into(),
