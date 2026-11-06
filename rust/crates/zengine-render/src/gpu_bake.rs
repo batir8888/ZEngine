@@ -1,4 +1,4 @@
-//! Baking global illumination on the GPU (Unity's Progressive GPU): `shaders/bake.wgsl` traces what a
+//! Baking global illumination on the GPU (Unity's Progressive GPU): `shaders/bake.hlsl` traces what a
 //! [`zengine_gi::BakeJob`] asks for over the BVH of its scene, in compute shaders on any DX12, Vulkan or Metal GPU
 //! (no ray tracing hardware needed).
 //!
@@ -7,7 +7,6 @@
 //! on on the CPU). Dispatches are kept short by measuring them, since drivers reset a GPU that does not answer for
 //! about two seconds and the rest of the machine waits for it meanwhile.
 
-use std::borrow::Cow;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -17,9 +16,13 @@ use wgpu::util::DeviceExt;
 use zengine_gi::{BakeScene, ProbeSum, RayTracer, TexelSum, TracePass, TracerFactory};
 use zengine_math::Vec3;
 
+use crate::dxc::Stage;
 use crate::gpu::Gpu;
+use crate::program::build_stage;
 
-const SOURCE: &str = include_str!("../shaders/bake.wgsl");
+/// HLSL, compiled through the shader cache: baking needs DXC (the editor and `zengine` have it), and the engine's own
+/// backends take it as they take the renderer's shaders.
+const SOURCE: &str = include_str!("../shaders/bake.hlsl");
 
 /// How long a dispatch should take, seconds.
 const TARGET: f64 = 0.05;
@@ -117,6 +120,10 @@ struct Unit {
     normal: [f32; 4],
 }
 
+// The layouts of bake.hlsl: its cbuffer packs `ambient` at 48, its structured buffers are tightly packed.
+const _: () = assert!(size_of::<Params>() == 64 && size_of::<GpuNode>() == 32 && size_of::<GpuTri>() == 96);
+const _: () = assert!(size_of::<GpuSurface>() == 32 && size_of::<GpuLight>() == 112 && size_of::<Unit>() == 32);
+
 fn v3(v: Vec3) -> [f32; 3] {
     [v.x, v.y, v.z]
 }
@@ -125,7 +132,7 @@ fn unit(position: Vec3, normal: Vec3) -> Unit {
     Unit { position: [position.x, position.y, position.z, 0.0], normal: [normal.x, normal.y, normal.z, 0.0] }
 }
 
-/// The kernels of bake.wgsl.
+/// The kernels of bake.hlsl.
 #[derive(Clone, Copy)]
 enum Kernel {
     Probes,
@@ -305,27 +312,30 @@ impl GpuBaker {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let module =
-            naga::front::wgsl::parse_str(SOURCE).map_err(|e| e.emit_to_string_with_path(SOURCE, "bake.wgsl"))?;
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("baker"),
-            source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
-        });
-        let pipelines = KERNELS
-            .map(|entry| {
-                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                    label: Some(entry),
-                    layout: Some(&pipeline_layout),
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    cache: None,
+        let shaders: Result<Vec<_>, String> =
+            KERNELS.iter().map(|&entry| build_stage(&device, SOURCE, entry, Stage::Compute, &[])).collect();
+        let pipelines = shaders.map(|shaders| {
+            KERNELS
+                .iter()
+                .zip(&shaders)
+                .map(|(&entry, shader)| {
+                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some(entry),
+                        layout: Some(&pipeline_layout),
+                        module: &shader.module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        cache: None,
+                    })
                 })
-            })
-            .to_vec();
-        if let Some(e) = pollster::block_on(scope.pop()) {
-            return Err(format!("bake.wgsl: {e}"));
+                .collect::<Vec<_>>()
+        });
+        // Popped before any return: a compile failure leaves no scope behind on the device.
+        let invalid = pollster::block_on(scope.pop());
+        let pipelines = pipelines.map_err(|e| format!("bake.hlsl: {e}"))?;
+        if let Some(e) = invalid {
+            return Err(format!("bake.hlsl: {e}"));
         }
 
         let buffer = |label, contents: &[u8]| {
