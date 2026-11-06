@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -467,8 +467,9 @@ pub fn build_stage(
     // DXC ran without -fvk-invert-y, so positions are already in D3D / wgpu clip space (+Y up): naga must not
     // flip them as it would for Vulkan-convention SPIR-V.
     let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-    let module = naga::front::spv::parse_u8_slice(&bytes, &options)
+    let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
         .map_err(|e| format!("{entry}: SPIR-V not understood by naga: {e}"))?;
+    bake_loads(&mut module);
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("{entry}: {}", e.into_inner()))?;
@@ -484,6 +485,118 @@ pub fn build_stage(
         source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
     });
     Ok(StageCode { module: wgpu_module, entry: entry.to_owned(), bindings, outputs })
+}
+
+/// Works around naga's backends for HLSL and GLSL, which write a loop's `continuing` block at the top of the loop: an
+/// expression of the body that a store in `continuing` uses is written again there, so a load in it reads the variable
+/// after the stores before it. naga's SPIR-V front end lowers the phis of a loop to such stores, and the next value of
+/// one phi read another one already stored (the GPU baker's next ray origin took the new direction once DXC's
+/// `--simplify-instructions` folded the origin into the phi). Such values go to temporaries before the first store, a
+/// parallel copy, and every load is named, so the backends keep it in a variable where the IR evaluates it.
+fn bake_loads(module: &mut naga::Module) {
+    let functions = module.functions.iter_mut().map(|(_, f)| f);
+    for f in functions.chain(module.entry_points.iter_mut().map(|e| &mut e.function)) {
+        let naga::Function { body, expressions, local_variables, named_expressions, .. } = f;
+        parallel_phi_stores(body, expressions, local_variables);
+        for (handle, expr) in expressions.iter() {
+            if matches!(expr, naga::Expression::Load { .. }) {
+                named_expressions.entry(handle).or_insert_with(|| "load".to_owned());
+            }
+        }
+    }
+}
+
+/// Stores the values of the body that the `continuing` blocks of the loops in `block` store in local variables into
+/// temporaries first (see [`bake_loads`]).
+fn parallel_phi_stores(
+    block: &mut naga::Block,
+    expressions: &mut naga::Arena<naga::Expression>,
+    locals: &mut naga::Arena<naga::LocalVariable>,
+) {
+    use naga::{Expression, Span, Statement};
+    for (stmt, _) in block.span_iter_mut() {
+        match stmt {
+            Statement::Block(b) => parallel_phi_stores(b, expressions, locals),
+            Statement::If { accept, reject, .. } => {
+                parallel_phi_stores(accept, expressions, locals);
+                parallel_phi_stores(reject, expressions, locals);
+            }
+            Statement::Switch { cases, .. } => {
+                cases.iter_mut().for_each(|c| parallel_phi_stores(&mut c.body, expressions, locals))
+            }
+            Statement::Loop { body, continuing, .. } => {
+                parallel_phi_stores(body, expressions, locals);
+                parallel_phi_stores(continuing, expressions, locals);
+                let mut inside = HashSet::new();
+                emitted(continuing, &mut inside);
+                // The stores of values from the body, to local variables: (statement, its variable's type).
+                let late: Vec<(usize, naga::Handle<naga::Type>)> = continuing
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, stmt)| match *stmt {
+                        Statement::Store { pointer, value } if !inside.contains(&value) => match expressions[pointer] {
+                            Expression::LocalVariable(l) if !expressions[value].needs_pre_emit() => {
+                                Some((i, locals[l].ty))
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect();
+                let stores = continuing.iter().filter(|s| matches!(s, Statement::Store { .. })).count();
+                if late.is_empty() || stores < 2 {
+                    continue;
+                }
+                let temps: Vec<_> = late
+                    .iter()
+                    .map(|&(_, ty)| {
+                        let local = locals.append(naga::LocalVariable { name: None, ty, init: None }, Span::default());
+                        expressions.append(Expression::LocalVariable(local), Span::default())
+                    })
+                    .collect();
+                let first_load = expressions.len();
+                let loads: Vec<_> = temps
+                    .iter()
+                    .map(|&t| expressions.append(Expression::Load { pointer: t }, Span::default()))
+                    .collect();
+                let mut front = naga::Block::new();
+                let mut stmts: Vec<(Statement, Span)> = std::mem::take(continuing).span_into_iter().collect();
+                for ((i, _), (&temp, &load)) in late.iter().zip(temps.iter().zip(&loads)) {
+                    if let Statement::Store { value, .. } = &mut stmts[*i].0 {
+                        front.push(Statement::Store { pointer: temp, value: *value }, Span::default());
+                        *value = load;
+                    }
+                }
+                front.push(Statement::Emit(expressions.range_from(first_load)), Span::default());
+                for (stmt, span) in stmts {
+                    front.push(stmt, span);
+                }
+                *continuing = front;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Adds the expressions `block` emits, at any depth, to `out`.
+fn emitted(block: &naga::Block, out: &mut HashSet<naga::Handle<naga::Expression>>) {
+    use naga::Statement;
+    for stmt in block.iter() {
+        match stmt {
+            Statement::Emit(range) => out.extend(range.clone()),
+            Statement::Block(b) => emitted(b, out),
+            Statement::If { accept, reject, .. } => {
+                emitted(accept, out);
+                emitted(reject, out);
+            }
+            Statement::Switch { cases, .. } => cases.iter().for_each(|c| emitted(&c.body, out)),
+            Statement::Loop { body, continuing, .. } => {
+                emitted(body, out);
+                emitted(continuing, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Program {
