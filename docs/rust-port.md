@@ -6,6 +6,12 @@ tree has been removed from `main`: the last C++ version is the `cpp-deprecated` 
 below and in the crates' docs (`engine/src/...`, `editor/src/...`, `tests/smoke_*.cpp`) refer to that
 branch.
 
+**Compatibility with the C++ version is no longer a requirement** (decided 2026-11-06, `docs/BACKLOG.md`).
+Where this page says that something keeps the C++ format, layout, convention or structure, it describes the
+state at the end of the port, not a promise: file formats, the import cache, the C# bridge conventions and the
+code structure may change. Projects saved by the C++ editor still open; a format change goes through the
+project's migration steps (`ProjectVersion`) instead of keeping the old bytes.
+
 Decisions:
 
 - **New workspace, module by module** — no C++/Rust FFI bridge; each crate is ported with its tests
@@ -18,8 +24,8 @@ Decisions:
   solver details differ, and that is accepted.
 - **C# scripting stays.** .NET is hosted from Rust through hostfxr; `managed/` and the packages are
   kept, `ScriptBridge` / `Interop.h` become a Rust `extern "C"` surface with the same layout.
-- Data formats (scenes, prefabs, `.meta`, project settings) stay byte-compatible, so existing
-  projects open in both engines during the transition.
+- Data formats (scenes, prefabs, `.meta`, project settings) stayed byte-compatible during the
+  transition, so existing projects opened in both engines. That requirement ended with the port (see above).
 
 Build and test (the renderer needs DXC with SPIR-V output: `scripts/fetch-dxc.ps1` installs the
 official release into `rust/.dxc`; the Windows SDK's dxc.exe has no SPIR-V code generation):
@@ -74,17 +80,19 @@ add Animators), and Font moves to `zengine-ui`.
   families (`Component::family`, `Scene::view_family`). `SceneListener` callbacks get `&Scene`
   and ids instead of references.
 - **Saving.** `SceneSerializer::save` takes `&mut Scene` because `describe` is shared between
-  reading and writing (the C++ code used `const_cast`). Saved JSON matches the C++ output byte for
-  byte; `zengine-scene/tests/compat.rs` checks this on scenes written by the C++ editor.
+  reading and writing (the C++ code used `const_cast`). At the end of the port saved JSON matched the
+  C++ output byte for byte; `zengine-scene/tests/it/compat.rs` now checks that scenes written by the C++
+  editor load with all their data and that saving is stable.
 
 - **Assets.** `AssetDatabase` is a value the engine owns, not a singleton; functions that used it
   take `&mut AssetDatabase`. Prefab bookkeeping (what each asset looked like at the last sync) lives
   inside it. Asset kinds owned by later crates reach it through `SubAssetProvider` (model
   sub-assets "<guid>#...") and the generic importer-settings and file-stamp helpers. Shared assets
   are `Arc<Mesh>` / `Arc<Texture>` / `Arc<Material>`; GPU copies belong to the renderer. The import
-  cache (`Library/Imported/<guid>/texture.ptex`, `mesh.pmesh`) keeps the C++ binary layout and
-  stamps, so the two engines reuse each other's cache. This was checked against a cache written by
-  the C++ editor.
+  cache (`Library/Imported/<guid>/texture.ptex`, `mesh.pmesh`) was ported with the C++ binary layout
+  and stamps, so during the transition the two engines reused each other's cache (checked against a
+  cache written by the C++ editor). The layout may change now; a change must make old entries import
+  again (`Library/` is always safe to delete).
 - **Project.** `PackageManager` is caller-owned; `resolve` computes the mounts and the caller hands
   them to `AssetDatabase::set_package_mounts`. Archives are read with the `zip` / `tar` crates.
 
