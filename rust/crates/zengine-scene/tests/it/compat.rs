@@ -1,6 +1,7 @@
-//! Scenes written by the C++ editor load and save with all their data: every key and value of the C++ file is in
-//! the saved scene (fields added since, like a camera's clear flags, come on top), and saving that again is byte
-//! for byte the same.
+//! Old scenes (written by the C++ editor) load and save with all their data: every key and value of the old file is
+//! in the saved scene (fields added since, like a camera's clear flags, come on top), and saving that again is byte
+//! for byte the same. Matching the C++ editor's output is not a goal any more: a format change that renames or
+//! drops a key comes with a project migration step and updates these expectations.
 
 use zengine_scene::{Json, Scene, SceneSerializer, components};
 

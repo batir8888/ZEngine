@@ -173,8 +173,9 @@ zengine.exe commands                               rem список всех к�
 | [CLI.md](docs/CLI.md), [CLI-REFERENCE.md](docs/CLI-REFERENCE.md) | руководство по `zengine` и справочник команд |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | устройство движка и принятые решения |
 | [TZ.md](docs/TZ.md), [COVERAGE.md](docs/COVERAGE.md) | функциональное ТЗ и покрытие его требований |
-| [API_GAP.md](docs/API_GAP.md) | отличия C# API от Unity |
-| [rust-port.md](docs/rust-port.md) | перенос с C++ на Rust (по-английски); форматы проектов не изменились, версия на C++ — в ветке `cpp-deprecated` |
+| [API_GAP.md](docs/API_GAP.md) | отличия C# API от Unity (справочник: паритет с Unity — не цель) |
+| [BACKLOG.md](docs/BACKLOG.md) | известные ограничения движка, крупные задачи и решения по ним |
+| [rust-port.md](docs/rust-port.md) | перенос с C++ на Rust (по-английски); совместимость с C++ больше не требуется, версия на C++ — в ветке `cpp-deprecated` |
 
 ## Структура репозитория
 
