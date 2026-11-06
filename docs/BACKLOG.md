@@ -200,7 +200,8 @@
   материалов пользовательских шейдеров обычно нет. Альбедо в запекании выходит ~0,98 (белая стена) и пересвечивает
   отражённый свет. Брать `_BaseColor` / `_BaseMap` из свойств шейдера.
 - `lightmap_targets` (`rust/crates/zengine-gi/src/lightmap.rs`) строит лайтмапы и объектам, чьи шейдеры не читают их
-  (нет `ZENGINE_TRANSFER_LIGHTMAP`, `custom::takes_lightmap`): место в атласе тратится впустую.
+  (нет `ZENGINE_TRANSFER_LIGHTMAP`, `custom::takes_lightmap`; так у Unlit-графов Shader Graph и старых шейдеров):
+  место в атласе тратится впустую.
 
 ### Не подтверждено
 
