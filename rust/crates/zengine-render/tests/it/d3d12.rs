@@ -159,6 +159,54 @@ fn draws_with_constants_of_their_own() {
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
 
+/// The vertex stage takes `b0`, the pixel stage `b1` and variables outside a cbuffer: DXIL would put that `$Globals`
+/// on `b0` too.
+const GLOBALS_SHADER: &str = r#"
+cbuffer Place : register(b0) { float left; float right; };
+cbuffer Bias : register(b1) { float4 bias; };
+float4 tint;
+float gain;
+static const float2 corners[6] = { float2(0, 0), float2(0, 1), float2(1, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
+float4 vs(uint id : SV_VertexID) : SV_Position {
+    float2 c = corners[id];
+    return float4(lerp(left, right, c.x), c.y * 2 - 1, 0, 1);
+}
+float4 ps() : SV_Target { return tint * gain + bias; }
+"#;
+
+#[test]
+fn globals_take_the_last_constant_slot() {
+    if !alone("d3d12::globals_take_the_last_constant_slot") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let (vs, vs_listing) = dxc::compile_dxil_stage_listed(GLOBALS_SHADER, "vs", Stage::Vertex, &[]).unwrap();
+    let (ps, ps_listing) = dxc::compile_dxil_stage_listed(GLOBALS_SHADER, "ps", Stage::Fragment, &[]).unwrap();
+    assert_eq!(dxc::globals_register(&vs_listing), None);
+    assert_eq!(dxc::globals_register(&ps_listing), Some(15), "{ps_listing}");
+    let pipeline = device.create_pipeline(&vs, &ps).unwrap();
+    let t = device.create_render_texture(8, 4).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.clear(&t, [0.0, 0.0, 0.0, 1.0]);
+    list.set_target(&t);
+    list.set_pipeline(&pipeline);
+    list.set_constants(0, &bytes(&[-1.0, 0.0])).unwrap();
+    list.set_constants(1, &bytes(&[0.0, 0.0, 1.0, 0.0])).unwrap();
+    list.set_constants(15, &bytes(&[2.0, 0.0, 0.0, 2.0, 0.5])).unwrap();
+    list.draw(6, 1);
+    device.submit(list).unwrap();
+
+    let px = device.read_back(&t).unwrap();
+    for y in 0..4 {
+        for x in 0..8 {
+            let want = if x < 4 { [255, 0, 255, 255] } else { [0, 0, 0, 255] };
+            assert_eq!(&px[(y * 8 + x) * 4..][..4], want, "pixel {x},{y}");
+        }
+    }
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
 #[test]
 fn presents_to_a_window_and_resizes() {
     if !alone("d3d12::presents_to_a_window_and_resizes") {
@@ -891,6 +939,8 @@ fn builtin_programs_make_d3d12_pipelines() {
     }
     globals.sort();
     eprintln!("$Globals in DXIL: {globals:#?}");
+    // The last root CBV, as `-fvk-bind-globals` puts it in SPIR-V.
+    failures.extend(globals.iter().filter(|g| !g.ends_with(": cb15")).map(|g| format!("$Globals off cb15: {g}")));
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
