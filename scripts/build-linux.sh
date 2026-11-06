@@ -6,7 +6,7 @@
 #   --debug              cargo build (dev profile) instead of --release
 #   --test               also run cargo test --workspace
 #   --dist [<folder>]    lay out a relocatable folder (default: dist/) like scripts/dist.ps1 does, without pwsh;
-#                        Release uses the dist profile (fat LTO)
+#                        Release builds the player with fat LTO (dist), the editor and CLI with thin (dist-thin)
 #   --no-ready-to-run    plain IL build of the managed layer instead of ReadyToRun
 #   --skip-dxc           do not download DXC into rust/.dxc (use ZENGINE_DXC or dxc on PATH)
 #   --players            with --dist: also players/win-x64/ (the Windows player cross-compiled with mingw-w64, its
@@ -117,8 +117,14 @@ cd "$root/rust"
 if [ -n "$dist" ]; then
     echo "=== Rust: zengine-editor, zengine-player, zengine ($config, dist)"
     if [ "$config" = release ]; then
-        cargo build -p zengine-editor -p zengine-player -p zengine-cli --profile dist
-        target="$root/rust/target/dist"
+        # As in dist.ps1: the shipped player with fat LTO, the editor and the command line with thin LTO, at once
+        # (separate target folders and locks).
+        cargo build -p zengine-player --profile dist &
+        player_build=$!
+        cargo build -p zengine-editor -p zengine-cli --profile dist-thin
+        wait "$player_build"
+        target="$root/rust/target/dist-thin"
+        player_target="$root/rust/target/dist"
     else
         cargo build -p zengine-editor -p zengine-player -p zengine-cli
         target="$root/rust/target/debug"
@@ -208,9 +214,10 @@ lay_out_windows_player() {
 
 if [ -n "$dist" ]; then
     mkdir -p "$dist"
-    for name in zengine-editor zengine-player zengine; do
+    for name in zengine-editor zengine; do
         cp -f "$target/$name" "$dist/"
     done
+    cp -f "${player_target:-$target}/zengine-player" "$dist/"
     lay_out_runtime "$dist"
     cp -f "$root/README.md" "$root/LICENSE-THIRD-PARTY.md" "$dist/"
     if [ "$players" -eq 1 ]; then lay_out_windows_player "$dist/players/win-x64"; fi

@@ -4,11 +4,14 @@ rem Builds the Rust editor, player and benchmark project generator (cargo --rele
 rem managed runtime, runs the benchmark suite and writes JSON results to build\bench\<label>\ (label defaults to the
 rem current commit). Compare two runs with: python tools\bench\compare.py build\bench\<old> build\bench\<new>
 rem "quick" measures fewer frames (for smoke-checking the suite itself).
+rem ZENGINE_BENCH_PROFILE=dist measures another cargo profile (default release), e.g. to weigh dist LTO settings.
 rem Player and editor run headless (no window shown, no swap chain: offscreen rendering, Present paces the GPU).
 setlocal EnableDelayedExpansion
 set "ROOT=%~dp0.."
 set "RUST=%ROOT%\rust"
-set "BIN=%RUST%\target\release"
+set "PROFILE=%ZENGINE_BENCH_PROFILE%"
+if "%PROFILE%"=="" set "PROFILE=release"
+set "BIN=%RUST%\target\%PROFILE%"
 set "EDITOR=%BIN%\zengine-editor.exe"
 set "LABEL=%~1"
 if "%LABEL%"=="" for /f %%i in ('git -C "%ROOT%" rev-parse --short HEAD') do set "LABEL=%%i"
@@ -21,9 +24,9 @@ set "PROJ=%ROOT%\build\bench\project"
 if exist "%OUT%" rmdir /s /q "%OUT%"
 mkdir "%OUT%"
 
-echo === Building editor, player and generator (release)
+echo === Building editor, player and generator (%PROFILE%)
 pushd "%RUST%"
-cargo build --release -p zengine-editor -p zengine-player -p zengine-bench
+cargo build --profile %PROFILE% -p zengine-editor -p zengine-player -p zengine-bench
 if errorlevel 1 (popd & exit /b 1)
 popd
 echo === Building the managed runtime
@@ -62,7 +65,7 @@ rem Idle editor with normal pacing (VSync, idle throttling): CPU use, not frame 
 echo === Micro benchmarks
 pushd "%RUST%"
 set "ZENGINE_BENCH_MICRO_OUT=%OUT%\micro.json"
-cargo test --release -q -p zengine-engine --test bench_micro
+cargo test --profile %PROFILE% -q -p zengine-engine --test bench_micro
 if errorlevel 1 echo FAILED: micro benchmarks
 popd
 
