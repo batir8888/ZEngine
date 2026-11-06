@@ -519,7 +519,7 @@ impl EditorApp {
         match rt {
             Some(t) => {
                 if t.width != size || t.height != size {
-                    t.resize(&r.gpu().device, size, size);
+                    r.resize_render_target(t, size, size);
                 }
             }
             None => *rt = Some(r.create_render_target(size, size)),

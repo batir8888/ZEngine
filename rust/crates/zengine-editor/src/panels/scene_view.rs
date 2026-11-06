@@ -1738,7 +1738,7 @@ impl EditorApp {
         let (rtw, rth) = ((avail.x * ratio.x).round().max(1.0) as u32, (avail.y * ratio.y).round().max(1.0) as u32);
         if let Some(r) = self.renderer.as_ref() {
             match self.scene_view.scene_rt.as_mut() {
-                Some(rt) => rt.resize(&r.gpu().device, rtw, rth),
+                Some(rt) => r.resize_render_target(rt, rtw, rth),
                 None => self.scene_view.scene_rt = Some(r.create_render_target(rtw, rth)),
             }
         }
@@ -2520,7 +2520,7 @@ impl EditorApp {
         let (iw, ih) = ((rw as i32).max(1), (rh as i32).max(1));
         if let Some(r) = self.renderer.as_ref() {
             match self.scene_view.game_rt.as_mut() {
-                Some(rt) => rt.resize(&r.gpu().device, iw as u32, ih as u32),
+                Some(rt) => r.resize_render_target(rt, iw as u32, ih as u32),
                 None => self.scene_view.game_rt = Some(r.create_render_target(iw as u32, ih as u32)),
             }
         }

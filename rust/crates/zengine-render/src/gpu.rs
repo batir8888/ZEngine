@@ -252,6 +252,14 @@ impl Gpu {
         Self::new(wgpu::Instance::new(instance_descriptor(Some(wgpu::Backends::DX12), false)), None)
     }
 
+    /// The graphics API and the adapter, as "D3D12 (NVIDIA GeForce RTX 4070)".
+    pub fn description(&self) -> String {
+        let info = self.adapter.get_info();
+        let api =
+            GraphicsApi::from_backend(info.backend).map_or_else(|| format!("{:?}", info.backend), |g| g.name().into());
+        format!("{api} ({})", info.name)
+    }
+
     /// The device has ray queries (inline ray tracing in compute shaders).
     pub fn ray_tracing(&self) -> bool {
         self.has(wgpu::Features::EXPERIMENTAL_RAY_QUERY)

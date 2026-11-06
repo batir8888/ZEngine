@@ -7,10 +7,14 @@ pub mod capture;
 pub mod cb;
 pub mod compute;
 pub mod custom;
+#[cfg(windows)]
+pub mod d3d12;
 pub mod dxc;
 #[cfg(target_os = "emscripten")]
 mod egl_web;
 pub mod gpu;
+// Lighting bakes run in the editor and the CLI; wgpu types are not Send in web builds.
+#[cfg(not(target_os = "emscripten"))]
 pub mod gpu_bake;
 pub mod passthrough;
 pub mod precompile;

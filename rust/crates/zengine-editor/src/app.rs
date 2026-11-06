@@ -1148,19 +1148,9 @@ impl EditorApp {
             r.resize_backbuffer(window.width(), window.height());
             r
         } else {
-            let (gpu, surface) = zengine_render::Gpu::with_priority(&self.prefs.graphics_apis, |instance| {
-                instance
-                    .create_surface(window.native().clone())
-                    .map_err(|e| format!("Cannot create the window surface: {e}"))
-            })?;
-            let mut r = Renderer::new(gpu)?;
-            r.set_surface(Some(surface), window.width(), window.height());
-            r
+            Renderer::for_window(&self.prefs.graphics_apis, &window)?
         };
-        let info = renderer.gpu().adapter.get_info();
-        let api =
-            GraphicsApi::from_backend(info.backend).map_or_else(|| format!("{:?}", info.backend), |g| g.name().into());
-        self.graphics_active = format!("{api} ({})", info.name);
+        self.graphics_active = renderer.gpu().description();
         // Native dialogs are modal to the visible window; a headless editor never blocks on one.
         platform::set_dialog_owner(if headless { None } else { Some(window.native()) });
         if !headless {

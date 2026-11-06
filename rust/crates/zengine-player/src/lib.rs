@@ -28,7 +28,7 @@ use zengine_engine::{BenchRecorder, Engine, EngineConfig, camera_passes, draw_ca
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
 use zengine_platform::{FrameLimiter, Profiler, Window, crash, input, os, profile, profiler};
-use zengine_render::{Gpu, GraphicsApi, RenderTarget, Renderer, UiDrawData, ViewParams};
+use zengine_render::{GraphicsApi, RenderTarget, Renderer, UiDrawData, ViewParams};
 
 pub use args::{Args, is_server_build};
 pub use signals::{request_stop, reset_stop, stop_requested};
@@ -357,11 +357,7 @@ fn create_window(args: &Args) -> Result<(Window, Renderer), String> {
     if order.is_empty() {
         order = GraphicsApi::supported();
     }
-    let (gpu, surface) = Gpu::with_priority(&order, |instance| {
-        instance.create_surface(window.native().clone()).map_err(|e| format!("Cannot create the window surface: {e}"))
-    })?;
-    let mut renderer = Renderer::new(gpu)?;
-    renderer.set_surface(Some(surface), window.width(), window.height());
+    let renderer = Renderer::for_window(&order, &window)?;
     Ok((window, renderer))
 }
 
