@@ -79,14 +79,15 @@ cargo test -p zengine-render --test it shaders::
   Отдельными бинарниками остаются только тесты, запускающие CoreCLR (он стартует один раз на процесс): `bench_micro`,
   `bridge_assemblies`, `bridge_scripting`, `scripting` (engine), `scripting_tools` (editor), `runtime` (script).
 - **Профили.** `dev`: свои крейты `opt-level = 1`, зависимости `3`, отладочная информация — только номера строк.
-  `release` — для бенчмарков и тестов в release. `dist` (fat LTO) собирает `scripts\dist.ps1`.
+  `release` — для бенчмарков и тестов в release. `scripts\dist.ps1` параллельно собирает плеер в `dist` (fat LTO,
+  он уходит в игры) и редактор с `zengine` в `dist-thin` (thin LTO); `-Fast` — всё в `dist-thin`.
 - **Форматирование.** `rust/rustfmt.toml`, ширина 120. `cargo fmt` не запускать: `zengine-cli` и
   `zengine-remote/src/ops/asset.rs` не отформатированы, а чужие незакоммиченные файлы он тоже переформатирует.
   Форматировать `rustfmt --edition 2024` только свои файлы, которые были чистыми в HEAD.
 - **Бенчмарки.** `scripts\bench.cmd <метка>` (headless), сравнение — `python tools\bench\compare.py`. Один прогон
-  плавает на 30 %: сравнивать чередующимися прогонами A/B и медианами.
+  плавает на 30 %: сравнивать чередующимися прогонами A/B и медианами. Другой профиль — `ZENGINE_BENCH_PROFILE=dist`.
 - **Место на диске.** Cargo target не чистит; изредка нужен `cargo clean` (предупредив сессии), после упаковки —
-  `cargo clean --profile dist`. Сборка подмножества (`-p ...`) пересобирает зависимости с другими фичами и
+  `cargo clean --profile dist` и `--profile dist-thin`. Сборка подмножества (`-p ...`) пересобирает зависимости с другими фичами и
   добавляет артефакты.
 - `zengine-editor.exe --help` и `zengine-player.exe --help` не печатают справку, а запускают GUI; флаги смотреть в
   `args.rs` крейтов. У `zengine` справка есть: `zengine commands`.
