@@ -469,7 +469,7 @@ pub fn build_stage(
     let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
     let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
         .map_err(|e| format!("{entry}: SPIR-V not understood by naga: {e}"))?;
-    bake_loads(&mut module);
+    parallel_loop_phis(&mut module);
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("{entry}: {}", e.into_inner()))?;
@@ -491,23 +491,18 @@ pub fn build_stage(
 /// expression of the body that a store in `continuing` uses is written again there, so a load in it reads the variable
 /// after the stores before it. naga's SPIR-V front end lowers the phis of a loop to such stores, and the next value of
 /// one phi read another one already stored (the GPU baker's next ray origin took the new direction once DXC's
-/// `--simplify-instructions` folded the origin into the phi). Such values go to temporaries before the first store, a
-/// parallel copy, and every load is named, so the backends keep it in a variable where the IR evaluates it.
-fn bake_loads(module: &mut naga::Module) {
+/// `--simplify-instructions` folded the origin into the phi). Such values go to temporaries before the first store: a
+/// parallel copy.
+fn parallel_loop_phis(module: &mut naga::Module) {
     let functions = module.functions.iter_mut().map(|(_, f)| f);
     for f in functions.chain(module.entry_points.iter_mut().map(|e| &mut e.function)) {
-        let naga::Function { body, expressions, local_variables, named_expressions, .. } = f;
+        let naga::Function { body, expressions, local_variables, .. } = f;
         parallel_phi_stores(body, expressions, local_variables);
-        for (handle, expr) in expressions.iter() {
-            if matches!(expr, naga::Expression::Load { .. }) {
-                named_expressions.entry(handle).or_insert_with(|| "load".to_owned());
-            }
-        }
     }
 }
 
 /// Stores the values of the body that the `continuing` blocks of the loops in `block` store in local variables into
-/// temporaries first (see [`bake_loads`]).
+/// temporaries first (see [`parallel_loop_phis`]).
 fn parallel_phi_stores(
     block: &mut naga::Block,
     expressions: &mut naga::Arena<naga::Expression>,
