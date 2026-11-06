@@ -1,7 +1,7 @@
 //! Micro benchmarks (port of tests/bench_micro.cpp) as a test with small counts: logging, scene serialization and
-//! queries, asset refresh and loading, UI Toolkit update/paint, spawning in a running engine, and C# scripts
-//! through the bridge (ticks of script-driven objects, Debug.Log, SendMessage, transform access, GetComponent; skipped
-//! without .NET). Prints a table and writes the results as JSON to `ZENGINE_BENCH_MICRO_OUT` when set; the timings are
+//! queries, undo snapshots, asset refresh and loading, UI Toolkit update/paint, spawning in a running engine, and C#
+//! scripts through the bridge (ticks of script-driven objects, Debug.Log, SendMessage, transform access, GetComponent,
+//! properties by name, the 2D body's string service; skipped without .NET). Prints a table and writes the results as JSON to `ZENGINE_BENCH_MICRO_OUT` when set; the timings are
 //! not asserted, only that every benchmark ran and produced a positive value (differences between two timings only
 //! have to be finite). The renderer benchmark is covered by zengine-render's tests.
 
@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::{Map, json};
-use zengine_assets::{AssetDatabase, save_png};
+use zengine_assets::{AssetDatabase, prefab, save_png};
 use zengine_core::Json;
 use zengine_engine::{BenchRecorder, Engine, EngineConfig, create_project_on_disk};
 use zengine_math::Vec3;
@@ -93,6 +93,30 @@ fn bench_scene(r: &mut Results) {
         || assert_eq!(scene.objects().iter().filter(|&&g| scene.get_component::<Light>(g).is_some()).count(), 0),
         "ms/iter",
     );
+}
+
+/// Undo and Play snapshots as the editor takes them (the whole scene through `prefab::save_scene`/`load_scene`): a
+/// finished edit costs a snapshot and a compare with the previous one; undo, redo and leaving Play restore one. The
+/// memory is the working-set growth per snapshot held (the undo stack keeps up to 100), measured first, before the
+/// heap has freed blocks of that size to reuse.
+fn bench_undo(r: &mut Results) {
+    let mut db = AssetDatabase::new();
+    let mut scene = Scene::new();
+    populate(&mut scene, 10_000);
+    let before = zengine_platform::profiler::process_memory_mb();
+    let held: Vec<Json> = (0..10).map(|_| prefab::save_scene(&mut db, &mut scene)).collect();
+    r.record("undo.snapshotMemory10k", (zengine_platform::profiler::process_memory_mb() - before) / 10.0, "MB");
+    r.record("undo.snapshotText10k", held[0].to_string().len() as f64 / (1024.0 * 1024.0), "MB");
+    drop(held);
+    let mut doc = Json::Null;
+    r.time("undo.snapshot10k", 1, 5, || doc = prefab::save_scene(&mut db, &mut scene), "ms/iter");
+    let copy = doc.clone();
+    r.time("undo.compare10k", 1, 5, || assert!(doc == copy), "ms/iter");
+    r.time("undo.restore10k", 1, 5, || assert!(prefab::load_scene(&mut db, &mut scene, &copy)), "ms/iter");
+    // A snapshot kept as text instead: written after the snapshot, parsed before the restore.
+    let mut text = String::new();
+    r.time("undo.toText10k", 1, 5, || text = serde_json::to_string(&doc).unwrap(), "ms/iter");
+    r.time("undo.parse10k", 1, 5, || _ = serde_json::from_str::<Json>(&text).unwrap(), "ms/iter");
 }
 
 fn bench_assets(r: &mut Results, dir: &Path) {
@@ -304,6 +328,45 @@ public class BenchTransformAccess : MonoBehaviour
 public class BenchGetComponent : MonoBehaviour
 {
     void Update() { for (int i = 0; i < 1000; i++) GetComponent<MeshRenderer>(); }
+}
+// A Light's properties by name: the third one its describe reports and the last one.
+public class BenchLightEmpty : MonoBehaviour
+{
+    Light l;
+    void Start() { l = gameObject.AddComponent<Light>(); }
+    void Update() { }
+}
+public class BenchLightFirst : MonoBehaviour
+{
+    Light l;
+    void Start() { l = gameObject.AddComponent<Light>(); }
+    void Update() { for (int i = 0; i < 1000; i++) l.intensity += 0.0001f; }
+}
+public class BenchLightLast : MonoBehaviour
+{
+    Light l;
+    void Start() { l = gameObject.AddComponent<Light>(); }
+    void Update() { for (int i = 0; i < 1000; i++) l.shadowAngle += 0.0001f; }
+}
+// A 2D body without gravity through the string service (p2d.*): velocity read back as text, forces sent as text.
+public class BenchBody2DEmpty : MonoBehaviour
+{
+    Rigidbody2D rb;
+    void Start() { gameObject.AddComponent<BoxCollider2D>(); rb = gameObject.AddComponent<Rigidbody2D>(); rb.gravityScale = 0f; }
+    void Update() { }
+}
+public class BenchBody2DVelocity : MonoBehaviour
+{
+    Rigidbody2D rb;
+    public float sum;
+    void Start() { gameObject.AddComponent<BoxCollider2D>(); rb = gameObject.AddComponent<Rigidbody2D>(); rb.gravityScale = 0f; }
+    void Update() { for (int i = 0; i < 1000; i++) sum += rb.velocity.x; }
+}
+public class BenchBody2DForce : MonoBehaviour
+{
+    Rigidbody2D rb;
+    void Start() { gameObject.AddComponent<BoxCollider2D>(); rb = gameObject.AddComponent<Rigidbody2D>(); rb.gravityScale = 0f; }
+    void Update() { for (int i = 0; i < 1000; i++) rb.AddForce(new float2(0.0001f, 0f)); }
 }
 "#;
 
@@ -540,6 +603,14 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
         (tick_with_order("BenchGetComponent", true) - empty) * 1000.0 / 1000.0,
         "us/call",
     );
+    // Properties by name (the access walks the component's describe up to the name) and the 2D body's string service,
+    // each minus the same object with its Light or body and an empty Update.
+    let light = tick_with("BenchLightEmpty");
+    r.record("scripts.lightPropEarly", (tick_with("BenchLightFirst") - light) * 1000.0 / 2000.0, "us/call");
+    r.record("scripts.lightPropLast", (tick_with("BenchLightLast") - light) * 1000.0 / 2000.0, "us/call");
+    let body = tick_with("BenchBody2DEmpty");
+    r.record("scripts.body2dVelocity", (tick_with("BenchBody2DVelocity") - body) * 1000.0 / 1000.0, "us/call");
+    r.record("scripts.body2dAddForce", (tick_with("BenchBody2DForce") - body) * 1000.0 / 1000.0, "us/call");
 
     // The ECS, added last so that its systems don't run in the ticks above: moving 100k entities by a parallel
     // IJobEntity and by a main-thread foreach, against 10k GameObjects moved by MonoBehaviour.Update and 10k
@@ -616,6 +687,7 @@ fn micro_benchmarks() {
     println!("Micro benchmarks");
     bench_log(&mut r, tmp.path());
     bench_scene(&mut r);
+    bench_undo(&mut r);
     bench_assets(&mut r, tmp.path());
     bench_asset_loading(&mut r, tmp.path());
     bench_uitk(&mut r);
@@ -623,12 +695,17 @@ fn micro_benchmarks() {
     bench_scripts(&mut r, tmp.path());
     bench_recorder();
     // Differences between two timings (the cost of one part of a tick) only have to be finite.
-    const DIFFERENCES: [&str; 13] = [
+    const DIFFERENCES: [&str; 18] = [
         "scripts.debugLog",
         "scripts.sendMessage",
         "scripts.transformPosition",
         "scripts.getComponent",
         "scripts.getComponentPastScript",
+        "scripts.lightPropEarly",
+        "scripts.lightPropLast",
+        "scripts.body2dVelocity",
+        "scripts.body2dAddForce",
+        "undo.snapshotMemory10k",
         "scripts.managedAllocPerTick",
         "scripts.gen0PerKTicks",
         "entities.job100k",
