@@ -29,24 +29,25 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use bytemuck::Pod;
 use zengine_math::{Frustum, Mat4};
 
+use super::draw_list::{DrawGpu, Rec};
 use super::*;
 
-const WORKGROUP: u32 = 64;
-const HI_Z_WORKGROUP: u32 = 8;
+pub(super) const WORKGROUP: u32 = 64;
+pub(super) const HI_Z_WORKGROUP: u32 = 8;
 const NO_SOURCE: u32 = u32::MAX;
 const DRAWN: u32 = 1;
 /// Bytes of indirect arguments of one draw: the early record, then the late one.
-const RECORD: u64 = 20;
+pub(super) const RECORD: u64 = 20;
 /// Triangles the frustum has to leave in a frame for culling to start. It costs 0.2-0.4 ms of CPU a frame whatever the scene and
 /// saves about 0.16 ms per million hidden triangles (`cull_lab`, RTX 4050), so a lighter frame could only lose.
-const MIN_TRIANGLES: u64 = 1_000_000;
+pub(super) const MIN_TRIANGLES: u64 = 1_000_000;
 /// Cameras of a target with state of their own.
-const VIEWS_PER_TARGET: usize = 8;
+pub(super) const VIEWS_PER_TARGET: usize = 8;
 
 /// An object, or one instance of an instanced draw (occlusion_items.hlsl: Item).
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct CullItem {
+pub(super) struct CullItem {
     center: [f32; 3],
     draw: u32,
     half: [f32; 3],
@@ -59,21 +60,42 @@ struct CullItem {
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct ItemParams {
+pub(super) struct ItemParams {
     rows: [f32; 16],
     count: u32,
     _pad: [u32; 3],
 }
 
+impl ItemParams {
+    pub(super) fn new(view_proj: &Mat4, count: usize) -> ItemParams {
+        ItemParams { rows: cb::mat(view_proj), count: count as u32, _pad: [0; 3] }
+    }
+}
+
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct BatchParams {
+pub(super) struct BatchParams {
     rows: [f32; 16],
     planes: [[f32; 4]; 6],
     center: [f32; 4],
     half: [f32; 4],
     count: u32,
     _pad: [u32; 3],
+}
+
+impl BatchParams {
+    /// For `total` instances of a mesh with `bounds`.
+    pub(super) fn new(view_proj: &Mat4, bounds: &Aabb, total: u32) -> BatchParams {
+        let (center, half) = (bounds.center(), bounds.extents());
+        BatchParams {
+            rows: cb::mat(view_proj),
+            planes: Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]),
+            center: [center.x, center.y, center.z, half.length()],
+            half: [half.x, half.y, half.z, 0.0],
+            count: total,
+            _pad: [0; 3],
+        }
+    }
 }
 
 /// Instances culling let through for the draws of a frame, by step (tests look at these).
@@ -132,10 +154,7 @@ pub(crate) struct ViewCulling {
     /// Slots used by other records after a rebuild or another scene are only extra draws for a frame.
     history: wgpu::Buffer,
     readback: Option<HistoryReadback>,
-    /// `history` as last read back: the objects that draw plainly in step 1.
-    seen: Vec<u32>,
-    /// Instances of those plain draws this frame.
-    frame_plain: u32,
+    gather: Gather,
     /// As many as the frame's draw list needs: these four go together in `group`.
     items: wgpu::Buffer,
     args: wgpu::Buffer,
@@ -143,11 +162,6 @@ pub(crate) struct ViewCulling {
     output: wgpu::Buffer,
     group: Option<wgpu::BindGroup>,
     batches: Vec<Option<BatchCulling>>,
-    frame_items: Vec<CullItem>,
-    frame_args: Vec<[u32; 5]>,
-    frame_input: Vec<InstanceData>,
-    /// Instances of `output` the runs of this frame have taken.
-    output_used: u32,
     queued: Vec<QueuedBatch>,
     /// Arguments of the batches drawn this frame.
     frame_batch_args: Vec<wgpu::Buffer>,
@@ -362,54 +376,119 @@ impl ViewCulling {
             params: buffer("occlusion params", std::mem::size_of::<ItemParams>() as u64, params),
             history: buffer("occlusion history", 4, HISTORY_USAGE),
             readback: None,
-            seen: Vec::new(),
-            frame_plain: 0,
+            gather: Gather::default(),
             items: buffer("occlusion items", 48, ITEMS_USAGE),
             args: buffer("occlusion args", 2 * RECORD, ARGS_USAGE),
             input: buffer("occlusion instances", 112, ITEMS_USAGE),
             output: buffer("occluded instances", 112, OUTPUT_USAGE),
             group: None,
             batches: Vec::new(),
-            frame_items: Vec::new(),
-            frame_args: Vec::new(),
-            frame_input: Vec::new(),
-            output_used: 0,
             queued: Vec::new(),
             frame_batch_args: Vec::new(),
         }
     }
 
+    fn indirect(&self, (offset, step): (u64, Step)) -> Indirect {
+        Indirect { args: self.args.clone(), offset, step }
+    }
+}
+
+/// What the CPU gathers for a view's culling in a frame, whatever the backend: the items, the arguments of their draws
+/// and the instances of instanced runs. The bit of a record in the history is its slot in the draw list.
+#[derive(Default)]
+pub(super) struct Gather {
+    /// The history as last read back: the objects that draw plainly in step 1.
+    pub(super) seen: Vec<u32>,
+    /// Instances of those plain draws this frame.
+    pub(super) plain: u32,
+    pub(super) items: Vec<CullItem>,
+    pub(super) args: Vec<[u32; 5]>,
+    pub(super) input: Vec<InstanceData>,
+    /// Instances of the output buffer the runs of this frame have taken.
+    pub(super) output_used: u32,
+}
+
+impl Gather {
+    pub(super) fn begin(&mut self) {
+        self.items.clear();
+        self.args.clear();
+        self.input.clear();
+        self.output_used = 0;
+        self.plain = 0;
+    }
+
     /// Adds a draw (its two records) with its instances from `first` of `output`: its index, and where its records are.
     fn add_draw(&mut self, index_count: u32, first: u32) -> (u32, u64) {
-        let draw = self.frame_args.len() as u32 / 2;
-        self.frame_args.extend([[index_count, 0, 0, 0, first]; 2]);
+        let draw = self.args.len() as u32 / 2;
+        self.args.extend([[index_count, 0, 0, 0, first]; 2]);
         (draw, draw as u64 * 2 * RECORD)
     }
 
-    /// Adds record `rec` as an object of its own (with `count` instances). None: seen lately, a plain draw. Otherwise
-    /// the arguments of its draw, in step 2 or, `transparent`, in its place after step 2.
-    fn add_object(
+    /// Adds record `r` (slot `rec`) as an object of its own with `count` instances, if it has bounds. None: a plain
+    /// draw (seen lately, or no bounds). Otherwise where the arguments of its draw are, in step 2 or, `transparent`, in
+    /// its place after step 2.
+    pub(super) fn add_object<G: DrawGpu>(
         &mut self,
         rec: usize,
-        r: &DrawRec,
+        r: &Rec<G>,
         count: u32,
         index_count: u32,
         transparent: bool,
-    ) -> Option<Indirect> {
+    ) -> Option<(u64, Step)> {
+        if !r.bounds.is_valid() {
+            return None;
+        }
         let bit = rec as u32;
         let (center, half) = center_half(&r.bounds);
         let seen = self.seen.get(rec / 32).is_some_and(|w| w & (1 << (rec % 32)) != 0);
         let (draw, flags, indirect) = if seen {
-            self.frame_plain += count;
+            self.plain += count;
             (0, DRAWN, None)
         } else {
             let (draw, records) = self.add_draw(index_count, 0);
             let step = if transparent { Step::One } else { Step::Late };
-            (draw, 0, Some(Indirect { args: self.args.clone(), offset: records + RECORD, step }))
+            (draw, 0, Some((records + RECORD, step)))
         };
         let source = NO_SOURCE;
-        self.frame_items.push(CullItem { center, draw, half, bit, source, count, first: 0, flags });
+        self.items.push(CullItem { center, draw, half, bit, source, count, first: 0, flags });
         indirect
+    }
+
+    /// Adds `recs` (slots and records: one object, or an instanced run of two or more). None: a plain draw (some
+    /// without bounds, or one object seen lately). Otherwise where the arguments of its draw are, when it draws, and
+    /// whether its instances come from the output buffer (from instance 0).
+    pub(super) fn add_run<'a, G: DrawGpu + 'a>(
+        &mut self,
+        recs: impl Iterator<Item = (usize, &'a Rec<G>)> + Clone,
+        index_count: u32,
+        transparent: bool,
+    ) -> Option<(u64, Step, bool)> {
+        if recs.clone().any(|(_, r)| !r.bounds.is_valid()) {
+            return None;
+        }
+        let n = recs.clone().count() as u32;
+        if n < 2 {
+            let (rec, r) = recs.clone().next().expect("a run");
+            return self.add_object(rec, r, 1, index_count, transparent).map(|(offset, step)| (offset, step, false));
+        }
+        let first = self.output_used;
+        let (draw, records) = self.add_draw(index_count, first);
+        for (rec, r) in recs {
+            let (center, half) = center_half(&r.bounds);
+            let (bit, source) = (rec as u32, self.input.len() as u32);
+            self.items.push(CullItem { center, draw, half, bit, source, count: 1, first, flags: 0 });
+            self.input.push(InstanceData::new(&r.world, Some(&r.normal)));
+        }
+        self.output_used += n;
+        Some((records, Step::Both, true))
+    }
+}
+
+/// Adds the instance counts of arguments read back (draws of two records) to `counts`.
+pub(super) fn add_counts(values: &[u32], counts: &mut OcclusionCounts) {
+    for pair in values.as_chunks::<10>().0 {
+        counts.early += pair[1];
+        counts.late += pair[6];
     }
 }
 
@@ -470,18 +549,14 @@ impl WgpuState {
         if new {
             view.group = None;
         }
-        view.frame_items.clear();
-        view.frame_args.clear();
-        view.frame_input.clear();
-        view.output_used = 0;
+        view.gather.begin();
         view.queued.clear();
         view.frame_batch_args.clear();
-        view.frame_plain = 0;
         let _ = device.poll(wgpu::PollType::Poll);
         if let Some(r) = view.readback.as_ref().filter(|r| r.state.load(Ordering::Acquire) == READBACK_MAPPED) {
             if let Ok(data) = r.buffer.slice(..).get_mapped_range() {
-                view.seen.clear();
-                view.seen.extend_from_slice(bytemuck::cast_slice(&data));
+                view.gather.seen.clear();
+                view.gather.seen.extend_from_slice(bytemuck::cast_slice(&data));
             }
             r.buffer.unmap();
             r.state.store(READBACK_IDLE, Ordering::Release);
@@ -500,26 +575,12 @@ impl WgpuState {
     ) -> (Option<Indirect>, Option<(wgpu::Buffer, u64)>) {
         let Some(view) = self.occlusion.view.as_mut().filter(|_| !self.occlusion.plain) else { return (None, None) };
         let draws = &self.draws;
-        if recs.clone().any(|rec| !draws[rec].bounds.is_valid()) {
-            return (None, None);
+        match view.gather.add_run(recs.map(|rec| (rec, &draws[rec])), index_count, transparent) {
+            Some((offset, step, stream)) => {
+                (Some(view.indirect((offset, step))), stream.then(|| (view.output.clone(), 0)))
+            }
+            None => (None, None),
         }
-        let n = recs.clone().count() as u32;
-        if n < 2 {
-            let rec = recs.clone().next().expect("a run");
-            return (view.add_object(rec, &draws[rec], 1, index_count, transparent), None);
-        }
-        let first = view.output_used;
-        let (draw, records) = view.add_draw(index_count, first);
-        for rec in recs {
-            let r = &draws[rec];
-            let (center, half) = center_half(&r.bounds);
-            let (bit, source) = (rec as u32, view.frame_input.len() as u32);
-            view.frame_items.push(CullItem { center, draw, half, bit, source, count: 1, first, flags: 0 });
-            view.frame_input.push(InstanceData::new(&r.world, Some(&r.normal)));
-        }
-        view.output_used += n;
-        let indirect = Indirect { args: view.args.clone(), offset: records, step: Step::Both };
-        (Some(indirect), Some((view.output.clone(), 0)))
     }
 
     /// Records chunk record `rec` of an instance batch for culling (see [`Self::occlusion_run`]).
@@ -527,10 +588,7 @@ impl WgpuState {
         let view = self.occlusion.view.as_mut().filter(|_| !self.occlusion.plain)?;
         let r = &self.draws[rec];
         let count = r.instances.as_ref()?.count;
-        if !r.bounds.is_valid() {
-            return None;
-        }
-        view.add_object(rec, r, count, index_count, false)
+        view.gather.add_object(rec, r, count, index_count, false).map(|i| view.indirect(i))
     }
 
     /// Queues the culling of the big batch of chunk record `rec`, instance by instance: the buffer of its visible
@@ -541,17 +599,7 @@ impl WgpuState {
         }
         let (batch, total, index_count) = self.instance_batch(rec)?;
         let input = self.draws[rec].instances.as_ref()?.buffer.clone();
-        let bounds = self.draws[rec].mesh.bounds;
-        let (center, half) = (bounds.center(), bounds.extents());
-        let values = BatchParams {
-            rows: cb::mat(view_proj),
-            planes: Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]),
-            center: [center.x, center.y, center.z, half.length()],
-            half: [half.x, half.y, half.z, 0.0],
-            count: total,
-            _pad: [0; 3],
-        };
-        let params = self.push_cb(&values);
+        let params = self.push_cb(&BatchParams::new(view_proj, &self.draws[rec].mesh.bounds, total));
         let (visible, args) = self.cull_batch_buffers(batch, &input);
         let device = &self.gpu.device;
         let pipelines = self.occlusion.pipelines.as_ref().expect("culling on");
@@ -605,17 +653,17 @@ impl WgpuState {
     /// Sends the frame's items to the GPU: whether there is anything to cull.
     pub(super) fn occlusion_upload(&mut self, view_proj: &Mat4) -> bool {
         let Some(view) = self.occlusion.view.as_mut() else { return false };
-        if view.frame_items.is_empty() && view.queued.is_empty() {
+        let g = &view.gather;
+        if g.items.is_empty() && view.queued.is_empty() {
             return false;
         }
         let queue = &self.gpu.queue;
-        if !view.frame_items.is_empty() {
-            let values = ItemParams { rows: cb::mat(view_proj), count: view.frame_items.len() as u32, _pad: [0; 3] };
-            queue.write_buffer(&view.params, 0, bytemuck::bytes_of(&values));
-            queue.write_buffer(&view.items, 0, bytemuck::cast_slice(&view.frame_items));
-            queue.write_buffer(&view.args, 0, bytemuck::cast_slice(&view.frame_args));
-            if !view.frame_input.is_empty() {
-                queue.write_buffer(&view.input, 0, bytemuck::cast_slice(&view.frame_input));
+        if !g.items.is_empty() {
+            queue.write_buffer(&view.params, 0, bytemuck::bytes_of(&ItemParams::new(view_proj, g.items.len())));
+            queue.write_buffer(&view.items, 0, bytemuck::cast_slice(&g.items));
+            queue.write_buffer(&view.args, 0, bytemuck::cast_slice(&g.args));
+            if !g.input.is_empty() {
+                queue.write_buffer(&view.input, 0, bytemuck::cast_slice(&g.input));
             }
             if view.group.is_none() {
                 let pipelines = self.occlusion.pipelines.as_ref().expect("culling on");
@@ -653,7 +701,7 @@ impl WgpuState {
             timestamp_writes: compute_timestamps(&timing),
         });
         let pipelines = self.occlusion.pipelines.as_ref().expect("culling on");
-        if !view.frame_input.is_empty() {
+        if !view.gather.input.is_empty() {
             Self::dispatch_items(&mut pass, view, &pipelines.items_early);
         }
         pass.set_pipeline(&pipelines.batch_early);
@@ -715,10 +763,10 @@ impl WgpuState {
     }
 
     fn dispatch_items(pass: &mut wgpu::ComputePass<'_>, view: &ViewCulling, pipeline: &wgpu::ComputePipeline) {
-        if let Some(group) = view.group.as_ref().filter(|_| !view.frame_items.is_empty()) {
+        if let Some(group) = view.group.as_ref().filter(|_| !view.gather.items.is_empty()) {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
-            pass.dispatch_workgroups((view.frame_items.len() as u32).div_ceil(WORKGROUP), 1, 1);
+            pass.dispatch_workgroups((view.gather.items.len() as u32).div_ceil(WORKGROUP), 1, 1);
         }
     }
 
@@ -740,9 +788,9 @@ impl WgpuState {
     /// for the GPU. None: that camera has not been culled.
     pub fn occlusion_counts(&self, rt: &RenderTarget, camera: u64) -> Option<OcclusionCounts> {
         let view = rt.occlusion.iter().find(|v| v.camera == camera)?;
-        let mut counts = OcclusionCounts { early: view.frame_plain, late: 0 };
+        let mut counts = OcclusionCounts { early: view.gather.plain, late: 0 };
         let device = &self.gpu.device;
-        let mut sources: Vec<(&wgpu::Buffer, u64)> = vec![(&view.args, view.frame_args.len() as u64 * RECORD)];
+        let mut sources: Vec<(&wgpu::Buffer, u64)> = vec![(&view.args, view.gather.args.len() as u64 * RECORD)];
         sources.extend(view.frame_batch_args.iter().map(|a| (a, 2 * RECORD)));
         for (source, size) in sources {
             if size == 0 {
@@ -765,11 +813,7 @@ impl WgpuState {
             rx.recv().ok()?.ok()?;
             {
                 let data = staging.slice(..).get_mapped_range().ok()?;
-                let values: &[u32] = bytemuck::cast_slice(&data);
-                for pair in values.as_chunks::<10>().0 {
-                    counts.early += pair[1];
-                    counts.late += pair[6];
-                }
+                add_counts(bytemuck::cast_slice(&data), &mut counts);
             }
             staging.unmap();
         }

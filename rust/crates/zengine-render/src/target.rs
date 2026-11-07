@@ -59,6 +59,9 @@ pub struct RenderTarget {
     pub(crate) exposure: Option<ExposureHistory>,
     /// Occlusion culling of the cameras drawing into this target.
     pub(crate) occlusion: Vec<crate::renderer::occlusion::ViewCulling>,
+    /// The same on the engine's own D3D12 backend.
+    #[cfg(windows)]
+    pub(crate) occlusion_d3d12: Vec<crate::renderer::D3d12ViewCulling>,
 }
 
 impl RenderTarget {
@@ -121,6 +124,8 @@ impl RenderTarget {
             gi_history: None,
             exposure: None,
             occlusion: Vec::new(),
+            #[cfg(windows)]
+            occlusion_d3d12: Vec::new(),
         }
     }
 
@@ -155,6 +160,8 @@ impl RenderTarget {
             gi_history: None,
             exposure: None,
             occlusion: Vec::new(),
+            #[cfg(windows)]
+            occlusion_d3d12: Vec::new(),
         })
     }
 

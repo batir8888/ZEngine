@@ -8,6 +8,7 @@
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
+use super::occlusion::ViewCulling;
 use super::*;
 use crate::cb::InstanceData;
 use crate::d3d12::Bind;
@@ -15,6 +16,7 @@ use crate::renderer::draw_list::{self, DrawGpu, Rec};
 use crate::renderer::environment::{self, AutoSky};
 use crate::renderer::frame::{self, Item};
 use crate::renderer::light_clusters::{self, LightGrid};
+use crate::renderer::occlusion::RECORD;
 use crate::rhi::{BufferRange, BufferUsage, Compare};
 use zengine_gi::SkyImage;
 use zengine_scene::components::ReflectionProbe;
@@ -84,6 +86,28 @@ pub(super) struct ScenePass {
     cull: InstanceCull,
     /// Instance data of entity batches once written, kept for the next uploads (they are large).
     spare_instances: Vec<Vec<InstanceData>>,
+}
+
+/// What occlusion culling makes of a run of the main pass (wgpu: `Prepared::indirect`).
+enum Culling {
+    /// Drawn plainly: in the first part of the pass (opaque runs), or in its place.
+    Plain,
+    /// From the view's arguments at this offset, in the part of the pass the step says; with its instances from the
+    /// view's output buffer.
+    Indirect(u64, Step, bool),
+    /// Chunks of a batch, each plain (None: the first part) or from the view's arguments at an offset (the second).
+    Chunks(Vec<Option<u64>>),
+}
+
+/// The runs a replay of the main pass draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// All of them, in one go.
+    All,
+    /// The first part of a pass split by occlusion culling: the opaque runs seen lately.
+    Early,
+    /// The second part: the opaque runs the culling lets through, then the transparent ones.
+    Late,
 }
 
 /// Registers of a mesh draw: t0..t33.
@@ -258,6 +282,7 @@ impl D3d12State {
         let (Some(color), Some(depth)) = (rt.srgb_view.as_d3d12().cloned(), rt.depth_target.as_d3d12().cloned()) else {
             return Err("a target of another renderer".into());
         };
+        let depth_sampled = rt.depth_view.as_d3d12().cloned().ok_or("a target of another renderer")?;
         self.report_unported(scene, vp);
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
@@ -283,6 +308,7 @@ impl D3d12State {
             post,
             meshes,
             stats,
+            occlusion,
             draws: draw_list,
             other_draws,
             gathers,
@@ -600,25 +626,96 @@ impl D3d12State {
         if !vp.keep_depth {
             list.clear_depth(&depth, 1.0, 0);
         }
+        // Occlusion culling of this camera's main pass, as on wgpu: when the frustum leaves enough triangles.
+        let triangles: u64 = opaque
+            .iter()
+            .chain(&transparent)
+            .map(|it| {
+                let r = draws[it.rec].r;
+                (r.gpu.indices / 3) as u64 * r.instances.as_ref().map_or(1, |c| c.count as u64)
+            })
+            .sum();
+        let mut occluding =
+            if vp.occlusion_culling && draw_mode == DrawMode::Shaded && triangles >= occlusion.min_triangles {
+                let draws = opaque.len() + transparent.len();
+                Some(occlusion.begin(device, &mut list, vp.history, rt, draws, draw_list.len())?)
+            } else {
+                None
+            };
         // Big entity batches: their instances culled on the GPU for this view (after the shadow maps, which use the same
-        // buffers), a batch once.
+        // buffers), a batch once; with occlusion culling, by its kernels.
         let mut culled: SmallVec<[(u32, instance_cull::Culled); 4]> = SmallVec::new();
         for it in &opaque {
             let r = draws[it.rec].r;
             if let Some(c) = r.instances.as_ref().filter(|_| instance_cull::on_gpu(r))
                 && !culled.iter().any(|x| x.0 == c.batch)
             {
-                let buffers = pass.cull.cull(&mut list, device, r, r.gpu.indices, &view_proj)?;
+                let buffers = match occluding.as_mut() {
+                    Some(v) => v.batch(device, &mut list, &mut pass.cull, r, r.gpu.indices, &view_proj)?,
+                    None => pass.cull.cull(&mut list, device, r, r.gpu.indices, &view_proj)?,
+                };
                 culled.push((c.batch, buffers));
             }
         }
-        if !culled.is_empty() {
-            list.bind_for_draws();
-        }
-        match &gbuffer {
+        // Instanced runs, as on wgpu: consecutive opaque items with the same mesh, material, tint and shadow
+        // receiving, none fading between LOD levels. Transparent ones one at a time, back to front.
+        let same = |a: &Item, b: &Item| {
+            let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
+            match (&ra.instances, &rb.instances) {
+                (Some(x), Some(y)) => return x.batch == y.batch, // chunks of one batch: its runs
+                (None, None) => {}
+                _ => return false,
+            }
+            ra.gpu.id == rb.gpu.id
+                && Arc::ptr_eq(&a.mat, &b.mat)
+                && ra.receive_shadows == rb.receive_shadows
+                && ra.tint == rb.tint
+                && !lod.fade.contains_key(&ra.go)
+                && !lod.fade.contains_key(&rb.go)
+        };
+        let runs: Vec<(&[Item], bool)> =
+            opaque.chunk_by(same).map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true))).collect();
+        let batch_of = |run: &[Item]| {
+            let batch = draws[run[0].rec].r.instances.as_ref().map(|c| c.batch);
+            culled.iter().find(|c| Some(c.0) == batch).map(|c| &c.1)
+        };
+        // What culling makes of each run (none without it), and its kernels before the first part of the pass.
+        let plans: Vec<Culling> = match occluding.as_mut() {
+            Some(v) => runs
+                .iter()
+                .map(|&(run, transparent)| {
+                    let r = draws[run[0].rec].r;
+                    if batch_of(run).is_some() {
+                        return Culling::Plain; // drawn from the batch's buffers
+                    }
+                    let gather = &mut v.gather;
+                    if r.instances.is_some() {
+                        let chunks = run.iter().map(|it| {
+                            let d = &draws[it.rec];
+                            let count = d.r.instances.as_ref().expect("a chunk").count;
+                            gather.add_object(d.slot as usize, d.r, count, r.gpu.indices, false).map(|i| i.0)
+                        });
+                        return Culling::Chunks(chunks.collect());
+                    }
+                    let recs = run.iter().map(|it| (draws[it.rec].slot as usize, draws[it.rec].r));
+                    match gather.add_run(recs, r.gpu.indices, transparent) {
+                        Some((offset, step, stream)) => Culling::Indirect(offset, step, stream),
+                        None => Culling::Plain,
+                    }
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let split = match occluding.as_mut() {
+            Some(v) => occlusion.early(v, &mut list, &view_proj)?,
+            None => false,
+        };
+        list.bind_for_draws();
+        let set_targets = |list: &mut d3d12::CommandList| match &gbuffer {
             Some(g) => list.set_targets(&[target, g], Some(&depth)),
             None => list.set_targets(&[target], Some(&depth)),
-        }
+        };
+        set_targets(&mut list);
         // Every draw of a pass with the g-buffer has its second target, masked unless the draw writes it.
         let g_format = gbuffer.as_ref().map(|_| GBUFFER_FORMAT);
         list.set_constants(0, bytemuck::bytes_of(&f))?;
@@ -646,121 +743,185 @@ impl D3d12State {
         let (single, inst) =
             if gbuffer.is_some() { (&pass.mesh_g, &pass.mesh_inst_g) } else { (&pass.mesh, &pass.mesh_inst) };
         let opaque_start = std::time::Instant::now();
-        // Instanced runs, as on wgpu: consecutive opaque items with the same mesh, material, tint and shadow
-        // receiving, none fading between LOD levels. Transparent ones one at a time, back to front.
-        let same = |a: &Item, b: &Item| {
-            let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
-            match (&ra.instances, &rb.instances) {
-                (Some(x), Some(y)) => return x.batch == y.batch, // chunks of one batch: its runs
-                (None, None) => {}
-                _ => return false,
-            }
-            ra.gpu.id == rb.gpu.id
-                && Arc::ptr_eq(&a.mat, &b.mat)
-                && ra.receive_shadows == rb.receive_shadows
-                && ra.tint == rb.tint
-                && !lod.fade.contains_key(&ra.go)
-                && !lod.fade.contains_key(&rb.go)
-        };
-        let runs = opaque.chunk_by(same).map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true)));
         let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
-        // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
-        let (mut bound_mat, mut bound_mesh) = (None, None);
-        for (run, transparent_pass) in runs {
-            let chunked = draws[run[0].rec].r.instances.is_some();
-            let (it, instanced) = (&run[0], run.len() > 1 || chunked);
-            let d = &draws[it.rec];
-            let mat_key = Arc::as_ptr(&it.mat) as usize;
-            // Between single and instanced draws of one material only the pipeline changes.
-            let rebind = bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
-            if bound_mat != Some((mat_key, transparent_pass, instanced)) {
-                bound_mat = Some((mat_key, transparent_pass, instanced));
-                let (program, vertex) =
-                    if instanced { (inst, VertexKind::MeshInstanced) } else { (single, VertexKind::Mesh) };
-                let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
-                key.gbuffer = g_format;
-                key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
-                if transparent_pass {
-                    key.blend = Blend::Alpha;
-                    key.depth_mode = DepthMode::Test; // depth test, no depth write
+        // The runs of a part of the pass (see `Part`), with the view's culling.
+        let mut draw_runs = |list: &mut d3d12::CommandList, part: Part, view: Option<&ViewCulling>| {
+            // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
+            let (mut bound_mat, mut bound_mesh) = (None, None);
+            for (k, &(run, transparent_pass)) in runs.iter().enumerate() {
+                if transparent_pass && part == Part::Early {
+                    break;
                 }
-                list.set_pipeline(pipelines.get(device, program, &key)?);
+                // The second part of a split pass: what the culling lets through, then the transparent objects.
+                let late = part == Part::Late && !transparent_pass;
+                let plan = plans.get(k);
+                let chunked = draws[run[0].rec].r.instances.is_some();
+                let (it, instanced) = (&run[0], run.len() > 1 || chunked);
+                let d = &draws[it.rec];
+                let (r, mesh) = (d.r, &d.r.gpu);
+                let tris = (mesh.indices / 3) as i32;
+                let batch = batch_of(run);
+                // The statistics count a run once (opaque ones before the culling decides), as on wgpu.
+                if !late && plan.is_some() {
+                    let counts = run.iter().map(|it| draws[it.rec].r.instances.as_ref().map_or(1, |c| c.count as i32));
+                    let (calls, objects) = if batch.is_some() {
+                        (1, counts.sum())
+                    } else if chunked {
+                        (run.len() as i32, counts.sum())
+                    } else {
+                        (1, run.len() as i32)
+                    };
+                    stats.draw_calls += calls;
+                    stats.objects += objects;
+                    stats.triangles += tris * objects;
+                }
+                let drawn = match (plan, batch) {
+                    (_, Some(_)) | (None, _) => true,
+                    (Some(Culling::Plain), _) => !late,
+                    (Some(Culling::Indirect(_, step, _)), _) => late || *step != Step::Late,
+                    (Some(Culling::Chunks(c)), _) => c.iter().any(|i| i.is_some() == late),
+                };
+                if !drawn {
+                    continue;
+                }
+                let mat_key = Arc::as_ptr(&it.mat) as usize;
+                // Between single and instanced draws of one material only the pipeline changes.
+                let rebind = bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
+                if bound_mat != Some((mat_key, transparent_pass, instanced)) {
+                    bound_mat = Some((mat_key, transparent_pass, instanced));
+                    let (program, vertex) =
+                        if instanced { (inst, VertexKind::MeshInstanced) } else { (single, VertexKind::Mesh) };
+                    let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
+                    key.gbuffer = g_format;
+                    key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
+                    if transparent_pass {
+                        key.blend = Blend::Alpha;
+                        key.depth_mode = DepthMode::Test; // depth test, no depth write
+                    }
+                    list.set_pipeline(pipelines.get(device, program, &key)?);
+                }
+                if rebind {
+                    let mb = &materials[&mat_key];
+                    list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
+                    let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
+                    list.set_samplers(&[mb.sampler, compare, clamped, clamped, clamped, point])?;
+                    let mut binds = [Bind::None; MESH_SRVS];
+                    for reg in [0, 16, 17, 19] {
+                        binds[reg] = Bind::Texture(white);
+                    }
+                    for (reg, v) in &mb.views {
+                        binds[*reg] = Bind::Texture(v.as_d3d12().ok_or("a texture of another renderer")?);
+                    }
+                    if let Some(v) = sky {
+                        binds[3] = Bind::Texture(v);
+                    }
+                    if let Some(m) = cascade_map {
+                        (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));
+                    }
+                    if let Some(m) = local_map {
+                        (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
+                    }
+                    if let Some((buffer, range)) = &cells {
+                        binds[33] = Bind::Buffer(buffer, *range);
+                    }
+                    list.set_resources(&binds)?;
+                }
+                let (fade, invert) =
+                    if instanced { (1.0, false) } else { lod.fade.get(&r.go).copied().unwrap_or((1.0, false)) };
+                let o =
+                    frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, None);
+                list.set_constants(1, bytemuck::bytes_of(&o))?;
+                if bound_mesh != Some(mesh.id) {
+                    bound_mesh = Some(mesh.id);
+                    list.set_vertex_buffer(0, &mesh.vb, 0);
+                    list.set_index_buffer(&mesh.ib, 0, true);
+                }
+                if let Some((visible, args)) = batch {
+                    // A big batch: all its instances, culled on the GPU (with occlusion culling, a record per part).
+                    list.set_vertex_buffer(1, visible, 0);
+                    list.draw_indexed_indirect(args, if late { RECORD } else { 0 });
+                    if plan.is_none() {
+                        let count: i32 = run
+                            .iter()
+                            .filter_map(|it| draws[it.rec].r.instances.as_ref())
+                            .map(|c| c.count as i32)
+                            .sum();
+                        stats.draw_calls += 1;
+                        stats.objects += count;
+                        stats.triangles += tris * count;
+                    }
+                    continue;
+                }
+                match plan {
+                    None if chunked => {
+                        // Instance chunks: the runs of their batch's buffer.
+                        draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
+                        for &(rec, first, count) in &chunk_runs {
+                            let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                            list.set_vertex_buffer(
+                                1,
+                                buffer,
+                                first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                            );
+                            list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                            stats.draw_calls += 1;
+                            stats.objects += count as i32;
+                            stats.triangles += tris * count as i32;
+                        }
+                    }
+                    Some(Culling::Chunks(chunks)) => {
+                        // Each chunk on its own: plainly when seen lately, else as the culling decides.
+                        for (it, indirect) in run.iter().zip(chunks).filter(|c| c.1.is_some() == late) {
+                            let c = draws[it.rec].r.instances.as_ref().expect("a chunk");
+                            list.set_vertex_buffer(
+                                1,
+                                &c.buffer,
+                                c.first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                            );
+                            match (indirect, view) {
+                                (Some(offset), Some(view)) => list.draw_indexed_indirect(view.args(), *offset),
+                                _ => list.draw_indexed(mesh.indices, c.count, 0, 0, 0),
+                            }
+                        }
+                    }
+                    Some(Culling::Indirect(offset, step, stream)) => {
+                        let view = view.expect("culling on");
+                        if *stream {
+                            list.set_vertex_buffer(1, view.output(), 0);
+                        }
+                        let offset = if late && *step == Step::Both { offset + RECORD } else { *offset };
+                        list.draw_indexed_indirect(view.args(), offset);
+                    }
+                    _ => {
+                        if instanced {
+                            instances.clear();
+                            instances.extend(run.iter().map(|it| {
+                                let r = draws[it.rec].r;
+                                InstanceData::new(&r.world, Some(&r.normal))
+                            }));
+                            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                        }
+                        let n = run.len() as i32;
+                        list.draw_indexed(mesh.indices, n as u32, 0, 0, 0);
+                        if plan.is_none() {
+                            stats.draw_calls += 1;
+                            stats.objects += n;
+                            stats.triangles += tris * n;
+                        }
+                    }
+                }
             }
-            if rebind {
-                let mb = &materials[&mat_key];
-                list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
-                let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
-                list.set_samplers(&[mb.sampler, compare, clamped, clamped, clamped, point])?;
-                let mut binds = [Bind::None; MESH_SRVS];
-                for reg in [0, 16, 17, 19] {
-                    binds[reg] = Bind::Texture(white);
-                }
-                for (reg, v) in &mb.views {
-                    binds[*reg] = Bind::Texture(v.as_d3d12().ok_or("a texture of another renderer")?);
-                }
-                if let Some(v) = sky {
-                    binds[3] = Bind::Texture(v);
-                }
-                if let Some(m) = cascade_map {
-                    (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));
-                }
-                if let Some(m) = local_map {
-                    (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
-                }
-                if let Some((buffer, range)) = &cells {
-                    binds[33] = Bind::Buffer(buffer, *range);
-                }
-                list.set_resources(&binds)?;
-            }
-            let (r, mesh) = (d.r, &d.r.gpu);
-            let (fade, invert) =
-                if instanced { (1.0, false) } else { lod.fade.get(&r.go).copied().unwrap_or((1.0, false)) };
-            let o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, None);
-            list.set_constants(1, bytemuck::bytes_of(&o))?;
-            if bound_mesh != Some(mesh.id) {
-                bound_mesh = Some(mesh.id);
-                list.set_vertex_buffer(0, &mesh.vb, 0);
-                list.set_index_buffer(&mesh.ib, 0, true);
-            }
-            let batch = r.instances.as_ref().map(|c| c.batch);
-            if let Some((_, (visible, args))) = culled.iter().find(|c| Some(c.0) == batch) {
-                // A big batch: all its instances, culled on the GPU. The statistics count those of its visible chunks,
-                // as on wgpu.
-                list.set_vertex_buffer(1, visible, 0);
-                list.draw_indexed_indirect(args, 0);
-                let count: i32 =
-                    run.iter().filter_map(|it| draws[it.rec].r.instances.as_ref()).map(|c| c.count as i32).sum();
-                stats.draw_calls += 1;
-                stats.objects += count;
-                stats.triangles += (mesh.indices / 3) as i32 * count;
-                continue;
-            }
-            if chunked {
-                // Instance chunks: the runs of their batch's buffer.
-                draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
-                for &(rec, first, count) in &chunk_runs {
-                    let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
-                    list.set_vertex_buffer(1, buffer, first as u64 * std::mem::size_of::<InstanceData>() as u64);
-                    list.draw_indexed(mesh.indices, count, 0, 0, 0);
-                    stats.draw_calls += 1;
-                    stats.objects += count as i32;
-                    stats.triangles += (mesh.indices / 3) as i32 * count as i32;
-                }
-                continue;
-            }
-            if instanced {
-                instances.clear();
-                instances.extend(run.iter().map(|it| {
-                    let r = draws[it.rec].r;
-                    InstanceData::new(&r.world, Some(&r.normal))
-                }));
-                list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
-            }
-            let n = run.len() as i32;
-            list.draw_indexed(mesh.indices, n as u32, 0, 0, 0);
-            stats.draw_calls += 1;
-            stats.objects += n;
-            stats.triangles += (mesh.indices / 3) as i32 * n;
+            Ok::<_, String>(())
+        };
+        if split {
+            // Occlusion culling: first what was seen last frame, then what its depth does not hide.
+            draw_runs(&mut list, Part::Early, occluding.as_ref())?;
+            let v = occluding.as_mut().expect("culling on");
+            occlusion.late(v, &mut list, device, &depth_sampled, &view_proj)?;
+            set_targets(&mut list);
+            draw_runs(&mut list, Part::Late, occluding.as_ref())?;
+        } else {
+            draw_runs(&mut list, Part::All, occluding.as_ref())?;
         }
         cpu_track("CPU.Opaque", opaque_start);
         if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
@@ -770,8 +931,11 @@ impl D3d12State {
             post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?;
         }
         let submit_start = std::time::Instant::now();
-        device.submit(list)?;
+        let fence = device.submit(list)?;
         cpu_track("CPU.Submit", submit_start);
+        if let Some(v) = occluding {
+            v.end(rt, fence);
+        }
         rt.prev_view_proj = view_proj;
         rt.has_prev = true;
         if vp.history != 0 {

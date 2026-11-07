@@ -242,6 +242,11 @@ impl BufferUsage {
     pub fn contains(self, other: BufferUsage) -> bool {
         self.0 & other.0 == other.0
     }
+
+    /// `self | other`, in constants.
+    pub const fn union(self, other: BufferUsage) -> BufferUsage {
+        BufferUsage(self.0 | other.0)
+    }
 }
 
 impl BitOr for BufferUsage {

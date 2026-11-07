@@ -35,6 +35,8 @@ use crate::uniforms::{Arena, UniformRef};
 mod backend;
 #[cfg(windows)]
 mod d3d12_state;
+#[cfg(windows)]
+pub(crate) use d3d12_state::occlusion::ViewCulling as D3d12ViewCulling;
 mod draw_list;
 mod dynamic_gi;
 mod effects;
