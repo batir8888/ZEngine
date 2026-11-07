@@ -643,6 +643,8 @@ struct Inner {
     null_uav: CpuDescriptor,
     /// Below resource binding tier 3 every entry of a table must be valid, not only the ones shaders read.
     full_tables: bool,
+    /// Ray tracing tier 1.1: ray queries in compute kernels, acceleration structures.
+    ray_queries: bool,
     /// Argument layouts of indirect indexed draws and dispatches.
     draw_indexed_signature: ID3D12CommandSignature,
     dispatch_signature: ID3D12CommandSignature,
@@ -858,6 +860,15 @@ impl Device {
             if options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_2.0 {
                 return Err(format!("D3D12: {name} has resource binding tier 1"));
             }
+            let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+            let ray_queries = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS5,
+                    &mut options5 as *mut _ as *mut std::ffi::c_void,
+                    size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>() as u32,
+                )
+                .is_ok()
+                && options5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
             let queue: ID3D12CommandQueue = check(
                 "command queue",
                 device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -953,6 +964,7 @@ impl Device {
                 draw_indexed_signature,
                 dispatch_signature,
                 full_tables: options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_3.0,
+                ray_queries,
                 device,
                 queue,
                 fence,
@@ -1616,6 +1628,12 @@ impl Device {
         self.inner.wait(self.inner.signalled.load(Ordering::SeqCst))
     }
 
+    /// Whether compute kernels can trace rays (ray queries, DXR 1.1): what [`CommandList::build_blas`] and
+    /// [`CommandList::build_tlas`] need.
+    pub fn ray_queries(&self) -> bool {
+        self.inner.ray_queries
+    }
+
     /// The pixels of the view's first mip and layer as tightly packed rows (blocks for compressed formats), top row
     /// first. Waits for the GPU.
     pub fn read_back(&self, v: &View) -> Result<Vec<u8>, String> {
@@ -1881,6 +1899,35 @@ pub enum Bind<'a> {
     None,
     Texture(&'a View),
     Buffer(&'a Buffer, BufferRange),
+    /// A top level acceleration structure (texture registers only).
+    Accel(&'a AccelStructure),
+}
+
+/// A ray tracing acceleration structure: a buffer that stays in the acceleration structure state. A top level one
+/// keeps the bottom level ones its instances point at.
+pub struct AccelStructure {
+    resource: ID3D12Resource,
+    _blas: Vec<Arc<AccelStructure>>,
+}
+
+impl AccelStructure {
+    fn address(&self) -> u64 {
+        // SAFETY: reading the buffer's address.
+        unsafe { self.resource.GetGPUVirtualAddress() }
+    }
+}
+
+/// An instance of a top level acceleration structure, as `D3D12_RAYTRACING_INSTANCE_DESC` lays it out.
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct InstanceDesc {
+    /// Row-major 3x4 object-to-world transform.
+    transform: [f32; 12],
+    /// Custom id (24 bits) and mask (8 bits).
+    id_mask: u32,
+    /// Hit group offset (24 bits) and flags (8 bits).
+    offset_flags: u32,
+    blas: u64,
 }
 
 /// Upload memory of a list, mapped for as long as it lives.
@@ -2124,6 +2171,10 @@ impl CommandList {
                     self.transition_buffer(buf, SHADER_READ);
                     [buf.key() as u64, r.offset, r.size, r.stride as u64 + 1]
                 }
+                Bind::Accel(a) => {
+                    self.keep.push(a.resource.clone().into());
+                    [a.address(), 0, 0, u64::MAX]
+                }
             });
         }
         if key == self.last_srvs[self.compute as usize] {
@@ -2144,6 +2195,7 @@ impl CommandList {
                 Bind::None => {}
                 Bind::Texture(v) => self.transition(v, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 Bind::Buffer(buf, _) => self.transition_buffer(buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                Bind::Accel(_) => return Err("an acceleration structure is not storage".into()),
             }
         }
         let table = self.table(binds, UAV_SLOTS, true)?;
@@ -2181,6 +2233,20 @@ impl CommandList {
                     } else {
                         i.device.CreateShaderResourceView(&b.resource, Some(&buffer_srv(&r)), dst);
                     }
+                },
+                // SAFETY: a view of a structure the list keeps, by address (no resource), into the list's ring entry.
+                Bind::Accel(a) => unsafe {
+                    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_UNKNOWN,
+                        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                                Location: a.address(),
+                            },
+                        },
+                    };
+                    i.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), dst);
                 },
             }
         }
@@ -2454,6 +2520,125 @@ impl CommandList {
             self.vertex_dirty = false;
         }
         self.storage_barrier();
+    }
+
+    /// A bottom level acceleration structure of a triangle mesh (`positions`, 32-bit `indices`), opaque, built for
+    /// fast tracing; complete for the builds and dispatches recorded after it. Needs [`Device::ray_queries`].
+    pub fn build_blas(&mut self, positions: &[[f32; 3]], indices: &[u32]) -> Result<Arc<AccelStructure>, String> {
+        // Inputs may lie in upload memory, which is in a state builds read.
+        let vertices = self.upload_aligned(bytemuck::cast_slice(positions), 16)?;
+        let index = self.upload_aligned(bytemuck::cast_slice(indices), 16)?;
+        let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT_R32_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: indices.len() as u32,
+                    VertexCount: positions.len() as u32,
+                    IndexBuffer: index,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: vertices, StrideInBytes: 12 },
+                },
+            },
+        };
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: 1,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: &geometry },
+        };
+        self.build_accel(&inputs, Vec::new())
+    }
+
+    /// A top level acceleration structure of `instances`: bottom level structure, row-major 3x4 object-to-world
+    /// transform, custom id (24 bits) and mask. It keeps the bottom level structures.
+    pub fn build_tlas(
+        &mut self,
+        instances: &[(&Arc<AccelStructure>, [f32; 12], u32, u8)],
+    ) -> Result<Arc<AccelStructure>, String> {
+        let descs: Vec<InstanceDesc> = instances
+            .iter()
+            .map(|&(blas, transform, id, mask)| InstanceDesc {
+                transform,
+                id_mask: (id & 0xFF_FFFF) | (mask as u32) << 24,
+                offset_flags: 0,
+                blas: blas.address(),
+            })
+            .collect();
+        let address = if descs.is_empty() { 0 } else { self.upload_aligned(bytemuck::cast_slice(&descs), 16)? };
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE,
+            NumDescs: descs.len() as u32,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: address },
+        };
+        self.build_accel(&inputs, instances.iter().map(|i| i.0.clone()).collect())
+    }
+
+    fn build_accel(
+        &mut self,
+        inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
+        blas: Vec<Arc<AccelStructure>>,
+    ) -> Result<Arc<AccelStructure>, String> {
+        let i = self.inner.clone();
+        let device: ID3D12Device5 = check("ray tracing device", i.device.cast())?;
+        let list: ID3D12GraphicsCommandList4 = check("ray tracing list", self.list.cast())?;
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: the inputs and what they point at are alive for the call.
+        unsafe { device.GetRaytracingAccelerationStructurePrebuildInfo(inputs, &mut info) };
+        let size = |n: u64| n.max(1).next_multiple_of(D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64);
+        let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        let result = buffer_with_flags(
+            &i.device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            size(info.ResultDataMaxSizeInBytes),
+            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            uav,
+        )?;
+        // Promoted from the common state to storage by the build.
+        let scratch = buffer_with_flags(
+            &i.device,
+            D3D12_HEAP_TYPE_DEFAULT,
+            size(info.ScratchDataSizeInBytes),
+            D3D12_RESOURCE_STATE_COMMON,
+            uav,
+        )?;
+        // SAFETY: both buffers are kept by the list; the inputs' memory is the list's upload memory.
+        unsafe {
+            let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+                DestAccelerationStructureData: result.GetGPUVirtualAddress(),
+                Inputs: *inputs,
+                SourceAccelerationStructureData: 0,
+                ScratchAccelerationStructureData: scratch.GetGPUVirtualAddress(),
+            };
+            list.BuildRaytracingAccelerationStructure(&desc, None);
+            // Complete for what reads it next: a top level build, a dispatch.
+            let barrier = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: borrowed(&result) }),
+                },
+            };
+            self.list.ResourceBarrier(&[barrier]);
+        }
+        self.keep.push(scratch.into());
+        self.keep.push(result.clone().into());
+        Ok(Arc::new(AccelStructure { resource: result, _blas: blas }))
+    }
+
+    /// Copies `data` into the list's upload memory at an alignment of `align`; the copy's GPU address.
+    fn upload_aligned(&mut self, data: &[u8], align: u64) -> Result<u64, String> {
+        let (buffer, at, dst) = self.upload_space((data.len() as u64).max(1), align)?;
+        // SAFETY: the space holds `data.len()` bytes; the GPU reads it only after the list is submitted.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
+            Ok(buffer.GetGPUVirtualAddress() + at)
+        }
     }
 
     /// Storage written by earlier draws or dispatches is complete before the next one with storage.

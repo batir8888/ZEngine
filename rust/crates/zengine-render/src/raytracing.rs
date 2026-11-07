@@ -1,8 +1,10 @@
 //! Ray tracing acceleration structures (RayTracingAccelerationStructure): instances of meshes with their
-//! transforms, a bottom level structure per mesh and a top level one per build. WGSL compute kernels trace rays
-//! through them with ray queries (DX12 and Vulkan devices made with the project's Ray Tracing setting).
+//! transforms, a bottom level structure per mesh and a top level one per build. Compute kernels trace rays through
+//! them with ray queries: on wgpu (DX12 and Vulkan devices made with the project's Ray Tracing setting) and on the
+//! engine's own D3D12 backend (DXR 1.1, backlog G-1). [`RtasSet`] keeps what both share; the builds are the
+//! backends'.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use zengine_assets::{AssetDatabase, Mesh, Vertex};
@@ -26,24 +28,51 @@ struct Instance {
 }
 
 /// An acceleration structure of a script: manual (instances added one by one) or automatic (every renderer of the
-/// scene on a layer of `layer_mask`, gathered again by each build).
-pub(crate) struct Rtas {
+/// scene on a layer of `layer_mask`, gathered again by each build). `T`: the backend's top level structure.
+pub(crate) struct Rtas<T> {
     automatic: bool,
     layer_mask: u32,
     instances: BTreeMap<i32, Instance>,
     next_handle: i32,
-    tlas: Option<Arc<wgpu::Tlas>>,
+    tlas: Option<Arc<T>>,
     built: usize,
 }
 
-/// The bottom level structure of a mesh (while the mesh lives).
-pub(crate) struct BlasEntry {
+/// The bottom level structure `B` of a mesh (while the mesh lives).
+struct BlasEntry<B> {
     mesh: Weak<Mesh>,
-    blas: wgpu::Blas,
+    blas: B,
+}
+
+/// What a build takes of an instance: mesh, world matrix, mask and custom id.
+pub(crate) type BuildInstance = (Arc<Mesh>, Mat4, u8, u32);
+
+/// The key of a mesh's bottom level structure.
+pub(crate) fn mesh_key(mesh: &Arc<Mesh>) -> usize {
+    Arc::as_ptr(mesh) as usize
+}
+
+/// The custom data of instance `index` of a build: its id, or its index for [`INSTANCE_ID_INDEX`] (24 bits).
+pub(crate) fn custom_id(index: usize, id: u32) -> u32 {
+    (if id == INSTANCE_ID_INDEX { index as u32 } else { id }) & 0xFF_FFFF
+}
+
+/// The acceleration structures of scripts (top level `T`) and the bottom level structures `B` of their meshes: what
+/// every backend keeps alike.
+pub(crate) struct RtasSet<T, B> {
+    rtas: HashMap<i32, Rtas<T>>,
+    next: i32,
+    blas: HashMap<usize, BlasEntry<B>>,
+}
+
+impl<T, B> Default for RtasSet<T, B> {
+    fn default() -> Self {
+        RtasSet { rtas: HashMap::new(), next: 1, blas: HashMap::new() }
+    }
 }
 
 /// The 3x4 row-major instance transform (column vectors) of a world matrix (row vectors, `v * M`).
-fn instance_transform(world: &Mat4) -> [f32; 12] {
+pub(crate) fn instance_transform(world: &Mat4) -> [f32; 12] {
     let m = &world.m;
     let mut t = [0.0; 12];
     for row in 0..3 {
@@ -121,24 +150,24 @@ fn renderer_geometry(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) ->
     None
 }
 
-impl WgpuState {
+impl<T, B> RtasSet<T, B> {
     /// A new acceleration structure; returns its id.
-    pub fn rtas_create(&mut self, automatic: bool, layer_mask: u32) -> i32 {
-        let id = self.next_rtas;
-        self.next_rtas += 1;
+    pub fn create(&mut self, automatic: bool, layer_mask: u32) -> i32 {
+        let id = self.next;
+        self.next += 1;
         let r = Rtas { automatic, layer_mask, instances: BTreeMap::new(), next_handle: 1, tlas: None, built: 0 };
         self.rtas.insert(id, r);
         id
     }
 
-    pub fn rtas_release(&mut self, rtas: i32) {
+    pub fn release(&mut self, rtas: i32) {
         self.rtas.remove(&rtas);
     }
 
     /// Adds `go`'s renderer (mesh, skinned mesh in its current pose, terrain) with its current transform; returns
     /// the instance handle (-1 when `go` has no traceable renderer). `id` [`INSTANCE_ID_INDEX`]: the instance's
     /// index in the built structure.
-    pub fn rtas_add_renderer(
+    pub fn add_renderer(
         &mut self,
         db: &mut AssetDatabase,
         scene: &mut Scene,
@@ -159,7 +188,7 @@ impl WgpuState {
     }
 
     /// Removes an instance by handle, or every instance of game object `go` when `handle` is 0.
-    pub fn rtas_remove(&mut self, rtas: i32, handle: i32, go: ObjectId) {
+    pub fn remove(&mut self, rtas: i32, handle: i32, go: ObjectId) {
         if let Some(r) = self.rtas.get_mut(&rtas) {
             if handle != 0 {
                 r.instances.remove(&handle);
@@ -172,7 +201,7 @@ impl WgpuState {
     /// Takes the transform (and a skinned mesh's pose, a terrain's heights) of `go` again for its instances, and
     /// the mask / id when given.
     #[allow(clippy::too_many_arguments)]
-    pub fn rtas_update(
+    pub fn update(
         &mut self,
         db: &mut AssetDatabase,
         scene: &mut Scene,
@@ -197,20 +226,145 @@ impl WgpuState {
         }
     }
 
-    pub fn rtas_clear(&mut self, rtas: i32) {
+    pub fn clear(&mut self, rtas: i32) {
         if let Some(r) = self.rtas.get_mut(&rtas) {
             r.instances.clear();
         }
     }
 
     /// Instances of the last build.
-    pub fn rtas_instance_count(&self, rtas: i32) -> usize {
+    pub fn instance_count(&self, rtas: i32) -> usize {
         self.rtas.get(&rtas).map_or(0, |r| r.built)
     }
 
     /// The top level structure of the last build.
-    pub(crate) fn rtas_tlas(&self, rtas: i32) -> Option<Arc<wgpu::Tlas>> {
+    pub fn tlas(&self, rtas: i32) -> Option<Arc<T>> {
         self.rtas.get(&rtas)?.tlas.clone()
+    }
+
+    /// What a build of `rtas` takes: its instances, or for an automatic structure the scene's mesh renderers, skinned
+    /// meshes and terrains on its layers, in creation order. None for an unknown structure.
+    pub fn instances(&self, db: &mut AssetDatabase, scene: &mut Scene, rtas: i32) -> Option<Vec<BuildInstance>> {
+        let r = self.rtas.get(&rtas)?;
+        if !r.automatic {
+            return Some(r.instances.values().map(|i| (i.mesh.clone(), i.world, i.mask, i.id)).collect());
+        }
+        scene.update_world_matrices();
+        let mut objects: Vec<(u64, ObjectId)> = Vec::new();
+        let pairs = [
+            scene.first_of_each::<MeshRenderer>(),
+            scene.first_of_each::<SkinnedMeshRenderer>(),
+            scene.first_of_each::<Terrain>(),
+        ];
+        for (go, _) in pairs.into_iter().flatten() {
+            if let Some(g) = scene.get(go) {
+                objects.push((g.creation_index(), go));
+            }
+        }
+        objects.sort_unstable();
+        objects.dedup();
+        let mut out = Vec::new();
+        for (_, go) in objects {
+            let on_layer = scene.get(go).is_some_and(|g| r.layer_mask & (1u32 << (g.layer & 31)) != 0);
+            if !on_layer || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            if let Some((mesh, world)) = renderer_geometry(db, scene, go) {
+                out.push((mesh, world, 0xFF, INSTANCE_ID_INDEX));
+            }
+        }
+        Some(out)
+    }
+
+    /// Forgets the bottom level structures of meshes that are gone; the meshes of `instances` that have none, once
+    /// each, with their keys.
+    pub fn missing(&mut self, instances: &[BuildInstance]) -> Vec<(usize, Arc<Mesh>)> {
+        self.blas.retain(|_, b| b.mesh.strong_count() > 0);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (mesh, ..) in instances {
+            let key = mesh_key(mesh);
+            let known = self.blas.get(&key).is_some_and(|b| b.mesh.upgrade().is_some_and(|m| Arc::ptr_eq(&m, mesh)));
+            if !known && seen.insert(key) {
+                out.push((key, mesh.clone()));
+            }
+        }
+        out
+    }
+
+    /// Remembers the bottom level structure of `mesh`.
+    pub fn insert_blas(&mut self, mesh: &Arc<Mesh>, blas: B) {
+        self.blas.insert(mesh_key(mesh), BlasEntry { mesh: Arc::downgrade(mesh), blas });
+    }
+
+    /// The bottom level structure of the mesh of `key` (after [`RtasSet::missing`] / [`RtasSet::insert_blas`]).
+    pub fn blas(&self, key: usize) -> &B {
+        &self.blas[&key].blas
+    }
+
+    /// Ends a build of `rtas`: its top level structure and how many instances it has.
+    pub fn built(&mut self, rtas: i32, tlas: Arc<T>, count: usize) {
+        if let Some(r) = self.rtas.get_mut(&rtas) {
+            r.tlas = Some(tlas);
+            r.built = count;
+        }
+    }
+}
+
+impl WgpuState {
+    /// A new acceleration structure; returns its id.
+    pub fn rtas_create(&mut self, automatic: bool, layer_mask: u32) -> i32 {
+        self.rtas.create(automatic, layer_mask)
+    }
+
+    pub fn rtas_release(&mut self, rtas: i32) {
+        self.rtas.release(rtas);
+    }
+
+    /// See [`RtasSet::add_renderer`].
+    pub fn rtas_add_renderer(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        rtas: i32,
+        go: ObjectId,
+        mask: u8,
+        id: u32,
+    ) -> i32 {
+        self.rtas.add_renderer(db, scene, rtas, go, mask, id)
+    }
+
+    /// See [`RtasSet::remove`].
+    pub fn rtas_remove(&mut self, rtas: i32, handle: i32, go: ObjectId) {
+        self.rtas.remove(rtas, handle, go);
+    }
+
+    /// See [`RtasSet::update`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn rtas_update(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        rtas: i32,
+        go: ObjectId,
+        mask: Option<u8>,
+        id: Option<u32>,
+    ) {
+        self.rtas.update(db, scene, rtas, go, mask, id);
+    }
+
+    pub fn rtas_clear(&mut self, rtas: i32) {
+        self.rtas.clear(rtas);
+    }
+
+    /// Instances of the last build.
+    pub fn rtas_instance_count(&self, rtas: i32) -> usize {
+        self.rtas.instance_count(rtas)
+    }
+
+    /// The top level structure of the last build.
+    pub(crate) fn rtas_tlas(&self, rtas: i32) -> Option<Arc<wgpu::Tlas>> {
+        self.rtas.tlas(rtas)
     }
 
     /// Builds the structure from its instances (an automatic one gathers the scene's mesh renderers first): new
@@ -223,46 +377,11 @@ impl WgpuState {
             );
             return false;
         }
-        let Some(r) = self.rtas.get(&rtas) else { return false };
-        let (automatic, layer_mask) = (r.automatic, r.layer_mask);
-        let instances: Vec<(Arc<Mesh>, Mat4, u8, u32)> = if automatic {
-            scene.update_world_matrices();
-            let mut objects: Vec<(u64, ObjectId)> = Vec::new();
-            let pairs = [
-                scene.first_of_each::<MeshRenderer>(),
-                scene.first_of_each::<SkinnedMeshRenderer>(),
-                scene.first_of_each::<Terrain>(),
-            ];
-            for (go, _) in pairs.into_iter().flatten() {
-                if let Some(g) = scene.get(go) {
-                    objects.push((g.creation_index(), go));
-                }
-            }
-            objects.sort_unstable();
-            objects.dedup();
-            let mut out = Vec::new();
-            for (_, go) in objects {
-                let on_layer = scene.get(go).is_some_and(|g| layer_mask & (1u32 << (g.layer & 31)) != 0);
-                if !on_layer || !scene.active_in_hierarchy(go) {
-                    continue;
-                }
-                if let Some((mesh, world)) = renderer_geometry(db, scene, go) {
-                    out.push((mesh, world, 0xFF, INSTANCE_ID_INDEX));
-                }
-            }
-            out
-        } else {
-            r.instances.values().map(|i| (i.mesh.clone(), i.world, i.mask, i.id)).collect()
-        };
+        let Some(instances) = self.rtas.instances(db, scene, rtas) else { return false };
         let device = self.gpu().device.clone();
         // Bottom level structures of meshes not seen yet (positions and indices in their own BLAS_INPUT buffers).
-        self.blas.retain(|_, b| b.mesh.strong_count() > 0);
         let mut fresh = Vec::new();
-        for (mesh, ..) in &instances {
-            let key = Arc::as_ptr(mesh) as usize;
-            if self.blas.get(&key).is_some_and(|b| b.mesh.upgrade().is_some_and(|m| Arc::ptr_eq(&m, mesh))) {
-                continue;
-            }
+        for (key, mesh) in self.rtas.missing(&instances) {
             use wgpu::util::DeviceExt;
             let positions: Vec<[f32; 3]> =
                 mesh.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect();
@@ -291,7 +410,7 @@ impl WgpuState {
                 },
                 wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
             );
-            self.blas.insert(key, BlasEntry { mesh: Arc::downgrade(mesh), blas });
+            self.rtas.insert_blas(&mesh, blas);
             fresh.push((key, size, vb, ib));
         }
         let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
@@ -301,9 +420,8 @@ impl WgpuState {
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
         for (i, (mesh, world, mask, id)) in instances.iter().enumerate() {
-            let blas = &self.blas[&(Arc::as_ptr(mesh) as usize)].blas;
-            let custom = (if *id == INSTANCE_ID_INDEX { i as u32 } else { *id }) & 0xFF_FFFF;
-            tlas[i] = Some(wgpu::TlasInstance::new(blas, instance_transform(world), custom, *mask));
+            let blas = self.rtas.blas(mesh_key(mesh));
+            tlas[i] = Some(wgpu::TlasInstance::new(blas, instance_transform(world), custom_id(i, *id), *mask));
         }
         let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rtas build") });
         {
@@ -326,16 +444,14 @@ impl WgpuState {
                 .iter()
                 .zip(geometries)
                 .map(|((key, ..), g)| wgpu::BlasBuildEntry {
-                    blas: &self.blas[key].blas,
+                    blas: self.rtas.blas(*key),
                     geometry: wgpu::BlasGeometries::TriangleGeometries(g),
                 })
                 .collect();
             enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
         }
         self.submit_encoder(enc);
-        let r = self.rtas.get_mut(&rtas).expect("checked");
-        r.tlas = Some(Arc::new(tlas));
-        r.built = instances.len();
+        self.rtas.built(rtas, Arc::new(tlas), instances.len());
         true
     }
 }

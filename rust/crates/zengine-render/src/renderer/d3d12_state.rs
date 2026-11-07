@@ -1,7 +1,7 @@
 //! The renderer on the engine's own D3D12 backend (backlog G-1): render targets, the UI pass, read-back and the scene
 //! pass of meshes, shadows and the sky ([`scene`]) with post-processing ([`post`]), compute shaders of scripts
-//! ([`compute`]). It makes no wgpu object. What is not ported yet (ray tracing, effects, lighting, capture) logs a
-//! warning once and does nothing: the queries answer as for an empty renderer.
+//! ([`compute`]) and their ray tracing structures ([`raytracing`]). It makes no wgpu object. What is not ported yet
+//! (effects, frame capture) logs a warning once and does nothing: the queries answer as for an empty renderer.
 
 use std::sync::{Mutex, Weak};
 
@@ -16,6 +16,7 @@ mod instance_cull;
 mod light_probes;
 pub(super) mod occlusion;
 mod post;
+mod raytracing;
 mod reflection_probes;
 mod scene;
 
@@ -48,6 +49,8 @@ pub(crate) struct D3d12State {
     /// Errors of shader files by path, for the editor.
     shader_errors: HashMap<String, String>,
     compute: compute::D3d12Compute,
+    /// Ray tracing acceleration structures of scripts, bottom level structures by mesh.
+    rtas: raytracing::D3d12Rtas,
     occlusion: occlusion::Occlusion,
     /// Scratch: the batched UI vertex stream.
     ui_vertices: Vec<UiGpuVertex>,
@@ -80,6 +83,7 @@ impl D3d12State {
             shaders: ShaderLibrary::default(),
             shader_errors: HashMap::new(),
             compute: Default::default(),
+            rtas: Default::default(),
             occlusion: Default::default(),
             ui_vertices: Vec::new(),
             backbuffer,
@@ -364,50 +368,6 @@ impl D3d12State {
     pub fn reload_shaders(&mut self) {
         self.shaders.clear();
         self.compute.clear_kernels();
-    }
-
-    pub fn rtas_create(&mut self, _automatic: bool, _layer_mask: u32) -> i32 {
-        self.unported("ray tracing");
-        0
-    }
-
-    pub fn rtas_release(&mut self, _rtas: i32) {}
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn rtas_add_renderer(
-        &mut self,
-        _db: &mut AssetDatabase,
-        _scene: &mut Scene,
-        _rtas: i32,
-        _go: ObjectId,
-        _mask: u8,
-        _id: u32,
-    ) -> i32 {
-        -1
-    }
-
-    pub fn rtas_remove(&mut self, _rtas: i32, _handle: i32, _go: ObjectId) {}
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn rtas_update(
-        &mut self,
-        _db: &mut AssetDatabase,
-        _scene: &mut Scene,
-        _rtas: i32,
-        _go: ObjectId,
-        _mask: Option<u8>,
-        _id: Option<u32>,
-    ) {
-    }
-
-    pub fn rtas_clear(&mut self, _rtas: i32) {}
-
-    pub fn rtas_instance_count(&self, _rtas: i32) -> usize {
-        0
-    }
-
-    pub fn rtas_build(&mut self, _db: &mut AssetDatabase, _scene: &mut Scene, _rtas: i32) -> bool {
-        false
     }
 
     pub fn lighting_stats(&self) -> ProbeStats {
