@@ -1463,6 +1463,8 @@ const SCENE_W: u32 = 320;
 const SCENE_H: u32 = 180;
 /// The file with the wgpu image of a scene test.
 const SCENE_WANT: &str = "ZENGINE_TEST_SCENE_WANT";
+/// What the parent's frame counted on wgpu.
+const SCENE_COUNT: &str = "ZENGINE_TEST_SCENE_COUNT";
 
 /// A mesh renderer at `pos`.
 fn mesh_object(scene: &mut Scene, name: &str, pos: Vec3, mesh: &str, material: Option<&str>) -> u32 {
@@ -1601,8 +1603,8 @@ fn scene_frame(r: &mut Renderer, cascades: i32, look: &Look) -> (Vec<u8>, i32) {
 }
 
 /// A scene test of backlog G-1 as a mirror: the parent renders `frame` on wgpu, the child in its own process on the
-/// `Renderer`'s own D3D12 backend, which must come out the same twice (`count`: what `frame` counts) without a wgpu
-/// device or a debug layer message.
+/// `Renderer`'s own D3D12 backend, which must come out the same twice, with what `frame` counts equal to wgpu's and to
+/// `count`, without a wgpu device or a debug layer message.
 fn mirror_scene(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, i32), count: (i32, &str)) {
     if std::env::var_os(ALONE).is_none() {
         let mut renderer = match Renderer::headless() {
@@ -1613,9 +1615,12 @@ fn mirror_scene(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, i32), count: (
             }
         };
         let want = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(want.path(), frame(&mut renderer).0).unwrap();
+        let (image, n) = frame(&mut renderer);
+        std::fs::write(want.path(), image).unwrap();
+        let n = std::ffi::OsString::from(n.to_string());
         let own = [
             (SCENE_WANT, want.path().as_os_str()),
+            (SCENE_COUNT, n.as_os_str()),
             (OWN_BACKEND_VAR, "d3d12".as_ref()),
             ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
         ];
@@ -1632,6 +1637,8 @@ fn mirror_scene(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, i32), count: (
     };
     assert!(renderer.is_own_d3d12());
     let (got, n) = frame(&mut renderer);
+    let on_wgpu: i32 = std::env::var(SCENE_COUNT).expect("the wgpu count").parse().unwrap();
+    assert_eq!(n, on_wgpu, "{} as on wgpu", count.1);
     assert_eq!(n, count.0, "{}", count.1);
     let pixels = |v: &[u8]| v.as_chunks::<4>().0.to_vec();
     let (a, b) = (pixels(&got), pixels(&want));
@@ -1707,8 +1714,8 @@ fn the_renderer_instances_meshes_on_its_own_d3d12() {
 }
 
 /// Entities ([`Scene::instances`]) with shadows: a grid of cubes in view and a row behind the camera, cutout cubes
-/// and glass spheres beside a mesh renderer, and the drawn and culled objects (packed in one number). The batches
-/// change between two frames.
+/// and glass spheres beside a mesh renderer, and the drawn and culled objects (packed in one number). Between two
+/// frames the grid moves and grows past its instance buffer, the cutouts go.
 fn entities_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
     register_builtin_components();
     let mut db = AssetDatabase::new();
@@ -1761,11 +1768,12 @@ fn entities_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
         (r.readback_rgba(&rt).unwrap(), s.objects + 64 * s.culled)
     };
     let (mut image, first) = frame(r, &mut db, &mut scene);
-    // The grid moves right by half a cube, the cutouts go.
+    // The grid moves right by half a cube and gets 300 more cubes behind the camera (a second chunk), the cutouts go.
     let mut batches = scene.instances().to_vec();
     for m in &mut batches[0].matrices {
         *m = *m * Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0));
     }
+    batches[0].matrices.extend((0..300).map(|i| cube((i % 30) as f32 - 15.0, -30.0 - (i / 30) as f32, 0.4)));
     batches.remove(1);
     scene.set_instances(batches);
     let (second_image, second) = frame(r, &mut db, &mut scene);
@@ -1778,11 +1786,11 @@ fn entities_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
 #[test]
 fn the_renderer_draws_entities_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_entities_on_its_own_d3d12";
-    // The ground, the sphere, 25 cubes, three cutouts and three glass spheres drawn, five cubes behind the camera
-    // culled; then without the cutouts. Counted per instance: D3D12 has no chunks yet (wgpu draws the 30 cubes as one
-    // chunk: 38 and 35 objects, none culled).
-    let first = 1 + 1 + 25 + 3 + 3 + 64 * 5;
-    let second = 1 + 1 + 25 + 3 + 64 * 5;
+    // The ground, the sphere, a chunk of 30 cubes (five of them behind the camera), three cutouts and three glass
+    // spheres; then without the cutouts, a full chunk of 256 cubes drawn and the chunk of the last 74 culled (counted
+    // by instance).
+    let first = 1 + 1 + 30 + 3 + 3;
+    let second = 1 + 1 + 256 + 3 + 64 * 74;
     mirror_scene(test, entities_frames, (first + 4096 * second, "drawn and culled objects of both frames"));
 }
 
