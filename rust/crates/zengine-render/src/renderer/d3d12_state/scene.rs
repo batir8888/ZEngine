@@ -6,10 +6,11 @@
 //! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
 //! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
-//! meshes with this frame's bone palettes (b4) and their skin stream, one draw each. The debug views as on wgpu:
+//! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; gizmos and debug lines last, as
+//! on wgpu: those with depth testing, then those over everything. The debug views as on wgpu:
 //! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). What is not here
 //! yet logs once and is left out: custom shaders.
-//! Sprites, particles, tilemaps and lines are not drawn.
+//! Sprites, particles and tilemaps are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
 use super::light_probes::{D3d12Probes, ProbeViews};
@@ -83,6 +84,8 @@ pub(super) struct ScenePass {
     shadow_skinned: DxilProgram,
     shadow_cutout_skinned: DxilProgram,
     sky: DxilProgram,
+    /// Gizmos and debug lines.
+    line: DxilProgram,
     /// s0 of materials without a texture and of the sky.
     linear: d3d12::Sampler,
     /// s1: shadow map comparisons, lit outside the map.
@@ -258,6 +261,7 @@ impl ScenePass {
             shadow_skinned: builtin_program("VSSkinned", None)?,
             shadow_cutout_skinned: builtin_program("VSSkinned", Some("PSShadowCutout"))?,
             sky: builtin_program("VSSky", Some("PSSky"))?,
+            line: builtin_program("VSLine", Some("PSLine"))?,
             linear: device.create_sampler(&linear)?,
             compare: device.create_sampler(&compare)?,
             clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
@@ -347,6 +351,7 @@ impl D3d12State {
             gathers,
             visible,
             reflection,
+            lines,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
@@ -1108,7 +1113,32 @@ impl D3d12State {
             list.set_constants(0, bytemuck::bytes_of(&edges))?;
             let each: Vec<(&[Item], bool)> = opaque.chunks(1).map(|run| (run, false)).collect();
             draw_runs(&mut list, Part::All, None, &each, true)?;
+            list.set_constants(0, bytemuck::bytes_of(&f))?;
         }
+        // Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
+        if vp.draw_debug_lines && !lines.is_empty() {
+            let depth_count = lines.join();
+            let all = &lines.depth;
+            list.set_vertex_data(0, bytemuck::cast_slice(all))?;
+            let all_count = all.len() as u32;
+            for (first, count, depth) in
+                [(0, depth_count, DepthMode::Test), (depth_count, all_count - depth_count, DepthMode::Off)]
+            {
+                if count == 0 {
+                    continue;
+                }
+                let mut key =
+                    PipelineKey::with_id(pass.line.id, VertexKind::Line, Some(main_format), Some(DEPTH_FORMAT));
+                (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+                key.topology = wgpu::PrimitiveTopology::LineList;
+                key.cull = None;
+                key.blend = Blend::Alpha;
+                key.depth_mode = depth;
+                list.set_pipeline(pipelines.get(device, &pass.line, &key)?);
+                list.draw_from(count, 1, first, 0);
+            }
+        }
+        lines.after_view(vp.draw_debug_lines);
         cpu_track("CPU.Opaque", opaque_start);
         if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs {

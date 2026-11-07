@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use zengine_assets::{AssetDatabase, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
 use zengine_gi::trace::{Rng, sphere};
 use zengine_gi::{BakeScene, LightingData, ProbeSum, RayTracer, Texel, TexelSum, TracePass, TracerFactory};
-use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
+use zengine_math::{Aabb, Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
 use zengine_render::gpu_bake::GpuBaker;
@@ -2661,6 +2661,72 @@ fn the_renderer_draws_debug_views_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_debug_views_on_its_own_d3d12";
     let counted = "10/22 10/22 11/22".to_owned(); // overdraw draws the twin cubes apart, the edges are not counted
     mirror_scene(test, debug_views_frames, (counted, "the draws and objects of each view"));
+}
+
+/// Gizmos of every kind over the scene of [`meshes_frame`], some hidden by the objects, some over everything.
+fn queue_gizmos(r: &mut Renderer, shift: f32) {
+    let (red, green, cyan) =
+        (Color::rgba(1.0, 0.1, 0.1, 1.0), Color::rgba(0.1, 1.0, 0.2, 0.7), Color::rgba(0.0, 0.9, 1.0, 1.0));
+    for i in 0..12 {
+        let x = i as f32 * 0.5 - 3.0 + shift;
+        r.draw_line(Vec3::new(x, 0.0, -2.5), Vec3::new(x + 0.4, 2.5, 2.5), red, true);
+    }
+    r.draw_box(&Aabb { min: Vec3::new(-2.2, 0.0, -0.6), max: Vec3::new(-0.8, 1.2, 0.6) }, green, false);
+    let world =
+        Mat4::trs(Vec3::new(2.3, 0.7, 0.5), Quat::euler(Vec3::new(20.0, -35.0, 10.0)), Vec3::new(1.0, 1.0, 1.0));
+    r.draw_oriented_box(&world, Vec3::ZERO, Vec3::new(0.6, 0.6, 0.6), cyan, true);
+    r.draw_circle(Vec3::new(0.5, 0.5, 0.0), Vec3::RIGHT, Vec3::UP, 0.8 + shift, cyan, false, 24);
+    r.draw_arrow_head(Vec3::new(0.0, 2.5, 0.0), Vec3::new(0.3, 1.0, 0.2), 0.6, 0.25, red, false);
+}
+
+/// Gizmos and debug lines over the scene of [`meshes_frame`]: drawn into the plain view and into one with
+/// post-processing and reflections (a g-buffer); a view without lines leaves them for the next one; set aside, the
+/// lines queued meanwhile are drawn by a view and the stashed ones by the one after it. The draws with it.
+fn lines_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    let (mut db, mut scene, vp) = meshes_scene(0);
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let (mut image, mut draws) = (Vec::new(), 0);
+    let mut view = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>, keep: bool| {
+        r.render_scene(db, scene, vp, &mut rt);
+        draws = draws * 16 + r.stats().draw_calls;
+        if keep {
+            image.extend(r.readback_rgba(&rt).unwrap());
+        }
+    };
+    queue_gizmos(r, 0.0);
+    view(r, &mut db, &mut scene, &vp, true);
+    let post = ViewParams {
+        post: PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+        ..vp.clone()
+    };
+    queue_gizmos(r, 0.2);
+    view(r, &mut db, &mut scene, &post, true);
+    // A view without lines (they stay), then the lines aside: only the one queued meanwhile is drawn.
+    queue_gizmos(r, 0.1);
+    view(r, &mut db, &mut scene, &ViewParams { draw_debug_lines: false, ..vp.clone() }, true);
+    r.stash_lines();
+    r.draw_line(Vec3::new(-3.0, 1.0, 0.0), Vec3::new(3.0, 1.0, 0.0), Color::rgba(1.0, 1.0, 0.0, 1.0), false);
+    view(r, &mut db, &mut scene, &vp, true);
+    r.restore_lines();
+    view(r, &mut db, &mut scene, &vp, true);
+    // Used up: the next view has none.
+    view(r, &mut db, &mut scene, &vp, true);
+    // On either backend: the views without lines come out alike, those with lines not.
+    let size = (SCENE_W * SCENE_H * 4) as usize;
+    let frame = |i: usize| &image[i * size..(i + 1) * size];
+    assert!(frame(2) == frame(5), "a view without lines drew some");
+    for i in [0, 3, 4] {
+        assert!(frame(i) != frame(5), "view {i} drew no lines");
+    }
+    (image, draws)
+}
+
+/// Gizmos and debug lines of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_draws_lines_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_lines_on_its_own_d3d12";
+    let draws = (0..6).fold(0, |n, _| n * 16 + 6); // lines are no draw calls
+    mirror_scene(test, lines_frames, (draws, "six draws in each view"));
 }
 
 /// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.

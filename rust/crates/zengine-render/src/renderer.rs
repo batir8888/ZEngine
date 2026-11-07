@@ -18,7 +18,7 @@ use zengine_scene::components::{
 };
 
 use crate::capture::{Capture, FrameEvent, GpuTimers, cpu_track};
-use crate::cb::{self, FrameCb, InstanceData, LineVertex, MaterialCb, ObjectCb, SpriteLitVertex, SpriteVertex};
+use crate::cb::{self, FrameCb, InstanceData, MaterialCb, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::custom::{self, CustomProgram};
 use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
 use crate::gpu::{Gpu, GraphicsApi};
@@ -37,6 +37,7 @@ mod backend;
 mod d3d12_state;
 #[cfg(windows)]
 pub(crate) use d3d12_state::occlusion::ViewCulling as D3d12ViewCulling;
+mod debug_lines;
 mod draw_list;
 mod dynamic_gi;
 mod effects;
@@ -838,10 +839,7 @@ pub(crate) struct WgpuState {
     local_slices: [LocalSlice; LOCAL_SHADOW_SLICES],
     light_grid: light_clusters::LightGrid,
     light_cells: Option<light_clusters::GrowingBuffer>,
-    lines_depth: Vec<LineVertex>,
-    lines_overlay: Vec<LineVertex>,
-    stash_depth: Vec<LineVertex>,
-    stash_overlay: Vec<LineVertex>,
+    lines: debug_lines::DebugLines,
     stats: RendererStats,
     /// The renderers of the scene being drawn, kept across frames, and of a few other scenes drawn lately.
     draws: DrawList,
@@ -1221,10 +1219,7 @@ impl WgpuState {
             local_slices: [LocalSlice::default(); LOCAL_SHADOW_SLICES],
             light_grid: Default::default(),
             light_cells: None,
-            lines_depth: Vec::new(),
-            lines_overlay: Vec::new(),
-            stash_depth: Vec::new(),
-            stash_overlay: Vec::new(),
+            lines: Default::default(),
             stats: RendererStats::default(),
             draws: DrawList::default(),
             other_draws: Vec::new(),
@@ -1776,78 +1771,32 @@ impl WgpuState {
 
     /// A world-space line drawn by the next [`Renderer::render_scene`] (then cleared).
     pub fn draw_line(&mut self, a: Vec3, b: Vec3, c: Color, depth_test: bool) {
-        let v = if depth_test { &mut self.lines_depth } else { &mut self.lines_overlay };
-        let col = cb::color(c);
-        v.push(LineVertex { pos: [a.x, a.y, a.z], color: col });
-        v.push(LineVertex { pos: [b.x, b.y, b.z], color: col });
+        self.lines.line(a, b, c, depth_test);
     }
 
     pub fn draw_box(&mut self, b: &Aabb, c: Color, depth_test: bool) {
-        if !b.is_valid() {
-            return;
-        }
-        let p: [Vec3; 8] = std::array::from_fn(|i| {
-            Vec3::new(
-                if i & 1 != 0 { b.max.x } else { b.min.x },
-                if i & 2 != 0 { b.max.y } else { b.min.y },
-                if i & 4 != 0 { b.max.z } else { b.min.z },
-            )
-        });
-        self.box_edges(&p, c, depth_test);
+        self.lines.aabb(b, c, depth_test);
     }
 
     pub fn draw_oriented_box(&mut self, world: &Mat4, center: Vec3, ext: Vec3, c: Color, depth_test: bool) {
-        let p: [Vec3; 8] = std::array::from_fn(|i| {
-            world.transform_point(Vec3::new(
-                center.x + if i & 1 != 0 { ext.x } else { -ext.x },
-                center.y + if i & 2 != 0 { ext.y } else { -ext.y },
-                center.z + if i & 4 != 0 { ext.z } else { -ext.z },
-            ))
-        });
-        self.box_edges(&p, c, depth_test);
-    }
-
-    fn box_edges(&mut self, p: &[Vec3; 8], c: Color, depth_test: bool) {
-        const EDGES: [[usize; 2]; 12] =
-            [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]];
-        for e in EDGES {
-            self.draw_line(p[e[0]], p[e[1]], c, depth_test);
-        }
+        self.lines.oriented_box(world, center, ext, c, depth_test);
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn draw_circle(&mut self, center: Vec3, u: Vec3, v: Vec3, r: f32, c: Color, depth_test: bool, segments: u32) {
-        let mut prev = center + u * r;
-        for i in 1..=segments {
-            let a = i as f32 / segments as f32 * 2.0 * zengine_math::PI;
-            let p = center + u * (a.cos() * r) + v * (a.sin() * r);
-            self.draw_line(prev, p, c, depth_test);
-            prev = p;
-        }
+        self.lines.circle(center, u, v, r, c, depth_test, segments);
     }
 
     pub fn draw_arrow_head(&mut self, tip: Vec3, dir: Vec3, length: f32, radius: f32, c: Color, depth_test: bool) {
-        let d = dir.normalize();
-        let base = tip - d * length;
-        let u = d.cross(if d.y.abs() > 0.9 { Vec3::RIGHT } else { Vec3::UP }).normalize();
-        let v = d.cross(u);
-        for i in 0..8 {
-            let a = i as f32 / 8.0 * 2.0 * zengine_math::PI;
-            self.draw_line(tip, base + u * (a.cos() * radius) + v * (a.sin() * radius), c, depth_test);
-        }
-        self.draw_circle(base, u, v, radius, c, depth_test, 16);
+        self.lines.arrow_head(tip, dir, length, radius, c, depth_test);
     }
 
     /// Sets the queued lines aside (e.g. lines meant for another view) and brings them back later.
     pub fn stash_lines(&mut self) {
-        std::mem::swap(&mut self.stash_depth, &mut self.lines_depth);
-        std::mem::swap(&mut self.stash_overlay, &mut self.lines_overlay);
-        self.lines_depth.clear();
-        self.lines_overlay.clear();
+        self.lines.stash();
     }
     pub fn restore_lines(&mut self) {
-        self.lines_depth.append(&mut self.stash_depth);
-        self.lines_overlay.append(&mut self.stash_overlay);
+        self.lines.restore();
     }
 
     // ------------------------------------------------------------------ scene
@@ -3426,7 +3375,7 @@ impl WgpuState {
 
         // ---- debug lines
         let (lines_start, lines_first) = (std::time::Instant::now(), main.len());
-        let total = self.lines_depth.len() + self.lines_overlay.len();
+        let total = self.lines.depth.len() + self.lines.overlay.len();
         if total > 0
             && vp.draw_debug_lines
             && self.capture.record(|| {
@@ -3445,13 +3394,12 @@ impl WgpuState {
                 )
             })
         {
-            // Both lists keep their capacity across frames (taken for the upload, put back after).
-            let depth_count = self.lines_depth.len() as u32;
-            self.lines_depth.append(&mut self.lines_overlay);
-            let all = std::mem::take(&mut self.lines_depth);
+            // The list keeps its capacity across frames (taken for the upload, put back after).
+            let depth_count = self.lines.join();
+            let all = std::mem::take(&mut self.lines.depth);
             let stream = self.push_stream(bytemuck::cast_slice(&all));
             let all_count = all.len() as u32;
-            self.lines_depth = all;
+            self.lines.depth = all;
             let program = self.programs.line.clone();
             let (bind_group, offsets) = self.bind(&program, &Binds::default().cb(0, frame_ref));
             for (first, count, depth) in
@@ -3481,12 +3429,7 @@ impl WgpuState {
                 });
             }
         }
-        // A view without debug lines leaves them for the next view that draws them (a camera into a render texture
-        // before the game camera).
-        if vp.draw_debug_lines || self.lines_depth.len() + self.lines_overlay.len() > 1 << 20 {
-            self.lines_depth.clear();
-            self.lines_overlay.clear();
-        }
+        self.lines.after_view(vp.draw_debug_lines);
         sections.push(Section { track: "GPU.Lines", range: lines_first..main.len() });
         cpu_track("CPU.Lines", lines_start);
 

@@ -63,6 +63,8 @@ pub(crate) struct D3d12State {
     low_res: Option<RenderTarget>,
     /// Reflection probes: their cubemaps and slots.
     reflection: reflection_probes::Probes,
+    /// Gizmos and debug lines for the next view that draws them.
+    lines: super::debug_lines::DebugLines,
     /// What was reported as not ported, once each.
     warned: Mutex<FastSet<&'static str>>,
 }
@@ -96,6 +98,7 @@ impl D3d12State {
             viewport_rt: None,
             low_res: None,
             reflection: Default::default(),
+            lines: Default::default(),
             warned: Mutex::new(FastSet::default()),
         })
     }
@@ -325,40 +328,35 @@ impl D3d12State {
         Vec::new()
     }
 
-    // Lines are drawn by the scene pass, which is not here yet: they are dropped.
-    pub fn draw_line(&mut self, _a: Vec3, _b: Vec3, _c: Color, _depth_test: bool) {}
+    pub fn draw_line(&mut self, a: Vec3, b: Vec3, c: Color, depth_test: bool) {
+        self.lines.line(a, b, c, depth_test);
+    }
 
-    pub fn draw_box(&mut self, _b: &Aabb, _c: Color, _depth_test: bool) {}
+    pub fn draw_box(&mut self, b: &Aabb, c: Color, depth_test: bool) {
+        self.lines.aabb(b, c, depth_test);
+    }
 
-    pub fn draw_oriented_box(&mut self, _world: &Mat4, _center: Vec3, _ext: Vec3, _c: Color, _depth_test: bool) {}
+    pub fn draw_oriented_box(&mut self, world: &Mat4, center: Vec3, ext: Vec3, c: Color, depth_test: bool) {
+        self.lines.oriented_box(world, center, ext, c, depth_test);
+    }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_circle(
-        &mut self,
-        _center: Vec3,
-        _u: Vec3,
-        _v: Vec3,
-        _r: f32,
-        _c: Color,
-        _depth_test: bool,
-        _segments: u32,
-    ) {
+    pub fn draw_circle(&mut self, center: Vec3, u: Vec3, v: Vec3, r: f32, c: Color, depth_test: bool, segments: u32) {
+        self.lines.circle(center, u, v, r, c, depth_test, segments);
     }
 
-    pub fn draw_arrow_head(
-        &mut self,
-        _tip: Vec3,
-        _dir: Vec3,
-        _length: f32,
-        _radius: f32,
-        _c: Color,
-        _depth_test: bool,
-    ) {
+    pub fn draw_arrow_head(&mut self, tip: Vec3, dir: Vec3, length: f32, radius: f32, c: Color, depth_test: bool) {
+        self.lines.arrow_head(tip, dir, length, radius, c, depth_test);
     }
 
-    pub fn stash_lines(&mut self) {}
+    /// Sets the queued lines aside (e.g. lines meant for another view) and brings them back later.
+    pub fn stash_lines(&mut self) {
+        self.lines.stash();
+    }
 
-    pub fn restore_lines(&mut self) {}
+    pub fn restore_lines(&mut self) {
+        self.lines.restore();
+    }
 
     pub fn render_scene(
         &mut self,
