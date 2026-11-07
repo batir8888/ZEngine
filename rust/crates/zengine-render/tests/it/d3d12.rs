@@ -23,7 +23,7 @@ use zengine_render::rhi::{
     VertexAttribute, VertexBufferLayout, VertexFormat, ViewDesc, ViewDimension,
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
-use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
+use zengine_render::{DrawMode, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
 use zengine_scene::components::{
     Light, MeshRenderer, PostSettings, SkinnedMeshRenderer, Terrain, register_builtin_components,
 };
@@ -2611,6 +2611,56 @@ fn cameras_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
 fn the_renderer_draws_cameras_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_cameras_on_its_own_d3d12";
     mirror_scene(test, cameras_frames, (5 * 7, "seven objects for each of five cameras"));
+}
+
+/// The scene of [`meshes_frame`] with a second red cube (an instanced run) and entity batches (opaque cubes, glass
+/// spheres) in the debug views: wireframe, dark edges over the shaded image, overdraw; the draws and the objects of
+/// each.
+fn debug_views_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let views: [&Look; 3] = [
+        &|_, _, vp| vp.draw_mode = DrawMode::Wireframe,
+        &|_, _, vp| vp.draw_mode = DrawMode::ShadedWireframe,
+        &|_, _, vp| vp.draw_mode = DrawMode::Overdraw,
+    ];
+    let (mut image, mut counted) = (Vec::new(), Vec::new());
+    for view in views {
+        let (frame, n) = scene_frame(r, 0, &|db, scene, vp| {
+            let twin = mesh_object(scene, "Twin", Vec3::new(1.4, 0.5, -1.4), "builtin:Cube", Some("builtin:Red"));
+            scene.transform_mut(twin).local_rotation = Quat::euler(Vec3::new(0.0, 30.0, 0.0));
+            let batch = |mesh: &str, material: &str, matrices: Vec<Mat4>| InstanceBatch {
+                mesh: mesh.into(),
+                material: material.into(),
+                matrices,
+                layer: 0,
+                cast_shadows: true,
+                receive_shadows: true,
+            };
+            let cubes = (0..12).map(|i| {
+                let at = Vec3::new((i % 6) as f32 * 0.7 - 1.8, 0.15, 1.6 + (i / 6) as f32 * 0.7);
+                Mat4::trs(at, Quat::euler(Vec3::new(0.0, 15.0 * i as f32, 0.0)), Vec3::new(0.3, 0.3, 0.3))
+            });
+            let glass = (0..3).map(|i| {
+                Mat4::trs(Vec3::new(i as f32 * 0.8 - 0.4, 1.6, -0.6), Quat::IDENTITY, Vec3::new(0.5, 0.5, 0.5))
+            });
+            scene.set_instances(vec![
+                batch("builtin:Cube", "builtin:Red", cubes.collect()),
+                batch("builtin:Sphere", "test:glass", glass.collect()),
+            ]);
+            view(db, scene, vp);
+        });
+        image.extend(frame);
+        counted.push(format!("{n}/{}", r.stats().objects));
+    }
+    (image, counted.join(" "))
+}
+
+/// Debug views of backlog G-1: wireframe, the shaded wireframe and overdraw come out on the own D3D12 backend as on
+/// wgpu, with the same draws.
+#[test]
+fn the_renderer_draws_debug_views_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_debug_views_on_its_own_d3d12";
+    let counted = "10/22 10/22 11/22".to_owned(); // overdraw draws the twin cubes apart, the edges are not counted
+    mirror_scene(test, debug_views_frames, (counted, "the draws and objects of each view"));
 }
 
 /// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.
