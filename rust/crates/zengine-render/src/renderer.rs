@@ -284,6 +284,15 @@ fn ui_clip(data: &UiDrawData, b: &UiBatch, width: u32, height: u32) -> Option<[u
     (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
 }
 
+/// The pipeline key of the UI pass (program `program`) on a `format` target: alpha blending, no culling. The
+/// engine's own backends take the same key (the D3D12 mirror test of the UI pass).
+pub fn ui_pipeline_key(program: u64, format: wgpu::TextureFormat) -> PipelineKey {
+    let mut key = PipelineKey::with_id(program, VertexKind::Ui, Some(format), None);
+    key.cull = None;
+    key.blend = Blend::Alpha;
+    key
+}
+
 /// Merges consecutive UI batches into as few draws as the texture slots allow (painter's order is kept): a batch's
 /// texture and clip rectangle travel with its vertices instead of splitting the draw. The vertices go to `verts`
 /// (cleared first). `view_of` gives a batch's texture: the view, its id and whether it reads decoded
@@ -5493,9 +5502,7 @@ impl Renderer {
         let stream = self.push_stream(bytemuck::cast_slice(&verts));
         self.ui_vertices = verts;
         let program = self.programs.ui.clone();
-        let mut key = PipelineKey::new(&program, VertexKind::Ui, Some(format), None);
-        key.cull = None;
-        key.blend = Blend::Alpha;
+        let key = ui_pipeline_key(program.id, format);
         let pipeline = self.pipeline(&program, &key);
         let sampler = self.samplers.ui.clone();
         let white = self.fallbacks.white.clone();
