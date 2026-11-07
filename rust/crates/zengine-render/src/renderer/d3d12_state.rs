@@ -1,6 +1,7 @@
-//! The renderer on the engine's own D3D12 backend (backlog G-1, phase B): render targets, the UI pass and read-back.
-//! It makes no wgpu object. What is not ported yet (scenes, compute, ray tracing, effects, lighting, capture) logs a
-//! warning once and does nothing: the queries answer as for an empty renderer.
+//! The renderer on the engine's own D3D12 backend (backlog G-1): render targets, the UI pass, read-back and the scene
+//! pass of meshes ([`scene`]). It makes no wgpu object. What is not ported yet (shadows, post-processing, compute, ray
+//! tracing, effects, lighting, capture) logs a warning once and does nothing: the queries answer as for an empty
+//! renderer.
 
 use std::sync::{Mutex, Weak};
 
@@ -9,6 +10,8 @@ use super::*;
 use crate::d3d12::{self, DxilProgram};
 use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
 use zengine_gi::realtime::ProbeStats;
+
+mod scene;
 
 /// The UI program, built on first use.
 struct UiProgram {
@@ -21,8 +24,11 @@ pub(crate) struct D3d12State {
     device: d3d12::Device,
     pipelines: d3d12::PipelineCache,
     ui: Option<UiProgram>,
-    /// Textures by the address of their asset; the weak pointer tells when it was dropped.
-    textures: FastMap<usize, (Weak<Texture>, View)>,
+    /// Textures by the address of their asset (the weak pointer tells when it was dropped): views in the asset's
+    /// encoding and linear.
+    textures: FastMap<usize, (Weak<Texture>, View, View)>,
+    meshes: Cache<Mesh, scene::D3d12Mesh>,
+    scene: Option<scene::ScenePass>,
     stats: RendererStats,
     shaders: ShaderLibrary,
     /// Scratch: the batched UI vertex stream.
@@ -43,6 +49,8 @@ impl D3d12State {
             pipelines: d3d12::PipelineCache::default(),
             ui: None,
             textures: FastMap::default(),
+            meshes: Cache::default(),
+            scene: None,
             stats: RendererStats::default(),
             shaders: ShaderLibrary::default(),
             ui_vertices: Vec::new(),
@@ -60,7 +68,7 @@ impl D3d12State {
     fn unported(&self, what: &'static str) {
         let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
         if warned.insert(what) {
-            log_warn!("Renderer: {what} is not on the engine's own D3D12 backend yet (backlog G-1)");
+            log_warn!("Renderer: not on the engine's own D3D12 backend yet (backlog G-1): {what}");
         }
     }
 
@@ -76,8 +84,8 @@ impl D3d12State {
         "Direct3D 12 (ZEngine)".to_owned()
     }
 
-    pub fn has_gpu_mesh(&self, _mesh: &Arc<Mesh>) -> bool {
-        false
+    pub fn has_gpu_mesh(&self, mesh: &Arc<Mesh>) -> bool {
+        self.meshes.contains(mesh)
     }
 
     pub fn has_gpu_texture(&self, texture: &Arc<Texture>) -> bool {
@@ -154,7 +162,7 @@ impl D3d12State {
 
     pub fn texture_view(&mut self, tex: &Arc<Texture>) -> Option<View> {
         let result = upload(&self.device, &mut self.textures, tex);
-        result.map_err(|e| self.failed("texture upload", &e)).ok().flatten()
+        result.map_err(|e| self.failed("texture upload", &e)).ok().flatten().map(|(view, _)| view)
     }
 
     pub fn set_frame_capture(&mut self, on: bool, _limit: i32) {
@@ -216,12 +224,15 @@ impl D3d12State {
 
     pub fn render_scene(
         &mut self,
-        _db: &mut AssetDatabase,
-        _scene: &mut Scene,
-        _vp: &ViewParams<'_>,
-        _rt: &mut RenderTarget,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
     ) {
-        self.unported("scenes");
+        let _p = zengine_platform::profile!("Render.Scene");
+        if let Err(e) = self.try_render_scene(db, scene, vp, rt) {
+            self.failed("the scene pass", &e);
+        }
     }
 
     pub fn shaders(&mut self) -> &mut ShaderLibrary {
@@ -274,10 +285,12 @@ impl D3d12State {
             |b| {
                 let view = match (&b.view, &b.texture) {
                     (Some(v), _) => Some(v.clone()),
-                    (None, Some(t)) => upload(device, textures, t).unwrap_or_else(|e| {
-                        failure = Some(e);
-                        None
-                    }),
+                    (None, Some(t)) => {
+                        upload(device, textures, t).map(|v| v.map(|(view, _)| view)).unwrap_or_else(|e| {
+                            failure = Some(e);
+                            None
+                        })
+                    }
                     _ => None,
                 };
                 let view = view.filter(|v| v.as_d3d12().is_some())?;
@@ -480,39 +493,47 @@ impl D3d12State {
     }
 }
 
-/// VSUI and PSUI of the built-in shaders as DXIL (through the disk cache), with the UI sampler and a white texture
-/// for empty slots.
-fn ui_program(device: &d3d12::Device) -> Result<UiProgram, String> {
+/// Entry points `vs` and `ps` of the built-in shaders as a DXIL program (through the disk cache), one colour target.
+fn builtin_program(vs: &str, ps: &str) -> Result<DxilProgram, String> {
     let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
-    let (vs, listing) = crate::program::compile_dxil_cached(&source, "VSUI", Stage::Vertex, &[])?;
-    let (ps, _) = crate::program::compile_dxil_cached(&source, "PSUI", Stage::Fragment, &[])?;
+    let (vs, listing) = crate::program::compile_dxil_cached(&source, vs, Stage::Vertex, &[])?;
+    let (ps, _) = crate::program::compile_dxil_cached(&source, ps, Stage::Fragment, &[])?;
     let semantics = crate::dxil_reflect::input_semantics(&listing)?;
-    let program = DxilProgram { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs: 1 };
-    let mut sampler = SamplerDesc::new(Filter::Linear, Address::Clamp);
-    sampler.mip = Filter::Linear;
-    let sampler = device.create_sampler(&sampler)?;
+    Ok(DxilProgram { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs: 1 })
+}
+
+/// A 1x1 white texture for empty texture registers.
+fn white_texture(device: &d3d12::Device) -> Result<View, String> {
     let white = device.create_texture(&TextureDesc::d2(1, 1, Format::Rgba8Unorm, Usage::SAMPLED))?;
     let mut list = device.command_list()?;
     list.write_texture(&white, 0, 0, &[255; 4])?;
     device.submit(list)?;
-    let white = Arc::new(device.create_view(&white, &whole(white.desc()))?);
-    Ok(UiProgram { program, sampler, white: View::d3d12(white) })
+    Ok(View::d3d12(Arc::new(device.create_view(&white, &whole(white.desc()))?)))
 }
 
-/// The view of `tex` on the GPU, uploaded on first use with its mip chain (as on wgpu: generated for RGBA8, imported
-/// for BC1/BC3). None for a texture without pixels (render textures, empty images).
+/// VSUI and PSUI, with the UI sampler and a white texture for empty slots.
+fn ui_program(device: &d3d12::Device) -> Result<UiProgram, String> {
+    let program = builtin_program("VSUI", "PSUI")?;
+    let mut sampler = SamplerDesc::new(Filter::Linear, Address::Clamp);
+    sampler.mip = Filter::Linear;
+    let sampler = device.create_sampler(&sampler)?;
+    Ok(UiProgram { program, sampler, white: white_texture(device)? })
+}
+
+/// The views of `tex` on the GPU, in its own encoding and linear (as on wgpu), uploaded on first use with its mip chain
+/// (generated for RGBA8, imported for BC1/BC3). None for a texture without pixels (render textures, empty images).
 fn upload(
     device: &d3d12::Device,
-    textures: &mut FastMap<usize, (Weak<Texture>, View)>,
+    textures: &mut FastMap<usize, (Weak<Texture>, View, View)>,
     tex: &Arc<Texture>,
-) -> Result<Option<View>, String> {
+) -> Result<Option<(View, View)>, String> {
     let key = Arc::as_ptr(tex) as usize;
-    if let Some((weak, view)) = textures.get(&key)
+    if let Some((weak, view, linear)) = textures.get(&key)
         && weak.strong_count() > 0
     {
-        return Ok(Some(view.clone()));
+        return Ok(Some((view.clone(), linear.clone())));
     }
-    textures.retain(|_, (weak, _)| weak.strong_count() > 0);
+    textures.retain(|_, (weak, _, _)| weak.strong_count() > 0);
     if tex.width <= 0 || tex.height <= 0 || tex.render_target {
         return Ok(None);
     }
@@ -533,6 +554,7 @@ fn upload(
     }
     let mut desc = TextureDesc::d2(w, h, format, Usage::SAMPLED);
     desc.mips = levels.len() as u32;
+    desc.other_format = tex.srgb;
     let texture = device.create_texture(&desc)?;
     let mut list = device.command_list()?;
     for (level, data) in levels.iter().enumerate() {
@@ -540,8 +562,21 @@ fn upload(
     }
     device.submit(list)?;
     let view = View::d3d12(Arc::new(device.create_view(&texture, &whole(&desc))?));
-    textures.insert(key, (Arc::downgrade(tex), view.clone()));
-    Ok(Some(view))
+    let linear = match format {
+        Format::Rgba8UnormSrgb => Some(Format::Rgba8Unorm),
+        Format::Bc1Srgb => Some(Format::Bc1),
+        Format::Bc3Srgb => Some(Format::Bc3),
+        _ => None,
+    };
+    let linear = match linear {
+        Some(format) => {
+            let desc = ViewDesc { format: Some(format), ..whole(&desc) };
+            View::d3d12(Arc::new(device.create_view(&texture, &desc)?))
+        }
+        None => view.clone(),
+    };
+    textures.insert(key, (Arc::downgrade(tex), view.clone(), linear.clone()));
+    Ok(Some((view, linear)))
 }
 
 /// The whole of a texture: every mip and layer, in its own format.

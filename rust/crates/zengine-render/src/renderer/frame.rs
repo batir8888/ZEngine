@@ -1,6 +1,7 @@
 //! The frame's preparation every backend shares (backlog G-1): which lights and draws, in which order, with which
 //! constants. Plain data in, plain data out; the backends only record their commands from it.
 
+use super::light_clusters::{self, LightGrid};
 use super::*;
 use zengine_scene::SceneSettings;
 
@@ -129,6 +130,36 @@ pub(super) fn light_rows(lights: &[LightInfo], do_shadow: bool, extra: usize, f:
     }
     f.shadow_params[0] = 1.0 / LOCAL_SHADOW_SIZE as f32;
     light_rows
+}
+
+/// The rest of the light buffer and the light grid: the view-projections of the local shadow slices go after the
+/// lights' rows, the point and spot lights (after the `directional` ones) into `grid` for `vp`, with where they are
+/// in the frame constants.
+pub(super) fn light_grid(
+    lights: &[LightInfo],
+    directional: usize,
+    local_vp: &[Mat4],
+    light_rows: &mut Vec<[f32; 4]>,
+    grid: &mut LightGrid,
+    vp: &ViewParams<'_>,
+    f: &mut FrameCb,
+) {
+    f.light_grid[3] = light_rows.len() as f32;
+    for m in local_vp {
+        light_rows.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
+    }
+    let spheres: Vec<(u32, Vec3, f32)> = lights
+        .iter()
+        .enumerate()
+        .skip(directional)
+        .map(|(i, l)| {
+            let (c, r) = light_clusters::reach(l);
+            (i as u32, c, r)
+        })
+        .collect();
+    let [first, per_doubling] = grid.build(&spheres, &vp.view, &vp.proj);
+    (f.light_grid[0], f.light_grid[1]) = (first, per_doubling);
+    f.light_grid[2] = spheres.len() as f32;
 }
 
 /// A mesh draw of the main pass.

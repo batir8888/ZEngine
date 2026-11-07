@@ -167,16 +167,22 @@ impl<A, G> Cache<A, G> {
     }
 }
 
-pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
-    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-        return None;
-    }
+/// The vertex stream of `mesh` on every backend: 32 bytes per vertex (position, normal, UV).
+pub fn mesh_vertex_bytes(mesh: &Mesh) -> Vec<u8> {
     let mut vbytes = Vec::with_capacity(mesh.vertices.len() * 32);
     for v in &mesh.vertices {
         for f in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y] {
             vbytes.extend_from_slice(&f.to_le_bytes());
         }
     }
+    vbytes
+}
+
+pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return None;
+    }
+    let vbytes = mesh_vertex_bytes(mesh);
     let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some(&mesh.name),
         contents: &vbytes,

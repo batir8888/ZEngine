@@ -2748,22 +2748,8 @@ impl WgpuState {
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let (mut light_storage, mut light_rows_ref) = (None, None);
         if light_clusters::LIGHT_BUFFER && !lights.is_empty() {
-            f.light_grid[3] = light_rows.len() as f32;
-            for m in local_vp.iter().take(slice_count) {
-                light_rows.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
-            }
-            let spheres: Vec<(u32, Vec3, f32)> = lights
-                .iter()
-                .enumerate()
-                .skip(directional)
-                .map(|(i, l)| {
-                    let (c, r) = light_clusters::reach(l);
-                    (i as u32, c, r)
-                })
-                .collect();
-            let grid = self.light_grid.build(&spheres, &vp.view, &vp.proj);
-            (f.light_grid[0], f.light_grid[1]) = (grid[0], grid[1]);
-            f.light_grid[2] = spheres.len() as f32;
+            let local_vp = &local_vp[..slice_count];
+            frame::light_grid(&lights, directional, local_vp, &mut light_rows, &mut self.light_grid, vp, &mut f);
             debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
             let rows = &light_rows[..light_rows.len().min(light_clusters::LIGHT_ROWS_MAX)];
             light_rows_ref = Some(self.uniforms.push_bound(
