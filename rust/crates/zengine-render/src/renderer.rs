@@ -884,7 +884,7 @@ pub(crate) struct WgpuState {
     surface: Option<(wgpu::Surface<'static>, wgpu::SurfaceConfiguration)>,
     post: PostTargets,
     post_time: f32,
-    shaders: ShaderLibrary,
+    pub(crate) shaders: ShaderLibrary,
     custom: HashMap<String, Option<Arc<CustomProgram>>>,
     /// This frame's custom shader materials: (material, shader, shadow caster pass, instanced, lightmapped) -> per
     /// renderer keyword list.
@@ -902,10 +902,8 @@ pub(crate) struct WgpuState {
     two_sided: FastSet<usize>,
     /// The view's time (shader `_Time`), for the shadow passes.
     view_time: f32,
-    shader_errors: HashMap<String, String>,
-    pub(crate) compute: HashMap<String, crate::compute::ComputeState>,
-    pub(crate) compute_buffers: HashMap<i32, crate::compute::ComputeBuffer>,
-    pub(crate) next_compute_buffer: i32,
+    pub(crate) shader_errors: HashMap<String, String>,
+    pub(crate) compute: crate::compute::Compute<crate::compute::WgpuKernel, wgpu::Buffer>,
     /// Ray tracing acceleration structures of scripts, bottom level structures by mesh.
     pub(crate) rtas: HashMap<i32, crate::raytracing::Rtas>,
     pub(crate) next_rtas: i32,
@@ -1286,9 +1284,7 @@ impl WgpuState {
             two_sided: FastSet::default(),
             view_time: 0.0,
             shader_errors: HashMap::new(),
-            compute: HashMap::new(),
-            compute_buffers: HashMap::new(),
-            next_compute_buffer: 1,
+            compute: Default::default(),
             rtas: HashMap::new(),
             next_rtas: 1,
             blas: HashMap::new(),
@@ -3846,10 +3842,6 @@ impl WgpuState {
         &mut self.shaders
     }
 
-    pub(crate) fn shader_errors_mut(&mut self) -> &mut HashMap<String, String> {
-        &mut self.shader_errors
-    }
-
     pub(crate) fn push_uniform_bytes(&mut self, data: &[u8]) -> UniformRef {
         self.uniforms.push(&self.gpu.device, data, 0)
     }
@@ -5170,7 +5162,7 @@ impl WgpuState {
         self.bind_groups.clear();
         self.custom.clear();
         self.shaders.clear();
-        self.compute.clear();
+        self.compute.clear_kernels();
     }
 
     /// Logs a failure of the built-in shader compile (used by callers that want to continue without a renderer).

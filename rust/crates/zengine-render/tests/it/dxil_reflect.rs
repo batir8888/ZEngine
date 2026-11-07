@@ -197,3 +197,17 @@ fn dxil_reflection_packs_like_hlsl() {
     assert_eq!(kind("shadow"), (base(2, dxc::SAMPLER_BASE), BindKind::Sampler { comparison: true }));
     assert_eq!(kind("o"), (dxc::UAV_BASE, BindKind::Storage { read_only: false }));
 }
+
+/// Raw buffers (`ByteAddressBuffer`) are told apart from structured ones: their D3D12 views differ, and a driver may
+/// read a structured view of 4-byte elements as raw without complaint.
+#[test]
+fn dxil_reflection_finds_raw_buffers() {
+    let source = "struct P { float a; uint b; };\n\
+        StructuredBuffer<P> pairs; ByteAddressBuffer bytes; RWByteAddressBuffer words; RWStructuredBuffer<float> firsts;\n\
+        [numthreads(1, 1, 1)] void CS(uint3 id : SV_DispatchThreadID) {\n\
+            words.Store(0, pairs[id.x].b + bytes.Load(4)); firsts[0] = pairs[0].a;\n\
+        }\n";
+    let (_, listing) = dxc::compile_dxil_stage_listed(source, "CS", Stage::Compute, &[]).unwrap();
+    let raw: Vec<String> = dxil_reflect::raw_buffers(&listing).unwrap().into_iter().collect();
+    assert_eq!(raw, ["bytes", "words"]);
+}
