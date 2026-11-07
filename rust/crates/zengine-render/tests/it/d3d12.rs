@@ -5,11 +5,15 @@
 //! removes a device created before.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use zengine_assets::{AssetDatabase, Material, Texture};
+use zengine_gi::trace::{Rng, sphere};
+use zengine_gi::{BakeScene, LightingData, ProbeSum, RayTracer, Texel, TexelSum, TracePass, TracerFactory};
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec3};
 use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
+use zengine_render::gpu_bake::GpuBaker;
 use zengine_render::program::{self, input_semantics};
 use zengine_render::renderer::OWN_BACKEND_VAR;
 use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
@@ -2817,4 +2821,147 @@ fn the_renderer_traces_screen_space_gi_on_its_own_d3d12() {
     // Four objects, each its own call.
     let want = ["4 4"; 5].join("; ");
     mirror_scene(test, ssrtgi_frames, (want, "draws and objects of each view"));
+}
+
+/// A tracer of a bake job that counts its passes and hands on what the debug layer said when the job drops it.
+struct Checked(GpuBaker, Arc<std::sync::Mutex<(usize, Vec<String>)>>);
+
+impl RayTracer for Checked {
+    fn trace_probes(&mut self, at: &[Vec3], pass: &TracePass<'_>, sums: &mut [ProbeSum]) -> Result<bool, String> {
+        self.1.lock().unwrap().0 += 1;
+        self.0.trace_probes(at, pass, sums)
+    }
+
+    fn trace_texels(&mut self, at: &[Texel], pass: &TracePass<'_>, sums: &mut [TexelSum]) -> Result<bool, String> {
+        self.1.lock().unwrap().0 += 1;
+        self.0.trace_texels(at, pass, sums)
+    }
+}
+
+impl Drop for Checked {
+    fn drop(&mut self) {
+        self.1.lock().unwrap().1.extend(self.0.debug_messages());
+    }
+}
+
+/// Where the parent leaves what the baker found on wgpu.
+const BAKE_WANT: &str = "ZENGINE_TEST_BAKE_WANT";
+
+/// What `baker` finds in the room: the nearest hits of random rays (distance, or -1 for none) and a first pass of a
+/// grid of probes (rays, rays that hit a back face, the coefficients and the direct light of each), several dispatches.
+fn baker_finds(baker: &mut GpuBaker) -> (Vec<f32>, Vec<f64>) {
+    let mut rng = Rng::new(7);
+    let rays: Vec<(Vec3, Vec3)> = (0..20000)
+        .map(|_| {
+            let o = Vec3::new(rng.float() * 14.0 - 7.0, rng.float() * 8.0 - 4.0, rng.float() * 14.0 - 7.0);
+            (o, sphere(rng.float(), rng.float()))
+        })
+        .chain([Vec3::UP, Vec3::RIGHT, Vec3::new(0.0, 0.0, -1.0)].map(|d| (Vec3::new(0.3, 0.1, 0.2), d)))
+        .collect();
+    let hits = baker.closest_hits(&rays).unwrap().iter().map(|h| h.map_or(-1.0, |(t, _)| t)).collect();
+
+    let cancel = AtomicBool::new(false);
+    let pass = TracePass {
+        pass: 0,
+        rays: 256,
+        bounces: 2,
+        max_bounced: f32::INFINITY,
+        batch: 0,
+        cancel: &cancel,
+        advance: &|_| {},
+    };
+    let at: Vec<Vec3> = (0..125)
+        .map(|i| Vec3::new((i % 5) as f32 - 2.0, (i / 5 % 5) as f32 * 0.6 - 1.2, (i / 25) as f32 - 2.0))
+        .collect();
+    let mut sums = vec![ProbeSum { sum: [0.0; 12], back: 0, rays: 0, direct: [0.0; 12] }; at.len()];
+    assert!(baker.trace_probes(&at, &pass, &mut sums).unwrap());
+    let probes = sums
+        .iter()
+        .flat_map(|s| {
+            let counts = [s.rays as f64, s.back as f64];
+            counts.into_iter().chain(s.sum).chain(s.direct.map(|c| c as f64)).collect::<Vec<_>>()
+        })
+        .collect();
+    (hits, probes)
+}
+
+/// The GPU baker (`bake.hlsl`) on the engine's own D3D12: the traversal, a pass of probes and a whole bake come out as
+/// on wgpu in the parent process (the same kernels and random numbers, so alike up to rounding).
+#[test]
+fn the_baker_traces_on_its_own_d3d12() {
+    let test = "d3d12::the_baker_traces_on_its_own_d3d12";
+    let mut db = AssetDatabase::new();
+    let s = super::gpu_bake::room(&mut db);
+    let scene = BakeScene::from_scene(&mut db, &s);
+    if std::env::var_os(ALONE).is_none() {
+        let mut wgpu = match GpuBaker::new_wgpu(&scene) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("SKIP: cannot bake on wgpu: {e}");
+                return;
+            }
+        };
+        let (hits, probes) = baker_finds(&mut wgpu);
+        let on_wgpu: TracerFactory =
+            Box::new(|scene: &BakeScene| Ok(Box::new(GpuBaker::new_wgpu(scene)?) as Box<dyn RayTracer>));
+        let bake = super::gpu_bake::bake_on(&mut db, &s, 2, f32::INFINITY, Some(on_wgpu));
+        let want = tempfile::NamedTempFile::new().unwrap();
+        let found = serde_json::json!({ "hits": hits, "probes": probes, "bake": bake.to_json() });
+        std::fs::write(want.path(), found.to_string()).unwrap();
+        let env = [
+            (BAKE_WANT, want.path().as_os_str()),
+            (OWN_BACKEND_VAR, "d3d12".as_ref()),
+            ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
+        ];
+        alone_with(test, &env);
+        return;
+    }
+    let want: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(std::env::var_os(BAKE_WANT).unwrap()).unwrap()).unwrap();
+    let numbers =
+        |key: &str| -> Vec<f64> { want[key].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect() };
+    // The variables pick the engine's own backend with its debug layer.
+    let mut own = GpuBaker::new(&scene).unwrap();
+    assert!(own.is_own_d3d12());
+    let (hits, probes) = baker_finds(&mut own);
+
+    let mut found = 0;
+    for (i, (&a, b)) in hits.iter().zip(numbers("hits")).enumerate() {
+        let (a, b) = (a as f64, b);
+        match (a < 0.0, b < 0.0) {
+            (true, true) => {}
+            (false, false) if (a - b).abs() < 1e-4 * a.max(1.0) => found += 1,
+            _ => panic!("ray {i}: D3D12 {a}, wgpu {b}"),
+        }
+    }
+    assert!(found > 5000, "a good part of the rays hit something: {found}");
+
+    let theirs = numbers("probes");
+    assert_eq!(probes.len(), theirs.len());
+    let (mut most, mut total) = (0.0f64, [0.0f64; 2]);
+    for (i, (a, b)) in probes.iter().zip(&theirs).enumerate() {
+        if i % 26 < 2 {
+            assert_eq!(a, b, "the rays of probe {}", i / 26);
+            continue;
+        }
+        most = most.max((a - b).abs() / b.abs().max(1.0));
+        total[0] += a;
+        total[1] += b;
+    }
+    println!("NOTE baker probes: largest difference {most}, sums {total:?}");
+    assert!(total[1] > 1.0 && most < 1e-4, "probes: {most}, {total:?}");
+    assert!(own.debug_messages().is_empty(), "{:?}", own.debug_messages());
+
+    let said = Arc::new(std::sync::Mutex::new((0, Vec::new())));
+    let sink = said.clone();
+    let on_own: TracerFactory = Box::new(move |scene: &BakeScene| {
+        Ok(Box::new(Checked(GpuBaker::new_d3d12(scene, true)?, sink)) as Box<dyn RayTracer>)
+    });
+    let bake = super::gpu_bake::bake_on(&mut db, &s, 2, f32::INFINITY, Some(on_own));
+    let (passes, messages) = std::mem::take(&mut *said.lock().unwrap());
+    assert!(passes > 0 && messages.is_empty(), "{passes} passes on D3D12: {messages:?}");
+    let theirs = LightingData::from_json(&want["bake"]).unwrap();
+    let (probe, texel, total) = super::gpu_bake::difference(&bake, &theirs);
+    println!("NOTE baker bakes: probes {probe}, texels {texel}, totals {total}");
+    assert!(probe < 1e-5 && texel < 1e-6 && total < 1e-6, "{probe} {texel} {total}");
 }
