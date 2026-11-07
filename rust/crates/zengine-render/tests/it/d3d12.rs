@@ -203,6 +203,40 @@ fn dxil_stages_come_from_the_disk_cache() {
     }
 }
 
+/// A stage built for wgpu keeps its source for the engine's own backends: the built-in stages share one copy of
+/// the library, nothing compiles DXIL until asked (a whole renderer starts without a DXIL run), and the DXIL it
+/// gives is the one DXC makes.
+#[test]
+fn stages_keep_their_source_for_dxil() {
+    if !alone("d3d12::stages_keep_their_source_for_dxil") {
+        return;
+    }
+    let renderer = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SKIP: no renderer: {e}");
+            return;
+        }
+    };
+    assert_eq!(dxc::dxil_runs(), 0, "the wgpu renderer compiled DXIL");
+    drop(renderer);
+    let gpu = zengine_render::Gpu::headless().unwrap();
+    let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+    let defines = vec!["ZENGINE_TEST_DEFINE=1".to_owned()];
+    let vs = program::build_stage(&gpu.device, &source, "VSUI", Stage::Vertex, &[]).unwrap();
+    let ps = program::build_stage(&gpu.device, &source, "PSUI", Stage::Fragment, &defines).unwrap();
+    let (vs, ps) = (vs.source.unwrap(), ps.source.unwrap());
+    assert!(Arc::ptr_eq(&vs.source, &ps.source), "one copy of a source");
+    assert_eq!((&*vs.source, vs.entry.as_str(), vs.stage), (source.as_str(), "VSUI", Stage::Vertex));
+    assert_eq!((ps.entry.as_str(), ps.stage, &ps.defines), ("PSUI", Stage::Fragment, &defines));
+    let other = format!("{source}\n");
+    let third = program::build_stage(&gpu.device, &other, "VSUI", Stage::Vertex, &[]).unwrap().source.unwrap();
+    assert!(!Arc::ptr_eq(&vs.source, &third.source) && *third.source == *other);
+    assert_eq!(dxc::dxil_runs(), 0, "building for wgpu compiles no DXIL");
+    let (code, listing) = ps.dxil().unwrap();
+    assert_eq!((code, listing), dxc::compile_dxil_stage_listed(&source, "PSUI", Stage::Fragment, &defines).unwrap());
+}
+
 /// Pipelines through `d3d12::PipelineCache` for keys the renderer gives built-in programs: shadow casters with bias,
 /// clipping casters, meshes with g-buffer targets, blended and wireframe meshes, particles, sprites with stencil,
 /// lines, the sky, UI without depth and a full-screen pass. The debug layer stays quiet, a known key creates nothing
