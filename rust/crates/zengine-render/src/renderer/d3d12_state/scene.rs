@@ -4,7 +4,7 @@
 //! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
 //! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu. What is not here yet logs once
 //! and is left out: screen-space global illumination, real-time light probes, baked lighting,
-//! reflection probes, skinned meshes, terrains, entities, custom shaders, wireframe and overdraw views, viewports.
+//! reflection probes, skinned meshes, terrains, custom shaders, wireframe and overdraw views, viewports.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::*;
@@ -92,8 +92,8 @@ struct MaterialBinds {
     sampler: d3d12::Sampler,
 }
 
-/// What the D3D12 backend keeps of a draw list record: the mesh's buffers (skinned meshes and entities are not
-/// ported).
+/// What the D3D12 backend keeps of a draw list record: the mesh's buffers and the instance buffers of entity batches
+/// (skinned meshes are not ported).
 pub(in crate::renderer) struct D3d12Draws;
 
 impl DrawGpu for D3d12Draws {
@@ -123,6 +123,8 @@ struct Caster {
     slot: u32,
     mesh: u64,
     two_sided: bool,
+    /// A chunk of an entity batch, drawn from the batch's instance buffer.
+    chunk: bool,
     group: (usize, u32),
 }
 
@@ -143,12 +145,13 @@ impl Casters {
                 slot: d.slot,
                 mesh: d.r.gpu.id,
                 two_sided: d.mat.double_sided,
+                chunk: d.r.instances.is_some(),
                 group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
             };
             if cutout { cut.push(c) } else { plain.push(c) }
         }
-        plain.sort_by_key(|c| (c.mesh, c.two_sided));
-        cut.sort_by_key(|c| (c.group, c.mesh));
+        plain.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk));
+        cut.sort_by_key(|c| (c.group, c.mesh, c.chunk));
         Casters { plain, cut }
     }
 }
@@ -311,8 +314,34 @@ impl D3d12State {
             }
         };
         draw_list.update(db, scene, &mut gpu_mesh);
-        // Entities: a plain record per instance for now (no chunks culled together yet), drawn in instanced runs.
-        draw_list.update_tail(db, scene, &mut gpu_mesh, None);
+        // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
+        // batch (written below by the list the meshes' uploads hold), the others a record per instance.
+        let mut written: Vec<(Arc<d3d12::Buffer>, Vec<InstanceData>)> = Vec::new();
+        let mut upload_chunks = |buffers: &mut Vec<Arc<d3d12::Buffer>>,
+                                 data: &mut Vec<InstanceData>,
+                                 k: usize,
+                                 matrices: &[Mat4],
+                                 mesh: &Aabb,
+                                 bounds: &mut Vec<Aabb>| {
+            let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
+            if buffers.get(k).is_none_or(|b| b.size < size) {
+                // Grown to a power of two; the lists that drew from the old buffer keep it until they finish.
+                // Without memory for it the batch's instances become plain records.
+                let usage = BufferUsage::VERTEX | BufferUsage::READ;
+                let buffer = Arc::new(device.create_buffer(size.next_power_of_two(), usage).ok()?);
+                match buffers.get_mut(k) {
+                    Some(b) => *b = buffer,
+                    None => buffers.push(buffer),
+                }
+            }
+            draw_list::chunk_instances(matrices, mesh, data, bounds);
+            written.push((buffers[k].clone(), std::mem::take(data)));
+            Some(buffers[k].clone())
+        };
+        draw_list.update_tail(db, scene, &mut gpu_mesh, Some(&mut upload_chunks));
+        for (buffer, data) in written {
+            list.write_buffer(&buffer, 0, bytemuck::cast_slice(&data))?;
+        }
         if let Some(e) = upload_failed {
             draw_list.invalidate(); // its records without a mesh are made again
             return Err(e);
@@ -345,7 +374,7 @@ impl D3d12State {
             }
             let seen = visible[slot as usize];
             if !seen {
-                stats.culled += 1;
+                stats.culled += r.instances.as_ref().map_or(1, |c| c.count as i32);
                 if !r.cast_shadows {
                     continue;
                 }
@@ -518,7 +547,7 @@ impl D3d12State {
         for (m, target, reach) in views.chain(local_views) {
             let casters = casters.as_ref().expect("made");
             let seen = ShadowView { view_proj: m, target, reach };
-            shadow_pass(&mut list, device, pipelines, &shadows, &draws, casters, draw_list.bounds(), visible, &seen)?;
+            shadow_pass(&mut list, device, pipelines, &shadows, &draws, casters, draw_list, visible, &seen)?;
             stats.shadow_passes += 1;
         }
         cpu_track("CPU.Shadows", shadows_start);
@@ -595,6 +624,11 @@ impl D3d12State {
         // receiving, none fading between LOD levels. Transparent ones one at a time, back to front.
         let same = |a: &Item, b: &Item| {
             let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
+            match (&ra.instances, &rb.instances) {
+                (Some(x), Some(y)) => return x.batch == y.batch, // chunks of one batch: its runs
+                (None, None) => {}
+                _ => return false,
+            }
             ra.gpu.id == rb.gpu.id
                 && Arc::ptr_eq(&a.mat, &b.mat)
                 && ra.receive_shadows == rb.receive_shadows
@@ -603,11 +637,12 @@ impl D3d12State {
                 && !lod.fade.contains_key(&rb.go)
         };
         let runs = opaque.chunk_by(same).map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true)));
-        let mut instances: Vec<InstanceData> = Vec::new();
+        let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
         // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
         let (mut bound_mat, mut bound_mesh) = (None, None);
         for (run, transparent_pass) in runs {
-            let (it, instanced) = (&run[0], run.len() > 1);
+            let chunked = draws[run[0].rec].r.instances.is_some();
+            let (it, instanced) = (&run[0], run.len() > 1 || chunked);
             let d = &draws[it.rec];
             let mat_key = Arc::as_ptr(&it.mat) as usize;
             // Between single and instanced draws of one material only the pipeline changes.
@@ -660,6 +695,19 @@ impl D3d12State {
                 bound_mesh = Some(mesh.id);
                 list.set_vertex_buffer(0, &mesh.vb, 0);
                 list.set_index_buffer(&mesh.ib, 0, true);
+            }
+            if chunked {
+                // Instance chunks: the runs of their batch's buffer.
+                draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
+                for &(rec, first, count) in &chunk_runs {
+                    let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                    list.set_vertex_buffer(1, buffer, first as u64 * std::mem::size_of::<InstanceData>() as u64);
+                    list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                    stats.draw_calls += 1;
+                    stats.objects += count as i32;
+                    stats.triangles += (mesh.indices / 3) as i32 * count as i32;
+                }
+                continue;
             }
             if instanced {
                 instances.clear();
@@ -717,7 +765,7 @@ fn shadow_pass(
     cx: &ShadowContext<'_>,
     draws: &[Draw],
     casters: &Casters,
-    bounds: &AabbSoa,
+    draw_list: &DrawList,
     visible: &mut Vec<bool>,
     view: &ShadowView<'_>,
 ) -> Result<(), String> {
@@ -727,7 +775,7 @@ fn shadow_pass(
     frame.view_proj = cb::mat(view.view_proj);
     frame.time_params = time_params(cx.time);
     list.set_constants(0, bytemuck::bytes_of(&frame))?;
-    Frustum::from_view_proj(view.view_proj).cull(bounds, visible);
+    Frustum::from_view_proj(view.view_proj).cull(draw_list.bounds(), visible);
     let visible = &*visible;
     let casts = |c: &&Caster| {
         visible[c.slot as usize]
@@ -746,17 +794,27 @@ fn shadow_pass(
         }
         key
     };
-    // Runs of one mesh (and sidedness) drawn instanced.
-    let mut instances: Vec<InstanceData> = Vec::new();
+    // Runs of one mesh (and sidedness) drawn instanced; chunks of entity batches from their batch's buffer.
+    let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
     let mut draw_runs = |list: &mut d3d12::CommandList, program: &DxilProgram, run: &[&Caster]| {
-        for same in run.chunk_by(|a, b| (a.mesh, a.two_sided) == (b.mesh, b.two_sided)) {
+        let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk);
+        for same in run.chunk_by(|a, b| key(a) == key(b)) {
             let (mesh, two_sided) = (&draws[same[0].draw as usize].r.gpu, same[0].two_sided);
-            instances.clear();
-            instances.extend(same.iter().map(|c| InstanceData::new(&draws[c.draw as usize].r.world, None)));
             list.set_pipeline(pipelines.get(device, program, &key_of(program, two_sided))?);
             list.set_vertex_buffer(0, &mesh.vb, 0);
-            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
             list.set_index_buffer(&mesh.ib, 0, true);
+            if same[0].chunk {
+                draw_list.chunk_runs(same.iter().map(|c| c.slot as usize), &mut chunk_runs);
+                for &(rec, first, count) in &chunk_runs {
+                    let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                    list.set_vertex_buffer(1, buffer, first as u64 * std::mem::size_of::<InstanceData>() as u64);
+                    list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                }
+                continue;
+            }
+            instances.clear();
+            instances.extend(same.iter().map(|c| InstanceData::new(&draws[c.draw as usize].r.world, None)));
+            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
             list.draw_indexed(mesh.indices, same.len() as u32, 0, 0, 0);
         }
         Ok::<(), String>(())

@@ -80,7 +80,8 @@ pub(super) type GpuMeshOf<'a, G> = dyn FnMut(&Arc<Mesh>) -> Option<<G as DrawGpu
 
 /// A backend's upload of a chunked instance batch: into instance buffer `k` of the list's (grown when too small,
 /// with scratch space for a chunk's data on its way), the instance data of the batch's matrices; fills the world
-/// bounds of each chunk of a mesh with the given bounds and returns the buffer.
+/// bounds of each chunk of a mesh with the given bounds and returns the buffer. None (no buffer): the batch's
+/// instances become plain records.
 pub(super) type ChunkUpload<'a, G> = dyn FnMut(
         &mut Vec<<G as DrawGpu>::Instances>,
         &mut Vec<InstanceData>,
@@ -88,7 +89,7 @@ pub(super) type ChunkUpload<'a, G> = dyn FnMut(
         &[Mat4],
         &Aabb,
         &mut Vec<Aabb>,
-    ) -> <G as DrawGpu>::Instances
+    ) -> Option<<G as DrawGpu>::Instances>
     + 'a;
 
 /// What a [`DrawRec`] draws: a static mesh is fully cached, skinned and terrain draws are updated every frame.
@@ -314,6 +315,24 @@ const OTHER_LIST_TTL: u64 = 600;
 
 pub(super) fn mesh_bounds(mesh: &Mesh, world: &Mat4) -> Aabb {
     if mesh.bounds.is_valid() { mesh.bounds.transformed(world) } else { Aabb::default() }
+}
+
+/// The instance data of `matrices` into `data` and the world bounds of each chunk of them into `bounds`, for a mesh
+/// bounded by `mesh` (see [`ChunkUpload`]).
+pub(super) fn chunk_instances(matrices: &[Mat4], mesh: &Aabb, data: &mut Vec<InstanceData>, bounds: &mut Vec<Aabb>) {
+    data.clear();
+    data.reserve(matrices.len());
+    bounds.clear();
+    for ws in matrices.chunks(CHUNK_INSTANCES) {
+        let mut b = Aabb::default();
+        for w in ws {
+            data.push(instance_data(w));
+            if mesh.is_valid() {
+                b.encapsulate(&mesh.transformed(w));
+            }
+        }
+        bounds.push(b);
+    }
 }
 
 /// The instance data of world matrix `w` (affine): the normal matrix is its inverse transpose, whose 3x3 rows are
@@ -616,10 +635,13 @@ impl<G: DrawGpu> List<G> {
             let mat = db.load_material(&b.material);
             let cast = b.cast_shadows && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
             let per_instance = mat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader));
-            if let Some(upload) = chunks.as_mut().filter(|_| !per_instance && !b.matrices.is_empty()) {
-                let mut chunk_bounds = std::mem::take(&mut self.chunk_bounds);
-                let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
-                let buffer = upload(buffers, scratch, chunked, &b.matrices, &mesh.bounds, &mut chunk_bounds);
+            let mut chunk_bounds = std::mem::take(&mut self.chunk_bounds);
+            let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
+            let buffer = chunks
+                .as_mut()
+                .filter(|_| !per_instance && !b.matrices.is_empty())
+                .and_then(|upload| upload(buffers, scratch, chunked, &b.matrices, &mesh.bounds, &mut chunk_bounds));
+            if let Some(buffer) = buffer {
                 let list = &mut *self;
                 for (k, ws) in b.matrices.chunks(CHUNK_INSTANCES).enumerate() {
                     let bounds = chunk_bounds[k];
@@ -658,6 +680,7 @@ impl<G: DrawGpu> List<G> {
                 chunked += 1;
                 continue;
             }
+            self.chunk_bounds = chunk_bounds;
             let list = &mut *self;
             for w in &b.matrices {
                 let bounds = mesh_bounds(&mesh, w);
@@ -740,7 +763,7 @@ impl WgpuState {
             scene,
             &mut |m| meshes.get_or(m, || resources::upload_mesh(&gpu.device, m)),
             Some(&mut |buffers, data, k, matrices, mesh, bounds| {
-                wgpu_instance_buffer(gpu, opengl, buffers, data, k, matrices, mesh, bounds)
+                Some(wgpu_instance_buffer(gpu, opengl, buffers, data, k, matrices, mesh, bounds))
             }),
         );
         if vp.static_flags == 0 {
