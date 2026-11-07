@@ -36,6 +36,7 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::core::{IUnknown, Interface, PCSTR, PCWSTR};
 
 use crate::dxc::MAX_CB_SLOTS;
+use crate::program::{PipelineKey, RenderStates};
 use crate::rhi::{
     Address, BlendFactor, BlendOp, BufferRange, BufferUsage, ColorTarget, Compare, Cull, Dimension, Filter, Format,
     PipelineDesc, SamplerDesc, StencilOp, TextureDesc, Topology, Usage, VertexFormat, ViewDesc, ViewDimension,
@@ -1726,6 +1727,62 @@ pub struct Pipeline {
     /// Of each vertex buffer slot.
     strides: Vec<u32>,
     topology: D3D_PRIMITIVE_TOPOLOGY,
+}
+
+/// A render program's DXIL for [`PipelineCache`]: the stages (see `program::compile_dxil_cached`), the vertex
+/// stage's input semantics (`program::input_semantics`) and the colour targets the pixel stage writes.
+pub struct DxilProgram {
+    /// `Program::id` of the same program on wgpu: the key's `program`.
+    pub id: u64,
+    pub vs: Vec<u8>,
+    pub ps: Option<Vec<u8>>,
+    pub semantics: Vec<(String, u32)>,
+    pub outputs: u32,
+}
+
+/// Graphics pipelines by `program::PipelineKey`, built on first use, like `program::PipelineCache` on wgpu: the
+/// fixed-function state comes from the same `program::RenderStates`.
+#[derive(Default)]
+pub struct PipelineCache {
+    pipelines: HashMap<PipelineKey, Pipeline>,
+    created: usize,
+}
+
+impl PipelineCache {
+    pub fn get(&mut self, device: &Device, program: &DxilProgram, key: &PipelineKey) -> Result<&Pipeline, String> {
+        if !self.pipelines.contains_key(key) {
+            if key.program != program.id {
+                return Err(format!("the key is of program {}, not {}", key.program, program.id));
+            }
+            let outputs = program.ps.as_ref().map(|_| program.outputs);
+            // D3D12 always clamps depth bias: no downlevel flags are missing.
+            let states = RenderStates::new(key, outputs, wgpu::DownlevelFlags::empty()).to_rhi()?;
+            let vertex = key.vertex.rhi_buffers()?;
+            let pipeline = device.create_render_pipeline(&PipelineDesc {
+                vs: &program.vs,
+                ps: program.ps.as_deref().filter(|_| states.fragment),
+                vertex: &vertex,
+                semantics: &program.semantics,
+                targets: &states.targets,
+                depth: states.depth,
+                topology: states.topology,
+                cull: states.cull,
+                wireframe: states.wireframe,
+            })?;
+            self.created += 1;
+            self.pipelines.insert(*key, pipeline);
+        }
+        Ok(&self.pipelines[key])
+    }
+
+    /// Pipelines created so far (a cleared cache keeps counting).
+    pub fn created(&self) -> usize {
+        self.created
+    }
+
+    pub fn clear(&mut self) {
+        self.pipelines.clear();
+    }
 }
 
 /// Memory for vertices, indices, shader data or indirect arguments; see [`Device::create_buffer`].
