@@ -39,6 +39,7 @@ mod draw_list;
 mod dynamic_gi;
 mod effects;
 mod environment;
+mod frame;
 mod gi;
 mod instance_cull;
 mod light_clusters;
@@ -50,6 +51,7 @@ mod streaming;
 mod vt;
 pub use backend::{OWN_BACKEND_VAR, Renderer};
 use draw_list::{DrawKind, DrawList, InstanceRange};
+use frame::Item;
 use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
 use streaming::{StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
@@ -2526,66 +2528,8 @@ impl WgpuState {
     /// All real-time lights of the scene, in an order that depends on the scene alone: real-time light probes compare
     /// this list from frame to frame.
     fn gather_lights(&self, scene: &Scene, vp: &ViewParams<'_>) -> Vec<LightInfo> {
-        let mut lights = Vec::new();
-        for (id, l) in scene.iter::<Light>() {
-            let go = scene.component_owner(id).expect("live component");
-            // Baked lights (and area lights, which are always baked) light through baked lighting only.
-            if !scene.component(id).is_some_and(|e| e.enabled)
-                || !scene.active_in_hierarchy(go)
-                || l.lightmapping == 2
-                || l.light_type >= 3
-            {
-                continue;
-            }
-            let (cos_half, cos_inner) = l.spot_cosines();
-            lights.push(LightInfo {
-                id: Some(id),
-                light_type: l.light_type,
-                pos: scene.position(go),
-                dir: scene.forward(go),
-                color: Color::rgba(l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity, 1.0),
-                range: l.range,
-                cos_half,
-                cos_inner,
-                inverse_square: scene.settings.light_falloff == 1,
-                // OpenGL draws without shadows (its shadow maps read back inconsistently).
-                shadows: l.shadows && !self.opengl,
-                strength: l.shadow_strength,
-                bias: l.shadow_bias,
-                spot_half: clamp(l.spot_angle * 0.5, 0.5, 85.0) * DEG2RAD,
-                slice: -1,
-                texel_per_dist: 0.0,
-                soft: if l.light_type == 0 {
-                    (l.shadow_angle.clamp(0.0, 90.0) * 0.5 * DEG2RAD).tan()
-                } else {
-                    l.shadow_radius.max(0.0)
-                },
-            });
-        }
-        if !vp.scene_lighting {
-            // Scene view with lighting off: a default light that follows the camera.
-            lights = vec![LightInfo {
-                id: None,
-                light_type: 0,
-                pos: Vec3::ZERO,
-                dir: vp.default_light_dir.normalize(),
-                color: Color::WHITE,
-                range: 0.0,
-                cos_half: 0.0,
-                cos_inner: 1.0,
-                inverse_square: false,
-                shadows: false,
-                strength: 1.0,
-                bias: 1.0,
-                spot_half: 0.0,
-                slice: -1,
-                texel_per_dist: 0.0,
-                soft: 0.0,
-            }];
-        }
-        // Directional first, shadow-casting directional before the others.
-        lights.sort_by_key(|l| (l.light_type != 0, !(l.light_type == 0 && l.shadows)));
-        lights
+        // OpenGL draws without shadows (its shadow maps read back inconsistently).
+        frame::gather_lights(scene, vp, !self.opengl)
     }
 
     /// Draws the scene from `vp` into `rt`.
@@ -2792,72 +2736,16 @@ impl WgpuState {
         self.shadow_draw_count = 0;
 
         // ---- frame constants
-        f.view_proj = cb::mat(&view_proj);
-        f.inv_view_proj = cb::mat(&view_proj.inverse());
-        let fwd = vp.view.inverse().transform_dir(Vec3::FORWARD).normalize();
-        f.camera_fwd = [fwd.x, fwd.y, fwd.z, 0.0];
-        f.camera_pos = [vp.camera_pos.x, vp.camera_pos.y, vp.camera_pos.z, 1.0];
         let st = &scene.settings;
-        f.ambient = cb::color(st.ambient);
-        f.sky_top = cb::color(st.sky_top);
-        f.sky_horizon = cb::color(st.sky_horizon);
-        f.sky_ground = cb::color(st.sky_ground);
+        frame::view_constants(&mut f, vp, st);
         let atmosphere = self.update_environment(db, scene, vp, &mut lights, &mut f);
         // Real-time probes see the sun as the view does. Both lists start with the directional lights.
         for (a, l) in all_lights.iter_mut().zip(&lights).take_while(|(_, l)| l.light_type == 0) {
             *a = l.clone();
         }
         // A row per property of every light: the light buffer has them all, the frame constants the first ones.
-        let mut light_rows: Vec<[f32; 4]> =
-            Vec::with_capacity(lights.len() * light_clusters::LIGHT_ROWS + slice_count * 4);
-        for (i, l) in lights.iter().enumerate() {
-            let d = l.dir.normalize();
-            let pos = if l.light_type == 0 { [-d.x, -d.y, -d.z, 0.0] } else { [l.pos.x, l.pos.y, l.pos.z, l.range] };
-            let mut shadow = [-1.0, 0.0, 0.0, 0.0];
-            let mut soft = [0.0; 4];
-            if i == 0 && do_shadow {
-                shadow[1] = clamp(l.strength, 0.0, 1.0); // strength of the directional shadow
-                soft[0] = l.soft;
-            }
-            if l.slice >= 0 {
-                shadow = [
-                    l.slice as f32,
-                    clamp(l.strength, 0.0, 1.0),
-                    l.texel_per_dist * l.bias,
-                    if l.light_type == 1 { 6.0 } else { 1.0 },
-                ];
-                // Near plane 0.05 and the light's range, as the local shadow maps are drawn.
-                soft = [l.soft, 0.05, l.range, l.texel_per_dist * LOCAL_SHADOW_SIZE as f32 * 0.5];
-            }
-            let scale = 1.0 / (l.cos_inner - l.cos_half).max(1e-3);
-            let cone = [scale, -l.cos_half * scale, if l.inverse_square { 1.0 } else { 0.0 }, 0.0];
-            let rows = [
-                pos,
-                [l.color.r, l.color.g, l.color.b, l.light_type as f32],
-                [d.x, d.y, d.z, l.cos_half],
-                shadow,
-                soft,
-                cone,
-            ];
-            light_rows.extend_from_slice(&rows);
-            if i < cb::MAX_LIGHTS {
-                [
-                    f.light_pos[i],
-                    f.light_color[i],
-                    f.light_dir[i],
-                    f.light_shadow[i],
-                    f.light_soft[i],
-                    f.light_cone[i],
-                ] = rows;
-            }
-        }
+        let mut light_rows = frame::light_rows(&lights, do_shadow, slice_count * 4, &mut f);
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
-        let visit = if light_clusters::LIGHT_BUFFER { directional } else { lights.len() };
-        f.params = [visit as f32, if do_shadow { 1.0 } else { 0.0 }, 1.0 / SHADOW_SIZE as f32, 0.0];
-        for s in &mut f.light_shadow[lights.len().min(cb::MAX_LIGHTS)..] {
-            s[0] = -1.0;
-        }
-        f.shadow_params[0] = 1.0 / LOCAL_SHADOW_SIZE as f32;
         let (mut light_storage, mut light_rows_ref) = (None, None);
         if light_clusters::LIGHT_BUFFER && !lights.is_empty() {
             f.light_grid[3] = light_rows.len() as f32;
@@ -3007,15 +2895,6 @@ impl WgpuState {
         }
 
         // ---- meshes: opaque + cutout first, then transparent objects back to front
-        struct Item {
-            rec: usize,
-            /// GPU mesh id, or a batch's for instance chunks (sort key).
-            mesh: u64,
-            mat: Arc<Material>,
-            dist: f32,
-            /// Custom shader (None: built-in Standard/Unlit).
-            shader: Option<Arc<ShaderAsset>>,
-        }
         let items_start = std::time::Instant::now();
         let default_mat = db.load_material("builtin:Default").expect("builtin material");
         let (mut opaque, mut transparent) = (Vec::new(), Vec::new());
@@ -3058,50 +2937,7 @@ impl WgpuState {
                 opaque.push(item)
             }
         }
-        // Render queues first, as in Unity (a shader's Queue; built-in materials: Geometry, AlphaTest for cutout,
-        // Transparent). Sorted on packed keys that end with the list position: the order of a stable sort, no Item
-        // moves while sorting. Transparent objects back to front within a queue.
-        let queue = |i: &Item| match &i.shader {
-            Some(s) => s.queue.clamp(0, 65535) as u64,
-            None if i.mat.blend_mode == 2 => 3000,
-            None if i.mat.blend_mode == 1 => 2450,
-            None => 2000,
-        };
-        let mut keys: Vec<u128> = transparent
-            .iter()
-            .enumerate()
-            .map(|(k, it)| (queue(it) as u128) << 64 | ((!order_bits(it.dist) as u128) << 32) | k as u128)
-            .collect();
-        keys.sort_unstable();
-        permute(&mut transparent, &keys);
-        // Opaque objects grouped by shader, material and mesh (fewer state changes; by address and id, through
-        // their ranks), near to far within a group.
-        let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as u64);
-        let queue_ranks = Ranks::new(opaque.iter().map(queue));
-        let shader_ranks = Ranks::new(opaque.iter().map(sp));
-        let mat_ranks = Ranks::new(opaque.iter().map(|i| Arc::as_ptr(&i.mat) as u64));
-        let mesh_ranks = Ranks::new(opaque.iter().map(|i| i.mesh));
-        if queue_ranks.fits(4) && shader_ranks.fits(12) && mat_ranks.fits(24) && mesh_ranks.fits(24) {
-            keys.clear();
-            keys.extend(opaque.iter().enumerate().map(|(k, it)| {
-                let group = queue_ranks.of(queue(it)) << 60
-                    | shader_ranks.of(sp(it)) << 48
-                    | mat_ranks.of(Arc::as_ptr(&it.mat) as u64) << 24
-                    | mesh_ranks.of(it.mesh);
-                (group as u128) << 64 | (order_bits(it.dist) as u128) << 32 | k as u128
-            }));
-            keys.sort_unstable();
-            permute(&mut opaque, &keys);
-        } else {
-            opaque.sort_by(|a, b| {
-                queue(a)
-                    .cmp(&queue(b))
-                    .then(sp(a).cmp(&sp(b)))
-                    .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
-                    .then(a.mesh.cmp(&b.mesh))
-                    .then(a.dist.total_cmp(&b.dist))
-            });
-        }
+        frame::sort_items(&mut opaque, &mut transparent);
 
         cpu_track("CPU.Items", items_start);
 
@@ -3128,10 +2964,7 @@ impl WgpuState {
             if let Some(m) = material_binds.get(&key) {
                 return m.clone();
             }
-            let mut m = MaterialCb::zeroed();
-            m.color = cb::color(mat.color);
-            m.emission = cb::color(mat.emission);
-            m.misc = [mat.specular, mat.shininess, if mat.shader == "Unlit" { 1.0 } else { 0.0 }, 0.0];
+            let mut m = frame::material_cb(mat);
             let mut views = Vec::new();
             let mut sampler = this.samplers.linear.clone();
             let mut tex = |this: &mut Self, r: &str, linear: bool| -> Option<(View, Arc<Texture>)> {
@@ -3150,14 +2983,6 @@ impl WgpuState {
                 }
                 None => views.push((0, this.fallbacks.white.clone())),
             }
-            m.tiling = [mat.tiling.x, mat.tiling.y, 0.0, 0.0];
-            m.misc2 = [mat.blend_mode as f32, mat.cutoff, 0.0, 0.0];
-            m.misc4 = [
-                clamp(mat.metallic, 0.0, 1.0),
-                clamp(mat.roughness, 0.0, 1.0),
-                clamp(mat.occlusion_strength, 0.0, 1.0),
-                0.0,
-            ];
             let white = this.fallbacks.white.clone();
             match tex(this, &mat.metallic_roughness_map, true) {
                 Some((v, _)) => {
@@ -3287,26 +3112,10 @@ impl WgpuState {
                 } else {
                     None
                 };
-            let mut o = ObjectCb::zeroed();
-            if instanced {
-                o.world = cb::mat(&Mat4::IDENTITY);
-                o.world_inv_t = cb::mat(&Mat4::IDENTITY);
-            } else {
-                o.world = cb::mat(&world);
-                o.world_inv_t = cb::mat(&normal);
-            }
-            o.tint = cb::color(tint);
             let (fade, invert) =
                 if instanced { (1.0, false) } else { this.lod.fade.get(&go).copied().unwrap_or((1.0, false)) };
-            o.lod_fade = [
-                fade,
-                if invert { 1.0 } else { 0.0 },
-                if receive { 0.0 } else { 1.0 },
-                if lightmapped.is_some() { 1.0 } else { 0.0 },
-            ];
-            if let Some(lm) = &lightmapped {
-                o.lightmap_st = lm.scale_offset;
-            }
+            let lightmap_st = lightmapped.as_ref().map(|lm| lm.scale_offset);
+            let o = frame::object_cb(instanced, &world, &normal, tint, (fade, invert), receive, lightmap_st);
             let obj_ref = this.push_cb(&o);
             let mb = material(this, db, &it.mat);
             let (mat_ref, views, sampler) = (mb.0, &mb.1, &mb.2);
