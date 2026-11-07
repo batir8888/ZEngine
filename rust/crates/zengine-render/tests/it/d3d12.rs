@@ -2230,6 +2230,178 @@ fn the_renderer_draws_terrains_on_its_own_d3d12() {
     mirror_scene(test, terrain_frames, (2 + 16 * 2, "the terrain and the sphere in both frames"));
 }
 
+/// A column of UI quads `x` pixels in from the left, 8 wide and `h` high.
+fn ui_column(x: u32, h: u32, color: [f32; 4]) -> Vec<UiVertex> {
+    let (x0, x1, h) = (x as f32, x as f32 + 8.0, h as f32);
+    let v = |x, y| UiVertex { pos: [x, y], uv: [0.5, 0.5], color };
+    vec![v(x0, 0.0), v(x1, 0.0), v(x1, h), v(x0, 0.0), v(x1, h), v(x0, h)]
+}
+
+/// The back buffer of backlog G-1, in the editor's way and then in the player's. The editor's: cleared in gamma space,
+/// its interface over it in gamma space (opaque and half transparent quads, a panel with a scene drawn into a render
+/// target, an icon in a second draw). The player's: a scene drawn straight into it, a linear UI over that. Each time
+/// the back buffer itself and how it shows in a window (another target). The images and the objects drawn.
+fn backbuffer_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    mesh_object(&mut scene, "Ground", Vec3::ZERO, "builtin:Plane", Some("test:textured"));
+    mesh_object(&mut scene, "Cube", Vec3::new(0.0, 0.5, 0.0), "builtin:Cube", Some("builtin:Red"));
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(40.0, -60.0, 0.0));
+    scene.add_component(sun, "Light").unwrap();
+    let (w, h) = (SCENE_W, SCENE_H);
+    let eye = Vec3::new(1.5, 2.5, -4.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.5, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, w as f32 / h as f32, 0.1, 100.0),
+        use_skybox: false,
+        shadows: false,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    let icon = Arc::new(Texture {
+        width: 2,
+        height: 1,
+        source_width: 2,
+        source_height: 1,
+        mipmaps: false,
+        srgb: true,
+        rgba: vec![200, 100, 50, 255, 30, 160, 220, 255],
+        ..Default::default()
+    });
+    let mut images = Vec::new();
+    let mut objects = 0;
+    let shown = |r: &mut Renderer, images: &mut Vec<u8>| {
+        let mut back = r.create_render_target(1, 1);
+        std::mem::swap(r.backbuffer(), &mut back);
+        images.extend(r.readback_rgba(&back).unwrap());
+        std::mem::swap(r.backbuffer(), &mut back);
+        let window = r.create_render_target(w, h);
+        r.show_backbuffer(&window.unorm_view, wgpu::TextureFormat::Rgba8Unorm, w, h);
+        images.extend(r.readback_rgba(&window).unwrap());
+    };
+
+    // The editor: a panel's scene in its own target, the interface in gamma space.
+    r.resize_backbuffer(w, h);
+    r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
+    let mut panel = r.create_render_target(w, h);
+    r.render_scene(&mut db, &mut scene, &vp, &mut panel);
+    objects += r.stats().objects;
+    let quads = [ui_column(8, h, [0.8, 0.2, 0.1, 1.0]), ui_column(16, h, [1.0, 1.0, 1.0, 0.5])].concat();
+    let s = w as f32;
+    let v = |x: f32, y: f32| UiVertex { pos: [x, y], uv: [(x - 40.0) / (s - 80.0), y / h as f32], color: [1.0; 4] };
+    let panel_quad = vec![v(40.0, 0.0), v(s - 40.0, 0.0), v(s - 40.0, h as f32), v(40.0, 0.0), v(s - 40.0, h as f32)];
+    let panel_quad = [panel_quad, vec![v(40.0, h as f32)]].concat();
+    let ui = UiDrawData {
+        width: w,
+        height: h,
+        vertices: [quads, panel_quad].concat(),
+        batches: vec![
+            UiBatch { first: 0, count: 12, texture: None, view: None, clip: None },
+            UiBatch { first: 12, count: 6, texture: None, view: Some(panel.unorm_view.clone()), clip: None },
+        ],
+    };
+    r.draw_ui_gamma(&ui);
+    let icon_quads: Vec<UiVertex> = ui_column(w - 24, h, [1.0; 4])
+        .into_iter()
+        .map(|mut v| {
+            v.uv = [(v.pos[0] - (w - 24) as f32) / 8.0, 0.5];
+            v
+        })
+        .collect();
+    let ui = UiDrawData {
+        width: w,
+        height: h,
+        vertices: icon_quads,
+        batches: vec![UiBatch { first: 0, count: 6, texture: Some(icon.clone()), view: None, clip: None }],
+    };
+    r.draw_ui_gamma(&ui);
+    shown(r, &mut images);
+
+    // The player: the scene straight into the back buffer, a linear UI over it.
+    let mut back = r.create_render_target(1, 1);
+    std::mem::swap(r.backbuffer(), &mut back);
+    r.render_scene(&mut db, &mut scene, &vp, &mut back);
+    objects += r.stats().objects << 6;
+    let ui = UiDrawData {
+        width: w,
+        height: h,
+        vertices: [ui_column(24, h, [0.1, 0.9, 0.3, 0.6]), ui_column(40, h, [0.9, 0.9, 0.1, 1.0])].concat(),
+        batches: vec![UiBatch { first: 0, count: 12, texture: None, view: None, clip: None }],
+    };
+    r.draw_ui(&ui, &back);
+    std::mem::swap(r.backbuffer(), &mut back);
+    shown(r, &mut images);
+    (images, objects)
+}
+
+/// The back buffer of backlog G-1 on the own D3D12 backend: cleared, drawn over in gamma space by the editor's
+/// interface and shown in a window as on wgpu.
+#[test]
+fn the_renderer_draws_the_back_buffer_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_the_back_buffer_on_its_own_d3d12";
+    mirror_scene(test, backbuffer_frames, (2 + 64 * 2, "two objects in each scene"));
+}
+
+/// Windows of backlog G-1: with `ZENGINE_OWN_BACKEND=d3d12` a renderer for a window is on the own D3D12 backend, and
+/// frames go to the window through its swap chain, before and after the window's size changes, with and without
+/// VSync, without a wgpu device or a debug layer message.
+#[test]
+fn the_renderer_presents_to_a_window_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_presents_to_a_window_on_its_own_d3d12";
+    if std::env::var_os(ALONE).is_none() {
+        alone_with(test, &[(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())]);
+        return;
+    }
+    let window = match zengine_platform::Window::create("ZEngine D3D12 renderer test", 96, 64, false) {
+        Ok(w) => w,
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("SKIP: {e}");
+            return;
+        }
+        Err(e) => panic!("{e}"),
+    };
+    let mut r = match Renderer::for_window(&[], &window) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SKIP: no renderer: {e}");
+            return;
+        }
+    };
+    assert!(r.is_own_d3d12(), "{}", r.description());
+    assert_eq!((r.backbuffer().width, r.backbuffer().height), (96, 64));
+    for frame in 0..6 {
+        if frame == 3 {
+            r.resize_backbuffer(48, 80);
+            assert_eq!((r.backbuffer().width, r.backbuffer().height), (48, 80));
+        }
+        let (w, h) = (r.backbuffer().width, r.backbuffer().height);
+        let ui = UiDrawData {
+            width: w,
+            height: h,
+            vertices: ui_column(8, h, [0.8, 0.2, 0.1, 1.0]),
+            batches: vec![UiBatch { first: 0, count: 6, texture: None, view: None, clip: None }],
+        };
+        r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
+        r.draw_ui_gamma(&ui);
+        r.present(frame % 2 == 0);
+    }
+    // What the window shows is the back buffer: the last frame read through it.
+    let mut back = r.create_render_target(1, 1);
+    std::mem::swap(r.backbuffer(), &mut back);
+    let px = r.readback_rgba(&back).unwrap();
+    assert_eq!(px.len(), 48 * 80 * 4);
+    let pixel = |x: usize| &px[x * 4..x * 4 + 3];
+    assert_eq!((pixel(12), pixel(30)), (&[204u8, 51, 25][..], &[47u8, 75, 102][..]));
+    assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
+    let messages = r.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
 /// The model of [`Column`].
 const COLUMN: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
 

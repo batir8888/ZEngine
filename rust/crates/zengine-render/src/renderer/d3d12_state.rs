@@ -1,6 +1,7 @@
-//! The renderer on the engine's own D3D12 backend (backlog G-1): render targets, the UI pass, read-back and the scene
-//! pass of meshes, shadows and the sky ([`scene`]) with post-processing ([`post`]), compute shaders of scripts
-//! ([`compute`]) and their ray tracing structures ([`raytracing`]). It makes no wgpu object. What is not ported yet
+//! The renderer on the engine's own D3D12 backend (backlog G-1): windows (a swap chain the back buffer is copied to),
+//! render targets, the UI pass, read-back and the scene pass of meshes, shadows and the sky ([`scene`]) with
+//! post-processing ([`post`]), compute shaders of scripts ([`compute`]) and their ray tracing structures
+//! ([`raytracing`]). It makes no wgpu object. What is not ported yet
 //! (effects, frame capture) logs a warning once and does nothing: the queries answer as for an empty renderer.
 
 use std::sync::{Mutex, Weak};
@@ -54,8 +55,10 @@ pub(crate) struct D3d12State {
     occlusion: occlusion::Occlusion,
     /// Scratch: the batched UI vertex stream.
     ui_vertices: Vec<UiGpuVertex>,
-    /// A target for the calls that take the back buffer (no window yet).
+    /// The target a frame is drawn into, copied to the window by [`D3d12State::present`].
     backbuffer: RenderTarget,
+    /// The window's swap chain (none without a window).
+    swapchain: Option<d3d12::Swapchain>,
     /// Reflection probes: their cubemaps and slots.
     reflection: reflection_probes::Probes,
     /// What was reported as not ported, once each.
@@ -87,9 +90,18 @@ impl D3d12State {
             occlusion: Default::default(),
             ui_vertices: Vec::new(),
             backbuffer,
+            swapchain: None,
             reflection: Default::default(),
             warned: Mutex::new(FastSet::default()),
         })
+    }
+
+    /// A renderer presenting to `window`; `debug`: with the D3D12 debug layer.
+    pub fn for_window(window: &zengine_platform::Window, debug: bool) -> Result<D3d12State, String> {
+        let mut s = D3d12State::headless(debug)?;
+        s.swapchain = Some(s.device.create_swapchain(window)?);
+        s.resize_backbuffer(window.width(), window.height());
+        Ok(s)
     }
 
     /// The D3D12 debug layer's messages so far (empty without it).
@@ -149,8 +161,14 @@ impl D3d12State {
         }
     }
 
-    pub fn set_surface(&mut self, _surface: Option<wgpu::Surface<'static>>, _width: u32, _height: u32) {
-        self.unported("windows (surfaces)");
+    /// Without a surface the back buffer stays an offscreen target; a wgpu surface cannot be shown here.
+    pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) {
+        if surface.is_some() {
+            self.unported("wgpu surfaces (a window takes `Renderer::for_window`)");
+            return;
+        }
+        self.swapchain = None;
+        self.resize_backbuffer(width, height);
     }
 
     pub fn backbuffer(&mut self) -> &mut RenderTarget {
@@ -158,24 +176,91 @@ impl D3d12State {
     }
 
     pub fn resize_backbuffer(&mut self, width: u32, height: u32) {
-        if (width.max(1), height.max(1)) != (self.backbuffer.width, self.backbuffer.height) {
-            match RenderTarget::new_d3d12(&self.device, width, height) {
+        let (w, h) = (width.max(1), height.max(1));
+        if (w, h) != (self.backbuffer.width, self.backbuffer.height) {
+            match RenderTarget::new_d3d12(&self.device, w, h) {
                 Ok(rt) => self.backbuffer = rt,
                 Err(e) => self.failed("back buffer", &e),
             }
         }
+        if let Some(chain) = &mut self.swapchain {
+            let back = chain.back_buffer();
+            if (back.width, back.height) != (w, h)
+                && let Err(e) = self.device.resize_swapchain(chain, w, h)
+            {
+                self.failed("resizing the window's buffers", &e);
+                self.swapchain = None;
+            }
+        }
     }
 
-    pub fn begin_backbuffer(&mut self, _rgba: [f32; 4]) {
-        self.unported("the back buffer");
+    /// Clears the back buffer (`rgba` in gamma space, as authored).
+    pub fn begin_backbuffer(&mut self, rgba: [f32; 4]) {
+        let lin = |c: f32| c.max(0.0).powf(2.2);
+        let Some(target) = self.backbuffer.srgb_view.as_d3d12() else { return };
+        let result = self.device.command_list().and_then(|mut list| {
+            list.clear(target, [lin(rgba[0]), lin(rgba[1]), lin(rgba[2]), rgba[3]]);
+            self.device.submit(list)
+        });
+        if let Err(e) = result {
+            self.failed("clearing the back buffer", &e);
+        }
     }
 
-    pub fn present(&mut self, _vsync: bool) {
-        self.unported("presenting");
+    /// Shows the back buffer in the window (a no-op without one). `vsync`: at the next vertical blank.
+    pub fn present(&mut self, vsync: bool) {
+        let Some(chain) = self.swapchain.take() else { return };
+        let back = chain.back_buffer();
+        let (w, h) = (back.width, back.height);
+        let result = self.device.command_list().and_then(|mut list| {
+            self.show_backbuffer_in(&mut list, back, wgpu::TextureFormat::Rgba8Unorm, w, h)?;
+            self.device.present(&chain, list, vsync)
+        });
+        self.swapchain = Some(chain);
+        if let Err(e) = result {
+            self.failed("presenting", &e);
+        }
     }
 
-    pub fn show_backbuffer(&mut self, _target: &View, _format: wgpu::TextureFormat, _cw: u32, _ch: u32) {
-        self.unported("the back buffer");
+    /// Copies the encoded image of the back buffer to `target` (`format`, `cw` x `ch`), as [`D3d12State::present`]
+    /// does to the window.
+    pub fn show_backbuffer(&mut self, target: &View, format: wgpu::TextureFormat, cw: u32, ch: u32) {
+        let Some(target) = target.as_d3d12() else { return };
+        let result = self.device.command_list().and_then(|mut list| {
+            self.show_backbuffer_in(&mut list, target, format, cw, ch)?;
+            self.device.submit(list)
+        });
+        if let Err(e) = result {
+            self.failed("showing the back buffer", &e);
+        }
+    }
+
+    /// [`D3d12State::show_backbuffer`] recorded into `list`: a full-screen UI quad of the back buffer's linear view.
+    fn show_backbuffer_in(
+        &mut self,
+        list: &mut d3d12::CommandList,
+        target: &d3d12::View,
+        format: wgpu::TextureFormat,
+        cw: u32,
+        ch: u32,
+    ) -> Result<(), String> {
+        let (w, h) = (cw as f32, ch as f32);
+        let quad = UiDrawData {
+            width: cw,
+            height: ch,
+            vertices: [[0.0, 0.0], [w, 0.0], [w, h], [0.0, 0.0], [w, h], [0.0, h]]
+                .iter()
+                .map(|p| UiVertex { pos: *p, uv: [p[0] / w, p[1] / h], color: [1.0; 4] })
+                .collect(),
+            batches: vec![UiBatch {
+                first: 0,
+                count: 6,
+                texture: None,
+                view: Some(self.backbuffer.unorm_view.clone()),
+                clip: None,
+            }],
+        };
+        self.draw_ui_in(list, &quad, target, format, (cw, ch), false)
     }
 
     pub fn render_to_texture(
@@ -302,19 +387,34 @@ impl D3d12State {
 
     fn try_draw_ui(&mut self, data: &UiDrawData, rt: &RenderTarget) -> Result<(), String> {
         let Some(target) = rt.srgb_view.as_d3d12() else { return Err("a target of another renderer".into()) };
+        let mut list = self.device.command_list()?;
+        self.draw_ui_in(&mut list, data, target, COLOR_SRGB, (rt.width, rt.height), true)?;
+        self.device.submit(list).map(drop)
+    }
+
+    /// The UI pass recorded into `list`: `data` alpha-blended over `target` (`format`, `size`); `count_stats`: its
+    /// draws count as the frame's.
+    fn draw_ui_in(
+        &mut self,
+        list: &mut d3d12::CommandList,
+        data: &UiDrawData,
+        target: &d3d12::View,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        count_stats: bool,
+    ) -> Result<(), String> {
         if self.ui.is_none() {
             self.ui = Some(ui_program(&self.device)?);
         }
         let ui = self.ui.as_ref().expect("UI program");
-        let mut list = self.device.command_list()?;
         let mut failure = None;
         let mut verts = std::mem::take(&mut self.ui_vertices);
         let (device, textures) = (&self.device, &mut self.textures);
         let merged = merge_ui_batches(
             data,
-            rt.width,
-            rt.height,
-            true,
+            size.0,
+            size.1,
+            format.is_srgb(),
             |b| {
                 let view = match (&b.view, &b.texture) {
                     (Some(v), _) => Some(v.clone()),
@@ -335,7 +435,7 @@ impl D3d12State {
         if let Some(e) = failure {
             self.failed("texture upload", &e);
         }
-        let key = ui_pipeline_key(ui.program.id, COLOR_SRGB);
+        let key = ui_pipeline_key(ui.program.id, format);
         let pipeline = self.pipelines.get(&self.device, &ui.program, &key)?;
         let screen = [data.width.max(1) as f32, data.height.max(1) as f32, 0.0, 0.0];
         list.set_target(target);
@@ -350,15 +450,30 @@ impl D3d12State {
                 .collect();
             list.set_textures(&slots)?;
             list.draw_from(d.count, 1, d.first, 0);
-            self.stats.draw_calls += 1;
+            if count_stats {
+                self.stats.draw_calls += 1;
+            }
         }
         self.ui_vertices = verts;
-        self.device.submit(list)?;
         Ok(())
     }
 
-    pub fn draw_ui_gamma(&mut self, _data: &UiDrawData) {
-        self.unported("the editor interface (back buffer)");
+    /// Draws UI geometry with gamma-space colours into the back buffer (the editor's interface): blended on its linear
+    /// view, as on wgpu outside OpenGL.
+    pub fn draw_ui_gamma(&mut self, data: &UiDrawData) {
+        if data.vertices.is_empty() {
+            return;
+        }
+        let _p = zengine_platform::profile!("Render.UI");
+        let Some(target) = self.backbuffer.unorm_view.as_d3d12().cloned() else { return };
+        let size = (self.backbuffer.width, self.backbuffer.height);
+        let result = self.device.command_list().and_then(|mut list| {
+            self.draw_ui_in(&mut list, data, &target, COLOR_FORMAT, size, true)?;
+            self.device.submit(list)
+        });
+        if let Err(e) = result {
+            self.failed("the editor interface", &e);
+        }
     }
 
     pub fn gpu_memory_mb(&self) -> f64 {
