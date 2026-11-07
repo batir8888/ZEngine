@@ -33,6 +33,8 @@ use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, ExposureHistory, GiH
 use crate::uniforms::{Arena, UniformRef};
 
 mod backend;
+#[cfg(windows)]
+mod d3d12_state;
 mod draw_list;
 mod dynamic_gi;
 mod effects;
@@ -46,7 +48,7 @@ pub(crate) mod occlusion;
 mod probes;
 mod streaming;
 mod vt;
-pub use backend::Renderer;
+pub use backend::{OWN_BACKEND_VAR, Renderer};
 use draw_list::{DrawKind, DrawList, InstanceRange};
 use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
 use streaming::{StreamHint, Streaming};

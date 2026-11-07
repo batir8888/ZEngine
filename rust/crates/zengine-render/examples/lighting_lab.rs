@@ -416,7 +416,7 @@ fn main() {
     std::fs::create_dir_all(&out).unwrap();
 
     let mut r = Renderer::headless().unwrap();
-    println!("{:?}", r.gpu().adapter.get_info().name);
+    println!("{}", r.description());
     let mut db = database();
     let mut rt = r.create_render_target(width, height);
     if mode == "dynamic" {

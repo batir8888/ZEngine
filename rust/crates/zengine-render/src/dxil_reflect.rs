@@ -100,6 +100,32 @@ fn resource(name: &str, format: &str, dim: &str, srv: bool) -> Result<BindKind, 
     Ok(BindKind::Texture { dim: view, sample })
 }
 
+/// A vertex stage's input semantics from the listing's "Input signature", as `program::input_semantics` gives them
+/// from SPIR-V: (semantic in upper case with its index, location). DXC numbers the locations of SPIR-V in the order
+/// the inputs are declared, leaving out system values, and so does this; system values (`SV_VertexID`) are left out.
+pub fn input_semantics(listing: &str) -> Result<Vec<(String, u32)>, String> {
+    let mut rows =
+        listing.lines().map(|l| l.strip_prefix(';').map(str::trim)).skip_while(|l| *l != Some("Input signature:"));
+    if rows.next().is_none() {
+        return Ok(Vec::new());
+    }
+    // Name, Index, Mask, Register, SysValue, Format, Used (empty when unused) after a header and dashes.
+    let mut inputs = Vec::new();
+    for row in rows.skip_while(|l| !l.is_some_and(|l| l.starts_with("---"))).skip(1) {
+        let Some(row) = row.filter(|r| !r.is_empty()) else { break };
+        let cols: Vec<&str> = row.split_whitespace().collect();
+        let (&[name, index, _mask, register, system, ..], 6..=7) = (&cols[..], cols.len()) else {
+            return Err(format!("unexpected Input signature row '{row}'"));
+        };
+        let parse = |s: &str| s.parse::<u32>().map_err(|_| format!("unexpected Input signature row '{row}'"));
+        if system == "NONE" && !name.to_ascii_uppercase().starts_with("SV_") {
+            inputs.push((parse(register)?, format!("{}{}", name.to_ascii_uppercase(), parse(index)?)));
+        }
+    }
+    inputs.sort_by_key(|i| i.0);
+    Ok(inputs.into_iter().enumerate().map(|(location, (_, semantic))| (semantic, location as u32)).collect())
+}
+
 /// `NumThreads=(x,y,z)` of a compute stage, else 1 x 1 x 1.
 fn group_size(lines: &[&str]) -> Result<[u32; 3], String> {
     let Some(n) = lines.iter().find_map(|l| l.strip_prefix("NumThreads=(")) else { return Ok([1, 1, 1]) };
@@ -234,5 +260,20 @@ mod tests {
         assert_eq!(packed_array(4, 3), 36);
         assert_eq!(packed_array(16, 2), 32);
         assert_eq!(array("lights[2][3]").unwrap(), ("lights", 6));
+    }
+
+    #[test]
+    fn input_signature() {
+        // A system value between two inputs, an unused input (no Used column) and registers out of order.
+        let listing = "; Input signature:\n;\n; Name Index Mask Register SysValue Format Used\n\
+            ; -------------------- ----- ------ -------- -------- ------- ------\n\
+            ; TEXCOORD 1 xyzw 2 NONE float xyzw\n\
+            ; position 0 xyz 0 NONE float xyz\n\
+            ; SV_VertexID 0 x 1 VERTID uint x\n\
+            ; COLOR 0 xyzw 3 NONE float\n;\n; Output signature:\n";
+        let want = [("POSITION0", 0), ("TEXCOORD1", 1), ("COLOR0", 2)].map(|(s, l)| (s.to_owned(), l));
+        assert_eq!(input_semantics(listing).unwrap(), want);
+        assert!(input_semantics("; Input signature:\n; ---\n; X 0\n").is_err());
+        assert!(input_semantics("no signature").unwrap().is_empty());
     }
 }

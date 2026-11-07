@@ -208,7 +208,7 @@ fn opengl_shows_the_back_buffer_encoded() {
         std::mem::swap(r.backbuffer(), &mut frame);
         r.draw_ui(&ui, &frame);
         std::mem::swap(r.backbuffer(), &mut frame);
-        let gpu = r.gpu().clone();
+        let gpu = r.gpu().expect("wgpu").clone();
         let stored = r.backbuffer().readback(&gpu.device, &gpu.queue).unwrap();
         let window = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("window"),
@@ -304,7 +304,7 @@ fn opengl_draws_the_editor_interface() {
             batches: vec![UiBatch { first: 0, count: 6, texture: Some(icon.clone()), view: None, clip: None }],
         };
         r.draw_ui_gamma(&ui);
-        let gpu = r.gpu().clone();
+        let gpu = r.gpu().expect("wgpu").clone();
         let stored = r.backbuffer().readback(&gpu.device, &gpu.queue).unwrap();
         let window = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("window"),

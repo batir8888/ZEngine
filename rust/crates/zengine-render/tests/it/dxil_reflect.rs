@@ -109,6 +109,24 @@ fn compare(entry: &str, source: &str, stage: Stage) -> Vec<String> {
             out.push(format!("{entry}: cbuffer {name}: naga {} members, DXIL {}", want.len(), members.len()));
         }
     }
+    if stage == Stage::Vertex {
+        // SPIR-V keeps the semantic as written ("POSITION", "TEXCOORD0"), the listing gives name and index.
+        let indexed = |s: String| if s.ends_with(|c: char| c.is_ascii_digit()) { s } else { s + "0" };
+        let spirv = dxc::compile_reflect(source, entry, stage, &[]).map(|w| program::input_semantics(&w));
+        let spirv: Vec<(String, u32)> = spirv.unwrap_or_default().into_iter().map(|(s, l)| (indexed(s), l)).collect();
+        // Stages drawn from SV_VertexID alone (VSFull) have none on both sides.
+        match dxil_reflect::input_semantics(&listing) {
+            Ok(mut ours) => {
+                ours.sort_by_key(|s| s.1);
+                let mut want = spirv;
+                want.sort_by_key(|s| s.1);
+                if ours != want {
+                    out.push(format!("{entry}: inputs SPIR-V {want:?}, DXIL {ours:?}"));
+                }
+            }
+            Err(e) => out.push(format!("{entry}: inputs: {e}")),
+        }
+    }
     if stage == Stage::Compute {
         let group = module.entry_points.iter().find(|e| e.name == entry).map(|e| e.workgroup_size);
         if group != Some(dxil.group) {

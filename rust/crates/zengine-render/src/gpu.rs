@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Optional features used when the adapter has them (each has a fallback).
 const WANTED: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
@@ -14,6 +14,13 @@ const WANTED: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
 
 /// Devices made from now on ask for ray queries (the project's Ray Tracing setting).
 static RAY_TRACING: AtomicBool = AtomicBool::new(false);
+/// wgpu devices made in this process.
+static DEVICES: AtomicU64 = AtomicU64::new(0);
+
+/// wgpu devices made in this process so far (a renderer on the engine's own backend makes none).
+pub fn devices_made() -> u64 {
+    DEVICES.load(Ordering::Relaxed)
+}
 
 /// Asks the devices made from now on for ray queries (inline ray tracing in compute shaders), on DX12 and Vulkan
 /// adapters that have them. On DX12 they need DXC (see [`instance_descriptor`]).
@@ -179,6 +186,7 @@ impl Gpu {
         }
         let info = adapter.get_info();
         zengine_core::log_info!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
+        DEVICES.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(Gpu { instance, adapter, device, queue }))
     }
 
