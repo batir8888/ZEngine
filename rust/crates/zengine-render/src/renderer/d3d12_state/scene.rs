@@ -6,8 +6,9 @@
 //! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
 //! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
-//! meshes with this frame's bone palettes (b4) and their skin stream, one draw each. What is not here yet logs once and
-//! is left out: custom shaders, wireframe and overdraw views.
+//! meshes with this frame's bone palettes (b4) and their skin stream, one draw each. The debug views as on wgpu:
+//! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). What is not here
+//! yet logs once and is left out: custom shaders.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
@@ -301,17 +302,6 @@ impl ScenePass {
 }
 
 impl D3d12State {
-    /// Logs once what of this view the backend leaves out.
-    fn report_unported(&self, vp: &ViewParams<'_>) {
-        let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
-        let checks = [(matches!(draw_mode, DrawMode::Wireframe | DrawMode::Overdraw), "wireframe and overdraw views")];
-        for (what, name) in checks {
-            if what {
-                self.unported(name);
-            }
-        }
-    }
-
     /// The scene pass: see the module's documentation.
     pub(super) fn try_render_scene(
         &mut self,
@@ -324,7 +314,6 @@ impl D3d12State {
             return Err("a target of another renderer".into());
         };
         let depth_sampled = rt.depth_view.as_d3d12().cloned().ok_or("a target of another renderer")?;
-        self.report_unported(vp);
         // Reflection probes first: their cubemaps are drawn with this same pass.
         let mut probe_cb = FrameCb::zeroed();
         self.update_probes(db, scene, vp, &mut probe_cb)?;
@@ -699,6 +688,8 @@ impl D3d12State {
         // illumination, which also needs the indirect light apart and what bounced light multiplies).
         let post_on = vp.post.enabled;
         let shaded = draw_mode == DrawMode::Shaded;
+        // The overdraw view adds up every object alone, without culling them on the GPU.
+        let overdraw = draw_mode == DrawMode::Overdraw;
         let gi_on = post_on && shaded && vp.post.ssrtgi;
         let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
@@ -743,7 +734,7 @@ impl D3d12State {
         // Big entity batches: their instances culled on the GPU for this view (after the shadow maps, which use the same
         // buffers), a batch once; with occlusion culling, by its kernels.
         let mut culled: SmallVec<[(u32, instance_cull::Culled); 4]> = SmallVec::new();
-        for it in &opaque {
+        for it in opaque.iter().filter(|_| !overdraw) {
             let r = draws[it.rec].r;
             if let Some(c) = r.instances.as_ref().filter(|_| instance_cull::on_gpu(r))
                 && !culled.iter().any(|x| x.0 == c.batch)
@@ -777,8 +768,13 @@ impl D3d12State {
                 && !lightmaps.is_lightmapped(ra.go)
                 && !lightmaps.is_lightmapped(rb.go)
         };
-        let runs: Vec<(&[Item], bool)> =
-            opaque.chunk_by(same).map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true))).collect();
+        let opaque_runs: Vec<&[Item]> =
+            if overdraw { opaque.chunks(1).collect() } else { opaque.chunk_by(same).collect() };
+        let runs: Vec<(&[Item], bool)> = opaque_runs
+            .into_iter()
+            .map(|run| (run, false))
+            .chain(transparent.chunks(1).map(|run| (run, true)))
+            .collect();
         // Objects baked with lightmaps, as on wgpu: shaded, one at a time (each has its own lightmap rectangle), with
         // their lightmap meshes.
         let mut lightmap_gpu = D3d12Lightmaps { device, list: &mut list, failed: None };
@@ -871,25 +867,31 @@ impl D3d12State {
         };
         let opaque_start = std::time::Instant::now();
         let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
-        // The runs of a part of the pass (see `Part`), with the view's culling.
-        let mut draw_runs = |list: &mut d3d12::CommandList, part: Part, view: Option<&ViewCulling>| {
+        // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
+        // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
+        let mut draw_runs = |list: &mut d3d12::CommandList,
+                             part: Part,
+                             view: Option<&ViewCulling>,
+                             these: &[(&[Item], bool)],
+                             overlay: bool| {
+            let counted = *stats;
             // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
             let (mut bound_mat, mut bound_mesh) = (None, None);
-            for (k, &(run, transparent_pass)) in runs.iter().enumerate() {
+            for (k, &(run, transparent_pass)) in these.iter().enumerate() {
                 if transparent_pass && part == Part::Early {
                     break;
                 }
                 // The second part of a split pass: what the culling lets through, then the transparent objects.
                 let late = part == Part::Late && !transparent_pass;
-                let plan = plans.get(k);
+                let plan = plans.get(k).filter(|_| !overlay);
                 let chunked = draws[run[0].rec].r.instances.is_some();
                 let (it, instanced) = (&run[0], run.len() > 1 || chunked);
                 let d = &draws[it.rec];
-                let lightmap = lightmapped[k].as_ref();
+                let lightmap = if overlay { None } else { lightmapped[k].as_ref() };
                 let r = d.r;
                 let tris = (r.gpu.indices / 3) as i32;
                 let mesh: &D3d12Mesh = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
-                let batch = batch_of(run);
+                let batch = batch_of(run).filter(|_| !overlay);
                 // The statistics count a run once (opaque ones before the culling decides), as on wgpu.
                 if !late && plan.is_some() {
                     let counts = run.iter().map(|it| draws[it.rec].r.instances.as_ref().map_or(1, |c| c.count as i32));
@@ -937,9 +939,21 @@ impl D3d12State {
                     let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
                     (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
                     key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
-                    if transparent_pass {
-                        key.blend = Blend::Alpha;
-                        key.depth_mode = DepthMode::Test; // depth test, no depth write
+                    if overdraw {
+                        key.blend = Blend::Additive;
+                        key.depth_mode = DepthMode::Off;
+                        key.cull = None;
+                    } else if overlay {
+                        key.wireframe = true;
+                        key.depth_mode = DepthMode::Test;
+                        key.depth_bias = -200;
+                        key.slope_bias_milli = -1000;
+                    } else {
+                        if transparent_pass {
+                            key.blend = Blend::Alpha;
+                            key.depth_mode = DepthMode::Test; // depth test, no depth write
+                        }
+                        key.wireframe = draw_mode == DrawMode::Wireframe;
                     }
                     list.set_pipeline(pipelines.get(device, program, &key)?);
                 }
@@ -1072,17 +1086,28 @@ impl D3d12State {
                     }
                 }
             }
+            if overlay {
+                *stats = counted;
+            }
             Ok::<_, String>(())
         };
         if split {
             // Occlusion culling: first what was seen last frame, then what its depth does not hide.
-            draw_runs(&mut list, Part::Early, occluding.as_ref())?;
+            draw_runs(&mut list, Part::Early, occluding.as_ref(), &runs, false)?;
             let v = occluding.as_mut().expect("culling on");
             occlusion.late(v, &mut list, device, &depth_sampled, &view_proj)?;
             set_targets(&mut list);
-            draw_runs(&mut list, Part::Late, occluding.as_ref())?;
+            draw_runs(&mut list, Part::Late, occluding.as_ref(), &runs, false)?;
         } else {
-            draw_runs(&mut list, Part::All, occluding.as_ref())?;
+            draw_runs(&mut list, Part::All, occluding.as_ref(), &runs, false)?;
+        }
+        if draw_mode == DrawMode::ShadedWireframe {
+            // Dark edges over the shaded result: the opaque objects one at a time, with the overlay's frame block.
+            let mut edges = f;
+            edges.debug_params[0] = 9.0;
+            list.set_constants(0, bytemuck::bytes_of(&edges))?;
+            let each: Vec<(&[Item], bool)> = opaque.chunks(1).map(|run| (run, false)).collect();
+            draw_runs(&mut list, Part::All, None, &each, true)?;
         }
         cpu_track("CPU.Opaque", opaque_start);
         if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
