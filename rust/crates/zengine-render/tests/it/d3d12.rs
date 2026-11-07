@@ -218,7 +218,8 @@ fn stages_keep_their_source_for_dxil() {
             return;
         }
     };
-    assert_eq!(dxc::dxil_runs(), 0, "the wgpu renderer compiled DXIL");
+    // Requests, not DXC runs: a warm disk cache answers without DXC.
+    assert_eq!(program::dxil_requests(), 0, "the wgpu renderer asked for DXIL");
     drop(renderer);
     let gpu = zengine_render::Gpu::headless().unwrap();
     let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
@@ -229,12 +230,17 @@ fn stages_keep_their_source_for_dxil() {
     assert!(Arc::ptr_eq(&vs.source, &ps.source), "one copy of a source");
     assert_eq!((&*vs.source, vs.entry.as_str(), vs.stage), (source.as_str(), "VSUI", Stage::Vertex));
     assert_eq!((ps.entry.as_str(), ps.stage, &ps.defines), ("PSUI", Stage::Fragment, &defines));
+    let copy = source.clone();
+    let again = program::build_stage(&gpu.device, &copy, "VSUI", Stage::Vertex, &[]).unwrap().source.unwrap();
+    assert!(Arc::ptr_eq(&vs.source, &again.source), "the same text in another string");
     let other = format!("{source}\n");
     let third = program::build_stage(&gpu.device, &other, "VSUI", Stage::Vertex, &[]).unwrap().source.unwrap();
     assert!(!Arc::ptr_eq(&vs.source, &third.source) && *third.source == *other);
-    assert_eq!(dxc::dxil_runs(), 0, "building for wgpu compiles no DXIL");
+    assert_eq!(program::dxil_requests(), 0, "building for wgpu asks for no DXIL");
     let (code, listing) = ps.dxil().unwrap();
+    assert_eq!(program::dxil_requests(), 1);
     assert_eq!((code, listing), dxc::compile_dxil_stage_listed(&source, "PSUI", Stage::Fragment, &defines).unwrap());
+    let _ = std::fs::remove_file(program::dxil_cache_file(&source, "PSUI", Stage::Fragment, &defines));
 }
 
 /// Pipelines through `d3d12::PipelineCache` for keys the renderer gives built-in programs: shadow casters with bias,

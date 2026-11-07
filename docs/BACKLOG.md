@@ -238,9 +238,9 @@
      `d3d12::PipelineCache` берёт тот же `PipelineKey`, что и кэш wgpu, а состояния (смешивание, глубина, трафарет,
      bias, цели g-buffer, растеризация) — из общей `program::RenderStates` через `to_rhi`. Тесты — `pipeline_states`
      (вся матрица ключей без GPU) и `d3d12::pipeline_cache_builds_keyed_pipelines_on_d3d12`. Стадия `Program`
-     помнит, из чего собрана (`StageCode::source`: общий на все стадии одной строки исходник, точка входа, стадия,
-     дефайны), и отдаёт DXIL только по запросу (`StageSource::dxil`): рендерер на wgpu DXC для DXIL не запускает
-     (`d3d12::stages_keep_their_source_for_dxil`). `d3d12::DxilProgram` из `Program` пока никто не собирает;
+     помнит, из чего собрана (`StageCode::source`: исходник, общий у стадий с одинаковым текстом, точка входа,
+     стадия, дефайны), и отдаёт DXIL только по запросу (`StageSource::dxil`): рендерер на wgpu DXIL не запрашивает
+     даже из кэша (`program::dxil_requests`, тест `d3d12::stages_keep_their_source_for_dxil`). `d3d12::DxilProgram` из `Program` пока никто не собирает;
    - UAV-барьер тестом не доказан: две маленькие dispatch не дают видимой гонки, а отладочный слой гонки UAV не
      ловит (нужен GPU-based validation или большая работа);
    - метки времени (timestamp queries, треки `GPU.*`) не сделаны.

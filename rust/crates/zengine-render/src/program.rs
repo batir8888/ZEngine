@@ -234,19 +234,17 @@ impl StageSource {
     }
 }
 
-/// `source` as a shared string: a string passed again (same address, length and text) gets the same one.
+/// `source` as a shared string: the same text gets the same one while a stage keeps it (keyword variants of a
+/// shader format their source anew, the built-in stages pass one string). Texts of another length are not compared.
 fn shared_source(source: &str) -> Arc<str> {
-    static SHARED: Mutex<Vec<(usize, Weak<str>)>> = Mutex::new(Vec::new());
+    static SHARED: Mutex<Vec<Weak<str>>> = Mutex::new(Vec::new());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let address = source.as_ptr() as usize;
-    if let Some(s) = shared.iter().filter(|(a, _)| *a == address).find_map(|(_, w)| w.upgrade())
-        && *s == *source
-    {
+    if let Some(s) = shared.iter().filter_map(Weak::upgrade).find(|s| **s == *source) {
         return s;
     }
-    shared.retain(|(a, w)| *a != address && w.strong_count() > 0);
+    shared.retain(|w| w.strong_count() > 0);
     let s: Arc<str> = source.into();
-    shared.push((address, Arc::downgrade(&s)));
+    shared.push(Arc::downgrade(&s));
     s
 }
 
@@ -518,6 +516,13 @@ fn read_dxil(file: &Path) -> Option<(Vec<u8>, String)> {
     Some((code.to_vec(), String::from_utf8(listing.to_vec()).ok()?))
 }
 
+/// Calls of [`compile_dxil_cached`] in this process, hits of the disk cache included.
+static DXIL_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn dxil_requests() -> u64 {
+    DXIL_REQUESTS.load(Ordering::Relaxed)
+}
+
 /// HLSL -> DXIL with DXC's listing ([`dxc::compile_dxil_stage_listed`]) for the engine's own D3D12 backend, through
 /// the on-disk cache (the build's caches first, then the user's).
 pub fn compile_dxil_cached(
@@ -526,6 +531,7 @@ pub fn compile_dxil_cached(
     stage: Stage,
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
+    DXIL_REQUESTS.fetch_add(1, Ordering::Relaxed);
     let name = dxil_cache_name(source, entry, stage, defines);
     let file = cache_dir().join(&name);
     if let Some(hit) = shipped_caches().iter().map(|d| d.join(&name)).chain([file.clone()]).find_map(|f| read_dxil(&f))
