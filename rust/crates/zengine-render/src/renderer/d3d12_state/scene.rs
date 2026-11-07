@@ -5,8 +5,9 @@
 //! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu; with the ambient light of baked or
 //! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
-//! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits. What is not
-//! here yet logs once and is left out: skinned meshes, custom shaders, wireframe and overdraw views, viewports.
+//! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
+//! meshes with this frame's bone palettes (b4) and their skin stream, one draw each. What is not here yet logs once and
+//! is left out: custom shaders, wireframe and overdraw views, viewports.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
@@ -26,12 +27,15 @@ use crate::renderer::occlusion::RECORD;
 use crate::rhi::{BufferRange, BufferUsage, Compare};
 use zengine_gi::SkyImage;
 
-/// A mesh on the GPU: 32-byte vertices (position, normal, UV) and 32-bit indices.
+/// A mesh on the GPU: 32-byte vertices (position, normal, UV) and 32-bit indices; a skinned one with its skin stream
+/// (joints and weights, the second vertex buffer) and the joints its vertices reference.
 pub(in crate::renderer) struct D3d12Mesh {
     id: u64,
     vb: d3d12::Buffer,
     ib: d3d12::Buffer,
     indices: u32,
+    skin: Option<d3d12::Buffer>,
+    skin_joints: u32,
 }
 
 /// A depth array the shadow passes draw into a layer at a time and the main pass samples whole.
@@ -67,9 +71,16 @@ pub(super) struct ScenePass {
     mesh_gi: DxilProgram,
     mesh_inst_gi: DxilProgram,
     mesh_lm_gi: DxilProgram,
-    /// Shadow casters: depth only, and with clip() for cutout materials.
+    /// Skinned meshes (the bone palette in b4, joints and weights as a second stream), plain, with the g-buffer and
+    /// with the GI targets.
+    skinned: DxilProgram,
+    skinned_g: DxilProgram,
+    skinned_gi: DxilProgram,
+    /// Shadow casters: depth only, and with clip() for cutout materials; the same of skinned ones.
     shadow: DxilProgram,
     shadow_cutout: DxilProgram,
+    shadow_skinned: DxilProgram,
+    shadow_cutout_skinned: DxilProgram,
     sky: DxilProgram,
     /// s0 of materials without a texture and of the sky.
     linear: d3d12::Sampler,
@@ -139,17 +150,20 @@ struct MaterialBinds {
     sampler: d3d12::Sampler,
 }
 
-/// What the D3D12 backend keeps of a draw list record: the mesh's buffers and the instance buffers of entity batches
-/// (skinned meshes are not ported).
+/// What the D3D12 backend keeps of a draw list record: the mesh's buffers, a skinned one's bone palette of this frame
+/// and the instance buffers of entity batches.
 pub(in crate::renderer) struct D3d12Draws;
 
 impl DrawGpu for D3d12Draws {
     type Mesh = Arc<D3d12Mesh>;
-    type Skin = ();
+    type Skin = Arc<Vec<[f32; 16]>>;
     type Instances = Arc<d3d12::Buffer>;
     type Cull = ();
-    fn deformable(_: &Arc<D3d12Mesh>) -> bool {
-        false
+    fn deformable(mesh: &Arc<D3d12Mesh>) -> bool {
+        mesh.skin.is_some()
+    }
+    fn skin_joints(mesh: &Arc<D3d12Mesh>) -> u32 {
+        mesh.skin_joints
     }
 }
 
@@ -172,6 +186,8 @@ struct Caster {
     two_sided: bool,
     /// A chunk of an entity batch, drawn from the batch's instance buffer.
     chunk: bool,
+    /// Skinned: drawn on its own with its bone palette.
+    skin: bool,
     group: (usize, u32),
 }
 
@@ -193,12 +209,13 @@ impl Casters {
                 mesh: d.r.gpu.id,
                 two_sided: d.mat.double_sided,
                 chunk: d.r.instances.is_some(),
+                skin: d.r.skin.is_some(),
                 group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
             };
             if cutout { cut.push(c) } else { plain.push(c) }
         }
-        plain.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk));
-        cut.sort_by_key(|c| (c.group, c.mesh, c.chunk));
+        plain.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin));
+        cut.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin));
         Casters { plain, cut }
     }
 }
@@ -207,6 +224,8 @@ impl Casters {
 struct ShadowContext<'a> {
     shadow: &'a DxilProgram,
     shadow_cutout: &'a DxilProgram,
+    shadow_skinned: &'a DxilProgram,
+    shadow_cutout_skinned: &'a DxilProgram,
     white: &'a d3d12::View,
     /// Constants, albedo and sampler of cutout materials by address.
     cutouts: &'a FastMap<usize, (MaterialCb, Option<View>, d3d12::Sampler)>,
@@ -230,8 +249,13 @@ impl ScenePass {
             mesh_gi: DxilProgram { outputs: 4, ..builtin_program("VSMesh", Some("PSMeshGI"))? },
             mesh_inst_gi: DxilProgram { outputs: 4, ..builtin_program("VSMeshInst", Some("PSMeshGI"))? },
             mesh_lm_gi: DxilProgram { outputs: 4, ..builtin_program("VSMeshLM", Some("PSMeshGI"))? },
+            skinned: builtin_program("VSSkinned", Some("PSMesh"))?,
+            skinned_g: DxilProgram { outputs: 2, ..builtin_program("VSSkinned", Some("PSMeshG"))? },
+            skinned_gi: DxilProgram { outputs: 4, ..builtin_program("VSSkinned", Some("PSMeshGI"))? },
             shadow: builtin_program("VSMeshInst", None)?,
             shadow_cutout: builtin_program("VSMeshInst", Some("PSShadowCutout"))?,
+            shadow_skinned: builtin_program("VSSkinned", None)?,
+            shadow_cutout_skinned: builtin_program("VSSkinned", Some("PSShadowCutout"))?,
             sky: builtin_program("VSSky", Some("PSSky"))?,
             linear: device.create_sampler(&linear)?,
             compare: device.create_sampler(&compare)?,
@@ -278,10 +302,9 @@ impl ScenePass {
 
 impl D3d12State {
     /// Logs once what of this view the backend leaves out.
-    fn report_unported(&self, scene: &Scene, vp: &ViewParams<'_>) {
+    fn report_unported(&self, vp: &ViewParams<'_>) {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let checks = [
-            (!scene.first_of_each::<SkinnedMeshRenderer>().is_empty(), "skinned meshes"),
             (matches!(draw_mode, DrawMode::Wireframe | DrawMode::Overdraw), "wireframe and overdraw views"),
             (vp.viewport.is_some(), "viewports"),
         ];
@@ -304,7 +327,7 @@ impl D3d12State {
             return Err("a target of another renderer".into());
         };
         let depth_sampled = rt.depth_view.as_d3d12().cloned().ok_or("a target of another renderer")?;
-        self.report_unported(scene, vp);
+        self.report_unported(vp);
         // Reflection probes first: their cubemaps are drawn with this same pass.
         let mut probe_cb = FrameCb::zeroed();
         self.update_probes(db, scene, vp, &mut probe_cb)?;
@@ -372,17 +395,28 @@ impl D3d12State {
             }
         };
         draw_list.update(db, scene, &mut gpu_mesh);
-        // Terrains: their meshes follow height edits. One whose mesh is not on the GPU is left out.
-        let terrains: Vec<(usize, ObjectId)> = (draw_list.order().iter())
-            .filter_map(|&i| match draw_list[i as usize].kind {
-                DrawKind::Terrain(tid) => Some((i as usize, tid)),
-                _ => None,
-            })
+        // Terrains: their meshes follow height edits. Skinned meshes: this frame's bone palettes, and bounds around
+        // their bones. A terrain whose mesh is not on the GPU and a skinned mesh without bones are left out.
+        let deformed: Vec<(usize, DrawKind)> = (draw_list.order().iter())
+            .map(|&i| (i as usize, draw_list[i as usize].kind))
+            .filter(|(_, kind)| *kind != DrawKind::Mesh)
             .collect();
-        let mut stale_terrains = Vec::new();
-        for (i, tid) in terrains {
-            if !draw_list.update_terrain(db, scene, i, tid, &mut gpu_mesh) {
-                stale_terrains.push(draw_list[i].go);
+        let mut left_out = Vec::new();
+        let mut palette = Vec::new();
+        for (i, kind) in deformed {
+            let drawn = match kind {
+                DrawKind::Terrain(tid) => draw_list.update_terrain(db, scene, i, tid, &mut gpu_mesh),
+                DrawKind::Skinned(sid) => match draw_list.pose(scene, i, sid, &mut palette) {
+                    Some(bounds) => {
+                        draw_list.posed(i, Arc::new(palette.clone()), bounds);
+                        true
+                    }
+                    None => false,
+                },
+                DrawKind::Mesh => true,
+            };
+            if !drawn {
+                left_out.push(draw_list[i].go);
             }
         }
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
@@ -434,13 +468,12 @@ impl D3d12State {
         let tail = if vp.static_flags == 0 { draw_list.tail_slots() } else { 0..0 };
         for slot in draw_list.order().iter().copied().chain(tail.map(|s| s as u32)) {
             let r = &draw_list[slot as usize];
-            if matches!(r.kind, DrawKind::Skinned(_))
-                || ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
+            if ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
                 || hidden.is_some_and(|h| h.contains(&r.go))
                 || (vp.static_flags != 0
                     && scene.get(r.go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
                 || (!lod.hidden.is_empty() && lod.hidden.contains(&r.go))
-                || stale_terrains.contains(&r.go)
+                || left_out.contains(&r.go)
             {
                 continue;
             }
@@ -632,6 +665,8 @@ impl D3d12State {
         let shadows = ShadowContext {
             shadow: &pass.shadow,
             shadow_cutout: &pass.shadow_cutout,
+            shadow_skinned: &pass.shadow_skinned,
+            shadow_cutout_skinned: &pass.shadow_cutout_skinned,
             white,
             cutouts: &cutouts,
             time: vp.time,
@@ -724,7 +759,8 @@ impl D3d12State {
             }
         }
         // Instanced runs, as on wgpu: consecutive opaque items with the same mesh, material, tint and shadow
-        // receiving, none fading between LOD levels or lightmapped. Transparent ones one at a time, back to front.
+        // receiving, none skinned, fading between LOD levels or lightmapped. Transparent ones one at a time, back to
+        // front.
         let lightmaps = &pass.lightmaps;
         let same = |a: &Item, b: &Item| {
             let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
@@ -734,6 +770,8 @@ impl D3d12State {
                 _ => return false,
             }
             ra.gpu.id == rb.gpu.id
+                && ra.skin.is_none()
+                && rb.skin.is_none()
                 && Arc::ptr_eq(&a.mat, &b.mat)
                 && ra.receive_shadows == rb.receive_shadows
                 && ra.tint == rb.tint
@@ -751,7 +789,8 @@ impl D3d12State {
             .iter()
             .map(|&(run, _)| {
                 let r = draws[run[0].rec].r;
-                let single = run.len() == 1 && r.instances.is_none() && draw_mode == DrawMode::Shaded;
+                let single =
+                    run.len() == 1 && r.instances.is_none() && r.skin.is_none() && draw_mode == DrawMode::Shaded;
                 single.then(|| pass.lightmaps.lightmap_of(&mut lightmap_gpu, db, r.go, &r.mesh)).flatten()
             })
             .collect();
@@ -826,12 +865,12 @@ impl D3d12State {
             list.set_samplers(&[pass.linear])?;
             list.draw(3, 1);
         }
-        let (single, inst, lit) = if gi_on {
-            (&pass.mesh_gi, &pass.mesh_inst_gi, &pass.mesh_lm_gi)
+        let (single, inst, lit, skinned) = if gi_on {
+            (&pass.mesh_gi, &pass.mesh_inst_gi, &pass.mesh_lm_gi, &pass.skinned_gi)
         } else if gbuffer.is_some() {
-            (&pass.mesh_g, &pass.mesh_inst_g, &pass.mesh_lm_g)
+            (&pass.mesh_g, &pass.mesh_inst_g, &pass.mesh_lm_g, &pass.skinned_g)
         } else {
-            (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm)
+            (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm, &pass.skinned)
         };
         let opaque_start = std::time::Instant::now();
         let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
@@ -882,10 +921,18 @@ impl D3d12State {
                 // binds its lightmap too.
                 let rebind =
                     lightmap.is_some() || bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
-                let kind = if lightmap.is_some() { 2 } else { instanced as u8 };
+                let palette = r.skin.as_ref().filter(|_| lightmap.is_none());
+                let kind = if lightmap.is_some() {
+                    2
+                } else if palette.is_some() {
+                    3
+                } else {
+                    instanced as u8
+                };
                 if bound_mat != Some((mat_key, transparent_pass, kind)) {
                     bound_mat = Some((mat_key, transparent_pass, kind));
                     let (program, vertex) = match kind {
+                        3 => (skinned, VertexKind::Skinned),
                         2 => (lit, VertexKind::MeshLightmapped),
                         1 => (inst, VertexKind::MeshInstanced),
                         _ => (single, VertexKind::Mesh),
@@ -947,6 +994,11 @@ impl D3d12State {
                 }
                 if let Some(lm) = lightmap {
                     list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
+                }
+                if let Some(palette) = palette {
+                    // Vertices skinned into world space: the bone palette and the joints and weights.
+                    list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+                    list.set_constants(4, bytemuck::cast_slice(palette))?;
                 }
                 if let Some((visible, args)) = batch {
                     // A big batch: all its instances, culled on the GPU (with occlusion culling, a record per part).
@@ -1107,8 +1159,8 @@ fn shadow_pass(
                 !b.is_valid() || (clamp_point(p, b) - p).length() <= r
             })
     };
-    let key_of = |program: &DxilProgram, two_sided: bool| {
-        let mut key = PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
+    let key_of = |program: &DxilProgram, vertex: VertexKind, two_sided: bool| {
+        let mut key = PipelineKey::with_id(program.id, vertex, None, Some(SHADOW_FORMAT));
         key.depth_bias = SHADOW_BIAS;
         key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
         key.depth_only_fragment = true;
@@ -1117,12 +1169,27 @@ fn shadow_pass(
         }
         key
     };
-    // Runs of one mesh (and sidedness) drawn instanced; chunks of entity batches from their batch's buffer.
+    // Runs of one mesh (and sidedness) drawn instanced; chunks of entity batches from their batch's buffer; skinned
+    // casters one at a time with their bone palettes (`programs`: for meshes, for skinned ones).
     let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
-    let mut draw_runs = |list: &mut d3d12::CommandList, program: &DxilProgram, run: &[&Caster]| {
-        let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk);
+    let mut draw_runs = |list: &mut d3d12::CommandList, programs: [&DxilProgram; 2], run: &[&Caster]| {
+        let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin);
         for same in run.chunk_by(|a, b| key(a) == key(b)) {
             let (mesh, two_sided) = (&draws[same[0].draw as usize].r.gpu, same[0].two_sided);
+            if same[0].skin {
+                let program = programs[1];
+                list.set_pipeline(pipelines.get(device, program, &key_of(program, VertexKind::Skinned, two_sided))?);
+                list.set_vertex_buffer(0, &mesh.vb, 0);
+                list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+                list.set_index_buffer(&mesh.ib, 0, true);
+                for c in same {
+                    let palette = draws[c.draw as usize].r.skin.as_ref().ok_or("a skinned caster without bones")?;
+                    list.set_constants(4, bytemuck::cast_slice(palette))?;
+                    list.draw_indexed(mesh.indices, 1, 0, 0, 0);
+                }
+                continue;
+            }
+            let program = programs[0];
             // Big batches: all their instances culled on the GPU (before the pipeline of the draws), a draw each.
             let big = if same[0].chunk {
                 instance_cull::big_in_view(draw_list, same.iter().map(|c| c.slot as usize))
@@ -1133,7 +1200,11 @@ fn shadow_pass(
             for &(_, slot) in &big {
                 culled.push(cull.cull(list, device, &draw_list[slot], mesh.indices, view.view_proj)?);
             }
-            list.set_pipeline(pipelines.get(device, program, &key_of(program, two_sided))?);
+            list.set_pipeline(pipelines.get(
+                device,
+                program,
+                &key_of(program, VertexKind::MeshInstanced, two_sided),
+            )?);
             list.set_vertex_buffer(0, &mesh.vb, 0);
             list.set_index_buffer(&mesh.ib, 0, true);
             for (visible, args) in &culled {
@@ -1161,7 +1232,7 @@ fn shadow_pass(
         Ok::<(), String>(())
     };
     let plain: Vec<&Caster> = casters.plain.iter().filter(casts).collect();
-    draw_runs(list, cx.shadow, &plain)?;
+    draw_runs(list, [cx.shadow, cx.shadow_skinned], &plain)?;
     // Cutout casters per material and alpha of the tint (what the pixels are dropped by), by mesh within.
     let cut: Vec<&Caster> = casters.cut.iter().filter(casts).collect();
     for group in cut.chunk_by(|a, b| a.group == b.group) {
@@ -1174,7 +1245,7 @@ fn shadow_pass(
         let albedo = albedo.as_ref().and_then(View::as_d3d12).map_or(cx.white, |v| v.as_ref());
         list.set_resources(&[Bind::Texture(albedo)])?;
         list.set_samplers(&[*sampler])?;
-        draw_runs(list, cx.shadow_cutout, group)?;
+        draw_runs(list, [cx.shadow_cutout, cx.shadow_cutout_skinned], group)?;
     }
     Ok(())
 }
@@ -1224,7 +1295,8 @@ impl D3d12Lightmaps<'_> {
         self.list.write_buffer(&vb, 0, vertices)?;
         self.list.write_buffer(&ib, 0, index_bytes)?;
         self.list.write_buffer(&uv, 0, uv2)?;
-        let mesh = D3d12Mesh { id: resources::next_id(), vb, ib, indices: indices.len() as u32 };
+        let mesh =
+            D3d12Mesh { id: resources::next_id(), vb, ib, indices: indices.len() as u32, skin: None, skin_joints: 0 };
         Ok(D3d12LightmapMesh { mesh, uv2: uv })
     }
 }
@@ -1256,5 +1328,14 @@ fn upload_mesh(
     let ib = device.create_buffer(indices.len() as u64, BufferUsage::INDEX)?;
     list.write_buffer(&vb, 0, &vertices)?;
     list.write_buffer(&ib, 0, indices)?;
-    Ok(Some(D3d12Mesh { id: resources::next_id(), vb, ib, indices: mesh.indices.len() as u32 }))
+    let (skin, skin_joints) = match resources::mesh_skin_bytes(mesh) {
+        Some((bytes, joints)) => {
+            let skin = device.create_buffer(bytes.len() as u64, BufferUsage::VERTEX)?;
+            list.write_buffer(&skin, 0, &bytes)?;
+            (Some(skin), joints)
+        }
+        None => (None, 0),
+    };
+    let indices = mesh.indices.len() as u32;
+    Ok(Some(D3d12Mesh { id: resources::next_id(), vb, ib, indices, skin, skin_joints }))
 }

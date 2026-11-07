@@ -7,10 +7,10 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use zengine_assets::{AssetDatabase, Material, Texture};
+use zengine_assets::{AssetDatabase, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
 use zengine_gi::trace::{Rng, sphere};
 use zengine_gi::{BakeScene, LightingData, ProbeSum, RayTracer, Texel, TexelSum, TracePass, TracerFactory};
-use zengine_math::{DEG2RAD, Mat4, Quat, Vec3};
+use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
 use zengine_render::gpu_bake::GpuBaker;
@@ -24,7 +24,9 @@ use zengine_render::rhi::{
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
-use zengine_scene::components::{Light, MeshRenderer, PostSettings, Terrain, register_builtin_components};
+use zengine_scene::components::{
+    Light, MeshRenderer, PostSettings, SkinnedMeshRenderer, Terrain, register_builtin_components,
+};
 use zengine_scene::{InstanceBatch, Scene};
 
 /// Set in the process `alone` starts.
@@ -2226,6 +2228,145 @@ fn terrain_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
 fn the_renderer_draws_terrains_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_terrains_on_its_own_d3d12";
     mirror_scene(test, terrain_frames, (2 + 16 * 2, "the terrain and the sphere in both frames"));
+}
+
+/// The model of [`Column`].
+const COLUMN: &str = "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0";
+
+/// A square column 0.5 wide and 2 high standing on the origin, four segments up: the lower half follows bone 0, the
+/// upper half bone 1 (bound at height 1), the ring between them both by halves.
+struct Column;
+
+impl SubAssetProvider for Column {
+    fn handles(&self, _: &AssetDatabase, guid: &str) -> bool {
+        guid == COLUMN
+    }
+    fn mesh(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Mesh>> {
+        let (mut vertices, mut indices, mut skin) = (Vec::new(), Vec::new(), Vec::new());
+        let sides =
+            [Vec3::new(0.0, 0.0, -1.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(-1.0, 0.0, 0.0)];
+        for n in sides {
+            let t = Vec3::new(n.z, 0.0, -n.x);
+            let base = vertices.len() as u32;
+            for row in 0..5 {
+                let y = row as f32 * 0.5;
+                let up = (y - 0.5).clamp(0.0, 1.0); // bone 1's share
+                for side in [-1.0, 1.0] {
+                    let position = n * 0.25 + t * (0.25 * side) + Vec3::new(0.0, y, 0.0);
+                    vertices.push(Vertex { position, normal: n, uv: Vec2::new(side * 0.5 + 0.5, y * 0.5) });
+                    skin.push(SkinWeight { joints: [0, 1, 0, 0], weights: [1.0 - up, up, 0.0, 0.0] });
+                }
+            }
+            for row in 0..4 {
+                let [a, b, c, d] = [0, 1, 3, 2].map(|k| base + row * 2 + k);
+                for mut tri in [[a, c, b], [a, d, c]] {
+                    // The front faces wind as the built-in primitives do: (b - a) x (c - a) along the normal.
+                    let p = tri.map(|i| vertices[i as usize].position);
+                    if (p[1] - p[0]).cross(p[2] - p[0]).dot(n) < 0.0 {
+                        tri.swap(1, 2);
+                    }
+                    indices.extend(tri);
+                }
+            }
+        }
+        let mut mesh = Mesh {
+            name: "column".into(),
+            vertices,
+            indices,
+            skin,
+            bind_poses: vec![Mat4::IDENTITY, Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0))],
+            ..Default::default()
+        };
+        mesh.recalculate_bounds();
+        Some(Arc::new(mesh))
+    }
+    fn texture(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Texture>> {
+        None
+    }
+    fn material(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Material>> {
+        None
+    }
+    fn invalidate(&mut self, _: &str) {}
+    fn invalidate_all(&mut self) {}
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// A skinned [`Column`] at `pos` with `material` and its two bones (the second a child of the first, one unit up);
+/// returns the upper bone.
+fn column(scene: &mut Scene, name: &str, pos: Vec3, material: &str) -> u32 {
+    let b0 = scene.create("Bone0", None);
+    scene.transform_mut(b0).local_position = pos;
+    let b1 = scene.create("Bone1", Some(b0));
+    scene.transform_mut(b1).local_position = Vec3::new(0.0, 1.0, 0.0);
+    let go = scene.create(name, None);
+    let id = scene.add_component(go, "SkinnedMeshRenderer").unwrap();
+    let s = scene.get_as_mut::<SkinnedMeshRenderer>(id).unwrap();
+    s.mesh = format!("{COLUMN}#m0.0");
+    s.material = material.into();
+    s.bones = serde_json::json!([{"$ref": b0}, {"$ref": b1}]);
+    b1
+}
+
+/// Two red skinned columns of one mesh (never instanced together), a cutout one and a red cube on the ground, under a
+/// shadowing sun; then the columns bent at their upper bones (the palettes follow the bones without an edit of the
+/// renderers) and drawn with the g-buffer of reflections, then with screen-space GI. The objects drawn in each frame
+/// (packed in one number).
+fn skinned_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Column)));
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    mesh_object(&mut scene, "Ground", Vec3::ZERO, "builtin:Plane", None);
+    let bones = [
+        column(&mut scene, "Left", Vec3::new(-1.6, 0.0, 0.5), "builtin:Red"),
+        column(&mut scene, "Middle", Vec3::new(0.2, 0.0, 1.0), "builtin:Red"),
+        column(&mut scene, "Cutout", Vec3::new(1.8, 0.0, 0.3), "test:cutout"),
+    ];
+    mesh_object(&mut scene, "Cube", Vec3::new(-0.4, 0.5, -1.2), "builtin:Cube", Some("builtin:Red"));
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(40.0, -60.0, 0.0));
+    scene.add_component(sun, "Light").unwrap();
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(0.0, 3.0, -6.0);
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 1.0, 0.5), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        use_skybox: false,
+        shadows: true,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    let mut image = Vec::new();
+    let mut objects = 0;
+    let mut frame = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams, n: i32| {
+        r.render_scene(db, scene, vp, &mut rt);
+        image.extend(r.readback_rgba(&rt).unwrap());
+        objects += r.stats().objects << (6 * n);
+    };
+    frame(r, &mut db, &mut scene, &vp, 0);
+    for (k, &b) in bones.iter().enumerate() {
+        scene.transform_mut(b).local_rotation = Quat::euler(Vec3::new(0.0, 0.0, 35.0 - 25.0 * k as f32));
+    }
+    // At half resolution reflections dither with a fixed noise, so the same frames make the same pictures again.
+    vp.post = PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() };
+    frame(r, &mut db, &mut scene, &vp, 1);
+    vp.post = PostSettings { enabled: true, ssrtgi: true, ..Default::default() };
+    vp.history = 1;
+    frame(r, &mut db, &mut scene, &vp, 2);
+    (image, objects)
+}
+
+/// Skinned meshes of backlog G-1: on the own D3D12 backend their bone palettes, skin streams and shadows come out as
+/// on wgpu, with the g-buffer and the GI targets too.
+#[test]
+fn the_renderer_draws_skinned_meshes_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_skinned_meshes_on_its_own_d3d12";
+    mirror_scene(test, skinned_frames, (5 + 64 * 5 + 4096 * 5, "five objects in each frame"));
 }
 
 /// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.

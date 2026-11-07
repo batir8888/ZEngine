@@ -26,6 +26,8 @@ pub(super) trait DrawGpu {
     type Cull;
     /// Can the mesh be skinned (it has skin data on the GPU)?
     fn deformable(mesh: &Self::Mesh) -> bool;
+    /// The joints the skinned mesh's vertices reference.
+    fn skin_joints(mesh: &Self::Mesh) -> u32;
 }
 
 /// The wgpu backend's.
@@ -38,6 +40,9 @@ impl DrawGpu for WgpuDraws {
     type Cull = instance_cull::CullBatch;
     fn deformable(mesh: &Arc<GpuMesh>) -> bool {
         mesh.skin_vb.is_some()
+    }
+    fn skin_joints(mesh: &Arc<GpuMesh>) -> u32 {
+        mesh.skin_joints
     }
 }
 
@@ -782,22 +787,38 @@ impl WgpuState {
     /// Bone palette (pushed for this frame's passes) and bounds of skinned record `i` from the bone positions;
     /// false when it has no bones.
     fn pose_skinned(&mut self, scene: &Scene, i: usize, sid: ObjectId) -> bool {
-        if scene.get_as::<SkinnedMeshRenderer>(sid).is_none() || self.draws[i].bones.is_empty() {
-            return false;
-        }
         let mut skin = std::mem::take(&mut self.palette);
-        let r = &self.draws[i];
+        let Some(bounds) = self.draws.pose(scene, i, sid, &mut skin) else {
+            self.palette = skin;
+            return false;
+        };
+        // The shader declares 256 bones; only the ones the mesh uses are uploaded.
+        let palette = self.uniforms.push_bound(&self.gpu.device, bytemuck::cast_slice(&skin), 256 * 64);
+        self.palette = skin;
+        self.draws.posed(i, palette, bounds);
+        true
+    }
+}
+
+impl<G: DrawGpu> List<G> {
+    /// The bone palette (bind pose * bone world, then zero matrices up to the joints the vertices reference) of
+    /// skinned record `i` into `palette`, and the bounds around its bones; None when it has no bones.
+    pub(super) fn pose(&self, scene: &Scene, i: usize, sid: ObjectId, palette: &mut Vec<[f32; 16]>) -> Option<Aabb> {
+        if scene.get_as::<SkinnedMeshRenderer>(sid).is_none() || self[i].bones.is_empty() {
+            return None;
+        }
+        let r = &self[i];
         let mesh = &r.mesh;
         let joints = mesh.bind_poses.len().min(256);
-        skin.clear();
-        skin.resize(joints, cb::mat(&Mat4::IDENTITY));
+        palette.clear();
+        palette.resize(joints, cb::mat(&Mat4::IDENTITY));
         // Joints the vertices reference past the skin's list read zero matrices.
-        skin.resize(joints.max(r.gpu.skin_joints as usize), [0.0; 16]);
+        palette.resize(joints.max(G::skin_joints(&r.gpu) as usize), [0.0; 16]);
         let mut bounds = Aabb::default();
         for (i, &b) in r.bones.iter().take(joints).enumerate() {
             if b != 0 && scene.is_alive(b) {
                 let w = scene.local_to_world(b);
-                skin[i] = cb::mat(&(mesh.bind_poses[i] * w));
+                palette[i] = cb::mat(&(mesh.bind_poses[i] * w));
                 bounds.encapsulate_point(w.translation());
             }
         }
@@ -808,16 +829,15 @@ impl WgpuState {
             bounds.encapsulate_point(lo);
             bounds.encapsulate_point(hi);
         }
-        // The shader declares 256 bones; only the ones the mesh uses are uploaded.
-        let palette = self.uniforms.push_bound(&self.gpu.device, bytemuck::cast_slice(&skin), 256 * 64);
-        self.palette = skin;
-        self.draws.rec_mut(i).skin = Some(palette);
-        self.draws.set_bounds(i, bounds);
-        true
+        Some(bounds)
     }
-}
 
-impl<G: DrawGpu> List<G> {
+    /// Skinned record `i` posed for this frame: its bone palette on the GPU and the bounds around its bones.
+    pub(super) fn posed(&mut self, i: usize, skin: G::Skin, bounds: Aabb) {
+        self.rec_mut(i).skin = Some(skin);
+        self.set_bounds(i, bounds);
+    }
+
     /// Mesh (rebuilt after height edits, uploaded by `gpu_mesh`), world matrix and bounds of terrain record `i`; false
     /// without its terrain or the mesh on the GPU.
     pub(super) fn update_terrain(
