@@ -741,7 +741,11 @@ impl WgpuState {
             let ok = match kind {
                 DrawKind::Mesh => true,
                 DrawKind::Skinned(sid) => self.pose_skinned(scene, i, sid),
-                DrawKind::Terrain(tid) => self.update_terrain(db, scene, i, tid),
+                DrawKind::Terrain(tid) => {
+                    let (draws, meshes, gpu) = (&mut self.draws, &mut self.meshes, &self.gpu);
+                    let mut gpu_mesh = |m: &Arc<Mesh>| meshes.get_or(m, || resources::upload_mesh(&gpu.device, m));
+                    draws.update_terrain(db, scene, i, tid, &mut gpu_mesh)
+                }
             };
             if !ok {
                 continue;
@@ -811,23 +815,33 @@ impl WgpuState {
         self.draws.set_bounds(i, bounds);
         true
     }
+}
 
-    /// Mesh (rebuilt after height edits), world matrix and bounds of terrain record `i`.
-    fn update_terrain(&mut self, db: &mut AssetDatabase, scene: &mut Scene, i: usize, tid: ObjectId) -> bool {
+impl<G: DrawGpu> List<G> {
+    /// Mesh (rebuilt after height edits, uploaded by `gpu_mesh`), world matrix and bounds of terrain record `i`; false
+    /// without its terrain or the mesh on the GPU.
+    pub(super) fn update_terrain(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        i: usize,
+        tid: ObjectId,
+        gpu_mesh: &mut GpuMeshOf<G>,
+    ) -> bool {
         let Some(terrain) = scene.get_as_mut::<Terrain>(tid) else { return false };
         let mesh = db.terrain_mesh(tid, terrain);
-        if !Arc::ptr_eq(&mesh, &self.draws[i].mesh) {
-            self.draws.version += 1;
-            let Some(gpu) = self.gpu_mesh(&mesh) else { return false };
-            let r = self.draws.rec_mut(i);
+        if !Arc::ptr_eq(&mesh, &self[i].mesh) {
+            self.version += 1;
+            let Some(gpu) = gpu_mesh(&mesh) else { return false };
+            let r = self.rec_mut(i);
             r.mesh = mesh;
             r.gpu = gpu;
         }
-        let r = self.draws.rec_mut(i);
+        let r = self.rec_mut(i);
         r.world = scene.world_at_slot(r.slot);
         r.normal = scene.normal_at_slot(r.slot);
         let b = mesh_bounds(&r.mesh, &r.world);
-        self.draws.set_bounds(i, b);
+        self.set_bounds(i, b);
         true
     }
 }
