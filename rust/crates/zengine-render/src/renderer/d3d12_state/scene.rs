@@ -4,8 +4,9 @@
 //! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
 //! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu; with the ambient light of baked or
 //! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
-//! of reflection probes ([`super::reflection_probes`]). What is not here yet logs once and is left out: screen-space
-//! global illumination, skinned meshes, terrains, custom shaders, wireframe and overdraw views, viewports.
+//! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
+//! what bounced light multiplies as targets of their own. What is not here yet logs once and is left out: skinned
+//! meshes, terrains, custom shaders, wireframe and overdraw views, viewports.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
@@ -62,6 +63,10 @@ pub(super) struct ScenePass {
     /// Lightmapped meshes (the lightmap UVs as a second stream), without and with the g-buffer.
     mesh_lm: DxilProgram,
     mesh_lm_g: DxilProgram,
+    /// The three with the targets of screen-space global illumination as well.
+    mesh_gi: DxilProgram,
+    mesh_inst_gi: DxilProgram,
+    mesh_lm_gi: DxilProgram,
     /// Shadow casters: depth only, and with clip() for cutout materials.
     shadow: DxilProgram,
     shadow_cutout: DxilProgram,
@@ -222,6 +227,9 @@ impl ScenePass {
             mesh_inst_g: DxilProgram { outputs: 2, ..builtin_program("VSMeshInst", Some("PSMeshG"))? },
             mesh_lm: builtin_program("VSMeshLM", Some("PSMesh"))?,
             mesh_lm_g: DxilProgram { outputs: 2, ..builtin_program("VSMeshLM", Some("PSMeshG"))? },
+            mesh_gi: DxilProgram { outputs: 4, ..builtin_program("VSMesh", Some("PSMeshGI"))? },
+            mesh_inst_gi: DxilProgram { outputs: 4, ..builtin_program("VSMeshInst", Some("PSMeshGI"))? },
+            mesh_lm_gi: DxilProgram { outputs: 4, ..builtin_program("VSMeshLM", Some("PSMeshGI"))? },
             shadow: builtin_program("VSMeshInst", None)?,
             shadow_cutout: builtin_program("VSMeshInst", Some("PSShadowCutout"))?,
             sky: builtin_program("VSSky", Some("PSSky"))?,
@@ -273,7 +281,6 @@ impl D3d12State {
     fn report_unported(&self, scene: &Scene, vp: &ViewParams<'_>) {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let checks = [
-            (vp.post.enabled && vp.post.ssrtgi && draw_mode == DrawMode::Shaded, "screen-space global illumination"),
             (!scene.first_of_each::<SkinnedMeshRenderer>().is_empty(), "skinned meshes"),
             (!scene.first_of_each::<Terrain>().is_empty(), "terrains"),
             (matches!(draw_mode, DrawMode::Wireframe | DrawMode::Overdraw), "wireframe and overdraw views"),
@@ -643,17 +650,20 @@ impl D3d12State {
         } else {
             None
         };
-        // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections).
+        // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections and global
+        // illumination, which also needs the indirect light apart and what bounced light multiplies).
         let post_on = vp.post.enabled;
-        let (hdr, gbuffer) = match post.as_mut().filter(|_| post_on) {
+        let shaded = draw_mode == DrawMode::Shaded;
+        let gi_on = post_on && shaded && vp.post.ssrtgi;
+        let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
-                let (hdr, g) = p.targets(device, rt, draw_mode == DrawMode::Shaded && vp.post.ssr)?;
+                let (hdr, g, gi) = p.targets(device, rt, shaded && vp.post.ssr, gi_on)?;
                 if vp.keep_color {
                     p.copy_in(&mut list, device, pipelines, rt, &hdr)?;
                 }
-                (Some(hdr), g)
+                (Some(hdr), g, gi)
             }
-            None => (None, None),
+            None => (None, None, None),
         };
         let main_format = if post_on { HDR_FORMAT } else { COLOR_SRGB };
         let target = hdr.as_ref().unwrap_or(&color);
@@ -663,7 +673,7 @@ impl D3d12State {
         if !vp.keep_color {
             list.clear(target, [lin(cc.r), lin(cc.g), lin(cc.b), 1.0]);
         }
-        if let Some(g) = &gbuffer {
+        for g in gbuffer.iter().chain(gi_targets.iter().flatten()) {
             list.clear(g, [0.0; 4]);
         }
         if !vp.keep_depth {
@@ -773,9 +783,10 @@ impl D3d12State {
             None => false,
         };
         list.bind_for_draws();
-        let set_targets = |list: &mut d3d12::CommandList| match &gbuffer {
-            Some(g) => list.set_targets(&[target, g], Some(&depth)),
-            None => list.set_targets(&[target], Some(&depth)),
+        let set_targets = |list: &mut d3d12::CommandList| match (&gbuffer, &gi_targets) {
+            (Some(g), Some([indirect, diffuse])) => list.set_targets(&[target, g, indirect, diffuse], Some(&depth)),
+            (Some(g), None) => list.set_targets(&[target, g], Some(&depth)),
+            _ => list.set_targets(&[target], Some(&depth)),
         };
         set_targets(&mut list);
         // Every draw of a pass with the g-buffer has its second target, masked unless the draw writes it.
@@ -790,7 +801,7 @@ impl D3d12State {
         if vp.use_skybox && !vp.keep_color {
             // A fullscreen triangle at the far plane, under everything.
             let mut key = PipelineKey::with_id(pass.sky.id, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
-            key.gbuffer = g_format;
+            (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
             key.depth_mode = DepthMode::Off;
             key.cull = None;
             list.set_pipeline(pipelines.get(device, &pass.sky, &key)?);
@@ -802,7 +813,9 @@ impl D3d12State {
             list.set_samplers(&[pass.linear])?;
             list.draw(3, 1);
         }
-        let (single, inst, lit) = if gbuffer.is_some() {
+        let (single, inst, lit) = if gi_on {
+            (&pass.mesh_gi, &pass.mesh_inst_gi, &pass.mesh_lm_gi)
+        } else if gbuffer.is_some() {
             (&pass.mesh_g, &pass.mesh_inst_g, &pass.mesh_lm_g)
         } else {
             (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm)
@@ -865,7 +878,7 @@ impl D3d12State {
                         _ => (single, VertexKind::Mesh),
                     };
                     let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
-                    key.gbuffer = g_format;
+                    (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
                     key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
                     if transparent_pass {
                         key.blend = Blend::Alpha;
@@ -1011,7 +1024,13 @@ impl D3d12State {
         }
         cpu_track("CPU.Opaque", opaque_start);
         if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
-            p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref())?;
+            let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs {
+                indirect,
+                diffuse,
+                frame: &f,
+                probes: probes.as_deref(),
+            });
+            p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref(), gi.as_ref())?;
         }
         if vp.fxaa {
             post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?;

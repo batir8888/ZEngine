@@ -29,7 +29,7 @@ use crate::resources::{self, Cache, Fallbacks, GpuMesh, GpuTexture, SamplerRef, 
 use crate::shader::ShaderAsset;
 use crate::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use crate::shaders::ShaderLibrary;
-use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, ExposureHistory, GiHistory, RenderTarget};
+use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, ExposureHistory, RenderTarget};
 use crate::uniforms::{Arena, UniformRef};
 
 mod backend;
@@ -1009,10 +1009,6 @@ struct GiInputs {
 }
 
 /// A texture of screen-space global illumination's history.
-/// What rays of the screen-space pass bring back at most under automatic lighting, as a multiple of the light the pixel
-/// already has from the probes.
-const GI_BRIGHTEST: f32 = 4.0;
-
 fn gi_history_texture(device: &wgpu::Device, w: u32, h: u32) -> View {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("global illumination history"),
@@ -4672,54 +4668,13 @@ impl WgpuState {
         let device = self.gpu.device.clone();
         let post = &vp.post;
         let depth = rt.depth_view.clone();
-        let (divisor, rays, steps) = post.ssrtgi_quality();
+        let (divisor, _, _) = post.ssrtgi_quality();
         let (w, h) = ((rt.width / divisor).max(1), (rt.height / divisor).max(1));
-
-        // The history of this target and camera: its result is only good for what it was accumulated from.
-        let history = match &mut rt.gi_history {
-            Some(history) if (history.width, history.height) == (w, h) => history,
-            slot => slot.insert(GiHistory {
-                textures: std::array::from_fn(|_| std::array::from_fn(|_| gi_history_texture(&device, w, h))),
-                width: w,
-                height: h,
-                current: 0,
-                camera: vp.history,
-                frames: 0,
-            }),
-        };
-        if history.camera != vp.history {
-            history.camera = vp.history;
-            history.frames = 0;
-        }
-        let usable = post.ssrtgi_denoise && rt.has_prev && history.frames > 0;
-        let frame = history.frames;
-        history.frames = history.frames.wrapping_add(1).max(1);
-        let read = history.current;
-        let write = 1 - read;
-        history.current = write;
-        let textures = history.textures.clone();
-
-        let m = &vp.proj.m;
+        let make = || Ok::<_, std::convert::Infallible>(gi_history_texture(&device, w, h));
+        let Ok(g) = frame::gi_frame(&mut rt.gi_history, vp, rt.has_prev, (w, h), make);
         let constants = |this: &Self, spread: f32| {
             let mut p = this.post_constants(vp, rt, (false, false, false), 0.0, 0.0, 0.0, 0.0);
-            p.gi = [
-                m[2][2],
-                m[3][2],
-                if m[2][3] == 0.0 { 1.0 } else { 0.0 },
-                frame as f32,
-                post.ssrtgi_radius.max(0.01),
-                post.ssrtgi_thickness.max(0.001),
-                rays as f32,
-                steps as f32,
-                post.ssrtgi_ao_intensity.max(0.0),
-                post.ssrtgi_gi_intensity.max(0.0),
-                if post.ssrtgi_bent_normals { 1.0 } else { 0.0 },
-                if usable { 1.0 } else { 0.0 },
-                w as f32,
-                h as f32,
-                spread,
-                if vp.auto_lighting { GI_BRIGHTEST } else { 0.0 },
-            ];
+            p.gi = frame::gi_constants(vp, &g, (w, h), spread);
             p
         };
         let [trace_a, trace_b] = &mut self.post.gi_trace;
@@ -4750,8 +4705,8 @@ impl WgpuState {
         );
         if post.ssrtgi_denoise {
             let program = self.programs.gi_temporal.clone();
-            let [new_a, new_b] = &textures[write];
-            let [old_a, old_b] = &textures[read];
+            let [new_a, new_b] = &g.write;
+            let [old_a, old_b] = &g.read;
             self.post_pass_with(
                 enc,
                 &program,
@@ -4766,8 +4721,7 @@ impl WgpuState {
             let [filter_a, filter_b] = &mut self.post.gi_filter;
             let filter = [ensure_post(&device, filter_a, w, h), ensure_post(&device, filter_b, w, h)];
             let program = self.programs.gi_spatial.clone();
-            for (from, to, spread) in [(&textures[write], &trace, 1.0), (&trace, &filter, 2.0), (&filter, &trace, 4.0)]
-            {
+            for (from, to, spread) in [(&g.write, &trace, 1.0), (&trace, &filter, 2.0), (&filter, &trace, 4.0)] {
                 let p = constants(self, spread);
                 let c = self.push_cb(&p);
                 self.post_pass_with(

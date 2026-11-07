@@ -2736,3 +2736,85 @@ fn the_renderer_reflects_probes_on_its_own_d3d12() {
     let want = ["4 4"; 4].join("; ");
     mirror_scene(test, reflection_probes_frames, (want, "draws and objects of each view"));
 }
+
+/// Screen-space global illumination of backlog G-1: a white floor and ball by a red wall in the sun, in a baked grid
+/// of light probes that bent normals turn. Seen three frames running with the denoiser (the history accumulates),
+/// without it at the coarsest trace, and with ambient occlusion (which global illumination replaces) and
+/// reflections. The pictures, and the draw calls and objects of each.
+fn ssrtgi_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    register_builtin_components();
+    let grid = zengine_gi::ProbeGrid {
+        object: 0,
+        bounds: zengine_math::Aabb { min: Vec3::new(-5.0, -1.0, -5.0), max: Vec3::new(5.0, 4.0, 5.0) },
+        counts: [3, 3, 3],
+        probes: (0..27)
+            .map(|i| {
+                let wave = |k: usize| (i as f32 * 0.37 + k as f32 * 1.3).sin() * 0.5 + 0.5;
+                std::array::from_fn(|k| if k % 4 == 0 { 0.2 + wave(k) * 0.3 } else { wave(k) * 0.4 - 0.2 })
+            })
+            .collect(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let data = zengine_gi::LightingData { probe_grids: vec![grid], ..Default::default() };
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    scene.settings.ambient = zengine_math::Color::BLACK;
+    scene.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+    let floor = mesh_object(&mut scene, "Floor", Vec3::ZERO, "builtin:Plane", None);
+    scene.transform_mut(floor).local_scale = Vec3::new(0.8, 1.0, 0.8);
+    let wall = mesh_object(&mut scene, "Wall", Vec3::new(2.5, 1.5, 0.5), "builtin:Cube", Some("builtin:Red"));
+    scene.transform_mut(wall).local_scale = Vec3::new(0.3, 3.0, 5.0);
+    let ball = mesh_object(&mut scene, "Ball", Vec3::new(0.5, 0.8, 0.0), "builtin:Sphere", None);
+    scene.transform_mut(ball).local_scale = Vec3::new(1.6, 1.6, 1.6);
+    mesh_object(&mut scene, "Box", Vec3::new(-1.5, 0.5, 1.5), "builtin:Cube", Some("test:textured"));
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(40.0, -60.0, 0.0));
+    let id = scene.add_component(sun, "Light").unwrap();
+    scene.get_as_mut::<Light>(id).unwrap().intensity = 2.0;
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(-2.5, 2.5, -4.5);
+    let gi = PostSettings { enabled: true, ssrtgi: true, ssrtgi_bent_normals: true, ..Default::default() };
+    let base = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(1.0, 0.7, 0.5), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        clear_color: zengine_math::Color::BLACK,
+        use_skybox: false,
+        shadows: false,
+        post: gi.clone(),
+        history: 1,
+        ..Default::default()
+    };
+    let coarse = PostSettings { ssrtgi_denoise: false, ssrtgi_preset: 0, ..gi.clone() };
+    let more = PostSettings { ssao: true, ssr: true, ssr_half: true, ..gi };
+    let views = [
+        base.clone(),
+        base.clone(),
+        base.clone(),
+        ViewParams { post: coarse, history: 2, ..base.clone() },
+        ViewParams { post: more, history: 3, ..base },
+    ];
+    let (mut images, mut counts) = (Vec::new(), Vec::new());
+    for vp in &views {
+        r.render_scene(&mut db, &mut scene, vp, &mut rt);
+        images.extend(r.readback_rgba(&rt).unwrap());
+        let s = r.stats();
+        counts.push(format!("{} {}", s.draw_calls, s.objects));
+    }
+    (images, counts.join("; "))
+}
+
+/// Screen-space global illumination of backlog G-1 on the own D3D12 backend: traced, denoised and resolved as on wgpu.
+#[test]
+fn the_renderer_traces_screen_space_gi_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_traces_screen_space_gi_on_its_own_d3d12";
+    // Four objects, each its own call.
+    let want = ["4 4"; 5].join("; ");
+    mirror_scene(test, ssrtgi_frames, (want, "draws and objects of each view"));
+}
