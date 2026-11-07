@@ -203,6 +203,168 @@ fn dxil_stages_come_from_the_disk_cache() {
     }
 }
 
+/// Pipelines through `d3d12::PipelineCache` for keys the renderer gives built-in programs: shadow casters with bias,
+/// clipping casters, meshes with g-buffer targets, blended and wireframe meshes, particles, sprites with stencil,
+/// lines, the sky, UI without depth and a full-screen pass. The debug layer stays quiet, a known key creates nothing
+/// and a key of another program is refused.
+#[test]
+fn pipeline_cache_builds_keyed_pipelines_on_d3d12() {
+    use program::{Blend, DepthMode, PipelineKey, StencilKey, VertexKind};
+    use wgpu::TextureFormat as T;
+    if !alone("d3d12::pipeline_cache_builds_keyed_pipelines_on_d3d12") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let base = |vertex, color, depth: Option<T>| PipelineKey {
+        program: 0,
+        vertex,
+        color,
+        depth,
+        blend: Blend::Opaque,
+        depth_mode: if depth.is_some() { DepthMode::TestWrite } else { DepthMode::Off },
+        cull: Some(wgpu::Face::Back),
+        wireframe: false,
+        topology: wgpu::PrimitiveTopology::TriangleList,
+        depth_bias: 0,
+        slope_bias_milli: 0,
+        gbuffer: None,
+        gbuffer_gi: false,
+        color_mask: 15,
+        depth_only_fragment: false,
+        stencil: None,
+    };
+    let (hdr, depth, shadow) = (Some(T::Rgba16Float), Some(T::Depth24PlusStencil8), Some(T::Depth32Float));
+    let cases: Vec<(&str, Option<&str>, PipelineKey)> = vec![
+        (
+            "VSMeshInst",
+            None,
+            PipelineKey { depth_bias: 2, slope_bias_milli: 1500, ..base(VertexKind::MeshInstanced, None, shadow) },
+        ),
+        (
+            "VSSkinned",
+            Some("PSShadowCutout"),
+            PipelineKey { depth_only_fragment: true, cull: None, ..base(VertexKind::Skinned, None, shadow) },
+        ),
+        (
+            "VSMesh",
+            Some("PSMeshGI"),
+            PipelineKey { gbuffer: hdr, gbuffer_gi: true, ..base(VertexKind::Mesh, hdr, depth) },
+        ),
+        ("VSMeshInst", Some("PSMeshG"), PipelineKey { gbuffer: hdr, ..base(VertexKind::MeshInstanced, hdr, depth) }),
+        (
+            "VSMeshLM",
+            Some("PSMesh"),
+            PipelineKey {
+                blend: Blend::Alpha,
+                depth_mode: DepthMode::Test,
+                ..base(VertexKind::MeshLightmapped, hdr, depth)
+            },
+        ),
+        (
+            "VSMesh",
+            Some("PSMesh"),
+            PipelineKey { wireframe: true, depth_bias: -1, ..base(VertexKind::Mesh, hdr, depth) },
+        ),
+        (
+            "VSParticle",
+            Some("PSParticle"),
+            PipelineKey {
+                blend: Blend::Additive,
+                depth_mode: DepthMode::Test,
+                cull: None,
+                ..base(VertexKind::Particle, hdr, depth)
+            },
+        ),
+        (
+            "VSParticleBillboard",
+            Some("PSParticle"),
+            PipelineKey {
+                blend: Blend::Alpha,
+                depth_mode: DepthMode::Test,
+                ..base(VertexKind::ParticleInstance, hdr, depth)
+            },
+        ),
+        (
+            "VSSprite",
+            Some("PSSprite"),
+            PipelineKey {
+                blend: Blend::Premultiplied,
+                stencil: Some(StencilKey::from_unity(3, 2, 0, 0, 255, 255)),
+                cull: None,
+                ..base(VertexKind::Sprite, hdr, depth)
+            },
+        ),
+        (
+            "VSLine",
+            Some("PSLine"),
+            PipelineKey {
+                topology: wgpu::PrimitiveTopology::LineList,
+                depth_mode: DepthMode::Compare(wgpu::CompareFunction::Greater, false),
+                ..base(VertexKind::Line, hdr, depth)
+            },
+        ),
+        (
+            "VSSky",
+            Some("PSSky"),
+            PipelineKey { depth_mode: DepthMode::Test, cull: None, ..base(VertexKind::None, hdr, depth) },
+        ),
+        (
+            "VSUI",
+            Some("PSUI"),
+            PipelineKey {
+                blend: Blend::Premultiplied,
+                cull: None,
+                ..base(VertexKind::Ui, Some(T::Bgra8UnormSrgb), None)
+            },
+        ),
+        (
+            "VSFull",
+            Some("PSComposite"),
+            PipelineKey { cull: None, ..base(VertexKind::None, Some(T::Rgba8Unorm), None) },
+        ),
+    ];
+    let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+    let source = source.as_str();
+    let mut entries: Vec<(&str, Stage)> = cases.iter().map(|c| (c.0, Stage::Vertex)).collect();
+    entries.extend(cases.iter().filter_map(|c| c.1).map(|p| (p, Stage::Fragment)));
+    entries.sort_by_key(|e| e.0);
+    entries.dedup_by_key(|e| e.0);
+    let built: std::collections::HashMap<&str, BuiltStage> = std::thread::scope(|s| {
+        let jobs: Vec<_> =
+            entries.iter().map(|&(entry, stage)| (entry, s.spawn(move || build_both(source, entry, stage)))).collect();
+        jobs.into_iter().map(|(e, j)| (e, j.join().unwrap().unwrap())).collect()
+    });
+    let mut cache = d3d12::PipelineCache::default();
+    let mut failures = Vec::new();
+    let mut programs = Vec::new();
+    for (id, (vs, ps, key)) in cases.iter().enumerate() {
+        let program = d3d12::DxilProgram {
+            id: id as u64,
+            vs: built[vs].dxil.clone(),
+            ps: ps.map(|p| built[p].dxil.clone()),
+            semantics: built[vs].semantics.clone(),
+            outputs: ps.map_or(0, |p| located(&built[p].module, p, true).iter().map(|l| l.0 + 1).max().unwrap_or(0)),
+        };
+        let key = PipelineKey { program: id as u64, ..*key };
+        if let Err(e) = cache.get(&device, &program, &key) {
+            failures.push(format!("{vs} + {ps:?}: {e}"));
+        }
+        failures.extend(device.debug_messages().into_iter().map(|m| format!("{vs} + {ps:?}: {m}")));
+        programs.push((program, key));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    assert_eq!(cache.created(), cases.len());
+    for (program, key) in &programs {
+        cache.get(&device, program, key).unwrap();
+    }
+    assert_eq!(cache.created(), cases.len(), "known keys create nothing");
+    let (program, key) = &programs[2];
+    cache.get(&device, program, &PipelineKey { color_mask: 7, ..*key }).unwrap();
+    assert_eq!(cache.created(), cases.len() + 1, "another key is another pipeline");
+    assert!(cache.get(&device, program, &PipelineKey { program: 99, ..*key }).is_err());
+    assert!(device.debug_messages().is_empty());
+}
+
 /// The vertex stage takes `b0`, the pixel stage `b1` and variables outside a cbuffer: DXIL would put that `$Globals`
 /// on `b0` too.
 const GLOBALS_SHADER: &str = r#"

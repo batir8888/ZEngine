@@ -16,6 +16,7 @@ mod lights2d;
 mod many_lights;
 mod occlusion;
 mod particles;
+mod pipeline_states;
 mod precompile;
 mod probes;
 mod raytracing;

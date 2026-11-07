@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zengine_core::{FastMap, log_warn};
 
 use crate::dxc::{self, CB_BASE, SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
+use crate::rhi;
 
 /// What a binding of the program expects.
 #[derive(Clone, Debug, PartialEq)]
@@ -1007,6 +1008,287 @@ fn blend_state(b: Blend) -> Option<wgpu::BlendState> {
     }
 }
 
+/// What a pipeline key asks of the fixed-function stages: the one place that decides it for every backend
+/// ([`PipelineCache`] here, `d3d12::PipelineCache` through [`RenderStates::to_rhi`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RenderStates {
+    /// Colour targets; none in a depth-only pass.
+    pub targets: Vec<Option<wgpu::ColorTargetState>>,
+    pub depth_stencil: Option<wgpu::DepthStencilState>,
+    pub primitive: wgpu::PrimitiveState,
+    /// Whether the fragment stage runs (a program without one never runs it).
+    pub fragment: bool,
+}
+
+impl RenderStates {
+    /// The states of `key` for a program whose fragment stage writes `outputs` colour targets (None: no fragment
+    /// stage), on a device that lacks the `missing` downlevel capabilities.
+    pub fn new(key: &PipelineKey, outputs: Option<u32>, missing: wgpu::DownlevelFlags) -> RenderStates {
+        let depth_stencil = key.depth.map(|format| wgpu::DepthStencilState {
+            format,
+            depth_write_enabled: Some(matches!(
+                key.depth_mode,
+                DepthMode::TestWrite | DepthMode::AlwaysWrite | DepthMode::Compare(_, true)
+            )),
+            depth_compare: Some(match key.depth_mode {
+                DepthMode::Off | DepthMode::AlwaysWrite => wgpu::CompareFunction::Always,
+                DepthMode::Compare(f, _) => f,
+                _ => wgpu::CompareFunction::LessEqual,
+            }),
+            stencil: key.stencil.map_or_else(wgpu::StencilState::default, |s| {
+                let face = wgpu::StencilFaceState {
+                    compare: s.compare,
+                    fail_op: s.fail,
+                    depth_fail_op: s.depth_fail,
+                    pass_op: s.pass,
+                };
+                wgpu::StencilState {
+                    front: face,
+                    back: face,
+                    read_mask: s.read_mask as u32,
+                    write_mask: s.write_mask as u32,
+                }
+            }),
+            bias: wgpu::DepthBiasState {
+                constant: key.depth_bias,
+                slope_scale: key.slope_bias_milli as f32 / 1000.0,
+                clamp: if key.depth_bias > 0 && !missing.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP) {
+                    0.01
+                } else {
+                    0.0
+                },
+            },
+        });
+        let writes_gbuffer = key.blend == Blend::Opaque && !key.wireframe && key.depth_mode == DepthMode::TestWrite;
+        let mut targets = vec![key.color.map(|format| wgpu::ColorTargetState {
+            format,
+            blend: blend_state(key.blend),
+            write_mask: wgpu::ColorWrites::from_bits_truncate(key.color_mask as u32),
+        })];
+        if let Some(format) = key.gbuffer {
+            for index in 1..if key.gbuffer_gi { 4 } else { 2 } {
+                let write_mask = if writes_gbuffer && outputs.unwrap_or(0) > index {
+                    wgpu::ColorWrites::ALL
+                } else {
+                    wgpu::ColorWrites::empty()
+                };
+                targets.push(Some(wgpu::ColorTargetState { format, blend: None, write_mask }));
+            }
+        }
+        if key.color.is_none() {
+            targets.clear(); // a depth-only pass has no colour attachments
+        }
+        RenderStates {
+            targets,
+            depth_stencil,
+            primitive: wgpu::PrimitiveState {
+                topology: key.topology,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Cw, // D3D: clockwise front faces
+                cull_mode: key.cull,
+                unclipped_depth: false,
+                polygon_mode: if key.wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill },
+                conservative: false,
+            },
+            fragment: outputs.is_some() && (key.color.is_some() || key.depth_only_fragment),
+        }
+    }
+
+    /// The same states in the terms of the engine's own backends; an error names what they cannot express.
+    pub fn to_rhi(&self) -> Result<RhiStates, String> {
+        let p = &self.primitive;
+        if p.front_face != wgpu::FrontFace::Cw || p.unclipped_depth || p.conservative || p.strip_index_format.is_some()
+        {
+            return Err(format!("unsupported primitive state {p:?}"));
+        }
+        let targets = self
+            .targets
+            .iter()
+            .map(|t| {
+                let t = t.as_ref().ok_or("a colour target slot left empty")?;
+                let blend = t
+                    .blend
+                    .map(|b| Ok::<_, String>(rhi::BlendState { color: blend(b.color)?, alpha: blend(b.alpha)? }));
+                Ok(rhi::ColorTarget {
+                    format: rhi_format(t.format)?,
+                    blend: blend.transpose()?,
+                    write_mask: t.write_mask.bits() as u8,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let depth = match &self.depth_stencil {
+            None => None,
+            Some(d) => Some(rhi::DepthState {
+                format: rhi_format(d.format)?,
+                write: d.depth_write_enabled.unwrap_or(false),
+                compare: rhi_compare(d.depth_compare.unwrap_or(wgpu::CompareFunction::Always)),
+                stencil: if d.stencil.is_enabled() {
+                    let (f, b) = (d.stencil.front, d.stencil.back);
+                    if f != b || d.stencil.read_mask > 255 || d.stencil.write_mask > 255 {
+                        return Err(format!("unsupported stencil state {:?}", d.stencil));
+                    }
+                    Some(rhi::StencilState {
+                        compare: rhi_compare(f.compare),
+                        fail: stencil_op(f.fail_op),
+                        depth_fail: stencil_op(f.depth_fail_op),
+                        pass: stencil_op(f.pass_op),
+                        read_mask: d.stencil.read_mask as u8,
+                        write_mask: d.stencil.write_mask as u8,
+                    })
+                } else {
+                    None
+                },
+                bias: d.bias.constant,
+                slope_bias: d.bias.slope_scale,
+                bias_clamp: d.bias.clamp,
+            }),
+        };
+        Ok(RhiStates {
+            targets,
+            depth,
+            topology: match p.topology {
+                wgpu::PrimitiveTopology::TriangleList => rhi::Topology::TriangleList,
+                wgpu::PrimitiveTopology::TriangleStrip => rhi::Topology::TriangleStrip,
+                wgpu::PrimitiveTopology::LineList => rhi::Topology::LineList,
+                wgpu::PrimitiveTopology::LineStrip => rhi::Topology::LineStrip,
+                wgpu::PrimitiveTopology::PointList => rhi::Topology::PointList,
+            },
+            cull: match p.cull_mode {
+                None => rhi::Cull::None,
+                Some(wgpu::Face::Front) => rhi::Cull::Front,
+                Some(wgpu::Face::Back) => rhi::Cull::Back,
+            },
+            wireframe: match p.polygon_mode {
+                wgpu::PolygonMode::Fill => false,
+                wgpu::PolygonMode::Line => true,
+                wgpu::PolygonMode::Point => return Err("point fill mode".into()),
+            },
+            fragment: self.fragment,
+        })
+    }
+}
+
+/// [`RenderStates`] of the engine's own backends (see [`crate::rhi::PipelineDesc`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RhiStates {
+    pub targets: Vec<rhi::ColorTarget>,
+    pub depth: Option<rhi::DepthState>,
+    pub topology: rhi::Topology,
+    pub cull: rhi::Cull,
+    pub wireframe: bool,
+    pub fragment: bool,
+}
+
+pub fn rhi_format(f: wgpu::TextureFormat) -> Result<rhi::Format, String> {
+    use wgpu::TextureFormat as T;
+    Ok(match f {
+        T::R8Unorm => rhi::Format::R8Unorm,
+        T::Rgba8Unorm => rhi::Format::Rgba8Unorm,
+        T::Rgba8UnormSrgb => rhi::Format::Rgba8UnormSrgb,
+        T::Bgra8Unorm => rhi::Format::Bgra8Unorm,
+        T::Bgra8UnormSrgb => rhi::Format::Bgra8UnormSrgb,
+        T::Rgba16Float => rhi::Format::Rgba16Float,
+        T::R32Float => rhi::Format::R32Float,
+        T::Rg32Float => rhi::Format::Rg32Float,
+        T::R32Uint => rhi::Format::R32Uint,
+        T::Bc1RgbaUnorm => rhi::Format::Bc1,
+        T::Bc1RgbaUnormSrgb => rhi::Format::Bc1Srgb,
+        T::Bc3RgbaUnorm => rhi::Format::Bc3,
+        T::Bc3RgbaUnormSrgb => rhi::Format::Bc3Srgb,
+        T::Depth32Float => rhi::Format::Depth32Float,
+        T::Depth24PlusStencil8 => rhi::Format::Depth24Stencil8,
+        _ => return Err(format!("format {f:?} has no counterpart in the engine's backends")),
+    })
+}
+
+fn rhi_compare(c: wgpu::CompareFunction) -> rhi::Compare {
+    use wgpu::CompareFunction as C;
+    match c {
+        C::Never => rhi::Compare::Never,
+        C::Less => rhi::Compare::Less,
+        C::Equal => rhi::Compare::Equal,
+        C::LessEqual => rhi::Compare::LessEqual,
+        C::Greater => rhi::Compare::Greater,
+        C::NotEqual => rhi::Compare::NotEqual,
+        C::GreaterEqual => rhi::Compare::GreaterEqual,
+        C::Always => rhi::Compare::Always,
+    }
+}
+
+fn stencil_op(o: wgpu::StencilOperation) -> rhi::StencilOp {
+    use wgpu::StencilOperation as O;
+    match o {
+        O::Keep => rhi::StencilOp::Keep,
+        O::Zero => rhi::StencilOp::Zero,
+        O::Replace => rhi::StencilOp::Replace,
+        O::Invert => rhi::StencilOp::Invert,
+        O::IncrementClamp => rhi::StencilOp::IncrementClamp,
+        O::DecrementClamp => rhi::StencilOp::DecrementClamp,
+        O::IncrementWrap => rhi::StencilOp::IncrementWrap,
+        O::DecrementWrap => rhi::StencilOp::DecrementWrap,
+    }
+}
+
+fn blend(c: wgpu::BlendComponent) -> Result<rhi::BlendComponent, String> {
+    use wgpu::BlendFactor as F;
+    let factor = |f: F| {
+        Ok(match f {
+            F::Zero => rhi::BlendFactor::Zero,
+            F::One => rhi::BlendFactor::One,
+            F::SrcAlpha => rhi::BlendFactor::SrcAlpha,
+            F::OneMinusSrcAlpha => rhi::BlendFactor::OneMinusSrcAlpha,
+            F::DstAlpha => rhi::BlendFactor::DstAlpha,
+            F::OneMinusDstAlpha => rhi::BlendFactor::OneMinusDstAlpha,
+            F::Src => rhi::BlendFactor::SrcColor,
+            F::OneMinusSrc => rhi::BlendFactor::OneMinusSrcColor,
+            F::Dst => rhi::BlendFactor::DstColor,
+            F::OneMinusDst => rhi::BlendFactor::OneMinusDstColor,
+            _ => return Err(format!("blend factor {f:?}")),
+        })
+    };
+    let op = match c.operation {
+        wgpu::BlendOperation::Add => rhi::BlendOp::Add,
+        wgpu::BlendOperation::Subtract => rhi::BlendOp::Subtract,
+        wgpu::BlendOperation::ReverseSubtract => rhi::BlendOp::ReverseSubtract,
+        wgpu::BlendOperation::Min => rhi::BlendOp::Min,
+        wgpu::BlendOperation::Max => rhi::BlendOp::Max,
+    };
+    Ok(rhi::BlendComponent { src: factor(c.src_factor)?, dst: factor(c.dst_factor)?, op })
+}
+
+impl VertexKind {
+    /// [`VertexKind::buffers`] in the terms of the engine's own backends.
+    pub fn rhi_buffers(self) -> Result<Vec<rhi::VertexBufferLayout>, String> {
+        use wgpu::VertexFormat as V;
+        self.buffers()
+            .iter()
+            .map(|b| {
+                let attributes = b
+                    .attributes
+                    .iter()
+                    .map(|a| {
+                        let format = match a.format {
+                            V::Float32 => rhi::VertexFormat::Float32,
+                            V::Float32x2 => rhi::VertexFormat::Float32x2,
+                            V::Float32x3 => rhi::VertexFormat::Float32x3,
+                            V::Float32x4 => rhi::VertexFormat::Float32x4,
+                            V::Uint32 => rhi::VertexFormat::Uint32,
+                            V::Uint8x4 => rhi::VertexFormat::Uint8x4,
+                            f => return Err(format!("vertex format {f:?} of {self:?}")),
+                        };
+                        Ok(rhi::VertexAttribute { location: a.shader_location, format, offset: a.offset as u32 })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(rhi::VertexBufferLayout {
+                    stride: b.array_stride as u32,
+                    instance: b.step_mode == wgpu::VertexStepMode::Instance,
+                    attributes,
+                })
+            })
+            .collect()
+    }
+}
+
 /// Render pipelines by key; built on first use.
 pub struct PipelineCache {
     pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
@@ -1027,67 +1309,12 @@ impl PipelineCache {
             let vs = program.vs.as_ref().expect("render program");
             let buffers: Vec<Option<wgpu::VertexBufferLayout<'static>>> =
                 key.vertex.buffers().into_iter().map(Some).collect();
-            let depth_stencil = key.depth.map(|format| wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(matches!(
-                    key.depth_mode,
-                    DepthMode::TestWrite | DepthMode::AlwaysWrite | DepthMode::Compare(_, true)
-                )),
-                depth_compare: Some(match key.depth_mode {
-                    DepthMode::Off | DepthMode::AlwaysWrite => wgpu::CompareFunction::Always,
-                    DepthMode::Compare(f, _) => f,
-                    _ => wgpu::CompareFunction::LessEqual,
-                }),
-                stencil: key.stencil.map_or_else(wgpu::StencilState::default, |s| {
-                    let face = wgpu::StencilFaceState {
-                        compare: s.compare,
-                        fail_op: s.fail,
-                        depth_fail_op: s.depth_fail,
-                        pass_op: s.pass,
-                    };
-                    wgpu::StencilState {
-                        front: face,
-                        back: face,
-                        read_mask: s.read_mask as u32,
-                        write_mask: s.write_mask as u32,
-                    }
-                }),
-                bias: wgpu::DepthBiasState {
-                    constant: key.depth_bias,
-                    slope_scale: key.slope_bias_milli as f32 / 1000.0,
-                    clamp: if key.depth_bias > 0 && !missing.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP) {
-                        0.01
-                    } else {
-                        0.0
-                    },
-                },
-            });
-            let outputs = program.fs.as_ref().map_or(0, |f| f.outputs);
-            let writes_gbuffer = key.blend == Blend::Opaque && !key.wireframe && key.depth_mode == DepthMode::TestWrite;
-            let mut targets = vec![key.color.map(|format| wgpu::ColorTargetState {
-                format,
-                blend: blend_state(key.blend),
-                write_mask: wgpu::ColorWrites::from_bits_truncate(key.color_mask as u32),
-            })];
-            if let Some(format) = key.gbuffer {
-                for index in 1..if key.gbuffer_gi { 4 } else { 2 } {
-                    let write_mask = if writes_gbuffer && outputs > index {
-                        wgpu::ColorWrites::ALL
-                    } else {
-                        wgpu::ColorWrites::empty()
-                    };
-                    targets.push(Some(wgpu::ColorTargetState { format, blend: None, write_mask }));
-                }
-            }
-            if key.color.is_none() {
-                targets.clear(); // a depth-only pass has no colour attachments
-            }
-            let fragment = program.fs.as_ref().filter(|_| key.color.is_some() || key.depth_only_fragment);
-            let fragment = fragment.map(|fs| wgpu::FragmentState {
+            let states = RenderStates::new(key, program.fs.as_ref().map(|f| f.outputs), missing);
+            let fragment = program.fs.as_ref().filter(|_| states.fragment).map(|fs| wgpu::FragmentState {
                 module: &fs.module,
                 entry_point: Some(&fs.entry),
                 compilation_options: Default::default(),
-                targets: &targets,
+                targets: &states.targets,
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(&program.name),
@@ -1098,16 +1325,8 @@ impl PipelineCache {
                     compilation_options: Default::default(),
                     buffers: &buffers,
                 },
-                primitive: wgpu::PrimitiveState {
-                    topology: key.topology,
-                    strip_index_format: None,
-                    front_face: wgpu::FrontFace::Cw, // D3D: clockwise front faces
-                    cull_mode: key.cull,
-                    unclipped_depth: false,
-                    polygon_mode: if key.wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill },
-                    conservative: false,
-                },
-                depth_stencil,
+                primitive: states.primitive,
+                depth_stencil: states.depth_stencil.clone(),
                 multisample: wgpu::MultisampleState::default(),
                 fragment,
                 multiview_mask: None,
