@@ -2040,22 +2040,22 @@ fn ray_tracing(e: &Engine, root: &Path) {
     }
 }
 
-const TRACE: &str = r#"#pragma language wgsl
-#pragma kernel Trace
-enable wgpu_ray_query;
+const TRACE: &str = r#"#pragma kernel Trace
+RaytracingAccelerationStructure scene;
+RWStructuredBuffer<float4> hits;
 
-@group(0) @binding(0) var scene: acceleration_structure;
-@group(0) @binding(1) var<storage, read_write> hits: array<vec4<f32>>;
-
-@compute @workgroup_size(2)
-fn Trace(@builtin(global_invocation_id) id: vec3<u32>) {
-    var rq: ray_query;
-    let o = vec3<f32>(f32(id.x) * 2.0, 0.0, 0.0);
-    rayQueryInitialize(&rq, scene, RayDesc(0u, 0xFFu, 0.0, 100.0, o, vec3<f32>(0.0, 0.0, 1.0)));
-    rayQueryProceed(&rq);
-    let hit = rayQueryGetCommittedIntersection(&rq);
-    let t = select(-1.0, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE);
-    hits[id.x] = vec4<f32>(t, f32(hit.instance_custom_data), 0.0, 0.0);
+[numthreads(2, 1, 1)]
+void Trace(uint3 id : SV_DispatchThreadID) {
+    RayDesc ray;
+    ray.Origin = float3(id.x * 2.0, 0, 0);
+    ray.Direction = float3(0, 0, 1);
+    ray.TMin = 0;
+    ray.TMax = 100;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    q.Proceed();
+    bool hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+    hits[id.x] = float4(hit ? q.CommittedRayT() : -1.0, hit ? (float)q.CommittedInstanceID() : 0.0, 0, 0);
 }
 "#;
 

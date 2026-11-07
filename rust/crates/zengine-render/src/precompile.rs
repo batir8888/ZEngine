@@ -229,9 +229,6 @@ pub fn precompile_with(
             report.errors.extend(c.errors.iter().cloned());
             continue;
         }
-        if c.wgsl {
-            continue; // naga compiles WGSL kernels at run time, without DXC
-        }
         if let Ok(source) = kernel_source(db, &c)
             && crate::passthrough::uses_ray_queries(&source)
         {

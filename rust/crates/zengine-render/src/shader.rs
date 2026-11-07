@@ -69,7 +69,7 @@
 //! Properties become a constant buffer (one float4 slot each) and textures t4.. with samplers s4..; a texture
 //! property also gets `<name>_ST` (tiling xy, offset zw). Keywords from multi_compile / shader_feature select
 //! variants, compiled on first use (or when a build precompiles them). .compute files hold compute kernels:
-//! `#pragma kernel CSMain`, in HLSL or, with `#pragma language wgsl`, in WGSL (ray queries).
+//! `#pragma kernel CSMain`, in HLSL (ray queries too: `RayQuery`, `TraceRayInline`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -1259,8 +1259,6 @@ pub struct ComputeShaderAsset {
     pub kernels: Vec<String>,
     pub source: String,
     pub errors: Vec<String>,
-    /// `#pragma language wgsl`: the kernels are WGSL (naga's front end, no DXC; ray queries).
-    pub wgsl: bool,
 }
 
 impl ComputeShaderAsset {
@@ -1274,7 +1272,14 @@ impl ComputeShaderAsset {
             lines.pop();
         }
         let words = |t: &str| t.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
-        c.wgsl = lines.iter().any(|l| words(l.trim()) == ["#pragma", "language", "wgsl"]);
+        // WGSL kernels were dropped with naga (backlog G-1): the file says so instead of failing in DXC.
+        if lines.iter().any(|l| words(l.trim()) == ["#pragma", "language", "wgsl"]) {
+            c.errors.push(format!(
+                "{path}: WGSL kernels (#pragma language wgsl) are not supported, write them in HLSL \
+                 (ray queries: RayQuery, TraceRayInline)"
+            ));
+            return c;
+        }
         for line in lines {
             let t = line.trim();
             if t.starts_with("#pragma") {
@@ -1282,8 +1287,7 @@ impl ComputeShaderAsset {
                 if w.len() >= 3 && w[1] == "kernel" {
                     c.kernels.push(w[2].clone());
                 }
-                // WGSL has no pragmas: all of them become empty lines (line numbers stay).
-                if c.wgsl || w.len() >= 3 && w[1] == "kernel" {
+                if w.len() >= 3 && w[1] == "kernel" {
                     c.source.push('\n');
                     continue;
                 }

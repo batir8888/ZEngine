@@ -1161,7 +1161,7 @@ impl EditorApp {
             },
         );
         f.tip(
-            "Inline ray tracing: WGSL compute kernels trace rays through RayTracingAccelerationStructure.\n\
+            "Inline ray tracing: HLSL compute kernels trace rays through RayTracingAccelerationStructure.\n\
              Applies after restarting the editor. On DX12 shaders then compile with DXC, whose library\n\
              (about 24 MB) Windows builds include.",
         );
