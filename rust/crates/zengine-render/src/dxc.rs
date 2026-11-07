@@ -38,6 +38,22 @@ impl Stage {
 
 static DXC: LazyLock<PathBuf> = LazyLock::new(find_dxc);
 
+/// DXC's flags of every DXIL compile (with `-T`, `-E` and the defines).
+const DXIL_FLAGS: [&str; 3] = ["-HV", "2018", "-O3"];
+
+/// What a stage's DXIL is made with besides its source, entry, stage and defines: the DXIL cache names it (see
+/// `program::compile_dxil_cached`). Bump the number when [`compile_dxil_stage`] changes how it compiles.
+pub fn dxil_stage_flavour() -> String {
+    format!("{} globals-b15-1", DXIL_FLAGS.join(" "))
+}
+
+/// DXC runs of DXIL compiles in this process (a retry for `$Globals` counts too).
+static DXIL_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn dxil_runs() -> usize {
+    DXIL_RUNS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn find_dxc() -> PathBuf {
     // Web builds run no processes: only the build's precompiled shaders.
     if cfg!(target_os = "emscripten") {
@@ -175,9 +191,9 @@ fn dxil(
     let (hlsl, out, lst) =
         (dir.join(format!("{stem}.hlsl")), dir.join(format!("{stem}.dxil")), dir.join(format!("{stem}.txt")));
     std::fs::write(&hlsl, source).map_err(|e| e.to_string())?;
-    let mut args: Vec<String> =
-        ["-T", profile, "-E", entry, "-HV", "2018", "-O3"].iter().map(|s| s.to_string()).collect();
-    args.extend(extra.iter().map(|s| s.to_string()));
+    DXIL_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut args: Vec<String> = ["-T", profile, "-E", entry].iter().map(|s| s.to_string()).collect();
+    args.extend(DXIL_FLAGS.iter().chain(extra).map(|s| s.to_string()));
     args.extend(defines.iter().map(|d| format!("-D{d}")));
     args.extend([
         "-Fo".into(),

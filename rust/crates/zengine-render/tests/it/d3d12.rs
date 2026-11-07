@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use zengine_assets::Texture;
 use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
-use zengine_render::program::input_semantics;
+use zengine_render::program::{self, input_semantics};
 use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
 use zengine_render::rhi::{
     Address, BlendComponent, BlendFactor, BlendOp, BlendState, BufferRange, BufferUsage, ColorTarget, Compare, Cull,
@@ -157,6 +157,50 @@ fn draws_with_constants_of_their_own() {
     }
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+/// The DXIL of a stage comes from the disk cache the second time: one DXC run per new source, entry, stage or
+/// defines, two for a stage whose `$Globals` needs the retry, none for a hit; a broken file compiles again.
+#[test]
+fn dxil_stages_come_from_the_disk_cache() {
+    if !alone("d3d12::dxil_stages_come_from_the_disk_cache") {
+        return;
+    }
+    let fresh = format!("// {:?}\n", Instant::now());
+    let rect = format!("{fresh}{RECT_SHADER}");
+    let globals = format!("{fresh}{GLOBALS_SHADER}");
+    // An entry point both stages take: the stage alone tells the two apart.
+    let empty = format!("{fresh}void main() {{}}");
+    let jobs: [(&str, &str, Stage, Vec<String>, usize); 7] = [
+        (&rect, "ps", Stage::Fragment, vec![], 1),
+        (&rect, "ps", Stage::Fragment, vec!["EXTRA=1".into()], 1),
+        (&rect, "vs", Stage::Vertex, vec![], 1),
+        (&globals, "vs", Stage::Vertex, vec![], 1),
+        (&globals, "ps", Stage::Fragment, vec![], 2),
+        (&empty, "main", Stage::Vertex, vec![], 1),
+        (&empty, "main", Stage::Fragment, vec![], 1),
+    ];
+    let mut first = Vec::new();
+    for (source, entry, stage, defines, runs) in &jobs {
+        let before = dxc::dxil_runs();
+        first.push(program::compile_dxil_cached(source, entry, *stage, defines).unwrap());
+        assert_eq!(dxc::dxil_runs() - before, *runs, "{entry} {defines:?}: a miss");
+    }
+    assert_eq!(dxc::globals_register(&first[4].1), Some(15), "the retry's code is what the cache keeps");
+    let before = dxc::dxil_runs();
+    for ((source, entry, stage, defines, _), want) in jobs.iter().zip(&first) {
+        assert_eq!(&program::compile_dxil_cached(source, entry, *stage, defines).unwrap(), want, "{entry}");
+    }
+    assert_eq!(dxc::dxil_runs(), before, "hits run no DXC");
+
+    let file = program::dxil_cache_file(&rect, "ps", Stage::Fragment, &[]);
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::write(&file, &bytes[..bytes.len() / 2]).unwrap();
+    assert_eq!(program::compile_dxil_cached(&rect, "ps", Stage::Fragment, &[]).unwrap(), first[0]);
+    assert_eq!(dxc::dxil_runs(), before + 1, "a broken file compiles again");
+    for (source, entry, stage, defines, _) in &jobs {
+        let _ = std::fs::remove_file(program::dxil_cache_file(source, entry, *stage, defines));
+    }
 }
 
 /// The vertex stage takes `b0`, the pixel stage `b1` and variables outside a cbuffer: DXIL would put that `$Globals`
