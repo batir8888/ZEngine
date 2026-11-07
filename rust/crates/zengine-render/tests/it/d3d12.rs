@@ -947,6 +947,36 @@ fn copies_textures_and_buffers() {
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
 
+#[test]
+fn reuses_lists_and_upload_memory() {
+    if !alone("d3d12::reuses_lists_and_upload_memory") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    const BIG: usize = 3 << 19; // more than a chunk: a chunk of its own
+    let big = device.create_buffer(BIG as u64, BufferUsage::READ).unwrap();
+    let small = device.create_buffer(8, BufferUsage::READ).unwrap();
+    let readback = device.create_buffer(BIG as u64 + 8, BufferUsage::MAP_READ).unwrap();
+    let mut made = Vec::new();
+    for round in 0..6u8 {
+        let mut list = device.command_list().unwrap();
+        let data: Vec<u8> = (0..BIG).map(|i| (i as u8).wrapping_mul(7).wrapping_add(round)).collect();
+        list.write_buffer(&big, 0, &data).unwrap();
+        list.write_buffer(&small, 0, &u32s(&[round as u32, 100 + round as u32])).unwrap();
+        list.copy_buffer(&big, 0, &readback, 0, BIG as u64);
+        list.copy_buffer(&small, 0, &readback, BIG as u64, 8);
+        device.submit(list).unwrap();
+        let back = device.read_buffer(&readback).unwrap();
+        assert!(back[..BIG] == data[..], "round {round}: the big write");
+        assert_eq!(back[BIG..], u32s(&[round as u32, 100 + round as u32]), "round {round}");
+        made.push(device.upload_chunks_made());
+    }
+    // The first round makes the chunks (the big write's, the small one's); the others reuse them.
+    assert!(made.windows(2).all(|w| w[0] == w[1]), "upload chunks made per round: {made:?}");
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
 /// The built-in programs of `Renderer::new`: vertex and pixel entry points.
 const BUILTIN_PROGRAMS: [(&str, Option<&str>); 41] = [
     ("VSMesh", Some("PSMesh")),
