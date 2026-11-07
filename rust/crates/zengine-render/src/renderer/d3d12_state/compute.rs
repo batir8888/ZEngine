@@ -1,9 +1,10 @@
 //! Compute shaders of scripts on the engine's own D3D12 backend (backlog G-1): kernels compiled to DXIL and reflected
 //! from DXC's listing (no naga), each dispatch on a list of its own, buffers in GPU memory read back through a copy.
 //! What the kernels bind and the values set by name are shared with wgpu ([`crate::compute::Compute`]). Kernels with
-//! ray queries are not here yet.
+//! ray queries (shader model 6.5, DXR 1.1) trace the acceleration structures of [`super::raytracing`].
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::*;
 use crate::compute::{Dispatch, KERNEL_DEFINES, Kernel};
@@ -22,14 +23,16 @@ pub(super) struct D3d12Kernel {
 pub(super) type D3d12Compute = crate::compute::Compute<D3d12Kernel, d3d12::Buffer>;
 
 fn build_kernel(device: &d3d12::Device, source: &str, path: &str, name: &str) -> Result<Kernel<D3d12Kernel>, String> {
-    if crate::passthrough::uses_ray_queries(source) {
-        return Err(format!(
-            "{path}: kernel {name}: ray queries are not on the engine's own D3D12 backend yet (backlog G-1)"
-        ));
-    }
     let defines = KERNEL_DEFINES.map(str::to_owned);
-    let (dxil, listing) = crate::program::compile_dxil_cached(source, name, Stage::Compute, &defines)
-        .map_err(|e| format!("{path}: {e}"))?;
+    let compiled = if crate::passthrough::uses_ray_queries(source) {
+        if !device.ray_queries() {
+            return Err(format!("{path}: kernel {name}: this GPU has no ray queries (DXR 1.1)"));
+        }
+        crate::dxc::compile_dxil(source, name, &defines)
+    } else {
+        crate::program::compile_dxil_cached(source, name, Stage::Compute, &defines)
+    };
+    let (dxil, listing) = compiled.map_err(|e| format!("{path}: {e}"))?;
     let reflection = crate::dxil_reflect::reflect(&listing).map_err(|e| format!("{path}: kernel {name}: {e}"))?;
     // Kernels bind constants and buffers only, as on wgpu, in the registers of the root signature.
     for (binding, rname, kind) in &reflection.resources {
@@ -37,6 +40,7 @@ fn build_kernel(device: &d3d12::Device, source: &str, path: &str, name: &str) ->
             BindKind::Uniform { .. } => (CB_BASE, MAX_CB_SLOTS, 'b'),
             BindKind::Storage { read_only: true } => (SRV_BASE, SRV_SLOTS, 't'),
             BindKind::Storage { read_only: false } => (UAV_BASE, UAV_SLOTS, 'u'),
+            BindKind::AccelerationStructure => (SRV_BASE, SRV_SLOTS, 't'),
             _ => return Err(format!("{path}: kernel {name}: '{rname}' is not a buffer")),
         };
         if !(base..base + slots).contains(binding) {
@@ -48,8 +52,13 @@ fn build_kernel(device: &d3d12::Device, source: &str, path: &str, name: &str) ->
     Ok(Kernel::from_reflection(name, D3d12Kernel { pipeline, raw }, &reflection))
 }
 
-/// Records `d` with `groups` thread groups and submits it.
-fn run(device: &d3d12::Device, d: &Dispatch<'_, D3d12Kernel, d3d12::Buffer>, groups: [u32; 3]) -> Result<(), String> {
+/// Records `d` with `groups` thread groups and submits it; `tlas`: its acceleration structures by binding.
+fn run(
+    device: &d3d12::Device,
+    d: &Dispatch<'_, D3d12Kernel, d3d12::Buffer>,
+    tlas: &[(u32, Arc<d3d12::AccelStructure>)],
+    groups: [u32; 3],
+) -> Result<(), String> {
     let mut list = device.command_list()?;
     list.set_pipeline(&d.pipeline.pipeline);
     for (binding, data) in &d.constants {
@@ -66,6 +75,13 @@ fn run(device: &d3d12::Device, d: &Dispatch<'_, D3d12Kernel, d3d12::Buffer>, gro
             binds.resize(slot + 1, Bind::None);
         }
         binds[slot] = Bind::Buffer(&b.buffer, range);
+    }
+    for (binding, t) in tlas {
+        let slot = (binding - SRV_BASE) as usize;
+        if srvs.len() <= slot {
+            srvs.resize(slot + 1, Bind::None);
+        }
+        srvs[slot] = Bind::Accel(t);
     }
     if !srvs.is_empty() {
         list.set_resources(&srvs)?;
@@ -134,7 +150,15 @@ impl D3d12State {
             return false;
         }
         let Some(d) = self.compute.dispatch(shader_ref, kernel) else { return false };
-        match run(&self.device, &d, [x, y, z]) {
+        let mut tlas = Vec::new();
+        for &(binding, name, id) in &d.accels {
+            let Some(t) = self.rtas.tlas(id) else {
+                log_error!("Compute kernel {}: the acceleration structure of '{name}' is not built", d.kernel);
+                return false;
+            };
+            tlas.push((binding, t));
+        }
+        match run(&self.device, &d, &tlas, [x, y, z]) {
             Ok(()) => true,
             Err(e) => {
                 log_error!("Compute kernel {}: {e}", d.kernel);

@@ -2965,3 +2965,20 @@ fn the_baker_traces_on_its_own_d3d12() {
     println!("NOTE baker bakes: probes {probe}, texels {texel}, totals {total}");
     assert!(probe < 1e-5 && texel < 1e-6 && total < 1e-6, "{probe} {texel} {total}");
 }
+
+/// Acceleration structures and ray query kernels (inline and `.raytrace`) on the own backend: the ray tracing tests,
+/// which check the hits against the CPU, run there with the debug layer (each asserts no debug message came).
+#[test]
+fn ray_queries_on_its_own_d3d12() {
+    if std::env::var_os(ALONE).is_some() {
+        return;
+    }
+    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    for test in [
+        "raytracing::rays_hit_the_scene_mesh_renderers",
+        "raytracing::skinned_meshes_and_terrains_are_traced",
+        "raytracing::ray_tracing_shaders_run_as_kernels",
+    ] {
+        alone_with(test, &own);
+    }
+}

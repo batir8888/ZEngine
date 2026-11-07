@@ -876,9 +876,7 @@ pub(crate) struct WgpuState {
     pub(crate) shader_errors: HashMap<String, String>,
     pub(crate) compute: crate::compute::Compute<crate::compute::WgpuKernel, wgpu::Buffer>,
     /// Ray tracing acceleration structures of scripts, bottom level structures by mesh.
-    pub(crate) rtas: HashMap<i32, crate::raytracing::Rtas>,
-    pub(crate) next_rtas: i32,
-    pub(crate) blas: HashMap<usize, crate::raytracing::BlasEntry>,
+    pub(crate) rtas: crate::raytracing::RtasSet<wgpu::Tlas, wgpu::Blas>,
     /// Storage buffers of draws without one bound.
     fallback_storage: wgpu::Buffer,
     /// Visual effects: their programs by asset version and their particle buffers by component.
@@ -1250,9 +1248,7 @@ impl WgpuState {
             view_time: 0.0,
             shader_errors: HashMap::new(),
             compute: Default::default(),
-            rtas: HashMap::new(),
-            next_rtas: 1,
-            blas: HashMap::new(),
+            rtas: Default::default(),
             fallback_storage: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("empty storage"),
                 size: 64,

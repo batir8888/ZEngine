@@ -25,8 +25,20 @@ fn renderer() -> Option<Renderer> {
     }
 }
 
-/// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none.
+/// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none. With
+/// `ZENGINE_OWN_BACKEND=d3d12` (as `d3d12::ray_queries_on_its_own_d3d12` runs these tests) the engine's own D3D12
+/// backend.
 fn rt_renderer() -> Option<Renderer> {
+    if std::env::var(zengine_render::renderer::OWN_BACKEND_VAR).is_ok_and(|v| v == "d3d12") {
+        let r = Renderer::headless().unwrap();
+        assert!(r.is_own_d3d12(), "the own backend");
+        if !r.ray_tracing() {
+            eprintln!("SKIP: no ray queries (DXR 1.1) on the own D3D12 device");
+            return None;
+        }
+        println!("ray queries on the own D3D12 backend");
+        return Some(r);
+    }
     let gpu = match Gpu::headless_ray_tracing() {
         Ok(g) => g,
         Err(e) if std::env::var_os("CI").is_some() => {
@@ -357,6 +369,13 @@ fn rays_hit_the_scene_mesh_renderers() {
     check(&tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap(), &moved, &|_| Some(0.0));
     r.rtas_release(manual);
     assert!(tracer.trace(&mut r, &mut db, manual, 0xFF).is_none(), "released");
+    no_debug_messages(&r);
+}
+
+/// No D3D12 debug layer message came (none on wgpu).
+fn no_debug_messages(r: &Renderer) {
+    let messages = r.debug_messages();
+    assert!(messages.is_empty(), "{messages:#?}");
 }
 
 /// A plane, a cube and a sphere under a directional light, as `r` draws them.
@@ -552,6 +571,7 @@ fn skinned_meshes_and_terrains_are_traced() {
     for (g, w) in got.iter().zip(&want) {
         assert!((g - w).abs() < 0.02, "{got:?} vs {want:?}");
     }
+    no_debug_messages(&r);
 }
 
 /// A ray tracing shader (Unity's `.raytrace`): a ray generation shader, a miss and a closest hit shader.
@@ -644,4 +664,5 @@ fn ray_tracing_shaders_run_as_kernels() {
     for (i, (a, b)) in want.iter().zip(&got).enumerate() {
         assert!((a[0] - b[0]).abs() < 1e-4 && a[1..] == b[1..], "ray {i}: inline {a:?} .raytrace {b:?}");
     }
+    no_debug_messages(&r);
 }

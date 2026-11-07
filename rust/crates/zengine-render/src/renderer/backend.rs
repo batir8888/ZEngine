@@ -75,7 +75,7 @@ impl Renderer {
         match &self.backend {
             Backend::Wgpu(w) => w.gpu().ray_tracing(),
             #[cfg(windows)]
-            Backend::D3d12(_) => false,
+            Backend::D3d12(d) => d.ray_tracing(),
         }
     }
 
