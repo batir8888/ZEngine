@@ -11,7 +11,7 @@ use zengine_gi::sky::sun_transmittance;
 use zengine_math::{Color, Vec3};
 use zengine_scene::Scene;
 
-use super::{LightInfo, Renderer, ViewParams};
+use super::{LightInfo, ViewParams, WgpuState};
 use crate::cb::FrameCb;
 use crate::resources::View;
 
@@ -38,7 +38,7 @@ fn sun_key(to_sun: Vec3, sun: Rgb) -> SkyKey {
     SkyKey::Sun(quantized, sun.map(f32::to_bits))
 }
 
-impl Renderer {
+impl WgpuState {
     fn upload_sky(&self, image: &SkyImage) -> Option<View> {
         if image.mips.is_empty() {
             return None;

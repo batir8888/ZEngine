@@ -11,7 +11,7 @@ use zengine_math::{Mat4, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain};
 
-use crate::renderer::Renderer;
+use crate::renderer::WgpuState;
 
 /// `id` of an instance that takes its index in the structure as its custom data (Unity's default 0xFFFFFFFF).
 pub const INSTANCE_ID_INDEX: u32 = u32::MAX;
@@ -121,7 +121,7 @@ fn renderer_geometry(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) ->
     None
 }
 
-impl Renderer {
+impl WgpuState {
     /// A new acceleration structure; returns its id.
     pub fn rtas_create(&mut self, automatic: bool, layer_mask: u32) -> i32 {
         let id = self.next_rtas;

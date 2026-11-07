@@ -82,7 +82,7 @@ fn create_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindG
     (pipeline, layout)
 }
 
-impl Renderer {
+impl WgpuState {
     /// The batch of chunk record `rec` when the GPU culls its instances: its index, its instances and the mesh's
     /// indices. None when the batch is drawn as chunks.
     pub(super) fn instance_batch(&self, rec: usize) -> Option<(usize, u32, u32)> {

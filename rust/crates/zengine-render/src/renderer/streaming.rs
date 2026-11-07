@@ -11,7 +11,7 @@ use std::sync::{Arc, Weak};
 use zengine_assets::Texture;
 use zengine_core::FastMap;
 
-use super::Renderer;
+use super::WgpuState;
 use crate::resources::{self, GpuTexture};
 
 /// Texture streaming of a view (Project Settings, Quality); None in [`super::ViewParams`] uploads whole textures.
@@ -106,7 +106,7 @@ fn level_for(size: u32, pixels: f32) -> u32 {
     (size as f32 / pixels).log2().floor().max(0.0) as u32
 }
 
-impl Renderer {
+impl WgpuState {
     /// The GPU copy of streamed texture `tex` (None: not streamable, upload it whole), recording the level the
     /// current object needs.
     pub(super) fn streamed_texture(&mut self, tex: &Arc<Texture>) -> Option<Arc<GpuTexture>> {

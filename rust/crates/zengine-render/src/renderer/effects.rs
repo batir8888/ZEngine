@@ -13,7 +13,7 @@ use zengine_core::{FastSet, ObjectId, files, log_error, log_warn};
 use zengine_scene::Scene;
 use zengine_scene::components::VisualEffect;
 
-use super::{Binds, Prepared, Renderer, ViewParams};
+use super::{Binds, Prepared, ViewParams, WgpuState};
 use crate::capture::FrameEvent;
 use crate::dxc::{CB_BASE, SRV_BASE, Stage, UAV_BASE};
 use crate::program::{Blend, DepthMode, LayoutOverrides, PipelineKey, Program, VertexKind, build_stage};
@@ -97,7 +97,7 @@ impl EffectState {
     }
 }
 
-impl Renderer {
+impl WgpuState {
     /// The programs of the effect graph `r`, built when its file changes; None when it cannot be used (the error is
     /// logged and kept as the asset's shader error).
     fn effect_programs(&mut self, db: &mut AssetDatabase, r: &str) -> Option<Arc<EffectPrograms>> {
