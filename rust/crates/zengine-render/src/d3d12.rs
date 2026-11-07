@@ -2375,6 +2375,53 @@ impl CommandList {
         Ok(())
     }
 
+    /// Copies `data` (tightly packed rows of pixels, slice after slice) into the box of `size` pixels at `origin` of the
+    /// first mip and layer of the texture of `v` (not block-compressed).
+    pub fn write_texture_box(&mut self, v: &View, origin: [u32; 3], size: [u32; 3], data: &[u8]) -> Result<(), String> {
+        let tex = v.texture.clone();
+        let [w, h, depth] = size;
+        let (row, rows) = tex.desc.format.rows(w, h);
+        let (row, slices) = (row as usize, rows as usize * depth as usize);
+        if data.len() < row * slices {
+            return Err(format!("D3D12: {} bytes for a box of {}", data.len(), row * slices));
+        }
+        let align = D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize;
+        let pitch = row.div_ceil(align) * align;
+        let total = (pitch * slices) as u64;
+        let (buffer, offset, dst) = self.upload_space(total, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as u64)?;
+        for y in 0..slices {
+            // SAFETY: the row lies inside the space just taken (`total` is a pitch per row of every slice).
+            unsafe { std::ptr::copy_nonoverlapping(data[y * row..].as_ptr(), dst.add(y * pitch), row) };
+        }
+        // SAFETY: plain query.
+        let format = unsafe { tex.resource.GetDesc() }.Format;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: format,
+                Width: w,
+                Height: h,
+                Depth: depth,
+                RowPitch: pitch as u32,
+            },
+        };
+        self.transition_range(&tex, 0..1, 0..1, D3D12_RESOURCE_STATE_COPY_DEST);
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: borrowed(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+        };
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: borrowed(&tex.resource),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: tex.subresource(0, 0) },
+        };
+        let [x, y, z] = origin;
+        // SAFETY: both resources are kept by the list (the upload chunk, the texture).
+        unsafe { self.list.CopyTextureRegion(&dst, x, y, z, &src, None) };
+        Ok(())
+    }
+
     /// Vertex buffers set since the last draw, and a UAV barrier after writes to storage.
     fn before_draw(&mut self) {
         if self.vertex_dirty {

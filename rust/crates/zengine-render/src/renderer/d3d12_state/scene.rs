@@ -2,19 +2,23 @@
 //! by the scene's lights (the directional ones and, through the light grid, point and spot lights) with the directional
 //! light's cascades and the local lights' shadow slices, over the sky (a gradient, the scene's panorama or the
 //! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
-//! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu. What is not here yet logs once
-//! and is left out: screen-space global illumination, real-time light probes, baked lighting,
-//! reflection probes, skinned meshes, terrains, custom shaders, wireframe and overdraw views, viewports.
+//! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu; with the ambient light of baked or
+//! real-time light probes ([`super::light_probes`]). What is not here yet logs once and is left out: screen-space
+//! global illumination, lightmaps, reflection probes, skinned meshes, terrains, custom shaders, wireframe and overdraw
+//! views, viewports.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
+use super::light_probes::{D3d12Probes, ProbeViews};
 use super::occlusion::ViewCulling;
 use super::*;
 use crate::cb::InstanceData;
 use crate::d3d12::Bind;
 use crate::renderer::draw_list::{self, DrawGpu, Rec};
+use crate::renderer::dynamic_gi::DynamicGi;
 use crate::renderer::environment::{self, AutoSky};
 use crate::renderer::frame::{self, Item};
+use crate::renderer::gi::{self, GiVolume};
 use crate::renderer::light_clusters::{self, LightGrid};
 use crate::renderer::occlusion::RECORD;
 use crate::rhi::{BufferRange, BufferUsage, Compare};
@@ -80,6 +84,10 @@ pub(super) struct ScenePass {
     slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
     /// The sky of automatic lighting.
     auto_sky: Option<AutoSky>,
+    /// The probe grids of the scene's baked lighting.
+    baked: Option<GiVolume<ProbeViews>>,
+    /// The real-time light probes of automatic lighting.
+    pub(super) probes: DynamicGi<ProbeViews>,
     /// The last view-projection of each camera (`ViewParams::history`): motion blur.
     history: FastMap<u64, Mat4>,
     /// Big entity batches culled on the GPU.
@@ -223,6 +231,8 @@ impl ScenePass {
             holders: FastMap::default(),
             slices: [None; LOCAL_SHADOW_SLICES],
             auto_sky: None,
+            baked: None,
+            probes: DynamicGi::default(),
             history: FastMap::default(),
             cull: InstanceCull::default(),
             spare_instances: Vec::new(),
@@ -252,12 +262,14 @@ impl ScenePass {
 
 impl D3d12State {
     /// Logs once what of this view the backend leaves out.
-    fn report_unported(&self, scene: &Scene, vp: &ViewParams<'_>) {
+    fn report_unported(&self, db: &AssetDatabase, scene: &Scene, vp: &ViewParams<'_>) {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let checks = [
             (vp.post.enabled && vp.post.ssrtgi && draw_mode == DrawMode::Shaded, "screen-space global illumination"),
-            (vp.auto_lighting && vp.scene_lighting && vp.gi_view != 0, "real-time light probes"),
-            (!scene.settings.lighting_data.is_empty(), "baked lighting"),
+            (
+                zengine_gi::data::load(db, &scene.settings.lighting_data).is_some_and(|d| !d.lightmaps.is_empty()),
+                "lightmaps",
+            ),
             (!scene.first_of_each::<ReflectionProbe>().is_empty(), "reflection probes"),
             (!scene.first_of_each::<SkinnedMeshRenderer>().is_empty(), "skinned meshes"),
             (!scene.first_of_each::<Terrain>().is_empty(), "terrains"),
@@ -283,7 +295,7 @@ impl D3d12State {
             return Err("a target of another renderer".into());
         };
         let depth_sampled = rt.depth_view.as_d3d12().cloned().ok_or("a target of another renderer")?;
-        self.report_unported(scene, vp);
+        self.report_unported(db, scene, vp);
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
         }
@@ -295,7 +307,7 @@ impl D3d12State {
 
         let view_proj = vp.view * vp.proj;
         let frustum = Frustum::from_view_proj(&view_proj);
-        let all_lights = frame::gather_lights(scene, vp, true);
+        let mut all_lights = frame::gather_lights(scene, vp, true);
         let mut lights =
             light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(light_clusters::BUFFER_LIGHTS));
         self.stats.lights = lights.len() as i32;
@@ -477,6 +489,10 @@ impl D3d12State {
         if let Some(e) = sky_failed {
             return Err(e);
         }
+        // Real-time probes see the sun as the view does. Both lists start with the directional lights.
+        for (a, l) in all_lights.iter_mut().zip(&lights).take_while(|(_, l)| l.light_type == 0) {
+            *a = l.clone();
+        }
         let mut light_rows = frame::light_rows(&lights, do_shadow, slice_count * 4, &mut f);
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let grid = !lights.is_empty();
@@ -499,6 +515,18 @@ impl D3d12State {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         f.debug_params[0] = draw_mode as i32 as f32;
         f.time_params = time_params(vp.time);
+        // The ambient light of probes: baked ones, else those of automatic lighting.
+        let mut probe_gpu = D3d12Probes { device, list: &mut list, failed: None };
+        let probes = match gi::update_gi(&mut pass.baked, &mut probe_gpu, db, scene, vp, &mut f) {
+            Some(baked) => Some(baked),
+            None => {
+                let auto_sky = pass.auto_sky.as_ref();
+                pass.probes.update(&mut probe_gpu, draw_list, auto_sky, db, scene, vp, &all_lights, &mut f)
+            }
+        };
+        if let Some(e) = probe_gpu.failed {
+            return Err(e);
+        }
 
         // Material constants and textures, once per material per view.
         let mut materials: FastMap<usize, MaterialBinds> = FastMap::default();
@@ -814,6 +842,10 @@ impl D3d12State {
                     }
                     if let Some(v) = sky {
                         binds[3] = Bind::Texture(v);
+                    }
+                    if let Some(g) = &probes {
+                        (binds[21], binds[22], binds[23]) =
+                            (Bind::Texture(&g[0]), Bind::Texture(&g[1]), Bind::Texture(&g[2]));
                     }
                     if let Some(m) = cascade_map {
                         (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));

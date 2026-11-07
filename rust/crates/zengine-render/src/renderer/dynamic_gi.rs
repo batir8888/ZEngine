@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use wgpu::util::DeviceExt;
 use zengine_assets::{AssetDatabase, Material, Texture};
 use zengine_core::{FastMap, log_error, log_warn};
 use zengine_gi::SkyImage;
@@ -15,6 +14,9 @@ use zengine_gi::scene::{Rgb, linear};
 use zengine_math::{Color, Vec3, f16_bits};
 use zengine_scene::Scene;
 
+use super::draw_list::{DrawGpu, DrawKind, List};
+use super::environment::AutoSky;
+use super::gi::{ProbeGpu, WgpuProbes};
 use super::{LightInfo, ViewParams, WgpuState};
 use crate::cb::FrameCb;
 use crate::resources::View;
@@ -165,12 +167,11 @@ fn run_worker(shared: &Shared, camera: Vec3, sky: Arc<SkyImage>) {
     }
 }
 
-/// The probes of a view.
-struct ViewProbes {
+/// The probes of a view, in textures `T` of a backend ([`ProbeGpu`]).
+struct ViewProbes<T> {
     scene: u64,
     shared: Arc<Shared>,
-    textures: [wgpu::Texture; 3],
-    views: [View; 3],
+    textures: T,
     origins: [Vec3; CASCADES],
     /// Buffers on their way back to the thread.
     spare: [Vec<u8>; 3],
@@ -185,7 +186,7 @@ struct ViewProbes {
     last_used: u64,
 }
 
-impl Drop for ViewProbes {
+impl<T> Drop for ViewProbes<T> {
     fn drop(&mut self) {
         locked(&self.shared.inputs).stop = true;
         self.shared.wake.notify_all();
@@ -195,10 +196,9 @@ impl Drop for ViewProbes {
 /// A material with its albedo and emission maps.
 type MaterialMaps = (Arc<Material>, Option<Arc<Texture>>, Option<Arc<Texture>>);
 
-/// What the real-time probes of a renderer keep.
-#[derive(Default)]
-pub(super) struct DynamicGi {
-    views: FastMap<u64, ViewProbes>,
+/// What the real-time probes of a renderer keep, in textures `T` of its backend.
+pub(super) struct DynamicGi<T> {
+    views: FastMap<u64, ViewProbes<T>>,
     frame: u64,
     /// Maps of a material, by its address, for as long as the assets stay.
     maps: FastMap<usize, MaterialMaps>,
@@ -207,6 +207,19 @@ pub(super) struct DynamicGi {
     colours: Option<(Rgb, Arc<SkyImage>)>,
     /// It has been said that some instances are left out.
     told_instances: bool,
+}
+
+impl<T> Default for DynamicGi<T> {
+    fn default() -> Self {
+        DynamicGi {
+            views: FastMap::default(),
+            frame: 0,
+            maps: FastMap::default(),
+            assets: 0,
+            colours: None,
+            told_instances: false,
+        }
+    }
 }
 
 fn rt_lights(lights: &[LightInfo]) -> Vec<RtLight> {
@@ -226,36 +239,32 @@ fn rt_lights(lights: &[LightInfo]) -> Vec<RtLight> {
         .collect()
 }
 
-/// The maps of a material, kept for as long as the assets stay.
-fn maps_of(
-    gi: &mut DynamicGi,
-    db: &mut AssetDatabase,
-    m: &Arc<Material>,
-) -> (Option<Arc<Texture>>, Option<Arc<Texture>>) {
-    let (_, a, e) = gi.maps.entry(Arc::as_ptr(m) as usize).or_insert_with(|| {
-        let mut load = |name: &str| if name.is_empty() { None } else { db.load_texture(name) };
-        (m.clone(), load(&m.albedo_map), load(&m.emission_map))
-    });
-    (a.clone(), e.clone())
-}
+impl<T: Clone> DynamicGi<T> {
+    /// The maps of a material, kept for as long as the assets stay.
+    fn maps_of(&mut self, db: &mut AssetDatabase, m: &Arc<Material>) -> (Option<Arc<Texture>>, Option<Arc<Texture>>) {
+        let (_, a, e) = self.maps.entry(Arc::as_ptr(m) as usize).or_insert_with(|| {
+            let mut load = |name: &str| if name.is_empty() { None } else { db.load_texture(name) };
+            (m.clone(), load(&m.albedo_map), load(&m.emission_map))
+        });
+        (a.clone(), e.clone())
+    }
 
-impl WgpuState {
-    /// The rigid opaque objects of the current draw list, and the scene's instance batches drawn in chunks.
-    fn rt_objects(&mut self, gi: &mut DynamicGi, db: &mut AssetDatabase, scene: &Scene) -> Vec<RtObject> {
-        if gi.assets != db.resolve_epoch() {
-            gi.assets = db.resolve_epoch();
-            gi.maps.clear();
+    /// The rigid opaque objects of the draw list, and the scene's instance batches drawn in chunks.
+    fn rt_objects<G: DrawGpu>(&mut self, draws: &List<G>, db: &mut AssetDatabase, scene: &Scene) -> Vec<RtObject> {
+        if self.assets != db.resolve_epoch() {
+            self.assets = db.resolve_epoch();
+            self.maps.clear();
         }
         let mut out = Vec::new();
-        for (i, r) in self.draws.live_records() {
-            if !matches!(r.kind, super::draw_list::DrawKind::Mesh | super::draw_list::DrawKind::Terrain(_))
+        for (i, r) in draws.live_records() {
+            if !matches!(r.kind, DrawKind::Mesh | DrawKind::Terrain(_))
                 || r.instances.is_some()
                 || r.mesh.is_skinned()
                 || r.mat.as_ref().is_some_and(|m| m.blend_mode == 2)
             {
                 continue;
             }
-            let (albedo_map, emission_map) = r.mat.as_ref().map_or((None, None), |m| maps_of(gi, db, m));
+            let (albedo_map, emission_map) = r.mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
             out.push(RtObject {
                 id: i as u64,
                 mesh: r.mesh.clone(),
@@ -266,12 +275,12 @@ impl WgpuState {
                 world: r.world,
             });
         }
-        Self::add_instances(gi, db, scene, &mut out);
+        self.add_instances(db, scene, &mut out);
         out
     }
 
     /// Those of the batches that have no record of their own per instance.
-    fn add_instances(gi: &mut DynamicGi, db: &mut AssetDatabase, scene: &Scene, out: &mut Vec<RtObject>) {
+    fn add_instances(&mut self, db: &mut AssetDatabase, scene: &Scene, out: &mut Vec<RtObject>) {
         let mut batches = Vec::new();
         // Size, batch and instance.
         let mut all: Vec<(f32, u32, u32)> = Vec::new();
@@ -288,12 +297,12 @@ impl WgpuState {
                 let scale = (0..3).fold(0.0f32, |s, a| s.max(Vec3::new(w.m[a][0], w.m[a][1], w.m[a][2]).length()));
                 all.push((size * scale, at as u32, i as u32));
             }
-            let (albedo_map, emission_map) = mat.as_ref().map_or((None, None), |m| maps_of(gi, db, m));
+            let (albedo_map, emission_map) = mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
             batches.push((at as u32, mesh, mat, albedo_map, emission_map));
         }
         if all.len() > MOST_INSTANCES {
-            if !gi.told_instances {
-                gi.told_instances = true;
+            if !self.told_instances {
+                self.told_instances = true;
                 log_warn!(
                     "Real-time light probes take the largest {MOST_INSTANCES} of {} instances into their rays",
                     all.len()
@@ -317,117 +326,112 @@ impl WgpuState {
         }
     }
 
-    fn start_probes(
+    /// The sky rays of `scene` end in: the one of `update_environment`, else the scene's colours.
+    fn probe_sky(&mut self, auto_sky: Option<&AutoSky>, scene: &Scene, f: &FrameCb) -> Arc<SkyImage> {
+        if f.sky_params[3] > 0.0
+            && let Some(sky) = auto_sky
+        {
+            return sky.image.clone();
+        }
+        let st = &scene.settings;
+        let c = linear(st.ambient).map(|v| v * st.ambient_intensity);
+        match &self.colours {
+            Some((key, sky)) if *key == c => sky.clone(),
+            _ => {
+                let sky = Arc::new(SkyImage::colours(c));
+                self.colours = Some((c, sky.clone()));
+                sky
+            }
+        }
+    }
+
+    /// Keeps the probes of this view going and fills the frame constants; the textures, None where there are none
+    /// (see [`ViewParams::gi_view`]). `auto_sky` is the backend's sky of `update_environment`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update<G: DrawGpu, P: ProbeGpu<Textures = T>>(
         &mut self,
-        scene: u64,
-        camera: Vec3,
-        forward: Vec3,
-        objects: Vec<RtObject>,
-        lights: Vec<RtLight>,
-        sky: Arc<SkyImage>,
-    ) -> Option<ViewProbes> {
-        let [nx, ny, nz] = COUNTS.map(|n| n as u32);
-        // The grids side by side, then (in the first texture: the others have the room to stay alike) what
-        // `RealtimeGi::cell_walls` makes.
-        let width = nx * CASCADES as u32 * 2;
-        let device = &self.gpu.device;
-        // Until the thread has something to say, the light of the sky everywhere and no walls.
-        let textures = [0, 1, 2].map(|ch| {
-            let mut bytes = Vec::with_capacity((width * ny * nz) as usize * 8);
-            for _ in 0..ny * nz {
-                for x in 0..width {
-                    let texel = if x < width / 2 { sky.ambient[ch] } else { [2.0; 4] };
-                    for v in texel {
-                        bytes.extend_from_slice(&f16_bits(v).to_le_bytes());
-                    }
-                }
-            }
-            device.create_texture_with_data(
-                &self.gpu.queue,
-                &wgpu::TextureDescriptor {
-                    label: Some("real-time light probes"),
-                    size: wgpu::Extent3d { width, height: ny, depth_or_array_layers: nz },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D3,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &bytes,
-            )
-        });
-        let views = [0, 1, 2].map(|c| View::new(textures[c].create_view(&Default::default())));
-        let shared = Arc::new(Shared {
-            inputs: Mutex::new(Inputs {
-                camera,
-                forward,
-                objects: Some(objects),
-                lights: Some(lights.clone()),
-                sky: None,
-                stop: false,
-            }),
-            wake: Condvar::new(),
-            grids: Mutex::default(),
-            settled: AtomicBool::new(false),
-            idle: AtomicBool::new(false),
-            stats: Mutex::default(),
-        });
-        let (worker, first_sky) = (shared.clone(), sky.clone());
-        let thread = std::thread::Builder::new().name("Light probes".into()).spawn(move || {
-            if let Err(e) = zengine_core::panics::catch(|| run_worker(&worker, camera, first_sky)) {
-                log_error!("Real-time light probes stopped: {e}");
-            }
-        });
-        if let Err(e) = thread {
-            log_error!("Real-time light probes: no thread: {e}");
+        gpu: &mut P,
+        draws: &List<G>,
+        auto_sky: Option<&AutoSky>,
+        db: &mut AssetDatabase,
+        scene: &Scene,
+        vp: &ViewParams<'_>,
+        lights: &[LightInfo],
+        f: &mut FrameCb,
+    ) -> Option<T> {
+        if cfg!(target_os = "emscripten") || !vp.auto_lighting || !vp.scene_lighting {
             return None;
         }
-        Some(ViewProbes {
-            scene,
-            shared,
-            textures,
-            views,
-            origins: [0, 1, 2].map(|k| {
-                // Nothing in the textures depends on the place yet.
-                let half = COUNTS.map(|n| (n / 2) as f32 * SPACINGS[k]);
-                camera - Vec3::new(half[0], half[1], half[2])
-            }),
-            spare: [Vec::new(), Vec::new(), Vec::new()],
-            spare_walls: Vec::new(),
-            next_grid: 0,
-            objects_version: self.draws.version(),
-            objects_age: 0,
-            lights,
-            sky,
-            camera,
-            forward,
-            last_used: 0,
+        self.frame += 1;
+        let frame = self.frame;
+        let uid = scene.uid();
+        let forward = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
+        self.views.retain(|k, p| *k == vp.gi_view || frame - p.last_used < UNUSED_FRAMES);
+        let mut key = vp.gi_view;
+        if key != 0 {
+            if self.views.get(&key).is_some_and(|p| p.scene != uid) {
+                self.views.remove(&key);
+            }
+            if !self.views.contains_key(&key) {
+                if self.views.len() < MAX_VIEWS {
+                    let sky = self.probe_sky(auto_sky, scene, f);
+                    let objects = self.rt_objects(draws, db, scene);
+                    let start = (uid, vp.camera_pos, forward, draws.version());
+                    if let Some(p) = start_probes(gpu, start, objects, rt_lights(lights), sky) {
+                        self.views.insert(key, p);
+                    }
+                } else {
+                    key = 0;
+                }
+            }
+        }
+        if key != 0 && self.views.contains_key(&key) {
+            let sky = self.probe_sky(auto_sky, scene, f);
+            self.sync_probes(gpu, draws, db, key, rt_lights(lights), sky, (scene, vp.camera_pos, forward));
+        }
+        let probes = match self.views.get(&key) {
+            Some(p) => Some(p),
+            None => self.views.values().filter(|p| p.scene == uid).max_by_key(|p| p.last_used),
+        };
+        probes.map(|p| {
+            let [nx, ny, nz] = COUNTS.map(|n| n as f32);
+            let width = nx * CASCADES as f32 * 2.0;
+            for (k, (&o, &s)) in p.origins.iter().zip(&SPACINGS).enumerate() {
+                let top = o + Vec3::new(nx - 1.0, ny - 1.0, nz - 1.0) * s;
+                f.gi_min[k] = [o.x, o.y, o.z, s];
+                f.gi_max[k] = [top.x, top.y, top.z, 0.0];
+                f.gi_bias[k] = [s * GI_BIAS, s * GI_BIAS, s * GI_BIAS, 0.0];
+                f.gi_first[k] = [(k as f32 * nx + 0.5) / width, 0.5 / ny, 0.5 / nz, (k + CASCADES) as f32 * nx];
+                f.gi_extent[k] = [(nx - 1.0) / width, (ny - 1.0) / ny, (nz - 1.0) / nz, 0.0];
+            }
+            f.gi_count = [CASCADES as f32, 0.0, 0.0, 0.0];
+            p.textures.clone()
         })
     }
 
     /// Hands the view's news to its thread, and takes one grid from it if there is one.
-    fn sync_probes(
+    #[allow(clippy::too_many_arguments)]
+    fn sync_probes<G: DrawGpu, P: ProbeGpu<Textures = T>>(
         &mut self,
-        gi: &mut DynamicGi,
+        gpu: &mut P,
+        draws: &List<G>,
         db: &mut AssetDatabase,
         key: u64,
         lights: Vec<RtLight>,
         sky: Arc<SkyImage>,
         (scene, camera, forward): (&Scene, Vec3, Vec3),
     ) {
-        let version = self.draws.version();
-        let count = self.draws.len() as u32;
-        let frame = gi.frame;
-        let wants_objects = gi.views.get_mut(&key).is_some_and(|p| {
+        let version = draws.version();
+        let count = draws.len() as u32;
+        let frame = self.frame;
+        let wants_objects = self.views.get_mut(&key).is_some_and(|p| {
             p.objects_age += 1;
             p.objects_version != version
                 && p.objects_age >= OBJECTS_EVERY.max(count / 1000)
                 && locked(&p.shared.inputs).objects.is_none()
         });
-        let objects = wants_objects.then(|| self.rt_objects(gi, db, scene));
-        let Some(p) = gi.views.get_mut(&key) else { return };
+        let objects = wants_objects.then(|| self.rt_objects(draws, db, scene));
+        let Some(p) = self.views.get_mut(&key) else { return };
         p.last_used = frame;
         let new_lights = p.lights != lights;
         let new_sky = !Arc::ptr_eq(&p.sky, &sky);
@@ -477,121 +481,30 @@ impl WgpuState {
         let [nx, ny, nz] = COUNTS.map(|n| n as u32);
         let walls_at = (k + CASCADES) as u32 * nx;
         let parts = [
-            (&p.textures[0], k as u32 * nx, &p.spare[0]),
-            (&p.textures[1], k as u32 * nx, &p.spare[1]),
-            (&p.textures[2], k as u32 * nx, &p.spare[2]),
-            (&p.textures[0], walls_at, &p.spare_walls),
+            (0, k as u32 * nx, &p.spare[0]),
+            (1, k as u32 * nx, &p.spare[1]),
+            (2, k as u32 * nx, &p.spare[2]),
+            (0, walls_at, &p.spare_walls),
         ];
-        for (t, x, bytes) in parts {
-            self.gpu.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: t,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d { x, y: 0, z: 0 },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                bytes,
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(nx * 8), rows_per_image: Some(ny) },
-                wgpu::Extent3d { width: nx, height: ny, depth_or_array_layers: nz },
-            );
+        for (ch, x, bytes) in parts {
+            gpu.write(&p.textures, ch, x, [nx, ny, nz], bytes);
         }
-    }
-
-    /// The sky rays of `scene` end in: the one of `update_environment`, else the scene's colours.
-    fn probe_sky(&self, gi: &mut DynamicGi, scene: &Scene, f: &FrameCb) -> Arc<SkyImage> {
-        if f.sky_params[3] > 0.0
-            && let Some(sky) = &self.auto_sky
-        {
-            return sky.image.clone();
-        }
-        let st = &scene.settings;
-        let c = linear(st.ambient).map(|v| v * st.ambient_intensity);
-        match &gi.colours {
-            Some((key, sky)) if *key == c => sky.clone(),
-            _ => {
-                let sky = Arc::new(SkyImage::colours(c));
-                gi.colours = Some((c, sky.clone()));
-                sky
-            }
-        }
-    }
-
-    /// Keeps the probes of this view going and fills the frame constants; the views of the textures, None where there
-    /// are none (see [`ViewParams::gi_view`]).
-    pub(super) fn update_dynamic_gi(
-        &mut self,
-        db: &mut AssetDatabase,
-        scene: &Scene,
-        vp: &ViewParams<'_>,
-        lights: &[LightInfo],
-        f: &mut FrameCb,
-    ) -> Option<[View; 3]> {
-        if cfg!(target_os = "emscripten") || !vp.auto_lighting || !vp.scene_lighting {
-            return None;
-        }
-        let mut gi = std::mem::take(&mut self.dynamic_gi);
-        gi.frame += 1;
-        let frame = gi.frame;
-        let uid = scene.uid();
-        let forward = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
-        gi.views.retain(|k, p| *k == vp.gi_view || frame - p.last_used < UNUSED_FRAMES);
-        let mut key = vp.gi_view;
-        if key != 0 {
-            if gi.views.get(&key).is_some_and(|p| p.scene != uid) {
-                gi.views.remove(&key);
-            }
-            if !gi.views.contains_key(&key) {
-                if gi.views.len() < MAX_VIEWS {
-                    let sky = self.probe_sky(&mut gi, scene, f);
-                    let objects = self.rt_objects(&mut gi, db, scene);
-                    if let Some(p) = self.start_probes(uid, vp.camera_pos, forward, objects, rt_lights(lights), sky) {
-                        gi.views.insert(key, p);
-                    }
-                } else {
-                    key = 0;
-                }
-            }
-        }
-        if key != 0 && gi.views.contains_key(&key) {
-            let sky = self.probe_sky(&mut gi, scene, f);
-            self.sync_probes(&mut gi, db, key, rt_lights(lights), sky, (scene, vp.camera_pos, forward));
-        }
-        let probes = match gi.views.get(&key) {
-            Some(p) => Some(p),
-            None => gi.views.values().filter(|p| p.scene == uid).max_by_key(|p| p.last_used),
-        };
-        let views = probes.map(|p| {
-            let [nx, ny, nz] = COUNTS.map(|n| n as f32);
-            let width = nx * CASCADES as f32 * 2.0;
-            for (k, (&o, &s)) in p.origins.iter().zip(&SPACINGS).enumerate() {
-                let top = o + Vec3::new(nx - 1.0, ny - 1.0, nz - 1.0) * s;
-                f.gi_min[k] = [o.x, o.y, o.z, s];
-                f.gi_max[k] = [top.x, top.y, top.z, 0.0];
-                f.gi_bias[k] = [s * GI_BIAS, s * GI_BIAS, s * GI_BIAS, 0.0];
-                f.gi_first[k] = [(k as f32 * nx + 0.5) / width, 0.5 / ny, 0.5 / nz, (k + CASCADES) as f32 * nx];
-                f.gi_extent[k] = [(nx - 1.0) / width, (ny - 1.0) / ny, (nz - 1.0) / nz, 0.0];
-            }
-            f.gi_count = [CASCADES as f32, 0.0, 0.0, 0.0];
-            p.views.clone()
-        });
-        self.dynamic_gi = gi;
-        views
     }
 
     /// What the light probes of all views have done, as of their last hand-over.
-    pub fn lighting_stats(&self) -> ProbeStats {
+    pub(super) fn stats(&self) -> ProbeStats {
         let mut all = ProbeStats::default();
-        for p in self.dynamic_gi.views.values() {
+        for p in self.views.values() {
             all.add(&locked(&p.shared.stats));
         }
         all
     }
 
-    /// The light probes of every view have all their light and have handed it over (tools and tests that want a finished
-    /// picture; a game just sees light settle within a moment). They may still be making it smoother.
-    pub fn lighting_settled(&self) -> bool {
-        let version = self.draws.version();
-        self.dynamic_gi.views.values().all(|p| {
+    /// The light probes of every view have all their light and have handed it over (tools and tests that want a
+    /// finished picture; a game just sees light settle within a moment); `version` is the draw list's. They may still
+    /// be making it smoother.
+    pub(super) fn settled(&self, version: u64) -> bool {
+        self.views.values().all(|p| {
             // Objects reach the thread some frames after they changed.
             p.objects_version == version
                 && p.shared.settled.load(Ordering::Acquire)
@@ -600,12 +513,115 @@ impl WgpuState {
     }
 
     /// The light probes of every view have nothing left to trace at all and have handed everything over.
-    pub fn lighting_refined(&self) -> bool {
-        let version = self.draws.version();
-        self.dynamic_gi.views.values().all(|p| {
+    pub(super) fn refined(&self, version: u64) -> bool {
+        self.views.values().all(|p| {
             p.objects_version == version
                 && p.shared.idle.load(Ordering::Acquire)
                 && !locked(&p.shared.grids).iter().any(|g| g.fresh)
         })
+    }
+}
+
+/// Starts the probes of a view of `scene` (its uid) at `camera` looking along `forward`, the draw list at `version`.
+fn start_probes<P: ProbeGpu>(
+    gpu: &mut P,
+    (scene, camera, forward, version): (u64, Vec3, Vec3, u64),
+    objects: Vec<RtObject>,
+    lights: Vec<RtLight>,
+    sky: Arc<SkyImage>,
+) -> Option<ViewProbes<P::Textures>> {
+    let [nx, ny, nz] = COUNTS.map(|n| n as u32);
+    // The grids side by side, then (in the first texture: the others have the room to stay alike) what
+    // `RealtimeGi::cell_walls` makes.
+    let width = nx * CASCADES as u32 * 2;
+    // Until the thread has something to say, the light of the sky everywhere and no walls.
+    let texels = [0, 1, 2].map(|ch| {
+        let mut bytes = Vec::with_capacity((width * ny * nz) as usize * 8);
+        for _ in 0..ny * nz {
+            for x in 0..width {
+                let texel = if x < width / 2 { sky.ambient[ch] } else { [2.0; 4] };
+                for v in texel {
+                    bytes.extend_from_slice(&f16_bits(v).to_le_bytes());
+                }
+            }
+        }
+        bytes
+    });
+    let textures = gpu.make("real-time light probes", [width, ny, nz], texels)?;
+    let shared = Arc::new(Shared {
+        inputs: Mutex::new(Inputs {
+            camera,
+            forward,
+            objects: Some(objects),
+            lights: Some(lights.clone()),
+            sky: None,
+            stop: false,
+        }),
+        wake: Condvar::new(),
+        grids: Mutex::default(),
+        settled: AtomicBool::new(false),
+        idle: AtomicBool::new(false),
+        stats: Mutex::default(),
+    });
+    let (worker, first_sky) = (shared.clone(), sky.clone());
+    let thread = std::thread::Builder::new().name("Light probes".into()).spawn(move || {
+        if let Err(e) = zengine_core::panics::catch(|| run_worker(&worker, camera, first_sky)) {
+            log_error!("Real-time light probes stopped: {e}");
+        }
+    });
+    if let Err(e) = thread {
+        log_error!("Real-time light probes: no thread: {e}");
+        return None;
+    }
+    Some(ViewProbes {
+        scene,
+        shared,
+        textures,
+        origins: [0, 1, 2].map(|k| {
+            // Nothing in the textures depends on the place yet.
+            let half = COUNTS.map(|n| (n / 2) as f32 * SPACINGS[k]);
+            camera - Vec3::new(half[0], half[1], half[2])
+        }),
+        spare: [Vec::new(), Vec::new(), Vec::new()],
+        spare_walls: Vec::new(),
+        next_grid: 0,
+        objects_version: version,
+        objects_age: 0,
+        lights,
+        sky,
+        camera,
+        forward,
+        last_used: 0,
+    })
+}
+
+impl WgpuState {
+    /// [`DynamicGi::update`] on wgpu: the views of the textures.
+    pub(super) fn update_dynamic_gi(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &Scene,
+        vp: &ViewParams<'_>,
+        lights: &[LightInfo],
+        f: &mut FrameCb,
+    ) -> Option<[View; 3]> {
+        let gpu = &mut WgpuProbes(&self.gpu);
+        let probes = self.dynamic_gi.update(gpu, &self.draws, self.auto_sky.as_ref(), db, scene, vp, lights, f);
+        probes.map(|t| t.views.clone())
+    }
+
+    /// What the light probes of all views have done, as of their last hand-over.
+    pub fn lighting_stats(&self) -> ProbeStats {
+        self.dynamic_gi.stats()
+    }
+
+    /// See [`DynamicGi::settled`].
+    pub fn lighting_settled(&self) -> bool {
+        self.dynamic_gi.settled(self.draws.version())
+    }
+
+    /// See [`DynamicGi::refined`].
+    pub fn lighting_refined(&self) -> bool {
+        self.dynamic_gi.refined(self.draws.version())
     }
 }
