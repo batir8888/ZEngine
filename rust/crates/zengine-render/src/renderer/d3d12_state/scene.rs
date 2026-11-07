@@ -10,7 +10,7 @@
 use super::*;
 use crate::cb::InstanceData;
 use crate::d3d12::Bind;
-use crate::renderer::draw_list::mesh_bounds;
+use crate::renderer::draw_list::{self, DrawGpu, Rec};
 use crate::renderer::environment::{self, AutoSky};
 use crate::renderer::frame::{self, Item};
 use crate::renderer::light_clusters::{self, LightGrid};
@@ -19,7 +19,7 @@ use zengine_gi::SkyImage;
 use zengine_scene::components::ReflectionProbe;
 
 /// A mesh on the GPU: 32-byte vertices (position, normal, UV) and 32-bit indices.
-pub(super) struct D3d12Mesh {
+pub(in crate::renderer) struct D3d12Mesh {
     id: u64,
     vb: d3d12::Buffer,
     ib: d3d12::Buffer,
@@ -49,6 +49,9 @@ pub(super) struct ScenePass {
     mesh: DxilProgram,
     /// Meshes writing the g-buffer too.
     mesh_g: DxilProgram,
+    /// Runs of one mesh drawn instanced, without and with the g-buffer.
+    mesh_inst: DxilProgram,
+    mesh_inst_g: DxilProgram,
     /// Shadow casters: depth only, and with clip() for cutout materials.
     shadow: DxilProgram,
     shadow_cutout: DxilProgram,
@@ -89,17 +92,65 @@ struct MaterialBinds {
     sampler: d3d12::Sampler,
 }
 
-/// One mesh renderer of the view, in the camera's frustum or only casting shadows into it.
-struct Draw {
-    go: ObjectId,
-    mesh: Arc<D3d12Mesh>,
+/// What the D3D12 backend keeps of a draw list record: the mesh's buffers (skinned meshes and entities are not
+/// ported).
+pub(in crate::renderer) struct D3d12Draws;
+
+impl DrawGpu for D3d12Draws {
+    type Mesh = Arc<D3d12Mesh>;
+    type Skin = ();
+    type Instances = Arc<d3d12::Buffer>;
+    type Cull = ();
+    fn deformable(_: &Arc<D3d12Mesh>) -> bool {
+        false
+    }
+}
+
+pub(in crate::renderer) type DrawList = draw_list::List<D3d12Draws>;
+
+/// One mesh renderer of the view, in the camera's frustum or only casting shadows into it: its record, the record's
+/// slot in the draw list and its material.
+struct Draw<'a> {
+    r: &'a Rec<D3d12Draws>,
+    slot: u32,
     mat: Arc<Material>,
-    world: Mat4,
-    normal: Mat4,
-    bounds: Aabb,
-    tint: Color,
-    cast: bool,
-    receive: bool,
+}
+
+/// A shadow caster among the view's draws, sorted once per frame for every shadow pass: plain casters by mesh and
+/// sidedness, cutout ones by material and alpha (`group`), then mesh. Kept small: they are sorted every frame.
+struct Caster {
+    draw: u32,
+    slot: u32,
+    mesh: u64,
+    two_sided: bool,
+    group: (usize, u32),
+}
+
+/// The view's shadow casters (see [`Caster`]).
+struct Casters {
+    plain: Vec<Caster>,
+    cut: Vec<Caster>,
+}
+
+impl Casters {
+    fn new(draws: &[Draw], cutouts: &FastMap<usize, (MaterialCb, Option<View>, d3d12::Sampler)>) -> Casters {
+        let (mut plain, mut cut) = (Vec::new(), Vec::new());
+        for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.r.cast_shadows) {
+            let mat = Arc::as_ptr(&d.mat) as usize;
+            let cutout = d.mat.blend_mode == 1 && cutouts.contains_key(&mat);
+            let c = Caster {
+                draw: i as u32,
+                slot: d.slot,
+                mesh: d.r.gpu.id,
+                two_sided: d.mat.double_sided,
+                group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
+            };
+            if cutout { cut.push(c) } else { plain.push(c) }
+        }
+        plain.sort_by_key(|c| (c.mesh, c.two_sided));
+        cut.sort_by_key(|c| (c.group, c.mesh));
+        Casters { plain, cut }
+    }
 }
 
 /// What a shadow pass draws with: programs, cutout materials, the time of the view.
@@ -122,6 +173,8 @@ impl ScenePass {
         Ok(ScenePass {
             mesh: builtin_program("VSMesh", Some("PSMesh"))?,
             mesh_g: DxilProgram { outputs: 2, ..builtin_program("VSMesh", Some("PSMeshG"))? },
+            mesh_inst: builtin_program("VSMeshInst", Some("PSMesh"))?,
+            mesh_inst_g: DxilProgram { outputs: 2, ..builtin_program("VSMeshInst", Some("PSMeshG"))? },
             shadow: builtin_program("VSMeshInst", None)?,
             shadow_cutout: builtin_program("VSMeshInst", Some("PSShadowCutout"))?,
             sky: builtin_program("VSSky", Some("PSSky"))?,
@@ -213,7 +266,20 @@ impl D3d12State {
             light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(light_clusters::BUFFER_LIGHTS));
         self.stats.lights = lights.len() as i32;
         let lod = crate::sprites::compute_lods(db, scene, vp);
-        let D3d12State { device, pipelines, textures, scene: pass, post, meshes, stats, .. } = self;
+        let D3d12State {
+            device,
+            pipelines,
+            textures,
+            scene: pass,
+            post,
+            meshes,
+            stats,
+            draws: draw_list,
+            other_draws,
+            gathers,
+            visible,
+            ..
+        } = self;
         let pass = pass.as_mut().expect("made");
         if vp.history != 0 {
             match pass.history.get(&vp.history) {
@@ -222,77 +288,71 @@ impl D3d12State {
             }
         }
 
-        // ---- the view's mesh renderers, in the order of the wgpu draw list; those outside the frustum cast shadows
+        // ---- the view's mesh renderers, from the scene's draw list (kept across frames, as on wgpu, and in its
+        // order); those outside the frustum cast shadows
         let items_start = std::time::Instant::now();
         let mut list = device.command_list()?;
         let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
-        scene.update_world_matrices();
-        let mut objects: Vec<(u64, ObjectId)> = scene
-            .first_of_each::<MeshRenderer>()
-            .into_iter()
-            .filter_map(|(go, _)| scene.get(go).map(|g| (g.creation_index(), go)))
-            .collect();
-        objects.sort_unstable();
-        objects.dedup();
+        draw_list::select_list(draw_list, other_draws, gathers, scene.uid());
+        let mut upload_failed = None;
+        let mut gpu_mesh = |m: &Arc<Mesh>| {
+            if let Some(g) = meshes.get(m) {
+                return Some(g);
+            }
+            match upload_mesh(device, &mut list, m) {
+                Ok(g) => g.map(|g| {
+                    let g = Arc::new(g);
+                    meshes.insert(m, g.clone());
+                    g
+                }),
+                Err(e) => {
+                    upload_failed = Some(e);
+                    None
+                }
+            }
+        };
+        draw_list.update(db, scene, &mut gpu_mesh);
+        if let Some(e) = upload_failed {
+            draw_list.invalidate(); // its records without a mesh are made again
+            return Err(e);
+        }
+        frustum.cull(draw_list.bounds(), visible);
         let hidden = vp.hidden.filter(|h| !h.is_empty());
         let (mut draws, mut opaque, mut transparent) = (Vec::new(), Vec::new(), Vec::new());
         let mut scene_bounds = Aabb::default();
         let mut custom = false;
-        for (_, go) in objects {
-            let Some(src) = frame::draw_source(db, scene, go) else { continue };
-            if !matches!(src.kind, DrawKind::Mesh)
-                || ((vp.culling_mask >> (src.layer & 31)) & 1) == 0
-                || hidden.is_some_and(|h| h.contains(&go))
+        for &slot in draw_list.order() {
+            let r = &draw_list[slot as usize];
+            if r.kind != DrawKind::Mesh
+                || ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
+                || hidden.is_some_and(|h| h.contains(&r.go))
                 || (vp.static_flags != 0
-                    && scene.get(go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
-                || lod.hidden.contains(&go)
+                    && scene.get(r.go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
+                || (!lod.hidden.is_empty() && lod.hidden.contains(&r.go))
             {
                 continue;
             }
-            let world = scene.world_at_slot(src.slot);
-            let bounds = mesh_bounds(&src.mesh, &world);
-            if bounds.is_valid() {
-                scene_bounds.encapsulate(&bounds);
+            if r.bounds.is_valid() {
+                scene_bounds.encapsulate(&r.bounds);
             }
-            let mat = src.mat.unwrap_or_else(|| default_mat.clone());
+            let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
             if Material::is_custom_shader(&mat.shader) {
                 custom = true;
                 continue;
             }
-            let visible = !bounds.is_valid() || frustum.intersects_aabb(&bounds);
-            if !visible {
+            let seen = visible[slot as usize];
+            if !seen {
                 stats.culled += 1;
-                if !src.cast {
+                if !r.cast_shadows {
                     continue;
                 }
             }
-            let mesh = match meshes.get(&src.mesh) {
-                Some(m) => m,
-                None => match upload_mesh(device, &mut list, &src.mesh)? {
-                    Some(m) => {
-                        let m = Arc::new(m);
-                        meshes.insert(&src.mesh, m.clone());
-                        m
-                    }
-                    None => continue,
-                },
-            };
-            if visible {
-                let dist = (world.translation() - vp.camera_pos).length();
-                let item = Item { rec: draws.len(), mesh: mesh.id, mat: mat.clone(), dist, shader: None };
+            if seen {
+                let dist = (r.world.translation() - vp.camera_pos).length();
+                let item = Item { rec: draws.len(), mesh: r.gpu.id, mat: mat.clone(), dist, shader: None };
                 if item.mat.blend_mode == 2 { transparent.push(item) } else { opaque.push(item) }
             }
-            draws.push(Draw {
-                go,
-                mesh,
-                mat,
-                world,
-                normal: scene.normal_at_slot(src.slot),
-                bounds,
-                tint: src.tint,
-                cast: src.cast,
-                receive: src.receive,
-            });
+            draws.push(Draw { r, slot, mat });
         }
         frame::sort_items(&mut opaque, &mut transparent);
         cpu_track("CPU.Items", items_start);
@@ -416,7 +476,7 @@ impl D3d12State {
         // Cutout casters drop the pixels their albedo's alpha drops.
         let mut cutouts = FastMap::default();
         if !cascades.is_empty() || slice_count > 0 {
-            for d in draws.iter().filter(|d| d.cast && d.mat.blend_mode == 1) {
+            for d in draws.iter().filter(|d| d.r.cast_shadows && d.mat.blend_mode == 1) {
                 let key = Arc::as_ptr(&d.mat) as usize;
                 if cutouts.contains_key(&key) {
                     continue;
@@ -445,15 +505,17 @@ impl D3d12State {
             cutouts: &cutouts,
             time: vp.time,
         };
-        for (c, m) in cascades.iter().enumerate() {
-            let target = &pass.cascades.as_ref().expect("made").layers[c];
-            shadow_pass(&mut list, device, pipelines, &shadows, &draws, m, target, None)?;
-            stats.shadow_passes += 1;
-        }
-        for (s, (m, light)) in local_vp.iter().enumerate() {
-            let Some(l) = light.map(|i| &lights[i]) else { continue };
-            let target = &pass.local.as_ref().expect("made").layers[s];
-            shadow_pass(&mut list, device, pipelines, &shadows, &draws, m, target, Some((l.pos, l.range)))?;
+        let casters = (!cascades.is_empty() || slice_count > 0).then(|| Casters::new(&draws, &cutouts));
+        let views =
+            cascades.iter().enumerate().map(|(c, m)| (m, &pass.cascades.as_ref().expect("made").layers[c], None));
+        let local_views = local_vp.iter().enumerate().filter_map(|(s, (m, light))| {
+            let l = &lights[(*light)?];
+            Some((m, &pass.local.as_ref().expect("made").layers[s], Some((l.pos, l.range))))
+        });
+        for (m, target, reach) in views.chain(local_views) {
+            let casters = casters.as_ref().expect("made");
+            let seen = ShadowView { view_proj: m, target, reach };
+            shadow_pass(&mut list, device, pipelines, &shadows, &draws, casters, draw_list.bounds(), visible, &seen)?;
             stats.shadow_passes += 1;
         }
         cpu_track("CPU.Shadows", shadows_start);
@@ -523,24 +585,45 @@ impl D3d12State {
             list.set_samplers(&[pass.linear])?;
             list.draw(3, 1);
         }
-        let mesh = if gbuffer.is_some() { &pass.mesh_g } else { &pass.mesh };
+        let (single, inst) =
+            if gbuffer.is_some() { (&pass.mesh_g, &pass.mesh_inst_g) } else { (&pass.mesh, &pass.mesh_inst) };
         let opaque_start = std::time::Instant::now();
+        // Instanced runs, as on wgpu: consecutive opaque items with the same mesh, material, tint and shadow
+        // receiving, none fading between LOD levels. Transparent ones one at a time, back to front.
+        let same = |a: &Item, b: &Item| {
+            let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
+            ra.gpu.id == rb.gpu.id
+                && Arc::ptr_eq(&a.mat, &b.mat)
+                && ra.receive_shadows == rb.receive_shadows
+                && ra.tint == rb.tint
+                && !lod.fade.contains_key(&ra.go)
+                && !lod.fade.contains_key(&rb.go)
+        };
+        let runs = opaque.chunk_by(same).map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true)));
+        let mut instances: Vec<InstanceData> = Vec::new();
         // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
         let (mut bound_mat, mut bound_mesh) = (None, None);
-        for (it, transparent_pass) in opaque.iter().map(|i| (i, false)).chain(transparent.iter().map(|i| (i, true))) {
+        for (run, transparent_pass) in runs {
+            let (it, instanced) = (&run[0], run.len() > 1);
             let d = &draws[it.rec];
             let mat_key = Arc::as_ptr(&it.mat) as usize;
-            if bound_mat != Some((mat_key, transparent_pass)) {
-                bound_mat = Some((mat_key, transparent_pass));
-                let mb = &materials[&mat_key];
-                let mut key = PipelineKey::with_id(mesh.id, VertexKind::Mesh, Some(main_format), Some(DEPTH_FORMAT));
+            // Between single and instanced draws of one material only the pipeline changes.
+            let rebind = bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
+            if bound_mat != Some((mat_key, transparent_pass, instanced)) {
+                bound_mat = Some((mat_key, transparent_pass, instanced));
+                let (program, vertex) =
+                    if instanced { (inst, VertexKind::MeshInstanced) } else { (single, VertexKind::Mesh) };
+                let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
                 key.gbuffer = g_format;
                 key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
                 if transparent_pass {
                     key.blend = Blend::Alpha;
                     key.depth_mode = DepthMode::Test; // depth test, no depth write
                 }
-                list.set_pipeline(pipelines.get(device, mesh, &key)?);
+                list.set_pipeline(pipelines.get(device, program, &key)?);
+            }
+            if rebind {
+                let mb = &materials[&mat_key];
                 list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
                 let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
                 list.set_samplers(&[mb.sampler, compare, clamped, clamped, clamped, point])?;
@@ -565,18 +648,29 @@ impl D3d12State {
                 }
                 list.set_resources(&binds)?;
             }
-            let (fade, invert) = lod.fade.get(&d.go).copied().unwrap_or((1.0, false));
-            let o = frame::object_cb(false, &d.world, &d.normal, d.tint, (fade, invert), d.receive, None);
+            let (r, mesh) = (d.r, &d.r.gpu);
+            let (fade, invert) =
+                if instanced { (1.0, false) } else { lod.fade.get(&r.go).copied().unwrap_or((1.0, false)) };
+            let o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, None);
             list.set_constants(1, bytemuck::bytes_of(&o))?;
-            if bound_mesh != Some(d.mesh.id) {
-                bound_mesh = Some(d.mesh.id);
-                list.set_vertex_buffer(0, &d.mesh.vb, 0);
-                list.set_index_buffer(&d.mesh.ib, 0, true);
+            if bound_mesh != Some(mesh.id) {
+                bound_mesh = Some(mesh.id);
+                list.set_vertex_buffer(0, &mesh.vb, 0);
+                list.set_index_buffer(&mesh.ib, 0, true);
             }
-            list.draw_indexed(d.mesh.indices, 1, 0, 0, 0);
+            if instanced {
+                instances.clear();
+                instances.extend(run.iter().map(|it| {
+                    let r = draws[it.rec].r;
+                    InstanceData::new(&r.world, Some(&r.normal))
+                }));
+                list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+            }
+            let n = run.len() as i32;
+            list.draw_indexed(mesh.indices, n as u32, 0, 0, 0);
             stats.draw_calls += 1;
-            stats.objects += 1;
-            stats.triangles += (d.mesh.indices / 3) as i32;
+            stats.objects += n;
+            stats.triangles += (mesh.indices / 3) as i32 * n;
         }
         cpu_track("CPU.Opaque", opaque_start);
         if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
@@ -603,8 +697,15 @@ impl D3d12State {
     }
 }
 
-/// The depth of the shadow casters among `draws` seen through `view_proj` into `target`, as on wgpu: one instanced
-/// draw per mesh, cutout casters per material and alpha; with `reach`, only casters within that sphere.
+/// A shadow map's view: what it sees and where it draws; with `reach`, only casters within that sphere.
+struct ShadowView<'a> {
+    view_proj: &'a Mat4,
+    target: &'a d3d12::View,
+    reach: Option<(Vec3, f32)>,
+}
+
+/// The depth of the `casters` among `draws` that `view` sees, as on wgpu: one instanced draw per mesh, cutout casters
+/// per material and alpha. The frustum culls the draw list's `bounds` four at a time into `visible`.
 #[allow(clippy::too_many_arguments)]
 fn shadow_pass(
     list: &mut d3d12::CommandList,
@@ -612,24 +713,26 @@ fn shadow_pass(
     pipelines: &mut d3d12::PipelineCache,
     cx: &ShadowContext<'_>,
     draws: &[Draw],
-    view_proj: &Mat4,
-    target: &d3d12::View,
-    reach: Option<(Vec3, f32)>,
+    casters: &Casters,
+    bounds: &AabbSoa,
+    visible: &mut Vec<bool>,
+    view: &ShadowView<'_>,
 ) -> Result<(), String> {
-    list.clear_depth(target, 1.0, 0);
-    list.set_targets(&[], Some(target));
+    list.clear_depth(view.target, 1.0, 0);
+    list.set_targets(&[], Some(view.target));
     let mut frame = FrameCb::zeroed();
-    frame.view_proj = cb::mat(view_proj);
+    frame.view_proj = cb::mat(view.view_proj);
     frame.time_params = time_params(cx.time);
     list.set_constants(0, bytemuck::bytes_of(&frame))?;
-    let frustum = Frustum::from_view_proj(view_proj);
-    let casts = |d: &Draw| {
-        d.cast
-            && (!d.bounds.is_valid()
-                || (frustum.intersects_aabb(&d.bounds)
-                    && reach.is_none_or(|(c, r)| (clamp_point(c, &d.bounds) - c).length() <= r)))
+    Frustum::from_view_proj(view.view_proj).cull(bounds, visible);
+    let visible = &*visible;
+    let casts = |c: &&Caster| {
+        visible[c.slot as usize]
+            && view.reach.is_none_or(|(p, r)| {
+                let b = &draws[c.draw as usize].r.bounds;
+                !b.is_valid() || (clamp_point(p, b) - p).length() <= r
+            })
     };
-    let cutout = |d: &Draw| d.mat.blend_mode == 1 && cx.cutouts.contains_key(&(Arc::as_ptr(&d.mat) as usize));
     let key_of = |program: &DxilProgram, two_sided: bool| {
         let mut key = PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
         key.depth_bias = SHADOW_BIAS;
@@ -641,34 +744,29 @@ fn shadow_pass(
         key
     };
     // Runs of one mesh (and sidedness) drawn instanced.
-    let mut draw_runs = |list: &mut d3d12::CommandList, program: &DxilProgram, run: &[&Draw]| -> Result<(), String> {
-        let mut i = 0;
-        while i < run.len() {
-            let (mesh, two_sided) = (&run[i].mesh, run[i].mat.double_sided);
-            let n = run[i..].iter().take_while(|d| d.mesh.id == mesh.id && d.mat.double_sided == two_sided).count();
-            let instances: Vec<InstanceData> =
-                run[i..i + n].iter().map(|d| InstanceData::new(&d.world, None)).collect();
+    let mut instances: Vec<InstanceData> = Vec::new();
+    let mut draw_runs = |list: &mut d3d12::CommandList, program: &DxilProgram, run: &[&Caster]| {
+        for same in run.chunk_by(|a, b| (a.mesh, a.two_sided) == (b.mesh, b.two_sided)) {
+            let (mesh, two_sided) = (&draws[same[0].draw as usize].r.gpu, same[0].two_sided);
+            instances.clear();
+            instances.extend(same.iter().map(|c| InstanceData::new(&draws[c.draw as usize].r.world, None)));
             list.set_pipeline(pipelines.get(device, program, &key_of(program, two_sided))?);
             list.set_vertex_buffer(0, &mesh.vb, 0);
             list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
             list.set_index_buffer(&mesh.ib, 0, true);
-            list.draw_indexed(mesh.indices, n as u32, 0, 0, 0);
-            i += n;
+            list.draw_indexed(mesh.indices, same.len() as u32, 0, 0, 0);
         }
-        Ok(())
+        Ok::<(), String>(())
     };
-    let mut plain: Vec<&Draw> = draws.iter().filter(|d| casts(d) && !cutout(d)).collect();
-    plain.sort_by_key(|d| (d.mesh.id, d.mat.double_sided));
+    let plain: Vec<&Caster> = casters.plain.iter().filter(casts).collect();
     draw_runs(list, cx.shadow, &plain)?;
     // Cutout casters per material and alpha of the tint (what the pixels are dropped by), by mesh within.
-    let mut cut: Vec<&Draw> = draws.iter().filter(|d| casts(d) && cutout(d)).collect();
-    let group_of = |d: &Draw| (Arc::as_ptr(&d.mat) as usize, d.tint.a.to_bits());
-    cut.sort_by_key(|d| (group_of(d), d.mesh.id));
-    for group in cut.chunk_by(|a, b| group_of(a) == group_of(b)) {
-        let (cb, albedo, sampler) = &cx.cutouts[&group_of(group[0]).0];
+    let cut: Vec<&Caster> = casters.cut.iter().filter(casts).collect();
+    for group in cut.chunk_by(|a, b| a.group == b.group) {
+        let (cb, albedo, sampler) = &cx.cutouts[&group[0].group.0];
         let mut o = ObjectCb::zeroed();
         o.world = cb::mat(&Mat4::IDENTITY);
-        o.tint = cb::color(group[0].tint);
+        o.tint = cb::color(draws[group[0].draw as usize].r.tint);
         list.set_constants(1, bytemuck::bytes_of(&o))?;
         list.set_constants(2, bytemuck::bytes_of(cb))?;
         let albedo = albedo.as_ref().and_then(View::as_d3d12).map_or(cx.white, |v| v.as_ref());

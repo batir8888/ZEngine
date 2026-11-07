@@ -50,7 +50,7 @@ mod probes;
 mod streaming;
 mod vt;
 pub use backend::{OWN_BACKEND_VAR, Renderer};
-use draw_list::{DrawKind, DrawList, InstanceRange};
+use draw_list::{DrawKind, DrawList, DrawRec};
 use frame::Item;
 use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
 use streaming::{StreamHint, Streaming};
@@ -656,37 +656,6 @@ fn replay_step(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared], late: bool) 
         }
         last = Some(d);
     }
-}
-
-/// Renderable object of a scene, kept across frames ([`DrawList`]) and shared by the shadow passes and the main pass.
-struct DrawRec {
-    go: ObjectId,
-    kind: DrawKind,
-    /// The object's layer (culling masks) and transform slot.
-    layer: i32,
-    slot: u32,
-    /// The object's name while the frame is captured (frame debugger events), else empty.
-    name: String,
-    mesh: Arc<Mesh>,
-    gpu: Arc<GpuMesh>,
-    /// None: default material.
-    mat: Option<Arc<Material>>,
-    /// World space (invalid: unknown, never culled).
-    bounds: Aabb,
-    tint: Color,
-    cast_shadows: bool,
-    receive_shadows: bool,
-    world: Mat4,
-    normal: Mat4,
-    /// MeshRenderer per-renderer shader properties and keywords (custom shaders).
-    block: Option<Json>,
-    keywords: Vec<String>,
-    /// Skinned: the bone objects (0: missing reference), from the renderer's `bones`.
-    bones: Vec<ObjectId>,
-    /// Skinned: this frame's bone palette (bind pose * bone world), shared by every pass.
-    skin: Option<UniformRef>,
-    /// A chunk of an instance batch: its instances, drawn with their matrices instead of `world`.
-    instances: Option<InstanceRange>,
 }
 
 /// A slice of the local shadow map: the light drawn into it and what it was drawn from (0: nothing to reuse).

@@ -14,6 +14,70 @@ use zengine_scene::{GameObject, StructureChange, SubtreeChange, Transform};
 use super::frame::{self, DrawSource};
 use super::*;
 
+/// What a backend keeps of a record on the GPU: the list's records and change tracking are shared.
+pub(super) trait DrawGpu {
+    /// The mesh's buffers.
+    type Mesh: Clone;
+    /// A skinned record's bone palette of this frame.
+    type Skin: Clone;
+    /// A chunked instance batch's instance data.
+    type Instances: Clone;
+    /// Culling on the GPU of a big batch.
+    type Cull;
+    /// Can the mesh be skinned (it has skin data on the GPU)?
+    fn deformable(mesh: &Self::Mesh) -> bool;
+}
+
+/// The wgpu backend's.
+pub(super) struct WgpuDraws;
+
+impl DrawGpu for WgpuDraws {
+    type Mesh = Arc<GpuMesh>;
+    type Skin = UniformRef;
+    type Instances = wgpu::Buffer;
+    type Cull = instance_cull::CullBatch;
+    fn deformable(mesh: &Arc<GpuMesh>) -> bool {
+        mesh.skin_vb.is_some()
+    }
+}
+
+pub(super) type DrawList = List<WgpuDraws>;
+pub(super) type DrawRec = Rec<WgpuDraws>;
+
+/// Renderable object of a scene, kept across frames ([`List`]) and shared by the shadow passes and the main pass.
+pub(super) struct Rec<G: DrawGpu> {
+    pub(super) go: ObjectId,
+    pub(super) kind: DrawKind,
+    /// The object's layer (culling masks) and transform slot.
+    pub(super) layer: i32,
+    pub(super) slot: u32,
+    /// The object's name while the frame is captured (frame debugger events), else empty.
+    pub(super) name: String,
+    pub(super) mesh: Arc<Mesh>,
+    pub(super) gpu: G::Mesh,
+    /// None: default material.
+    pub(super) mat: Option<Arc<Material>>,
+    /// World space (invalid: unknown, never culled).
+    pub(super) bounds: Aabb,
+    pub(super) tint: Color,
+    pub(super) cast_shadows: bool,
+    pub(super) receive_shadows: bool,
+    pub(super) world: Mat4,
+    pub(super) normal: Mat4,
+    /// MeshRenderer per-renderer shader properties and keywords (custom shaders).
+    pub(super) block: Option<Json>,
+    pub(super) keywords: Vec<String>,
+    /// Skinned: the bone objects (0: missing reference), from the renderer's `bones`.
+    pub(super) bones: Vec<ObjectId>,
+    /// Skinned: this frame's bone palette (bind pose * bone world), shared by every pass.
+    pub(super) skin: Option<G::Skin>,
+    /// A chunk of an instance batch: its instances, drawn with their matrices instead of `world`.
+    pub(super) instances: Option<InstanceRange<G::Instances>>,
+}
+
+/// The mesh of a record on the GPU (None: it does not draw).
+pub(super) type GpuMeshOf<'a, G> = dyn FnMut(&Arc<Mesh>) -> Option<<G as DrawGpu>::Mesh> + 'a;
+
 /// What a [`DrawRec`] draws: a static mesh is fully cached, skinned and terrain draws are updated every frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DrawKind {
@@ -26,8 +90,7 @@ pub(super) enum DrawKind {
 
 /// Mesh, skinned mesh and terrain renderers of one scene. Records stay in their slot while their object lives
 /// (freed slots are reused); `order` lists the live slots in object creation order ([`Scene::objects`]).
-#[derive(Default)]
-pub(super) struct DrawList {
+pub(super) struct List<G: DrawGpu> {
     /// [`Scene::uid`] (0: none).
     scene: u64,
     valid: bool,
@@ -36,7 +99,7 @@ pub(super) struct DrawList {
     stamp: u64,
     /// Grows when a record appears, goes, moves or changes.
     version: u64,
-    recs: Vec<Option<DrawRec>>,
+    recs: Vec<Option<Rec<G>>>,
     /// Creation order of each slot's object (kept out of the records: the passes stream those).
     seqs: Vec<u64>,
     /// World bounds of `recs` as structure-of-arrays (culled four at a time; free slots hold stale boxes).
@@ -55,11 +118,36 @@ pub(super) struct DrawList {
     tail_version: u64,
     /// GPU instance data of the chunked batches, by batch (kept across versions, grown when too small); scratch:
     /// a chunk's instance data on its way there, the chunks' bounds.
-    instance_buffers: Vec<wgpu::Buffer>,
+    instance_buffers: Vec<G::Instances>,
     /// Culling on the GPU of the big ones, by batch ([`super::instance_cull`]).
-    pub(super) culls: Vec<Option<instance_cull::CullBatch>>,
+    pub(super) culls: Vec<Option<G::Cull>>,
     instance_scratch: Vec<InstanceData>,
     chunk_bounds: Vec<Aabb>,
+}
+
+impl<G: DrawGpu> Default for List<G> {
+    fn default() -> Self {
+        List {
+            scene: 0,
+            valid: false,
+            assets: 0,
+            stamp: 0,
+            version: 0,
+            recs: Vec::new(),
+            seqs: Vec::new(),
+            bounds: AabbSoa::default(),
+            free: Vec::new(),
+            order: Vec::new(),
+            index: FastMap::default(),
+            last_used: 0,
+            tail: 0,
+            tail_version: 0,
+            instance_buffers: Vec::new(),
+            culls: Vec::new(),
+            instance_scratch: Vec::new(),
+            chunk_bounds: Vec::new(),
+        }
+    }
 }
 
 /// Instances of a batch per chunk record: culled together, drawn from the batch's instance buffer.
@@ -67,8 +155,8 @@ const CHUNK_INSTANCES: usize = 256;
 
 /// The instances a chunk record draws: `count` from `first` of its batch's buffer.
 #[derive(Clone, Debug)]
-pub(super) struct InstanceRange {
-    pub buffer: wgpu::Buffer,
+pub(super) struct InstanceRange<B> {
+    pub buffer: B,
     /// Chunked batch (instance buffer) index: chunks of one batch draw together.
     pub batch: u32,
     pub first: u32,
@@ -77,7 +165,7 @@ pub(super) struct InstanceRange {
     pub total: u32,
 }
 
-impl DrawList {
+impl<G: DrawGpu> List<G> {
     /// Version of the scene's instance batches the tail records were made for.
     pub(super) fn tail_version(&self) -> u64 {
         self.tail_version
@@ -90,13 +178,21 @@ impl DrawList {
         self.version
     }
     /// The records (renderers and instance batches) with their slots.
-    pub(super) fn live_records(&self) -> impl Iterator<Item = (usize, &DrawRec)> {
+    pub(super) fn live_records(&self) -> impl Iterator<Item = (usize, &Rec<G>)> {
         self.recs.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
     }
     pub(super) fn len(&self) -> usize {
         self.recs.len()
     }
-    fn rec_mut(&mut self, i: usize) -> &mut DrawRec {
+    /// The renderers' slots in the creation order of their objects (not the instance batches').
+    pub(super) fn order(&self) -> &[u32] {
+        &self.order
+    }
+    /// Makes the list again on its next update (after a record could not be made for a passing reason).
+    pub(super) fn invalidate(&mut self) {
+        self.valid = false;
+    }
+    fn rec_mut(&mut self, i: usize) -> &mut Rec<G> {
         self.recs[i].as_mut().expect("live record")
     }
     fn set_bounds(&mut self, i: usize, b: Aabb) {
@@ -140,7 +236,7 @@ impl DrawList {
         self.index.clear();
     }
     /// Stores a record in a free slot (or a new one); listing it in `order` is the caller's.
-    fn alloc(&mut self, r: DrawRec, seq: u64) -> usize {
+    fn alloc(&mut self, r: Rec<G>, seq: u64) -> usize {
         let (go, b) = (r.go, r.bounds);
         let i = match self.free.pop() {
             Some(i) => {
@@ -188,9 +284,9 @@ impl DrawList {
     }
 }
 
-impl Index<usize> for DrawList {
-    type Output = DrawRec;
-    fn index(&self, i: usize) -> &DrawRec {
+impl<G: DrawGpu> Index<usize> for List<G> {
+    type Output = Rec<G>;
+    fn index(&self, i: usize) -> &Rec<G> {
         self.recs[i].as_ref().expect("live record")
     }
 }
@@ -252,11 +348,235 @@ fn changed_objects<T: 'static>(scene: &Scene, since: u64, subtrees: bool, out: &
     true
 }
 
+/// Following the scene's change logs (see the module's documentation).
+impl<G: DrawGpu> List<G> {
+    /// Brings the list up to date with the scene.
+    pub(super) fn update(&mut self, db: &mut AssetDatabase, scene: &mut Scene, gpu_mesh: &mut GpuMeshOf<G>) {
+        scene.track_changes::<MeshRenderer>();
+        scene.track_changes::<SkinnedMeshRenderer>();
+        scene.track_changes::<Terrain>();
+        scene.track_changes::<StructureChange>();
+        scene.track_changes::<SubtreeChange>();
+        scene.track_changes::<GameObject>();
+        scene.track_changes::<Transform>();
+        let since = self.stamp;
+        let mut rebuild = !self.valid || self.assets != db.resolve_epoch();
+
+        // Objects whose record may appear, change or go away.
+        let mut touched = Vec::new();
+        if !rebuild {
+            rebuild = !edited_owners::<MeshRenderer>(scene, since, &mut touched)
+                || !edited_owners::<SkinnedMeshRenderer>(scene, since, &mut touched)
+                || !edited_owners::<Terrain>(scene, since, &mut touched)
+                || !changed_objects::<StructureChange>(scene, since, false, &mut touched)
+                || !changed_objects::<SubtreeChange>(scene, since, true, &mut touched);
+        }
+        if !rebuild {
+            self.apply_changes(db, scene, touched, gpu_mesh);
+            // Mostly free slots (many objects gone): pack the list again.
+            rebuild = self.free.len() > self.order.len().max(1024);
+        }
+
+        if rebuild {
+            self.rebuild(db, scene, gpu_mesh);
+        } else {
+            // Edited objects (layer) and moved objects.
+            let list = &mut *self;
+            match scene.changes_since::<GameObject>(since) {
+                Some(changes) => {
+                    for &(_, go) in changes {
+                        if let Some(&i) = list.index.get(&go) {
+                            list.rec_mut(i).layer = scene.get(go).map_or(0, |g| g.layer);
+                        }
+                    }
+                }
+                None => {
+                    for k in 0..list.order.len() {
+                        let r = list.rec_mut(list.order[k] as usize);
+                        r.layer = scene.get(r.go).map_or(0, |g| g.layer);
+                    }
+                }
+            }
+            let place = |list: &mut Self, i: usize| {
+                let r = list.rec_mut(i);
+                if r.kind == DrawKind::Mesh {
+                    r.world = scene.world_at_slot(r.slot);
+                    r.normal = scene.normal_at_slot(r.slot);
+                    let b = mesh_bounds(&r.mesh, &r.world);
+                    list.set_bounds(i, b);
+                    list.version += 1;
+                }
+            };
+            match scene.changes_since::<Transform>(since) {
+                Some(changes) => {
+                    for &(_, go) in changes {
+                        if let Some(&i) = list.index.get(&go) {
+                            place(list, i);
+                        }
+                    }
+                }
+                None => {
+                    scene.update_world_matrices();
+                    for k in 0..list.order.len() {
+                        place(list, list.order[k] as usize);
+                    }
+                }
+            }
+        }
+
+        let list = self;
+        list.valid = true;
+        list.assets = db.resolve_epoch();
+        // Changes made while gathering (terrain meshes) are the list's own.
+        list.stamp = scene.change_stamp();
+    }
+
+    /// Makes the records of `touched` objects again: added for objects that now draw, dropped for those that no
+    /// longer do (destroyed, deactivated, renderer removed or disabled).
+    fn apply_changes(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        mut touched: Vec<ObjectId>,
+        gpu_mesh: &mut GpuMeshOf<G>,
+    ) {
+        if touched.is_empty() {
+            return;
+        }
+        self.version += 1;
+        touched.sort_unstable();
+        touched.dedup();
+        let (mut freed, mut added) = (Vec::new(), Vec::new());
+        for go in touched {
+            let rec = Self::draw_rec(db, scene, go, gpu_mesh);
+            let list = &mut *self;
+            match (list.index.get(&go).copied(), rec) {
+                (Some(i), Some(r)) => {
+                    let b = r.bounds;
+                    list.recs[i] = Some(r);
+                    list.bounds.set(i, &b);
+                }
+                (Some(i), None) => {
+                    list.recs[i] = None;
+                    list.index.remove(&go);
+                    freed.push(i);
+                }
+                (None, Some(r)) => {
+                    let seq = scene.get(go).map_or(0, |g| g.creation_index());
+                    added.push(list.alloc(r, seq) as u32);
+                }
+                (None, None) => {}
+            }
+        }
+        let list = self;
+        if !freed.is_empty() {
+            let recs = &list.recs;
+            list.order.retain(|&i| recs[i as usize].is_some());
+            list.free.extend(freed); // reusable from the next change on, once out of `order`
+        }
+        list.insert_ordered(added);
+    }
+
+    fn rebuild(&mut self, db: &mut AssetDatabase, scene: &mut Scene, gpu_mesh: &mut GpuMeshOf<G>) {
+        self.version += 1;
+        let mut objects: Vec<(u64, ObjectId)> = Vec::new();
+        let mut add = |pairs: Vec<(ObjectId, ObjectId)>| {
+            for (go, _) in pairs {
+                if let Some(g) = scene.get(go) {
+                    objects.push((g.creation_index(), go));
+                }
+            }
+        };
+        add(scene.first_of_each::<MeshRenderer>());
+        add(scene.first_of_each::<SkinnedMeshRenderer>());
+        add(scene.first_of_each::<Terrain>());
+        objects.sort_unstable();
+        objects.dedup();
+        // One pass over the transform arrays; the per-object reads below then find clean matrices.
+        scene.update_world_matrices();
+        self.clear();
+        for (seq, go) in objects {
+            if let Some(r) = Self::draw_rec(db, scene, go, gpu_mesh) {
+                let i = self.alloc(r, seq);
+                self.order.push(i as u32);
+            }
+        }
+    }
+
+    /// The record of `go`'s renderer (the first enabled of MeshRenderer, SkinnedMeshRenderer, Terrain), if it
+    /// draws. Skinned records get their palette and bounds per frame ((`pose_skinned` of the backends)).
+    fn draw_rec(
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        go: ObjectId,
+        gpu_mesh: &mut GpuMeshOf<G>,
+    ) -> Option<Rec<G>> {
+        let DrawSource { kind, layer, slot, mesh, mat, tint, cast, receive, block, keywords, bones } =
+            frame::draw_source(db, scene, go)?;
+        let gpu = gpu_mesh(&mesh)?;
+        let skinned = matches!(kind, DrawKind::Skinned(_));
+        if skinned && !G::deformable(&gpu) {
+            return None; // mesh without skin data cannot be deformed
+        }
+        let (world, normal, bounds) = if skinned {
+            (Mat4::IDENTITY, Mat4::IDENTITY, Aabb::default()) // vertices are skinned into world space
+        } else {
+            let world = scene.world_at_slot(slot);
+            (world, scene.normal_at_slot(slot), mesh_bounds(&mesh, &world))
+        };
+        Some(Rec {
+            go,
+            kind,
+            layer,
+            slot,
+            name: String::new(),
+            mesh,
+            gpu,
+            mat,
+            bounds,
+            tint,
+            cast_shadows: cast,
+            receive_shadows: receive,
+            world,
+            normal,
+            block,
+            keywords,
+            bones,
+            skin: None,
+            instances: None,
+        })
+    }
+}
+
+/// Makes `current` the list of scene `uid`, keeping a few lists of other scenes (`others`) rendered by the same
+/// renderer; `gathers` counts the calls.
+pub(super) fn select_list<G: DrawGpu>(current: &mut List<G>, others: &mut Vec<List<G>>, gathers: &mut u64, uid: u64) {
+    *gathers += 1;
+    if current.scene != uid {
+        let list = match others.iter().position(|l| l.scene == uid) {
+            Some(i) => others.swap_remove(i),
+            None => List { scene: uid, ..Default::default() },
+        };
+        let previous = std::mem::replace(current, list);
+        if previous.scene != 0 {
+            others.push(previous);
+        }
+    }
+    current.last_used = *gathers;
+    let now = *gathers;
+    others.retain(|l| now - l.last_used < OTHER_LIST_TTL);
+    if others.len() > OTHER_LISTS {
+        others.sort_by_key(|l| std::cmp::Reverse(l.last_used));
+        others.truncate(OTHER_LISTS);
+    }
+}
+
 impl WgpuState {
     /// Fills `frame_draws` with this view's draws: slots of `draws`, the list of `scene`'s renderers.
     pub(super) fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
-        self.select_draw_list(scene.uid());
-        self.update_draw_list(db, scene);
+        select_list(&mut self.draws, &mut self.other_draws, &mut self.gathers, scene.uid());
+        let (meshes, device) = (&mut self.meshes, &self.gpu.device);
+        self.draws.update(db, scene, &mut |m| meshes.get_or(m, || resources::upload_mesh(device, m)));
 
         self.frame_draws.clear();
         let hidden = vp.hidden.filter(|h| !h.is_empty());
@@ -435,214 +755,6 @@ impl WgpuState {
             }
         }
         list.instance_buffers[k].clone()
-    }
-
-    /// Makes `draws` the list of scene `uid`, keeping a few lists of other scenes rendered by this renderer.
-    fn select_draw_list(&mut self, uid: u64) {
-        self.gathers += 1;
-        if self.draws.scene != uid {
-            let current = match self.other_draws.iter().position(|l| l.scene == uid) {
-                Some(i) => self.other_draws.swap_remove(i),
-                None => DrawList { scene: uid, ..Default::default() },
-            };
-            let previous = std::mem::replace(&mut self.draws, current);
-            if previous.scene != 0 {
-                self.other_draws.push(previous);
-            }
-        }
-        self.draws.last_used = self.gathers;
-        let now = self.gathers;
-        self.other_draws.retain(|l| now - l.last_used < OTHER_LIST_TTL);
-        if self.other_draws.len() > OTHER_LISTS {
-            self.other_draws.sort_by_key(|l| std::cmp::Reverse(l.last_used));
-            self.other_draws.truncate(OTHER_LISTS);
-        }
-    }
-
-    /// Brings `draws` up to date with the scene.
-    fn update_draw_list(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
-        scene.track_changes::<MeshRenderer>();
-        scene.track_changes::<SkinnedMeshRenderer>();
-        scene.track_changes::<Terrain>();
-        scene.track_changes::<StructureChange>();
-        scene.track_changes::<SubtreeChange>();
-        scene.track_changes::<GameObject>();
-        scene.track_changes::<Transform>();
-        let since = self.draws.stamp;
-        let mut rebuild = !self.draws.valid || self.draws.assets != db.resolve_epoch();
-
-        // Objects whose record may appear, change or go away.
-        let mut touched = Vec::new();
-        if !rebuild {
-            rebuild = !edited_owners::<MeshRenderer>(scene, since, &mut touched)
-                || !edited_owners::<SkinnedMeshRenderer>(scene, since, &mut touched)
-                || !edited_owners::<Terrain>(scene, since, &mut touched)
-                || !changed_objects::<StructureChange>(scene, since, false, &mut touched)
-                || !changed_objects::<SubtreeChange>(scene, since, true, &mut touched);
-        }
-        if !rebuild {
-            self.apply_draw_changes(db, scene, touched);
-            // Mostly free slots (many objects gone): pack the list again.
-            rebuild = self.draws.free.len() > self.draws.order.len().max(1024);
-        }
-
-        if rebuild {
-            self.rebuild_draw_list(db, scene);
-        } else {
-            // Edited objects (layer) and moved objects.
-            let list = &mut self.draws;
-            match scene.changes_since::<GameObject>(since) {
-                Some(changes) => {
-                    for &(_, go) in changes {
-                        if let Some(&i) = list.index.get(&go) {
-                            list.rec_mut(i).layer = scene.get(go).map_or(0, |g| g.layer);
-                        }
-                    }
-                }
-                None => {
-                    for k in 0..list.order.len() {
-                        let r = list.rec_mut(list.order[k] as usize);
-                        r.layer = scene.get(r.go).map_or(0, |g| g.layer);
-                    }
-                }
-            }
-            let place = |list: &mut DrawList, i: usize| {
-                let r = list.rec_mut(i);
-                if r.kind == DrawKind::Mesh {
-                    r.world = scene.world_at_slot(r.slot);
-                    r.normal = scene.normal_at_slot(r.slot);
-                    let b = mesh_bounds(&r.mesh, &r.world);
-                    list.set_bounds(i, b);
-                    list.version += 1;
-                }
-            };
-            match scene.changes_since::<Transform>(since) {
-                Some(changes) => {
-                    for &(_, go) in changes {
-                        if let Some(&i) = list.index.get(&go) {
-                            place(list, i);
-                        }
-                    }
-                }
-                None => {
-                    scene.update_world_matrices();
-                    for k in 0..list.order.len() {
-                        place(list, list.order[k] as usize);
-                    }
-                }
-            }
-        }
-
-        let list = &mut self.draws;
-        list.valid = true;
-        list.assets = db.resolve_epoch();
-        // Changes made while gathering (terrain meshes) are the list's own.
-        list.stamp = scene.change_stamp();
-    }
-
-    /// Makes the records of `touched` objects again: added for objects that now draw, dropped for those that no
-    /// longer do (destroyed, deactivated, renderer removed or disabled).
-    fn apply_draw_changes(&mut self, db: &mut AssetDatabase, scene: &mut Scene, mut touched: Vec<ObjectId>) {
-        if touched.is_empty() {
-            return;
-        }
-        self.draws.version += 1;
-        touched.sort_unstable();
-        touched.dedup();
-        let (mut freed, mut added) = (Vec::new(), Vec::new());
-        for go in touched {
-            let rec = self.draw_rec(db, scene, go);
-            let list = &mut self.draws;
-            match (list.index.get(&go).copied(), rec) {
-                (Some(i), Some(r)) => {
-                    let b = r.bounds;
-                    list.recs[i] = Some(r);
-                    list.bounds.set(i, &b);
-                }
-                (Some(i), None) => {
-                    list.recs[i] = None;
-                    list.index.remove(&go);
-                    freed.push(i);
-                }
-                (None, Some(r)) => {
-                    let seq = scene.get(go).map_or(0, |g| g.creation_index());
-                    added.push(list.alloc(r, seq) as u32);
-                }
-                (None, None) => {}
-            }
-        }
-        let list = &mut self.draws;
-        if !freed.is_empty() {
-            let recs = &list.recs;
-            list.order.retain(|&i| recs[i as usize].is_some());
-            list.free.extend(freed); // reusable from the next change on, once out of `order`
-        }
-        list.insert_ordered(added);
-    }
-
-    fn rebuild_draw_list(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
-        self.draws.version += 1;
-        let mut objects: Vec<(u64, ObjectId)> = Vec::new();
-        let mut add = |pairs: Vec<(ObjectId, ObjectId)>| {
-            for (go, _) in pairs {
-                if let Some(g) = scene.get(go) {
-                    objects.push((g.creation_index(), go));
-                }
-            }
-        };
-        add(scene.first_of_each::<MeshRenderer>());
-        add(scene.first_of_each::<SkinnedMeshRenderer>());
-        add(scene.first_of_each::<Terrain>());
-        objects.sort_unstable();
-        objects.dedup();
-        // One pass over the transform arrays; the per-object reads below then find clean matrices.
-        scene.update_world_matrices();
-        self.draws.clear();
-        for (seq, go) in objects {
-            if let Some(r) = self.draw_rec(db, scene, go) {
-                let i = self.draws.alloc(r, seq);
-                self.draws.order.push(i as u32);
-            }
-        }
-    }
-
-    /// The record of `go`'s renderer (the first enabled of MeshRenderer, SkinnedMeshRenderer, Terrain), if it
-    /// draws. Skinned records get their palette and bounds per frame ([`Renderer::pose_skinned`]).
-    fn draw_rec(&mut self, db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) -> Option<DrawRec> {
-        let DrawSource { kind, layer, slot, mesh, mat, tint, cast, receive, block, keywords, bones } =
-            frame::draw_source(db, scene, go)?;
-        let gpu = self.gpu_mesh(&mesh)?;
-        let skinned = matches!(kind, DrawKind::Skinned(_));
-        if skinned && gpu.skin_vb.is_none() {
-            return None; // mesh without skin data cannot be deformed
-        }
-        let (world, normal, bounds) = if skinned {
-            (Mat4::IDENTITY, Mat4::IDENTITY, Aabb::default()) // vertices are skinned into world space
-        } else {
-            let world = scene.world_at_slot(slot);
-            (world, scene.normal_at_slot(slot), mesh_bounds(&mesh, &world))
-        };
-        Some(DrawRec {
-            go,
-            kind,
-            layer,
-            slot,
-            name: String::new(),
-            mesh,
-            gpu,
-            mat,
-            bounds,
-            tint,
-            cast_shadows: cast,
-            receive_shadows: receive,
-            world,
-            normal,
-            block,
-            keywords,
-            bones,
-            skin: None,
-            instances: None,
-        })
     }
 
     /// Bone palette (pushed for this frame's passes) and bounds of skinned record `i` from the bone positions;

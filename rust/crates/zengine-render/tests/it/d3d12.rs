@@ -1653,11 +1653,117 @@ fn mirror_scene(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, i32), count: (
 }
 
 /// Meshes of backlog G-1: the scene of [`meshes_frame`] on the own D3D12 backend comes out as on wgpu, one draw per
-/// object.
+/// object (none share a mesh and a material).
 #[test]
 fn the_renderer_draws_meshes_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_meshes_on_its_own_d3d12";
     mirror_scene(test, |r| meshes_frame(r, 0), (6, "one draw per object"));
+}
+
+/// A grid of rotated red cubes and two blue spheres on the ground, lit by the sun, and its draws and objects (packed
+/// in one number): objects of one mesh and material are drawn instanced.
+fn instanced_frame(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    mesh_object(&mut scene, "Ground", Vec3::ZERO, "builtin:Plane", None);
+    for i in 0..9 {
+        let pos = Vec3::new((i % 3) as f32 * 1.6 - 1.6, 0.5, (i / 3) as f32 * 1.6 - 1.0);
+        let cube = mesh_object(&mut scene, "Cube", pos, "builtin:Cube", Some("builtin:Red"));
+        scene.transform_mut(cube).local_rotation = Quat::euler(Vec3::new(0.0, 20.0 * i as f32, 10.0));
+        scene.transform_mut(cube).local_scale = Vec3::new(1.0, 1.0, 1.0) * (0.6 + 0.05 * i as f32);
+    }
+    for x in [-2.8, 2.8] {
+        mesh_object(&mut scene, "Sphere", Vec3::new(x, 0.5, 0.5), "builtin:Sphere", Some("builtin:Blue"));
+    }
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    scene.add_component(sun, "Light").unwrap();
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(0.0, 3.5, -7.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.6, 0.5), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        use_skybox: false,
+        shadows: false,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let s = r.stats();
+    (r.readback_rgba(&rt).unwrap(), s.draw_calls + 16 * s.objects)
+}
+
+/// Instancing of backlog G-1: the own D3D12 backend draws runs of one mesh and material in one instanced draw, as
+/// wgpu does, and they come out the same.
+#[test]
+fn the_renderer_instances_meshes_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_instances_meshes_on_its_own_d3d12";
+    // The ground, the nine cubes and the two spheres: three draws of twelve objects.
+    mirror_scene(test, instanced_frame, (3 + 16 * 12, "draws and objects"));
+}
+
+/// Two frames of one scene with edits between them, and their drawn and culled objects (packed in one number):
+/// an object leaves the view and one comes in, one is deactivated, one destroyed, one added, one gets another
+/// material and one a layer the camera leaves out.
+fn edited_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    mesh_object(&mut scene, "Ground", Vec3::ZERO, "builtin:Plane", None);
+    let behind = Vec3::new(0.0, 0.5, -30.0); // behind the camera
+    let leaving = mesh_object(&mut scene, "Leaving", Vec3::new(-1.5, 0.5, 0.0), "builtin:Cube", Some("builtin:Red"));
+    let coming = mesh_object(&mut scene, "Coming", behind, "builtin:Sphere", Some("test:textured"));
+    let hidden = mesh_object(&mut scene, "Hidden", Vec3::new(1.5, 0.5, 0.0), "builtin:Cube", Some("builtin:Red"));
+    let gone = mesh_object(&mut scene, "Gone", Vec3::new(-0.5, 0.5, 1.5), "builtin:Sphere", Some("builtin:Blue"));
+    let recolored = mesh_object(&mut scene, "Recolored", Vec3::new(2.5, 0.7, 1.0), "builtin:Cube", Some("builtin:Red"));
+    let relayered = mesh_object(&mut scene, "Relayered", Vec3::new(-2.5, 0.7, 1.0), "builtin:Sphere", None);
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    scene.add_component(sun, "Light").unwrap();
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(0.0, 3.5, -7.0);
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        use_skybox: false,
+        shadows: false,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    vp.culling_mask &= !(1 << 5);
+    let mut frame = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| {
+        r.render_scene(db, scene, &vp, &mut rt);
+        let s = r.stats();
+        (r.readback_rgba(&rt).unwrap(), s.objects + 16 * s.culled)
+    };
+    let (mut image, first) = frame(r, &mut db, &mut scene);
+    scene.transform_mut(leaving).local_position = behind;
+    scene.transform_mut(coming).local_position = Vec3::new(-1.5, 0.5, 0.0);
+    scene.set_active(hidden, false);
+    scene.destroy_immediate(gone);
+    mesh_object(&mut scene, "Added", Vec3::new(0.8, 1.6, 0.5), "builtin:Cube", Some("builtin:Blue"));
+    let id = scene.find_component::<MeshRenderer>(recolored).unwrap();
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().material = "builtin:Blue".into();
+    scene.get_mut(relayered).unwrap().layer = 5;
+    let (second_image, second) = frame(r, &mut db, &mut scene);
+    image.extend(second_image);
+    (image, first + 256 * second)
+}
+
+/// The draw list of backlog G-1: the own D3D12 backend follows a scene edited between two frames as wgpu does,
+/// with the same drawn and culled objects.
+#[test]
+fn the_renderer_follows_scene_edits_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_follows_scene_edits_on_its_own_d3d12";
+    // Six objects drawn and one culled, then four drawn (Ground, Coming, Recolored, Added) and one culled (Leaving).
+    mirror_scene(test, edited_frames, (6 + 16 + 256 * (4 + 16), "drawn and culled objects of both frames"));
 }
 
 /// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.
