@@ -2037,6 +2037,11 @@ impl CommandList {
         }
     }
 
+    /// The bindings set from here on are for draws: after dispatches, before the next draw's pipeline is set.
+    pub fn bind_for_draws(&mut self) {
+        self.compute = false;
+    }
+
     /// Constant buffer `b<slot>` of the next draws reads a copy of `data`; other draws keep theirs.
     pub fn set_constants(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
         assert!(slot < MAX_CB_SLOTS, "constant buffer b{slot}");

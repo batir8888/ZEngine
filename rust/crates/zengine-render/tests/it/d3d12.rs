@@ -1794,6 +1794,96 @@ fn the_renderer_draws_entities_on_its_own_d3d12() {
     mirror_scene(test, entities_frames, (first + 4096 * second, "drawn and culled objects of both frames"));
 }
 
+/// Big entity batches culled one instance at a time on the GPU, with shadows of the sun and a spot light: 16 blocks of
+/// 256 cubes in view, each followed in the batch by a block behind the camera (as chunks a draw per visible chunk, culled
+/// on the GPU one draw), over a ground. Between two frames the batch moves and grows past its buffer and a big batch of
+/// cutout cubes comes in over it. The draw calls and drawn objects of both frames (packed in one number).
+fn big_batches_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    let ground = mesh_object(&mut scene, "Ground", Vec3::ZERO, "builtin:Plane", None);
+    scene.transform_mut(ground).local_position = Vec3::new(0.0, 0.0, 14.0);
+    scene.transform_mut(ground).local_scale = Vec3::new(5.0, 1.0, 5.0);
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    scene.add_component(sun, "Light").unwrap();
+    let spot = scene.create("Spot", None);
+    scene.transform_mut(spot).local_position = Vec3::new(-4.0, 9.0, 6.0);
+    scene.transform_mut(spot).local_rotation = Quat::euler(Vec3::new(70.0, 20.0, 0.0));
+    let id = scene.add_component(spot, "Light").unwrap();
+    let l = scene.get_as_mut::<Light>(id).unwrap();
+    (l.light_type, l.range, l.intensity, l.spot_angle) = (2, 20.0, 6.0, 60.0);
+    l.color = zengine_math::Color::rgba(0.4, 0.7, 1.0, 1.0);
+    for (_, id) in scene.first_of_each::<Light>() {
+        scene.get_as_mut::<Light>(id).unwrap().shadows = true;
+    }
+    let cube = |x: f32, y: f32, z: f32| {
+        let rot = Quat::euler(Vec3::new(0.0, 30.0 * x + 10.0 * z, 0.0));
+        Mat4::trs(Vec3::new(x, y, z), rot, Vec3::new(0.35, 0.35, 0.35))
+    };
+    // Block `b` of a 4 x 4 square of blocks from `z`, each 16 x 16 cubes 0.5 apart.
+    let block = move |b: usize, y: f32, z: f32| {
+        (0..256).map(move |i| {
+            let x = (b % 4) as f32 * 8.0 - 16.0 + (i % 16) as f32 * 0.5;
+            cube(x, y, z + (b / 4) as f32 * 8.0 + (i / 16) as f32 * 0.5)
+        })
+    };
+    let red: Vec<Mat4> = (0..16).flat_map(|b| block(b, 0.2, 0.0).chain(block(b, 0.2, -80.0))).collect();
+    let batch = |material: &str, matrices: Vec<Mat4>| InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: material.into(),
+        matrices,
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    };
+    scene.set_instances(vec![batch("builtin:Red", red)]);
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(0.0, 22.0, -22.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.0, 14.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 200.0),
+        use_skybox: false,
+        shadows: true,
+        shadow_cascades: 2,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    let mut frame = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| {
+        r.render_scene(db, scene, &vp, &mut rt);
+        let s = r.stats();
+        (r.readback_rgba(&rt).unwrap(), s.draw_calls, s.objects)
+    };
+    let (mut image, first, first_objects) = frame(r, &mut db, &mut scene);
+    // The cubes move by half a cube and five blocks join behind the camera (past the buffer's 9362 instances); 4096
+    // cutout cubes float over them.
+    let mut batches = scene.instances().to_vec();
+    for m in &mut batches[0].matrices {
+        *m = *m * Mat4::from_translation(Vec3::new(0.25, 0.0, 0.0));
+    }
+    batches[0].matrices.extend((0..5).flat_map(|b| block(b, 0.2, -120.0)));
+    batches.push(batch("test:cutout", (0..16).flat_map(|b| block(b, 2.5, 0.25)).collect()));
+    scene.set_instances(batches);
+    let (second_image, second, second_objects) = frame(r, &mut db, &mut scene);
+    image.extend(second_image);
+    (image, first + 64 * second + 4096 * (first_objects + second_objects))
+}
+
+/// Big entity batches of backlog G-1 on the own D3D12 backend: their instances culled on the GPU, drawn and shadowed
+/// as on wgpu.
+#[test]
+fn the_renderer_culls_big_batches_on_the_gpu_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_culls_big_batches_on_the_gpu_on_its_own_d3d12";
+    // The ground and one draw of the 16 visible blocks; then a draw more for the cutout cubes.
+    let (first, second) = (1 + 1, 1 + 1 + 1);
+    let objects = (1 + 16 * 256) + (1 + 16 * 256 + 16 * 256);
+    mirror_scene(test, big_batches_frames, (first + 64 * second + 4096 * objects, "draws and objects of both frames"));
+}
+
 /// Two frames of one scene with edits between them, and their drawn and culled objects (packed in one number):
 /// an object leaves the view and one comes in, one is deactivated, one destroyed, one added, one gets another
 /// material and one a layer the camera leaves out.

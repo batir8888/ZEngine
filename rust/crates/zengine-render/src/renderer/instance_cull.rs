@@ -11,9 +11,9 @@ use zengine_math::{Frustum, Mat4};
 use super::*;
 
 /// Batches below this many instances are drawn as chunks: a pass over them would cost more than it saves.
-const MIN_INSTANCES: u32 = 4096;
+pub(super) const MIN_INSTANCES: u32 = 4096;
 
-const WORKGROUP: u32 = 64;
+pub(super) const WORKGROUP: u32 = 64;
 
 /// The buffers of a batch's culling (kept across frames, made again when its instance buffer changes).
 pub(super) struct CullBatch {
@@ -35,11 +35,11 @@ struct Queued {
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct CullParams {
-    planes: [[f32; 4]; 6],
-    sphere: [f32; 4],
-    count: u32,
-    _pad: [u32; 3],
+pub(super) struct CullParams {
+    pub planes: [[f32; 4]; 6],
+    pub sphere: [f32; 4],
+    pub count: u32,
+    pub _pad: [u32; 3],
 }
 
 #[derive(Default)]
