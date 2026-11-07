@@ -13,6 +13,7 @@ use zengine_gi::realtime::ProbeStats;
 
 mod compute;
 mod instance_cull;
+pub(super) mod occlusion;
 mod post;
 mod scene;
 
@@ -45,6 +46,7 @@ pub(crate) struct D3d12State {
     /// Errors of shader files by path, for the editor.
     shader_errors: HashMap<String, String>,
     compute: compute::D3d12Compute,
+    occlusion: occlusion::Occlusion,
     /// Scratch: the batched UI vertex stream.
     ui_vertices: Vec<UiGpuVertex>,
     /// A target for the calls that take the back buffer (no window yet).
@@ -74,6 +76,7 @@ impl D3d12State {
             shaders: ShaderLibrary::default(),
             shader_errors: HashMap::new(),
             compute: Default::default(),
+            occlusion: Default::default(),
             ui_vertices: Vec::new(),
             backbuffer,
             warned: Mutex::new(FastSet::default()),
@@ -424,10 +427,13 @@ impl D3d12State {
         None
     }
 
-    pub fn set_occlusion_min_triangles(&mut self, _triangles: u64) {}
+    pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {
+        self.occlusion.min_triangles = triangles;
+    }
 
-    pub fn occlusion_counts(&self, _rt: &RenderTarget, _camera: u64) -> Option<OcclusionCounts> {
-        None
+    pub fn occlusion_counts(&self, rt: &RenderTarget, camera: u64) -> Option<OcclusionCounts> {
+        let view = rt.occlusion_d3d12.iter().find(|v| v.camera == camera)?;
+        view.counts(&self.device).inspect_err(|e| self.failed("occlusion counts", e)).ok()
     }
 
     pub fn bake_reflection_probes(&mut self) {

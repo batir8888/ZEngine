@@ -1605,7 +1605,11 @@ fn scene_frame(r: &mut Renderer, cascades: i32, look: &Look) -> (Vec<u8>, i32) {
 /// A scene test of backlog G-1 as a mirror: the parent renders `frame` on wgpu, the child in its own process on the
 /// `Renderer`'s own D3D12 backend, which must come out the same twice, with what `frame` counts equal to wgpu's and to
 /// `count`, without a wgpu device or a debug layer message.
-fn mirror_scene(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, i32), count: (i32, &str)) {
+fn mirror_scene<C>(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, C), count: (C, &str))
+where
+    C: std::fmt::Display + std::str::FromStr + PartialEq + std::fmt::Debug,
+    C::Err: std::fmt::Debug,
+{
     if std::env::var_os(ALONE).is_none() {
         let mut renderer = match Renderer::headless() {
             Ok(r) => r,
@@ -1637,7 +1641,7 @@ fn mirror_scene(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, i32), count: (
     };
     assert!(renderer.is_own_d3d12());
     let (got, n) = frame(&mut renderer);
-    let on_wgpu: i32 = std::env::var(SCENE_COUNT).expect("the wgpu count").parse().unwrap();
+    let on_wgpu: C = std::env::var(SCENE_COUNT).expect("the wgpu count").parse().unwrap();
     assert_eq!(n, on_wgpu, "{} as on wgpu", count.1);
     assert_eq!(n, count.0, "{}", count.1);
     let pixels = |v: &[u8]| v.as_chunks::<4>().0.to_vec();
@@ -1882,6 +1886,102 @@ fn the_renderer_culls_big_batches_on_the_gpu_on_its_own_d3d12() {
     let (first, second) = (1 + 1, 1 + 1 + 1);
     let objects = (1 + 16 * 256) + (1 + 16 * 256 + 16 * 256);
     mirror_scene(test, big_batches_frames, (first + 64 * second + 4096 * objects, "draws and objects of both frames"));
+}
+
+/// Occlusion culling with a wall: behind it a cube, two of a run of three spheres, a chunk of a small entity batch,
+/// half of a big one and a glass sphere; beside it a textured and a cutout cube. Frames: the first of a view, a
+/// settled one, the wall gone and settled again, and another camera on the same target; the pictures of four, and
+/// per frame the early and late draws (of [`zengine_render::OcclusionCounts`]), draw calls and objects.
+fn occlusion_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    register_builtin_components();
+    r.set_occlusion_min_triangles(0);
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    let ground = mesh_object(&mut scene, "Ground", Vec3::ZERO, "builtin:Plane", None);
+    scene.transform_mut(ground).local_scale = Vec3::new(3.0, 1.0, 3.0);
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    let id = scene.add_component(sun, "Light").unwrap();
+    scene.get_as_mut::<Light>(id).unwrap().shadows = true;
+    let wall = mesh_object(&mut scene, "Wall", Vec3::new(0.0, 2.0, 0.0), "builtin:Cube", Some("builtin:Green"));
+    scene.transform_mut(wall).local_scale = Vec3::new(0.5, 6.0, 6.0);
+    // Without shadows: gone from view, it leaves the view's records, and the history must follow the slots.
+    let (_, id) = scene.first_of_each::<MeshRenderer>().into_iter().find(|c| c.0 == wall).unwrap();
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().cast_shadows = false;
+    let textured =
+        mesh_object(&mut scene, "Textured", Vec3::new(-3.0, 1.0, 3.5), "builtin:Cube", Some("test:textured"));
+    scene.transform_mut(textured).local_rotation = Quat::euler(Vec3::new(20.0, -35.0, 10.0));
+    mesh_object(&mut scene, "Cutout", Vec3::new(-3.0, 1.0, -3.5), "builtin:Cube", Some("test:cutout"));
+    mesh_object(&mut scene, "Hidden", Vec3::new(6.0, 1.0, 0.0), "builtin:Cube", Some("builtin:Red"));
+    for (y, z) in [(1.0, 2.0), (3.0, -1.0), (1.0, 7.0)] {
+        mesh_object(&mut scene, "Sphere", Vec3::new(6.0, y, z), "builtin:Sphere", Some("builtin:Blue"));
+    }
+    mesh_object(&mut scene, "Glass", Vec3::new(6.0, 3.0, 1.5), "builtin:Sphere", Some("test:glass"));
+    let small = |m: Vec3| Mat4::trs(m, Quat::euler(Vec3::new(0.0, 25.0, 0.0)), Vec3::new(0.15, 0.15, 0.15));
+    // 256 cubes behind the wall (one chunk) and 40 in a row beside it.
+    let mut few: Vec<Mat4> =
+        (0..256).map(|i| small(Vec3::new(5.0 + (i % 16) as f32 * 0.2, 0.3, (i / 16) as f32 * 0.2 - 1.6))).collect();
+    few.extend((0..40).map(|i| small(Vec3::new(4.0 + (i % 8) as f32 * 0.3, 0.6, -7.5 - (i / 8) as f32 * 0.3))));
+    // A screen of 128 x 32 cubes far behind the wall, a part of them hidden.
+    let many: Vec<Mat4> = (0..4096)
+        .map(|i| small(Vec3::new(10.0, 0.2 + (i / 128) as f32 * 0.25, (i % 128) as f32 * 0.25 - 15.9)))
+        .collect();
+    let batch = |material: &str, matrices: Vec<Mat4>| InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: material.into(),
+        matrices,
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    };
+    scene.set_instances(vec![batch("builtin:Red", many), batch("builtin:Blue", few)]);
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(-8.0, 2.0, 0.0);
+    let vp = |camera: u64| ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(8.0, 2.0, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        use_skybox: false,
+        shadows: true,
+        shadow_cascades: 2,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: true,
+        history: camera,
+        ..Default::default()
+    };
+    let (mut images, mut counts) = (Vec::new(), Vec::new());
+    let mut frame = |r: &mut Renderer, scene: &mut Scene, camera: u64, keep: bool| {
+        r.render_scene(&mut db, scene, &vp(camera), &mut rt);
+        let s = r.stats();
+        let c = r.occlusion_counts(&rt, camera).expect("culled");
+        counts.push(format!("{}/{} {} {}", c.early, c.late, s.draw_calls, s.objects));
+        if keep {
+            images.extend(r.readback_rgba(&rt).unwrap());
+        }
+    };
+    for i in 0..4 {
+        frame(r, &mut scene, 1, i == 0 || i == 3);
+    }
+    scene.transform_mut(wall).local_position = Vec3::new(0.0, 100.0, 0.0);
+    for i in 0..4 {
+        frame(r, &mut scene, 1, i == 0);
+    }
+    frame(r, &mut scene, 2, true);
+    (images, counts.join("; "))
+}
+
+/// Occlusion culling of backlog G-1 on the own D3D12 backend: hidden objects of every kind of draw are left out as
+/// on wgpu, by its Hi-Z pyramid and kernels, and the pictures are the same.
+#[test]
+fn the_renderer_culls_hidden_objects_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_culls_hidden_objects_on_its_own_d3d12";
+    // The first frame of a view draws all late, the second all early; then 1994 hidden stay out: the cube, two
+    // spheres, the glass, a chunk of the small batch and 1734 of the screen. The wall gone, those it hid come at once,
+    // and the cubes the red cube and a sphere hide in turn stay out. Another camera starts over.
+    let want = "0/4401 10 4401; 4401/0 10 4401; 2407/0 10 4401; 2407/0 10 4401; \
+        2406/1988 9 4400; 4394/0 9 4400; 4369/0 9 4400; 4369/0 9 4400; 0/4400 9 4400";
+    mirror_scene(test, occlusion_frames, (want.to_string(), "early/late, draws and objects per frame"));
 }
 
 /// Two frames of one scene with edits between them, and their drawn and culled objects (packed in one number):

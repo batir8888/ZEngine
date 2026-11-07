@@ -1493,10 +1493,16 @@ impl Device {
 
     /// The contents of a [`BufferUsage::MAP_READ`] buffer. Waits for the GPU.
     pub fn read_buffer(&self, b: &Buffer) -> Result<Vec<u8>, String> {
-        assert!(b.usage.contains(BufferUsage::MAP_READ), "reading back a buffer without MAP_READ");
         self.wait_idle()?;
+        self.read_buffer_now(b)
+    }
+
+    /// The contents of a [`BufferUsage::MAP_READ`] buffer the GPU is done writing ([`Device::reached`] the value of
+    /// the list that wrote it), without waiting.
+    pub fn read_buffer_now(&self, b: &Buffer) -> Result<Vec<u8>, String> {
+        assert!(b.usage.contains(BufferUsage::MAP_READ), "reading back a buffer without MAP_READ");
         let mut data = std::ptr::null_mut();
-        // SAFETY: the GPU is done with the buffer; the mapping is read within its size and closed.
+        // SAFETY: the caller made sure the GPU is done with the buffer; the mapping is read within its size and closed.
         unsafe {
             let read = D3D12_RANGE { Begin: 0, End: b.size as usize };
             check("mapping a read-back buffer", b.resource.Map(0, Some(&read), Some(&mut data)))?;
@@ -1581,6 +1587,12 @@ impl Device {
     /// Waits until the GPU has reached fence `value`.
     pub fn wait(&self, value: u64) -> Result<(), String> {
         self.inner.wait(value)
+    }
+
+    /// Whether the GPU has reached fence `value` (of [`Device::submit`]), without waiting.
+    pub fn reached(&self, value: u64) -> bool {
+        // SAFETY: reading the fence's value.
+        unsafe { self.inner.fence.GetCompletedValue() >= value }
     }
 
     /// Chunks of upload memory made so far: lists reuse those the GPU is done with.
@@ -2176,6 +2188,8 @@ impl CommandList {
     /// Moves `b` into state `to` (buffers in upload or read-back memory stay in theirs).
     fn transition_buffer(&mut self, b: &Buffer, to: D3D12_RESOURCE_STATES) {
         if b.usage.contains(BufferUsage::MAP_READ) {
+            // Read-back memory stays a copy destination; the list keeps it until the copy is done.
+            self.keep.push(b.resource.clone().into());
             return;
         }
         match self.buffer_states.insert(b.key(), to) {

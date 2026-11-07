@@ -51,6 +51,25 @@ pub(super) fn big_in_view(draw_list: &DrawList, slots: impl Iterator<Item = usiz
 }
 
 impl InstanceCull {
+    /// The buffers of the batch of chunk `r` (see [`on_gpu`]) that its draw reads, made again when its instance buffer
+    /// changes.
+    pub(super) fn buffers(&mut self, device: &d3d12::Device, r: &Rec<D3d12Draws>) -> Result<Culled, String> {
+        let range = r.instances.as_ref().expect("a chunk");
+        let batch = range.batch as usize;
+        if self.batches.len() <= batch {
+            self.batches.resize_with(batch + 1, || None);
+        }
+        let input = &range.buffer;
+        if self.batches[batch].as_ref().is_none_or(|c| !Arc::ptr_eq(&c.input, input)) {
+            let visible = device.create_buffer(input.size, BufferUsage::VERTEX | BufferUsage::STORAGE)?;
+            let args = device.create_buffer(40, BufferUsage::INDIRECT | BufferUsage::STORAGE)?;
+            self.batches[batch] =
+                Some(CullBatch { input: input.clone(), visible: Arc::new(visible), args: Arc::new(args) });
+        }
+        let c = self.batches[batch].as_ref().expect("just made");
+        Ok((c.visible.clone(), c.args.clone()))
+    }
+
     /// Records the culling of the batch of chunk `r` (see [`on_gpu`]), a mesh of `indices` indices, against
     /// `view_proj`: returned, the buffers its draw reads.
     pub(super) fn cull(
@@ -67,32 +86,22 @@ impl InstanceCull {
             let (dxil, _) = crate::program::compile_dxil_cached(&source, entry, Stage::Compute, &[])?;
             self.pipeline = Some(device.create_compute_pipeline(&dxil)?);
         }
-        let batch = range.batch as usize;
-        if self.batches.len() <= batch {
-            self.batches.resize_with(batch + 1, || None);
-        }
+        let (visible, args) = self.buffers(device, r)?;
         let input = &range.buffer;
-        if self.batches[batch].as_ref().is_none_or(|c| !Arc::ptr_eq(&c.input, input)) {
-            let visible = device.create_buffer(input.size, BufferUsage::VERTEX | BufferUsage::STORAGE)?;
-            let args = device.create_buffer(40, BufferUsage::INDIRECT | BufferUsage::STORAGE)?;
-            self.batches[batch] =
-                Some(CullBatch { input: input.clone(), visible: Arc::new(visible), args: Arc::new(args) });
-        }
-        let c = self.batches[batch].as_ref().expect("just made");
         let (center, radius) = (r.mesh.bounds.center(), r.mesh.bounds.extents().length());
         let planes = Frustum::from_view_proj(view_proj).planes.map(|p| [p.x, p.y, p.z, p.w]);
         let params =
             CullParams { planes, sphere: [center.x, center.y, center.z, radius], count: range.total, _pad: [0; 3] };
         // The instance count starts from zero, view after view.
-        list.write_buffer(&c.args, 0, bytemuck::cast_slice(&[indices, 0, 0, 0, 0]))?;
+        list.write_buffer(&args, 0, bytemuck::cast_slice(&[indices, 0, 0, 0, 0]))?;
         list.set_pipeline(self.pipeline.as_ref().expect("made"));
         list.set_constants(0, bytemuck::bytes_of(&params))?;
         let stride = std::mem::size_of::<InstanceData>();
         let instances = BufferRange { offset: 0, size: (range.total as usize * stride) as u64, stride: stride as u32 };
         list.set_resources(&[Bind::Buffer(input, instances)])?;
-        let args = BufferRange { offset: 0, size: c.args.size, stride: 0 };
-        list.set_storage(&[Bind::Buffer(&c.visible, instances), Bind::Buffer(&c.args, args)])?;
+        let all = BufferRange { offset: 0, size: args.size, stride: 0 };
+        list.set_storage(&[Bind::Buffer(&visible, instances), Bind::Buffer(&args, all)])?;
         list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
-        Ok((c.visible.clone(), c.args.clone()))
+        Ok((visible, args))
     }
 }
