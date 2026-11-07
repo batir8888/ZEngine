@@ -1,10 +1,12 @@
-//! The scene pass on the engine's own D3D12 backend (backlog G-1, meshes): the mesh renderers lit by the scene's
-//! lights (the directional ones and, through the light grid, point and spot lights), cleared and depth-tested into
-//! the target as on wgpu with post-processing off. What is not here yet logs once and is left out: shadows, the sky,
-//! post-processing, automatic and baked lighting, reflection probes, skinned meshes, terrains, entities, custom
-//! shaders, wireframe and overdraw views, viewports. Sprites, particles, tilemaps and lines are not drawn.
+//! The scene pass on the engine's own D3D12 backend (backlog G-1, meshes and shadows): the mesh renderers lit by the
+//! scene's lights (the directional ones and, through the light grid, point and spot lights) with the directional
+//! light's cascades and the local lights' shadow slices, cleared and depth-tested into the target as on wgpu with
+//! post-processing off. What is not here yet logs once and is left out: the sky, post-processing, automatic and baked
+//! lighting, reflection probes, skinned meshes, terrains, entities, custom shaders, wireframe and overdraw views,
+//! viewports. Sprites, particles, tilemaps and lines are not drawn.
 
 use super::*;
+use crate::cb::InstanceData;
 use crate::d3d12::Bind;
 use crate::renderer::draw_list::mesh_bounds;
 use crate::renderer::frame::{self, Item};
@@ -20,13 +22,34 @@ pub(super) struct D3d12Mesh {
     indices: u32,
 }
 
+/// A depth array the shadow passes draw into a layer at a time and the main pass samples whole.
+struct ShadowMap {
+    layers: Vec<d3d12::View>,
+    array: d3d12::View,
+}
+
+impl ShadowMap {
+    fn new(device: &d3d12::Device, size: u32, layers: usize) -> Result<ShadowMap, String> {
+        let mut desc = TextureDesc::d2(size, size, Format::Depth32Float, Usage::DEPTH | Usage::SAMPLED);
+        desc.layers = layers as u32;
+        let texture = device.create_texture(&desc)?;
+        let layers = (0..desc.layers)
+            .map(|l| device.create_view(&texture, &ViewDesc { layers: l..l + 1, ..whole(&desc) }))
+            .collect::<Result<_, _>>()?;
+        Ok(ShadowMap { layers, array: device.create_view(&texture, &whole(&desc))? })
+    }
+}
+
 /// What the scene pass makes on first use and keeps.
 pub(super) struct ScenePass {
     mesh: DxilProgram,
+    /// Shadow casters: depth only, and with clip() for cutout materials.
+    shadow: DxilProgram,
+    shadow_cutout: DxilProgram,
     /// s0 of materials without a texture.
     linear: d3d12::Sampler,
-    /// s1: shadow map comparisons.
-    shadow: d3d12::Sampler,
+    /// s1: shadow map comparisons, lit outside the map.
+    compare: d3d12::Sampler,
     /// s3 (reflection probes) and the unused s2 and s4: linear, clamped.
     clamped: d3d12::Sampler,
     /// s5: shadow maps read as values.
@@ -37,6 +60,11 @@ pub(super) struct ScenePass {
     grid: LightGrid,
     /// The light grid's cells (t33), grown as needed.
     cells: Option<d3d12::Buffer>,
+    cascades: Option<ShadowMap>,
+    local: Option<ShadowMap>,
+    /// The lights that had local shadow slices, per GI view, and the light each slice held.
+    holders: FastMap<u64, FastSet<ObjectId>>,
+    slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
 }
 
 /// Registers of a mesh draw: t0..t33.
@@ -50,34 +78,52 @@ struct MaterialBinds {
     sampler: d3d12::Sampler,
 }
 
-/// One mesh renderer of the view.
+/// One mesh renderer of the view, in the camera's frustum or only casting shadows into it.
 struct Draw {
     go: ObjectId,
     mesh: Arc<D3d12Mesh>,
+    mat: Arc<Material>,
     world: Mat4,
     normal: Mat4,
+    bounds: Aabb,
     tint: Color,
+    cast: bool,
     receive: bool,
+}
+
+/// What a shadow pass draws with: programs, cutout materials, the time of the view.
+struct ShadowContext<'a> {
+    shadow: &'a DxilProgram,
+    shadow_cutout: &'a DxilProgram,
+    white: &'a d3d12::View,
+    /// Constants, albedo and sampler of cutout materials by address.
+    cutouts: &'a FastMap<usize, (MaterialCb, Option<View>, d3d12::Sampler)>,
+    time: f32,
 }
 
 impl ScenePass {
     fn new(device: &d3d12::Device) -> Result<ScenePass, String> {
         let mut linear = SamplerDesc::new(Filter::Linear, Address::Repeat);
         linear.anisotropy = 8;
-        // Clamped rather than to an opaque white border (wgpu): no shadow map is read yet.
-        let mut shadow = SamplerDesc::new(Filter::Linear, Address::Clamp);
-        shadow.mip = Filter::Nearest;
-        shadow.compare = Some(Compare::LessEqual);
+        let mut compare = SamplerDesc::new(Filter::Linear, Address::BorderWhite);
+        compare.mip = Filter::Nearest;
+        compare.compare = Some(Compare::LessEqual);
         Ok(ScenePass {
-            mesh: builtin_program("VSMesh", "PSMesh")?,
+            mesh: builtin_program("VSMesh", Some("PSMesh"))?,
+            shadow: builtin_program("VSMeshInst", None)?,
+            shadow_cutout: builtin_program("VSMeshInst", Some("PSShadowCutout"))?,
             linear: device.create_sampler(&linear)?,
-            shadow: device.create_sampler(&shadow)?,
+            compare: device.create_sampler(&compare)?,
             clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             point: device.create_sampler(&SamplerDesc::new(Filter::Nearest, Address::Clamp))?,
             by_texture: FastMap::default(),
             white: white_texture(device)?,
             grid: LightGrid::default(),
             cells: None,
+            cascades: None,
+            local: None,
+            holders: FastMap::default(),
+            slices: [None; LOCAL_SHADOW_SLICES],
         })
     }
 
@@ -107,7 +153,6 @@ impl D3d12State {
     fn report_unported(&self, scene: &Scene, vp: &ViewParams<'_>) {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let checks = [
-            (vp.shadows && scene.iter::<Light>().any(|(_, l)| l.shadows), "shadows"),
             (vp.use_skybox && !vp.keep_color, "the sky"),
             (vp.post.enabled, "post-processing"),
             (vp.fxaa, "FXAA"),
@@ -145,24 +190,133 @@ impl D3d12State {
         self.stats = RendererStats::default();
         self.meshes.prune();
 
-        // ---- lights and frame constants, as on wgpu (without shadows)
         let view_proj = vp.view * vp.proj;
         let frustum = Frustum::from_view_proj(&view_proj);
         let all_lights = frame::gather_lights(scene, vp, true);
-        let lights =
+        let mut lights =
             light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(light_clusters::BUFFER_LIGHTS));
         self.stats.lights = lights.len() as i32;
         let lod = crate::sprites::compute_lods(db, scene, vp);
-        let st = &scene.settings;
-        let mut f = FrameCb::zeroed();
-        frame::view_constants(&mut f, vp, st);
-        let mut light_rows = frame::light_rows(&lights, false, 0, &mut f);
-        let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let D3d12State { device, pipelines, textures, scene: pass, meshes, stats, .. } = self;
         let pass = pass.as_mut().expect("made");
+
+        // ---- the view's mesh renderers, in the order of the wgpu draw list; those outside the frustum cast shadows
+        let mut list = device.command_list()?;
+        let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
+        scene.update_world_matrices();
+        let mut objects: Vec<(u64, ObjectId)> = scene
+            .first_of_each::<MeshRenderer>()
+            .into_iter()
+            .filter_map(|(go, _)| scene.get(go).map(|g| (g.creation_index(), go)))
+            .collect();
+        objects.sort_unstable();
+        objects.dedup();
+        let hidden = vp.hidden.filter(|h| !h.is_empty());
+        let (mut draws, mut opaque, mut transparent) = (Vec::new(), Vec::new(), Vec::new());
+        let mut scene_bounds = Aabb::default();
+        let mut custom = false;
+        for (_, go) in objects {
+            let Some(src) = frame::draw_source(db, scene, go) else { continue };
+            if !matches!(src.kind, DrawKind::Mesh)
+                || ((vp.culling_mask >> (src.layer & 31)) & 1) == 0
+                || hidden.is_some_and(|h| h.contains(&go))
+                || (vp.static_flags != 0
+                    && scene.get(go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
+                || lod.hidden.contains(&go)
+            {
+                continue;
+            }
+            let world = scene.world_at_slot(src.slot);
+            let bounds = mesh_bounds(&src.mesh, &world);
+            if bounds.is_valid() {
+                scene_bounds.encapsulate(&bounds);
+            }
+            let mat = src.mat.unwrap_or_else(|| default_mat.clone());
+            if Material::is_custom_shader(&mat.shader) {
+                custom = true;
+                continue;
+            }
+            let visible = !bounds.is_valid() || frustum.intersects_aabb(&bounds);
+            if !visible {
+                stats.culled += 1;
+                if !src.cast {
+                    continue;
+                }
+            }
+            let mesh = match meshes.get(&src.mesh) {
+                Some(m) => m,
+                None => match upload_mesh(device, &mut list, &src.mesh)? {
+                    Some(m) => {
+                        let m = Arc::new(m);
+                        meshes.insert(&src.mesh, m.clone());
+                        m
+                    }
+                    None => continue,
+                },
+            };
+            if visible {
+                let dist = (world.translation() - vp.camera_pos).length();
+                let item = Item { rec: draws.len(), mesh: mesh.id, mat: mat.clone(), dist, shader: None };
+                if item.mat.blend_mode == 2 { transparent.push(item) } else { opaque.push(item) }
+            }
+            draws.push(Draw {
+                go,
+                mesh,
+                mat,
+                world,
+                normal: scene.normal_at_slot(src.slot),
+                bounds,
+                tint: src.tint,
+                cast: src.cast,
+                receive: src.receive,
+            });
+        }
+        frame::sort_items(&mut opaque, &mut transparent);
+
+        // ---- shadows: the directional light's cascades, then the local lights' slices, as on wgpu
+        let mut f = FrameCb::zeroed();
+        let do_shadow =
+            vp.shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
+        let cascades =
+            if do_shadow { frame::cascades(vp, lights[0].dir.normalize(), &scene_bounds, &mut f) } else { Vec::new() };
+        let mut local_vp = Vec::new();
+        let mut slice_count = 0;
+        if vp.shadows && scene_bounds.is_valid() {
+            let holders = pass.holders.entry(vp.gi_view).or_default();
+            let chosen = frame::local_shadow_lights(&lights, &frustum, vp.camera_pos, holders);
+            slice_count = frame::place_local_shadows(&pass.slices, &mut lights, &chosen);
+            local_vp = vec![(Mat4::IDENTITY, None); slice_count];
+            for (i, l) in lights.iter_mut().enumerate().filter(|(_, l)| l.slice >= 0) {
+                let s = l.slice as usize;
+                for (face, m) in frame::local_faces(l).into_iter().enumerate() {
+                    local_vp[s + face] = (m, Some(i));
+                    pass.slices[s + face] = l.id;
+                }
+            }
+        }
+        if !cascades.is_empty() && pass.cascades.is_none() {
+            pass.cascades = Some(ShadowMap::new(device, SHADOW_SIZE, SHADOW_CASCADES)?);
+        }
+        if slice_count > 0 && pass.local.as_ref().is_none_or(|s| s.layers.len() < slice_count) {
+            // The map grows with what views ask for: 16 slices are 64 MB.
+            let layers = slice_count.next_power_of_two().clamp(16, LOCAL_SHADOW_SLICES);
+            pass.local = Some(ShadowMap::new(device, LOCAL_SHADOW_SIZE, layers)?);
+            pass.slices = [None; LOCAL_SHADOW_SLICES];
+            for l in lights.iter().filter(|l| l.slice >= 0) {
+                let s = l.slice as usize;
+                pass.slices[s..s + frame::local_slices_of(l)].fill(l.id);
+            }
+        }
+
+        // ---- lights and frame constants, as on wgpu
+        let st = &scene.settings;
+        frame::view_constants(&mut f, vp, st);
+        let mut light_rows = frame::light_rows(&lights, do_shadow, slice_count * 4, &mut f);
+        let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let grid = !lights.is_empty();
         if grid {
-            frame::light_grid(&lights, directional, &[], &mut light_rows, &mut pass.grid, vp, &mut f);
+            let slices: Vec<Mat4> = local_vp.iter().map(|(m, _)| *m).collect();
+            frame::light_grid(&lights, directional, &slices, &mut light_rows, &mut pass.grid, vp, &mut f);
         }
         f.fog_color = cb::color(st.fog_color);
         f.fog_params = [if vp.fog { st.fog_mode as f32 } else { 0.0 }, st.fog_density, st.fog_start, st.fog_end];
@@ -178,67 +332,6 @@ impl D3d12State {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         f.debug_params[0] = draw_mode as i32 as f32;
         f.time_params = time_params(vp.time);
-
-        // ---- the view's mesh renderers, in the order of the wgpu draw list
-        let mut list = device.command_list()?;
-        let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
-        scene.update_world_matrices();
-        let mut objects: Vec<(u64, ObjectId)> = scene
-            .first_of_each::<MeshRenderer>()
-            .into_iter()
-            .filter_map(|(go, _)| scene.get(go).map(|g| (g.creation_index(), go)))
-            .collect();
-        objects.sort_unstable();
-        objects.dedup();
-        let hidden = vp.hidden.filter(|h| !h.is_empty());
-        let (mut draws, mut opaque, mut transparent) = (Vec::new(), Vec::new(), Vec::new());
-        let mut custom = false;
-        for (_, go) in objects {
-            let Some(src) = frame::draw_source(db, scene, go) else { continue };
-            if !matches!(src.kind, DrawKind::Mesh)
-                || ((vp.culling_mask >> (src.layer & 31)) & 1) == 0
-                || hidden.is_some_and(|h| h.contains(&go))
-                || (vp.static_flags != 0
-                    && scene.get(go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
-                || lod.hidden.contains(&go)
-            {
-                continue;
-            }
-            let world = scene.world_at_slot(src.slot);
-            let bounds = mesh_bounds(&src.mesh, &world);
-            if bounds.is_valid() && !frustum.intersects_aabb(&bounds) {
-                stats.culled += 1;
-                continue;
-            }
-            let mat = src.mat.unwrap_or_else(|| default_mat.clone());
-            if Material::is_custom_shader(&mat.shader) {
-                custom = true;
-                continue;
-            }
-            let mesh = match meshes.get(&src.mesh) {
-                Some(m) => m,
-                None => match upload_mesh(device, &mut list, &src.mesh)? {
-                    Some(m) => {
-                        let m = Arc::new(m);
-                        meshes.insert(&src.mesh, m.clone());
-                        m
-                    }
-                    None => continue,
-                },
-            };
-            let dist = (world.translation() - vp.camera_pos).length();
-            let item = Item { rec: draws.len(), mesh: mesh.id, mat, dist, shader: None };
-            draws.push(Draw {
-                go,
-                mesh,
-                world,
-                normal: scene.normal_at_slot(src.slot),
-                tint: src.tint,
-                receive: src.receive,
-            });
-            if item.mat.blend_mode == 2 { transparent.push(item) } else { opaque.push(item) }
-        }
-        frame::sort_items(&mut opaque, &mut transparent);
 
         // Material constants and textures, once per material per view.
         let mut materials: FastMap<usize, MaterialBinds> = FastMap::default();
@@ -281,8 +374,48 @@ impl D3d12State {
             }
             materials.insert(key, MaterialBinds { cb, views, sampler });
         }
+        // Cutout casters drop the pixels their albedo's alpha drops.
+        let mut cutouts = FastMap::default();
+        if !cascades.is_empty() || slice_count > 0 {
+            for d in draws.iter().filter(|d| d.cast && d.mat.blend_mode == 1) {
+                let key = Arc::as_ptr(&d.mat) as usize;
+                if cutouts.contains_key(&key) {
+                    continue;
+                }
+                let mut cb = frame::material_cb(&d.mat);
+                let (mut albedo, mut sampler) = (None, pass.linear);
+                if !d.mat.albedo_map.is_empty()
+                    && let Some(t) = db.load_texture(&d.mat.albedo_map)
+                    && let Some((v, _)) = upload(device, textures, &t)?
+                {
+                    albedo = Some(v);
+                    cb.misc[3] = 1.0;
+                    sampler = pass.sampler_for(device, &t)?;
+                }
+                cutouts.insert(key, (cb, albedo, sampler));
+            }
+        }
 
         // ---- record
+        let white = pass.white.as_d3d12().expect("white");
+        let shadows = ShadowContext {
+            shadow: &pass.shadow,
+            shadow_cutout: &pass.shadow_cutout,
+            white,
+            cutouts: &cutouts,
+            time: vp.time,
+        };
+        for (c, m) in cascades.iter().enumerate() {
+            let target = &pass.cascades.as_ref().expect("made").layers[c];
+            shadow_pass(&mut list, device, pipelines, &shadows, &draws, m, target, None)?;
+            stats.shadow_passes += 1;
+        }
+        for (s, (m, light)) in local_vp.iter().enumerate() {
+            let Some(l) = light.map(|i| &lights[i]) else { continue };
+            let target = &pass.local.as_ref().expect("made").layers[s];
+            shadow_pass(&mut list, device, pipelines, &shadows, &draws, m, target, Some((l.pos, l.range)))?;
+            stats.shadow_passes += 1;
+        }
         let cells = if grid {
             let words: &[u8] = bytemuck::cast_slice(&pass.grid.words);
             if pass.cells.as_ref().is_none_or(|c| c.size < words.len() as u64) {
@@ -309,7 +442,8 @@ impl D3d12State {
         debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
         light_rows.resize(light_clusters::LIGHT_ROWS_MAX, [0.0; 4]);
         list.set_constants(7, bytemuck::cast_slice(&light_rows))?;
-        let white = pass.white.as_d3d12().expect("white");
+        let cascade_map = pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array);
+        let local_map = pass.local.as_ref().filter(|_| slice_count > 0).map(|m| &m.array);
         for (it, transparent_pass) in opaque.iter().map(|i| (i, false)).chain(transparent.iter().map(|i| (i, true))) {
             let d = &draws[it.rec];
             let mb = &materials[&(Arc::as_ptr(&it.mat) as usize)];
@@ -324,8 +458,8 @@ impl D3d12State {
             list.set_pipeline(pipelines.get(device, &pass.mesh, &key)?);
             list.set_constants(1, bytemuck::bytes_of(&o))?;
             list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
-            let [clamped, shadow, point] = [pass.clamped, pass.shadow, pass.point];
-            list.set_samplers(&[mb.sampler, shadow, clamped, clamped, clamped, point])?;
+            let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
+            list.set_samplers(&[mb.sampler, compare, clamped, clamped, clamped, point])?;
             let mut binds = [Bind::None; MESH_SRVS];
             for reg in [0, 16, 17, 19] {
                 binds[reg] = Bind::Texture(white);
@@ -335,6 +469,12 @@ impl D3d12State {
             }
             if let Some(v) = sky.as_ref().and_then(View::as_d3d12) {
                 binds[3] = Bind::Texture(v);
+            }
+            if let Some(m) = cascade_map {
+                (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));
+            }
+            if let Some(m) = local_map {
+                (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
             }
             if let Some((buffer, range)) = &cells {
                 binds[33] = Bind::Buffer(buffer, *range);
@@ -353,6 +493,82 @@ impl D3d12State {
         }
         Ok(())
     }
+}
+
+/// The depth of the shadow casters among `draws` seen through `view_proj` into `target`, as on wgpu: one instanced
+/// draw per mesh, cutout casters per material and alpha; with `reach`, only casters within that sphere.
+#[allow(clippy::too_many_arguments)]
+fn shadow_pass(
+    list: &mut d3d12::CommandList,
+    device: &d3d12::Device,
+    pipelines: &mut d3d12::PipelineCache,
+    cx: &ShadowContext<'_>,
+    draws: &[Draw],
+    view_proj: &Mat4,
+    target: &d3d12::View,
+    reach: Option<(Vec3, f32)>,
+) -> Result<(), String> {
+    list.clear_depth(target, 1.0, 0);
+    list.set_targets(&[], Some(target));
+    let mut frame = FrameCb::zeroed();
+    frame.view_proj = cb::mat(view_proj);
+    frame.time_params = time_params(cx.time);
+    list.set_constants(0, bytemuck::bytes_of(&frame))?;
+    let frustum = Frustum::from_view_proj(view_proj);
+    let casts = |d: &Draw| {
+        d.cast
+            && (!d.bounds.is_valid()
+                || (frustum.intersects_aabb(&d.bounds)
+                    && reach.is_none_or(|(c, r)| (clamp_point(c, &d.bounds) - c).length() <= r)))
+    };
+    let cutout = |d: &Draw| d.mat.blend_mode == 1 && cx.cutouts.contains_key(&(Arc::as_ptr(&d.mat) as usize));
+    let key_of = |program: &DxilProgram, two_sided: bool| {
+        let mut key = PipelineKey::with_id(program.id, VertexKind::MeshInstanced, None, Some(SHADOW_FORMAT));
+        key.depth_bias = SHADOW_BIAS;
+        key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
+        key.depth_only_fragment = true;
+        if two_sided {
+            key.cull = None;
+        }
+        key
+    };
+    // Runs of one mesh (and sidedness) drawn instanced.
+    let mut draw_runs = |list: &mut d3d12::CommandList, program: &DxilProgram, run: &[&Draw]| -> Result<(), String> {
+        let mut i = 0;
+        while i < run.len() {
+            let (mesh, two_sided) = (&run[i].mesh, run[i].mat.double_sided);
+            let n = run[i..].iter().take_while(|d| d.mesh.id == mesh.id && d.mat.double_sided == two_sided).count();
+            let instances: Vec<InstanceData> =
+                run[i..i + n].iter().map(|d| InstanceData::new(&d.world, None)).collect();
+            list.set_pipeline(pipelines.get(device, program, &key_of(program, two_sided))?);
+            list.set_vertex_buffer(0, &mesh.vb, 0);
+            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+            list.set_index_buffer(&mesh.ib, 0, true);
+            list.draw_indexed(mesh.indices, n as u32, 0, 0, 0);
+            i += n;
+        }
+        Ok(())
+    };
+    let mut plain: Vec<&Draw> = draws.iter().filter(|d| casts(d) && !cutout(d)).collect();
+    plain.sort_by_key(|d| (d.mesh.id, d.mat.double_sided));
+    draw_runs(list, cx.shadow, &plain)?;
+    // Cutout casters per material and alpha of the tint (what the pixels are dropped by), by mesh within.
+    let mut cut: Vec<&Draw> = draws.iter().filter(|d| casts(d) && cutout(d)).collect();
+    let group_of = |d: &Draw| (Arc::as_ptr(&d.mat) as usize, d.tint.a.to_bits());
+    cut.sort_by_key(|d| (group_of(d), d.mesh.id));
+    for group in cut.chunk_by(|a, b| group_of(a) == group_of(b)) {
+        let (cb, albedo, sampler) = &cx.cutouts[&group_of(group[0]).0];
+        let mut o = ObjectCb::zeroed();
+        o.world = cb::mat(&Mat4::IDENTITY);
+        o.tint = cb::color(group[0].tint);
+        list.set_constants(1, bytemuck::bytes_of(&o))?;
+        list.set_constants(2, bytemuck::bytes_of(cb))?;
+        let albedo = albedo.as_ref().and_then(View::as_d3d12).map_or(cx.white, |v| v.as_ref());
+        list.set_resources(&[Bind::Texture(albedo)])?;
+        list.set_samplers(&[*sampler])?;
+        draw_runs(list, cx.shadow_cutout, group)?;
+    }
+    Ok(())
 }
 
 /// `mesh` on the GPU, written by `list`; None without vertices or indices.

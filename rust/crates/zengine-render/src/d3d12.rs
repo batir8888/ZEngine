@@ -278,7 +278,7 @@ fn address(a: Address) -> D3D12_TEXTURE_ADDRESS_MODE {
         Address::Repeat => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
         Address::Mirror => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
         Address::Clamp => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-        Address::Border => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        Address::Border | Address::BorderWhite => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
     }
 }
 
@@ -311,7 +311,7 @@ fn sampler_desc(s: &SamplerDesc) -> D3D12_SAMPLER_DESC {
         MipLODBias: 0.0,
         MaxAnisotropy: s.anisotropy.max(1) as u32,
         ComparisonFunc: compare(s.compare.unwrap_or(Compare::Never)),
-        BorderColor: [0.0; 4],
+        BorderColor: if s.address.contains(&Address::BorderWhite) { [1.0; 4] } else { [0.0; 4] },
         MinLOD: 0.0,
         MaxLOD: f32::MAX,
     }

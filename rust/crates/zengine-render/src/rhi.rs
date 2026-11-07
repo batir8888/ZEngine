@@ -188,6 +188,8 @@ pub enum Address {
     Clamp,
     /// Transparent black outside.
     Border,
+    /// Opaque white outside: a shadow map compares as lit.
+    BorderWhite,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

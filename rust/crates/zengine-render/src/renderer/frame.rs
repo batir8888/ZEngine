@@ -83,6 +83,201 @@ pub(super) fn view_constants(f: &mut FrameCb, vp: &ViewParams<'_>, st: &SceneSet
     f.sky_ground = cb::color(st.sky_ground);
 }
 
+/// The directional shadow cascades of `vp` for a light shining along `light_dir` (normalized): the view-projection of
+/// each, with the cascade constants of `f` filled. One map fitted to the whole scene when the view is not split.
+pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb, f: &mut FrameCb) -> Vec<Mat4> {
+    let count = vp.shadow_cascades.clamp(1, SHADOW_CASCADES as i32) as usize;
+    let up = if light_dir.y.abs() > 0.98 { Vec3::RIGHT } else { Vec3::UP };
+    let scene_radius = scene_bounds.extents().length().max(1.0);
+    // Camera frustum: the four corner rays from the near to the far plane, and the view direction.
+    let inv_vp = (vp.view * vp.proj).inverse();
+    let mut near_c = [Vec3::ZERO; 4];
+    let mut far_c = [Vec3::ZERO; 4];
+    for i in 0..4 {
+        let (x, y) = (if i & 1 != 0 { 1.0 } else { -1.0 }, if i & 2 != 0 { 1.0 } else { -1.0 });
+        near_c[i] = inv_vp.project(Vec3::new(x, y, 0.0));
+        far_c[i] = inv_vp.project(Vec3::new(x, y, 1.0));
+    }
+    let fwd =
+        ((far_c[0] + far_c[1] + far_c[2] + far_c[3]) - (near_c[0] + near_c[1] + near_c[2] + near_c[3])).normalize();
+    let d0 = (near_c[0] - vp.camera_pos).dot(fwd);
+    let d1 = (far_c[0] - vp.camera_pos).dot(fwd);
+    let max_d = vp.shadow_distance.min(d1);
+    // Written so that NaN distances also take the single-map path.
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    let degenerate = !(d1 > d0 + 1e-4) || !(max_d > d0);
+    if count == 1 || degenerate {
+        // One map fitted to the whole scene.
+        let center = scene_bounds.center();
+        let r = scene_radius;
+        let view = Mat4::look_at_lh(center - light_dir * (r * 2.0), center, up);
+        let vpm = view * Mat4::ortho_lh(r * 2.0, r * 2.0, 0.1, r * 4.0);
+        f.cascade_vp[0] = cb::mat(&vpm);
+        f.cascade_splits[0] = 3.0e38;
+        f.cascade_texel[0] = 0.02; // normal offset 0.03, as before
+        f.cascade_params[0] = 1.0;
+        f.cascade_extent[0] = r * 2.0;
+        f.cascade_depth[0] = r * 4.0 - 0.1;
+        f.light_view_proj = cb::mat(&vpm);
+        return vec![vpm];
+    }
+    // Split distances: 2 and 4 cascades like the reference engine, an even log/linear mix for 3.
+    let fractions: &[f32] = match count {
+        2 => &[0.333, 1.0],
+        3 => &[0.15, 0.4, 1.0],
+        _ => &[0.067, 0.2, 0.467, 1.0],
+    };
+    let light_rot = Mat4::look_at_lh(Vec3::ZERO, light_dir, up); // light space without translation
+    let light_rot_inv = light_rot.inverse();
+    let mut prev = d0;
+    let mut out = Vec::with_capacity(fractions.len());
+    for (c, &fraction) in fractions.iter().enumerate() {
+        let slice_far = d0 + (max_d - d0) * fraction;
+        let mut pts = [Vec3::ZERO; 8];
+        for i in 0..4 {
+            let ray = far_c[i] - near_c[i];
+            pts[i] = near_c[i] + ray * ((prev - d0) / (d1 - d0));
+            pts[i + 4] = near_c[i] + ray * ((slice_far - d0) / (d1 - d0));
+        }
+        let mut center = pts.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / 8.0);
+        let mut r = pts.iter().map(|&p| (p - center).length()).fold(0.0, f32::max);
+        r = (r * 16.0).ceil() / 16.0;
+        let texel = 2.0 * r / SHADOW_SIZE as f32;
+        // Stable cascades: the centre moves in whole shadow texels across the light's view plane.
+        let mut lc = light_rot.transform_point(center);
+        lc.x = (lc.x / texel).floor() * texel;
+        lc.y = (lc.y / texel).floor() * texel;
+        center = light_rot_inv.transform_point(lc);
+        // Casters between the light and the slice count too: the near plane is pulled back past the scene.
+        let back = r + scene_radius * 2.0 + (center - scene_bounds.center()).length();
+        let view = Mat4::look_at_lh(center - light_dir * back, center, up);
+        let vpm = view * Mat4::ortho_lh(r * 2.0, r * 2.0, 0.1, back + r);
+        f.cascade_vp[c] = cb::mat(&vpm);
+        f.cascade_splits[c] = slice_far;
+        f.cascade_texel[c] = texel;
+        f.cascade_extent[c] = r * 2.0;
+        f.cascade_depth[c] = back + r - 0.1;
+        out.push(vpm);
+        prev = slice_far;
+    }
+    f.cascade_params[0] = count as f32;
+    f.cascade_params[1] = 0.1;
+    f.light_view_proj = f.cascade_vp[0];
+    out
+}
+
+/// Shadow slices a local light takes: six faces of a point light, one of a spot light.
+pub(super) fn local_slices_of(l: &LightInfo) -> usize {
+    if l.light_type == 1 { 6 } else { 1 }
+}
+
+/// The spot and point lights (indices into `lights`) that get local shadow slices, while slices last: those reaching
+/// the view, the most significant first. `holders` are the lights that had slices: one keeps them against slightly
+/// better ones, so that shadows do not come and go as lights trade places; they become the chosen ones.
+pub(super) fn local_shadow_lights(
+    lights: &[LightInfo],
+    frustum: &Frustum,
+    camera: Vec3,
+    holders: &mut FastSet<ObjectId>,
+) -> Vec<usize> {
+    let mut candidates: Vec<usize> = (0..lights.len())
+        .filter(|&i| {
+            let l = &lights[i];
+            l.light_type != 0
+                && l.shadows
+                && l.strength > 0.0
+                && l.range > 0.0
+                && frustum.intersects_sphere(l.pos, l.range)
+        })
+        .collect();
+    let worth = |l: &LightInfo| {
+        let held = l.id.is_some_and(|id| holders.contains(&id));
+        light_clusters::significance(l, camera) * if held { 1.25 } else { 1.0 }
+    };
+    candidates.sort_by(|&a, &b| worth(&lights[b]).total_cmp(&worth(&lights[a])));
+    let (mut held, mut chosen, mut budget) = (FastSet::default(), Vec::new(), 0);
+    for i in candidates {
+        let need = local_slices_of(&lights[i]);
+        if budget + need > LOCAL_SHADOW_SLICES {
+            continue;
+        }
+        budget += need;
+        chosen.push(i);
+        held.extend(lights[i].id);
+    }
+    *holders = held;
+    chosen
+}
+
+/// Puts the `chosen` lights into slices of the local shadow map: each where it was before (`slices`: the light each
+/// slice held) if it still can be (its shadow may not need drawing again), the others into the free slices. Returns
+/// the slices in use.
+pub(super) fn place_local_shadows(
+    slices: &[Option<ObjectId>; LOCAL_SHADOW_SLICES],
+    lights: &mut [LightInfo],
+    chosen: &[usize],
+) -> usize {
+    let mut used = [false; LOCAL_SHADOW_SLICES];
+    let mut rest = Vec::new();
+    for &i in chosen {
+        let (n, id) = (local_slices_of(&lights[i]), lights[i].id);
+        let before = id.and_then(|id| slices.iter().position(|s| *s == Some(id)));
+        match before {
+            Some(s) if s + n <= LOCAL_SHADOW_SLICES && (s..s + n).all(|k| !used[k] && slices[k] == id) => {
+                used[s..s + n].fill(true);
+                lights[i].slice = s as i32;
+            }
+            _ => rest.push(i),
+        }
+    }
+    for &i in &rest {
+        let n = local_slices_of(&lights[i]);
+        match (0..=LOCAL_SHADOW_SLICES - n).find(|&s| used[s..s + n].iter().all(|u| !u)) {
+            Some(s) => {
+                used[s..s + n].fill(true);
+                lights[i].slice = s as i32;
+            }
+            None => {
+                // Too scattered for this light: all of them in a row again.
+                let mut s = 0;
+                for &i in chosen {
+                    lights[i].slice = s as i32;
+                    s += local_slices_of(&lights[i]);
+                }
+                return s;
+            }
+        }
+    }
+    used.iter().rposition(|&u| u).map_or(0, |s| s + 1)
+}
+
+/// The view-projections of the shadow faces of local light `l` (+X, -X, +Y, -Y, +Z, -Z of a point light; the cone of a
+/// spot light), with its `texel_per_dist` set.
+pub(super) fn local_faces(l: &mut LightInfo) -> SmallVec<[Mat4; 6]> {
+    const MARGIN: f32 = 1.02; // faces overlap a little so that filtering stays inside them
+    if l.light_type == 1 {
+        const DIRS: [Vec3; 6] = [
+            Vec3::RIGHT,
+            Vec3::new(-1.0, 0.0, 0.0),
+            Vec3::UP,
+            Vec3::new(0.0, -1.0, 0.0),
+            Vec3::FORWARD,
+            Vec3::new(0.0, 0.0, -1.0),
+        ];
+        const UPS: [Vec3; 6] = [Vec3::UP, Vec3::UP, Vec3::new(0.0, 0.0, -1.0), Vec3::FORWARD, Vec3::UP, Vec3::UP];
+        let proj = Mat4::perspective_fov_lh(2.0 * MARGIN.atan(), 1.0, 0.05, l.range);
+        l.texel_per_dist = 2.0 * MARGIN / LOCAL_SHADOW_SIZE as f32;
+        (0..6).map(|face| Mat4::look_at_lh(l.pos, l.pos + DIRS[face], UPS[face]) * proj).collect()
+    } else {
+        let dir = l.dir.normalize();
+        let up = if dir.y.abs() > 0.98 { Vec3::RIGHT } else { Vec3::UP };
+        let tan_half = l.spot_half.tan() * MARGIN;
+        let proj = Mat4::perspective_fov_lh(2.0 * tan_half.atan(), 1.0, 0.05, l.range);
+        l.texel_per_dist = 2.0 * tan_half / LOCAL_SHADOW_SIZE as f32;
+        smallvec![Mat4::look_at_lh(l.pos, l.pos + dir, up) * proj]
+    }
+}
+
 /// A row per property of every light (the light buffer has them all, `extra` more rows to come), and the first lights
 /// with the light counts in the frame constants; `do_shadow`: the first light casts the directional shadow.
 pub(super) fn light_rows(lights: &[LightInfo], do_shadow: bool, extra: usize, f: &mut FrameCb) -> Vec<[f32; 4]> {
