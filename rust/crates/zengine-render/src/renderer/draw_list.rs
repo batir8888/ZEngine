@@ -199,7 +199,7 @@ impl Index<usize> for DrawList {
 const OTHER_LISTS: usize = 4;
 const OTHER_LIST_TTL: u64 = 600;
 
-fn mesh_bounds(mesh: &Mesh, world: &Mat4) -> Aabb {
+pub(super) fn mesh_bounds(mesh: &Mesh, world: &Mat4) -> Aabb {
     if mesh.bounds.is_valid() { mesh.bounds.transformed(world) } else { Aabb::default() }
 }
 

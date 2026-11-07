@@ -6,7 +6,8 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use zengine_assets::Texture;
+use zengine_assets::{AssetDatabase, Material, Texture};
+use zengine_math::{DEG2RAD, Mat4, Quat, Vec3};
 use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
 use zengine_render::program::{self, input_semantics};
@@ -18,7 +19,9 @@ use zengine_render::rhi::{
     VertexAttribute, VertexBufferLayout, VertexFormat, ViewDesc, ViewDimension,
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
-use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, gpu, merge_ui_batches};
+use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
+use zengine_scene::Scene;
+use zengine_scene::components::{Light, MeshRenderer, PostSettings, register_builtin_components};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
@@ -58,7 +61,7 @@ fn alone_with(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
     assert!(status.success(), "{test} failed in its own process:\n{output}");
     // A wrong name runs no test and passes too.
     assert!(output.contains("test result: ok. 1 passed"), "{test} did not run in its own process:\n{output}");
-    output.lines().filter(|l| l.starts_with("SKIP")).for_each(|l| eprintln!("{l}"));
+    output.lines().filter(|l| l.starts_with("SKIP") || l.starts_with("NOTE")).for_each(|l| eprintln!("{l}"));
     false
 }
 
@@ -1421,6 +1424,176 @@ fn the_renderer_draws_the_ui_on_its_own_d3d12() {
     check_ui_frame(&got, &want);
     // The UI again over another target: no texture is uploaded twice (same views), the same image comes out.
     assert_eq!(draw(&mut renderer), got);
+    assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
+    let messages = renderer.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+const SCENE_W: u32 = 320;
+const SCENE_H: u32 = 180;
+/// The file with the wgpu image of a scene test.
+const SCENE_WANT: &str = "ZENGINE_TEST_SCENE_WANT";
+
+/// A mesh renderer at `pos`.
+fn mesh_object(scene: &mut Scene, name: &str, pos: Vec3, mesh: &str, material: Option<&str>) -> u32 {
+    let go = scene.create(name, None);
+    scene.transform_mut(go).local_position = pos;
+    let id = scene.add_component(go, "MeshRenderer").unwrap();
+    let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.mesh = mesh.into();
+    if let Some(m) = material {
+        mr.material = m.into();
+    }
+    go
+}
+
+/// Materials of [`meshes_frame`]: a checker with a normal map and a metallic-roughness map (sRGB and linear
+/// textures, mipmaps, a sampler of its own), a cutout one with holes and a transparent one.
+fn scene_materials(db: &mut AssetDatabase) {
+    let texture = |db: &mut AssetDatabase,
+                   name: &str,
+                   size: i32,
+                   srgb: bool,
+                   filter: i32,
+                   texel: &dyn Fn(i32, i32) -> [u8; 4]| {
+        let rgba = (0..size * size).flat_map(|i| texel(i % size, i / size)).collect();
+        let t = Texture {
+            width: size,
+            height: size,
+            srgb,
+            filter_mode: filter,
+            aniso_level: 4,
+            rgba,
+            ..Default::default()
+        };
+        db.register_transient_texture(name, Some(Arc::new(t)));
+    };
+    texture(db, "test:checker", 16, true, 2, &|x, y| {
+        if (x / 4 + y / 4) % 2 == 0 { [230, 200, 60, 255] } else { [40, 90, 160, 255] }
+    });
+    texture(db, "test:bumps", 8, false, 1, &|x, y| [128 + (x % 4) as u8 * 20, 128 + (y % 4) as u8 * 15, 230, 255]);
+    texture(db, "test:metal", 4, false, 1, &|x, _| [0, 60 + x as u8 * 40, 200, 255]);
+    texture(db, "test:holes", 8, true, 0, &|x, y| [255, 255, 255, if (x + y) % 3 == 0 { 0 } else { 255 }]);
+    let materials = [
+        (
+            "test:textured",
+            Material {
+                albedo_map: "test:checker".into(),
+                normal_map: "test:bumps".into(),
+                metallic_roughness_map: "test:metal".into(),
+                tiling: zengine_math::Vec2::new(2.0, 2.0),
+                ..Default::default()
+            },
+        ),
+        (
+            "test:cutout",
+            Material {
+                blend_mode: 1,
+                cutoff: 0.5,
+                double_sided: true,
+                albedo_map: "test:holes".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "test:glass",
+            Material { blend_mode: 2, color: zengine_math::Color::rgba(0.2, 0.9, 0.4, 0.45), ..Default::default() },
+        ),
+    ];
+    for (name, m) in materials {
+        db.register_transient_material(name, Some(Arc::new(m)));
+    }
+}
+
+/// A lit ground with a cube, a sphere, a textured cube, a cutout and a transparent object, a sun and a point light
+/// (from the light grid), without shadows, sky or post-processing, 320 x 180 as RGBA8 rows; the draw calls with it.
+fn meshes_frame(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    mesh_object(&mut scene, "Ground", Vec3::ZERO, "builtin:Plane", None);
+    let textured = mesh_object(&mut scene, "Textured", Vec3::new(2.3, 0.7, 0.5), "builtin:Cube", Some("test:textured"));
+    scene.transform_mut(textured).local_rotation = Quat::euler(Vec3::new(20.0, -35.0, 10.0));
+    let cutout = mesh_object(&mut scene, "Cutout", Vec3::new(-2.8, 0.8, 1.0), "builtin:Cube", Some("test:cutout"));
+    scene.transform_mut(cutout).local_scale = Vec3::new(1.2, 1.6, 1.2);
+    mesh_object(&mut scene, "Glass", Vec3::new(-0.4, 0.7, -1.6), "builtin:Sphere", Some("test:glass"));
+    let cube = mesh_object(&mut scene, "Cube", Vec3::new(-1.5, 0.5, 0.0), "builtin:Cube", Some("builtin:Red"));
+    scene.transform_mut(cube).local_rotation = Quat::euler(Vec3::new(0.0, 30.0, 0.0));
+    mesh_object(&mut scene, "Sphere", Vec3::new(0.5, 0.5, 0.0), "builtin:Sphere", Some("builtin:Blue"));
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    scene.add_component(sun, "Light").unwrap();
+    let lamp = scene.create("Lamp", None);
+    scene.transform_mut(lamp).local_position = Vec3::new(-0.5, 1.2, -1.0);
+    let id = scene.add_component(lamp, "Light").unwrap();
+    let l = scene.get_as_mut::<Light>(id).unwrap();
+    (l.light_type, l.range, l.intensity) = (1, 4.0, 3.0);
+    l.color = zengine_math::Color::rgba(1.0, 0.8, 0.3, 1.0);
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(0.0, 3.5, -7.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        use_skybox: false,
+        shadows: false,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let draws = r.stats().draw_calls;
+    (r.readback_rgba(&rt).unwrap(), draws)
+}
+
+/// Meshes of backlog G-1: the scene of [`meshes_frame`] on the `Renderer`'s own D3D12 backend comes out as on wgpu,
+/// one draw per object, without a wgpu device or a debug layer message.
+#[test]
+fn the_renderer_draws_meshes_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_meshes_on_its_own_d3d12";
+    if std::env::var_os(ALONE).is_none() {
+        let mut renderer = match Renderer::headless() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: no renderer: {e}");
+                return;
+            }
+        };
+        let want = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(want.path(), meshes_frame(&mut renderer).0).unwrap();
+        let own = [
+            (SCENE_WANT, want.path().as_os_str()),
+            (OWN_BACKEND_VAR, "d3d12".as_ref()),
+            ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
+        ];
+        alone_with(test, &own);
+        return;
+    }
+    let want = std::fs::read(std::env::var_os(SCENE_WANT).expect("the wgpu image")).unwrap();
+    let mut renderer = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SKIP: no D3D12 renderer: {e}");
+            return;
+        }
+    };
+    assert!(renderer.is_own_d3d12());
+    let (got, draws) = meshes_frame(&mut renderer);
+    assert_eq!(draws, 6, "one draw per object");
+    let pixels = |v: &[u8]| v.as_chunks::<4>().0.to_vec();
+    let (a, b) = (pixels(&got), pixels(&want));
+    let diffs: Vec<u32> =
+        a.iter().zip(&b).map(|(x, y)| (0..3).map(|c| x[c].abs_diff(y[c]) as u32).max().unwrap()).collect();
+    let mean = diffs.iter().sum::<u32>() as f64 / diffs.len() as f64;
+    let max = diffs.iter().max().copied().unwrap_or(0);
+    let over = diffs.iter().filter(|&&d| d > 2).count();
+    println!("NOTE: D3D12 vs wgpu: mean channel difference {mean:.4}, max {max}, {over} pixels over 2");
+    let colors: std::collections::HashSet<[u8; 4]> = a.iter().step_by(31).copied().collect();
+    assert!(colors.len() > 20, "{} colours", colors.len());
+    assert!(mean < 0.05 && over * 1000 < diffs.len(), "mean {mean:.4}, {over} pixels over 2, max {max}");
+    // Again: the meshes stay on the GPU, the same image comes out.
+    assert_eq!(meshes_frame(&mut renderer).0, got);
     assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
     let messages = renderer.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
