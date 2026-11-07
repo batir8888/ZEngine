@@ -1509,6 +1509,14 @@ fn scene_materials(db: &mut AssetDatabase) {
 /// (from the light grid), without sky or post-processing, 320 x 180 as RGBA8 rows; the draw calls with it. With
 /// `cascades` the lights cast shadows through that many cascades, and a spot light comes in.
 fn meshes_frame(r: &mut Renderer, cascades: i32) -> (Vec<u8>, i32) {
+    scene_frame(r, cascades, &|_, _, _| {})
+}
+
+/// What a scene test changes in the assets, the scene and the view before the frame.
+type Look = dyn Fn(&mut AssetDatabase, &mut Scene, &mut ViewParams<'_>);
+
+/// The scene of [`meshes_frame`] as `look` changes it.
+fn scene_frame(r: &mut Renderer, cascades: i32, look: &Look) -> (Vec<u8>, i32) {
     register_builtin_components();
     let mut db = AssetDatabase::new();
     scene_materials(&mut db);
@@ -1545,7 +1553,7 @@ fn meshes_frame(r: &mut Renderer, cascades: i32) -> (Vec<u8>, i32) {
     }
     let mut rt = r.create_render_target(SCENE_W, SCENE_H);
     let eye = Vec3::new(0.0, 3.5, -7.0);
-    let vp = ViewParams {
+    let mut vp = ViewParams {
         camera_pos: eye,
         view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
         proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
@@ -1556,6 +1564,7 @@ fn meshes_frame(r: &mut Renderer, cascades: i32) -> (Vec<u8>, i32) {
         occlusion_culling: false,
         ..Default::default()
     };
+    look(&mut db, &mut scene, &mut vp);
     r.render_scene(&mut db, &mut scene, &vp, &mut rt);
     let draws = r.stats().draw_calls;
     (r.readback_rgba(&rt).unwrap(), draws)
@@ -1636,6 +1645,102 @@ fn the_renderer_draws_shadows_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_shadows_on_its_own_d3d12";
     // Cascades, then a spot slice and six point faces, in each frame.
     mirror_scene(test, shadows_frames, (4 + 7 + 1 + 7, "a pass per cascade and local slice"));
+}
+
+/// The scene of [`meshes_frame`] over the gradient sky, the atmosphere of automatic lighting (which also colours the
+/// sun and the ambient light) and a panorama. Only one look has automatic lighting: a sky that changes is made on a
+/// thread, and the frame would show whichever was ready.
+fn sky_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    fn panorama(db: &mut AssetDatabase, scene: &mut Scene) {
+        let (w, h) = (64, 32);
+        let rgba = (0..w * h)
+            .flat_map(|i| {
+                let (x, y) = (i % w, i / w);
+                [(x * 4) as u8, (255 - y * 8) as u8, 120 + (x % 8) as u8 * 15, 255]
+            })
+            .collect();
+        let t = Texture { width: w, height: h, srgb: true, filter_mode: 1, rgba, ..Default::default() };
+        db.register_transient_texture("test:panorama", Some(Arc::new(t)));
+        scene.settings.sky_texture = "test:panorama".into();
+        scene.settings.sky_exposure = 1.3;
+    }
+    let looks: [&Look; 3] = [
+        &|_, _, vp| vp.use_skybox = true,
+        &|_, _, vp| (vp.use_skybox, vp.auto_lighting) = (true, true),
+        &|db, scene, vp| {
+            panorama(db, scene);
+            vp.use_skybox = true;
+        },
+    ];
+    looks_frames(r, &looks)
+}
+
+/// The frames of [`scene_frame`] with each of `looks`, one after the other, and their draws.
+fn looks_frames(r: &mut Renderer, looks: &[&Look]) -> (Vec<u8>, i32) {
+    let (mut image, mut draws) = (Vec::new(), 0);
+    for look in looks {
+        let (frame, n) = scene_frame(r, 0, *look);
+        image.extend(frame);
+        draws += n;
+    }
+    (image, draws)
+}
+
+/// The sky of backlog G-1: the gradient, the atmosphere and a panorama come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_draws_the_sky_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_the_sky_on_its_own_d3d12";
+    mirror_scene(test, sky_frames, (3 * 6, "one draw per object"));
+}
+
+/// The scene of [`meshes_frame`] over the sky through post-processing: the default effects (tonemapping, bloom) with
+/// colour grading; ambient occlusion, depth of field, automatic exposure and chromatic aberration with FXAA; reflections
+/// in a polished floor at half resolution (whose noise does not change from frame to frame).
+fn post_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    let looks: [&Look; 3] = [
+        &|_, _, vp| {
+            vp.use_skybox = true;
+            vp.post = PostSettings {
+                enabled: true,
+                vignette: 0.4,
+                saturation: 1.2,
+                contrast: 1.1,
+                temperature: 10.0,
+                ..Default::default()
+            };
+        },
+        &|_, _, vp| {
+            (vp.use_skybox, vp.fxaa) = (true, true);
+            vp.post = PostSettings {
+                enabled: true,
+                ssao: true,
+                dof: true,
+                focus_distance: 4.0,
+                auto_exposure: true,
+                chromatic_aberration: 0.3,
+                bloom_threshold: 0.6,
+                ..Default::default()
+            };
+        },
+        &|db, scene, vp| {
+            let polished = Material { metallic: 0.8, roughness: 0.08, ..Default::default() };
+            db.register_transient_material("test:polished", Some(Arc::new(polished)));
+            let ground = scene.find_by_name("Ground").expect("the ground");
+            let id = scene.find_component::<MeshRenderer>(ground).expect("its renderer");
+            scene.get_as_mut::<MeshRenderer>(id).unwrap().material = "test:polished".into();
+            vp.use_skybox = true;
+            vp.post = PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() };
+        },
+    ];
+    looks_frames(r, &looks)
+}
+
+/// Post-processing of backlog G-1: tonemapping, bloom, colour grading, ambient occlusion, depth of field, automatic
+/// exposure, reflections and FXAA come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_post_processes_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_post_processes_on_its_own_d3d12";
+    mirror_scene(test, post_frames, (3 * 6, "one draw per object"));
 }
 
 /// Little-endian bytes of `f32`s laid out as `u32`s.

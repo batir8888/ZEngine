@@ -1,17 +1,21 @@
-//! The scene pass on the engine's own D3D12 backend (backlog G-1, meshes and shadows): the mesh renderers lit by the
-//! scene's lights (the directional ones and, through the light grid, point and spot lights) with the directional
-//! light's cascades and the local lights' shadow slices, cleared and depth-tested into the target as on wgpu with
-//! post-processing off. What is not here yet logs once and is left out: the sky, post-processing, automatic and baked
-//! lighting, reflection probes, skinned meshes, terrains, entities, custom shaders, wireframe and overdraw views,
-//! viewports. Sprites, particles, tilemaps and lines are not drawn.
+//! The scene pass on the engine's own D3D12 backend (backlog G-1, meshes, shadows and the sky): the mesh renderers lit
+//! by the scene's lights (the directional ones and, through the light grid, point and spot lights) with the directional
+//! light's cascades and the local lights' shadow slices, over the sky (a gradient, the scene's panorama or the
+//! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
+//! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu. What is not here yet logs once
+//! and is left out: screen-space global illumination, real-time light probes, baked lighting,
+//! reflection probes, skinned meshes, terrains, entities, custom shaders, wireframe and overdraw views, viewports.
+//! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::*;
 use crate::cb::InstanceData;
 use crate::d3d12::Bind;
 use crate::renderer::draw_list::mesh_bounds;
+use crate::renderer::environment::{self, AutoSky};
 use crate::renderer::frame::{self, Item};
 use crate::renderer::light_clusters::{self, LightGrid};
 use crate::rhi::{BufferRange, BufferUsage, Compare};
+use zengine_gi::SkyImage;
 use zengine_scene::components::ReflectionProbe;
 
 /// A mesh on the GPU: 32-byte vertices (position, normal, UV) and 32-bit indices.
@@ -43,10 +47,13 @@ impl ShadowMap {
 /// What the scene pass makes on first use and keeps.
 pub(super) struct ScenePass {
     mesh: DxilProgram,
+    /// Meshes writing the g-buffer too.
+    mesh_g: DxilProgram,
     /// Shadow casters: depth only, and with clip() for cutout materials.
     shadow: DxilProgram,
     shadow_cutout: DxilProgram,
-    /// s0 of materials without a texture.
+    sky: DxilProgram,
+    /// s0 of materials without a texture and of the sky.
     linear: d3d12::Sampler,
     /// s1: shadow map comparisons, lit outside the map.
     compare: d3d12::Sampler,
@@ -65,6 +72,10 @@ pub(super) struct ScenePass {
     /// The lights that had local shadow slices, per GI view, and the light each slice held.
     holders: FastMap<u64, FastSet<ObjectId>>,
     slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
+    /// The sky of automatic lighting.
+    auto_sky: Option<AutoSky>,
+    /// The last view-projection of each camera (`ViewParams::history`): motion blur.
+    history: FastMap<u64, Mat4>,
 }
 
 /// Registers of a mesh draw: t0..t33.
@@ -110,8 +121,10 @@ impl ScenePass {
         compare.compare = Some(Compare::LessEqual);
         Ok(ScenePass {
             mesh: builtin_program("VSMesh", Some("PSMesh"))?,
+            mesh_g: DxilProgram { outputs: 2, ..builtin_program("VSMesh", Some("PSMeshG"))? },
             shadow: builtin_program("VSMeshInst", None)?,
             shadow_cutout: builtin_program("VSMeshInst", Some("PSShadowCutout"))?,
+            sky: builtin_program("VSSky", Some("PSSky"))?,
             linear: device.create_sampler(&linear)?,
             compare: device.create_sampler(&compare)?,
             clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
@@ -124,6 +137,8 @@ impl ScenePass {
             local: None,
             holders: FastMap::default(),
             slices: [None; LOCAL_SHADOW_SLICES],
+            auto_sky: None,
+            history: FastMap::default(),
         })
     }
 
@@ -153,10 +168,8 @@ impl D3d12State {
     fn report_unported(&self, scene: &Scene, vp: &ViewParams<'_>) {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let checks = [
-            (vp.use_skybox && !vp.keep_color, "the sky"),
-            (vp.post.enabled, "post-processing"),
-            (vp.fxaa, "FXAA"),
-            (vp.auto_lighting && vp.scene_lighting, "automatic lighting"),
+            (vp.post.enabled && vp.post.ssrtgi && draw_mode == DrawMode::Shaded, "screen-space global illumination"),
+            (vp.auto_lighting && vp.scene_lighting && vp.gi_view != 0, "real-time light probes"),
             (!scene.settings.lighting_data.is_empty(), "baked lighting"),
             (!scene.first_of_each::<ReflectionProbe>().is_empty(), "reflection probes"),
             (!scene.first_of_each::<SkinnedMeshRenderer>().is_empty(), "skinned meshes"),
@@ -180,12 +193,15 @@ impl D3d12State {
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
     ) -> Result<(), String> {
-        let (Some(color), Some(depth)) = (rt.srgb_view.as_d3d12(), rt.depth_target.as_d3d12()) else {
+        let (Some(color), Some(depth)) = (rt.srgb_view.as_d3d12().cloned(), rt.depth_target.as_d3d12().cloned()) else {
             return Err("a target of another renderer".into());
         };
         self.report_unported(scene, vp);
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
+        }
+        if (vp.post.enabled || vp.fxaa) && self.post.is_none() {
+            self.post = Some(super::post::PostPass::new(&self.device)?);
         }
         self.stats = RendererStats::default();
         self.meshes.prune();
@@ -197,8 +213,14 @@ impl D3d12State {
             light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(light_clusters::BUFFER_LIGHTS));
         self.stats.lights = lights.len() as i32;
         let lod = crate::sprites::compute_lods(db, scene, vp);
-        let D3d12State { device, pipelines, textures, scene: pass, meshes, stats, .. } = self;
+        let D3d12State { device, pipelines, textures, scene: pass, post, meshes, stats, .. } = self;
         let pass = pass.as_mut().expect("made");
+        if vp.history != 0 {
+            match pass.history.get(&vp.history) {
+                Some(m) => (rt.prev_view_proj, rt.has_prev) = (*m, true),
+                None => rt.has_prev = false,
+            }
+        }
 
         // ---- the view's mesh renderers, in the order of the wgpu draw list; those outside the frustum cast shadows
         let mut list = device.command_list()?;
@@ -311,6 +333,20 @@ impl D3d12State {
         // ---- lights and frame constants, as on wgpu
         let st = &scene.settings;
         frame::view_constants(&mut f, vp, st);
+        // The sky of automatic lighting, which also colours the sun.
+        let mut sky_failed = None;
+        let mut upload_sky = |image: &SkyImage| match sky_texture(device, image) {
+            Ok(v) => v,
+            Err(e) => {
+                sky_failed = Some(e);
+                None
+            }
+        };
+        let atmosphere =
+            environment::update_environment(&mut pass.auto_sky, &mut upload_sky, db, scene, vp, &mut lights, &mut f);
+        if let Some(e) = sky_failed {
+            return Err(e);
+        }
         let mut light_rows = frame::light_rows(&lights, do_shadow, slice_count * 4, &mut f);
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let grid = !lights.is_empty();
@@ -327,8 +363,9 @@ impl D3d12State {
         let sky = match &sky_tex {
             Some(t) => upload(device, textures, t)?.map(|(v, _)| v),
             None => None,
-        };
-        f.sky_params = [if sky.is_some() { 1.0 } else { 0.0 }, st.sky_exposure, st.ambient_intensity, 0.0];
+        }
+        .or(atmosphere);
+        f.sky_params = [if sky.is_some() { 1.0 } else { 0.0 }, st.sky_exposure, st.ambient_intensity, f.sky_params[3]];
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         f.debug_params[0] = draw_mode as i32 as f32;
         f.time_params = time_params(vp.time);
@@ -428,34 +465,74 @@ impl D3d12State {
         } else {
             None
         };
+        // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections).
+        let post_on = vp.post.enabled;
+        let (hdr, gbuffer) = match post.as_mut().filter(|_| post_on) {
+            Some(p) => {
+                let (hdr, g) = p.targets(device, rt, draw_mode == DrawMode::Shaded && vp.post.ssr)?;
+                if vp.keep_color {
+                    p.copy_in(&mut list, device, pipelines, rt, &hdr)?;
+                }
+                (Some(hdr), g)
+            }
+            None => (None, None),
+        };
+        let main_format = if post_on { HDR_FORMAT } else { COLOR_SRGB };
+        let target = hdr.as_ref().unwrap_or(&color);
         // The target is sRGB, so the clear colour is linear: convert from authored sRGB.
         let lin = |c: f32| c.max(0.0).powf(2.2);
         let cc = vp.clear_color;
         if !vp.keep_color {
-            list.clear(color, [lin(cc.r), lin(cc.g), lin(cc.b), 1.0]);
+            list.clear(target, [lin(cc.r), lin(cc.g), lin(cc.b), 1.0]);
+        }
+        if let Some(g) = &gbuffer {
+            list.clear(g, [0.0; 4]);
         }
         if !vp.keep_depth {
-            list.clear_depth(depth, 1.0, 0);
+            list.clear_depth(&depth, 1.0, 0);
         }
-        list.set_targets(&[color], Some(depth));
+        match &gbuffer {
+            Some(g) => list.set_targets(&[target, g], Some(&depth)),
+            None => list.set_targets(&[target], Some(&depth)),
+        }
+        // Every draw of a pass with the g-buffer has its second target, masked unless the draw writes it.
+        let g_format = gbuffer.as_ref().map(|_| GBUFFER_FORMAT);
         list.set_constants(0, bytemuck::bytes_of(&f))?;
         debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
         light_rows.resize(light_clusters::LIGHT_ROWS_MAX, [0.0; 4]);
         list.set_constants(7, bytemuck::cast_slice(&light_rows))?;
         let cascade_map = pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array);
         let local_map = pass.local.as_ref().filter(|_| slice_count > 0).map(|m| &m.array);
+        let sky = sky.as_ref().map(|v| v.as_d3d12().ok_or("a texture of another renderer")).transpose()?;
+        if vp.use_skybox && !vp.keep_color {
+            // A fullscreen triangle at the far plane, under everything.
+            let mut key = PipelineKey::with_id(pass.sky.id, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
+            key.gbuffer = g_format;
+            key.depth_mode = DepthMode::Off;
+            key.cull = None;
+            list.set_pipeline(pipelines.get(device, &pass.sky, &key)?);
+            let mut binds = [Bind::None; 4];
+            if let Some(v) = sky {
+                binds[3] = Bind::Texture(v);
+            }
+            list.set_resources(&binds)?;
+            list.set_samplers(&[pass.linear])?;
+            list.draw(3, 1);
+        }
+        let mesh = if gbuffer.is_some() { &pass.mesh_g } else { &pass.mesh };
         for (it, transparent_pass) in opaque.iter().map(|i| (i, false)).chain(transparent.iter().map(|i| (i, true))) {
             let d = &draws[it.rec];
             let mb = &materials[&(Arc::as_ptr(&it.mat) as usize)];
             let (fade, invert) = lod.fade.get(&d.go).copied().unwrap_or((1.0, false));
             let o = frame::object_cb(false, &d.world, &d.normal, d.tint, (fade, invert), d.receive, None);
-            let mut key = PipelineKey::with_id(pass.mesh.id, VertexKind::Mesh, Some(COLOR_SRGB), Some(DEPTH_FORMAT));
+            let mut key = PipelineKey::with_id(mesh.id, VertexKind::Mesh, Some(main_format), Some(DEPTH_FORMAT));
+            key.gbuffer = g_format;
             key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
             if transparent_pass {
                 key.blend = Blend::Alpha;
                 key.depth_mode = DepthMode::Test; // depth test, no depth write
             }
-            list.set_pipeline(pipelines.get(device, &pass.mesh, &key)?);
+            list.set_pipeline(pipelines.get(device, mesh, &key)?);
             list.set_constants(1, bytemuck::bytes_of(&o))?;
             list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
             let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
@@ -467,7 +544,7 @@ impl D3d12State {
             for (reg, v) in &mb.views {
                 binds[*reg] = Bind::Texture(v.as_d3d12().ok_or("a texture of another renderer")?);
             }
-            if let Some(v) = sky.as_ref().and_then(View::as_d3d12) {
+            if let Some(v) = sky {
                 binds[3] = Bind::Texture(v);
             }
             if let Some(m) = cascade_map {
@@ -487,7 +564,21 @@ impl D3d12State {
             stats.objects += 1;
             stats.triangles += (d.mesh.indices / 3) as i32;
         }
+        if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
+            p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref())?;
+        }
+        if vp.fxaa {
+            post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?;
+        }
         device.submit(list)?;
+        rt.prev_view_proj = view_proj;
+        rt.has_prev = true;
+        if vp.history != 0 {
+            if pass.history.len() > 256 {
+                pass.history.clear(); // ids of cameras that are gone
+            }
+            pass.history.insert(vp.history, view_proj);
+        }
         if custom {
             self.unported("custom shaders");
         }
@@ -569,6 +660,22 @@ fn shadow_pass(
         draw_runs(list, cx.shadow_cutout, group)?;
     }
     Ok(())
+}
+
+/// A sky image as a texture with its mips, as on wgpu; None for an empty one.
+fn sky_texture(device: &d3d12::Device, image: &SkyImage) -> Result<Option<View>, String> {
+    if image.mips.is_empty() {
+        return Ok(None);
+    }
+    let mut desc = TextureDesc::d2(image.width, image.height, Format::Rgba16Float, Usage::SAMPLED);
+    desc.mips = image.mips.len() as u32;
+    let texture = device.create_texture(&desc)?;
+    let mut list = device.command_list()?;
+    for (level, bytes) in image.mips.iter().enumerate() {
+        list.write_texture(&texture, level as u32, 0, bytes)?;
+    }
+    device.submit(list)?;
+    Ok(Some(View::d3d12(Arc::new(device.create_view(&texture, &whole(&desc))?))))
 }
 
 /// `mesh` on the GPU, written by `list`; None without vertices or indices.
