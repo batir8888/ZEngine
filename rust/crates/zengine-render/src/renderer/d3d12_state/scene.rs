@@ -223,6 +223,7 @@ impl D3d12State {
         }
 
         // ---- the view's mesh renderers, in the order of the wgpu draw list; those outside the frustum cast shadows
+        let items_start = std::time::Instant::now();
         let mut list = device.command_list()?;
         let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
         scene.update_world_matrices();
@@ -294,6 +295,7 @@ impl D3d12State {
             });
         }
         frame::sort_items(&mut opaque, &mut transparent);
+        cpu_track("CPU.Items", items_start);
 
         // ---- shadows: the directional light's cascades, then the local lights' slices, as on wgpu
         let mut f = FrameCb::zeroed();
@@ -434,6 +436,7 @@ impl D3d12State {
         }
 
         // ---- record
+        let shadows_start = std::time::Instant::now();
         let white = pass.white.as_d3d12().expect("white");
         let shadows = ShadowContext {
             shadow: &pass.shadow,
@@ -453,6 +456,7 @@ impl D3d12State {
             shadow_pass(&mut list, device, pipelines, &shadows, &draws, m, target, Some((l.pos, l.range)))?;
             stats.shadow_passes += 1;
         }
+        cpu_track("CPU.Shadows", shadows_start);
         let cells = if grid {
             let words: &[u8] = bytemuck::cast_slice(&pass.grid.words);
             if pass.cells.as_ref().is_none_or(|c| c.size < words.len() as u64) {
@@ -520,57 +524,70 @@ impl D3d12State {
             list.draw(3, 1);
         }
         let mesh = if gbuffer.is_some() { &pass.mesh_g } else { &pass.mesh };
+        let opaque_start = std::time::Instant::now();
+        // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
+        let (mut bound_mat, mut bound_mesh) = (None, None);
         for (it, transparent_pass) in opaque.iter().map(|i| (i, false)).chain(transparent.iter().map(|i| (i, true))) {
             let d = &draws[it.rec];
-            let mb = &materials[&(Arc::as_ptr(&it.mat) as usize)];
+            let mat_key = Arc::as_ptr(&it.mat) as usize;
+            if bound_mat != Some((mat_key, transparent_pass)) {
+                bound_mat = Some((mat_key, transparent_pass));
+                let mb = &materials[&mat_key];
+                let mut key = PipelineKey::with_id(mesh.id, VertexKind::Mesh, Some(main_format), Some(DEPTH_FORMAT));
+                key.gbuffer = g_format;
+                key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
+                if transparent_pass {
+                    key.blend = Blend::Alpha;
+                    key.depth_mode = DepthMode::Test; // depth test, no depth write
+                }
+                list.set_pipeline(pipelines.get(device, mesh, &key)?);
+                list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
+                let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
+                list.set_samplers(&[mb.sampler, compare, clamped, clamped, clamped, point])?;
+                let mut binds = [Bind::None; MESH_SRVS];
+                for reg in [0, 16, 17, 19] {
+                    binds[reg] = Bind::Texture(white);
+                }
+                for (reg, v) in &mb.views {
+                    binds[*reg] = Bind::Texture(v.as_d3d12().ok_or("a texture of another renderer")?);
+                }
+                if let Some(v) = sky {
+                    binds[3] = Bind::Texture(v);
+                }
+                if let Some(m) = cascade_map {
+                    (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));
+                }
+                if let Some(m) = local_map {
+                    (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
+                }
+                if let Some((buffer, range)) = &cells {
+                    binds[33] = Bind::Buffer(buffer, *range);
+                }
+                list.set_resources(&binds)?;
+            }
             let (fade, invert) = lod.fade.get(&d.go).copied().unwrap_or((1.0, false));
             let o = frame::object_cb(false, &d.world, &d.normal, d.tint, (fade, invert), d.receive, None);
-            let mut key = PipelineKey::with_id(mesh.id, VertexKind::Mesh, Some(main_format), Some(DEPTH_FORMAT));
-            key.gbuffer = g_format;
-            key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
-            if transparent_pass {
-                key.blend = Blend::Alpha;
-                key.depth_mode = DepthMode::Test; // depth test, no depth write
-            }
-            list.set_pipeline(pipelines.get(device, mesh, &key)?);
             list.set_constants(1, bytemuck::bytes_of(&o))?;
-            list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
-            let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
-            list.set_samplers(&[mb.sampler, compare, clamped, clamped, clamped, point])?;
-            let mut binds = [Bind::None; MESH_SRVS];
-            for reg in [0, 16, 17, 19] {
-                binds[reg] = Bind::Texture(white);
+            if bound_mesh != Some(d.mesh.id) {
+                bound_mesh = Some(d.mesh.id);
+                list.set_vertex_buffer(0, &d.mesh.vb, 0);
+                list.set_index_buffer(&d.mesh.ib, 0, true);
             }
-            for (reg, v) in &mb.views {
-                binds[*reg] = Bind::Texture(v.as_d3d12().ok_or("a texture of another renderer")?);
-            }
-            if let Some(v) = sky {
-                binds[3] = Bind::Texture(v);
-            }
-            if let Some(m) = cascade_map {
-                (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));
-            }
-            if let Some(m) = local_map {
-                (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
-            }
-            if let Some((buffer, range)) = &cells {
-                binds[33] = Bind::Buffer(buffer, *range);
-            }
-            list.set_resources(&binds)?;
-            list.set_vertex_buffer(0, &d.mesh.vb, 0);
-            list.set_index_buffer(&d.mesh.ib, 0, true);
             list.draw_indexed(d.mesh.indices, 1, 0, 0, 0);
             stats.draw_calls += 1;
             stats.objects += 1;
             stats.triangles += (d.mesh.indices / 3) as i32;
         }
+        cpu_track("CPU.Opaque", opaque_start);
         if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref())?;
         }
         if vp.fxaa {
             post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?;
         }
+        let submit_start = std::time::Instant::now();
         device.submit(list)?;
+        cpu_track("CPU.Submit", submit_start);
         rt.prev_view_proj = view_proj;
         rt.has_prev = true;
         if vp.history != 0 {

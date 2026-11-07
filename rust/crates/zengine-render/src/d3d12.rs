@@ -43,7 +43,11 @@ use crate::rhi::{
 };
 
 /// Upload memory is taken in chunks of this size (or the size of a larger write).
-const UPLOAD_CHUNK: u64 = 64 * 1024;
+const UPLOAD_CHUNK: u64 = 1 << 20;
+/// Upload memory kept for reuse after the GPU is done with it; past this it is freed.
+const RECYCLED_UPLOAD: u64 = 64 << 20;
+/// Command lists kept for reuse.
+const RECYCLED_LISTS: usize = 16;
 /// Where constant buffers may start, and the size they are rounded up to.
 const CB_ALIGN: u64 = D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT as u64;
 /// Buffers of a swap chain: one shown while the next is drawn.
@@ -605,9 +609,9 @@ struct SamplerState {
 
 /// What a submitted list's commands still use: alive until the fence passes.
 struct Submitted {
-    _allocator: ID3D12CommandAllocator,
-    _list: ID3D12GraphicsCommandList,
-    _uploads: Vec<UploadChunk>,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    uploads: Vec<UploadChunk>,
     _keep: Vec<IUnknown>,
     _textures: Vec<Arc<TextureResource>>,
     /// The ring's head after the list's last table.
@@ -623,6 +627,10 @@ struct Inner {
     signalled: AtomicU64,
     event: HANDLE,
     in_flight: Mutex<Vec<(u64, Submitted)>>,
+    /// Lists and upload memory the GPU is done with, for the next lists.
+    recycled: Mutex<Recycled>,
+    /// Upload chunks made so far (not reused ones).
+    upload_chunks: AtomicU64,
     root: ID3D12RootSignature,
     ring: Ring,
     samplers: Samplers,
@@ -638,6 +646,14 @@ struct Inner {
     /// Argument layouts of indirect indexed draws and dispatches.
     draw_indexed_signature: ID3D12CommandSignature,
     dispatch_signature: ID3D12CommandSignature,
+}
+
+/// See [`Inner::recycled`].
+#[derive(Default)]
+struct Recycled {
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    uploads: Vec<UploadChunk>,
+    upload_bytes: u64,
 }
 
 // SAFETY: the event handle is only waited on and closed; D3D12 objects are free-threaded.
@@ -670,15 +686,27 @@ impl Inner {
     fn retire(&self) {
         // SAFETY: reading the fence's value.
         let done = unsafe { self.fence.GetCompletedValue() };
-        let mut in_flight = self.in_flight.lock().unwrap();
-        let mut tail = None;
-        in_flight.retain(|(v, s)| {
-            let finished = *v <= done;
-            if finished {
-                tail = Some(tail.unwrap_or(0).max(s.ring_end));
+        let finished: Vec<Submitted> = {
+            let mut in_flight = self.in_flight.lock().unwrap();
+            let n = in_flight.iter().take_while(|(v, _)| *v <= done).count();
+            in_flight.drain(..n).map(|(_, s)| s).collect()
+        };
+        let tail = finished.iter().map(|s| s.ring_end).max();
+        if !finished.is_empty() {
+            let mut r = self.recycled.lock().unwrap();
+            for s in finished {
+                if r.lists.len() < RECYCLED_LISTS {
+                    r.lists.push((s.allocator, s.list));
+                }
+                for mut chunk in s.uploads {
+                    if r.upload_bytes + chunk.size <= RECYCLED_UPLOAD {
+                        chunk.used = 0;
+                        r.upload_bytes += chunk.size;
+                        r.uploads.push(chunk);
+                    }
+                }
             }
-            !finished
-        });
+        }
         if let Some(t) = tail {
             let mut pos = self.ring.pos.lock().unwrap();
             pos.1 = pos.1.max(t);
@@ -931,6 +959,8 @@ impl Device {
                 signalled: AtomicU64::new(0),
                 event,
                 in_flight: Mutex::new(Vec::new()),
+                recycled: Mutex::new(Recycled::default()),
+                upload_chunks: AtomicU64::new(0),
                 root,
                 ring,
                 samplers,
@@ -1479,12 +1509,26 @@ impl Device {
     /// A list to record into; [`Device::submit`] runs it.
     pub fn command_list(&self) -> Result<CommandList, String> {
         let i = &self.inner;
+        let reused = i.recycled.lock().unwrap().lists.pop();
         // SAFETY: plain creation calls; the root signature and heaps outlive the list (the device waits for its lists).
+        // A reused list and its allocator were retired: the GPU is done with them.
         unsafe {
-            let allocator: ID3D12CommandAllocator =
-                check("command allocator", i.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT))?;
-            let list: ID3D12GraphicsCommandList =
-                check("command list", i.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None))?;
+            let (allocator, list) = match reused {
+                Some((allocator, list)) => {
+                    check("resetting a command allocator", allocator.Reset())?;
+                    check("resetting a command list", list.Reset(&allocator, None))?;
+                    (allocator, list)
+                }
+                None => {
+                    let allocator: ID3D12CommandAllocator =
+                        check("command allocator", i.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT))?;
+                    let list = check(
+                        "command list",
+                        i.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None),
+                    )?;
+                    (allocator, list)
+                }
+            };
             list.SetDescriptorHeaps(&[Some(i.ring.heap.clone()), Some(i.samplers.gpu.clone())]);
             list.SetGraphicsRootSignature(&i.root);
             list.SetComputeRootSignature(&i.root);
@@ -1523,9 +1567,9 @@ impl Device {
         }
         let value = i.signal()?;
         let submitted = Submitted {
-            _allocator: list.allocator,
-            _list: list.list,
-            _uploads: list.uploads,
+            allocator: list.allocator,
+            list: list.list,
+            uploads: list.uploads,
             _keep: list.keep,
             _textures: list.textures,
             ring_end: list.ring_end,
@@ -1537,6 +1581,11 @@ impl Device {
     /// Waits until the GPU has reached fence `value`.
     pub fn wait(&self, value: u64) -> Result<(), String> {
         self.inner.wait(value)
+    }
+
+    /// Chunks of upload memory made so far: lists reuse those the GPU is done with.
+    pub fn upload_chunks_made(&self) -> u64 {
+        self.inner.upload_chunks.load(Ordering::Relaxed)
     }
 
     /// Waits for everything submitted.
@@ -2408,7 +2457,21 @@ impl CommandList {
     fn upload_space(&mut self, len: u64, align: u64) -> Result<(ID3D12Resource, u64, *mut u8), String> {
         let fits = |c: &UploadChunk| c.used.next_multiple_of(align) + len <= c.size;
         if !self.uploads.last().is_some_and(fits) {
+            let reused = {
+                let mut r = self.inner.recycled.lock().unwrap();
+                let found = r.uploads.iter().position(|c| c.size >= len);
+                found.map(|n| {
+                    let chunk = r.uploads.swap_remove(n);
+                    r.upload_bytes -= chunk.size;
+                    chunk
+                })
+            };
+            if let Some(chunk) = reused {
+                self.uploads.push(chunk);
+                return self.upload_space(len, align);
+            }
             let size = len.max(UPLOAD_CHUNK);
+            self.inner.upload_chunks.fetch_add(1, Ordering::Relaxed);
             let buffer =
                 create_buffer(&self.inner.device, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ)?;
             let mut mapped = std::ptr::null_mut();
