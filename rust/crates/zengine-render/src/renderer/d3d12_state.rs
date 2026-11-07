@@ -13,6 +13,7 @@ use zengine_gi::realtime::ProbeStats;
 
 mod compute;
 mod instance_cull;
+mod light_probes;
 pub(super) mod occlusion;
 mod post;
 mod scene;
@@ -406,15 +407,15 @@ impl D3d12State {
     }
 
     pub fn lighting_stats(&self) -> ProbeStats {
-        ProbeStats::default()
+        self.scene.as_ref().map(|p| p.probes.stats()).unwrap_or_default()
     }
 
     pub fn lighting_settled(&self) -> bool {
-        false
+        self.scene.as_ref().is_none_or(|p| p.probes.settled(self.draws.version()))
     }
 
     pub fn lighting_refined(&self) -> bool {
-        false
+        self.scene.as_ref().is_none_or(|p| p.probes.refined(self.draws.version()))
     }
 
     pub fn update_effects(&mut self, _db: &mut AssetDatabase, _scene: &Scene, _time: f32) {}

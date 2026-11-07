@@ -953,7 +953,7 @@ pub(crate) struct WgpuState {
     /// The uploaded light probe grid of baked lighting.
     gi: Option<gi::GiVolume>,
     auto_sky: Option<environment::AutoSky>,
-    dynamic_gi: dynamic_gi::DynamicGi,
+    dynamic_gi: dynamic_gi::DynamicGi<Arc<gi::ProbeTextures>>,
     /// Shadow maps of 2D point lights.
     shadow_2d: Option<lights2d::ShadowMap2d>,
     /// The lightmaps of baked lighting.
@@ -2575,7 +2575,7 @@ impl WgpuState {
         let wire_ok = self.gpu.has(wgpu::Features::POLYGON_MODE_LINE);
         f.debug_params[0] = draw_mode as i32 as f32;
         f.time_params = time_params(vp.time);
-        let gi_views = match self.update_gi(db, scene, vp, &mut f) {
+        let gi_views = match self.update_baked_gi(db, scene, vp, &mut f) {
             Some(baked) => Some(baked),
             None => self.update_dynamic_gi(db, scene, vp, &all_lights, &mut f),
         };

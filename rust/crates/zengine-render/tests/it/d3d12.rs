@@ -1984,6 +1984,114 @@ fn the_renderer_culls_hidden_objects_on_its_own_d3d12() {
     mirror_scene(test, occlusion_frames, (want.to_string(), "early/late, draws and objects per frame"));
 }
 
+/// Light probes of backlog G-1: a room lit by the sun through a window and by the real-time probes of automatic
+/// lighting once they have traced everything, then two baked grids of uneven probes (constant and normal terms) around
+/// two boxes. The pictures, and the draw calls of both (packed in one number).
+fn probes_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    let wall = |scene: &mut Scene, min: [f32; 3], max: [f32; 3], material: Option<&str>| {
+        let (a, b) = (Vec3::new(min[0], min[1], min[2]), Vec3::new(max[0], max[1], max[2]));
+        let go = mesh_object(scene, "Wall", (a + b) * 0.5, "builtin:Cube", material);
+        scene.transform_mut(go).local_scale = b - a;
+    };
+    let t = 0.4;
+    wall(&mut scene, [-20.0, -1.0, -20.0], [20.0, 0.0, 20.0], None);
+    wall(&mut scene, [-5.0, 4.0, -5.0], [5.0, 4.0 + t, 5.0], None);
+    wall(&mut scene, [-5.0, 0.0, -5.0], [-5.0 + t, 4.0, 5.0], None);
+    wall(&mut scene, [-5.0, 0.0, 5.0 - t], [5.0, 4.0, 5.0], None);
+    wall(&mut scene, [-5.0, 0.0, -5.0], [-2.0, 4.0, -5.0 + t], None);
+    wall(&mut scene, [2.0, 0.0, -5.0], [5.0, 4.0, -5.0 + t], None);
+    wall(&mut scene, [-2.0, 3.0, -5.0], [2.0, 4.0, -5.0 + t], None);
+    wall(&mut scene, [-2.0, 0.0, -5.0], [2.0, 0.8, -5.0 + t], None);
+    // A red wall to bleed its colour.
+    wall(&mut scene, [5.0 - t, 0.0, -5.0], [5.0, 4.0, 5.0], Some("builtin:Red"));
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(35.0, 0.0, 0.0));
+    let id = scene.add_component(sun, "Light").unwrap();
+    scene.get_as_mut::<Light>(id).unwrap().shadows = true;
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(-3.0, 1.7, 3.5);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(3.0, 1.2, -1.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 200.0),
+        post: PostSettings { enabled: false, ..Default::default() },
+        auto_lighting: true,
+        gi_view: 1,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    while !r.lighting_refined() {
+        assert!(start.elapsed() < Duration::from_secs(240), "the probes keep tracing");
+        std::thread::sleep(Duration::from_millis(2));
+        r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    }
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let mut image = r.readback_rgba(&rt).unwrap();
+    let draws = r.stats().draw_calls;
+
+    // Baked grids of 3 x 3 x 3 probes in a project of their own, without ambient light.
+    let grid = |min: Vec3, max: Vec3, seed: f32| zengine_gi::ProbeGrid {
+        object: 0,
+        bounds: zengine_math::Aabb { min, max },
+        counts: [3, 3, 3],
+        probes: (0..27)
+            .map(|i| {
+                let wave = |k: usize| (i as f32 * 0.37 + k as f32 * 1.3 + seed).sin() * 0.5 + 0.5;
+                std::array::from_fn(|k| if k % 4 == 0 { wave(k) } else { wave(k) * 0.6 - 0.3 })
+            })
+            .collect(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let data = zengine_gi::LightingData {
+        probe_grids: vec![
+            grid(Vec3::new(-6.0, -2.0, -2.0), Vec3::new(-1.0, 2.0, 2.0), 0.0),
+            grid(Vec3::new(1.0, -2.0, -2.0), Vec3::new(6.0, 2.0, 2.0), 2.0),
+        ],
+        ..Default::default()
+    };
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let mut scene = Scene::new();
+    scene.settings.ambient = zengine_math::Color::BLACK;
+    scene.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+    let cube = mesh_object(&mut scene, "Cube", Vec3::new(-3.5, 0.0, 0.0), "builtin:Cube", None);
+    scene.transform_mut(cube).local_scale = Vec3::new(3.0, 3.0, 3.0);
+    scene.transform_mut(cube).local_rotation = Quat::euler(Vec3::new(20.0, 35.0, 0.0));
+    let sphere = mesh_object(&mut scene, "Sphere", Vec3::new(3.5, 0.0, 0.0), "builtin:Sphere", None);
+    scene.transform_mut(sphere).local_scale = Vec3::new(3.5, 3.5, 3.5);
+    let eye = Vec3::new(0.0, 1.0, -9.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        clear_color: zengine_math::Color::BLACK,
+        use_skybox: false,
+        shadows: false,
+        post: PostSettings { enabled: false, ..Default::default() },
+        auto_lighting: false,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    image.extend(r.readback_rgba(&rt).unwrap());
+    (image, draws + 64 * r.stats().draw_calls)
+}
+
+/// Light probes of backlog G-1 on the own D3D12 backend: real-time and baked ones light the scene as on wgpu.
+#[test]
+fn the_renderer_lights_with_probes_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_lights_with_probes_on_its_own_d3d12";
+    // The walls in two instanced runs (the red one apart); then the cube and the sphere.
+    mirror_scene(test, probes_frames, (2 + 64 * 2, "draws of both scenes"));
+}
+
 /// Two frames of one scene with edits between them, and their drawn and culled objects (packed in one number):
 /// an object leaves the view and one comes in, one is deactivated, one destroyed, one added, one gets another
 /// material and one a layer the camera leaves out.
