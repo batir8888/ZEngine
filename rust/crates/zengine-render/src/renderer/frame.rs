@@ -527,3 +527,72 @@ pub(super) fn draw_source(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectI
     let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
     Some(DrawSource { kind, layer, slot, mesh, mat, tint, cast, receive, block, keywords, bones })
 }
+
+/// The constants of a post-processing pass: `flags` say whether bloom, ambient occlusion and depth of field are on,
+/// `blur` is the source's texel size and the blur direction, `time` advances per frame (film grain) and `ssr` says
+/// whether the composite blends reflections.
+pub(super) fn post_constants(
+    vp: &ViewParams<'_>,
+    rt: &RenderTarget,
+    flags: (bool, bool, bool),
+    blur: (f32, f32, f32, f32),
+    time: f32,
+    ssr: bool,
+) -> cb::PostCb {
+    let post = &vp.post;
+    let (bloom, ao, dof) = flags;
+    let (tx, ty, dx, dy) = blur;
+    let view_proj = vp.view * vp.proj;
+    let prev = if rt.has_prev { rt.prev_view_proj } else { view_proj };
+    let fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]).normalize();
+    let flag = |b: bool| if b { 1.0 } else { 0.0 };
+    let mut p = cb::PostCb::zeroed();
+    p.v = [
+        post.exposure,
+        post.bloom_intensity,
+        post.vignette,
+        post.tonemap as f32,
+        post.saturation,
+        post.contrast,
+        post.bloom_threshold,
+        flag(bloom),
+        tx,
+        ty,
+        dx,
+        dy,
+        flag(dof),
+        post.focus_distance,
+        post.focus_range.max(0.01),
+        post.dof_max_blur,
+        if post.motion_blur && rt.has_prev { post.motion_blur_intensity } else { 0.0 },
+        flag(ao),
+        post.ssao_intensity,
+        post.ssao_radius,
+        post.chromatic_aberration,
+        post.grain,
+        time,
+        post.hue_shift,
+        post.color_filter.r,
+        post.color_filter.g,
+        post.color_filter.b,
+        post.temperature,
+        post.tint,
+        vp.camera_pos.x,
+        vp.camera_pos.y,
+        vp.camera_pos.z,
+        fwd.x,
+        fwd.y,
+        fwd.z,
+        flag(ssr),
+        rt.width as f32,
+        rt.height as f32,
+        flag(post.auto_exposure),
+        flag(post.ssr_half),
+    ];
+    p.inv_view_proj = cb::mat(&view_proj.inverse());
+    p.view_proj = cb::mat(&view_proj);
+    p.prev_view_proj = cb::mat(&prev);
+    let ssr_steps = if post.ssr_half { 32.0 } else { 48.0 };
+    p.p10 = [post.ssr_intensity, post.ssr_max_distance.max(0.1), post.ssr_thickness.max(0.001), ssr_steps];
+    p
+}

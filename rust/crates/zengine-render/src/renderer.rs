@@ -4589,61 +4589,8 @@ impl WgpuState {
         dx: f32,
         dy: f32,
     ) -> cb::PostCb {
-        let post = &vp.post;
-        let (bloom, ao, dof) = flags;
-        let view_proj = vp.view * vp.proj;
-        let prev = if rt.has_prev { rt.prev_view_proj } else { view_proj };
-        let fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]).normalize();
-        let flag = |b: bool| if b { 1.0 } else { 0.0 };
-        let mut p = cb::PostCb::zeroed();
-        p.v = [
-            post.exposure,
-            post.bloom_intensity,
-            post.vignette,
-            post.tonemap as f32,
-            post.saturation,
-            post.contrast,
-            post.bloom_threshold,
-            flag(bloom),
-            tx,
-            ty,
-            dx,
-            dy,
-            flag(dof),
-            post.focus_distance,
-            post.focus_range.max(0.01),
-            post.dof_max_blur,
-            if post.motion_blur && rt.has_prev { post.motion_blur_intensity } else { 0.0 },
-            flag(ao),
-            post.ssao_intensity,
-            post.ssao_radius,
-            post.chromatic_aberration,
-            post.grain,
-            self.post_time,
-            post.hue_shift,
-            post.color_filter.r,
-            post.color_filter.g,
-            post.color_filter.b,
-            post.temperature,
-            post.tint,
-            vp.camera_pos.x,
-            vp.camera_pos.y,
-            vp.camera_pos.z,
-            fwd.x,
-            fwd.y,
-            fwd.z,
-            flag(self.ssr_on(post) && self.post.ssr.is_some()),
-            rt.width as f32,
-            rt.height as f32,
-            flag(post.auto_exposure),
-            flag(post.ssr_half),
-        ];
-        p.inv_view_proj = cb::mat(&view_proj.inverse());
-        p.view_proj = cb::mat(&view_proj);
-        p.prev_view_proj = cb::mat(&prev);
-        let ssr_steps = if post.ssr_half { 32.0 } else { 48.0 };
-        p.p10 = [post.ssr_intensity, post.ssr_max_distance.max(0.1), post.ssr_thickness.max(0.001), ssr_steps];
-        p
+        let ssr = self.ssr_on(&vp.post) && self.post.ssr.is_some();
+        frame::post_constants(vp, rt, flags, (tx, ty, dx, dy), self.post_time, ssr)
     }
 
     /// Whether a view gets its reflections: the out-of-the-box look does without them where it does without global

@@ -1,7 +1,7 @@
 //! The renderer on the engine's own D3D12 backend (backlog G-1): render targets, the UI pass, read-back and the scene
-//! pass of meshes and shadows ([`scene`]). It makes no wgpu object. What is not ported yet (post-processing, compute,
-//! ray tracing, effects, lighting, capture) logs a warning once and does nothing: the queries answer as for an empty
-//! renderer.
+//! pass of meshes, shadows and the sky ([`scene`]) with post-processing ([`post`]). It makes no wgpu object. What is
+//! not ported yet (compute, ray tracing, effects, lighting, capture) logs a warning once and does nothing: the queries
+//! answer as for an empty renderer.
 
 use std::sync::{Mutex, Weak};
 
@@ -11,6 +11,7 @@ use crate::d3d12::{self, DxilProgram};
 use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
 use zengine_gi::realtime::ProbeStats;
 
+mod post;
 mod scene;
 
 /// The UI program, built on first use.
@@ -29,6 +30,8 @@ pub(crate) struct D3d12State {
     textures: FastMap<usize, (Weak<Texture>, View, View)>,
     meshes: Cache<Mesh, scene::D3d12Mesh>,
     scene: Option<scene::ScenePass>,
+    /// Post-processing and FXAA.
+    post: Option<post::PostPass>,
     stats: RendererStats,
     shaders: ShaderLibrary,
     /// Scratch: the batched UI vertex stream.
@@ -51,6 +54,7 @@ impl D3d12State {
             textures: FastMap::default(),
             meshes: Cache::default(),
             scene: None,
+            post: None,
             stats: RendererStats::default(),
             shaders: ShaderLibrary::default(),
             ui_vertices: Vec::new(),
