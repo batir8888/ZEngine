@@ -1,6 +1,6 @@
 //! Lightmaps of baked lighting (FR-GFX-09): the atlases as Rgba16Float textures, and per lightmapped renderer its
 //! atlas, UV transform and a copy of its mesh with the lightmap UVs (vertices split where the UV charts meet) as a
-//! second vertex stream.
+//! second vertex stream. Shared by the backends: each makes the textures and buffers ([`LightmapGpu`]).
 
 use std::sync::Arc;
 
@@ -11,101 +11,152 @@ use zengine_gi::LightingData;
 use zengine_scene::Scene;
 
 use super::WgpuState;
+use crate::gpu::Gpu;
 use crate::resources::{GpuMesh, View, f16_bits, next_id};
 
-/// A lightmapped renderer's mesh: the split vertices and the lightmap UVs (location 3).
+/// What a backend makes lightmaps of.
+pub(super) trait LightmapGpu {
+    /// A lightmapped renderer's mesh.
+    type Mesh;
+    /// An atlas of `width` x `height` Rgba16Float texels.
+    fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View>;
+    /// A mesh of `vertices` (mesh layout), `indices` and lightmap UVs (location 3, two floats per vertex).
+    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<Self::Mesh>;
+}
+
+/// A lightmapped renderer's mesh on wgpu: the split vertices and the lightmap UVs (location 3).
 pub(super) struct LightmapMesh {
     pub(super) gpu: Arc<GpuMesh>,
     pub(super) uv2: wgpu::Buffer,
 }
 
 /// What a lightmapped renderer draws with.
-#[derive(Clone)]
-pub(super) struct Lightmapped {
+pub(super) struct Lightmapped<M = LightmapMesh> {
     pub(super) atlas: View,
     pub(super) scale_offset: [f32; 4],
-    pub(super) mesh: Arc<LightmapMesh>,
+    pub(super) mesh: Arc<M>,
+}
+
+impl<M> Clone for Lightmapped<M> {
+    fn clone(&self) -> Self {
+        Lightmapped { atlas: self.atlas.clone(), scale_offset: self.scale_offset, mesh: self.mesh.clone() }
+    }
 }
 
 /// The lightmaps of the scene's lighting data.
-#[derive(Default)]
-pub(super) struct LightmapState {
+pub(super) struct LightmapState<M = LightmapMesh> {
     /// The lighting data (address) they came from.
     source: usize,
     atlases: Vec<View>,
     /// Lightmapped objects: entry index into the data's renderers.
     by_object: FastMap<ObjectId, usize>,
     /// Lightmap meshes by (source mesh address, uv set index).
-    meshes: FastMap<(usize, usize), Arc<LightmapMesh>>,
+    meshes: FastMap<(usize, usize), Arc<M>>,
     data: Option<Arc<LightingData>>,
 }
 
-impl WgpuState {
+impl<M> Default for LightmapState<M> {
+    fn default() -> Self {
+        LightmapState {
+            source: 0,
+            atlases: Vec::new(),
+            by_object: FastMap::default(),
+            meshes: FastMap::default(),
+            data: None,
+        }
+    }
+}
+
+impl<M> LightmapState<M> {
     /// Brings the lightmaps up to date with the scene's lighting data.
-    pub(super) fn update_lightmaps(&mut self, db: &AssetDatabase, scene: &Scene) {
+    pub(super) fn update<G: LightmapGpu<Mesh = M>>(&mut self, gpu: &mut G, db: &AssetDatabase, scene: &Scene) {
         let data = zengine_gi::data::load(db, &scene.settings.lighting_data).filter(|d| !d.lightmaps.is_empty());
         let key = data.as_ref().map_or(0, |d| Arc::as_ptr(d) as usize);
-        if key == self.lightmaps.source {
+        if key == self.source {
             return;
         }
         let mut state = LightmapState { source: key, ..Default::default() };
         if let Some(d) = &data {
-            state.atlases = d.lightmaps.iter().map(|lm| self.upload_lightmap(lm)).collect();
+            // An atlas that cannot be made leaves its renderers to the probes (`lightmap_of` finds no atlas).
+            for lm in &d.lightmaps {
+                let mut bytes = Vec::with_capacity(lm.texels.len() * 8);
+                for t in &lm.texels {
+                    for v in [t[0], t[1], t[2], 1.0] {
+                        bytes.extend_from_slice(&f16_bits(v).to_le_bytes());
+                    }
+                }
+                match gpu.atlas(lm.width, lm.height, &bytes) {
+                    Some(v) => state.atlases.push(v),
+                    None => break,
+                }
+            }
             for (i, e) in d.renderers.iter().enumerate() {
                 state.by_object.insert(e.object, i);
             }
         }
         state.data = data;
-        self.lightmaps = state;
+        *self = state;
     }
 
     /// The lightmap of object `go` drawing `mesh` (None: not lightmapped, or baked with another mesh).
-    pub(super) fn lightmap_of(
+    pub(super) fn lightmap_of<G: LightmapGpu<Mesh = M>>(
         &mut self,
+        gpu: &mut G,
         db: &mut AssetDatabase,
         go: ObjectId,
         mesh: &Arc<Mesh>,
-    ) -> Option<Lightmapped> {
-        let data = self.lightmaps.data.clone()?;
-        let &i = self.lightmaps.by_object.get(&go)?;
+    ) -> Option<Lightmapped<M>> {
+        let data = self.data.clone()?;
+        let &i = self.by_object.get(&go)?;
         let e = &data.renderers[i];
         if !db.load_mesh(&e.mesh_ref).is_some_and(|m| Arc::ptr_eq(&m, mesh)) {
             return None;
         }
+        let atlas = self.atlases.get(e.atlas as usize)?.clone();
         let uv_index = data.mesh_uvs.iter().position(|u| u.mesh == e.mesh_ref)?;
         let key = (Arc::as_ptr(mesh) as usize, uv_index);
-        let lm_mesh = match self.lightmaps.meshes.get(&key) {
+        let lm_mesh = match self.meshes.get(&key) {
             Some(m) => m.clone(),
             None => {
-                let m = Arc::new(self.upload_lightmap_mesh(mesh, &data.mesh_uvs[uv_index])?);
-                self.lightmaps.meshes.insert(key, m.clone());
+                let uvs = &data.mesh_uvs[uv_index];
+                if uvs.remap.iter().any(|&v| v as usize >= mesh.vertices.len()) || uvs.indices.is_empty() {
+                    return None;
+                }
+                let mut vertices = Vec::with_capacity(uvs.remap.len() * 32);
+                for &v in &uvs.remap {
+                    let v = &mesh.vertices[v as usize];
+                    for f in
+                        [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y]
+                    {
+                        vertices.extend_from_slice(&f.to_le_bytes());
+                    }
+                }
+                let m = Arc::new(gpu.mesh(&vertices, &uvs.indices, bytemuck::cast_slice(&uvs.uv2))?);
+                self.meshes.insert(key, m.clone());
                 m
             }
         };
-        Some(Lightmapped {
-            atlas: self.lightmaps.atlases.get(e.atlas as usize)?.clone(),
-            scale_offset: e.scale_offset,
-            mesh: lm_mesh,
-        })
+        Some(Lightmapped { atlas, scale_offset: e.scale_offset, mesh: lm_mesh })
     }
 
     /// Whether object `go` has a lightmap (lightmapped draws are not instanced).
     pub(super) fn is_lightmapped(&self, go: ObjectId) -> bool {
-        self.lightmaps.by_object.contains_key(&go)
+        self.by_object.contains_key(&go)
     }
+}
 
-    fn upload_lightmap(&self, lm: &zengine_gi::Lightmap) -> View {
-        let mut bytes = Vec::with_capacity(lm.texels.len() * 8);
-        for t in &lm.texels {
-            for v in [t[0], t[1], t[2], 1.0] {
-                bytes.extend_from_slice(&f16_bits(v).to_le_bytes());
-            }
-        }
-        let t = self.gpu.device.create_texture_with_data(
-            &self.gpu.queue,
+/// [`LightmapGpu`] on wgpu.
+struct WgpuLightmaps<'a>(&'a Gpu);
+
+impl LightmapGpu for WgpuLightmaps<'_> {
+    type Mesh = LightmapMesh;
+
+    fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View> {
+        let t = self.0.device.create_texture_with_data(
+            &self.0.queue,
             &wgpu::TextureDescriptor {
                 label: Some("lightmap"),
-                size: wgpu::Extent3d { width: lm.width, height: lm.height, depth_or_array_layers: 1 },
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
@@ -114,36 +165,26 @@ impl WgpuState {
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
-            &bytes,
+            texels,
         );
-        View::new(t.create_view(&Default::default()))
+        Some(View::new(t.create_view(&Default::default())))
     }
 
-    fn upload_lightmap_mesh(&self, mesh: &Mesh, uvs: &zengine_gi::LightmapUvs) -> Option<LightmapMesh> {
-        let device = &self.gpu.device;
-        if uvs.remap.iter().any(|&v| v as usize >= mesh.vertices.len()) || uvs.indices.is_empty() {
-            return None;
-        }
-        let mut vbytes = Vec::with_capacity(uvs.remap.len() * 32);
-        for &v in &uvs.remap {
-            let v = &mesh.vertices[v as usize];
-            for f in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y] {
-                vbytes.extend_from_slice(&f.to_le_bytes());
-            }
-        }
+    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<LightmapMesh> {
+        let device = &self.0.device;
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lightmapped mesh"),
-            contents: &vbytes,
+            contents: vertices,
             usage: wgpu::BufferUsages::VERTEX,
         });
         let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lightmapped mesh"),
-            contents: bytemuck::cast_slice(&uvs.indices),
+            contents: bytemuck::cast_slice(indices),
             usage: wgpu::BufferUsages::INDEX,
         });
         let uv2 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("lightmap uvs"),
-            contents: bytemuck::cast_slice(&uvs.uv2),
+            contents: uv2,
             usage: wgpu::BufferUsages::VERTEX,
         });
         Some(LightmapMesh {
@@ -153,10 +194,32 @@ impl WgpuState {
                 ib,
                 skin_vb: None,
                 skin_joints: 0,
-                index_count: uvs.indices.len() as u32,
-                vertex_count: uvs.remap.len() as u32,
+                index_count: indices.len() as u32,
+                vertex_count: (vertices.len() / 32) as u32,
             }),
             uv2,
         })
+    }
+}
+
+impl WgpuState {
+    /// Brings the lightmaps up to date with the scene's lighting data.
+    pub(super) fn update_lightmaps(&mut self, db: &AssetDatabase, scene: &Scene) {
+        self.lightmaps.update(&mut WgpuLightmaps(&self.gpu), db, scene);
+    }
+
+    /// The lightmap of object `go` drawing `mesh` (None: not lightmapped, or baked with another mesh).
+    pub(super) fn lightmap_of(
+        &mut self,
+        db: &mut AssetDatabase,
+        go: ObjectId,
+        mesh: &Arc<Mesh>,
+    ) -> Option<Lightmapped> {
+        self.lightmaps.lightmap_of(&mut WgpuLightmaps(&self.gpu), db, go, mesh)
+    }
+
+    /// Whether object `go` has a lightmap (lightmapped draws are not instanced).
+    pub(super) fn is_lightmapped(&self, go: ObjectId) -> bool {
+        self.lightmaps.is_lightmapped(go)
     }
 }
