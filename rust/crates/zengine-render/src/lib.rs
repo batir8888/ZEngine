@@ -10,6 +10,7 @@ pub mod custom;
 #[cfg(windows)]
 pub mod d3d12;
 pub mod dxc;
+pub mod dxil_reflect;
 #[cfg(target_os = "emscripten")]
 mod egl_web;
 pub mod gpu;

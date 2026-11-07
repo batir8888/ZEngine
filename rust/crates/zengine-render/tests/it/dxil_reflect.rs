@@ -1,0 +1,181 @@
+//! Reflection of DXIL from DXC's listing (backlog G-1) against naga's reflection of the same HLSL as SPIR-V: the
+//! bindings, cbuffer sizes and members, and thread group sizes of every built-in stage, culling kernel and baker
+//! kernel.
+
+use std::collections::BTreeMap;
+
+use zengine_render::dxc::{self, Stage};
+use zengine_render::dxil_reflect;
+use zengine_render::program::{self, BindKind};
+use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
+use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
+
+const BAKE: &str = include_str!("../../shaders/bake.hlsl");
+const BAKE_KERNELS: [&str; 5] = ["probes", "texels", "probe_direct", "texel_direct", "hits"];
+
+fn naga_module(source: &str, entry: &str, stage: Stage) -> Result<naga::Module, String> {
+    let words = dxc::compile(source, entry, stage, &[])?;
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
+    naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| e.to_string())
+}
+
+/// naga's members of each uniform struct: name -> [(member, offset, size)].
+fn naga_members(module: &naga::Module) -> BTreeMap<String, Vec<(String, usize, usize)>> {
+    let mut out = BTreeMap::new();
+    for (_, g) in module.global_variables.iter() {
+        if g.space != naga::AddressSpace::Uniform {
+            continue;
+        }
+        let naga::TypeInner::Struct { members, .. } = &module.types[g.ty].inner else { continue };
+        let list = members
+            .iter()
+            .map(|m| {
+                let size = module.types[m.ty].inner.size(module.to_ctx()) as usize;
+                (m.name.clone().unwrap_or_default(), m.offset as usize, size)
+            })
+            .collect();
+        out.insert(g.name.clone().unwrap_or_default(), list);
+    }
+    out
+}
+
+/// Differences between the two reflections of one stage.
+fn compare(entry: &str, source: &str, stage: Stage) -> Vec<String> {
+    let (_, listing) = match dxc::compile_dxil_stage_listed(source, entry, stage, &[]) {
+        Ok(x) => x,
+        Err(e) => return vec![format!("{entry}: DXIL: {e}")],
+    };
+    let dxil = match dxil_reflect::reflect(&listing) {
+        Ok(r) => r,
+        Err(e) => return vec![format!("{entry}: reflection: {e}")],
+    };
+    let module = match naga_module(source, entry, stage) {
+        Ok(m) => m,
+        Err(e) => return vec![format!("{entry}: naga: {e}")],
+    };
+    let mut out = Vec::new();
+    // Kernels with `[[vk::binding(n)]]` keep wgpu's layout in SPIR-V and the root signature's registers in DXIL:
+    // there the names pair the bindings up, elsewhere the numbers have to match too.
+    let numbered = !source.contains("vk::binding");
+    let naga: BTreeMap<String, (u32, BindKind)> = program::reflect(&module, wgpu::ShaderStages::all())
+        .into_iter()
+        .map(|b| (b.name, (b.binding, b.kind)))
+        .collect();
+    let ours: BTreeMap<String, (u32, BindKind)> =
+        dxil.resources.iter().map(|(b, n, k)| (n.clone(), (*b, k.clone()))).collect();
+    for name in naga.keys().chain(ours.keys()).collect::<std::collections::BTreeSet<_>>() {
+        let (a, b) = (naga.get(name), ours.get(name));
+        let same = match (a, b) {
+            (Some((na, ka)), Some((nb, kb))) => {
+                (na == nb || !numbered)
+                    && match (ka, kb) {
+                        // DXIL cannot tell a depth texture (`Texture2D<float>` read by SampleCmp) from a float one.
+                        (
+                            BindKind::Texture { dim: da, sample: wgpu::TextureSampleType::Depth },
+                            BindKind::Texture { dim: db, sample: wgpu::TextureSampleType::Float { .. } },
+                        ) => da == db,
+                        // SPIR-V pads a constant buffer to whole 16-byte rows, DXIL reports what the members take.
+                        (BindKind::Uniform { size: sa }, BindKind::Uniform { size: sb }) => {
+                            *sa == sb.next_multiple_of(16)
+                        }
+                        _ => ka == kb,
+                    }
+            }
+            _ => false,
+        };
+        if !same {
+            out.push(format!("{entry}: '{name}': naga {a:?}, DXIL {b:?}"));
+        }
+    }
+    let naga_members = naga_members(&module);
+    for (name, members) in &dxil.members {
+        if !ours.contains_key(name) {
+            continue; // a cbuffer the stage does not use
+        }
+        let Some(want) = naga_members.get(name) else {
+            out.push(format!("{entry}: cbuffer {name}: not in naga's module"));
+            continue;
+        };
+        for (i, m) in members.iter().enumerate() {
+            match want.get(i) {
+                // Sizes: an array or a struct in SPIR-V counts its padding to the stride, DXIL stops at the last
+                // element's end, so only the names and offsets have to match there.
+                Some(w) if w.0 == m.0 && w.1 == m.1 && (w.2 == m.2 || w.2 == m.2.next_multiple_of(16)) => {}
+                w => out.push(format!("{entry}: cbuffer {name} member {i}: naga {w:?}, DXIL {m:?}")),
+            }
+        }
+        if want.len() != members.len() {
+            out.push(format!("{entry}: cbuffer {name}: naga {} members, DXIL {}", want.len(), members.len()));
+        }
+    }
+    if stage == Stage::Compute {
+        let group = module.entry_points.iter().find(|e| e.name == entry).map(|e| e.workgroup_size);
+        if group != Some(dxil.group) {
+            out.push(format!("{entry}: thread group naga {group:?}, DXIL {:?}", dxil.group));
+        }
+    }
+    out
+}
+
+#[test]
+fn dxil_reflection_matches_naga() {
+    let builtin = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+    let mut jobs: Vec<(String, &str, Stage)> =
+        BUILTIN_STAGES.iter().map(|&(entry, stage)| (builtin.clone(), entry, stage)).collect();
+    jobs.extend(culling_kernels().into_iter().map(|(source, entry)| (source, entry, Stage::Compute)));
+    jobs.extend(BAKE_KERNELS.iter().map(|&entry| (BAKE.to_owned(), entry, Stage::Compute)));
+    let failures: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> =
+            jobs.iter().map(|(source, entry, stage)| s.spawn(move || compare(entry, source, *stage))).collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+    });
+    assert!(failures.is_empty(), "{} differences:\n{}", failures.len(), failures.join("\n"));
+}
+
+/// Packing the built-in shaders do not exercise: matrices of both majors, arrays of structs, a `float3` after a
+/// `float` in `$Globals` (HLSL packs it into the same row, SPIR-V would not), integer textures.
+const PACKED: &str = r#"
+struct Light { float3 pos; float range; float4 color[2]; };
+cbuffer Lights : register(b3) { Light lights[2]; row_major float3x4 rm; float2x3 cm; int4 i; bool flag; uint2 u; Light one; float tail[3]; };
+float gx; float3 gy;
+RWStructuredBuffer<float4> o : register(u0);
+Texture2D<uint4> ut : register(t0);
+Texture2D<int> it : register(t1);
+SamplerComparisonState shadow : register(s2);
+Texture2D<float> depth : register(t2);
+[numthreads(64, 2, 1)]
+void CS(uint3 id : SV_DispatchThreadID) {
+    o[0] = lights[id.x].color[1] + rm[0] + float4(cm[1], 0) + i + flag + u.x + one.range + gx + gy.x + ut[id.xy] + it[id.xy]
+        + tail[id.x % 3] + depth.SampleCmpLevelZero(shadow, float2(0, 0), 0.5);
+}
+"#;
+
+#[test]
+fn dxil_reflection_packs_like_hlsl() {
+    let (_, listing) = dxc::compile_dxil_stage_listed(PACKED, "CS", Stage::Compute, &[]).unwrap();
+    let r = dxil_reflect::reflect(&listing).unwrap();
+    assert_eq!(r.group, [64, 2, 1]);
+    let member = |cb: &str, i: usize| r.members[cb][i].clone();
+    let m = |n: &str, o: usize, s: usize| (n.to_owned(), o, s);
+    assert_eq!(member("Lights", 0), m("lights", 0, 96));
+    assert_eq!(member("Lights", 1), m("rm", 96, 48));
+    assert_eq!(member("Lights", 2), m("cm", 144, 40));
+    assert_eq!(member("Lights", 3), m("i", 192, 16));
+    assert_eq!(member("Lights", 4), m("flag", 208, 4));
+    assert_eq!(member("Lights", 5), m("u", 212, 8));
+    assert_eq!(member("Lights", 6), m("one", 224, 48));
+    assert_eq!(member("Lights", 7), m("tail", 272, 36));
+    assert_eq!(r.members["$Globals"], [m("gx", 0, 4), m("gy", 4, 12)]);
+    let kind = |name: &str| r.resources.iter().find(|x| x.1 == name).map(|x| (x.0, x.2.clone())).unwrap();
+    let base = |reg: u32, b: u32| reg + b;
+    assert_eq!(kind("Lights"), (base(3, dxc::CB_BASE), BindKind::Uniform { size: 308 }));
+    assert_eq!(kind("$Globals"), (base(15, dxc::CB_BASE), BindKind::Uniform { size: 16 }));
+    let texture = |sample| BindKind::Texture { dim: wgpu::TextureViewDimension::D2, sample };
+    assert_eq!(kind("ut"), (dxc::SRV_BASE, texture(wgpu::TextureSampleType::Uint)));
+    assert_eq!(kind("it"), (base(1, dxc::SRV_BASE), texture(wgpu::TextureSampleType::Sint)));
+    let float = wgpu::TextureSampleType::Float { filterable: true };
+    assert_eq!(kind("depth"), (base(2, dxc::SRV_BASE), texture(float)));
+    assert_eq!(kind("shadow"), (base(2, dxc::SAMPLER_BASE), BindKind::Sampler { comparison: true }));
+    assert_eq!(kind("o"), (dxc::UAV_BASE, BindKind::Storage { read_only: false }));
+}

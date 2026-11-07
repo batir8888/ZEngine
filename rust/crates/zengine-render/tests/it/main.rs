@@ -8,6 +8,7 @@ mod cameras;
 #[cfg(windows)]
 mod d3d12;
 mod draw_list;
+mod dxil_reflect;
 mod frame_debugger;
 mod gpu_bake;
 mod lighting;
