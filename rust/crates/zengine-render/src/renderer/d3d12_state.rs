@@ -30,6 +30,12 @@ pub(crate) struct D3d12State {
     /// encoding and linear.
     textures: FastMap<usize, (Weak<Texture>, View, View)>,
     meshes: Cache<Mesh, scene::D3d12Mesh>,
+    /// The mesh renderers of the scene drawn last and of a few others, kept across frames as on wgpu; scratch: what
+    /// a view's frustum keeps of them, by slot.
+    draws: scene::DrawList,
+    other_draws: Vec<scene::DrawList>,
+    gathers: u64,
+    visible: Vec<bool>,
     scene: Option<scene::ScenePass>,
     /// Post-processing and FXAA.
     post: Option<post::PostPass>,
@@ -57,6 +63,10 @@ impl D3d12State {
             ui: None,
             textures: FastMap::default(),
             meshes: Cache::default(),
+            draws: Default::default(),
+            other_draws: Vec::new(),
+            gathers: 0,
+            visible: Vec::new(),
             scene: None,
             post: None,
             stats: RendererStats::default(),
