@@ -11,6 +11,7 @@ use std::ops::Index;
 use zengine_core::FastMap;
 use zengine_scene::{GameObject, StructureChange, SubtreeChange, Transform};
 
+use super::frame::{self, DrawSource};
 use super::*;
 
 /// What a [`DrawRec`] draws: a static mesh is fully cached, skinned and terrain draws are updated every frame.
@@ -608,56 +609,13 @@ impl WgpuState {
     /// The record of `go`'s renderer (the first enabled of MeshRenderer, SkinnedMeshRenderer, Terrain), if it
     /// draws. Skinned records get their palette and bounds per frame ([`Renderer::pose_skinned`]).
     fn draw_rec(&mut self, db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) -> Option<DrawRec> {
-        if !scene.active_in_hierarchy(go) {
-            return None;
-        }
-        let (layer, slot) = scene.get(go).map(|g| (g.layer, g.transform_slot()))?;
-        let enabled = |scene: &Scene, c: ObjectId| scene.component(c).is_some_and(|e| e.enabled);
-        let mut block = None;
-        let mut keywords = Vec::new();
-        let mut bones = Vec::new();
-        let (kind, mesh, mat, tint, cast, receive) = if let Some(mid) = scene.find_component::<MeshRenderer>(go)
-            && enabled(scene, mid)
-        {
-            let mr = scene.get_as::<MeshRenderer>(mid).expect("found");
-            if mr.property_block.as_object().is_some_and(|o| !o.is_empty()) {
-                block = Some(mr.property_block.clone());
-            }
-            keywords = mr.keywords.clone();
-            let mesh = db.load_mesh(&mr.mesh);
-            (DrawKind::Mesh, mesh?, db.load_material(&mr.material), mr.tint, mr.cast_shadows, mr.receive_shadows)
-        } else if let Some(sid) = scene.find_component::<SkinnedMeshRenderer>(go)
-            && enabled(scene, sid)
-        {
-            let sm = scene.get_as::<SkinnedMeshRenderer>(sid).expect("found");
-            // Bone references (`{"$ref": id}`), resolved once: an edit of the renderer makes the record again.
-            let ref_id = |j: &Json| {
-                let r = j.as_object()?.get("$ref")?;
-                r.as_u64().map(|u| u as ObjectId).or_else(|| r.as_i64().map(|i| i as ObjectId))
-            };
-            bones = sm.bones.as_array().map_or_else(Vec::new, |a| a.iter().map(|b| ref_id(b).unwrap_or(0)).collect());
-            let mesh = db.load_mesh(&sm.mesh)?;
-            if mesh.bind_poses.is_empty() {
-                return None;
-            }
-            let mat = db.load_material(&sm.material);
-            (DrawKind::Skinned(sid), mesh, mat, sm.tint, sm.cast_shadows, sm.receive_shadows)
-        } else if let Some(tid) = scene.find_component::<Terrain>(go)
-            && enabled(scene, tid)
-        {
-            let terrain = scene.get_as_mut::<Terrain>(tid).expect("found");
-            let mat_ref = terrain.material.clone();
-            let mesh = db.terrain_mesh(tid, terrain);
-            (DrawKind::Terrain(tid), mesh, db.load_material(&mat_ref), Color::WHITE, true, true)
-        } else {
-            return None;
-        };
+        let DrawSource { kind, layer, slot, mesh, mat, tint, cast, receive, block, keywords, bones } =
+            frame::draw_source(db, scene, go)?;
         let gpu = self.gpu_mesh(&mesh)?;
         let skinned = matches!(kind, DrawKind::Skinned(_));
         if skinned && gpu.skin_vb.is_none() {
             return None; // mesh without skin data cannot be deformed
         }
-        let cast = cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2); // alpha-blended objects cast no shadows
         let (world, normal, bounds) = if skinned {
             (Mat4::IDENTITY, Mat4::IDENTITY, Aabb::default()) // vertices are skinned into world space
         } else {
