@@ -1150,7 +1150,7 @@ impl EditorApp {
         } else {
             Renderer::for_window(&self.prefs.graphics_apis, &window)?
         };
-        self.graphics_active = renderer.gpu().description();
+        self.graphics_active = renderer.description();
         // Native dialogs are modal to the visible window; a headless editor never blocks on one.
         platform::set_dialog_owner(if headless { None } else { Some(window.native()) });
         if !headless {

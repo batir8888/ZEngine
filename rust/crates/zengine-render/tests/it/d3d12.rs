@@ -10,6 +10,7 @@ use zengine_assets::Texture;
 use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
 use zengine_render::program::{self, input_semantics};
+use zengine_render::renderer::OWN_BACKEND_VAR;
 use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
 use zengine_render::rhi::{
     Address, BlendComponent, BlendFactor, BlendOp, BlendState, BufferRange, BufferUsage, ColorTarget, Compare, Cull,
@@ -17,7 +18,7 @@ use zengine_render::rhi::{
     VertexAttribute, VertexBufferLayout, VertexFormat, ViewDesc, ViewDimension,
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
-use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, merge_ui_batches};
+use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, gpu, merge_ui_batches};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
@@ -1343,10 +1344,17 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
     }
     device.submit(list).unwrap();
     let got = device.read_back(&target).unwrap();
+    check_ui_frame(&got, &want);
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
 
+/// `got` (D3D12) is the frame of [`ui_frame`] as `want` (wgpu) shows it, to 1 per channel, and not blank.
+fn check_ui_frame(got: &[u8], want: &[u8]) {
+    const W: u32 = UI_W;
     assert_eq!(got.len(), want.len());
     let mut worst = (0, 0);
-    for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+    for (i, (a, b)) in got.iter().zip(want).enumerate() {
         if a.abs_diff(*b) > worst.0 {
             worst = (a.abs_diff(*b), i);
         }
@@ -1364,7 +1372,57 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
         let (got, want) = (px(27 + i as u32 * 4, 30), ui_swatch(i));
         assert!((0..3).all(|c| got[c].abs_diff(want[c]) <= 2), "swatch {i}: {got:?} vs {want:?}");
     }
-    let messages = device.debug_messages();
+}
+
+/// Phase B of backlog G-1: the engine's `Renderer` itself on its own D3D12 backend, picked by `ZENGINE_OWN_BACKEND`,
+/// draws the frame of [`the_ui_pass_draws_the_same_on_d3d12`] as the `Renderer` on wgpu does (in this process), in
+/// the same two draws, without making a wgpu device; textures upload on first use and stay.
+#[test]
+fn the_renderer_draws_the_ui_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_the_ui_on_its_own_d3d12";
+    let (ui, textures) = ui_frame();
+    let draw = |renderer: &mut Renderer| {
+        let rt = renderer.create_render_target(UI_W, UI_H);
+        let before = renderer.stats().draw_calls;
+        renderer.draw_ui(&ui, &rt);
+        assert_eq!(renderer.stats().draw_calls - before, 2, "nine textures make two draws");
+        assert!(textures.iter().all(|t| renderer.has_gpu_texture(t)));
+        renderer.readback_rgba(&rt).unwrap()
+    };
+    if std::env::var_os(ALONE).is_none() {
+        let mut renderer = match Renderer::headless() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: no renderer: {e}");
+                return;
+            }
+        };
+        assert!(!renderer.is_own_d3d12() && renderer.gpu().is_some());
+        let want = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(want.path(), draw(&mut renderer)).unwrap();
+        let own = [
+            (UI_WANT, want.path().as_os_str()),
+            (OWN_BACKEND_VAR, "d3d12".as_ref()),
+            ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
+        ];
+        alone_with(test, &own);
+        return;
+    }
+    let want = std::fs::read(std::env::var_os(UI_WANT).expect("the wgpu image")).unwrap();
+    let mut renderer = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SKIP: no D3D12 renderer: {e}");
+            return;
+        }
+    };
+    assert!(renderer.is_own_d3d12() && renderer.gpu().is_none(), "{OWN_BACKEND_VAR} picks the own backend");
+    let got = draw(&mut renderer);
+    check_ui_frame(&got, &want);
+    // The UI again over another target: no texture is uploaded twice (same views), the same image comes out.
+    assert_eq!(draw(&mut renderer), got);
+    assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
+    let messages = renderer.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
 

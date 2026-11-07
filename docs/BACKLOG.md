@@ -251,9 +251,15 @@
      Общие части (списки отрисовки, статистика, решения отсечения, CPU-сторона захвата кадра) поднимаются в
      `Renderer` по мере того, как они нужны второму бэкенду, — как простые данные, по образцу `merge_ui_batches` и
      `RenderStates`. Запись команд wgpu за нейтральный рекордер не прячется.
-   - B. `Backend::D3d12`: создание без окна, `create_render_target`, `draw_ui`, `readback_rgba`; выбор — только
-     переменной окружения, отдельным именем, не в `GraphicsApi::supported()` и не в настройках, до паритета.
-     Зеркальный тест настоящего `Renderer` на обоих бэкендах (wgpu в родительском процессе, D3D12 в дочернем).
+   - B. Сделано: `Backend::D3d12` (`renderer/d3d12_state.rs`): создание без окна, `create_render_target`,
+     `draw_ui`, `readback_rgba`, загрузка текстур. Выбор — только `ZENGINE_OWN_BACKEND=d3d12` (`OWN_BACKEND_VAR`,
+     `ZENGINE_D3D12_DEBUG=1` — слой отладки) или `Renderer::headless_d3d12`; не в `GraphicsApi::supported()` и не в
+     настройках; окно с переменной пишет предупреждение и идёт на wgpu. `Renderer::gpu()` теперь `Option` (на D3D12
+     `None`), описание и наличие ray query — `description()` и `ray_tracing()`. `View` и `RenderTarget` держат
+     вид или текстуру любого бэкенда (`BackendView`, `BackendTexture`, Deref к wgpu паникует на чужом). Входы
+     вершинного шейдера берутся из сигнатуры DXIL (`dxil_reflect::input_semantics`, сверено с naga). Тест
+     `d3d12::the_renderer_draws_the_ui_on_its_own_d3d12`: кадр UI на wgpu и на D3D12 расходится не больше чем на
+     1, два вызова отрисовки, ни одного устройства wgpu (`gpu::devices_made() == 0`), слой отладки молчит.
    - Дальше по порядку: меши → тени → постобработка → compute и отсечение → GI и запекание → ray query, каждый
      этап с зеркальным тестом.
    - Ограничения: `Renderer` на D3D12 не создаёт ни одного объекта wgpu (`Gpu` нет); то, что на D3D12 ещё не

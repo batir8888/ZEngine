@@ -369,7 +369,7 @@ unsafe extern "C" fn compute_call(
             }
             17 => r.rtas_build(&mut db, &mut e.scene().borrow_mut(), int(0)) as i32,
             18 => r.rtas_instance_count(int(0)) as i32,
-            19 => r.gpu().ray_tracing() as i32,
+            19 => r.ray_tracing() as i32,
             _ => -1,
         })
         .unwrap_or(-1)

@@ -28,14 +28,67 @@ pub struct GpuMesh {
 #[derive(Clone)]
 pub struct View {
     pub id: u64,
-    pub view: wgpu::TextureView,
+    pub view: BackendView,
     /// It stands for an encoded image but reads decoded (`RenderTarget::unorm_view` on OpenGL).
     pub decoded: bool,
 }
 
 impl View {
     pub fn new(view: wgpu::TextureView) -> Self {
-        View { id: next_id(), view, decoded: false }
+        View { id: next_id(), view: BackendView::Wgpu(view), decoded: false }
+    }
+
+    /// A view of the engine's own D3D12 backend.
+    #[cfg(windows)]
+    pub fn d3d12(view: Arc<crate::d3d12::View>) -> Self {
+        View { id: next_id(), view: BackendView::D3d12(view), decoded: false }
+    }
+
+    /// The D3D12 view (None: one of wgpu).
+    #[cfg(windows)]
+    pub fn as_d3d12(&self) -> Option<&Arc<crate::d3d12::View>> {
+        match &self.view {
+            BackendView::D3d12(v) => Some(v),
+            BackendView::Wgpu(_) => None,
+        }
+    }
+}
+
+/// A texture view of the backend that made it (backlog G-1). The renderer on wgpu reaches its views through `Deref`:
+/// it only ever holds views it made, so a D3D12 view there is two renderers mixed up.
+#[derive(Clone)]
+pub enum BackendView {
+    Wgpu(wgpu::TextureView),
+    #[cfg(windows)]
+    D3d12(Arc<crate::d3d12::View>),
+}
+
+impl std::ops::Deref for BackendView {
+    type Target = wgpu::TextureView;
+    fn deref(&self) -> &wgpu::TextureView {
+        match self {
+            BackendView::Wgpu(v) => v,
+            #[cfg(windows)]
+            BackendView::D3d12(_) => panic!("a view of the D3D12 renderer given to the wgpu one"),
+        }
+    }
+}
+
+/// A texture of either backend (render targets); wgpu's through `Deref`, as [`BackendView`].
+pub enum BackendTexture {
+    Wgpu(wgpu::Texture),
+    #[cfg(windows)]
+    D3d12(Arc<crate::d3d12::Texture>),
+}
+
+impl std::ops::Deref for BackendTexture {
+    type Target = wgpu::Texture;
+    fn deref(&self) -> &wgpu::Texture {
+        match self {
+            BackendTexture::Wgpu(t) => t,
+            #[cfg(windows)]
+            BackendTexture::D3d12(_) => panic!("a texture of the D3D12 renderer given to the wgpu one"),
+        }
     }
 }
 

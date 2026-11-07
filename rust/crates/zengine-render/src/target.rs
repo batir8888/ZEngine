@@ -4,7 +4,7 @@
 
 use zengine_math::Mat4;
 
-use crate::resources::View;
+use crate::resources::{BackendTexture, View};
 
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const COLOR_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -39,7 +39,7 @@ pub(crate) struct ExposureHistory {
 pub struct RenderTarget {
     pub width: u32,
     pub height: u32,
-    pub color: wgpu::Texture,
+    pub color: BackendTexture,
     /// sRGB view: rendering target (linear lighting, hardware gamma encode).
     pub srgb_view: View,
     /// UNORM view: the encoded image (UI display, gamma-space UI drawing).
@@ -47,7 +47,7 @@ pub struct RenderTarget {
     /// The format of `unorm_view` (sRGB on OpenGL, which cannot view a texture in another format: reads there are
     /// decoded and writes encoded, so passes from one such view to another keep the colours).
     pub unorm_format: wgpu::TextureFormat,
-    pub depth: wgpu::Texture,
+    pub depth: BackendTexture,
     /// The depth aspect, for sampling.
     pub depth_view: View,
     /// Depth and stencil: the attachment.
@@ -109,19 +109,53 @@ impl RenderTarget {
                 }))
             },
             unorm_format: if srgb_only { COLOR_SRGB } else { COLOR_FORMAT },
-            color,
+            color: BackendTexture::Wgpu(color),
             depth_view: View::new(depth.create_view(&wgpu::TextureViewDescriptor {
                 aspect: wgpu::TextureAspect::DepthOnly,
                 ..Default::default()
             })),
             depth_target: View::new(depth.create_view(&Default::default())),
-            depth,
+            depth: BackendTexture::Wgpu(depth),
             prev_view_proj: Mat4::IDENTITY,
             has_prev: false,
             gi_history: None,
             exposure: None,
             occlusion: Vec::new(),
         }
+    }
+
+    /// A target of the engine's own D3D12 backend: the same formats and views as on wgpu (the colour texture viewed
+    /// as sRGB to draw into and as UNORM to read; the depth one sampled and drawn into).
+    #[cfg(windows)]
+    pub fn new_d3d12(device: &crate::d3d12::Device, width: u32, height: u32) -> Result<RenderTarget, String> {
+        use crate::rhi::{Format, TextureDesc, Usage, ViewDesc, ViewDimension};
+        use std::sync::Arc;
+        let (w, h) = (width.max(1), height.max(1));
+        let mut desc = TextureDesc::d2(w, h, Format::Rgba8Unorm, Usage::RENDER_TARGET | Usage::SAMPLED);
+        desc.other_format = true;
+        let color = Arc::new(device.create_texture(&desc)?);
+        let view = |format| ViewDesc { dimension: ViewDimension::D2, format: Some(format), mips: 0..1, layers: 0..1 };
+        let srgb_view = View::d3d12(Arc::new(device.create_view(&color, &view(Format::Rgba8UnormSrgb))?));
+        let unorm_view = View::d3d12(Arc::new(device.create_view(&color, &view(Format::Rgba8Unorm))?));
+        let depth = TextureDesc::d2(w, h, Format::Depth24Stencil8, Usage::DEPTH | Usage::SAMPLED);
+        let depth = Arc::new(device.create_texture(&depth)?);
+        let depth_view = View::d3d12(Arc::new(device.create_view(&depth, &view(Format::Depth24Stencil8))?));
+        Ok(RenderTarget {
+            width: w,
+            height: h,
+            color: BackendTexture::D3d12(color),
+            srgb_view,
+            unorm_view,
+            unorm_format: COLOR_FORMAT,
+            depth: BackendTexture::D3d12(depth),
+            depth_target: depth_view.clone(),
+            depth_view,
+            prev_view_proj: Mat4::IDENTITY,
+            has_prev: false,
+            gi_history: None,
+            exposure: None,
+            occlusion: Vec::new(),
+        })
     }
 
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {

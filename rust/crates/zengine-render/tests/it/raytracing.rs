@@ -160,7 +160,7 @@ fn kernels_and_their_errors() {
         "{}",
         r.shader_error("Assets/Wgsl.compute")
     );
-    if !r.gpu().ray_tracing() {
+    if !r.ray_tracing() {
         let trace = compute(&mut db, dir.path(), "Trace", TRACE);
         assert_eq!(r.compute_find_kernel(&mut db, &trace, "Trace"), -1);
         assert!(r.shader_error("Assets/Trace.compute").contains("Ray Tracing project setting"));
