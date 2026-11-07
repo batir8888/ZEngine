@@ -596,3 +596,79 @@ pub(super) fn post_constants(
     p.p10 = [post.ssr_intensity, post.ssr_max_distance.max(0.1), post.ssr_thickness.max(0.001), ssr_steps];
     p
 }
+
+/// What rays of the screen-space pass bring back at most under automatic lighting, as a multiple of the light the pixel
+/// already has from the probes.
+const GI_BRIGHTEST: f32 = 4.0;
+
+/// One frame of screen-space global illumination's history (see [`gi_frame`]).
+pub(super) struct GiFrame {
+    /// Frames traced before (varies the rays).
+    pub(super) frame: u32,
+    /// Whether last frame's result can be read.
+    pub(super) usable: bool,
+    /// The pairs of textures read and written.
+    pub(super) read: [View; 2],
+    pub(super) write: [View; 2],
+}
+
+/// The next frame of the history in `slot` of a trace of `size` (made with `make` at another size): its result is only
+/// good for the camera it was accumulated from, and only with last frame's view (`has_prev`).
+pub(super) fn gi_frame<E>(
+    slot: &mut Option<crate::target::GiHistory>,
+    vp: &ViewParams<'_>,
+    has_prev: bool,
+    (w, h): (u32, u32),
+    mut make: impl FnMut() -> Result<View, E>,
+) -> Result<GiFrame, E> {
+    let history = match slot {
+        Some(history) if (history.width, history.height) == (w, h) => history,
+        slot => slot.insert(crate::target::GiHistory {
+            textures: [[make()?, make()?], [make()?, make()?]],
+            width: w,
+            height: h,
+            current: 0,
+            camera: vp.history,
+            frames: 0,
+        }),
+    };
+    if history.camera != vp.history {
+        history.camera = vp.history;
+        history.frames = 0;
+    }
+    let usable = vp.post.ssrtgi_denoise && has_prev && history.frames > 0;
+    let frame = history.frames;
+    history.frames = history.frames.wrapping_add(1).max(1);
+    let read = history.current;
+    let write = 1 - read;
+    history.current = write;
+    let [read, write] = [read, write].map(|k| history.textures[k].clone());
+    Ok(GiFrame { frame, usable, read, write })
+}
+
+/// The constants of screen-space global illumination's passes (`PostCb::gi`) for frame `g` of a trace of `size`, the
+/// spatial filter reaching `spread` texels.
+pub(super) fn gi_constants(vp: &ViewParams<'_>, g: &GiFrame, (w, h): (u32, u32), spread: f32) -> [f32; 16] {
+    let post = &vp.post;
+    let (_, rays, steps) = post.ssrtgi_quality();
+    let m = &vp.proj.m;
+    let flag = |b: bool| if b { 1.0 } else { 0.0 };
+    [
+        m[2][2],
+        m[3][2],
+        flag(m[2][3] == 0.0),
+        g.frame as f32,
+        post.ssrtgi_radius.max(0.01),
+        post.ssrtgi_thickness.max(0.001),
+        rays as f32,
+        steps as f32,
+        post.ssrtgi_ao_intensity.max(0.0),
+        post.ssrtgi_gi_intensity.max(0.0),
+        flag(post.ssrtgi_bent_normals),
+        flag(g.usable),
+        w as f32,
+        h as f32,
+        spread,
+        if vp.auto_lighting { GI_BRIGHTEST } else { 0.0 },
+    ]
+}

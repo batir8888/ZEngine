@@ -1,10 +1,10 @@
 //! Post-processing on the engine's own D3D12 backend (backlog G-1): the HDR image of the scene pass through
 //! screen-space reflections, ambient occlusion, depth of field, bloom and automatic exposure into the target, and FXAA
-//! over a finished image, with wgpu's programs, constants and order of passes. Screen-space global illumination is
-//! not here yet.
+//! over a finished image, with wgpu's programs, constants and order of passes; screen-space global illumination
+//! first, its trace denoised over the frames of the target's history.
 
 use super::*;
-use crate::cb::PostCb;
+use crate::cb::{FrameCb, PostCb};
 use crate::d3d12::Bind;
 use crate::renderer::frame;
 use crate::target::ExposureHistory;
@@ -29,6 +29,23 @@ pub(super) struct PostTextures {
     dof_b: Option<PostTexture>,
     bloom_a: Option<PostTexture>,
     bloom_b: Option<PostTexture>,
+    /// Global illumination: the scene pass's indirect light and what bounced light multiplies; at the trace's size
+    /// the depth and normals it steps over, its result and a scratch pair of the filter; the corrected image.
+    gi_indirect: Option<PostTexture>,
+    gi_diffuse: Option<PostTexture>,
+    gi_depth: Option<PostTexture>,
+    gi_trace: [Option<PostTexture>; 2],
+    gi_filter: [Option<PostTexture>; 2],
+    gi_resolved: Option<PostTexture>,
+}
+
+/// What screen-space global illumination takes from the scene pass: its two targets, the frame's constants and the
+/// light probes of the frame (bent normals turn their light).
+pub(super) struct GiInputs<'a> {
+    pub(super) indirect: &'a d3d12::View,
+    pub(super) diffuse: &'a d3d12::View,
+    pub(super) frame: &'a FrameCb,
+    pub(super) probes: Option<&'a [d3d12::View; 3]>,
 }
 
 /// The programs and state of post-processing.
@@ -41,6 +58,13 @@ pub(super) struct PostPass {
     copy: DxilProgram,
     ssr: DxilProgram,
     fxaa: DxilProgram,
+    /// Global illumination: the trace's depth, the trace, the temporal and spatial filters (two targets each) and
+    /// the resolve.
+    gi_depth: DxilProgram,
+    gi_trace: DxilProgram,
+    gi_temporal: DxilProgram,
+    gi_spatial: DxilProgram,
+    gi_resolve: DxilProgram,
     /// s2: linear, clamped.
     sampler: d3d12::Sampler,
     pub(super) textures: PostTextures,
@@ -81,15 +105,40 @@ impl Fullscreen<'_> {
         cb: &PostCb,
         srcs: &[Option<&d3d12::View>],
     ) -> Result<(), String> {
+        self.pass_with(list, program, &[target], format, cb, srcs, None)
+    }
+
+    /// [`Fullscreen::pass`] into several `targets` of `format`, and the frame's constants to b0 (with the sampler of
+    /// light probes, s3) where the program reads them, as wgpu's `post_pass_with`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn pass_with(
+        &mut self,
+        list: &mut d3d12::CommandList,
+        program: &DxilProgram,
+        targets: &[&d3d12::View],
+        format: wgpu::TextureFormat,
+        cb: &PostCb,
+        srcs: &[Option<&d3d12::View>],
+        frame: Option<&FrameCb>,
+    ) -> Result<(), String> {
         let mut key = PipelineKey::with_id(program.id, VertexKind::None, Some(format), None);
         key.cull = None;
-        list.clear(target, [0.0, 0.0, 0.0, 1.0]);
-        list.set_targets(&[target], None);
+        if targets.len() > 1 {
+            key.gbuffer = Some(format);
+            key.depth_mode = DepthMode::TestWrite; // what lets the second target be written
+        }
+        for target in targets {
+            list.clear(target, [0.0, 0.0, 0.0, 1.0]);
+        }
+        list.set_targets(targets, None);
         list.set_pipeline(self.pipelines.get(self.device, program, &key)?);
         list.set_constants(3, bytemuck::bytes_of(cb))?;
+        if let Some(f) = frame {
+            list.set_constants(0, bytemuck::bytes_of(f))?;
+        }
         let binds: Vec<Bind> = srcs.iter().map(|s| s.map_or(Bind::None, Bind::Texture)).collect();
         list.set_resources(&binds)?;
-        list.set_samplers(&[self.sampler; 3])?;
+        list.set_samplers(&[self.sampler; 4])?;
         list.draw(3, 1);
         Ok(())
     }
@@ -107,6 +156,11 @@ impl PostPass {
             copy: program("PSCopy")?,
             ssr: program("PSSsr")?,
             fxaa: program("PSFxaa")?,
+            gi_depth: program("PSGiDepth")?,
+            gi_trace: DxilProgram { outputs: 2, ..program("PSGiTrace")? },
+            gi_temporal: DxilProgram { outputs: 2, ..program("PSGiTemporal")? },
+            gi_spatial: DxilProgram { outputs: 2, ..program("PSGiSpatial")? },
+            gi_resolve: program("PSGiResolve")?,
             sampler: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             textures: PostTextures::default(),
             time: 0.0,
@@ -115,16 +169,94 @@ impl PostPass {
     }
 
     /// The scene pass's HDR image of `rt`'s size and, with `gbuffer`, its g-buffer.
+    #[allow(clippy::type_complexity)]
     pub(super) fn targets(
         &mut self,
         device: &d3d12::Device,
         rt: &RenderTarget,
         gbuffer: bool,
-    ) -> Result<(Arc<d3d12::View>, Option<Arc<d3d12::View>>), String> {
+        gi: bool,
+    ) -> Result<(Arc<d3d12::View>, Option<Arc<d3d12::View>>, Option<[Arc<d3d12::View>; 2]>), String> {
         let t = &mut self.textures;
-        let hdr = ensure(device, &mut t.hdr, rt.width, rt.height)?;
-        let g = if gbuffer { Some(ensure(device, &mut t.gbuffer, rt.width, rt.height)?) } else { None };
-        Ok((hdr, g))
+        let (w, h) = (rt.width, rt.height);
+        let hdr = ensure(device, &mut t.hdr, w, h)?;
+        let g = if gbuffer || gi { Some(ensure(device, &mut t.gbuffer, w, h)?) } else { None };
+        let gi = if gi {
+            Some([ensure(device, &mut t.gi_indirect, w, h)?, ensure(device, &mut t.gi_diffuse, w, h)?])
+        } else {
+            None
+        };
+        Ok((hdr, g, gi))
+    }
+
+    /// Screen-space ray-traced global illumination, as wgpu's `run_global_illumination`: traces at the preset's
+    /// size, denoises over the frames of `rt`'s history and returns the image with its indirect light corrected.
+    #[allow(clippy::too_many_arguments)]
+    fn global_illumination(
+        &mut self,
+        list: &mut d3d12::CommandList,
+        device: &d3d12::Device,
+        pipelines: &mut d3d12::PipelineCache,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+        hdr: &d3d12::View,
+        gbuffer: &d3d12::View,
+        gi: &GiInputs<'_>,
+    ) -> Result<Arc<d3d12::View>, String> {
+        let post = &vp.post;
+        let (divisor, _, _) = post.ssrtgi_quality();
+        let (w, h) = ((rt.width / divisor).max(1), (rt.height / divisor).max(1));
+        let g = frame::gi_frame(&mut rt.gi_history, vp, rt.has_prev, (w, h), || gi_texture(device, w, h))?;
+        let depth = rt.depth_view.as_d3d12().ok_or("a target of another renderer")?.clone();
+        let (time, ssr) = (self.time, post.ssr && self.textures.ssr.is_some());
+        let constants = |spread: f32| {
+            let mut p = frame::post_constants(vp, rt, (false, false, false), (0.0, 0.0, 0.0, 0.0), time, ssr);
+            p.gi = frame::gi_constants(vp, &g, (w, h), spread);
+            p
+        };
+        let t = &mut self.textures;
+        let [trace_a, trace_b] = &mut t.gi_trace;
+        let trace = [ensure(device, trace_a, w, h)?, ensure(device, trace_b, w, h)?];
+        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        let c = constants(1.0);
+        // The rays step over depth and normals gathered at the trace's size: a quarter of the memory to read.
+        let march = ensure(device, &mut t.gi_depth, w, h)?;
+        let srcs = [None, None, Some(&*depth), None, None, Some(gbuffer), Some(gi.diffuse)];
+        fs.pass(list, &self.gi_depth, &march, HDR_FORMAT, &c, &srcs)?;
+        let srcs = [Some(hdr), Some(&*march), Some(&*depth), None, Some(gi.indirect), Some(gbuffer), Some(gi.diffuse)];
+        fs.pass_with(list, &self.gi_trace, &[&trace[0], &trace[1]], HDR_FORMAT, &c, &srcs, None)?;
+        if post.ssrtgi_denoise {
+            let view = |v: &View| v.as_d3d12().cloned().ok_or("a texture of another renderer");
+            let new = [view(&g.write[0])?, view(&g.write[1])?];
+            let old = [view(&g.read[0])?, view(&g.read[1])?];
+            let srcs = [Some(&*trace[0]), Some(&*trace[1]), Some(&*depth), Some(&*old[0]), Some(&*old[1])];
+            fs.pass_with(list, &self.gi_temporal, &[&new[0], &new[1]], HDR_FORMAT, &c, &srcs, None)?;
+            // Three rounds of the spatial filter, wider each time: the accumulated result stays unfiltered for the next
+            // frame.
+            let [filter_a, filter_b] = &mut t.gi_filter;
+            let filter = [ensure(device, filter_a, w, h)?, ensure(device, filter_b, w, h)?];
+            for (from, to, spread) in [(&new, &trace, 1.0), (&trace, &filter, 2.0), (&filter, &trace, 4.0)] {
+                let c = constants(spread);
+                let srcs = [Some(&*from[0]), Some(&*from[1]), None, None, None, Some(gbuffer)];
+                fs.pass_with(list, &self.gi_spatial, &[&to[0], &to[1]], HDR_FORMAT, &c, &srcs, None)?;
+            }
+        }
+        let resolved = ensure(device, &mut t.gi_resolved, rt.width, rt.height)?;
+        let mut srcs = [None; 24];
+        srcs[..7].copy_from_slice(&[
+            Some(hdr),
+            Some(&*trace[0]),
+            Some(&*depth),
+            Some(&*trace[1]),
+            Some(gi.indirect),
+            Some(gbuffer),
+            Some(gi.diffuse),
+        ]);
+        if let Some(p) = gi.probes {
+            (srcs[21], srcs[22], srcs[23]) = (Some(&p[0]), Some(&p[1]), Some(&p[2]));
+        }
+        fs.pass_with(list, &self.gi_resolve, &[&resolved], HDR_FORMAT, &c, &srcs, Some(gi.frame))?;
+        Ok(resolved)
     }
 
     /// The image of the cameras before this one into `hdr` (a camera that keeps the colour).
@@ -141,7 +273,8 @@ impl PostPass {
         fs.pass(list, &self.copy, hdr, HDR_FORMAT, &PostCb::zeroed(), &[Some(source)])
     }
 
-    /// Post-processing of `hdr` (and the g-buffer when reflections are on) into `rt`, as wgpu's `run_post_process`.
+    /// Post-processing of `hdr` (and the g-buffer when reflections or global illumination are on) into `rt`, as
+    /// wgpu's `run_post_process`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
@@ -152,8 +285,14 @@ impl PostPass {
         rt: &mut RenderTarget,
         hdr: &d3d12::View,
         gbuffer: Option<&d3d12::View>,
+        gi: Option<&GiInputs<'_>>,
     ) -> Result<(), String> {
         self.time += 1.0 / 60.0;
+        let corrected = match gbuffer.zip(gi) {
+            Some((g, gi)) => Some(self.global_illumination(list, device, pipelines, vp, rt, hdr, g, gi)?),
+            None => None,
+        };
+        let hdr = corrected.as_deref().unwrap_or(hdr);
         let depth = rt.depth_view.as_d3d12().ok_or("a target of another renderer")?.clone();
         let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
         let time = self.time;
@@ -216,8 +355,8 @@ impl PostPass {
         };
         let half = (rt.width / 2, rt.height / 2);
         let texel = (1.0 / rt.width as f32, 1.0 / rt.height as f32);
-        // Ambient occlusion (half resolution, blurred).
-        let ao = if vp.post.ssao {
+        // Ambient occlusion (half resolution, blurred); global illumination has its own.
+        let ao = if vp.post.ssao && gi.is_none() {
             let a = ensure(device, &mut t.ao_a, half.0, half.1)?;
             let b = ensure(device, &mut t.ao_b, half.0, half.1)?;
             let c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
@@ -290,6 +429,13 @@ impl PostPass {
         self.fxaa_src = Some(src);
         Ok(())
     }
+}
+
+/// A texture of screen-space global illumination's history, of `w` x `h`.
+fn gi_texture(device: &d3d12::Device, w: u32, h: u32) -> Result<View, String> {
+    let desc = TextureDesc::d2(w, h, Format::Rgba16Float, Usage::RENDER_TARGET | Usage::SAMPLED);
+    let texture = device.create_texture(&desc)?;
+    Ok(View::d3d12(Arc::new(device.create_view(&texture, &whole(&desc))?)))
 }
 
 /// A texture of automatic exposure's state: one HDR pixel.
