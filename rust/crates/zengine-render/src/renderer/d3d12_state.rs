@@ -16,6 +16,7 @@ mod instance_cull;
 mod light_probes;
 pub(super) mod occlusion;
 mod post;
+mod reflection_probes;
 mod scene;
 
 /// The UI program, built on first use.
@@ -52,6 +53,8 @@ pub(crate) struct D3d12State {
     ui_vertices: Vec<UiGpuVertex>,
     /// A target for the calls that take the back buffer (no window yet).
     backbuffer: RenderTarget,
+    /// Reflection probes: their cubemaps and slots.
+    reflection: reflection_probes::Probes,
     /// What was reported as not ported, once each.
     warned: Mutex<FastSet<&'static str>>,
 }
@@ -80,6 +83,7 @@ impl D3d12State {
             occlusion: Default::default(),
             ui_vertices: Vec::new(),
             backbuffer,
+            reflection: Default::default(),
             warned: Mutex::new(FastSet::default()),
         })
     }
@@ -438,7 +442,7 @@ impl D3d12State {
     }
 
     pub fn bake_reflection_probes(&mut self) {
-        self.unported("reflection probes");
+        self.reflection.slots.bake += 1;
     }
 
     pub fn set_texture_streaming(&mut self, _settings: Option<TextureStreaming>) {}

@@ -3,9 +3,9 @@
 //! light's cascades and the local lights' shadow slices, over the sky (a gradient, the scene's panorama or the
 //! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
 //! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu; with the ambient light of baked or
-//! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them. What is not here
-//! yet logs once and is left out: screen-space global illumination, reflection probes, skinned meshes, terrains, custom
-//! shaders, wireframe and overdraw views, viewports.
+//! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
+//! of reflection probes ([`super::reflection_probes`]). What is not here yet logs once and is left out: screen-space
+//! global illumination, skinned meshes, terrains, custom shaders, wireframe and overdraw views, viewports.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
@@ -24,7 +24,6 @@ use crate::renderer::lightmaps::{LightmapGpu, LightmapState, Lightmapped};
 use crate::renderer::occlusion::RECORD;
 use crate::rhi::{BufferRange, BufferUsage, Compare};
 use zengine_gi::SkyImage;
-use zengine_scene::components::ReflectionProbe;
 
 /// A mesh on the GPU: 32-byte vertices (position, normal, UV) and 32-bit indices.
 pub(in crate::renderer) struct D3d12Mesh {
@@ -275,7 +274,6 @@ impl D3d12State {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let checks = [
             (vp.post.enabled && vp.post.ssrtgi && draw_mode == DrawMode::Shaded, "screen-space global illumination"),
-            (!scene.first_of_each::<ReflectionProbe>().is_empty(), "reflection probes"),
             (!scene.first_of_each::<SkinnedMeshRenderer>().is_empty(), "skinned meshes"),
             (!scene.first_of_each::<Terrain>().is_empty(), "terrains"),
             (matches!(draw_mode, DrawMode::Wireframe | DrawMode::Overdraw), "wireframe and overdraw views"),
@@ -301,6 +299,9 @@ impl D3d12State {
         };
         let depth_sampled = rt.depth_view.as_d3d12().cloned().ok_or("a target of another renderer")?;
         self.report_unported(scene, vp);
+        // Reflection probes first: their cubemaps are drawn with this same pass.
+        let mut probe_cb = FrameCb::zeroed();
+        self.update_probes(db, scene, vp, &mut probe_cb)?;
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
         }
@@ -330,6 +331,7 @@ impl D3d12State {
             other_draws,
             gathers,
             visible,
+            reflection,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
@@ -525,6 +527,9 @@ impl D3d12State {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         f.debug_params[0] = draw_mode as i32 as f32;
         f.time_params = time_params(vp.time);
+        (f.probe_min, f.probe_max, f.probe_pos) = (probe_cb.probe_min, probe_cb.probe_max, probe_cb.probe_pos);
+        (f.probe_params, f.probe_count) = (probe_cb.probe_params, probe_cb.probe_count);
+        let reflections = reflection.array.as_ref().filter(|_| probe_cb.probe_count[0] > 0.0).map(|a| &a.view);
         // The ambient light of probes: baked ones, else those of automatic lighting.
         let mut probe_gpu = D3d12Probes { device, list: &mut list, failed: None };
         let probes = match gi::update_gi(&mut pass.baked, &mut probe_gpu, db, scene, vp, &mut f) {
@@ -882,6 +887,9 @@ impl D3d12State {
                     }
                     if let Some(v) = sky {
                         binds[3] = Bind::Texture(v);
+                    }
+                    if let Some(v) = reflections {
+                        binds[20] = Bind::Texture(v);
                     }
                     if let Some(g) = &probes {
                         (binds[21], binds[22], binds[23]) =

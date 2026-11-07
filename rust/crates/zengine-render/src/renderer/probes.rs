@@ -1,20 +1,33 @@
 //! Reflection probes (FR-GFX-09): each probe of a view is a cubemap in a shared cube array, drawn with six views
-//! of the scene (the same renderer, 90 degree faces) and filtered into a mip chain that rough surfaces read.
+//! of the scene (the same renderer, 90 degree faces) and filtered into a mip chain that rough surfaces read. Which
+//! probes a view takes, their slots and when they are drawn again ([`ProbeSlots`]) are shared by the backends.
 
 use bytemuck::Zeroable;
 use zengine_assets::AssetDatabase;
-use zengine_core::ObjectId;
+use zengine_core::{FastMap, ObjectId};
 use zengine_math::{Aabb, DEG2RAD, Frustum, Mat4, Vec3};
 use zengine_scene::components::{ProbeRefresh, ReflectionProbe};
 use zengine_scene::{Scene, static_flags};
 
-use super::{ViewParams, WgpuState};
+use super::{DrawMode, ViewParams, WgpuState};
 use crate::cb::{self, FrameCb, VIEW_PROBES};
 use crate::resources::View;
 use crate::target::{COLOR_FORMAT, COLOR_SRGB, RenderTarget};
 
 /// Cubemaps the array holds (probes of recent views).
-const SLOTS: usize = 8;
+pub(super) const SLOTS: usize = 8;
+
+/// The directions of the six faces (+X -X +Y -Y +Z -Z, the cube map layout) and their up vectors.
+pub(super) const FACE_DIRS: [Vec3; 6] = [
+    Vec3::RIGHT,
+    Vec3::new(-1.0, 0.0, 0.0),
+    Vec3::UP,
+    Vec3::new(0.0, -1.0, 0.0),
+    Vec3::FORWARD,
+    Vec3::new(0.0, 0.0, -1.0),
+];
+pub(super) const FACE_UPS: [Vec3; 6] =
+    [Vec3::UP, Vec3::UP, Vec3::new(0.0, 0.0, -1.0), Vec3::FORWARD, Vec3::UP, Vec3::UP];
 
 /// The cube array of probe cubemaps (sRGB colour, `size` x `size` faces with a full mip chain).
 pub(super) struct ProbeArray {
@@ -25,13 +38,30 @@ pub(super) struct ProbeArray {
 }
 
 /// A probe's cubemap: its slot and what it was drawn from.
-pub(super) struct ProbeState {
+struct ProbeState {
     slot: usize,
     /// The settings and place it was drawn with (None: not drawn yet).
     drawn: Option<[f32; 16]>,
     requests: i32,
     bake: u64,
     used: u64,
+}
+
+/// A probe a view sees: its component, settings, capture position and world box.
+pub(super) struct FoundProbe {
+    cid: ObjectId,
+    pub(super) probe: ReflectionProbe,
+    pub(super) pos: Vec3,
+    bounds: Aabb,
+}
+
+/// The slots of the probes' cubemaps in the array and when each is drawn again.
+#[derive(Default)]
+pub(super) struct ProbeSlots {
+    states: FastMap<ObjectId, ProbeState>,
+    frames: u64,
+    /// Lighting > Bake Reflection Probes: baked probes draw again when it changes.
+    pub(super) bake: u64,
 }
 
 /// What decides whether a probe's cubemap is still right: position, box, clip planes, mask and background.
@@ -57,28 +87,16 @@ fn probe_key(p: &ReflectionProbe, pos: Vec3) -> [f32; 16] {
     ]
 }
 
-impl WgpuState {
-    /// Draws the cubemaps of the probes view `vp` needs (not drawn yet, changed, every frame, RenderProbe,
-    /// re-baked) and puts the best of them (importance, then the smaller box) into the frame constants. Views drawn
-    /// for probes see only the sky.
-    pub(super) fn update_probes(
-        &mut self,
-        db: &mut AssetDatabase,
-        scene: &mut Scene,
-        vp: &ViewParams<'_>,
-        f: &mut FrameCb,
-    ) {
-        // Web shaders sample no probes (WebGL 2 has no cube map arrays).
-        if self.in_probe || vp.draw_mode != super::DrawMode::Shaded || cfg!(target_os = "emscripten") {
-            return;
-        }
+impl ProbeSlots {
+    /// The probes view `vp` sees (`hidden`: objects it leaves out), best first (importance, then the smaller box), as
+    /// many as a frame takes.
+    pub(super) fn find(scene: &Scene, vp: &ViewParams<'_>, hidden: impl Fn(ObjectId) -> bool) -> Vec<FoundProbe> {
         let frustum = Frustum::from_view_proj(&(vp.view * vp.proj));
-        // (component, probe, capture position, world box)
-        let mut found: Vec<(ObjectId, ReflectionProbe, Vec3, Aabb)> = Vec::new();
+        let mut found: Vec<FoundProbe> = Vec::new();
         for &cid in scene.view::<ReflectionProbe>().iter() {
             let Some(go) = scene.component_owner(cid) else { continue };
             let Some(e) = scene.component(cid) else { continue };
-            if !e.enabled || !scene.active_in_hierarchy(go) || self.is_hidden(scene, go, vp.hidden, -1) {
+            if !e.enabled || !scene.active_in_hierarchy(go) || hidden(go) {
                 continue;
             }
             let Some(p) = e.data.downcast_ref::<ReflectionProbe>() else { continue };
@@ -87,70 +105,154 @@ impl WgpuState {
             let c = pos + p.center;
             let bounds = Aabb { min: c - half, max: c + half };
             if frustum.intersects_aabb(&bounds) {
-                found.push((cid, p.clone(), pos, bounds));
+                found.push(FoundProbe { cid, probe: p.clone(), pos, bounds });
             }
-        }
-        if found.is_empty() {
-            return;
         }
         let volume = |b: &Aabb| {
             let s = b.max - b.min;
             s.x * s.y * s.z
         };
-        found.sort_by(|a, b| b.1.importance.cmp(&a.1.importance).then(volume(&a.3).total_cmp(&volume(&b.3))));
+        found.sort_by(|a, b| {
+            b.probe.importance.cmp(&a.probe.importance).then(volume(&a.bounds).total_cmp(&volume(&b.bounds)))
+        });
         found.truncate(VIEW_PROBES);
+        found
+    }
 
-        // One face size for the array: the largest resolution asked for (a power of two).
-        let size = found.iter().map(|p| p.1.resolution.clamp(16, 1024) as u32).max().unwrap_or(128).next_power_of_two();
-        if self.probe_array.as_ref().is_none_or(|a| a.size != size) {
-            self.probe_array = Some(self.create_probe_array(size));
-            self.probe_states.clear();
-        }
-        self.probe_frames += 1;
-        let now = self.probe_frames;
-        let mips = self.probe_array.as_ref().expect("created").mips;
-        for (k, (cid, p, pos, bounds)) in found.iter().enumerate() {
-            let slot = self.probe_slot(*cid, now);
-            let key = probe_key(p, *pos);
-            let state = self.probe_states.get_mut(cid).expect("slot taken");
-            let refresh = p.refresh;
-            let redraw = state.drawn != Some(key)
-                || refresh == ProbeRefresh::EveryFrame as i32
-                || (refresh == ProbeRefresh::ViaScripting as i32 && state.requests != p.render_requests)
-                || (refresh == ProbeRefresh::Baked as i32 && state.bake != self.probe_bake);
-            if redraw {
-                state.drawn = Some(key);
-                state.requests = p.render_requests;
-                state.bake = self.probe_bake;
-                self.draw_probe(db, scene, vp, p, *pos, slot);
-            }
-            f.probe_min[k] = [bounds.min.x, bounds.min.y, bounds.min.z, 0.0];
-            f.probe_max[k] = [bounds.max.x, bounds.max.y, bounds.max.z, 0.0];
-            f.probe_pos[k] = [pos.x, pos.y, pos.z, p.intensity.max(0.0)];
-            f.probe_params[k] =
-                [slot as f32, p.blend_distance.max(0.0), if p.box_projection { 1.0 } else { 0.0 }, (mips - 1) as f32];
-        }
-        f.probe_count = [found.len() as f32, 0.0, 0.0, 0.0];
+    /// One face size for the array: the largest resolution asked for (a power of two).
+    pub(super) fn face_size(found: &[FoundProbe]) -> u32 {
+        found.iter().map(|p| p.probe.resolution.clamp(16, 1024) as u32).max().unwrap_or(128).next_power_of_two()
+    }
+
+    /// Forgets the cubemaps (a new array).
+    pub(super) fn clear(&mut self) {
+        self.states.clear();
+    }
+
+    /// The slot of each of `found` and whether its cubemap is drawn again (not drawn yet, changed, every frame,
+    /// RenderProbe, re-baked).
+    pub(super) fn assign(&mut self, found: &[FoundProbe]) -> Vec<(usize, bool)> {
+        self.frames += 1;
+        let now = self.frames;
+        found
+            .iter()
+            .map(|f| {
+                let (p, slot) = (&f.probe, self.slot(f.cid, now));
+                let key = probe_key(p, f.pos);
+                let state = self.states.get_mut(&f.cid).expect("slot taken");
+                let refresh = p.refresh;
+                let redraw = state.drawn != Some(key)
+                    || refresh == ProbeRefresh::EveryFrame as i32
+                    || (refresh == ProbeRefresh::ViaScripting as i32 && state.requests != p.render_requests)
+                    || (refresh == ProbeRefresh::Baked as i32 && state.bake != self.bake);
+                if redraw {
+                    state.drawn = Some(key);
+                    state.requests = p.render_requests;
+                    state.bake = self.bake;
+                }
+                (slot, redraw)
+            })
+            .collect()
     }
 
     /// The array slot of probe `cid`: its own, a free one, or the one used longest ago.
-    fn probe_slot(&mut self, cid: ObjectId, now: u64) -> usize {
-        if let Some(s) = self.probe_states.get_mut(&cid) {
+    fn slot(&mut self, cid: ObjectId, now: u64) -> usize {
+        if let Some(s) = self.states.get_mut(&cid) {
             s.used = now;
             return s.slot;
         }
-        let taken: Vec<usize> = self.probe_states.values().map(|s| s.slot).collect();
+        let taken: Vec<usize> = self.states.values().map(|s| s.slot).collect();
         let slot = match (0..SLOTS).find(|s| !taken.contains(s)) {
             Some(s) => s,
             None => {
-                let (&old, s) = self.probe_states.iter().min_by_key(|(_, s)| s.used).expect("full");
+                let (&old, s) = self.states.iter().min_by_key(|(_, s)| s.used).expect("full");
                 let slot = s.slot;
-                self.probe_states.remove(&old);
+                self.states.remove(&old);
                 slot
             }
         };
-        self.probe_states.insert(cid, ProbeState { slot, drawn: None, requests: 0, bake: 0, used: now });
+        self.states.insert(cid, ProbeState { slot, drawn: None, requests: 0, bake: 0, used: now });
         slot
+    }
+
+    /// The frame constants of `found` in `slots` of an array with `mips` levels.
+    pub(super) fn fill(found: &[FoundProbe], slots: &[(usize, bool)], mips: u32, f: &mut FrameCb) {
+        for (k, (p, &(slot, _))) in found.iter().zip(slots).enumerate() {
+            let (b, pos) = (&p.bounds, p.pos);
+            f.probe_min[k] = [b.min.x, b.min.y, b.min.z, 0.0];
+            f.probe_max[k] = [b.max.x, b.max.y, b.max.z, 0.0];
+            f.probe_pos[k] = [pos.x, pos.y, pos.z, p.probe.intensity.max(0.0)];
+            f.probe_params[k] = [
+                slot as f32,
+                p.probe.blend_distance.max(0.0),
+                if p.probe.box_projection { 1.0 } else { 0.0 },
+                (mips - 1) as f32,
+            ];
+        }
+        f.probe_count = [found.len() as f32, 0.0, 0.0, 0.0];
+    }
+}
+
+/// The view of face `face` of probe `p` at `pos`, from view `vp`: only the sky in it, as no probes are drawn into
+/// probes; a baked probe sees what stays (objects marked Reflection Probe Static, no particles).
+pub(super) fn face_view<'a>(vp: &ViewParams<'a>, p: &ReflectionProbe, pos: Vec3, face: usize) -> ViewParams<'a> {
+    let baked = p.refresh == ProbeRefresh::Baked as i32;
+    let near = p.near_clip.max(0.01);
+    ViewParams {
+        view: Mat4::look_at_lh(pos, pos + FACE_DIRS[face], FACE_UPS[face]),
+        proj: Mat4::perspective_fov_lh(90.0 * DEG2RAD, 1.0, near, p.far_clip.max(near + 0.01)),
+        camera_pos: pos,
+        clear_color: p.background,
+        use_skybox: !p.solid_background,
+        draw_debug_lines: false,
+        culling_mask: p.culling_mask,
+        static_flags: if baked { static_flags::REFLECTION_PROBE } else { 0 },
+        particles: !baked && vp.particles,
+        hidden: None,
+        viewport: None,
+        keep_color: false,
+        keep_depth: false,
+        history: 0,
+        occlusion_culling: false,
+        gi_view: 0,
+        post: Default::default(),
+        draw_mode: DrawMode::Shaded,
+        wireframe: false,
+        ..vp.clone()
+    }
+}
+
+impl WgpuState {
+    /// Draws the cubemaps of the probes view `vp` needs (see [`ProbeSlots::assign`]) and puts them into the frame
+    /// constants. Views drawn for probes see only the sky.
+    pub(super) fn update_probes(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        f: &mut FrameCb,
+    ) {
+        // Web shaders sample no probes (WebGL 2 has no cube map arrays).
+        if self.in_probe || vp.draw_mode != DrawMode::Shaded || cfg!(target_os = "emscripten") {
+            return;
+        }
+        let found = ProbeSlots::find(scene, vp, |go| self.is_hidden(scene, go, vp.hidden, -1));
+        if found.is_empty() {
+            return;
+        }
+        let size = ProbeSlots::face_size(&found);
+        if self.probe_array.as_ref().is_none_or(|a| a.size != size) {
+            self.probe_array = Some(self.create_probe_array(size));
+            self.probe_slots.clear();
+        }
+        let mips = self.probe_array.as_ref().expect("created").mips;
+        let slots = self.probe_slots.assign(&found);
+        for (p, &(slot, redraw)) in found.iter().zip(&slots) {
+            if redraw {
+                self.draw_probe(db, scene, vp, &p.probe, p.pos, slot);
+            }
+        }
+        ProbeSlots::fill(&found, &slots, mips, f);
     }
 
     fn create_probe_array(&self, size: u32) -> ProbeArray {
@@ -177,8 +279,7 @@ impl WgpuState {
         ProbeArray { texture, view, size, mips }
     }
 
-    /// Draws probe `p` at `pos` into array slot `slot`: six faces (+X -X +Y -Y +Z -Z, the cube map layout), then
-    /// each mip from the one above.
+    /// Draws probe `p` at `pos` into array slot `slot`: six faces, then each mip from the one above.
     fn draw_probe(
         &mut self,
         db: &mut AssetDatabase,
@@ -189,15 +290,6 @@ impl WgpuState {
         slot: usize,
     ) {
         let _p = zengine_platform::profile!("Render.ReflectionProbe");
-        const DIRS: [Vec3; 6] = [
-            Vec3::RIGHT,
-            Vec3::new(-1.0, 0.0, 0.0),
-            Vec3::UP,
-            Vec3::new(0.0, -1.0, 0.0),
-            Vec3::FORWARD,
-            Vec3::new(0.0, 0.0, -1.0),
-        ];
-        const UPS: [Vec3; 6] = [Vec3::UP, Vec3::UP, Vec3::new(0.0, 0.0, -1.0), Vec3::FORWARD, Vec3::UP, Vec3::UP];
         let (texture, size, mips) = {
             let a = self.probe_array.as_ref().expect("created");
             (a.texture.clone(), a.size, a.mips)
@@ -205,36 +297,10 @@ impl WgpuState {
         let device = self.gpu.device.clone();
         let mut rt =
             self.probe_rt.take().filter(|t| t.width == size).unwrap_or_else(|| RenderTarget::new(&device, size, size));
-        let baked = p.refresh == ProbeRefresh::Baked as i32;
-        let near = p.near_clip.max(0.01);
-        let proj = Mat4::perspective_fov_lh(90.0 * DEG2RAD, 1.0, near, p.far_clip.max(near + 0.01));
         let capture_on = std::mem::take(&mut self.capture.on); // probe views are not part of a captured frame
         self.in_probe = true;
         for face in 0..6 {
-            let face_vp = ViewParams {
-                view: Mat4::look_at_lh(pos, pos + DIRS[face], UPS[face]),
-                proj,
-                camera_pos: pos,
-                clear_color: p.background,
-                use_skybox: !p.solid_background,
-                draw_debug_lines: false,
-                culling_mask: p.culling_mask,
-                // Baked probes see what stays: objects marked Reflection Probe Static, no particles.
-                static_flags: if baked { static_flags::REFLECTION_PROBE } else { 0 },
-                particles: !baked && vp.particles,
-                hidden: None,
-                viewport: None,
-                keep_color: false,
-                keep_depth: false,
-                history: 0,
-                occlusion_culling: false,
-                gi_view: 0,
-                post: Default::default(),
-                draw_mode: super::DrawMode::Shaded,
-                wireframe: false,
-                ..vp.clone()
-            };
-            self.render_scene(db, scene, &face_vp, &mut rt);
+            self.render_scene(db, scene, &face_view(vp, p, pos, face), &mut rt);
             let mut enc = device.create_command_encoder(&Default::default());
             enc.copy_texture_to_texture(
                 rt.color.as_image_copy(),
@@ -279,6 +345,6 @@ impl WgpuState {
 
     /// Lighting > Bake Reflection Probes: baked probes draw their cubemaps again.
     pub fn bake_reflection_probes(&mut self) {
-        self.probe_bake += 1;
+        self.probe_slots.bake += 1;
     }
 }
