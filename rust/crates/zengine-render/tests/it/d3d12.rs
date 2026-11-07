@@ -1257,35 +1257,11 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
     let vs = compile_dxil_stage(&source, "VSUI", Stage::Vertex, &[]).unwrap();
     let ps = compile_dxil_stage(&source, "PSUI", Stage::Fragment, &[]).unwrap();
     let semantics = input_semantics(&dxc::compile_reflect(&source, "VSUI", Stage::Vertex, &[]).unwrap());
-    let attribute = |location, format, offset| VertexAttribute { location, format, offset };
-    let layout = [VertexBufferLayout {
-        stride: 52,
-        instance: false,
-        attributes: vec![
-            attribute(0, VertexFormat::Float32x2, 0),
-            attribute(1, VertexFormat::Float32x2, 8),
-            attribute(2, VertexFormat::Float32x4, 16),
-            attribute(3, VertexFormat::Float32x4, 32),
-            attribute(4, VertexFormat::Uint32, 48),
-        ],
-    }];
-    let alpha = BlendState {
-        color: BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add },
-        alpha: BlendComponent { src: BlendFactor::One, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add },
-    };
-    let pipeline = device
-        .create_render_pipeline(&PipelineDesc {
-            vs: &vs,
-            ps: Some(&ps),
-            vertex: &layout,
-            semantics: &semantics,
-            targets: &[ColorTarget { format: Format::Rgba8UnormSrgb, blend: Some(alpha), write_mask: 15 }],
-            depth: None,
-            topology: Topology::TriangleList,
-            cull: Cull::None,
-            wireframe: false,
-        })
-        .unwrap();
+    // The renderer's own key, through the pipeline cache: blending, culling and the vertex layout as on wgpu.
+    let program = d3d12::DxilProgram { id: 1, vs, ps: Some(ps), semantics, outputs: 1 };
+    let mut pipelines = d3d12::PipelineCache::default();
+    let key = zengine_render::renderer::ui_pipeline_key(program.id, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let pipeline = pipelines.get(&device, &program, &key).unwrap();
     let mut vertices = Vec::new();
     let texture_of = |b: &UiBatch| {
         let i = textures.iter().position(|t| b.texture.as_ref().is_some_and(|x| Arc::ptr_eq(t, x)))?;
@@ -1316,7 +1292,7 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
     }
     list.clear(&srgb_target, [0.0; 4]);
     list.set_target(&srgb_target);
-    list.set_pipeline(&pipeline);
+    list.set_pipeline(pipeline);
     list.set_constants(3, &bytes(&[W as f32, H as f32, 0.0, 0.0])).unwrap();
     list.set_samplers(&[sampler, sampler, sampler]).unwrap();
     list.set_vertex_data(0, bytemuck::cast_slice(&vertices)).unwrap();

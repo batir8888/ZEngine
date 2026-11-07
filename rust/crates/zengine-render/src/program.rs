@@ -968,8 +968,18 @@ impl PipelineKey {
         color: Option<wgpu::TextureFormat>,
         depth: Option<wgpu::TextureFormat>,
     ) -> Self {
+        Self::with_id(program.id, vertex, color, depth)
+    }
+
+    /// [`PipelineKey::new`] by the program's id (a backend without wgpu's `Program`).
+    pub fn with_id(
+        program: u64,
+        vertex: VertexKind,
+        color: Option<wgpu::TextureFormat>,
+        depth: Option<wgpu::TextureFormat>,
+    ) -> Self {
         PipelineKey {
-            program: program.id,
+            program,
             vertex,
             color,
             depth,
