@@ -1,7 +1,7 @@
 //! The renderer on the engine's own D3D12 backend (backlog G-1): render targets, the UI pass, read-back and the scene
-//! pass of meshes, shadows and the sky ([`scene`]) with post-processing ([`post`]). It makes no wgpu object. What is
-//! not ported yet (compute, ray tracing, effects, lighting, capture) logs a warning once and does nothing: the queries
-//! answer as for an empty renderer.
+//! pass of meshes, shadows and the sky ([`scene`]) with post-processing ([`post`]), compute shaders of scripts
+//! ([`compute`]). It makes no wgpu object. What is not ported yet (ray tracing, effects, lighting, capture) logs a
+//! warning once and does nothing: the queries answer as for an empty renderer.
 
 use std::sync::{Mutex, Weak};
 
@@ -11,6 +11,7 @@ use crate::d3d12::{self, DxilProgram};
 use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
 use zengine_gi::realtime::ProbeStats;
 
+mod compute;
 mod post;
 mod scene;
 
@@ -34,6 +35,9 @@ pub(crate) struct D3d12State {
     post: Option<post::PostPass>,
     stats: RendererStats,
     shaders: ShaderLibrary,
+    /// Errors of shader files by path, for the editor.
+    shader_errors: HashMap<String, String>,
+    compute: compute::D3d12Compute,
     /// Scratch: the batched UI vertex stream.
     ui_vertices: Vec<UiGpuVertex>,
     /// A target for the calls that take the back buffer (no window yet).
@@ -57,6 +61,8 @@ impl D3d12State {
             post: None,
             stats: RendererStats::default(),
             shaders: ShaderLibrary::default(),
+            shader_errors: HashMap::new(),
+            compute: Default::default(),
             ui_vertices: Vec::new(),
             backbuffer,
             warned: Mutex::new(FastSet::default()),
@@ -243,8 +249,8 @@ impl D3d12State {
         &mut self.shaders
     }
 
-    pub fn shader_error(&self, _project_path: &str) -> &str {
-        ""
+    pub fn shader_error(&self, project_path: &str) -> &str {
+        self.shader_errors.get(project_path).map_or("", String::as_str)
     }
 
     pub fn take_low_res(&mut self, width: u32, height: u32, scale: f32) -> RenderTarget {
@@ -338,65 +344,8 @@ impl D3d12State {
 
     pub fn reload_shaders(&mut self) {
         self.shaders.clear();
+        self.compute.clear_kernels();
     }
-
-    pub fn compute_find_kernel(&mut self, _db: &mut AssetDatabase, _shader_ref: &str, _name: &str) -> i32 {
-        self.unported("compute shaders");
-        -1
-    }
-
-    pub fn compute_thread_group_size(
-        &mut self,
-        _db: &mut AssetDatabase,
-        _shader_ref: &str,
-        _kernel: i32,
-    ) -> Option<[u32; 3]> {
-        self.unported("compute shaders");
-        None
-    }
-
-    pub fn compute_set_value(&mut self, _db: &mut AssetDatabase, _shader_ref: &str, _name: &str, _data: &[u8]) {
-        self.unported("compute shaders");
-    }
-
-    pub fn compute_set_buffer(
-        &mut self,
-        _db: &mut AssetDatabase,
-        _shader_ref: &str,
-        _kernel: i32,
-        _name: &str,
-        _buffer: i32,
-    ) {
-        self.unported("compute shaders");
-    }
-
-    pub fn compute_dispatch(
-        &mut self,
-        _db: &mut AssetDatabase,
-        _shader_ref: &str,
-        _kernel: i32,
-        _x: u32,
-        _y: u32,
-        _z: u32,
-    ) -> bool {
-        self.unported("compute shaders");
-        false
-    }
-
-    pub fn compute_create_buffer(&mut self, _count: i32, _stride: i32) -> i32 {
-        self.unported("compute buffers");
-        0
-    }
-
-    pub fn compute_set_data(&mut self, _buffer: i32, _data: &[u8], _offset: usize) -> bool {
-        false
-    }
-
-    pub fn compute_get_data(&mut self, _buffer: i32, _out: &mut [u8], _offset: usize) -> bool {
-        false
-    }
-
-    pub fn compute_release_buffer(&mut self, _buffer: i32) {}
 
     pub fn rtas_create(&mut self, _automatic: bool, _layer_mask: u32) -> i32 {
         self.unported("ray tracing");

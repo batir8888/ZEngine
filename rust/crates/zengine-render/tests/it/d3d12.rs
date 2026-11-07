@@ -1849,3 +1849,166 @@ fn culling_kernels_run_on_d3d12() {
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
+
+const COMPUTE_WANT: &str = "ZENGINE_TEST_COMPUTE_WANT";
+
+/// Kernels of [`compute_results`]: constants outside a cbuffer (`$Globals`) and in one with its register, structured
+/// buffers of floats and of a struct, a raw buffer.
+const KERNELS: &str = r#"#pragma kernel Scale
+#pragma kernel Fill
+#pragma kernel Pack
+struct Pair { float a; uint b; float2 c; };
+cbuffer Params : register(b0) { float4 shift; uint total; };
+RWStructuredBuffer<float> data;
+StructuredBuffer<float> source;
+StructuredBuffer<Pair> pairs;
+RWStructuredBuffer<Pair> packed;
+RWByteAddressBuffer words;
+float scale;
+int count;
+[numthreads(64, 1, 1)]
+void Scale(uint3 id : SV_DispatchThreadID) {
+    if ((int)id.x < count) data[id.x] = source[id.x] * scale + 1;
+}
+[numthreads(32, 2, 1)]
+void Fill(uint3 id : SV_DispatchThreadID) { data[id.y * 32 + id.x] = 7; }
+[numthreads(8, 4, 1)]
+void Pack(uint3 id : SV_DispatchThreadID) {
+    uint i = id.y * 8 + id.x;
+    if (i >= total) return;
+    Pair p = pairs[i];
+    words.Store(i * 4, p.b * 2 + (uint)shift.y);
+    p.a += shift.x;
+    p.c = p.c * shift.z + shift.w;
+    packed[i] = p;
+}
+"#;
+
+/// A kernel writing a buffer in `u20`, past the 16 storage registers of the D3D12 root signature.
+const FAR_KERNEL: &str = "#pragma kernel Far\nRWStructuredBuffer<float> far : register(u20);\n\
+    [numthreads(1, 1, 1)] void Far(uint3 id : SV_DispatchThreadID) { far[id.x] = 1; }\n";
+
+/// The kernels of [`KERNELS`] through the renderer's compute API, as scripts use it; checks what they write and
+/// returns all of it.
+fn compute_results(r: &mut Renderer) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    std::fs::write(dir.path().join("Assets/Kernels.compute"), KERNELS).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let k = db.ref_from_path("Assets/Kernels.compute");
+    let db = &mut db;
+    let (scale, fill, pack) = (
+        r.compute_find_kernel(db, &k, "Scale"),
+        r.compute_find_kernel(db, &k, "Fill"),
+        r.compute_find_kernel(db, &k, "Pack"),
+    );
+    let missing = r.compute_find_kernel(db, &k, "Nope");
+    assert_eq!((scale, fill, pack, missing), (0, 1, 2, -1), "{}", r.shader_error("Assets/Kernels.compute"));
+    // A register out of the D3D12 root signature's: a compile error there, not a crash at dispatch.
+    std::fs::write(dir.path().join("Assets/Far.compute"), FAR_KERNEL).unwrap();
+    db.refresh();
+    let far = db.ref_from_path("Assets/Far.compute");
+    let far_kernel = r.compute_find_kernel(db, &far, "Far");
+    let far_error = r.shader_error("Assets/Far.compute").to_owned();
+    assert_eq!(r.compute_thread_group_size(db, &k, fill), Some([32, 2, 1]));
+    let floats = |b: &[u8]| -> Vec<f32> { b.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
+    let words = |b: &[u8]| -> Vec<u32> { b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect() };
+
+    const N: usize = 200;
+    let (src, dst) = (r.compute_create_buffer(N as i32, 4), r.compute_create_buffer(N as i32, 4));
+    assert!(src > 0 && dst > 0);
+    let input: Vec<f32> = (0..N).map(|i| i as f32).collect();
+    assert!(r.compute_set_data(src, &f32s(&input), 0));
+    assert!(!r.compute_set_data(src, &vec![0u8; (N + 1) * 4], 0), "does not fit");
+    r.compute_set_value(db, &k, "scale", &3.0f32.to_le_bytes());
+    r.compute_set_value(db, &k, "count", &(N as i32).to_le_bytes());
+    r.compute_set_buffer(db, &k, scale, "source", src);
+    r.compute_set_buffer(db, &k, scale, "data", dst);
+    assert!(r.compute_dispatch(db, &k, scale, N.div_ceil(64) as u32, 1, 1));
+    let mut scaled = vec![0u8; N * 4];
+    assert!(r.compute_get_data(dst, &mut scaled, 0));
+    let s = floats(&scaled);
+    assert!(s.iter().enumerate().all(|(i, &v)| v == i as f32 * 3.0 + 1.0), "{:?}", &s[..8]);
+    r.compute_set_buffer(db, &k, fill, "data", dst);
+    assert!(r.compute_dispatch(db, &k, fill, 1, 1, 1));
+    let mut filled = vec![0u8; N * 4];
+    assert!(r.compute_get_data(dst, &mut filled, 0));
+    let f = floats(&filled);
+    assert!(f[0] == 7.0 && f[63] == 7.0 && f[64] == 193.0, "{:?}", &f[60..68]);
+    let mut part = [0u8; 8];
+    assert!(r.compute_get_data(dst, &mut part, 65 * 4));
+    assert_eq!(floats(&part), [196.0, 199.0]);
+
+    const P: usize = 20;
+    let pair_bytes: Vec<u8> =
+        (0..P).flat_map(|i| [f32s(&[i as f32 * 0.5]), u32s(&[i as u32]), f32s(&[i as f32, -1.0])].concat()).collect();
+    let (pairs, packed, raw) = (
+        r.compute_create_buffer(P as i32, 16),
+        r.compute_create_buffer(P as i32, 16),
+        r.compute_create_buffer(P as i32 / 4, 16),
+    );
+    assert!(r.compute_set_data(pairs, &pair_bytes, 0));
+    r.compute_set_value(db, &k, "shift", &f32s(&[0.25, 3.0, 2.0, 0.5]));
+    r.compute_set_value(db, &k, "total", &(P as u32).to_le_bytes());
+    r.compute_set_buffer(db, &k, pack, "pairs", pairs);
+    r.compute_set_buffer(db, &k, pack, "packed", packed);
+    r.compute_set_buffer(db, &k, pack, "words", raw);
+    assert!(r.compute_dispatch(db, &k, pack, 1, 1, 1));
+    let (mut packed_out, mut raw_out) = (vec![0u8; P * 16], vec![0u8; P * 4]);
+    assert!(r.compute_get_data(packed, &mut packed_out, 0) && r.compute_get_data(raw, &mut raw_out, 0));
+    assert_eq!(words(&raw_out), (0..P as u32).map(|i| i * 2 + 3).collect::<Vec<_>>());
+    for (i, p) in packed_out.chunks(16).enumerate() {
+        let (x, c) = (i as f32, floats(&p[8..]));
+        assert_eq!(
+            (floats(&p[..4])[0], words(&p[4..8])[0], c[0], c[1]),
+            (x * 0.5 + 0.25, i as u32, x * 2.0 + 0.5, -1.5)
+        );
+    }
+
+    r.compute_release_buffer(src);
+    assert!(!r.compute_dispatch(db, &k, scale, 1, 1, 1), "a released buffer");
+    if r.is_own_d3d12() {
+        assert!(far_kernel == -1 && far_error.contains("u0..u15"), "{far_kernel} '{far_error}'");
+    }
+    [scaled, filled, packed_out, raw_out].concat()
+}
+
+/// Compute of backlog G-1: the compute API of scripts on the own D3D12 backend (kernels in DXIL, reflected without
+/// naga) writes the same bytes as on wgpu.
+#[test]
+fn scripts_compute_on_the_own_d3d12() {
+    let test = "d3d12::scripts_compute_on_the_own_d3d12";
+    if std::env::var_os(ALONE).is_none() {
+        let mut renderer = match Renderer::headless() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: no renderer: {e}");
+                return;
+            }
+        };
+        let want = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(want.path(), compute_results(&mut renderer)).unwrap();
+        let own = [
+            (COMPUTE_WANT, want.path().as_os_str()),
+            (OWN_BACKEND_VAR, "d3d12".as_ref()),
+            ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
+        ];
+        alone_with(test, &own);
+        return;
+    }
+    let want = std::fs::read(std::env::var_os(COMPUTE_WANT).expect("the wgpu results")).unwrap();
+    let mut renderer = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("SKIP: no D3D12 renderer: {e}");
+            return;
+        }
+    };
+    assert!(renderer.is_own_d3d12());
+    assert!(compute_results(&mut renderer) == want, "D3D12 wrote other bytes than wgpu");
+    assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
+    let messages = renderer.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}

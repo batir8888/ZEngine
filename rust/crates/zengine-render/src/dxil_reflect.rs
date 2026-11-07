@@ -78,6 +78,28 @@ pub fn reflect(listing: &str) -> Result<Reflection, String> {
     Ok(out)
 }
 
+/// The buffers of the listing read or written as raw bytes (`ByteAddressBuffer`) rather than as structures: on D3D12
+/// their views are raw.
+pub fn raw_buffers(listing: &str) -> Result<BTreeSet<String>, String> {
+    let mut raw = BTreeSet::new();
+    let mut table =
+        listing.lines().map(|l| l.strip_prefix(';').map(str::trim)).skip_while(|l| *l != Some("Resource Bindings:"));
+    if table.next().is_none() {
+        return Ok(raw);
+    }
+    for row in table.skip_while(|l| !l.is_some_and(|l| l.starts_with("---"))).skip(1) {
+        let Some(row) = row.filter(|r| !r.is_empty()) else { break };
+        let cols: Vec<&str> = row.split_whitespace().collect();
+        if cols.len() != 7 {
+            return Err(format!("unexpected Resource Bindings row '{row}'"));
+        }
+        if cols[2] == "byte" {
+            raw.insert(cols[0].to_owned());
+        }
+    }
+    Ok(raw)
+}
+
 /// A texture or buffer row of the binding table: `srv` for `t` registers, else `u`.
 fn resource(name: &str, format: &str, dim: &str, srv: bool) -> Result<BindKind, String> {
     let view = match dim {
