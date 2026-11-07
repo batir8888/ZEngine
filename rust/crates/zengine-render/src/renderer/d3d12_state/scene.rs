@@ -5,8 +5,8 @@
 //! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu; with the ambient light of baked or
 //! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
-//! what bounced light multiplies as targets of their own. What is not here yet logs once and is left out: skinned
-//! meshes, terrains, custom shaders, wireframe and overdraw views, viewports.
+//! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits. What is not
+//! here yet logs once and is left out: skinned meshes, custom shaders, wireframe and overdraw views, viewports.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
@@ -282,7 +282,6 @@ impl D3d12State {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let checks = [
             (!scene.first_of_each::<SkinnedMeshRenderer>().is_empty(), "skinned meshes"),
-            (!scene.first_of_each::<Terrain>().is_empty(), "terrains"),
             (matches!(draw_mode, DrawMode::Wireframe | DrawMode::Overdraw), "wireframe and overdraw views"),
             (vp.viewport.is_some(), "viewports"),
         ];
@@ -373,6 +372,19 @@ impl D3d12State {
             }
         };
         draw_list.update(db, scene, &mut gpu_mesh);
+        // Terrains: their meshes follow height edits. One whose mesh is not on the GPU is left out.
+        let terrains: Vec<(usize, ObjectId)> = (draw_list.order().iter())
+            .filter_map(|&i| match draw_list[i as usize].kind {
+                DrawKind::Terrain(tid) => Some((i as usize, tid)),
+                _ => None,
+            })
+            .collect();
+        let mut stale_terrains = Vec::new();
+        for (i, tid) in terrains {
+            if !draw_list.update_terrain(db, scene, i, tid, &mut gpu_mesh) {
+                stale_terrains.push(draw_list[i].go);
+            }
+        }
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
         // batch (written below by the list the meshes' uploads hold), the others a record per instance.
         let mut written: Vec<(Arc<d3d12::Buffer>, Vec<InstanceData>)> = Vec::new();
@@ -422,12 +434,13 @@ impl D3d12State {
         let tail = if vp.static_flags == 0 { draw_list.tail_slots() } else { 0..0 };
         for slot in draw_list.order().iter().copied().chain(tail.map(|s| s as u32)) {
             let r = &draw_list[slot as usize];
-            if r.kind != DrawKind::Mesh
+            if matches!(r.kind, DrawKind::Skinned(_))
                 || ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
                 || hidden.is_some_and(|h| h.contains(&r.go))
                 || (vp.static_flags != 0
                     && scene.get(r.go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
                 || (!lod.hidden.is_empty() && lod.hidden.contains(&r.go))
+                || stale_terrains.contains(&r.go)
             {
                 continue;
             }

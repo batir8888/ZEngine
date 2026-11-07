@@ -24,7 +24,7 @@ use zengine_render::rhi::{
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
-use zengine_scene::components::{Light, MeshRenderer, PostSettings, register_builtin_components};
+use zengine_scene::components::{Light, MeshRenderer, PostSettings, Terrain, register_builtin_components};
 use zengine_scene::{InstanceBatch, Scene};
 
 /// Set in the process `alone` starts.
@@ -2154,6 +2154,78 @@ fn the_renderer_follows_scene_edits_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_follows_scene_edits_on_its_own_d3d12";
     // Six objects drawn and one culled, then four drawn (Ground, Coming, Recolored, Added) and one culled (Leaving).
     mirror_scene(test, edited_frames, (6 + 16 + 256 * (4 + 16), "drawn and culled objects of both frames"));
+}
+
+/// A textured terrain with a hill and a sphere on it under the sun, then the same after a height edit (a second hill
+/// and the first one lower), and the draws of both frames (packed in one number): the mesh follows the edit.
+fn terrain_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    let go = scene.create("Terrain", None);
+    scene.transform_mut(go).local_position = Vec3::new(-4.0, 0.0, -2.0);
+    let tid = scene.add_component(go, "Terrain").unwrap();
+    let hill = |x: f32, z: f32, at: (f32, f32), height: f32| {
+        let d = ((x - at.0).powi(2) + (z - at.1).powi(2)) / 8.0;
+        height * (-d).exp()
+    };
+    const N: usize = 17;
+    let heights = |hills: &[((f32, f32), f32)]| -> Vec<u16> {
+        (0..N * N)
+            .map(|i| {
+                let (x, z) = ((i % N) as f32, (i / N) as f32);
+                let h: f32 = hills.iter().map(|&(at, height)| hill(x, z, at, height)).sum();
+                (h.clamp(0.0, 1.0) * u16::MAX as f32) as u16
+            })
+            .collect()
+    };
+    {
+        let t = scene.get_as_mut::<Terrain>(tid).unwrap();
+        t.resolution = N as i32;
+        t.size = Vec3::new(8.0, 2.0, 8.0);
+        t.material = "test:textured".into();
+        t.data = heights(&[((5.0, 9.0), 0.9)]);
+        t.mesh_dirty = true;
+    }
+    mesh_object(&mut scene, "Sphere", Vec3::new(1.2, 0.8, 1.0), "builtin:Sphere", Some("builtin:Blue"));
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(40.0, -60.0, 0.0));
+    scene.add_component(sun, "Light").unwrap();
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(0.0, 3.5, -7.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        use_skybox: false,
+        shadows: true,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    let mut frame = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| {
+        r.render_scene(db, scene, &vp, &mut rt);
+        let s = r.stats();
+        (r.readback_rgba(&rt).unwrap(), s.objects)
+    };
+    let (mut image, first) = frame(r, &mut db, &mut scene);
+    {
+        let t = scene.get_as_mut::<Terrain>(tid).unwrap();
+        t.data = heights(&[((5.0, 9.0), 0.4), ((12.0, 6.0), 0.8)]);
+        t.mesh_dirty = true;
+    }
+    let (second_image, second) = frame(r, &mut db, &mut scene);
+    assert_ne!(image, second_image, "the edit shows");
+    image.extend(second_image);
+    (image, first + 16 * second)
+}
+
+/// Terrains of backlog G-1: the own D3D12 backend draws a terrain as wgpu does and follows its height edits.
+#[test]
+fn the_renderer_draws_terrains_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_terrains_on_its_own_d3d12";
+    mirror_scene(test, terrain_frames, (2 + 16 * 2, "the terrain and the sphere in both frames"));
 }
 
 /// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.
