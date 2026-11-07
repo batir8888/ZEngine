@@ -178,6 +178,23 @@ pub fn mesh_vertex_bytes(mesh: &Mesh) -> Vec<u8> {
     vbytes
 }
 
+/// The skin stream of a skinned mesh (20 bytes a vertex: four joint indices, four weights) and the joints its vertices
+/// reference; None for a mesh without skin data for every vertex.
+pub fn mesh_skin_bytes(mesh: &Mesh) -> Option<(Vec<u8>, u32)> {
+    if !mesh.is_skinned() || mesh.skin.len() != mesh.vertices.len() {
+        return None;
+    }
+    let joints = mesh.skin.iter().flat_map(|w| w.joints).max().map_or(0, |j| j as u32 + 1);
+    let mut s = Vec::with_capacity(mesh.skin.len() * 20);
+    for w in &mesh.skin {
+        s.extend_from_slice(&w.joints);
+        for f in w.weights {
+            s.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    Some((s, joints))
+}
+
 pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
     if mesh.vertices.is_empty() || mesh.indices.is_empty() {
         return None;
@@ -193,16 +210,9 @@ pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
         contents: bytemuck::cast_slice(&mesh.indices),
         usage: wgpu::BufferUsages::INDEX,
     });
-    let mut skin_joints = 0;
-    let skin_vb = (mesh.is_skinned() && mesh.skin.len() == mesh.vertices.len()).then(|| {
-        skin_joints = mesh.skin.iter().flat_map(|w| w.joints).max().map_or(0, |j| j as u32 + 1);
-        let mut s = Vec::with_capacity(mesh.skin.len() * 20);
-        for w in &mesh.skin {
-            s.extend_from_slice(&w.joints);
-            for f in w.weights {
-                s.extend_from_slice(&f.to_le_bytes());
-            }
-        }
+    let skin = mesh_skin_bytes(mesh);
+    let skin_joints = skin.as_ref().map_or(0, |s| s.1);
+    let skin_vb = skin.map(|(s, _)| {
         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("skin"),
             contents: &s,
