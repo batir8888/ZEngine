@@ -215,7 +215,7 @@
      граней, wireframe, топологии, до 8 целей) и compute PSO; UAV-барьер перед draw/dispatch с записью после
      предыдущего; ExecuteIndirect для indexed draw и dispatch; scissor, viewport, stencil ref.
 
-   Тесты под отладочным слоем — `tests/it/d3d12.rs` (15), каждый в своём процессе. Ошибки слоя печатаются сразу: о
+   Тесты под отладочным слоем — `tests/it/d3d12.rs` (16), каждый в своём процессе. Ошибки слоя печатаются сразу: о
    некоторых он сообщает исключением 0x87D, которое роняет процесс. Среди них:
    - `builtin_programs_make_d3d12_pipelines`: все 41 встроенная программа `Renderer::new` собираются в DXIL и
      создаются как PSO, их регистры укладываются в root signature;
@@ -236,9 +236,11 @@
      стадии, дефайнов и флагов DXC (`dxc::dxil_stage_flavour`), в файле код уже после повтора для `$Globals` и
      листинг. Тест — `d3d12::dxil_stages_come_from_the_disk_cache`, он считает запуски DXC. Кэш PSO
      `d3d12::PipelineCache` берёт тот же `PipelineKey`, что и кэш wgpu, а состояния (смешивание, глубина, трафарет,
-     bias, цели g-buffer, растеризация) — из общей `program::RenderStates` через `to_rhi`; DXIL программы
-     (`d3d12::DxilProgram`) пока передаёт вызывающий, `Program` его не хранит. Тесты — `pipeline_states` (вся
-     матрица ключей без GPU) и `d3d12::pipeline_cache_builds_keyed_pipelines_on_d3d12`;
+     bias, цели g-buffer, растеризация) — из общей `program::RenderStates` через `to_rhi`. Тесты — `pipeline_states`
+     (вся матрица ключей без GPU) и `d3d12::pipeline_cache_builds_keyed_pipelines_on_d3d12`. Стадия `Program`
+     помнит, из чего собрана (`StageCode::source`: общий на все стадии одной строки исходник, точка входа, стадия,
+     дефайны), и отдаёт DXIL только по запросу (`StageSource::dxil`): рендерер на wgpu DXC для DXIL не запускает
+     (`d3d12::stages_keep_their_source_for_dxil`). `d3d12::DxilProgram` из `Program` пока никто не собирает;
    - UAV-барьер тестом не доказан: две маленькие dispatch не дают видимой гонки, а отладочный слой гонки UAV не
      ловит (нужен GPU-based validation или большая работа);
    - метки времени (timestamp queries, треки `GPU.*`) не сделаны.

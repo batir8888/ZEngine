@@ -443,5 +443,5 @@ pub fn build(
             visibility: wgpu::ShaderStages::COMPUTE,
         })
         .collect();
-    Ok((StageCode { module, entry: entry.to_owned(), bindings, outputs: 0 }, reflection))
+    Ok((StageCode { module, entry: entry.to_owned(), bindings, outputs: 0, source: None }, reflection))
 }

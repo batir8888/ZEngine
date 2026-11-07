@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use zengine_core::{FastMap, log_warn};
 
@@ -211,6 +211,43 @@ pub struct StageCode {
     pub bindings: Vec<Binding>,
     /// Fragment stage: the colour targets it writes (highest location + 1).
     pub outputs: u32,
+    /// What [`build_stage`] built it from, for the engine's own backends; None for stages made elsewhere (ray
+    /// query kernels compile their own DXIL).
+    pub source: Option<StageSource>,
+}
+
+/// A stage's HLSL, entry point, stage and defines: enough to compile it again for another backend. Nothing is
+/// compiled until asked ([`StageSource::dxil`]), so wgpu alone pays only for keeping the source.
+#[derive(Clone, Debug)]
+pub struct StageSource {
+    /// Shared by the stages built from one string (the 41 built-in stages keep one copy of the library).
+    pub source: Arc<str>,
+    pub entry: String,
+    pub stage: Stage,
+    pub defines: Vec<String>,
+}
+
+impl StageSource {
+    /// DXIL and DXC's listing through the disk cache ([`compile_dxil_cached`]).
+    pub fn dxil(&self) -> Result<(Vec<u8>, String), String> {
+        compile_dxil_cached(&self.source, &self.entry, self.stage, &self.defines)
+    }
+}
+
+/// `source` as a shared string: a string passed again (same address, length and text) gets the same one.
+fn shared_source(source: &str) -> Arc<str> {
+    static SHARED: Mutex<Vec<(usize, Weak<str>)>> = Mutex::new(Vec::new());
+    let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    let address = source.as_ptr() as usize;
+    if let Some(s) = shared.iter().filter(|(a, _)| *a == address).find_map(|(_, w)| w.upgrade())
+        && *s == *source
+    {
+        return s;
+    }
+    shared.retain(|(a, w)| *a != address && w.strong_count() > 0);
+    let s: Arc<str> = source.into();
+    shared.push((address, Arc::downgrade(&s)));
+    s
 }
 
 /// The colour outputs of entry point `entry` (highest `@location` + 1).
@@ -543,7 +580,9 @@ pub fn build_stage(
         label: Some(entry),
         source: wgpu::ShaderSource::Naga(Cow::Owned(module)),
     });
-    Ok(StageCode { module: wgpu_module, entry: entry.to_owned(), bindings, outputs })
+    let source =
+        StageSource { source: shared_source(source), entry: entry.to_owned(), stage, defines: defines.to_vec() };
+    Ok(StageCode { module: wgpu_module, entry: entry.to_owned(), bindings, outputs, source: Some(source) })
 }
 
 /// Works around naga's backends for HLSL and GLSL, which write a loop's `continuing` block at the top of the loop: an
