@@ -78,6 +78,19 @@ pub(super) struct Rec<G: DrawGpu> {
 /// The mesh of a record on the GPU (None: it does not draw).
 pub(super) type GpuMeshOf<'a, G> = dyn FnMut(&Arc<Mesh>) -> Option<<G as DrawGpu>::Mesh> + 'a;
 
+/// A backend's upload of a chunked instance batch: into instance buffer `k` of the list's (grown when too small,
+/// with scratch space for a chunk's data on its way), the instance data of the batch's matrices; fills the world
+/// bounds of each chunk of a mesh with the given bounds and returns the buffer.
+pub(super) type ChunkUpload<'a, G> = dyn FnMut(
+        &mut Vec<<G as DrawGpu>::Instances>,
+        &mut Vec<InstanceData>,
+        usize,
+        &[Mat4],
+        &Aabb,
+        &mut Vec<Aabb>,
+    ) -> <G as DrawGpu>::Instances
+    + 'a;
+
 /// What a [`DrawRec`] draws: a static mesh is fully cached, skinned and terrain draws are updated every frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DrawKind {
@@ -187,6 +200,10 @@ impl<G: DrawGpu> List<G> {
     /// The renderers' slots in the creation order of their objects (not the instance batches').
     pub(super) fn order(&self) -> &[u32] {
         &self.order
+    }
+    /// Slots of the instance batches' records (none without batches).
+    pub(super) fn tail_slots(&self) -> std::ops::Range<usize> {
+        if self.tail_version == 0 { 0..0 } else { self.tail..self.recs.len() }
     }
     /// Makes the list again on its next update (after a record could not be made for a passing reason).
     pub(super) fn invalidate(&mut self) {
@@ -571,6 +588,110 @@ pub(super) fn select_list<G: DrawGpu>(current: &mut List<G>, others: &mut Vec<Li
     }
 }
 
+impl<G: DrawGpu> List<G> {
+    /// Makes the records of the scene's instance batches, without a game object (`go` 0). Batches of built-in
+    /// opaque materials get one record per [`CHUNK_INSTANCES`] instances, bounded by them, with the instance data
+    /// uploaded once per version: the passes cull the chunks and draw each batch's visible chunks as instance runs
+    /// of its buffer. Alpha-blended batches (sorted back to front per instance) and custom shaders (drawn per record
+    /// with the record's matrix) get one plain mesh record per instance, culled, sorted and shadowed like mesh
+    /// renderers. Without `chunks` (the backend's upload of a chunked batch, see [`ChunkUpload`]) every instance is a
+    /// plain record. Nothing to do while the batches keep their version.
+    pub(super) fn update_tail(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &Scene,
+        gpu_mesh: &mut GpuMeshOf<G>,
+        mut chunks: Option<&mut ChunkUpload<G>>,
+    ) {
+        if self.tail_version == scene.instances_version() {
+            return;
+        }
+        self.version += 1;
+        self.drop_tail();
+        let tail = self.recs.len();
+        let mut chunked = 0;
+        for b in scene.instances() {
+            let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
+            let Some(gpu) = gpu_mesh(&mesh) else { continue };
+            let mat = db.load_material(&b.material);
+            let cast = b.cast_shadows && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
+            let per_instance = mat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader));
+            if let Some(upload) = chunks.as_mut().filter(|_| !per_instance && !b.matrices.is_empty()) {
+                let mut chunk_bounds = std::mem::take(&mut self.chunk_bounds);
+                let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
+                let buffer = upload(buffers, scratch, chunked, &b.matrices, &mesh.bounds, &mut chunk_bounds);
+                let list = &mut *self;
+                for (k, ws) in b.matrices.chunks(CHUNK_INSTANCES).enumerate() {
+                    let bounds = chunk_bounds[k];
+                    list.recs.push(Some(Rec {
+                        go: 0,
+                        kind: DrawKind::Mesh,
+                        layer: b.layer,
+                        slot: u32::MAX,
+                        name: String::new(),
+                        mesh: mesh.clone(),
+                        gpu: gpu.clone(),
+                        mat: mat.clone(),
+                        bounds,
+                        tint: Color::WHITE,
+                        cast_shadows: cast,
+                        receive_shadows: b.receive_shadows,
+                        // Distance sorting and streaming measure from the chunk's centre.
+                        world: Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO }),
+                        normal: Mat4::IDENTITY,
+                        block: None,
+                        keywords: Vec::new(),
+                        bones: Vec::new(),
+                        skin: None,
+                        instances: Some(InstanceRange {
+                            buffer: buffer.clone(),
+                            batch: chunked as u32,
+                            first: (k * CHUNK_INSTANCES) as u32,
+                            count: ws.len() as u32,
+                            total: b.matrices.len() as u32,
+                        }),
+                    }));
+                    list.seqs.push(u64::MAX);
+                    list.bounds.push(&bounds);
+                }
+                list.chunk_bounds = chunk_bounds;
+                chunked += 1;
+                continue;
+            }
+            let list = &mut *self;
+            for w in &b.matrices {
+                let bounds = mesh_bounds(&mesh, w);
+                list.recs.push(Some(Rec {
+                    go: 0,
+                    kind: DrawKind::Mesh,
+                    layer: b.layer,
+                    slot: u32::MAX,
+                    name: String::new(),
+                    mesh: mesh.clone(),
+                    gpu: gpu.clone(),
+                    mat: mat.clone(),
+                    bounds,
+                    tint: Color::WHITE,
+                    cast_shadows: cast,
+                    receive_shadows: b.receive_shadows,
+                    world: *w,
+                    normal: w.inverse().transposed(),
+                    block: None,
+                    keywords: Vec::new(),
+                    bones: Vec::new(),
+                    skin: None,
+                    instances: None,
+                }));
+                list.seqs.push(u64::MAX);
+                list.bounds.push(&bounds);
+            }
+        }
+        self.instance_buffers.truncate(chunked);
+        self.tail = tail;
+        self.tail_version = scene.instances_version();
+    }
+}
+
 impl WgpuState {
     /// Fills `frame_draws` with this view's draws: slots of `draws`, the list of `scene`'s renderers.
     pub(super) fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
@@ -613,148 +734,22 @@ impl WgpuState {
         self.lod.hidden = lod_hidden;
 
         // Entities: the instance records (none in views of static objects, such as probe bakes).
-        if self.draws.tail_version != scene.instances_version() {
-            self.build_instance_tail(db, scene);
-        }
-        if vp.static_flags == 0 && self.draws.tail_version != 0 {
-            for i in self.draws.tail..self.draws.recs.len() {
+        let (meshes, gpu, opengl) = (&mut self.meshes, &self.gpu, self.opengl);
+        self.draws.update_tail(
+            db,
+            scene,
+            &mut |m| meshes.get_or(m, || resources::upload_mesh(&gpu.device, m)),
+            Some(&mut |buffers, data, k, matrices, mesh, bounds| {
+                wgpu_instance_buffer(gpu, opengl, buffers, data, k, matrices, mesh, bounds)
+            }),
+        );
+        if vp.static_flags == 0 {
+            for i in self.draws.tail_slots() {
                 if ((vp.culling_mask >> (self.draws[i].layer & 31)) & 1) != 0 {
                     self.frame_draws.push(i);
                 }
             }
         }
-    }
-
-    /// Makes the records of the scene's instance batches, without a game object (`go` 0). Batches of built-in
-    /// opaque materials get one record per [`CHUNK_INSTANCES`] instances, bounded by them, with the instance data
-    /// uploaded once per version: the passes cull the chunks and draw each batch's visible chunks as instance runs
-    /// of its buffer. Alpha-blended batches (sorted back to front per instance) and custom shaders (drawn per record
-    /// with the record's matrix) get one plain mesh record per instance, culled, sorted and shadowed like mesh
-    /// renderers.
-    fn build_instance_tail(&mut self, db: &mut AssetDatabase, scene: &Scene) {
-        self.draws.version += 1;
-        self.draws.drop_tail();
-        let tail = self.draws.recs.len();
-        let mut chunked = 0;
-        for b in scene.instances() {
-            let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
-            let Some(gpu) = self.gpu_mesh(&mesh) else { continue };
-            let mat = db.load_material(&b.material);
-            let cast = b.cast_shadows && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
-            let per_instance = mat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader));
-            if !per_instance && !b.matrices.is_empty() {
-                let mut chunk_bounds = std::mem::take(&mut self.draws.chunk_bounds);
-                let buffer = self.instance_buffer(chunked, &b.matrices, &mesh.bounds, &mut chunk_bounds);
-                let list = &mut self.draws;
-                for (k, ws) in b.matrices.chunks(CHUNK_INSTANCES).enumerate() {
-                    let bounds = chunk_bounds[k];
-                    list.recs.push(Some(DrawRec {
-                        go: 0,
-                        kind: DrawKind::Mesh,
-                        layer: b.layer,
-                        slot: u32::MAX,
-                        name: String::new(),
-                        mesh: mesh.clone(),
-                        gpu: gpu.clone(),
-                        mat: mat.clone(),
-                        bounds,
-                        tint: Color::WHITE,
-                        cast_shadows: cast,
-                        receive_shadows: b.receive_shadows,
-                        // Distance sorting and streaming measure from the chunk's centre.
-                        world: Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO }),
-                        normal: Mat4::IDENTITY,
-                        block: None,
-                        keywords: Vec::new(),
-                        bones: Vec::new(),
-                        skin: None,
-                        instances: Some(InstanceRange {
-                            buffer: buffer.clone(),
-                            batch: chunked as u32,
-                            first: (k * CHUNK_INSTANCES) as u32,
-                            count: ws.len() as u32,
-                            total: b.matrices.len() as u32,
-                        }),
-                    }));
-                    list.seqs.push(u64::MAX);
-                    list.bounds.push(&bounds);
-                }
-                list.chunk_bounds = chunk_bounds;
-                chunked += 1;
-                continue;
-            }
-            let list = &mut self.draws;
-            for w in &b.matrices {
-                let bounds = mesh_bounds(&mesh, w);
-                list.recs.push(Some(DrawRec {
-                    go: 0,
-                    kind: DrawKind::Mesh,
-                    layer: b.layer,
-                    slot: u32::MAX,
-                    name: String::new(),
-                    mesh: mesh.clone(),
-                    gpu: gpu.clone(),
-                    mat: mat.clone(),
-                    bounds,
-                    tint: Color::WHITE,
-                    cast_shadows: cast,
-                    receive_shadows: b.receive_shadows,
-                    world: *w,
-                    normal: w.inverse().transposed(),
-                    block: None,
-                    keywords: Vec::new(),
-                    bones: Vec::new(),
-                    skin: None,
-                    instances: None,
-                }));
-                list.seqs.push(u64::MAX);
-                list.bounds.push(&bounds);
-            }
-        }
-        self.draws.instance_buffers.truncate(chunked);
-        self.draws.tail = tail;
-        self.draws.tail_version = scene.instances_version();
-    }
-
-    /// Instance buffer `k` of the list holding the instance data of `matrices` (written for the next submission);
-    /// `bounds` gets the world bounds of each chunk of instances of a mesh bounded by `mesh`.
-    fn instance_buffer(&mut self, k: usize, matrices: &[Mat4], mesh: &Aabb, bounds: &mut Vec<Aabb>) -> wgpu::Buffer {
-        let list = &mut self.draws;
-        let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
-        let storage = if self.opengl { wgpu::BufferUsages::empty() } else { wgpu::BufferUsages::STORAGE };
-        if list.instance_buffers.get(k).is_none_or(|b| b.size() < size) {
-            let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
-                size: size.next_power_of_two(),
-                usage: storage | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            match list.instance_buffers.get_mut(k) {
-                Some(b) => *b = buffer,
-                None => list.instance_buffers.push(buffer),
-            }
-        }
-        // Written chunk by chunk into the upload memory (no copy of the whole batch on the side).
-        let stride = std::mem::size_of::<InstanceData>();
-        let mut view = self.gpu.queue.write_buffer_with(&list.instance_buffers[k], 0, size.try_into().expect("size"));
-        let data = &mut list.instance_scratch;
-        bounds.clear();
-        for (i, ws) in matrices.chunks(CHUNK_INSTANCES).enumerate() {
-            let mut b = Aabb::default();
-            data.clear();
-            for w in ws {
-                data.push(instance_data(w));
-                if mesh.is_valid() {
-                    b.encapsulate(&mesh.transformed(w));
-                }
-            }
-            bounds.push(b);
-            if let Some(v) = &mut view {
-                let at = i * CHUNK_INSTANCES * stride;
-                v.slice(at..at + ws.len() * stride).copy_from_slice(bytemuck::cast_slice(data));
-            }
-        }
-        list.instance_buffers[k].clone()
     }
 
     /// Bone palette (pushed for this frame's passes) and bounds of skinned record `i` from the bone positions;
@@ -812,4 +807,54 @@ impl WgpuState {
         self.draws.set_bounds(i, b);
         true
     }
+}
+
+/// The wgpu upload of a chunked batch ([`ChunkUpload`]): instance buffer `k` of `buffers` holding the instance data
+/// of `matrices` (written for the next submission); `bounds` gets the world bounds of each chunk of instances of a
+/// mesh bounded by `mesh`.
+#[allow(clippy::too_many_arguments)]
+fn wgpu_instance_buffer(
+    gpu: &Gpu,
+    opengl: bool,
+    buffers: &mut Vec<wgpu::Buffer>,
+    data: &mut Vec<InstanceData>,
+    k: usize,
+    matrices: &[Mat4],
+    mesh: &Aabb,
+    bounds: &mut Vec<Aabb>,
+) -> wgpu::Buffer {
+    let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
+    let storage = if opengl { wgpu::BufferUsages::empty() } else { wgpu::BufferUsages::STORAGE };
+    if buffers.get(k).is_none_or(|b| b.size() < size) {
+        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("instances"),
+            size: size.next_power_of_two(),
+            usage: storage | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        match buffers.get_mut(k) {
+            Some(b) => *b = buffer,
+            None => buffers.push(buffer),
+        }
+    }
+    // Written chunk by chunk into the upload memory (no copy of the whole batch on the side).
+    let stride = std::mem::size_of::<InstanceData>();
+    let mut view = gpu.queue.write_buffer_with(&buffers[k], 0, size.try_into().expect("size"));
+    bounds.clear();
+    for (i, ws) in matrices.chunks(CHUNK_INSTANCES).enumerate() {
+        let mut b = Aabb::default();
+        data.clear();
+        for w in ws {
+            data.push(instance_data(w));
+            if mesh.is_valid() {
+                b.encapsulate(&mesh.transformed(w));
+            }
+        }
+        bounds.push(b);
+        if let Some(v) = &mut view {
+            let at = i * CHUNK_INSTANCES * stride;
+            v.slice(at..at + ws.len() * stride).copy_from_slice(bytemuck::cast_slice(data));
+        }
+    }
+    buffers[k].clone()
 }

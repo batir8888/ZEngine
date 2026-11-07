@@ -20,8 +20,8 @@ use zengine_render::rhi::{
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
-use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, PostSettings, register_builtin_components};
+use zengine_scene::{InstanceBatch, Scene};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
@@ -1704,6 +1704,86 @@ fn the_renderer_instances_meshes_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_instances_meshes_on_its_own_d3d12";
     // The ground, the nine cubes and the two spheres: three draws of twelve objects.
     mirror_scene(test, instanced_frame, (3 + 16 * 12, "draws and objects"));
+}
+
+/// Entities ([`Scene::instances`]) with shadows: a grid of cubes in view and a row behind the camera, cutout cubes
+/// and glass spheres beside a mesh renderer, and the drawn and culled objects (packed in one number). The batches
+/// change between two frames.
+fn entities_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mut scene = Scene::new();
+    mesh_object(&mut scene, "Ground", Vec3::ZERO, "builtin:Plane", None);
+    mesh_object(&mut scene, "Sphere", Vec3::new(0.0, 1.8, 2.0), "builtin:Sphere", Some("builtin:Blue"));
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
+    let id = scene.add_component(sun, "Light").unwrap();
+    scene.get_as_mut::<Light>(id).unwrap().shadows = true;
+    let batch = |mesh: &str, material: &str, matrices: Vec<Mat4>| InstanceBatch {
+        mesh: mesh.into(),
+        material: material.into(),
+        matrices,
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    };
+    let cube = |x: f32, z: f32, s: f32| {
+        let rot = Quat::euler(Vec3::new(0.0, 25.0 * x + 10.0 * z, 0.0));
+        Mat4::trs(Vec3::new(x, 0.25 * s, z), rot, Vec3::new(s, s, s))
+    };
+    let mut grid: Vec<Mat4> = (0..25).map(|i| cube((i % 5) as f32 - 2.0, (i / 5) as f32 * 0.9 - 0.5, 0.4)).collect();
+    grid.extend((0..5).map(|i| cube(i as f32 - 2.0, -30.0, 0.4))); // behind the camera
+    let cutouts = (0..3).map(|i| cube(i as f32 * 1.2 - 3.5, 3.0, 0.9)).collect();
+    let glass =
+        (0..3).map(|i| Mat4::trs(Vec3::new(i as f32 - 1.0, 1.2, -1.2), Quat::IDENTITY, Vec3::new(0.6, 0.6, 0.6)));
+    scene.set_instances(vec![
+        batch("builtin:Cube", "builtin:Red", grid),
+        batch("builtin:Cube", "test:cutout", cutouts),
+        batch("builtin:Sphere", "test:glass", glass.collect()),
+    ]);
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(0.0, 3.5, -7.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.6, 0.5), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        use_skybox: false,
+        shadows: true,
+        shadow_cascades: 2,
+        post: PostSettings { enabled: false, ..Default::default() },
+        occlusion_culling: false,
+        ..Default::default()
+    };
+    let mut frame = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| {
+        r.render_scene(db, scene, &vp, &mut rt);
+        let s = r.stats();
+        (r.readback_rgba(&rt).unwrap(), s.objects + 64 * s.culled)
+    };
+    let (mut image, first) = frame(r, &mut db, &mut scene);
+    // The grid moves right by half a cube, the cutouts go.
+    let mut batches = scene.instances().to_vec();
+    for m in &mut batches[0].matrices {
+        *m = *m * Mat4::from_translation(Vec3::new(0.5, 0.0, 0.0));
+    }
+    batches.remove(1);
+    scene.set_instances(batches);
+    let (second_image, second) = frame(r, &mut db, &mut scene);
+    image.extend(second_image);
+    (image, first + 4096 * second)
+}
+
+/// Entities of backlog G-1: instance batches on the own D3D12 backend, culled, shadowed and blended, come out as on
+/// wgpu and follow a change of the batches.
+#[test]
+fn the_renderer_draws_entities_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_entities_on_its_own_d3d12";
+    // The ground, the sphere, 25 cubes, three cutouts and three glass spheres drawn, five cubes behind the camera
+    // culled; then without the cutouts. Counted per instance: D3D12 has no chunks yet (wgpu draws the 30 cubes as one
+    // chunk: 38 and 35 objects, none culled).
+    let first = 1 + 1 + 25 + 3 + 3 + 64 * 5;
+    let second = 1 + 1 + 25 + 3 + 64 * 5;
+    mirror_scene(test, entities_frames, (first + 4096 * second, "drawn and culled objects of both frames"));
 }
 
 /// Two frames of one scene with edits between them, and their drawn and culled objects (packed in one number):
