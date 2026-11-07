@@ -454,6 +454,64 @@ fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: 
     Ok(words)
 }
 
+/// The cache file of a stage's DXIL (see [`compile_dxil_cached`]) in the user's cache.
+pub fn dxil_cache_file(source: &str, entry: &str, stage: Stage, defines: &[String]) -> PathBuf {
+    cache_dir().join(dxil_cache_name(source, entry, stage, defines))
+}
+
+/// A hash of the source, entry point, stage, defines and how DXC compiles DXIL. DXC's own version is left out:
+/// a player without DXC has to find the names too.
+fn dxil_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
+    let key = hash_parts(&[source, entry, &format!("{stage:?}"), &defines.join(";"), &dxc::dxil_stage_flavour()]);
+    format!("{key:016x}.dxil")
+}
+
+/// A cached DXIL file: the lengths of the code and the listing (`u32` each), the code (a DXBC container), DXC's
+/// listing. A file of another length is broken.
+fn read_dxil(file: &Path) -> Option<(Vec<u8>, String)> {
+    let bytes = std::fs::read(file).ok()?;
+    let (lens, rest) = bytes.split_first_chunk::<8>()?;
+    let code_len = u32::from_le_bytes([lens[0], lens[1], lens[2], lens[3]]) as usize;
+    let listing_len = u32::from_le_bytes([lens[4], lens[5], lens[6], lens[7]]) as usize;
+    if code_len + listing_len != rest.len() || !rest.starts_with(b"DXBC") {
+        return None;
+    }
+    let (code, listing) = rest.split_at(code_len);
+    Some((code.to_vec(), String::from_utf8(listing.to_vec()).ok()?))
+}
+
+/// HLSL -> DXIL with DXC's listing ([`dxc::compile_dxil_stage_listed`]) for the engine's own D3D12 backend, through
+/// the on-disk cache (the build's caches first, then the user's).
+pub fn compile_dxil_cached(
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    let name = dxil_cache_name(source, entry, stage, defines);
+    let file = cache_dir().join(&name);
+    if let Some(hit) = shipped_caches().iter().map(|d| d.join(&name)).chain([file.clone()]).find_map(|f| read_dxil(&f))
+    {
+        return Ok(hit);
+    }
+    let (code, listing) = dxc::compile_dxil_stage_listed(source, entry, stage, defines)?;
+    let mut bytes = (code.len() as u32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&(listing.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(&code);
+    bytes.extend_from_slice(listing.as_bytes());
+    // Written aside and renamed: another thread or process never reads half a file.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let part = file.with_extension(format!("{}-{}.part", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+    if let Some(dir) = file.parent()
+        && std::fs::create_dir_all(dir).is_ok()
+        && std::fs::write(&part, &bytes).is_ok()
+        && std::fs::rename(&part, &file).is_err()
+    {
+        let _ = std::fs::remove_file(&part);
+    }
+    Ok((code, listing))
+}
+
 /// One stage: DXC, then naga (parse + validate), then a wgpu shader module.
 pub fn build_stage(
     device: &wgpu::Device,
