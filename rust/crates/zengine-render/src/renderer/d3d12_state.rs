@@ -1,6 +1,6 @@
 //! The renderer on the engine's own D3D12 backend (backlog G-1): render targets, the UI pass, read-back and the scene
-//! pass of meshes ([`scene`]). It makes no wgpu object. What is not ported yet (shadows, post-processing, compute, ray
-//! tracing, effects, lighting, capture) logs a warning once and does nothing: the queries answer as for an empty
+//! pass of meshes and shadows ([`scene`]). It makes no wgpu object. What is not ported yet (post-processing, compute,
+//! ray tracing, effects, lighting, capture) logs a warning once and does nothing: the queries answer as for an empty
 //! renderer.
 
 use std::sync::{Mutex, Weak};
@@ -493,13 +493,18 @@ impl D3d12State {
     }
 }
 
-/// Entry points `vs` and `ps` of the built-in shaders as a DXIL program (through the disk cache), one colour target.
-fn builtin_program(vs: &str, ps: &str) -> Result<DxilProgram, String> {
+/// Entry points `vs` and `ps` of the built-in shaders as a DXIL program (through the disk cache), one colour target
+/// (none without a fragment stage).
+fn builtin_program(vs: &str, ps: Option<&str>) -> Result<DxilProgram, String> {
     let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
     let (vs, listing) = crate::program::compile_dxil_cached(&source, vs, Stage::Vertex, &[])?;
-    let (ps, _) = crate::program::compile_dxil_cached(&source, ps, Stage::Fragment, &[])?;
+    let ps = match ps {
+        Some(ps) => Some(crate::program::compile_dxil_cached(&source, ps, Stage::Fragment, &[])?.0),
+        None => None,
+    };
     let semantics = crate::dxil_reflect::input_semantics(&listing)?;
-    Ok(DxilProgram { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs: 1 })
+    let outputs = ps.is_some() as u32;
+    Ok(DxilProgram { id: resources::next_id(), vs, ps, semantics, outputs })
 }
 
 /// A 1x1 white texture for empty texture registers.
@@ -513,7 +518,7 @@ fn white_texture(device: &d3d12::Device) -> Result<View, String> {
 
 /// VSUI and PSUI, with the UI sampler and a white texture for empty slots.
 fn ui_program(device: &d3d12::Device) -> Result<UiProgram, String> {
-    let program = builtin_program("VSUI", "PSUI")?;
+    let program = builtin_program("VSUI", Some("PSUI"))?;
     let mut sampler = SamplerDesc::new(Filter::Linear, Address::Clamp);
     sampler.mip = Filter::Linear;
     let sampler = device.create_sampler(&sampler)?;

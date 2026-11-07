@@ -1506,8 +1506,9 @@ fn scene_materials(db: &mut AssetDatabase) {
 }
 
 /// A lit ground with a cube, a sphere, a textured cube, a cutout and a transparent object, a sun and a point light
-/// (from the light grid), without shadows, sky or post-processing, 320 x 180 as RGBA8 rows; the draw calls with it.
-fn meshes_frame(r: &mut Renderer) -> (Vec<u8>, i32) {
+/// (from the light grid), without sky or post-processing, 320 x 180 as RGBA8 rows; the draw calls with it. With
+/// `cascades` the lights cast shadows through that many cascades, and a spot light comes in.
+fn meshes_frame(r: &mut Renderer, cascades: i32) -> (Vec<u8>, i32) {
     register_builtin_components();
     let mut db = AssetDatabase::new();
     scene_materials(&mut db);
@@ -1530,6 +1531,18 @@ fn meshes_frame(r: &mut Renderer) -> (Vec<u8>, i32) {
     let l = scene.get_as_mut::<Light>(id).unwrap();
     (l.light_type, l.range, l.intensity) = (1, 4.0, 3.0);
     l.color = zengine_math::Color::rgba(1.0, 0.8, 0.3, 1.0);
+    if cascades > 0 {
+        let spot = scene.create("Spot", None);
+        scene.transform_mut(spot).local_position = Vec3::new(1.5, 3.5, 0.2);
+        scene.transform_mut(spot).local_rotation = Quat::euler(Vec3::new(75.0, 20.0, 0.0));
+        let id = scene.add_component(spot, "Light").unwrap();
+        let l = scene.get_as_mut::<Light>(id).unwrap();
+        (l.light_type, l.range, l.intensity, l.spot_angle) = (2, 8.0, 5.0, 50.0);
+        l.color = zengine_math::Color::rgba(0.4, 0.7, 1.0, 1.0);
+    }
+    for (_, id) in scene.first_of_each::<Light>() {
+        scene.get_as_mut::<Light>(id).unwrap().shadows = cascades > 0;
+    }
     let mut rt = r.create_render_target(SCENE_W, SCENE_H);
     let eye = Vec3::new(0.0, 3.5, -7.0);
     let vp = ViewParams {
@@ -1537,7 +1550,8 @@ fn meshes_frame(r: &mut Renderer) -> (Vec<u8>, i32) {
         view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
         proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
         use_skybox: false,
-        shadows: false,
+        shadows: cascades > 0,
+        shadow_cascades: cascades.max(1),
         post: PostSettings { enabled: false, ..Default::default() },
         occlusion_culling: false,
         ..Default::default()
@@ -1547,11 +1561,10 @@ fn meshes_frame(r: &mut Renderer) -> (Vec<u8>, i32) {
     (r.readback_rgba(&rt).unwrap(), draws)
 }
 
-/// Meshes of backlog G-1: the scene of [`meshes_frame`] on the `Renderer`'s own D3D12 backend comes out as on wgpu,
-/// one draw per object, without a wgpu device or a debug layer message.
-#[test]
-fn the_renderer_draws_meshes_on_its_own_d3d12() {
-    let test = "d3d12::the_renderer_draws_meshes_on_its_own_d3d12";
+/// A scene test of backlog G-1 as a mirror: the parent renders `frame` on wgpu, the child in its own process on the
+/// `Renderer`'s own D3D12 backend, which must come out the same twice (`count`: what `frame` counts) without a wgpu
+/// device or a debug layer message.
+fn mirror_scene(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, i32), count: (i32, &str)) {
     if std::env::var_os(ALONE).is_none() {
         let mut renderer = match Renderer::headless() {
             Ok(r) => r,
@@ -1561,7 +1574,7 @@ fn the_renderer_draws_meshes_on_its_own_d3d12() {
             }
         };
         let want = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(want.path(), meshes_frame(&mut renderer).0).unwrap();
+        std::fs::write(want.path(), frame(&mut renderer).0).unwrap();
         let own = [
             (SCENE_WANT, want.path().as_os_str()),
             (OWN_BACKEND_VAR, "d3d12".as_ref()),
@@ -1579,10 +1592,11 @@ fn the_renderer_draws_meshes_on_its_own_d3d12() {
         }
     };
     assert!(renderer.is_own_d3d12());
-    let (got, draws) = meshes_frame(&mut renderer);
-    assert_eq!(draws, 6, "one draw per object");
+    let (got, n) = frame(&mut renderer);
+    assert_eq!(n, count.0, "{}", count.1);
     let pixels = |v: &[u8]| v.as_chunks::<4>().0.to_vec();
     let (a, b) = (pixels(&got), pixels(&want));
+    assert_eq!(a.len(), b.len());
     let diffs: Vec<u32> =
         a.iter().zip(&b).map(|(x, y)| (0..3).map(|c| x[c].abs_diff(y[c]) as u32).max().unwrap()).collect();
     let mean = diffs.iter().sum::<u32>() as f64 / diffs.len() as f64;
@@ -1592,11 +1606,36 @@ fn the_renderer_draws_meshes_on_its_own_d3d12() {
     let colors: std::collections::HashSet<[u8; 4]> = a.iter().step_by(31).copied().collect();
     assert!(colors.len() > 20, "{} colours", colors.len());
     assert!(mean < 0.05 && over * 1000 < diffs.len(), "mean {mean:.4}, {over} pixels over 2, max {max}");
-    // Again: the meshes stay on the GPU, the same image comes out.
-    assert_eq!(meshes_frame(&mut renderer).0, got);
+    // Again: what was made stays on the GPU, the same image comes out.
+    assert_eq!(frame(&mut renderer).0, got);
     assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
     let messages = renderer.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+/// Meshes of backlog G-1: the scene of [`meshes_frame`] on the own D3D12 backend comes out as on wgpu, one draw per
+/// object.
+#[test]
+fn the_renderer_draws_meshes_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_meshes_on_its_own_d3d12";
+    mirror_scene(test, |r| meshes_frame(r, 0), (6, "one draw per object"));
+}
+
+/// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.
+fn shadows_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    let (mut image, _) = meshes_frame(r, 4);
+    let passes = r.stats().shadow_passes;
+    image.extend(meshes_frame(r, 1).0);
+    (image, passes + r.stats().shadow_passes)
+}
+
+/// Shadows of backlog G-1: the directional light's cascades (four and one), a spot light's and a point light's slices
+/// with a cutout caster come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_draws_shadows_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_shadows_on_its_own_d3d12";
+    // Cascades, then a spot slice and six point faces, in each frame.
+    mirror_scene(test, shadows_frames, (4 + 7 + 1 + 7, "a pass per cascade and local slice"));
 }
 
 /// Little-endian bytes of `f32`s laid out as `u32`s.
