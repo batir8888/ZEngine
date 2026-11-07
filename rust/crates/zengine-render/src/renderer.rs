@@ -945,11 +945,9 @@ pub(crate) struct WgpuState {
     /// Reflection probes: the cube array, per probe component its cubemap, the scratch face target, whether a
     /// probe face is being drawn, views drawn (slot ages) and Bake Reflection Probes requests.
     probe_array: Option<probes::ProbeArray>,
-    probe_states: FastMap<ObjectId, probes::ProbeState>,
+    probe_slots: probes::ProbeSlots,
     probe_rt: Option<RenderTarget>,
     in_probe: bool,
-    probe_frames: u64,
-    probe_bake: u64,
     /// The uploaded light probe grid of baked lighting.
     gi: Option<gi::GiVolume>,
     auto_sky: Option<environment::AutoSky>,
@@ -1307,11 +1305,9 @@ impl WgpuState {
             gbuffer_pass: false,
             gi_pass: false,
             probe_array: None,
-            probe_states: FastMap::default(),
+            probe_slots: Default::default(),
             probe_rt: None,
             in_probe: false,
-            probe_frames: 0,
-            probe_bake: 0,
             gi: None,
             auto_sky: None,
             dynamic_gi: Default::default(),

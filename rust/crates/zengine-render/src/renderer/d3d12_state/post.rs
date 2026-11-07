@@ -63,16 +63,16 @@ fn ensure(device: &d3d12::Device, slot: &mut Option<PostTexture>, w: u32, h: u32
 }
 
 /// What a fullscreen pass draws with.
-struct Fullscreen<'a> {
-    device: &'a d3d12::Device,
-    pipelines: &'a mut d3d12::PipelineCache,
-    sampler: d3d12::Sampler,
+pub(super) struct Fullscreen<'a> {
+    pub(super) device: &'a d3d12::Device,
+    pub(super) pipelines: &'a mut d3d12::PipelineCache,
+    pub(super) sampler: d3d12::Sampler,
 }
 
 impl Fullscreen<'_> {
     /// One fullscreen triangle of `program` into `target` (cleared to black first), sources bound to t0.., the
     /// constants to b3, as wgpu's `post_pass`.
-    fn pass(
+    pub(super) fn pass(
         &mut self,
         list: &mut d3d12::CommandList,
         program: &DxilProgram,

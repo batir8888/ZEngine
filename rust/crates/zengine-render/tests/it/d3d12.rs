@@ -2633,3 +2633,106 @@ fn the_renderer_lights_with_lightmaps_on_its_own_d3d12() {
     let want = ["5 5"; 4].join("; ");
     mirror_scene(test, lightmaps_frames, (want, "draws and objects of each view"));
 }
+
+/// Reflection probes of backlog G-1: a mirror floor, a rough metal ball and coloured cubes in two overlapping probes,
+/// a realtime one with box projection and a baked one of higher importance that blends in and leaves out the red
+/// cube that is not Reflection Probe Static (until it is, and the probes are baked again); seen plain, with the
+/// g-buffer of reflections, again (the cubemaps kept) and after the bake. The pictures, and the draw calls and
+/// objects of each.
+fn reflection_probes_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    use zengine_scene::components::{ProbeRefresh, ReflectionProbe};
+    use zengine_scene::static_flags;
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    scene_materials(&mut db);
+    let mirror = Material { metallic: 1.0, roughness: 0.02, ..Default::default() };
+    let rough = Material { metallic: 1.0, roughness: 0.45, ..Default::default() };
+    db.register_transient_material("test:mirror", Some(Arc::new(mirror)));
+    db.register_transient_material("test:rough", Some(Arc::new(rough)));
+    let mut scene = Scene::new();
+    scene.settings.ambient = zengine_math::Color::rgb(0.2, 0.2, 0.25);
+    let floor = mesh_object(&mut scene, "Floor", Vec3::ZERO, "builtin:Plane", Some("test:mirror"));
+    scene.transform_mut(floor).local_scale = Vec3::new(1.2, 1.0, 1.2);
+    let ball = mesh_object(&mut scene, "Ball", Vec3::new(-1.5, 1.0, 0.5), "builtin:Sphere", Some("test:rough"));
+    scene.transform_mut(ball).local_scale = Vec3::new(1.5, 1.5, 1.5);
+    let back = mesh_object(&mut scene, "Back", Vec3::new(0.5, 1.5, 4.0), "builtin:Cube", Some("test:textured"));
+    scene.transform_mut(back).local_scale = Vec3::new(6.0, 3.0, 0.5);
+    let red = mesh_object(&mut scene, "Red", Vec3::new(3.0, 0.75, 1.0), "builtin:Cube", Some("builtin:Red"));
+    scene.transform_mut(red).local_scale = Vec3::new(1.0, 1.5, 1.0);
+    for go in [floor, ball, back] {
+        scene.get_mut(go).unwrap().static_flags = static_flags::REFLECTION_PROBE;
+    }
+    let lamp = scene.create("Lamp", None);
+    scene.transform_mut(lamp).local_position = Vec3::new(0.0, 4.0, -1.0);
+    let id = scene.add_component(lamp, "Light").unwrap();
+    {
+        let l = scene.get_as_mut::<Light>(id).unwrap();
+        l.light_type = 1;
+        l.range = 14.0;
+        l.intensity = 3.0;
+    }
+    let probe = |scene: &mut Scene, name: &str, pos: Vec3, edit: &dyn Fn(&mut ReflectionProbe)| {
+        let go = scene.create(name, None);
+        scene.transform_mut(go).local_position = pos;
+        let id = scene.add_component(go, "ReflectionProbe").unwrap();
+        let p = scene.get_as_mut::<ReflectionProbe>(id).unwrap();
+        p.solid_background = true;
+        p.background = zengine_math::Color::rgb(0.1, 0.15, 0.35);
+        edit(p);
+    };
+    probe(&mut scene, "Room", Vec3::new(0.0, 1.5, 0.0), &|p| {
+        p.refresh = ProbeRefresh::OnAwake as i32;
+        p.size = Vec3::new(12.0, 6.0, 12.0);
+        p.box_projection = true;
+        p.blend_distance = 1.0;
+        p.resolution = 48;
+    });
+    probe(&mut scene, "Corner", Vec3::new(2.0, 1.0, 0.0), &|p| {
+        p.refresh = ProbeRefresh::Baked as i32;
+        p.size = Vec3::new(5.0, 4.0, 5.0);
+        p.importance = 2;
+        p.blend_distance = 1.5;
+        p.intensity = 1.2;
+        p.resolution = 32;
+    });
+
+    // Cubemaps of a run before in this renderer (the same component ids) are baked again: without the red cube.
+    r.bake_reflection_probes();
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(-1.0, 3.5, -6.0);
+    let base = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.5, 0.5, 1.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        clear_color: zengine_math::Color::BLACK,
+        use_skybox: false,
+        shadows: false,
+        post: PostSettings { enabled: false, ..Default::default() },
+        ..Default::default()
+    };
+    let post = ViewParams {
+        post: PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+        ..base.clone()
+    };
+    let (mut images, mut counts) = (Vec::new(), Vec::new());
+    for (k, vp) in [&base, &post, &base, &base].into_iter().enumerate() {
+        if k == 3 {
+            scene.get_mut(red).unwrap().static_flags = static_flags::REFLECTION_PROBE;
+            r.bake_reflection_probes();
+        }
+        r.render_scene(&mut db, &mut scene, vp, &mut rt);
+        images.extend(r.readback_rgba(&rt).unwrap());
+        let s = r.stats();
+        counts.push(format!("{} {}", s.draw_calls, s.objects));
+    }
+    (images, counts.join("; "))
+}
+
+/// Reflection probes of backlog G-1 on the own D3D12 backend: their cubemaps, mips, blending and baking as on wgpu.
+#[test]
+fn the_renderer_reflects_probes_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_reflects_probes_on_its_own_d3d12";
+    // Four objects, each its own call (the probes' views are not counted).
+    let want = ["4 4"; 4].join("; ");
+    mirror_scene(test, reflection_probes_frames, (want, "draws and objects of each view"));
+}
