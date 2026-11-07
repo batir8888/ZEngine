@@ -10,7 +10,7 @@ use zengine_core::{FastMap, ObjectId};
 use zengine_gi::LightingData;
 use zengine_scene::Scene;
 
-use super::Renderer;
+use super::WgpuState;
 use crate::resources::{GpuMesh, View, f16_bits, next_id};
 
 /// A lightmapped renderer's mesh: the split vertices and the lightmap UVs (location 3).
@@ -40,7 +40,7 @@ pub(super) struct LightmapState {
     data: Option<Arc<LightingData>>,
 }
 
-impl Renderer {
+impl WgpuState {
     /// Brings the lightmaps up to date with the scene's lighting data.
     pub(super) fn update_lightmaps(&mut self, db: &AssetDatabase, scene: &Scene) {
         let data = zengine_gi::data::load(db, &scene.settings.lighting_data).filter(|d| !d.lightmaps.is_empty());

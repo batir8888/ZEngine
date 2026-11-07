@@ -32,6 +32,7 @@ use crate::shaders::ShaderLibrary;
 use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, ExposureHistory, GiHistory, RenderTarget};
 use crate::uniforms::{Arena, UniformRef};
 
+mod backend;
 mod draw_list;
 mod dynamic_gi;
 mod effects;
@@ -45,6 +46,7 @@ pub(crate) mod occlusion;
 mod probes;
 mod streaming;
 mod vt;
+pub use backend::Renderer;
 use draw_list::{DrawKind, DrawList, InstanceRange};
 use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
 use streaming::{StreamHint, Streaming};
@@ -831,7 +833,8 @@ impl Binds {
     }
 }
 
-pub struct Renderer {
+/// The renderer on wgpu ([`Renderer`] with the wgpu backend).
+pub(crate) struct WgpuState {
     gpu: Arc<Gpu>,
     programs: Programs,
     pipelines: PipelineCache,
@@ -1168,9 +1171,9 @@ fn culling_kernel(device: &wgpu::Device, entry: &str) -> wgpu::ShaderModule {
     build_stage(device, &source, entry, Stage::Compute, &[]).unwrap_or_else(|e| panic!("{e}")).module
 }
 
-impl Renderer {
+impl WgpuState {
     /// A renderer on `gpu`. Fails when the built-in shaders cannot be compiled (DXC missing or broken).
-    pub fn new(gpu: Arc<Gpu>) -> Result<Renderer, String> {
+    pub fn new(gpu: Arc<Gpu>) -> Result<WgpuState, String> {
         let device = &gpu.device;
         let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
         let stage = |entry: &str, s: Stage| {
@@ -1233,7 +1236,7 @@ impl Renderer {
             rcas: prog_with("FSR RCAS", "VSFull", Some("PSRcas"), &post)?,
             fxaa: prog_with("FXAA", "VSFull", Some("PSFxaa"), &post)?,
         };
-        Ok(Renderer {
+        Ok(WgpuState {
             programs,
             pipelines: PipelineCache::new(wgpu::DownlevelFlags::all() - gpu.adapter.get_downlevel_capabilities().flags),
             uniforms: Arena::uniforms(device),
@@ -1349,8 +1352,8 @@ impl Renderer {
     }
 
     /// A renderer on its own headless device (tools, tests).
-    pub fn headless() -> Result<Renderer, String> {
-        Renderer::new(Gpu::headless()?)
+    pub fn headless() -> Result<WgpuState, String> {
+        WgpuState::new(Gpu::headless()?)
     }
 
     pub fn gpu(&self) -> &Arc<Gpu> {
@@ -1388,13 +1391,13 @@ impl Renderer {
     }
 
     /// A renderer presenting to `window`, on the first API of `order` that works (see [`Gpu::with_priority`]).
-    pub fn for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<Renderer, String> {
+    pub fn for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<WgpuState, String> {
         let (gpu, surface) = Gpu::with_priority(order, |instance| {
             instance
                 .create_surface(window.native().clone())
                 .map_err(|e| format!("Cannot create the window surface: {e}"))
         })?;
-        let mut r = Renderer::new(gpu)?;
+        let mut r = WgpuState::new(gpu)?;
         r.set_surface(Some(surface), window.width(), window.height());
         Ok(r)
     }

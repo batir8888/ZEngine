@@ -14,7 +14,7 @@ use zengine_math::{Frustum, Mat4, Vec2, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{Light2D, Light2DType, ShadowCaster2D, SpriteRenderer};
 
-use super::{Binds, Prepared, Renderer, ViewParams};
+use super::{Binds, Prepared, ViewParams, WgpuState};
 use crate::capture::FrameEvent;
 use crate::cb::{self, Light2dCb, MAX_FREEFORM_POINTS_2D, MAX_LIGHTS_2D, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::program::{Blend, DepthMode, PipelineKey, VertexKind};
@@ -142,7 +142,7 @@ pub fn shadow_row(light: Vec2, outer: f32, casters: &[Caster2d]) -> Vec<[f32; 2]
     row
 }
 
-impl Renderer {
+impl WgpuState {
     /// The 2D lights of a view (at most [`MAX_LIGHTS_2D`]: global lights first, then the nearest to the camera of
     /// those in view), their cookies and shadow maps; None without any enabled Light2D.
     pub(super) fn prepare_lights2d(
@@ -406,7 +406,7 @@ pub(super) fn push_lit(batches: &mut Vec<LitBatch>, b: LitBatch) {
     batches.push(b);
 }
 
-impl Renderer {
+impl WgpuState {
     /// The sprite and tile quads lit by the view's 2D lights: one draw per batch.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_lit_sprites(

@@ -15,7 +15,7 @@ use zengine_gi::scene::{Rgb, linear};
 use zengine_math::{Color, Vec3, f16_bits};
 use zengine_scene::Scene;
 
-use super::{LightInfo, Renderer, ViewParams};
+use super::{LightInfo, ViewParams, WgpuState};
 use crate::cb::FrameCb;
 use crate::resources::View;
 
@@ -239,7 +239,7 @@ fn maps_of(
     (a.clone(), e.clone())
 }
 
-impl Renderer {
+impl WgpuState {
     /// The rigid opaque objects of the current draw list, and the scene's instance batches drawn in chunks.
     fn rt_objects(&mut self, gi: &mut DynamicGi, db: &mut AssetDatabase, scene: &Scene) -> Vec<RtObject> {
         if gi.assets != db.resolve_epoch() {

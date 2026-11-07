@@ -11,7 +11,7 @@ use zengine_core::log_error;
 use crate::dxc::Stage;
 use crate::gpu::Gpu;
 use crate::program::{BindKind, Program, build_stage};
-use crate::renderer::Renderer;
+use crate::renderer::WgpuState;
 use crate::shader::{ComputeShaderAsset, expand_includes, resolve_include};
 
 /// A constant of the kernel's constant buffers: (index into `cbuffers`, byte offset, byte size).
@@ -196,7 +196,7 @@ fn build_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kerne
     })
 }
 
-impl Renderer {
+impl WgpuState {
     fn compute_state(&mut self, db: &mut AssetDatabase, shader_ref: &str) -> Option<&mut ComputeState> {
         let stamp = db.cached_file_stamp(shader_ref);
         let fresh = self.compute.get(shader_ref).is_some_and(|s| s.stamp == stamp);

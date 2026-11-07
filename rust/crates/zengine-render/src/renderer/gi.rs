@@ -11,7 +11,7 @@ use zengine_math::Vec3;
 use zengine_scene::Scene;
 use zengine_scene::components::ProbeVolume;
 
-use super::{Renderer, ViewParams};
+use super::{ViewParams, WgpuState};
 use crate::cb::{FrameCb, VIEW_GRIDS};
 use crate::resources::{View, f16_bits};
 
@@ -58,7 +58,7 @@ fn normal_bias(scene: &Scene, g: &ProbeGrid) -> [f32; 4] {
     [share * s.x, share * s.y, share * s.z, 0.0]
 }
 
-impl Renderer {
+impl WgpuState {
     /// Uploads the probe grids (once per lighting data) and fills the frame constants of the view; the views of the
     /// textures, None without baked probes.
     pub(super) fn update_gi(

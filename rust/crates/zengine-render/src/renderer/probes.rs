@@ -8,7 +8,7 @@ use zengine_math::{Aabb, DEG2RAD, Frustum, Mat4, Vec3};
 use zengine_scene::components::{ProbeRefresh, ReflectionProbe};
 use zengine_scene::{Scene, static_flags};
 
-use super::{Renderer, ViewParams};
+use super::{ViewParams, WgpuState};
 use crate::cb::{self, FrameCb, VIEW_PROBES};
 use crate::resources::View;
 use crate::target::{COLOR_FORMAT, COLOR_SRGB, RenderTarget};
@@ -57,7 +57,7 @@ fn probe_key(p: &ReflectionProbe, pos: Vec3) -> [f32; 16] {
     ]
 }
 
-impl Renderer {
+impl WgpuState {
     /// Draws the cubemaps of the probes view `vp` needs (not drawn yet, changed, every frame, RenderProbe,
     /// re-baked) and puts the best of them (importance, then the smaller box) into the frame constants. Views drawn
     /// for probes see only the sky.

@@ -14,7 +14,7 @@ use std::sync::{Arc, Weak};
 use zengine_assets::{Texture, TextureFormat};
 use zengine_core::FastMap;
 
-use super::Renderer;
+use super::WgpuState;
 use crate::resources::{View, next_id};
 
 /// Texels of a tile, its border, and a cache slot.
@@ -117,7 +117,7 @@ fn mip_chain(tex: &Texture, levels: u32) -> Vec<Vec<u8>> {
     out
 }
 
-impl Renderer {
+impl WgpuState {
     /// Whether virtual textures work on this device (else shaders get `ZE_VT_FALLBACK`: ordinary textures).
     pub fn supports_virtual_textures(&self) -> bool {
         // `downlevel`: the flags the device lacks.

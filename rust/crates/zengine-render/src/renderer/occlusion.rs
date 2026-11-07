@@ -432,7 +432,7 @@ pub(super) fn unculled_from<'a>(mut shaders: impl Iterator<Item = Option<&'a Sha
     stop.unwrap_or(usize::MAX)
 }
 
-impl Renderer {
+impl WgpuState {
     /// The triangles a frame needs for culling to start ([`MIN_TRIANGLES`] unless set here; 0: any frame).
     pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {
         self.occlusion.min_triangles = triangles;

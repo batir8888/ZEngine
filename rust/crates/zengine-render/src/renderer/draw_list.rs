@@ -251,7 +251,7 @@ fn changed_objects<T: 'static>(scene: &Scene, since: u64, subtrees: bool, out: &
     true
 }
 
-impl Renderer {
+impl WgpuState {
     /// Fills `frame_draws` with this view's draws: slots of `draws`, the list of `scene`'s renderers.
     pub(super) fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
         self.select_draw_list(scene.uid());
