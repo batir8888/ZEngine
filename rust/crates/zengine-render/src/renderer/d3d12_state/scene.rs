@@ -7,7 +7,7 @@
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
 //! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
 //! meshes with this frame's bone palettes (b4) and their skin stream, one draw each. What is not here yet logs once and
-//! is left out: custom shaders, wireframe and overdraw views, viewports.
+//! is left out: custom shaders, wireframe and overdraw views.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
@@ -304,10 +304,7 @@ impl D3d12State {
     /// Logs once what of this view the backend leaves out.
     fn report_unported(&self, vp: &ViewParams<'_>) {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
-        let checks = [
-            (matches!(draw_mode, DrawMode::Wireframe | DrawMode::Overdraw), "wireframe and overdraw views"),
-            (vp.viewport.is_some(), "viewports"),
-        ];
+        let checks = [(matches!(draw_mode, DrawMode::Wireframe | DrawMode::Overdraw), "wireframe and overdraw views")];
         for (what, name) in checks {
             if what {
                 self.unported(name);

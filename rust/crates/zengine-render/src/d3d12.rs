@@ -2381,6 +2381,17 @@ impl CommandList {
 
     /// Copies the first mip and layer of `src` to those of `dst` (same size and format family).
     pub fn copy_texture(&mut self, src: &View, dst: &View) {
+        self.copy_region(src, dst, [0, 0], None);
+    }
+
+    /// Copies the `size` rectangle of `src` at `from` to `dst` at `to` (the first mip and layer of each view).
+    pub fn copy_texture_rect(&mut self, src: &View, from: [u32; 2], dst: &View, to: [u32; 2], size: [u32; 2]) {
+        let [x, y] = from;
+        let area = D3D12_BOX { left: x, top: y, front: 0, right: x + size[0], bottom: y + size[1], back: 1 };
+        self.copy_region(src, dst, to, Some(area));
+    }
+
+    fn copy_region(&mut self, src: &View, dst: &View, at: [u32; 2], area: Option<D3D12_BOX>) {
         let (s, d) = (src.texture.clone(), dst.texture.clone());
         let (sm, sl, dm, dl) = (src.mips.start, src.layers.start, dst.mips.start, dst.layers.start);
         self.transition_range(&s, sm..sm + 1, sl..sl + 1, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -2396,7 +2407,7 @@ impl CommandList {
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: d.subresource(dm, dl) },
         };
         // SAFETY: both textures are kept by the list.
-        unsafe { self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        unsafe { self.list.CopyTextureRegion(&to, at[0], at[1], 0, &from, area.as_ref().map(|a| a as *const _)) };
     }
 
     /// Copies `data` (tightly packed rows of pixels or blocks, layer after layer of a 3D mip) into mip `mip` of layer

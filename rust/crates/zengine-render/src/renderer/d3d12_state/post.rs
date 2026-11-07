@@ -56,6 +56,9 @@ pub(super) struct PostPass {
     exposure: DxilProgram,
     composite: DxilProgram,
     copy: DxilProgram,
+    /// FidelityFX Super Resolution 1: the upscale and the sharpening.
+    easu: DxilProgram,
+    rcas: DxilProgram,
     ssr: DxilProgram,
     fxaa: DxilProgram,
     /// Global illumination: the trace's depth, the trace, the temporal and spatial filters (two targets each) and
@@ -72,6 +75,8 @@ pub(super) struct PostPass {
     time: f32,
     /// What FXAA reads: a copy of the target.
     fxaa_src: Option<RenderTarget>,
+    /// The upscaled image FSR sharpens.
+    fsr_mid: Option<RenderTarget>,
 }
 
 /// The HDR texture in `slot`, of `w` x `h`.
@@ -154,6 +159,8 @@ impl PostPass {
             exposure: program("PSExposure")?,
             composite: program("PSComposite")?,
             copy: program("PSCopy")?,
+            easu: program("PSEasu")?,
+            rcas: program("PSRcas")?,
             ssr: program("PSSsr")?,
             fxaa: program("PSFxaa")?,
             gi_depth: program("PSGiDepth")?,
@@ -165,7 +172,51 @@ impl PostPass {
             textures: PostTextures::default(),
             time: 0.0,
             fxaa_src: None,
+            fsr_mid: None,
         })
+    }
+
+    /// Upscales `src` into `dst` as wgpu's `upscale`: FidelityFX Super Resolution 1 (EASU, then RCAS sharpening by
+    /// `sharpness` stops, 0 the sharpest) when `fsr`, else bilinear. Both hold encoded (sRGB) colours.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn upscale(
+        &mut self,
+        list: &mut d3d12::CommandList,
+        device: &d3d12::Device,
+        pipelines: &mut d3d12::PipelineCache,
+        src: &RenderTarget,
+        dst: &RenderTarget,
+        fsr: bool,
+        sharpness: f32,
+    ) -> Result<(), String> {
+        let mut p = PostCb::zeroed();
+        p.v[8..12].copy_from_slice(&[
+            src.width as f32 / dst.width.max(1) as f32,
+            src.height as f32 / dst.height.max(1) as f32,
+            1.0 / src.width.max(1) as f32,
+            1.0 / src.height.max(1) as f32,
+        ]);
+        p.v[12] = (-sharpness.max(0.0)).exp2();
+        p.v[36..38].copy_from_slice(&[src.width as f32, src.height as f32]);
+        let view = |rt: &RenderTarget| rt.unorm_view.as_d3d12().cloned().ok_or("a target of another renderer");
+        let (from, to) = (view(src)?, view(dst)?);
+        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        if fsr {
+            let mid = match self.fsr_mid.take() {
+                Some(rt) if (rt.width, rt.height) == (dst.width, dst.height) => rt,
+                _ => RenderTarget::new_d3d12(device, dst.width, dst.height)?,
+            };
+            let between = view(&mid)?;
+            fs.pass(list, &self.easu, &between, mid.unorm_format, &p, &[Some(&from)])?;
+            // RCAS reads the upscaled image at its own size.
+            let mut q = p;
+            q.v[36..38].copy_from_slice(&[dst.width as f32, dst.height as f32]);
+            fs.pass(list, &self.rcas, &to, dst.unorm_format, &q, &[Some(&between)])?;
+            self.fsr_mid = Some(mid);
+        } else {
+            fs.pass(list, &self.copy, &to, dst.unorm_format, &p, &[Some(&from)])?;
+        }
+        Ok(())
     }
 
     /// The scene pass's HDR image of `rt`'s size and, with `gbuffer`, its g-buffer.
