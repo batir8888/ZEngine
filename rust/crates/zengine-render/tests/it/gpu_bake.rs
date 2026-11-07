@@ -6,7 +6,9 @@ use std::sync::atomic::AtomicBool;
 
 use zengine_assets::{AssetDatabase, Material};
 use zengine_gi::trace::{Rng, sphere};
-use zengine_gi::{BakeJob, BakeScene, BakeSettings, LightingData, RayTracer, TracePass, VolumeSpec, lightmap_targets};
+use zengine_gi::{
+    BakeJob, BakeScene, BakeSettings, LightingData, RayTracer, TracePass, TracerFactory, VolumeSpec, lightmap_targets,
+};
 use zengine_math::{Aabb, Color, Quat, Vec3};
 use zengine_render::gpu_bake::{self, GpuBaker};
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
@@ -57,7 +59,7 @@ fn light(s: &mut Scene, kind: i32, mode: i32, pos: Vec3, euler: Vec3, set: impl 
 
 /// A closed-ish room with a red and a grey wall, an emissive panel, spheres and cubes in it, lit by one light of every
 /// kind: everything the transport tells apart.
-fn room(db: &mut AssetDatabase) -> Scene {
+pub(super) fn room(db: &mut AssetDatabase) -> Scene {
     register_builtin_components();
     let material = |color: Color, emission: Color| Material { color, emission, ..Default::default() };
     db.register_transient_material(
@@ -138,6 +140,17 @@ fn bake(db: &mut AssetDatabase, s: &Scene, gpu: bool) -> Arc<LightingData> {
 }
 
 fn bake_with(db: &mut AssetDatabase, s: &Scene, bounces: u32, max_bounced: f32, gpu: bool) -> Arc<LightingData> {
+    bake_on(db, s, bounces, max_bounced, gpu.then(|| gpu_bake::tracer()))
+}
+
+/// A whole bake of `s` with `tracer` (None: on the CPU).
+pub(super) fn bake_on(
+    db: &mut AssetDatabase,
+    s: &Scene,
+    bounces: u32,
+    max_bounced: f32,
+    tracer: Option<TracerFactory>,
+) -> Arc<LightingData> {
     let settings = BakeSettings {
         probe_samples: 4096,
         lightmap_samples: 1024,
@@ -151,7 +164,6 @@ fn bake_with(db: &mut AssetDatabase, s: &Scene, bounces: u32, max_bounced: f32, 
     let volumes = [VolumeSpec { object: 0, bounds, spacing: 1.5 }];
     let scene = BakeScene::from_scene(db, s);
     let targets = lightmap_targets(db, s);
-    let tracer = gpu.then(gpu_bake::tracer);
     let mut job = BakeJob::start_on(scene, &volumes, &targets, settings, tracer);
     job.wait();
     assert!(job.is_done());
@@ -160,7 +172,7 @@ fn bake_with(db: &mut AssetDatabase, s: &Scene, bounces: u32, max_bounced: f32, 
 
 /// How far apart two bakes are: the largest difference of a probe coefficient, the mean difference of a covered texel,
 /// and the largest difference of a lightmap's total light per channel, relative to that total.
-fn difference(a: &LightingData, b: &LightingData) -> (f32, f32, f64) {
+pub(super) fn difference(a: &LightingData, b: &LightingData) -> (f32, f32, f64) {
     let mut most = 0.0f32;
     for (x, y) in a.probe_grids[0].probes.iter().zip(&b.probe_grids[0].probes) {
         for (u, v) in x.iter().zip(y) {

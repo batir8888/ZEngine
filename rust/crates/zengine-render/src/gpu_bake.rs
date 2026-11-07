@@ -1,6 +1,6 @@
 //! Baking global illumination on the GPU (Unity's Progressive GPU): `shaders/bake.hlsl` traces what a
 //! [`zengine_gi::BakeJob`] asks for over the BVH of its scene, in compute shaders on any DX12, Vulkan or Metal GPU
-//! (no ray tracing hardware needed).
+//! (no ray tracing hardware needed), on wgpu or the engine's own D3D12 backend (backlog G-1).
 //!
 //! The baker has a device of its own, not the one the editor draws with: it can ask for the buffer sizes a large scene
 //! needs, it works while the editor runs on OpenGL, and a device lost to it costs a bake, not the editor (the job goes
@@ -16,9 +16,13 @@ use wgpu::util::DeviceExt;
 use zengine_gi::{BakeScene, ProbeSum, RayTracer, TexelSum, TracePass, TracerFactory};
 use zengine_math::Vec3;
 
+#[cfg(windows)]
+use crate::d3d12::{self, Bind};
 use crate::dxc::Stage;
 use crate::gpu::Gpu;
 use crate::program::build_stage;
+#[cfg(windows)]
+use crate::rhi::{BufferRange, BufferUsage};
 
 /// HLSL, compiled through the shader cache: baking needs DXC (the editor and `zengine` have it), and the engine's own
 /// backends take it as they take the renderer's shaders.
@@ -161,8 +165,265 @@ struct Run<'a> {
     advance: Option<&'a dyn Fn(usize)>,
 }
 
+/// The scene as bake.hlsl reads it.
+struct GpuScene {
+    nodes: Vec<GpuNode>,
+    tris: Vec<GpuTri>,
+    surfaces: Vec<GpuSurface>,
+    lights: Vec<GpuLight>,
+}
+
+impl GpuScene {
+    fn new(scene: &BakeScene) -> GpuScene {
+        let bvh = &scene.bvh;
+        let nodes = bvh
+            .nodes()
+            .iter()
+            .map(|n| GpuNode { min: v3(n.bounds.min), first: n.first, max: v3(n.bounds.max), count: n.count })
+            .collect();
+        let tris = bvh
+            .order()
+            .iter()
+            .map(|&id| {
+                let (t, n, i) = (&bvh.triangles()[id as usize], &scene.normals[id as usize], id as usize);
+                GpuTri {
+                    p0: v3(t.p[0]),
+                    id,
+                    e1: v3(t.p[1] - t.p[0]),
+                    surface: scene.surface_of[i],
+                    e2: v3(t.p[2] - t.p[0]),
+                    pad0: 0,
+                    n0: v3(n[0]),
+                    pad1: 0,
+                    n1: v3(n[1]),
+                    pad2: 0,
+                    n2: v3(n[2]),
+                    pad3: 0,
+                }
+            })
+            .collect();
+        let surfaces = scene
+            .surfaces
+            .iter()
+            .map(|s| GpuSurface { albedo: s.albedo, double_sided: s.double_sided as u32, emission: s.emission, pad: 0 })
+            .collect();
+        let lights = scene
+            .lights
+            .iter()
+            .map(|l| GpuLight {
+                position: v3(l.position),
+                kind: l.kind,
+                direction: v3(l.direction),
+                range: l.range,
+                right: v3(l.right),
+                cos_half: l.cos_half,
+                up: v3(l.up),
+                size: l.size,
+                color: l.color,
+                shadows: l.shadows as u32,
+                area: l.area,
+                mode: match l.mode {
+                    zengine_gi::LightMode::Realtime => 0,
+                    zengine_gi::LightMode::Mixed => 1,
+                    zengine_gi::LightMode::Baked => 2,
+                },
+                inverse_square: l.inverse_square as u32,
+                cos_inner: l.cos_inner,
+                bounces: l.bounces as u32,
+                pad: [0; 2],
+            })
+            .collect();
+        GpuScene { nodes, tris, surfaces, lights }
+    }
+}
+
+/// Where a baker traces: a wgpu device of its own, or a device of the engine's own D3D12 backend (backlog G-1).
+enum Backend {
+    Wgpu(WgpuBaker),
+    #[cfg(windows)]
+    D3d12(D3d12Baker),
+}
+
+/// The buffers of one [`Run`]: its units, its output and the copy the output is read back from.
+enum RunBuffers {
+    Wgpu(WgpuRun),
+    #[cfg(windows)]
+    D3d12(D3d12Run),
+}
+
 /// A scene on the GPU, ready to trace.
 pub struct GpuBaker {
+    backend: Backend,
+    base: Params,
+    /// Rays a dispatch can take within [`TARGET`]: of paths, and of the direct light (64 shadow rays per sized light).
+    budgets: [f64; 2],
+}
+
+impl GpuBaker {
+    /// Uploads `scene`; an error when there is no GPU that can do it (a software one would be slower than the CPU). On
+    /// the engine's own D3D12 backend when [`OWN_BACKEND_VAR`](crate::renderer::OWN_BACKEND_VAR) is `d3d12`
+    /// (`ZENGINE_D3D12_DEBUG=1` adds the debug layer), else on wgpu.
+    pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
+        #[cfg(windows)]
+        if std::env::var(crate::renderer::OWN_BACKEND_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("d3d12")) {
+            return Self::new_d3d12(scene, std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1"));
+        }
+        Self::new_wgpu(scene)
+    }
+
+    /// [`GpuBaker::new`] on a wgpu device of its own.
+    pub fn new_wgpu(scene: &BakeScene) -> Result<GpuBaker, String> {
+        let g = GpuScene::new(scene);
+        Ok(Self::with(Backend::Wgpu(WgpuBaker::new(&g)?), scene, &g))
+    }
+
+    /// [`GpuBaker::new`] on a device of the engine's own D3D12 backend, with its debug layer if `debug`.
+    #[cfg(windows)]
+    pub fn new_d3d12(scene: &BakeScene, debug: bool) -> Result<GpuBaker, String> {
+        let g = GpuScene::new(scene);
+        Ok(Self::with(Backend::D3d12(D3d12Baker::new(&g, debug)?), scene, &g))
+    }
+
+    fn with(backend: Backend, scene: &BakeScene, g: &GpuScene) -> GpuBaker {
+        let base = Params {
+            first: 0,
+            count: 0,
+            ray_start: 0,
+            ray_count: 0,
+            pass_rays: 0,
+            pass_index: 0,
+            batch: 0,
+            bounces: 0,
+            node_count: g.nodes.len() as u32,
+            light_count: g.lights.len() as u32,
+            max_bounced: f32::INFINITY,
+            pad: 0,
+            ambient: scene.ambient,
+            pad1: 0,
+        };
+        GpuBaker { backend, base, budgets: [FIRST_BUDGET; 2] }
+    }
+
+    /// Whether the baker runs on the engine's own D3D12 backend.
+    pub fn is_own_d3d12(&self) -> bool {
+        #[cfg(windows)]
+        if let Backend::D3d12(_) = self.backend {
+            return true;
+        }
+        false
+    }
+
+    /// What the D3D12 debug layer reported (nothing on wgpu or without the layer).
+    pub fn debug_messages(&self) -> Vec<String> {
+        #[cfg(windows)]
+        if let Backend::D3d12(b) = &self.backend {
+            return b.device.debug_messages();
+        }
+        Vec::new()
+    }
+
+    /// The nearest hit of each ray (origin, direction): distance and triangle index of the scene. The traversal alone
+    /// (tests).
+    pub fn closest_hits(&mut self, rays: &[(Vec3, Vec3)]) -> Result<Vec<Option<(f32, u32)>>, String> {
+        let units: Vec<Unit> = rays.iter().map(|&(o, d)| unit(o, d)).collect();
+        let mut hits = vec![None; rays.len()];
+        self.run(
+            &Run {
+                kernel: Kernel::Hits,
+                stride: 1,
+                units: &units,
+                rays: 1,
+                pass: 0,
+                batch: 0,
+                bounces: 0,
+                max_bounced: f32::INFINITY,
+                cancel: None,
+                advance: None,
+            },
+            |first, out| {
+                for (h, o) in hits[first..].iter_mut().zip(out) {
+                    *h = (o[0] >= 0.0).then_some((o[0], o[1] as u32));
+                }
+            },
+        )?;
+        Ok(hits)
+    }
+
+    /// Dispatches `run` until every unit has all its rays; `out(first unit, output)` per dispatch. Ok(false) when
+    /// cancelled.
+    fn run(&mut self, run: &Run<'_>, mut out: impl FnMut(usize, &[[f32; 4]])) -> Result<bool, String> {
+        if run.units.is_empty() {
+            return Ok(true);
+        }
+        let n = run.units.len();
+        let size = (n.min(MOST_UNITS) * run.stride * size_of::<[f32; 4]>()) as u64;
+        let buffers = match &mut self.backend {
+            Backend::Wgpu(b) => RunBuffers::Wgpu(b.buffers(run.units, size)),
+            #[cfg(windows)]
+            Backend::D3d12(b) => RunBuffers::D3d12(b.buffers(run.units, size)?),
+        };
+        let budget = matches!(run.kernel, Kernel::ProbeDirect | Kernel::TexelDirect) as usize;
+        let (mut traced, mut reported, mut ray) = (0u64, 0usize, 0u32);
+        while ray < run.rays {
+            let step = ((self.budgets[budget] / WIDE.min(n as f64)) as u32).clamp(1, MOST_RAYS.min(run.rays - ray));
+            let mut first = 0;
+            while first < n {
+                if run.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    return Ok(false);
+                }
+                // Below WIDE the budget is what a dispatch that took too long left: then narrow, whatever it wastes.
+                let budgeted = self.budgets[budget];
+                let wanted = if budgeted < WIDE { budgeted / step as f64 } else { (budgeted / step as f64).max(WIDE) };
+                let count = (wanted as usize).clamp(1, (n - first).min(MOST_UNITS));
+                let start = Instant::now();
+                let params = Params {
+                    first: first as u32,
+                    count: count as u32,
+                    ray_start: ray,
+                    ray_count: step,
+                    pass_rays: run.rays,
+                    pass_index: run.pass,
+                    batch: run.batch,
+                    bounces: run.bounces,
+                    max_bounced: run.max_bounced,
+                    ..self.base
+                };
+                let bytes = (count * run.stride * size_of::<[f32; 4]>()) as u64;
+                let mut read = |data: &[[f32; 4]]| out(first, data);
+                match (&mut self.backend, &buffers) {
+                    (Backend::Wgpu(b), RunBuffers::Wgpu(r)) => {
+                        b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
+                    }
+                    #[cfg(windows)]
+                    (Backend::D3d12(b), RunBuffers::D3d12(r)) => {
+                        b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
+                    }
+                    #[cfg(windows)]
+                    _ => unreachable!("the buffers of another backend"),
+                }
+                // Towards the target, but never much more at once: scenes get slower where the rays go next.
+                let seconds = start.elapsed().as_secs_f64().max(1e-4);
+                let rate = (TARGET / seconds).clamp(0.25, 2.0);
+                let least = if seconds < 4.0 * TARGET { WIDE } else { 32.0 };
+                self.budgets[budget] = (self.budgets[budget] * rate).clamp(least, 1e9);
+                first += count;
+                traced += count as u64 * step as u64;
+                if let Some(advance) = run.advance {
+                    let whole = (traced / run.rays as u64) as usize;
+                    advance(whole - reported);
+                    reported = whole;
+                }
+            }
+            ray += step;
+        }
+        Ok(true)
+    }
+}
+
+/// The baker's wgpu device. It is a device of its own, not the one the editor draws with: it can ask for the buffer
+/// sizes a large scene needs, it works while the editor runs on OpenGL, and a device lost to it costs a bake, not the
+/// editor (the job goes on on the CPU).
+struct WgpuBaker {
     device: wgpu::Device,
     queue: wgpu::Queue,
     layout: wgpu::BindGroupLayout,
@@ -172,16 +433,18 @@ pub struct GpuBaker {
     tris: wgpu::Buffer,
     surfaces: wgpu::Buffer,
     lights: wgpu::Buffer,
-    base: Params,
-    /// Rays a dispatch can take within [`TARGET`]: of paths, and of the direct light (64 shadow rays per sized light).
-    budgets: [f64; 2],
     /// The first error the device reported outside an error scope (a lost device, memory running out).
     error: Arc<Mutex<Option<String>>>,
 }
 
-impl GpuBaker {
-    /// Uploads `scene`; an error when there is no GPU that can do it (a software one would be slower than the CPU).
-    pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
+struct WgpuRun {
+    group: wgpu::BindGroup,
+    output: wgpu::Buffer,
+    staging: wgpu::Buffer,
+}
+
+impl WgpuBaker {
+    fn new(g: &GpuScene) -> Result<WgpuBaker, String> {
         let instance = Gpu::new_instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -213,67 +476,9 @@ impl GpuBaker {
             slot.get_or_insert_with(|| e.to_string());
         }));
 
-        let bvh = &scene.bvh;
-        let nodes: Vec<GpuNode> = bvh
-            .nodes()
-            .iter()
-            .map(|n| GpuNode { min: v3(n.bounds.min), first: n.first, max: v3(n.bounds.max), count: n.count })
-            .collect();
-        let tris: Vec<GpuTri> = bvh
-            .order()
-            .iter()
-            .map(|&id| {
-                let (t, n, i) = (&bvh.triangles()[id as usize], &scene.normals[id as usize], id as usize);
-                GpuTri {
-                    p0: v3(t.p[0]),
-                    id,
-                    e1: v3(t.p[1] - t.p[0]),
-                    surface: scene.surface_of[i],
-                    e2: v3(t.p[2] - t.p[0]),
-                    pad0: 0,
-                    n0: v3(n[0]),
-                    pad1: 0,
-                    n1: v3(n[1]),
-                    pad2: 0,
-                    n2: v3(n[2]),
-                    pad3: 0,
-                }
-            })
-            .collect();
-        let surfaces: Vec<GpuSurface> = scene
-            .surfaces
-            .iter()
-            .map(|s| GpuSurface { albedo: s.albedo, double_sided: s.double_sided as u32, emission: s.emission, pad: 0 })
-            .collect();
-        let lights: Vec<GpuLight> = scene
-            .lights
-            .iter()
-            .map(|l| GpuLight {
-                position: v3(l.position),
-                kind: l.kind,
-                direction: v3(l.direction),
-                range: l.range,
-                right: v3(l.right),
-                cos_half: l.cos_half,
-                up: v3(l.up),
-                size: l.size,
-                color: l.color,
-                shadows: l.shadows as u32,
-                area: l.area,
-                mode: match l.mode {
-                    zengine_gi::LightMode::Realtime => 0,
-                    zengine_gi::LightMode::Mixed => 1,
-                    zengine_gi::LightMode::Baked => 2,
-                },
-                inverse_square: l.inverse_square as u32,
-                cos_inner: l.cos_inner,
-                bounces: l.bounces as u32,
-                pad: [0; 2],
-            })
-            .collect();
         let most_binding = device.limits().max_storage_buffer_binding_size;
-        if tris.len() as u64 * size_of::<GpuTri>() as u64 > most_binding {
-            return Err(format!("{} triangles do not fit in a buffer of {most_binding} bytes", tris.len()));
+        if g.tris.len() as u64 * size_of::<GpuTri>() as u64 > most_binding {
+            return Err(format!("{} triangles do not fit in a buffer of {most_binding} bytes", g.tris.len()));
         }
 
         let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
@@ -347,36 +552,19 @@ impl GpuBaker {
                 usage: wgpu::BufferUsages::STORAGE,
             })
         };
-        let baker = GpuBaker {
+        let baker = WgpuBaker {
             params: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("baker params"),
                 size: size_of::<Params>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            nodes: buffer("baker nodes", bytemuck::cast_slice(&nodes)),
-            tris: buffer("baker triangles", bytemuck::cast_slice(&tris)),
-            surfaces: buffer("baker surfaces", bytemuck::cast_slice(&surfaces)),
-            lights: buffer("baker lights", bytemuck::cast_slice(&lights)),
-            base: Params {
-                first: 0,
-                count: 0,
-                ray_start: 0,
-                ray_count: 0,
-                pass_rays: 0,
-                pass_index: 0,
-                batch: 0,
-                bounces: 0,
-                node_count: nodes.len() as u32,
-                light_count: lights.len() as u32,
-                max_bounced: f32::INFINITY,
-                pad: 0,
-                ambient: scene.ambient,
-                pad1: 0,
-            },
+            nodes: buffer("baker nodes", bytemuck::cast_slice(&g.nodes)),
+            tris: buffer("baker triangles", bytemuck::cast_slice(&g.tris)),
+            surfaces: buffer("baker surfaces", bytemuck::cast_slice(&g.surfaces)),
+            lights: buffer("baker lights", bytemuck::cast_slice(&g.lights)),
             layout,
             pipelines,
-            budgets: [FIRST_BUDGET; 2],
             error,
             device,
             queue,
@@ -385,46 +573,13 @@ impl GpuBaker {
         Ok(baker)
     }
 
-    /// The nearest hit of each ray (origin, direction): distance and triangle index of the scene. The traversal alone
-    /// (tests).
-    pub fn closest_hits(&mut self, rays: &[(Vec3, Vec3)]) -> Result<Vec<Option<(f32, u32)>>, String> {
-        let units: Vec<Unit> = rays.iter().map(|&(o, d)| unit(o, d)).collect();
-        let mut hits = vec![None; rays.len()];
-        self.run(
-            &Run {
-                kernel: Kernel::Hits,
-                stride: 1,
-                units: &units,
-                rays: 1,
-                pass: 0,
-                batch: 0,
-                bounces: 0,
-                max_bounced: f32::INFINITY,
-                cancel: None,
-                advance: None,
-            },
-            |first, out| {
-                for (h, o) in hits[first..].iter_mut().zip(out) {
-                    *h = (o[0] >= 0.0).then_some((o[0], o[1] as u32));
-                }
-            },
-        )?;
-        Ok(hits)
-    }
-
-    /// Dispatches `run` until every unit has all its rays; `out(first unit, output)` per dispatch. Ok(false) when
-    /// cancelled.
-    fn run(&mut self, run: &Run<'_>, mut out: impl FnMut(usize, &[[f32; 4]])) -> Result<bool, String> {
-        if run.units.is_empty() {
-            return Ok(true);
-        }
-        let n = run.units.len();
+    /// The buffers of a run of `units` with `size` bytes of output.
+    fn buffers(&self, units: &[Unit], size: u64) -> WgpuRun {
         let units = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("baker units"),
-            contents: bytemuck::cast_slice(run.units),
+            contents: bytemuck::cast_slice(units),
             usage: wgpu::BufferUsages::STORAGE,
         });
-        let size = (n.min(MOST_UNITS) * run.stride * size_of::<[f32; 4]>()) as u64;
         let output = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("baker output"),
             size,
@@ -450,78 +605,158 @@ impl GpuBaker {
                 wgpu::BindGroupEntry { binding: 6, resource: output.as_entire_binding() },
             ],
         });
-        let budget = matches!(run.kernel, Kernel::ProbeDirect | Kernel::TexelDirect) as usize;
-        let pipeline = self.pipelines[run.kernel as usize].clone();
-        let (mut traced, mut reported, mut ray) = (0u64, 0usize, 0u32);
-        while ray < run.rays {
-            let step = ((self.budgets[budget] / WIDE.min(n as f64)) as u32).clamp(1, MOST_RAYS.min(run.rays - ray));
-            let mut first = 0;
-            while first < n {
-                if run.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                    return Ok(false);
-                }
-                // Below WIDE the budget is what a dispatch that took too long left: then narrow, whatever it wastes.
-                let budgeted = self.budgets[budget];
-                let wanted = if budgeted < WIDE { budgeted / step as f64 } else { (budgeted / step as f64).max(WIDE) };
-                let count = (wanted as usize).clamp(1, (n - first).min(MOST_UNITS));
-                let start = Instant::now();
-                let params = Params {
-                    first: first as u32,
-                    count: count as u32,
-                    ray_start: ray,
-                    ray_count: step,
-                    pass_rays: run.rays,
-                    pass_index: run.pass,
-                    batch: run.batch,
-                    bounces: run.bounces,
-                    max_bounced: run.max_bounced,
-                    ..self.base
-                };
-                self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-                let mut enc = self.device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = enc.begin_compute_pass(&Default::default());
-                    pass.set_pipeline(&pipeline);
-                    pass.set_bind_group(0, &group, &[]);
-                    pass.dispatch_workgroups((count as u32).div_ceil(32), 1, 1);
-                }
-                let bytes = (count * run.stride * size_of::<[f32; 4]>()) as u64;
-                enc.copy_buffer_to_buffer(&output, 0, &staging, 0, bytes);
-                self.queue.submit([enc.finish()]);
-                let slice = staging.slice(..bytes);
-                let (tx, rx) = std::sync::mpsc::channel();
-                slice.map_async(wgpu::MapMode::Read, move |r| {
-                    let _ = tx.send(r);
-                });
-                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-                if let Some(e) = self.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                    return Err(e);
-                }
-                match rx.recv() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(e.to_string()),
-                    Err(e) => return Err(e.to_string()),
-                }
-                let view = slice.get_mapped_range().map_err(|e| e.to_string())?;
-                out(first, bytemuck::cast_slice(&view));
-                drop(view);
-                staging.unmap();
-                // Towards the target, but never much more at once: scenes get slower where the rays go next.
-                let seconds = start.elapsed().as_secs_f64().max(1e-4);
-                let rate = (TARGET / seconds).clamp(0.25, 2.0);
-                let least = if seconds < 4.0 * TARGET { WIDE } else { 32.0 };
-                self.budgets[budget] = (self.budgets[budget] * rate).clamp(least, 1e9);
-                first += count;
-                traced += count as u64 * step as u64;
-                if let Some(advance) = run.advance {
-                    let whole = (traced / run.rays as u64) as usize;
-                    advance(whole - reported);
-                    reported = whole;
-                }
-            }
-            ray += step;
+        WgpuRun { group, output, staging }
+    }
+
+    /// One dispatch of `kernel` over `count` units, its first `bytes` of output to `read`.
+    fn dispatch(
+        &mut self,
+        r: &WgpuRun,
+        kernel: Kernel,
+        params: &Params,
+        count: usize,
+        bytes: u64,
+        read: &mut dyn FnMut(&[[f32; 4]]),
+    ) -> Result<(), String> {
+        self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&self.pipelines[kernel as usize]);
+            pass.set_bind_group(0, &r.group, &[]);
+            pass.dispatch_workgroups((count as u32).div_ceil(32), 1, 1);
         }
-        Ok(true)
+        enc.copy_buffer_to_buffer(&r.output, 0, &r.staging, 0, bytes);
+        self.queue.submit([enc.finish()]);
+        let slice = r.staging.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        if let Some(e) = self.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            return Err(e);
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return Err(e.to_string()),
+            Err(e) => return Err(e.to_string()),
+        }
+        let view = slice.get_mapped_range().map_err(|e| e.to_string())?;
+        read(bytemuck::cast_slice(&view));
+        drop(view);
+        r.staging.unmap();
+        Ok(())
+    }
+}
+
+/// The baker on a device of the engine's own D3D12 backend: also a device of its own, for the same reasons. The
+/// kernels are bake.hlsl compiled to DXIL in the registers of the root signature.
+#[cfg(windows)]
+struct D3d12Baker {
+    device: d3d12::Device,
+    pipelines: Vec<d3d12::Pipeline>,
+    nodes: Structured,
+    tris: Structured,
+    surfaces: Structured,
+    lights: Structured,
+}
+
+/// A structured buffer and the range its view takes.
+#[cfg(windows)]
+struct Structured {
+    buffer: d3d12::Buffer,
+    range: BufferRange,
+}
+
+#[cfg(windows)]
+impl Structured {
+    fn bind(&self) -> Bind<'_> {
+        Bind::Buffer(&self.buffer, self.range)
+    }
+}
+
+#[cfg(windows)]
+struct D3d12Run {
+    units: Structured,
+    output: Structured,
+    staging: d3d12::Buffer,
+}
+
+/// A buffer of `data` (one zeroed element of `stride` bytes when empty: a view cannot be) recorded into `list`.
+#[cfg(windows)]
+fn structured(
+    device: &d3d12::Device,
+    list: &mut d3d12::CommandList,
+    data: &[u8],
+    stride: usize,
+) -> Result<Structured, String> {
+    let zero = vec![0u8; stride];
+    let data = if data.is_empty() { &zero[..] } else { data };
+    let buffer = device.create_buffer(data.len() as u64, BufferUsage::READ)?;
+    list.write_buffer(&buffer, 0, data)?;
+    Ok(Structured { buffer, range: BufferRange { offset: 0, size: data.len() as u64, stride: stride as u32 } })
+}
+
+#[cfg(windows)]
+impl D3d12Baker {
+    fn new(g: &GpuScene, debug: bool) -> Result<D3d12Baker, String> {
+        let device = d3d12::Device::new(debug).map_err(|e| format!("cannot bake on D3D12: {e}"))?;
+        let pipelines = KERNELS
+            .iter()
+            .map(|&entry| {
+                let (dxil, _) = crate::program::compile_dxil_cached(SOURCE, entry, Stage::Compute, &[])?;
+                device.create_compute_pipeline(&dxil)
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .map_err(|e| format!("bake.hlsl: {e}"))?;
+        let mut list = device.command_list()?;
+        let nodes = structured(&device, &mut list, bytemuck::cast_slice(&g.nodes), size_of::<GpuNode>())?;
+        let tris = structured(&device, &mut list, bytemuck::cast_slice(&g.tris), size_of::<GpuTri>())?;
+        let surfaces = structured(&device, &mut list, bytemuck::cast_slice(&g.surfaces), size_of::<GpuSurface>())?;
+        let lights = structured(&device, &mut list, bytemuck::cast_slice(&g.lights), size_of::<GpuLight>())?;
+        device.submit(list)?;
+        zengine_core::log_info!("Baking on {} (the engine's own D3D12)", device.name);
+        Ok(D3d12Baker { device, pipelines, nodes, tris, surfaces, lights })
+    }
+
+    /// The buffers of a run of `units` with `size` bytes of output.
+    fn buffers(&self, units: &[Unit], size: u64) -> Result<D3d12Run, String> {
+        let mut list = self.device.command_list()?;
+        let units = structured(&self.device, &mut list, bytemuck::cast_slice(units), size_of::<Unit>())?;
+        self.device.submit(list)?;
+        let output = self.device.create_buffer(size, BufferUsage::STORAGE)?;
+        let stride = size_of::<[f32; 4]>() as u32;
+        let output = Structured { buffer: output, range: BufferRange { offset: 0, size, stride } };
+        let staging = self.device.create_buffer(size, BufferUsage::MAP_READ)?;
+        Ok(D3d12Run { units, output, staging })
+    }
+
+    /// One dispatch of `kernel` over `count` units, its first `bytes` of output to `read`.
+    fn dispatch(
+        &mut self,
+        r: &D3d12Run,
+        kernel: Kernel,
+        params: &Params,
+        count: usize,
+        bytes: u64,
+        read: &mut dyn FnMut(&[[f32; 4]]),
+    ) -> Result<(), String> {
+        let mut list = self.device.command_list()?;
+        list.set_pipeline(&self.pipelines[kernel as usize]);
+        list.set_constants(0, bytemuck::bytes_of(params))?;
+        let srvs = [self.nodes.bind(), self.tris.bind(), self.surfaces.bind(), self.lights.bind(), r.units.bind()];
+        list.set_resources(&srvs)?;
+        list.set_storage(&[r.output.bind()])?;
+        list.dispatch((count as u32).div_ceil(32), 1, 1);
+        list.copy_buffer(&r.output.buffer, 0, &r.staging, 0, bytes);
+        self.device.submit(list)?;
+        // Only what the dispatch wrote: the staging buffer has room for the largest.
+        let data = self.device.read_buffer_start(&r.staging, bytes)?;
+        // Read back as bytes: copied out into floats, whatever the alignment.
+        let out: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(&data);
+        read(&out);
+        Ok(())
     }
 }
 

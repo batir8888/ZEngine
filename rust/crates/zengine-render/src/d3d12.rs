@@ -1500,13 +1500,24 @@ impl Device {
     /// The contents of a [`BufferUsage::MAP_READ`] buffer the GPU is done writing ([`Device::reached`] the value of
     /// the list that wrote it), without waiting.
     pub fn read_buffer_now(&self, b: &Buffer) -> Result<Vec<u8>, String> {
+        self.read_start(b, b.size)
+    }
+
+    /// The first `len` bytes of a [`BufferUsage::MAP_READ`] buffer. Waits for the GPU.
+    pub fn read_buffer_start(&self, b: &Buffer, len: u64) -> Result<Vec<u8>, String> {
+        self.wait_idle()?;
+        self.read_start(b, len)
+    }
+
+    fn read_start(&self, b: &Buffer, len: u64) -> Result<Vec<u8>, String> {
         assert!(b.usage.contains(BufferUsage::MAP_READ), "reading back a buffer without MAP_READ");
+        let len = len.min(b.size) as usize;
         let mut data = std::ptr::null_mut();
         // SAFETY: the caller made sure the GPU is done with the buffer; the mapping is read within its size and closed.
         unsafe {
-            let read = D3D12_RANGE { Begin: 0, End: b.size as usize };
+            let read = D3D12_RANGE { Begin: 0, End: len };
             check("mapping a read-back buffer", b.resource.Map(0, Some(&read), Some(&mut data)))?;
-            let out = std::slice::from_raw_parts(data as *const u8, b.size as usize).to_vec();
+            let out = std::slice::from_raw_parts(data as *const u8, len).to_vec();
             b.resource.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
             Ok(out)
         }
