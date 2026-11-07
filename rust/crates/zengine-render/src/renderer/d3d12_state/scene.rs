@@ -7,6 +7,7 @@
 //! reflection probes, skinned meshes, terrains, custom shaders, wireframe and overdraw views, viewports.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
+use super::instance_cull::{self, InstanceCull};
 use super::*;
 use crate::cb::InstanceData;
 use crate::d3d12::Bind;
@@ -79,6 +80,10 @@ pub(super) struct ScenePass {
     auto_sky: Option<AutoSky>,
     /// The last view-projection of each camera (`ViewParams::history`): motion blur.
     history: FastMap<u64, Mat4>,
+    /// Big entity batches culled on the GPU.
+    cull: InstanceCull,
+    /// Instance data of entity batches once written, kept for the next uploads (they are large).
+    spare_instances: Vec<Vec<InstanceData>>,
 }
 
 /// Registers of a mesh draw: t0..t33.
@@ -195,6 +200,8 @@ impl ScenePass {
             slices: [None; LOCAL_SHADOW_SLICES],
             auto_sky: None,
             history: FastMap::default(),
+            cull: InstanceCull::default(),
+            spare_instances: Vec::new(),
         })
     }
 
@@ -317,6 +324,7 @@ impl D3d12State {
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
         // batch (written below by the list the meshes' uploads hold), the others a record per instance.
         let mut written: Vec<(Arc<d3d12::Buffer>, Vec<InstanceData>)> = Vec::new();
+        let spare = &mut pass.spare_instances;
         let mut upload_chunks = |buffers: &mut Vec<Arc<d3d12::Buffer>>,
                                  data: &mut Vec<InstanceData>,
                                  k: usize,
@@ -335,12 +343,14 @@ impl D3d12State {
                 }
             }
             draw_list::chunk_instances(matrices, mesh, data, bounds);
-            written.push((buffers[k].clone(), std::mem::take(data)));
+            written.push((buffers[k].clone(), std::mem::replace(data, spare.pop().unwrap_or_default())));
             Some(buffers[k].clone())
         };
         draw_list.update_tail(db, scene, &mut gpu_mesh, Some(&mut upload_chunks));
-        for (buffer, data) in written {
+        for (buffer, mut data) in written {
             list.write_buffer(&buffer, 0, bytemuck::cast_slice(&data))?;
+            data.clear();
+            pass.spare_instances.push(data);
         }
         if let Some(e) = upload_failed {
             draw_list.invalidate(); // its records without a mesh are made again
@@ -547,7 +557,8 @@ impl D3d12State {
         for (m, target, reach) in views.chain(local_views) {
             let casters = casters.as_ref().expect("made");
             let seen = ShadowView { view_proj: m, target, reach };
-            shadow_pass(&mut list, device, pipelines, &shadows, &draws, casters, draw_list, visible, &seen)?;
+            let cull = &mut pass.cull;
+            shadow_pass(&mut list, device, pipelines, &shadows, &draws, casters, draw_list, cull, visible, &seen)?;
             stats.shadow_passes += 1;
         }
         cpu_track("CPU.Shadows", shadows_start);
@@ -588,6 +599,21 @@ impl D3d12State {
         }
         if !vp.keep_depth {
             list.clear_depth(&depth, 1.0, 0);
+        }
+        // Big entity batches: their instances culled on the GPU for this view (after the shadow maps, which use the same
+        // buffers), a batch once.
+        let mut culled: SmallVec<[(u32, instance_cull::Culled); 4]> = SmallVec::new();
+        for it in &opaque {
+            let r = draws[it.rec].r;
+            if let Some(c) = r.instances.as_ref().filter(|_| instance_cull::on_gpu(r))
+                && !culled.iter().any(|x| x.0 == c.batch)
+            {
+                let buffers = pass.cull.cull(&mut list, device, r, r.gpu.indices, &view_proj)?;
+                culled.push((c.batch, buffers));
+            }
+        }
+        if !culled.is_empty() {
+            list.bind_for_draws();
         }
         match &gbuffer {
             Some(g) => list.set_targets(&[target, g], Some(&depth)),
@@ -696,6 +722,19 @@ impl D3d12State {
                 list.set_vertex_buffer(0, &mesh.vb, 0);
                 list.set_index_buffer(&mesh.ib, 0, true);
             }
+            let batch = r.instances.as_ref().map(|c| c.batch);
+            if let Some((_, (visible, args))) = culled.iter().find(|c| Some(c.0) == batch) {
+                // A big batch: all its instances, culled on the GPU. The statistics count those of its visible chunks,
+                // as on wgpu.
+                list.set_vertex_buffer(1, visible, 0);
+                list.draw_indexed_indirect(args, 0);
+                let count: i32 =
+                    run.iter().filter_map(|it| draws[it.rec].r.instances.as_ref()).map(|c| c.count as i32).sum();
+                stats.draw_calls += 1;
+                stats.objects += count;
+                stats.triangles += (mesh.indices / 3) as i32 * count;
+                continue;
+            }
             if chunked {
                 // Instance chunks: the runs of their batch's buffer.
                 draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
@@ -756,7 +795,8 @@ struct ShadowView<'a> {
 }
 
 /// The depth of the `casters` among `draws` that `view` sees, as on wgpu: one instanced draw per mesh, cutout casters
-/// per material and alpha. The frustum culls the draw list's `bounds` four at a time into `visible`.
+/// per material and alpha. The frustum culls the draw list's `bounds` four at a time into `visible`; big entity
+/// batches the map sees enough of are culled on the GPU.
 #[allow(clippy::too_many_arguments)]
 fn shadow_pass(
     list: &mut d3d12::CommandList,
@@ -766,6 +806,7 @@ fn shadow_pass(
     draws: &[Draw],
     casters: &Casters,
     draw_list: &DrawList,
+    cull: &mut InstanceCull,
     visible: &mut Vec<bool>,
     view: &ShadowView<'_>,
 ) -> Result<(), String> {
@@ -800,11 +841,29 @@ fn shadow_pass(
         let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk);
         for same in run.chunk_by(|a, b| key(a) == key(b)) {
             let (mesh, two_sided) = (&draws[same[0].draw as usize].r.gpu, same[0].two_sided);
+            // Big batches: all their instances culled on the GPU (before the pipeline of the draws), a draw each.
+            let big = if same[0].chunk {
+                instance_cull::big_in_view(draw_list, same.iter().map(|c| c.slot as usize))
+            } else {
+                SmallVec::new()
+            };
+            let mut culled: SmallVec<[_; 4]> = SmallVec::new();
+            for &(_, slot) in &big {
+                culled.push(cull.cull(list, device, &draw_list[slot], mesh.indices, view.view_proj)?);
+            }
             list.set_pipeline(pipelines.get(device, program, &key_of(program, two_sided))?);
             list.set_vertex_buffer(0, &mesh.vb, 0);
             list.set_index_buffer(&mesh.ib, 0, true);
+            for (visible, args) in &culled {
+                list.set_vertex_buffer(1, visible, 0);
+                list.draw_indexed_indirect(args, 0);
+            }
             if same[0].chunk {
-                draw_list.chunk_runs(same.iter().map(|c| c.slot as usize), &mut chunk_runs);
+                let small = |c: &&&Caster| {
+                    let batch = draw_list[c.slot as usize].instances.as_ref().map(|r| r.batch);
+                    !big.iter().any(|b| Some(b.0) == batch)
+                };
+                draw_list.chunk_runs(same.iter().filter(small).map(|c| c.slot as usize), &mut chunk_runs);
                 for &(rec, first, count) in &chunk_runs {
                     let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
                     list.set_vertex_buffer(1, buffer, first as u64 * std::mem::size_of::<InstanceData>() as u64);

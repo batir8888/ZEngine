@@ -12,6 +12,7 @@ use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewD
 use zengine_gi::realtime::ProbeStats;
 
 mod compute;
+mod instance_cull;
 mod post;
 mod scene;
 
