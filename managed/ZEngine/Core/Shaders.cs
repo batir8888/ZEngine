@@ -195,7 +195,7 @@ namespace ZEngine
             int* a = stackalloc int[2] { kernel, buffer.handle };
             Call(3, name, a, 2);
         }
-        // A WGSL kernel's `var name: acceleration_structure` (ray queries).
+        // A kernel's `RaytracingAccelerationStructure name` (ray queries).
         public void SetRayTracingAccelerationStructure(int kernel, string name, Rendering.RayTracingAccelerationStructure accelerationStructure)
         {
             int* a = stackalloc int[2] { kernel, accelerationStructure.handle };

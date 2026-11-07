@@ -1,8 +1,7 @@
 //! Compute shaders (.compute assets): kernels compiled per file version, constants set by name, structured
-//! buffers, acceleration structures (WGSL kernels with ray queries), dispatch and readback. The API scripts use
+//! buffers, acceleration structures (HLSL kernels with ray queries), dispatch and readback. The API scripts use
 //! (ComputeShader / ComputeBuffer).
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -11,7 +10,7 @@ use zengine_core::log_error;
 
 use crate::dxc::Stage;
 use crate::gpu::Gpu;
-use crate::program::{BindKind, Program, StageCode, build_stage, reflect};
+use crate::program::{BindKind, Program, build_stage};
 use crate::renderer::Renderer;
 use crate::shader::{ComputeShaderAsset, expand_includes, resolve_include};
 
@@ -72,40 +71,6 @@ pub fn kernel_source(db: &AssetDatabase, asset: &ComputeShaderAsset) -> Result<S
 
 pub const KERNEL_DEFINES: [&str; 1] = ["ZENGINE=1"];
 
-/// A WGSL kernel: naga's WGSL front end (no DXC, so release builds compile it too). Ray queries need a device
-/// that has them (the project's Ray Tracing setting on a DX12 or Vulkan GPU).
-fn wgsl_stage(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<(StageCode, naga::Module), String> {
-    // The `#line` marks of expanded includes are not WGSL.
-    let source: String = source.split_inclusive('\n').filter(|l| !l.starts_with("#line ")).collect();
-    let source = source.as_str();
-    let module = naga::front::wgsl::parse_str(source).map_err(|e| e.emit_to_string_with_path(source, path))?;
-    if !module.entry_points.iter().any(|e| e.name == name && e.stage == naga::ShaderStage::Compute) {
-        return Err(format!("{path}: no @compute function '{name}'"));
-    }
-    let traces = module.types.iter().any(|(_, t)| {
-        matches!(t.inner, naga::TypeInner::AccelerationStructure { .. } | naga::TypeInner::RayQuery { .. })
-    });
-    if traces && !gpu.ray_tracing() {
-        return Err(format!(
-            "{path}: ray queries need the Ray Tracing project setting (Project Settings > Ray Tracing, then a restart) \
-             and a DX12 or Vulkan GPU with ray tracing"
-        ));
-    }
-    naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
-        .validate(&module)
-        .map_err(|e| e.emit_to_string_with_path(source, path))?;
-    let bindings = reflect(&module, wgpu::ShaderStages::COMPUTE);
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let wgpu_module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(name),
-        source: wgpu::ShaderSource::Naga(Cow::Owned(module.clone())),
-    });
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        return Err(format!("{path}: {e}"));
-    }
-    Ok((StageCode { module: wgpu_module, entry: name.to_owned(), bindings, outputs: 0 }, module))
-}
-
 /// A kernel of an HLSL source with ray queries: passthrough to the device ([`crate::passthrough`]).
 fn build_ray_query_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kernel, String> {
     let defines = KERNEL_DEFINES.map(str::to_owned);
@@ -159,23 +124,18 @@ fn build_ray_query_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Re
     })
 }
 
-fn build_kernel(gpu: &Gpu, source: &str, path: &str, name: &str, wgsl: bool) -> Result<Kernel, String> {
-    if !wgsl && crate::passthrough::uses_ray_queries(source) {
+fn build_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kernel, String> {
+    if crate::passthrough::uses_ray_queries(source) {
         return build_ray_query_kernel(gpu, source, path, name);
     }
     let device = &gpu.device;
-    let (stage, module) = if wgsl {
-        wgsl_stage(gpu, source, path, name)?
-    } else {
-        let defines = KERNEL_DEFINES.map(str::to_owned);
-        let stage = build_stage(device, source, name, Stage::Compute, &defines)?;
-        // Reflection again from the naga module for constant names and the thread group size.
-        let words = crate::program::compile_cached(source, name, Stage::Compute, &defines)?;
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-        let module = naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| format!("{path}: {e}"))?;
-        (stage, module)
-    };
+    let defines = KERNEL_DEFINES.map(str::to_owned);
+    let stage = build_stage(device, source, name, Stage::Compute, &defines)?;
+    // Reflection again from the naga module for constant names and the thread group size.
+    let words = crate::program::compile_cached(source, name, Stage::Compute, &defines)?;
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
+    let module = naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| format!("{path}: {e}"))?;
     // Kernels bind constants, buffers and acceleration structures only (bind_compute fills nothing else).
     if let Some(b) = stage.bindings.iter().find(|b| {
         !matches!(b.kind, BindKind::Uniform { .. } | BindKind::Storage { .. } | BindKind::AccelerationStructure)
@@ -245,10 +205,14 @@ impl Renderer {
             for e in &asset.errors {
                 log_error!("{e}");
             }
+            // The editor shows the file's own errors too (a WGSL kernel, no kernel pragma).
+            if let Some(e) = asset.errors.first() {
+                self.shader_errors_mut().insert(asset.path.clone(), e.clone());
+            }
             let source = kernel_source(db, &asset);
             let mut kernels = Vec::new();
             for k in &asset.kernels {
-                let built = source.clone().and_then(|src| build_kernel(self.gpu(), &src, &asset.path, k, asset.wgsl));
+                let built = source.clone().and_then(|src| build_kernel(self.gpu(), &src, &asset.path, k));
                 match built {
                     Ok(kernel) => kernels.push(kernel),
                     Err(e) => {

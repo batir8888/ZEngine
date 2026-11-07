@@ -697,9 +697,8 @@ cs.Dispatch(k, 1024 / 64, 1, 1);
 buffer.GetData(results);
 ```
 
-Ядра можно писать и на WGSL: `#pragma language wgsl` в начале файла, ядро — функция `@compute`, ресурсы — в
-`@group(0)` с любыми номерами `@binding`, значения `cs.SetFloat` попадают в поля `var<uniform>`-структур по имени.
-Такие ядра компилирует naga прямо в игре (без DXC и без предкомпиляции).
+Ядра пишутся только на HLSL. WGSL-ядра (`#pragma language wgsl`) с 2026-11-07 не поддерживаются: такой файл
+даёт ошибку шейдера с просьбой переписать ядро на HLSL.
 
 **Трассировка лучей** (inline, лучевые запросы в вычислительных ядрах): включается в Project Settings → Ray Tracing и
 действует после перезапуска редактора; нужна видеокарта с аппаратной трассировкой на DX12 или Vulkan
@@ -708,24 +707,24 @@ buffer.GetData(results);
 `ZEngine.Rendering`: в режиме Automatic в неё попадают все включённые MeshRenderer, SkinnedMeshRenderer и Terrain на слоях маски (заново при каждом
 `Build()`), в Manual — добавленные `AddInstance(renderer, mask, id)` (положение запоминается при добавлении и
 `UpdateInstanceTransform`). Ядро — на HLSL, как в Unity (`RaytracingAccelerationStructure`, `RayQuery<>`,
-`TraceRayInline`, `Proceed`, `CommittedRayT`, `CommittedInstanceID`...), или на WGSL:
+`TraceRayInline`, `Proceed`, `CommittedRayT`, `CommittedInstanceID`...):
 
-```wgsl
-#pragma language wgsl
+```hlsl
 #pragma kernel Trace
-enable wgpu_ray_query;
+RaytracingAccelerationStructure scene;
+RWStructuredBuffer<float> hits;
 
-@group(0) @binding(0) var scene: acceleration_structure;
-@group(0) @binding(1) var<storage, read_write> hits: array<f32>;
-
-@compute @workgroup_size(64)
-fn Trace(@builtin(global_invocation_id) id: vec3<u32>) {
-    var rq: ray_query;
-    let origin = vec3<f32>(f32(id.x) * 0.1, 1.0, -10.0);
-    rayQueryInitialize(&rq, scene, RayDesc(0u, 0xFFu, 0.0, 100.0, origin, vec3<f32>(0.0, 0.0, 1.0)));
-    rayQueryProceed(&rq);
-    let hit = rayQueryGetCommittedIntersection(&rq);
-    hits[id.x] = select(-1.0, hit.t, hit.kind != RAY_QUERY_INTERSECTION_NONE);
+[numthreads(64, 1, 1)]
+void Trace(uint3 id : SV_DispatchThreadID) {
+    RayDesc ray;
+    ray.Origin = float3(id.x * 0.1, 1.0, -10.0);
+    ray.Direction = float3(0, 0, 1);
+    ray.TMin = 0.0;
+    ray.TMax = 100.0;
+    RayQuery<RAY_FLAG_NONE> q;
+    q.TraceRayInline(scene, RAY_FLAG_NONE, 0xFF, ray);
+    q.Proceed();
+    hits[id.x] = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT ? q.CommittedRayT() : -1.0;
 }
 ```
 

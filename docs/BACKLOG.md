@@ -184,8 +184,8 @@
   строится под неё, а не копирует API wgpu.
 - Ядра с ray query уже идут мимо naga (`rust/crates/zengine-render/src/passthrough.rs`: DXIL на DX12, SPIR-V на
   Vulkan, привязки из SPIR-V и таблицы ресурсов DXIL).
-- naga сейчас: отражение SPIR-V (`program.rs`, `compute.rs`), 6 WGSL-ядер (~830 строк: Hi-Z, отсечение, окклюзия,
-  запекание), трансляция для DX12 и GLSL ES для веба прямо в wasm-плеере.
+- naga сейчас: отражение SPIR-V (`program.rs`, `compute.rs`), трансляция для DX12 и GLSL ES для веба прямо в
+  wasm-плеере. WGSL в движке не осталось (ядра на HLSL, пользовательские WGSL-ядра убраны 2026-11-07).
 
 Решения пользователя (2026-11-06):
 
@@ -249,9 +249,9 @@
    WGSL: ядра отсечения (Hi-Z, отсечение инстансов, окклюзия) с 2026-11-07 на HLSL (`shaders/hi_z.hlsl`,
    `instance_cull.hlsl`, `occlusion_*.hlsl`, список — `renderer::culling_kernels`, сборки их предкомпилируют), и
    запекатель тоже (`shaders/bake.hlsl`; запекание теперь требует DXC — он есть у редактора и `zengine`, без него
-   запекает CPU). На WGSL остались только пользовательские compute-шейдеры (`#pragma language wgsl`,
-   `ComputeShaderAsset::wgsl` в `shader.rs`): своим бэкендам они недоступны; решить — переводить или убрать WGSL из
-   API.
+   запекает CPU). Пользовательские WGSL-ядра (`#pragma language wgsl`) убраны по решению пользователя
+   (2026-11-07): такой `.compute` даёт ошибку «write them in HLSL», фича naga `wgsl-in` выключена. naga остаётся
+   ради wgpu, разбора SPIR-V (привязки, размер группы) и GLSL для веба.
    Ошибка naga, найденная при переносе запекателя: HLSL- и GLSL-бэкенды пишут блок `continuing` цикла в начало
    `while(true)` и заново вычисляют там выражения тела, а фронтенд SPIR-V превращает phi цикла в цепочку присваиваний,
    так что значение одной phi читало другую уже после её записи (после `--simplify-instructions` у DXC новый луч
