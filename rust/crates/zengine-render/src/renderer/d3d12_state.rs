@@ -32,9 +32,7 @@ pub(crate) struct D3d12State {
     device: d3d12::Device,
     pipelines: d3d12::PipelineCache,
     ui: Option<UiProgram>,
-    /// Textures by the address of their asset (the weak pointer tells when it was dropped): views in the asset's
-    /// encoding and linear.
-    textures: FastMap<usize, (Weak<Texture>, View, View)>,
+    textures: Textures,
     meshes: Cache<Mesh, scene::D3d12Mesh>,
     /// The mesh renderers of the scene drawn last and of a few others, kept across frames as on wgpu; scratch: what
     /// a view's frustum keeps of them, by slot.
@@ -59,6 +57,10 @@ pub(crate) struct D3d12State {
     backbuffer: RenderTarget,
     /// The window's swap chain (none without a window).
     swapchain: Option<d3d12::Swapchain>,
+    /// The target of the view drawn into part of another (see [`D3d12State::render_viewport`]).
+    viewport_rt: Option<RenderTarget>,
+    /// The target of the frame drawn at a lower resolution, kept for the next frame.
+    low_res: Option<RenderTarget>,
     /// Reflection probes: their cubemaps and slots.
     reflection: reflection_probes::Probes,
     /// What was reported as not ported, once each.
@@ -74,7 +76,7 @@ impl D3d12State {
             device,
             pipelines: d3d12::PipelineCache::default(),
             ui: None,
-            textures: FastMap::default(),
+            textures: Textures::default(),
             meshes: Cache::default(),
             draws: Default::default(),
             other_draws: Vec::new(),
@@ -91,6 +93,8 @@ impl D3d12State {
             ui_vertices: Vec::new(),
             backbuffer,
             swapchain: None,
+            viewport_rt: None,
+            low_res: None,
             reflection: Default::default(),
             warned: Mutex::new(FastSet::default()),
         })
@@ -134,7 +138,7 @@ impl D3d12State {
     }
 
     pub fn has_gpu_texture(&self, texture: &Arc<Texture>) -> bool {
-        self.textures.contains_key(&(Arc::as_ptr(texture) as usize))
+        self.textures.views.contains_key(&(Arc::as_ptr(texture) as usize))
     }
 
     pub fn stats(&self) -> &RendererStats {
@@ -263,19 +267,35 @@ impl D3d12State {
         self.draw_ui_in(list, &quad, target, format, (cw, ch), false)
     }
 
+    /// Draws the scene as `vp` sees it into render texture `tex` (a texture with `render_target` set; other textures
+    /// are ignored). Materials that sample `tex` read black meanwhile.
     pub fn render_to_texture(
         &mut self,
-        _db: &mut AssetDatabase,
-        _scene: &mut Scene,
-        _vp: &ViewParams<'_>,
-        _tex: &Arc<Texture>,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        tex: &Arc<Texture>,
     ) {
-        self.unported("render textures");
+        if !tex.render_target || self.render_texture_target(tex).is_none() {
+            return;
+        }
+        let key = Arc::as_ptr(tex) as usize;
+        let Some(mut rt) = self.textures.targets.get_mut(&key).and_then(|t| t.1.take()) else { return };
+        self.textures.drawing_into = key;
+        self.render_scene(db, scene, vp, &mut rt);
+        self.textures.drawing_into = 0;
+        if let Some(t) = self.textures.targets.get_mut(&key) {
+            t.1 = Some(rt);
+        }
     }
 
-    pub fn render_texture_target(&mut self, _tex: &Arc<Texture>) -> Option<&mut RenderTarget> {
-        self.unported("render textures");
-        None
+    /// The target of render texture `tex` (created on first use), e.g. to draw UI into it or read it back.
+    pub fn render_texture_target(&mut self, tex: &Arc<Texture>) -> Option<&mut RenderTarget> {
+        if let Err(e) = render_texture(&self.device, &mut self.textures, tex) {
+            self.failed("render texture", &e);
+            return None;
+        }
+        self.textures.targets.get_mut(&(Arc::as_ptr(tex) as usize)).and_then(|t| t.1.as_mut())
     }
 
     pub fn texture_view(&mut self, tex: &Arc<Texture>) -> Option<View> {
@@ -347,10 +367,55 @@ impl D3d12State {
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
     ) {
+        if let Some([x, y, w, h]) = vp.viewport {
+            let (x, y) = (x.min(rt.width), y.min(rt.height));
+            let rect = [x, y, w.min(rt.width - x), h.min(rt.height - y)];
+            if rect != [0, 0, rt.width, rt.height] {
+                if let Err(e) = self.render_viewport(db, scene, vp, rt, rect) {
+                    self.failed("a viewport", &e);
+                }
+                return;
+            }
+        }
         let _p = zengine_platform::profile!("Render.Scene");
         if let Err(e) = self.try_render_scene(db, scene, vp, rt) {
             self.failed("the scene pass", &e);
         }
+    }
+
+    /// The view `vp` into the `rect` (x, y, width, height) of `rt` only, as on wgpu: drawn into a target of the
+    /// rectangle's size (with `keep_color`, what `rt` holds there copied in first) and copied into place.
+    fn render_viewport(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+        rect: [u32; 4],
+    ) -> Result<(), String> {
+        let [x, y, w, h] = rect;
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        let mut sub = match self.viewport_rt.take() {
+            Some(t) if (t.width, t.height) == (w, h) => t,
+            _ => RenderTarget::new_d3d12(&self.device, w, h)?,
+        };
+        let view = |rt: &RenderTarget| rt.unorm_view.as_d3d12().cloned().ok_or("a target of another renderer");
+        let (whole, part) = (view(rt)?, view(&sub)?);
+        if vp.keep_color {
+            let mut list = self.device.command_list()?;
+            list.copy_texture_rect(&whole, [x, y], &part, [0, 0], [w, h]);
+            self.device.submit(list)?;
+        }
+        let inner = ViewParams { viewport: None, keep_depth: false, ..vp.clone() };
+        sub.has_prev = false; // the scratch target is shared: history only through `vp.history`
+        self.render_scene(db, scene, &inner, &mut sub);
+        let mut list = self.device.command_list()?;
+        list.copy_texture_rect(&part, [0, 0], &whole, [x, y], [w, h]);
+        self.device.submit(list)?;
+        self.viewport_rt = Some(sub);
+        Ok(())
     }
 
     pub fn shaders(&mut self) -> &mut ShaderLibrary {
@@ -362,14 +427,34 @@ impl D3d12State {
     }
 
     pub fn take_low_res(&mut self, width: u32, height: u32, scale: f32) -> RenderTarget {
-        let (w, h) = (((width as f32 * scale) as u32).max(1), ((height as f32 * scale) as u32).max(1));
-        self.create_render_target(w, h)
+        let s = scale.clamp(0.25, 1.0);
+        let (w, h) = (((width as f32 * s).round() as u32).max(1), ((height as f32 * s).round() as u32).max(1));
+        match self.low_res.take() {
+            Some(rt) if (rt.width, rt.height) == (w, h) => rt,
+            _ => self.create_render_target(w, h),
+        }
     }
 
-    pub fn put_low_res(&mut self, _rt: RenderTarget) {}
+    pub fn put_low_res(&mut self, rt: RenderTarget) {
+        self.low_res = Some(rt);
+    }
 
-    pub fn upscale(&mut self, _src: &RenderTarget, _dst: &RenderTarget, _fsr: bool, _sharpness: f32) {
-        self.unported("upscaling");
+    /// Upscales `src` into `dst`: FidelityFX Super Resolution 1 when `fsr` (sharpened by `sharpness` stops), else
+    /// bilinear, as on wgpu.
+    pub fn upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) {
+        if let Err(e) = self.try_upscale(src, dst, fsr, sharpness) {
+            self.failed("upscaling", &e);
+        }
+    }
+
+    fn try_upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) -> Result<(), String> {
+        if self.post.is_none() {
+            self.post = Some(post::PostPass::new(&self.device)?);
+        }
+        let post = self.post.as_mut().expect("made");
+        let mut list = self.device.command_list()?;
+        post.upscale(&mut list, &self.device, &mut self.pipelines, src, dst, fsr, sharpness)?;
+        self.device.submit(list).map(drop)
     }
 
     /// The UI pass: the batches merged as on wgpu ([`merge_ui_batches`]), alpha-blended over `rt`.
@@ -559,11 +644,16 @@ fn builtin_program(vs: &str, ps: Option<&str>) -> Result<DxilProgram, String> {
 
 /// A 1x1 white texture for empty texture registers.
 fn white_texture(device: &d3d12::Device) -> Result<View, String> {
-    let white = device.create_texture(&TextureDesc::d2(1, 1, Format::Rgba8Unorm, Usage::SAMPLED))?;
+    solid_texture(device, [255; 4])
+}
+
+/// A 1x1 texture of `rgba`.
+fn solid_texture(device: &d3d12::Device, rgba: [u8; 4]) -> Result<View, String> {
+    let texture = device.create_texture(&TextureDesc::d2(1, 1, Format::Rgba8Unorm, Usage::SAMPLED))?;
     let mut list = device.command_list()?;
-    list.write_texture(&white, 0, 0, &[255; 4])?;
+    list.write_texture(&texture, 0, 0, &rgba)?;
     device.submit(list)?;
-    Ok(View::d3d12(Arc::new(device.create_view(&white, &whole(white.desc()))?)))
+    Ok(View::d3d12(Arc::new(device.create_view(&texture, &whole(texture.desc()))?)))
 }
 
 /// VSUI and PSUI, with the UI sampler and a white texture for empty slots.
@@ -575,21 +665,57 @@ fn ui_program(device: &d3d12::Device) -> Result<UiProgram, String> {
     Ok(UiProgram { program, sampler, white: white_texture(device)? })
 }
 
-/// The views of `tex` on the GPU, in its own encoding and linear (as on wgpu), uploaded on first use with its mip chain
-/// (generated for RGBA8, imported for BC1/BC3). None for a texture without pixels (render textures, empty images).
-fn upload(
-    device: &d3d12::Device,
-    textures: &mut FastMap<usize, (Weak<Texture>, View, View)>,
-    tex: &Arc<Texture>,
-) -> Result<Option<(View, View)>, String> {
+/// Textures on the GPU by the address of their asset (the weak pointers tell when one was dropped).
+#[derive(Default)]
+struct Textures {
+    /// Views in the asset's encoding and linear.
+    views: FastMap<usize, (Weak<Texture>, View, View)>,
+    /// The targets of render textures (out while a camera draws into one).
+    targets: FastMap<usize, (Weak<Texture>, Option<RenderTarget>)>,
+    /// The render texture a camera is drawing into: it samples black meanwhile.
+    drawing_into: usize,
+    black: Option<View>,
+}
+
+/// Makes the target of render texture `tex` on first use (at the texture's size), its views those of the texture.
+fn render_texture(device: &d3d12::Device, textures: &mut Textures, tex: &Arc<Texture>) -> Result<(View, View), String> {
     let key = Arc::as_ptr(tex) as usize;
-    if let Some((weak, view, linear)) = textures.get(&key)
+    if let Some((weak, view, linear)) = textures.views.get(&key)
+        && weak.strong_count() > 0
+        && textures.targets.contains_key(&key)
+    {
+        return Ok((view.clone(), linear.clone()));
+    }
+    textures.targets.retain(|_, (weak, _)| weak.strong_count() > 0);
+    let rt = RenderTarget::new_d3d12(device, tex.width.max(1) as u32, tex.height.max(1) as u32)?;
+    let views = (rt.srgb_view.clone(), rt.unorm_view.clone());
+    textures.views.insert(key, (Arc::downgrade(tex), views.0.clone(), views.1.clone()));
+    textures.targets.insert(key, (Arc::downgrade(tex), Some(rt)));
+    Ok(views)
+}
+
+/// The views of `tex` on the GPU, in its own encoding and linear (as on wgpu), uploaded on first use with its mip chain
+/// (generated for RGBA8, imported for BC1/BC3); a render texture's target (black while a camera draws into it). None
+/// for a texture without pixels.
+fn upload(device: &d3d12::Device, textures: &mut Textures, tex: &Arc<Texture>) -> Result<Option<(View, View)>, String> {
+    let key = Arc::as_ptr(tex) as usize;
+    if tex.render_target {
+        if key == textures.drawing_into {
+            if textures.black.is_none() {
+                textures.black = Some(solid_texture(device, [0, 0, 0, 255])?);
+            }
+            let black = textures.black.clone().expect("made");
+            return Ok(Some((black.clone(), black)));
+        }
+        return render_texture(device, textures, tex).map(Some);
+    }
+    if let Some((weak, view, linear)) = textures.views.get(&key)
         && weak.strong_count() > 0
     {
         return Ok(Some((view.clone(), linear.clone())));
     }
-    textures.retain(|_, (weak, _, _)| weak.strong_count() > 0);
-    if tex.width <= 0 || tex.height <= 0 || tex.render_target {
+    textures.views.retain(|_, (weak, _, _)| weak.strong_count() > 0);
+    if tex.width <= 0 || tex.height <= 0 {
         return Ok(None);
     }
     let generated = resources::generate_mips(tex);
@@ -630,7 +756,7 @@ fn upload(
         }
         None => view.clone(),
     };
-    textures.insert(key, (Arc::downgrade(tex), view.clone(), linear.clone()));
+    textures.views.insert(key, (Arc::downgrade(tex), view.clone(), linear.clone()));
     Ok(Some((view, linear)))
 }
 

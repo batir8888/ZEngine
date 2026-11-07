@@ -1555,6 +1555,16 @@ type Look = dyn Fn(&mut AssetDatabase, &mut Scene, &mut ViewParams<'_>);
 
 /// The scene of [`meshes_frame`] as `look` changes it.
 fn scene_frame(r: &mut Renderer, cascades: i32, look: &Look) -> (Vec<u8>, i32) {
+    let (mut db, mut scene, mut vp) = meshes_scene(cascades);
+    look(&mut db, &mut scene, &mut vp);
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let draws = r.stats().draw_calls;
+    (r.readback_rgba(&rt).unwrap(), draws)
+}
+
+/// The assets, the scene and the view of [`meshes_frame`].
+fn meshes_scene(cascades: i32) -> (AssetDatabase, Scene, ViewParams<'static>) {
     register_builtin_components();
     let mut db = AssetDatabase::new();
     scene_materials(&mut db);
@@ -1589,9 +1599,8 @@ fn scene_frame(r: &mut Renderer, cascades: i32, look: &Look) -> (Vec<u8>, i32) {
     for (_, id) in scene.first_of_each::<Light>() {
         scene.get_as_mut::<Light>(id).unwrap().shadows = cascades > 0;
     }
-    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
     let eye = Vec3::new(0.0, 3.5, -7.0);
-    let mut vp = ViewParams {
+    let vp = ViewParams {
         camera_pos: eye,
         view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
         proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
@@ -1602,10 +1611,7 @@ fn scene_frame(r: &mut Renderer, cascades: i32, look: &Look) -> (Vec<u8>, i32) {
         occlusion_culling: false,
         ..Default::default()
     };
-    look(&mut db, &mut scene, &mut vp);
-    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
-    let draws = r.stats().draw_calls;
-    (r.readback_rgba(&rt).unwrap(), draws)
+    (db, scene, vp)
 }
 
 /// A scene test of backlog G-1 as a mirror: the parent renders `frame` on wgpu, the child in its own process on the
@@ -2539,6 +2545,72 @@ fn skinned_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
 fn the_renderer_draws_skinned_meshes_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_skinned_meshes_on_its_own_d3d12";
     mirror_scene(test, skinned_frames, (5 + 64 * 5 + 4096 * 5, "five objects in each frame"));
+}
+
+/// The scene of [`meshes_frame`] with a screen showing a render texture, through several cameras: one into the
+/// texture (which sees the screen black, as wgpu draws it while drawing into the texture), the main view with the
+/// screen, two viewports over it (one clearing its rect, one starting from the image there with post-processing) and
+/// the view at half resolution scaled up bilinearly and with FSR; the draws of all cameras.
+fn cameras_frames(r: &mut Renderer) -> (Vec<u8>, i32) {
+    let (mut db, mut scene, vp) = meshes_scene(0);
+    let tex = Arc::new(Texture::render_texture("RT", 96, 64, 1, 1));
+    db.register_transient_texture("test:rt", Some(tex.clone()));
+    let screen = Material { shader: "Unlit".into(), albedo_map: "test:rt".into(), ..Default::default() };
+    db.register_transient_material("test:screen", Some(Arc::new(screen)));
+    let board = mesh_object(&mut scene, "Screen", Vec3::new(0.6, 1.9, 2.6), "builtin:Cube", Some("test:screen"));
+    scene.transform_mut(board).local_scale = Vec3::new(3.6, 2.4, 0.1);
+    let (mut image, mut draws) = (Vec::new(), 0);
+    let side = Vec3::new(5.0, 3.0, -3.0);
+    let into_texture = ViewParams {
+        camera_pos: side,
+        view: Mat4::look_at_lh(side, Vec3::new(0.0, 0.8, 0.5), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 96.0 / 64.0, 0.1, 100.0),
+        clear_color: zengine_math::Color::rgba(0.2, 0.5, 0.3, 1.0),
+        ..vp.clone()
+    };
+    r.render_to_texture(&mut db, &mut scene, &into_texture, &tex);
+    draws += r.stats().draw_calls;
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    draws += r.stats().draw_calls;
+    image.extend(r.readback_rgba(&rt).unwrap());
+    let target = r.render_texture_target(&tex).expect("the texture's target");
+    assert_eq!((target.width, target.height), (96, 64));
+
+    let rect = |x: u32, y: u32, w: u32, h: u32| ViewParams {
+        viewport: Some([x, y, w, h]),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, w as f32 / h as f32, 0.1, 100.0),
+        ..into_texture.clone()
+    };
+    let clearing = rect(196, 12, 112, 72);
+    let over = ViewParams {
+        keep_color: true,
+        post: PostSettings { enabled: true, vignette: 0.6, ..Default::default() },
+        ..rect(12, 96, 128, 72)
+    };
+    for v in [&clearing, &over] {
+        r.render_scene(&mut db, &mut scene, v, &mut rt);
+        draws += r.stats().draw_calls;
+    }
+    image.extend(r.readback_rgba(&rt).unwrap());
+
+    let mut low = r.take_low_res(SCENE_W, SCENE_H, 0.5);
+    assert_eq!((low.width, low.height), (SCENE_W / 2, SCENE_H / 2));
+    r.render_scene(&mut db, &mut scene, &vp, &mut low);
+    draws += r.stats().draw_calls;
+    for fsr in [false, true] {
+        r.upscale(&low, &rt, fsr, 0.2);
+        image.extend(r.readback_rgba(&rt).unwrap());
+    }
+    r.put_low_res(low);
+    (image, draws)
+}
+
+/// Cameras of backlog G-1: render textures, viewports and upscaling come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_draws_cameras_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_cameras_on_its_own_d3d12";
+    mirror_scene(test, cameras_frames, (5 * 7, "seven objects for each of five cameras"));
 }
 
 /// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.
