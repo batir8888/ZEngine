@@ -31,6 +31,12 @@ fn own_d3d12() -> bool {
     std::env::var(OWN_BACKEND_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("d3d12"))
 }
 
+/// Whether `ZENGINE_D3D12_DEBUG=1` asks for the D3D12 debug layer.
+#[cfg(windows)]
+fn d3d12_debug() -> bool {
+    std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1")
+}
+
 impl Renderer {
     pub fn new(gpu: Arc<Gpu>) -> Result<Renderer, String> {
         Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::new(gpu)?)) })
@@ -41,7 +47,7 @@ impl Renderer {
     pub fn headless() -> Result<Renderer, String> {
         #[cfg(windows)]
         if own_d3d12() {
-            return Self::headless_d3d12(std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1"));
+            return Self::headless_d3d12(d3d12_debug());
         }
         Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::headless()?)) })
     }
@@ -156,7 +162,10 @@ impl Renderer {
     pub fn for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<Renderer, String> {
         #[cfg(windows)]
         if own_d3d12() {
-            log_warn!("Renderer: the engine's own D3D12 backend has no windows yet, using wgpu (backlog G-1)");
+            match D3d12State::for_window(window, d3d12_debug()) {
+                Ok(d) => return Ok(Renderer { backend: Backend::D3d12(Box::new(d)) }),
+                Err(e) => log_warn!("Renderer: the engine's own D3D12 backend failed ({e}), using wgpu (backlog G-1)"),
+            }
         }
         Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::for_window(order, window)?)) })
     }
