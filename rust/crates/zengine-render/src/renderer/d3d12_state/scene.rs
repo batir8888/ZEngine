@@ -3,9 +3,9 @@
 //! light's cascades and the local lights' shadow slices, over the sky (a gradient, the scene's panorama or the
 //! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
 //! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu; with the ambient light of baked or
-//! real-time light probes ([`super::light_probes`]). What is not here yet logs once and is left out: screen-space
-//! global illumination, lightmaps, reflection probes, skinned meshes, terrains, custom shaders, wireframe and overdraw
-//! views, viewports.
+//! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them. What is not here
+//! yet logs once and is left out: screen-space global illumination, reflection probes, skinned meshes, terrains, custom
+//! shaders, wireframe and overdraw views, viewports.
 //! Sprites, particles, tilemaps and lines are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
@@ -20,6 +20,7 @@ use crate::renderer::environment::{self, AutoSky};
 use crate::renderer::frame::{self, Item};
 use crate::renderer::gi::{self, GiVolume};
 use crate::renderer::light_clusters::{self, LightGrid};
+use crate::renderer::lightmaps::{LightmapGpu, LightmapState, Lightmapped};
 use crate::renderer::occlusion::RECORD;
 use crate::rhi::{BufferRange, BufferUsage, Compare};
 use zengine_gi::SkyImage;
@@ -59,6 +60,9 @@ pub(super) struct ScenePass {
     /// Runs of one mesh drawn instanced, without and with the g-buffer.
     mesh_inst: DxilProgram,
     mesh_inst_g: DxilProgram,
+    /// Lightmapped meshes (the lightmap UVs as a second stream), without and with the g-buffer.
+    mesh_lm: DxilProgram,
+    mesh_lm_g: DxilProgram,
     /// Shadow casters: depth only, and with clip() for cutout materials.
     shadow: DxilProgram,
     shadow_cutout: DxilProgram,
@@ -88,6 +92,8 @@ pub(super) struct ScenePass {
     baked: Option<GiVolume<ProbeViews>>,
     /// The real-time light probes of automatic lighting.
     pub(super) probes: DynamicGi<ProbeViews>,
+    /// The lightmaps of baked lighting.
+    lightmaps: LightmapState<D3d12LightmapMesh>,
     /// The last view-projection of each camera (`ViewParams::history`): motion blur.
     history: FastMap<u64, Mat4>,
     /// Big entity batches culled on the GPU.
@@ -215,6 +221,8 @@ impl ScenePass {
             mesh_g: DxilProgram { outputs: 2, ..builtin_program("VSMesh", Some("PSMeshG"))? },
             mesh_inst: builtin_program("VSMeshInst", Some("PSMesh"))?,
             mesh_inst_g: DxilProgram { outputs: 2, ..builtin_program("VSMeshInst", Some("PSMeshG"))? },
+            mesh_lm: builtin_program("VSMeshLM", Some("PSMesh"))?,
+            mesh_lm_g: DxilProgram { outputs: 2, ..builtin_program("VSMeshLM", Some("PSMeshG"))? },
             shadow: builtin_program("VSMeshInst", None)?,
             shadow_cutout: builtin_program("VSMeshInst", Some("PSShadowCutout"))?,
             sky: builtin_program("VSSky", Some("PSSky"))?,
@@ -233,6 +241,7 @@ impl ScenePass {
             auto_sky: None,
             baked: None,
             probes: DynamicGi::default(),
+            lightmaps: LightmapState::default(),
             history: FastMap::default(),
             cull: InstanceCull::default(),
             spare_instances: Vec::new(),
@@ -262,14 +271,10 @@ impl ScenePass {
 
 impl D3d12State {
     /// Logs once what of this view the backend leaves out.
-    fn report_unported(&self, db: &AssetDatabase, scene: &Scene, vp: &ViewParams<'_>) {
+    fn report_unported(&self, scene: &Scene, vp: &ViewParams<'_>) {
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         let checks = [
             (vp.post.enabled && vp.post.ssrtgi && draw_mode == DrawMode::Shaded, "screen-space global illumination"),
-            (
-                zengine_gi::data::load(db, &scene.settings.lighting_data).is_some_and(|d| !d.lightmaps.is_empty()),
-                "lightmaps",
-            ),
             (!scene.first_of_each::<ReflectionProbe>().is_empty(), "reflection probes"),
             (!scene.first_of_each::<SkinnedMeshRenderer>().is_empty(), "skinned meshes"),
             (!scene.first_of_each::<Terrain>().is_empty(), "terrains"),
@@ -295,7 +300,7 @@ impl D3d12State {
             return Err("a target of another renderer".into());
         };
         let depth_sampled = rt.depth_view.as_d3d12().cloned().ok_or("a target of another renderer")?;
-        self.report_unported(db, scene, vp);
+        self.report_unported(scene, vp);
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
         }
@@ -392,6 +397,11 @@ impl D3d12State {
         }
         if let Some(e) = upload_failed {
             draw_list.invalidate(); // its records without a mesh are made again
+            return Err(e);
+        }
+        let mut lightmap_gpu = D3d12Lightmaps { device, list: &mut list, failed: None };
+        pass.lightmaps.update(&mut lightmap_gpu, db, scene);
+        if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
         frustum.cull(draw_list.bounds(), visible);
@@ -686,7 +696,8 @@ impl D3d12State {
             }
         }
         // Instanced runs, as on wgpu: consecutive opaque items with the same mesh, material, tint and shadow
-        // receiving, none fading between LOD levels. Transparent ones one at a time, back to front.
+        // receiving, none fading between LOD levels or lightmapped. Transparent ones one at a time, back to front.
+        let lightmaps = &pass.lightmaps;
         let same = |a: &Item, b: &Item| {
             let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
             match (&ra.instances, &rb.instances) {
@@ -700,9 +711,25 @@ impl D3d12State {
                 && ra.tint == rb.tint
                 && !lod.fade.contains_key(&ra.go)
                 && !lod.fade.contains_key(&rb.go)
+                && !lightmaps.is_lightmapped(ra.go)
+                && !lightmaps.is_lightmapped(rb.go)
         };
         let runs: Vec<(&[Item], bool)> =
             opaque.chunk_by(same).map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true))).collect();
+        // Objects baked with lightmaps, as on wgpu: shaded, one at a time (each has its own lightmap rectangle), with
+        // their lightmap meshes.
+        let mut lightmap_gpu = D3d12Lightmaps { device, list: &mut list, failed: None };
+        let lightmapped: Vec<Option<Lightmapped<D3d12LightmapMesh>>> = runs
+            .iter()
+            .map(|&(run, _)| {
+                let r = draws[run[0].rec].r;
+                let single = run.len() == 1 && r.instances.is_none() && draw_mode == DrawMode::Shaded;
+                single.then(|| pass.lightmaps.lightmap_of(&mut lightmap_gpu, db, r.go, &r.mesh)).flatten()
+            })
+            .collect();
+        if let Some(e) = lightmap_gpu.failed {
+            return Err(e);
+        }
         let batch_of = |run: &[Item]| {
             let batch = draws[run[0].rec].r.instances.as_ref().map(|c| c.batch);
             culled.iter().find(|c| Some(c.0) == batch).map(|c| &c.1)
@@ -711,7 +738,8 @@ impl D3d12State {
         let plans: Vec<Culling> = match occluding.as_mut() {
             Some(v) => runs
                 .iter()
-                .map(|&(run, transparent)| {
+                .zip(&lightmapped)
+                .map(|(&(run, transparent), lightmap)| {
                     let r = draws[run[0].rec].r;
                     if batch_of(run).is_some() {
                         return Culling::Plain; // drawn from the batch's buffers
@@ -726,7 +754,8 @@ impl D3d12State {
                         return Culling::Chunks(chunks.collect());
                     }
                     let recs = run.iter().map(|it| (draws[it.rec].slot as usize, draws[it.rec].r));
-                    match gather.add_run(recs, r.gpu.indices, transparent) {
+                    let indices = lightmap.as_ref().map_or(r.gpu.indices, |lm| lm.mesh.mesh.indices);
+                    match gather.add_run(recs, indices, transparent) {
                         Some((offset, step, stream)) => Culling::Indirect(offset, step, stream),
                         None => Culling::Plain,
                     }
@@ -768,8 +797,11 @@ impl D3d12State {
             list.set_samplers(&[pass.linear])?;
             list.draw(3, 1);
         }
-        let (single, inst) =
-            if gbuffer.is_some() { (&pass.mesh_g, &pass.mesh_inst_g) } else { (&pass.mesh, &pass.mesh_inst) };
+        let (single, inst, lit) = if gbuffer.is_some() {
+            (&pass.mesh_g, &pass.mesh_inst_g, &pass.mesh_lm_g)
+        } else {
+            (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm)
+        };
         let opaque_start = std::time::Instant::now();
         let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
         // The runs of a part of the pass (see `Part`), with the view's culling.
@@ -786,8 +818,10 @@ impl D3d12State {
                 let chunked = draws[run[0].rec].r.instances.is_some();
                 let (it, instanced) = (&run[0], run.len() > 1 || chunked);
                 let d = &draws[it.rec];
-                let (r, mesh) = (d.r, &d.r.gpu);
-                let tris = (mesh.indices / 3) as i32;
+                let lightmap = lightmapped[k].as_ref();
+                let r = d.r;
+                let tris = (r.gpu.indices / 3) as i32;
+                let mesh: &D3d12Mesh = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
                 let batch = batch_of(run);
                 // The statistics count a run once (opaque ones before the culling decides), as on wgpu.
                 if !late && plan.is_some() {
@@ -813,12 +847,18 @@ impl D3d12State {
                     continue;
                 }
                 let mat_key = Arc::as_ptr(&it.mat) as usize;
-                // Between single and instanced draws of one material only the pipeline changes.
-                let rebind = bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
-                if bound_mat != Some((mat_key, transparent_pass, instanced)) {
-                    bound_mat = Some((mat_key, transparent_pass, instanced));
-                    let (program, vertex) =
-                        if instanced { (inst, VertexKind::MeshInstanced) } else { (single, VertexKind::Mesh) };
+                // Between single and instanced draws of one material only the pipeline changes; a lightmapped draw
+                // binds its lightmap too.
+                let rebind =
+                    lightmap.is_some() || bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
+                let kind = if lightmap.is_some() { 2 } else { instanced as u8 };
+                if bound_mat != Some((mat_key, transparent_pass, kind)) {
+                    bound_mat = Some((mat_key, transparent_pass, kind));
+                    let (program, vertex) = match kind {
+                        2 => (lit, VertexKind::MeshLightmapped),
+                        1 => (inst, VertexKind::MeshInstanced),
+                        _ => (single, VertexKind::Mesh),
+                    };
                     let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
                     key.gbuffer = g_format;
                     key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
@@ -856,17 +896,23 @@ impl D3d12State {
                     if let Some((buffer, range)) = &cells {
                         binds[33] = Bind::Buffer(buffer, *range);
                     }
+                    if let Some(lm) = lightmap {
+                        binds[24] = Bind::Texture(lm.atlas.as_d3d12().ok_or("a texture of another renderer")?);
+                    }
                     list.set_resources(&binds)?;
                 }
                 let (fade, invert) =
                     if instanced { (1.0, false) } else { lod.fade.get(&r.go).copied().unwrap_or((1.0, false)) };
-                let o =
-                    frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, None);
+                let st = lightmap.map(|lm| lm.scale_offset);
+                let o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, st);
                 list.set_constants(1, bytemuck::bytes_of(&o))?;
                 if bound_mesh != Some(mesh.id) {
                     bound_mesh = Some(mesh.id);
                     list.set_vertex_buffer(0, &mesh.vb, 0);
                     list.set_index_buffer(&mesh.ib, 0, true);
+                }
+                if let Some(lm) = lightmap {
+                    list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
                 }
                 if let Some((visible, args)) = batch {
                     // A big batch: all its instances, culled on the GPU (with occlusion culling, a record per part).
@@ -1107,6 +1153,52 @@ fn sky_texture(device: &d3d12::Device, image: &SkyImage) -> Result<Option<View>,
     }
     device.submit(list)?;
     Ok(Some(View::d3d12(Arc::new(device.create_view(&texture, &whole(&desc))?))))
+}
+
+/// A lightmapped renderer's mesh on D3D12: the split vertices and the lightmap UVs (the second stream).
+pub(in crate::renderer) struct D3d12LightmapMesh {
+    mesh: D3d12Mesh,
+    uv2: d3d12::Buffer,
+}
+
+/// [`LightmapGpu`] on D3D12, through the frame's list; the first failure kept for the pass to return.
+struct D3d12Lightmaps<'a> {
+    device: &'a d3d12::Device,
+    list: &'a mut d3d12::CommandList,
+    failed: Option<String>,
+}
+
+impl D3d12Lightmaps<'_> {
+    fn try_atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Result<View, String> {
+        let desc = TextureDesc::d2(width, height, Format::Rgba16Float, Usage::SAMPLED);
+        let texture = self.device.create_texture(&desc)?;
+        self.list.write_texture(&texture, 0, 0, texels)?;
+        Ok(View::d3d12(Arc::new(self.device.create_view(&texture, &whole(&desc))?)))
+    }
+
+    fn try_mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Result<D3d12LightmapMesh, String> {
+        let index_bytes: &[u8] = bytemuck::cast_slice(indices);
+        let vb = self.device.create_buffer(vertices.len() as u64, BufferUsage::VERTEX)?;
+        let ib = self.device.create_buffer(index_bytes.len() as u64, BufferUsage::INDEX)?;
+        let uv = self.device.create_buffer(uv2.len() as u64, BufferUsage::VERTEX)?;
+        self.list.write_buffer(&vb, 0, vertices)?;
+        self.list.write_buffer(&ib, 0, index_bytes)?;
+        self.list.write_buffer(&uv, 0, uv2)?;
+        let mesh = D3d12Mesh { id: resources::next_id(), vb, ib, indices: indices.len() as u32 };
+        Ok(D3d12LightmapMesh { mesh, uv2: uv })
+    }
+}
+
+impl LightmapGpu for D3d12Lightmaps<'_> {
+    type Mesh = D3d12LightmapMesh;
+
+    fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View> {
+        self.try_atlas(width, height, texels).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
+    }
+
+    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<D3d12LightmapMesh> {
+        self.try_mesh(vertices, indices, uv2).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
+    }
 }
 
 /// `mesh` on the GPU, written by `list`; None without vertices or indices.

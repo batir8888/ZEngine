@@ -2534,3 +2534,102 @@ fn scripts_compute_on_the_own_d3d12() {
     let messages = renderer.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
+
+/// Lightmaps of backlog G-1: a floor, two cubes and a sphere baked with lightmaps by a Baked lamp (the cubes of one
+/// mesh and material, which lightmaps keep from being instanced), and a cube that moves, lit by the scene's ambient
+/// light; seen plain, with the g-buffer of reflections (off a polished floor) and with occlusion culling. The pictures,
+/// and the draw calls and objects of each.
+fn lightmaps_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    use zengine_gi::{BakeJob, BakeScene, BakeSettings, lightmap_targets};
+    use zengine_scene::static_flags;
+    register_builtin_components();
+    r.set_occlusion_min_triangles(0);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    scene_materials(&mut db);
+    // A polished floor: reflections need its g-buffer.
+    let polished = Material { metallic: 0.8, roughness: 0.08, ..Default::default() };
+    db.register_transient_material("test:polished", Some(Arc::new(polished)));
+    let mut scene = Scene::new();
+    scene.settings.ambient = zengine_math::Color::rgb(0.15, 0.15, 0.2);
+    let floor = mesh_object(&mut scene, "Floor", Vec3::ZERO, "builtin:Plane", Some("test:polished"));
+    scene.transform_mut(floor).local_scale = Vec3::new(1.2, 1.0, 1.2);
+    let left = mesh_object(&mut scene, "Left", Vec3::new(-2.0, 0.5, 1.0), "builtin:Cube", None);
+    let right = mesh_object(&mut scene, "Right", Vec3::new(2.0, 0.5, 1.5), "builtin:Cube", None);
+    scene.transform_mut(right).local_rotation = Quat::euler(Vec3::new(0.0, 30.0, 0.0));
+    let ball = mesh_object(&mut scene, "Ball", Vec3::new(0.5, 0.8, -2.0), "builtin:Sphere", Some("builtin:Red"));
+    scene.transform_mut(ball).local_scale = Vec3::new(1.6, 1.6, 1.6);
+    for go in [floor, left, right, ball] {
+        scene.get_mut(go).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+    }
+    let lamp = scene.create("Lamp", None);
+    scene.transform_mut(lamp).local_position = Vec3::new(0.0, 2.5, 0.0);
+    let id = scene.add_component(lamp, "Light").unwrap();
+    {
+        let l = scene.get_as_mut::<Light>(id).unwrap();
+        l.light_type = 1;
+        l.range = 9.0;
+        l.intensity = 4.0;
+        l.lightmapping = 2;
+    }
+    let targets = lightmap_targets(&mut db, &scene);
+    assert_eq!(targets.len(), 4, "lightmapped objects");
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(&mut db, &scene),
+        &[],
+        &targets,
+        BakeSettings { lightmap_samples: 32, passes: 1, texels_per_unit: 6.0, ..Default::default() },
+    );
+    job.wait();
+    let data = job.take_result().unwrap();
+    assert!(!data.lightmaps.is_empty(), "baked lightmaps");
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    db.refresh();
+    scene.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+    // Not static: lit by the scene's light, between the two baked cubes in the draw order.
+    let moving = mesh_object(&mut scene, "Moving", Vec3::new(0.0, 0.5, 2.5), "builtin:Cube", None);
+    scene.transform_mut(moving).local_rotation = Quat::euler(Vec3::new(0.0, 15.0, 0.0));
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(-1.0, 5.0, -6.0);
+    let base = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.0, 0.5), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        clear_color: zengine_math::Color::BLACK,
+        use_skybox: false,
+        shadows: false,
+        post: PostSettings { enabled: false, ..Default::default() },
+        ..Default::default()
+    };
+    let views = [
+        base.clone(),
+        // Half resolution: reflections dithered the same in every frame.
+        ViewParams {
+            post: PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+            ..base.clone()
+        },
+        ViewParams { occlusion_culling: true, history: 1, ..base.clone() },
+        ViewParams { occlusion_culling: true, history: 1, ..base },
+    ];
+    let (mut images, mut counts) = (Vec::new(), Vec::new());
+    for vp in &views {
+        r.render_scene(&mut db, &mut scene, vp, &mut rt);
+        images.extend(r.readback_rgba(&rt).unwrap());
+        let s = r.stats();
+        counts.push(format!("{} {}", s.draw_calls, s.objects));
+    }
+    (images, counts.join("; "))
+}
+
+/// Lightmaps of backlog G-1 on the own D3D12 backend: objects baked with them take their light as on wgpu.
+#[test]
+fn the_renderer_lights_with_lightmaps_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_lights_with_lightmaps_on_its_own_d3d12";
+    // Five objects, each its own call: the baked ones are never instanced, the moving cube is alone.
+    let want = ["5 5"; 4].join("; ");
+    mirror_scene(test, lightmaps_frames, (want, "draws and objects of each view"));
+}
