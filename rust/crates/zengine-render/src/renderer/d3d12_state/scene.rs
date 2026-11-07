@@ -227,7 +227,6 @@ impl D3d12State {
             (!scene.first_of_each::<ReflectionProbe>().is_empty(), "reflection probes"),
             (!scene.first_of_each::<SkinnedMeshRenderer>().is_empty(), "skinned meshes"),
             (!scene.first_of_each::<Terrain>().is_empty(), "terrains"),
-            (!scene.instances().is_empty(), "entities"),
             (matches!(draw_mode, DrawMode::Wireframe | DrawMode::Overdraw), "wireframe and overdraw views"),
             (vp.viewport.is_some(), "viewports"),
         ];
@@ -312,6 +311,8 @@ impl D3d12State {
             }
         };
         draw_list.update(db, scene, &mut gpu_mesh);
+        // Entities: a plain record per instance for now (no chunks culled together yet), drawn in instanced runs.
+        draw_list.update_tail(db, scene, &mut gpu_mesh, None);
         if let Some(e) = upload_failed {
             draw_list.invalidate(); // its records without a mesh are made again
             return Err(e);
@@ -321,7 +322,9 @@ impl D3d12State {
         let (mut draws, mut opaque, mut transparent) = (Vec::new(), Vec::new(), Vec::new());
         let mut scene_bounds = Aabb::default();
         let mut custom = false;
-        for &slot in draw_list.order() {
+        // The renderers, then the entities (none in views of static objects, such as probe bakes).
+        let tail = if vp.static_flags == 0 { draw_list.tail_slots() } else { 0..0 };
+        for slot in draw_list.order().iter().copied().chain(tail.map(|s| s as u32)) {
             let r = &draw_list[slot as usize];
             if r.kind != DrawKind::Mesh
                 || ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
