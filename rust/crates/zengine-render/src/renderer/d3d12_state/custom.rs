@@ -1,0 +1,231 @@
+//! Materials with their own shaders on the engine's own D3D12 backend: programs by shader file version, pass and
+//! keywords, and what a view's draws of a material share. Which variant a pass takes and its states are decided as on
+//! wgpu ([`crate::renderer::custom_material`]).
+
+use super::scene::{D3d12Draws, TextureSamplers};
+use super::*;
+use crate::custom;
+use crate::dxil_reflect;
+use crate::program::compile_dxil_cached;
+use crate::renderer::custom_material::{self, VariantOptions};
+use crate::renderer::draw_list::Rec;
+
+/// A compiled variant of a shader asset's pass.
+pub(super) struct CustomProgram {
+    pub program: DxilProgram,
+    /// Locations of POSITION, NORMAL, TEXCOORD0 in the vertex input (255: unused).
+    inputs: [u8; 3],
+    /// Locations of the instance rows in an instanced variant.
+    instance: Option<[u8; 7]>,
+    /// Location of the lightmap UVs in a lightmap variant.
+    lightmap: Option<u8>,
+}
+
+/// Compiles the entries of pass `pass` of `s` with `keywords` defined, as `custom::build` does for wgpu.
+fn build(db: &AssetDatabase, s: &ShaderAsset, pass: usize, keywords: &[String]) -> Result<CustomProgram, String> {
+    let (source, defines) = custom::vertex_input(db, s, pass, keywords)?;
+    let p = &s.passes[pass];
+    let (vs, listing) = compile_dxil_cached(&source, &p.vertex_entry, Stage::Vertex, &defines)?;
+    let semantics = dxil_reflect::input_semantics(&listing)?;
+    let (inputs, instance, lightmap) = custom::reflected_inputs(s, keywords, &semantics)?;
+    let (fs_source, fs_entry, fs_defines) =
+        custom::fragment_input(db, s, pass, keywords)?.ok_or_else(|| custom::NO_GBUFFER_VARIANT.to_owned())?;
+    let (ps, listing) = compile_dxil_cached(&fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
+    let outputs = dxil_reflect::output_targets(&listing)?;
+    let program = DxilProgram { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs };
+    Ok(CustomProgram { program, inputs, instance, lightmap })
+}
+
+/// A pass of a material as a view draws it: the program, its pipeline's key and the stencil reference.
+pub(super) struct PassDraw {
+    pub program: Arc<CustomProgram>,
+    pub key: PipelineKey,
+    pub stencil: u32,
+}
+
+/// Register, view and sampler of each texture property.
+pub(super) type CustomTextures = Vec<(u32, View, d3d12::Sampler)>;
+
+/// What the draws of a material with its own shader share in a view.
+pub(super) struct CustomMaterial {
+    pub passes: Vec<PassDraw>,
+    /// Property constants without a renderer block.
+    pub props: Vec<f32>,
+    pub textures: CustomTextures,
+}
+
+/// One run of draws with a material's own shader: what it draws with, and the constants and textures of a renderer
+/// block (None: the material's).
+pub(super) struct CustomRun {
+    pub shader: Arc<ShaderAsset>,
+    pub material: Arc<CustomMaterial>,
+    pub object: ObjectCb,
+    pub props: Option<Vec<f32>>,
+    pub textures: Option<CustomTextures>,
+}
+
+/// A material's state for one renderer keyword list (None: the shader cannot be used).
+type Variant = (Vec<String>, Option<Arc<CustomMaterial>>);
+
+/// The programs, default textures and this view's materials.
+#[derive(Default)]
+pub(super) struct Customs {
+    programs: HashMap<String, Option<Arc<CustomProgram>>>,
+    /// By material, shader, instanced.
+    view: FastMap<(usize, usize, bool), Vec<Variant>>,
+    black: Option<View>,
+    gray: Option<View>,
+    bump: Option<View>,
+    white: Option<View>,
+}
+
+impl Customs {
+    pub fn begin_view(&mut self) {
+        self.view.clear();
+    }
+
+    /// What a texture register no property fills reads, as on wgpu.
+    pub fn black(&mut self, device: &d3d12::Device) -> Result<View, String> {
+        made(&mut self.black, device, [0, 0, 0, 255])
+    }
+}
+
+fn made(slot: &mut Option<View>, device: &d3d12::Device, rgba: [u8; 4]) -> Result<View, String> {
+    if slot.is_none() {
+        *slot = Some(solid_texture(device, rgba)?);
+    }
+    Ok(slot.clone().expect("made"))
+}
+
+/// What building a view's custom materials works with.
+pub(super) struct Context<'a> {
+    pub device: &'a d3d12::Device,
+    pub db: &'a mut AssetDatabase,
+    pub shaders: &'a mut ShaderLibrary,
+    pub errors: &'a mut HashMap<String, String>,
+    pub textures: &'a mut Textures,
+    pub customs: &'a mut Customs,
+    pub samplers: &'a mut TextureSamplers,
+    pub linear: d3d12::Sampler,
+    /// The main pass's colour format, g-buffer format and whether it has the GI targets.
+    pub color: wgpu::TextureFormat,
+    pub gbuffer: Option<wgpu::TextureFormat>,
+    pub gi: bool,
+}
+
+impl Context<'_> {
+    /// What draw `r` (with others when `instanced`) of material `mat` with shader `s` needs. None when the shader
+    /// cannot be used: the built-in path draws it.
+    pub fn run(
+        &mut self,
+        s: &Arc<ShaderAsset>,
+        mat: &Arc<Material>,
+        r: &Rec<D3d12Draws>,
+        instanced: bool,
+    ) -> Result<Option<CustomRun>, String> {
+        let Some(material) = self.frame_material(s, mat, &r.keywords, instanced)? else { return Ok(None) };
+        let object = match instanced {
+            true => custom_material::run_object_constants(r),
+            false => custom_material::object_constants(r, None),
+        };
+        let (mut props, mut textures) = (None, None);
+        if let Some(block) = r.block.as_ref().filter(|_| !instanced) {
+            let (values, names) = custom::property_values(s, mat, Some(block));
+            textures = Some(self.property_textures(&names)?);
+            props = Some(values);
+        }
+        Ok(Some(CustomRun { shader: s.clone(), material, object, props, textures }))
+    }
+
+    /// [`Self::material`], once per material, shader and renderer keywords per view.
+    fn frame_material(
+        &mut self,
+        s: &Arc<ShaderAsset>,
+        mat: &Arc<Material>,
+        keywords: &[String],
+        instanced: bool,
+    ) -> Result<Option<Arc<CustomMaterial>>, String> {
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, instanced);
+        if let Some(found) = self.customs.view.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)) {
+            return Ok(found.1.clone());
+        }
+        let material = self.material(s, mat, keywords, instanced)?;
+        self.customs.view.entry(key).or_default().push((keywords.to_vec(), material.clone()));
+        Ok(material)
+    }
+
+    fn material(
+        &mut self,
+        s: &ShaderAsset,
+        mat: &Material,
+        keywords: &[String],
+        instanced: bool,
+    ) -> Result<Option<Arc<CustomMaterial>>, String> {
+        let indices = custom_material::pass_indices(s, true);
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        let options = VariantOptions {
+            main: true,
+            instanced,
+            lightmapped: false,
+            gbuffer: self.gbuffer.is_some(),
+            gi: self.gi,
+            virtual_textures: false,
+        };
+        let mut passes = Vec::with_capacity(indices.len());
+        for i in indices {
+            let picked = custom_material::pick_variant(s, mat, keywords, i, &options, |active| {
+                let stamp = self.shaders.stamp(self.db, &mat.shader);
+                let key = custom::variant_key(&mat.shader, stamp, i, active);
+                let (programs, errors, db) = (&mut self.customs.programs, &mut *self.errors, &*self.db);
+                custom_material::cached_program(programs, errors, key, s, active, || build(db, s, i, active))
+            });
+            let Some(cp) = picked else { return Ok(None) };
+            let vertex = custom_material::vertex_kind(cp.inputs, cp.instance.filter(|_| instanced), cp.lightmap);
+            let mut key = PipelineKey::with_id(cp.program.id, vertex, Some(self.color), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = (self.gbuffer, self.gi);
+            let stencil = custom_material::set_pass_states(&mut key, s, mat, i, true);
+            passes.push(PassDraw { program: cp, key, stencil });
+        }
+        let (props, names) = custom::property_values(s, mat, None);
+        let textures = self.property_textures(&names)?;
+        Ok(Some(Arc::new(CustomMaterial { passes, props, textures })))
+    }
+
+    /// Views and samplers of a shader's texture properties (t4.. / s4..), from `custom::property_values`. Virtual
+    /// texture properties are ordinary textures here.
+    fn property_textures(&mut self, names: &[String]) -> Result<CustomTextures, String> {
+        let mut out = Vec::with_capacity(names.len());
+        for (i, name) in names.iter().enumerate() {
+            let device = self.device;
+            let (view, sampler) = match name.strip_prefix("default:") {
+                Some(d) => {
+                    let c = &mut *self.customs;
+                    let view = match d {
+                        "black" => made(&mut c.black, device, [0, 0, 0, 255])?,
+                        "gray" | "grey" => made(&mut c.gray, device, [128, 128, 128, 255])?,
+                        "bump" => made(&mut c.bump, device, [128, 128, 255, 255])?,
+                        _ => made(&mut c.white, device, [255; 4])?,
+                    };
+                    (view, self.linear)
+                }
+                None => {
+                    let texture = self.db.load_texture(name);
+                    let uploaded = match &texture {
+                        Some(t) => upload(device, self.textures, t)?,
+                        None => None,
+                    };
+                    match (uploaded, texture) {
+                        (Some((srgb, linear)), Some(t)) => {
+                            (if t.srgb { srgb } else { linear }, self.samplers.get(device, &t)?)
+                        }
+                        _ => (made(&mut self.customs.white, device, [255; 4])?, self.linear),
+                    }
+                }
+            };
+            out.push((4 + i as u32, view, sampler));
+        }
+        Ok(out)
+    }
+}

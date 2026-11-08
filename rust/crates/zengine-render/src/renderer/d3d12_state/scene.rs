@@ -9,15 +9,17 @@
 //! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; sprites and tilemaps after the
 //! meshes (lit by the view's 2D lights), then the billboards of particle systems and the visual effects; gizmos and
 //! debug lines last, as on wgpu: those with depth testing, then those over everything. The debug views as on wgpu:
-//! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). What is not here
-//! yet logs once and is left out: custom shaders.
+//! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). Materials with
+//! their own shaders draw their forward passes in the place of the built-in draw ([`super::custom`]).
 
+use super::custom;
 use super::instance_cull::{self, InstanceCull};
 use super::light_probes::{D3d12Probes, ProbeViews};
 use super::occlusion::ViewCulling;
 use super::*;
 use crate::cb::{InstanceData, ObjectCb};
 use crate::d3d12::Bind;
+use crate::renderer::custom_material;
 use crate::renderer::draw_list::{self, DrawGpu, Rec};
 use crate::renderer::dynamic_gi::DynamicGi;
 use crate::renderer::environment::{self, AutoSky};
@@ -104,10 +106,9 @@ pub(super) struct ScenePass {
     compare: d3d12::Sampler,
     /// s3 (reflection probes) and the unused s2 and s4: linear, clamped.
     clamped: d3d12::Sampler,
-    /// s5: shadow maps read as values.
+    /// s2: shadow maps read as values.
     point: d3d12::Sampler,
-    /// Samplers of textures by their import settings: filter, wrap, anisotropy.
-    by_texture: FastMap<(i32, i32, i32), d3d12::Sampler>,
+    by_texture: TextureSamplers,
     white: View,
     grid: LightGrid,
     /// The light grid's cells (t33), grown as needed.
@@ -155,8 +156,70 @@ enum Part {
     Late,
 }
 
+/// Samplers of a draw with a material's own shader: s0..s15.
+const CUSTOM_SAMPLERS: usize = 16;
 /// Registers of a mesh draw: t0..t33.
 const MESH_SRVS: usize = 34;
+
+/// Samplers of textures by their import settings: filter, wrap, anisotropy.
+#[derive(Default)]
+pub(super) struct TextureSamplers(FastMap<(i32, i32, i32), d3d12::Sampler>);
+
+impl TextureSamplers {
+    /// The sampler for a texture's import settings, as on wgpu (`Samplers::for_texture`).
+    pub(super) fn get(&mut self, device: &d3d12::Device, tex: &Texture) -> Result<d3d12::Sampler, String> {
+        let key = (tex.filter_mode.clamp(0, 2), tex.wrap_mode.clamp(0, 2), tex.aniso_level.clamp(1, 16));
+        if let Some(s) = self.0.get(&key) {
+            return Ok(*s);
+        }
+        let (filter, wrap, aniso) = key;
+        let address = match wrap {
+            1 => Address::Clamp,
+            2 => Address::Mirror,
+            _ => Address::Repeat,
+        };
+        let mut desc = SamplerDesc::new(if filter > 0 { Filter::Linear } else { Filter::Nearest }, address);
+        desc.mip = if filter == 2 { Filter::Linear } else { Filter::Nearest };
+        desc.anisotropy = if filter == 2 { aniso as u8 } else { 1 };
+        let s = device.create_sampler(&desc)?;
+        self.0.insert(key, s);
+        Ok(s)
+    }
+}
+
+/// What the mesh draws of a view read besides their material: the sky, reflection probes, light probes, shadow maps
+/// and the light grid's cells.
+struct SceneViews<'a> {
+    sky: Option<&'a d3d12::View>,
+    reflections: Option<&'a d3d12::View>,
+    probes: Option<&'a [d3d12::View; 3]>,
+    cascades: Option<&'a d3d12::View>,
+    local: Option<&'a d3d12::View>,
+    cells: Option<(&'a d3d12::Buffer, BufferRange)>,
+}
+
+impl<'a> SceneViews<'a> {
+    fn bind(&self, binds: &mut [Bind<'a>; MESH_SRVS]) {
+        if let Some(v) = self.sky {
+            binds[3] = Bind::Texture(v);
+        }
+        if let Some(v) = self.reflections {
+            binds[20] = Bind::Texture(v);
+        }
+        if let Some(g) = self.probes {
+            (binds[21], binds[22], binds[23]) = (Bind::Texture(&g[0]), Bind::Texture(&g[1]), Bind::Texture(&g[2]));
+        }
+        if let Some(m) = self.cascades {
+            (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));
+        }
+        if let Some(m) = self.local {
+            (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
+        }
+        if let Some((buffer, range)) = self.cells {
+            binds[33] = Bind::Buffer(buffer, range);
+        }
+    }
+}
 
 /// A run of lit sprite quads: its textures and sampler, vertices, sorting layer and shadow caster id.
 struct LitRun {
@@ -293,7 +356,7 @@ impl ScenePass {
             compare: device.create_sampler(&compare)?,
             clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             point: device.create_sampler(&SamplerDesc::new(Filter::Nearest, Address::Clamp))?,
-            by_texture: FastMap::default(),
+            by_texture: TextureSamplers::default(),
             white: white_texture(device)?,
             grid: LightGrid::default(),
             cells: None,
@@ -309,26 +372,6 @@ impl ScenePass {
             cull: InstanceCull::default(),
             spare_instances: Vec::new(),
         })
-    }
-
-    /// The sampler for a texture's import settings, as on wgpu (`Samplers::for_texture`).
-    fn sampler_for(&mut self, device: &d3d12::Device, tex: &Texture) -> Result<d3d12::Sampler, String> {
-        let key = (tex.filter_mode.clamp(0, 2), tex.wrap_mode.clamp(0, 2), tex.aniso_level.clamp(1, 16));
-        if let Some(s) = self.by_texture.get(&key) {
-            return Ok(*s);
-        }
-        let (filter, wrap, aniso) = key;
-        let address = match wrap {
-            1 => Address::Clamp,
-            2 => Address::Mirror,
-            _ => Address::Repeat,
-        };
-        let mut desc = SamplerDesc::new(if filter > 0 { Filter::Linear } else { Filter::Nearest }, address);
-        desc.mip = if filter == 2 { Filter::Linear } else { Filter::Nearest };
-        desc.anisotropy = if filter == 2 { aniso as u8 } else { 1 };
-        let s = device.create_sampler(&desc)?;
-        self.by_texture.insert(key, s);
-        Ok(s)
     }
 }
 
@@ -381,6 +424,9 @@ impl D3d12State {
             lines,
             sprites,
             effects,
+            shaders,
+            shader_errors,
+            custom: customs_state,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
@@ -483,7 +529,8 @@ impl D3d12State {
         let hidden = vp.hidden.filter(|h| !h.is_empty());
         let (mut draws, mut opaque, mut transparent) = (Vec::new(), Vec::new(), Vec::new());
         let mut scene_bounds = Aabb::default();
-        let mut custom = false;
+        // The shader asset of each material with its own shader, looked up once per view.
+        let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
         // The renderers, then the entities (none in views of static objects, such as probe bakes).
         let tail = if vp.static_flags == 0 { draw_list.tail_slots() } else { 0..0 };
         for slot in draw_list.order().iter().copied().chain(tail.map(|s| s as u32)) {
@@ -501,10 +548,6 @@ impl D3d12State {
                 scene_bounds.encapsulate(&r.bounds);
             }
             let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
-            if Material::is_custom_shader(&mat.shader) {
-                custom = true;
-                continue;
-            }
             let seen = visible[slot as usize];
             if !seen {
                 stats.culled += r.instances.as_ref().map_or(1, |c| c.count as i32);
@@ -514,8 +557,18 @@ impl D3d12State {
             }
             if seen {
                 let dist = (r.world.translation() - vp.camera_pos).length();
-                let item = Item { rec: draws.len(), mesh: r.gpu.id, mat: mat.clone(), dist, shader: None };
-                if item.mat.blend_mode == 2 { transparent.push(item) } else { opaque.push(item) }
+                let shader = if Material::is_custom_shader(&mat.shader) {
+                    let key = Arc::as_ptr(&mat) as usize;
+                    shader_of.entry(key).or_insert_with(|| shaders.load(db, &mat.shader)).clone()
+                } else {
+                    None
+                };
+                let item = Item { rec: draws.len(), mesh: r.gpu.id, mat: mat.clone(), dist, shader };
+                if item.mat.blend_mode == 2 || item.shader.as_ref().is_some_and(|s| s.transparent()) {
+                    transparent.push(item)
+                } else {
+                    opaque.push(item)
+                }
             }
             draws.push(Draw { r, slot, mat });
         }
@@ -637,7 +690,7 @@ impl D3d12State {
             if let Some((v, _, t)) = tex(&mat.albedo_map)? {
                 views.push((0, v));
                 cb.misc[3] = 1.0;
-                sampler = pass.sampler_for(device, &t)?;
+                sampler = pass.by_texture.get(device, &t)?;
             }
             if let Some((_, v, _)) = tex(&mat.metallic_roughness_map)? {
                 views.push((16, v));
@@ -673,7 +726,7 @@ impl D3d12State {
                 {
                     albedo = Some(v);
                     cb.misc[3] = 1.0;
-                    sampler = pass.sampler_for(device, &t)?;
+                    sampler = pass.by_texture.get(device, &t)?;
                 }
                 cutouts.insert(key, (cb, albedo, sampler));
             }
@@ -884,15 +937,20 @@ impl D3d12State {
             } else {
                 None
             };
+        // The opaque objects from this one on are drawn after the culling, in their order and without it.
+        let unculled_item = match occluding {
+            Some(_) => crate::renderer::occlusion::unculled_from(opaque.iter().map(|i| i.shader.as_deref())),
+            None => usize::MAX,
+        };
         // Big entity batches: their instances culled on the GPU for this view (after the shadow maps, which use the same
         // buffers), a batch once; with occlusion culling, by its kernels.
         let mut culled: SmallVec<[(u32, instance_cull::Culled); 4]> = SmallVec::new();
-        for it in opaque.iter().filter(|_| !overdraw) {
+        for (i, it) in opaque.iter().enumerate().filter(|_| !overdraw) {
             let r = draws[it.rec].r;
             if let Some(c) = r.instances.as_ref().filter(|_| instance_cull::on_gpu(r))
                 && !culled.iter().any(|x| x.0 == c.batch)
             {
-                let buffers = match occluding.as_mut() {
+                let buffers = match occluding.as_mut().filter(|_| i < unculled_item) {
                     Some(v) => v.batch(device, &mut list, &mut pass.cull, r, r.gpu.indices, &view_proj)?,
                     None => pass.cull.cull(&mut list, device, r, r.gpu.indices, &view_proj)?,
                 };
@@ -910,7 +968,8 @@ impl D3d12State {
                 (None, None) => {}
                 _ => return false,
             }
-            ra.gpu.id == rb.gpu.id
+            custom_material::share_run(a, b, ra, rb)
+                && ra.gpu.id == rb.gpu.id
                 && ra.skin.is_none()
                 && rb.skin.is_none()
                 && Arc::ptr_eq(&a.mat, &b.mat)
@@ -923,6 +982,15 @@ impl D3d12State {
         };
         let opaque_runs: Vec<&[Item]> =
             if overdraw { opaque.chunks(1).collect() } else { opaque.chunk_by(same).collect() };
+        // The run that starts at `unculled_item` (shaders that end the culling are never in the middle of one).
+        let unculled = opaque_runs
+            .iter()
+            .scan(0, |start, run| {
+                *start += run.len();
+                Some(*start - run.len())
+            })
+            .position(|start| start == unculled_item)
+            .unwrap_or(usize::MAX);
         let runs: Vec<(&[Item], bool)> = opaque_runs
             .into_iter()
             .map(|run| (run, false))
@@ -935,14 +1003,44 @@ impl D3d12State {
             .iter()
             .map(|&(run, _)| {
                 let r = draws[run[0].rec].r;
-                let single =
-                    run.len() == 1 && r.instances.is_none() && r.skin.is_none() && draw_mode == DrawMode::Shaded;
+                let single = run.len() == 1
+                    && r.instances.is_none()
+                    && r.skin.is_none()
+                    && run[0].shader.is_none()
+                    && draw_mode == DrawMode::Shaded;
                 single.then(|| pass.lightmaps.lightmap_of(&mut lightmap_gpu, db, r.go, &r.mesh)).flatten()
             })
             .collect();
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
+        // Runs with their own shaders, as on wgpu: not the skinned ones, nor in the views of geometry (there the built-in
+        // path draws them, as it does shaders that cannot be used).
+        customs_state.begin_view();
+        let custom_black = customs_state.black(device)?;
+        let mut custom_context = custom::Context {
+            device,
+            db,
+            shaders,
+            errors: shader_errors,
+            textures,
+            customs: customs_state,
+            samplers: &mut pass.by_texture,
+            linear: pass.linear,
+            color: main_format,
+            gbuffer: gbuffer.as_ref().map(|_| GBUFFER_FORMAT),
+            gi: gi_on,
+        };
+        let customs: Vec<Option<custom::CustomRun>> = runs
+            .iter()
+            .map(|&(run, _)| {
+                let (it, r) = (&run[0], draws[run[0].rec].r);
+                match it.shader.as_ref().filter(|_| r.skin.is_none() && !overdraw && draw_mode != DrawMode::Wireframe) {
+                    Some(s) => custom_context.run(s, &it.mat, r, run.len() > 1),
+                    None => Ok(None),
+                }
+            })
+            .collect::<Result<_, String>>()?;
         let batch_of = |run: &[Item]| {
             let batch = draws[run[0].rec].r.instances.as_ref().map(|c| c.batch);
             culled.iter().find(|c| Some(c.0) == batch).map(|c| &c.1)
@@ -952,10 +1050,19 @@ impl D3d12State {
             Some(v) => runs
                 .iter()
                 .zip(&lightmapped)
-                .map(|(&(run, transparent), lightmap)| {
+                .zip(&customs)
+                .enumerate()
+                .map(|(k, ((&(run, transparent), lightmap), custom))| {
                     let r = draws[run[0].rec].r;
                     if batch_of(run).is_some() {
                         return Culling::Plain; // drawn from the batch's buffers
+                    }
+                    // Not culled: what comes after a shader that ends the culling, and shaders whose order or depth
+                    // states matter.
+                    if (!transparent && k >= unculled)
+                        || custom.as_ref().is_some_and(|c| !c.shader.occludable(transparent))
+                    {
+                        return Culling::Plain;
                     }
                     let gather = &mut v.gather;
                     if r.instances.is_some() {
@@ -1018,6 +1125,14 @@ impl D3d12State {
         } else {
             (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm, &pass.skinned)
         };
+        let scene_views = SceneViews {
+            sky: sky.map(|v| &**v),
+            reflections,
+            probes: probes.as_deref(),
+            cascades: cascade_map,
+            local: local_map,
+            cells: cells.as_ref().map(|(buffer, range)| (*buffer, *range)),
+        };
         let opaque_start = std::time::Instant::now();
         let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
         // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
@@ -1031,20 +1146,24 @@ impl D3d12State {
             // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
             let (mut bound_mat, mut bound_mesh) = (None, None);
             for (k, &(run, transparent_pass)) in these.iter().enumerate() {
-                if transparent_pass && part == Part::Early {
+                if (transparent_pass || k >= unculled) && part == Part::Early {
                     break;
                 }
-                // The second part of a split pass: what the culling lets through, then the transparent objects.
-                let late = part == Part::Late && !transparent_pass;
-                let plan = plans.get(k).filter(|_| !overlay);
+                // The second part of a split pass: what the culling lets through, then what it does not touch.
+                let late = part == Part::Late && !transparent_pass && k < unculled;
                 let chunked = draws[run[0].rec].r.instances.is_some();
+                let batch = batch_of(run).filter(|_| !overlay);
+                // Chunks after a shader that ends the culling are drawn as without it.
+                let plan = plans.get(k).filter(|_| !overlay && (!chunked || batch.is_some() || k < unculled));
+                let custom = customs.get(k).and_then(Option::as_ref).filter(|_| !overlay);
                 let (it, instanced) = (&run[0], run.len() > 1 || chunked);
                 let d = &draws[it.rec];
                 let lightmap = if overlay { None } else { lightmapped[k].as_ref() };
                 let r = d.r;
                 let tris = (r.gpu.indices / 3) as i32;
                 let mesh: &D3d12Mesh = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
-                let batch = batch_of(run).filter(|_| !overlay);
+                // A custom shader's passes are draws of their own.
+                let passes = custom.map_or(1, |c| c.material.passes.len() as i32);
                 // The statistics count a run once (opaque ones before the culling decides), as on wgpu.
                 if !late && plan.is_some() {
                     let counts = run.iter().map(|it| draws[it.rec].r.instances.as_ref().map_or(1, |c| c.count as i32));
@@ -1055,9 +1174,9 @@ impl D3d12State {
                     } else {
                         (1, run.len() as i32)
                     };
-                    stats.draw_calls += calls;
+                    stats.draw_calls += calls * passes;
                     stats.objects += objects;
-                    stats.triangles += tris * objects;
+                    stats.triangles += tris * objects * passes;
                 }
                 let drawn = match (plan, batch) {
                     (_, Some(_)) | (None, _) => true,
@@ -1066,6 +1185,63 @@ impl D3d12State {
                     (Some(Culling::Chunks(c)), _) => c.iter().any(|i| i.is_some() == late),
                 };
                 if !drawn {
+                    continue;
+                }
+                if let Some(c) = custom {
+                    let foreign = "a texture of another renderer";
+                    list.set_constants(1, bytemuck::bytes_of(&c.object))?;
+                    let props = c.props.as_deref().unwrap_or(&c.material.props);
+                    list.set_constants(2, bytemuck::cast_slice(props))?;
+                    // Shadow comparisons in s1, reflection probes in s3, shadow maps read as values in s2.
+                    let mut samplers = [pass.linear; CUSTOM_SAMPLERS];
+                    (samplers[1], samplers[2], samplers[3]) = (pass.compare, pass.point, pass.clamped);
+                    let textures = c.textures.as_ref().unwrap_or(&c.material.textures);
+                    let mut binds = [Bind::None; MESH_SRVS];
+                    // What no property fills reads black.
+                    let black = custom_black.as_d3d12().ok_or(foreign)?;
+                    for reg in [0, 2, 16, 17, 19].into_iter().chain(4..16) {
+                        binds[reg] = Bind::Texture(black);
+                    }
+                    for (reg, view, sampler) in textures {
+                        binds[*reg as usize] = Bind::Texture(view.as_d3d12().ok_or(foreign)?);
+                        samplers[*reg as usize] = *sampler;
+                    }
+                    scene_views.bind(&mut binds);
+                    list.set_samplers(&samplers)?;
+                    list.set_resources(&binds)?;
+                    list.set_vertex_buffer(0, &mesh.vb, 0);
+                    list.set_index_buffer(&mesh.ib, 0, true);
+                    let n = run.len() as u32;
+                    let mut indirect = None;
+                    if let Some(Culling::Indirect(offset, step, stream)) = plan {
+                        let view = view.expect("culling on");
+                        indirect = Some((view, if late && *step == Step::Both { offset + RECORD } else { *offset }));
+                        if *stream {
+                            list.set_vertex_buffer(1, view.output(), 0);
+                        }
+                    }
+                    if instanced && !matches!(plan, Some(Culling::Indirect(_, _, true))) {
+                        instances.clear();
+                        instances.extend(run.iter().map(|it| {
+                            let r = draws[it.rec].r;
+                            InstanceData::new(&r.world, Some(&r.normal))
+                        }));
+                        list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                    }
+                    for p in &c.material.passes {
+                        list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
+                        list.set_stencil_reference(p.stencil);
+                        match indirect {
+                            Some((view, offset)) => list.draw_indexed_indirect(view.args(), offset),
+                            None => list.draw_indexed(mesh.indices, n, 0, 0, 0),
+                        }
+                    }
+                    if plan.is_none() {
+                        stats.draw_calls += passes;
+                        stats.objects += n as i32;
+                        stats.triangles += tris * n as i32 * passes;
+                    }
+                    (bound_mat, bound_mesh) = (None, None);
                     continue;
                 }
                 let mat_key = Arc::as_ptr(&it.mat) as usize;
@@ -1114,7 +1290,7 @@ impl D3d12State {
                     let mb = &materials[&mat_key];
                     list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
                     let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
-                    list.set_samplers(&[mb.sampler, compare, clamped, clamped, clamped, point])?;
+                    list.set_samplers(&[mb.sampler, compare, point, clamped])?;
                     let mut binds = [Bind::None; MESH_SRVS];
                     for reg in [0, 16, 17, 19] {
                         binds[reg] = Bind::Texture(white);
@@ -1122,25 +1298,7 @@ impl D3d12State {
                     for (reg, v) in &mb.views {
                         binds[*reg] = Bind::Texture(v.as_d3d12().ok_or("a texture of another renderer")?);
                     }
-                    if let Some(v) = sky {
-                        binds[3] = Bind::Texture(v);
-                    }
-                    if let Some(v) = reflections {
-                        binds[20] = Bind::Texture(v);
-                    }
-                    if let Some(g) = &probes {
-                        (binds[21], binds[22], binds[23]) =
-                            (Bind::Texture(&g[0]), Bind::Texture(&g[1]), Bind::Texture(&g[2]));
-                    }
-                    if let Some(m) = cascade_map {
-                        (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));
-                    }
-                    if let Some(m) = local_map {
-                        (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
-                    }
-                    if let Some((buffer, range)) = &cells {
-                        binds[33] = Bind::Buffer(buffer, *range);
-                    }
+                    scene_views.bind(&mut binds);
                     if let Some(lm) = lightmap {
                         binds[24] = Bind::Texture(lm.atlas.as_d3d12().ok_or("a texture of another renderer")?);
                     }
@@ -1435,9 +1593,6 @@ impl D3d12State {
                 pass.history.clear(); // ids of cameras that are gone
             }
             pass.history.insert(vp.history, view_proj);
-        }
-        if custom {
-            self.unported("custom shaders");
         }
         Ok(())
     }

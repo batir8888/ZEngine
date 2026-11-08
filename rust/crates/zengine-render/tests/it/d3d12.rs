@@ -4161,6 +4161,377 @@ fn effects_frames(r: &mut Renderer) -> (Vec<u8>, String) {
     (image, format!("{} / {}", counts.join(" "), last.join(" ")))
 }
 
+/// Lit by ZEnginePBR, with colour, float, int and four texture properties, a global-free keyword of each kind.
+const CUSTOM_SURFACE: &str = r#"Shader "Test/Surface"
+Properties {
+    _Color ("Tint", Color) = (0.9, 0.7, 0.4, 1)
+    _Boost ("Boost", Range(0, 4)) = 1
+    _Steps ("Steps", Int) = 3
+    _MainTex ("Albedo", 2D) = "white" {}
+    _Detail ("Detail", 2D) = "gray" {}
+    _Dent ("Dent", 2D) = "bump" {}
+    _Mask ("Mask", 2D) = "black" {}
+}
+HLSLPROGRAM
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile _ GLOW_ON
+#pragma shader_feature TINT_ON
+#include "ZEngine.hlsl"
+struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; float2 uv : TEXCOORD2; };
+V2F vert(ZEngineAttributes v) {
+    V2F o;
+    o.wpos = ZEngineObjectToWorld(v.positionOS);
+    o.pos = ZEngineWorldToClip(o.wpos);
+    o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+    o.uv = TRANSFORM_TEX(v.uv, _MainTex);
+    return o;
+}
+float4 frag(V2F i) : SV_Target {
+    float3 albedo = _Color.rgb * _MainTex.Sample(sampler_MainTex, i.uv).rgb;
+    albedo *= _Detail.Sample(sampler_Detail, i.uv).rgb * 2;
+    albedo.b *= _Dent.Sample(sampler_Dent, i.uv).b;
+    albedo += _Mask.Sample(sampler_Mask, i.uv).rgb;
+#ifdef GLOW_ON
+    albedo *= 1.5;
+#endif
+#ifdef TINT_ON
+    albedo.g *= 0.4;
+#endif
+    float3 lit = ZEnginePBR(albedo, 0, 1, 1, 0.3, normalize(i.nrm), i.wpos);
+    return float4(lit * _Boost * (_Steps / 3.0) * 0.25, 1);
+}
+ENDHLSL
+"#;
+
+/// Two passes: the back faces of a bigger copy in one colour, then the object.
+const CUSTOM_OUTLINED: &str = r#"Shader "Test/Outlined" {
+    SubShader {
+        HLSLINCLUDE
+        #include "ZEngine.hlsl"
+        struct V2F { float4 pos : SV_POSITION; };
+        ENDHLSL
+        Pass {
+            Name "Outline"
+            Cull Front
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            V2F vert(ZEngineAttributes v) { V2F o; o.pos = ZEngineObjectToClip(v.positionOS * 1.25); return o; }
+            float4 frag(V2F i) : SV_Target { return float4(1, 0.2, 0.1, 1); }
+            ENDHLSL
+        }
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            V2F vert(ZEngineAttributes v) { V2F o; o.pos = ZEngineObjectToClip(v.positionOS); return o; }
+            float4 frag(V2F i) : SV_Target { return float4(0.1, 0.8, 0.3, 1); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// Tinted by the normal, drawn in instanced runs when it can be.
+const CUSTOM_INSTANCED: &str = r#"Shader "Test/Instanced"
+Properties { _Color ("Tint", Color) = (0.4, 0.5, 0.9, 1) }
+HLSLPROGRAM
+#pragma vertex vert
+#pragma fragment frag
+#pragma multi_compile_instancing
+#include "ZEngine.hlsl"
+struct V2F { float4 pos : SV_POSITION; float3 nrm : TEXCOORD0; float3 wpos : TEXCOORD1; };
+V2F vert(ZEngineAttributes v) {
+    ZENGINE_SETUP_INSTANCE(v);
+    V2F o;
+    o.wpos = ZEngineObjectToWorld(v.positionOS);
+    o.pos = ZEngineWorldToClip(o.wpos);
+    o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+    return o;
+}
+float4 frag(V2F i) : SV_Target {
+    return float4(_Color.rgb * (0.4 + 0.6 * saturate(i.nrm.y)) + frac(i.wpos.x * 0.5) * 0.3, 1);
+}
+ENDHLSL
+"#;
+
+/// A shader of one colour with the states `states` (of the sub-shader and its pass) and the properties `properties`.
+fn custom_flat(name: &str, properties: &str, tags: &str, states: &str, color: &str) -> String {
+    format!(
+        r#"Shader "Test/{name}" {{
+    Properties {{ {properties} }}
+    SubShader {{
+        Tags {{ {tags} }}
+        Pass {{
+            {states}
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(ZEngineAttributes v) : SV_POSITION {{ return ZEngineObjectToClip(v.positionOS); }}
+            float4 frag() : SV_Target {{ return float4({color}); }}
+            ENDHLSL
+        }}
+    }}
+}}
+"#
+    )
+}
+
+/// Everything of the first step of custom shaders: properties and textures, passes, every fixed-function state, the
+/// order of queues, keywords, a renderer's own properties, instanced runs and a shader that does not compile.
+fn custom_shaders_scene() -> (tempfile::TempDir, AssetDatabase, Scene, ViewParams<'static>) {
+    let (mut db, mut scene, mut vp) = meshes_scene(0);
+    let opaque = "\"Queue\" = \"Geometry\"";
+    let glass = "\"Queue\" = \"Transparent\" \"RenderType\" = \"Transparent\"";
+    let shaders: Vec<(String, String)> = vec![
+        ("Surface".into(), CUSTOM_SURFACE.into()),
+        ("Outlined".into(), CUSTOM_OUTLINED.into()),
+        ("Instanced".into(), CUSTOM_INSTANCED.into()),
+        (
+            "Alpha".into(),
+            custom_flat(
+                "Alpha",
+                "",
+                glass,
+                "Blend SrcAlpha OneMinusSrcAlpha
+ZWrite Off",
+                "1, 0.4, 0.1, 0.6",
+            ),
+        ),
+        (
+            "Add".into(),
+            custom_flat(
+                "Add",
+                "",
+                glass,
+                "Blend One One
+ZWrite Off",
+                "0.1, 0.3, 0.6, 1",
+            ),
+        ),
+        (
+            "Pre".into(),
+            custom_flat(
+                "Pre",
+                "",
+                glass,
+                "Blend One OneMinusSrcAlpha
+ZWrite Off",
+                "0.2, 0.5, 0.2, 0.5",
+            ),
+        ),
+        (
+            "Mask".into(),
+            custom_flat(
+                "Mask",
+                "_Ref (\"Ref\", Int) = 5",
+                "\"Queue\" = \"Geometry-1\"",
+                "ColorMask 0
+ZWrite Off
+Stencil {
+Ref [_Ref]
+Comp Always
+Pass Replace
+}",
+                "1, 1, 1, 1",
+            ),
+        ),
+        (
+            "Masked".into(),
+            custom_flat(
+                "Masked",
+                "",
+                "\"Queue\" = \"Geometry+1\"",
+                "Stencil {
+Ref 5
+Comp Equal
+}",
+                "0.9, 0.9, 0.1, 1",
+            ),
+        ),
+        (
+            "Through".into(),
+            custom_flat(
+                "Through",
+                "",
+                "\"Queue\" = \"Geometry+5\"",
+                "ZTest Greater
+ZWrite Off",
+                "0.7, 0.1, 0.7, 1",
+            ),
+        ),
+        (
+            "Over".into(),
+            custom_flat(
+                "Over",
+                "",
+                "\"Queue\" = \"Overlay\"",
+                "ZTest Always
+ZWrite Off",
+                "0.1, 0.9, 0.9, 1",
+            ),
+        ),
+        ("Decal".into(), custom_flat("Decal", "", opaque, "Offset -2, -2", "0.8, 0.3, 0.5, 1")),
+        (
+            "Red".into(),
+            custom_flat(
+                "Red",
+                "",
+                "\"Queue\" = \"Geometry+2\"",
+                "ColorMask R
+ZWrite Off",
+                "1, 1, 1, 1",
+            ),
+        ),
+        ("Front".into(), custom_flat("Front", "", opaque, "Cull Front", "0.3, 0.3, 0.9, 1")),
+        ("Off".into(), custom_flat("Off", "", opaque, "Cull Off", "0.8, 0.5, 0.2, 1")),
+        ("Broken".into(), custom_flat("Broken", "", opaque, "", "no_such_value")),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in &shaders {
+        zengine_core::files::write_text_file(dir.path().join(format!("Assets/{name}.shader")), text).unwrap();
+    }
+    db.set_project_root(dir.path());
+    db.refresh();
+    let material = |db: &mut AssetDatabase, name: &str, shader: &str, f: &dyn Fn(&mut Material)| {
+        let mut m = Material { shader: db.ref_from_path(&format!("Assets/{shader}.shader")), ..Default::default() };
+        f(&mut m);
+        let rel = format!("Assets/{name}.mat");
+        zengine_core::files::write_text_file(
+            dir.path().join(&rel),
+            &serde_json::to_string_pretty(&m.to_json()).unwrap(),
+        )
+        .unwrap();
+        db.refresh();
+        db.ref_from_path(&rel)
+    };
+    // Linear and point-sampled: another view or sampler of it shows.
+    let rgba = (0..16)
+        .flat_map(|i| [if i % 3 == 0 { 250u8 } else { 60 }, 180, if i % 2 == 0 { 40 } else { 220 }, 255])
+        .collect();
+    let blocky = Texture { width: 4, height: 4, srgb: false, filter_mode: 0, rgba, ..Default::default() };
+    db.register_transient_texture("test:blocky", Some(Arc::new(blocky)));
+    let surface = material(&mut db, "Surface", "Surface", &|m| {
+        m.shader_properties = serde_json::json!({
+            "_MainTex": "test:checker", "_Detail": "test:blocky", "_Dent": "test:bumps", "_Boost": 1.4, "_Steps": 4,
+            "_Color": [1.0, 0.8, 0.6, 1.0],
+        });
+    });
+    let bare = material(&mut db, "Bare", "Surface", &|_| {});
+    let tinted = material(&mut db, "Tinted", "Surface", &|m| {
+        m.keywords = vec!["TINT_ON".into(), "GLOW_ON".into()];
+        m.shader_properties = serde_json::json!({ "_Detail": "Assets/NoSuchTexture.png", "_Mask": "test:metal" });
+    });
+    let mat_of: Vec<String> =
+        ["Outlined", "Instanced", "Alpha", "Add", "Pre", "Mask", "Masked", "Through", "Over", "Decal"]
+            .iter()
+            .chain(&["Red", "Front", "Off", "Broken"])
+            .map(|s| material(&mut db, s, s, &|_| {}))
+            .collect();
+    let m = |i: usize| Some(mat_of[i].as_str());
+    let spot = |scene: &mut Scene, name: &str, p: [f32; 3], s: [f32; 3], mesh: &str, mat: Option<&str>| {
+        let go = mesh_object(scene, name, Vec3::new(p[0], p[1], p[2]), mesh, mat);
+        scene.transform_mut(go).local_scale = Vec3::new(s[0], s[1], s[2]);
+        go
+    };
+    let (cube, sphere) = ("builtin:Cube", "builtin:Sphere");
+    let textured = spot(&mut scene, "Surface", [-4.2, 1.2, 2.6], [1.6; 3], cube, Some(&surface));
+    scene.transform_mut(textured).local_rotation = Quat::euler(Vec3::new(10.0, 35.0, 5.0));
+    spot(&mut scene, "Tinted", [-2.0, 1.2, 2.6], [1.4; 3], sphere, Some(&tinted));
+    spot(&mut scene, "Bare", [5.6, 1.2, 1.6], [1.4; 3], sphere, Some(&bare));
+    // A renderer's own properties and keywords.
+    let own = spot(&mut scene, "Own", [-0.3, 1.0, 3.2], [1.2; 3], sphere, Some(&surface));
+    let id = scene.find_component::<MeshRenderer>(own).expect("a renderer");
+    let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.property_block = serde_json::json!({ "_Color": [0.2, 0.9, 0.5, 1.0], "_Mask": "test:holes" });
+    mr.keywords = vec!["GLOW_ON".into()];
+    spot(&mut scene, "Outlined", [1.4, 1.2, 3.0], [1.2; 3], cube, m(0));
+    for i in 0..5 {
+        spot(&mut scene, "Instance", [-5.0 + i as f32 * 2.5, 0.8, 5.5], [0.9, 1.6, 0.9], cube, m(1));
+    }
+    spot(&mut scene, "Alpha", [-2.2, 0.8, -3.4], [1.0; 3], sphere, m(2));
+    // Back to front around the custom draw, of one material and mesh: the built-in state is bound again after it.
+    for z in [-2.6, -4.2] {
+        spot(&mut scene, "Glass", [-2.2, 0.8 + (z + 3.4) * 0.4, z], [0.7, 0.4, 0.05], cube, Some("test:glass"));
+    }
+    spot(&mut scene, "Add", [-0.8, 0.9, -3.4], [1.0; 3], sphere, m(3));
+    spot(&mut scene, "Pre", [0.6, 0.8, -3.4], [1.0; 3], sphere, m(4));
+    // Marks the stencil behind a wall (never culled, or the panel in front of the wall loses its window).
+    spot(&mut scene, "Mask", [3.7, 1.2, 3.4], [1.0, 1.0, 0.1], sphere, m(5));
+    spot(&mut scene, "Wall", [3.7, 1.2, 2.9], [2.6, 2.4, 0.1], cube, None);
+    spot(&mut scene, "Masked", [3.7, 1.2, 2.2], [2.2, 2.0, 0.1], cube, m(6));
+    spot(&mut scene, "Through", [2.3, 0.7, 2.1], [1.8, 1.6, 0.2], cube, m(7));
+    spot(&mut scene, "Over", [-3.3, 0.5, 0.2], [0.5; 3], cube, m(8));
+    spot(&mut scene, "Decal", [-1.0, 0.0, -1.0], [0.2, 1.0, 0.2], "builtin:Plane", m(9));
+    spot(&mut scene, "Red", [1.2, 0.6, -2.0], [0.9; 3], cube, m(10));
+    spot(&mut scene, "Front", [3.0, 0.6, -2.2], [0.9; 3], cube, m(11));
+    spot(&mut scene, "Off", [4.3, 0.2, -2.0], [1.0, 1.0, 1.0], "builtin:Quad", m(12));
+    spot(&mut scene, "Broken", [5.0, 0.6, -0.6], [0.9; 3], cube, m(13));
+    vp.clear_color = Color::rgba(0.15, 0.2, 0.3, 1.0);
+    (dir, db, scene, vp)
+}
+
+/// The scene shaded, with post-processing (another main target) and in the views where custom shaders give way to the
+/// built-in path, and what each counted.
+fn custom_shaders_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let (dir, mut db, mut scene, vp) = custom_shaders_scene();
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let (mut image, mut counts) = (Vec::new(), Vec::new());
+    let mut shot = |r: &mut Renderer,
+                    db: &mut AssetDatabase,
+                    scene: &mut Scene,
+                    vp: &ViewParams<'_>,
+                    image: &mut Vec<u8>,
+                    counts: &mut Vec<String>| {
+        r.render_scene(db, scene, vp, &mut rt);
+        let s = r.stats();
+        counts.push(format!("{}/{}/{}", s.draw_calls, s.objects, s.triangles));
+        image.extend(r.readback_rgba(&rt).unwrap());
+    };
+    shot(r, &mut db, &mut scene, &vp, &mut image, &mut counts);
+    let post = ViewParams { post: PostSettings { enabled: true, ..Default::default() }, ..vp.clone() };
+    shot(r, &mut db, &mut scene, &post, &mut image, &mut counts);
+    for mode in [DrawMode::Overdraw, DrawMode::ShadedWireframe] {
+        let debug = ViewParams { draw_mode: mode, ..vp.clone() };
+        shot(r, &mut db, &mut scene, &debug, &mut image, &mut counts);
+    }
+    let wire = ViewParams { wireframe: true, ..vp.clone() };
+    shot(r, &mut db, &mut scene, &wire, &mut image, &mut counts);
+    // The surface variants with the targets of reflections and of screen-space global illumination.
+    for post in [
+        PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+        PostSettings { enabled: true, ssrtgi: true, ..Default::default() },
+    ] {
+        let targets = ViewParams { post, history: 2, ..vp.clone() };
+        shot(r, &mut db, &mut scene, &targets, &mut image, &mut counts);
+    }
+    // Culled by the previous frame's depth; the shaders that do not write depth end the culling.
+    r.set_occlusion_min_triangles(0);
+    let culled = ViewParams { occlusion_culling: true, history: 3, ..vp.clone() };
+    // Single objects are left out by what the frames before read back.
+    for _ in 0..6 {
+        shot(r, &mut db, &mut scene, &culled, &mut image, &mut counts);
+    }
+    // A shader file changed on disk is drawn anew at the next view.
+    std::thread::sleep(Duration::from_millis(30));
+    let edited = custom_flat("Decal", "", "\"Queue\" = \"Geometry\"", "Offset -2, -2", "0.1, 0.9, 0.2, 1");
+    zengine_core::files::write_text_file(dir.path().join("Assets/Decal.shader"), &edited).unwrap();
+    shot(r, &mut db, &mut scene, &vp, &mut image, &mut counts);
+    assert_eq!(r.shader_error("Assets/Surface.shader"), "");
+    assert_ne!(r.shader_error("Assets/Broken.shader"), "", "the error of the shader that does not compile");
+    drop(dir);
+    (image, counts.join(" "))
+}
+
+/// Custom shaders of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_draws_custom_shaders_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_custom_shaders_on_its_own_d3d12";
+    mirror_scene_within(test, custom_shaders_frames, ("28/31/8886 28/31/8886 31/31/8874 28/31/8886 27/31/8874 28/31/8886 28/31/8886 28/31/8886 28/31/8886 28/31/8886 28/31/8886 28/31/8886 28/31/8886 28/31/8886".to_owned(), "draws, objects, triangles of each view"), 20_000);
+}
+
 /// Visual effects of backlog G-1 come out on the own D3D12 backend as on wgpu.
 #[test]
 fn the_renderer_runs_visual_effects_on_its_own_d3d12() {

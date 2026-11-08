@@ -31,6 +31,7 @@ use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, ExposureHistory, Ren
 use crate::uniforms::{Arena, UniformRef};
 
 mod backend;
+mod custom_material;
 #[cfg(windows)]
 mod d3d12_state;
 #[cfg(windows)]
@@ -2499,7 +2500,7 @@ impl WgpuState {
         let raw_sampler = self.samplers.point.clone();
         // Bindings every mesh draw shares.
         let shared = |b: Binds| {
-            let mut b = b.cb(0, frame_ref).sam(3, &probe_sampler).sam(5, &raw_sampler);
+            let mut b = b.cb(0, frame_ref).sam(3, &probe_sampler).sam(2, &raw_sampler);
             if let (Some(rows), Some(cells)) = (light_rows_ref, &light_storage) {
                 b = b.cb(7, rows);
                 b.storage.push(cells.clone());
@@ -3005,18 +3006,7 @@ impl WgpuState {
                 if let (Some(x), Some(y)) = (&ra.instances, &rb.instances) {
                     return !this.capture.capturing && x.batch == y.batch; // chunks of one batch: its runs
                 }
-                // Custom shaders: those that declare instancing, without a renderer's own properties.
-                let shaders = match (&a.shader, &b.shader) {
-                    (None, None) => true,
-                    (Some(x), Some(y)) => {
-                        Arc::ptr_eq(x, y)
-                            && x.instanced_forward()
-                            && ra.block.is_none()
-                            && rb.block.is_none()
-                            && ra.keywords == rb.keywords
-                    }
-                    _ => false,
-                };
+                let shaders = custom_material::share_run(a, b, ra, rb);
                 !this.capture.capturing
                     && shaders
                     && ra.instances.is_none()
@@ -3710,38 +3700,10 @@ impl WgpuState {
         active: &[String],
     ) -> Option<Arc<CustomProgram>> {
         let key = custom::variant_key(shader_ref, self.shaders.stamp(db, shader_ref), pass, active);
-        let targets = active.iter().any(|k| k == custom::GBUFFER_TARGETS);
-        let lightmap = active.iter().any(|k| k == custom::LIGHTMAP);
-        if let Some(p) = self.custom.get(&key) {
-            return p.clone();
-        }
-        let built = match custom::build(&self.gpu.device, db, s, pass, active) {
-            Ok(p) => {
-                if !targets {
-                    self.shader_errors.remove(&s.path);
-                }
-                Some(Arc::new(p))
-            }
-            // The g-buffer variants are optional: draws without one take the plain variant.
-            Err(e) if targets => {
-                if e != custom::NO_GBUFFER_VARIANT {
-                    log_warn!("Shader '{}' is drawn without its g-buffer targets:\n{e}", s.name);
-                }
-                None
-            }
-            // So are the lightmap variants: lightmapped objects then take the probes' light.
-            Err(e) if lightmap => {
-                log_warn!("Shader '{}' draws lightmapped objects without their lightmaps:\n{e}", s.name);
-                None
-            }
-            Err(e) => {
-                log_error!("Shader '{}' failed to compile:\n{e}", s.name);
-                self.shader_errors.insert(s.path.clone(), e);
-                None
-            }
-        };
-        self.custom.insert(key, built.clone());
-        built
+        let device = &self.gpu.device;
+        custom_material::cached_program(&mut self.custom, &mut self.shader_errors, key, s, active, || {
+            custom::build(device, db, s, pass, active)
+        })
     }
 
     /// What draws of material `mat` with shader `s` and renderer keywords `keywords` share in a frame: programs and
@@ -3759,114 +3721,30 @@ impl WgpuState {
         instanced: bool,
         lightmapped: bool,
     ) -> Option<Arc<CustomMaterial>> {
-        let indices: Vec<usize> = match color {
-            Some(_) => s.forward_passes().map(|(i, _)| i).collect(),
-            None => s.shadow_caster().map(|(i, _)| i).into_iter().collect(),
-        };
+        let main = color.is_some();
+        let indices = custom_material::pass_indices(s, main);
         // GrabPasses: before the forward passes that follow them.
-        let grabs: Vec<(usize, String, bool)> = match color {
-            Some(_) => s
-                .passes
-                .iter()
-                .enumerate()
-                .filter(|(_, p)| !p.grab.is_empty())
-                .map(|(i, p)| (indices.iter().filter(|&&f| f < i).count(), p.grab.clone(), p.grab_each))
-                .collect(),
-            None => Vec::new(),
-        };
+        let grabs = custom_material::grabs_of(s, &indices, main);
         if indices.is_empty() {
             return None;
         }
+        let options = custom_material::VariantOptions {
+            main,
+            instanced,
+            lightmapped,
+            gbuffer: self.gbuffer_pass,
+            gi: self.gi_pass,
+            virtual_textures: self.supports_virtual_textures(),
+        };
         let mut passes = Vec::with_capacity(indices.len());
         for i in indices {
-            // A build's player draws with the variants it shipped (the closest one for stripped keywords).
-            let mut active =
-                crate::precompile::shipped_variant(&s.path, i, custom::active_keywords(s, i, mat, keywords));
-            // Virtual texture properties as ordinary textures where the device cannot do virtual texturing.
-            if !self.supports_virtual_textures() && s.properties.iter().any(|p| p.virtual_texture) {
-                active.push("ZE_VT_FALLBACK".into());
-            }
-            if instanced {
-                active.push(custom::INSTANCING.into());
-            }
-            let p = &s.passes[i];
-            // A lightmapped object: the lightmap variant, the plain one when it does not build.
-            let tries: &[bool] =
-                if lightmapped && color.is_some() && custom::takes_lightmap(s, p) { &[true, false] } else { &[false] };
-            let mut cp = None;
-            for &lightmap in tries {
-                let mut base = active.clone();
-                if lightmap {
-                    base.push(custom::LIGHTMAP.into());
-                }
-                // Into the main pass: the variant that writes the surface's g-buffer targets where the pass has one.
-                if color.is_some() && self.gbuffer_pass && custom::takes_gbuffer(p) {
-                    let mut with = base.clone();
-                    with.push(custom::GBUFFER_TARGETS.into());
-                    if self.gi_pass {
-                        with.push(custom::GI_TARGETS.into());
-                    }
-                    cp = self.custom_program(db, &mat.shader, s, i, &with);
-                }
-                if cp.is_none() {
-                    cp = self.custom_program(db, &mat.shader, s, i, &base);
-                }
-                if cp.is_some() {
-                    break;
-                }
-            }
-            let cp = cp?;
-            let depth = if color.is_some() { DEPTH_FORMAT } else { SHADOW_FORMAT };
-            let vertex = match (cp.instance.filter(|_| instanced), cp.lightmap) {
-                (Some(rows), _) => VertexKind::MeshMappedInstanced(cp.inputs, rows),
-                (None, Some(uv)) => VertexKind::MeshMappedLightmapped(cp.inputs, uv),
-                (None, None) => VertexKind::MeshMapped(cp.inputs),
-            };
+            let cp = custom_material::pick_variant(s, mat, keywords, i, &options, |active| {
+                self.custom_program(db, &mat.shader, s, i, active)
+            })?;
+            let depth = if main { DEPTH_FORMAT } else { SHADOW_FORMAT };
+            let vertex = custom_material::vertex_kind(cp.inputs, cp.instance.filter(|_| instanced), cp.lightmap);
             let mut key = PipelineKey::new(&cp.program, vertex, color, Some(depth));
-            key.cull = match p.cull {
-                0 => None,
-                1 => Some(wgpu::Face::Front),
-                _ => Some(wgpu::Face::Back),
-            };
-            key.blend = match p.blend {
-                1 => Blend::Alpha,
-                2 => Blend::Additive,
-                3 => Blend::Premultiplied,
-                _ => Blend::Opaque,
-            };
-            key.depth_mode = match (p.ztest, p.zwrite) {
-                (0, true) => DepthMode::TestWrite,
-                (0, false) => DepthMode::Test,
-                (1, true) => DepthMode::AlwaysWrite,
-                (1, false) => DepthMode::Off,
-                (z, write) => DepthMode::Compare(ZTEST_COMPARE[z.clamp(0, 7) as usize], write),
-            };
-            key.color_mask = p.color_mask;
-            // Stencil: numbers or material properties; the reference value goes with each draw.
-            let mut stencil_ref = 0;
-            if let (Some(st), Some(_)) = (&p.stencil, color) {
-                let n = |v: &crate::shader::StencilValue| custom::stencil_number(s, mat, v);
-                stencil_ref = n(&st.reference) & 255;
-                if n(&st.comp) != 0 {
-                    key.stencil = Some(crate::program::StencilKey::from_unity(
-                        n(&st.comp),
-                        n(&st.pass),
-                        n(&st.fail),
-                        n(&st.zfail),
-                        n(&st.read_mask),
-                        n(&st.write_mask),
-                    ));
-                }
-            }
-            key.depth_bias = p.offset[1] as i32;
-            key.slope_bias_milli = (p.offset[0] * 1000.0) as i32;
-            if color.is_none() {
-                // Shadow maps: the casters' bias on top, the fragment stage kept for clip().
-                key.blend = Blend::Opaque;
-                key.depth_bias += SHADOW_BIAS;
-                key.slope_bias_milli += SHADOW_SLOPE_BIAS_MILLI;
-                key.depth_only_fragment = true;
-            }
+            let stencil_ref = custom_material::set_pass_states(&mut key, s, mat, i, main);
             let pipeline = self.pipeline(&cp.program, &key);
             passes.push((cp, pipeline, stencil_ref));
         }
@@ -3915,15 +3793,7 @@ impl WgpuState {
         cm: &CustomMaterial,
         lightmap: Option<[f32; 4]>,
     ) -> (UniformRef, UniformRef, Option<CustomTextures>) {
-        let r = &self.draws[rec];
-        let mut o = ObjectCb::zeroed();
-        o.world = cb::mat(&r.world);
-        o.world_inv_t = cb::mat(&r.normal);
-        o.tint = cb::color(r.tint);
-        o.lod_fade = [1.0, 0.0, if r.receive_shadows { 0.0 } else { 1.0 }, if lightmap.is_some() { 1.0 } else { 0.0 }];
-        if let Some(st) = lightmap {
-            o.lightmap_st = st;
-        }
+        let o = custom_material::object_constants(&self.draws[rec], lightmap);
         let obj_ref = self.push_cb(&o);
         // A per-renderer property block: this draw's own constants and textures.
         let own = self.draws[rec].block.as_ref().map(|block| custom::property_values(s, mat, Some(block)));
@@ -3949,10 +3819,7 @@ impl WgpuState {
 
     /// The object constants an instanced run of custom shader draws shares (`rec`: one of them).
     fn push_run_object(&mut self, rec: usize) -> UniformRef {
-        let r = &self.draws[rec];
-        let mut o = ObjectCb::zeroed();
-        o.tint = cb::color(r.tint);
-        o.lod_fade = [1.0, 0.0, if r.receive_shadows { 0.0 } else { 1.0 }, 0.0];
+        let o = custom_material::run_object_constants(&self.draws[rec]);
         self.push_cb(&o)
     }
 
