@@ -464,6 +464,7 @@ impl D3d12State {
         self.capture.capturing = self.capture.on;
         let capture_view = self.capture.begin_view();
         self.meshes.prune();
+        self.update_streaming()?;
 
         let view_proj = vp.view * vp.proj;
         let frustum = Frustum::from_view_proj(&view_proj);
@@ -599,6 +600,7 @@ impl D3d12State {
         let mut scene_bounds = Aabb::default();
         // The shader asset of each material with its own shader, looked up once per view.
         let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
+        let (streaming, mut cover) = (textures.streaming.settings.is_some(), Cover::default());
         // The renderers, then the entities (none in views of static objects, such as probe bakes).
         let tail = if vp.static_flags == 0 { draw_list.tail_slots() } else { 0..0 };
         for slot in draw_list.order().iter().copied().chain(tail.map(|s| s as u32)) {
@@ -625,6 +627,9 @@ impl D3d12State {
             }
             if seen {
                 let dist = (r.world.translation() - vp.camera_pos).length();
+                if streaming {
+                    cover.note(&mat, &r.bounds, dist, vp, rt.height);
+                }
                 let shader = if Material::is_custom_shader(&mat.shader) {
                     let key = Arc::as_ptr(&mat) as usize;
                     shader_of.entry(key).or_insert_with(|| shaders.load(db, &mat.shader)).clone()
@@ -745,6 +750,7 @@ impl D3d12State {
                 continue;
             }
             let mat = &it.mat;
+            textures.streaming.hint = cover.hint(mat);
             let mut cb = frame::material_cb(mat);
             let mut views = Vec::new();
             let mut sampler = pass.linear;
@@ -778,7 +784,8 @@ impl D3d12State {
             }
             materials.insert(key, MaterialBinds { cb, views, sampler });
         }
-        // Cutout casters drop the pixels their albedo's alpha drops.
+        // Cutout casters drop the pixels their albedo's alpha drops, with the levels the visible objects ask for.
+        textures.streaming.hint = StreamHint::Ignore;
         let mut cutouts = FastMap::default();
         if !cascades.is_empty() || slice_count > 0 {
             for d in draws.iter().filter(|d| d.r.cast_shadows && d.mat.blend_mode == 1) {
@@ -806,6 +813,7 @@ impl D3d12State {
                 cutouts.insert(key, (cb, albedo, sampler));
             }
         }
+        textures.streaming.hint = StreamHint::Full;
 
         // The quads of sprites and tilemaps, and what each run of them draws with.
         let sprites_start = std::time::Instant::now();
@@ -965,6 +973,7 @@ impl D3d12State {
                 samplers: &mut pass.by_texture,
                 linear: pass.linear,
             };
+            context.textures.streaming.hint = StreamHint::Ignore;
             for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.r.cast_shadows) {
                 if !Material::is_custom_shader(&d.mat.shader) {
                     continue;
@@ -1191,12 +1200,14 @@ impl D3d12State {
                 match it.shader.as_ref().filter(|_| r.skin.is_none() && !overdraw && draw_mode != DrawMode::Wireframe) {
                     Some(s) => {
                         let lightmap = lightmap.as_ref().map(|lm| lm.scale_offset);
+                        custom_context.textures.streaming.hint = cover.hint(&it.mat);
                         custom_context.run(&main_targets, s, &it.mat, r, run.len() > 1, lightmap)
                     }
                     None => Ok(None),
                 }
             })
             .collect::<Result<_, String>>()?;
+        custom_context.textures.streaming.hint = StreamHint::Full;
         for (lightmap, custom) in lightmapped.iter_mut().zip(&customs) {
             if custom.as_ref().is_some_and(|c| !c.lightmap) {
                 *lightmap = None;

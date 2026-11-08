@@ -6,6 +6,7 @@
 use std::sync::{Mutex, Weak};
 
 use super::occlusion::OcclusionCounts;
+use super::streaming::Store;
 use super::*;
 use crate::d3d12::{self, DxilProgram};
 use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
@@ -633,14 +634,28 @@ impl D3d12State {
         self.reflection.slots.bake += 1;
     }
 
-    pub fn set_texture_streaming(&mut self, _settings: Option<TextureStreaming>) {}
-
-    pub fn streaming_stats(&self) -> StreamingStats {
-        StreamingStats::default()
+    pub fn set_texture_streaming(&mut self, settings: Option<TextureStreaming>) {
+        self.textures.streaming.settings = settings;
     }
 
-    pub fn loaded_mip_level(&self, _tex: &Arc<Texture>) -> Option<u32> {
-        None
+    pub fn streaming_stats(&self) -> StreamingStats {
+        self.textures.streaming.stats
+    }
+
+    pub fn loaded_mip_level(&self, tex: &Arc<Texture>) -> Option<u32> {
+        self.textures.streaming.loaded_level(tex)
+    }
+
+    /// Once per view: forgets the textures whose assets are gone and moves streamed ones to the levels they need.
+    fn update_streaming(&mut self) -> Result<(), String> {
+        let textures = &mut self.textures;
+        textures.views.retain(|_, (weak, ..)| weak.strong_count() > 0);
+        let mut streaming = std::mem::take(&mut textures.streaming);
+        let mut store = TextureStore { device: &self.device, textures, failed: None };
+        streaming.update(&mut store);
+        let failed = store.failed;
+        self.textures.streaming = streaming;
+        failed.map_or(Ok(()), Err)
     }
 
     pub fn supports_virtual_textures(&self) -> bool {
@@ -696,19 +711,51 @@ fn ui_program(device: &d3d12::Device) -> Result<UiProgram, String> {
 /// Textures on the GPU by the address of their asset (the weak pointers tell when one was dropped).
 #[derive(Default)]
 struct Textures {
-    /// Views in the asset's encoding and linear.
-    views: FastMap<usize, (Weak<Texture>, View, View)>,
+    /// Views in the asset's encoding and linear, and the bytes of an uploaded texture (0: a render texture's target).
+    views: FastMap<usize, (Weak<Texture>, View, View, u64)>,
     /// The targets of render textures (out while a camera draws into one).
     targets: FastMap<usize, (Weak<Texture>, Option<RenderTarget>)>,
     /// The render texture a camera is drawing into: it samples black meanwhile.
     drawing_into: usize,
     black: Option<View>,
+    streaming: Streaming,
+}
+
+/// The textures streaming uploads into.
+struct TextureStore<'a> {
+    device: &'a d3d12::Device,
+    textures: &'a mut Textures,
+    failed: Option<String>,
+}
+
+impl Store for TextureStore<'_> {
+    fn holds(&self, key: usize) -> bool {
+        self.textures.views.contains_key(&key)
+    }
+
+    fn other_bytes(&self, streamed: &dyn Fn(usize) -> bool) -> u64 {
+        self.textures.views.iter().filter(|(k, _)| !streamed(**k)).map(|(_, v)| v.3).sum()
+    }
+
+    fn upload(&mut self, tex: &Arc<Texture>, generated: &[Vec<u8>], top: u32) -> bool {
+        match upload_levels(self.device, self.textures, tex, generated, top) {
+            Ok(views) => views.is_some(),
+            Err(e) => {
+                self.failed = Some(e);
+                false
+            }
+        }
+    }
+
+    fn forget(&mut self, key: usize) {
+        self.textures.views.remove(&key);
+    }
 }
 
 /// Makes the target of render texture `tex` on first use (at the texture's size), its views those of the texture.
 fn render_texture(device: &d3d12::Device, textures: &mut Textures, tex: &Arc<Texture>) -> Result<(View, View), String> {
     let key = Arc::as_ptr(tex) as usize;
-    if let Some((weak, view, linear)) = textures.views.get(&key)
+    if let Some((weak, view, linear, _)) = textures.views.get(&key)
         && weak.strong_count() > 0
         && textures.targets.contains_key(&key)
     {
@@ -717,14 +764,14 @@ fn render_texture(device: &d3d12::Device, textures: &mut Textures, tex: &Arc<Tex
     textures.targets.retain(|_, (weak, _)| weak.strong_count() > 0);
     let rt = RenderTarget::new_d3d12(device, tex.width.max(1) as u32, tex.height.max(1) as u32)?;
     let views = (rt.srgb_view.clone(), rt.unorm_view.clone());
-    textures.views.insert(key, (Arc::downgrade(tex), views.0.clone(), views.1.clone()));
+    textures.views.insert(key, (Arc::downgrade(tex), views.0.clone(), views.1.clone(), 0));
     textures.targets.insert(key, (Arc::downgrade(tex), Some(rt)));
     Ok(views)
 }
 
 /// The views of `tex` on the GPU, in its own encoding and linear (as on wgpu), uploaded on first use with its mip chain
-/// (generated for RGBA8, imported for BC1/BC3); a render texture's target (black while a camera draws into it). None
-/// for a texture without pixels.
+/// (generated for RGBA8, imported for BC1/BC3; of a streamed texture, the levels its objects need); a render texture's
+/// target (black while a camera draws into it). None for a texture without pixels.
 fn upload(device: &d3d12::Device, textures: &mut Textures, tex: &Arc<Texture>) -> Result<Option<(View, View)>, String> {
     let key = Arc::as_ptr(tex) as usize;
     if tex.render_target {
@@ -737,18 +784,35 @@ fn upload(device: &d3d12::Device, textures: &mut Textures, tex: &Arc<Texture>) -
         }
         return render_texture(device, textures, tex).map(Some);
     }
-    if let Some((weak, view, linear)) = textures.views.get(&key)
+    // Before the lookup: every use of a streamed texture counts for the level it needs.
+    let streamed = if tex.streaming_mipmaps { textures.streaming.request(tex) } else { None };
+    if let Some((weak, view, linear, _)) = textures.views.get(&key)
         && weak.strong_count() > 0
     {
         return Ok(Some((view.clone(), linear.clone())));
     }
-    textures.views.retain(|_, (weak, _, _)| weak.strong_count() > 0);
+    textures.views.retain(|_, (weak, ..)| weak.strong_count() > 0);
+    match streamed {
+        Some((top, generated)) => upload_levels(device, textures, tex, &generated, top),
+        None => upload_levels(device, textures, tex, &resources::generate_mips(tex), 0),
+    }
+}
+
+/// Uploads the levels `top..` of `tex` (`generated`: its generated mipmaps), a texture the size of level `top`, in place
+/// of the copy on the GPU; None for a texture without pixels.
+fn upload_levels(
+    device: &d3d12::Device,
+    textures: &mut Textures,
+    tex: &Arc<Texture>,
+    generated: &[Vec<u8>],
+    top: u32,
+) -> Result<Option<(View, View)>, String> {
     if tex.width <= 0 || tex.height <= 0 {
         return Ok(None);
     }
-    let generated = resources::generate_mips(tex);
-    let levels = resources::texture_levels(tex, &generated);
-    let (w, h) = (tex.width as u32, tex.height as u32);
+    let levels = resources::texture_levels(tex, generated);
+    let Some(levels) = levels.get(top as usize..).filter(|l| !l.is_empty()) else { return Ok(None) };
+    let (w, h) = (((tex.width as u32) >> top).max(1), ((tex.height as u32) >> top).max(1));
     let compressed = tex.format != zengine_assets::TextureFormat::Rgba8 && !tex.mips.is_empty();
     let format = match (compressed, tex.format == zengine_assets::TextureFormat::Bc3, tex.srgb) {
         (true, false, false) => Format::Bc1,
@@ -784,7 +848,8 @@ fn upload(device: &d3d12::Device, textures: &mut Textures, tex: &Arc<Texture>) -
         }
         None => view.clone(),
     };
-    textures.views.insert(key, (Arc::downgrade(tex), view.clone(), linear.clone()));
+    let bytes = levels.iter().map(|l| l.len() as u64).sum();
+    textures.views.insert(Arc::as_ptr(tex) as usize, (Arc::downgrade(tex), view.clone(), linear.clone(), bytes));
     Ok(Some((view, linear)))
 }
 
