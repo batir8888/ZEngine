@@ -280,16 +280,38 @@ struct Caster {
     group: (usize, u32),
 }
 
+/// A caster drawn by the ShadowCaster pass of its shader.
+struct OwnCaster {
+    caster: Caster,
+    run: custom::CustomRun,
+    /// Together with the others of its key.
+    instanced: bool,
+    tint: [u32; 4],
+}
+
+impl OwnCaster {
+    fn key(&self) -> (bool, usize, u64, [u32; 4]) {
+        (self.instanced, Arc::as_ptr(&self.run.material) as usize, self.caster.mesh, self.tint)
+    }
+}
+
 /// The view's shadow casters (see [`Caster`]).
 struct Casters {
     plain: Vec<Caster>,
     cut: Vec<Caster>,
+    own: Vec<OwnCaster>,
 }
 
 impl Casters {
-    fn new(draws: &[Draw], cutouts: &FastMap<usize, (MaterialCb, Option<View>, d3d12::Sampler)>) -> Casters {
-        let (mut plain, mut cut) = (Vec::new(), Vec::new());
-        for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.r.cast_shadows) {
+    /// `own`: by draw, what a ShadowCaster pass draws and whether instanced; `none`: draws whose shaders cast nothing.
+    fn new(
+        draws: &[Draw],
+        cutouts: &FastMap<usize, (MaterialCb, Option<View>, d3d12::Sampler)>,
+        mut own: FastMap<u32, (custom::CustomRun, bool)>,
+        none: &FastSet<u32>,
+    ) -> Casters {
+        let (mut plain, mut cut, mut owned) = (Vec::new(), Vec::new(), Vec::new());
+        for (i, d) in draws.iter().enumerate().filter(|(i, d)| d.r.cast_shadows && !none.contains(&(*i as u32))) {
             let mat = Arc::as_ptr(&d.mat) as usize;
             let cutout = d.mat.blend_mode == 1 && cutouts.contains_key(&mat);
             let c = Caster {
@@ -301,11 +323,19 @@ impl Casters {
                 skin: d.r.skin.is_some(),
                 group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
             };
-            if cutout { cut.push(c) } else { plain.push(c) }
+            if let Some((run, instanced)) = own.remove(&(i as u32)) {
+                let t = d.r.tint;
+                owned.push(OwnCaster { caster: c, run, instanced, tint: [t.r, t.g, t.b, t.a].map(f32::to_bits) });
+            } else if cutout {
+                cut.push(c)
+            } else {
+                plain.push(c)
+            }
         }
         plain.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin));
         cut.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin));
-        Casters { plain, cut }
+        owned.sort_by_cached_key(OwnCaster::key);
+        Casters { plain, cut, own: owned }
     }
 }
 
@@ -318,7 +348,38 @@ struct ShadowContext<'a> {
     white: &'a d3d12::View,
     /// Constants, albedo and sampler of cutout materials by address.
     cutouts: &'a FastMap<usize, (MaterialCb, Option<View>, d3d12::Sampler)>,
+    custom_samplers: CustomSamplers,
+    black: &'a d3d12::View,
     time: f32,
+}
+
+/// The samplers every custom shader can read.
+#[derive(Clone, Copy)]
+struct CustomSamplers {
+    linear: d3d12::Sampler,
+    compare: d3d12::Sampler,
+    point: d3d12::Sampler,
+    clamped: d3d12::Sampler,
+}
+
+/// What a draw with a custom shader reads: black where no property writes, then the properties' `textures`.
+fn custom_binds<'a>(
+    samplers: &CustomSamplers,
+    black: &'a d3d12::View,
+    textures: &'a custom::CustomTextures,
+) -> Result<([Bind<'a>; MESH_SRVS], [d3d12::Sampler; CUSTOM_SAMPLERS]), String> {
+    // Shadow comparisons in s1, shadow maps read as values in s2, reflection probes in s3.
+    let mut table = [samplers.linear; CUSTOM_SAMPLERS];
+    (table[1], table[2], table[3]) = (samplers.compare, samplers.point, samplers.clamped);
+    let mut binds = [Bind::None; MESH_SRVS];
+    for reg in [0, 2, 16, 17, 19].into_iter().chain(4..16) {
+        binds[reg] = Bind::Texture(black);
+    }
+    for (reg, view, sampler) in textures {
+        binds[*reg as usize] = Bind::Texture(view.as_d3d12().ok_or("a texture of another renderer")?);
+        table[*reg as usize] = *sampler;
+    }
+    Ok((binds, table))
 }
 
 impl ScenePass {
@@ -718,6 +779,13 @@ impl D3d12State {
                 if cutouts.contains_key(&key) {
                     continue;
                 }
+                // A shader that can be used has its own caster or the built-in one for solid objects.
+                if Material::is_custom_shader(&d.mat.shader)
+                    && let Some(s) = shader_of.entry(key).or_insert_with(|| shaders.load(db, &d.mat.shader))
+                    && s.errors.is_empty()
+                {
+                    continue;
+                }
                 let mut cb = frame::material_cb(&d.mat);
                 let (mut albedo, mut sampler) = (None, pass.linear);
                 if !d.mat.albedo_map.is_empty()
@@ -853,6 +921,43 @@ impl D3d12State {
         // ---- record
         super::effects::sort_runs(&mut list, &effect_runs)?;
         let shadows_start = std::time::Instant::now();
+        customs_state.begin_view();
+        let custom_black = customs_state.black(device)?;
+        // Casters with their shaders' ShadowCaster passes, and those whose shaders cast nothing, as on wgpu.
+        let (mut own_casters, mut no_shadow) = (FastMap::default(), FastSet::default());
+        if !cascades.is_empty() || slice_count > 0 {
+            let mut context = custom::Context {
+                device,
+                db: &mut *db,
+                shaders: &mut *shaders,
+                errors: &mut *shader_errors,
+                textures: &mut *textures,
+                customs: &mut *customs_state,
+                samplers: &mut pass.by_texture,
+                linear: pass.linear,
+            };
+            for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.r.cast_shadows) {
+                if !Material::is_custom_shader(&d.mat.shader) {
+                    continue;
+                }
+                let key = Arc::as_ptr(&d.mat) as usize;
+                let loaded = shader_of.entry(key).or_insert_with(|| context.shaders.load(context.db, &d.mat.shader));
+                let Some(s) = loaded.clone().filter(|s| s.errors.is_empty()) else { continue };
+                if !s.casts_shadows() {
+                    no_shadow.insert(i as u32);
+                    continue;
+                }
+                let Some((_, caster)) = s.shadow_caster().filter(|_| d.r.skin.is_none()) else {
+                    continue;
+                };
+                let instanced = d.r.block.is_none() && caster.instancing;
+                if let Some(run) = context.caster(&s, &d.mat, d.r, instanced)? {
+                    own_casters.insert(i as u32, (run, instanced));
+                }
+            }
+        }
+        let custom_samplers =
+            CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
         let white = pass.white.as_d3d12().expect("white");
         let shadows = ShadowContext {
             shadow: &pass.shadow,
@@ -861,9 +966,12 @@ impl D3d12State {
             shadow_cutout_skinned: &pass.shadow_cutout_skinned,
             white,
             cutouts: &cutouts,
+            custom_samplers,
+            black: custom_black.as_d3d12().ok_or("a texture of another renderer")?,
             time: vp.time,
         };
-        let casters = (!cascades.is_empty() || slice_count > 0).then(|| Casters::new(&draws, &cutouts));
+        let casters =
+            (!cascades.is_empty() || slice_count > 0).then(|| Casters::new(&draws, &cutouts, own_casters, &no_shadow));
         let views =
             cascades.iter().enumerate().map(|(c, m)| (m, &pass.cascades.as_ref().expect("made").layers[c], None));
         let local_views = local_vp.iter().enumerate().filter_map(|(s, (m, light))| {
@@ -999,15 +1107,12 @@ impl D3d12State {
         // Objects baked with lightmaps, as on wgpu: shaded, one at a time (each has its own lightmap rectangle), with
         // their lightmap meshes.
         let mut lightmap_gpu = D3d12Lightmaps { device, list: &mut list, failed: None };
-        let lightmapped: Vec<Option<Lightmapped<D3d12LightmapMesh>>> = runs
+        let mut lightmapped: Vec<Option<Lightmapped<D3d12LightmapMesh>>> = runs
             .iter()
             .map(|&(run, _)| {
                 let r = draws[run[0].rec].r;
-                let single = run.len() == 1
-                    && r.instances.is_none()
-                    && r.skin.is_none()
-                    && run[0].shader.is_none()
-                    && draw_mode == DrawMode::Shaded;
+                let single =
+                    run.len() == 1 && r.instances.is_none() && r.skin.is_none() && draw_mode == DrawMode::Shaded;
                 single.then(|| pass.lightmaps.lightmap_of(&mut lightmap_gpu, db, r.go, &r.mesh)).flatten()
             })
             .collect();
@@ -1016,8 +1121,8 @@ impl D3d12State {
         }
         // Runs with their own shaders, as on wgpu: not the skinned ones, nor in the views of geometry (there the built-in
         // path draws them, as it does shaders that cannot be used).
-        customs_state.begin_view();
-        let custom_black = customs_state.black(device)?;
+        let main_targets =
+            custom::MainTargets { color: main_format, gbuffer: gbuffer.as_ref().map(|_| GBUFFER_FORMAT), gi: gi_on };
         let mut custom_context = custom::Context {
             device,
             db,
@@ -1027,20 +1132,26 @@ impl D3d12State {
             customs: customs_state,
             samplers: &mut pass.by_texture,
             linear: pass.linear,
-            color: main_format,
-            gbuffer: gbuffer.as_ref().map(|_| GBUFFER_FORMAT),
-            gi: gi_on,
         };
         let customs: Vec<Option<custom::CustomRun>> = runs
             .iter()
-            .map(|&(run, _)| {
+            .zip(&lightmapped)
+            .map(|(&(run, _), lightmap)| {
                 let (it, r) = (&run[0], draws[run[0].rec].r);
                 match it.shader.as_ref().filter(|_| r.skin.is_none() && !overdraw && draw_mode != DrawMode::Wireframe) {
-                    Some(s) => custom_context.run(s, &it.mat, r, run.len() > 1),
+                    Some(s) => {
+                        let lightmap = lightmap.as_ref().map(|lm| lm.scale_offset);
+                        custom_context.run(&main_targets, s, &it.mat, r, run.len() > 1, lightmap)
+                    }
                     None => Ok(None),
                 }
             })
             .collect::<Result<_, String>>()?;
+        for (lightmap, custom) in lightmapped.iter_mut().zip(&customs) {
+            if custom.as_ref().is_some_and(|c| !c.lightmap) {
+                *lightmap = None;
+            }
+        }
         let batch_of = |run: &[Item]| {
             let batch = draws[run[0].rec].r.instances.as_ref().map(|c| c.batch);
             culled.iter().find(|c| Some(c.0) == batch).map(|c| &c.1)
@@ -1188,25 +1299,17 @@ impl D3d12State {
                     continue;
                 }
                 if let Some(c) = custom {
-                    let foreign = "a texture of another renderer";
                     list.set_constants(1, bytemuck::bytes_of(&c.object))?;
                     let props = c.props.as_deref().unwrap_or(&c.material.props);
                     list.set_constants(2, bytemuck::cast_slice(props))?;
-                    // Shadow comparisons in s1, reflection probes in s3, shadow maps read as values in s2.
-                    let mut samplers = [pass.linear; CUSTOM_SAMPLERS];
-                    (samplers[1], samplers[2], samplers[3]) = (pass.compare, pass.point, pass.clamped);
                     let textures = c.textures.as_ref().unwrap_or(&c.material.textures);
-                    let mut binds = [Bind::None; MESH_SRVS];
-                    // What no property fills reads black.
-                    let black = custom_black.as_d3d12().ok_or(foreign)?;
-                    for reg in [0, 2, 16, 17, 19].into_iter().chain(4..16) {
-                        binds[reg] = Bind::Texture(black);
-                    }
-                    for (reg, view, sampler) in textures {
-                        binds[*reg as usize] = Bind::Texture(view.as_d3d12().ok_or(foreign)?);
-                        samplers[*reg as usize] = *sampler;
-                    }
+                    let black = custom_black.as_d3d12().ok_or("a texture of another renderer")?;
+                    let (mut binds, samplers) = custom_binds(&custom_samplers, black, textures)?;
                     scene_views.bind(&mut binds);
+                    if let Some(lm) = lightmap {
+                        binds[24] = Bind::Texture(lm.atlas.as_d3d12().ok_or("a texture of another renderer")?);
+                        list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
+                    }
                     list.set_samplers(&samplers)?;
                     list.set_resources(&binds)?;
                     list.set_vertex_buffer(0, &mesh.vb, 0);
@@ -1723,6 +1826,33 @@ fn shadow_pass(
         list.set_resources(&[Bind::Texture(albedo)])?;
         list.set_samplers(&[*sampler])?;
         draw_runs(list, [cx.shadow_cutout, cx.shadow_cutout_skinned], group)?;
+    }
+    // Casters with a ShadowCaster pass: one draw each with their own program, properties and textures; instanced ones
+    // together, of one pass, mesh and tint.
+    let own: Vec<&OwnCaster> = casters.own.iter().filter(|o| casts(&&o.caster)).collect();
+    for same in own.chunk_by(|a, b| a.instanced && a.key() == b.key()) {
+        let (first, run) = (same[0], &same[0].run);
+        let mesh = &draws[first.caster.draw as usize].r.gpu;
+        list.set_constants(1, bytemuck::bytes_of(&run.object))?;
+        list.set_constants(2, bytemuck::cast_slice(run.props.as_deref().unwrap_or(&run.material.props)))?;
+        let textures = run.textures.as_ref().unwrap_or(&run.material.textures);
+        let (binds, samplers) = custom_binds(&cx.custom_samplers, cx.black, textures)?;
+        list.set_samplers(&samplers)?;
+        list.set_resources(&binds)?;
+        list.set_vertex_buffer(0, &mesh.vb, 0);
+        list.set_index_buffer(&mesh.ib, 0, true);
+        if first.instanced {
+            instances.clear();
+            instances.extend(same.iter().map(|o| {
+                let r = draws[o.caster.draw as usize].r;
+                InstanceData::new(&r.world, Some(&r.normal))
+            }));
+            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+        }
+        for p in &run.material.passes {
+            list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
+            list.draw_indexed(mesh.indices, same.len() as u32, 0, 0, 0);
+        }
     }
     Ok(())
 }
