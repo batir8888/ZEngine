@@ -536,16 +536,20 @@ pub fn compile_dxil_cached(
 ) -> Result<(Vec<u8>, String), String> {
     DXIL_REQUESTS.fetch_add(1, Ordering::Relaxed);
     let name = dxil_cache_name(source, entry, stage, defines);
+    let shipped = shipped_caches();
+    if let Some(hit) = shipped.iter().find_map(|d| read_dxil(&d.join(&name))) {
+        return Ok(hit);
+    }
+    if !shipped.is_empty() {
+        SHIPPED_MISSES.with(|m| m.set(m.get() + 1));
+        log_warn!("Shader stage {entry} ({stage:?}) was not precompiled into the build; compiling it now");
+    }
     let file = cache_dir().join(&name);
-    if let Some(hit) = shipped_caches().iter().map(|d| d.join(&name)).chain([file.clone()]).find_map(|f| read_dxil(&f))
-    {
+    if let Some(hit) = read_dxil(&file) {
         return Ok(hit);
     }
     let (code, listing) = dxc::compile_dxil_stage_listed(source, entry, stage, defines)?;
-    let mut bytes = (code.len() as u32).to_le_bytes().to_vec();
-    bytes.extend_from_slice(&(listing.len() as u32).to_le_bytes());
-    bytes.extend_from_slice(&code);
-    bytes.extend_from_slice(listing.as_bytes());
+    let bytes = dxil_file(&code, &listing);
     // Written aside and renamed: another thread or process never reads half a file.
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let part = file.with_extension(format!("{}-{}.part", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
@@ -557,6 +561,33 @@ pub fn compile_dxil_cached(
         let _ = std::fs::remove_file(&part);
     }
     Ok((code, listing))
+}
+
+/// What [`read_dxil`] reads.
+fn dxil_file(code: &[u8], listing: &str) -> Vec<u8> {
+    let mut bytes = (code.len() as u32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&(listing.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(code);
+    bytes.extend_from_slice(listing.as_bytes());
+    bytes
+}
+
+/// Puts a stage's DXIL and DXC's listing into `dir`, a build's shader cache ([`add_shipped_cache`]).
+pub fn precompile_dxil_stage(
+    dir: &Path,
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<PathBuf, String> {
+    let file = dir.join(dxil_cache_name(source, entry, stage, defines));
+    if file.is_file() {
+        return Ok(file);
+    }
+    let (code, listing) = compile_dxil_cached(source, entry, stage, defines)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(&file, dxil_file(&code, &listing)).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
 }
 
 /// One stage: DXC, then naga (parse + validate), then a wgpu shader module.

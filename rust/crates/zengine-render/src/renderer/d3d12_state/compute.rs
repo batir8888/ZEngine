@@ -28,7 +28,7 @@ fn build_kernel(device: &d3d12::Device, source: &str, path: &str, name: &str) ->
         if !device.ray_queries() {
             return Err(format!("{path}: kernel {name}: this GPU has no ray queries (DXR 1.1)"));
         }
-        crate::dxc::compile_dxil(source, name, &defines)
+        crate::passthrough::dxil(source, name, &defines)
     } else {
         crate::program::compile_dxil_cached(source, name, Stage::Compute, &defines)
     };

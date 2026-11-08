@@ -21,7 +21,7 @@ use zengine_core::{Json, log_warn};
 use crate::compute::{KERNEL_DEFINES, kernel_source};
 use crate::custom;
 use crate::dxc::Stage;
-use crate::program::precompile_stage;
+use crate::program::{precompile_dxil_stage, precompile_stage};
 use crate::renderer::{BUILTIN_STAGES, culling_kernels};
 use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
 use crate::shaders::ShaderLibrary;
@@ -38,7 +38,7 @@ type Manifest = BTreeMap<(String, usize), Vec<Vec<String>>>;
 
 #[derive(Debug, Default)]
 pub struct PrecompileReport {
-    /// The SPIR-V files written or already there (one per stage), sorted.
+    /// The SPIR-V and DXIL files written or already there (one of each per stage), sorted.
     pub files: Vec<PathBuf>,
     /// Shader variants compiled (pass and keyword combination).
     pub variants: usize,
@@ -94,7 +94,7 @@ type Job = (Arc<String>, String, Stage, Vec<String>, bool);
 /// Compiles into `dir` the built-in programs, the variants of the shaders `materials` use (`shaders`: every shader
 /// of the build, references; those no material uses get the variants of a material without keywords), the kernels
 /// of the `.compute` assets `compute` and the stages of the visual effect graphs `effects` (references), and writes
-/// the manifest. Stages already in `dir` are kept.
+/// the manifest. Stages already in `dir` are kept. A player on the engine's own D3D12 backend finds them as DXIL.
 pub fn precompile(
     db: &mut AssetDatabase,
     dir: &Path,
@@ -103,11 +103,12 @@ pub fn precompile(
     compute: &[String],
     effects: &[String],
 ) -> PrecompileReport {
-    precompile_with(db, dir, materials, shaders, compute, effects, &[])
+    precompile_with(db, dir, materials, shaders, compute, effects, &[], true)
 }
 
 /// [`precompile`] with `extra` defines added to every stage, as the player of another platform adds them (web
-/// builds: [`crate::program::WEB_DEFINES`]).
+/// builds: [`crate::program::WEB_DEFINES`]); `dxil`: also as DXIL (only Windows has the D3D12 backend).
+#[allow(clippy::too_many_arguments)]
 pub fn precompile_with(
     db: &mut AssetDatabase,
     dir: &Path,
@@ -116,6 +117,7 @@ pub fn precompile_with(
     compute: &[String],
     effects: &[String],
     extra: &[&str],
+    dxil: bool,
 ) -> PrecompileReport {
     let mut report = PrecompileReport::default();
     let mut jobs: Vec<Job> = Vec::new();
@@ -281,7 +283,7 @@ pub fn precompile_with(
     for job in &mut jobs {
         job.3.extend(extra.iter().map(|d| (*d).to_owned()));
     }
-    for r in compile_all(&jobs, dir) {
+    for r in compile_all(&jobs, dir, dxil) {
         match r {
             Ok(file) => report.files.push(file),
             Err(e) => report.errors.push(e),
@@ -297,7 +299,7 @@ pub fn precompile_with(
 }
 
 /// The jobs on all cores (DXC runs as one process per stage), results in job order.
-fn compile_all(jobs: &[Job], dir: &Path) -> Vec<Result<PathBuf, String>> {
+fn compile_all(jobs: &[Job], dir: &Path, dxil: bool) -> Vec<Result<PathBuf, String>> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(jobs.len()));
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len()).max(1);
@@ -307,9 +309,14 @@ fn compile_all(jobs: &[Job], dir: &Path) -> Vec<Result<PathBuf, String>> {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((source, entry, stage, defines, reflect)) = jobs.get(i) else { break };
-                    let r = precompile_stage(dir, source, entry, *stage, defines, *reflect)
-                        .map_err(|e| format!("{entry} ({stage:?}): {e}"));
-                    results.lock().unwrap_or_else(|e| e.into_inner()).push((i, r));
+                    let tagged = |r: Result<PathBuf, String>| (i, r.map_err(|e| format!("{entry} ({stage:?}): {e}")));
+                    let r = tagged(precompile_stage(dir, source, entry, *stage, defines, *reflect));
+                    results.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                    // DXC's listing tells the semantics of every vertex stage: no second one with them.
+                    if dxil && !*reflect {
+                        let r = tagged(precompile_dxil_stage(dir, source, entry, *stage, defines));
+                        results.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                    }
                 }
             });
         }

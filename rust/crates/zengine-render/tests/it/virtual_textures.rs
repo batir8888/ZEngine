@@ -165,5 +165,6 @@ fn builds_precompile_virtual_texture_shaders_both_ways() {
     // One variant, its three stages with virtual textures and again as ordinary textures (OpenGL).
     assert_eq!(report.variants, 1);
     let builtin = zengine_render::renderer::BUILTIN_STAGES.len() + zengine_render::renderer::culling_kernels().len();
-    assert_eq!(report.files.len(), builtin + 2 * 3 + 1);
+    // Again as DXIL, without the vertex stages with semantics.
+    assert_eq!(report.files.len(), builtin + 2 * 3 + 1 + builtin + 2 * 2);
 }
