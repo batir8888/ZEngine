@@ -144,7 +144,7 @@ StructuredBuffer<uint> zengineLightGrid : register(t33);
 // with a point sampler.
 Texture2DArray<float> shadowMapRaw : register(t25);
 Texture2DArray<float> localShadowMapRaw : register(t26);
-SamplerState samRaw : register(s5);
+SamplerState samRaw : register(s2);   // below the samplers of a shader's texture properties (s4..)
 #ifndef ZENGINE_WEBGL   // WebGL 2 has no cube map arrays: web builds draw no reflection probes
 TextureCubeArray probeTex : register(t20);              // reflection probe cubemaps (sRGB)
 #endif

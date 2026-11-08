@@ -259,6 +259,48 @@ fn split_top_level(list: &str) -> Vec<&str> {
     parts
 }
 
+/// What DXC compiles for the vertex stage of a variant: source and defines (the shader's errors when it has any).
+pub fn vertex_input(
+    db: &AssetDatabase,
+    s: &ShaderAsset,
+    pass: usize,
+    keywords: &[String],
+) -> Result<(String, Vec<String>), String> {
+    if !s.errors.is_empty() {
+        return Err(s.errors.join("\n"));
+    }
+    let plain: Vec<String> = keywords.iter().filter(|k| !is_target_keyword(k)).cloned().collect();
+    variant_input(db, s, pass, &plain)
+}
+
+/// The vertex input's locations from its semantics: POSITION, NORMAL and TEXCOORD0, the instance rows and the lightmap
+/// UVs; an error when a variant among `keywords` lacks the input it needs.
+#[allow(clippy::type_complexity)]
+pub fn reflected_inputs(
+    s: &ShaderAsset,
+    keywords: &[String],
+    semantics: &[(String, u32)],
+) -> Result<([u8; 3], Option<[u8; 7]>, Option<u8>), String> {
+    let inputs = mesh_input_locations(semantics).map_err(|e| format!("Shader '{}': {e}", s.name))?;
+    let instance = instance_input_locations(semantics);
+    let lightmap = lightmap_input_location(semantics);
+    if lightmap.is_none() && keywords.iter().any(|k| k == LIGHTMAP) {
+        return Err(format!(
+            "Shader '{}': a lightmapped pass needs ZENGINE_LIGHTMAP_INPUT in the vertex input (ZEngineAttributes has it) \
+             read by ZENGINE_TRANSFER_LIGHTMAP(v, o) in the vertex entry",
+            s.name
+        ));
+    }
+    if instance.is_none() && keywords.iter().any(|k| k == INSTANCING) {
+        return Err(format!(
+            "Shader '{}': multi_compile_instancing needs ZENGINE_INSTANCE_INPUT in the vertex input and \
+             ZENGINE_SETUP_INSTANCE(v) in the vertex entry",
+            s.name
+        ));
+    }
+    Ok((inputs, instance, lightmap))
+}
+
 /// Compiles the vertex and fragment entries of pass `pass` of `s` with `keywords` defined.
 pub fn build(
     device: &wgpu::Device,
@@ -267,30 +309,10 @@ pub fn build(
     pass: usize,
     keywords: &[String],
 ) -> Result<CustomProgram, String> {
-    if !s.errors.is_empty() {
-        return Err(s.errors.join("\n"));
-    }
-    let plain: Vec<String> = keywords.iter().filter(|k| !is_target_keyword(k)).cloned().collect();
-    let (source, defines) = variant_input(db, s, pass, &plain)?;
+    let (source, defines) = vertex_input(db, s, pass, keywords)?;
     let p = &s.passes[pass];
     let semantics = input_semantics(&compile_cached_reflect(&source, &p.vertex_entry, Stage::Vertex, &defines)?);
-    let inputs = mesh_input_locations(&semantics).map_err(|e| format!("Shader '{}': {e}", s.name))?;
-    let instance = instance_input_locations(&semantics);
-    let lightmap = lightmap_input_location(&semantics);
-    if lightmap.is_none() && plain.iter().any(|k| k == LIGHTMAP) {
-        return Err(format!(
-            "Shader '{}': a lightmapped pass needs ZENGINE_LIGHTMAP_INPUT in the vertex input (ZEngineAttributes has it) \
-             read by ZENGINE_TRANSFER_LIGHTMAP(v, o) in the vertex entry",
-            s.name
-        ));
-    }
-    if instance.is_none() && plain.iter().any(|k| k == INSTANCING) {
-        return Err(format!(
-            "Shader '{}': multi_compile_instancing needs ZENGINE_INSTANCE_INPUT in the vertex input and \
-             ZENGINE_SETUP_INSTANCE(v) in the vertex entry",
-            s.name
-        ));
-    }
+    let (inputs, instance, lightmap) = reflected_inputs(s, keywords, &semantics)?;
     let vs = build_stage(device, &source, &p.vertex_entry, Stage::Vertex, &defines)?;
     let (fs_source, fs_entry, fs_defines) =
         fragment_input(db, s, pass, keywords)?.ok_or_else(|| NO_GBUFFER_VARIANT.to_owned())?;
@@ -341,6 +363,9 @@ pub fn property_values(s: &ShaderAsset, mat: &Material, block: Option<&Json>) ->
     let mut textures = Vec::new();
     for (i, p) in s.properties.iter().enumerate() {
         cb[i * 4..i * 4 + 4].copy_from_slice(&p.value);
+        if p.prop_type == PropertyType::Int {
+            cb[i * 4] = f32::from_bits((p.value[0] as i32) as u32);
+        }
         if p.prop_type == PropertyType::Texture {
             textures.push(format!("default:{}", p.texture));
         }

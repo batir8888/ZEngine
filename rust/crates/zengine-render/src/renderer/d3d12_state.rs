@@ -13,6 +13,7 @@ use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewD
 use zengine_gi::realtime::ProbeStats;
 
 mod compute;
+mod custom;
 mod effects;
 mod instance_cull;
 mod light_probes;
@@ -48,6 +49,8 @@ pub(crate) struct D3d12State {
     shaders: ShaderLibrary,
     /// Errors of shader files by path, for the editor.
     shader_errors: HashMap<String, String>,
+    /// Materials with their own shaders.
+    custom: custom::Customs,
     compute: compute::D3d12Compute,
     /// Ray tracing acceleration structures of scripts, bottom level structures by mesh.
     rtas: raytracing::D3d12Rtas,
@@ -94,6 +97,7 @@ impl D3d12State {
             stats: RendererStats::default(),
             shaders: ShaderLibrary::default(),
             shader_errors: HashMap::new(),
+            custom: Default::default(),
             compute: Default::default(),
             rtas: Default::default(),
             occlusion: Default::default(),
@@ -383,6 +387,7 @@ impl D3d12State {
             }
         }
         let _p = zengine_platform::profile!("Render.Scene");
+        db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
         if let Err(e) = self.try_render_scene(db, scene, vp, rt) {
             self.failed("the scene pass", &e);
         }

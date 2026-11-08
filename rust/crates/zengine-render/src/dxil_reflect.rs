@@ -148,6 +148,28 @@ pub fn input_semantics(listing: &str) -> Result<Vec<(String, u32)>, String> {
     Ok(inputs.into_iter().enumerate().map(|(location, (_, semantic))| (semantic, location as u32)).collect())
 }
 
+/// The colour targets a fragment stage writes, from the listing's "Output signature" (the highest `SV_Target` + 1).
+pub fn output_targets(listing: &str) -> Result<u32, String> {
+    let mut rows =
+        listing.lines().map(|l| l.strip_prefix(';').map(str::trim)).skip_while(|l| *l != Some("Output signature:"));
+    if rows.next().is_none() {
+        return Ok(0);
+    }
+    let mut targets = 0;
+    for row in rows.skip_while(|l| !l.is_some_and(|l| l.starts_with("---"))).skip(1) {
+        let Some(row) = row.filter(|r| !r.is_empty()) else { break };
+        let cols: Vec<&str> = row.split_whitespace().collect();
+        let (&[_name, index, _mask, _register, system, ..], 6..=7) = (&cols[..], cols.len()) else {
+            return Err(format!("unexpected Output signature row '{row}'"));
+        };
+        if system == "TARGET" {
+            let index = index.parse::<u32>().map_err(|_| format!("unexpected Output signature row '{row}'"))?;
+            targets = targets.max(index + 1);
+        }
+    }
+    Ok(targets)
+}
+
 /// `NumThreads=(x,y,z)` of a compute stage, else 1 x 1 x 1.
 fn group_size(lines: &[&str]) -> Result<[u32; 3], String> {
     let Some(n) = lines.iter().find_map(|l| l.strip_prefix("NumThreads=(")) else { return Ok([1, 1, 1]) };

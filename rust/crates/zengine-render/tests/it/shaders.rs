@@ -6,7 +6,7 @@ use serde_json::json;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::files;
 use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
-use zengine_render::shader::{PropertyType, shader_globals};
+use zengine_render::shader::{PropertyType, ShaderAsset, shader_globals};
 use zengine_render::shadergraph::{SGKeyword, SGProperty, ShaderGraph, database_loader, generate_shader, no_subgraphs};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
@@ -264,4 +264,24 @@ fn custom_shaders_graphs_and_compute() {
     assert!(out[0] == 7.0 && out[63] == 7.0 && out[64] == 64.0 * 3.0 + 1.0);
     r.compute_release_buffer(src);
     assert!(!r.compute_dispatch(&mut db, &cref, scale_k, 1, 1, 1)); // released buffer
+}
+
+/// An Int property reaches the shader as an integer, by default as well as from a material.
+#[test]
+fn int_properties_are_integers_by_default() {
+    let text = "Shader \"T\"
+Properties {
+    _N (\"N\", Int) = 3
+    _F (\"F\", Float) = 3
+}
+HLSLPROGRAM
+ENDHLSL
+";
+    let s = ShaderAsset::parse(text, "Assets/T.shader");
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    let value = |m: &Material| zengine_render::custom::property_values(&s, m, None).0;
+    let plain = value(&Material::default());
+    assert_eq!((plain[0].to_bits(), plain[4]), (3, 3.0));
+    let set = value(&Material { shader_properties: json!({"_N": 7}), ..Default::default() });
+    assert_eq!(set[0].to_bits(), 7);
 }
