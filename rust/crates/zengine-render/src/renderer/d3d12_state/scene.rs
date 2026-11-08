@@ -7,10 +7,10 @@
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
 //! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
 //! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; sprites and tilemaps after the
-//! meshes (lit by the view's 2D lights), then the billboards of particle systems; gizmos and debug lines last, as on
-//! wgpu: those with depth testing, then those over everything. The debug views as on wgpu: wireframe, dark edges over
-//! the shaded image, overdraw (every object alone, added up without depth). What is not here yet logs once and is left
-//! out: custom shaders.
+//! meshes (lit by the view's 2D lights), then the billboards of particle systems and the visual effects; gizmos and
+//! debug lines last, as on wgpu: those with depth testing, then those over everything. The debug views as on wgpu:
+//! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). What is not here
+//! yet logs once and is left out: custom shaders.
 
 use super::instance_cull::{self, InstanceCull};
 use super::light_probes::{D3d12Probes, ProbeViews};
@@ -380,6 +380,7 @@ impl D3d12State {
             reflection,
             lines,
             sprites,
+            effects,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
@@ -779,9 +780,25 @@ impl D3d12State {
                 particle_runs.push((view, sys.blend == 1, first, particle_instances.len() as u32 - first));
             }
         }
+        // Visual effects (simulated by `update_effects`): what each draws with.
+        let effect_runs = if vp.particles {
+            let mesh_of = |m: &Arc<Mesh>| -> Result<Option<Arc<D3d12Mesh>>, String> {
+                if let Some(g) = meshes.get(m) {
+                    return Ok(Some(g));
+                }
+                let Some(g) = upload_mesh(device, &mut list, m)? else { return Ok(None) };
+                let g = Arc::new(g);
+                meshes.insert(m, g.clone());
+                Ok(Some(g))
+            };
+            effects.runs(device, db, scene, vp, textures, mesh_of, sprite_hidden)?
+        } else {
+            Vec::new()
+        };
         cpu_track("CPU.Particles", particles_start);
 
         // ---- record
+        super::effects::sort_runs(&mut list, &effect_runs)?;
         let shadows_start = std::time::Instant::now();
         let white = pass.white.as_d3d12().expect("white");
         let shadows = ShadowContext {
@@ -1332,6 +1349,38 @@ impl D3d12State {
             }
         }
         pass.particle_instances = particle_instances;
+        // Visual effects, after the particle systems: quads from the particle buffer, or a mesh per particle.
+        for run in &effect_runs {
+            let (program, vertex) = match &run.mesh {
+                Some(_) => (&run.programs.draw_mesh, VertexKind::Mesh),
+                None => (&run.programs.draw, VertexKind::None),
+            };
+            let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+            key.cull = run.mesh.as_ref().map(|_| wgpu::Face::Back);
+            (key.blend, key.depth_mode) = crate::renderer::effects::effect_states(&run.programs.asset);
+            list.set_pipeline(pipelines.get(device, program, &key)?);
+            list.set_constants(6, bytemuck::bytes_of(&run.cb))?;
+            let mut binds = [Bind::None; 8];
+            binds[5] = Bind::Buffer(&run.buffer, super::effects::particle_range(run.capacity));
+            let view = run.view.as_ref().map_or(Some(white), View::as_d3d12).ok_or("a texture of another renderer")?;
+            binds[6] = Bind::Texture(view);
+            if let Some((sort, entries)) = &run.sort {
+                binds[7] = Bind::Buffer(sort, super::effects::sort_range(*entries));
+            }
+            list.set_resources(&binds)?;
+            // The effect's sampler is `s6`.
+            list.set_samplers(&[pass.clamped; 7])?;
+            match &run.mesh {
+                Some(m) => {
+                    list.set_vertex_buffer(0, &m.vb, 0);
+                    list.set_index_buffer(&m.ib, 0, true);
+                    list.draw_indexed(m.indices, run.capacity, 0, 0, 0);
+                }
+                None => list.draw_from(run.capacity * 6, 1, 0, 0),
+            }
+            stats.draw_calls += 1;
+        }
         // Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
         if vp.draw_debug_lines && !lines.is_empty() {
             let depth_count = lines.join();
@@ -1356,6 +1405,10 @@ impl D3d12State {
             }
         }
         lines.after_view(vp.draw_debug_lines);
+        if vp.particles {
+            // Depth collisions of visual effects use what this view saw.
+            effects.depth = Some((rt.depth_view.clone(), view_proj, rt.width, rt.height));
+        }
         cpu_track("CPU.Opaque", opaque_start);
         if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs {

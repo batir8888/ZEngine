@@ -1,8 +1,8 @@
 //! The renderer on the engine's own D3D12 backend (backlog G-1): windows (a swap chain the back buffer is copied to),
 //! render targets, the UI pass, read-back and the scene pass of meshes, shadows and the sky ([`scene`]) with
 //! post-processing ([`post`]), compute shaders of scripts ([`compute`]) and their ray tracing structures
-//! ([`raytracing`]). It makes no wgpu object. What is not ported yet
-//! (effects, frame capture) logs a warning once and does nothing: the queries answer as for an empty renderer.
+//! ([`raytracing`]), and visual effects ([`effects`]). It makes no wgpu object. What is not ported yet
+//! (frame capture) logs a warning once and does nothing: the queries answer as for an empty renderer.
 
 use std::sync::{Mutex, Weak};
 
@@ -13,6 +13,7 @@ use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewD
 use zengine_gi::realtime::ProbeStats;
 
 mod compute;
+mod effects;
 mod instance_cull;
 mod light_probes;
 pub(super) mod occlusion;
@@ -67,6 +68,8 @@ pub(crate) struct D3d12State {
     lines: super::debug_lines::DebugLines,
     /// The quads of the sprite pass, with its caches.
     sprites: super::sprite_quads::SpriteQuads,
+    /// Visual effects: their programs by asset version and particle buffers by component.
+    effects: effects::Effects,
     /// What was reported as not ported, once each.
     warned: Mutex<FastSet<&'static str>>,
 }
@@ -102,6 +105,7 @@ impl D3d12State {
             reflection: Default::default(),
             lines: Default::default(),
             sprites: Default::default(),
+            effects: Default::default(),
             warned: Mutex::new(FastSet::default()),
         })
     }
@@ -581,16 +585,6 @@ impl D3d12State {
 
     pub fn lighting_refined(&self) -> bool {
         self.scene.as_ref().is_none_or(|p| p.probes.refined(self.draws.version()))
-    }
-
-    pub fn update_effects(&mut self, _db: &mut AssetDatabase, _scene: &Scene, _time: f32) {}
-
-    pub fn effect_particles(&mut self, _component: ObjectId) -> Option<Vec<[f32; 16]>> {
-        None
-    }
-
-    pub fn effect_alive_count(&mut self, _component: ObjectId) -> Option<u32> {
-        None
     }
 
     pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {

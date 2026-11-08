@@ -23,12 +23,14 @@ use zengine_render::rhi::{
     VertexAttribute, VertexBufferLayout, VertexFormat, ViewDesc, ViewDimension,
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
+use zengine_render::vfx::{VfxAsset, VfxBlock, VfxBurst, VfxOperator, VfxValue};
 use zengine_render::{
     DrawMode, RenderTarget, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches,
 };
 use zengine_scene::components::{
     Grid, GridLayout, Light, Light2D, MeshRenderer, Particle, ParticleSystem, PostSettings, ShadowCaster2D,
-    SkinnedMeshRenderer, SpriteRenderer, TILE_FLIP_X, Terrain, Tilemap, TilemapRenderer, register_builtin_components,
+    SkinnedMeshRenderer, SpriteRenderer, TILE_FLIP_X, Terrain, Tilemap, TilemapRenderer, VisualEffect,
+    register_builtin_components,
 };
 use zengine_scene::{InstanceBatch, Scene};
 use zengine_tilemap::{TileAsset, library};
@@ -1626,6 +1628,15 @@ where
     C: std::fmt::Display + std::str::FromStr + PartialEq + std::fmt::Debug,
     C::Err: std::fmt::Debug,
 {
+    mirror_scene_within(test, frame, count, 1000);
+}
+
+/// [`mirror_scene`] with fewer than one pixel in `parts` allowed to differ by more than 2.
+fn mirror_scene_within<C>(test: &str, frame: fn(&mut Renderer) -> (Vec<u8>, C), count: (C, &str), parts: usize)
+where
+    C: std::fmt::Display + std::str::FromStr + PartialEq + std::fmt::Debug,
+    C::Err: std::fmt::Debug,
+{
     if std::env::var_os(ALONE).is_none() {
         let mut renderer = match Renderer::headless() {
             Ok(r) => r,
@@ -1671,7 +1682,7 @@ where
     println!("NOTE: D3D12 vs wgpu: mean channel difference {mean:.4}, max {max}, {over} pixels over 2");
     let colors: std::collections::HashSet<[u8; 4]> = a.iter().step_by(31).copied().collect();
     assert!(colors.len() > 20, "{} colours", colors.len());
-    assert!(mean < 0.05 && over * 1000 < diffs.len(), "mean {mean:.4}, {over} pixels over 2, max {max}");
+    assert!(mean < 0.05 && over * parts < diffs.len(), "mean {mean:.4}, {over} pixels over 2, max {max}");
     // Again: what was made stays on the GPU, the same image comes out.
     assert_eq!(frame(&mut renderer).0, got);
     assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
@@ -3950,4 +3961,214 @@ fn ray_queries_on_its_own_d3d12() {
     ] {
         alone_with(test, &own);
     }
+}
+
+/// A graph of `capacity` slots: a burst of `count` at play, living 10 s, of `size`, in a box of `spread` around `center`.
+fn effect_graph(capacity: u32, count: f32, size: f32, center: [f32; 3], spread: [f32; 3], color: [f32; 4]) -> VfxAsset {
+    let blocks = ["Set Lifetime", "Set Size", "Set Position (Box)", "Set Color"];
+    let mut a = VfxAsset {
+        capacity,
+        rate: VfxValue::Literal([0.0; 4]),
+        initialize: blocks.iter().map(|b| VfxBlock::new(b)).collect(),
+        output: Vec::new(),
+        update: Vec::new(),
+        ..Default::default()
+    };
+    set_block(&mut a.initialize[0], "min", [10.0; 4]);
+    set_block(&mut a.initialize[0], "max", [10.0; 4]);
+    set_block(&mut a.initialize[1], "min", [size; 4]);
+    set_block(&mut a.initialize[1], "max", [size; 4]);
+    set_block(&mut a.initialize[2], "center", [center[0], center[1], center[2], 0.0]);
+    set_block(&mut a.initialize[2], "size", [spread[0], spread[1], spread[2], 0.0]);
+    set_block(&mut a.initialize[3], "color", color);
+    a.bursts.push(VfxBurst { time: 0.0, count, event: String::new() });
+    a
+}
+
+fn set_block(b: &mut VfxBlock, name: &str, v: [f32; 4]) {
+    b.settings.insert(name.to_owned(), VfxValue::Literal(v));
+}
+
+fn graph_operator(a: &mut VfxAsset, name: &str, inputs: &[(&str, VfxValue)]) -> VfxValue {
+    let mut o = VfxOperator::new(name);
+    for (k, v) in inputs {
+        o.inputs.insert((*k).to_owned(), v.clone());
+    }
+    a.operators.push(o);
+    VfxValue::Operator(a.operators.len() - 1)
+}
+
+/// Writes `a` as Assets/<name>.vfx and adds an object at `at` that plays it; its object and component.
+fn add_effect(
+    db: &mut AssetDatabase,
+    root: &std::path::Path,
+    scene: &mut Scene,
+    (name, at): (&str, Vec3),
+    a: &VfxAsset,
+) -> (zengine_core::ObjectId, zengine_core::ObjectId) {
+    let rel = format!("Assets/{name}.vfx");
+    zengine_core::files::write_text_file(root.join(&rel), &serde_json::to_string_pretty(&a.to_json()).unwrap())
+        .unwrap();
+    db.refresh();
+    let go = scene.create(name, None);
+    scene.transform_mut(go).local_position = at;
+    let id = scene.add_component(go, "VisualEffect").unwrap();
+    scene.get_as_mut::<VisualEffect>(id).unwrap().visual_effect_asset = db.ref_from_path(&rel);
+    (go, id)
+}
+
+/// Visual effects simulated for a second and drawn in several views: images and draws, then the alive particles.
+fn effects_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let (mut db, mut scene, vp) = meshes_scene(0);
+    let small = sprite_texture(&mut db, "test:small", (8, 8), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    db.set_project_root(root);
+    let db = &mut db;
+    let (red, teal) = ([1.0, 0.2, 0.1, 0.7], [0.1, 0.8, 0.7, 0.6]);
+
+    // Local space, moved and scaled by the object; the soft default texture.
+    let mut a = effect_graph(16, 16.0, 0.5, [0.0; 3], [1.5, 0.8, 0.5], red);
+    a.world_space = false;
+    let (local, soft) = add_effect(db, root, &mut scene, ("Local", Vec3::new(-3.0, 1.6, -1.5)), &a);
+    scene.transform_mut(local).local_scale = Vec3::new(1.3, 1.3, 1.3);
+    // Drawn before the effects: a sprite and a particle system in the middle of the one above.
+    let (blue, green) = (Color::rgba(0.2, 0.3, 1.0, 0.8), Color::rgba(0.2, 1.0, 0.3, 0.8));
+    add_sprite(&mut scene, Vec3::new(-3.0, 1.2, -1.5), |sp| sp.color = Color::rgba(0.9, 0.9, 0.2, 0.8));
+    add_particles(&mut scene, Vec3::new(-3.9, 1.9, -1.5), particle_row(Vec3::ZERO, 4, blue, green), |_| {});
+    // World space, additive, a texture of its own.
+    let mut a = effect_graph(12, 12.0, 0.6, [0.2, 1.8, -2.0], [2.0, 0.6, 0.4], teal);
+    (a.blend, a.texture) = (1, small.clone());
+    let (_, additive) = add_effect(db, root, &mut scene, ("Additive", Vec3::new(9.0, 9.0, 9.0)), &a);
+    // Opaque meshes, one with a texture.
+    let mut a = effect_graph(5, 5.0, 0.35, [2.6, 1.6, -0.8], [1.0, 0.5, 0.5], [0.9, 0.7, 0.2, 1.0]);
+    (a.blend, a.mesh) = (2, "builtin:Cube".to_owned());
+    let (_, cubes) = add_effect(db, root, &mut scene, ("Cubes", Vec3::ZERO), &a);
+    let mut a = effect_graph(3, 3.0, 0.9, [-1.5, 0.6, 0.6], [0.8, 0.2, 0.4], [1.0; 4]);
+    set_block(&mut a.initialize[3], "color", [1.0, 1.0, 1.0, 0.6]);
+    (a.blend, a.mesh, a.texture) = (0, "builtin:Sphere".to_owned(), small.clone());
+    let (spheres, _) = add_effect(db, root, &mut scene, ("Spheres", Vec3::ZERO), &a);
+    // Sorted back to front: overlapping quads, their colour by slot.
+    let mut a = effect_graph(6, 6.0, 1.6, [0.0; 3], [0.0; 3], [1.0; 4]);
+    a.sort = true;
+    let index = graph_operator(&mut a, "Particle Index", &[]);
+    let z = graph_operator(&mut a, "Multiply", &[("a", index.clone()), ("b", VfxValue::Literal([0.5; 4]))]);
+    let inputs = [("x", VfxValue::Literal([0.4; 4])), ("y", VfxValue::Literal([3.0; 4])), ("z", z)];
+    let center = graph_operator(&mut a, "Combine", &inputs);
+    a.initialize[2].settings.insert("center".into(), center);
+    let t = graph_operator(&mut a, "Divide", &[("a", index), ("b", VfxValue::Literal([5.0; 4]))]);
+    let lerp =
+        [("a", VfxValue::Literal([1.0, 0.0, 0.0, 0.6])), ("b", VfxValue::Literal([0.0, 0.3, 1.0, 0.6])), ("t", t)];
+    let color = graph_operator(&mut a, "Lerp", &lerp);
+    a.initialize[3].settings.insert("color".into(), color);
+    add_effect(db, root, &mut scene, ("Sorted", Vec3::ZERO), &a);
+    // More particles than a thread group or two: sorted and moving, their colour by slot.
+    let mut a = effect_graph(600, 600.0, 0.3, [1.0, 2.6, -2.5], [2.2, 1.0, 0.8], [1.0; 4]);
+    a.sort = true;
+    a.initialize.push(VfxBlock::new("Set Velocity Random"));
+    set_block(&mut a.initialize[4], "min", [-0.5, -0.5, -0.5, 0.0]);
+    set_block(&mut a.initialize[4], "max", [0.5, 0.5, 0.5, 0.0]);
+    let index = graph_operator(&mut a, "Particle Index", &[]);
+    let t = graph_operator(&mut a, "Divide", &[("a", index), ("b", VfxValue::Literal([599.0; 4]))]);
+    let lerp =
+        [("a", VfxValue::Literal([1.0, 0.9, 0.0, 0.5])), ("b", VfxValue::Literal([0.6, 0.0, 1.0, 0.5])), ("t", t)];
+    let color = graph_operator(&mut a, "Lerp", &lerp);
+    a.initialize[3].settings.insert("color".into(), color);
+    let (_, swarm) = add_effect(db, root, &mut scene, ("Swarm", Vec3::ZERO), &a);
+    // Falling, stopped by what the last view saw.
+    let mut a = effect_graph(24, 24.0, 0.2, [1.2, 2.5, -1.0], [2.0, 0.2, 1.0], [1.0; 4]);
+    a.update = ["Gravity", "Collide with Depth Buffer"].iter().map(|b| VfxBlock::new(b)).collect();
+    set_block(&mut a.update[1], "bounce", [0.0; 4]);
+    let (_, falling) = add_effect(db, root, &mut scene, ("Falling", Vec3::ZERO), &a);
+    // A rate over a short life, wrapping around the ring; reinitialized at the end.
+    let mut a = effect_graph(16, 0.0, 0.15, [-2.0, 2.8, -1.0], [0.2; 3], teal);
+    a.bursts.clear();
+    a.rate = VfxValue::Literal([40.0, 0.0, 0.0, 0.0]);
+    set_block(&mut a.initialize[0], "min", [0.3; 4]);
+    set_block(&mut a.initialize[0], "max", [0.5; 4]);
+    a.initialize.push(VfxBlock::new("Set Velocity Random"));
+    a.update.push(VfxBlock::new("Linear Drag"));
+    let (_, rate) = add_effect(db, root, &mut scene, ("Rate", Vec3::ZERO), &a);
+    // Only on an event.
+    let mut a = effect_graph(8, 0.0, 0.4, [3.0, 3.0, -1.0], [0.8, 0.3, 0.3], red);
+    a.bursts[0] = VfxBurst { time: 0.0, count: 8.0, event: "Boom".to_owned() };
+    let (_, boom) = add_effect(db, root, &mut scene, ("Boom", Vec3::ZERO), &a);
+    // Its file changes before the last update: new programs, an empty buffer.
+    let reloaded = |n: f32, color| effect_graph(8, n, 0.5, [-0.8, 3.0, -1.0], [0.8, 0.2, 0.2], color);
+    let (_, reload) = add_effect(db, root, &mut scene, ("Reloaded", Vec3::ZERO), &reloaded(4.0, red));
+    // Not drawn: another layer (but in a later view), a disabled effect, an inactive object.
+    let quads = |x: f32| effect_graph(4, 4.0, 0.7, [x, 3.4, -1.0], [0.4; 3], [0.9, 0.9, 0.1, 1.0]);
+    let (layered, in_layer) = add_effect(db, root, &mut scene, ("Layered", Vec3::ZERO), &quads(-1.0));
+    scene.get_mut(layered).unwrap().layer = 5;
+    let (_, disabled) = add_effect(db, root, &mut scene, ("Disabled", Vec3::ZERO), &quads(0.0));
+    scene.component_mut(disabled).unwrap().enabled = false;
+    let (inactive, unseen) = add_effect(db, root, &mut scene, ("Inactive", Vec3::ZERO), &quads(1.0));
+    scene.set_active(inactive, false);
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let without = ViewParams { culling_mask: !(1 << 5), ..vp.clone() };
+    for i in 0..30 {
+        r.update_effects(db, &scene, i as f32 / 30.0);
+        r.render_scene(db, &mut scene, &without, &mut rt);
+    }
+    for name in ["Local", "Additive", "Cubes", "Spheres", "Sorted", "Swarm", "Falling", "Rate", "Boom", "Layered"] {
+        assert_eq!(r.shader_error(&format!("Assets/{name}.vfx")), "", "{name}");
+    }
+    let post = ViewParams {
+        post: PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+        ..without.clone()
+    };
+    // Without particles, and elsewhere: its depth is not what the next simulation collides with.
+    let elsewhere = Vec3::new(2.0, 6.0, -5.0);
+    let none = ViewParams {
+        particles: false,
+        camera_pos: elsewhere,
+        view: Mat4::look_at_lh(elsewhere, Vec3::ZERO, Vec3::UP),
+        ..without.clone()
+    };
+    let (mut image, mut counts) = (Vec::new(), Vec::new());
+    let mut capture = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene, view: &ViewParams<'_>| {
+        r.render_scene(db, scene, view, &mut rt);
+        counts.push(r.stats().draw_calls.to_string());
+        image.extend(r.readback_rgba(&rt).unwrap());
+    };
+    for view in [&without, &post, &vp, &none] {
+        capture(r, db, &mut scene, view);
+    }
+    // Events, a pause, a reinit (an emptied buffer, started again), a changed file.
+    scene.get_as_mut::<VisualEffect>(boom).unwrap().send_event("Boom");
+    scene.get_as_mut::<VisualEffect>(soft).unwrap().pause = true;
+    scene.get_as_mut::<VisualEffect>(rate).unwrap().reinits += 1;
+    let rel = "Assets/Reloaded.vfx";
+    let json = serde_json::to_string_pretty(&reloaded(6.0, teal).to_json()).unwrap();
+    zengine_core::files::write_text_file(root.join(rel), &json).unwrap();
+    db.refresh();
+    r.update_effects(db, &scene, 31.0 / 30.0);
+    capture(r, db, &mut scene, &without);
+    // Turned off after the simulation: still not drawn.
+    scene.component_mut(cubes).unwrap().enabled = false;
+    scene.set_active(spheres, false);
+    capture(r, db, &mut scene, &without);
+    let size = (SCENE_W * SCENE_H * 4) as usize;
+    let frame = |i: usize| &image[i * size..(i + 1) * size];
+    assert!(frame(0) != frame(2), "the left-out layer was drawn");
+    assert!(frame(0) != frame(4), "the event and the reinit changed nothing");
+    assert!(frame(4) != frame(5), "effects turned off were drawn");
+    let mut last = Vec::new();
+    for id in [soft, additive, cubes, swarm, falling, rate, boom, reload, in_layer, disabled, unseen] {
+        last.push(r.effect_alive_count(id).map_or(-1, |n| n as i32).to_string());
+    }
+    (image, format!("{} / {}", counts.join(" "), last.join(" ")))
+}
+
+/// Visual effects of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_runs_visual_effects_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_runs_visual_effects_on_its_own_d3d12";
+    mirror_scene_within(
+        test,
+        effects_frames,
+        ("18 18 19 7 18 16 / 16 12 5 600 24 2 8 6 4 -1 -1".to_owned(), "draws in each view, then alive particles"),
+        20_000,
+    );
 }

@@ -1,6 +1,6 @@
 //! Visual effects (FR-GFX-07): the programs of `.vfx` graphs (built once per file version), the particle buffer and
 //! spawn state of each VisualEffect component, the simulation ([`Renderer::update_effects`], once per frame: the
-//! views only draw) and the drawing.
+//! views only draw) and the drawing. The spawn state and the constants are shared with the D3D12 backend.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use smallvec::SmallVec;
 use zengine_assets::AssetDatabase;
 use zengine_core::{FastSet, ObjectId, files, log_error, log_warn};
+use zengine_math::Mat4;
 use zengine_scene::Scene;
 use zengine_scene::components::VisualEffect;
 
@@ -40,7 +41,14 @@ pub(crate) struct EffectState {
     programs: Arc<EffectPrograms>,
     buffer: wgpu::Buffer,
     buffer_id: u64,
-    capacity: u32,
+    sim: EffectSim,
+    /// Sorted outputs: the (key, slot) buffer, its id and entries (a power of two).
+    sort: Option<(wgpu::Buffer, u64, u32)>,
+}
+
+/// One VisualEffect component's spawn state.
+pub(super) struct EffectSim {
+    pub capacity: u32,
     /// Next slot to spawn into (ring order: the oldest particles first).
     head: u32,
     /// Fraction of a particle carried to the next frame.
@@ -55,34 +63,61 @@ pub(crate) struct EffectState {
     frame: u32,
     events_seen: BTreeMap<String, u32>,
     reinits_seen: u32,
-    /// Sorted outputs: the (key, slot) buffer, its id and entries (a power of two).
-    sort: Option<(wgpu::Buffer, u64, u32)>,
+}
+
+/// What a simulation step runs: its constants, the particles to spawn, whether the buffer is emptied first and whether
+/// the update kernel runs.
+pub(super) struct EffectStep {
+    pub cb: VfxCb,
+    pub spawn: u32,
+    pub clear: bool,
+    pub update: bool,
 }
 
 /// `VfxCB` (b6) of the effect HLSL.
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
-struct VfxCb {
+pub(super) struct VfxCb {
     world: [f32; 16],
     time: [f32; 4],
-    info: [f32; 4],
+    pub info: [f32; 4],
     cam_right: [f32; 4],
     cam_up: [f32; 4],
     props: [[f32; 4]; MAX_VFX_PROPERTIES],
     depth_view_proj: [f32; 16],
     depth_inv_view_proj: [f32; 16],
     depth_info: [f32; 4],
-    sort_info: [f32; 4],
+    pub sort_info: [f32; 4],
     cam_pos: [f32; 4],
 }
 
 static NEXT_BUFFER: AtomicU64 = AtomicU64::new(1);
 
-impl EffectState {
+impl EffectSim {
+    /// A new effect of `capacity` slots, playing when it has an initial event.
+    pub fn new(asset: &VfxAsset, ve: &VisualEffect, capacity: u32) -> EffectSim {
+        let mut sim = EffectSim {
+            capacity,
+            head: 0,
+            carry: 0.0,
+            playing: false,
+            since_play: 0.0,
+            fired: vec![false; asset.bursts.len()],
+            pending: 0.0,
+            last_time: None,
+            frame: 0,
+            events_seen: ve.events.clone(),
+            reinits_seen: ve.reinits,
+        };
+        if !ve.initial_event_name.is_empty() {
+            sim.event(asset, &ve.initial_event_name);
+        }
+        sim
+    }
+
     /// Acts on an event sent to the effect: its play event starts spawning (time bursts again), its stop event
     /// stops it; bursts on the event add their particles.
-    fn event(&mut self, name: &str) {
-        let a = self.programs.asset.clone();
+    fn event(&mut self, a: &VfxAsset, name: &str) {
         if name == a.play_event {
             self.playing = true;
             self.since_play = 0.0;
@@ -95,6 +130,132 @@ impl EffectState {
             self.pending += b.count.max(0.0);
         }
     }
+
+    /// Advances to `time` (seconds): events, the spawn rate and bursts; None when there is nothing to run. `world` is
+    /// the effect's transform, `depth` the view-projection and size of the depth texture a view left.
+    pub fn step(
+        &mut self,
+        asset: &VfxAsset,
+        ve: &VisualEffect,
+        time: f32,
+        world: impl FnOnce() -> Mat4,
+        depth: Option<(&Mat4, u32, u32)>,
+    ) -> Option<EffectStep> {
+        // Reinit: an empty buffer, started again by the initial event.
+        let mut clear = false;
+        if ve.reinits != self.reinits_seen {
+            self.reinits_seen = ve.reinits;
+            (self.head, self.carry, self.pending, self.playing) = (0, 0.0, 0.0, false);
+            clear = true;
+            if !ve.initial_event_name.is_empty() {
+                self.event(asset, &ve.initial_event_name);
+            }
+        }
+        for (name, &count) in &ve.events {
+            let seen = self.events_seen.get(name).copied().unwrap_or(0);
+            for _ in seen..count {
+                self.event(asset, name);
+            }
+            self.events_seen.insert(name.clone(), count);
+        }
+        let rate = if ve.pause { 0.0 } else { ve.play_rate.max(0.0) };
+        let dt = self.last_time.map_or(0.0, |l| (time - l).clamp(0.0, 0.25)) * rate;
+        self.last_time = Some(time);
+        let overrides = ve.overrides();
+        let mut n = std::mem::take(&mut self.pending);
+        if self.playing {
+            self.carry += asset.evaluate_at(&asset.rate, &overrides, time, 0)[0].max(0.0) * dt;
+            self.since_play += dt;
+            for (b, fired) in asset.bursts.iter().zip(self.fired.iter_mut()) {
+                if b.event.is_empty() && !*fired && self.since_play >= b.time {
+                    *fired = true;
+                    n += b.count.max(0.0);
+                }
+            }
+        }
+        let whole = self.carry.floor();
+        self.carry -= whole;
+        let n = ((n + whole) as u64).min(self.capacity as u64) as u32;
+        if n == 0 && dt <= 0.0 && !clear {
+            return None;
+        }
+        let mut c = VfxCb::zeroed();
+        c.world = bytemuck::cast(world().m);
+        c.time = [dt, time, n as f32, self.head as f32];
+        c.info = [self.capacity as f32, self.frame as f32, if asset.world_space { 1.0 } else { 0.0 }, 0.0];
+        c.props = asset.property_values(&overrides);
+        if let Some((vpm, w, h)) = depth {
+            c.depth_view_proj = bytemuck::cast(vpm.m);
+            c.depth_inv_view_proj = bytemuck::cast(vpm.inverse().m);
+            c.depth_info = [w as f32, h as f32, 1.0, 0.0];
+            let cam = vpm.inverse().transform_point(zengine_math::Vec3::new(0.0, 0.0, 0.0));
+            c.cam_pos = [cam.x, cam.y, cam.z, 0.0];
+        }
+        self.head = ((self.head as u64 + n as u64) % self.capacity as u64) as u32;
+        self.frame = self.frame.wrapping_add(1);
+        Some(EffectStep { cb: c, spawn: n, clear, update: dt > 0.0 })
+    }
+}
+
+/// The slots of `asset` on a device that fits `max_slots`.
+pub(super) fn effect_capacity(asset: &VfxAsset, max_slots: u32) -> u32 {
+    let capacity = asset.capacity.clamp(1, max_slots.max(1));
+    if capacity < asset.capacity {
+        log_warn!("Visual effect capacity {} lowered to {capacity} (device limits)", asset.capacity);
+    }
+    capacity
+}
+
+/// The constants of a view's draw of an effect.
+pub(super) fn draw_cb(vp: &ViewParams<'_>, world: &Mat4, capacity: u32, asset: &VfxAsset, ve: &VisualEffect) -> VfxCb {
+    let mut c = VfxCb::zeroed();
+    c.world = bytemuck::cast(world.m);
+    c.info = [capacity as f32, 0.0, if asset.world_space { 1.0 } else { 0.0 }, 0.0];
+    c.cam_right = [vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0], 0.0];
+    c.cam_up = [vp.view.m[0][1], vp.view.m[1][1], vp.view.m[2][1], 0.0];
+    c.props = asset.property_values(&ve.overrides());
+    c.cam_pos = [vp.camera_pos.x, vp.camera_pos.y, vp.camera_pos.z, 0.0];
+    c
+}
+
+/// The (j, k) of each step of a bitonic sort of `n` entries (a power of two).
+pub(super) fn sort_steps(n: u32, mut step: impl FnMut(u32, u32)) {
+    let mut k = 2;
+    while k <= n {
+        let mut j = k / 2;
+        while j > 0 {
+            step(j, k);
+            j /= 2;
+        }
+        k *= 2;
+    }
+}
+
+/// The texture an effect's output samples.
+pub(super) fn effect_texture(asset: &VfxAsset, mesh: bool) -> &str {
+    match (asset.texture.is_empty(), mesh) {
+        (false, _) => asset.texture.as_str(),
+        (true, false) => "builtin:Soft",
+        (true, true) => "builtin:White",
+    }
+}
+
+/// How an effect's output blends and uses depth.
+pub(super) fn effect_states(asset: &VfxAsset) -> (Blend, DepthMode) {
+    match asset.blend {
+        1 => (Blend::Additive, DepthMode::Test),
+        2 => (Blend::Opaque, DepthMode::TestWrite),
+        _ => (Blend::Alpha, DepthMode::Test),
+    }
+}
+
+/// The graph at `path` and its expanded source.
+pub(super) fn effect_asset(db: &AssetDatabase, path: &str) -> Result<(VfxAsset, String), String> {
+    let text = files::read_text_file(db.absolute_path(path)).map_err(|e| format!("{path}: {e}"))?;
+    let j = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+    let asset = VfxAsset::from_json(&j).ok_or_else(|| format!("{path}: not a visual effect graph"))?;
+    let source = effect_source(db, &asset, path)?;
+    Ok((asset, source))
 }
 
 impl WgpuState {
@@ -133,7 +294,7 @@ impl WgpuState {
         let ids: Vec<ObjectId> = scene.view::<VisualEffect>().to_vec();
         let depth = self.vfx_depth.clone();
         let mut live = FastSet::default();
-        let mut work: Vec<(ObjectId, VfxCb, u32, bool)> = Vec::new();
+        let mut work: Vec<(ObjectId, EffectStep)> = Vec::new();
         let limits = self.gpu.device.limits();
         let max_slots = (limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) / VFX_PARTICLE_BYTES)
             .min(MAX_VFX_CAPACITY as u64) as u32;
@@ -148,103 +309,37 @@ impl WgpuState {
             let asset = programs.asset.clone();
             let fresh = self.effects.get(&cid).is_none_or(|s| !Arc::ptr_eq(&s.programs, &programs));
             if fresh {
-                let capacity = asset.capacity.clamp(1, max_slots.max(1));
-                if capacity < asset.capacity {
-                    log_warn!("Visual effect capacity {} lowered to {capacity} (device limits)", asset.capacity);
-                }
+                let capacity = effect_capacity(&asset, max_slots);
                 let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("visual effect particles"),
                     size: capacity as u64 * VFX_PARTICLE_BYTES,
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                let mut st = EffectState {
+                let st = EffectState {
                     programs: programs.clone(),
                     buffer,
                     buffer_id: NEXT_BUFFER.fetch_add(1, Ordering::Relaxed) | 1 << 44,
-                    capacity,
-                    head: 0,
-                    carry: 0.0,
-                    playing: false,
-                    since_play: 0.0,
-                    fired: vec![false; asset.bursts.len()],
-                    pending: 0.0,
-                    last_time: None,
-                    frame: 0,
-                    events_seen: ve.events.clone(),
-                    reinits_seen: ve.reinits,
+                    sim: EffectSim::new(&asset, ve, capacity),
                     sort: None,
                 };
-                if !ve.initial_event_name.is_empty() {
-                    st.event(&ve.initial_event_name);
-                }
                 self.effects.insert(cid, st);
             }
             let st = self.effects.get_mut(&cid).expect("made above");
-            // Reinit: an empty buffer, started again by the initial event.
-            let mut clear = false;
-            if ve.reinits != st.reinits_seen {
-                st.reinits_seen = ve.reinits;
-                (st.head, st.carry, st.pending, st.playing) = (0, 0.0, 0.0, false);
-                clear = true;
-                if !ve.initial_event_name.is_empty() {
-                    st.event(&ve.initial_event_name);
-                }
-            }
-            for (name, &count) in &ve.events {
-                let seen = st.events_seen.get(name).copied().unwrap_or(0);
-                for _ in seen..count {
-                    st.event(name);
-                }
-                st.events_seen.insert(name.clone(), count);
-            }
-            let rate = if ve.pause { 0.0 } else { ve.play_rate.max(0.0) };
-            let dt = st.last_time.map_or(0.0, |l| (time - l).clamp(0.0, 0.25)) * rate;
-            st.last_time = Some(time);
-            let overrides = ve.overrides();
-            let mut n = std::mem::take(&mut st.pending);
-            if st.playing {
-                st.carry += asset.evaluate_at(&asset.rate, &overrides, time, 0)[0].max(0.0) * dt;
-                st.since_play += dt;
-                for (b, fired) in asset.bursts.iter().zip(st.fired.iter_mut()) {
-                    if b.event.is_empty() && !*fired && st.since_play >= b.time {
-                        *fired = true;
-                        n += b.count.max(0.0);
-                    }
-                }
-            }
-            let whole = st.carry.floor();
-            st.carry -= whole;
-            let n = ((n + whole) as u64).min(st.capacity as u64) as u32;
-            if n == 0 && dt <= 0.0 && !clear {
-                continue;
-            }
-            let world = scene.local_to_world(go);
-            let mut c = VfxCb::zeroed();
-            c.world = bytemuck::cast(world.m);
-            c.time = [dt, time, n as f32, st.head as f32];
-            c.info = [st.capacity as f32, st.frame as f32, if asset.world_space { 1.0 } else { 0.0 }, 0.0];
-            c.props = asset.property_values(&overrides);
-            if let Some((_, vpm, w, h)) = &depth {
-                c.depth_view_proj = bytemuck::cast(vpm.m);
-                c.depth_inv_view_proj = bytemuck::cast(vpm.inverse().m);
-                c.depth_info = [*w as f32, *h as f32, 1.0, 0.0];
-                let cam = vpm.inverse().transform_point(zengine_math::Vec3::new(0.0, 0.0, 0.0));
-                c.cam_pos = [cam.x, cam.y, cam.z, 0.0];
-            }
-            st.head = ((st.head as u64 + n as u64) % st.capacity as u64) as u32;
-            st.frame = st.frame.wrapping_add(1);
-            work.push((cid, c, n, clear));
+            let seen = depth.as_ref().map(|d| (&d.1, d.2, d.3));
+            let Some(step) = st.sim.step(&asset, ve, time, || scene.local_to_world(go), seen) else { continue };
+            work.push((cid, step));
         }
         self.effects.retain(|k, _| live.contains(k));
         if work.is_empty() {
             return;
         }
         let mut enc = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("vfx") });
-        for (cid, c, n, clear) in work {
+        for (cid, step) in work {
             let st = &self.effects[&cid];
-            let (buffer, buffer_id, capacity) = (st.buffer.clone(), st.buffer_id, st.capacity);
+            let (buffer, buffer_id, capacity) = (st.buffer.clone(), st.buffer_id, st.sim.capacity);
             let programs = st.programs.clone();
+            let EffectStep { cb: c, spawn: n, clear, update } = step;
             if clear {
                 enc.clear_buffer(&buffer, 0, None);
             }
@@ -264,7 +359,7 @@ impl WgpuState {
                 pass.set_bind_group(0, &spawn_group, &spawn_offsets);
                 pass.dispatch_workgroups(n.div_ceil(64), 1, 1);
             }
-            if c.time[0] > 0.0 {
+            if update {
                 let groups = capacity.div_ceil(256);
                 pass.set_pipeline(&programs.update.1);
                 pass.set_bind_group(0, &update_group, &update_offsets);
@@ -288,8 +383,6 @@ impl WgpuState {
         if self.effects.is_empty() {
             return;
         }
-        let cam_right = [vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0], 0.0];
-        let cam_up = [vp.view.m[0][1], vp.view.m[1][1], vp.view.m[2][1], 0.0];
         let mut ids: Vec<ObjectId> = self.effects.keys().copied().collect();
         ids.sort_unstable();
         for cid in ids {
@@ -300,7 +393,7 @@ impl WgpuState {
             }
             let st = &self.effects[&cid];
             let (programs, buffer, buffer_id, capacity) =
-                (st.programs.clone(), st.buffer.clone(), st.buffer_id, st.capacity);
+                (st.programs.clone(), st.buffer.clone(), st.buffer_id, st.sim.capacity);
             let asset = programs.asset.clone();
             let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
             let blend = if asset.blend == 1 { "Additive" } else { "Alpha blend" };
@@ -322,36 +415,22 @@ impl WgpuState {
             }) {
                 continue;
             }
-            let mut c = VfxCb::zeroed();
-            c.world = bytemuck::cast(scene.local_to_world(go).m);
-            c.info = [capacity as f32, 0.0, if asset.world_space { 1.0 } else { 0.0 }, 0.0];
-            (c.cam_right, c.cam_up) = (cam_right, cam_up);
-            c.props = asset.property_values(&ve.overrides());
-            c.cam_pos = [vp.camera_pos.x, vp.camera_pos.y, vp.camera_pos.z, 0.0];
+            let mut c = draw_cb(vp, &scene.local_to_world(go), capacity, &asset, ve);
             // Back to front: (key, slot) pairs sorted for this view before its main pass.
             let sorted = asset.sort.then(|| self.sort_effect(cid, &programs, &c, &buffer, buffer_id)).flatten();
             c.info[3] = if sorted.is_some() { 1.0 } else { 0.0 };
             let cb = self.push_uniform_bytes(bytemuck::bytes_of(&c));
             let mesh =
                 (!asset.mesh.is_empty()).then(|| db.load_mesh(&asset.mesh)).flatten().and_then(|m| self.gpu_mesh(&m));
-            let tex = match (asset.texture.is_empty(), mesh.is_some()) {
-                (false, _) => asset.texture.as_str(),
-                (true, false) => "builtin:Soft",
-                (true, true) => "builtin:White",
-            };
             let view = db
-                .load_texture(tex)
+                .load_texture(effect_texture(&asset, mesh.is_some()))
                 .and_then(|t| self.gpu_texture(&t))
                 .map_or_else(|| self.fallbacks.white.clone(), |g| g.view.clone());
             let program = if mesh.is_some() { programs.draw_mesh.clone() } else { programs.draw.clone() };
             let vertex = if mesh.is_some() { VertexKind::Mesh } else { VertexKind::None };
             let mut key = PipelineKey::new(&program, vertex, Some(format), Some(DEPTH_FORMAT));
             key.cull = if mesh.is_some() { Some(wgpu::Face::Back) } else { None };
-            (key.blend, key.depth_mode) = match asset.blend {
-                1 => (Blend::Additive, DepthMode::Test),
-                2 => (Blend::Opaque, DepthMode::TestWrite),
-                _ => (Blend::Alpha, DepthMode::Test),
-            };
+            (key.blend, key.depth_mode) = effect_states(&asset);
             let pipeline = self.pipeline(&program, &key);
             let mut binds = Binds::default().cb(0, frame_ref).cb(6, cb).tex(6, &view).sam(6, &self.samplers.ui.clone());
             binds.storage.push((SRV_BASE + 5, buffer_id, buffer));
@@ -403,7 +482,7 @@ impl WgpuState {
         particles_id: u64,
     ) -> Option<(wgpu::Buffer, u64, u32)> {
         let st = self.effects.get_mut(&cid)?;
-        let n = st.capacity.next_power_of_two().max(2);
+        let n = st.sim.capacity.next_power_of_two().max(2);
         if st.sort.as_ref().is_none_or(|s| s.2 != n) {
             let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("visual effect sort"),
@@ -429,15 +508,7 @@ impl WgpuState {
             this.vfx_sorts.push((kernel.1.clone(), group, offsets, groups));
         };
         step(self, &programs.sort_keys, 0, 0);
-        let mut k = 2;
-        while k <= n {
-            let mut j = k / 2;
-            while j > 0 {
-                step(self, &programs.sort_step, j, k);
-                j /= 2;
-            }
-            k *= 2;
-        }
+        sort_steps(n, |j, k| step(self, &programs.sort_step, j, k));
         Some((sort, sort_id, n))
     }
 
@@ -445,7 +516,7 @@ impl WgpuState {
     /// velocity, lifetime, colour, size, rotation, seed and alive (1 / 0).
     pub fn effect_particles(&mut self, component: ObjectId) -> Option<Vec<[f32; 16]>> {
         let st = self.effects.get(&component)?;
-        let size = st.capacity as u64 * VFX_PARTICLE_BYTES;
+        let size = st.sim.capacity as u64 * VFX_PARTICLE_BYTES;
         let device = &self.gpu.device;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("vfx readback"),
@@ -477,10 +548,7 @@ impl WgpuState {
 
 /// Generates, expands and compiles an effect graph's four stages.
 fn build_effect(device: &wgpu::Device, db: &AssetDatabase, path: &str) -> Result<EffectPrograms, String> {
-    let text = files::read_text_file(db.absolute_path(path)).map_err(|e| format!("{path}: {e}"))?;
-    let j = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
-    let asset = VfxAsset::from_json(&j).ok_or_else(|| format!("{path}: not a visual effect graph"))?;
-    let source = effect_source(db, &asset, path)?;
+    let (asset, source) = effect_asset(db, path)?;
     let defines: Vec<String> = VFX_DEFINES.map(str::to_owned).to_vec();
     // The depth texture of Collide with Depth Buffer is read with Load (a depth format: not filterable).
     let ov = LayoutOverrides { unfilterable_textures: vec![SRV_BASE + 8], non_filtering_samplers: vec![] };
