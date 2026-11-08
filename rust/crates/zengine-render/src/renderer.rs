@@ -3151,10 +3151,7 @@ impl WgpuState {
         let particles_start = std::time::Instant::now();
         if vp.particles {
             // One instance per particle: the vertex shader turns its quad to the camera along these axes.
-            let billboard = cb::BillboardCb {
-                right: [vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0], 0.0],
-                up: [vp.view.m[0][1], vp.view.m[1][1], vp.view.m[2][1], 0.0],
-            };
+            let billboard = frame::billboard_cb(vp);
             let mut billboard_ref = None;
             let mut insts = std::mem::take(&mut self.particle_instances);
             let ids: Vec<ObjectId> = scene.view::<ParticleSystem>().to_vec();
@@ -3172,22 +3169,7 @@ impl WgpuState {
                     continue;
                 }
                 insts.clear();
-                insts.extend(sys.particles.iter().map(|p| {
-                    let t = clamp(p.age / p.lifetime, 0.0, 1.0);
-                    let c = Color::rgba(
-                        lerp(p.color0.r, p.color1.r, t),
-                        lerp(p.color0.g, p.color1.g, t),
-                        lerp(p.color0.b, p.color1.b, t),
-                        lerp(p.color0.a, p.color1.a, t),
-                    );
-                    let half = 0.5 * p.size * lerp(1.0, sys.size_end, t);
-                    let centre = if sys.world_space { p.position } else { world.transform_point(p.position) };
-                    cb::ParticleInstance {
-                        centre: [centre.x, centre.y, centre.z, half],
-                        color: [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b), c.a],
-                        angle: p.rotation * DEG2RAD,
-                    }
-                }));
+                frame::append_particles(sys, &world, &mut insts);
                 let (blend, tex_ref) =
                     (sys.blend, if sys.texture.is_empty() { "builtin:Soft".to_owned() } else { sys.texture.clone() });
                 let texture_name =
