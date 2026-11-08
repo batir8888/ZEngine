@@ -16,7 +16,7 @@ use zengine_scene::components::{Light2D, Light2DType, ShadowCaster2D, SpriteRend
 
 use super::sprite_quads::SpriteQuads;
 use super::{Binds, Prepared, ViewParams, WgpuState};
-use crate::capture::FrameEvent;
+use crate::capture::sprite_event;
 use crate::cb::{self, Light2dCb, MAX_FREEFORM_POINTS_2D, MAX_LIGHTS_2D, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::program::{Blend, DepthMode, PipelineKey, VertexKind};
 use crate::resources::View;
@@ -459,11 +459,7 @@ impl WgpuState {
         for b in batches {
             let count = b.count;
             let name = b.tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
-            if !self.capture.record(|| {
-                let (t, v) = (count as i32 / 3, count as i32);
-                let (sh, bl, de) = ("Sprite (2D lights)", "Alpha blend", "Test, no write");
-                FrameEvent::new("Sprites", &name, "sprite quads", "", sh, bl, de, "No cull", t, v)
-            }) {
+            if !self.capture.record(|| sprite_event("Sprite (2D lights)", &name, count)) {
                 first += count;
                 continue;
             }

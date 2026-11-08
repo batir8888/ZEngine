@@ -117,6 +117,7 @@ impl D3d12State {
             self.reflection.filter = Some((builtin_program("VSFull", Some("PSCopy"))?, sampler));
         }
         self.reflection.in_probe = true;
+        let capture_on = std::mem::take(&mut self.capture.on); // probe views are not part of a captured frame
         let mut drawn = Ok(());
         for face in 0..6 {
             drawn = self.try_render_scene(db, scene, &probes::face_view(vp, p, pos, face), &mut rt);
@@ -127,6 +128,7 @@ impl D3d12State {
                 break;
             }
         }
+        self.capture.on = capture_on;
         self.reflection.in_probe = false;
         self.reflection.target = Some(rt);
         drawn

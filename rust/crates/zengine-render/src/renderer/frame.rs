@@ -5,6 +5,80 @@ use super::light_clusters::{self, LightGrid};
 use super::*;
 use zengine_scene::SceneSettings;
 
+/// The frame debugger's event of an object of the main pass, in pass `transparent` or not; `overlay`: an object of the
+/// wireframe overlay.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn object_event(
+    name: &str,
+    mesh: &Mesh,
+    mat: &Material,
+    shader: Option<&ShaderAsset>,
+    skinned: bool,
+    lod_fading: bool,
+    transparent: bool,
+    overlay: bool,
+    overdraw: bool,
+    draw_mode: DrawMode,
+) -> FrameEvent {
+    let pass = if overlay {
+        "Wireframe overlay"
+    } else if transparent {
+        "Transparent"
+    } else {
+        "Opaque"
+    };
+    const BLENDS: [&str; 3] = ["Opaque", "Cutout (alpha test)", "Alpha blend"];
+    let blend = if overdraw { "Additive" } else { BLENDS[mat.blend_mode.clamp(0, 2) as usize] };
+    let depth = if mat.blend_mode == 2 || overdraw { "Test, no write" } else { "Less, write" };
+    let mut raster = if overdraw || overlay {
+        "Forced (debug mode)".to_owned()
+    } else if draw_mode == DrawMode::Wireframe {
+        "Wireframe".to_owned()
+    } else if mat.double_sided {
+        "No cull".to_owned()
+    } else {
+        "Back-face cull".to_owned()
+    };
+    if lod_fading {
+        raster += ", LOD dither";
+    }
+    let mut shader_name = format!("{}{}", mat.shader, if skinned { " (skinned)" } else { "" });
+    let passes = shader.map_or(1, |s| s.forward_passes().count());
+    if passes > 1 {
+        shader_name += &format!(" ({passes} passes)");
+    }
+    FrameEvent {
+        pass: pass.into(),
+        name: name.to_owned(),
+        mesh: mesh.name.clone(),
+        material: mat.name.clone(),
+        shader: shader_name,
+        blend: blend.into(),
+        depth: depth.into(),
+        raster,
+        triangles: (mesh.indices.len() / 3) as i32,
+        vertices: mesh.vertices.len() as i32,
+    }
+}
+
+/// The name of the post-processing event: what the view asks for.
+pub(super) fn post_effect_names(post: &PostSettings, lit: bool, gi: bool, ssr: bool) -> String {
+    let mut effects = "tonemap".to_owned();
+    for (on, name) in [
+        (post.bloom, ", bloom"),
+        (post.ssao && !gi, ", AO"),
+        (gi, ", SSRTGI"),
+        (post.dof, ", depth of field"),
+        (post.motion_blur, ", motion blur"),
+        (lit && ssr, ", SSR"),
+    ] {
+        if on {
+            effects += name;
+        }
+    }
+    effects
+}
+
 /// The camera's axes the billboards of particle systems turn along.
 pub(super) fn billboard_cb(vp: &ViewParams<'_>) -> cb::BillboardCb {
     cb::BillboardCb {

@@ -178,6 +178,36 @@ fn stopping_at_an_event() {
     r.set_frame_capture(true, ev.len() as i32 - 1);
     let px = render(&mut r, &mut db, &mut s, &vp, &mut rt);
     assert!(lit(&px, LEFT.0, LEFT.1) && lit(&px, RIGHT.0, RIGHT.1));
+
+    // Stopped before the sky: the corner stays black; at it, the sky is there.
+    let vp = view();
+    r.set_frame_capture(true, -1);
+    render(&mut r, &mut db, &mut s, &vp, &mut rt);
+    let sky = r.frame_events().iter().position(|e| e.pass == "Sky").unwrap() as i32;
+    r.set_frame_capture(true, sky - 1);
+    assert!(!lit(&render(&mut r, &mut db, &mut s, &vp, &mut rt), 2, 2));
+    r.set_frame_capture(true, sky);
+    assert!(lit(&render(&mut r, &mut db, &mut s, &vp, &mut rt), 2, 2));
+
+    // Stopped before the UI: the frame's events are there, but it is not drawn; at it, it is.
+    let v = |x: f32, y: f32| UiVertex { pos: [x, y], uv: [0.0, 0.0], color: [1.0; 4] };
+    let vertices = vec![v(0.0, 0.0), v(8.0, 0.0), v(8.0, 8.0)];
+    let batches = vec![UiBatch { first: 0, count: 3, texture: None, view: None, clip: None }];
+    let ui = UiDrawData { width: SIZE, height: SIZE, vertices, batches };
+    let vp = ViewParams { use_skybox: false, ..vp };
+    r.set_frame_capture(true, -1);
+    render(&mut r, &mut db, &mut s, &vp, &mut rt);
+    r.draw_ui(&ui, &rt);
+    let at_ui = r.frame_events().len() as i32 - 1;
+    r.set_frame_capture(true, at_ui - 1);
+    render(&mut r, &mut db, &mut s, &vp, &mut rt);
+    r.draw_ui(&ui, &rt);
+    assert_eq!(r.frame_events().last().unwrap().pass, "UI");
+    assert!(!lit(&r.readback_rgba(&rt).unwrap(), 6, 2), "past the limit");
+    r.set_frame_capture(true, at_ui);
+    render(&mut r, &mut db, &mut s, &vp, &mut rt);
+    r.draw_ui(&ui, &rt);
+    assert!(lit(&r.readback_rgba(&rt).unwrap(), 6, 2), "at the limit");
 }
 
 #[test]
