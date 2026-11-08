@@ -4888,6 +4888,128 @@ fn the_renderer_takes_lightmaps_into_custom_shaders_on_its_own_d3d12() {
     mirror_scene(test, custom_lightmaps_frames, ("7/7 7/7 7/7".to_owned(), "draws and objects of each view"));
 }
 
+/// Inverts what is behind it through a GrabPass, times `_Tint`.
+const CUSTOM_INVERT: &str = r#"Shader "Test/Invert" {
+    Properties { _Tint ("Tint", Color) = (1, 1, 1, 1) }
+    SubShader {
+        Tags { "Queue" = "Transparent" }
+        GrabPass { }
+        Pass {
+            ZWrite Off
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; float4 grab : TEXCOORD0; };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                o.pos = ZEngineObjectToClip(v.positionOS);
+                o.grab = ComputeGrabScreenPos(o.pos);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                float3 c = _GrabTexture.Sample(sampler_GrabTexture, i.grab.xy / i.grab.w).rgb;
+                return float4((1 - c) * _Tint.rgb, 1);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// Draws flat blue, then grabs that and halves it where a second named texture says.
+const CUSTOM_GRAB_SECOND: &str = r#"Shader "Test/GrabSecond" {
+    SubShader {
+        Tags { "Queue" = "Transparent" }
+        Pass {
+            ZWrite Off
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 vert(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS); }
+            float4 frag() : SV_Target { return float4(0.1, 0.3, 0.9, 1); }
+            ENDHLSL
+        }
+        GrabPass { "_Second" }
+        Pass {
+            ZWrite Off
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; float4 grab : TEXCOORD0; };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                o.pos = ZEngineObjectToClip(v.positionOS * float3(0.6, 0.6, 1));
+                o.grab = ComputeGrabScreenPos(o.pos);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                return float4(_Second.Sample(sampler_Second, i.grab.xy / i.grab.w).bgr, 1);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// GrabPasses: for every object over one another, named (only the first object of the view grabs), before a later pass,
+/// with a renderer's own values; on the sRGB target and the HDR one, and with occlusion culling.
+fn custom_grabs_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let (mut db, mut scene, mut vp) = meshes_scene(1);
+    r.set_occlusion_min_triangles(0);
+    let dir = tempfile::tempdir().unwrap();
+    let named = CUSTOM_INVERT
+        .replace("GrabPass { }", "GrabPass\n        {\n            \"_BG\"\n        }")
+        .replace("_GrabTexture", "_BG");
+    for (name, text) in [("Invert", CUSTOM_INVERT), ("Named", &named), ("Second", CUSTOM_GRAB_SECOND)] {
+        zengine_core::files::write_text_file(dir.path().join(format!("Assets/{name}.shader")), text).unwrap();
+    }
+    db.set_project_root(dir.path());
+    db.refresh();
+    let invert = custom_material_file(&mut db, dir.path(), "Invert", "Invert", &|_| {});
+    let named = custom_material_file(&mut db, dir.path(), "Named", "Named", &|_| {});
+    let second = custom_material_file(&mut db, dir.path(), "Second", "Second", &|_| {});
+    let (cube, wall) = ("builtin:Cube", [2.4, 2.4, 0.1]);
+    placed(&mut scene, "Invert A", [-4.0, 1.5, -2.0], wall, cube, Some(&invert));
+    placed(&mut scene, "Invert B", [-2.8, 1.5, -2.6], wall, cube, Some(&invert));
+    placed(&mut scene, "Named A", [0.0, 1.5, -2.0], wall, cube, Some(&named));
+    placed(&mut scene, "Named B", [1.2, 1.5, -2.6], wall, cube, Some(&named));
+    placed(&mut scene, "Second", [4.2, 1.5, -2.0], wall, cube, Some(&second));
+    let own = placed(&mut scene, "Own", [-1.6, 3.6, -3.0], [3.0, 1.2, 0.1], cube, Some(&invert));
+    let id = scene.find_component::<MeshRenderer>(own).expect("a renderer");
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().property_block = serde_json::json!({ "_Tint": [1.0, 0.4, 0.2, 1.0] });
+    vp.camera_pos = Vec3::new(0.0, 4.0, -11.0);
+    vp.view = Mat4::look_at_lh(vp.camera_pos, Vec3::new(0.0, 1.8, 0.0), Vec3::UP);
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let post = ViewParams { post: PostSettings { enabled: true, ..Default::default() }, ..vp.clone() };
+    let culled = ViewParams { occlusion_culling: true, history: 1, ..vp.clone() };
+    let (mut image, mut counts) = (Vec::new(), Vec::new());
+    for view in [&vp, &post, &culled, &culled] {
+        r.render_scene(&mut db, &mut scene, view, &mut rt);
+        let s = r.stats();
+        counts.push(format!("{}/{}", s.draw_calls, s.objects));
+        image.extend(r.readback_rgba(&rt).unwrap());
+    }
+    // Another size: the grab textures follow it.
+    let mut small = r.create_render_target(SCENE_W / 2, SCENE_H / 2);
+    r.render_scene(&mut db, &mut scene, &vp, &mut small);
+    image.extend(r.readback_rgba(&small).unwrap());
+    for name in ["Invert", "Named", "Second"] {
+        assert_eq!(r.shader_error(&format!("Assets/{name}.shader")), "");
+    }
+    drop(dir);
+    (image, counts.join(" "))
+}
+
+/// GrabPasses of custom shaders of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_grabs_for_custom_shaders_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_grabs_for_custom_shaders_on_its_own_d3d12";
+    mirror_scene(test, custom_grabs_frames, ("13/12 13/12 13/12 13/12".to_owned(), "draws and objects of each view"));
+}
+
 /// Custom shaders of backlog G-1 come out on the own D3D12 backend as on wgpu.
 #[test]
 fn the_renderer_draws_custom_shaders_on_its_own_d3d12() {

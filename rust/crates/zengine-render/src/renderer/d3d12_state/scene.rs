@@ -1121,8 +1121,12 @@ impl D3d12State {
         }
         // Runs with their own shaders, as on wgpu: not the skinned ones, nor in the views of geometry (there the built-in
         // path draws them, as it does shaders that cannot be used).
-        let main_targets =
-            custom::MainTargets { color: main_format, gbuffer: gbuffer.as_ref().map(|_| GBUFFER_FORMAT), gi: gi_on };
+        let main_targets = custom::MainTargets {
+            color: main_format,
+            gbuffer: gbuffer.as_ref().map(|_| GBUFFER_FORMAT),
+            gi: gi_on,
+            grab: (if post_on { Format::Rgba16Float } else { Format::Rgba8UnormSrgb }, target.width, target.height),
+        };
         let mut custom_context = custom::Context {
             device,
             db,
@@ -1248,6 +1252,7 @@ impl D3d12State {
         let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
         // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
         // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
+        let mut grabbed: Vec<String> = Vec::new();
         let mut draw_runs = |list: &mut d3d12::CommandList,
                              part: Part,
                              view: Option<&ViewCulling>,
@@ -1304,8 +1309,13 @@ impl D3d12State {
                     list.set_constants(2, bytemuck::cast_slice(props))?;
                     let textures = c.textures.as_ref().unwrap_or(&c.material.textures);
                     let black = custom_black.as_d3d12().ok_or("a texture of another renderer")?;
-                    let (mut binds, samplers) = custom_binds(&custom_samplers, black, textures)?;
+                    let (mut binds, mut samplers) = custom_binds(&custom_samplers, black, textures)?;
                     scene_views.bind(&mut binds);
+                    for (i, grab) in c.material.grab_views.iter().enumerate() {
+                        let reg = crate::shader::GRAB_REGISTER as usize + i;
+                        binds[reg] = Bind::Texture(grab);
+                        samplers[reg] = pass.clamped;
+                    }
                     if let Some(lm) = lightmap {
                         binds[24] = Bind::Texture(lm.atlas.as_d3d12().ok_or("a texture of another renderer")?);
                         list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
@@ -1331,7 +1341,20 @@ impl D3d12State {
                         }));
                         list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
                     }
-                    for p in &c.material.passes {
+                    for (k, p) in c.material.passes.iter().enumerate() {
+                        // The view so far is copied before this pass (named grabs: for the first object only).
+                        let mut copied = false;
+                        for grab in c.material.grabs.iter().filter(|g| g.before == k) {
+                            if grab.each || !grabbed.contains(&grab.name) {
+                                grabbed.push(grab.name.clone());
+                                list.copy_texture(target, &grab.texture);
+                                copied = true;
+                            }
+                        }
+                        if copied {
+                            set_targets(list);
+                            list.set_resources(&binds)?;
+                        }
                         list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
                         list.set_stencil_reference(p.stencil);
                         match indirect {
