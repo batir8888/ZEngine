@@ -3963,6 +3963,33 @@ fn ray_queries_on_its_own_d3d12() {
     }
 }
 
+/// GPU timers of backlog G-1: the frame debugger's test of them passes on the own D3D12 backend.
+#[test]
+fn the_renderer_times_its_passes_on_its_own_d3d12() {
+    if std::env::var_os(ALONE).is_some() {
+        return;
+    }
+    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    alone_with("frame_debugger::passes_are_gpu_timed", &own);
+}
+
+/// The renderer on the own D3D12 backend reports the video memory the OS counts for it.
+#[test]
+fn the_renderer_counts_its_gpu_memory_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_counts_its_gpu_memory_on_its_own_d3d12";
+    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    if std::env::var_os(ALONE).is_none() {
+        alone_with(test, &own);
+        return;
+    }
+    let r = Renderer::headless().unwrap();
+    let before = r.gpu_memory_mb();
+    assert!(before > 0.0);
+    let _big = r.create_render_target(4096, 4096);
+    let grown = r.gpu_memory_mb() - before;
+    assert!(grown >= 64.0, "a 4096 x 4096 target added {grown} MB");
+}
+
 /// A graph of `capacity` slots: a burst of `count` at play, living 10 s, of `size`, in a box of `spread` around `center`.
 fn effect_graph(capacity: u32, count: f32, size: f32, center: [f32; 3], spread: [f32; 3], color: [f32; 4]) -> VfxAsset {
     let blocks = ["Set Lifetime", "Set Size", "Set Position (Box)", "Set Color"];

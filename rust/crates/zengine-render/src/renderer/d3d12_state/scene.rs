@@ -488,9 +488,11 @@ impl D3d12State {
             shaders,
             shader_errors,
             custom: customs_state,
+            timers,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
+        timers.harvest(device, false);
         if vp.history != 0 {
             match pass.history.get(&vp.history) {
                 Some(m) => (rt.prev_view_proj, rt.has_prev) = (*m, true),
@@ -982,7 +984,9 @@ impl D3d12State {
             let casters = casters.as_ref().expect("made");
             let seen = ShadowView { view_proj: m, target, reach };
             let cull = &mut pass.cull;
+            let span = timers.begin(&mut list, if reach.is_none() { "GPU.Shadows" } else { "GPU.Local shadows" });
             shadow_pass(&mut list, device, pipelines, &shadows, &draws, casters, draw_list, cull, visible, &seen)?;
+            timers.end(&mut list, span);
             stats.shadow_passes += 1;
         }
         cpu_track("CPU.Shadows", shadows_start);
@@ -1198,10 +1202,12 @@ impl D3d12State {
                 .collect(),
             None => Vec::new(),
         };
+        let span = timers.begin(&mut list, "GPU.Occlusion");
         let split = match occluding.as_mut() {
             Some(v) => occlusion.early(v, &mut list, &view_proj)?,
             None => false,
         };
+        timers.end(&mut list, span);
         list.bind_for_draws();
         let set_targets = |list: &mut d3d12::CommandList| match (&gbuffer, &gi_targets) {
             (Some(g), Some([indirect, diffuse])) => list.set_targets(&[target, g, indirect, diffuse], Some(&depth)),
@@ -1209,6 +1215,7 @@ impl D3d12State {
             _ => list.set_targets(&[target], Some(&depth)),
         };
         set_targets(&mut list);
+        let main_span = timers.begin(&mut list, "GPU.Main");
         // Every draw of a pass with the g-buffer has its second target, masked unless the draw writes it.
         let g_format = gbuffer.as_ref().map(|_| GBUFFER_FORMAT);
         list.set_constants(0, bytemuck::bytes_of(&f))?;
@@ -1248,12 +1255,12 @@ impl D3d12State {
             local: local_map,
             cells: cells.as_ref().map(|(buffer, range)| (*buffer, *range)),
         };
-        let opaque_start = std::time::Instant::now();
         let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
         // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
         // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
         let mut grabbed: Vec<String> = Vec::new();
         let mut draw_runs = |list: &mut d3d12::CommandList,
+                             timers: &mut super::timers::Timers,
                              part: Part,
                              view: Option<&ViewCulling>,
                              these: &[(&[Item], bool)],
@@ -1261,9 +1268,18 @@ impl D3d12State {
             let counted = *stats;
             // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
             let (mut bound_mat, mut bound_mesh) = (None, None);
+            let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
+            let mut blending = false;
             for (k, &(run, transparent_pass)) in these.iter().enumerate() {
                 if (transparent_pass || k >= unculled) && part == Part::Early {
                     break;
+                }
+                if transparent_pass && !blending {
+                    blending = true;
+                    timers.end(list, section);
+                    section = timers.begin(list, "GPU.Transparent");
+                    cpu_track("CPU.Opaque", started);
+                    started = std::time::Instant::now();
                 }
                 // The second part of a split pass: what the culling lets through, then what it does not touch.
                 let late = part == Part::Late && !transparent_pass && k < unculled;
@@ -1523,6 +1539,8 @@ impl D3d12State {
                     }
                 }
             }
+            timers.end(list, section);
+            cpu_track(if blending { "CPU.Transparent" } else { "CPU.Opaque" }, started);
             if overlay {
                 *stats = counted;
             }
@@ -1530,13 +1548,15 @@ impl D3d12State {
         };
         if split {
             // Occlusion culling: first what was seen last frame, then what its depth does not hide.
-            draw_runs(&mut list, Part::Early, occluding.as_ref(), &runs, false)?;
+            draw_runs(&mut list, timers, Part::Early, occluding.as_ref(), &runs, false)?;
             let v = occluding.as_mut().expect("culling on");
+            let span = timers.begin(&mut list, "GPU.Occlusion");
             occlusion.late(v, &mut list, device, &depth_sampled, &view_proj)?;
+            timers.end(&mut list, span);
             set_targets(&mut list);
-            draw_runs(&mut list, Part::Late, occluding.as_ref(), &runs, false)?;
+            draw_runs(&mut list, timers, Part::Late, occluding.as_ref(), &runs, false)?;
         } else {
-            draw_runs(&mut list, Part::All, occluding.as_ref(), &runs, false)?;
+            draw_runs(&mut list, timers, Part::All, occluding.as_ref(), &runs, false)?;
         }
         if draw_mode == DrawMode::ShadedWireframe {
             // Dark edges over the shaded result: the opaque objects one at a time, with the overlay's frame block.
@@ -1544,9 +1564,10 @@ impl D3d12State {
             edges.debug_params[0] = 9.0;
             list.set_constants(0, bytemuck::bytes_of(&edges))?;
             let each: Vec<(&[Item], bool)> = opaque.chunks(1).map(|run| (run, false)).collect();
-            draw_runs(&mut list, Part::All, None, &each, true)?;
+            draw_runs(&mut list, timers, Part::All, None, &each, true)?;
             list.set_constants(0, bytemuck::bytes_of(&f))?;
         }
+        let record_start = std::time::Instant::now();
         // Sprites and tilemaps by batches, alpha blended, depth tested but not written: with the sprite program under
         // 2D lights, as plain quads without.
         if let Some(l) = &lights_2d {
@@ -1665,6 +1686,8 @@ impl D3d12State {
             }
             stats.draw_calls += 1;
         }
+        cpu_track("CPU.Record", record_start);
+        let lines_start = std::time::Instant::now();
         // Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
         if vp.draw_debug_lines && !lines.is_empty() {
             let depth_count = lines.join();
@@ -1693,7 +1716,10 @@ impl D3d12State {
             // Depth collisions of visual effects use what this view saw.
             effects.depth = Some((rt.depth_view.clone(), view_proj, rt.width, rt.height));
         }
-        cpu_track("CPU.Opaque", opaque_start);
+        timers.end(&mut list, main_span);
+        cpu_track("CPU.Lines", lines_start);
+        let post_start = std::time::Instant::now();
+        let span = (hdr.is_some() || vp.fxaa).then(|| timers.begin(&mut list, "GPU.PostProcess")).flatten();
         if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs {
                 indirect,
@@ -1706,8 +1732,12 @@ impl D3d12State {
         if vp.fxaa {
             post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?;
         }
+        timers.end(&mut list, span);
+        cpu_track("CPU.PostProcess", post_start);
         let submit_start = std::time::Instant::now();
+        timers.resolve(&mut list);
         let fence = device.submit(list)?;
+        timers.submitted(fence);
         cpu_track("CPU.Submit", submit_start);
         if let Some(v) = occluding {
             v.end(rt, fence);

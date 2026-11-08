@@ -22,6 +22,7 @@ mod post;
 mod raytracing;
 mod reflection_probes;
 mod scene;
+mod timers;
 
 /// The UI program, built on first use.
 struct UiProgram {
@@ -45,6 +46,7 @@ pub(crate) struct D3d12State {
     scene: Option<scene::ScenePass>,
     /// Post-processing and FXAA.
     post: Option<post::PostPass>,
+    timers: timers::Timers,
     stats: RendererStats,
     shaders: ShaderLibrary,
     /// Errors of shader files by path, for the editor.
@@ -82,7 +84,9 @@ impl D3d12State {
     pub fn headless(debug: bool) -> Result<D3d12State, String> {
         let device = d3d12::Device::new(debug)?;
         let backbuffer = RenderTarget::new_d3d12(&device, 1, 1)?;
+        let timers = timers::Timers::new(&device);
         Ok(D3d12State {
+            timers,
             device,
             pipelines: d3d12::PipelineCache::default(),
             ui: None,
@@ -328,15 +332,16 @@ impl D3d12State {
     }
 
     pub fn gpu_timing_available(&self) -> bool {
-        false
+        self.timers.available()
     }
 
     pub fn gpu_pass_parts_timed(&self) -> bool {
-        false
+        self.timers.available()
     }
 
-    pub fn collect_gpu_timings(&mut self, _wait: bool) -> Vec<(&'static str, f64)> {
-        Vec::new()
+    pub fn collect_gpu_timings(&mut self, wait: bool) -> Vec<(&'static str, f64)> {
+        self.timers.harvest(&self.device, wait);
+        self.timers.last.clone()
     }
 
     pub fn draw_line(&mut self, a: Vec3, b: Vec3, c: Color, depth_test: bool) {
@@ -389,6 +394,7 @@ impl D3d12State {
         let _p = zengine_platform::profile!("Render.Scene");
         db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
         if let Err(e) = self.try_render_scene(db, scene, vp, rt) {
+            self.timers.discard();
             self.failed("the scene pass", &e);
         }
     }
@@ -475,6 +481,7 @@ impl D3d12State {
         let _p = zengine_platform::profile!("Render.UI");
         let cpu_start = std::time::Instant::now();
         if let Err(e) = self.try_draw_ui(data, rt) {
+            self.timers.discard();
             self.failed("the UI pass", &e);
         }
         cpu_track("CPU.UI", cpu_start);
@@ -483,8 +490,18 @@ impl D3d12State {
     fn try_draw_ui(&mut self, data: &UiDrawData, rt: &RenderTarget) -> Result<(), String> {
         let Some(target) = rt.srgb_view.as_d3d12() else { return Err("a target of another renderer".into()) };
         let mut list = self.device.command_list()?;
+        let span = self.timers.begin(&mut list, "GPU.UI");
         self.draw_ui_in(&mut list, data, target, COLOR_SRGB, (rt.width, rt.height), true)?;
-        self.device.submit(list).map(drop)
+        self.timers.end(&mut list, span);
+        self.submit_timed(list).map(drop)
+    }
+
+    /// Submits `list` with the timers' spans in it.
+    fn submit_timed(&mut self, mut list: d3d12::CommandList) -> Result<u64, String> {
+        self.timers.resolve(&mut list);
+        let fence = self.device.submit(list)?;
+        self.timers.submitted(fence);
+        Ok(fence)
     }
 
     /// The UI pass recorded into `list`: `data` alpha-blended over `target` (`format`, `size`); `count_stats`: its
@@ -563,16 +580,19 @@ impl D3d12State {
         let Some(target) = self.backbuffer.unorm_view.as_d3d12().cloned() else { return };
         let size = (self.backbuffer.width, self.backbuffer.height);
         let result = self.device.command_list().and_then(|mut list| {
+            let span = self.timers.begin(&mut list, "GPU.UI");
             self.draw_ui_in(&mut list, data, &target, COLOR_FORMAT, size, true)?;
-            self.device.submit(list)
+            self.timers.end(&mut list, span);
+            self.submit_timed(list)
         });
         if let Err(e) = result {
+            self.timers.discard();
             self.failed("the editor interface", &e);
         }
     }
 
     pub fn gpu_memory_mb(&self) -> f64 {
-        0.0
+        self.device.memory_used() as f64 / (1024.0 * 1024.0)
     }
 
     pub fn reload_shaders(&mut self) {

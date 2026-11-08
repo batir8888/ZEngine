@@ -136,14 +136,33 @@ impl Capture {
 
 /// Submissions in flight that can be timed: a frame submits two or more and is read back frames later, and the ones
 /// past the last free slot go untimed (with 4, a third of the GPU time of a frame was missing from the tracks).
-const SLOTS: usize = 16;
+pub(crate) const SLOTS: usize = 16;
 /// Queries per submission (two per timed pass).
-const QUERIES: u32 = 128;
+pub(crate) const QUERIES: u32 = 128;
 
 const FREE: u8 = 0;
 const MAPPING: u8 = 1;
 const MAPPED: u8 = 2;
 const FAILED: u8 = 3;
+
+/// Adds `ms` to the results of `track`.
+pub(crate) fn add_timing(out: &mut Vec<(&'static str, f64)>, track: &'static str, ms: f64) {
+    match out.iter_mut().find(|(t, _)| *t == track) {
+        Some((_, v)) => *v += ms,
+        None => out.push((track, ms)),
+    }
+}
+
+/// Adds the harvested results to the profiler and keeps them as the last ones (when there are any).
+pub(crate) fn publish_timings(out: Vec<(&'static str, f64)>, last: &mut Vec<(&'static str, f64)>) {
+    if !out.is_empty() {
+        let mut p = zengine_platform::profiler::Profiler::get();
+        for &(track, ms) in &out {
+            p.add(track, ms);
+        }
+        *last = out;
+    }
+}
 
 /// The queries of one submission and where their results go.
 struct Slot {
@@ -274,10 +293,7 @@ impl GpuTimers {
                             let (t0, t1) = (ticks[begin as usize], ticks[begin as usize + 1]);
                             if t1 >= t0 {
                                 let ms = (t1 - t0) as f64 * self.period_ns as f64 / 1.0e6;
-                                match out.iter_mut().find(|(t, _)| *t == track) {
-                                    Some((_, v)) => *v += ms,
-                                    None => out.push((track, ms)),
-                                }
+                                add_timing(&mut out, track, ms);
                             }
                         }
                     }
@@ -289,12 +305,6 @@ impl GpuTimers {
             slot.spans.clear();
             slot.state.store(FREE, Ordering::Release);
         }
-        if !out.is_empty() {
-            let mut p = zengine_platform::profiler::Profiler::get();
-            for &(track, ms) in &out {
-                p.add(track, ms);
-            }
-            self.last = out;
-        }
+        publish_timings(out, &mut self.last);
     }
 }
