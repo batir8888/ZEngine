@@ -57,6 +57,8 @@ pub(super) struct CustomMaterial {
     /// The textures of the GrabPasses, from t12 in the order of [`ShaderAsset::grab_names`].
     pub grab_views: Vec<Arc<d3d12::Texture>>,
     pub grabs: Vec<Grab>,
+    /// The buffer that the shader's virtual textures mark the pages they sample in.
+    pub feedback: Option<Arc<d3d12::Buffer>>,
 }
 
 /// Copies the view so far into `texture` before the pass with index `before`.
@@ -136,6 +138,8 @@ pub(super) struct Context<'a> {
     pub customs: &'a mut Customs,
     pub samplers: &'a mut TextureSamplers,
     pub linear: d3d12::Sampler,
+    pub list: &'a mut d3d12::CommandList,
+    pub virtual_textures: &'a mut super::virtual_textures::VirtualTextures,
 }
 
 impl Context<'_> {
@@ -186,8 +190,8 @@ impl Context<'_> {
         };
         let (mut props, mut textures) = (None, None);
         if let Some(block) = r.block.as_ref().filter(|_| !instanced) {
-            let (values, names) = custom::property_values(s, mat, Some(block));
-            textures = Some(self.property_textures(&names)?);
+            let (mut values, names) = custom::property_values(s, mat, Some(block));
+            textures = Some(self.property_textures(s, &names, &mut values)?);
             props = Some(values);
         }
         Ok(CustomRun { shader: s.clone(), material, object, props, textures, lightmap: lightmap.is_some() })
@@ -248,7 +252,7 @@ impl Context<'_> {
             lightmapped,
             gbuffer: targets.is_some_and(|t| t.gbuffer.is_some()),
             gi: targets.is_some_and(|t| t.gi),
-            virtual_textures: false,
+            virtual_textures: true,
         };
         let mut passes = Vec::with_capacity(indices.len());
         for i in indices {
@@ -268,8 +272,8 @@ impl Context<'_> {
             let stencil = custom_material::set_pass_states(&mut key, s, mat, i, main);
             passes.push(PassDraw { program: cp, key, stencil });
         }
-        let (props, names) = custom::property_values(s, mat, None);
-        let textures = self.property_textures(&names)?;
+        let (mut props, names) = custom::property_values(s, mat, None);
+        let textures = self.property_textures(s, &names, &mut props)?;
         let lightmap = passes.iter().any(|p| p.program.lightmap.is_some());
         let (mut grab_views, mut grabs) = (Vec::new(), Vec::new());
         if let Some(t) = targets {
@@ -281,15 +285,39 @@ impl Context<'_> {
                 grabs.push(Grab { before, name, each, texture });
             }
         }
-        Ok(Some(Arc::new(CustomMaterial { passes, props, textures, lightmap, grab_views, grabs })))
+        let feedback =
+            s.properties.iter().any(|p| p.virtual_texture).then(|| self.virtual_textures.feedback()).flatten();
+        Ok(Some(Arc::new(CustomMaterial { passes, props, textures, lightmap, grab_views, grabs, feedback })))
     }
 
     /// Views and samplers of a shader's texture properties (t4.. / s4..), from `custom::property_values`. Virtual
-    /// texture properties are ordinary textures here.
-    fn property_textures(&mut self, names: &[String]) -> Result<CustomTextures, String> {
-        let mut out = Vec::with_capacity(names.len());
+    /// texture properties bind their page tables (and the tile cache once) and write their constants into `values`.
+    fn property_textures(
+        &mut self,
+        s: &ShaderAsset,
+        names: &[String],
+        values: &mut [f32],
+    ) -> Result<CustomTextures, String> {
+        let mut out = Vec::with_capacity(names.len() + 2);
+        let (virtual_props, vt_base) = vt::virtual_properties(s);
+        let mut vt_index = 0;
         for (i, name) in names.iter().enumerate() {
             let device = self.device;
+            if virtual_props.get(i) == Some(&true) {
+                vt_index += 1;
+                let tex = match name.strip_prefix("default:") {
+                    Some(d) => Some(self.virtual_textures.policy.default_texture(d)),
+                    None => self.db.load_texture(name),
+                };
+                if let Some((view, params)) = self.virtual_textures.property(device, self.list, tex)? {
+                    let at = vt_base + (vt_index - 1) * 4;
+                    if let Some(v) = values.get_mut(at..at + 4) {
+                        v.copy_from_slice(&params);
+                    }
+                    out.push((4 + i as u32, view, self.linear));
+                }
+                continue;
+            }
             let (view, sampler) = match name.strip_prefix("default:") {
                 Some(d) => {
                     let c = &mut *self.customs;
@@ -316,6 +344,12 @@ impl Context<'_> {
                 }
             };
             out.push((4 + i as u32, view, sampler));
+        }
+        if vt_index > 0
+            && let Some((srgb, linear, sampler)) = self.virtual_textures.cache(self.device)?
+        {
+            out.push((crate::shader::VT_CACHE_REGISTER, srgb, sampler));
+            out.push((crate::shader::VT_CACHE_REGISTER + 1, linear, sampler));
         }
         Ok(out)
     }

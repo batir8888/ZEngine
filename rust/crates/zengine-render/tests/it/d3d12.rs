@@ -5389,3 +5389,161 @@ fn texture_streaming_works_on_its_own_d3d12() {
         alone_with(test, &own);
     }
 }
+
+/// Two virtual textures around an ordinary one, in the main pass and in the shadows.
+const VIRTUAL_TWO: &str = r#"Shader "Test/VirtualTwo" {
+    Properties {
+        [VirtualTexture] _Big ("Big", 2D) = "white" {}
+        _Plain ("Plain", 2D) = "gray" {}
+        [VirtualTexture] _Second ("Second", 2D) = "black" {}
+    }
+    SubShader {
+        HLSLINCLUDE
+        #include "ZEngine.hlsl"
+        struct V2F { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+        V2F vert(ZEngineAttributes v) { V2F o; o.pos = ZEngineObjectToClip(v.positionOS); o.uv = v.uv; return o; }
+        ENDHLSL
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 frag(V2F i) : SV_Target {
+                float4 big = ZE_SAMPLE_VT(_Big, i.uv * 0.75);
+                float4 second = ZE_SAMPLE_VT(_Second, i.uv * 1.5 - 0.25);
+                return float4(big.rgb * 0.6 + second.rgb * 0.3 + _Plain.Sample(sampler_Plain, i.uv).rgb * 0.1, 1);
+            }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode" = "ShadowCaster" }
+            Cull Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float4 frag(V2F i) : SV_Target { clip(ZE_SAMPLE_VT(_Big, i.uv).a - 0.5); return 0; }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// A 1024 x 1024 texture with a square of its own in every 128 x 128 tile and holes in its alpha, as `test:<name>`.
+fn tiled_texture(db: &mut AssetDatabase, name: &str, srgb: bool, wrap_mode: i32) -> Arc<Texture> {
+    let n = 1024usize;
+    let mut rgba = Vec::with_capacity(n * n * 4);
+    for y in 0..n {
+        for x in 0..n {
+            let (tx, ty) = (x / 128, y / 128);
+            let inside = (24..104).contains(&(x % 128)) && (24..104).contains(&(y % 128));
+            let c = if inside { [(tx * 36) as u8, (ty * 36) as u8, 255 - (tx * ty * 5) as u8] } else { [235, 225, 60] };
+            let a = if (x / 96 + y / 96) % 2 == 0 { 255 } else { 0 };
+            rgba.extend([c[0], c[1], c[2], a]);
+        }
+    }
+    let t = Arc::new(Texture {
+        name: name.into(),
+        width: n as i32,
+        height: n as i32,
+        source_width: n as i32,
+        source_height: n as i32,
+        srgb,
+        wrap_mode,
+        rgba,
+        ..Default::default()
+    });
+    db.register_transient_texture(&format!("test:{name}"), Some(t.clone()));
+    t
+}
+
+/// Virtual textures: sRGB and linear, wrapped and clamped, a compressed one, defaults, a renderer's own property, and
+/// the tiles that only a shadow asks for.
+fn virtual_texture_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    assert!(r.supports_virtual_textures());
+    let (mut db, mut scene, vp) = meshes_scene(1);
+    let dir = tempfile::tempdir().unwrap();
+    zengine_core::files::write_text_file(dir.path().join("Assets/VirtualTwo.shader"), VIRTUAL_TWO).unwrap();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let textures = [
+        tiled_texture(&mut db, "big", true, 0),
+        tiled_texture(&mut db, "second", false, 1),
+        tiled_texture(&mut db, "shadow", true, 0),
+        tiled_texture(&mut db, "own", true, 0),
+    ];
+    streamed_bc1(&mut db, "compressed");
+    let root = dir.path();
+    let shader = "VirtualTwo";
+    let both = custom_material_file(&mut db, root, "Both", shader, &|m| {
+        m.shader_properties = serde_json::json!({ "_Big": "test:big", "_Second": "test:second" });
+    });
+    let compressed = custom_material_file(&mut db, root, "Compressed", shader, &|m| {
+        m.shader_properties = serde_json::json!({ "_Big": "test:compressed", "_Second": "test:second" });
+    });
+    let bare = custom_material_file(&mut db, root, "Bare", shader, &|_| {});
+    let shadow = custom_material_file(&mut db, root, "Shadow", shader, &|m| {
+        m.shader_properties = serde_json::json!({ "_Big": "test:shadow" });
+    });
+    let cube = "builtin:Cube";
+    let near = placed(&mut scene, "Both", [-1.4, 2.0, -3.5], [1.6; 3], cube, Some(&both));
+    placed(&mut scene, "Compressed", [1.6, 2.2, -3.5], [1.2; 3], cube, Some(&compressed));
+    placed(&mut scene, "Bare", [3.4, 1.0, -2.0], [0.8; 3], cube, Some(&bare));
+    let own = placed(&mut scene, "Own", [0.2, 3.2, -2.0], [0.8; 3], cube, Some(&bare));
+    let id = scene.find_component::<MeshRenderer>(own).expect("a renderer");
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().property_block = serde_json::json!({ "_Big": "test:own" });
+    // Behind the camera: only its shadow samples the texture.
+    placed(&mut scene, "Shadow", [0.0, 3.0, -14.0], [2.0; 3], cube, Some(&shadow));
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let (mut image, mut report) = (Vec::new(), Vec::new());
+    let mut step = |r: &mut Renderer, scene: &mut Scene, views: usize| {
+        for _ in 0..views {
+            r.render_scene(&mut db, scene, &vp, &mut rt);
+            r.readback_rgba(&rt).unwrap();
+        }
+        image.extend(r.readback_rgba(&rt).unwrap());
+        let tiles = textures.iter().map(|t| match r.virtual_texture_residency(t) {
+            Some((finest, tiles)) => format!("{finest}:{tiles}"),
+            None => "-".to_owned(),
+        });
+        let s = r.virtual_texture_stats();
+        report.push(format!(
+            "{} ({} textures, {} of {} tiles, {} loaded, {} asked)",
+            tiles.collect::<Vec<_>>().join(" "),
+            s.virtual_textures,
+            s.resident_tiles,
+            s.cache_tiles,
+            s.tiles_loaded,
+            s.requested_pages,
+        ));
+    };
+    // The first view has only the coarsest tiles.
+    step(r, &mut scene, 1);
+    step(r, &mut scene, 12);
+    scene.transform_mut(near).local_position = Vec3::new(-0.9, 3.0, -5.6);
+    step(r, &mut scene, 12);
+    drop(step);
+    assert_eq!(r.shader_error("Assets/VirtualTwo.shader"), "");
+    (image, report.join("; "))
+}
+
+/// Virtual textures on the own D3D12 backend: the tiles, the counters and the pictures of wgpu.
+#[test]
+fn the_renderer_samples_virtual_textures_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_samples_virtual_textures_on_its_own_d3d12";
+    let steps = [
+        "3:1 3:1 3:1 3:1 (0 textures, 0 of 0 tiles, 6 loaded, 0 asked)",
+        "1:21 3:1 2:5 2:5 (6 textures, 34 of 256 tiles, 34 loaded, 34 asked)",
+        "0:25 1:4 2:5 2:5 (6 textures, 41 of 256 tiles, 41 loaded, 29 asked)",
+    ];
+    mirror_scene_within(test, virtual_texture_frames, (steps.join("; "), "tiles and counters"), 20_000);
+}
+
+/// The test of virtual textures on the own D3D12 backend.
+#[test]
+fn virtual_textures_work_on_its_own_d3d12() {
+    if std::env::var_os(ALONE).is_some() {
+        return;
+    }
+    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    alone_with("virtual_textures::virtual_textures_load_the_tiles_the_view_needs", &own);
+}
