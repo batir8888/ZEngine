@@ -60,7 +60,7 @@ use frame::Item;
 use streaming::{Cover, StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
 pub use vt::VirtualTextureStats;
-use vt::VirtualTexturing;
+use vt::{VirtualTexturing, VtResources};
 
 pub const SHADOW_SIZE: u32 = 2048;
 pub const SHADOW_CASCADES: usize = 4;
@@ -843,7 +843,8 @@ pub(crate) struct WgpuState {
     /// Mipmap streaming of textures imported with Streaming Mipmaps.
     streaming: Streaming,
     /// Virtual textures of `[VirtualTexture]` shader properties.
-    vt: VirtualTexturing,
+    vt: VirtualTexturing<wgpu::Texture>,
+    vt_resources: VtResources,
     samplers: Samplers,
     fallbacks: Fallbacks,
     shadow: Option<ShadowMap>,
@@ -1223,6 +1224,7 @@ impl WgpuState {
             textures: Cache::default(),
             streaming: Streaming::default(),
             vt: VirtualTexturing::default(),
+            vt_resources: VtResources::default(),
             samplers: Samplers::new(device),
             fallbacks: Fallbacks::new(device, &gpu.queue),
             shadow: None,
@@ -3817,14 +3819,9 @@ impl WgpuState {
         values: &mut [f32],
     ) -> CustomTextures {
         let mut out = Vec::with_capacity(textures.len() + 2);
-        let virtual_props: Vec<bool> = s
-            .properties
-            .iter()
-            .filter(|p| p.prop_type == crate::shader::PropertyType::Texture)
-            .map(|p| p.virtual_texture)
-            .collect();
+        let (virtual_props, vt_base) = vt::virtual_properties(s);
         let vt_on = self.supports_virtual_textures();
-        let (mut vt_index, vt_base) = (0, s.properties.len().max(1) * 4);
+        let mut vt_index = 0;
         for (i, t) in textures.iter().enumerate() {
             let reg = 4 + i as u32;
             if virtual_props.get(i) == Some(&true) {

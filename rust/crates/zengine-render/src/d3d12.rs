@@ -2226,6 +2226,13 @@ impl CommandList {
     /// Registers `u0..` of the next draws or dispatches: storage textures (views of one mip) and buffers, moved to
     /// the storage state. Draws and dispatches with storage wait for the storage writes of the ones before.
     pub fn set_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
+        self.set_unordered_storage(binds)?;
+        self.storage[self.compute as usize] = true;
+        Ok(())
+    }
+
+    /// [`Self::set_storage`] for writes that may happen in any order: later draws and dispatches do not wait for them.
+    pub fn set_unordered_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= UAV_SLOTS, "{} storage bindings", binds.len());
         for b in binds {
             match *b {
@@ -2237,7 +2244,6 @@ impl CommandList {
         }
         let table = self.table(binds, UAV_SLOTS, true)?;
         self.root_table(ROOT_UAV, table);
-        self.storage[self.compute as usize] = true;
         Ok(())
     }
 

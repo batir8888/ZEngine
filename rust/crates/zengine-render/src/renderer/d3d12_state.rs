@@ -23,6 +23,7 @@ mod raytracing;
 mod reflection_probes;
 mod scene;
 mod timers;
+mod virtual_textures;
 
 /// The UI program, built on first use.
 struct UiProgram {
@@ -35,6 +36,7 @@ pub(crate) struct D3d12State {
     device: d3d12::Device,
     pipelines: d3d12::PipelineCache,
     ui: Option<UiProgram>,
+    virtual_textures: virtual_textures::VirtualTextures,
     textures: Textures,
     meshes: Cache<Mesh, scene::D3d12Mesh>,
     /// The mesh renderers of the scene drawn last and of a few others, kept across frames as on wgpu; scratch: what
@@ -92,6 +94,7 @@ impl D3d12State {
             device,
             pipelines: d3d12::PipelineCache::default(),
             ui: None,
+            virtual_textures: Default::default(),
             textures: Textures::default(),
             meshes: Cache::default(),
             draws: Default::default(),
@@ -659,15 +662,15 @@ impl D3d12State {
     }
 
     pub fn supports_virtual_textures(&self) -> bool {
-        false
+        true
     }
 
     pub fn virtual_texture_stats(&self) -> VirtualTextureStats {
-        VirtualTextureStats::default()
+        self.virtual_textures.policy.stats()
     }
 
-    pub fn virtual_texture_residency(&self, _tex: &Arc<Texture>) -> Option<(u32, usize)> {
-        None
+    pub fn virtual_texture_residency(&self, tex: &Arc<Texture>) -> Option<(u32, usize)> {
+        self.virtual_textures.policy.residency(tex)
     }
 }
 

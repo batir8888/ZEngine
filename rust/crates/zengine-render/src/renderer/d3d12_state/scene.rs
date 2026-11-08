@@ -465,6 +465,7 @@ impl D3d12State {
         let capture_view = self.capture.begin_view();
         self.meshes.prune();
         self.update_streaming()?;
+        self.virtual_textures.update(&self.device)?;
 
         let view_proj = vp.view * vp.proj;
         let frustum = Frustum::from_view_proj(&view_proj);
@@ -495,6 +496,7 @@ impl D3d12State {
             custom: customs_state,
             timers,
             capture,
+            virtual_textures,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
@@ -972,6 +974,8 @@ impl D3d12State {
                 customs: &mut *customs_state,
                 samplers: &mut pass.by_texture,
                 linear: pass.linear,
+                list: &mut list,
+                virtual_textures: &mut *virtual_textures,
             };
             context.textures.streaming.hint = StreamHint::Ignore;
             for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.r.cast_shadows) {
@@ -1191,6 +1195,8 @@ impl D3d12State {
             customs: customs_state,
             samplers: &mut pass.by_texture,
             linear: pass.linear,
+            list: &mut list,
+            virtual_textures: &mut *virtual_textures,
         };
         let customs: Vec<Option<custom::CustomRun>> = runs
             .iter()
@@ -1415,6 +1421,9 @@ impl D3d12State {
                     }
                     list.set_samplers(&samplers)?;
                     list.set_resources(&binds)?;
+                    if let Some(feedback) = &c.material.feedback {
+                        super::virtual_textures::bind_feedback(list, feedback)?;
+                    }
                     list.set_vertex_buffer(0, &mesh.vb, 0);
                     list.set_index_buffer(&mesh.ib, 0, true);
                     let n = run.len() as u32;
@@ -2004,6 +2013,9 @@ fn shadow_pass(
         let (binds, samplers) = custom_binds(&cx.custom_samplers, cx.black, textures)?;
         list.set_samplers(&samplers)?;
         list.set_resources(&binds)?;
+        if let Some(feedback) = &run.material.feedback {
+            super::virtual_textures::bind_feedback(list, feedback)?;
+        }
         list.set_vertex_buffer(0, &mesh.vb, 0);
         list.set_index_buffer(&mesh.ib, 0, true);
         if first.instanced {
