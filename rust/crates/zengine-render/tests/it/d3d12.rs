@@ -25,9 +25,11 @@ use zengine_render::rhi::{
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::{DrawMode, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
 use zengine_scene::components::{
-    Light, MeshRenderer, PostSettings, SkinnedMeshRenderer, Terrain, register_builtin_components,
+    Grid, GridLayout, Light, MeshRenderer, PostSettings, SkinnedMeshRenderer, SpriteRenderer, TILE_FLIP_X, Terrain,
+    Tilemap, TilemapRenderer, register_builtin_components,
 };
 use zengine_scene::{InstanceBatch, Scene};
+use zengine_tilemap::{TileAsset, library};
 
 /// Set in the process `alone` starts.
 const ALONE: &str = "ZENGINE_TEST_ALONE";
@@ -2727,6 +2729,122 @@ fn the_renderer_draws_lines_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_lines_on_its_own_d3d12";
     let draws = (0..6).fold(0, |n, _| n * 16 + 6); // lines are no draw calls
     mirror_scene(test, lines_frames, (draws, "six draws in each view"));
+}
+
+/// A texture of `size` with a colour ramp over a checker.
+fn sprite_texture(db: &mut AssetDatabase, name: &str, size: (i32, i32), filter_mode: i32) -> String {
+    let (w, h) = size;
+    let rgba = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            [(x * 255 / (w - 1)) as u8, (y * 255 / (h - 1)) as u8, if (x + y) % 2 == 0 { 220 } else { 40 }, 255]
+        })
+        .collect();
+    let t = Texture { width: w, height: h, srgb: true, filter_mode, rgba, ..Default::default() };
+    db.register_transient_texture(name, Some(Arc::new(t)));
+    name.to_owned()
+}
+
+/// A sprite at `at`, its settings from `set`.
+fn add_sprite(scene: &mut Scene, at: Vec3, set: impl FnOnce(&mut SpriteRenderer)) -> zengine_core::ObjectId {
+    let go = scene.create("Sprite", None);
+    scene.transform_mut(go).local_position = at;
+    let id = scene.add_component(go, "SpriteRenderer").unwrap();
+    set(scene.get_as_mut::<SpriteRenderer>(id).unwrap());
+    go
+}
+
+/// A 6 x 3 tilemap of `layout` at `at`, the tiles taken in turn; every fifth cell flipped.
+fn add_tilemap(scene: &mut Scene, at: Vec3, layout: GridLayout, point_filter: bool, tiles: &[String]) {
+    let grid = scene.create("Grid", None);
+    scene.transform_mut(grid).local_position = at;
+    let g = scene.add_component(grid, "Grid").unwrap();
+    scene.get_as_mut::<Grid>(g).unwrap().cell_layout = layout as i32;
+    let map = scene.create("Map", Some(grid));
+    let tm = scene.add_component(map, "Tilemap").unwrap();
+    let tr = scene.add_component(map, "TilemapRenderer").unwrap();
+    scene.get_as_mut::<TilemapRenderer>(tr).unwrap().point_filter = point_filter;
+    let map = scene.get_as_mut::<Tilemap>(tm).unwrap();
+    for (i, tile) in tiles.iter().cycle().take(18).enumerate() {
+        map.set_tile(i as i32 % 6, i as i32 / 6, tile, if i % 5 == 0 { TILE_FLIP_X } else { 0 });
+    }
+}
+
+/// Sprites of every kind and two tilemaps over the scene of [`meshes_frame`], with an overlay line across them: a view
+/// that leaves out a layer, the same with post-processing and a g-buffer, then one with that layer.
+fn sprites_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let (mut db, mut scene, vp) = meshes_scene(0);
+    let sheet = sprite_texture(&mut db, "test:sheet", (64, 32), 1);
+    let small = sprite_texture(&mut db, "test:small", (8, 8), 1);
+    let nearest = sprite_texture(&mut db, "test:nearest", (8, 8), 0);
+    let fine = sprite_texture(&mut db, "test:fine", (256, 256), 2);
+    let textured = |sp: &mut SpriteRenderer, sprite: &str, ppu: f32| {
+        (sp.sprite, sp.pixels_per_unit) = (sprite.to_owned(), ppu);
+    };
+    // A cell of a sheet, flipped either way.
+    add_sprite(&mut scene, Vec3::new(-3.0, 2.6, -1.0), |sp| {
+        textured(sp, &sheet, 10.0);
+        (sp.columns, sp.rows, sp.frame, sp.flip_x) = (4, 2, 5, true);
+    });
+    add_sprite(&mut scene, Vec3::new(-1.4, 2.6, -1.0), |sp| {
+        textured(sp, &sheet, 10.0);
+        (sp.columns, sp.rows, sp.frame, sp.flip_y) = (4, 2, 2, true);
+    });
+    // Magnified: filtered, point filtered by the renderer and by the texture's import settings.
+    add_sprite(&mut scene, Vec3::new(0.2, 2.6, -1.0), |sp| textured(sp, &small, 5.0));
+    add_sprite(&mut scene, Vec3::new(1.8, 2.6, -1.0), |sp| {
+        textured(sp, &small, 5.0);
+        sp.point_filter = true;
+    });
+    add_sprite(&mut scene, Vec3::new(3.4, 2.6, -1.0), |sp| textured(sp, &nearest, 5.0));
+    // Minified, through the mips.
+    add_sprite(&mut scene, Vec3::new(2.7, 1.0, -3.0), |sp| textured(sp, &fine, 400.0));
+    // Untextured: the later of two is drawn over the nearer one (no depth written), translucent ones blend.
+    let tint = |sp: &mut SpriteRenderer, c: [f32; 4], order: i32| {
+        (sp.color, sp.sorting_order) = (Color::rgba(c[0], c[1], c[2], c[3]), order);
+    };
+    add_sprite(&mut scene, Vec3::new(-3.2, 0.9, -2.5), |sp| tint(sp, [0.9, 0.2, 0.1, 1.0], 0));
+    add_sprite(&mut scene, Vec3::new(-2.8, 1.1, -2.0), |sp| tint(sp, [0.1, 0.8, 0.2, 1.0], 1));
+    add_sprite(&mut scene, Vec3::new(-2.4, 0.8, -2.8), |sp| tint(sp, [0.1, 0.3, 0.9, 0.5], 2));
+    // Over the transparent sphere; partly behind the cube.
+    add_sprite(&mut scene, Vec3::new(-0.4, 0.9, -2.3), |sp| {
+        textured(sp, &small, 8.0);
+        sp.color = Color::rgba(1.0, 1.0, 1.0, 0.6);
+    });
+    add_sprite(&mut scene, Vec3::new(-1.5, 0.7, 0.7), |sp| textured(sp, &small, 5.0));
+    // A layer only the last view shows.
+    let layered = add_sprite(&mut scene, Vec3::new(1.2, 1.0, -2.5), |sp| textured(sp, &small, 8.0));
+    scene.get_mut(layered).unwrap().layer = 5;
+    // Tilemaps: white and textured tiles.
+    let tile = TileAsset { sprite: sheet.clone(), columns: 4, rows: 2, frames: vec![3], ..Default::default() };
+    let tiles = [library::register_transient(&tile), library::register_transient(&TileAsset::default())];
+    add_tilemap(&mut scene, Vec3::new(-3.5, 0.2, 2.0), GridLayout::Rectangle, true, &tiles);
+    add_tilemap(&mut scene, Vec3::new(1.5, 0.2, 2.0), GridLayout::Isometric, false, &tiles);
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let without = ViewParams { culling_mask: !(1 << 5), ..vp.clone() };
+    let post = ViewParams {
+        post: PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+        ..without.clone()
+    };
+    let (mut image, mut draws) = (Vec::new(), Vec::new());
+    for view in [&without, &post, &vp] {
+        let (a, b) = (Vec3::new(-4.5, 2.6, -1.0), Vec3::new(4.5, 2.6, -1.0));
+        r.draw_line(a, b, Color::rgba(1.0, 1.0, 0.0, 1.0), false);
+        r.render_scene(&mut db, &mut scene, view, &mut rt);
+        draws.push(r.stats().draw_calls.to_string());
+        image.extend(r.readback_rgba(&rt).unwrap());
+    }
+    let size = (SCENE_W * SCENE_H * 4) as usize;
+    assert!(image[..size] != image[2 * size..], "the left-out layer was drawn");
+    (image, draws.join(" "))
+}
+
+/// Sprites and tilemaps of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_draws_sprites_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_sprites_on_its_own_d3d12";
+    mirror_scene(test, sprites_frames, ("37 37 37".to_owned(), "draws in each view"));
 }
 
 /// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.

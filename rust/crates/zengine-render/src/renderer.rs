@@ -13,12 +13,10 @@ use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{FastMap, FastSet, Json, ObjectId, log_error, log_info, log_warn};
 use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
 use zengine_scene::Scene;
-use zengine_scene::components::{
-    Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer, Terrain, TilemapRenderer,
-};
+use zengine_scene::components::{Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, Terrain};
 
 use crate::capture::{Capture, FrameEvent, GpuTimers, cpu_track};
-use crate::cb::{self, FrameCb, InstanceData, MaterialCb, ObjectCb, SpriteLitVertex, SpriteVertex};
+use crate::cb::{self, FrameCb, InstanceData, MaterialCb, ObjectCb};
 use crate::custom::{self, CustomProgram};
 use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
 use crate::gpu::{Gpu, GraphicsApi};
@@ -50,12 +48,12 @@ mod lightmaps;
 mod lights2d;
 pub(crate) mod occlusion;
 mod probes;
+mod sprite_quads;
 mod streaming;
 mod vt;
 pub use backend::{OWN_BACKEND_VAR, Renderer};
 use draw_list::{DrawKind, DrawList, DrawRec};
 use frame::Item;
-use lights2d::{LitBatch, lit_vertex, push_lit, world_axis};
 use streaming::{StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
 pub use vt::VirtualTextureStats;
@@ -445,9 +443,6 @@ struct CutoutCaster {
     albedo: View,
     sampler: SamplerRef,
 }
-
-/// A SpriteRenderer's sprite reference and its texture.
-type SpriteTexture = (String, Option<Arc<Texture>>);
 
 /// Constants, textures (register, view) and sampler of a built-in material.
 type MaterialBinds = Arc<(UniformRef, Vec<(u32, View)>, SamplerRef)>;
@@ -881,17 +876,14 @@ pub(crate) struct WgpuState {
     effect_programs: HashMap<String, Option<Arc<effects::EffectPrograms>>>,
     effects: FastMap<ObjectId, effects::EffectState>,
     lod: crate::sprites::LodState,
-    tilemaps: crate::tilemaps::TilemapCaches,
     capture: Capture,
     timers: GpuTimers,
     /// Scratch: the batched UI vertex stream.
     ui_vertices: Vec<UiGpuVertex>,
-    /// Scratch: the sprite pass's vertices.
-    sprite_verts: Vec<SpriteVertex>,
+    /// The quads of the sprite pass, with its caches.
+    sprites: sprite_quads::SpriteQuads,
     /// The particles of one system, reused from frame to frame.
     particle_instances: Vec<cb::ParticleInstance>,
-    /// Sprite textures by SpriteRenderer component: (asset resolve epoch, component -> (reference, texture)).
-    sprite_textures: (u64, FastMap<ObjectId, SpriteTexture>),
     /// Scratch: a bone palette.
     palette: Vec<[f32; 16]>,
     /// Scratch: the prepared draws of the main pass and of a shadow pass.
@@ -1253,13 +1245,11 @@ impl WgpuState {
             effect_programs: HashMap::new(),
             effects: FastMap::default(),
             lod: crate::sprites::LodState::default(),
-            tilemaps: Default::default(),
             capture: Capture::default(),
             timers: GpuTimers::new(device, &gpu.queue),
             ui_vertices: Vec::new(),
-            sprite_verts: Vec::new(),
+            sprites: Default::default(),
             particle_instances: Vec::new(),
-            sprite_textures: (0, FastMap::default()),
             palette: Vec::new(),
             main_draws: Vec::new(),
             vfx_sorts: Vec::new(),
@@ -1559,22 +1549,6 @@ impl WgpuState {
     /// GPU view of a texture asset (created on demand), e.g. for UI thumbnails.
     pub fn texture_view(&mut self, tex: &Arc<Texture>) -> Option<View> {
         self.gpu_texture(tex).map(|g| g.view.clone())
-    }
-
-    /// The texture of SpriteRenderer `id` showing `sprite` (looked up again when the reference changes).
-    fn sprite_texture(&mut self, db: &mut AssetDatabase, id: ObjectId, sprite: &str) -> Option<Arc<Texture>> {
-        if sprite.is_empty() {
-            return None;
-        }
-        let map = &mut self.sprite_textures.1;
-        if let Some((r, t)) = map.get(&id)
-            && r == sprite
-        {
-            return t.clone();
-        }
-        let t = db.load_texture(sprite);
-        map.insert(id, (sprite.to_owned(), t.clone()));
-        t
     }
 
     /// The view an unbound texture slot reads.
@@ -2352,7 +2326,6 @@ impl WgpuState {
         self.textures.prune();
         self.update_streaming();
         self.update_virtual_textures();
-        self.tilemaps.begin_frame();
         self.stats = RendererStats::default();
         self.timers.harvest(&self.gpu.device, false);
         self.capture.capturing = self.capture.on;
@@ -3113,111 +3086,20 @@ impl WgpuState {
         // With 2D lights in view the same quads also go into a lit stream (sprite program) with their axes, sorting
         // layers, shadow caster ids and normal maps.
         let sprites_start = std::time::Instant::now();
-        let mut verts = std::mem::take(&mut self.sprite_verts);
-        verts.clear();
+        let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
+        let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
+        self.sprites.begin_view(db, order.len());
+        let lights2d = if order.is_empty() { None } else { self.prepare_lights2d(db, scene, vp, &frustum) };
+        let mut quads = std::mem::take(&mut self.sprites);
         {
-            let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
-            let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
-            let epoch = db.resolve_epoch();
-            if self.sprite_textures.0 != epoch || self.sprite_textures.1.len() > 2 * order.len() + 1024 {
-                self.sprite_textures.0 = epoch;
-                self.sprite_textures.1.clear();
-            }
-            let lights2d = if order.is_empty() { None } else { self.prepare_lights2d(db, scene, vp, &frustum) };
-            let mut lit_verts: Vec<SpriteLitVertex> = Vec::new();
-            let mut lit_batches: Vec<LitBatch> = Vec::new();
-            let mut batches: Vec<crate::tilemaps::SpriteBatch> = Vec::new();
-            let now = crate::tilemaps::now();
-            for id in order {
-                let go = scene.component_owner(id).expect("live");
-                if self.is_hidden(scene, go, vp.hidden, vp.culling_mask) {
-                    continue;
-                }
-                if let Some(tr) = scene.get_as::<TilemapRenderer>(id) {
-                    // Tilemap: one quad per cell, batched by texture.
-                    let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &tr.sorting_layer) as f32;
-                    let (v0, b0) = (verts.len(), batches.len());
-                    let t = &mut self.tilemaps;
-                    crate::tilemaps::append_tilemap(t, db, scene, id, now, &frustum, &mut verts, &mut batches);
-                    if lights2d.is_some() && verts.len() > v0 {
-                        let axis = world_axis(&scene.local_to_world(go), 1.0, 1.0);
-                        // The new vertices by batch (the first may continue the batch before).
-                        let mut start: usize = batches[..b0.saturating_sub(1)].iter().map(|b| b.2 as usize).sum();
-                        for (tex, point, count) in batches[b0.saturating_sub(1)..].iter().cloned() {
-                            let (a, b) = (start.max(v0), start + count as usize);
-                            start = b;
-                            if a >= b {
-                                continue;
-                            }
-                            lit_verts.extend(verts[a..b].iter().map(|v| lit_vertex(v, axis)));
-                            push_lit(&mut lit_batches, LitBatch::new(tex, point, (b - a) as u32, layer, 0.0));
-                        }
-                    }
-                    continue;
-                }
-                let world = scene.local_to_world(go);
-                let sp = scene.get_as::<SpriteRenderer>(id).expect("found");
-                let tex = self.sprite_texture(db, id, &sp.sprite);
-                let (cols, rows) = (sp.columns.max(1), sp.rows.max(1));
-                let (w, h) = lights2d::sprite_size(tex.as_ref(), sp);
-                let frame = sp.frame.clamp(0, cols * rows - 1);
-                let mut u0 = (frame % cols) as f32 / cols as f32;
-                let mut u1 = u0 + 1.0 / cols as f32;
-                let mut v0 = (frame / cols) as f32 / rows as f32;
-                let mut v1 = v0 + 1.0 / rows as f32;
-                if let Some(t) = tex.as_ref().filter(|_| cols > 1 || rows > 1) {
-                    // Keep filtering from bleeding into the neighbouring cells of a sheet.
-                    let (iu, iv) = (0.5 / t.width as f32, 0.5 / t.height as f32);
-                    u0 += iu;
-                    u1 -= iu;
-                    v0 += iv;
-                    v1 -= iv;
-                }
-                if sp.flip_x {
-                    std::mem::swap(&mut u0, &mut u1);
-                }
-                if sp.flip_y {
-                    std::mem::swap(&mut v0, &mut v1);
-                }
-                let q = [
-                    world.transform_point(Vec3::new(-w * 0.5, h * 0.5, 0.0)),
-                    world.transform_point(Vec3::new(w * 0.5, h * 0.5, 0.0)),
-                    world.transform_point(Vec3::new(w * 0.5, -h * 0.5, 0.0)),
-                    world.transform_point(Vec3::new(-w * 0.5, -h * 0.5, 0.0)),
-                ];
-                if !frustum.intersects_aabb(&Aabb::from_points(q)) {
-                    continue; // off screen
-                }
-                let uv = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
-                let c = sp.color;
-                let rgb = [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b)];
-                for k in [0, 1, 2, 0, 2, 3] {
-                    verts.push(SpriteVertex {
-                        pos: [q[k].x, q[k].y, q[k].z],
-                        uv: uv[k],
-                        color: [rgb[0], rgb[1], rgb[2], c.a],
-                    });
-                }
-                let point = sp.point_filter;
-                if let Some(l2d) = &lights2d {
-                    let flip = |f: bool| if f { -1.0 } else { 1.0 };
-                    let axis = world_axis(&world, flip(sp.flip_x), flip(sp.flip_y));
-                    lit_verts.extend(verts[verts.len() - 6..].iter().map(|v| lit_vertex(v, axis)));
-                    let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &sp.sorting_layer) as f32;
-                    let caster = l2d.no_self_shadow.get(&go).copied().unwrap_or(0.0);
-                    push_lit(&mut lit_batches, LitBatch::new(tex.clone(), point, 6, layer, caster));
-                }
-                match batches.last_mut() {
-                    Some(b) if b.1 == point && b.0.as_ref().map(Arc::as_ptr) == tex.as_ref().map(Arc::as_ptr) => {
-                        b.2 += 6
-                    }
-                    _ => batches.push((tex, point, 6)),
-                }
-            }
+            let mut lit = lights2d.as_ref().map(|l| sprite_quads::LitQuads::new(&l.no_self_shadow));
+            let hidden = |scene: &Scene, go| self.is_hidden(scene, go, vp.hidden, vp.culling_mask);
+            quads.gather(db, scene, vp, order, &frustum, hidden, lit.as_mut());
+            let (lit_verts, lit_batches) = lit.map_or_else(Default::default, |l| (l.verts, l.batches));
             if let Some(l2d) = lights2d.filter(|_| !lit_verts.is_empty()) {
                 self.draw_lit_sprites(db, &mut main, frame_ref, main_format, &l2d, &lit_verts, lit_batches);
-            } else if !verts.is_empty() {
-                let stream = self.push_stream(bytemuck::cast_slice(&verts));
+            } else if !quads.verts.is_empty() {
+                let stream = self.push_stream(bytemuck::cast_slice(&quads.verts));
                 let program = self.programs.particle.clone();
                 let mut key = PipelineKey::new(&program, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
                 key.cull = None;
@@ -3225,7 +3107,7 @@ impl WgpuState {
                 key.blend = Blend::Alpha;
                 let pipeline = self.pipeline(&program, &key);
                 let mut first = 0;
-                for (tex, point, count) in batches {
+                for (tex, point, count) in quads.batches.drain(..) {
                     let name = tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
                     if !self.capture.record(|| {
                         let (t, v) = (count as i32 / 3, count as i32);
@@ -3262,7 +3144,7 @@ impl WgpuState {
             }
         }
 
-        self.sprite_verts = verts;
+        self.sprites = quads;
         cpu_track("CPU.Sprites", sprites_start);
 
         // ---- particles: billboards after all geometry, depth tested but not written

@@ -6,11 +6,11 @@
 //! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
 //! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
-//! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; gizmos and debug lines last, as
-//! on wgpu: those with depth testing, then those over everything. The debug views as on wgpu:
-//! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). What is not here
-//! yet logs once and is left out: custom shaders.
-//! Sprites, particles and tilemaps are not drawn.
+//! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; sprites and tilemaps after the
+//! meshes; gizmos and debug lines last, as on wgpu: those with depth testing, then those over everything. The debug
+//! views as on wgpu: wireframe, dark edges over the shaded image, overdraw (every object alone, added up without
+//! depth). What is not here yet logs once and is left out: custom shaders; sprites stay unlit under 2D lights.
+//! Particles are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
 use super::light_probes::{D3d12Probes, ProbeViews};
@@ -86,6 +86,8 @@ pub(super) struct ScenePass {
     sky: DxilProgram,
     /// Gizmos and debug lines.
     line: DxilProgram,
+    /// Sprites and tilemaps without 2D lights.
+    sprite: DxilProgram,
     /// s0 of materials without a texture and of the sky.
     linear: d3d12::Sampler,
     /// s1: shadow map comparisons, lit outside the map.
@@ -262,6 +264,7 @@ impl ScenePass {
             shadow_cutout_skinned: builtin_program("VSSkinned", Some("PSShadowCutout"))?,
             sky: builtin_program("VSSky", Some("PSSky"))?,
             line: builtin_program("VSLine", Some("PSLine"))?,
+            sprite: builtin_program("VSParticle", Some("PSParticle"))?,
             linear: device.create_sampler(&linear)?,
             compare: device.create_sampler(&compare)?,
             clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
@@ -352,6 +355,7 @@ impl D3d12State {
             visible,
             reflection,
             lines,
+            sprites,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
@@ -649,6 +653,34 @@ impl D3d12State {
                 cutouts.insert(key, (cb, albedo, sampler));
             }
         }
+
+        // The quads of sprites and tilemaps, and what each run of them draws with.
+        let sprites_start = std::time::Instant::now();
+        let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
+        let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
+        let lit_2d = !order.is_empty()
+            && scene.view::<zengine_scene::components::Light2D>().iter().any(|&id| {
+                scene.component(id).is_some_and(|e| e.enabled)
+                    && scene.component_owner(id).is_some_and(|go| scene.active_in_hierarchy(go))
+            });
+        sprites.begin_view(db, order.len());
+        let sprite_hidden = |scene: &Scene, go: ObjectId| {
+            let layer = scene.get(go).map_or(0, |g| g.layer);
+            ((vp.culling_mask >> (layer & 31)) & 1) == 0
+                || hidden.is_some_and(|h| h.contains(&go))
+                || (!lod.hidden.is_empty() && lod.hidden.contains(&go))
+        };
+        sprites.gather(db, scene, vp, order, &frustum, sprite_hidden, None);
+        let mut sprite_runs = Vec::with_capacity(sprites.batches.len());
+        for (tex, point, count) in sprites.batches.drain(..) {
+            let view = match &tex {
+                Some(t) => upload(device, textures, t)?.map(|(view, _)| view),
+                None => None,
+            };
+            let point = point || tex.as_ref().is_some_and(|t| t.filter_mode == 0);
+            sprite_runs.push((view, if point { pass.point } else { pass.clamped }, count));
+        }
+        cpu_track("CPU.Sprites", sprites_start);
 
         // ---- record
         let shadows_start = std::time::Instant::now();
@@ -1115,6 +1147,27 @@ impl D3d12State {
             draw_runs(&mut list, Part::All, None, &each, true)?;
             list.set_constants(0, bytemuck::bytes_of(&f))?;
         }
+        // Sprites and tilemaps by batches, alpha blended, depth tested but not written.
+        if !sprites.verts.is_empty() {
+            list.set_vertex_data(0, bytemuck::cast_slice(&sprites.verts))?;
+            let mut key =
+                PipelineKey::with_id(pass.sprite.id, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+            key.cull = None;
+            key.depth_mode = DepthMode::Test;
+            key.blend = Blend::Alpha;
+            list.set_pipeline(pipelines.get(device, &pass.sprite, &key)?);
+            let mut first = 0;
+            for (view, sampler, count) in &sprite_runs {
+                let view = view.as_ref().map_or(Some(white), View::as_d3d12).ok_or("a texture of another renderer")?;
+                list.set_resources(&[Bind::Texture(view)])?;
+                // The shader's sampler is `s2`.
+                list.set_samplers(&[*sampler; 3])?;
+                list.draw_from(*count, 1, first, 0);
+                stats.draw_calls += 1;
+                first += count;
+            }
+        }
         // Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
         if vp.draw_debug_lines && !lines.is_empty() {
             let depth_count = lines.join();
@@ -1168,6 +1221,9 @@ impl D3d12State {
         }
         if custom {
             self.unported("custom shaders");
+        }
+        if lit_2d {
+            self.unported("2D lights");
         }
         Ok(())
     }
