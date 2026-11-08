@@ -25,7 +25,8 @@ use zengine_render::rhi::{
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::vfx::{VfxAsset, VfxBlock, VfxBurst, VfxOperator, VfxValue};
 use zengine_render::{
-    DrawMode, FrameEvent, RenderTarget, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches,
+    DrawMode, FrameEvent, RenderTarget, Renderer, TextureStreaming, UiBatch, UiDrawData, UiVertex, ViewParams, gpu,
+    merge_ui_batches,
 };
 use zengine_scene::components::{
     Grid, GridLayout, Light, Light2D, MeshRenderer, Particle, ParticleSystem, PostSettings, ShadowCaster2D,
@@ -5199,6 +5200,191 @@ fn the_frame_debugger_works_on_its_own_d3d12() {
         "frame_debugger::captured_frame_lists_every_draw",
         "frame_debugger::stopping_at_an_event",
         "frame_debugger::stop_before_post_processing_renders_into_the_target",
+    ] {
+        alone_with(test, &own);
+    }
+}
+
+/// Registers a 256 x 256 texture with Streaming Mipmaps as `test:<name>`.
+fn streamed_texture(db: &mut AssetDatabase, name: &str, t: Texture) -> Arc<Texture> {
+    let (width, height) = (256, 256);
+    let (source_width, source_height) = (256, 256);
+    let t = Texture {
+        name: name.into(),
+        width,
+        height,
+        source_width,
+        source_height,
+        mipmaps: true,
+        streaming_mipmaps: true,
+        ..t
+    };
+    let t = Arc::new(t);
+    db.register_transient_texture(&format!("test:{name}"), Some(t.clone()));
+    t
+}
+
+/// Checkers in `color` and dark grey, with mipmaps of their own.
+fn streamed_checkers(db: &mut AssetDatabase, name: &str, srgb: bool, color: [u8; 3]) -> Arc<Texture> {
+    let mut rgba = Vec::with_capacity(256 * 256 * 4);
+    for y in 0..256 {
+        for x in 0..256 {
+            let c = if (x / 32 + y / 32) % 2 == 0 { color } else { [40, 40, 40] };
+            rgba.extend([c[0], c[1], c[2], 255]);
+        }
+    }
+    streamed_texture(db, name, Texture { srgb, rgba, ..Default::default() })
+}
+
+/// BC1 with every level in a colour of its own: the picture tells which levels are on the GPU.
+fn streamed_bc1(db: &mut AssetDatabase, name: &str) -> Arc<Texture> {
+    const COLORS: [u16; 9] = [0xf800, 0x07e0, 0x001f, 0xffe0, 0xf81f, 0x07ff, 0xfc00, 0x8010, 0xffff];
+    let level = |l: usize| {
+        let side = (256usize >> l).div_ceil(4);
+        let [a, b] = COLORS[l].to_le_bytes();
+        [a, b, a, b, 0, 0, 0, 0].repeat(side * side)
+    };
+    let mips = (0..COLORS.len()).map(level).collect();
+    let t = Texture { srgb: true, format: zengine_assets::TextureFormat::Bc1, mips, ..Default::default() };
+    streamed_texture(db, name, t)
+}
+
+/// Streaming of textures: built-in and custom materials, BC1 and RGBA8, near and far, the budget, casters that are out
+/// of view, and streaming turned off.
+fn streaming_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let (mut db, mut scene, vp) = meshes_scene(1);
+    let dir = tempfile::tempdir().unwrap();
+    zengine_core::files::write_text_file(dir.path().join("Assets/Caster.shader"), CUSTOM_CASTER).unwrap();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let textures = [
+        streamed_checkers(&mut db, "albedo", true, [230, 120, 20]),
+        streamed_checkers(&mut db, "normal", false, [128, 128, 255]),
+        streamed_bc1(&mut db, "levels"),
+        streamed_checkers(&mut db, "mask", false, [255, 255, 255]),
+        streamed_checkers(&mut db, "cut", true, [255, 255, 255]),
+        streamed_checkers(&mut db, "own_cut", false, [255, 255, 255]),
+        streamed_checkers(&mut db, "sprite", true, [40, 220, 120]),
+        streamed_checkers(&mut db, "sky", true, [90, 140, 230]),
+    ];
+    let plain = Texture {
+        name: "plain".into(),
+        width: 64,
+        height: 64,
+        source_width: 64,
+        source_height: 64,
+        rgba: [200, 90, 200, 255].repeat(64 * 64),
+        ..Default::default()
+    };
+    db.register_transient_texture("test:plain", Some(Arc::new(plain)));
+    let material = |db: &mut AssetDatabase, name: &str, m: Material| {
+        let path = format!("test:{name}_mat");
+        db.register_transient_material(&path, Some(Arc::new(m)));
+        path
+    };
+    let far = Material {
+        shader: "Standard".into(),
+        albedo_map: "test:albedo".into(),
+        normal_map: "test:normal".into(),
+        ..Default::default()
+    };
+    let far = material(&mut db, "far", far);
+    let unlit = Material { shader: "Unlit".into(), albedo_map: "test:levels".into(), ..Default::default() };
+    let unlit = material(&mut db, "unlit", unlit);
+    let plain = Material { shader: "Unlit".into(), albedo_map: "test:plain".into(), ..Default::default() };
+    let plain = material(&mut db, "plain", plain);
+    let cut = Material { blend_mode: 1, albedo_map: "test:cut".into(), ..Default::default() };
+    let cut = material(&mut db, "cut", cut);
+    let root = dir.path();
+    let mask = custom_material_file(&mut db, root, "Mask", "Caster", &|m| {
+        m.shader_properties = serde_json::json!({ "_Mask": "test:mask" });
+    });
+    let own_cut = custom_material_file(&mut db, root, "OwnCut", "Caster", &|m| {
+        m.shader_properties = serde_json::json!({ "_Mask": "test:own_cut" });
+    });
+    let cube = "builtin:Cube";
+    let moved = placed(&mut scene, "Far", [-1.0, 0.5, 40.0], [1.0, 1.0, 1.0], cube, Some(&far));
+    placed(&mut scene, "Levels", [1.5, 2.0, -5.0], [1.0, 1.0, 1.0], cube, Some(&unlit));
+    let plain = placed(&mut scene, "Plain", [-1.5, 2.0, -5.0], [1.0, 1.0, 1.0], cube, Some(&plain));
+    scene.settings.sky_texture = "test:sky".into();
+    placed(&mut scene, "Custom", [1.0, 0.5, 40.0], [1.0, 1.0, 1.0], cube, Some(&mask));
+    // Far away, but not drawn on a mesh: the whole texture.
+    add_sprite(&mut scene, Vec3::new(-1.2, 2.6, 30.0), |sp| {
+        (sp.sprite, sp.pixels_per_unit) = ("test:sprite".to_owned(), 64.0);
+    });
+    // Behind the camera: they only cast shadows and ask for no level.
+    placed(&mut scene, "Cut", [0.0, 0.5, -20.0], [1.0, 1.0, 1.0], cube, Some(&cut));
+    placed(&mut scene, "OwnCut", [1.0, 0.5, -20.0], [1.0, 1.0, 1.0], cube, Some(&own_cut));
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let (mut image, mut report) = (Vec::new(), Vec::new());
+    let mut step = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene, views: usize| {
+        for _ in 0..views {
+            r.render_scene(db, scene, &vp, &mut rt);
+        }
+        image.extend(r.readback_rgba(&rt).unwrap());
+        let levels = textures.iter().map(|t| r.loaded_mip_level(t).map_or("-".to_owned(), |l| l.to_string()));
+        let s = r.streaming_stats();
+        let streamed = s.current_bytes - s.non_streaming_bytes;
+        report.push(format!(
+            "{} ({} of {}, {} pending, {} uploads, {streamed}/{}/{}, others {})",
+            levels.collect::<Vec<_>>().join(" "),
+            s.streaming_textures,
+            textures.len(),
+            s.pending,
+            s.uploads,
+            s.desired_bytes - s.non_streaming_bytes,
+            s.target_bytes - s.non_streaming_bytes,
+            s.non_streaming_bytes,
+        ));
+    };
+    r.set_texture_streaming(Some(TextureStreaming { budget_mb: 512.0, max_level_reduction: 2 }));
+    // The first view draws with the levels that textures start with.
+    step(r, &mut db, &mut scene, 1);
+    step(r, &mut db, &mut scene, 2);
+    scene.transform_mut(moved).local_position = Vec3::new(-1.0, 1.5, -4.0);
+    step(r, &mut db, &mut scene, 2);
+    // Long enough to forget the first views: the sky still wants its whole texture.
+    step(r, &mut db, &mut scene, 33);
+    // A texture that is gone no longer counts against the budget.
+    scene.destroy_immediate(plain);
+    db.register_transient_texture("test:plain", None);
+    step(r, &mut db, &mut scene, 1);
+    r.set_texture_streaming(Some(TextureStreaming { budget_mb: 0.0, max_level_reduction: 3 }));
+    step(r, &mut db, &mut scene, 3);
+    r.set_texture_streaming(None);
+    step(r, &mut db, &mut scene, 2);
+    drop(step);
+    assert_eq!(r.shader_error("Assets/Caster.shader"), "");
+    (image, report.join("; "))
+}
+
+/// Streaming of textures on the own D3D12 backend: the levels, the memory and the pictures of wgpu.
+#[test]
+fn the_renderer_streams_textures_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_streams_textures_on_its_own_d3d12";
+    let steps = [
+        "2 2 2 2 2 2 2 2 (0 of 8, 0 pending, 0 uploads, 0/0/0, others 0)",
+        "5 5 0 5 2 2 0 0 (8 of 8, 0 pending, 6 uploads, 787460/787460/787460, others 23972)",
+        "1 1 0 5 2 2 0 0 (8 of 8, 0 pending, 8 uploads, 961540/961540/961540, others 23972)",
+        "1 1 0 5 2 2 0 0 (8 of 8, 0 pending, 8 uploads, 961540/961540/961540, others 23972)",
+        "1 1 0 5 2 2 0 0 (8 of 8, 0 pending, 8 uploads, 961540/961540/961540, others 2128)",
+        "3 3 3 5 3 3 3 3 (8 of 8, 0 pending, 15 uploads, 33796/928772/33796, others 2128)",
+        "- - - - - - - - (0 of 8, 0 pending, 0 uploads, 0/0/0, others 0)",
+    ];
+    mirror_scene_within(test, streaming_frames, (steps.join("; "), "levels and memory"), 20_000);
+}
+
+/// The tests of streaming on the own D3D12 backend.
+#[test]
+fn texture_streaming_works_on_its_own_d3d12() {
+    if std::env::var_os(ALONE).is_some() {
+        return;
+    }
+    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    for test in [
+        "streaming::streamed_textures_load_the_levels_their_objects_need",
+        "streaming::the_budget_drops_levels_up_to_the_max_reduction",
     ] {
         alone_with(test, &own);
     }

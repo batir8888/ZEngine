@@ -57,7 +57,7 @@ mod vt;
 pub use backend::{OWN_BACKEND_VAR, Renderer};
 use draw_list::{DrawKind, DrawList, DrawRec};
 use frame::Item;
-use streaming::{StreamHint, Streaming};
+use streaming::{Cover, StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
 pub use vt::VirtualTextureStats;
 use vt::VirtualTexturing;
@@ -2597,9 +2597,8 @@ impl WgpuState {
         frustum.cull(self.draws.bounds(), &mut self.cull_visible);
         // Mipmap streaming: the largest size on screen of the objects of each material, in pixels (the textures'
         // level is chosen from it).
-        let mut cover: FastMap<usize, f32> = FastMap::default();
+        let mut cover = Cover::default();
         let streaming = self.streaming.settings.is_some();
-        let (proj_y, ortho, half_h) = (vp.proj.m[1][1].abs(), vp.proj.m[3][3] != 0.0, rt.height as f32 * 0.5);
         for &i in &self.frame_draws {
             let r = &self.draws[i];
             if !self.cull_visible[i] {
@@ -2608,13 +2607,8 @@ impl WgpuState {
             }
             let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
             let dist = (r.world.translation() - vp.camera_pos).length();
-            if streaming && r.bounds.is_valid() {
-                let size = (r.bounds.max - r.bounds.min).length();
-                let depth = if ortho { 1.0 } else { (dist - size * 0.5).max(0.01) };
-                let tiling = mat.tiling.x.abs().max(mat.tiling.y.abs()).max(0.01);
-                let px = size * proj_y * half_h / depth * tiling;
-                let c = cover.entry(Arc::as_ptr(&mat) as usize).or_insert(0.0);
-                *c = c.max(px);
+            if streaming {
+                cover.note(&mat, &r.bounds, dist, vp, rt.height);
             }
             let shader = if Material::is_custom_shader(&mat.shader) {
                 let shaders = &mut self.shaders;
@@ -2721,8 +2715,7 @@ impl WgpuState {
                            overlay: bool,
                            out: &mut Vec<Prepared>| {
             let it = &items[at];
-            this.streaming.hint =
-                cover.get(&(Arc::as_ptr(&it.mat) as usize)).map_or(StreamHint::Full, |&px| StreamHint::Pixels(px));
+            this.streaming.hint = cover.hint(&it.mat);
             if this.capture.capturing {
                 // Frame debugger only: the event strings are not built for normal frames.
                 let r = &this.draws[it.rec];
