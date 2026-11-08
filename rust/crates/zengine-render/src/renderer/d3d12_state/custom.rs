@@ -54,6 +54,18 @@ pub(super) struct CustomMaterial {
     pub textures: CustomTextures,
     /// A pass reads the lightmap.
     lightmap: bool,
+    /// The textures of the GrabPasses, from t12 in the order of [`ShaderAsset::grab_names`].
+    pub grab_views: Vec<Arc<d3d12::Texture>>,
+    pub grabs: Vec<Grab>,
+}
+
+/// Copies the view so far into `texture` before the pass with index `before`.
+pub(super) struct Grab {
+    pub before: usize,
+    pub name: String,
+    /// For every object (else the first of the view that names it).
+    pub each: bool,
+    pub texture: Arc<d3d12::Texture>,
 }
 
 /// One run of draws with a material's own shader: what it draws with, and the constants and textures of a renderer
@@ -68,11 +80,15 @@ pub(super) struct CustomRun {
     pub lightmap: bool,
 }
 
+/// What a GrabPass texture is: format, width, height.
+pub(super) type GrabSize = (Format, u32, u32);
+
 /// The main pass's colour format, g-buffer format and whether it has the targets of global illumination.
 pub(super) struct MainTargets {
     pub color: wgpu::TextureFormat,
     pub gbuffer: Option<wgpu::TextureFormat>,
     pub gi: bool,
+    pub grab: GrabSize,
 }
 
 /// A material's state for one renderer keyword list (None: the shader cannot be used).
@@ -84,6 +100,8 @@ pub(super) struct Customs {
     programs: HashMap<String, Option<Arc<CustomProgram>>>,
     /// By material, shader, into shadow maps, instanced, lightmapped.
     view: FastMap<(usize, usize, bool, bool, bool), Vec<Variant>>,
+    /// GrabPass textures by name, with the format and size they were made for.
+    grabs: FastMap<String, (Arc<d3d12::Texture>, GrabSize)>,
     black: Option<View>,
     gray: Option<View>,
     bump: Option<View>,
@@ -194,6 +212,20 @@ impl Context<'_> {
         Ok(material)
     }
 
+    /// GrabPass texture `name`, made anew when the view's format or size is another.
+    fn grab_texture(&mut self, name: &str, what: GrabSize) -> Result<Arc<d3d12::Texture>, String> {
+        if let Some((texture, made)) = self.customs.grabs.get(name)
+            && *made == what
+        {
+            return Ok(texture.clone());
+        }
+        let (format, w, h) = what;
+        let desc = TextureDesc::d2(w, h, format, Usage::SAMPLED);
+        let texture = Arc::new(self.device.create_texture(&desc)?);
+        self.customs.grabs.insert(name.to_owned(), (texture.clone(), what));
+        Ok(texture)
+    }
+
     /// `targets`: of the main pass (None: a shadow map).
     fn material(
         &mut self,
@@ -206,6 +238,7 @@ impl Context<'_> {
     ) -> Result<Option<Arc<CustomMaterial>>, String> {
         let main = targets.is_some();
         let indices = custom_material::pass_indices(s, main);
+        let grab_points = custom_material::grabs_of(s, &indices, main);
         if indices.is_empty() {
             return Ok(None);
         }
@@ -238,7 +271,17 @@ impl Context<'_> {
         let (props, names) = custom::property_values(s, mat, None);
         let textures = self.property_textures(&names)?;
         let lightmap = passes.iter().any(|p| p.program.lightmap.is_some());
-        Ok(Some(Arc::new(CustomMaterial { passes, props, textures, lightmap })))
+        let (mut grab_views, mut grabs) = (Vec::new(), Vec::new());
+        if let Some(t) = targets {
+            for name in s.grab_names() {
+                grab_views.push(self.grab_texture(&name, t.grab)?);
+            }
+            for (before, name, each) in grab_points {
+                let texture = self.grab_texture(&name, t.grab)?;
+                grabs.push(Grab { before, name, each, texture });
+            }
+        }
+        Ok(Some(Arc::new(CustomMaterial { passes, props, textures, lightmap, grab_views, grabs })))
     }
 
     /// Views and samplers of a shader's texture properties (t4.. / s4..), from `custom::property_values`. Virtual
