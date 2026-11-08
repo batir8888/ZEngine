@@ -309,7 +309,7 @@ impl WgpuState {
                 // The rectangle of the object's sprite.
                 let Some(sid) = scene.find_component::<SpriteRenderer>(go) else { continue };
                 let sp = scene.get_as::<SpriteRenderer>(sid).expect("found").clone();
-                let tex = self.sprite_texture(db, sid, &sp.sprite);
+                let tex = self.sprites.sprite_texture(db, sid, &sp.sprite);
                 let (w, h) = sprite_size(tex.as_ref(), &sp);
                 local = vec![[-w * 0.5, -h * 0.5], [w * 0.5, -h * 0.5], [w * 0.5, h * 0.5], [-w * 0.5, h * 0.5]];
             }

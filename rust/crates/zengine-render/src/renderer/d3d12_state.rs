@@ -65,6 +65,8 @@ pub(crate) struct D3d12State {
     reflection: reflection_probes::Probes,
     /// Gizmos and debug lines for the next view that draws them.
     lines: super::debug_lines::DebugLines,
+    /// The quads of the sprite pass, with its caches.
+    sprites: super::sprite_quads::SpriteQuads,
     /// What was reported as not ported, once each.
     warned: Mutex<FastSet<&'static str>>,
 }
@@ -99,6 +101,7 @@ impl D3d12State {
             low_res: None,
             reflection: Default::default(),
             lines: Default::default(),
+            sprites: Default::default(),
             warned: Mutex::new(FastSet::default()),
         })
     }
