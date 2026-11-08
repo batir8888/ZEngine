@@ -52,6 +52,8 @@ pub(super) struct CustomMaterial {
     /// Property constants without a renderer block.
     pub props: Vec<f32>,
     pub textures: CustomTextures,
+    /// A pass reads the lightmap.
+    lightmap: bool,
 }
 
 /// One run of draws with a material's own shader: what it draws with, and the constants and textures of a renderer
@@ -62,6 +64,15 @@ pub(super) struct CustomRun {
     pub object: ObjectCb,
     pub props: Option<Vec<f32>>,
     pub textures: Option<CustomTextures>,
+    /// Drawn with its lightmap.
+    pub lightmap: bool,
+}
+
+/// The main pass's colour format, g-buffer format and whether it has the targets of global illumination.
+pub(super) struct MainTargets {
+    pub color: wgpu::TextureFormat,
+    pub gbuffer: Option<wgpu::TextureFormat>,
+    pub gi: bool,
 }
 
 /// A material's state for one renderer keyword list (None: the shader cannot be used).
@@ -71,8 +82,8 @@ type Variant = (Vec<String>, Option<Arc<CustomMaterial>>);
 #[derive(Default)]
 pub(super) struct Customs {
     programs: HashMap<String, Option<Arc<CustomProgram>>>,
-    /// By material, shader, instanced.
-    view: FastMap<(usize, usize, bool), Vec<Variant>>,
+    /// By material, shader, into shadow maps, instanced, lightmapped.
+    view: FastMap<(usize, usize, bool, bool, bool), Vec<Variant>>,
     black: Option<View>,
     gray: Option<View>,
     bump: Option<View>,
@@ -107,26 +118,53 @@ pub(super) struct Context<'a> {
     pub customs: &'a mut Customs,
     pub samplers: &'a mut TextureSamplers,
     pub linear: d3d12::Sampler,
-    /// The main pass's colour format, g-buffer format and whether it has the GI targets.
-    pub color: wgpu::TextureFormat,
-    pub gbuffer: Option<wgpu::TextureFormat>,
-    pub gi: bool,
 }
 
 impl Context<'_> {
-    /// What draw `r` (with others when `instanced`) of material `mat` with shader `s` needs. None when the shader
-    /// cannot be used: the built-in path draws it.
+    /// What draw `r` (with others when `instanced`) of material `mat` with shader `s` needs in the main pass, a
+    /// lightmapped one with the rectangle `lightmap` of its lightmap. None when the shader cannot be used: the
+    /// built-in path draws it.
     pub fn run(
+        &mut self,
+        targets: &MainTargets,
+        s: &Arc<ShaderAsset>,
+        mat: &Arc<Material>,
+        r: &Rec<D3d12Draws>,
+        instanced: bool,
+        lightmap: Option<[f32; 4]>,
+    ) -> Result<Option<CustomRun>, String> {
+        let material = self.frame_material(s, mat, &r.keywords, Some(targets), instanced, lightmap.is_some())?;
+        let Some(material) = material else { return Ok(None) };
+        // Drawn with the lightmap only when a pass takes it (the lightmap mesh splits vertices at the UV seams).
+        let lightmap = lightmap.filter(|_| material.lightmap);
+        self.drawn_with(s, mat, r, instanced, material, lightmap).map(Some)
+    }
+
+    /// What draw `r` needs from the ShadowCaster pass of `s`. None when it cannot be used: the built-in caster draws it.
+    pub fn caster(
         &mut self,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
         r: &Rec<D3d12Draws>,
         instanced: bool,
     ) -> Result<Option<CustomRun>, String> {
-        let Some(material) = self.frame_material(s, mat, &r.keywords, instanced)? else { return Ok(None) };
+        let Some(material) = self.frame_material(s, mat, &r.keywords, None, instanced, false)? else { return Ok(None) };
+        self.drawn_with(s, mat, r, instanced, material, None).map(Some)
+    }
+
+    /// The constants and textures of draw `r` with `material`.
+    fn drawn_with(
+        &mut self,
+        s: &Arc<ShaderAsset>,
+        mat: &Arc<Material>,
+        r: &Rec<D3d12Draws>,
+        instanced: bool,
+        material: Arc<CustomMaterial>,
+        lightmap: Option<[f32; 4]>,
+    ) -> Result<CustomRun, String> {
         let object = match instanced {
             true => custom_material::run_object_constants(r),
-            false => custom_material::object_constants(r, None),
+            false => custom_material::object_constants(r, lightmap),
         };
         let (mut props, mut textures) = (None, None);
         if let Some(block) = r.block.as_ref().filter(|_| !instanced) {
@@ -134,43 +172,49 @@ impl Context<'_> {
             textures = Some(self.property_textures(&names)?);
             props = Some(values);
         }
-        Ok(Some(CustomRun { shader: s.clone(), material, object, props, textures }))
+        Ok(CustomRun { shader: s.clone(), material, object, props, textures, lightmap: lightmap.is_some() })
     }
 
-    /// [`Self::material`], once per material, shader and renderer keywords per view.
+    /// [`Self::material`], once per material, shader, renderer keywords and kind of pass per view.
     fn frame_material(
         &mut self,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
         keywords: &[String],
+        targets: Option<&MainTargets>,
         instanced: bool,
+        lightmapped: bool,
     ) -> Result<Option<Arc<CustomMaterial>>, String> {
-        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, instanced);
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, targets.is_none(), instanced, lightmapped);
         if let Some(found) = self.customs.view.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)) {
             return Ok(found.1.clone());
         }
-        let material = self.material(s, mat, keywords, instanced)?;
+        let material = self.material(s, mat, keywords, targets, instanced, lightmapped)?;
         self.customs.view.entry(key).or_default().push((keywords.to_vec(), material.clone()));
         Ok(material)
     }
 
+    /// `targets`: of the main pass (None: a shadow map).
     fn material(
         &mut self,
         s: &ShaderAsset,
         mat: &Material,
         keywords: &[String],
+        targets: Option<&MainTargets>,
         instanced: bool,
+        lightmapped: bool,
     ) -> Result<Option<Arc<CustomMaterial>>, String> {
-        let indices = custom_material::pass_indices(s, true);
+        let main = targets.is_some();
+        let indices = custom_material::pass_indices(s, main);
         if indices.is_empty() {
             return Ok(None);
         }
         let options = VariantOptions {
-            main: true,
+            main,
             instanced,
-            lightmapped: false,
-            gbuffer: self.gbuffer.is_some(),
-            gi: self.gi,
+            lightmapped,
+            gbuffer: targets.is_some_and(|t| t.gbuffer.is_some()),
+            gi: targets.is_some_and(|t| t.gi),
             virtual_textures: false,
         };
         let mut passes = Vec::with_capacity(indices.len());
@@ -183,14 +227,18 @@ impl Context<'_> {
             });
             let Some(cp) = picked else { return Ok(None) };
             let vertex = custom_material::vertex_kind(cp.inputs, cp.instance.filter(|_| instanced), cp.lightmap);
-            let mut key = PipelineKey::with_id(cp.program.id, vertex, Some(self.color), Some(DEPTH_FORMAT));
-            (key.gbuffer, key.gbuffer_gi) = (self.gbuffer, self.gi);
-            let stencil = custom_material::set_pass_states(&mut key, s, mat, i, true);
+            let depth = if main { DEPTH_FORMAT } else { SHADOW_FORMAT };
+            let mut key = PipelineKey::with_id(cp.program.id, vertex, targets.map(|t| t.color), Some(depth));
+            if let Some(t) = targets {
+                (key.gbuffer, key.gbuffer_gi) = (t.gbuffer, t.gi);
+            }
+            let stencil = custom_material::set_pass_states(&mut key, s, mat, i, main);
             passes.push(PassDraw { program: cp, key, stencil });
         }
         let (props, names) = custom::property_values(s, mat, None);
         let textures = self.property_textures(&names)?;
-        Ok(Some(Arc::new(CustomMaterial { passes, props, textures })))
+        let lightmap = passes.iter().any(|p| p.program.lightmap.is_some());
+        Ok(Some(Arc::new(CustomMaterial { passes, props, textures, lightmap })))
     }
 
     /// Views and samplers of a shader's texture properties (t4.. / s4..), from `custom::property_values`. Virtual

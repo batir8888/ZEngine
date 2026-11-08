@@ -885,6 +885,8 @@ impl Device {
                 let mut ids = [
                     D3D12_MESSAGE_ID_CLEARRENDERTARGETVIEW_MISMATCHINGCLEARVALUE,
                     D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE,
+                    // ShadowCaster passes of users' shaders return a colour no shadow map has.
+                    D3D12_MESSAGE_ID_CREATEGRAPHICSPIPELINESTATE_RENDERTARGETVIEW_NOT_SET,
                 ];
                 let filter = D3D12_INFO_QUEUE_FILTER {
                     DenyList: D3D12_INFO_QUEUE_FILTER_DESC {

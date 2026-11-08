@@ -4396,16 +4396,7 @@ ZWrite Off",
     db.set_project_root(dir.path());
     db.refresh();
     let material = |db: &mut AssetDatabase, name: &str, shader: &str, f: &dyn Fn(&mut Material)| {
-        let mut m = Material { shader: db.ref_from_path(&format!("Assets/{shader}.shader")), ..Default::default() };
-        f(&mut m);
-        let rel = format!("Assets/{name}.mat");
-        zengine_core::files::write_text_file(
-            dir.path().join(&rel),
-            &serde_json::to_string_pretty(&m.to_json()).unwrap(),
-        )
-        .unwrap();
-        db.refresh();
-        db.ref_from_path(&rel)
+        custom_material_file(db, dir.path(), name, shader, f)
     };
     // Linear and point-sampled: another view or sampler of it shows.
     let rgba = (0..16)
@@ -4431,11 +4422,7 @@ ZWrite Off",
             .map(|s| material(&mut db, s, s, &|_| {}))
             .collect();
     let m = |i: usize| Some(mat_of[i].as_str());
-    let spot = |scene: &mut Scene, name: &str, p: [f32; 3], s: [f32; 3], mesh: &str, mat: Option<&str>| {
-        let go = mesh_object(scene, name, Vec3::new(p[0], p[1], p[2]), mesh, mat);
-        scene.transform_mut(go).local_scale = Vec3::new(s[0], s[1], s[2]);
-        go
-    };
+    let spot = placed;
     let (cube, sphere) = ("builtin:Cube", "builtin:Sphere");
     let textured = spot(&mut scene, "Surface", [-4.2, 1.2, 2.6], [1.6; 3], cube, Some(&surface));
     scene.transform_mut(textured).local_rotation = Quat::euler(Vec3::new(10.0, 35.0, 5.0));
@@ -4523,6 +4510,382 @@ fn custom_shaders_frames(r: &mut Renderer) -> (Vec<u8>, String) {
     assert_ne!(r.shader_error("Assets/Broken.shader"), "", "the error of the shader that does not compile");
     drop(dir);
     (image, counts.join(" "))
+}
+
+/// The material file `name` with shader file `shader` (of a project at `root`), made by `f`.
+fn custom_material_file(
+    db: &mut AssetDatabase,
+    root: &std::path::Path,
+    name: &str,
+    shader: &str,
+    f: &dyn Fn(&mut Material),
+) -> String {
+    let mut m = Material { shader: db.ref_from_path(&format!("Assets/{shader}.shader")), ..Default::default() };
+    f(&mut m);
+    let rel = format!("Assets/{name}.mat");
+    zengine_core::files::write_text_file(root.join(&rel), &serde_json::to_string_pretty(&m.to_json()).unwrap())
+        .unwrap();
+    db.refresh();
+    db.ref_from_path(&rel)
+}
+
+/// A mesh at `p` scaled by `s`.
+fn placed(scene: &mut Scene, name: &str, p: [f32; 3], s: [f32; 3], mesh: &str, material: Option<&str>) -> u32 {
+    let go = mesh_object(scene, name, Vec3::new(p[0], p[1], p[2]), mesh, material);
+    scene.transform_mut(go).local_scale = Vec3::new(s[0], s[1], s[2]);
+    go
+}
+
+/// Draws blue; its ShadowCaster pass lifts the shadow by `_Lift` x time, drops what `_Mask` has no alpha at, with
+/// CLIP_ALL everything.
+const CUSTOM_CASTER: &str = r#"Shader "Test/Caster" {
+    Properties {
+        _Lift ("Lift", Float) = 0
+        _Mask ("Mask", 2D) = "white" {}
+    }
+    SubShader {
+        HLSLINCLUDE
+        #include "ZEngine.hlsl"
+        struct V2F { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+        V2F vert(ZEngineAttributes v) {
+            V2F o;
+            o.pos = ZEngineWorldToClip(ZEngineObjectToWorld(v.positionOS) + float3(0, _Lift * _Time.y, 0));
+            o.uv = v.uv * 3;
+            return o;
+        }
+        ENDHLSL
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex plain
+            #pragma fragment frag
+            float4 plain(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS); }
+            float4 frag() : SV_Target { return float4(0.1, 0.2, 0.9, 1); }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode" = "ShadowCaster" }
+            Cull Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile _ CLIP_ALL
+            float4 frag(V2F i) : SV_Target {
+                clip(_Mask.Sample(sampler_Mask, i.uv).a - 0.5);
+#ifdef CLIP_ALL
+                clip(-1);
+#endif
+                return 0;
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// Green cubes whose shadows come from an instanced ShadowCaster pass: `_Grow` times as tall, along x by the tint's red.
+const CUSTOM_INSTANCED_CASTER: &str = r#"Shader "Test/InstancedCaster" {
+    Properties { _Grow ("Grow", Float) = 1.4 }
+    SubShader {
+        HLSLINCLUDE
+        #include "ZEngine.hlsl"
+        ENDHLSL
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_instancing
+            float4 vert(ZEngineAttributes v) : SV_POSITION { ZENGINE_SETUP_INSTANCE(v); return ZEngineObjectToClip(v.positionOS); }
+            float4 frag() : SV_Target { return float4(0.2, 0.8, 0.3, 1); }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode" = "ShadowCaster" }
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile_instancing
+            float4 vert(ZEngineAttributes v) : SV_POSITION {
+                ZENGINE_SETUP_INSTANCE(v);
+                float3 grown = ZEngineObjectToWorld(v.positionOS * float3(1, _Grow, 1));
+                return ZEngineWorldToClip(grown + float3(tint.r * 0.9, 0, 0));
+            }
+            float4 frag() : SV_Target { return 0; }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// Lit by the scene with its shadows: what a custom shader reads of them.
+const CUSTOM_RECEIVER: &str = r#"Shader "Test/Receiver" {
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                o.wpos = ZEngineObjectToWorld(v.positionOS);
+                o.pos = ZEngineWorldToClip(o.wpos);
+                o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                return float4(ZEnginePBR(float3(0.7, 0.7, 0.7), 0, 1, 1, 0.3, normalize(i.nrm), i.wpos) * 0.5, 1);
+            }
+            ENDHLSL
+        }
+    }
+    Fallback "Standard"
+}
+"#;
+
+/// Every way a custom shader casts shadows: a ShadowCaster pass with properties, a texture, a keyword and a renderer's
+/// own values, instanced ones, the built-in caster of a Fallback, none at all, and a broken shader's cutout. The floor
+/// reads them, softly from the sun.
+fn custom_shadows_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let (mut db, mut scene, mut vp) = meshes_scene(4);
+    db.set_provider(Some(Box::new(Column)));
+    let plain = |name: &str, color: &str| custom_flat(name, "", "\"Queue\" = \"Geometry\"", "", color);
+    let shaders = [
+        ("Caster", CUSTOM_CASTER.to_owned()),
+        ("InstancedCaster", CUSTOM_INSTANCED_CASTER.to_owned()),
+        ("Receiver", CUSTOM_RECEIVER.to_owned()),
+        ("Plain", plain("Plain", "0.9, 0.3, 0.3, 1")),
+        ("Fallback", format!("{}Fallback \"Standard\"\n", plain("Fallback", "0.9, 0.7, 0.2, 1"))),
+        ("Failing", plain("Failing", "no_such_value")),
+        ("Broken", "Shader \"Test/Broken\" {\n    SubShader {\n        Pass {\n            HLSLPROGRAM\n".to_owned()),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in &shaders {
+        zengine_core::files::write_text_file(dir.path().join(format!("Assets/{name}.shader")), text).unwrap();
+    }
+    db.set_project_root(dir.path());
+    db.refresh();
+    let root = dir.path();
+    let caster = custom_material_file(&mut db, root, "Caster", "Caster", &|_| {});
+    let lifted = custom_material_file(&mut db, root, "Lifted", "Caster", &|m| {
+        m.shader_properties = serde_json::json!({ "_Lift": 0.8 });
+    });
+    let holed = custom_material_file(&mut db, root, "Holed", "Caster", &|m| {
+        m.shader_properties = serde_json::json!({ "_Mask": "test:holes" });
+    });
+    let clipped = custom_material_file(&mut db, root, "Clipped", "Caster", &|m| m.keywords = vec!["CLIP_ALL".into()]);
+    let instanced = custom_material_file(&mut db, root, "Instanced", "InstancedCaster", &|_| {});
+    let receiver = custom_material_file(&mut db, root, "Receiver", "Receiver", &|_| {});
+    let none = custom_material_file(&mut db, root, "None", "Plain", &|_| {});
+    let fallback = custom_material_file(&mut db, root, "Fallback", "Fallback", &|_| {});
+    let solid = custom_material_file(&mut db, root, "Solid", "Fallback", &|m| {
+        (m.blend_mode, m.albedo_map) = (1, "test:holes".into());
+    });
+    let failing = custom_material_file(&mut db, root, "Failing", "Failing", &|m| {
+        (m.blend_mode, m.albedo_map, m.cutoff) = (1, "test:holes".into(), 0.5);
+    });
+    let broken = custom_material_file(&mut db, root, "Broken", "Broken", &|m| {
+        (m.blend_mode, m.albedo_map, m.cutoff) = (1, "test:holes".into(), 0.5);
+    });
+    let (cube, sphere) = ("builtin:Cube", "builtin:Sphere");
+    placed(&mut scene, "Floor", [0.0, 0.01, 0.0], [1.6, 1.0, 1.6], "builtin:Plane", Some(&receiver));
+    let row = [("Caster", &caster), ("Lifted", &lifted), ("Holed", &holed), ("Clipped", &clipped)];
+    for (i, (name, m)) in row.into_iter().enumerate() {
+        placed(&mut scene, name, [-6.0 + i as f32 * 2.2, 1.0, -3.5], [1.0, 2.0, 1.0], cube, Some(m));
+    }
+    // Its own values, and one that hides what it casts.
+    let own = placed(&mut scene, "Own", [3.0, 1.0, -3.5], [1.0, 2.0, 1.0], cube, Some(&caster));
+    let id = scene.find_component::<MeshRenderer>(own).expect("a renderer");
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().property_block =
+        serde_json::json!({ "_Lift": 1.5, "_Mask": "test:holes" });
+    let off = placed(&mut scene, "Off", [5.2, 1.0, -3.5], [1.0, 2.0, 1.0], cube, Some(&caster));
+    let id = scene.find_component::<MeshRenderer>(off).expect("a renderer");
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().cast_shadows = false;
+    // Two tints share no draw; a renderer's own values leave the instanced ones.
+    for i in 0..4 {
+        let go =
+            placed(&mut scene, "Instance", [-5.0 + i as f32 * 2.0, 0.8, 3.5], [0.8, 1.6, 0.8], cube, Some(&instanced));
+        let id = scene.find_component::<MeshRenderer>(go).expect("a renderer");
+        let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+        match i {
+            0 | 1 => mr.tint = Color::rgba(0.0, 1.0, 1.0, 1.0),
+            2 => mr.tint = Color::rgba(1.0, 1.0, 1.0, 1.0),
+            _ => mr.property_block = serde_json::json!({ "_Grow": 2.6 }),
+        }
+    }
+    placed(&mut scene, "None", [3.4, 0.8, 3.5], [1.0, 1.6, 1.0], sphere, Some(&none));
+    placed(&mut scene, "Fallback", [5.4, 0.8, 3.5], [1.0, 1.6, 1.0], sphere, Some(&fallback));
+    placed(&mut scene, "Solid", [-6.0, 1.0, 0.8], [1.2, 2.0, 0.2], cube, Some(&solid));
+    placed(&mut scene, "Failing", [6.0, 1.0, 0.8], [1.2, 2.0, 0.2], cube, Some(&failing));
+    placed(&mut scene, "Broken", [4.6, 1.0, 1.4], [1.2, 2.0, 0.2], cube, Some(&broken));
+    // The built-in caster, whatever passes the shader has: skinned objects and instance batches.
+    column(&mut scene, "Skinned", Vec3::new(-4.2, 0.0, 1.0), &lifted);
+    let batch = |x: f32| Mat4::trs(Vec3::new(x, 0.8, 6.0), Quat::IDENTITY, Vec3::new(0.8, 1.6, 0.8));
+    scene.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: instanced.clone(),
+        matrices: vec![batch(-3.0), batch(-1.0), batch(1.0)],
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    }]);
+    for (_, id) in scene.first_of_each::<Light>() {
+        let l = scene.get_as_mut::<Light>(id).unwrap();
+        if l.light_type == 0 {
+            l.shadow_radius = 2.0;
+        }
+    }
+    vp.time = 1.5;
+    vp.camera_pos = Vec3::new(0.0, 15.0, -3.0);
+    vp.view = Mat4::look_at_lh(vp.camera_pos, Vec3::new(0.0, 0.0, 0.0), Vec3::UP);
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let post = ViewParams { post: PostSettings { enabled: true, ..Default::default() }, ..vp.clone() };
+    let (mut image, mut counts) = (Vec::new(), Vec::new());
+    for view in [&vp, &post] {
+        r.render_scene(&mut db, &mut scene, view, &mut rt);
+        let s = r.stats();
+        counts.push(format!("{}/{}/{}", s.draw_calls, s.objects, s.shadow_passes));
+        image.extend(r.readback_rgba(&rt).unwrap());
+    }
+    assert_eq!(r.shader_error("Assets/Caster.shader"), "");
+    drop(dir);
+    (image, counts.join(" "))
+}
+
+/// Shadows of custom shaders of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_casts_the_shadows_of_custom_shaders_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_casts_the_shadows_of_custom_shaders_on_its_own_d3d12";
+    mirror_scene_within(
+        test,
+        custom_shadows_frames,
+        ("23/26/11 23/26/11".to_owned(), "draws, objects, shadow maps of each view"),
+        20_000,
+    );
+}
+
+/// Takes the baked light through the macros of the library.
+const CUSTOM_LIGHTMAPPED: &str = r#"Shader "Test/Lightmapped" {
+    Properties { _Tint ("Tint", Color) = (1, 1, 1, 1) }
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; ZENGINE_LIGHTMAP_COORDS(2) };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                o.wpos = ZEngineObjectToWorld(v.positionOS);
+                o.pos = ZEngineWorldToClip(o.wpos);
+                o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+                ZENGINE_TRANSFER_LIGHTMAP(v, o);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                ZENGINE_SETUP_LIGHTMAP(i);
+                float3 lit = ZEnginePBR(_Tint.rgb, 0.0, 1.0, 1.0, 0.25, normalize(i.nrm), i.wpos);
+                return float4(ZEngineApplyFog(lit, i.wpos), 1);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// Baked objects with custom shaders, among them one whose pass takes no lightmap (lit by the probes) and one not baked
+/// at all: seen plain, with the g-buffer of reflections and with occlusion culling.
+fn custom_lightmaps_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    use zengine_gi::{BakeJob, BakeScene, BakeSettings, lightmap_targets};
+    use zengine_scene::static_flags;
+    register_builtin_components();
+    r.set_occlusion_min_triangles(0);
+    let dir = tempfile::tempdir().unwrap();
+    let probed =
+        CUSTOM_LIGHTMAPPED.replace("ZENGINE_TRANSFER_LIGHTMAP(v, o);", "").replace("Test/Lightmapped", "Test/Probed");
+    zengine_core::files::write_text_file(dir.path().join("Assets/Lightmapped.shader"), CUSTOM_LIGHTMAPPED).unwrap();
+    zengine_core::files::write_text_file(dir.path().join("Assets/Probed.shader"), &probed).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    scene_materials(&mut db);
+    let baked = custom_material_file(&mut db, dir.path(), "Baked", "Lightmapped", &|_| {});
+    let warm = custom_material_file(&mut db, dir.path(), "Warm", "Lightmapped", &|m| {
+        m.shader_properties = serde_json::json!({ "_Tint": [1.0, 0.6, 0.3, 1.0] });
+    });
+    let probes = custom_material_file(&mut db, dir.path(), "Probes", "Probed", &|_| {});
+    let mut scene = Scene::new();
+    scene.settings.ambient = zengine_math::Color::rgb(0.15, 0.15, 0.2);
+    let floor = placed(&mut scene, "Floor", [0.0; 3], [1.2, 1.0, 1.2], "builtin:Plane", Some(&baked));
+    let left = placed(&mut scene, "Left", [-2.0, 0.5, 1.0], [1.0; 3], "builtin:Cube", Some(&warm));
+    let right = placed(&mut scene, "Right", [2.0, 0.5, 1.5], [1.0; 3], "builtin:Cube", Some(&warm));
+    scene.transform_mut(right).local_rotation = Quat::euler(Vec3::new(0.0, 30.0, 0.0));
+    let ball = placed(&mut scene, "Ball", [0.5, 0.8, -2.0], [1.6; 3], "builtin:Sphere", Some(&probes));
+    let plain = placed(&mut scene, "Plain", [-2.5, 0.5, -2.0], [1.0; 3], "builtin:Cube", None);
+    for go in [floor, left, right, ball, plain] {
+        scene.get_mut(go).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+    }
+    let lamp = scene.create("Lamp", None);
+    scene.transform_mut(lamp).local_position = Vec3::new(0.0, 2.5, 0.0);
+    let id = scene.add_component(lamp, "Light").unwrap();
+    {
+        let l = scene.get_as_mut::<Light>(id).unwrap();
+        (l.light_type, l.range, l.intensity, l.lightmapping) = (1, 9.0, 4.0, 2);
+    }
+    let targets = lightmap_targets(&mut db, &scene);
+    assert_eq!(targets.len(), 5, "lightmapped objects");
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(&mut db, &scene),
+        &[],
+        &targets,
+        BakeSettings { lightmap_samples: 32, passes: 1, texels_per_unit: 6.0, ..Default::default() },
+    );
+    job.wait();
+    let data = job.take_result().unwrap();
+    assert!(!data.lightmaps.is_empty(), "baked lightmaps");
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    db.refresh();
+    scene.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+    placed(&mut scene, "Moving", [0.0, 0.5, 2.5], [1.0; 3], "builtin:Cube", Some(&baked));
+    // Nearer than the baked ones of its material, which take another variant.
+    placed(&mut scene, "Near", [-0.6, 0.4, -4.0], [0.8; 3], "builtin:Cube", Some(&warm));
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let eye = Vec3::new(-1.0, 5.0, -6.0);
+    let base = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.0, 0.5), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, SCENE_W as f32 / SCENE_H as f32, 0.1, 100.0),
+        clear_color: zengine_math::Color::BLACK,
+        use_skybox: false,
+        shadows: false,
+        post: PostSettings { enabled: false, ..Default::default() },
+        ..Default::default()
+    };
+    let views = [
+        base.clone(),
+        ViewParams {
+            post: PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+            ..base.clone()
+        },
+        ViewParams { occlusion_culling: true, history: 1, ..base },
+    ];
+    let (mut image, mut counts) = (Vec::new(), Vec::new());
+    for view in &views {
+        r.render_scene(&mut db, &mut scene, view, &mut rt);
+        let s = r.stats();
+        counts.push(format!("{}/{}", s.draw_calls, s.objects));
+        image.extend(r.readback_rgba(&rt).unwrap());
+    }
+    assert_eq!(r.shader_error("Assets/Lightmapped.shader"), "");
+    drop(dir);
+    (image, counts.join(" "))
+}
+
+/// Lightmaps of custom shaders of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_takes_lightmaps_into_custom_shaders_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_takes_lightmaps_into_custom_shaders_on_its_own_d3d12";
+    mirror_scene(test, custom_lightmaps_frames, ("7/7 7/7 7/7".to_owned(), "draws and objects of each view"));
 }
 
 /// Custom shaders of backlog G-1 come out on the own D3D12 backend as on wgpu.
