@@ -7,15 +7,16 @@
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
 //! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
 //! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; sprites and tilemaps after the
-//! meshes, then the billboards of particle systems; gizmos and debug lines last, as on wgpu: those with depth testing, then those over everything. The debug
-//! views as on wgpu: wireframe, dark edges over the shaded image, overdraw (every object alone, added up without
-//! depth). What is not here yet logs once and is left out: custom shaders; sprites stay unlit under 2D lights.
+//! meshes (lit by the view's 2D lights), then the billboards of particle systems; gizmos and debug lines last, as on
+//! wgpu: those with depth testing, then those over everything. The debug views as on wgpu: wireframe, dark edges over
+//! the shaded image, overdraw (every object alone, added up without depth). What is not here yet logs once and is left
+//! out: custom shaders.
 
 use super::instance_cull::{self, InstanceCull};
 use super::light_probes::{D3d12Probes, ProbeViews};
 use super::occlusion::ViewCulling;
 use super::*;
-use crate::cb::InstanceData;
+use crate::cb::{InstanceData, ObjectCb};
 use crate::d3d12::Bind;
 use crate::renderer::draw_list::{self, DrawGpu, Rec};
 use crate::renderer::dynamic_gi::DynamicGi;
@@ -24,7 +25,9 @@ use crate::renderer::frame::{self, Item};
 use crate::renderer::gi::{self, GiVolume};
 use crate::renderer::light_clusters::{self, LightGrid};
 use crate::renderer::lightmaps::{LightmapGpu, LightmapState, Lightmapped};
+use crate::renderer::lights2d::{self, SHADOW_BINS};
 use crate::renderer::occlusion::RECORD;
+use crate::renderer::sprite_quads::LitQuads;
 use crate::rhi::{BufferRange, BufferUsage, Compare};
 use zengine_gi::SkyImage;
 
@@ -87,6 +90,10 @@ pub(super) struct ScenePass {
     line: DxilProgram,
     /// Sprites and tilemaps without 2D lights.
     sprite: DxilProgram,
+    /// Sprites and tilemaps under 2D lights.
+    lit_sprite: DxilProgram,
+    /// The rows of the 2D shadow maps (grown as needed) and how many fit.
+    shadow_2d: Option<(View, u32)>,
     /// Particle systems: a quad per instance, turned to the camera.
     billboard: DxilProgram,
     /// Scratch: the instances of a view's particle systems.
@@ -150,6 +157,16 @@ enum Part {
 
 /// Registers of a mesh draw: t0..t33.
 const MESH_SRVS: usize = 34;
+
+/// A run of lit sprite quads: its textures and sampler, vertices, sorting layer and shadow caster id.
+struct LitRun {
+    view: Option<View>,
+    normal: Option<View>,
+    sampler: d3d12::Sampler,
+    count: u32,
+    layer: f32,
+    caster: f32,
+}
 
 /// A material's constants, textures and sampler, once per view.
 struct MaterialBinds {
@@ -268,6 +285,8 @@ impl ScenePass {
             sky: builtin_program("VSSky", Some("PSSky"))?,
             line: builtin_program("VSLine", Some("PSLine"))?,
             sprite: builtin_program("VSParticle", Some("PSParticle"))?,
+            lit_sprite: builtin_program("VSSprite", Some("PSSprite"))?,
+            shadow_2d: None,
             billboard: builtin_program("VSParticleBillboard", Some("PSParticle"))?,
             particle_instances: Vec::new(),
             linear: device.create_sampler(&linear)?,
@@ -663,27 +682,72 @@ impl D3d12State {
         let sprites_start = std::time::Instant::now();
         let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
         let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
-        let lit_2d = !order.is_empty()
-            && scene.view::<zengine_scene::components::Light2D>().iter().any(|&id| {
-                scene.component(id).is_some_and(|e| e.enabled)
-                    && scene.component_owner(id).is_some_and(|go| scene.active_in_hierarchy(go))
-            });
         sprites.begin_view(db, order.len());
+        let mut cookie_error = None;
+        let lights_2d = if order.is_empty() {
+            None
+        } else {
+            let cookie = |t: &Arc<Texture>| match upload(device, textures, t) {
+                Ok(views) => views.map(|(view, _)| view),
+                Err(e) => {
+                    cookie_error = Some(e);
+                    None
+                }
+            };
+            lights2d::gather_lights2d(db, scene, vp, &frustum, sprites, cookie)
+        };
+        if let Some(e) = cookie_error {
+            return Err(e);
+        }
         let sprite_hidden = |scene: &Scene, go: ObjectId| {
             let layer = scene.get(go).map_or(0, |g| g.layer);
             ((vp.culling_mask >> (layer & 31)) & 1) == 0
                 || hidden.is_some_and(|h| h.contains(&go))
                 || (!lod.hidden.is_empty() && lod.hidden.contains(&go))
         };
-        sprites.gather(db, scene, vp, order, &frustum, sprite_hidden, None);
+        let mut lit = lights_2d.as_ref().map(|l| LitQuads::new(&l.no_self_shadow));
+        sprites.gather(db, scene, vp, order, &frustum, sprite_hidden, lit.as_mut());
+        let (lit_verts, lit_batches) = lit.map_or_else(Default::default, |l| (l.verts, l.batches));
+        let mut lights_2d = lights_2d.filter(|_| !lit_verts.is_empty());
         let mut sprite_runs = Vec::with_capacity(sprites.batches.len());
-        for (tex, point, count) in sprites.batches.drain(..) {
-            let view = match &tex {
-                Some(t) => upload(device, textures, t)?.map(|(view, _)| view),
-                None => None,
-            };
-            let point = point || tex.as_ref().is_some_and(|t| t.filter_mode == 0);
-            sprite_runs.push((view, if point { pass.point } else { pass.clamped }, count));
+        let mut lit_runs = Vec::with_capacity(lit_batches.len());
+        if let Some(l) = &mut lights_2d {
+            for b in lit_batches {
+                let view = match &b.tex {
+                    Some(t) => upload(device, textures, t)?.map(|(view, _)| view),
+                    None => None,
+                };
+                // Normal maps hold directions: read without the sRGB curve.
+                let normal = match (!b.normal.is_empty()).then(|| db.load_texture(&b.normal)).flatten() {
+                    Some(t) => upload(device, textures, &t)?.map(|(_, view)| view),
+                    None => None,
+                };
+                let point = b.point || b.tex.as_ref().is_some_and(|t| t.filter_mode == 0);
+                let sampler = if point { pass.point } else { pass.clamped };
+                lit_runs.push(LitRun { view, normal, sampler, count: b.count, layer: b.layer, caster: b.caster });
+            }
+            if !l.rows.is_empty() {
+                let n = l.rows.len() as u32;
+                if pass.shadow_2d.as_ref().is_none_or(|(_, rows)| *rows < n) {
+                    let rows = n.next_power_of_two().max(4);
+                    let desc = TextureDesc::d2(SHADOW_BINS, rows, Format::Rg32Float, Usage::SAMPLED);
+                    let texture = device.create_texture(&desc)?;
+                    pass.shadow_2d = Some((View::d3d12(Arc::new(device.create_view(&texture, &whole(&desc))?)), rows));
+                }
+                let view = pass.shadow_2d.as_ref().expect("made").0.clone();
+                let target = view.as_d3d12().expect("made on D3D12");
+                list.write_texture_box(target, [0; 3], [SHADOW_BINS, n, 1], bytemuck::cast_slice(&l.rows.concat()))?;
+                l.shadow = Some(view);
+            }
+        } else {
+            for (tex, point, count) in sprites.batches.drain(..) {
+                let view = match &tex {
+                    Some(t) => upload(device, textures, t)?.map(|(view, _)| view),
+                    None => None,
+                };
+                let point = point || tex.as_ref().is_some_and(|t| t.filter_mode == 0);
+                sprite_runs.push((view, if point { pass.point } else { pass.clamped }, count));
+            }
         }
         cpu_track("CPU.Sprites", sprites_start);
 
@@ -1182,8 +1246,49 @@ impl D3d12State {
             draw_runs(&mut list, Part::All, None, &each, true)?;
             list.set_constants(0, bytemuck::bytes_of(&f))?;
         }
-        // Sprites and tilemaps by batches, alpha blended, depth tested but not written.
-        if !sprites.verts.is_empty() {
+        // Sprites and tilemaps by batches, alpha blended, depth tested but not written: with the sprite program under
+        // 2D lights, as plain quads without.
+        if let Some(l) = &lights_2d {
+            list.set_vertex_data(0, bytemuck::cast_slice(&lit_verts))?;
+            let mut key =
+                PipelineKey::with_id(pass.lit_sprite.id, VertexKind::Sprite, Some(main_format), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+            key.cull = None;
+            key.depth_mode = DepthMode::Test;
+            key.blend = Blend::Alpha;
+            list.set_pipeline(pipelines.get(device, &pass.lit_sprite, &key)?);
+            list.set_constants(5, bytemuck::bytes_of(&l.cb))?;
+            const ALBEDO: usize = 0;
+            const NORMAL: usize = 2;
+            const SHADOW: usize = 27;
+            const COOKIES: usize = 28;
+            let foreign = "a texture of another renderer";
+            let mut first = 0;
+            for run in &lit_runs {
+                let mut o = ObjectCb::zeroed();
+                o.tint = [run.layer, run.caster, if run.normal.is_some() { 1.0 } else { 0.0 }, 0.0];
+                list.set_constants(1, bytemuck::bytes_of(&o))?;
+                let mut binds = [Bind::None; COOKIES + 4];
+                binds[ALBEDO] = Bind::Texture(run.view.as_ref().map_or(Some(white), View::as_d3d12).ok_or(foreign)?);
+                if let Some(n) = &run.normal {
+                    binds[NORMAL] = Bind::Texture(n.as_d3d12().ok_or(foreign)?);
+                }
+                if let Some(s) = &l.shadow {
+                    binds[SHADOW] = Bind::Texture(s.as_d3d12().ok_or(foreign)?);
+                }
+                for (i, c) in l.cookies.iter().enumerate() {
+                    if let Some(c) = c {
+                        binds[COOKIES + i] = Bind::Texture(c.as_d3d12().ok_or(foreign)?);
+                    }
+                }
+                list.set_resources(&binds)?;
+                // The shader's sampler is `s2`.
+                list.set_samplers(&[run.sampler; 3])?;
+                list.draw_from(run.count, 1, first, 0);
+                stats.draw_calls += 1;
+                first += run.count;
+            }
+        } else if !sprites.verts.is_empty() {
             list.set_vertex_data(0, bytemuck::cast_slice(&sprites.verts))?;
             let mut key =
                 PipelineKey::with_id(pass.sprite.id, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
@@ -1280,9 +1385,6 @@ impl D3d12State {
         }
         if custom {
             self.unported("custom shaders");
-        }
-        if lit_2d {
-            self.unported("2D lights");
         }
         Ok(())
     }

@@ -23,10 +23,12 @@ use zengine_render::rhi::{
     VertexAttribute, VertexBufferLayout, VertexFormat, ViewDesc, ViewDimension,
 };
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
-use zengine_render::{DrawMode, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
+use zengine_render::{
+    DrawMode, RenderTarget, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches,
+};
 use zengine_scene::components::{
-    Grid, GridLayout, Light, MeshRenderer, Particle, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer,
-    TILE_FLIP_X, Terrain, Tilemap, TilemapRenderer, register_builtin_components,
+    Grid, GridLayout, Light, Light2D, MeshRenderer, Particle, ParticleSystem, PostSettings, ShadowCaster2D,
+    SkinnedMeshRenderer, SpriteRenderer, TILE_FLIP_X, Terrain, Tilemap, TilemapRenderer, register_builtin_components,
 };
 use zengine_scene::{InstanceBatch, Scene};
 use zengine_tilemap::{TileAsset, library};
@@ -2845,6 +2847,185 @@ fn sprites_frames(r: &mut Renderer) -> (Vec<u8>, String) {
 fn the_renderer_draws_sprites_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_sprites_on_its_own_d3d12";
     mirror_scene(test, sprites_frames, ("37 37 37".to_owned(), "draws in each view"));
+}
+
+/// A Light2D at `at`, its settings from `set`: its object and component.
+fn add_light2d(
+    scene: &mut Scene,
+    at: Vec3,
+    set: impl FnOnce(&mut Light2D),
+) -> (zengine_core::ObjectId, zengine_core::ObjectId) {
+    let go = scene.create("Light 2D", None);
+    scene.transform_mut(go).local_position = at;
+    let id = scene.add_component(go, "Light2D").unwrap();
+    set(scene.get_as_mut::<Light2D>(id).unwrap());
+    (go, id)
+}
+
+/// Sprites of every layer and kind under every kind of 2D light, with shadows: a view with post-processing, one more
+/// shadowed light than the shadow map had room for, and all lights off.
+fn lights2d_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let (mut db, mut scene, mut vp) = meshes_scene(0);
+    vp.sorting_layers = vec!["Front".into(), "Unlit".into()];
+    let targets = "Default,Front".to_owned();
+    let normal = sprite_texture(&mut db, "test:normal", (16, 16), 1);
+    let mapped = sprite_texture(&mut db, "test:mapped", (16, 16), 1);
+    let mut with_normal = (*db.load_texture(&mapped).unwrap()).clone();
+    with_normal.normal_map = normal;
+    db.register_transient_texture(&mapped, Some(Arc::new(with_normal)));
+    let small = sprite_texture(&mut db, "test:small", (8, 8), 1);
+    let nearest = sprite_texture(&mut db, "test:nearest", (8, 8), 0);
+
+    // A white wall behind everything, and sprites before it.
+    let wall = add_sprite(&mut scene, Vec3::new(0.0, 1.4, -1.0), |sp| sp.sorting_order = -10);
+    scene.transform_mut(wall).local_scale = Vec3::new(11.0, 6.0, 1.0);
+    let textured = |sp: &mut SpriteRenderer, sprite: &str, ppu: f32| {
+        (sp.sprite, sp.pixels_per_unit) = (sprite.to_owned(), ppu);
+    };
+    // Normal mapped, plain and flipped; filtered by the renderer's flag and by the texture's settings.
+    add_sprite(&mut scene, Vec3::new(-3.6, 2.8, -1.5), |sp| textured(sp, &mapped, 16.0));
+    add_sprite(&mut scene, Vec3::new(-2.5, 2.8, -1.5), |sp| {
+        textured(sp, &mapped, 16.0);
+        sp.flip_x = true;
+    });
+    add_sprite(&mut scene, Vec3::new(-1.4, 2.8, -1.5), |sp| {
+        textured(sp, &small, 8.0);
+        sp.point_filter = true;
+    });
+    add_sprite(&mut scene, Vec3::new(-0.3, 2.8, -1.5), |sp| textured(sp, &nearest, 8.0));
+    // On a layer only one light targets, and on one none does.
+    add_sprite(&mut scene, Vec3::new(0.8, 2.8, -1.5), |sp| {
+        textured(sp, &small, 8.0);
+        sp.sorting_layer = "Front".into();
+    });
+    add_sprite(&mut scene, Vec3::new(1.9, 2.8, -1.5), |sp| {
+        textured(sp, &small, 8.0);
+        sp.sorting_layer = "Unlit".into();
+    });
+    // Translucent, over the lit wall; mirrored by a negative scale (not culled).
+    add_sprite(&mut scene, Vec3::new(-3.9, 1.5, -1.5), |sp| {
+        textured(sp, &small, 8.0);
+        sp.color = Color::rgba(1.0, 1.0, 1.0, 0.5);
+    });
+    let mirrored = add_sprite(&mut scene, Vec3::new(-3.9, 0.4, -1.5), |sp| textured(sp, &small, 8.0));
+    scene.transform_mut(mirrored).local_scale = Vec3::new(-1.0, 1.0, 1.0);
+    // Partly behind a cube: depth tested.
+    add_sprite(&mut scene, Vec3::new(-1.5, 0.7, 0.7), |sp| textured(sp, &small, 5.0));
+    // Shadow casters: the sprite's rectangle, not shadowing itself and shadowing itself, and a path of its own.
+    let casts = |scene: &mut Scene, go, set: &dyn Fn(&mut ShadowCaster2D)| {
+        let id = scene.add_component(go, "ShadowCaster2D").unwrap();
+        set(scene.get_as_mut::<ShadowCaster2D>(id).unwrap());
+    };
+    let solid = |sp: &mut SpriteRenderer| sp.color = Color::rgba(0.9, 0.7, 0.3, 1.0);
+    let own = add_sprite(&mut scene, Vec3::new(-2.6, 1.4, -2.0), solid);
+    casts(&mut scene, own, &|_| {});
+    let shadowed = add_sprite(&mut scene, Vec3::new(-1.0, 0.7, -2.0), solid);
+    casts(&mut scene, shadowed, &|c| c.self_shadows = true);
+    let bar = scene.create("Bar", None);
+    scene.transform_mut(bar).local_position = Vec3::new(2.2, 0.9, -2.0);
+    casts(&mut scene, bar, &|c| c.shape_path = serde_json::json!([[-0.1, -0.5], [0.1, -0.5], [0.1, 0.5], [-0.1, 0.5]]));
+    // A tilemap is lit too.
+    let tile = TileAsset { sprite: small.clone(), ..Default::default() };
+    add_tilemap(
+        &mut scene,
+        Vec3::new(1.0, 2.2, -2.0),
+        GridLayout::Rectangle,
+        true,
+        &[library::register_transient(&tile)],
+    );
+
+    let shadows = |l: &mut Light2D| (l.shadows_enabled, l.shadow_intensity) = (true, 0.9);
+    let warm = Color::rgba(1.0, 0.8, 0.5, 1.0);
+    // Point light: shadows and normal maps.
+    add_light2d(&mut scene, Vec3::new(-3.4, 1.8, 0.0), |l| {
+        (l.inner_radius, l.outer_radius, l.color, l.intensity) = (0.5, 6.0, warm, 1.3);
+        (l.normal_map_quality, l.normal_map_distance) = (0, 1.0);
+        l.target_sorting_layers = targets.clone();
+        shadows(l);
+    });
+    // A spot along its turned up axis, for the Front layer only.
+    let (spot, _) = add_light2d(&mut scene, Vec3::new(0.8, 1.8, 0.0), |l| {
+        (l.inner_radius, l.outer_radius, l.inner_angle, l.outer_angle) = (0.2, 2.5, 30.0, 70.0);
+        l.color = Color::rgba(0.3, 1.0, 0.6, 1.0);
+        l.target_sorting_layers = "Front".into();
+    });
+    scene.transform_mut(spot).local_rotation = Quat::angle_axis(10.0, Vec3::FORWARD);
+    // Global: dim, everywhere.
+    add_light2d(&mut scene, Vec3::ZERO, |l| {
+        (l.light_type, l.color) = (4, Color::rgba(0.2, 0.2, 0.3, 1.0));
+        l.target_sorting_layers = targets.clone();
+    });
+    // Freeform with a shadow.
+    add_light2d(&mut scene, Vec3::new(3.0, 0.9, 0.0), |l| {
+        l.light_type = 1;
+        l.shape_path = serde_json::json!([[-2.0, -1.0], [1.5, -1.0], [0.8, 1.2], [-1.5, 1.0]]);
+        (l.shape_light_falloff_size, l.color) = (0.6, Color::rgba(0.5, 0.6, 1.0, 1.0));
+        l.target_sorting_layers = targets.clone();
+        shadows(l);
+    });
+    // Sprite lights: all the cookie slots and one too many (left dark).
+    for (i, size) in [(64, 32), (32, 64), (48, 48), (96, 32), (64, 64)].into_iter().enumerate() {
+        let cookie = sprite_texture(&mut db, &format!("test:cookie{i}"), size, 1);
+        let at = Vec3::new(-3.6 + i as f32 * 1.8, 3.6, 0.0);
+        let (go, _) = add_light2d(&mut scene, at, |l| {
+            (l.light_type, l.light_cookie_sprite) = (2, cookie.clone());
+            l.target_sorting_layers = targets.clone();
+        });
+        scene.transform_mut(go).local_scale = Vec3::new(2.0, 2.0, 1.0);
+    }
+    // Lights the last views add: more shadow map rows than the first views needed.
+    let extra: Vec<_> = (0..3)
+        .map(|i| {
+            let at = Vec3::new(-1.0 + i as f32 * 1.5, 0.2, 0.0);
+            add_light2d(&mut scene, at, |l| {
+                (l.inner_radius, l.outer_radius, l.color) = (0.1, 2.0, Color::rgba(1.0, 0.4, 0.4, 1.0));
+                l.target_sorting_layers = targets.clone();
+                shadows(l);
+            })
+            .1
+        })
+        .collect();
+    let lights: Vec<_> = scene.view::<Light2D>().to_vec();
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let post = ViewParams {
+        post: PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+        ..vp.clone()
+    };
+    let (mut image, mut draws) = (Vec::new(), Vec::new());
+    let shoot =
+        |view: &ViewParams, scene: &mut Scene, db: &mut AssetDatabase, r: &mut Renderer, rt: &mut RenderTarget| {
+            r.render_scene(db, scene, view, rt);
+            (r.readback_rgba(rt).unwrap(), r.stats().draw_calls.to_string())
+        };
+    for &id in &extra {
+        scene.component_mut(id).unwrap().enabled = false;
+    }
+    let mut take = |(i, d): (Vec<u8>, String)| {
+        image.extend(i);
+        draws.push(d);
+    };
+    take(shoot(&vp, &mut scene, &mut db, r, &mut rt));
+    take(shoot(&post, &mut scene, &mut db, r, &mut rt));
+    for &id in &extra {
+        scene.component_mut(id).unwrap().enabled = true;
+    }
+    take(shoot(&vp, &mut scene, &mut db, r, &mut rt));
+    for &id in &lights {
+        scene.component_mut(id).unwrap().enabled = false;
+    }
+    take(shoot(&vp, &mut scene, &mut db, r, &mut rt));
+    let size = (SCENE_W * SCENE_H * 4) as usize;
+    assert!(image[..size] != image[3 * size..], "the lights changed nothing");
+    assert!(image[..size] != image[2 * size..3 * size], "the extra lights changed nothing");
+    (image, draws.join(" "))
+}
+
+/// 2D lights of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_lights_sprites_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_lights_sprites_on_its_own_d3d12";
+    mirror_scene(test, lights2d_frames, ("16 16 16 15".to_owned(), "draws in each view"));
 }
 
 /// A particle system at `at` with `particles`, its settings from `set`.
