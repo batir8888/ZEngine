@@ -216,15 +216,23 @@ fn passes_are_gpu_timed() {
     let mut vp = view();
     vp.post.enabled = true;
     render(&mut r, &mut db, &mut s, &vp, &mut rt);
+    let v = |x: f32, y: f32| UiVertex { pos: [x, y], uv: [0.0, 0.0], color: [1.0; 4] };
+    let vertices = vec![v(0.0, 0.0), v(8.0, 0.0), v(8.0, 8.0)];
+    let batches = vec![UiBatch { first: 0, count: 3, texture: None, view: None, clip: None }];
+    let ui = UiDrawData { width: SIZE, height: SIZE, vertices, batches };
+    r.draw_ui(&ui, &rt);
     let t = r.collect_gpu_timings(true);
     let tracks: Vec<&str> = t.iter().map(|(n, _)| *n).collect();
-    for want in ["GPU.Shadows", "GPU.Main", "GPU.PostProcess"] {
+    for want in ["GPU.Shadows", "GPU.Main", "GPU.PostProcess", "GPU.UI"] {
         assert!(tracks.contains(&want), "{tracks:?}");
     }
     if r.gpu_pass_parts_timed() {
         assert!(tracks.contains(&"GPU.Opaque"), "{tracks:?}");
     }
     assert!(t.iter().all(|(_, ms)| ms.is_finite() && *ms >= 0.0 && *ms < 1000.0), "{t:?}");
+    let ms = |name: &str| t.iter().find(|(n, _)| *n == name).map_or(0.0, |(_, ms)| *ms);
+    assert!(ms("GPU.Main") > 0.0, "{t:?}");
+    assert!(ms("GPU.Main") >= ms("GPU.Opaque"), "{t:?}");
     // The results reach the profiler, next to the CPU time of each pass, and slots are reused frame after frame.
     {
         let p = zengine_platform::Profiler::get();
@@ -234,9 +242,12 @@ fn passes_are_gpu_timed() {
             assert!(has(cpu), "{cpu}");
         }
     }
-    for _ in 0..10 {
+    // More frames than slots: a pass after them is still timed.
+    for _ in 0..20 {
         render(&mut r, &mut db, &mut s, &vp, &mut rt);
         r.collect_gpu_timings(false);
     }
-    assert!(r.collect_gpu_timings(true).iter().any(|(n, _)| *n == "GPU.Main"));
+    r.collect_gpu_timings(true);
+    r.draw_ui(&ui, &rt);
+    assert!(r.collect_gpu_timings(true).iter().any(|(n, _)| *n == "GPU.UI"));
 }

@@ -24,9 +24,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SCALING_STRETCH,
-    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGIAdapter1, IDXGIFactory6, IDXGIOutput, IDXGISwapChain3,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory6,
+    IDXGIOutput, IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_DEBUG_DXGI, DXGI_INFO_QUEUE_MESSAGE, DXGI_INFO_QUEUE_MESSAGE_SEVERITY_WARNING, DXGIGetDebugInterface1,
@@ -805,6 +806,8 @@ pub struct Device {
     info: Option<ID3D12InfoQueue>,
     /// DXGI's (swap chains), with `debug`.
     dxgi_info: Option<IDXGIInfoQueue>,
+    /// The device's adapter, asked how much memory the process uses.
+    memory: Option<IDXGIAdapter3>,
     /// The adapter's name.
     pub name: String,
 }
@@ -979,7 +982,8 @@ impl Device {
                 ring,
                 samplers,
             };
-            Ok(Device { factory, inner: Arc::new(inner), info, dxgi_info, name })
+            let memory = factory.EnumAdapterByLuid::<IDXGIAdapter3>(inner.device.GetAdapterLuid()).ok();
+            Ok(Device { factory, inner: Arc::new(inner), info, dxgi_info, memory, name })
         }
     }
 
@@ -1488,6 +1492,32 @@ impl Device {
         Ok(Pipeline { state, compute: true, strides: Vec::new(), topology })
     }
 
+    /// Bytes of the adapter's local memory this process uses, as the OS counts them (0: unknown).
+    pub fn memory_used(&self) -> u64 {
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        // SAFETY: `info` is written by the call.
+        let asked = self
+            .memory
+            .as_ref()
+            .map(|a| unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) });
+        if matches!(asked, Some(Ok(()))) { info.CurrentUsage } else { 0 }
+    }
+
+    /// `count` timestamp queries for lists to write ([`CommandList::write_timestamp`]).
+    pub fn create_timestamps(&self, count: u32) -> Result<TimestampHeap, String> {
+        let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        // SAFETY: the description lives through the call, which fills `heap`.
+        unsafe { check("timestamp queries", self.inner.device.CreateQueryHeap(&desc, &mut heap))? };
+        Ok(TimestampHeap { heap: heap.ok_or("timestamp queries: no heap")? })
+    }
+
+    /// Ticks per second of the timestamps of the queue.
+    pub fn timestamp_frequency(&self) -> Result<u64, String> {
+        // SAFETY: a plain query.
+        unsafe { check("timestamp frequency", self.inner.queue.GetTimestampFrequency()) }
+    }
+
     /// A buffer of `size` bytes: in GPU memory, or for [`BufferUsage::MAP_READ`] in memory the CPU reads back
     /// ([`Device::read_buffer`]).
     pub fn create_buffer(&self, size: u64, usage: BufferUsage) -> Result<Buffer, String> {
@@ -1878,6 +1908,11 @@ impl PipelineCache {
 }
 
 /// Memory for vertices, indices, shader data or indirect arguments; see [`Device::create_buffer`].
+/// Timestamp queries ([`Device::create_timestamps`]).
+pub struct TimestampHeap {
+    heap: ID3D12QueryHeap,
+}
+
 pub struct Buffer {
     resource: ID3D12Resource,
     pub size: u64,
@@ -2374,6 +2409,20 @@ impl CommandList {
     }
 
     /// Copies `size` bytes of `src` from `src_offset` to `dst` at `dst_offset`.
+    /// Writes the GPU's clock into query `index` of `heap`, once the commands before it are done.
+    pub fn write_timestamp(&mut self, heap: &TimestampHeap, index: u32) {
+        // SAFETY: the heap is kept by `resolve_timestamps`, or by its owner until the device is idle.
+        unsafe { self.list.EndQuery(&heap.heap, D3D12_QUERY_TYPE_TIMESTAMP, index) };
+    }
+
+    /// Puts the first `count` timestamps of `heap`, 8 bytes each, at the start of a [`BufferUsage::MAP_READ`] buffer.
+    pub fn resolve_timestamps(&mut self, heap: &TimestampHeap, count: u32, dst: &Buffer) {
+        self.keep.push(heap.heap.clone().into());
+        self.keep.push(dst.resource.clone().into());
+        // SAFETY: both are kept by the list; a read-back buffer stays in the copy destination state.
+        unsafe { self.list.ResolveQueryData(&heap.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &dst.resource, 0) };
+    }
+
     pub fn copy_buffer(&mut self, src: &Buffer, src_offset: u64, dst: &Buffer, dst_offset: u64, size: u64) {
         self.transition_buffer(src, D3D12_RESOURCE_STATE_COPY_SOURCE);
         self.transition_buffer(dst, D3D12_RESOURCE_STATE_COPY_DEST);
