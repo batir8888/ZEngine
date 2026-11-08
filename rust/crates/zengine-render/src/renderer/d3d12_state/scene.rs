@@ -7,10 +7,9 @@
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
 //! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
 //! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; sprites and tilemaps after the
-//! meshes; gizmos and debug lines last, as on wgpu: those with depth testing, then those over everything. The debug
+//! meshes, then the billboards of particle systems; gizmos and debug lines last, as on wgpu: those with depth testing, then those over everything. The debug
 //! views as on wgpu: wireframe, dark edges over the shaded image, overdraw (every object alone, added up without
 //! depth). What is not here yet logs once and is left out: custom shaders; sprites stay unlit under 2D lights.
-//! Particles are not drawn.
 
 use super::instance_cull::{self, InstanceCull};
 use super::light_probes::{D3d12Probes, ProbeViews};
@@ -88,6 +87,10 @@ pub(super) struct ScenePass {
     line: DxilProgram,
     /// Sprites and tilemaps without 2D lights.
     sprite: DxilProgram,
+    /// Particle systems: a quad per instance, turned to the camera.
+    billboard: DxilProgram,
+    /// Scratch: the instances of a view's particle systems.
+    particle_instances: Vec<crate::cb::ParticleInstance>,
     /// s0 of materials without a texture and of the sky.
     linear: d3d12::Sampler,
     /// s1: shadow map comparisons, lit outside the map.
@@ -265,6 +268,8 @@ impl ScenePass {
             sky: builtin_program("VSSky", Some("PSSky"))?,
             line: builtin_program("VSLine", Some("PSLine"))?,
             sprite: builtin_program("VSParticle", Some("PSParticle"))?,
+            billboard: builtin_program("VSParticleBillboard", Some("PSParticle"))?,
+            particle_instances: Vec::new(),
             linear: device.create_sampler(&linear)?,
             compare: device.create_sampler(&compare)?,
             clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
@@ -681,6 +686,36 @@ impl D3d12State {
             sprite_runs.push((view, if point { pass.point } else { pass.clamped }, count));
         }
         cpu_track("CPU.Sprites", sprites_start);
+
+        // The instances of the particle systems (all in one stream) and what each system draws with.
+        let particles_start = std::time::Instant::now();
+        let mut particle_instances = std::mem::take(&mut pass.particle_instances);
+        particle_instances.clear();
+        let mut particle_runs = Vec::new();
+        if vp.particles {
+            for &id in scene.view::<ParticleSystem>() {
+                let go = scene.component_owner(id).expect("live");
+                if !scene.component(id).is_some_and(|e| e.enabled)
+                    || !scene.active_in_hierarchy(go)
+                    || sprite_hidden(scene, go)
+                {
+                    continue;
+                }
+                let sys = scene.get_as::<ParticleSystem>(id).expect("found");
+                if sys.particles.is_empty() {
+                    continue;
+                }
+                let first = particle_instances.len() as u32;
+                frame::append_particles(sys, &scene.local_to_world(go), &mut particle_instances);
+                let texture = if sys.texture.is_empty() { "builtin:Soft" } else { sys.texture.as_str() };
+                let view = match db.load_texture(texture) {
+                    Some(t) => upload(device, textures, &t)?.map(|(view, _)| view),
+                    None => None,
+                };
+                particle_runs.push((view, sys.blend == 1, first, particle_instances.len() as u32 - first));
+            }
+        }
+        cpu_track("CPU.Particles", particles_start);
 
         // ---- record
         let shadows_start = std::time::Instant::now();
@@ -1168,6 +1203,30 @@ impl D3d12State {
                 first += count;
             }
         }
+        // Particle systems: a billboard per instance, depth tested but not written.
+        if !particle_runs.is_empty() {
+            list.set_constants(6, bytemuck::bytes_of(&frame::billboard_cb(vp)))?;
+            list.set_vertex_data(0, bytemuck::cast_slice(&particle_instances))?;
+            list.set_samplers(&[pass.clamped; 3])?;
+            for (view, additive, first, count) in &particle_runs {
+                let mut key = PipelineKey::with_id(
+                    pass.billboard.id,
+                    VertexKind::ParticleInstance,
+                    Some(main_format),
+                    Some(DEPTH_FORMAT),
+                );
+                (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+                key.cull = None;
+                key.depth_mode = DepthMode::Test;
+                key.blend = if *additive { Blend::Additive } else { Blend::Alpha };
+                list.set_pipeline(pipelines.get(device, &pass.billboard, &key)?);
+                let view = view.as_ref().map_or(Some(white), View::as_d3d12).ok_or("a texture of another renderer")?;
+                list.set_resources(&[Bind::Texture(view)])?;
+                list.draw_from(6, *count, 0, *first);
+                stats.draw_calls += 1;
+            }
+        }
+        pass.particle_instances = particle_instances;
         // Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
         if vp.draw_debug_lines && !lines.is_empty() {
             let depth_count = lines.join();

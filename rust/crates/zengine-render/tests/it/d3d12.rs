@@ -25,8 +25,8 @@ use zengine_render::rhi::{
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::{DrawMode, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches};
 use zengine_scene::components::{
-    Grid, GridLayout, Light, MeshRenderer, PostSettings, SkinnedMeshRenderer, SpriteRenderer, TILE_FLIP_X, Terrain,
-    Tilemap, TilemapRenderer, register_builtin_components,
+    Grid, GridLayout, Light, MeshRenderer, Particle, ParticleSystem, PostSettings, SkinnedMeshRenderer, SpriteRenderer,
+    TILE_FLIP_X, Terrain, Tilemap, TilemapRenderer, register_builtin_components,
 };
 use zengine_scene::{InstanceBatch, Scene};
 use zengine_tilemap::{TileAsset, library};
@@ -2845,6 +2845,103 @@ fn sprites_frames(r: &mut Renderer) -> (Vec<u8>, String) {
 fn the_renderer_draws_sprites_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_draws_sprites_on_its_own_d3d12";
     mirror_scene(test, sprites_frames, ("37 37 37".to_owned(), "draws in each view"));
+}
+
+/// A particle system at `at` with `particles`, its settings from `set`.
+fn add_particles(
+    scene: &mut Scene,
+    at: Vec3,
+    particles: Vec<Particle>,
+    set: impl FnOnce(&mut ParticleSystem),
+) -> (zengine_core::ObjectId, zengine_core::ObjectId) {
+    let go = scene.create("Particles", None);
+    scene.transform_mut(go).local_position = at;
+    let id = scene.add_component(go, "ParticleSystem").unwrap();
+    let sys = scene.get_as_mut::<ParticleSystem>(id).unwrap();
+    sys.particles = particles;
+    set(sys);
+    (go, id)
+}
+
+/// `n` particles in a row from `start`, each older, bigger and turned further than the one before.
+fn particle_row(start: Vec3, n: usize, a: Color, b: Color) -> Vec<Particle> {
+    (0..n)
+        .map(|i| Particle {
+            position: start + Vec3::new(i as f32 * 0.5, (i % 2) as f32 * 0.3, 0.0),
+            age: i as f32 / n as f32,
+            lifetime: 1.0,
+            size: 0.5 + i as f32 * 0.08,
+            rotation: i as f32 * 25.0,
+            color0: a,
+            color1: b,
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// Particle systems over the scene of [`meshes_frame`] with an opaque sprite and an overlay line across them: a view
+/// that leaves out a layer, the same with post-processing and a g-buffer, one without particles, one with that layer.
+fn particles_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    let (mut db, mut scene, vp) = meshes_scene(0);
+    let small = sprite_texture(&mut db, "test:small", (8, 8), 1);
+    let (red, gold) = (Color::rgba(1.0, 0.2, 0.1, 0.9), Color::rgba(1.0, 0.9, 0.2, 0.3));
+    let (teal, solid) = (Color::rgba(0.1, 0.8, 0.7, 1.0), Color::rgba(0.2, 0.3, 1.0, 1.0));
+    // Local space, moved and scaled by the object; the soft default texture, growing with age.
+    let (local, _) =
+        add_particles(&mut scene, Vec3::new(-3.0, 1.6, -1.5), particle_row(Vec3::ZERO, 6, red, gold), |s| {
+            s.size_end = 2.0;
+        });
+    scene.transform_mut(local).local_scale = Vec3::new(1.3, 1.3, 1.3);
+    // World space (the object's place does not count), additive, a texture of its own.
+    let at = Vec3::new(0.2, 1.8, -2.0);
+    add_particles(&mut scene, Vec3::new(9.0, 9.0, 9.0), particle_row(at, 5, teal, teal), |s| {
+        (s.world_space, s.blend, s.texture) = (true, 1, small.clone());
+    });
+    // Opaque over a sprite (drawn after them) and partly behind the cube.
+    add_sprite(&mut scene, Vec3::new(2.6, 1.6, -1.0), |sp| sp.color = Color::rgba(0.9, 0.9, 0.9, 1.0));
+    add_particles(&mut scene, Vec3::new(2.6, 1.6, -0.5), particle_row(Vec3::ZERO, 1, solid, solid), |s| {
+        s.texture = small.clone();
+    });
+    add_particles(&mut scene, Vec3::new(-1.5, 0.6, 0.6), particle_row(Vec3::ZERO, 2, solid, solid), |s| {
+        (s.texture, s.size_end) = (small.clone(), 3.0);
+    });
+    // Not drawn: another layer (but in the last view), a disabled system, an inactive object, no particles.
+    let row = |x: f32| particle_row(Vec3::new(x, 3.2, -1.0), 2, red, red);
+    let (layered, _) = add_particles(&mut scene, Vec3::ZERO, row(-1.0), |_| {});
+    scene.get_mut(layered).unwrap().layer = 5;
+    let (_, disabled) = add_particles(&mut scene, Vec3::ZERO, row(0.0), |_| {});
+    scene.component_mut(disabled).unwrap().enabled = false;
+    let (inactive, _) = add_particles(&mut scene, Vec3::ZERO, row(1.0), |_| {});
+    scene.set_active(inactive, false);
+    add_particles(&mut scene, Vec3::ZERO, Vec::new(), |_| {});
+
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    let without = ViewParams { culling_mask: !(1 << 5), ..vp.clone() };
+    let post = ViewParams {
+        post: PostSettings { enabled: true, ssr: true, ssr_half: true, ..Default::default() },
+        ..without.clone()
+    };
+    let none = ViewParams { particles: false, ..without.clone() };
+    let (mut image, mut draws) = (Vec::new(), Vec::new());
+    for view in [&without, &post, &none, &vp] {
+        let (a, b) = (Vec3::new(-4.5, 1.6, -2.0), Vec3::new(4.5, 1.6, -2.0));
+        r.draw_line(a, b, Color::rgba(1.0, 1.0, 0.0, 1.0), false);
+        r.render_scene(&mut db, &mut scene, view, &mut rt);
+        draws.push(r.stats().draw_calls.to_string());
+        image.extend(r.readback_rgba(&rt).unwrap());
+    }
+    let size = (SCENE_W * SCENE_H * 4) as usize;
+    let frame = |i: usize| &image[i * size..(i + 1) * size];
+    assert!(frame(0) != frame(2), "a view without particles drew the same");
+    assert!(frame(0) != frame(3), "the left-out layer was drawn");
+    (image, draws.join(" "))
+}
+
+/// Particle systems of backlog G-1 come out on the own D3D12 backend as on wgpu.
+#[test]
+fn the_renderer_draws_particles_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_draws_particles_on_its_own_d3d12";
+    mirror_scene(test, particles_frames, ("11 11 7 12".to_owned(), "draws in each view"));
 }
 
 /// The scene of [`meshes_frame`] with shadows: four cascades, then one map over the scene.

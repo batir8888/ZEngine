@@ -5,6 +5,34 @@ use super::light_clusters::{self, LightGrid};
 use super::*;
 use zengine_scene::SceneSettings;
 
+/// The camera's axes the billboards of particle systems turn along.
+pub(super) fn billboard_cb(vp: &ViewParams<'_>) -> cb::BillboardCb {
+    cb::BillboardCb {
+        right: [vp.view.m[0][0], vp.view.m[1][0], vp.view.m[2][0], 0.0],
+        up: [vp.view.m[0][1], vp.view.m[1][1], vp.view.m[2][1], 0.0],
+    }
+}
+
+/// Appends one instance per particle of `sys`, whose object is at `world`.
+pub(super) fn append_particles(sys: &ParticleSystem, world: &Mat4, out: &mut Vec<cb::ParticleInstance>) {
+    out.extend(sys.particles.iter().map(|p| {
+        let t = clamp(p.age / p.lifetime, 0.0, 1.0);
+        let c = Color::rgba(
+            lerp(p.color0.r, p.color1.r, t),
+            lerp(p.color0.g, p.color1.g, t),
+            lerp(p.color0.b, p.color1.b, t),
+            lerp(p.color0.a, p.color1.a, t),
+        );
+        let half = 0.5 * p.size * lerp(1.0, sys.size_end, t);
+        let centre = if sys.world_space { p.position } else { world.transform_point(p.position) };
+        cb::ParticleInstance {
+            centre: [centre.x, centre.y, centre.z, half],
+            color: [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b), c.a],
+            angle: p.rotation * DEG2RAD,
+        }
+    }));
+}
+
 /// The lights of `scene` that light `vp` in real time, directional ones first (the shadow-casting one first of
 /// those); `shadows`: whether lights may cast shadows on this backend.
 pub(super) fn gather_lights(scene: &Scene, vp: &ViewParams<'_>, shadows: bool) -> Vec<LightInfo> {
