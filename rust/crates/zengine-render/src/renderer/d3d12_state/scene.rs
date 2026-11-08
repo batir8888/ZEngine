@@ -223,6 +223,8 @@ impl<'a> SceneViews<'a> {
 
 /// A run of lit sprite quads: its textures and sampler, vertices, sorting layer and shadow caster id.
 struct LitRun {
+    /// The frame debugger's event, while capturing.
+    event: Option<FrameEvent>,
     view: Option<View>,
     normal: Option<View>,
     sampler: d3d12::Sampler,
@@ -459,6 +461,8 @@ impl D3d12State {
             self.post = Some(super::post::PostPass::new(&self.device)?);
         }
         self.stats = RendererStats::default();
+        self.capture.capturing = self.capture.on;
+        let capture_view = self.capture.begin_view();
         self.meshes.prune();
 
         let view_proj = vp.view * vp.proj;
@@ -489,6 +493,7 @@ impl D3d12State {
             shader_errors,
             custom: customs_state,
             timers,
+            capture,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
@@ -848,7 +853,19 @@ impl D3d12State {
                 };
                 let point = b.point || b.tex.as_ref().is_some_and(|t| t.filter_mode == 0);
                 let sampler = if point { pass.point } else { pass.clamped };
-                lit_runs.push(LitRun { view, normal, sampler, count: b.count, layer: b.layer, caster: b.caster });
+                let event = capture.capturing.then(|| {
+                    let name = b.tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
+                    crate::capture::sprite_event("Sprite (2D lights)", &name, b.count)
+                });
+                lit_runs.push(LitRun {
+                    event,
+                    view,
+                    normal,
+                    sampler,
+                    count: b.count,
+                    layer: b.layer,
+                    caster: b.caster,
+                });
             }
             if !l.rows.is_empty() {
                 let n = l.rows.len() as u32;
@@ -870,7 +887,11 @@ impl D3d12State {
                     None => None,
                 };
                 let point = point || tex.as_ref().is_some_and(|t| t.filter_mode == 0);
-                sprite_runs.push((view, if point { pass.point } else { pass.clamped }, count));
+                let event = capture.capturing.then(|| {
+                    let name = tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
+                    crate::capture::sprite_event("Particle/Sprite", &name, count)
+                });
+                sprite_runs.push((view, if point { pass.point } else { pass.clamped }, count, event));
             }
         }
         cpu_track("CPU.Sprites", sprites_start);
@@ -900,7 +921,13 @@ impl D3d12State {
                     Some(t) => upload(device, textures, &t)?.map(|(view, _)| view),
                     None => None,
                 };
-                particle_runs.push((view, sys.blend == 1, first, particle_instances.len() as u32 - first));
+                let count = particle_instances.len() as u32 - first;
+                let event = capture.capturing.then(|| {
+                    let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
+                    let shown = if sys.texture.is_empty() { "Soft (builtin)" } else { sys.texture.as_str() };
+                    crate::capture::particles_event(&name, shown, sys.blend == 1, count as i32 * 6)
+                });
+                particle_runs.push((view, sys.blend == 1, first, count, event));
             }
         }
         // Visual effects (simulated by `update_effects`): what each draws with.
@@ -914,7 +941,7 @@ impl D3d12State {
                 meshes.insert(m, g.clone());
                 Ok(Some(g))
             };
-            effects.runs(device, db, scene, vp, textures, mesh_of, sprite_hidden)?
+            effects.runs(device, db, scene, vp, capture.capturing, textures, mesh_of, sprite_hidden)?
         } else {
             Vec::new()
         };
@@ -985,7 +1012,17 @@ impl D3d12State {
             let seen = ShadowView { view_proj: m, target, reach };
             let cull = &mut pass.cull;
             let span = timers.begin(&mut list, if reach.is_none() { "GPU.Shadows" } else { "GPU.Local shadows" });
-            shadow_pass(&mut list, device, pipelines, &shadows, &draws, casters, draw_list, cull, visible, &seen)?;
+            let mut recorded = |c: &Caster| {
+                capture.record(|| {
+                    let r = draws[c.draw as usize].r;
+                    let name = scene.get(r.go).map_or_else(String::new, |g| g.name.clone());
+                    let (triangles, vertices) = ((r.mesh.indices.len() / 3) as i32, r.mesh.vertices.len() as i32);
+                    crate::capture::shadow_event(&name, &r.mesh.name, triangles, vertices)
+                })
+            };
+            let events: &mut dyn FnMut(&Caster) -> bool = &mut recorded;
+            let context = (&shadows, &draws[..], casters, events);
+            shadow_pass(&mut list, device, pipelines, context, draw_list, cull, visible, &seen)?;
             timers.end(&mut list, span);
             stats.shadow_passes += 1;
         }
@@ -1004,7 +1041,7 @@ impl D3d12State {
         };
         // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections and global
         // illumination, which also needs the indirect light apart and what bounced light multiplies).
-        let post_on = vp.post.enabled;
+        let post_on = vp.post.enabled && !capture.stop_before_post(capture_view);
         let shaded = draw_mode == DrawMode::Shaded;
         // The overdraw view adds up every object alone, without culling them on the GPU.
         let overdraw = draw_mode == DrawMode::Overdraw;
@@ -1042,13 +1079,17 @@ impl D3d12State {
                 (r.gpu.indices / 3) as u64 * r.instances.as_ref().map_or(1, |c| c.count as u64)
             })
             .sum();
-        let mut occluding =
-            if vp.occlusion_culling && draw_mode == DrawMode::Shaded && triangles >= occlusion.min_triangles {
-                let draws = opaque.len() + transparent.len();
-                Some(occlusion.begin(device, &mut list, vp.history, rt, draws, draw_list.len())?)
-            } else {
-                None
-            };
+        let capturing = capture.capturing;
+        let mut occluding = if vp.occlusion_culling
+            && draw_mode == DrawMode::Shaded
+            && !capturing
+            && triangles >= occlusion.min_triangles
+        {
+            let draws = opaque.len() + transparent.len();
+            Some(occlusion.begin(device, &mut list, vp.history, rt, draws, draw_list.len())?)
+        } else {
+            None
+        };
         // The opaque objects from this one on are drawn after the culling, in their order and without it.
         let unculled_item = match occluding {
             Some(_) => crate::renderer::occlusion::unculled_from(opaque.iter().map(|i| i.shader.as_deref())),
@@ -1059,7 +1100,7 @@ impl D3d12State {
         let mut culled: SmallVec<[(u32, instance_cull::Culled); 4]> = SmallVec::new();
         for (i, it) in opaque.iter().enumerate().filter(|_| !overdraw) {
             let r = draws[it.rec].r;
-            if let Some(c) = r.instances.as_ref().filter(|_| instance_cull::on_gpu(r))
+            if let Some(c) = r.instances.as_ref().filter(|_| !capturing && instance_cull::on_gpu(r))
                 && !culled.iter().any(|x| x.0 == c.batch)
             {
                 let buffers = match occluding.as_mut().filter(|_| i < unculled_item) {
@@ -1076,11 +1117,12 @@ impl D3d12State {
         let same = |a: &Item, b: &Item| {
             let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
             match (&ra.instances, &rb.instances) {
-                (Some(x), Some(y)) => return x.batch == y.batch, // chunks of one batch: its runs
+                (Some(x), Some(y)) => return !capturing && x.batch == y.batch, // chunks of one batch: its runs
                 (None, None) => {}
                 _ => return false,
             }
-            custom_material::share_run(a, b, ra, rb)
+            !capturing
+                && custom_material::share_run(a, b, ra, rb)
                 && ra.gpu.id == rb.gpu.id
                 && ra.skin.is_none()
                 && rb.skin.is_none()
@@ -1225,7 +1267,7 @@ impl D3d12State {
         let cascade_map = pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array);
         let local_map = pass.local.as_ref().filter(|_| slice_count > 0).map(|m| &m.array);
         let sky = sky.as_ref().map(|v| v.as_d3d12().ok_or("a texture of another renderer")).transpose()?;
-        if vp.use_skybox && !vp.keep_color {
+        if vp.use_skybox && !vp.keep_color && capture.record(|| crate::capture::sky_event(sky.is_some())) {
             // A fullscreen triangle at the far plane, under everything.
             let mut key = PipelineKey::with_id(pass.sky.id, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
             (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
@@ -1261,6 +1303,7 @@ impl D3d12State {
         let mut grabbed: Vec<String> = Vec::new();
         let mut draw_runs = |list: &mut d3d12::CommandList,
                              timers: &mut super::timers::Timers,
+                             capture: &mut Capture,
                              part: Part,
                              view: Option<&ViewCulling>,
                              these: &[(&[Item], bool)],
@@ -1280,6 +1323,29 @@ impl D3d12State {
                     section = timers.begin(list, "GPU.Transparent");
                     cpu_track("CPU.Opaque", started);
                     started = std::time::Instant::now();
+                }
+                if capture.capturing {
+                    // Frame debugger only: every object is a run of its own while capturing.
+                    let r = draws[run[0].rec].r;
+                    let name = scene.get(r.go).map_or_else(String::new, |g| g.name.clone());
+                    let fading = lod.fade.get(&r.go).is_some_and(|f| f.0 < 0.999);
+                    let shader = run[0].shader.as_deref();
+                    let skinned = r.skin.is_some();
+                    let ev = frame::object_event(
+                        &name,
+                        &r.mesh,
+                        &run[0].mat,
+                        shader,
+                        skinned,
+                        fading,
+                        transparent_pass,
+                        overlay,
+                        overdraw,
+                        draw_mode,
+                    );
+                    if !capture.record(|| ev) {
+                        continue;
+                    }
                 }
                 // The second part of a split pass: what the culling lets through, then what it does not touch.
                 let late = part == Part::Late && !transparent_pass && k < unculled;
@@ -1548,15 +1614,15 @@ impl D3d12State {
         };
         if split {
             // Occlusion culling: first what was seen last frame, then what its depth does not hide.
-            draw_runs(&mut list, timers, Part::Early, occluding.as_ref(), &runs, false)?;
+            draw_runs(&mut list, timers, capture, Part::Early, occluding.as_ref(), &runs, false)?;
             let v = occluding.as_mut().expect("culling on");
             let span = timers.begin(&mut list, "GPU.Occlusion");
             occlusion.late(v, &mut list, device, &depth_sampled, &view_proj)?;
             timers.end(&mut list, span);
             set_targets(&mut list);
-            draw_runs(&mut list, timers, Part::Late, occluding.as_ref(), &runs, false)?;
+            draw_runs(&mut list, timers, capture, Part::Late, occluding.as_ref(), &runs, false)?;
         } else {
-            draw_runs(&mut list, timers, Part::All, occluding.as_ref(), &runs, false)?;
+            draw_runs(&mut list, timers, capture, Part::All, occluding.as_ref(), &runs, false)?;
         }
         if draw_mode == DrawMode::ShadedWireframe {
             // Dark edges over the shaded result: the opaque objects one at a time, with the overlay's frame block.
@@ -1564,7 +1630,7 @@ impl D3d12State {
             edges.debug_params[0] = 9.0;
             list.set_constants(0, bytemuck::bytes_of(&edges))?;
             let each: Vec<(&[Item], bool)> = opaque.chunks(1).map(|run| (run, false)).collect();
-            draw_runs(&mut list, timers, Part::All, None, &each, true)?;
+            draw_runs(&mut list, timers, capture, Part::All, None, &each, true)?;
             list.set_constants(0, bytemuck::bytes_of(&f))?;
         }
         let record_start = std::time::Instant::now();
@@ -1587,6 +1653,11 @@ impl D3d12State {
             let foreign = "a texture of another renderer";
             let mut first = 0;
             for run in &lit_runs {
+                if let Some(e) = &run.event
+                    && !capture.record(|| e.clone())
+                {
+                    continue;
+                }
                 let mut o = ObjectCb::zeroed();
                 o.tint = [run.layer, run.caster, if run.normal.is_some() { 1.0 } else { 0.0 }, 0.0];
                 list.set_constants(1, bytemuck::bytes_of(&o))?;
@@ -1620,7 +1691,12 @@ impl D3d12State {
             key.blend = Blend::Alpha;
             list.set_pipeline(pipelines.get(device, &pass.sprite, &key)?);
             let mut first = 0;
-            for (view, sampler, count) in &sprite_runs {
+            for (view, sampler, count, event) in &sprite_runs {
+                if let Some(e) = event
+                    && !capture.record(|| e.clone())
+                {
+                    continue;
+                }
                 let view = view.as_ref().map_or(Some(white), View::as_d3d12).ok_or("a texture of another renderer")?;
                 list.set_resources(&[Bind::Texture(view)])?;
                 // The shader's sampler is `s2`.
@@ -1635,7 +1711,12 @@ impl D3d12State {
             list.set_constants(6, bytemuck::bytes_of(&frame::billboard_cb(vp)))?;
             list.set_vertex_data(0, bytemuck::cast_slice(&particle_instances))?;
             list.set_samplers(&[pass.clamped; 3])?;
-            for (view, additive, first, count) in &particle_runs {
+            for (view, additive, first, count, event) in &particle_runs {
+                if let Some(e) = event
+                    && !capture.record(|| e.clone())
+                {
+                    continue;
+                }
                 let mut key = PipelineKey::with_id(
                     pass.billboard.id,
                     VertexKind::ParticleInstance,
@@ -1656,6 +1737,11 @@ impl D3d12State {
         pass.particle_instances = particle_instances;
         // Visual effects, after the particle systems: quads from the particle buffer, or a mesh per particle.
         for run in &effect_runs {
+            if let Some(e) = &run.event
+                && !capture.record(|| e.clone())
+            {
+                continue;
+            }
             let (program, vertex) = match &run.mesh {
                 Some(_) => (&run.programs.draw_mesh, VertexKind::Mesh),
                 None => (&run.programs.draw, VertexKind::None),
@@ -1689,7 +1775,10 @@ impl D3d12State {
         cpu_track("CPU.Record", record_start);
         let lines_start = std::time::Instant::now();
         // Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
-        if vp.draw_debug_lines && !lines.is_empty() {
+        if vp.draw_debug_lines
+            && !lines.is_empty()
+            && capture.record(|| crate::capture::lines_event((lines.depth.len() + lines.overlay.len()) as i32))
+        {
             let depth_count = lines.join();
             let all = &lines.depth;
             list.set_vertex_data(0, bytemuck::cast_slice(all))?;
@@ -1718,9 +1807,20 @@ impl D3d12State {
         }
         timers.end(&mut list, main_span);
         cpu_track("CPU.Lines", lines_start);
+        let mut keep_post = true;
+        if vp.post.enabled {
+            // What the view asks for, not what this frame ran: a frame debugger stop before this event turns them off.
+            let lit = draw_mode == DrawMode::Shaded;
+            let names = || frame::post_effect_names(&vp.post, lit, lit && vp.post.ssrtgi, vp.post.ssr);
+            let index = capture.next_index();
+            keep_post = capture.record(|| crate::capture::post_event(&names()));
+            if capture.capturing {
+                capture.posts[capture_view] = index;
+            }
+        }
         let post_start = std::time::Instant::now();
         let span = (hdr.is_some() || vp.fxaa).then(|| timers.begin(&mut list, "GPU.PostProcess")).flatten();
-        if let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
+        if keep_post && let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs {
                 indirect,
                 diffuse,
@@ -1761,6 +1861,9 @@ struct ShadowView<'a> {
     reach: Option<(Vec3, f32)>,
 }
 
+/// The shadow programs and casters of a view; the last answers whether a caster is drawn (the frame debugger's limit).
+type ShadowInputs<'a, 'b> = (&'a ShadowContext<'a>, &'a [Draw<'a>], &'a Casters, &'b mut dyn FnMut(&Caster) -> bool);
+
 /// The depth of the `casters` among `draws` that `view` sees, as on wgpu: one instanced draw per mesh, cutout casters
 /// per material and alpha. The frustum culls the draw list's `bounds` four at a time into `visible`; big entity
 /// batches the map sees enough of are culled on the GPU.
@@ -1769,9 +1872,7 @@ fn shadow_pass(
     list: &mut d3d12::CommandList,
     device: &d3d12::Device,
     pipelines: &mut d3d12::PipelineCache,
-    cx: &ShadowContext<'_>,
-    draws: &[Draw],
-    casters: &Casters,
+    (cx, draws, casters, recorded): ShadowInputs<'_, '_>,
     draw_list: &DrawList,
     cull: &mut InstanceCull,
     visible: &mut Vec<bool>,
@@ -1864,10 +1965,10 @@ fn shadow_pass(
         }
         Ok::<(), String>(())
     };
-    let plain: Vec<&Caster> = casters.plain.iter().filter(casts).collect();
+    let plain: Vec<&Caster> = casters.plain.iter().filter(casts).filter(|c| recorded(c)).collect();
     draw_runs(list, [cx.shadow, cx.shadow_skinned], &plain)?;
     // Cutout casters per material and alpha of the tint (what the pixels are dropped by), by mesh within.
-    let cut: Vec<&Caster> = casters.cut.iter().filter(casts).collect();
+    let cut: Vec<&Caster> = casters.cut.iter().filter(casts).filter(|c| recorded(c)).collect();
     for group in cut.chunk_by(|a, b| a.group == b.group) {
         let (cb, albedo, sampler) = &cx.cutouts[&group[0].group.0];
         let mut o = ObjectCb::zeroed();
@@ -1882,7 +1983,7 @@ fn shadow_pass(
     }
     // Casters with a ShadowCaster pass: one draw each with their own program, properties and textures; instanced ones
     // together, of one pass, mesh and tint.
-    let own: Vec<&OwnCaster> = casters.own.iter().filter(|o| casts(&&o.caster)).collect();
+    let own: Vec<&OwnCaster> = casters.own.iter().filter(|o| casts(&&o.caster) && recorded(&o.caster)).collect();
     for same in own.chunk_by(|a, b| a.instanced && a.key() == b.key()) {
         let (first, run) = (same[0], &same[0].run);
         let mesh = &draws[first.caster.draw as usize].r.gpu;

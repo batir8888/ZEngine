@@ -25,7 +25,7 @@ use zengine_render::rhi::{
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::vfx::{VfxAsset, VfxBlock, VfxBurst, VfxOperator, VfxValue};
 use zengine_render::{
-    DrawMode, RenderTarget, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches,
+    DrawMode, FrameEvent, RenderTarget, Renderer, UiBatch, UiDrawData, UiVertex, ViewParams, gpu, merge_ui_batches,
 };
 use zengine_scene::components::{
     Grid, GridLayout, Light, Light2D, MeshRenderer, Particle, ParticleSystem, PostSettings, ShadowCaster2D,
@@ -1995,6 +1995,8 @@ fn occlusion_frames(r: &mut Renderer) -> (Vec<u8>, String) {
         frame(r, &mut scene, 1, i == 0);
     }
     frame(r, &mut scene, 2, true);
+    counts.push(captured_passes(r, &mut db, &mut scene, &vp(1), &mut rt));
+    images.extend(r.readback_rgba(&rt).unwrap());
     (images, counts.join("; "))
 }
 
@@ -2007,7 +2009,7 @@ fn the_renderer_culls_hidden_objects_on_its_own_d3d12() {
     // spheres, the glass, a chunk of the small batch and 1734 of the screen. The wall gone, those it hid come at once,
     // and the cubes the red cube and a sphere hide in turn stay out. Another camera starts over.
     let want = "0/4401 10 4401; 4401/0 10 4401; 2407/0 10 4401; 2407/0 10 4401; \
-        2406/1988 9 4400; 4394/0 9 4400; 4369/0 9 4400; 4369/0 9 4400; 0/4400 9 4400";
+        2406/1988 9 4400; 4394/0 9 4400; 4369/0 9 4400; 4369/0 9 4400; 0/4400 9 4400; Shadows=50,Opaque=25,Transparent=1";
     mirror_scene(test, occlusion_frames, (want.to_string(), "early/late, draws and objects per frame"));
 }
 
@@ -4774,6 +4776,7 @@ fn custom_shadows_frames(r: &mut Renderer) -> (Vec<u8>, String) {
         image.extend(r.readback_rgba(&rt).unwrap());
     }
     assert_eq!(r.shader_error("Assets/Caster.shader"), "");
+    counts.push(captured_passes(r, &mut db, &mut scene, &vp, &mut rt));
     drop(dir);
     (image, counts.join(" "))
 }
@@ -4785,7 +4788,10 @@ fn the_renderer_casts_the_shadows_of_custom_shaders_on_its_own_d3d12() {
     mirror_scene_within(
         test,
         custom_shadows_frames,
-        ("23/26/11 23/26/11".to_owned(), "draws, objects, shadow maps of each view"),
+        (
+            "23/26/11 23/26/11 Shadows=107,Opaque=25,Transparent=1".to_owned(),
+            "draws, objects, shadow maps of each view, events of a capture",
+        ),
         20_000,
     );
 }
@@ -5054,4 +5060,146 @@ fn the_renderer_runs_visual_effects_on_its_own_d3d12() {
         ("18 18 19 7 18 16 / 16 12 5 600 24 2 8 6 4 -1 -1".to_owned(), "draws in each view, then alive particles"),
         20_000,
     );
+}
+
+/// A frame debugger capture of the view: how many events each pass has, as `pass=n,...`, in the order of the frame.
+fn captured_passes(
+    r: &mut Renderer,
+    db: &mut AssetDatabase,
+    scene: &mut Scene,
+    vp: &ViewParams<'_>,
+    rt: &mut RenderTarget,
+) -> String {
+    r.set_frame_capture(true, -1);
+    r.render_scene(db, scene, vp, rt);
+    r.set_frame_capture(false, -1);
+    let mut passes: Vec<(String, usize)> = Vec::new();
+    for e in r.frame_events() {
+        match passes.last_mut() {
+            Some(last) if last.0 == e.pass => last.1 += 1,
+            _ => passes.push((e.pass.clone(), 1)),
+        }
+    }
+    passes.iter().map(|(p, n)| format!("{p}={n}")).collect::<Vec<_>>().join(",")
+}
+
+/// Every field of each event, one line each.
+fn event_lines(events: &[FrameEvent]) -> Vec<String> {
+    let line = |e: &FrameEvent| {
+        let what = [&e.pass, &e.name, &e.mesh, &e.material, &e.shader, &e.blend, &e.depth, &e.raster];
+        format!("{}|{}|{}", what.map(|s| s.as_str()).join("|"), e.triangles, e.vertices)
+    };
+    events.iter().map(line).collect()
+}
+
+/// A frame debugger capture of objects, transparent and skinned ones among them, a sprite, particles, effects, lines
+/// and post-processing, with a reflection probe that renders meanwhile: the whole frame and the frame stopped at each
+/// event from the last opaque one on (which list the whole frame all the same; opaque objects are sorted by addresses
+/// and ids of the run), then the events of the sprites under a 2D light and of objects of custom shaders with several
+/// passes, whose names are random. The images, then the events.
+fn capture_frames(r: &mut Renderer) -> (Vec<u8>, String) {
+    use zengine_scene::components::{ProbeRefresh, ReflectionProbe};
+    let (mut db, mut scene, vp) = meshes_scene(0);
+    db.set_provider(Some(Box::new(Column)));
+    column(&mut scene, "Skinned", Vec3::new(3.6, 0.0, 1.0), "builtin:Red");
+    let small = sprite_texture(&mut db, "test:small", (8, 8), 1);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    db.set_project_root(root);
+    let db = &mut db;
+    add_sprite(&mut scene, Vec3::new(2.6, 1.6, -1.0), |sp| sp.color = Color::rgba(0.9, 0.9, 0.2, 0.8));
+    let (blue, green) = (Color::rgba(0.2, 0.3, 1.0, 0.8), Color::rgba(0.2, 1.0, 0.3, 0.8));
+    add_particles(&mut scene, Vec3::new(-3.0, 1.6, -1.5), particle_row(Vec3::ZERO, 4, blue, green), |_| {});
+    add_particles(&mut scene, Vec3::new(0.2, 1.8, -2.0), particle_row(Vec3::ZERO, 3, green, blue), |s| {
+        (s.blend, s.texture) = (1, small.clone());
+    });
+    let a = effect_graph(16, 16.0, 0.5, [-1.0, 2.2, -1.5], [1.5, 0.8, 0.5], [1.0, 0.2, 0.1, 0.7]);
+    add_effect(db, root, &mut scene, ("Soft", Vec3::ZERO), &a);
+    let mut a = effect_graph(12, 12.0, 0.6, [1.5, 2.4, -2.0], [2.0, 0.6, 0.4], [0.1, 0.8, 0.7, 0.6]);
+    (a.blend, a.texture) = (1, small.clone());
+    add_effect(db, root, &mut scene, ("Added", Vec3::ZERO), &a);
+    let go = scene.create("Probe", None);
+    scene.transform_mut(go).local_position = Vec3::new(0.0, 1.5, 0.0);
+    let id = scene.add_component(go, "ReflectionProbe").unwrap();
+    let p = scene.get_as_mut::<ReflectionProbe>(id).unwrap();
+    (p.refresh, p.size, p.resolution) = (ProbeRefresh::EveryFrame as i32, Vec3::new(12.0, 6.0, 12.0), 32);
+
+    let vp = ViewParams { post: PostSettings { enabled: true, bloom: true, ..Default::default() }, ..vp };
+    let mut rt = r.create_render_target(SCENE_W, SCENE_H);
+    for i in 0..10 {
+        r.update_effects(db, &scene, i as f32 / 30.0);
+        r.render_scene(db, &mut scene, &vp, &mut rt);
+    }
+    let mut image = Vec::new();
+    let mut shot = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene, rt: &mut RenderTarget, limit: i32| {
+        r.set_frame_capture(true, limit);
+        r.draw_line(Vec3::new(-3.0, 0.2, -2.0), Vec3::new(3.0, 0.2, -2.0), Color::WHITE, true);
+        r.render_scene(db, scene, &vp, rt);
+        image.extend(r.readback_rgba(rt).unwrap());
+        r.frame_events().to_vec()
+    };
+    // The first capture stops without knowing where post-processing is.
+    let first = shot(r, db, &mut scene, &mut rt, 0);
+    let whole = shot(r, db, &mut scene, &mut rt, -1);
+    assert_eq!(first, whole);
+    let last_opaque = whole.iter().rposition(|e| e.pass == "Opaque").unwrap();
+    for limit in last_opaque as i32..whole.len() as i32 {
+        assert_eq!(shot(r, db, &mut scene, &mut rt, limit), whole, "stopped at {limit}");
+    }
+    let mut events = event_lines(&whole);
+    events[..=last_opaque].sort();
+
+    add_light2d(&mut scene, Vec3::new(2.6, 1.6, -1.5), |_| {});
+    let lit = shot(r, db, &mut scene, &mut rt, -1);
+    let sprite = lit.iter().position(|e| e.pass == "Sprites").unwrap() as i32;
+    shot(r, db, &mut scene, &mut rt, sprite - 1);
+    events.extend(event_lines(&lit).into_iter().filter(|e| e.starts_with("Sprites")));
+
+    let (_dir, mut custom_db, mut custom, custom_vp) = custom_shaders_scene();
+    r.set_frame_capture(true, -1);
+    r.render_scene(&mut custom_db, &mut custom, &custom_vp, &mut rt);
+    let several = r.frame_events().iter().filter(|e| e.shader.ends_with(" passes)"));
+    events.extend(several.map(|e| format!("{}|{}", e.name, e.shader.rsplit_once(" (").unwrap().1)));
+    (image, events.join(";"))
+}
+
+/// The frame debugger on the own D3D12 backend: the events and every stop in the frame as on wgpu.
+#[test]
+fn the_renderer_captures_frames_on_its_own_d3d12() {
+    let test = "d3d12::the_renderer_captures_frames_on_its_own_d3d12";
+    let events = [
+        "Opaque|Cube|Cube|Red|Standard|Opaque|Less, write|Back-face cull|12|24",
+        "Opaque|Cutout|Cube||Standard|Cutout (alpha test)|Less, write|No cull|12|24",
+        "Opaque|Ground|Plane|Default|Standard|Opaque|Less, write|Back-face cull|2|4",
+        "Opaque|Skinned|column|Red|Standard (skinned)|Opaque|Less, write|Back-face cull|32|40",
+        "Opaque|Sphere|Sphere|Blue|Standard|Opaque|Less, write|Back-face cull|960|561",
+        "Opaque|Textured|Cube||Standard|Opaque|Less, write|Back-face cull|12|24",
+        "Transparent|Glass|Sphere||Standard|Alpha blend|Test, no write|Back-face cull|960|561",
+        "Sprites|untextured|sprite quads||Particle/Sprite|Alpha blend|Test, no write|No cull|2|6",
+        "Particles|Particles|billboards|Soft (builtin)|Particle|Alpha blend|Test, no write|No cull|8|24",
+        "Particles|Particles|billboards|test:small|Particle|Additive|Test, no write|No cull|6|18",
+        "Visual Effects|Soft|particle quads|Soft (builtin)|Visual Effect|Additive|Test, no write|No cull|32|96",
+        "Visual Effects|Added|particle quads|test:small|Visual Effect|Additive|Test, no write|No cull|24|72",
+        "Lines|Gizmos and debug lines|line list||Line|Alpha blend|Test / off|No cull|0|2",
+        "PostProcess|tonemap, bloom|fullscreen passes||Post (HDR)|Opaque|Off|No cull|0|3",
+        "Sprites|untextured|sprite quads||Sprite (2D lights)|Alpha blend|Test, no write|No cull|2|6",
+        "Outlined|2 passes)",
+    ];
+    mirror_scene_within(test, capture_frames, (events.join(";"), "the events of the frame"), 20_000);
+}
+
+/// The frame debugger's own tests on the own D3D12 backend.
+#[test]
+fn the_frame_debugger_works_on_its_own_d3d12() {
+    if std::env::var_os(ALONE).is_some() {
+        return;
+    }
+    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    for test in [
+        "frame_debugger::captured_frame_lists_every_draw",
+        "frame_debugger::stopping_at_an_event",
+        "frame_debugger::stop_before_post_processing_renders_into_the_target",
+    ] {
+        alone_with(test, &own);
+    }
 }

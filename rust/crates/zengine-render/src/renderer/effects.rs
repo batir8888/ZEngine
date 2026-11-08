@@ -15,7 +15,7 @@ use zengine_scene::Scene;
 use zengine_scene::components::VisualEffect;
 
 use super::{Binds, Prepared, ViewParams, WgpuState};
-use crate::capture::FrameEvent;
+use crate::capture::effect_event;
 use crate::dxc::{CB_BASE, SRV_BASE, Stage, UAV_BASE};
 use crate::program::{Blend, DepthMode, LayoutOverrides, PipelineKey, Program, VertexKind, build_stage};
 use crate::target::DEPTH_FORMAT;
@@ -396,23 +396,8 @@ impl WgpuState {
                 (st.programs.clone(), st.buffer.clone(), st.buffer_id, st.sim.capacity);
             let asset = programs.asset.clone();
             let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
-            let blend = if asset.blend == 1 { "Additive" } else { "Alpha blend" };
             let count = (capacity * 6) as i32;
-            if !self.capture.record(|| {
-                let tex = if asset.texture.is_empty() { "Soft (builtin)" } else { asset.texture.as_str() };
-                FrameEvent::new(
-                    "Visual Effects",
-                    &name,
-                    "particle quads",
-                    tex,
-                    "Visual Effect",
-                    blend,
-                    "Test, no write",
-                    "No cull",
-                    count / 3,
-                    count,
-                )
-            }) {
+            if !self.capture.record(|| effect_event(&name, &asset.texture, asset.blend == 1, count)) {
                 continue;
             }
             let mut c = draw_cb(vp, &scene.local_to_world(go), capacity, &asset, ve);

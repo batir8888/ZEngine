@@ -1,8 +1,7 @@
 //! The renderer on the engine's own D3D12 backend (backlog G-1): windows (a swap chain the back buffer is copied to),
 //! render targets, the UI pass, read-back and the scene pass of meshes, shadows and the sky ([`scene`]) with
 //! post-processing ([`post`]), compute shaders of scripts ([`compute`]) and their ray tracing structures
-//! ([`raytracing`]), and visual effects ([`effects`]). It makes no wgpu object. What is not ported yet
-//! (frame capture) logs a warning once and does nothing: the queries answer as for an empty renderer.
+//! ([`raytracing`]), and visual effects ([`effects`]). It makes no wgpu object.
 
 use std::sync::{Mutex, Weak};
 
@@ -47,6 +46,7 @@ pub(crate) struct D3d12State {
     /// Post-processing and FXAA.
     post: Option<post::PostPass>,
     timers: timers::Timers,
+    capture: Capture,
     stats: RendererStats,
     shaders: ShaderLibrary,
     /// Errors of shader files by path, for the editor.
@@ -87,6 +87,7 @@ impl D3d12State {
         let timers = timers::Timers::new(&device);
         Ok(D3d12State {
             timers,
+            capture: Capture::default(),
             device,
             pipelines: d3d12::PipelineCache::default(),
             ui: None,
@@ -321,14 +322,16 @@ impl D3d12State {
         result.map_err(|e| self.failed("texture upload", &e)).ok().flatten().map(|(view, _)| view)
     }
 
-    pub fn set_frame_capture(&mut self, on: bool, _limit: i32) {
+    pub fn set_frame_capture(&mut self, on: bool, limit: i32) {
+        self.capture.on = on;
+        self.capture.limit = limit;
         if on {
-            self.unported("frame capture");
+            self.capture.restart();
         }
     }
 
     pub fn frame_events(&self) -> &[FrameEvent] {
-        &[]
+        &self.capture.events
     }
 
     pub fn gpu_timing_available(&self) -> bool {
@@ -397,6 +400,7 @@ impl D3d12State {
             self.timers.discard();
             self.failed("the scene pass", &e);
         }
+        self.capture.publish();
     }
 
     /// The view `vp` into the `rect` (x, y, width, height) of `rt` only, as on wgpu: drawn into a target of the
@@ -484,6 +488,7 @@ impl D3d12State {
             self.timers.discard();
             self.failed("the UI pass", &e);
         }
+        self.capture.publish();
         cpu_track("CPU.UI", cpu_start);
     }
 
@@ -557,6 +562,9 @@ impl D3d12State {
         list.set_vertex_data(0, bytemuck::cast_slice(&verts))?;
         let white = ui.white.as_d3d12().expect("white");
         for d in &merged {
+            if count_stats && !self.capture.record(|| ui_event(data, d.batches.clone(), d.count, size.0, size.1)) {
+                continue;
+            }
             let slots: Vec<Option<&d3d12::View>> = (0..UI_TEXTURE_SLOTS)
                 .map(|slot| Some(d.views.get(slot).and_then(View::as_d3d12).unwrap_or(white).as_ref()))
                 .collect();

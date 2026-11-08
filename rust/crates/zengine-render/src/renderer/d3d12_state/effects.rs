@@ -55,6 +55,8 @@ pub(super) struct EffectRun {
     pub sort: Option<(Arc<d3d12::Buffer>, u32)>,
     pub mesh: Option<Arc<D3d12Mesh>>,
     pub view: Option<View>,
+    /// The frame debugger's event, while capturing.
+    pub event: Option<FrameEvent>,
 }
 
 pub(super) fn particle_range(capacity: u32) -> BufferRange {
@@ -137,6 +139,7 @@ impl Effects {
         db: &mut AssetDatabase,
         scene: &Scene,
         vp: &ViewParams<'_>,
+        capturing: bool,
         textures: &mut Textures,
         mut gpu_mesh: impl FnMut(&Arc<Mesh>) -> Result<Option<Arc<D3d12Mesh>>, String>,
         hidden: impl Fn(&Scene, ObjectId) -> bool,
@@ -171,7 +174,12 @@ impl Effects {
                 None => None,
             };
             let sort = if asset.sort { st.sort.clone() } else { None };
-            runs.push(EffectRun { programs, cb, buffer: st.buffer.clone(), capacity, sort, mesh, view });
+            let event = capturing.then(|| {
+                let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
+                crate::capture::effect_event(&name, &asset.texture, asset.blend == 1, (capacity * 6) as i32)
+            });
+            let buffer = st.buffer.clone();
+            runs.push(EffectRun { programs: programs.clone(), cb, buffer, capacity, sort, mesh, view, event });
         }
         Ok(runs)
     }

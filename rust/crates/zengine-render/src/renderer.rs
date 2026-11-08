@@ -15,7 +15,9 @@ use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, le
 use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, Terrain};
 
-use crate::capture::{Capture, FrameEvent, GpuTimers, cpu_track};
+use crate::capture::{
+    Capture, FrameEvent, GpuTimers, cpu_track, lines_event, particles_event, post_event, sky_event, sprite_event,
+};
 use crate::cb::{self, FrameCb, InstanceData, MaterialCb, ObjectCb};
 use crate::custom::{self, CustomProgram};
 use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
@@ -299,6 +301,23 @@ pub fn ui_pipeline_key(program: u64, format: wgpu::TextureFormat) -> PipelineKey
     key.cull = None;
     key.blend = Blend::Alpha;
     key
+}
+
+/// The frame debugger's event of the UI draw of `count` vertices that merges `batches`, named after their textures.
+fn ui_event(data: &UiDrawData, batches: std::ops::Range<usize>, count: u32, width: u32, height: u32) -> FrameEvent {
+    let (t, v) = (count as i32 / 3, count as i32);
+    let mut names: Vec<&str> = Vec::new();
+    for b in &data.batches[batches] {
+        let name = match (&b.view, &b.texture) {
+            (Some(_), _) => "render target",
+            (None, Some(t)) => t.name.as_str(),
+            _ => "untextured",
+        };
+        if ui_clip(data, b, width, height).is_some() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    FrameEvent::new("UI", &names.join(", "), "UI quads", "", "UI", "Alpha blend", "Off", "No cull", t, v)
 }
 
 /// Merges consecutive UI batches into as few draws as the texture slots allow (painter's order is kept): a batch's
@@ -1894,18 +1913,8 @@ impl WgpuState {
         // The frame debugger records every caster on its own (no instanced runs), skipping those past its limit.
         let capturing = self.capture.capturing;
         let shadow_event = |r: &DrawRec| {
-            FrameEvent::new(
-                "Shadows",
-                &r.name,
-                &r.mesh.name,
-                "",
-                "Shadow (depth only)",
-                "Opaque",
-                "Less, write",
-                "Solid, depth bias",
-                (r.mesh.indices.len() / 3) as i32,
-                r.mesh.vertices.len() as i32,
-            )
+            let (triangles, vertices) = ((r.mesh.indices.len() / 3) as i32, r.mesh.vertices.len() as i32);
+            crate::capture::shadow_event(&r.name, &r.mesh.name, triangles, vertices)
         };
         if capturing {
             let mut keep = Vec::new();
@@ -2556,13 +2565,7 @@ impl WgpuState {
 
         // ---- sky
         let panorama = sky_view.is_some();
-        if vp.use_skybox
-            && !vp.keep_color
-            && self.capture.record(|| {
-                let shader = if panorama { "Sky (panorama)" } else { "Sky (gradient)" };
-                FrameEvent::new("Sky", "Skybox", "fullscreen triangle", "", shader, "Opaque", "Off", "No cull", 1, 3)
-            })
-        {
+        if vp.use_skybox && !vp.keep_color && self.capture.record(|| sky_event(panorama)) {
             let program = self.programs.sky.clone();
             let mut key = PipelineKey::new(&program, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
             key.depth_mode = DepthMode::Off;
@@ -2723,46 +2726,19 @@ impl WgpuState {
             if this.capture.capturing {
                 // Frame debugger only: the event strings are not built for normal frames.
                 let r = &this.draws[it.rec];
-                let mat = &it.mat;
-                let pass = if overlay {
-                    "Wireframe overlay"
-                } else if transparent_pass {
-                    "Transparent"
-                } else {
-                    "Opaque"
-                };
-                const BLENDS: [&str; 3] = ["Opaque", "Cutout (alpha test)", "Alpha blend"];
-                let blend = if overdraw { "Additive" } else { BLENDS[mat.blend_mode.clamp(0, 2) as usize] };
-                let depth = if mat.blend_mode == 2 || overdraw { "Test, no write" } else { "Less, write" };
-                let mut raster = if overdraw || overlay {
-                    "Forced (debug mode)".to_owned()
-                } else if draw_mode == DrawMode::Wireframe {
-                    "Wireframe".to_owned()
-                } else if mat.double_sided {
-                    "No cull".to_owned()
-                } else {
-                    "Back-face cull".to_owned()
-                };
-                if this.lod.fade.get(&r.go).is_some_and(|f| f.0 < 0.999) {
-                    raster += ", LOD dither";
-                }
-                let mut shader = format!("{}{}", mat.shader, if r.skin.is_some() { " (skinned)" } else { "" });
-                let passes = it.shader.as_ref().map_or(1, |s| s.forward_passes().count());
-                if passes > 1 {
-                    shader += &format!(" ({passes} passes)");
-                }
-                let ev = FrameEvent {
-                    pass: pass.into(),
-                    name: r.name.clone(),
-                    mesh: r.mesh.name.clone(),
-                    material: mat.name.clone(),
-                    shader,
-                    blend: blend.into(),
-                    depth: depth.into(),
-                    raster,
-                    triangles: (r.mesh.indices.len() / 3) as i32,
-                    vertices: r.mesh.vertices.len() as i32,
-                };
+                let lod_fading = this.lod.fade.get(&r.go).is_some_and(|f| f.0 < 0.999);
+                let ev = frame::object_event(
+                    &r.name,
+                    &r.mesh,
+                    &it.mat,
+                    it.shader.as_deref(),
+                    r.skin.is_some(),
+                    lod_fading,
+                    transparent_pass,
+                    overlay,
+                    overdraw,
+                    draw_mode,
+                );
                 if !this.capture.record(|| ev) {
                     return;
                 }
@@ -3099,11 +3075,7 @@ impl WgpuState {
                 let mut first = 0;
                 for (tex, point, count) in quads.batches.drain(..) {
                     let name = tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
-                    if !self.capture.record(|| {
-                        let (t, v) = (count as i32 / 3, count as i32);
-                        let (sh, bl, de) = ("Particle/Sprite", "Alpha blend", "Test, no write");
-                        FrameEvent::new("Sprites", &name, "sprite quads", "", sh, bl, de, "No cull", t, v)
-                    }) {
+                    if !self.capture.record(|| sprite_event("Particle/Sprite", &name, count)) {
                         first += count;
                         continue;
                     }
@@ -3166,22 +3138,7 @@ impl WgpuState {
                     if sys.texture.is_empty() { "Soft (builtin)".to_owned() } else { sys.texture.clone() };
                 let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
                 let n = insts.len() as i32 * 6;
-                if !self.capture.record(|| {
-                    let b = if blend == 1 { "Additive" } else { "Alpha blend" };
-                    let de = "Test, no write";
-                    FrameEvent::new(
-                        "Particles",
-                        &name,
-                        "billboards",
-                        &texture_name,
-                        "Particle",
-                        b,
-                        de,
-                        "No cull",
-                        n / 3,
-                        n,
-                    )
-                }) {
+                if !self.capture.record(|| particles_event(&name, &texture_name, blend == 1, n)) {
                     continue;
                 }
                 let view = db
@@ -3230,24 +3187,7 @@ impl WgpuState {
         // ---- debug lines
         let (lines_start, lines_first) = (std::time::Instant::now(), main.len());
         let total = self.lines.depth.len() + self.lines.overlay.len();
-        if total > 0
-            && vp.draw_debug_lines
-            && self.capture.record(|| {
-                let (bl, de) = ("Alpha blend", "Test / off");
-                FrameEvent::new(
-                    "Lines",
-                    "Gizmos and debug lines",
-                    "line list",
-                    "",
-                    "Line",
-                    bl,
-                    de,
-                    "No cull",
-                    0,
-                    total as i32,
-                )
-            })
-        {
+        if total > 0 && vp.draw_debug_lines && self.capture.record(|| lines_event(total as i32)) {
             // The list keeps its capacity across frames (taken for the upload, put back after).
             let depth_count = self.lines.join();
             let all = std::mem::take(&mut self.lines.depth);
@@ -3484,34 +3424,9 @@ impl WgpuState {
             // What the view asks for, not what this frame ran: a frame debugger stop before this event turns them off.
             let lit = draw_mode == DrawMode::Shaded;
             let gi = lit && vp.post.ssrtgi && !self.opengl;
-            let mut effects = "tonemap".to_owned();
-            for (on, name) in [
-                (vp.post.bloom, ", bloom"),
-                (vp.post.ssao && !gi, ", AO"),
-                (gi, ", SSRTGI"),
-                (vp.post.dof, ", depth of field"),
-                (vp.post.motion_blur, ", motion blur"),
-                (lit && self.ssr_on(&vp.post), ", SSR"),
-            ] {
-                if on {
-                    effects += name;
-                }
-            }
             let index = self.capture.next_index();
-            let keep = self.capture.record(|| {
-                FrameEvent::new(
-                    "PostProcess",
-                    &effects,
-                    "fullscreen passes",
-                    "",
-                    "Post (HDR)",
-                    "Opaque",
-                    "Off",
-                    "No cull",
-                    0,
-                    3,
-                )
-            });
+            let ssr = self.ssr_on(&vp.post);
+            let keep = self.capture.record(|| post_event(&frame::post_effect_names(&vp.post, lit, gi, ssr)));
             if self.capture.capturing {
                 self.capture.posts[capture_view] = index;
             }
@@ -4665,35 +4580,7 @@ impl WgpuState {
         let white = self.fallbacks.white.clone();
         let mut draws = Vec::new();
         for d in &merged {
-            if count_stats
-                && !self.capture.record(|| {
-                    let (t, v) = (d.count as i32 / 3, d.count as i32);
-                    // Texture names of the merged batches.
-                    let mut names: Vec<&str> = Vec::new();
-                    for b in &data.batches[d.batches.clone()] {
-                        let name = match (&b.view, &b.texture) {
-                            (Some(_), _) => "render target",
-                            (None, Some(t)) => t.name.as_str(),
-                            _ => "untextured",
-                        };
-                        if ui_clip(data, b, width, height).is_some() && !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                    FrameEvent::new(
-                        "UI",
-                        &names.join(", "),
-                        "UI quads",
-                        "",
-                        "UI",
-                        "Alpha blend",
-                        "Off",
-                        "No cull",
-                        t,
-                        v,
-                    )
-                })
-            {
+            if count_stats && !self.capture.record(|| ui_event(data, d.batches.clone(), d.count, width, height)) {
                 continue;
             }
             let mut binds = Binds::default().cb(3, screen_ref).sam(2, &sampler);

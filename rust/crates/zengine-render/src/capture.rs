@@ -55,6 +55,58 @@ impl FrameEvent {
     }
 }
 
+/// The event of a shadow caster.
+pub(crate) fn shadow_event(name: &str, mesh: &str, triangles: i32, vertices: i32) -> FrameEvent {
+    let (shader, blend, depth, raster) = ("Shadow (depth only)", "Opaque", "Less, write", "Solid, depth bias");
+    FrameEvent::new("Shadows", name, mesh, "", shader, blend, depth, raster, triangles, vertices)
+}
+
+pub(crate) fn sky_event(panorama: bool) -> FrameEvent {
+    let shader = if panorama { "Sky (panorama)" } else { "Sky (gradient)" };
+    FrameEvent::new("Sky", "Skybox", "fullscreen triangle", "", shader, "Opaque", "Off", "No cull", 1, 3)
+}
+
+/// The event of a batch of `count` sprite vertices, named after its texture.
+pub(crate) fn sprite_event(shader: &str, name: &str, count: u32) -> FrameEvent {
+    let (t, v) = (count as i32 / 3, count as i32);
+    FrameEvent::new("Sprites", name, "sprite quads", "", shader, "Alpha blend", "Test, no write", "No cull", t, v)
+}
+
+/// The event of a particle system of `vertices` billboard vertices.
+pub(crate) fn particles_event(name: &str, texture: &str, additive: bool, vertices: i32) -> FrameEvent {
+    let (blend, depth) = (if additive { "Additive" } else { "Alpha blend" }, "Test, no write");
+    FrameEvent::new(
+        "Particles",
+        name,
+        "billboards",
+        texture,
+        "Particle",
+        blend,
+        depth,
+        "No cull",
+        vertices / 3,
+        vertices,
+    )
+}
+
+/// The event of a visual effect of `vertices` quad vertices; `texture` is empty for the built-in one.
+pub(crate) fn effect_event(name: &str, texture: &str, additive: bool, vertices: i32) -> FrameEvent {
+    let tex = if texture.is_empty() { "Soft (builtin)" } else { texture };
+    let (shader, blend) = ("Visual Effect", if additive { "Additive" } else { "Alpha blend" });
+    let (t, v) = (vertices / 3, vertices);
+    FrameEvent::new("Visual Effects", name, "particle quads", tex, shader, blend, "Test, no write", "No cull", t, v)
+}
+
+pub(crate) fn lines_event(vertices: i32) -> FrameEvent {
+    let name = "Gizmos and debug lines";
+    FrameEvent::new("Lines", name, "line list", "", "Line", "Alpha blend", "Test / off", "No cull", 0, vertices)
+}
+
+/// The event of post-processing; `effects` lists what runs.
+pub(crate) fn post_event(effects: &str) -> FrameEvent {
+    FrameEvent::new("PostProcess", effects, "fullscreen passes", "", "Post (HDR)", "Opaque", "Off", "No cull", 0, 3)
+}
+
 /// Capture state of the renderer.
 pub(crate) struct Capture {
     /// Requested by the frame debugger.
