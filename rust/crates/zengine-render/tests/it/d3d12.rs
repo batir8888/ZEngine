@@ -5547,3 +5547,13 @@ fn virtual_textures_work_on_its_own_d3d12() {
     let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     alone_with("virtual_textures::virtual_textures_load_the_tiles_the_view_needs", &own);
 }
+
+/// A build's shaders: the own D3D12 backend finds everything it compiles among the DXIL the build ships.
+#[test]
+fn builds_ship_what_its_own_d3d12_compiles() {
+    if std::env::var_os(ALONE).is_some() {
+        return;
+    }
+    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    alone_with("precompile::builds_ship_the_variants_their_materials_use", &own);
+}

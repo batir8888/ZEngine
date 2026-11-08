@@ -213,10 +213,12 @@ fn builds_ship_the_variants_their_materials_use() {
     let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!((report.variants, report.stripped), (11, 6));
-    assert_eq!(
-        report.files.len(),
-        BUILTIN_STAGES.len() + 11 * 3 + 2 + 5 + 1 + zengine_render::vfx::VFX_STAGES.len() + 1 + culling_kernels().len()
-    );
+    let dxil =
+        |files: &[std::path::PathBuf]| files.iter().filter(|f| f.extension().is_some_and(|e| e == "dxil")).count();
+    let stages = BUILTIN_STAGES.len() + zengine_render::vfx::VFX_STAGES.len() + culling_kernels().len();
+    assert_eq!(report.files.len() - dxil(&report.files), stages + 11 * 3 + 2 + 5 + 1 + 1);
+    // The same stages as DXIL, but for the vertex stages with semantics (11 variants and the lightmapped one).
+    assert_eq!(dxil(&report.files), stages + 11 * 2 + 2 + 4 + 1);
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cache.join("variants.json")).unwrap()).unwrap();
@@ -227,6 +229,19 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(count("Assets/Lit.shader", "0"), 1);
     let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert_eq!(again.files, report.files);
+    // Builds for other systems than Windows carry no DXIL.
+    let linux = root.join("Build").join("LinuxCache");
+    let other = zengine_render::precompile::precompile_with(
+        &mut db,
+        &linux,
+        &mats,
+        &shaders,
+        std::slice::from_ref(&compute),
+        &effects,
+        &[],
+        false,
+    );
+    assert_eq!((other.files.len(), dxil(&other.files)), (report.files.len() - dxil(&report.files), 0));
 
     // ---- the player: everything it compiles is in the shipped cache, the built-in programs included
     add_shipped_cache(cache.clone());
@@ -261,6 +276,12 @@ fn builds_ship_the_variants_their_materials_use() {
     assert!(r.effect_alive_count(fx).unwrap() >= 50);
     assert_eq!(r.compute_find_kernel(&mut db, &compute, "Main"), 0);
     assert_eq!(shipped_misses() - before, 0, "stages missing from the precompiled cache");
+
+    // A stage the build left out counts, as DXIL too.
+    let source = "float4 Left(uint id : SV_VertexID) : SV_Position { return float4(id, 0, 0, 1); }";
+    zengine_render::program::compile_dxil_cached(source, "Left", zengine_render::dxc::Stage::Vertex, &[]).unwrap();
+    assert_eq!(shipped_misses() - before, 1);
+    let before = shipped_misses();
 
     // A shader_feature keyword no material of the build enables was stripped: the player draws with the closest
     // shipped variant and compiles nothing (a release player has no compiler).

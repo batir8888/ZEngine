@@ -1100,6 +1100,7 @@ impl EditorApp {
                 &compute,
                 &effects,
                 extra,
+                target == Target::Windows,
             );
             drop(db);
             // Stages of earlier builds that this one does not use leave the staging folder.
