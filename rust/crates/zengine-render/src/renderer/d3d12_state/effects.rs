@@ -1,0 +1,297 @@
+//! Visual effects on the engine's own D3D12 backend (backlog G-1): the programs of `.vfx` graphs compiled to DXIL, the
+//! particle buffer of each VisualEffect component, the simulation (once per frame, on a list of its own) and what a
+//! view sorts and draws. The spawn state and the constants are those of wgpu ([`crate::renderer::effects`]).
+
+use zengine_scene::components::VisualEffect;
+
+use super::scene::D3d12Mesh;
+use super::*;
+use crate::d3d12::Bind;
+use crate::dxc::Stage;
+use crate::renderer::effects::{
+    EffectSim, EffectStep, VfxCb, draw_cb, effect_asset, effect_capacity, effect_texture, sort_steps,
+};
+use crate::rhi::{BufferRange, BufferUsage};
+use crate::vfx::{MAX_VFX_CAPACITY, VFX_DEFINES, VFX_PARTICLE_BYTES, VfxAsset};
+
+/// The compiled stages of an effect graph.
+pub(super) struct Programs {
+    pub asset: Arc<VfxAsset>,
+    spawn: d3d12::Pipeline,
+    update: d3d12::Pipeline,
+    sort_keys: d3d12::Pipeline,
+    sort_step: d3d12::Pipeline,
+    pub draw: DxilProgram,
+    /// Output as meshes.
+    pub draw_mesh: DxilProgram,
+}
+
+/// One VisualEffect component's particles and spawn state.
+struct Effect {
+    programs: Arc<Programs>,
+    sim: EffectSim,
+    buffer: Arc<d3d12::Buffer>,
+    /// Sorted outputs: the (key, slot) buffer and its entries (a power of two).
+    sort: Option<(Arc<d3d12::Buffer>, u32)>,
+}
+
+/// The visual effects of the renderer.
+#[derive(Default)]
+pub(super) struct Effects {
+    /// By reference and file version; None when the graph cannot be used.
+    programs: HashMap<String, Option<Arc<Programs>>>,
+    states: FastMap<ObjectId, Effect>,
+    /// The depth of the last view that drew particles (its depth view, view-projection, size): Collide with Depth
+    /// Buffer reads it in the next simulation.
+    pub depth: Option<(View, Mat4, u32, u32)>,
+}
+
+/// What a view draws of an effect.
+pub(super) struct EffectRun {
+    pub programs: Arc<Programs>,
+    pub cb: VfxCb,
+    pub buffer: Arc<d3d12::Buffer>,
+    pub capacity: u32,
+    pub sort: Option<(Arc<d3d12::Buffer>, u32)>,
+    pub mesh: Option<Arc<D3d12Mesh>>,
+    pub view: Option<View>,
+}
+
+pub(super) fn particle_range(capacity: u32) -> BufferRange {
+    BufferRange { offset: 0, size: capacity as u64 * VFX_PARTICLE_BYTES, stride: VFX_PARTICLE_BYTES as u32 }
+}
+
+pub(super) fn sort_range(entries: u32) -> BufferRange {
+    BufferRange { offset: 0, size: entries as u64 * 8, stride: 8 }
+}
+
+/// Generates, expands and compiles an effect graph's stages.
+fn build(device: &d3d12::Device, db: &AssetDatabase, path: &str) -> Result<Programs, String> {
+    let (asset, source) = effect_asset(db, path)?;
+    let defines: Vec<String> = VFX_DEFINES.map(str::to_owned).to_vec();
+    let kernel = |entry: &str| -> Result<d3d12::Pipeline, String> {
+        let (dxil, _) = crate::program::compile_dxil_cached(&source, entry, Stage::Compute, &defines)
+            .map_err(|e| format!("{path}: {e}"))?;
+        device.create_compute_pipeline(&dxil).map_err(|e| format!("{path}: {entry}: {e}"))
+    };
+    let draw_program = |vs_entry: &str| -> Result<DxilProgram, String> {
+        let stage = |entry: &str, stage: Stage| {
+            crate::program::compile_dxil_cached(&source, entry, stage, &defines).map_err(|e| format!("{path}: {e}"))
+        };
+        let (vs, listing) = stage(vs_entry, Stage::Vertex)?;
+        let (ps, _) = stage("PSVfx", Stage::Fragment)?;
+        let semantics = crate::dxil_reflect::input_semantics(&listing)?;
+        Ok(DxilProgram { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs: 1 })
+    };
+    Ok(Programs {
+        spawn: kernel("CSSpawn")?,
+        update: kernel("CSUpdate")?,
+        sort_keys: kernel("CSSortKeys")?,
+        sort_step: kernel("CSSortStep")?,
+        draw: draw_program("VSVfx")?,
+        draw_mesh: draw_program("VSVfxMesh")?,
+        asset: Arc::new(asset),
+    })
+}
+
+impl Effects {
+    /// The programs of the effect graph `r`, built when its file changes; None when it cannot be used (the error is
+    /// logged and kept as the asset's shader error).
+    fn programs(
+        &mut self,
+        device: &d3d12::Device,
+        db: &mut AssetDatabase,
+        r: &str,
+        errors: &mut HashMap<String, String>,
+    ) -> Option<Arc<Programs>> {
+        let stamp = db.cached_file_stamp(r);
+        if stamp == 0 {
+            return None;
+        }
+        let key = format!("{r}|{stamp}");
+        if let Some(p) = self.programs.get(&key) {
+            return p.clone();
+        }
+        let path = db.path_from_ref(r);
+        let built = match build(device, db, &path) {
+            Ok(p) => {
+                errors.remove(&path);
+                Some(Arc::new(p))
+            }
+            Err(e) => {
+                log_error!("Visual effect '{path}' cannot be used:\n{e}");
+                errors.insert(path, e);
+                None
+            }
+        };
+        self.programs.retain(|k, _| !k.starts_with(&format!("{r}|")));
+        self.programs.insert(key, built.clone());
+        built
+    }
+
+    /// What a view draws (after the particle systems): its constants, the sort buffers, meshes and textures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn runs(
+        &mut self,
+        device: &d3d12::Device,
+        db: &mut AssetDatabase,
+        scene: &Scene,
+        vp: &ViewParams<'_>,
+        textures: &mut Textures,
+        mut gpu_mesh: impl FnMut(&Arc<Mesh>) -> Result<Option<Arc<D3d12Mesh>>, String>,
+        hidden: impl Fn(&Scene, ObjectId) -> bool,
+    ) -> Result<Vec<EffectRun>, String> {
+        let mut ids: Vec<ObjectId> = self.states.keys().copied().collect();
+        ids.sort_unstable();
+        let mut runs = Vec::with_capacity(ids.len());
+        for cid in ids {
+            let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
+            let Some(ve) = e.data.downcast_ref::<VisualEffect>() else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(go) || hidden(scene, go) {
+                continue;
+            }
+            let st = self.states.get_mut(&cid).expect("listed");
+            let (programs, capacity) = (st.programs.clone(), st.sim.capacity);
+            let asset = &programs.asset;
+            let mut cb = draw_cb(vp, &scene.local_to_world(go), capacity, asset, ve);
+            if asset.sort {
+                let n = capacity.next_power_of_two().max(2);
+                if st.sort.as_ref().is_none_or(|s| s.1 != n) {
+                    let buffer = device.create_buffer(n as u64 * 8, BufferUsage::READ | BufferUsage::STORAGE)?;
+                    st.sort = Some((Arc::new(buffer), n));
+                }
+                cb.info[3] = 1.0;
+            }
+            let mesh = match (!asset.mesh.is_empty()).then(|| db.load_mesh(&asset.mesh)).flatten() {
+                Some(m) => gpu_mesh(&m)?,
+                None => None,
+            };
+            let view = match db.load_texture(effect_texture(asset, mesh.is_some())) {
+                Some(t) => upload(device, textures, &t)?.map(|(view, _)| view),
+                None => None,
+            };
+            let sort = if asset.sort { st.sort.clone() } else { None };
+            runs.push(EffectRun { programs, cb, buffer: st.buffer.clone(), capacity, sort, mesh, view });
+        }
+        Ok(runs)
+    }
+}
+
+/// Sorts the particles of sorted effects by distance to the view's camera, before its main pass.
+pub(super) fn sort_runs(list: &mut d3d12::CommandList, runs: &[EffectRun]) -> Result<(), String> {
+    for run in runs {
+        let Some((sort, n)) = &run.sort else { continue };
+        let n = *n;
+        let mut steps = vec![(&run.programs.sort_keys, 0, 0)];
+        sort_steps(n, |j, k| steps.push((&run.programs.sort_step, j, k)));
+        let storage = [Bind::Buffer(&run.buffer, particle_range(run.capacity)), Bind::Buffer(sort, sort_range(n))];
+        let mut cb = run.cb;
+        cb.info[3] = 0.0;
+        for (kernel, j, k) in steps {
+            list.set_pipeline(kernel);
+            cb.sort_info = [j as f32, k as f32, n as f32, 0.0];
+            list.set_constants(6, bytemuck::bytes_of(&cb))?;
+            list.set_storage(&storage)?;
+            list.dispatch(n.div_ceil(256), 1, 1);
+        }
+    }
+    Ok(())
+}
+
+impl D3d12State {
+    /// Advances every enabled VisualEffect of `scene` to `time` (seconds): events, spawning and the update kernel.
+    /// Called once per frame before the views are drawn (each view only draws the particles).
+    pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
+        if let Err(e) = self.simulate_effects(db, scene, time) {
+            self.failed("visual effects", &e);
+        }
+    }
+
+    fn simulate_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) -> Result<(), String> {
+        let D3d12State { device, effects, shader_errors, .. } = self;
+        let depth = effects.depth.clone();
+        let mut live = FastSet::default();
+        let mut work: Vec<(ObjectId, EffectStep)> = Vec::new();
+        for &cid in scene.view::<VisualEffect>() {
+            let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
+            let Some(ve) = e.data.downcast_ref::<VisualEffect>() else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(go) || ve.visual_effect_asset.is_empty() {
+                continue;
+            }
+            live.insert(cid);
+            let Some(programs) = effects.programs(device, db, &ve.visual_effect_asset, shader_errors) else { continue };
+            let asset = programs.asset.clone();
+            if effects.states.get(&cid).is_none_or(|s| !Arc::ptr_eq(&s.programs, &programs)) {
+                let capacity = effect_capacity(&asset, MAX_VFX_CAPACITY);
+                // Zeroed, as every committed resource: no particle is alive.
+                let usage = BufferUsage::READ | BufferUsage::STORAGE;
+                let buffer = Arc::new(device.create_buffer(capacity as u64 * VFX_PARTICLE_BYTES, usage)?);
+                let sim = EffectSim::new(&asset, ve, capacity);
+                effects.states.insert(cid, Effect { programs, sim, buffer, sort: None });
+            }
+            let st = effects.states.get_mut(&cid).expect("made above");
+            let seen = depth.as_ref().map(|d| (&d.1, d.2, d.3));
+            let Some(step) = st.sim.step(&asset, ve, time, || scene.local_to_world(go), seen) else { continue };
+            work.push((cid, step));
+        }
+        effects.states.retain(|k, _| live.contains(k));
+        if work.is_empty() {
+            return Ok(());
+        }
+        let mut srvs = [Bind::None; 9];
+        if let Some((view, ..)) = &depth {
+            srvs[8] = Bind::Texture(view.as_d3d12().ok_or("a target of another renderer")?);
+        }
+        let mut list = device.command_list()?;
+        for (cid, step) in work {
+            let st = &effects.states[&cid];
+            let capacity = st.sim.capacity;
+            if step.clear {
+                list.clear_buffer(&st.buffer, 0, capacity as u64 * VFX_PARTICLE_BYTES)?;
+            }
+            let storage = [Bind::Buffer(&st.buffer, particle_range(capacity))];
+            let mut run = |kernel: &d3d12::Pipeline, x: u32, y: u32| -> Result<(), String> {
+                list.set_pipeline(kernel);
+                list.set_constants(6, bytemuck::bytes_of(&step.cb))?;
+                list.set_resources(&srvs)?;
+                list.set_storage(&storage)?;
+                list.dispatch(x, y, 1);
+                Ok(())
+            };
+            if step.spawn > 0 {
+                run(&st.programs.spawn, step.spawn.div_ceil(64), 1)?;
+            }
+            if step.update {
+                let groups = capacity.div_ceil(256);
+                run(&st.programs.update, groups.min(65535), groups.div_ceil(65535))?;
+            }
+        }
+        device.submit(list).map(|_| ())
+    }
+
+    /// The particles of a VisualEffect component (a GPU readback, for tests and tools): per slot position, age,
+    /// velocity, lifetime, colour, size, rotation, seed and alive (1 / 0).
+    pub fn effect_particles(&mut self, component: ObjectId) -> Option<Vec<[f32; 16]>> {
+        let st = self.effects.states.get(&component)?;
+        let size = st.sim.capacity as u64 * VFX_PARTICLE_BYTES;
+        let read = || -> Result<Vec<u8>, String> {
+            let back = self.device.create_buffer(size, BufferUsage::MAP_READ)?;
+            let mut list = self.device.command_list()?;
+            list.copy_buffer(&st.buffer, 0, &back, 0, size);
+            self.device.submit(list)?;
+            self.device.read_buffer(&back)
+        };
+        match read() {
+            Ok(data) => Some(bytemuck::pod_collect_to_vec(&data)),
+            Err(e) => {
+                self.failed("visual effect read-backs", &e);
+                None
+            }
+        }
+    }
+
+    /// Alive particles of a VisualEffect component (a GPU readback).
+    pub fn effect_alive_count(&mut self, component: ObjectId) -> Option<u32> {
+        Some(self.effect_particles(component)?.iter().filter(|p| p[15] > 0.5).count() as u32)
+    }
+}
