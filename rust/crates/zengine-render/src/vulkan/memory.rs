@@ -1,14 +1,16 @@
 //! Device memory of the Vulkan backend: Vulkan gives a process a few thousand allocations at most, so buffers and
 //! textures share blocks. A block serves one memory type and either buffers or images (the two may not share a page
-//! on some devices); a resource of half a block or more gets a block of its own. Host-visible blocks stay mapped.
+//! on some devices); a resource of half a block or more gets a block of its own. Host-visible blocks stay mapped and are smaller.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ash::vk;
 
-/// The size of a shared block.
+/// The size of a shared block of device-local memory.
 const BLOCK: u64 = 64 << 20;
+/// The size of a shared block of host-visible memory: mapped, so the process pays for all of it at once.
+const HOST_BLOCK: u64 = 8 << 20;
 
 /// Part of a block; freed with [`Allocator::free`].
 pub struct Allocation {
@@ -40,6 +42,7 @@ struct Block {
 unsafe impl Send for Block {}
 
 pub struct Allocator {
+    addresses: bool,
     types: Vec<vk::MemoryType>,
     blocks: Mutex<Vec<Option<Block>>>,
     /// Bytes of the blocks in device-local memory.
@@ -47,8 +50,10 @@ pub struct Allocator {
 }
 
 impl Allocator {
-    pub fn new(properties: &vk::PhysicalDeviceMemoryProperties) -> Allocator {
+    /// `addresses`: buffers in this memory can be asked for their device address (ray tracing builds).
+    pub fn new(properties: &vk::PhysicalDeviceMemoryProperties, addresses: bool) -> Allocator {
         Allocator {
+            addresses,
             types: properties.memory_types[..properties.memory_type_count as usize].to_vec(),
             blocks: Mutex::default(),
             device_local: AtomicU64::new(0),
@@ -74,25 +79,30 @@ impl Allocator {
             })
             .ok_or_else(|| format!("Vulkan: no memory type with {flags:?}"))?;
         let (size, align) = (requirements.size.max(1), requirements.alignment.max(1));
+        let host = self.types[memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+        let shared = if host { HOST_BLOCK } else { BLOCK };
         let mut blocks = self.blocks.lock().unwrap();
-        if size < BLOCK / 2 {
+        if size < shared / 2 {
             for (index, block) in blocks.iter_mut().enumerate() {
                 let Some(block) = block else { continue };
                 if block.memory_type == memory_type
                     && block.linear == linear
-                    && block.size == BLOCK
+                    && block.size == shared
                     && let Some(offset) = take(&mut block.free, size, align)
                 {
                     return Ok(allocation(block, index, offset, size));
                 }
             }
         }
-        let block_size = if size < BLOCK / 2 { BLOCK } else { size };
-        let info = vk::MemoryAllocateInfo::default().allocation_size(block_size).memory_type_index(memory_type);
+        let block_size = if size < shared / 2 { shared } else { size };
+        let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let mut info = vk::MemoryAllocateInfo::default().allocation_size(block_size).memory_type_index(memory_type);
+        if self.addresses {
+            info = info.push_next(&mut flags);
+        }
         // SAFETY: plain allocation; the memory is freed when its last range is.
         let memory = unsafe { device.allocate_memory(&info, None) }
             .map_err(|e| format!("Vulkan: allocating {} MB of memory: {e}", block_size >> 20))?;
-        let host = self.types[memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
         let mapped = if host {
             // SAFETY: the whole of a host-visible allocation, mapped once for as long as it lives.
             match unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) } {
