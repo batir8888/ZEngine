@@ -4,6 +4,7 @@
 mod auto_lighting;
 mod builtin_shaders;
 mod cameras;
+mod common;
 mod custom_instancing;
 #[cfg(windows)]
 mod d3d12;
@@ -33,3 +34,5 @@ mod tilemap;
 mod ui_batching;
 mod vfx;
 mod virtual_textures;
+#[cfg(not(target_os = "emscripten"))]
+mod vulkan;

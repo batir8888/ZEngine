@@ -33,6 +33,8 @@ pub mod target;
 mod tilemaps;
 pub mod uniforms;
 pub mod vfx;
+#[cfg(not(target_os = "emscripten"))]
+pub mod vulkan;
 
 pub use capture::FrameEvent;
 #[cfg(not(windows))]
