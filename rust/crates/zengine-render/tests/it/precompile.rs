@@ -229,8 +229,8 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(count("Assets/Lit.shader", "0"), 1);
     let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert_eq!(again.files, report.files);
-    // Builds for other systems than Windows carry no DXIL.
-    let linux = root.join("Build").join("LinuxCache");
+    // Web builds carry no DXIL.
+    let linux = root.join("Build").join("WebCache");
     let other = zengine_render::precompile::precompile_with(
         &mut db,
         &linux,

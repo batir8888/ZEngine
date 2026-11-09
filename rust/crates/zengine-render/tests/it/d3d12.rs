@@ -1121,16 +1121,23 @@ fn the_renderer_presents_to_a_window_on_its_own_d3d12() {
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
 
-/// A window is on the own backend whatever the list says, and so is the light baker: the list of Windows has one API.
+/// A window is on the first API of the list, Direct3D 12 by default; the light baker is on Direct3D 12 whatever the
+/// list says.
 #[test]
-fn a_window_renders_on_the_own_d3d12_whatever_the_list() {
-    if !alone("d3d12::a_window_renders_on_the_own_d3d12_whatever_the_list") {
+fn a_window_renders_on_the_first_api_of_the_list() {
+    if !alone("d3d12::a_window_renders_on_the_first_api_of_the_list") {
         return;
     }
     let window = zengine_platform::Window::create("ZEngine API list test", 96, 64, false).expect("a window");
-    for order in [&[][..], &[GraphicsApi::D3D12], &[GraphicsApi::Vulkan, GraphicsApi::D3D12]] {
+    assert_eq!(GraphicsApi::supported(), [GraphicsApi::D3D12, GraphicsApi::Vulkan]);
+    let vulkan = zengine_render::vulkan::Device::new(false).is_ok();
+    for order in [&[][..], &[GraphicsApi::D3D12], &[GraphicsApi::Vulkan, GraphicsApi::D3D12], &[GraphicsApi::OpenGL]] {
         let mut r = Renderer::for_window(order, &window).expect("the own backend");
-        assert!(r.is_own_d3d12() && r.description().starts_with("Direct3D 12 on "), "{}", r.description());
+        if order.first() == Some(&GraphicsApi::Vulkan) && vulkan {
+            assert!(r.is_own_vulkan() && r.description().starts_with("Vulkan on "), "{}", r.description());
+        } else {
+            assert!(r.is_own_d3d12() && r.description().starts_with("Direct3D 12 on "), "{}", r.description());
+        }
         for _ in 0..3 {
             r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
             r.present(false);
@@ -1148,7 +1155,10 @@ fn runs_without_a_window_render_on_the_own_d3d12() {
     if !alone("d3d12::runs_without_a_window_render_on_the_own_d3d12") {
         return;
     }
-    assert!(Renderer::headless_for(&[GraphicsApi::Vulkan, GraphicsApi::D3D12]).expect("own").is_own_d3d12());
+    assert!(Renderer::headless_for(&[GraphicsApi::D3D12, GraphicsApi::Vulkan]).expect("own").is_own_d3d12());
+    if zengine_render::vulkan::Device::new(false).is_ok() {
+        assert!(Renderer::headless_for(&[GraphicsApi::Vulkan, GraphicsApi::D3D12]).expect("own").is_own_vulkan());
+    }
     assert!(Renderer::headless_for(&[]).expect("own").is_own_d3d12());
     assert!(Renderer::headless().expect("own").is_own_d3d12());
 }
@@ -1187,7 +1197,8 @@ fn the_keys_of_the_graphics_apis_keep_their_meaning() {
     assert_eq!(GraphicsApi::from_key("d3d12"), Some(GraphicsApi::D3D12));
     assert_eq!(GraphicsApi::from_key("d3d12-own"), Some(GraphicsApi::D3D12));
     assert_eq!(GraphicsApi::D3D12.key(), "d3d12");
-    assert_eq!(GraphicsApi::supported(), [GraphicsApi::D3D12]);
+    assert_eq!(GraphicsApi::supported(), [GraphicsApi::D3D12, GraphicsApi::Vulkan]);
+    assert_eq!(GraphicsApi::from_key("vulkan"), Some(GraphicsApi::Vulkan));
 }
 
 /// Little-endian bytes of `f32`s laid out as `u32`s.

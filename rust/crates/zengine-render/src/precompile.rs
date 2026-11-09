@@ -107,7 +107,8 @@ pub fn precompile(
 }
 
 /// [`precompile`] with `extra` defines added to every stage, as the player of another platform adds them (web
-/// builds: [`crate::program::WEB_DEFINES`]); `dxil`: also as DXIL (only Windows has the D3D12 backend).
+/// builds: [`crate::program::WEB_DEFINES`]); `dxil`: also as DXIL with DXC's listing, which the engine's own backends
+/// reflect (D3D12 runs the code, Vulkan the SPIR-V); web builds carry none.
 #[allow(clippy::too_many_arguments)]
 pub fn precompile_with(
     db: &mut AssetDatabase,

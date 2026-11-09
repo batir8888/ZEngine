@@ -48,8 +48,8 @@ pub(crate) fn d3d12_debug() -> bool {
     std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1")
 }
 
-/// Whether the own D3D12 backend can get its shaders: from DXC or from the DXIL of a build. Without them it would
-/// start and then fail at the first pipeline.
+/// Whether the own backends can get their shaders: from DXC or from the DXIL of a build (Vulkan reads its listings
+/// next to the build's SPIR-V). Without them a renderer would start and then fail at the first pipeline.
 #[cfg(windows)]
 fn own_d3d12_has_shaders() -> bool {
     crate::dxc::found() || crate::program::shipped_has_dxil()
@@ -66,10 +66,7 @@ impl Renderer {
     pub fn headless() -> Result<Renderer, String> {
         #[cfg(windows)]
         {
-            if own_vulkan_asked() {
-                return Self::own_vulkan(VulkanState::headless(vulkan_debug()));
-            }
-            Self::own_d3d12_chosen(|| D3d12State::headless(d3d12_debug()))
+            Self::headless_for(&[])
         }
         #[cfg(not(windows))]
         {
@@ -88,8 +85,10 @@ impl Renderer {
     pub fn headless_for(order: &[GraphicsApi]) -> Result<Renderer, String> {
         #[cfg(windows)]
         {
-            let _ = order;
-            Self::headless()
+            Self::first_own(order, |api| match api {
+                GraphicsApi::Vulkan => Self::own_vulkan(VulkanState::headless(vulkan_debug())),
+                _ => Self::own_d3d12_chosen(|| D3d12State::headless(d3d12_debug())),
+            })
         }
         #[cfg(not(windows))]
         {
@@ -109,11 +108,48 @@ impl Renderer {
         Self::own_vulkan(VulkanState::headless(debug))
     }
 
-    /// The renderer of an opened Vulkan state. Its shaders come from DXC only: builds do not carry them yet.
+    /// The renderer of the first of the engine's own APIs in `order` that opens (empty: the platform's order);
+    /// [`OWN_BACKEND_VAR`] puts Vulkan first.
+    #[cfg(windows)]
+    fn first_own(
+        order: &[GraphicsApi],
+        open: impl Fn(GraphicsApi) -> Result<Renderer, String>,
+    ) -> Result<Renderer, String> {
+        let mut order: Vec<GraphicsApi> =
+            order.iter().copied().filter(|g| GraphicsApi::supported().contains(g)).collect();
+        if order.is_empty() {
+            order = GraphicsApi::supported();
+        }
+        if own_vulkan_asked() {
+            order.retain(|g| *g != GraphicsApi::Vulkan);
+            order.insert(0, GraphicsApi::Vulkan);
+        }
+        let mut errors = Vec::new();
+        for (i, api) in order.iter().enumerate() {
+            match open(*api) {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    if let Some(next) = order.get(i + 1) {
+                        log_warn!("{}: {e}; trying {}", api.name(), next.name());
+                    }
+                    errors.push(format!("{}: {e}", api.name()));
+                }
+            }
+        }
+        Err(match errors.len() {
+            1 => errors.remove(0).split_once(": ").map(|(_, e)| e.to_owned()).unwrap_or_default(),
+            _ => format!("No graphics API works ({})", errors.join("; ")),
+        })
+    }
+
+    /// The renderer of an opened Vulkan state. Its shaders are the SPIR-V of a build with the listings of its DXIL,
+    /// or DXC's.
     #[cfg(windows)]
     fn own_vulkan(state: Result<VulkanState, String>) -> Result<Renderer, String> {
-        if !crate::dxc::found() {
-            return Err("Vulkan has no shaders: DXC was not found (scripts/fetch-dxc.ps1 fetches it)".to_owned());
+        if !own_d3d12_has_shaders() {
+            return Err("Vulkan has no shaders: the build carries none and DXC was not found \
+                        (scripts/fetch-dxc.ps1 fetches it, ZENGINE_DXC names another)"
+                .to_owned());
         }
         let state = state?;
         log_info!("GPU: {}", state.description());
@@ -267,16 +303,15 @@ impl Renderer {
         }
     }
 
-    /// A renderer presenting to `window`, on the first API of `order` that works. Windows has one, the engine's own
-    /// Direct3D 12. `WGPU_BACKEND` (or an empty `order`) leaves the choice on the other platforms to wgpu.
+    /// A renderer presenting to `window`, on the first API of `order` that works. Windows has the engine's own
+    /// Direct3D 12 and, second by default, its own Vulkan. `WGPU_BACKEND` (or an empty `order`) leaves the choice on the other platforms to wgpu.
     pub fn for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<Renderer, String> {
         #[cfg(windows)]
         {
-            let _ = order;
-            if own_vulkan_asked() {
-                return Self::own_vulkan(VulkanState::for_window(window, vulkan_debug()));
-            }
-            Self::own_d3d12_chosen(|| D3d12State::for_window(window, d3d12_debug()))
+            Self::first_own(order, |api| match api {
+                GraphicsApi::Vulkan => Self::own_vulkan(VulkanState::for_window(window, vulkan_debug())),
+                _ => Self::own_d3d12_chosen(|| D3d12State::for_window(window, d3d12_debug())),
+            })
         }
         #[cfg(not(windows))]
         {
