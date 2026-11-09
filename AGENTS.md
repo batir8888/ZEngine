@@ -84,8 +84,8 @@ cargo test -p zengine-render --test it shaders::
 - Clippy сейчас без предупреждений — так и держать.
 - Половина wgpu в `zengine-render` под `#[cfg(not(windows))]` на Windows не компилируется. После правок рендера
   проверять её: `cargo check -p zengine-player --target wasm32-unknown-emscripten` (`EMSDK` — `rust/.emsdk`) и
-  кросс-сборка Linux (`cargo zigbuild --target x86_64-unknown-linux-gnu.2.28`; ALSA и libudev — заглушки в
-  `rust/target/zigbuild-stubs`). В тестах других крейтов то же: `Gpu` на Windows нет, нужен `#[cfg]`, а не `cfg!`.
+  по возможности кросс-проверка Linux (`cargo zigbuild`, для ALSA и libudev нужны заглушки). В тестах других крейтов то же:
+  `Gpu` на Windows нет, нужен `#[cfg]`, а не `cfg!`.
 - DXC с SPIR-V кладёт в `rust/.dxc` скрипт `scripts\fetch-dxc.ps1` (или путь в `ZENGINE_DXC`); без него GPU-тесты
   шейдеров падают. Тестам скриптинга нужен .NET 10 SDK, `managed` они собирают сами. Редактору и плееру из
   `rust/target` путь к управляемому слою задаёт `ZENGINE_MANAGED_DIR`; без него live-тесты `zengine-cli` пишут SKIP.
