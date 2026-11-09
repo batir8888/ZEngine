@@ -27,7 +27,7 @@ fn renderer() -> Option<Renderer> {
 
 /// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none.
 fn rt_renderer() -> Option<Renderer> {
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     {
         let r = Renderer::headless().unwrap();
         assert!(r.is_own_d3d12() || r.is_own_vulkan(), "the own backend");
@@ -38,7 +38,7 @@ fn rt_renderer() -> Option<Renderer> {
         println!("ray queries on {}", r.description());
         Some(r)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     {
         let gpu = match zengine_render::Gpu::headless_ray_tracing() {
             Ok(g) => g,

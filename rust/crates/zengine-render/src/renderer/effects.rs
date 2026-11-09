@@ -3,48 +3,48 @@
 //! views only draw) and the drawing. The spawn state and the constants are shared with the D3D12 backend.
 
 use std::collections::BTreeMap;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::Arc;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use smallvec::SmallVec;
 use zengine_assets::AssetDatabase;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_core::{FastSet, ObjectId, log_error};
 use zengine_core::{files, log_warn};
 use zengine_math::Mat4;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_scene::Scene;
 use zengine_scene::components::VisualEffect;
 
 use super::ViewParams;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use super::{Binds, Prepared, WgpuState};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::capture::effect_event;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::dxc::{CB_BASE, SRV_BASE, Stage, UAV_BASE};
 use crate::program::{Blend, DepthMode};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::program::{LayoutOverrides, PipelineKey, Program, VertexKind, build_stage};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::rhi;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::target::DEPTH_FORMAT;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::uniforms::UniformRef;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::vfx::{MAX_VFX_CAPACITY, VFX_DEFINES, VFX_PARTICLE_BYTES};
 use crate::vfx::{MAX_VFX_PROPERTIES, VfxAsset, effect_source};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 type Kernel = (Arc<Program>, wgpu::ComputePipeline);
 
 /// The compiled stages of an effect graph.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(crate) struct EffectPrograms {
     pub asset: Arc<VfxAsset>,
     spawn: Kernel,
@@ -57,7 +57,7 @@ pub(crate) struct EffectPrograms {
 }
 
 /// One VisualEffect component's particles and spawn state.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(crate) struct EffectState {
     programs: Arc<EffectPrograms>,
     buffer: wgpu::Buffer,
@@ -112,7 +112,7 @@ pub(super) struct VfxCb {
     cam_pos: [f32; 4],
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 static NEXT_BUFFER: AtomicU64 = AtomicU64::new(1);
 
 impl EffectSim {
@@ -280,11 +280,11 @@ pub(super) fn effect_asset(db: &AssetDatabase, path: &str) -> Result<(VfxAsset, 
     Ok((asset, source))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// The programs of the effect graph `r`, built when its file changes; None when it cannot be used (the error is
     /// logged and kept as the asset's shader error).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn effect_programs(&mut self, db: &mut AssetDatabase, r: &str) -> Option<Arc<EffectPrograms>> {
         let stamp = db.cached_file_stamp(r);
         if stamp == 0 {
@@ -314,7 +314,7 @@ impl WgpuState {
 
     /// Advances every enabled VisualEffect of `scene` to `time` (seconds): events, spawning and the update kernel.
     /// Called once per frame before the views are drawn (each view only draws the particles).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
         let ids: Vec<ObjectId> = scene.view::<VisualEffect>().to_vec();
         let depth = self.vfx_depth.clone();
@@ -396,7 +396,7 @@ impl WgpuState {
 
     /// Draws the visual effects of a view (after the particle systems).
     #[allow(clippy::too_many_arguments)]
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub(super) fn draw_effects(
         &mut self,
         db: &mut AssetDatabase,
@@ -484,7 +484,7 @@ impl WgpuState {
 
     /// Queues the bitonic sort of effect `cid`'s particles by distance to the view's camera (`c.cam_pos`) for the
     /// view's main pass; returns the sort buffer, its id and entries.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn sort_effect(
         &mut self,
         cid: ObjectId,
@@ -526,7 +526,7 @@ impl WgpuState {
 
     /// The particles of a VisualEffect component (a GPU readback, for tests and tools): per slot position, age,
     /// velocity, lifetime, colour, size, rotation, seed and alive (1 / 0).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn effect_particles(&mut self, component: ObjectId) -> Option<Vec<[f32; 16]>> {
         let st = self.effects.get(&component)?;
         let size = st.sim.capacity as u64 * VFX_PARTICLE_BYTES;
@@ -560,7 +560,7 @@ impl WgpuState {
 }
 
 /// Generates, expands and compiles an effect graph's four stages.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn build_effect(device: &wgpu::Device, db: &AssetDatabase, path: &str) -> Result<EffectPrograms, String> {
     let (asset, source) = effect_asset(db, path)?;
     let defines: Vec<String> = VFX_DEFINES.map(str::to_owned).to_vec();

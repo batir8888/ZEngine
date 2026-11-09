@@ -158,7 +158,7 @@ zengine.exe commands                               rem список всех к�
 | Слой | Что используется |
 |---|---|
 | Движок и редактор | Rust, cargo-воркспейс `rust/`, собственный UI Toolkit |
-| Рендер | свой Direct3D 12 на Windows (HLSL → DXC → DXIL); wgpu на Linux и в вебе (HLSL → DXC → SPIR-V → naga) |
+| Рендер | свои Direct3D 12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V); wgpu в вебе (HLSL → DXC → SPIR-V → naga) |
 | Скрипты | C# 14, .NET 10, CoreCLR через hostfxr, Roslyn |
 | Физика и звук | Rapier; cpal и symphonia |
 

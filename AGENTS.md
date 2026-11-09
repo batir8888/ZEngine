@@ -2,7 +2,7 @@
 
 ZEngine — редактор и рантайм интерактивных 3D/2D-приложений с API скриптов в духе Unity (ТЗ — `docs/TZ.md`,
 покрытие — `docs/COVERAGE.md`). Движок, редактор, плеер и CLI написаны на Rust (cargo-воркспейс `rust/`, тулчейн
-1.99.1), рендер — свой D3D12 на Windows (HLSL → DXC → DXIL), wgpu на Linux и в вебе (HLSL → DXC → SPIR-V → naga), физика Rapier, звук cpal + symphonia. Скрипты на
+1.99.1), рендер — свои D3D12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V), wgpu только в вебе (HLSL → DXC → SPIR-V → naga), физика Rapier, звук cpal + symphonia. Скрипты на
 C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`managed/ZEngine`). Прежняя C++-версия есть только в
 ветке `cpp-deprecated`. Движок переименован из Prism в ZEngine, папка репозитория по-прежнему `PrismEngine`;
 оставшиеся строки с `PrismEngine` (например, в `zengine-script/tests/it/solution.rs`) не трогать. Основная
@@ -47,7 +47,7 @@ C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`manag
 |---|---|
 | `rust/crates/zengine-core`, `-math`, `-platform` | базовые типы, GUID, JSON, логи; математика (левосторонняя, Y вверх, `v * M`); окно, ввод, задачи, HTTP, крэш-репорты |
 | `zengine-scene`, `-assets`, `-project` | GameObject/Component/Transform и JSON сцен; база ассетов, импорт, префабы; формат проекта, блокировка редактора, VCS |
-| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свой D3D12, wgpu); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
+| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свои D3D12 и Vulkan, wgpu в вебе); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
 | `zengine-physics`, `-audio`, `-nav`, `-tilemap` | Rapier 3D/2D; звук; навигация; тайлмапы |
 | `zengine-script`, `-engine` | хостинг .NET и система скриптов; рантайм: настройки, сцена, Play, мост C# ↔ движок |
 | `zengine-editor`, `-player`, `-cli`, `-remote` | редактор; плеер; CLI `zengine` для разработчиков и агентов; сервер управления (JSON-RPC) |
@@ -82,10 +82,12 @@ cargo test -p zengine-render --test it shaders::
 ```
 
 - Clippy сейчас без предупреждений — так и держать.
-- Половина wgpu в `zengine-render` под `#[cfg(not(windows))]` на Windows не компилируется. После правок рендера
-  проверять её: `cargo check -p zengine-player --target wasm32-unknown-emscripten` (`EMSDK` — `rust/.emsdk`) и
-  по возможности кросс-проверка Linux (`cargo zigbuild`, для ALSA и libudev нужны заглушки). В тестах других крейтов то же:
-  `Gpu` на Windows нет, нужен `#[cfg]`, а не `cfg!`.
+- Половина wgpu в `zengine-render` под `#[cfg(target_os = "emscripten")]` собирается только для веба. После правок
+  рендера проверять её: `cargo check -p zengine-player --target wasm32-unknown-emscripten` (`EMSDK` — `rust/.emsdk`,
+  `rust/.emsdk/upstream/emscripten` в `PATH`). Linux собирает свой Vulkan без D3D12: кросс-проверка
+  `cargo-zigbuild check --workspace --all-targets --target x86_64-unknown-linux-gnu.2.28` (zig из pip-пакета
+  `ziglang` в `PATH`, `--config` с заглушками link для libudev и alsa). `Gpu` есть только в вебе; D3D12 — под
+  `#[cfg(windows)]`.
 - DXC с SPIR-V кладёт в `rust/.dxc` скрипт `scripts\fetch-dxc.ps1` (или путь в `ZENGINE_DXC`); без него GPU-тесты
   шейдеров падают. Тестам своего Vulkan (`vulkan::`) нужен слой проверки из Vulkan SDK (`winget install
   KhronosGroup.VulkanSDK`), без него они пишут SKIP. Рендерер для D3D12 и Vulkan — один исходник (`renderer/own`, собирается дважды);

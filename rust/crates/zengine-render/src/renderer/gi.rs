@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use wgpu::util::DeviceExt;
 use zengine_assets::AssetDatabase;
 use zengine_core::log_warn;
@@ -13,12 +13,12 @@ use zengine_scene::Scene;
 use zengine_scene::components::ProbeVolume;
 
 use super::ViewParams;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use super::WgpuState;
 use crate::cb::{FrameCb, VIEW_GRIDS};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::gpu::Gpu;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::resources::View;
 use crate::resources::f16_bits;
 
@@ -78,17 +78,17 @@ pub(super) trait ProbeGpu {
 }
 
 /// Probe textures on wgpu.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(super) struct ProbeTextures {
     textures: [wgpu::Texture; 3],
     pub(super) views: [View; 3],
 }
 
 /// wgpu's [`ProbeGpu`].
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(super) struct WgpuProbes<'a>(pub(super) &'a Gpu);
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl ProbeGpu for WgpuProbes<'_> {
     type Textures = Arc<ProbeTextures>;
 
@@ -208,7 +208,7 @@ fn upload_grids<P: ProbeGpu>(gpu: &mut P, data: Arc<LightingData>) -> Option<GiV
     Some(GiVolume { data, columns, size: [w, h, d], textures })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// [`update_gi`] on wgpu: the views of the textures.
     pub(super) fn update_baked_gi(

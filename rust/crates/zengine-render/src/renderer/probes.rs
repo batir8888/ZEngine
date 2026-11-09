@@ -2,24 +2,24 @@
 //! of the scene (the same renderer, 90 degree faces) and filtered into a mip chain that rough surfaces read. Which
 //! probes a view takes, their slots and when they are drawn again ([`ProbeSlots`]) are shared by the backends.
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use bytemuck::Zeroable;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_assets::AssetDatabase;
 use zengine_core::{FastMap, ObjectId};
 use zengine_math::{Aabb, DEG2RAD, Frustum, Mat4, Vec3};
 use zengine_scene::components::{ProbeRefresh, ReflectionProbe};
 use zengine_scene::{Scene, static_flags};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use super::WgpuState;
 use super::{DrawMode, ViewParams};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::cb;
 use crate::cb::{FrameCb, VIEW_PROBES};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::resources::View;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::target::{COLOR_FORMAT, COLOR_SRGB, RenderTarget};
 
 /// Cubemaps the array holds (probes of recent views).
@@ -38,7 +38,7 @@ pub(super) const FACE_UPS: [Vec3; 6] =
     [Vec3::UP, Vec3::UP, Vec3::new(0.0, 0.0, -1.0), Vec3::FORWARD, Vec3::UP, Vec3::UP];
 
 /// The cube array of probe cubemaps (sRGB colour, `size` x `size` faces with a full mip chain).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(super) struct ProbeArray {
     texture: wgpu::Texture,
     pub(super) view: View,
@@ -231,7 +231,7 @@ pub(super) fn face_view<'a>(vp: &ViewParams<'a>, p: &ReflectionProbe, pos: Vec3,
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// Draws the cubemaps of the probes view `vp` needs (see [`ProbeSlots::assign`]) and puts them into the frame
     /// constants. Views drawn for probes see only the sky.
@@ -265,7 +265,7 @@ impl WgpuState {
         ProbeSlots::fill(&found, &slots, mips, f);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn create_probe_array(&self, size: u32) -> ProbeArray {
         let mips = size.ilog2() + 1;
         // Drawn and sampled as sRGB: an sRGB texture where views cannot reinterpret (OpenGL).
@@ -291,7 +291,7 @@ impl WgpuState {
     }
 
     /// Draws probe `p` at `pos` into array slot `slot`: six faces, then each mip from the one above.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn draw_probe(
         &mut self,
         db: &mut AssetDatabase,

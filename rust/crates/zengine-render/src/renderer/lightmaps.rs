@@ -4,18 +4,18 @@
 
 use std::sync::Arc;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use wgpu::util::DeviceExt;
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{FastMap, ObjectId};
 use zengine_gi::LightingData;
 use zengine_scene::Scene;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use super::WgpuState;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::gpu::Gpu;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::resources::{GpuMesh, next_id};
 use crate::resources::{View, f16_bits};
 
@@ -30,7 +30,7 @@ pub(super) trait LightmapGpu {
 }
 
 /// A lightmapped renderer's mesh on wgpu: the split vertices and the lightmap UVs (location 3).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(super) struct LightmapMesh {
     pub(super) gpu: Arc<GpuMesh>,
     pub(super) uv2: wgpu::Buffer,
@@ -152,10 +152,10 @@ impl<M> LightmapState<M> {
 }
 
 /// [`LightmapGpu`] on wgpu.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 struct WgpuLightmaps<'a>(&'a Gpu);
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl LightmapGpu for WgpuLightmaps<'_> {
     type Mesh = LightmapMesh;
 
@@ -210,7 +210,7 @@ impl LightmapGpu for WgpuLightmaps<'_> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// Brings the lightmaps up to date with the scene's lighting data.
     pub(super) fn update_lightmaps(&mut self, db: &AssetDatabase, scene: &Scene) {

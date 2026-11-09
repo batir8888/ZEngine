@@ -7,21 +7,21 @@
 //! backend in `renderer/own/compute.rs`.
 
 use std::collections::{BTreeMap, HashMap};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
 use zengine_core::log_error;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::dxc::Stage;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::gpu::Gpu;
 use crate::passthrough::Reflection;
 use crate::program::BindKind;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::program::{Program, build_stage};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::renderer::WgpuState;
 use crate::shader::{ComputeShaderAsset, expand_includes, resolve_include};
 use crate::shaders::ShaderLibrary;
@@ -126,7 +126,7 @@ impl<P> ComputeState<P> {
 }
 
 pub(crate) struct ComputeBuffer<B> {
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
     pub id: u64,
     pub buffer: B,
     pub count: usize,
@@ -277,11 +277,11 @@ impl<P, B> Compute<P, B> {
 }
 
 /// A kernel's program and pipeline on wgpu.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(crate) type WgpuKernel = (Arc<Program>, wgpu::ComputePipeline);
 
 /// Constant names, offsets and sizes of a uniform struct (naga reflection of `$Globals` / cbuffers).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn struct_vars(module: &naga::Module, ty: naga::Handle<naga::Type>, index: usize, out: &mut BTreeMap<String, Var>) {
     if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
         for m in members {
@@ -302,7 +302,7 @@ pub fn kernel_source(db: &AssetDatabase, asset: &ComputeShaderAsset) -> Result<S
 pub const KERNEL_DEFINES: [&str; 1] = ["ZENGINE=1"];
 
 /// The compute pipeline of a kernel's program on wgpu.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_pipeline(gpu: &Gpu, program: &Program, path: &str, name: &str) -> Result<wgpu::ComputePipeline, String> {
     let device = &gpu.device;
     let cs = program.cs.as_ref().expect("compute stage");
@@ -322,7 +322,7 @@ fn wgpu_pipeline(gpu: &Gpu, program: &Program, path: &str, name: &str) -> Result
 }
 
 /// A kernel of an HLSL source with ray queries: passthrough to the device ([`crate::passthrough`]).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn build_ray_query_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kernel<WgpuKernel>, String> {
     let defines = KERNEL_DEFINES.map(str::to_owned);
     let (stage, reflection) = crate::passthrough::build(gpu, source, path, name, &defines)?;
@@ -331,7 +331,7 @@ fn build_ray_query_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Re
     Ok(Kernel::from_reflection(name, (program, pipeline), &reflection))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn build_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kernel<WgpuKernel>, String> {
     if crate::passthrough::uses_ray_queries(source) {
         return build_ray_query_kernel(gpu, source, path, name);
@@ -379,9 +379,9 @@ fn build_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kerne
     Ok(kernel)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn compute_state(&mut self, db: &mut AssetDatabase, shader_ref: &str) -> Option<&mut ComputeState<WgpuKernel>> {
         let gpu = self.gpu().clone();
         let mut build = |source: &str, path: &str, name: &str| build_kernel(&gpu, source, path, name);
@@ -426,7 +426,7 @@ impl WgpuState {
     }
 
     /// Runs a kernel with `x * y * z` thread groups (submitted at once). False when it cannot run.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn compute_dispatch(
         &mut self,
         db: &mut AssetDatabase,
@@ -476,7 +476,7 @@ impl WgpuState {
     }
 
     /// A structured buffer of `count` elements of `stride` bytes; returns its id (0 on failure).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn compute_create_buffer(&mut self, count: i32, stride: i32) -> i32 {
         let device = self.gpu().device.clone();
         self.compute.create_buffer(count, stride, |size| {
@@ -497,7 +497,7 @@ impl WgpuState {
     }
 
     /// Reads `out.len()` bytes at `offset` (waits for the GPU).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn compute_get_data(&mut self, buffer: i32, out: &mut [u8], offset: usize) -> bool {
         let Some(b) = self.compute.buffer_to_read(buffer, offset, out.len()) else { return false };
         let total = b.count * b.stride;

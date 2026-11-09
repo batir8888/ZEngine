@@ -3,19 +3,19 @@
 //! compared with the C++ renderer's image of the same scene (`tests/data/smoke_render_cpp.png`).
 
 use std::collections::HashSet;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_assets::Texture;
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_render::resources::View;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_render::target::readback_texture;
 use zengine_render::{Renderer, ViewParams};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_render::{UiBatch, UiDrawData, UiVertex};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, register_builtin_components};
@@ -32,7 +32,7 @@ fn renderer() -> Option<Renderer> {
 }
 
 /// A renderer on wgpu, for tests that reach into its device.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_renderer() -> Option<Renderer> {
     match Renderer::headless_wgpu() {
         Ok(r) => Some(r),
@@ -143,7 +143,7 @@ fn smoke_scene_renders() {
 }
 
 /// A lit ground with a cube and a sphere, 320 x 180, as RGBA8 rows; `upscale`: from half the size, with FSR or not.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn shapes_frame(r: &mut Renderer, fxaa: bool, upscale: Option<bool>) -> Vec<u8> {
     let mut db = AssetDatabase::new();
     let mut scene = Scene::new();
@@ -178,7 +178,7 @@ fn shapes_frame(r: &mut Renderer, fxaa: bool, upscale: Option<bool>) -> Vec<u8> 
 /// The same frame on OpenGL (the API of web builds) as on the primary one, but for the shadows (none on OpenGL): they
 /// stay within the shadowed parts of the image.
 #[test]
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn opengl_draws_the_same_frame() {
     register_builtin_components();
     let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
@@ -206,7 +206,7 @@ fn opengl_draws_the_same_frame() {
 /// The window shows what the back buffer holds on OpenGL too, where it is an sRGB texture and reads decoded (web builds
 /// showed the frame without the gamma encode). The colours are of a sky, a floor and a dark corner, with UI over them.
 #[test]
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn opengl_shows_the_back_buffer_encoded() {
     const SIZE: u32 = 8;
     let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
@@ -272,7 +272,7 @@ fn opengl_shows_the_back_buffer_encoded() {
 /// The editor's interface on OpenGL, where the back buffer is an sRGB texture, looks as on the primary API: gamma-space
 /// colours stay as authored, blending stays in gamma space, and a render target shown in a panel keeps its brightness.
 #[test]
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn opengl_draws_the_editor_interface() {
     const SIZE: u32 = 40;
     let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
@@ -370,7 +370,7 @@ fn opengl_draws_the_editor_interface() {
 /// The passes over the finished image (FXAA, upscaling) read and write the encoded image directly everywhere but on
 /// OpenGL, where they read decoded and write encoded: the image keeps its brightness there.
 #[test]
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn opengl_post_passes_keep_the_brightness() {
     let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
         Ok(g) => g,

@@ -406,10 +406,7 @@ fn ray_tracing_shader_template_compiles() {
     let mut app = open_app(dir.path());
     let path = app.create_shader_asset("Assets", 3);
     assert!(path.ends_with("NewRayTracingShader.raytrace"), "{path}");
-    #[cfg(windows)]
     let r = zengine_render::Renderer::headless();
-    #[cfg(not(windows))]
-    let r = zengine_render::Gpu::headless_ray_tracing().and_then(zengine_render::Renderer::new);
     let Ok(mut r) = r else { return };
     if !r.ray_tracing() {
         eprintln!("skipped: no ray queries");

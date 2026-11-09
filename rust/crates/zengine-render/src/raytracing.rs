@@ -8,14 +8,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use zengine_assets::{AssetDatabase, Mesh, Vertex};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_core::log_error;
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Mat4, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::renderer::WgpuState;
 
 /// `id` of an instance that takes its index in the structure as its custom data (Unity's default 0xFFFFFFFF).
@@ -314,7 +314,7 @@ impl<T, B> RtasSet<T, B> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// A new acceleration structure; returns its id.
     pub fn rtas_create(&mut self, automatic: bool, layer_mask: u32) -> i32 {
@@ -367,14 +367,14 @@ impl WgpuState {
     }
 
     /// The top level structure of the last build.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub(crate) fn rtas_tlas(&self, rtas: i32) -> Option<Arc<wgpu::Tlas>> {
         self.rtas.tlas(rtas)
     }
 
     /// Builds the structure from its instances (an automatic one gathers the scene's mesh renderers first): new
     /// meshes get their bottom level structure, then the top level one is made again. False without ray queries.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn rtas_build(&mut self, db: &mut AssetDatabase, scene: &mut Scene, rtas: i32) -> bool {
         if !self.gpu().ray_tracing() {
             log_error!(

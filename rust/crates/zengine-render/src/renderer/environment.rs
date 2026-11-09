@@ -11,7 +11,7 @@ use zengine_gi::sky::sun_transmittance;
 use zengine_math::{Color, Vec3};
 use zengine_scene::Scene;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use super::WgpuState;
 use super::{LightInfo, ViewParams};
 use crate::cb::FrameCb;
@@ -40,10 +40,10 @@ fn sun_key(to_sun: Vec3, sun: Rgb) -> SkyKey {
     SkyKey::Sun(quantized, sun.map(f32::to_bits))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// [`update_environment`] with the sky uploaded as a wgpu texture.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub(super) fn update_environment(
         &mut self,
         db: &mut AssetDatabase,
@@ -58,7 +58,7 @@ impl WgpuState {
 }
 
 /// A sky image as a wgpu texture with its mips; None for an empty one.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn upload_sky(gpu: &crate::gpu::Gpu, image: &SkyImage) -> Option<View> {
     if image.mips.is_empty() {
         return None;
