@@ -9,6 +9,7 @@ use super::occlusion::OcclusionCounts;
 use super::streaming::Store;
 use super::*;
 use crate::d3d12::{self, DxilProgram};
+use crate::rhi;
 use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
 use zengine_gi::realtime::ProbeStats;
 
@@ -136,14 +137,6 @@ impl D3d12State {
         self.device.debug_messages()
     }
 
-    /// Logs once that `what` is not on this backend yet.
-    fn unported(&self, what: &'static str) {
-        let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
-        if warned.insert(what) {
-            log_warn!("Renderer: not on the engine's own D3D12 backend yet (backlog G-1): {what}");
-        }
-    }
-
     /// Logs a failure once per kind.
     fn failed(&self, what: &'static str, e: &str) {
         let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
@@ -188,16 +181,6 @@ impl D3d12State {
         }
     }
 
-    /// Without a surface the back buffer stays an offscreen target; a wgpu surface cannot be shown here.
-    pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) {
-        if surface.is_some() {
-            self.unported("wgpu surfaces (a window takes `Renderer::for_window`)");
-            return;
-        }
-        self.swapchain = None;
-        self.resize_backbuffer(width, height);
-    }
-
     pub fn backbuffer(&mut self) -> &mut RenderTarget {
         &mut self.backbuffer
     }
@@ -240,7 +223,7 @@ impl D3d12State {
         let back = chain.back_buffer();
         let (w, h) = (back.width, back.height);
         let result = self.device.command_list().and_then(|mut list| {
-            self.show_backbuffer_in(&mut list, back, wgpu::TextureFormat::Rgba8Unorm, w, h)?;
+            self.show_backbuffer_in(&mut list, back, rhi::Format::Rgba8Unorm, w, h)?;
             self.device.present(&chain, list, vsync)
         });
         self.swapchain = Some(chain);
@@ -251,7 +234,7 @@ impl D3d12State {
 
     /// Copies the encoded image of the back buffer to `target` (`format`, `cw` x `ch`), as [`D3d12State::present`]
     /// does to the window.
-    pub fn show_backbuffer(&mut self, target: &View, format: wgpu::TextureFormat, cw: u32, ch: u32) {
+    pub fn show_backbuffer(&mut self, target: &View, format: rhi::Format, cw: u32, ch: u32) {
         let Some(target) = target.as_d3d12() else { return };
         let result = self.device.command_list().and_then(|mut list| {
             self.show_backbuffer_in(&mut list, target, format, cw, ch)?;
@@ -267,7 +250,7 @@ impl D3d12State {
         &mut self,
         list: &mut d3d12::CommandList,
         target: &d3d12::View,
-        format: wgpu::TextureFormat,
+        format: rhi::Format,
         cw: u32,
         ch: u32,
     ) -> Result<(), String> {
@@ -520,7 +503,7 @@ impl D3d12State {
         list: &mut d3d12::CommandList,
         data: &UiDrawData,
         target: &d3d12::View,
-        format: wgpu::TextureFormat,
+        format: rhi::Format,
         size: (u32, u32),
         count_stats: bool,
     ) -> Result<(), String> {

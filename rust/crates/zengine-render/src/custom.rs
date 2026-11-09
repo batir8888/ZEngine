@@ -2,16 +2,17 @@
 //! pass and keyword combination, the property constant buffer (b2) and the property textures (t4.. / s4..).
 
 use std::collections::BTreeSet;
+#[cfg(not(windows))]
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::Json;
 
+#[cfg(not(windows))]
 use crate::dxc::Stage;
-use crate::program::{
-    LayoutOverrides, Program, build_stage, compile_cached_reflect, input_semantics, instance_input_locations,
-    lightmap_input_location, mesh_input_locations,
-};
+#[cfg(not(windows))]
+use crate::program::{LayoutOverrides, Program, build_stage, compile_cached_reflect, input_semantics};
+use crate::program::{instance_input_locations, lightmap_input_location, mesh_input_locations};
 use crate::shader::{PropertyType, ShaderAsset, ShaderPass, expand_includes, resolve_include, shader_globals};
 
 /// The keyword of the variants drawn as instanced runs (`#pragma multi_compile_instancing`).
@@ -34,6 +35,7 @@ pub const NO_GBUFFER_VARIANT: &str = "no g-buffer variant";
 const LIT_FUNCTIONS: [&str; 4] = ["ZEnginePBR", "ZEnginePBRAmbient", "ZEnginePBRParts", "ZEngineLit"];
 
 /// A compiled variant of a shader asset's pass.
+#[cfg(not(windows))]
 pub struct CustomProgram {
     pub program: Arc<Program>,
     /// Locations of POSITION, NORMAL, TEXCOORD0 in the vertex input (255: unused).
@@ -302,6 +304,7 @@ pub fn reflected_inputs(
 }
 
 /// Compiles the vertex and fragment entries of pass `pass` of `s` with `keywords` defined.
+#[cfg(not(windows))]
 pub fn build(
     device: &wgpu::Device,
     db: &AssetDatabase,

@@ -1,8 +1,7 @@
-//! The engine's own D3D12 backend (backlog G-1), growing next to wgpu one subsystem at a time: so far the device with
-//! its direct queue and fence, command lists, textures of every format the renderer uses with views, mips and the
-//! state of each subresource, samplers, uploads, clears, read-back, draws of graphics pipelines made from DXIL with
-//! constants, textures and samplers per draw, and swap chains presenting to windows. Nothing in the engine draws
-//! through it yet.
+//! The engine's own D3D12 backend (backlog G-1), the only graphics API of Windows: the device with its direct queue
+//! and fence, command lists, textures of every format the renderer uses with views, mips and the state of each
+//! subresource, samplers, uploads, clears, read-back, draws of graphics pipelines made from DXIL with constants,
+//! textures and samplers per draw, and swap chains presenting to windows.
 //!
 //! Every draw has the same root signature, after the engine's binding model (`dxc.rs`): constant buffers `b0..b15`
 //! are root descriptors, so each draw can point each of them anywhere in the list's upload memory; textures
@@ -1888,8 +1887,8 @@ impl PipelineCache {
             }
             let outputs = program.ps.as_ref().map(|_| program.outputs);
             // D3D12 always clamps depth bias: no downlevel flags are missing.
-            let states = RenderStates::new(key, outputs, wgpu::DownlevelFlags::empty()).to_rhi()?;
-            let vertex = key.vertex.rhi_buffers()?;
+            let states = RenderStates::new(key, outputs, false);
+            let vertex = key.vertex.buffers();
             let pipeline = device.create_render_pipeline(&PipelineDesc {
                 vs: &program.vs,
                 ps: program.ps.as_deref().filter(|_| states.fragment),

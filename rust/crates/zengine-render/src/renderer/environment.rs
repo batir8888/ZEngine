@@ -11,7 +11,9 @@ use zengine_gi::sky::sun_transmittance;
 use zengine_math::{Color, Vec3};
 use zengine_scene::Scene;
 
-use super::{LightInfo, ViewParams, WgpuState};
+#[cfg(not(windows))]
+use super::WgpuState;
+use super::{LightInfo, ViewParams};
 use crate::cb::FrameCb;
 use crate::resources::View;
 
@@ -38,8 +40,10 @@ fn sun_key(to_sun: Vec3, sun: Rgb) -> SkyKey {
     SkyKey::Sun(quantized, sun.map(f32::to_bits))
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// [`update_environment`] with the sky uploaded as a wgpu texture.
+    #[cfg(not(windows))]
     pub(super) fn update_environment(
         &mut self,
         db: &mut AssetDatabase,
@@ -54,6 +58,7 @@ impl WgpuState {
 }
 
 /// A sky image as a wgpu texture with its mips; None for an empty one.
+#[cfg(not(windows))]
 fn upload_sky(gpu: &crate::gpu::Gpu, image: &SkyImage) -> Option<View> {
     if image.mips.is_empty() {
         return None;

@@ -8,7 +8,9 @@
 //! pass, the parts of the main pass (Opaque, Transparent, Lines) get their own tracks, as the C++ markers did.
 //! `cpu_track` adds the matching `"CPU.<pass>"` tracks: the time spent preparing and recording each part.
 
+#[cfg(not(windows))]
 use std::sync::Arc;
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 /// One recorded draw (or pass) of a captured frame.
@@ -192,9 +194,13 @@ pub(crate) const SLOTS: usize = 16;
 /// Queries per submission (two per timed pass).
 pub(crate) const QUERIES: u32 = 128;
 
+#[cfg(not(windows))]
 const FREE: u8 = 0;
+#[cfg(not(windows))]
 const MAPPING: u8 = 1;
+#[cfg(not(windows))]
 const MAPPED: u8 = 2;
+#[cfg(not(windows))]
 const FAILED: u8 = 3;
 
 /// Adds `ms` to the results of `track`.
@@ -217,6 +223,7 @@ pub(crate) fn publish_timings(out: Vec<(&'static str, f64)>, last: &mut Vec<(&'s
 }
 
 /// The queries of one submission and where their results go.
+#[cfg(not(windows))]
 struct Slot {
     queries: wgpu::QuerySet,
     resolve: wgpu::Buffer,
@@ -227,6 +234,7 @@ struct Slot {
 }
 
 /// Timestamp queries around render passes, read back without waiting.
+#[cfg(not(windows))]
 pub(crate) struct GpuTimers {
     slots: Vec<Slot>,
     /// The slot taking this submission's passes (None: timing unavailable or every slot still in flight).
@@ -243,7 +251,9 @@ pub(crate) fn cpu_track(track: &'static str, start: std::time::Instant) {
     zengine_platform::profiler::Profiler::get().add(track, start.elapsed().as_secs_f64() * 1000.0);
 }
 
+#[cfg(not(windows))]
 impl GpuTimers {
+    #[cfg(not(windows))]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuTimers {
         let mut t = GpuTimers {
             slots: Vec::new(),
@@ -292,6 +302,7 @@ impl GpuTimers {
     }
 
     /// Timestamp writes for a pass on `track` ("GPU.<pass>"), or None when this pass is not timed.
+    #[cfg(not(windows))]
     pub fn pass(&mut self, track: &'static str) -> Option<(wgpu::QuerySet, u32, u32)> {
         if self.current.is_none() {
             self.current =
@@ -307,6 +318,7 @@ impl GpuTimers {
     }
 
     /// Resolves this submission's queries into the slot's readback buffer (call before finishing `enc`).
+    #[cfg(not(windows))]
     pub fn resolve(&mut self, enc: &mut wgpu::CommandEncoder) {
         let Some(i) = self.current else { return };
         let slot = &self.slots[i];
@@ -316,6 +328,7 @@ impl GpuTimers {
     }
 
     /// After the submission: starts reading the slot's results back.
+    #[cfg(not(windows))]
     pub fn submitted(&mut self) {
         let Some(i) = self.current.take() else { return };
         let slot = &self.slots[i];
@@ -328,6 +341,7 @@ impl GpuTimers {
     }
 
     /// Adds the results that arrived to the profiler (`wait`: block until every slot in flight is done).
+    #[cfg(not(windows))]
     pub fn harvest(&mut self, device: &wgpu::Device, wait: bool) {
         if self.slots.is_empty() {
             return;

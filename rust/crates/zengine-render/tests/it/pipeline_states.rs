@@ -1,15 +1,13 @@
-//! What pipeline keys ask of the fixed-function stages (`program::RenderStates`), as the engine's own backends get
-//! it (`RenderStates::to_rhi`, backlog G-1): blending, depth, stencil, bias, culling, g-buffer targets and vertex
-//! layouts. wgpu's pipelines come from the same `RenderStates`, so the render tests cover the other side.
+//! What pipeline keys ask of the fixed-function stages (`program::RenderStates`): blending, depth, stencil, bias,
+//! culling, g-buffer targets and vertex layouts.
 
-use wgpu::{CompareFunction, DownlevelFlags, Face, PrimitiveTopology, TextureFormat};
-use zengine_render::program::{Blend, DepthMode, PipelineKey, RenderStates, RhiStates, StencilKey, VertexKind};
+use zengine_render::program::{Blend, DepthMode, PipelineKey, RenderStates, StencilKey, VertexKind};
 use zengine_render::rhi::{
     BlendComponent, BlendFactor as F, BlendOp, Compare, Cull, Format, StencilOp, Topology, VertexAttribute,
     VertexFormat,
 };
 
-fn key(color: Option<TextureFormat>, depth: Option<TextureFormat>) -> PipelineKey {
+fn key(color: Option<Format>, depth: Option<Format>) -> PipelineKey {
     PipelineKey {
         program: 0,
         vertex: VertexKind::Mesh,
@@ -17,9 +15,9 @@ fn key(color: Option<TextureFormat>, depth: Option<TextureFormat>) -> PipelineKe
         depth,
         blend: Blend::Opaque,
         depth_mode: if depth.is_some() { DepthMode::TestWrite } else { DepthMode::Off },
-        cull: Some(Face::Back),
+        cull: Cull::Back,
         wireframe: false,
-        topology: PrimitiveTopology::TriangleList,
+        topology: Topology::TriangleList,
         depth_bias: 0,
         slope_bias_milli: 0,
         gbuffer: None,
@@ -31,11 +29,11 @@ fn key(color: Option<TextureFormat>, depth: Option<TextureFormat>) -> PipelineKe
 }
 
 fn main_key() -> PipelineKey {
-    key(Some(TextureFormat::Rgba16Float), Some(TextureFormat::Depth24PlusStencil8))
+    key(Some(Format::Rgba16Float), Some(Format::Depth24Stencil8))
 }
 
-fn rhi(key: &PipelineKey, outputs: Option<u32>) -> RhiStates {
-    RenderStates::new(key, outputs, DownlevelFlags::empty()).to_rhi().unwrap()
+fn rhi(key: &PipelineKey, outputs: Option<u32>) -> RenderStates {
+    RenderStates::new(key, outputs, false)
 }
 
 #[test]
@@ -64,19 +62,19 @@ fn depth_of_each_mode() {
     assert_eq!(depth(DepthMode::TestWrite), (true, Compare::LessEqual));
     assert_eq!(depth(DepthMode::Test), (false, Compare::LessEqual));
     assert_eq!(depth(DepthMode::AlwaysWrite), (true, Compare::Always));
-    assert_eq!(depth(DepthMode::Compare(CompareFunction::Greater, true)), (true, Compare::Greater));
-    assert_eq!(depth(DepthMode::Compare(CompareFunction::Equal, false)), (false, Compare::Equal));
-    assert_eq!(rhi(&key(Some(TextureFormat::Rgba8Unorm), None), Some(1)).depth, None);
+    assert_eq!(depth(DepthMode::Compare(Compare::Greater, true)), (true, Compare::Greater));
+    assert_eq!(depth(DepthMode::Compare(Compare::Equal, false)), (false, Compare::Equal));
+    assert_eq!(rhi(&key(Some(Format::Rgba8Unorm), None), Some(1)).depth, None);
 
     // Bias: a shadow caster's is clamped where the device can, an overlay's negative one is not.
-    let biased = |bias, missing| {
+    let biased = |bias, no_clamp| {
         let k = PipelineKey { depth_bias: bias, slope_bias_milli: 1500, ..main_key() };
-        let d = RenderStates::new(&k, Some(1), missing).to_rhi().unwrap().depth.unwrap();
+        let d = RenderStates::new(&k, Some(1), no_clamp).depth.unwrap();
         (d.bias, d.slope_bias, d.bias_clamp)
     };
-    assert_eq!(biased(2, DownlevelFlags::empty()), (2, 1.5, 0.01));
-    assert_eq!(biased(-2, DownlevelFlags::empty()), (-2, 1.5, 0.0));
-    assert_eq!(biased(2, DownlevelFlags::DEPTH_BIAS_CLAMP), (2, 1.5, 0.0));
+    assert_eq!(biased(2, false), (2, 1.5, 0.01));
+    assert_eq!(biased(-2, false), (-2, 1.5, 0.0));
+    assert_eq!(biased(2, true), (2, 1.5, 0.0));
 
     let stencil = StencilKey::from_unity(3, 2, 6, 7, 0xf0, 0x0f);
     let s = rhi(&PipelineKey { stencil: Some(stencil), ..main_key() }, Some(1)).depth.unwrap().stencil.unwrap();
@@ -94,17 +92,11 @@ fn rasterizer_of_each_key() {
         (s.topology, s.cull, s.wireframe)
     };
     assert_eq!(r(main_key()), (Topology::TriangleList, Cull::Back, false));
-    assert_eq!(r(PipelineKey { cull: None, ..main_key() }), (Topology::TriangleList, Cull::None, false));
-    assert_eq!(r(PipelineKey { cull: Some(Face::Front), ..main_key() }), (Topology::TriangleList, Cull::Front, false));
+    assert_eq!(r(PipelineKey { cull: Cull::None, ..main_key() }), (Topology::TriangleList, Cull::None, false));
+    assert_eq!(r(PipelineKey { cull: Cull::Front, ..main_key() }), (Topology::TriangleList, Cull::Front, false));
     assert_eq!(r(PipelineKey { wireframe: true, ..main_key() }), (Topology::TriangleList, Cull::Back, true));
-    for (t, want) in [
-        (PrimitiveTopology::TriangleStrip, Topology::TriangleStrip),
-        (PrimitiveTopology::LineList, Topology::LineList),
-        (PrimitiveTopology::LineStrip, Topology::LineStrip),
-        (PrimitiveTopology::PointList, Topology::PointList),
-    ] {
-        assert_eq!(r(PipelineKey { topology: t, ..main_key() }).0, want);
-    }
+    let lines = PipelineKey { topology: Topology::LineList, ..main_key() };
+    assert_eq!(r(lines).0, Topology::LineList);
 }
 
 /// G-buffer targets are written only by opaque, filled, depth-writing draws of programs that output them.
@@ -115,7 +107,7 @@ fn gbuffer_targets_by_outputs() {
         assert!(s.targets.iter().skip(1).all(|t| t.format == Format::Rgba16Float && t.blend.is_none()));
         s.targets.iter().map(|t| t.write_mask).collect::<Vec<_>>()
     };
-    let g = PipelineKey { gbuffer: Some(TextureFormat::Rgba16Float), ..main_key() };
+    let g = PipelineKey { gbuffer: Some(Format::Rgba16Float), ..main_key() };
     let gi = PipelineKey { gbuffer_gi: true, ..g };
     assert_eq!(masks(main_key(), Some(4)), [15]);
     assert_eq!(masks(g, Some(2)), [15, 15]);
@@ -130,11 +122,11 @@ fn gbuffer_targets_by_outputs() {
 /// Without a colour target the pass has none, and the fragment stage runs only when asked to (clipping casters).
 #[test]
 fn depth_only_passes() {
-    let shadow = key(None, Some(TextureFormat::Depth32Float));
+    let shadow = key(None, Some(Format::Depth32Float));
     let s = rhi(&shadow, Some(1));
     assert!(s.targets.is_empty() && !s.fragment);
     assert_eq!(s.depth.unwrap().format, Format::Depth32Float);
-    let gbuffer = PipelineKey { gbuffer: Some(TextureFormat::Rgba16Float), gbuffer_gi: true, ..shadow };
+    let gbuffer = PipelineKey { gbuffer: Some(Format::Rgba16Float), gbuffer_gi: true, ..shadow };
     assert!(rhi(&gbuffer, Some(4)).targets.is_empty());
     let cutout = PipelineKey { depth_only_fragment: true, ..shadow };
     assert!(rhi(&cutout, Some(1)).fragment);
@@ -144,19 +136,9 @@ fn depth_only_passes() {
 }
 
 #[test]
-fn formats_the_backends_lack_are_errors() {
-    let k = key(Some(TextureFormat::Rgba32Float), None);
-    let e = RenderStates::new(&k, Some(1), DownlevelFlags::empty()).to_rhi().unwrap_err();
-    assert!(e.contains("Rgba32Float"), "{e}");
-    let k = key(Some(TextureFormat::Bgra8UnormSrgb), Some(TextureFormat::Depth32Float));
-    let s = rhi(&k, Some(1));
-    assert_eq!((s.targets[0].format, s.depth.unwrap().format), (Format::Bgra8UnormSrgb, Format::Depth32Float));
-}
-
-#[test]
 fn vertex_layouts_of_each_kind() {
     let a = |location, format, offset| VertexAttribute { location, format, offset };
-    let mesh = VertexKind::MeshInstanced.rhi_buffers().unwrap();
+    let mesh = VertexKind::MeshInstanced.buffers();
     assert_eq!((mesh.len(), mesh[0].stride, mesh[0].instance), (2, 32, false));
     assert_eq!(
         mesh[0].attributes,
@@ -164,18 +146,21 @@ fn vertex_layouts_of_each_kind() {
     );
     assert_eq!((mesh[1].stride, mesh[1].instance, mesh[1].attributes.len()), (112, true, 7));
     assert_eq!(mesh[1].attributes[6], a(9, VertexFormat::Float32x4, 96));
-    let skinned = VertexKind::Skinned.rhi_buffers().unwrap();
+    let skinned = VertexKind::Skinned.buffers();
     assert_eq!(skinned[1].attributes, [a(3, VertexFormat::Uint8x4, 0), a(4, VertexFormat::Float32x4, 4)]);
-    let ui = VertexKind::Ui.rhi_buffers().unwrap();
+    let ui = VertexKind::Ui.buffers();
     assert_eq!((ui[0].stride, ui[0].attributes[4]), (52, a(4, VertexFormat::Uint32, 48)));
-    let particles = VertexKind::ParticleInstance.rhi_buffers().unwrap();
+    let particles = VertexKind::ParticleInstance.buffers();
     assert!(particles[0].instance);
-    assert!(VertexKind::None.rhi_buffers().unwrap().is_empty());
-    for kind in
-        [VertexKind::Mesh, VertexKind::MeshLightmapped, VertexKind::Line, VertexKind::Particle, VertexKind::Sprite]
-    {
-        let wgpu: Vec<_> = kind.buffers().iter().map(|b| (b.array_stride as u32, b.attributes.len())).collect();
-        let ours: Vec<_> = kind.rhi_buffers().unwrap().iter().map(|b| (b.stride, b.attributes.len())).collect();
-        assert_eq!(wgpu, ours, "{kind:?}");
+    assert!(VertexKind::None.buffers().is_empty());
+    for (kind, stride, attributes) in [
+        (VertexKind::Mesh, 32, 3),
+        (VertexKind::MeshLightmapped, 32, 3),
+        (VertexKind::Line, 28, 2),
+        (VertexKind::Particle, 36, 3),
+        (VertexKind::Sprite, 52, 4),
+    ] {
+        let first = &kind.buffers()[0];
+        assert_eq!((first.stride, first.attributes.len()), (stride, attributes), "{kind:?}");
     }
 }

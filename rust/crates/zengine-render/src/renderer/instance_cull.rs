@@ -6,6 +6,7 @@
 //! [`super::occlusion`] instead, with these buffers.
 
 use bytemuck::Pod;
+#[cfg(not(windows))]
 use zengine_math::{Frustum, Mat4};
 
 use super::*;
@@ -16,6 +17,7 @@ pub(super) const MIN_INSTANCES: u32 = 4096;
 pub(super) const WORKGROUP: u32 = 64;
 
 /// The buffers of a batch's culling (kept across frames, made again when its instance buffer changes).
+#[cfg(not(windows))]
 pub(super) struct CullBatch {
     input: wgpu::Buffer,
     visible: wgpu::Buffer,
@@ -26,6 +28,7 @@ pub(super) struct CullBatch {
 }
 
 /// A dispatch of this view.
+#[cfg(not(windows))]
 struct Queued {
     group: wgpu::BindGroup,
     params: u32,
@@ -43,11 +46,13 @@ pub(super) struct CullParams {
 }
 
 #[derive(Default)]
+#[cfg(not(windows))]
 pub(super) struct InstanceCull {
     pipeline: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     queue: Vec<Queued>,
 }
 
+#[cfg(not(windows))]
 fn create_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindGroupLayout) {
     let entry = |binding, ty| wgpu::BindGroupLayoutEntry {
         binding,
@@ -82,6 +87,7 @@ fn create_pipeline(device: &wgpu::Device) -> (wgpu::ComputePipeline, wgpu::BindG
     (pipeline, layout)
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// The batch of chunk record `rec` when the GPU culls its instances: its index, its instances and the mesh's
     /// indices. None when the batch is drawn as chunks.
@@ -95,6 +101,7 @@ impl WgpuState {
     }
 
     /// The buffers of `batch`, whose instances are in `input`: the visible instances and the indirect arguments.
+    #[cfg(not(windows))]
     pub(super) fn cull_batch_buffers(&mut self, batch: usize, input: &wgpu::Buffer) -> (wgpu::Buffer, wgpu::Buffer) {
         let device = &self.gpu.device;
         let culls = &mut self.draws.culls;
@@ -128,6 +135,7 @@ impl WgpuState {
 
     /// Queues the culling of the batch of chunk record `rec` for this view: the buffers its draw reads, the instances
     /// and the indirect arguments. None when the batch is drawn as chunks.
+    #[cfg(not(windows))]
     pub(super) fn cull_instances(&mut self, rec: usize, view_proj: &Mat4) -> Option<(wgpu::Buffer, wgpu::Buffer)> {
         let (batch, total, index_count) = self.instance_batch(rec)?;
         let r = &self.draws[rec];
@@ -170,6 +178,7 @@ impl WgpuState {
 
     /// Queues the culling for a shadow map of the big batches that `chunks` (visible chunk records) show enough of.
     /// Their chunks leave the list; returned: a record of each such batch, the buffers its draw reads.
+    #[cfg(not(windows))]
     pub(super) fn cull_shadow_chunks(
         &mut self,
         chunks: &mut Vec<usize>,
@@ -206,6 +215,7 @@ impl WgpuState {
     }
 
     /// The view's culling passes, before the draws that read them.
+    #[cfg(not(windows))]
     pub(super) fn run_instance_culls(&mut self, enc: &mut wgpu::CommandEncoder) {
         if self.instance_cull.queue.is_empty() {
             return;

@@ -7,6 +7,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
+#[cfg(not(windows))]
 use smallvec::smallvec;
 use zengine_assets::{AssetDatabase, Texture};
 use zengine_core::{FastMap, ObjectId};
@@ -14,14 +15,26 @@ use zengine_math::{Frustum, Mat4, Vec2, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{Light2D, Light2DType, ShadowCaster2D, SpriteRenderer};
 
+use super::ViewParams;
 use super::sprite_quads::SpriteQuads;
-use super::{Binds, Prepared, ViewParams, WgpuState};
+#[cfg(not(windows))]
+use super::{Binds, Prepared, WgpuState};
+#[cfg(not(windows))]
 use crate::capture::sprite_event;
-use crate::cb::{self, Light2dCb, MAX_FREEFORM_POINTS_2D, MAX_LIGHTS_2D, ObjectCb, SpriteLitVertex, SpriteVertex};
+use crate::cb;
+#[cfg(not(windows))]
+use crate::cb::ObjectCb;
+use crate::cb::{Light2dCb, MAX_FREEFORM_POINTS_2D, MAX_LIGHTS_2D, SpriteLitVertex, SpriteVertex};
+#[cfg(not(windows))]
 use crate::program::{Blend, DepthMode, PipelineKey, VertexKind};
+#[cfg(not(windows))]
 use crate::resources::View;
+#[cfg(not(windows))]
+use crate::rhi;
 use crate::sprites::sorting_layer_index;
+#[cfg(not(windows))]
 use crate::target::DEPTH_FORMAT;
+#[cfg(not(windows))]
 use crate::uniforms::UniformRef;
 
 /// A shadow caster: its id and world polygon.
@@ -46,6 +59,7 @@ pub(super) struct Lights2dFrame<V> {
 }
 
 /// The shadow map texture (rows of [`SHADOW_BINS`] RG32Float texels) and its row count.
+#[cfg(not(windows))]
 pub(super) struct ShadowMap2d {
     texture: wgpu::Texture,
     view: View,
@@ -337,6 +351,7 @@ fn shadow_casters_2d(
     (out, own)
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// The view's 2D lights with their shadow map written; None without any enabled Light2D.
     pub(super) fn prepare_lights2d(
@@ -359,6 +374,7 @@ impl WgpuState {
     }
 
     /// Writes the shadow map rows into the 2D shadow texture (made larger when needed).
+    #[cfg(not(windows))]
     fn upload_shadow_rows(&mut self, rows: &[Vec<[f32; 2]>]) -> View {
         let n = rows.len() as u32;
         if self.shadow_2d.as_ref().is_none_or(|s| s.rows < n) {
@@ -434,9 +450,11 @@ pub(super) fn push_lit(batches: &mut Vec<LitBatch>, b: LitBatch) {
     batches.push(b);
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// The sprite and tile quads lit by the view's 2D lights: one draw per batch.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(windows))]
     pub(super) fn draw_lit_sprites(
         &mut self,
         db: &mut AssetDatabase,
@@ -450,7 +468,7 @@ impl WgpuState {
         let stream = self.push_stream(bytemuck::cast_slice(verts));
         let program = self.programs.sprite.clone();
         let mut key = PipelineKey::new(&program, VertexKind::Sprite, Some(format), Some(DEPTH_FORMAT));
-        key.cull = None;
+        key.cull = rhi::Cull::None;
         key.depth_mode = DepthMode::Test;
         key.blend = Blend::Alpha;
         let pipeline = self.pipeline(&program, &key);

@@ -1,7 +1,8 @@
 //! Every entry point of the built-in HLSL goes through DXC -> SPIR-V -> naga validation (no GPU needed).
 
 use zengine_render::dxc::{self, Stage};
-use zengine_render::program::{BindKind, reflect};
+use zengine_render::program::BindKind;
+use zengine_render::rhi::SampleType;
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 
 const ENTRIES: [(&str, Stage); 18] = [
@@ -55,14 +56,11 @@ fn builtin_shaders_pass_naga() {
         }
         if entry == "PSMesh" {
             // The shadow maps are sampled with comparisons: naga must see depth textures and comparison samplers.
-            let b = reflect(&module, wgpu::ShaderStages::FRAGMENT);
-            let kind = |name: &str| b.iter().find(|x| x.name == name).map(|x| x.kind.clone());
-            assert!(
-                matches!(kind("shadowMap"), Some(BindKind::Texture { sample: wgpu::TextureSampleType::Depth, .. })),
-                "{b:?}"
-            );
+            let b = super::dxil_reflect::naga_reflect(&module);
+            let kind = |name: &str| b.iter().find(|x| x.1 == name).map(|x| x.2.clone());
+            assert!(matches!(kind("shadowMap"), Some(BindKind::Texture { sample: SampleType::Depth, .. })), "{b:?}");
             assert_eq!(kind("samShadow"), Some(BindKind::Sampler { comparison: true }));
-            assert_eq!(b.iter().find(|x| x.name == "albedoTex").map(|x| x.register()), Some("t0".into()));
+            assert_eq!(b.iter().find(|x| x.1 == "albedoTex").map(|x| x.0), Some(dxc::SRV_BASE));
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

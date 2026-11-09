@@ -30,6 +30,7 @@ use crate::renderer::lightmaps::{LightmapGpu, LightmapState, Lightmapped};
 use crate::renderer::lights2d::{self, SHADOW_BINS};
 use crate::renderer::occlusion::RECORD;
 use crate::renderer::sprite_quads::LitQuads;
+use crate::rhi;
 use crate::rhi::{BufferRange, BufferUsage, Compare};
 use zengine_gi::SkyImage;
 
@@ -1340,7 +1341,7 @@ impl D3d12State {
             let mut key = PipelineKey::with_id(pass.sky.id, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
             (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
             key.depth_mode = DepthMode::Off;
-            key.cull = None;
+            key.cull = rhi::Cull::None;
             list.set_pipeline(pipelines.get(device, &pass.sky, &key)?);
             let mut binds = [Bind::None; 4];
             if let Some(v) = sky {
@@ -1546,11 +1547,11 @@ impl D3d12State {
                     };
                     let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
                     (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
-                    key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
+                    key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
                     if overdraw {
                         key.blend = Blend::Additive;
                         key.depth_mode = DepthMode::Off;
-                        key.cull = None;
+                        key.cull = rhi::Cull::None;
                     } else if overlay {
                         key.wireframe = true;
                         key.depth_mode = DepthMode::Test;
@@ -1712,7 +1713,7 @@ impl D3d12State {
             let mut key =
                 PipelineKey::with_id(pass.lit_sprite.id, VertexKind::Sprite, Some(main_format), Some(DEPTH_FORMAT));
             (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
-            key.cull = None;
+            key.cull = rhi::Cull::None;
             key.depth_mode = DepthMode::Test;
             key.blend = Blend::Alpha;
             list.set_pipeline(pipelines.get(device, &pass.lit_sprite, &key)?);
@@ -1757,7 +1758,7 @@ impl D3d12State {
             let mut key =
                 PipelineKey::with_id(pass.sprite.id, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
             (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
-            key.cull = None;
+            key.cull = rhi::Cull::None;
             key.depth_mode = DepthMode::Test;
             key.blend = Blend::Alpha;
             list.set_pipeline(pipelines.get(device, &pass.sprite, &key)?);
@@ -1795,7 +1796,7 @@ impl D3d12State {
                     Some(DEPTH_FORMAT),
                 );
                 (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
-                key.cull = None;
+                key.cull = rhi::Cull::None;
                 key.depth_mode = DepthMode::Test;
                 key.blend = if *additive { Blend::Additive } else { Blend::Alpha };
                 list.set_pipeline(pipelines.get(device, &pass.billboard, &key)?);
@@ -1819,7 +1820,7 @@ impl D3d12State {
             };
             let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
             (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
-            key.cull = run.mesh.as_ref().map(|_| wgpu::Face::Back);
+            key.cull = if run.mesh.is_some() { rhi::Cull::Back } else { rhi::Cull::None };
             (key.blend, key.depth_mode) = crate::renderer::effects::effect_states(&run.programs.asset);
             list.set_pipeline(pipelines.get(device, program, &key)?);
             list.set_constants(6, bytemuck::bytes_of(&run.cb))?;
@@ -1863,8 +1864,8 @@ impl D3d12State {
                 let mut key =
                     PipelineKey::with_id(pass.line.id, VertexKind::Line, Some(main_format), Some(DEPTH_FORMAT));
                 (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
-                key.topology = wgpu::PrimitiveTopology::LineList;
-                key.cull = None;
+                key.topology = rhi::Topology::LineList;
+                key.cull = rhi::Cull::None;
                 key.blend = Blend::Alpha;
                 key.depth_mode = depth;
                 list.set_pipeline(pipelines.get(device, &pass.line, &key)?);
@@ -1970,7 +1971,7 @@ fn shadow_pass(
         key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
         key.depth_only_fragment = true;
         if two_sided {
-            key.cull = None;
+            key.cull = rhi::Cull::None;
         }
         key
     };

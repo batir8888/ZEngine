@@ -370,7 +370,7 @@ fn fake_editor_dir(dir: &Path) -> PathBuf {
 
 const HOSTFXR: &str = if cfg!(windows) { "hostfxr.dll" } else { "libhostfxr.so" };
 
-/// A release build for Windows takes DXC's library (wgpu compiles the DX12 pipelines with it) and not its executable.
+/// A release build for Windows takes neither DXC's library nor its executable: the game starts from the build's DXIL.
 #[cfg(windows)]
 #[test]
 fn windows_build_leaves_the_dxc_library_out() {
