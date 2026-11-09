@@ -49,18 +49,21 @@ fn dxcompiler_dll() -> Option<PathBuf> {
 
 /// An instance descriptor for `backends` (None: from `WGPU_BACKEND`, else the primary ones). wgpu compiles DX12
 /// pipelines from HLSL at their first use, in every run: DXC takes about 2 s over the first frame where FXC takes
-/// 30 s to 2 min. So `dxc` asks for DXC when its library is found (`WGPU_DX12_COMPILER` chooses another); without it
-/// the compiler is FXC, for the adapters DXC gives no device on.
-fn instance_descriptor(backends: Option<wgpu::Backends>, dxc: bool) -> wgpu::InstanceDescriptor {
+/// 30 s to 2 min, so DXC is asked for when its library is found (`WGPU_DX12_COMPILER` chooses another). wgpu's DX12 is
+/// only the reference of the tests of the own backend.
+fn instance_descriptor(backends: Option<wgpu::Backends>) -> wgpu::InstanceDescriptor {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
     match backends {
         Some(b) => desc.backends = b,
         None if std::env::var_os("WGPU_BACKEND").is_none() => desc.backends = wgpu::Backends::PRIMARY,
         None => {}
     }
-    if !dxc {
-        desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-    } else if std::env::var_os("WGPU_DX12_COMPILER").is_none()
+    // wgpu's validation turns the D3D12 debug layer on for the whole process, which removes the devices of the engine's
+    // own backend made before it: D3D12CreateDevice gives one device per adapter and process.
+    if cfg!(windows) {
+        desc.flags.remove(wgpu::InstanceFlags::VALIDATION | wgpu::InstanceFlags::GPU_BASED_VALIDATION);
+    }
+    if std::env::var_os("WGPU_DX12_COMPILER").is_none()
         && let Some(dll) = dxcompiler_dll()
     {
         desc.backend_options.dx12.shader_compiler =
@@ -73,16 +76,13 @@ fn instance_descriptor(backends: Option<wgpu::Backends>, dxc: bool) -> wgpu::Ins
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GraphicsApi {
     /// Direct3D 12 on the engine's own backend (Windows; backlog G-1). wgpu never sees it.
-    OwnD3D12,
-    /// Direct3D 12 through wgpu, the fallback until the own backend replaces it.
     D3D12,
     Vulkan,
     /// WebGL 2 in web builds (native builds have it in tests only, which check what web builds run on).
     OpenGL,
 }
 
-const ALL_APIS: [GraphicsApi; 4] =
-    [GraphicsApi::OwnD3D12, GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL];
+const ALL_APIS: [GraphicsApi; 3] = [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL];
 
 impl GraphicsApi {
     /// The APIs of this platform, in the default priority order.
@@ -90,7 +90,7 @@ impl GraphicsApi {
         if cfg!(target_os = "emscripten") {
             vec![GraphicsApi::OpenGL] // WebGL 2
         } else if cfg!(windows) {
-            vec![GraphicsApi::OwnD3D12, GraphicsApi::D3D12]
+            vec![GraphicsApi::D3D12]
         } else {
             vec![GraphicsApi::Vulkan]
         }
@@ -98,32 +98,31 @@ impl GraphicsApi {
 
     pub fn name(self) -> &'static str {
         match self {
-            GraphicsApi::OwnD3D12 => "Direct3D 12 (ZEngine)",
-            GraphicsApi::D3D12 => "Direct3D 12 (wgpu)",
+            GraphicsApi::D3D12 => "Direct3D 12",
             GraphicsApi::Vulkan => "Vulkan",
             GraphicsApi::OpenGL => "OpenGL",
         }
     }
 
-    /// The name in settings files. `d3d12` stays wgpu's: projects and preferences saved before the own backend mean it.
+    /// The name in settings files.
     pub fn key(self) -> &'static str {
         match self {
-            GraphicsApi::OwnD3D12 => "d3d12-own",
             GraphicsApi::D3D12 => "d3d12",
             GraphicsApi::Vulkan => "vulkan",
             GraphicsApi::OpenGL => "opengl",
         }
     }
 
+    /// Also `d3d12-own`, the name of the own backend in the lists saved while wgpu had `d3d12`.
     pub fn from_key(key: &str) -> Option<GraphicsApi> {
+        let key = if key == "d3d12-own" { "d3d12" } else { key };
         ALL_APIS.into_iter().find(|g| g.key() == key)
     }
 
     /// wgpu's backend for this API (None: the engine's own backend).
     pub fn backend(self) -> Option<wgpu::Backend> {
         match self {
-            GraphicsApi::OwnD3D12 => None,
-            GraphicsApi::D3D12 => Some(wgpu::Backend::Dx12),
+            GraphicsApi::D3D12 => None,
             GraphicsApi::Vulkan => Some(wgpu::Backend::Vulkan),
             GraphicsApi::OpenGL => Some(wgpu::Backend::Gl),
         }
@@ -199,41 +198,25 @@ impl Gpu {
     }
 
     pub fn new_instance() -> wgpu::Instance {
-        wgpu::Instance::new(instance_descriptor(None, true))
+        wgpu::Instance::new(instance_descriptor(None))
     }
 
     /// A device on the first API of `order` that works, falling back to the next ones, with the window surface
     /// `make_surface` creates for its instance. `WGPU_BACKEND` (or an empty `order`) picks the backend as
-    /// [`Gpu::new_instance`] does. An API tries FXC before giving up on DX12: DXC gives no device on an adapter
-    /// without shader model 6 or with a broken library.
+    /// [`Gpu::new_instance`] does.
     pub fn with_priority(
         order: &[GraphicsApi],
         make_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
     ) -> Result<(Arc<Gpu>, wgpu::Surface<'static>), String> {
         let open = |backends: Option<wgpu::Backends>| {
-            let attempt = |dxc| {
-                let instance = wgpu::Instance::new(instance_descriptor(backends, dxc));
-                make_surface(&instance).and_then(|s| Ok((Self::new(instance, Some(&s))?, s)))
-            };
-            attempt(true).or_else(|e| {
-                if !backends.is_none_or(|b| b.contains(wgpu::Backends::DX12)) {
-                    return Err(e);
-                }
-                let fxc = attempt(false).map_err(|_| e.clone())?;
-                zengine_core::log_warn!("No device with DXC ({e}): shaders compile with FXC, which takes much longer");
-                Ok(fxc)
-            })
+            let instance = wgpu::Instance::new(instance_descriptor(backends));
+            make_surface(&instance).and_then(|s| Ok((Self::new(instance, Some(&s))?, s)))
         };
         if order.is_empty() || std::env::var_os("WGPU_BACKEND").is_some() {
             return open(None);
         }
         let mut errors = Vec::new();
         for (i, api) in order.iter().enumerate() {
-            if *api == GraphicsApi::D3D12 && dxcompiler_dll().is_none() {
-                zengine_core::log_warn!(
-                    "DXC's dxcompiler.dll was not found: shaders compile with FXC, which takes much longer"
-                );
-            }
             let Some(backend) = api.backend() else {
                 errors.push(format!("{}: not a wgpu backend", api.name()));
                 continue;
@@ -254,23 +237,17 @@ impl Gpu {
     /// A device without a window (tools, tests, headless runs).
     pub fn headless() -> Result<Arc<Gpu>, String> {
         Self::new(Self::new_instance(), None)
-            .or_else(|e| if cfg!(windows) { Self::headless_fxc().map_err(|_| e) } else { Err(e) })
     }
 
     /// A device without a window on `api` (tools, tests).
     pub fn headless_api(api: GraphicsApi) -> Result<Arc<Gpu>, String> {
         let backend = api.backend().ok_or_else(|| format!("{}: not a wgpu backend", api.name()))?;
-        Self::new(wgpu::Instance::new(instance_descriptor(Some(backend.into()), true)), None)
+        Self::new(wgpu::Instance::new(instance_descriptor(Some(backend.into()))), None)
     }
 
     /// A device without a window with ray queries when the adapter has them (tests).
     pub fn headless_ray_tracing() -> Result<Arc<Gpu>, String> {
         Self::new_with(Self::new_instance(), None, true)
-    }
-
-    /// A device without a window on DX12 compiling shaders with FXC (the fallback of [`Gpu::headless`], tests).
-    pub fn headless_fxc() -> Result<Arc<Gpu>, String> {
-        Self::new(wgpu::Instance::new(instance_descriptor(Some(wgpu::Backends::DX12), false)), None)
     }
 
     /// The graphics API and the adapter, as "D3D12 (NVIDIA GeForce RTX 4070)".

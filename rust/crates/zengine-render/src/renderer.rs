@@ -54,9 +54,9 @@ mod probes;
 mod sprite_quads;
 mod streaming;
 mod vt;
-pub use backend::{OWN_BACKEND_VAR, Renderer};
+pub use backend::Renderer;
 #[cfg(windows)]
-pub(crate) use backend::{d3d12_debug, own_d3d12_in_use};
+pub(crate) use backend::d3d12_debug;
 use draw_list::{DrawKind, DrawList, DrawRec};
 use frame::Item;
 use streaming::{Cover, StreamHint, Streaming};
@@ -1359,6 +1359,7 @@ impl WgpuState {
     }
 
     /// A renderer presenting to `window`, on the first API of `order` that works (see [`Gpu::with_priority`]).
+    #[cfg(not(windows))]
     pub fn for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<WgpuState, String> {
         let (gpu, surface) = Gpu::with_priority(order, |instance| {
             instance
@@ -1828,9 +1829,7 @@ impl WgpuState {
     /// materials. None when a caster can change without that (skinned ones, ShadowCaster passes of their own).
     fn local_signature(&self, l: &LightInfo, casters: &[usize]) -> Option<u64> {
         use std::hash::{Hash, Hasher};
-        let mut h = std::hash::DefaultHasher::new();
-        l.light_type.hash(&mut h);
-        h.write(bytemuck::cast_slice(&[l.pos.x, l.pos.y, l.pos.z, l.range, l.dir.x, l.dir.y, l.dir.z, l.spot_half]));
+        let mut h = frame::local_light_hash(l);
         for &i in casters {
             let r = &self.draws[i];
             if r.skin.is_some() || self.casters.contains_key(&i) {

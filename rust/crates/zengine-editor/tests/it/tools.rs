@@ -373,7 +373,7 @@ const HOSTFXR: &str = if cfg!(windows) { "hostfxr.dll" } else { "libhostfxr.so" 
 /// A release build for Windows takes DXC's library (wgpu compiles the DX12 pipelines with it) and not its executable.
 #[cfg(windows)]
 #[test]
-fn windows_build_carries_the_dxc_library() {
+fn windows_build_leaves_the_dxc_library_out() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path());
     frames(&mut app, 1);
@@ -383,20 +383,11 @@ fn windows_build_carries_the_dxc_library() {
     for n in ["dxc.exe", "dxcompiler.dll", "dxil.dll"] {
         std::fs::write(bin.join(n), b"x").unwrap();
     }
-    std::fs::write(app.exe_dir.join("dxc").join("LICENSE-MS.txt"), b"x").unwrap();
     let out = dir.path().join("Out");
     let (ok, msg) = app.build_player(&out);
     assert!(ok, "{msg}");
-    let shipped = out.join("dxc").join("bin").join("x64");
-    assert!(shipped.join("dxcompiler.dll").is_file() && shipped.join("dxil.dll").is_file());
-    assert!(out.join("dxc").join("LICENSE-MS.txt").is_file());
-    assert!(!shipped.join("dxc.exe").exists(), "the executable stays in development builds");
-    // A dedicated server draws nothing.
-    app.engine.settings_mut().server_build = true;
-    let server = dir.path().join("Server");
-    let (ok, msg) = app.build_player(&server);
-    assert!(ok, "{msg}");
-    assert!(!server.join("dxc").exists());
+    // The own Direct3D 12 takes the DXIL of the build; only wgpu compiled shaders at the game's start.
+    assert!(!out.join("dxc").exists());
 }
 
 #[test]

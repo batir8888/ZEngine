@@ -1118,7 +1118,7 @@ impl EditorApp {
             },
             true,
         );
-        f.note("d3d12-own (ZEngine), d3d12 (wgpu), vulkan; empty: the platform's order (Windows: d3d12-own, d3d12).");
+        f.note("d3d12 (Windows), vulkan (Linux); empty: the platform's order.");
         f.end();
         // Upscaling of the game's frames (the scene at a lower resolution, then up to the window).
         begin_group(f, "Upscaling");

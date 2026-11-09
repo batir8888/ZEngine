@@ -15,7 +15,6 @@ use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
 use zengine_render::gpu_bake::GpuBaker;
 use zengine_render::program::{self, input_semantics};
-use zengine_render::renderer::OWN_BACKEND_VAR;
 use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
 use zengine_render::rhi::{
     Address, BlendComponent, BlendFactor, BlendOp, BlendState, BufferRange, BufferUsage, ColorTarget, Compare, Cull,
@@ -228,7 +227,7 @@ fn stages_keep_their_source_for_dxil() {
     if !alone("d3d12::stages_keep_their_source_for_dxil") {
         return;
     }
-    let renderer = match Renderer::headless() {
+    let renderer = match Renderer::headless_wgpu() {
         Ok(r) => r,
         Err(e) => {
             eprintln!("SKIP: no renderer: {e}");
@@ -1319,7 +1318,7 @@ fn the_ui_pass_draws_the_same_on_d3d12() {
     const H: u32 = UI_H;
     let test = "d3d12::the_ui_pass_draws_the_same_on_d3d12";
     if std::env::var_os(ALONE).is_none() {
-        let mut renderer = match Renderer::headless() {
+        let mut renderer = match Renderer::headless_wgpu() {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("SKIP: no renderer: {e}");
@@ -1420,7 +1419,7 @@ fn check_ui_frame(got: &[u8], want: &[u8]) {
     }
 }
 
-/// Phase B of backlog G-1: the engine's `Renderer` itself on its own D3D12 backend, picked by `ZENGINE_OWN_BACKEND`,
+/// Phase B of backlog G-1: the engine's `Renderer` itself on its own D3D12 backend,
 /// draws the frame of [`the_ui_pass_draws_the_same_on_d3d12`] as the `Renderer` on wgpu does (in this process), in
 /// the same two draws, without making a wgpu device; textures upload on first use and stay.
 #[test]
@@ -1436,7 +1435,7 @@ fn the_renderer_draws_the_ui_on_its_own_d3d12() {
         renderer.readback_rgba(&rt).unwrap()
     };
     if std::env::var_os(ALONE).is_none() {
-        let mut renderer = match Renderer::headless() {
+        let mut renderer = match Renderer::headless_wgpu() {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("SKIP: no renderer: {e}");
@@ -1446,11 +1445,7 @@ fn the_renderer_draws_the_ui_on_its_own_d3d12() {
         assert!(!renderer.is_own_d3d12() && renderer.gpu().is_some());
         let want = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(want.path(), draw(&mut renderer)).unwrap();
-        let own = [
-            (UI_WANT, want.path().as_os_str()),
-            (OWN_BACKEND_VAR, "d3d12".as_ref()),
-            ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
-        ];
+        let own = [(UI_WANT, want.path().as_os_str()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
         alone_with(test, &own);
         return;
     }
@@ -1462,7 +1457,7 @@ fn the_renderer_draws_the_ui_on_its_own_d3d12() {
             return;
         }
     };
-    assert!(renderer.is_own_d3d12() && renderer.gpu().is_none(), "{OWN_BACKEND_VAR} picks the own backend");
+    assert!(renderer.is_own_d3d12() && renderer.gpu().is_none(), "the own backend");
     let got = draw(&mut renderer);
     check_ui_frame(&got, &want);
     // The UI again over another target: no texture is uploaded twice (same views), the same image comes out.
@@ -1639,7 +1634,7 @@ where
     C::Err: std::fmt::Debug,
 {
     if std::env::var_os(ALONE).is_none() {
-        let mut renderer = match Renderer::headless() {
+        let mut renderer = match Renderer::headless_wgpu() {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("SKIP: no renderer: {e}");
@@ -1653,7 +1648,6 @@ where
         let own = [
             (SCENE_WANT, want.path().as_os_str()),
             (SCENE_COUNT, n.as_os_str()),
-            (OWN_BACKEND_VAR, "d3d12".as_ref()),
             ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
         ];
         alone_with(test, &own);
@@ -2371,14 +2365,14 @@ fn the_renderer_draws_the_back_buffer_on_its_own_d3d12() {
     mirror_scene(test, backbuffer_frames, (2 + 64 * 2, "two objects in each scene"));
 }
 
-/// Windows of backlog G-1: with `ZENGINE_OWN_BACKEND=d3d12` a renderer for a window is on the own D3D12 backend, and
+/// Windows of backlog G-1: a renderer for a window is on the own D3D12 backend, and
 /// frames go to the window through its swap chain, before and after the window's size changes, with and without
 /// VSync, without a wgpu device or a debug layer message.
 #[test]
 fn the_renderer_presents_to_a_window_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_presents_to_a_window_on_its_own_d3d12";
     if std::env::var_os(ALONE).is_none() {
-        alone_with(test, &[(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())]);
+        alone_with(test, &[("ZENGINE_D3D12_DEBUG", "1".as_ref())]);
         return;
     }
     let window = match zengine_platform::Window::create("ZEngine D3D12 renderer test", 96, 64, false) {
@@ -2426,96 +2420,79 @@ fn the_renderer_presents_to_a_window_on_its_own_d3d12() {
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }
 
-/// The list of graphics APIs picks the backend of a window, in its order, and a window the own backend gave up can
-/// go on wgpu in the same process (the fallback when the own backend fails after its device is made).
+/// A window is on the own backend whatever the list says, and so is the light baker: the list of Windows has one API.
 #[test]
-fn the_list_of_graphics_apis_picks_the_backend_of_a_window() {
-    if !alone("d3d12::the_list_of_graphics_apis_picks_the_backend_of_a_window") {
+fn a_window_renders_on_the_own_d3d12_whatever_the_list() {
+    if !alone("d3d12::a_window_renders_on_the_own_d3d12_whatever_the_list") {
         return;
     }
     let window = zengine_platform::Window::create("ZEngine API list test", 96, 64, false).expect("a window");
-    let present = |r: &mut Renderer| {
+    for order in [&[][..], &[GraphicsApi::D3D12], &[GraphicsApi::Vulkan, GraphicsApi::D3D12]] {
+        let mut r = Renderer::for_window(order, &window).expect("the own backend");
+        assert!(r.is_own_d3d12() && r.description().starts_with("Direct3D 12 on "), "{}", r.description());
         for _ in 0..3 {
             r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
             r.present(false);
         }
-    };
-    let (own, wgpu) = (GraphicsApi::OwnD3D12, GraphicsApi::D3D12);
-    let mut r = Renderer::for_window(&[own, wgpu], &window).expect("the own backend");
-    assert!(r.is_own_d3d12() && r.description().contains("ZEngine"), "{}", r.description());
-    assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
-    present(&mut r);
-    // The light baker follows the window's backend: the two do not share a process.
+    }
     let mut db = AssetDatabase::new();
     let room = super::gpu_bake::room(&mut db);
     let scene = BakeScene::from_scene(&mut db, &room);
     assert!(GpuBaker::new(&scene).unwrap().is_own_d3d12());
-    drop(r);
-    let mut r = Renderer::for_window(&[wgpu, own], &window).expect("wgpu after the own backend");
-    assert!(!r.is_own_d3d12() && r.gpu().is_some(), "{}", r.description());
-    assert!(r.description().contains("wgpu"), "{}", r.description());
-    present(&mut r);
-    assert!(GpuBaker::new(&scene).is_ok_and(|b| !b.is_own_d3d12()));
+    assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
 }
 
-/// Runs without a window take the list too, and `Renderer::headless` of tools and tests stays on wgpu.
+/// Runs without a window too, and the tools and tests that take no list.
 #[test]
-fn the_list_of_graphics_apis_picks_the_backend_without_a_window() {
-    if !alone("d3d12::the_list_of_graphics_apis_picks_the_backend_without_a_window") {
+fn runs_without_a_window_render_on_the_own_d3d12() {
+    if !alone("d3d12::runs_without_a_window_render_on_the_own_d3d12") {
         return;
     }
-    let (own, wgpu) = (GraphicsApi::OwnD3D12, GraphicsApi::D3D12);
-    let r = Renderer::headless_for(&[own, wgpu]).expect("the own backend");
-    assert!(r.is_own_d3d12(), "{}", r.description());
+    assert!(Renderer::headless_for(&[GraphicsApi::Vulkan, GraphicsApi::D3D12]).expect("own").is_own_d3d12());
+    assert!(Renderer::headless_for(&[]).expect("own").is_own_d3d12());
+    assert!(Renderer::headless().expect("own").is_own_d3d12());
     assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
-    drop(r);
-    let r = Renderer::headless_for(&[wgpu, own]).expect("wgpu");
-    assert!(!r.is_own_d3d12() && r.gpu().is_some(), "{}", r.description());
-    drop(r);
-    assert!(!Renderer::headless().expect("wgpu").is_own_d3d12());
 }
 
-/// `WGPU_BACKEND` measures or debugs wgpu whatever the list says.
+/// `WGPU_BACKEND` no longer takes Windows to wgpu, which the builds of the engine do not carry a backend of.
 #[test]
-fn wgpu_backend_leaves_the_list_to_wgpu() {
-    let test = "d3d12::wgpu_backend_leaves_the_list_to_wgpu";
+fn wgpu_backend_is_ignored_on_windows() {
+    let test = "d3d12::wgpu_backend_is_ignored_on_windows";
     if std::env::var_os(ALONE).is_none() {
         alone_with(test, &[("WGPU_BACKEND", "dx12".as_ref())]);
         return;
     }
-    let r = Renderer::headless_for(&[GraphicsApi::OwnD3D12, GraphicsApi::D3D12]).expect("wgpu");
-    assert!(!r.is_own_d3d12(), "{}", r.description());
-    let r = Renderer::headless_for(&[GraphicsApi::OwnD3D12]).expect("wgpu");
-    assert!(!r.is_own_d3d12(), "{}", r.description());
+    assert!(Renderer::headless_for(&[GraphicsApi::D3D12]).expect("own").is_own_d3d12());
+    assert!(Renderer::headless().expect("own").is_own_d3d12());
+    assert_eq!(gpu::devices_made(), 0, "wgpu made a device");
 }
 
-/// Without a compiler or a build's DXIL the own backend has no shaders: the next API takes the window at once, and a
-/// list of only the own backend says why it cannot.
+/// Without a compiler or a build's DXIL there are no shaders, and the error says where to get them.
 #[test]
-fn the_own_backend_gives_way_without_shaders() {
-    let test = "d3d12::the_own_backend_gives_way_without_shaders";
+fn without_shaders_the_error_says_where_to_get_them() {
+    let test = "d3d12::without_shaders_the_error_says_where_to_get_them";
     if std::env::var_os(ALONE).is_none() {
         alone_with(test, &[("ZENGINE_DXC", "off".as_ref())]);
         return;
     }
-    let window = zengine_platform::Window::create("ZEngine API fallback test", 96, 64, false).expect("a window");
-    let e = Renderer::for_window(&[GraphicsApi::OwnD3D12], &window).err().expect("no shaders");
-    assert!(e.contains("no DXC") && e.contains("(ZEngine)"), "{e}");
-    let r = Renderer::for_window(&[GraphicsApi::OwnD3D12, GraphicsApi::D3D12], &window).expect("wgpu");
-    assert!(!r.is_own_d3d12(), "{}", r.description());
-    drop(r);
-    let r = Renderer::headless_for(&[GraphicsApi::OwnD3D12, GraphicsApi::D3D12]).expect("wgpu");
-    assert!(!r.is_own_d3d12(), "{}", r.description());
+    let window = zengine_platform::Window::create("ZEngine API error test", 96, 64, false).expect("a window");
+    let e = Renderer::for_window(&[GraphicsApi::D3D12], &window).err().expect("no shaders");
+    assert!(e.contains("fetch-dxc") && e.contains("ZENGINE_DXC"), "{e}");
+    let e = Renderer::headless_for(&[GraphicsApi::D3D12]).err().expect("no shaders");
+    assert!(e.contains("fetch-dxc"), "{e}");
+    assert_eq!(gpu::devices_made(), 0, "wgpu took over");
 }
 
-/// Saved settings keep their meaning: `d3d12` is wgpu's, the own backend has a key of its own, and only Windows has it.
+/// Saved settings: `d3d12` is the own backend now, wherever the list was saved, and so is its name of the time when
+/// wgpu had `d3d12`.
 #[test]
 fn the_keys_of_the_graphics_apis_keep_their_meaning() {
     assert_eq!(GraphicsApi::from_key("d3d12"), Some(GraphicsApi::D3D12));
-    assert_eq!(GraphicsApi::from_key("d3d12-own"), Some(GraphicsApi::OwnD3D12));
-    assert_eq!(GraphicsApi::supported(), [GraphicsApi::OwnD3D12, GraphicsApi::D3D12]);
-    assert_eq!(GraphicsApi::OwnD3D12.backend(), None);
-    assert_eq!(GraphicsApi::from_backend(wgpu::Backend::Dx12), Some(GraphicsApi::D3D12));
+    assert_eq!(GraphicsApi::from_key("d3d12-own"), Some(GraphicsApi::D3D12));
+    assert_eq!(GraphicsApi::D3D12.key(), "d3d12");
+    assert_eq!(GraphicsApi::supported(), [GraphicsApi::D3D12]);
+    assert_eq!(GraphicsApi::D3D12.backend(), None);
+    assert_eq!(GraphicsApi::from_backend(wgpu::Backend::Dx12), None);
 }
 
 /// The model of [`Column`].
@@ -3582,7 +3559,7 @@ fn compute_results(r: &mut Renderer) -> Vec<u8> {
 fn scripts_compute_on_the_own_d3d12() {
     let test = "d3d12::scripts_compute_on_the_own_d3d12";
     if std::env::var_os(ALONE).is_none() {
-        let mut renderer = match Renderer::headless() {
+        let mut renderer = match Renderer::headless_wgpu() {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("SKIP: no renderer: {e}");
@@ -3591,11 +3568,7 @@ fn scripts_compute_on_the_own_d3d12() {
         };
         let want = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(want.path(), compute_results(&mut renderer)).unwrap();
-        let own = [
-            (COMPUTE_WANT, want.path().as_os_str()),
-            (OWN_BACKEND_VAR, "d3d12".as_ref()),
-            ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
-        ];
+        let own = [(COMPUTE_WANT, want.path().as_os_str()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
         alone_with(test, &own);
         return;
     }
@@ -3983,11 +3956,7 @@ fn the_baker_traces_on_its_own_d3d12() {
         let want = tempfile::NamedTempFile::new().unwrap();
         let found = serde_json::json!({ "hits": hits, "probes": probes, "bake": bake.to_json() });
         std::fs::write(want.path(), found.to_string()).unwrap();
-        let env = [
-            (BAKE_WANT, want.path().as_os_str()),
-            (OWN_BACKEND_VAR, "d3d12".as_ref()),
-            ("ZENGINE_D3D12_DEBUG", "1".as_ref()),
-        ];
+        let env = [(BAKE_WANT, want.path().as_os_str()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
         alone_with(test, &env);
         return;
     }
@@ -4048,7 +4017,7 @@ fn ray_queries_on_its_own_d3d12() {
     if std::env::var_os(ALONE).is_some() {
         return;
     }
-    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    let own = [("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     for test in [
         "raytracing::rays_hit_the_scene_mesh_renderers",
         "raytracing::skinned_meshes_and_terrains_are_traced",
@@ -4064,7 +4033,7 @@ fn the_renderer_times_its_passes_on_its_own_d3d12() {
     if std::env::var_os(ALONE).is_some() {
         return;
     }
-    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    let own = [("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     alone_with("frame_debugger::passes_are_gpu_timed", &own);
 }
 
@@ -4072,7 +4041,7 @@ fn the_renderer_times_its_passes_on_its_own_d3d12() {
 #[test]
 fn the_renderer_counts_its_gpu_memory_on_its_own_d3d12() {
     let test = "d3d12::the_renderer_counts_its_gpu_memory_on_its_own_d3d12";
-    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    let own = [("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     if std::env::var_os(ALONE).is_none() {
         alone_with(test, &own);
         return;
@@ -5287,7 +5256,7 @@ fn the_frame_debugger_works_on_its_own_d3d12() {
     if std::env::var_os(ALONE).is_some() {
         return;
     }
-    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    let own = [("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     for test in [
         "frame_debugger::captured_frame_lists_every_draw",
         "frame_debugger::stopping_at_an_event",
@@ -5473,7 +5442,7 @@ fn texture_streaming_works_on_its_own_d3d12() {
     if std::env::var_os(ALONE).is_some() {
         return;
     }
-    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    let own = [("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     for test in [
         "streaming::streamed_textures_load_the_levels_their_objects_need",
         "streaming::the_budget_drops_levels_up_to_the_max_reduction",
@@ -5636,7 +5605,7 @@ fn virtual_textures_work_on_its_own_d3d12() {
     if std::env::var_os(ALONE).is_some() {
         return;
     }
-    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    let own = [("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     alone_with("virtual_textures::virtual_textures_load_the_tiles_the_view_needs", &own);
 }
 
@@ -5646,6 +5615,6 @@ fn builds_ship_what_its_own_d3d12_compiles() {
     if std::env::var_os(ALONE).is_some() {
         return;
     }
-    let own = [(OWN_BACKEND_VAR, "d3d12".as_ref()), ("ZENGINE_D3D12_DEBUG", "1".as_ref())];
+    let own = [("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     alone_with("precompile::builds_ship_the_variants_their_materials_use", &own);
 }

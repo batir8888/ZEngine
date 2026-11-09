@@ -2,7 +2,7 @@
 
 ZEngine — редактор и рантайм интерактивных 3D/2D-приложений с API скриптов в духе Unity (ТЗ — `docs/TZ.md`,
 покрытие — `docs/COVERAGE.md`). Движок, редактор, плеер и CLI написаны на Rust (cargo-воркспейс `rust/`, тулчейн
-1.99.1), рендер на wgpu с шейдерами HLSL → DXC (SPIR-V) → naga, физика Rapier, звук cpal + symphonia. Скрипты на
+1.99.1), рендер — свой D3D12 на Windows (HLSL → DXC → DXIL), wgpu на Linux и в вебе (HLSL → DXC → SPIR-V → naga), физика Rapier, звук cpal + symphonia. Скрипты на
 C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`managed/ZEngine`). Прежняя C++-версия есть только в
 ветке `cpp-deprecated`. Движок переименован из Prism в ZEngine, папка репозитория по-прежнему `PrismEngine`;
 оставшиеся строки с `PrismEngine` (например, в `zengine-script/tests/it/solution.rs`) не трогать. Основная
@@ -47,7 +47,7 @@ C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`manag
 |---|---|
 | `rust/crates/zengine-core`, `-math`, `-platform` | базовые типы, GUID, JSON, логи; математика (левосторонняя, Y вверх, `v * M`); окно, ввод, задачи, HTTP, крэш-репорты |
 | `zengine-scene`, `-assets`, `-project` | GameObject/Component/Transform и JSON сцен; база ассетов, импорт, префабы; формат проекта, блокировка редактора, VCS |
-| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер на wgpu; запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
+| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свой D3D12, wgpu); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
 | `zengine-physics`, `-audio`, `-nav`, `-tilemap` | Rapier 3D/2D; звук; навигация; тайлмапы |
 | `zengine-script`, `-engine` | хостинг .NET и система скриптов; рантайм: настройки, сцена, Play, мост C# ↔ движок |
 | `zengine-editor`, `-player`, `-cli`, `-remote` | редактор; плеер; CLI `zengine` для разработчиков и агентов; сервер управления (JSON-RPC) |
@@ -96,7 +96,7 @@ cargo test -p zengine-render --test it shaders::
   `zengine-remote/src/ops/asset.rs` не отформатированы, а чужие незакоммиченные файлы он тоже переформатирует.
   Форматировать `rustfmt --edition 2024` только свои файлы, которые были чистыми в HEAD.
 - **Бенчмарки.** `scripts\bench.cmd <метка>` (headless), сравнение — `python tools\bench\compare.py`. Один прогон
-  плавает на 30 %: сравнивать чередующимися прогонами A/B и медианами. Другой профиль — `ZENGINE_BENCH_PROFILE=dist`. Замеры идут на своём D3D12 (с 2026-11-09, старые метки были на wgpu и с ними не сравниваются); на wgpu — `WGPU_BACKEND=dx12`.
+  плавает на 30 %: сравнивать чередующимися прогонами A/B и медианами. Другой профиль — `ZENGINE_BENCH_PROFILE=dist`. Замеры идут на своём D3D12 (с 2026-11-09, старые метки были на wgpu и с ними не сравниваются); `WGPU_BACKEND` на Windows не действует.
 - **Место на диске.** Cargo target не чистит; изредка нужен `cargo clean` (предупредив сессии), после упаковки —
   `cargo clean --profile dist` и `--profile dist-thin`. Сборка подмножества (`-p ...`) пересобирает зависимости с другими фичами и
   добавляет артефакты.

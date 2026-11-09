@@ -6,7 +6,7 @@ rem current commit). Compare two runs with: python tools\bench\compare.py build\
 rem "quick" measures fewer frames (for smoke-checking the suite itself).
 rem ZENGINE_BENCH_PROFILE=dist measures another cargo profile (default release), e.g. to weigh dist LTO settings.
 rem Player and editor run headless (no window shown, no swap chain: offscreen rendering, Present paces the GPU).
-rem They follow the list of graphics APIs (the engine's own Direct3D 12 first); WGPU_BACKEND=dx12 measures wgpu.
+rem On Windows they render on the engine's own Direct3D 12.
 setlocal EnableDelayedExpansion
 set "ROOT=%~dp0.."
 set "RUST=%ROOT%\rust"
