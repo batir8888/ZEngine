@@ -7,6 +7,7 @@ use super::*;
 use crate::cb::{FrameCb, PostCb};
 use crate::d3d12::Bind;
 use crate::renderer::frame;
+use crate::rhi;
 use crate::target::ExposureHistory;
 
 /// A texture of post-processing: HDR, drawn into and sampled.
@@ -106,7 +107,7 @@ impl Fullscreen<'_> {
         list: &mut d3d12::CommandList,
         program: &DxilProgram,
         target: &d3d12::View,
-        format: wgpu::TextureFormat,
+        format: rhi::Format,
         cb: &PostCb,
         srcs: &[Option<&d3d12::View>],
     ) -> Result<(), String> {
@@ -121,13 +122,13 @@ impl Fullscreen<'_> {
         list: &mut d3d12::CommandList,
         program: &DxilProgram,
         targets: &[&d3d12::View],
-        format: wgpu::TextureFormat,
+        format: rhi::Format,
         cb: &PostCb,
         srcs: &[Option<&d3d12::View>],
         frame: Option<&FrameCb>,
     ) -> Result<(), String> {
         let mut key = PipelineKey::with_id(program.id, VertexKind::None, Some(format), None);
-        key.cull = None;
+        key.cull = rhi::Cull::None;
         if targets.len() > 1 {
             key.gbuffer = Some(format);
             key.depth_mode = DepthMode::TestWrite; // what lets the second target be written

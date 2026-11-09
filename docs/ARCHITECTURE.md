@@ -8,7 +8,7 @@
 └──────────────────────────────────────┬─────────────────────────────────────────┘   └─────────┬──────────┘
                                        │ крейты cargo-воркспейса rust/                          │
 ┌──────────────────────────────── zengine-engine (Rust) ────────────────────────────────────────────────────┐
-│ Engine ── zengine-scene (Scene, компоненты, SceneSerializer) ── zengine-assets ── zengine-render (wgpu, -gi)    │
+│ Engine ── zengine-scene (Scene, компоненты, SceneSerializer) ── zengine-assets ── zengine-render (D3D12, wgpu, -gi)    │
 │        ├─ zengine-physics (Rapier) ├─ zengine-audio (cpal)  ├─ zengine-script ── ManagedRuntime (hostfxr)       │
 │        ├─ zengine-anim            ├─ zengine-ui (UITK, шрифты) ├─ zengine-nav, zengine-tilemap ├─ Profiler        │
 └─────────────────────────────────────────────────┬────────────────────────────────────────────────────────┘

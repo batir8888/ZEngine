@@ -3,6 +3,7 @@
 //! lights around it and their number has no fixed limit. Web builds (WebGL 2) have no storage buffers: they get the
 //! view's most significant lights in the frame constants.
 
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zengine_math::{Frustum, Mat4, Vec3};
@@ -191,14 +192,18 @@ impl LightGrid {
 }
 
 /// A storage buffer that grows, rewritten view after view: every view is submitted before the next one writes it.
+#[cfg(not(windows))]
 pub(super) struct GrowingBuffer {
     pub buffer: wgpu::Buffer,
     pub id: u64,
 }
 
+#[cfg(not(windows))]
 static NEXT_BUFFER: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(not(windows))]
 impl GrowingBuffer {
+    #[cfg(not(windows))]
     pub fn write(
         slot: &mut Option<GrowingBuffer>,
         device: &wgpu::Device,

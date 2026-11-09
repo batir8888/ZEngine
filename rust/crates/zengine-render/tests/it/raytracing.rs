@@ -10,7 +10,7 @@ use serde_json::json;
 use zengine_assets::{AssetDatabase, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
 use zengine_core::files;
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
-use zengine_render::{Gpu, Renderer, ViewParams};
+use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain, register_builtin_components};
 
@@ -27,7 +27,8 @@ fn renderer() -> Option<Renderer> {
 
 /// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none.
 fn rt_renderer() -> Option<Renderer> {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
         let r = Renderer::headless().unwrap();
         assert!(r.is_own_d3d12(), "the own backend");
         if !r.ray_tracing() {
@@ -35,23 +36,26 @@ fn rt_renderer() -> Option<Renderer> {
             return None;
         }
         println!("ray queries on the own D3D12 backend");
-        return Some(r);
+        Some(r)
     }
-    let gpu = match Gpu::headless_ray_tracing() {
-        Ok(g) => g,
-        Err(e) if std::env::var_os("CI").is_some() => {
-            eprintln!("skipped: {e}");
+    #[cfg(not(windows))]
+    {
+        let gpu = match zengine_render::Gpu::headless_ray_tracing() {
+            Ok(g) => g,
+            Err(e) if std::env::var_os("CI").is_some() => {
+                eprintln!("skipped: {e}");
+                return None;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let info = gpu.adapter.get_info();
+        if !gpu.ray_tracing() {
+            eprintln!("skipped: no ray queries on {} ({:?})", info.name, info.backend);
             return None;
         }
-        Err(e) => panic!("{e}"),
-    };
-    let info = gpu.adapter.get_info();
-    if !gpu.ray_tracing() {
-        eprintln!("skipped: no ray queries on {} ({:?})", info.name, info.backend);
-        return None;
+        println!("ray queries on {} ({:?})", info.name, info.backend);
+        Some(Renderer::new(gpu).unwrap())
     }
-    println!("ray queries on {} ({:?})", info.name, info.backend);
-    Some(Renderer::new(gpu).unwrap())
 }
 
 fn compute(db: &mut AssetDatabase, root: &Path, name: &str, text: &str) -> String {

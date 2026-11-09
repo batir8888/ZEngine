@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+#[cfg(not(windows))]
 use wgpu::util::DeviceExt;
 use zengine_assets::AssetDatabase;
 use zengine_core::log_warn;
@@ -11,13 +12,18 @@ use zengine_math::Vec3;
 use zengine_scene::Scene;
 use zengine_scene::components::ProbeVolume;
 
-use super::{ViewParams, WgpuState};
+use super::ViewParams;
+#[cfg(not(windows))]
+use super::WgpuState;
 use crate::cb::{FrameCb, VIEW_GRIDS};
+#[cfg(not(windows))]
 use crate::gpu::Gpu;
-use crate::resources::{View, f16_bits};
+#[cfg(not(windows))]
+use crate::resources::View;
+use crate::resources::f16_bits;
 
 /// The uploaded probe grids of a lighting data.
-pub(super) struct GiVolume<T = Arc<ProbeTextures>> {
+pub(super) struct GiVolume<T> {
     data: Arc<LightingData>,
     /// Column of the first probe of each grid; None when it did not fit in the textures.
     columns: Vec<Option<u32>>,
@@ -72,14 +78,17 @@ pub(super) trait ProbeGpu {
 }
 
 /// Probe textures on wgpu.
+#[cfg(not(windows))]
 pub(super) struct ProbeTextures {
     textures: [wgpu::Texture; 3],
     pub(super) views: [View; 3],
 }
 
 /// wgpu's [`ProbeGpu`].
+#[cfg(not(windows))]
 pub(super) struct WgpuProbes<'a>(pub(super) &'a Gpu);
 
+#[cfg(not(windows))]
 impl ProbeGpu for WgpuProbes<'_> {
     type Textures = Arc<ProbeTextures>;
 
@@ -199,6 +208,7 @@ fn upload_grids<P: ProbeGpu>(gpu: &mut P, data: Arc<LightingData>) -> Option<GiV
     Some(GiVolume { data, columns, size: [w, h, d], textures })
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// [`update_gi`] on wgpu: the views of the textures.
     pub(super) fn update_baked_gi(

@@ -3,28 +3,48 @@
 //! views only draw) and the drawing. The spawn state and the constants are shared with the D3D12 backend.
 
 use std::collections::BTreeMap;
+#[cfg(not(windows))]
 use std::sync::Arc;
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
+#[cfg(not(windows))]
 use smallvec::SmallVec;
 use zengine_assets::AssetDatabase;
-use zengine_core::{FastSet, ObjectId, files, log_error, log_warn};
+#[cfg(not(windows))]
+use zengine_core::{FastSet, ObjectId, log_error};
+use zengine_core::{files, log_warn};
 use zengine_math::Mat4;
+#[cfg(not(windows))]
 use zengine_scene::Scene;
 use zengine_scene::components::VisualEffect;
 
-use super::{Binds, Prepared, ViewParams, WgpuState};
+use super::ViewParams;
+#[cfg(not(windows))]
+use super::{Binds, Prepared, WgpuState};
+#[cfg(not(windows))]
 use crate::capture::effect_event;
+#[cfg(not(windows))]
 use crate::dxc::{CB_BASE, SRV_BASE, Stage, UAV_BASE};
-use crate::program::{Blend, DepthMode, LayoutOverrides, PipelineKey, Program, VertexKind, build_stage};
+use crate::program::{Blend, DepthMode};
+#[cfg(not(windows))]
+use crate::program::{LayoutOverrides, PipelineKey, Program, VertexKind, build_stage};
+#[cfg(not(windows))]
+use crate::rhi;
+#[cfg(not(windows))]
 use crate::target::DEPTH_FORMAT;
+#[cfg(not(windows))]
 use crate::uniforms::UniformRef;
-use crate::vfx::{MAX_VFX_CAPACITY, MAX_VFX_PROPERTIES, VFX_DEFINES, VFX_PARTICLE_BYTES, VfxAsset, effect_source};
+#[cfg(not(windows))]
+use crate::vfx::{MAX_VFX_CAPACITY, VFX_DEFINES, VFX_PARTICLE_BYTES};
+use crate::vfx::{MAX_VFX_PROPERTIES, VfxAsset, effect_source};
 
+#[cfg(not(windows))]
 type Kernel = (Arc<Program>, wgpu::ComputePipeline);
 
 /// The compiled stages of an effect graph.
+#[cfg(not(windows))]
 pub(crate) struct EffectPrograms {
     pub asset: Arc<VfxAsset>,
     spawn: Kernel,
@@ -37,6 +57,7 @@ pub(crate) struct EffectPrograms {
 }
 
 /// One VisualEffect component's particles and spawn state.
+#[cfg(not(windows))]
 pub(crate) struct EffectState {
     programs: Arc<EffectPrograms>,
     buffer: wgpu::Buffer,
@@ -91,6 +112,7 @@ pub(super) struct VfxCb {
     cam_pos: [f32; 4],
 }
 
+#[cfg(not(windows))]
 static NEXT_BUFFER: AtomicU64 = AtomicU64::new(1);
 
 impl EffectSim {
@@ -258,9 +280,11 @@ pub(super) fn effect_asset(db: &AssetDatabase, path: &str) -> Result<(VfxAsset, 
     Ok((asset, source))
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// The programs of the effect graph `r`, built when its file changes; None when it cannot be used (the error is
     /// logged and kept as the asset's shader error).
+    #[cfg(not(windows))]
     fn effect_programs(&mut self, db: &mut AssetDatabase, r: &str) -> Option<Arc<EffectPrograms>> {
         let stamp = db.cached_file_stamp(r);
         if stamp == 0 {
@@ -290,6 +314,7 @@ impl WgpuState {
 
     /// Advances every enabled VisualEffect of `scene` to `time` (seconds): events, spawning and the update kernel.
     /// Called once per frame before the views are drawn (each view only draws the particles).
+    #[cfg(not(windows))]
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
         let ids: Vec<ObjectId> = scene.view::<VisualEffect>().to_vec();
         let depth = self.vfx_depth.clone();
@@ -371,6 +396,7 @@ impl WgpuState {
 
     /// Draws the visual effects of a view (after the particle systems).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(windows))]
     pub(super) fn draw_effects(
         &mut self,
         db: &mut AssetDatabase,
@@ -414,7 +440,7 @@ impl WgpuState {
             let program = if mesh.is_some() { programs.draw_mesh.clone() } else { programs.draw.clone() };
             let vertex = if mesh.is_some() { VertexKind::Mesh } else { VertexKind::None };
             let mut key = PipelineKey::new(&program, vertex, Some(format), Some(DEPTH_FORMAT));
-            key.cull = if mesh.is_some() { Some(wgpu::Face::Back) } else { None };
+            key.cull = if mesh.is_some() { rhi::Cull::Back } else { rhi::Cull::None };
             (key.blend, key.depth_mode) = effect_states(&asset);
             let pipeline = self.pipeline(&program, &key);
             let mut binds = Binds::default().cb(0, frame_ref).cb(6, cb).tex(6, &view).sam(6, &self.samplers.ui.clone());
@@ -458,6 +484,7 @@ impl WgpuState {
 
     /// Queues the bitonic sort of effect `cid`'s particles by distance to the view's camera (`c.cam_pos`) for the
     /// view's main pass; returns the sort buffer, its id and entries.
+    #[cfg(not(windows))]
     fn sort_effect(
         &mut self,
         cid: ObjectId,
@@ -499,6 +526,7 @@ impl WgpuState {
 
     /// The particles of a VisualEffect component (a GPU readback, for tests and tools): per slot position, age,
     /// velocity, lifetime, colour, size, rotation, seed and alive (1 / 0).
+    #[cfg(not(windows))]
     pub fn effect_particles(&mut self, component: ObjectId) -> Option<Vec<[f32; 16]>> {
         let st = self.effects.get(&component)?;
         let size = st.sim.capacity as u64 * VFX_PARTICLE_BYTES;
@@ -532,6 +560,7 @@ impl WgpuState {
 }
 
 /// Generates, expands and compiles an effect graph's four stages.
+#[cfg(not(windows))]
 fn build_effect(device: &wgpu::Device, db: &AssetDatabase, path: &str) -> Result<EffectPrograms, String> {
     let (asset, source) = effect_asset(db, path)?;
     let defines: Vec<String> = VFX_DEFINES.map(str::to_owned).to_vec();

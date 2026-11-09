@@ -154,6 +154,15 @@ impl TextureDesc {
     }
 }
 
+/// What sampling a texture binding returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SampleType {
+    Float,
+    Depth,
+    Sint,
+    Uint,
+}
+
 /// How shaders see a view, as the HLSL type declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ViewDimension {

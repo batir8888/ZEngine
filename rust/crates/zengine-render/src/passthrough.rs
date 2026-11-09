@@ -7,9 +7,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::dxc::{self, CB_BASE, SRV_BASE, UAV_BASE};
+use crate::dxc;
+#[cfg(not(windows))]
+use crate::dxc::{CB_BASE, SRV_BASE, UAV_BASE};
+#[cfg(not(windows))]
 use crate::gpu::Gpu;
-use crate::program::{BindKind, Binding, StageCode};
+use crate::program::BindKind;
+#[cfg(not(windows))]
+use crate::program::{Binding, StageCode};
 
 /// A kernel source that traces rays from HLSL.
 pub fn uses_ray_queries(source: &str) -> bool {
@@ -275,6 +280,7 @@ pub fn dxil_registers(listing: &str) -> Result<BTreeMap<String, (char, u32)>, St
 /// The bindings for DX12: each resource at the binding its DXIL register gives (CB_BASE / SRV_BASE / UAV_BASE +
 /// register), and unused entries in the gaps, so that wgpu's root signature (registers per kind in entry order)
 /// matches the DXIL.
+#[cfg(not(windows))]
 fn dx12_bindings(
     spirv: &Reflection,
     registers: &BTreeMap<String, (char, u32)>,
@@ -390,6 +396,7 @@ pub fn precompile(
 
 /// The stage of a ray tracing kernel for the device's API (SPIR-V on Vulkan, DXIL on DX12) and its reflection
 /// (bindings as the stage expects them).
+#[cfg(not(windows))]
 pub fn build(
     gpu: &Gpu,
     source: &str,

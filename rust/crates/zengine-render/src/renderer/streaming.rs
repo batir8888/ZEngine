@@ -12,8 +12,12 @@ use zengine_assets::{Material, Texture};
 use zengine_core::FastMap;
 use zengine_math::Aabb;
 
-use super::{ViewParams, WgpuState};
-use crate::resources::{self, GpuTexture};
+use super::ViewParams;
+#[cfg(not(windows))]
+use super::WgpuState;
+use crate::resources;
+#[cfg(not(windows))]
+use crate::resources::GpuTexture;
 
 /// Texture streaming of a view (Project Settings, Quality); None in [`super::ViewParams`] uploads whole textures.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,6 +299,7 @@ impl Streaming {
     }
 }
 
+#[cfg(not(windows))]
 impl Store for WgpuState {
     fn holds(&self, key: usize) -> bool {
         self.textures.contains_key(key)
@@ -316,9 +321,11 @@ impl Store for WgpuState {
     }
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// The GPU copy of streamed texture `tex` (None: not streamable, upload it whole), recording the level the
     /// current object needs.
+    #[cfg(not(windows))]
     pub(super) fn streamed_texture(&mut self, tex: &Arc<Texture>) -> Option<Arc<GpuTexture>> {
         let (top, generated) = self.streaming.request(tex)?;
         if let Some(g) = self.textures.get(tex) {
@@ -329,6 +336,7 @@ impl WgpuState {
         Some(g)
     }
 
+    #[cfg(not(windows))]
     fn upload_streamed(&self, tex: &Texture, generated: &[Vec<u8>], top: u32) -> Option<GpuTexture> {
         let levels = resources::texture_levels(tex, generated);
         let view_formats = !self.pipelines.downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);

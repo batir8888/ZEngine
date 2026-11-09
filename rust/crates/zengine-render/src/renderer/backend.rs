@@ -16,6 +16,7 @@ pub struct Renderer {
 }
 
 enum Backend {
+    #[cfg(not(windows))]
     Wgpu(Box<WgpuState>),
     #[cfg(windows)]
     D3d12(Box<D3d12State>),
@@ -35,6 +36,7 @@ fn own_d3d12_has_shaders() -> bool {
 }
 
 impl Renderer {
+    #[cfg(not(windows))]
     pub fn new(gpu: Arc<Gpu>) -> Result<Renderer, String> {
         Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::new(gpu)?)) })
     }
@@ -52,8 +54,8 @@ impl Renderer {
         }
     }
 
-    /// A renderer without a window on wgpu: what Windows no longer renders on, the reference of the tests of the own
-    /// backend.
+    /// A renderer without a window on wgpu.
+    #[cfg(not(windows))]
     pub fn headless_wgpu() -> Result<Renderer, String> {
         Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::headless()?)) })
     }
@@ -81,6 +83,7 @@ impl Renderer {
     /// Whether this renderer runs on the engine's own D3D12 backend.
     pub fn is_own_d3d12(&self) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(_) => false,
             #[cfg(windows)]
             Backend::D3d12(_) => true,
@@ -90,6 +93,7 @@ impl Renderer {
     /// The graphics API and adapter, for the user.
     pub fn description(&self) -> String {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.gpu().description(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.description(),
@@ -99,6 +103,7 @@ impl Renderer {
     /// Whether scripts can trace rays (ray queries).
     pub fn ray_tracing(&self) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.gpu().ray_tracing(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.ray_tracing(),
@@ -108,6 +113,7 @@ impl Renderer {
     /// The D3D12 debug layer's messages so far (empty on wgpu and without the layer).
     pub fn debug_messages(&self) -> Vec<String> {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(_) => Vec::new(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.debug_messages(),
@@ -115,8 +121,10 @@ impl Renderer {
     }
 
     /// wgpu's device (None on the engine's own backend).
+    #[cfg(not(windows))]
     pub fn gpu(&self) -> Option<&Arc<Gpu>> {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => Some(w.gpu()),
             #[cfg(windows)]
             Backend::D3d12(_) => None,
@@ -125,6 +133,7 @@ impl Renderer {
 
     pub fn has_gpu_mesh(&self, mesh: &Arc<Mesh>) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.has_gpu_mesh(mesh),
             #[cfg(windows)]
             Backend::D3d12(d) => d.has_gpu_mesh(mesh),
@@ -133,6 +142,7 @@ impl Renderer {
 
     pub fn has_gpu_texture(&self, texture: &Arc<Texture>) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.has_gpu_texture(texture),
             #[cfg(windows)]
             Backend::D3d12(d) => d.has_gpu_texture(texture),
@@ -141,6 +151,7 @@ impl Renderer {
 
     pub fn stats(&self) -> &RendererStats {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.stats(),
@@ -149,6 +160,7 @@ impl Renderer {
 
     pub fn restore_stats(&mut self, s: RendererStats) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.restore_stats(s),
             #[cfg(windows)]
             Backend::D3d12(d) => d.restore_stats(s),
@@ -157,6 +169,7 @@ impl Renderer {
 
     pub fn create_render_target(&self, width: u32, height: u32) -> RenderTarget {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.create_render_target(width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.create_render_target(width, height),
@@ -165,6 +178,7 @@ impl Renderer {
 
     pub fn readback_rgba(&self, rt: &RenderTarget) -> Option<Vec<u8>> {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.readback_rgba(rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.readback_rgba(rt),
@@ -173,6 +187,7 @@ impl Renderer {
 
     pub fn resize_render_target(&self, rt: &mut RenderTarget, width: u32, height: u32) {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.resize_render_target(rt, width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.resize_render_target(rt, width, height),
@@ -234,8 +249,10 @@ impl Renderer {
         Ok(Renderer { backend: Backend::D3d12(Box::new(state)) })
     }
 
+    #[cfg(not(windows))]
     pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.set_surface(surface, width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_surface(surface, width, height),
@@ -244,6 +261,7 @@ impl Renderer {
 
     pub fn backbuffer(&mut self) -> &mut RenderTarget {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.backbuffer(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.backbuffer(),
@@ -252,6 +270,7 @@ impl Renderer {
 
     pub fn resize_backbuffer(&mut self, width: u32, height: u32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.resize_backbuffer(width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.resize_backbuffer(width, height),
@@ -260,6 +279,7 @@ impl Renderer {
 
     pub fn begin_backbuffer(&mut self, rgba: [f32; 4]) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.begin_backbuffer(rgba),
             #[cfg(windows)]
             Backend::D3d12(d) => d.begin_backbuffer(rgba),
@@ -268,14 +288,16 @@ impl Renderer {
 
     pub fn present(&mut self, vsync: bool) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.present(vsync),
             #[cfg(windows)]
             Backend::D3d12(d) => d.present(vsync),
         }
     }
 
-    pub fn show_backbuffer(&mut self, target: &View, format: wgpu::TextureFormat, cw: u32, ch: u32) {
+    pub fn show_backbuffer(&mut self, target: &View, format: crate::target::BackendFormat, cw: u32, ch: u32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.show_backbuffer(target, format, cw, ch),
             #[cfg(windows)]
             Backend::D3d12(d) => d.show_backbuffer(target, format, cw, ch),
@@ -290,6 +312,7 @@ impl Renderer {
         tex: &Arc<Texture>,
     ) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.render_to_texture(db, scene, vp, tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_to_texture(db, scene, vp, tex),
@@ -298,6 +321,7 @@ impl Renderer {
 
     pub fn render_texture_target(&mut self, tex: &Arc<Texture>) -> Option<&mut RenderTarget> {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.render_texture_target(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_texture_target(tex),
@@ -306,6 +330,7 @@ impl Renderer {
 
     pub fn texture_view(&mut self, tex: &Arc<Texture>) -> Option<View> {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.texture_view(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.texture_view(tex),
@@ -314,6 +339,7 @@ impl Renderer {
 
     pub fn set_frame_capture(&mut self, on: bool, limit: i32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.set_frame_capture(on, limit),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_frame_capture(on, limit),
@@ -322,6 +348,7 @@ impl Renderer {
 
     pub fn frame_events(&self) -> &[FrameEvent] {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.frame_events(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.frame_events(),
@@ -330,6 +357,7 @@ impl Renderer {
 
     pub fn gpu_timing_available(&self) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.gpu_timing_available(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_timing_available(),
@@ -338,6 +366,7 @@ impl Renderer {
 
     pub fn gpu_pass_parts_timed(&self) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.gpu_pass_parts_timed(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_pass_parts_timed(),
@@ -346,6 +375,7 @@ impl Renderer {
 
     pub fn collect_gpu_timings(&mut self, wait: bool) -> Vec<(&'static str, f64)> {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.collect_gpu_timings(wait),
             #[cfg(windows)]
             Backend::D3d12(d) => d.collect_gpu_timings(wait),
@@ -354,6 +384,7 @@ impl Renderer {
 
     pub fn draw_line(&mut self, a: Vec3, b: Vec3, c: Color, depth_test: bool) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.draw_line(a, b, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_line(a, b, c, depth_test),
@@ -362,6 +393,7 @@ impl Renderer {
 
     pub fn draw_box(&mut self, b: &Aabb, c: Color, depth_test: bool) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.draw_box(b, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_box(b, c, depth_test),
@@ -370,6 +402,7 @@ impl Renderer {
 
     pub fn draw_oriented_box(&mut self, world: &Mat4, center: Vec3, ext: Vec3, c: Color, depth_test: bool) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.draw_oriented_box(world, center, ext, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_oriented_box(world, center, ext, c, depth_test),
@@ -379,6 +412,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_circle(&mut self, center: Vec3, u: Vec3, v: Vec3, r: f32, c: Color, depth_test: bool, segments: u32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.draw_circle(center, u, v, r, c, depth_test, segments),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_circle(center, u, v, r, c, depth_test, segments),
@@ -387,6 +421,7 @@ impl Renderer {
 
     pub fn draw_arrow_head(&mut self, tip: Vec3, dir: Vec3, length: f32, radius: f32, c: Color, depth_test: bool) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.draw_arrow_head(tip, dir, length, radius, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_arrow_head(tip, dir, length, radius, c, depth_test),
@@ -395,6 +430,7 @@ impl Renderer {
 
     pub fn stash_lines(&mut self) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.stash_lines(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.stash_lines(),
@@ -403,6 +439,7 @@ impl Renderer {
 
     pub fn restore_lines(&mut self) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.restore_lines(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.restore_lines(),
@@ -417,6 +454,7 @@ impl Renderer {
         rt: &mut RenderTarget,
     ) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.render_scene(db, scene, vp, rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_scene(db, scene, vp, rt),
@@ -425,6 +463,7 @@ impl Renderer {
 
     pub fn shaders(&mut self) -> &mut ShaderLibrary {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.shaders(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.shaders(),
@@ -433,6 +472,7 @@ impl Renderer {
 
     pub fn shader_error(&self, project_path: &str) -> &str {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.shader_error(project_path),
             #[cfg(windows)]
             Backend::D3d12(d) => d.shader_error(project_path),
@@ -441,6 +481,7 @@ impl Renderer {
 
     pub fn take_low_res(&mut self, width: u32, height: u32, scale: f32) -> RenderTarget {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.take_low_res(width, height, scale),
             #[cfg(windows)]
             Backend::D3d12(d) => d.take_low_res(width, height, scale),
@@ -449,6 +490,7 @@ impl Renderer {
 
     pub fn put_low_res(&mut self, rt: RenderTarget) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.put_low_res(rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.put_low_res(rt),
@@ -457,6 +499,7 @@ impl Renderer {
 
     pub fn upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.upscale(src, dst, fsr, sharpness),
             #[cfg(windows)]
             Backend::D3d12(d) => d.upscale(src, dst, fsr, sharpness),
@@ -465,6 +508,7 @@ impl Renderer {
 
     pub fn draw_ui(&mut self, data: &UiDrawData, rt: &RenderTarget) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.draw_ui(data, rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_ui(data, rt),
@@ -473,6 +517,7 @@ impl Renderer {
 
     pub fn draw_ui_gamma(&mut self, data: &UiDrawData) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.draw_ui_gamma(data),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_ui_gamma(data),
@@ -481,6 +526,7 @@ impl Renderer {
 
     pub fn gpu_memory_mb(&self) -> f64 {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.gpu_memory_mb(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_memory_mb(),
@@ -489,18 +535,21 @@ impl Renderer {
 
     pub fn reload_shaders(&mut self) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.reload_shaders(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.reload_shaders(),
         }
     }
 
+    #[cfg(not(windows))]
     pub fn report(e: &str) {
         WgpuState::report(e)
     }
 
     pub fn compute_find_kernel(&mut self, db: &mut AssetDatabase, shader_ref: &str, name: &str) -> i32 {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_find_kernel(db, shader_ref, name),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_find_kernel(db, shader_ref, name),
@@ -514,6 +563,7 @@ impl Renderer {
         kernel: i32,
     ) -> Option<[u32; 3]> {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_thread_group_size(db, shader_ref, kernel),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_thread_group_size(db, shader_ref, kernel),
@@ -522,6 +572,7 @@ impl Renderer {
 
     pub fn compute_set_value(&mut self, db: &mut AssetDatabase, shader_ref: &str, name: &str, data: &[u8]) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_set_value(db, shader_ref, name, data),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_value(db, shader_ref, name, data),
@@ -537,6 +588,7 @@ impl Renderer {
         buffer: i32,
     ) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_set_buffer(db, shader_ref, kernel, name, buffer),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_buffer(db, shader_ref, kernel, name, buffer),
@@ -553,6 +605,7 @@ impl Renderer {
         z: u32,
     ) -> bool {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_dispatch(db, shader_ref, kernel, x, y, z),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_dispatch(db, shader_ref, kernel, x, y, z),
@@ -561,6 +614,7 @@ impl Renderer {
 
     pub fn compute_create_buffer(&mut self, count: i32, stride: i32) -> i32 {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_create_buffer(count, stride),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_create_buffer(count, stride),
@@ -569,6 +623,7 @@ impl Renderer {
 
     pub fn compute_set_data(&mut self, buffer: i32, data: &[u8], offset: usize) -> bool {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_set_data(buffer, data, offset),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_data(buffer, data, offset),
@@ -577,6 +632,7 @@ impl Renderer {
 
     pub fn compute_get_data(&mut self, buffer: i32, out: &mut [u8], offset: usize) -> bool {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_get_data(buffer, out, offset),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_get_data(buffer, out, offset),
@@ -585,6 +641,7 @@ impl Renderer {
 
     pub fn compute_release_buffer(&mut self, buffer: i32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.compute_release_buffer(buffer),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_release_buffer(buffer),
@@ -593,6 +650,7 @@ impl Renderer {
 
     pub fn rtas_create(&mut self, automatic: bool, layer_mask: u32) -> i32 {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.rtas_create(automatic, layer_mask),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_create(automatic, layer_mask),
@@ -601,6 +659,7 @@ impl Renderer {
 
     pub fn rtas_release(&mut self, rtas: i32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.rtas_release(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_release(rtas),
@@ -617,6 +676,7 @@ impl Renderer {
         id: u32,
     ) -> i32 {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.rtas_add_renderer(db, scene, rtas, go, mask, id),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_add_renderer(db, scene, rtas, go, mask, id),
@@ -625,6 +685,7 @@ impl Renderer {
 
     pub fn rtas_remove(&mut self, rtas: i32, handle: i32, go: ObjectId) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.rtas_remove(rtas, handle, go),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_remove(rtas, handle, go),
@@ -641,6 +702,7 @@ impl Renderer {
         id: Option<u32>,
     ) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.rtas_update(db, scene, rtas, go, mask, id),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_update(db, scene, rtas, go, mask, id),
@@ -649,6 +711,7 @@ impl Renderer {
 
     pub fn rtas_clear(&mut self, rtas: i32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.rtas_clear(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_clear(rtas),
@@ -657,6 +720,7 @@ impl Renderer {
 
     pub fn rtas_instance_count(&self, rtas: i32) -> usize {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.rtas_instance_count(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_instance_count(rtas),
@@ -665,6 +729,7 @@ impl Renderer {
 
     pub fn rtas_build(&mut self, db: &mut AssetDatabase, scene: &mut Scene, rtas: i32) -> bool {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.rtas_build(db, scene, rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_build(db, scene, rtas),
@@ -673,6 +738,7 @@ impl Renderer {
 
     pub fn lighting_stats(&self) -> ProbeStats {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.lighting_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_stats(),
@@ -681,6 +747,7 @@ impl Renderer {
 
     pub fn lighting_settled(&self) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.lighting_settled(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_settled(),
@@ -689,6 +756,7 @@ impl Renderer {
 
     pub fn lighting_refined(&self) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.lighting_refined(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_refined(),
@@ -697,6 +765,7 @@ impl Renderer {
 
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.update_effects(db, scene, time),
             #[cfg(windows)]
             Backend::D3d12(d) => d.update_effects(db, scene, time),
@@ -705,6 +774,7 @@ impl Renderer {
 
     pub fn effect_particles(&mut self, component: ObjectId) -> Option<Vec<[f32; 16]>> {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.effect_particles(component),
             #[cfg(windows)]
             Backend::D3d12(d) => d.effect_particles(component),
@@ -713,6 +783,7 @@ impl Renderer {
 
     pub fn effect_alive_count(&mut self, component: ObjectId) -> Option<u32> {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.effect_alive_count(component),
             #[cfg(windows)]
             Backend::D3d12(d) => d.effect_alive_count(component),
@@ -721,6 +792,7 @@ impl Renderer {
 
     pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.set_occlusion_min_triangles(triangles),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_occlusion_min_triangles(triangles),
@@ -729,6 +801,7 @@ impl Renderer {
 
     pub fn occlusion_counts(&self, rt: &RenderTarget, camera: u64) -> Option<OcclusionCounts> {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.occlusion_counts(rt, camera),
             #[cfg(windows)]
             Backend::D3d12(d) => d.occlusion_counts(rt, camera),
@@ -737,6 +810,7 @@ impl Renderer {
 
     pub fn bake_reflection_probes(&mut self) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.bake_reflection_probes(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.bake_reflection_probes(),
@@ -745,6 +819,7 @@ impl Renderer {
 
     pub fn set_texture_streaming(&mut self, settings: Option<TextureStreaming>) {
         match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.set_texture_streaming(settings),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_texture_streaming(settings),
@@ -753,6 +828,7 @@ impl Renderer {
 
     pub fn streaming_stats(&self) -> StreamingStats {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.streaming_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.streaming_stats(),
@@ -761,6 +837,7 @@ impl Renderer {
 
     pub fn loaded_mip_level(&self, tex: &Arc<Texture>) -> Option<u32> {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.loaded_mip_level(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.loaded_mip_level(tex),
@@ -769,6 +846,7 @@ impl Renderer {
 
     pub fn supports_virtual_textures(&self) -> bool {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.supports_virtual_textures(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.supports_virtual_textures(),
@@ -777,6 +855,7 @@ impl Renderer {
 
     pub fn virtual_texture_stats(&self) -> VirtualTextureStats {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.virtual_texture_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.virtual_texture_stats(),
@@ -785,6 +864,7 @@ impl Renderer {
 
     pub fn virtual_texture_residency(&self, tex: &Arc<Texture>) -> Option<(u32, usize)> {
         match &self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(w) => w.virtual_texture_residency(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.virtual_texture_residency(tex),

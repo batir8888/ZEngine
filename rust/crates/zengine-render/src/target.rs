@@ -5,10 +5,27 @@
 use zengine_math::Mat4;
 
 use crate::resources::{BackendTexture, View};
+#[cfg(windows)]
+use crate::rhi;
 
+/// A texture format in the terms of the platform's backend.
+#[cfg(windows)]
+pub type BackendFormat = rhi::Format;
+#[cfg(not(windows))]
+pub type BackendFormat = wgpu::TextureFormat;
+
+#[cfg(windows)]
+pub const COLOR_FORMAT: rhi::Format = rhi::Format::Rgba8Unorm;
+#[cfg(not(windows))]
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+#[cfg(windows)]
+pub const COLOR_SRGB: rhi::Format = rhi::Format::Rgba8UnormSrgb;
+#[cfg(not(windows))]
 pub const COLOR_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Depth and stencil (Stencil blocks of shader passes) of the views.
+#[cfg(windows)]
+pub const DEPTH_FORMAT: rhi::Format = rhi::Format::Depth24Stencil8;
+#[cfg(not(windows))]
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
 /// What the denoiser of screen-space global illumination accumulated for one camera in a target: two pairs of
@@ -46,7 +63,7 @@ pub struct RenderTarget {
     pub unorm_view: View,
     /// The format of `unorm_view` (sRGB on OpenGL, which cannot view a texture in another format: reads there are
     /// decoded and writes encoded, so passes from one such view to another keep the colours).
-    pub unorm_format: wgpu::TextureFormat,
+    pub unorm_format: BackendFormat,
     pub depth: BackendTexture,
     /// The depth aspect, for sampling.
     pub depth_view: View,
@@ -58,6 +75,7 @@ pub struct RenderTarget {
     pub(crate) gi_history: Option<GiHistory>,
     pub(crate) exposure: Option<ExposureHistory>,
     /// Occlusion culling of the cameras drawing into this target.
+    #[cfg(not(windows))]
     pub(crate) occlusion: Vec<crate::renderer::occlusion::ViewCulling>,
     /// The same on the engine's own D3D12 backend.
     #[cfg(windows)]
@@ -65,6 +83,7 @@ pub struct RenderTarget {
 }
 
 impl RenderTarget {
+    #[cfg(not(windows))]
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> RenderTarget {
         let (w, h) = (width.max(1), height.max(1));
         let color_desc = |format, view_formats| wgpu::TextureDescriptor {
@@ -123,6 +142,7 @@ impl RenderTarget {
             has_prev: false,
             gi_history: None,
             exposure: None,
+            #[cfg(not(windows))]
             occlusion: Vec::new(),
             #[cfg(windows)]
             occlusion_d3d12: Vec::new(),
@@ -159,12 +179,14 @@ impl RenderTarget {
             has_prev: false,
             gi_history: None,
             exposure: None,
+            #[cfg(not(windows))]
             occlusion: Vec::new(),
             #[cfg(windows)]
             occlusion_d3d12: Vec::new(),
         })
     }
 
+    #[cfg(not(windows))]
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         if (width.max(1), height.max(1)) != (self.width, self.height) {
             *self = RenderTarget::new(device, width, height);
@@ -172,12 +194,14 @@ impl RenderTarget {
     }
 
     /// The colour contents as RGBA8 rows (top row first). Waits for the GPU.
+    #[cfg(not(windows))]
     pub fn readback(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<u8>> {
         readback_texture(device, queue, &self.color, self.width, self.height)
     }
 }
 
 /// Copies a 4-byte-per-pixel texture to the CPU.
+#[cfg(not(windows))]
 pub fn readback_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

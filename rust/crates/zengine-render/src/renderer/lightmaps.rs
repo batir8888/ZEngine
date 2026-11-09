@@ -4,15 +4,20 @@
 
 use std::sync::Arc;
 
+#[cfg(not(windows))]
 use wgpu::util::DeviceExt;
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{FastMap, ObjectId};
 use zengine_gi::LightingData;
 use zengine_scene::Scene;
 
+#[cfg(not(windows))]
 use super::WgpuState;
+#[cfg(not(windows))]
 use crate::gpu::Gpu;
-use crate::resources::{GpuMesh, View, f16_bits, next_id};
+#[cfg(not(windows))]
+use crate::resources::{GpuMesh, next_id};
+use crate::resources::{View, f16_bits};
 
 /// What a backend makes lightmaps of.
 pub(super) trait LightmapGpu {
@@ -25,13 +30,14 @@ pub(super) trait LightmapGpu {
 }
 
 /// A lightmapped renderer's mesh on wgpu: the split vertices and the lightmap UVs (location 3).
+#[cfg(not(windows))]
 pub(super) struct LightmapMesh {
     pub(super) gpu: Arc<GpuMesh>,
     pub(super) uv2: wgpu::Buffer,
 }
 
 /// What a lightmapped renderer draws with.
-pub(super) struct Lightmapped<M = LightmapMesh> {
+pub(super) struct Lightmapped<M> {
     pub(super) atlas: View,
     pub(super) scale_offset: [f32; 4],
     pub(super) mesh: Arc<M>,
@@ -44,7 +50,7 @@ impl<M> Clone for Lightmapped<M> {
 }
 
 /// The lightmaps of the scene's lighting data.
-pub(super) struct LightmapState<M = LightmapMesh> {
+pub(super) struct LightmapState<M> {
     /// The lighting data (address) they came from.
     source: usize,
     atlases: Vec<View>,
@@ -146,8 +152,10 @@ impl<M> LightmapState<M> {
 }
 
 /// [`LightmapGpu`] on wgpu.
+#[cfg(not(windows))]
 struct WgpuLightmaps<'a>(&'a Gpu);
 
+#[cfg(not(windows))]
 impl LightmapGpu for WgpuLightmaps<'_> {
     type Mesh = LightmapMesh;
 
@@ -202,6 +210,7 @@ impl LightmapGpu for WgpuLightmaps<'_> {
     }
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// Brings the lightmaps up to date with the scene's lighting data.
     pub(super) fn update_lightmaps(&mut self, db: &AssetDatabase, scene: &Scene) {
@@ -214,7 +223,7 @@ impl WgpuState {
         db: &mut AssetDatabase,
         go: ObjectId,
         mesh: &Arc<Mesh>,
-    ) -> Option<Lightmapped> {
+    ) -> Option<Lightmapped<LightmapMesh>> {
         self.lightmaps.lightmap_of(&mut WgpuLightmaps(&self.gpu), db, go, mesh)
     }
 

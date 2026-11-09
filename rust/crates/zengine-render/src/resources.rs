@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+#[cfg(not(windows))]
 use wgpu::util::DeviceExt;
 use zengine_assets::{Mesh, Texture, TextureFormat};
 use zengine_core::FastMap;
@@ -13,6 +14,7 @@ pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[cfg(not(windows))]
 pub struct GpuMesh {
     pub id: u64,
     pub vb: wgpu::Buffer,
@@ -34,6 +36,7 @@ pub struct View {
 }
 
 impl View {
+    #[cfg(not(windows))]
     pub fn new(view: wgpu::TextureView) -> Self {
         View { id: next_id(), view: BackendView::Wgpu(view), decoded: false }
     }
@@ -49,6 +52,7 @@ impl View {
     pub fn as_d3d12(&self) -> Option<&Arc<crate::d3d12::View>> {
         match &self.view {
             BackendView::D3d12(v) => Some(v),
+            #[cfg(not(windows))]
             BackendView::Wgpu(_) => None,
         }
     }
@@ -58,15 +62,18 @@ impl View {
 /// it only ever holds views it made, so a D3D12 view there is two renderers mixed up.
 #[derive(Clone)]
 pub enum BackendView {
+    #[cfg(not(windows))]
     Wgpu(wgpu::TextureView),
     #[cfg(windows)]
     D3d12(Arc<crate::d3d12::View>),
 }
 
+#[cfg(not(windows))]
 impl std::ops::Deref for BackendView {
     type Target = wgpu::TextureView;
     fn deref(&self) -> &wgpu::TextureView {
         match self {
+            #[cfg(not(windows))]
             BackendView::Wgpu(v) => v,
             #[cfg(windows)]
             BackendView::D3d12(_) => panic!("a view of the D3D12 renderer given to the wgpu one"),
@@ -76,15 +83,18 @@ impl std::ops::Deref for BackendView {
 
 /// A texture of either backend (render targets); wgpu's through `Deref`, as [`BackendView`].
 pub enum BackendTexture {
+    #[cfg(not(windows))]
     Wgpu(wgpu::Texture),
     #[cfg(windows)]
     D3d12(Arc<crate::d3d12::Texture>),
 }
 
+#[cfg(not(windows))]
 impl std::ops::Deref for BackendTexture {
     type Target = wgpu::Texture;
     fn deref(&self) -> &wgpu::Texture {
         match self {
+            #[cfg(not(windows))]
             BackendTexture::Wgpu(t) => t,
             #[cfg(windows)]
             BackendTexture::D3d12(_) => panic!("a texture of the D3D12 renderer given to the wgpu one"),
@@ -92,6 +102,7 @@ impl std::ops::Deref for BackendTexture {
     }
 }
 
+#[cfg(not(windows))]
 pub struct GpuTexture {
     pub texture: wgpu::Texture,
     /// Colour view (sRGB when the texture is colour data).
@@ -101,6 +112,7 @@ pub struct GpuTexture {
 }
 
 #[derive(Clone)]
+#[cfg(not(windows))]
 pub struct SamplerRef {
     pub id: u64,
     pub sampler: wgpu::Sampler,
@@ -195,6 +207,7 @@ pub fn mesh_skin_bytes(mesh: &Mesh) -> Option<(Vec<u8>, u32)> {
     Some((s, joints))
 }
 
+#[cfg(not(windows))]
 pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
     if mesh.vertices.is_empty() || mesh.indices.is_empty() {
         return None;
@@ -234,6 +247,7 @@ pub fn upload_mesh(device: &wgpu::Device, mesh: &Mesh) -> Option<GpuMesh> {
 /// imported BC1/BC3 chain. `None` when the data is empty or block compression is unsupported.
 /// A texture of the asset on the GPU. `view_formats`: the device can view it as sRGB and linear (without, OpenGL,
 /// both views read it in the asset's own encoding).
+#[cfg(not(windows))]
 pub fn upload_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -279,6 +293,7 @@ pub fn texture_levels<'a>(tex: &'a Texture, generated: &'a [Vec<u8>]) -> Vec<&'a
 }
 
 /// GPU memory of a texture with all its mip levels.
+#[cfg(not(windows))]
 pub fn texture_bytes(t: &wgpu::Texture) -> u64 {
     let f = t.format();
     let (bw, bh) = f.block_dimensions();
@@ -293,6 +308,7 @@ pub fn texture_bytes(t: &wgpu::Texture) -> u64 {
 
 /// Uploads levels `top..` of `tex` (`levels` starts at level `top`): a texture the size of level `top` (mipmap
 /// streaming).
+#[cfg(not(windows))]
 pub fn upload_levels(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -366,6 +382,7 @@ pub fn upload_levels(
 }
 
 /// Samplers by import settings (filter, wrap, anisotropy), plus the fixed ones of the renderer.
+#[cfg(not(windows))]
 pub struct Samplers {
     cache: FastMap<(i32, i32, i32), SamplerRef>,
     pub linear: SamplerRef,
@@ -374,11 +391,14 @@ pub struct Samplers {
     pub point: SamplerRef,
 }
 
+#[cfg(not(windows))]
 fn make(device: &wgpu::Device, desc: &wgpu::SamplerDescriptor<'_>) -> SamplerRef {
     SamplerRef { id: next_id(), sampler: device.create_sampler(desc) }
 }
 
+#[cfg(not(windows))]
 impl Samplers {
+    #[cfg(not(windows))]
     pub fn new(device: &wgpu::Device) -> Self {
         let border = device.features().contains(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER);
         let shadow_mode = if border { wgpu::AddressMode::ClampToBorder } else { wgpu::AddressMode::ClampToEdge };
@@ -428,6 +448,7 @@ impl Samplers {
     }
 
     /// The sampler for a texture's import settings.
+    #[cfg(not(windows))]
     pub fn for_texture(&mut self, device: &wgpu::Device, tex: &Texture) -> SamplerRef {
         let filter = tex.filter_mode.clamp(0, 2);
         let wrap = tex.wrap_mode.clamp(0, 2);
@@ -480,6 +501,7 @@ pub struct Fallbacks {
 }
 
 impl Fallbacks {
+    #[cfg(not(windows))]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let solid = |rgba: [u8; 4], srgb: bool| {
             let t = device.create_texture_with_data(

@@ -8,10 +8,52 @@ use zengine_render::dxc::{self, Stage};
 use zengine_render::dxil_reflect;
 use zengine_render::program::{self, BindKind};
 use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
+use zengine_render::rhi::{SampleType, ViewDimension};
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 
 const BAKE: &str = include_str!("../../shaders/bake.hlsl");
 const BAKE_KERNELS: [&str; 5] = ["probes", "texels", "probe_direct", "texel_direct", "hits"];
+
+/// Bindings of a naga module: register number, name, kind.
+pub(super) fn naga_reflect(module: &naga::Module) -> Vec<(u32, String, BindKind)> {
+    let mut out = Vec::new();
+    for (_, g) in module.global_variables.iter() {
+        let Some(rb) = &g.binding else { continue };
+        let inner = &module.types[g.ty].inner;
+        let kind = match (g.space, inner) {
+            (naga::AddressSpace::Uniform, _) => BindKind::Uniform { size: inner.size(module.to_ctx()) as u64 },
+            (naga::AddressSpace::Storage { access }, _) => {
+                BindKind::Storage { read_only: !access.contains(naga::StorageAccess::STORE) }
+            }
+            (naga::AddressSpace::Handle, naga::TypeInner::AccelerationStructure { .. }) => {
+                BindKind::AccelerationStructure
+            }
+            (naga::AddressSpace::Handle, naga::TypeInner::Sampler { comparison }) => {
+                BindKind::Sampler { comparison: *comparison }
+            }
+            (naga::AddressSpace::Handle, naga::TypeInner::Image { dim, arrayed, class }) => {
+                let dim = match (dim, arrayed) {
+                    (naga::ImageDimension::D1, _) => ViewDimension::D1,
+                    (naga::ImageDimension::D2, false) => ViewDimension::D2,
+                    (naga::ImageDimension::D2, true) => ViewDimension::D2Array,
+                    (naga::ImageDimension::D3, _) => ViewDimension::D3,
+                    (naga::ImageDimension::Cube, false) => ViewDimension::Cube,
+                    (naga::ImageDimension::Cube, true) => ViewDimension::CubeArray,
+                };
+                let sample = match class {
+                    naga::ImageClass::Depth { .. } => SampleType::Depth,
+                    naga::ImageClass::Sampled { kind: naga::ScalarKind::Sint, .. } => SampleType::Sint,
+                    naga::ImageClass::Sampled { kind: naga::ScalarKind::Uint, .. } => SampleType::Uint,
+                    _ => SampleType::Float,
+                };
+                BindKind::Texture { dim, sample }
+            }
+            _ => continue,
+        };
+        out.push((rb.binding, g.name.clone().unwrap_or_default(), kind));
+    }
+    out
+}
 
 fn naga_module(source: &str, entry: &str, stage: Stage) -> Result<naga::Module, String> {
     let words = dxc::compile(source, entry, stage, &[])?;
@@ -58,10 +100,8 @@ fn compare(entry: &str, source: &str, stage: Stage) -> Vec<String> {
     // Kernels with `[[vk::binding(n)]]` keep wgpu's layout in SPIR-V and the root signature's registers in DXIL:
     // there the names pair the bindings up, elsewhere the numbers have to match too.
     let numbered = !source.contains("vk::binding");
-    let naga: BTreeMap<String, (u32, BindKind)> = program::reflect(&module, wgpu::ShaderStages::all())
-        .into_iter()
-        .map(|b| (b.name, (b.binding, b.kind)))
-        .collect();
+    let naga: BTreeMap<String, (u32, BindKind)> =
+        naga_reflect(&module).into_iter().map(|(binding, name, kind)| (name, (binding, kind))).collect();
     let ours: BTreeMap<String, (u32, BindKind)> =
         dxil.resources.iter().map(|(b, n, k)| (n.clone(), (*b, k.clone()))).collect();
     for name in naga.keys().chain(ours.keys()).collect::<std::collections::BTreeSet<_>>() {
@@ -72,8 +112,8 @@ fn compare(entry: &str, source: &str, stage: Stage) -> Vec<String> {
                     && match (ka, kb) {
                         // DXIL cannot tell a depth texture (`Texture2D<float>` read by SampleCmp) from a float one.
                         (
-                            BindKind::Texture { dim: da, sample: wgpu::TextureSampleType::Depth },
-                            BindKind::Texture { dim: db, sample: wgpu::TextureSampleType::Float { .. } },
+                            BindKind::Texture { dim: da, sample: SampleType::Depth },
+                            BindKind::Texture { dim: db, sample: SampleType::Float },
                         ) => da == db,
                         // SPIR-V pads a constant buffer to whole 16-byte rows, DXIL reports what the members take.
                         (BindKind::Uniform { size: sa }, BindKind::Uniform { size: sb }) => {
@@ -189,10 +229,10 @@ fn dxil_reflection_packs_like_hlsl() {
     let base = |reg: u32, b: u32| reg + b;
     assert_eq!(kind("Lights"), (base(3, dxc::CB_BASE), BindKind::Uniform { size: 308 }));
     assert_eq!(kind("$Globals"), (base(15, dxc::CB_BASE), BindKind::Uniform { size: 16 }));
-    let texture = |sample| BindKind::Texture { dim: wgpu::TextureViewDimension::D2, sample };
-    assert_eq!(kind("ut"), (dxc::SRV_BASE, texture(wgpu::TextureSampleType::Uint)));
-    assert_eq!(kind("it"), (base(1, dxc::SRV_BASE), texture(wgpu::TextureSampleType::Sint)));
-    let float = wgpu::TextureSampleType::Float { filterable: true };
+    let texture = |sample| BindKind::Texture { dim: ViewDimension::D2, sample };
+    assert_eq!(kind("ut"), (dxc::SRV_BASE, texture(SampleType::Uint)));
+    assert_eq!(kind("it"), (base(1, dxc::SRV_BASE), texture(SampleType::Sint)));
+    let float = SampleType::Float;
     assert_eq!(kind("depth"), (base(2, dxc::SRV_BASE), texture(float)));
     assert_eq!(kind("shadow"), (base(2, dxc::SAMPLER_BASE), BindKind::Sampler { comparison: true }));
     assert_eq!(kind("o"), (dxc::UAV_BASE, BindKind::Storage { read_only: false }));

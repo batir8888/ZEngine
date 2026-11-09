@@ -2,14 +2,17 @@
 //! UI): data is appended on the CPU, uploaded before the submit, and bound with offsets. Reset after every submit
 //! (queued writes are ordered with submissions, so the memory can be reused).
 
+#[cfg(not(windows))]
 const CHUNK: usize = 4 << 20;
 
+#[cfg(not(windows))]
 pub struct Chunk {
     pub buffer: wgpu::Buffer,
     cpu: Vec<u8>,
     size: usize,
 }
 
+#[cfg(not(windows))]
 pub struct Arena {
     chunks: Vec<Chunk>,
     current: usize,
@@ -19,6 +22,7 @@ pub struct Arena {
 }
 
 /// Uniform data bound with dynamic offsets.
+#[cfg(not(windows))]
 pub type UniformArena = Arena;
 
 /// Where a pushed block lives.
@@ -28,24 +32,29 @@ pub struct UniformRef {
     pub offset: u32,
 }
 
+#[cfg(not(windows))]
 impl Arena {
     /// Constant buffers (offsets aligned for dynamic binding).
+    #[cfg(not(windows))]
     pub fn uniforms(device: &wgpu::Device) -> Self {
         let align = device.limits().min_uniform_buffer_offset_alignment as usize;
         Self::new(device, wgpu::BufferUsages::UNIFORM, align, "uniforms")
     }
 
     /// Vertex streams.
+    #[cfg(not(windows))]
     pub fn vertices(device: &wgpu::Device) -> Self {
         Self::new(device, wgpu::BufferUsages::VERTEX, 16, "vertex stream")
     }
 
+    #[cfg(not(windows))]
     fn new(device: &wgpu::Device, usage: wgpu::BufferUsages, align: usize, label: &'static str) -> Self {
         let mut a = Arena { chunks: Vec::new(), current: 0, align, usage: usage | wgpu::BufferUsages::COPY_DST, label };
         a.add_chunk(device, CHUNK);
         a
     }
 
+    #[cfg(not(windows))]
     fn add_chunk(&mut self, device: &wgpu::Device, size: usize) {
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(self.label),
@@ -57,6 +66,7 @@ impl Arena {
     }
 
     /// Appends one block; `reserve` is the size the shader declares (the data is zero-padded to it).
+    #[cfg(not(windows))]
     pub fn push(&mut self, device: &wgpu::Device, data: &[u8], reserve: usize) -> UniformRef {
         let size = data.len().max(reserve).max(4);
         self.place(device, data, size, size)
@@ -65,12 +75,14 @@ impl Arena {
     /// Appends one block bound with a `range`-byte binding (the size the shader declares) without padding it to
     /// that size: the binding fits in the chunk, but past the data it sees whatever the chunk holds there. For
     /// arrays the shader indexes only as far as the data goes (bone palettes: 256 declared, a few dozen used).
+    #[cfg(not(windows))]
     pub fn push_bound(&mut self, device: &wgpu::Device, data: &[u8], range: usize) -> UniformRef {
         let size = data.len().max(4);
         self.place(device, data, size, range.max(size))
     }
 
     /// `data` zero-padded to `size` bytes at the next aligned offset that has `range` bytes left in its chunk.
+    #[cfg(not(windows))]
     fn place(&mut self, device: &wgpu::Device, data: &[u8], size: usize, range: usize) -> UniformRef {
         loop {
             let c = &mut self.chunks[self.current];
@@ -88,11 +100,13 @@ impl Arena {
         }
     }
 
+    #[cfg(not(windows))]
     pub fn buffer(&self, chunk: u32) -> &wgpu::Buffer {
         &self.chunks[chunk as usize].buffer
     }
 
     /// Uploads what was pushed since the last reset.
+    #[cfg(not(windows))]
     pub fn flush(&mut self, queue: &wgpu::Queue) {
         for c in &mut self.chunks {
             if !c.cpu.is_empty() {

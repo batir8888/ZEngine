@@ -15,22 +15,32 @@ use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, le
 use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, Terrain};
 
-use crate::capture::{
-    Capture, FrameEvent, GpuTimers, cpu_track, lines_event, particles_event, post_event, sky_event, sprite_event,
-};
+use crate::capture::{Capture, FrameEvent, cpu_track};
+#[cfg(not(windows))]
+use crate::capture::{GpuTimers, lines_event, particles_event, post_event, sky_event, sprite_event};
 use crate::cb::{self, FrameCb, InstanceData, MaterialCb, ObjectCb};
-use crate::custom::{self, CustomProgram};
-use crate::dxc::{SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
-use crate::gpu::{Gpu, GraphicsApi};
-use crate::program::{
-    BindKind, Blend, DepthMode, LayoutOverrides, PipelineCache, PipelineKey, Program, VertexKind, build_stage,
-};
-use crate::resources::{self, Cache, Fallbacks, GpuMesh, GpuTexture, SamplerRef, Samplers, View};
-use crate::shader::ShaderAsset;
-use crate::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
+#[cfg(not(windows))]
+use crate::custom::CustomProgram;
+use crate::dxc::Stage;
+#[cfg(not(windows))]
+use crate::dxc::{SAMPLER_BASE, SRV_BASE, UAV_BASE};
+#[cfg(not(windows))]
+use crate::gpu::Gpu;
+use crate::gpu::GraphicsApi;
+use crate::program::{BindKind, Blend, DepthMode, PipelineKey, VertexKind};
+#[cfg(not(windows))]
+use crate::program::{LayoutOverrides, PipelineCache, Program, build_stage, key_format};
+use crate::resources::{Cache, View};
+#[cfg(not(windows))]
+use crate::resources::{Fallbacks, GpuMesh, GpuTexture, SamplerRef, Samplers};
+use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY};
 use crate::shaders::ShaderLibrary;
-use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, ExposureHistory, RenderTarget};
+#[cfg(not(windows))]
+use crate::target::ExposureHistory;
+use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, RenderTarget};
+#[cfg(not(windows))]
 use crate::uniforms::{Arena, UniformRef};
+use crate::{custom, resources, rhi};
 
 mod backend;
 mod custom_material;
@@ -57,31 +67,37 @@ mod vt;
 pub use backend::Renderer;
 #[cfg(windows)]
 pub(crate) use backend::d3d12_debug;
-use draw_list::{DrawKind, DrawList, DrawRec};
+use draw_list::DrawKind;
+#[cfg(not(windows))]
+use draw_list::{DrawList, DrawRec};
 use frame::Item;
 use streaming::{Cover, StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
 pub use vt::VirtualTextureStats;
+#[cfg(not(windows))]
 use vt::{VirtualTexturing, VtResources};
 
 pub const SHADOW_SIZE: u32 = 2048;
 pub const SHADOW_CASCADES: usize = 4;
 pub const LOCAL_SHADOW_SIZE: u32 = 1024;
 pub const LOCAL_SHADOW_SLICES: usize = cb::LOCAL_SHADOW_SLICES;
+#[cfg(windows)]
+const SHADOW_FORMAT: rhi::Format = rhi::Format::Depth32Float;
+#[cfg(not(windows))]
 const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 /// Depth bias of shadow casters: constant, and slope x 1000.
 const SHADOW_BIAS: i32 = 1500;
 const SHADOW_SLOPE_BIAS_MILLI: i32 = 2000;
 /// Depth comparisons of a shader pass's ZTest codes (see `ShaderPass::ztest`).
-const ZTEST_COMPARE: [wgpu::CompareFunction; 8] = [
-    wgpu::CompareFunction::LessEqual,
-    wgpu::CompareFunction::Always,
-    wgpu::CompareFunction::Less,
-    wgpu::CompareFunction::Greater,
-    wgpu::CompareFunction::GreaterEqual,
-    wgpu::CompareFunction::Equal,
-    wgpu::CompareFunction::NotEqual,
-    wgpu::CompareFunction::Never,
+const ZTEST_COMPARE: [rhi::Compare; 8] = [
+    rhi::Compare::LessEqual,
+    rhi::Compare::Always,
+    rhi::Compare::Less,
+    rhi::Compare::Greater,
+    rhi::Compare::GreaterEqual,
+    rhi::Compare::Equal,
+    rhi::Compare::NotEqual,
+    rhi::Compare::Never,
 ];
 
 /// Scene view draw modes (FR-SV-05).
@@ -298,9 +314,9 @@ fn ui_clip(data: &UiDrawData, b: &UiBatch, width: u32, height: u32) -> Option<[u
 
 /// The pipeline key of the UI pass (program `program`) on a `format` target: alpha blending, no culling. The
 /// engine's own backends take the same key (the D3D12 mirror test of the UI pass).
-pub fn ui_pipeline_key(program: u64, format: wgpu::TextureFormat) -> PipelineKey {
+pub fn ui_pipeline_key(program: u64, format: rhi::Format) -> PipelineKey {
     let mut key = PipelineKey::with_id(program, VertexKind::Ui, Some(format), None);
-    key.cull = None;
+    key.cull = rhi::Cull::None;
     key.blend = Blend::Alpha;
     key
 }
@@ -373,6 +389,7 @@ pub fn merge_ui_batches<V>(
 }
 
 /// The built-in programs.
+#[cfg(not(windows))]
 struct Programs {
     mesh: Arc<Program>,
     mesh_inst: Arc<Program>,
@@ -421,6 +438,7 @@ struct Programs {
 }
 
 /// The target of a render texture (a [`Texture`] with `render_target` set) and its view for sampling.
+#[cfg(not(windows))]
 struct RenderTexture {
     asset: std::sync::Weak<Texture>,
     /// Taken while a camera draws into it.
@@ -429,6 +447,7 @@ struct RenderTexture {
 }
 
 /// What the draws of a material with its own shader share in a frame (see `Renderer::custom_material`).
+#[cfg(not(windows))]
 struct CustomMaterial {
     /// Program and pipeline of each pass drawn, in order: the forward passes in the main pass, the ShadowCaster pass
     /// in shadow maps.
@@ -444,14 +463,17 @@ struct CustomMaterial {
 }
 
 /// Register, view and sampler of each texture property of a custom shader.
+#[cfg(not(windows))]
 type CustomTextures = Vec<(u32, View, SamplerRef)>;
 
 /// A custom shader material's frame state for one renderer keyword list (None: the shader cannot be used).
+#[cfg(not(windows))]
 type CustomVariant = (Vec<String>, Option<Arc<CustomMaterial>>);
 
 /// A shadow caster drawn with its shader's ShadowCaster pass: the pass, the object's constants (None: instanced, with
 /// other casters of the same pass, mesh and tint), the properties and the textures of its renderer block (None: the
 /// material's).
+#[cfg(not(windows))]
 struct CasterDraw {
     material: Arc<CustomMaterial>,
     object: Option<UniformRef>,
@@ -460,6 +482,7 @@ struct CasterDraw {
 }
 
 /// What a shadow map binds for a built-in cutout material.
+#[cfg(not(windows))]
 struct CutoutCaster {
     material: UniformRef,
     albedo: View,
@@ -467,12 +490,15 @@ struct CutoutCaster {
 }
 
 /// Constants, textures (register, view) and sampler of a built-in material.
+#[cfg(not(windows))]
 type MaterialBinds = Arc<(UniformRef, Vec<(u32, View)>, SamplerRef)>;
 
 /// Dynamic offsets of a bind group (its constant buffers, in binding order).
+#[cfg(not(windows))]
 type Offsets = SmallVec<[u32; 8]>;
 
 /// One recorded draw of a pass.
+#[cfg(not(windows))]
 struct Prepared {
     pipeline: wgpu::RenderPipeline,
     bind_group: wgpu::BindGroup,
@@ -491,6 +517,7 @@ struct Prepared {
 
 /// Indirect arguments of a draw.
 #[derive(Clone)]
+#[cfg(not(windows))]
 struct Indirect {
     args: wgpu::Buffer,
     offset: u64,
@@ -508,13 +535,16 @@ enum Step {
     Late,
 }
 
+#[cfg(not(windows))]
 impl Indirect {
+    #[cfg(not(windows))]
     fn at_start(args: wgpu::Buffer) -> Self {
         Self { args, offset: 0, step: Step::One }
     }
 }
 
 /// Timestamp writes of a timed pass (see `Renderer::pass_timing`).
+#[cfg(not(windows))]
 fn timestamp_writes(t: &Option<(wgpu::QuerySet, u32, u32)>) -> Option<wgpu::RenderPassTimestampWrites<'_>> {
     t.as_ref().map(|(q, b, e)| wgpu::RenderPassTimestampWrites {
         query_set: q,
@@ -524,12 +554,14 @@ fn timestamp_writes(t: &Option<(wgpu::QuerySet, u32, u32)>) -> Option<wgpu::Rend
 }
 
 /// A timed part of the main pass (C++ `Marker`): the draws `range` of the pass, timed on `track` ("GPU.<part>").
+#[cfg(not(windows))]
 struct Section {
     track: &'static str,
     range: std::ops::Range<usize>,
 }
 
 /// [`replay`] with timestamps written around each section (`timers` can time inside passes).
+#[cfg(not(windows))]
 fn replay_sections(
     pass: &mut wgpu::RenderPass<'_>,
     draws: &[Prepared],
@@ -559,6 +591,7 @@ fn replay_sections(
 /// Finishes a frame's first command encoder on a thread of its own: wgpu encodes the passes in `finish`, which takes
 /// long in frames with many draws, while the main thread goes on preparing the next passes. None on the web, which
 /// has no threads.
+#[cfg(not(windows))]
 struct EncoderThread {
     #[cfg(not(target_os = "emscripten"))]
     work: Option<(std::sync::mpsc::Sender<wgpu::CommandEncoder>, std::sync::mpsc::Receiver<wgpu::CommandBuffer>)>,
@@ -568,6 +601,7 @@ struct EncoderThread {
     finished: Vec<wgpu::CommandBuffer>,
 }
 
+#[cfg(not(windows))]
 impl EncoderThread {
     fn new() -> Self {
         Self {
@@ -579,6 +613,7 @@ impl EncoderThread {
     }
 
     #[cfg(not(target_os = "emscripten"))]
+    #[cfg(not(windows))]
     fn finish(&mut self, enc: wgpu::CommandEncoder) {
         let (tx, _) = self.work.get_or_insert_with(|| {
             let (send_work, work) = std::sync::mpsc::channel::<wgpu::CommandEncoder>();
@@ -598,11 +633,13 @@ impl EncoderThread {
     }
 
     #[cfg(target_os = "emscripten")]
+    #[cfg(not(windows))]
     fn finish(&mut self, enc: wgpu::CommandEncoder) {
         self.finished.push(enc.finish());
     }
 
     /// The command buffers encoded so far, in order, waiting for the thread.
+    #[cfg(not(windows))]
     fn take(&mut self) -> Vec<wgpu::CommandBuffer> {
         #[cfg(not(target_os = "emscripten"))]
         if let Some((_, done)) = &self.work {
@@ -616,20 +653,25 @@ impl EncoderThread {
 }
 
 /// Fewer shadow draws than this stay on the frame's encoder (handing them over would cost more than it saves).
+#[cfg(not(windows))]
 const ENCODER_THREAD_MIN_DRAWS: usize = 64;
 
 /// Vertex buffer slots whose binding [`replay`] remembers (the draws use at most three).
+#[cfg(not(windows))]
 const REPLAY_SLOTS: usize = 4;
 
+#[cfg(not(windows))]
 fn replay(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
     replay_step(pass, draws, false);
 }
 
 /// The second part of a main pass split by occlusion culling: of `draws`, those that the culling decides.
+#[cfg(not(windows))]
 fn replay_late(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared]) {
     replay_step(pass, draws, true);
 }
 
+#[cfg(not(windows))]
 fn replay_step(pass: &mut wgpu::RenderPass<'_>, draws: &[Prepared], late: bool) {
     let mut stencil = 0;
     // What the pass has bound: wgpu encodes every call, and sorted draws repeat most of them.
@@ -711,13 +753,16 @@ struct LightInfo {
     soft: f32,
 }
 
+#[cfg(not(windows))]
 struct ShadowMap {
     layers: Vec<View>,
     array: View,
     _texture: wgpu::Texture,
 }
 
+#[cfg(not(windows))]
 impl ShadowMap {
+    #[cfg(not(windows))]
     fn new(device: &wgpu::Device, size: u32, layers: usize, label: &str) -> ShadowMap {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -793,6 +838,7 @@ fn time_params(t: f32) -> [f32; 4] {
 
 /// Bound resources of a draw: register -> resource.
 #[derive(Default)]
+#[cfg(not(windows))]
 struct Binds {
     cbs: SmallVec<[(u32, UniformRef); 6]>,
     textures: SmallVec<[(u32, View); 10]>,
@@ -802,6 +848,7 @@ struct Binds {
 }
 
 /// A cached bind group: its full key (program and resource ids) and the last submission that used it.
+#[cfg(not(windows))]
 struct BindEntry {
     key: Box<[u64]>,
     group: wgpu::BindGroup,
@@ -809,8 +856,10 @@ struct BindEntry {
 }
 
 /// Bind groups kept at most; past it, those unused for a few submissions are dropped.
+#[cfg(not(windows))]
 const BIND_GROUPS_MAX: usize = 8192;
 
+#[cfg(not(windows))]
 impl Binds {
     fn cb(mut self, register: u32, r: UniformRef) -> Self {
         self.cbs.push((register, r));
@@ -827,6 +876,7 @@ impl Binds {
 }
 
 /// The renderer on wgpu ([`Renderer`] with the wgpu backend).
+#[cfg(not(windows))]
 pub(crate) struct WgpuState {
     gpu: Arc<Gpu>,
     programs: Programs,
@@ -960,17 +1010,18 @@ pub(crate) struct WgpuState {
     probe_rt: Option<RenderTarget>,
     in_probe: bool,
     /// The uploaded light probe grid of baked lighting.
-    gi: Option<gi::GiVolume>,
+    gi: Option<gi::GiVolume<Arc<gi::ProbeTextures>>>,
     auto_sky: Option<environment::AutoSky>,
     dynamic_gi: dynamic_gi::DynamicGi<Arc<gi::ProbeTextures>>,
     /// Shadow maps of 2D point lights.
     shadow_2d: Option<lights2d::ShadowMap2d>,
     /// The lightmaps of baked lighting.
-    lightmaps: lightmaps::LightmapState,
+    lightmaps: lightmaps::LightmapState<lightmaps::LightmapMesh>,
     occlusion: occlusion::Occlusion,
 }
 
 /// Resources of a compute dispatch: constant buffers and storage buffers (binding, id, buffer).
+#[cfg(not(windows))]
 pub(crate) struct ComputeBinds {
     pub cbs: Vec<(u32, UniformRef)>,
     pub storage: Vec<(u32, u64, wgpu::Buffer)>,
@@ -980,11 +1031,18 @@ pub(crate) struct ComputeBinds {
     pub textures: Vec<(u32, View)>,
 }
 
+#[cfg(windows)]
+const HDR_FORMAT: rhi::Format = rhi::Format::Rgba16Float;
+#[cfg(not(windows))]
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// The g-buffer of screen-space reflections: octahedral normal, smoothness, reflectance.
+#[cfg(windows)]
+const GBUFFER_FORMAT: rhi::Format = rhi::Format::Rgba16Float;
+#[cfg(not(windows))]
 const GBUFFER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// An HDR intermediate of the post-processing chain.
+#[cfg(not(windows))]
 struct PostTarget {
     view: View,
     width: u32,
@@ -992,6 +1050,7 @@ struct PostTarget {
 }
 
 #[derive(Default)]
+#[cfg(not(windows))]
 struct PostTargets {
     hdr: Option<PostTarget>,
     bloom_a: Option<PostTarget>,
@@ -1012,6 +1071,7 @@ struct PostTargets {
 }
 
 /// What the passes of screen-space global illumination take from the main pass.
+#[cfg(not(windows))]
 struct GiInputs {
     indirect: View,
     diffuse: View,
@@ -1020,6 +1080,7 @@ struct GiInputs {
 }
 
 /// A texture of screen-space global illumination's history.
+#[cfg(not(windows))]
 fn gi_history_texture(device: &wgpu::Device, w: u32, h: u32) -> View {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("global illumination history"),
@@ -1038,6 +1099,7 @@ fn gi_history_texture(device: &wgpu::Device, w: u32, h: u32) -> View {
 const EXPOSURE_SPEED: f32 = 1.5;
 
 /// A texture of automatic exposure's state.
+#[cfg(not(windows))]
 fn exposure_texture(device: &wgpu::Device) -> View {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("exposure"),
@@ -1052,10 +1114,12 @@ fn exposure_texture(device: &wgpu::Device) -> View {
     View::new(tex.create_view(&Default::default()))
 }
 
+#[cfg(not(windows))]
 fn ensure_post(device: &wgpu::Device, slot: &mut Option<PostTarget>, w: u32, h: u32) -> View {
     ensure_target(device, slot, w, h, HDR_FORMAT)
 }
 
+#[cfg(not(windows))]
 fn ensure_target(
     device: &wgpu::Device,
     slot: &mut Option<PostTarget>,
@@ -1144,13 +1208,16 @@ pub fn culling_kernels() -> [(String, &'static str); 7] {
 }
 
 /// The shader module of culling kernel `entry` (of [`culling_kernels`]); panics when it cannot be compiled.
+#[cfg(not(windows))]
 fn culling_kernel(device: &wgpu::Device, entry: &str) -> wgpu::ShaderModule {
     let (source, _) = culling_kernels().into_iter().find(|(_, e)| *e == entry).expect("a culling kernel");
     build_stage(device, &source, entry, Stage::Compute, &[]).unwrap_or_else(|e| panic!("{e}")).module
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// A renderer on `gpu`. Fails when the built-in shaders cannot be compiled (DXC missing or broken).
+    #[cfg(not(windows))]
     pub fn new(gpu: Arc<Gpu>) -> Result<WgpuState, String> {
         let device = &gpu.device;
         let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
@@ -1320,6 +1387,7 @@ impl WgpuState {
     }
 
     /// A renderer on its own headless device (tools, tests).
+    #[cfg(not(windows))]
     pub fn headless() -> Result<WgpuState, String> {
         WgpuState::new(Gpu::headless()?)
     }
@@ -1372,6 +1440,7 @@ impl WgpuState {
     }
 
     /// Presents to `surface` (a window). Without one the back buffer is an offscreen target (headless runs).
+    #[cfg(not(windows))]
     pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) {
         self.surface = surface.and_then(|s| {
             let caps = s.get_capabilities(&self.gpu.adapter);
@@ -1414,6 +1483,7 @@ impl WgpuState {
     }
 
     /// Clears the back buffer (`rgba` in gamma space, as authored).
+    #[cfg(not(windows))]
     pub fn begin_backbuffer(&mut self, rgba: [f32; 4]) {
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         let lin = |c: f32| c.max(0.0).powf(2.2) as f64;
@@ -1440,6 +1510,7 @@ impl WgpuState {
     }
 
     /// Shows the back buffer in the window (a no-op without one). `vsync` picks the present mode.
+    #[cfg(not(windows))]
     pub fn present(&mut self, vsync: bool) {
         let Some((surface, cfg)) = &mut self.surface else { return };
         let mode = if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
@@ -1465,6 +1536,7 @@ impl WgpuState {
 
     /// Copies the encoded image of the back buffer to `target` (any format), as [`Renderer::present`] does to the
     /// window.
+    #[cfg(not(windows))]
     pub fn show_backbuffer(&mut self, target: &View, format: wgpu::TextureFormat, cw: u32, ch: u32) {
         // OpenGL: the back buffer is an sRGB texture, read decoded. The windows of WebGL have no sRGB format.
         if self.backbuffer.unorm_format.is_srgb() && !format.is_srgb() {
@@ -1497,11 +1569,13 @@ impl WgpuState {
 
     // ------------------------------------------------------------------ resources
 
+    #[cfg(not(windows))]
     fn gpu_mesh(&mut self, mesh: &Arc<Mesh>) -> Option<Arc<GpuMesh>> {
         let device = &self.gpu.device;
         self.meshes.get_or(mesh, || resources::upload_mesh(device, mesh))
     }
 
+    #[cfg(not(windows))]
     fn gpu_texture(&mut self, tex: &Arc<Texture>) -> Option<Arc<GpuTexture>> {
         if tex.render_target {
             return self.render_texture(tex);
@@ -1518,6 +1592,7 @@ impl WgpuState {
     }
 
     /// The GPU texture of render texture `tex` (black while a camera draws into it).
+    #[cfg(not(windows))]
     fn render_texture(&mut self, tex: &Arc<Texture>) -> Option<Arc<GpuTexture>> {
         let key = Arc::as_ptr(tex) as usize;
         if key == self.drawing_into {
@@ -1577,13 +1652,13 @@ impl WgpuState {
     }
 
     /// The view an unbound texture slot reads.
-    fn fallback_view(&self, dim: wgpu::TextureViewDimension, sample: wgpu::TextureSampleType) -> &View {
+    fn fallback_view(&self, dim: rhi::ViewDimension, sample: rhi::SampleType) -> &View {
         match (dim, sample) {
-            (wgpu::TextureViewDimension::D2Array, wgpu::TextureSampleType::Depth) => &self.fallbacks.depth_array,
-            (_, wgpu::TextureSampleType::Depth) => &self.fallbacks.depth,
-            (wgpu::TextureViewDimension::D2Array, _) => &self.fallbacks.white_array,
-            (wgpu::TextureViewDimension::CubeArray, _) => &self.fallbacks.cube_array,
-            (wgpu::TextureViewDimension::D3, _) => &self.fallbacks.volume,
+            (rhi::ViewDimension::D2Array, rhi::SampleType::Depth) => &self.fallbacks.depth_array,
+            (_, rhi::SampleType::Depth) => &self.fallbacks.depth,
+            (rhi::ViewDimension::D2Array, _) => &self.fallbacks.white_array,
+            (rhi::ViewDimension::CubeArray, _) => &self.fallbacks.cube_array,
+            (rhi::ViewDimension::D3, _) => &self.fallbacks.volume,
             _ => &self.fallbacks.black, // D3D reads zeros from an unbound slot
         }
     }
@@ -1600,6 +1675,7 @@ impl WgpuState {
 
     /// Bind group for `program` with the draw's resources; empty bindings get fallbacks. Returns the group and
     /// the dynamic offsets (constant buffers in binding order).
+    #[cfg(not(windows))]
     fn bind(&mut self, program: &Program, binds: &Binds) -> (wgpu::BindGroup, Offsets) {
         // The key: program, then per binding the arena chunk of a constant buffer or the id of a view / sampler.
         let mut key: SmallVec<[u64; 24]> = smallvec![program.id];
@@ -1688,22 +1764,25 @@ impl WgpuState {
         self.uniforms.push(&self.gpu.device, bytemuck::bytes_of(v), 0)
     }
 
+    #[cfg(not(windows))]
     fn push_stream(&mut self, data: &[u8]) -> (wgpu::Buffer, u64) {
         let r = self.streams.push(&self.gpu.device, data, 0);
         (self.streams.buffer(r.chunk).clone(), r.offset as u64)
     }
 
+    #[cfg(not(windows))]
     fn pipeline(&mut self, program: &Program, key: &PipelineKey) -> wgpu::RenderPipeline {
         // Every draw of a main pass that writes the g-buffer has the second target (masked unless it writes it).
         let mut key = *key;
-        if self.gbuffer_pass && key.color.is_some() && key.depth == Some(DEPTH_FORMAT) {
-            key.gbuffer = Some(GBUFFER_FORMAT);
+        if self.gbuffer_pass && key.color.is_some() && key.depth == Some(key_format(DEPTH_FORMAT)) {
+            key.gbuffer = Some(key_format(GBUFFER_FORMAT));
             key.gbuffer_gi = self.gi_pass;
         }
         self.pipelines.get(&self.gpu.device, program, &key).clone()
     }
 
     /// Uploads the frame's constants and streams and submits `enc`.
+    #[cfg(not(windows))]
     fn submit(&mut self, mut enc: wgpu::CommandEncoder) {
         // Parts of every submit of the frame, to tell the API's cost from ours (backlog G-1).
         let start = std::time::Instant::now();
@@ -1764,6 +1843,7 @@ impl WgpuState {
     }
 
     /// Timestamp writes of a render pass on profiler track `track`.
+    #[cfg(not(windows))]
     fn pass_timing(&mut self, track: &'static str) -> Option<(wgpu::QuerySet, u32, u32)> {
         self.timers.pass(track)
     }
@@ -1814,13 +1894,14 @@ impl WgpuState {
 
     /// The pipeline of shadow casters drawn by `program`: the casters' bias, the fragment stage (if it has one) for
     /// clip().
+    #[cfg(not(windows))]
     fn shadow_pipeline(&mut self, program: &Program, vertex: VertexKind, two_sided: bool) -> wgpu::RenderPipeline {
         let mut key = PipelineKey::new(program, vertex, None, Some(SHADOW_FORMAT));
         key.depth_bias = SHADOW_BIAS;
         key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
         key.depth_only_fragment = true;
         if two_sided {
-            key.cull = None;
+            key.cull = rhi::Cull::None;
         }
         self.pipeline(program, &key)
     }
@@ -1848,6 +1929,7 @@ impl WgpuState {
 
     /// Depth-only pass of the shadow casters into `target`; casters outside the sphere (when given) are skipped.
     /// `casters`: indices into the frame's draws to consider (None: all).
+    #[cfg(not(windows))]
     fn render_shadow_depth(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -2151,6 +2233,7 @@ impl WgpuState {
 
     /// The draws of built-in cutout casters `recs` into a shadow map, per material and alpha of the tint (what the
     /// pixels are dropped by) and instanced per mesh like the others.
+    #[cfg(not(windows))]
     fn cutout_shadow_draws(
         &mut self,
         frame_ref: UniformRef,
@@ -2284,6 +2367,7 @@ impl WgpuState {
     }
 
     /// Directional light cascades for this view: renders them and fills the cascade constants of `f`.
+    #[cfg(not(windows))]
     fn render_cascades(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -2309,6 +2393,7 @@ impl WgpuState {
     }
 
     /// Draws the scene from `vp` into `rt`.
+    #[cfg(not(windows))]
     pub fn render_scene(
         &mut self,
         db: &mut AssetDatabase,
@@ -2572,7 +2657,7 @@ impl WgpuState {
             let program = self.programs.sky.clone();
             let mut key = PipelineKey::new(&program, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
             key.depth_mode = DepthMode::Off;
-            key.cull = None;
+            key.cull = rhi::Cull::None;
             let pipeline = self.pipeline(&program, &key);
             let binds = shared(Binds::default()).sam(0, &self.samplers.linear.clone());
             let (bind_group, offsets) = self.bind(&program, &binds);
@@ -2802,11 +2887,11 @@ impl WgpuState {
                 (pick(&programs.mesh, &programs.mesh_g, &programs.mesh_gi), VertexKind::Mesh)
             };
             let mut key = PipelineKey::new(&program, vertex, Some(main_format), Some(DEPTH_FORMAT));
-            key.cull = if it.mat.double_sided { None } else { Some(wgpu::Face::Back) };
+            key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
             if overdraw {
                 key.blend = Blend::Additive;
                 key.depth_mode = DepthMode::Off;
-                key.cull = None;
+                key.cull = rhi::Cull::None;
             } else if overlay {
                 key.wireframe = true;
                 key.depth_mode = DepthMode::Test;
@@ -3064,7 +3149,7 @@ impl WgpuState {
                 let stream = self.push_stream(bytemuck::cast_slice(&quads.verts));
                 let program = self.programs.particle.clone();
                 let mut key = PipelineKey::new(&program, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
-                key.cull = None;
+                key.cull = rhi::Cull::None;
                 key.depth_mode = DepthMode::Test;
                 key.blend = Blend::Alpha;
                 let pipeline = self.pipeline(&program, &key);
@@ -3146,7 +3231,7 @@ impl WgpuState {
                 let program = self.programs.particle_billboard.clone();
                 let mut key =
                     PipelineKey::new(&program, VertexKind::ParticleInstance, Some(main_format), Some(DEPTH_FORMAT));
-                key.cull = None;
+                key.cull = rhi::Cull::None;
                 key.depth_mode = DepthMode::Test;
                 key.blend = if blend == 1 { Blend::Additive } else { Blend::Alpha };
                 let pipeline = self.pipeline(&program, &key);
@@ -3199,8 +3284,8 @@ impl WgpuState {
                     continue;
                 }
                 let mut key = PipelineKey::new(&program, VertexKind::Line, Some(main_format), Some(DEPTH_FORMAT));
-                key.topology = wgpu::PrimitiveTopology::LineList;
-                key.cull = None;
+                key.topology = rhi::Topology::LineList;
+                key.cull = rhi::Cull::None;
                 key.blend = Blend::Alpha;
                 key.depth_mode = depth;
                 let pipeline = self.pipeline(&program, &key);
@@ -3461,6 +3546,7 @@ impl WgpuState {
     /// A camera drawing into the part `rect` of `rt`: it renders into a scratch target of that size (post-processing
     /// stays inside the rect), which is then copied into place. Depth Only and Don't Clear start from the rect's
     /// colour; the depth of the cameras before is not kept.
+    #[cfg(not(windows))]
     fn render_viewport(
         &mut self,
         db: &mut AssetDatabase,
@@ -3513,12 +3599,14 @@ impl WgpuState {
         self.uniforms.push(&self.gpu.device, data, 0)
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn submit_encoder(&mut self, enc: wgpu::CommandEncoder) {
         self.submit(enc);
     }
 
     /// Bind group of a compute program (constant buffers with dynamic offsets, storage buffers, acceleration
     /// structures).
+    #[cfg(not(windows))]
     pub(crate) fn bind_compute(&mut self, program: &Program, binds: &ComputeBinds) -> (wgpu::BindGroup, Vec<u32>) {
         let mut offsets = Vec::new();
         /// A constant buffer (arena chunk, size), a storage buffer or an acceleration structure.
@@ -3602,6 +3690,7 @@ impl WgpuState {
         self.shader_errors.get(project_path).map_or("", String::as_str)
     }
 
+    #[cfg(not(windows))]
     fn custom_program(
         &mut self,
         db: &AssetDatabase,
@@ -3622,6 +3711,7 @@ impl WgpuState {
     /// constants and textures. None when the shader cannot be used. `lightmapped`: for an object with a lightmap,
     /// drawn with it by the passes that take one ([`custom::takes_lightmap`]).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(windows))]
     fn custom_material(
         &mut self,
         db: &mut AssetDatabase,
@@ -3668,6 +3758,7 @@ impl WgpuState {
 
     /// [`Self::custom_material`] of draw `rec`, once per material, shader, renderer keywords and target per frame.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(windows))]
     fn frame_custom_material(
         &mut self,
         db: &mut AssetDatabase,
@@ -3695,6 +3786,7 @@ impl WgpuState {
 
     /// The constants of draw `rec` with a custom shader: object constants (with the lightmap rectangle of a
     /// lightmapped draw), and the property constants and textures of its renderer block (the material's without one).
+    #[cfg(not(windows))]
     fn custom_object(
         &mut self,
         db: &mut AssetDatabase,
@@ -3719,6 +3811,7 @@ impl WgpuState {
     }
 
     /// The instance stream of records `recs`, for this frame.
+    #[cfg(not(windows))]
     fn push_instances(&mut self, recs: &[usize]) -> (wgpu::Buffer, u64) {
         let mut inst = std::mem::take(&mut self.shadow_instances);
         inst.clear();
@@ -3879,6 +3972,7 @@ impl WgpuState {
     }
 
     /// The feedback buffer of virtual textures (u1) in `binds`, when there is one.
+    #[cfg(not(windows))]
     fn bind_vt_feedback(&self, mut binds: Binds) -> Binds {
         if let Some((_, _, (id, buffer))) = self.vt_shared() {
             binds.storage.push((UAV_BASE + crate::shader::VT_FEEDBACK_UAV, id, buffer));
@@ -3890,6 +3984,7 @@ impl WgpuState {
     /// (the built-in path draws it). `lightmaps`: whether a lightmapped object is drawn with its lightmap (shaded
     /// views).
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(windows))]
     fn prepare_custom(
         &mut self,
         db: &mut AssetDatabase,
@@ -4007,6 +4102,7 @@ impl WgpuState {
 
     /// Upscales `src` into `dst`: AMD FidelityFX Super Resolution 1 (EASU, then RCAS sharpening by `sharpness`
     /// stops, 0 the sharpest) when `fsr`, else bilinear. Both hold encoded (sRGB) colours, as FSR expects.
+    #[cfg(not(windows))]
     pub fn upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) {
         let mut enc =
             self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("upscale") });
@@ -4063,6 +4159,7 @@ impl WgpuState {
 
     /// The GrabPass texture `name`, sized and formatted as the view's main target (sampled with its colour
     /// encoding).
+    #[cfg(not(windows))]
     fn grab_view(&mut self, name: &str) -> View {
         let (format, w, h) = self.grab_target;
         if let Some((_, view, f, tw, th)) = self.grab_textures.get(name)
@@ -4131,6 +4228,7 @@ impl WgpuState {
     }
 
     /// One fullscreen pass into `target`: sources bound to t0..t4.
+    #[cfg(not(windows))]
     fn post_pass(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -4145,6 +4243,7 @@ impl WgpuState {
 
     /// A fullscreen pass into one or two `targets`, with more bindings than [`Self::post_pass`] makes.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(windows))]
     fn post_pass_with(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -4156,9 +4255,9 @@ impl WgpuState {
         binds: Binds,
     ) {
         let mut key = PipelineKey::new(program, VertexKind::None, Some(format), None);
-        key.cull = None;
+        key.cull = rhi::Cull::None;
         if targets.len() > 1 {
-            key.gbuffer = Some(format);
+            key.gbuffer = Some(key_format(format));
             key.depth_mode = DepthMode::TestWrite; // what lets the second target be written
         }
         let pipeline = self.pipeline(program, &key);
@@ -4208,6 +4307,7 @@ impl WgpuState {
 
     /// Separable blur `a` -> `b` -> `a`, `iterations` times.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(not(windows))]
     fn post_blur(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -4232,6 +4332,7 @@ impl WgpuState {
 
     /// Screen-space ray-traced global illumination: traces, denoises and returns the image with its indirect light
     /// corrected.
+    #[cfg(not(windows))]
     fn run_global_illumination(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -4341,6 +4442,7 @@ impl WgpuState {
     /// HDR image effects: screen-space global illumination, screen-space reflections (with the main pass's `gbuffer`),
     /// ambient occlusion, depth of field, bloom, then the composite (tonemap, grading, vignette, motion blur, ...) into
     /// the target.
+    #[cfg(not(windows))]
     fn run_post_process(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -4426,6 +4528,7 @@ impl WgpuState {
     }
 
     /// How bright the view is, followed over time, in the target's exposure state.
+    #[cfg(not(windows))]
     fn run_auto_exposure(
         &mut self,
         enc: &mut wgpu::CommandEncoder,
@@ -4456,6 +4559,7 @@ impl WgpuState {
     }
 
     /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it.
+    #[cfg(not(windows))]
     fn run_fxaa(&mut self, enc: &mut wgpu::CommandEncoder, rt: &RenderTarget) {
         let src = match self.fxaa_src.take() {
             Some(t) if (t.width, t.height) == (rt.width, rt.height) => t,
@@ -4508,6 +4612,7 @@ impl WgpuState {
 
     /// [`Renderer::draw_ui_gamma`] on OpenGL: the back buffer encodes what is written to it and blends in linear
     /// light, so the UI is blended on a copy of its encoded image in a plain texture, which then goes back.
+    #[cfg(not(windows))]
     fn draw_ui_gamma_layer(&mut self, data: &UiDrawData, w: u32, h: u32) {
         if data.vertices.is_empty() {
             return;
@@ -4526,6 +4631,7 @@ impl WgpuState {
         self.submit(enc);
     }
 
+    #[cfg(not(windows))]
     fn draw_ui_into(
         &mut self,
         data: &UiDrawData,
@@ -4565,7 +4671,7 @@ impl WgpuState {
         let stream = self.push_stream(bytemuck::cast_slice(&verts));
         self.ui_vertices = verts;
         let program = self.programs.ui.clone();
-        let key = ui_pipeline_key(program.id, format);
+        let key = ui_pipeline_key(program.id, key_format(format));
         let pipeline = self.pipeline(&program, &key);
         let sampler = self.samplers.ui.clone();
         let white = self.fallbacks.white.clone();

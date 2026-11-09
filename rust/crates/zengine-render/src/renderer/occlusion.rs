@@ -24,6 +24,7 @@
 //! needs every draw, and shadow maps have a view of their own, so they all do without it, and so do frames with few
 //! triangles ([`MIN_TRIANGLES`]).
 
+#[cfg(not(windows))]
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use bytemuck::Pod;
@@ -108,6 +109,7 @@ pub struct OcclusionCounts {
 }
 
 /// The depth pyramid of a view: the farthest depth under each texel, sizes in powers of two.
+#[cfg(not(windows))]
 struct HiZ {
     size: (u32, u32),
     /// All levels, for the tests.
@@ -117,17 +119,23 @@ struct HiZ {
 }
 
 /// `ViewCulling::history` on its way to the CPU.
+#[cfg(not(windows))]
 struct HistoryReadback {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
 }
 
+#[cfg(not(windows))]
 const READBACK_IDLE: u8 = 0;
+#[cfg(not(windows))]
 const READBACK_COPIED: u8 = 1;
+#[cfg(not(windows))]
 const READBACK_MAPPING: u8 = 2;
+#[cfg(not(windows))]
 const READBACK_MAPPED: u8 = 3;
 
 /// What a batch's culling keeps for one view.
+#[cfg(not(windows))]
 struct BatchCulling {
     input: wgpu::Buffer,
     /// One bit per instance: seen at the end of the last frame.
@@ -137,6 +145,7 @@ struct BatchCulling {
 }
 
 /// A batch's dispatches of this view.
+#[cfg(not(windows))]
 struct QueuedBatch {
     group: wgpu::BindGroup,
     params: u32,
@@ -145,6 +154,7 @@ struct QueuedBatch {
 }
 
 /// What occlusion culling keeps for a camera drawing into a target ([`RenderTarget`]).
+#[cfg(not(windows))]
 pub(crate) struct ViewCulling {
     /// `ViewParams::history`.
     camera: u64,
@@ -167,6 +177,7 @@ pub(crate) struct ViewCulling {
     frame_batch_args: Vec<wgpu::Buffer>,
 }
 
+#[cfg(not(windows))]
 struct Pipelines {
     from_depth: wgpu::ComputePipeline,
     from_depth_layout: wgpu::BindGroupLayout,
@@ -181,6 +192,7 @@ struct Pipelines {
 }
 
 #[derive(Default)]
+#[cfg(not(windows))]
 pub(super) struct Occlusion {
     pipelines: Option<Pipelines>,
     /// The state of the camera being drawn, out of its target while culling is on for its frame.
@@ -191,12 +203,15 @@ pub(super) struct Occlusion {
     pub(super) min_triangles: u64,
 }
 
+#[cfg(not(windows))]
 impl Occlusion {
+    #[cfg(not(windows))]
     pub(super) fn new() -> Self {
         Occlusion { min_triangles: MIN_TRIANGLES, ..Default::default() }
     }
 }
 
+#[cfg(not(windows))]
 fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -206,6 +221,7 @@ fn buffer_entry(binding: u32, ty: wgpu::BufferBindingType, dynamic: bool) -> wgp
     }
 }
 
+#[cfg(not(windows))]
 fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
@@ -219,10 +235,12 @@ fn texture_entry(binding: u32, sample_type: wgpu::TextureSampleType) -> wgpu::Bi
     }
 }
 
+#[cfg(not(windows))]
 fn storage(read_only: bool) -> wgpu::BufferBindingType {
     wgpu::BufferBindingType::Storage { read_only }
 }
 
+#[cfg(not(windows))]
 fn create_pipelines(device: &wgpu::Device) -> Pipelines {
     let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
@@ -294,7 +312,9 @@ fn create_pipelines(device: &wgpu::Device) -> Pipelines {
     }
 }
 
+#[cfg(not(windows))]
 impl HiZ {
+    #[cfg(not(windows))]
     fn new(device: &wgpu::Device, pipelines: &Pipelines, depth: &wgpu::TextureView, width: u32, height: u32) -> HiZ {
         let size: (u32, u32) = (1 << width.max(1).ilog2(), 1 << height.max(1).ilog2());
         let mip_level_count = size.0.max(size.1).ilog2() + 1;
@@ -337,6 +357,7 @@ impl HiZ {
 }
 
 /// A buffer of at least `size` bytes: `current` when large enough, else a new one (a power of two in bytes).
+#[cfg(not(windows))]
 fn sized(
     device: &wgpu::Device,
     current: &mut wgpu::Buffer,
@@ -356,15 +377,21 @@ fn sized(
     true
 }
 
+#[cfg(not(windows))]
 const ITEMS_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_DST);
+#[cfg(not(windows))]
 const ARGS_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::INDIRECT
     .union(wgpu::BufferUsages::STORAGE)
     .union(wgpu::BufferUsages::COPY_DST)
     .union(wgpu::BufferUsages::COPY_SRC);
+#[cfg(not(windows))]
 const OUTPUT_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX.union(wgpu::BufferUsages::STORAGE);
+#[cfg(not(windows))]
 const HISTORY_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC);
 
+#[cfg(not(windows))]
 impl ViewCulling {
+    #[cfg(not(windows))]
     fn new(device: &wgpu::Device, pipelines: &Pipelines, camera: u64, rt: &RenderTarget) -> ViewCulling {
         let buffer = |label, size, usage| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
@@ -388,6 +415,7 @@ impl ViewCulling {
         }
     }
 
+    #[cfg(not(windows))]
     fn indirect(&self, (offset, step): (u64, Step)) -> Indirect {
         Indirect { args: self.args.clone(), offset, step }
     }
@@ -511,6 +539,7 @@ pub(super) fn unculled_from<'a>(mut shaders: impl Iterator<Item = Option<&'a Sha
     stop.unwrap_or(usize::MAX)
 }
 
+#[cfg(not(windows))]
 impl WgpuState {
     /// The triangles a frame needs for culling to start ([`MIN_TRIANGLES`] unless set here; 0: any frame).
     pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {
@@ -524,6 +553,7 @@ impl WgpuState {
 
     /// Starts the culling of a view with `draws` mesh items at most: its state, out of the target until
     /// [`Self::end_occlusion`].
+    #[cfg(not(windows))]
     pub(super) fn begin_occlusion(&mut self, camera: u64, rt: &mut RenderTarget, draws: usize) {
         let device = self.gpu.device.clone();
         let pipelines = self.occlusion.pipelines.get_or_insert_with(|| create_pipelines(&device));
@@ -567,6 +597,7 @@ impl WgpuState {
     /// Records `recs` (one object, or an instanced run of two or more) for culling: the arguments of its draw, and for
     /// a run the instance stream it reads. No arguments: a plain draw, of an object seen lately or of what is not culled
     /// (no culling this frame, or no bounds).
+    #[cfg(not(windows))]
     pub(super) fn occlusion_run(
         &mut self,
         recs: impl Iterator<Item = usize> + Clone,
@@ -584,6 +615,7 @@ impl WgpuState {
     }
 
     /// Records chunk record `rec` of an instance batch for culling (see [`Self::occlusion_run`]).
+    #[cfg(not(windows))]
     pub(super) fn occlusion_chunk(&mut self, rec: usize, index_count: u32) -> Option<Indirect> {
         let view = self.occlusion.view.as_mut().filter(|_| !self.occlusion.plain)?;
         let r = &self.draws[rec];
@@ -593,6 +625,7 @@ impl WgpuState {
 
     /// Queues the culling of the big batch of chunk record `rec`, instance by instance: the buffer of its visible
     /// instances, and its arguments. None: not on the GPU (see [`Self::cull_instances`]), or no culling this frame.
+    #[cfg(not(windows))]
     pub(super) fn occlusion_batch(&mut self, rec: usize, view_proj: &Mat4) -> Option<(wgpu::Buffer, Indirect)> {
         if !self.occluding() {
             return None;
@@ -651,6 +684,7 @@ impl WgpuState {
     }
 
     /// Sends the frame's items to the GPU: whether there is anything to cull.
+    #[cfg(not(windows))]
     pub(super) fn occlusion_upload(&mut self, view_proj: &Mat4) -> bool {
         let Some(view) = self.occlusion.view.as_mut() else { return false };
         let g = &view.gather;
@@ -689,6 +723,7 @@ impl WgpuState {
     }
 
     /// The compute pass before the first part of the main pass: lets through what was seen last frame.
+    #[cfg(not(windows))]
     pub(super) fn occlusion_early(&mut self, enc: &mut wgpu::CommandEncoder) {
         let view = self.occlusion.view.as_ref().expect("culling on");
         for q in &view.queued {
@@ -712,6 +747,7 @@ impl WgpuState {
     }
 
     /// The compute pass after the first part of the main pass: the depth pyramid, and the draws of what it shows.
+    #[cfg(not(windows))]
     pub(super) fn occlusion_late(&mut self, enc: &mut wgpu::CommandEncoder) {
         let timing = self.timers.pass("GPU.Occlusion");
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -737,6 +773,7 @@ impl WgpuState {
     }
 
     /// Copies the history for the CPU, unless the last copy is still on its way.
+    #[cfg(not(windows))]
     fn read_history(&mut self, enc: &mut wgpu::CommandEncoder) {
         let view = self.occlusion.view.as_mut().expect("culling on");
         let size = view.history.size();
@@ -762,6 +799,7 @@ impl WgpuState {
         }
     }
 
+    #[cfg(not(windows))]
     fn dispatch_items(pass: &mut wgpu::ComputePass<'_>, view: &ViewCulling, pipeline: &wgpu::ComputePipeline) {
         if let Some(group) = view.group.as_ref().filter(|_| !view.gather.items.is_empty()) {
             pass.set_pipeline(pipeline);
@@ -771,6 +809,7 @@ impl WgpuState {
     }
 
     /// After the view's submit: gives the camera's state back to its target.
+    #[cfg(not(windows))]
     pub(super) fn end_occlusion(&mut self, rt: &mut RenderTarget) {
         let Some(view) = self.occlusion.view.take() else { return };
         if let Some(r) = view.readback.as_ref().filter(|r| r.state.load(Ordering::Acquire) == READBACK_COPIED) {
@@ -786,6 +825,7 @@ impl WgpuState {
 
     /// What the compute shaders let through in the last frame of camera `camera` (`ViewParams::history`) in `rt`. Waits
     /// for the GPU. None: that camera has not been culled.
+    #[cfg(not(windows))]
     pub fn occlusion_counts(&self, rt: &RenderTarget, camera: u64) -> Option<OcclusionCounts> {
         let view = rt.occlusion.iter().find(|v| v.camera == camera)?;
         let mut counts = OcclusionCounts { early: view.gather.plain, late: 0 };
@@ -821,6 +861,7 @@ impl WgpuState {
     }
 }
 
+#[cfg(not(windows))]
 fn compute_timestamps(t: &Option<(wgpu::QuerySet, u32, u32)>) -> Option<wgpu::ComputePassTimestampWrites<'_>> {
     t.as_ref().map(|(q, b, e)| wgpu::ComputePassTimestampWrites {
         query_set: q,

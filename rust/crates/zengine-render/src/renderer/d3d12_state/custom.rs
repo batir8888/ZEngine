@@ -4,11 +4,10 @@
 
 use super::scene::{D3d12Draws, TextureSamplers};
 use super::*;
-use crate::custom;
-use crate::dxil_reflect;
 use crate::program::compile_dxil_cached;
 use crate::renderer::custom_material::{self, VariantOptions};
 use crate::renderer::draw_list::Rec;
+use crate::{custom, dxil_reflect, rhi};
 
 /// A compiled variant of a shader asset's pass.
 pub(super) struct CustomProgram {
@@ -87,8 +86,8 @@ pub(super) type GrabSize = (Format, u32, u32);
 
 /// The main pass's colour format, g-buffer format and whether it has the targets of global illumination.
 pub(super) struct MainTargets {
-    pub color: wgpu::TextureFormat,
-    pub gbuffer: Option<wgpu::TextureFormat>,
+    pub color: rhi::Format,
+    pub gbuffer: Option<rhi::Format>,
     pub gi: bool,
     pub grab: GrabSize,
 }

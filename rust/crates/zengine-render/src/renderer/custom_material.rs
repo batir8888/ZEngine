@@ -4,6 +4,7 @@
 
 use super::draw_list::{DrawGpu, Rec};
 use super::*;
+use crate::rhi;
 
 /// Where and how the passes of a material are drawn.
 pub(super) struct VariantOptions {
@@ -140,9 +141,9 @@ pub(super) fn vertex_kind(inputs: [u8; 3], instance: Option<[u8; 7]>, lightmap: 
 pub(super) fn set_pass_states(key: &mut PipelineKey, s: &ShaderAsset, mat: &Material, pass: usize, main: bool) -> u32 {
     let p = &s.passes[pass];
     key.cull = match p.cull {
-        0 => None,
-        1 => Some(wgpu::Face::Front),
-        _ => Some(wgpu::Face::Back),
+        0 => rhi::Cull::None,
+        1 => rhi::Cull::Front,
+        _ => rhi::Cull::Back,
     };
     key.blend = match p.blend {
         1 => Blend::Alpha,

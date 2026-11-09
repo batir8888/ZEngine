@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::dxc::{CB_BASE, SAMPLER_BASE, SRV_BASE, UAV_BASE};
 use crate::passthrough::Reflection;
 use crate::program::BindKind;
+use crate::rhi;
 
 /// A member of a constant buffer or struct: name, offset in the buffer, size in bytes.
 type Member = (String, usize, usize);
@@ -105,19 +106,19 @@ fn resource(name: &str, format: &str, dim: &str, srv: bool) -> Result<BindKind, 
     let view = match dim {
         "r/o" | "r/w" => return Ok(BindKind::Storage { read_only: dim == "r/o" }),
         "ras" => return Ok(BindKind::AccelerationStructure),
-        "1d" => wgpu::TextureViewDimension::D1,
-        "2d" => wgpu::TextureViewDimension::D2,
-        "2darray" => wgpu::TextureViewDimension::D2Array,
-        "3d" => wgpu::TextureViewDimension::D3,
-        "cube" => wgpu::TextureViewDimension::Cube,
-        "cubearray" => wgpu::TextureViewDimension::CubeArray,
+        "1d" => rhi::ViewDimension::D1,
+        "2d" => rhi::ViewDimension::D2,
+        "2darray" => rhi::ViewDimension::D2Array,
+        "3d" => rhi::ViewDimension::D3,
+        "cube" => rhi::ViewDimension::Cube,
+        "cubearray" => rhi::ViewDimension::CubeArray,
         _ => return Err(format!("'{name}': {dim} resources are not supported")),
     };
     // Storage textures (`u`) sample nothing: the kind only names the view, as naga's reflection does.
     let sample = match format {
-        "u32" if srv => wgpu::TextureSampleType::Uint,
-        "i32" if srv => wgpu::TextureSampleType::Sint,
-        _ => wgpu::TextureSampleType::Float { filterable: true },
+        "u32" if srv => rhi::SampleType::Uint,
+        "i32" if srv => rhi::SampleType::Sint,
+        _ => rhi::SampleType::Float,
     };
     Ok(BindKind::Texture { dim: view, sample })
 }

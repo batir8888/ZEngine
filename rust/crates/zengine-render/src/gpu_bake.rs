@@ -8,10 +8,12 @@
 //! about two seconds and the rest of the machine waits for it meanwhile.
 
 use std::sync::atomic::Ordering;
+#[cfg(not(windows))]
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
+#[cfg(not(windows))]
 use wgpu::util::DeviceExt;
 use zengine_gi::{BakeScene, ProbeSum, RayTracer, TexelSum, TracePass, TracerFactory};
 use zengine_math::Vec3;
@@ -19,7 +21,9 @@ use zengine_math::Vec3;
 #[cfg(windows)]
 use crate::d3d12::{self, Bind};
 use crate::dxc::Stage;
+#[cfg(not(windows))]
 use crate::gpu::Gpu;
+#[cfg(not(windows))]
 use crate::program::build_stage;
 #[cfg(windows)]
 use crate::rhi::{BufferRange, BufferUsage};
@@ -239,6 +243,7 @@ impl GpuScene {
 
 /// Where a baker traces: a wgpu device of its own, or a device of the engine's own D3D12 backend (backlog G-1).
 enum Backend {
+    #[cfg(not(windows))]
     Wgpu(WgpuBaker),
     #[cfg(windows)]
     D3d12(D3d12Baker),
@@ -246,6 +251,7 @@ enum Backend {
 
 /// The buffers of one [`Run`]: its units, its output and the copy the output is read back from.
 enum RunBuffers {
+    #[cfg(not(windows))]
     Wgpu(WgpuRun),
     #[cfg(windows)]
     D3d12(D3d12Run),
@@ -274,6 +280,7 @@ impl GpuBaker {
     }
 
     /// [`GpuBaker::new`] on a wgpu device of its own.
+    #[cfg(not(windows))]
     pub fn new_wgpu(scene: &BakeScene) -> Result<GpuBaker, String> {
         let g = GpuScene::new(scene);
         Ok(Self::with(Backend::Wgpu(WgpuBaker::new(&g)?), scene, &g))
@@ -308,19 +315,17 @@ impl GpuBaker {
 
     /// Whether the baker runs on the engine's own D3D12 backend.
     pub fn is_own_d3d12(&self) -> bool {
-        #[cfg(windows)]
-        if let Backend::D3d12(_) = self.backend {
-            return true;
-        }
-        false
+        cfg!(windows)
     }
 
     /// What the D3D12 debug layer reported (nothing on wgpu or without the layer).
     pub fn debug_messages(&self) -> Vec<String> {
         #[cfg(windows)]
-        if let Backend::D3d12(b) = &self.backend {
-            return b.device.debug_messages();
+        {
+            let Backend::D3d12(b) = &self.backend;
+            b.device.debug_messages()
         }
+        #[cfg(not(windows))]
         Vec::new()
     }
 
@@ -360,6 +365,7 @@ impl GpuBaker {
         let n = run.units.len();
         let size = (n.min(MOST_UNITS) * run.stride * size_of::<[f32; 4]>()) as u64;
         let buffers = match &mut self.backend {
+            #[cfg(not(windows))]
             Backend::Wgpu(b) => RunBuffers::Wgpu(b.buffers(run.units, size)),
             #[cfg(windows)]
             Backend::D3d12(b) => RunBuffers::D3d12(b.buffers(run.units, size)?),
@@ -393,6 +399,7 @@ impl GpuBaker {
                 let bytes = (count * run.stride * size_of::<[f32; 4]>()) as u64;
                 let mut read = |data: &[[f32; 4]]| out(first, data);
                 match (&mut self.backend, &buffers) {
+                    #[cfg(not(windows))]
                     (Backend::Wgpu(b), RunBuffers::Wgpu(r)) => {
                         b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
                     }
@@ -400,8 +407,6 @@ impl GpuBaker {
                     (Backend::D3d12(b), RunBuffers::D3d12(r)) => {
                         b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
                     }
-                    #[cfg(windows)]
-                    _ => unreachable!("the buffers of another backend"),
                 }
                 // Towards the target, but never much more at once: scenes get slower where the rays go next.
                 let seconds = start.elapsed().as_secs_f64().max(1e-4);
@@ -425,6 +430,7 @@ impl GpuBaker {
 /// The baker's wgpu device. It is a device of its own, not the one the editor draws with: it can ask for the buffer
 /// sizes a large scene needs, it works while the editor runs on OpenGL, and a device lost to it costs a bake, not the
 /// editor (the job goes on on the CPU).
+#[cfg(not(windows))]
 struct WgpuBaker {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -439,13 +445,16 @@ struct WgpuBaker {
     error: Arc<Mutex<Option<String>>>,
 }
 
+#[cfg(not(windows))]
 struct WgpuRun {
     group: wgpu::BindGroup,
     output: wgpu::Buffer,
     staging: wgpu::Buffer,
 }
 
+#[cfg(not(windows))]
 impl WgpuBaker {
+    #[cfg(not(windows))]
     fn new(g: &GpuScene) -> Result<WgpuBaker, String> {
         let instance = Gpu::new_instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -576,6 +585,7 @@ impl WgpuBaker {
     }
 
     /// The buffers of a run of `units` with `size` bytes of output.
+    #[cfg(not(windows))]
     fn buffers(&self, units: &[Unit], size: u64) -> WgpuRun {
         let units = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("baker units"),
@@ -611,6 +621,7 @@ impl WgpuBaker {
     }
 
     /// One dispatch of `kernel` over `count` units, its first `bytes` of output to `read`.
+    #[cfg(not(windows))]
     fn dispatch(
         &mut self,
         r: &WgpuRun,

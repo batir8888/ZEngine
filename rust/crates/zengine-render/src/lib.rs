@@ -1,7 +1,8 @@
-//! ZEngine renderer on wgpu.
+//! ZEngine renderer: the engine's own D3D12 on Windows, wgpu on the other platforms.
 //!
 //! Port of Renderer, Shader and ShaderGraph. HLSL stays the shader language: built-in shaders, `.shader`
-//! assets and generated shader graph code go through DXC (HLSL -> SPIR-V) and naga into wgpu.
+//! assets and generated shader graph code go through DXC, to DXIL on Windows, elsewhere to SPIR-V and through naga
+//! into wgpu.
 
 pub mod capture;
 pub mod cb;
@@ -34,10 +35,12 @@ pub mod uniforms;
 pub mod vfx;
 
 pub use capture::FrameEvent;
-pub use gpu::{Gpu, GraphicsApi};
+#[cfg(not(windows))]
+pub use gpu::Gpu;
+pub use gpu::GraphicsApi;
+pub use renderer::occlusion::OcclusionCounts;
 pub use renderer::{
     DrawMode, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDraw, UiDrawData, UiGpuVertex,
     UiVertex, ViewParams, VirtualTextureStats, merge_ui_batches,
 };
-pub use renderer::occlusion::OcclusionCounts;
 pub use target::RenderTarget;

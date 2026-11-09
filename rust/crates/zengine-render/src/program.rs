@@ -1,21 +1,32 @@
-//! Shader programs: HLSL entry points compiled with DXC (cached on disk), reflected with naga, and wgpu pipelines
-//! built from them for the vertex layouts and render states a draw needs.
+//! Shader programs: HLSL entry points compiled with DXC (cached on disk), and what a pipeline is made of whatever the
+//! backend ([`PipelineKey`], [`RenderStates`]). Off Windows (`cfg(not(windows))`, the only code here that sees wgpu and
+//! naga) stages are reflected with naga and wgpu pipelines built from them for the vertex layouts and render states a
+//! draw needs.
 //!
 //! Every resource of a program lives in bind group 0 (see `dxc` for the register mapping). Constant buffers are
 //! bound with dynamic offsets into the frame's [`crate::uniforms::UniformArena`], so one bind group per set of
 //! textures and samplers serves every draw.
 
+#[cfg(not(windows))]
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(not(windows))]
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, RwLock};
+#[cfg(not(windows))]
+use std::sync::{Mutex, Weak};
 
-use zengine_core::{FastMap, log_warn};
+#[cfg(not(windows))]
+use zengine_core::FastMap;
+use zengine_core::log_warn;
 
-use crate::dxc::{self, CB_BASE, SAMPLER_BASE, SRV_BASE, Stage, UAV_BASE};
-use crate::rhi;
+use crate::dxc::Stage;
+#[cfg(not(windows))]
+use crate::dxc::{CB_BASE, SAMPLER_BASE, SRV_BASE, UAV_BASE};
+use crate::{dxc, rhi};
 
 /// What a binding of the program expects.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,8 +36,8 @@ pub enum BindKind {
         size: u64,
     },
     Texture {
-        dim: wgpu::TextureViewDimension,
-        sample: wgpu::TextureSampleType,
+        dim: rhi::ViewDimension,
+        sample: rhi::SampleType,
     },
     Sampler {
         comparison: bool,
@@ -39,6 +50,7 @@ pub enum BindKind {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(not(windows))]
 pub struct Binding {
     pub binding: u32,
     pub name: String,
@@ -46,6 +58,7 @@ pub struct Binding {
     pub visibility: wgpu::ShaderStages,
 }
 
+#[cfg(not(windows))]
 impl Binding {
     /// The D3D register of the binding ("b0", "t3", "s1", "u0").
     pub fn register(&self) -> String {
@@ -63,6 +76,7 @@ impl Binding {
 }
 
 /// Resources a program uses, from the naga module of one stage.
+#[cfg(not(windows))]
 pub fn reflect(module: &naga::Module, stage: wgpu::ShaderStages) -> Vec<Binding> {
     let mut out = Vec::new();
     for (_, g) in module.global_variables.iter() {
@@ -81,18 +95,18 @@ pub fn reflect(module: &naga::Module, stage: wgpu::ShaderStages) -> Vec<Binding>
             }
             (naga::AddressSpace::Handle, naga::TypeInner::Image { dim, arrayed, class }) => {
                 let dim = match (dim, arrayed) {
-                    (naga::ImageDimension::D1, _) => wgpu::TextureViewDimension::D1,
-                    (naga::ImageDimension::D2, false) => wgpu::TextureViewDimension::D2,
-                    (naga::ImageDimension::D2, true) => wgpu::TextureViewDimension::D2Array,
-                    (naga::ImageDimension::D3, _) => wgpu::TextureViewDimension::D3,
-                    (naga::ImageDimension::Cube, false) => wgpu::TextureViewDimension::Cube,
-                    (naga::ImageDimension::Cube, true) => wgpu::TextureViewDimension::CubeArray,
+                    (naga::ImageDimension::D1, _) => rhi::ViewDimension::D1,
+                    (naga::ImageDimension::D2, false) => rhi::ViewDimension::D2,
+                    (naga::ImageDimension::D2, true) => rhi::ViewDimension::D2Array,
+                    (naga::ImageDimension::D3, _) => rhi::ViewDimension::D3,
+                    (naga::ImageDimension::Cube, false) => rhi::ViewDimension::Cube,
+                    (naga::ImageDimension::Cube, true) => rhi::ViewDimension::CubeArray,
                 };
                 let sample = match class {
-                    naga::ImageClass::Depth { .. } => wgpu::TextureSampleType::Depth,
-                    naga::ImageClass::Sampled { kind: naga::ScalarKind::Sint, .. } => wgpu::TextureSampleType::Sint,
-                    naga::ImageClass::Sampled { kind: naga::ScalarKind::Uint, .. } => wgpu::TextureSampleType::Uint,
-                    _ => wgpu::TextureSampleType::Float { filterable: true },
+                    naga::ImageClass::Depth { .. } => rhi::SampleType::Depth,
+                    naga::ImageClass::Sampled { kind: naga::ScalarKind::Sint, .. } => rhi::SampleType::Sint,
+                    naga::ImageClass::Sampled { kind: naga::ScalarKind::Uint, .. } => rhi::SampleType::Uint,
+                    _ => rhi::SampleType::Float,
                 };
                 BindKind::Texture { dim, sample }
             }
@@ -104,6 +118,7 @@ pub fn reflect(module: &naga::Module, stage: wgpu::ShaderStages) -> Vec<Binding>
 }
 
 /// Bindings of several stages merged (same binding: visibilities combined, the larger buffer size kept).
+#[cfg(not(windows))]
 fn merge(stages: &[Vec<Binding>]) -> Vec<Binding> {
     let mut map: BTreeMap<u32, Binding> = BTreeMap::new();
     for b in stages.iter().flatten() {
@@ -205,6 +220,7 @@ pub fn instance_input_locations(semantics: &[(String, u32)]) -> Option<[u8; 7]> 
 }
 
 /// A compiled stage: the naga module and its entry point.
+#[cfg(not(windows))]
 pub struct StageCode {
     pub module: wgpu::ShaderModule,
     pub entry: String,
@@ -236,6 +252,7 @@ impl StageSource {
 
 /// `source` as a shared string: the same text gets the same one while a stage keeps it (keyword variants of a
 /// shader format their source anew, the built-in stages pass one string). Texts of another length are not compared.
+#[cfg(not(windows))]
 fn shared_source(source: &str) -> Arc<str> {
     static SHARED: Mutex<Vec<Weak<str>>> = Mutex::new(Vec::new());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -249,6 +266,7 @@ fn shared_source(source: &str) -> Arc<str> {
 }
 
 /// The colour outputs of entry point `entry` (highest `@location` + 1).
+#[cfg(not(windows))]
 fn fragment_outputs(module: &naga::Module, entry: &str) -> u32 {
     let Some(ep) = module.entry_points.iter().find(|e| e.name == entry) else { return 0 };
     let Some(result) = &ep.function.result else { return 0 };
@@ -263,9 +281,11 @@ fn fragment_outputs(module: &naga::Module, entry: &str) -> u32 {
     .unwrap_or(0)
 }
 
+#[cfg(not(windows))]
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A vertex (+ fragment) or compute program with its bind group layout.
+#[cfg(not(windows))]
 pub struct Program {
     pub id: u64,
     pub name: String,
@@ -277,11 +297,14 @@ pub struct Program {
     pub pipeline_layout: wgpu::PipelineLayout,
 }
 
+#[cfg(not(windows))]
 impl Program {
     /// Constant buffer bindings in binding order: the order of the dynamic offsets.
+    #[cfg(not(windows))]
     pub fn uniform_bindings(&self) -> impl Iterator<Item = &Binding> {
         self.bindings.iter().filter(|b| matches!(b.kind, BindKind::Uniform { .. }))
     }
+    #[cfg(not(windows))]
     pub fn binding(&self, binding: u32) -> Option<&Binding> {
         self.bindings.iter().find(|b| b.binding == binding)
     }
@@ -302,10 +325,13 @@ pub struct LayoutOverrides {
 
 /// Library bindings every program reads without filtering: the shadow maps as plain depth values (`shadowMapRaw`,
 /// `localShadowMapRaw` of zengine.hlsl; soft shadows search them for blockers).
+#[cfg(not(windows))]
 const RAW_DEPTH_TEXTURES: [u32; 2] = [SRV_BASE + 25, SRV_BASE + 26];
 /// The point sampler they are read with (`samRaw`), in a register other programs use for filtering samplers.
+#[cfg(not(windows))]
 const RAW_SAMPLERS: [u32; 1] = [SAMPLER_BASE + 2];
 
+#[cfg(not(windows))]
 fn layout_entries(bindings: &[Binding], ov: &LayoutOverrides) -> Vec<wgpu::BindGroupLayoutEntry> {
     let reads_raw_depth = bindings.iter().any(|b| RAW_DEPTH_TEXTURES.contains(&b.binding));
     bindings
@@ -331,9 +357,21 @@ fn layout_entries(bindings: &[Binding], ov: &LayoutOverrides) -> Vec<wgpu::BindG
                     {
                         wgpu::TextureSampleType::Float { filterable: false }
                     } else {
-                        *sample
+                        match sample {
+                            rhi::SampleType::Float => wgpu::TextureSampleType::Float { filterable: true },
+                            rhi::SampleType::Depth => wgpu::TextureSampleType::Depth,
+                            rhi::SampleType::Sint => wgpu::TextureSampleType::Sint,
+                            rhi::SampleType::Uint => wgpu::TextureSampleType::Uint,
+                        }
                     },
-                    view_dimension: *dim,
+                    view_dimension: match dim {
+                        rhi::ViewDimension::D1 => wgpu::TextureViewDimension::D1,
+                        rhi::ViewDimension::D2 => wgpu::TextureViewDimension::D2,
+                        rhi::ViewDimension::D2Array => wgpu::TextureViewDimension::D2Array,
+                        rhi::ViewDimension::Cube => wgpu::TextureViewDimension::Cube,
+                        rhi::ViewDimension::CubeArray => wgpu::TextureViewDimension::CubeArray,
+                        rhi::ViewDimension::D3 => wgpu::TextureViewDimension::D3,
+                    },
                     multisampled: false,
                 },
                 BindKind::Sampler { comparison } => wgpu::BindingType::Sampler(if *comparison {
@@ -602,6 +640,7 @@ pub fn precompile_dxil_stage(
 }
 
 /// One stage: DXC, then naga (parse + validate), then a wgpu shader module.
+#[cfg(not(windows))]
 pub fn build_stage(
     device: &wgpu::Device,
     source: &str,
@@ -642,6 +681,7 @@ pub fn build_stage(
 /// one phi read another one already stored (the GPU baker's next ray origin took the new direction once DXC's
 /// `--simplify-instructions` folded the origin into the phi). Such values go to temporaries before the first store: a
 /// parallel copy.
+#[cfg(not(windows))]
 fn parallel_loop_phis(module: &mut naga::Module) {
     let functions = module.functions.iter_mut().map(|(_, f)| f);
     for f in functions.chain(module.entry_points.iter_mut().map(|e| &mut e.function)) {
@@ -652,6 +692,7 @@ fn parallel_loop_phis(module: &mut naga::Module) {
 
 /// Stores the values of the body that the `continuing` blocks of the loops in `block` store in local variables into
 /// temporaries first (see [`parallel_loop_phis`]).
+#[cfg(not(windows))]
 fn parallel_phi_stores(
     block: &mut naga::Block,
     expressions: &mut naga::Arena<naga::Expression>,
@@ -723,6 +764,7 @@ fn parallel_phi_stores(
 }
 
 /// Adds the expressions `block` emits, at any depth, to `out`.
+#[cfg(not(windows))]
 fn emitted(block: &naga::Block, out: &mut HashSet<naga::Handle<naga::Expression>>) {
     use naga::Statement;
     for stmt in block.iter() {
@@ -743,8 +785,10 @@ fn emitted(block: &naga::Block, out: &mut HashSet<naga::Handle<naga::Expression>
     }
 }
 
+#[cfg(not(windows))]
 impl Program {
     /// A render program from its stages (`fs` may be absent for depth-only passes).
+    #[cfg(not(windows))]
     pub fn new(
         device: &wgpu::Device,
         name: &str,
@@ -770,11 +814,13 @@ impl Program {
         }
     }
 
+    #[cfg(not(windows))]
     pub fn new_compute(device: &wgpu::Device, name: &str, cs: StageCode) -> Program {
         Self::new_compute_with(device, name, cs, &LayoutOverrides::default())
     }
 
     /// [`Program::new_compute`] with layout overrides (unfilterable textures).
+    #[cfg(not(windows))]
     pub fn new_compute_with(device: &wgpu::Device, name: &str, cs: StageCode, ov: &LayoutOverrides) -> Program {
         let bindings = merge(std::slice::from_ref(&cs.bindings));
         let (bind_group_layout, pipeline_layout) = Self::layouts(device, name, &bindings, ov);
@@ -790,6 +836,7 @@ impl Program {
         }
     }
 
+    #[cfg(not(windows))]
     fn layouts(
         device: &wgpu::Device,
         name: &str,
@@ -842,115 +889,85 @@ pub enum VertexKind {
     Ui,
 }
 
-const MESH_ATTRS: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2];
-const INST_ATTRS: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
-    3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4, 9 => Float32x4];
-const SKIN_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![3 => Uint8x4, 4 => Float32x4];
-const UV2_ATTRS: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![3 => Float32x2];
-const LINE_ATTRS: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
-const PARTICLE_ATTRS: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4];
-const PARTICLE_INSTANCE_ATTRS: [wgpu::VertexAttribute; 3] =
-    wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32];
-const SPRITE_ATTRS: [wgpu::VertexAttribute; 4] =
-    wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4];
-const UI_ATTRS: [wgpu::VertexAttribute; 5] =
-    wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4, 4 => Uint32];
-
 impl VertexKind {
-    pub fn buffers(self) -> Vec<wgpu::VertexBufferLayout<'static>> {
-        let vertex = |stride: u64, attributes: &'static [wgpu::VertexAttribute]| wgpu::VertexBufferLayout {
-            array_stride: stride,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes,
-        };
+    /// The vertex streams of this format.
+    pub fn buffers(self) -> Vec<rhi::VertexBufferLayout> {
+        use rhi::VertexFormat::{Float32, Float32x2, Float32x3, Float32x4, Uint8x4, Uint32};
+        let stream = |stride, instance, attributes| rhi::VertexBufferLayout { stride, instance, attributes };
+        let vertex = |stride, attributes| stream(stride, false, attributes);
+        let mesh = || packed(&[(0, Float32x3), (1, Float32x3), (2, Float32x2)]);
+        let mapped = |loc| mapped_attributes(loc);
         match self {
             VertexKind::None => Vec::new(),
-            VertexKind::Mesh => vec![vertex(32, &MESH_ATTRS)],
-            VertexKind::MeshMapped(loc) => vec![vertex(32, mapped_attributes(loc))],
-            VertexKind::MeshInstanced => vec![
-                vertex(32, &MESH_ATTRS),
-                wgpu::VertexBufferLayout {
-                    array_stride: 112,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &INST_ATTRS,
-                },
-            ],
-            VertexKind::MeshMappedInstanced(loc, inst) => vec![
-                vertex(32, mapped_attributes(loc)),
-                wgpu::VertexBufferLayout {
-                    array_stride: 112,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: mapped_instance_attributes(inst),
-                },
-            ],
-            VertexKind::Skinned => vec![vertex(32, &MESH_ATTRS), vertex(20, &SKIN_ATTRS)],
-            VertexKind::MeshLightmapped => vec![vertex(32, &MESH_ATTRS), vertex(8, &UV2_ATTRS)],
-            VertexKind::MeshMappedLightmapped(loc, uv2) => {
-                vec![vertex(32, mapped_attributes(loc)), vertex(8, lightmap_uv_attributes(uv2))]
+            VertexKind::Mesh => vec![vertex(32, mesh())],
+            VertexKind::MeshMapped(loc) => vec![vertex(32, mapped(loc))],
+            VertexKind::MeshInstanced => {
+                let rows: Vec<_> = (3..10).map(|location| (location, Float32x4)).collect();
+                vec![vertex(32, mesh()), stream(112, true, packed(&rows))]
             }
-            VertexKind::Line => vec![vertex(28, &LINE_ATTRS)],
-            VertexKind::Particle => vec![vertex(36, &PARTICLE_ATTRS)],
-            VertexKind::ParticleInstance => vec![wgpu::VertexBufferLayout {
-                array_stride: 36,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &PARTICLE_INSTANCE_ATTRS,
-            }],
-            VertexKind::Sprite => vec![vertex(52, &SPRITE_ATTRS)],
-            VertexKind::Ui => vec![vertex(52, &UI_ATTRS)],
+            VertexKind::MeshMappedInstanced(loc, inst) => {
+                vec![vertex(32, mapped(loc)), stream(112, true, mapped_instance_attributes(inst))]
+            }
+            VertexKind::Skinned => vec![vertex(32, mesh()), vertex(20, packed(&[(3, Uint8x4), (4, Float32x4)]))],
+            VertexKind::MeshLightmapped => vec![vertex(32, mesh()), vertex(8, packed(&[(3, Float32x2)]))],
+            VertexKind::MeshMappedLightmapped(loc, uv2) => {
+                vec![vertex(32, mapped(loc)), vertex(8, packed(&[(uv2 as u32, Float32x2)]))]
+            }
+            VertexKind::Line => vec![vertex(28, packed(&[(0, Float32x3), (1, Float32x4)]))],
+            VertexKind::Particle => vec![vertex(36, packed(&[(0, Float32x3), (1, Float32x2), (2, Float32x4)]))],
+            VertexKind::ParticleInstance => {
+                vec![stream(36, true, packed(&[(0, Float32x4), (1, Float32x4), (2, Float32)]))]
+            }
+            VertexKind::Sprite => {
+                vec![vertex(52, packed(&[(0, Float32x3), (1, Float32x2), (2, Float32x4), (3, Float32x4)]))]
+            }
+            VertexKind::Ui => {
+                vec![vertex(52, packed(&[(0, Float32x2), (1, Float32x2), (2, Float32x4), (3, Float32x4), (4, Uint32)]))]
+            }
         }
     }
 }
 
-/// Per-instance attributes (world rows, normal rows) at the given locations (kept for the life of the process).
-fn mapped_instance_attributes(loc: [u8; 7]) -> &'static [wgpu::VertexAttribute] {
-    use std::sync::{LazyLock, Mutex};
-    static CACHE: LazyLock<Mutex<HashMap<[u8; 7], &'static [wgpu::VertexAttribute]>>> = LazyLock::new(Default::default);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    c.entry(loc).or_insert_with(|| {
-        let attrs: Vec<wgpu::VertexAttribute> = loc
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| **l != 255)
-            .map(|(i, &l)| wgpu::VertexAttribute {
-                format: wgpu::VertexFormat::Float32x4,
-                offset: i as u64 * 16,
-                shader_location: l as u32,
-            })
-            .collect();
-        Box::leak(attrs.into_boxed_slice())
-    })
+/// Attributes laid out one after another.
+fn packed(attributes: &[(u32, rhi::VertexFormat)]) -> Vec<rhi::VertexAttribute> {
+    let mut offset = 0;
+    attributes
+        .iter()
+        .map(|&(location, format)| {
+            let attribute = rhi::VertexAttribute { location, format, offset };
+            offset += match format {
+                rhi::VertexFormat::Float32 | rhi::VertexFormat::Uint32 | rhi::VertexFormat::Uint8x4 => 4,
+                rhi::VertexFormat::Float32x2 => 8,
+                rhi::VertexFormat::Float32x3 => 12,
+                rhi::VertexFormat::Float32x4 => 16,
+            };
+            attribute
+        })
+        .collect()
 }
 
-/// The lightmap UV attribute at location `loc` (one per location, kept for the life of the process).
-fn lightmap_uv_attributes(loc: u8) -> &'static [wgpu::VertexAttribute] {
-    static ALL: std::sync::LazyLock<Vec<[wgpu::VertexAttribute; 1]>> = std::sync::LazyLock::new(|| {
-        (0..=255u32)
-            .map(|l| [wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: l }])
-            .collect()
-    });
-    &ALL[loc as usize]
+/// Per-instance attributes (world rows, normal rows) at the given locations.
+fn mapped_instance_attributes(loc: [u8; 7]) -> Vec<rhi::VertexAttribute> {
+    loc.iter()
+        .enumerate()
+        .filter(|(_, l)| **l != 255)
+        .map(|(i, &l)| rhi::VertexAttribute {
+            location: l as u32,
+            format: rhi::VertexFormat::Float32x4,
+            offset: i as u32 * 16,
+        })
+        .collect()
 }
 
-/// Mesh attributes at the given locations (kept for the life of the process: one per distinct mapping).
-fn mapped_attributes(loc: [u8; 3]) -> &'static [wgpu::VertexAttribute] {
-    use std::sync::{LazyLock, Mutex};
-    static CACHE: LazyLock<Mutex<HashMap<[u8; 3], &'static [wgpu::VertexAttribute]>>> = LazyLock::new(Default::default);
-    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    c.entry(loc).or_insert_with(|| {
-        let all = [
-            (wgpu::VertexFormat::Float32x3, 0u64),
-            (wgpu::VertexFormat::Float32x3, 12),
-            (wgpu::VertexFormat::Float32x2, 24),
-        ];
-        let attrs: Vec<wgpu::VertexAttribute> = all
-            .iter()
-            .zip(loc)
-            .filter(|(_, l)| *l != 255)
-            .map(|(&(format, offset), l)| wgpu::VertexAttribute { format, offset, shader_location: l as u32 })
-            .collect();
-        Box::leak(attrs.into_boxed_slice())
-    })
+/// Mesh attributes at the given locations.
+fn mapped_attributes(loc: [u8; 3]) -> Vec<rhi::VertexAttribute> {
+    let all =
+        [(rhi::VertexFormat::Float32x3, 0), (rhi::VertexFormat::Float32x3, 12), (rhi::VertexFormat::Float32x2, 24)];
+    all.iter()
+        .zip(loc)
+        .filter(|(_, l)| *l != 255)
+        .map(|(&(format, offset), l)| rhi::VertexAttribute { location: l as u32, format, offset })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -974,26 +991,26 @@ pub enum DepthMode {
     /// Always pass, write.
     AlwaysWrite,
     /// Another comparison (ZTest of shader passes), and whether depth is written.
-    Compare(wgpu::CompareFunction, bool),
+    Compare(rhi::Compare, bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PipelineKey {
     pub program: u64,
     pub vertex: VertexKind,
-    pub color: Option<wgpu::TextureFormat>,
-    pub depth: Option<wgpu::TextureFormat>,
+    pub color: Option<rhi::Format>,
+    pub depth: Option<rhi::Format>,
     pub blend: Blend,
     pub depth_mode: DepthMode,
-    pub cull: Option<wgpu::Face>,
+    pub cull: rhi::Cull,
     pub wireframe: bool,
-    pub topology: wgpu::PrimitiveTopology,
+    pub topology: rhi::Topology,
     /// Constant depth bias (and slope bias x 1000) of shadow casters / overlays.
     pub depth_bias: i32,
     pub slope_bias_milli: i32,
     /// A second colour target (the g-buffer of screen-space reflections): written by programs with two outputs
     /// when opaque, masked off for everything else.
-    pub gbuffer: Option<wgpu::TextureFormat>,
+    pub gbuffer: Option<rhi::Format>,
     /// Two more g-buffer targets of the same format (screen-space global illumination), written by programs with
     /// four outputs under the same conditions.
     pub gbuffer_gi: bool,
@@ -1008,10 +1025,10 @@ pub struct PipelineKey {
 /// The stencil state of a pipeline (front and back faces alike).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StencilKey {
-    pub compare: wgpu::CompareFunction,
-    pub pass: wgpu::StencilOperation,
-    pub fail: wgpu::StencilOperation,
-    pub depth_fail: wgpu::StencilOperation,
+    pub compare: rhi::Compare,
+    pub pass: rhi::StencilOp,
+    pub fail: rhi::StencilOp,
+    pub depth_fail: rhi::StencilOp,
     pub read_mask: u8,
     pub write_mask: u8,
 }
@@ -1019,8 +1036,7 @@ pub struct StencilKey {
 impl StencilKey {
     /// From Unity's numbering of `CompareFunction` and `StencilOp` (see [`crate::shader::StencilDesc`]).
     pub fn from_unity(comp: u32, pass: u32, fail: u32, zfail: u32, read_mask: u32, write_mask: u32) -> Self {
-        use wgpu::CompareFunction as C;
-        use wgpu::StencilOperation as O;
+        use rhi::{Compare as C, StencilOp as O};
         let op = |o: u32| match o {
             1 => O::Zero,
             2 => O::Replace,
@@ -1049,25 +1065,28 @@ impl StencilKey {
             write_mask: write_mask.min(255) as u8,
         }
     }
+
+    /// Whether the stencil does anything: a test that always passes and keeps every value does not, nor do masks
+    /// of zero.
+    fn enabled(&self) -> bool {
+        let keeps = [self.pass, self.fail, self.depth_fail].iter().all(|o| *o == rhi::StencilOp::Keep);
+        !(self.compare == rhi::Compare::Always && keeps) && (self.read_mask != 0 || self.write_mask != 0)
+    }
 }
 
 impl PipelineKey {
+    #[cfg(not(windows))]
     pub fn new(
         program: &Program,
         vertex: VertexKind,
         color: Option<wgpu::TextureFormat>,
         depth: Option<wgpu::TextureFormat>,
     ) -> Self {
-        Self::with_id(program.id, vertex, color, depth)
+        Self::with_id(program.id, vertex, color.map(key_format), depth.map(key_format))
     }
 
-    /// [`PipelineKey::new`] by the program's id (a backend without wgpu's `Program`).
-    pub fn with_id(
-        program: u64,
-        vertex: VertexKind,
-        color: Option<wgpu::TextureFormat>,
-        depth: Option<wgpu::TextureFormat>,
-    ) -> Self {
+    /// [`PipelineKey::new`] by the program's id, in the engine's own formats.
+    pub fn with_id(program: u64, vertex: VertexKind, color: Option<rhi::Format>, depth: Option<rhi::Format>) -> Self {
         PipelineKey {
             program,
             vertex,
@@ -1075,9 +1094,9 @@ impl PipelineKey {
             depth,
             blend: Blend::Opaque,
             depth_mode: if depth.is_some() { DepthMode::TestWrite } else { DepthMode::Off },
-            cull: Some(wgpu::Face::Back),
+            cull: rhi::Cull::Back,
             wireframe: false,
-            topology: wgpu::PrimitiveTopology::TriangleList,
+            topology: rhi::Topology::TriangleList,
             depth_bias: 0,
             slope_bias_milli: 0,
             gbuffer: None,
@@ -1089,199 +1108,86 @@ impl PipelineKey {
     }
 }
 
-fn blend_state(b: Blend) -> Option<wgpu::BlendState> {
-    use wgpu::{BlendComponent as C, BlendFactor as F, BlendOperation as O};
-    let comp = |src, dst| C { src_factor: src, dst_factor: dst, operation: O::Add };
+fn blend_state(b: Blend) -> Option<rhi::BlendState> {
+    use rhi::BlendFactor as F;
+    let comp = |src, dst| rhi::BlendComponent { src, dst, op: rhi::BlendOp::Add };
+    let (color, alpha) = (comp(F::One, F::OneMinusSrcAlpha), comp(F::One, F::OneMinusSrcAlpha));
     match b {
         Blend::Opaque => None,
-        Blend::Alpha => Some(wgpu::BlendState {
-            color: comp(F::SrcAlpha, F::OneMinusSrcAlpha),
-            alpha: comp(F::One, F::OneMinusSrcAlpha),
-        }),
-        Blend::Additive => {
-            Some(wgpu::BlendState { color: comp(F::SrcAlpha, F::One), alpha: comp(F::One, F::OneMinusSrcAlpha) })
-        }
-        Blend::Premultiplied => Some(wgpu::BlendState {
-            color: comp(F::One, F::OneMinusSrcAlpha),
-            alpha: comp(F::One, F::OneMinusSrcAlpha),
-        }),
+        Blend::Alpha => Some(rhi::BlendState { color: comp(F::SrcAlpha, F::OneMinusSrcAlpha), alpha }),
+        Blend::Additive => Some(rhi::BlendState { color: comp(F::SrcAlpha, F::One), alpha }),
+        Blend::Premultiplied => Some(rhi::BlendState { color, alpha }),
     }
 }
 
-/// What a pipeline key asks of the fixed-function stages: the one place that decides it for every backend
-/// ([`PipelineCache`] here, `d3d12::PipelineCache` through [`RenderStates::to_rhi`]).
+/// What a pipeline key asks of the fixed-function stages: the one place that decides it for every backend.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderStates {
     /// Colour targets; none in a depth-only pass.
-    pub targets: Vec<Option<wgpu::ColorTargetState>>,
-    pub depth_stencil: Option<wgpu::DepthStencilState>,
-    pub primitive: wgpu::PrimitiveState,
+    pub targets: Vec<rhi::ColorTarget>,
+    pub depth: Option<rhi::DepthState>,
+    pub topology: rhi::Topology,
+    pub cull: rhi::Cull,
+    pub wireframe: bool,
     /// Whether the fragment stage runs (a program without one never runs it).
     pub fragment: bool,
 }
 
 impl RenderStates {
     /// The states of `key` for a program whose fragment stage writes `outputs` colour targets (None: no fragment
-    /// stage), on a device that lacks the `missing` downlevel capabilities.
-    pub fn new(key: &PipelineKey, outputs: Option<u32>, missing: wgpu::DownlevelFlags) -> RenderStates {
-        let depth_stencil = key.depth.map(|format| wgpu::DepthStencilState {
+    /// stage); `no_bias_clamp` is a device that cannot clamp depth bias.
+    pub fn new(key: &PipelineKey, outputs: Option<u32>, no_bias_clamp: bool) -> RenderStates {
+        let depth = key.depth.map(|format| rhi::DepthState {
             format,
-            depth_write_enabled: Some(matches!(
+            write: matches!(
                 key.depth_mode,
                 DepthMode::TestWrite | DepthMode::AlwaysWrite | DepthMode::Compare(_, true)
-            )),
-            depth_compare: Some(match key.depth_mode {
-                DepthMode::Off | DepthMode::AlwaysWrite => wgpu::CompareFunction::Always,
+            ),
+            compare: match key.depth_mode {
+                DepthMode::Off | DepthMode::AlwaysWrite => rhi::Compare::Always,
                 DepthMode::Compare(f, _) => f,
-                _ => wgpu::CompareFunction::LessEqual,
-            }),
-            stencil: key.stencil.map_or_else(wgpu::StencilState::default, |s| {
-                let face = wgpu::StencilFaceState {
-                    compare: s.compare,
-                    fail_op: s.fail,
-                    depth_fail_op: s.depth_fail,
-                    pass_op: s.pass,
-                };
-                wgpu::StencilState {
-                    front: face,
-                    back: face,
-                    read_mask: s.read_mask as u32,
-                    write_mask: s.write_mask as u32,
-                }
-            }),
-            bias: wgpu::DepthBiasState {
-                constant: key.depth_bias,
-                slope_scale: key.slope_bias_milli as f32 / 1000.0,
-                clamp: if key.depth_bias > 0 && !missing.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP) {
-                    0.01
-                } else {
-                    0.0
-                },
+                _ => rhi::Compare::LessEqual,
             },
+            stencil: key.stencil.filter(StencilKey::enabled).map(|s| rhi::StencilState {
+                compare: s.compare,
+                fail: s.fail,
+                depth_fail: s.depth_fail,
+                pass: s.pass,
+                read_mask: s.read_mask,
+                write_mask: s.write_mask,
+            }),
+            bias: key.depth_bias,
+            slope_bias: key.slope_bias_milli as f32 / 1000.0,
+            bias_clamp: if key.depth_bias > 0 && !no_bias_clamp { 0.01 } else { 0.0 },
         });
-        let writes_gbuffer = key.blend == Blend::Opaque && !key.wireframe && key.depth_mode == DepthMode::TestWrite;
-        let mut targets = vec![key.color.map(|format| wgpu::ColorTargetState {
-            format,
-            blend: blend_state(key.blend),
-            write_mask: wgpu::ColorWrites::from_bits_truncate(key.color_mask as u32),
-        })];
-        if let Some(format) = key.gbuffer {
-            for index in 1..if key.gbuffer_gi { 4 } else { 2 } {
-                let write_mask = if writes_gbuffer && outputs.unwrap_or(0) > index {
-                    wgpu::ColorWrites::ALL
-                } else {
-                    wgpu::ColorWrites::empty()
-                };
-                targets.push(Some(wgpu::ColorTargetState { format, blend: None, write_mask }));
+        let mut targets = Vec::new();
+        if let Some(format) = key.color {
+            let write_mask = key.color_mask & 15;
+            targets.push(rhi::ColorTarget { format, blend: blend_state(key.blend), write_mask });
+            if let Some(format) = key.gbuffer {
+                let writes = key.blend == Blend::Opaque && !key.wireframe && key.depth_mode == DepthMode::TestWrite;
+                for index in 1..if key.gbuffer_gi { 4 } else { 2 } {
+                    let write_mask = if writes && outputs.unwrap_or(0) > index { 15 } else { 0 };
+                    targets.push(rhi::ColorTarget { format, blend: None, write_mask });
+                }
             }
-        }
-        if key.color.is_none() {
-            targets.clear(); // a depth-only pass has no colour attachments
         }
         RenderStates {
             targets,
-            depth_stencil,
-            primitive: wgpu::PrimitiveState {
-                topology: key.topology,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Cw, // D3D: clockwise front faces
-                cull_mode: key.cull,
-                unclipped_depth: false,
-                polygon_mode: if key.wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill },
-                conservative: false,
-            },
+            depth,
+            topology: key.topology,
+            cull: key.cull,
+            wireframe: key.wireframe,
             fragment: outputs.is_some() && (key.color.is_some() || key.depth_only_fragment),
         }
     }
-
-    /// The same states in the terms of the engine's own backends; an error names what they cannot express.
-    pub fn to_rhi(&self) -> Result<RhiStates, String> {
-        let p = &self.primitive;
-        if p.front_face != wgpu::FrontFace::Cw || p.unclipped_depth || p.conservative || p.strip_index_format.is_some()
-        {
-            return Err(format!("unsupported primitive state {p:?}"));
-        }
-        let targets = self
-            .targets
-            .iter()
-            .map(|t| {
-                let t = t.as_ref().ok_or("a colour target slot left empty")?;
-                let blend = t
-                    .blend
-                    .map(|b| Ok::<_, String>(rhi::BlendState { color: blend(b.color)?, alpha: blend(b.alpha)? }));
-                Ok(rhi::ColorTarget {
-                    format: rhi_format(t.format)?,
-                    blend: blend.transpose()?,
-                    write_mask: t.write_mask.bits() as u8,
-                })
-            })
-            .collect::<Result<Vec<_>, String>>()?;
-        let depth = match &self.depth_stencil {
-            None => None,
-            Some(d) => Some(rhi::DepthState {
-                format: rhi_format(d.format)?,
-                write: d.depth_write_enabled.unwrap_or(false),
-                compare: rhi_compare(d.depth_compare.unwrap_or(wgpu::CompareFunction::Always)),
-                stencil: if d.stencil.is_enabled() {
-                    let (f, b) = (d.stencil.front, d.stencil.back);
-                    if f != b || d.stencil.read_mask > 255 || d.stencil.write_mask > 255 {
-                        return Err(format!("unsupported stencil state {:?}", d.stencil));
-                    }
-                    Some(rhi::StencilState {
-                        compare: rhi_compare(f.compare),
-                        fail: stencil_op(f.fail_op),
-                        depth_fail: stencil_op(f.depth_fail_op),
-                        pass: stencil_op(f.pass_op),
-                        read_mask: d.stencil.read_mask as u8,
-                        write_mask: d.stencil.write_mask as u8,
-                    })
-                } else {
-                    None
-                },
-                bias: d.bias.constant,
-                slope_bias: d.bias.slope_scale,
-                bias_clamp: d.bias.clamp,
-            }),
-        };
-        Ok(RhiStates {
-            targets,
-            depth,
-            topology: match p.topology {
-                wgpu::PrimitiveTopology::TriangleList => rhi::Topology::TriangleList,
-                wgpu::PrimitiveTopology::TriangleStrip => rhi::Topology::TriangleStrip,
-                wgpu::PrimitiveTopology::LineList => rhi::Topology::LineList,
-                wgpu::PrimitiveTopology::LineStrip => rhi::Topology::LineStrip,
-                wgpu::PrimitiveTopology::PointList => rhi::Topology::PointList,
-            },
-            cull: match p.cull_mode {
-                None => rhi::Cull::None,
-                Some(wgpu::Face::Front) => rhi::Cull::Front,
-                Some(wgpu::Face::Back) => rhi::Cull::Back,
-            },
-            wireframe: match p.polygon_mode {
-                wgpu::PolygonMode::Fill => false,
-                wgpu::PolygonMode::Line => true,
-                wgpu::PolygonMode::Point => return Err("point fill mode".into()),
-            },
-            fragment: self.fragment,
-        })
-    }
 }
 
-/// [`RenderStates`] of the engine's own backends (see [`crate::rhi::PipelineDesc`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct RhiStates {
-    pub targets: Vec<rhi::ColorTarget>,
-    pub depth: Option<rhi::DepthState>,
-    pub topology: rhi::Topology,
-    pub cull: rhi::Cull,
-    pub wireframe: bool,
-    pub fragment: bool,
-}
-
-pub fn rhi_format(f: wgpu::TextureFormat) -> Result<rhi::Format, String> {
+/// A format of the wgpu half as a [`PipelineKey`] holds it.
+#[cfg(not(windows))]
+pub(crate) fn key_format(f: wgpu::TextureFormat) -> rhi::Format {
     use wgpu::TextureFormat as T;
-    Ok(match f {
+    match f {
         T::R8Unorm => rhi::Format::R8Unorm,
         T::Rgba8Unorm => rhi::Format::Rgba8Unorm,
         T::Rgba8UnormSrgb => rhi::Format::Rgba8UnormSrgb,
@@ -1297,124 +1203,213 @@ pub fn rhi_format(f: wgpu::TextureFormat) -> Result<rhi::Format, String> {
         T::Bc3RgbaUnormSrgb => rhi::Format::Bc3Srgb,
         T::Depth32Float => rhi::Format::Depth32Float,
         T::Depth24PlusStencil8 => rhi::Format::Depth24Stencil8,
-        _ => return Err(format!("format {f:?} has no counterpart in the engine's backends")),
+        _ => panic!("format {f:?} has no counterpart in the pipeline keys"),
+    }
+}
+
+#[cfg(not(windows))]
+fn wgpu_format(f: rhi::Format) -> wgpu::TextureFormat {
+    use wgpu::TextureFormat as T;
+    match f {
+        rhi::Format::R8Unorm => T::R8Unorm,
+        rhi::Format::Rgba8Unorm => T::Rgba8Unorm,
+        rhi::Format::Rgba8UnormSrgb => T::Rgba8UnormSrgb,
+        rhi::Format::Bgra8Unorm => T::Bgra8Unorm,
+        rhi::Format::Bgra8UnormSrgb => T::Bgra8UnormSrgb,
+        rhi::Format::Rgba16Float => T::Rgba16Float,
+        rhi::Format::R32Float => T::R32Float,
+        rhi::Format::Rg32Float => T::Rg32Float,
+        rhi::Format::R32Uint => T::R32Uint,
+        rhi::Format::Bc1 => T::Bc1RgbaUnorm,
+        rhi::Format::Bc1Srgb => T::Bc1RgbaUnormSrgb,
+        rhi::Format::Bc3 => T::Bc3RgbaUnorm,
+        rhi::Format::Bc3Srgb => T::Bc3RgbaUnormSrgb,
+        rhi::Format::Depth32Float => T::Depth32Float,
+        rhi::Format::Depth24Stencil8 => T::Depth24PlusStencil8,
+    }
+}
+
+#[cfg(not(windows))]
+fn wgpu_compare(c: rhi::Compare) -> wgpu::CompareFunction {
+    use wgpu::CompareFunction as C;
+    match c {
+        rhi::Compare::Never => C::Never,
+        rhi::Compare::Less => C::Less,
+        rhi::Compare::Equal => C::Equal,
+        rhi::Compare::LessEqual => C::LessEqual,
+        rhi::Compare::Greater => C::Greater,
+        rhi::Compare::NotEqual => C::NotEqual,
+        rhi::Compare::GreaterEqual => C::GreaterEqual,
+        rhi::Compare::Always => C::Always,
+    }
+}
+
+#[cfg(not(windows))]
+fn wgpu_stencil_op(o: rhi::StencilOp) -> wgpu::StencilOperation {
+    use wgpu::StencilOperation as O;
+    match o {
+        rhi::StencilOp::Keep => O::Keep,
+        rhi::StencilOp::Zero => O::Zero,
+        rhi::StencilOp::Replace => O::Replace,
+        rhi::StencilOp::Invert => O::Invert,
+        rhi::StencilOp::IncrementClamp => O::IncrementClamp,
+        rhi::StencilOp::DecrementClamp => O::DecrementClamp,
+        rhi::StencilOp::IncrementWrap => O::IncrementWrap,
+        rhi::StencilOp::DecrementWrap => O::DecrementWrap,
+    }
+}
+
+#[cfg(not(windows))]
+fn wgpu_blend(c: rhi::BlendComponent) -> wgpu::BlendComponent {
+    use wgpu::BlendFactor as F;
+    let factor = |f| match f {
+        rhi::BlendFactor::Zero => F::Zero,
+        rhi::BlendFactor::One => F::One,
+        rhi::BlendFactor::SrcAlpha => F::SrcAlpha,
+        rhi::BlendFactor::OneMinusSrcAlpha => F::OneMinusSrcAlpha,
+        rhi::BlendFactor::DstAlpha => F::DstAlpha,
+        rhi::BlendFactor::OneMinusDstAlpha => F::OneMinusDstAlpha,
+        rhi::BlendFactor::SrcColor => F::Src,
+        rhi::BlendFactor::OneMinusSrcColor => F::OneMinusSrc,
+        rhi::BlendFactor::DstColor => F::Dst,
+        rhi::BlendFactor::OneMinusDstColor => F::OneMinusDst,
+    };
+    let operation = match c.op {
+        rhi::BlendOp::Add => wgpu::BlendOperation::Add,
+        rhi::BlendOp::Subtract => wgpu::BlendOperation::Subtract,
+        rhi::BlendOp::ReverseSubtract => wgpu::BlendOperation::ReverseSubtract,
+        rhi::BlendOp::Min => wgpu::BlendOperation::Min,
+        rhi::BlendOp::Max => wgpu::BlendOperation::Max,
+    };
+    wgpu::BlendComponent { src_factor: factor(c.src), dst_factor: factor(c.dst), operation }
+}
+
+#[cfg(not(windows))]
+fn wgpu_targets(states: &RenderStates) -> Vec<Option<wgpu::ColorTargetState>> {
+    let target = |t: &rhi::ColorTarget| wgpu::ColorTargetState {
+        format: wgpu_format(t.format),
+        blend: t.blend.map(|b| wgpu::BlendState { color: wgpu_blend(b.color), alpha: wgpu_blend(b.alpha) }),
+        write_mask: wgpu::ColorWrites::from_bits_truncate(t.write_mask as u32),
+    };
+    states.targets.iter().map(|t| Some(target(t))).collect()
+}
+
+#[cfg(not(windows))]
+fn wgpu_depth_stencil(states: &RenderStates) -> Option<wgpu::DepthStencilState> {
+    states.depth.as_ref().map(|d| wgpu::DepthStencilState {
+        format: wgpu_format(d.format),
+        depth_write_enabled: Some(d.write),
+        depth_compare: Some(wgpu_compare(d.compare)),
+        stencil: d.stencil.map_or_else(wgpu::StencilState::default, |s| {
+            let face = wgpu::StencilFaceState {
+                compare: wgpu_compare(s.compare),
+                fail_op: wgpu_stencil_op(s.fail),
+                depth_fail_op: wgpu_stencil_op(s.depth_fail),
+                pass_op: wgpu_stencil_op(s.pass),
+            };
+            wgpu::StencilState {
+                front: face,
+                back: face,
+                read_mask: s.read_mask as u32,
+                write_mask: s.write_mask as u32,
+            }
+        }),
+        bias: wgpu::DepthBiasState { constant: d.bias, slope_scale: d.slope_bias, clamp: d.bias_clamp },
     })
 }
 
-fn rhi_compare(c: wgpu::CompareFunction) -> rhi::Compare {
-    use wgpu::CompareFunction as C;
-    match c {
-        C::Never => rhi::Compare::Never,
-        C::Less => rhi::Compare::Less,
-        C::Equal => rhi::Compare::Equal,
-        C::LessEqual => rhi::Compare::LessEqual,
-        C::Greater => rhi::Compare::Greater,
-        C::NotEqual => rhi::Compare::NotEqual,
-        C::GreaterEqual => rhi::Compare::GreaterEqual,
-        C::Always => rhi::Compare::Always,
+#[cfg(not(windows))]
+fn wgpu_primitive(states: &RenderStates) -> wgpu::PrimitiveState {
+    wgpu::PrimitiveState {
+        topology: match states.topology {
+            rhi::Topology::TriangleList => wgpu::PrimitiveTopology::TriangleList,
+            rhi::Topology::TriangleStrip => wgpu::PrimitiveTopology::TriangleStrip,
+            rhi::Topology::LineList => wgpu::PrimitiveTopology::LineList,
+            rhi::Topology::LineStrip => wgpu::PrimitiveTopology::LineStrip,
+            rhi::Topology::PointList => wgpu::PrimitiveTopology::PointList,
+        },
+        strip_index_format: None,
+        front_face: wgpu::FrontFace::Cw, // D3D: clockwise front faces
+        cull_mode: match states.cull {
+            rhi::Cull::None => None,
+            rhi::Cull::Front => Some(wgpu::Face::Front),
+            rhi::Cull::Back => Some(wgpu::Face::Back),
+        },
+        unclipped_depth: false,
+        polygon_mode: if states.wireframe { wgpu::PolygonMode::Line } else { wgpu::PolygonMode::Fill },
+        conservative: false,
     }
 }
 
-fn stencil_op(o: wgpu::StencilOperation) -> rhi::StencilOp {
-    use wgpu::StencilOperation as O;
-    match o {
-        O::Keep => rhi::StencilOp::Keep,
-        O::Zero => rhi::StencilOp::Zero,
-        O::Replace => rhi::StencilOp::Replace,
-        O::Invert => rhi::StencilOp::Invert,
-        O::IncrementClamp => rhi::StencilOp::IncrementClamp,
-        O::DecrementClamp => rhi::StencilOp::DecrementClamp,
-        O::IncrementWrap => rhi::StencilOp::IncrementWrap,
-        O::DecrementWrap => rhi::StencilOp::DecrementWrap,
-    }
-}
-
-fn blend(c: wgpu::BlendComponent) -> Result<rhi::BlendComponent, String> {
-    use wgpu::BlendFactor as F;
-    let factor = |f: F| {
-        Ok(match f {
-            F::Zero => rhi::BlendFactor::Zero,
-            F::One => rhi::BlendFactor::One,
-            F::SrcAlpha => rhi::BlendFactor::SrcAlpha,
-            F::OneMinusSrcAlpha => rhi::BlendFactor::OneMinusSrcAlpha,
-            F::DstAlpha => rhi::BlendFactor::DstAlpha,
-            F::OneMinusDstAlpha => rhi::BlendFactor::OneMinusDstAlpha,
-            F::Src => rhi::BlendFactor::SrcColor,
-            F::OneMinusSrc => rhi::BlendFactor::OneMinusSrcColor,
-            F::Dst => rhi::BlendFactor::DstColor,
-            F::OneMinusDst => rhi::BlendFactor::OneMinusDstColor,
-            _ => return Err(format!("blend factor {f:?}")),
-        })
-    };
-    let op = match c.operation {
-        wgpu::BlendOperation::Add => rhi::BlendOp::Add,
-        wgpu::BlendOperation::Subtract => rhi::BlendOp::Subtract,
-        wgpu::BlendOperation::ReverseSubtract => rhi::BlendOp::ReverseSubtract,
-        wgpu::BlendOperation::Min => rhi::BlendOp::Min,
-        wgpu::BlendOperation::Max => rhi::BlendOp::Max,
-    };
-    Ok(rhi::BlendComponent { src: factor(c.src_factor)?, dst: factor(c.dst_factor)?, op })
-}
-
-impl VertexKind {
-    /// [`VertexKind::buffers`] in the terms of the engine's own backends.
-    pub fn rhi_buffers(self) -> Result<Vec<rhi::VertexBufferLayout>, String> {
-        use wgpu::VertexFormat as V;
-        self.buffers()
-            .iter()
-            .map(|b| {
-                let attributes = b
-                    .attributes
-                    .iter()
-                    .map(|a| {
-                        let format = match a.format {
-                            V::Float32 => rhi::VertexFormat::Float32,
-                            V::Float32x2 => rhi::VertexFormat::Float32x2,
-                            V::Float32x3 => rhi::VertexFormat::Float32x3,
-                            V::Float32x4 => rhi::VertexFormat::Float32x4,
-                            V::Uint32 => rhi::VertexFormat::Uint32,
-                            V::Uint8x4 => rhi::VertexFormat::Uint8x4,
-                            f => return Err(format!("vertex format {f:?} of {self:?}")),
-                        };
-                        Ok(rhi::VertexAttribute { location: a.shader_location, format, offset: a.offset as u32 })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-                Ok(rhi::VertexBufferLayout {
-                    stride: b.array_stride as u32,
-                    instance: b.step_mode == wgpu::VertexStepMode::Instance,
-                    attributes,
-                })
-            })
-            .collect()
+#[cfg(not(windows))]
+fn wgpu_vertex_format(f: rhi::VertexFormat) -> wgpu::VertexFormat {
+    match f {
+        rhi::VertexFormat::Float32 => wgpu::VertexFormat::Float32,
+        rhi::VertexFormat::Float32x2 => wgpu::VertexFormat::Float32x2,
+        rhi::VertexFormat::Float32x3 => wgpu::VertexFormat::Float32x3,
+        rhi::VertexFormat::Float32x4 => wgpu::VertexFormat::Float32x4,
+        rhi::VertexFormat::Uint32 => wgpu::VertexFormat::Uint32,
+        rhi::VertexFormat::Uint8x4 => wgpu::VertexFormat::Uint8x4,
     }
 }
 
 /// Render pipelines by key; built on first use.
+#[cfg(not(windows))]
 pub struct PipelineCache {
     pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
     /// What the device cannot do (OpenGL): pipelines leave it out.
     pub downlevel: wgpu::DownlevelFlags,
 }
 
+#[cfg(not(windows))]
 impl PipelineCache {
     /// A cache for a device that lacks the `missing` downlevel capabilities.
+    #[cfg(not(windows))]
     pub fn new(missing: wgpu::DownlevelFlags) -> Self {
         PipelineCache { pipelines: FastMap::default(), downlevel: missing }
     }
 
+    #[cfg(not(windows))]
     pub fn get(&mut self, device: &wgpu::Device, program: &Program, key: &PipelineKey) -> &wgpu::RenderPipeline {
         debug_assert_eq!(key.program, program.id);
         let missing = self.downlevel;
         self.pipelines.entry(*key).or_insert_with(|| {
             let vs = program.vs.as_ref().expect("render program");
-            let buffers: Vec<Option<wgpu::VertexBufferLayout<'static>>> =
-                key.vertex.buffers().into_iter().map(Some).collect();
-            let states = RenderStates::new(key, program.fs.as_ref().map(|f| f.outputs), missing);
+            let layouts = key.vertex.buffers();
+            let attributes: Vec<Vec<wgpu::VertexAttribute>> = layouts
+                .iter()
+                .map(|b| {
+                    let attribute = |a: &rhi::VertexAttribute| wgpu::VertexAttribute {
+                        format: wgpu_vertex_format(a.format),
+                        offset: a.offset as u64,
+                        shader_location: a.location,
+                    };
+                    b.attributes.iter().map(attribute).collect()
+                })
+                .collect();
+            let buffers: Vec<Option<wgpu::VertexBufferLayout>> = layouts
+                .iter()
+                .zip(&attributes)
+                .map(|(b, attributes)| {
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: b.stride as u64,
+                        step_mode: if b.instance {
+                            wgpu::VertexStepMode::Instance
+                        } else {
+                            wgpu::VertexStepMode::Vertex
+                        },
+                        attributes,
+                    })
+                })
+                .collect();
+            let no_bias_clamp = missing.contains(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP);
+            let states = RenderStates::new(key, program.fs.as_ref().map(|f| f.outputs), no_bias_clamp);
+            let targets = wgpu_targets(&states);
             let fragment = program.fs.as_ref().filter(|_| states.fragment).map(|fs| wgpu::FragmentState {
                 module: &fs.module,
                 entry_point: Some(&fs.entry),
                 compilation_options: Default::default(),
-                targets: &states.targets,
+                targets: &targets,
             });
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(&program.name),
@@ -1425,8 +1420,8 @@ impl PipelineCache {
                     compilation_options: Default::default(),
                     buffers: &buffers,
                 },
-                primitive: states.primitive,
-                depth_stencil: states.depth_stencil.clone(),
+                primitive: wgpu_primitive(&states),
+                depth_stencil: wgpu_depth_stencil(&states),
                 multisample: wgpu::MultisampleState::default(),
                 fragment,
                 multiview_mask: None,
