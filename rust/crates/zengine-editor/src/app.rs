@@ -564,6 +564,8 @@ pub struct EditorApp {
     pub selection_navigating: bool,
     /// The folder shown in the Project window.
     pub current_folder: String,
+    /// The asset on the clipboard through a cut (still in place until pasted), for dimming its tile.
+    pub cut_asset: String,
     pub renaming_asset: String,
     pub renaming_object: ObjectId,
     pub focus_rename: bool,
@@ -777,6 +779,7 @@ impl EditorApp {
             selection_now: SelectionSnapshot::default(),
             selection_navigating: false,
             current_folder: "Assets".into(),
+            cut_asset: String::new(),
             renaming_asset: String::new(),
             renaming_object: 0,
             focus_rename: false,

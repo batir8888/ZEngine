@@ -24,6 +24,7 @@ use zengine_script::{ScriptFieldInfo, ScriptableClass};
 
 use crate::app::{Dialog, EditorApp};
 use crate::component_ops::{component_key, single_instance_component};
+use crate::edit::ASSETS_CLIPBOARD_FORMAT;
 use crate::imtk::ui;
 use crate::panels::script_fields::{self, ValueCtx};
 use crate::{gui, menu, platform};
@@ -2342,6 +2343,18 @@ impl EditorApp {
         if menu::menu_item("Show in Explorer", None, false, true) {
             platform::reveal_in_explorer(&self.db().absolute_path(&r.path));
         }
+        if menu::menu_item("Copy", self.shortcut_text("Edit/Copy").as_deref(), false, true) {
+            self.copy_assets_to_clipboard(std::slice::from_ref(&r.path), false);
+        }
+        if menu::menu_item("Cut", self.shortcut_text("Edit/Cut").as_deref(), false, true) {
+            self.copy_assets_to_clipboard(std::slice::from_ref(&r.path), true);
+        }
+        // Paste goes into a folder; on a file it would have no target.
+        if r.is_folder
+            && menu::menu_item("Paste", self.shortcut_text("Edit/Paste").as_deref(), false, self.clipboard_has_assets())
+        {
+            self.paste_assets_into(&r.path);
+        }
         if !r.is_folder && menu::menu_item("Duplicate", None, false, true) {
             let copy = self.db().duplicate_asset(&r.path);
             if let Some(copy) = copy.filter(|c| !c.is_empty()) {
@@ -2398,6 +2411,9 @@ impl EditorApp {
             self.select_new_asset(p);
         }
         menu::separator();
+        if menu::menu_item("Paste", self.shortcut_text("Edit/Paste").as_deref(), false, self.clipboard_has_assets()) {
+            self.paste_assets_into(&folder);
+        }
         if menu::menu_item("Import New Asset...", None, false, true) {
             self.import_new_assets();
         }
@@ -2482,6 +2498,72 @@ impl EditorApp {
             let _ = std::fs::rename(meta(&from), meta(&to));
         }
         db.refresh();
+        true
+    }
+
+    /// Puts assets on the clipboard (a cut is a deferred move: the asset stays until it is pasted).
+    pub fn copy_assets_to_clipboard(&mut self, paths: &[String], cut: bool) {
+        let paths: Vec<String> = paths.iter().filter(|p| self.db().find_by_path(p).is_some()).cloned().collect();
+        if paths.is_empty() {
+            return;
+        }
+        self.cut_asset = if cut { paths[0].clone() } else { String::new() };
+        let text = serde_json::json!({"format": ASSETS_CLIPBOARD_FORMAT, "cut": cut, "paths": paths});
+        gui::set_clipboard_text(&serde_json::to_string(&text).unwrap_or_default());
+        let verb = if cut { "Cut" } else { "Copied" };
+        self.set_status(&format!("{verb} {}", paths.join(", ")), 0);
+    }
+
+    /// Whether the clipboard holds copied assets.
+    pub fn clipboard_has_assets(&self) -> bool {
+        gui::clipboard_text().contains(ASSETS_CLIPBOARD_FORMAT)
+    }
+
+    /// Pastes the clipboard assets into a folder: a cut asset moves (its GUID is kept), a copied one is copied
+    /// with new GUIDs. The pasted asset becomes the selection. Returns whether anything was pasted.
+    pub fn paste_assets_into(&mut self, folder: &str) -> bool {
+        let Ok(j) = serde_json::from_str::<Json>(&gui::clipboard_text()) else { return false };
+        if j.get("format").and_then(Json::as_str) != Some(ASSETS_CLIPBOARD_FORMAT) {
+            return false;
+        }
+        let cut = j.get("cut").and_then(Json::as_bool).unwrap_or(false);
+        let paths: Vec<String> = j
+            .get("paths")
+            .and_then(Json::as_array)
+            .map(|a| a.iter().filter_map(|p| p.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        let mut moved: Vec<String> = Vec::new();
+        let mut out = String::new();
+        let mut ok = 0;
+        for path in &paths {
+            if cut {
+                if self.move_asset_to_folder(path, folder) {
+                    let name =
+                        Path::new(path).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    let to = format!("{folder}/{name}");
+                    moved.push(to.clone());
+                    out = to;
+                    ok += 1;
+                }
+            } else if let Some(copy) = self.db().copy_asset_to_folder(path, folder) {
+                out = copy;
+                ok += 1;
+            }
+        }
+        if ok == 0 {
+            self.set_status(&format!("Could not paste into {folder}"), 0);
+            return false;
+        }
+        if cut {
+            // The cut is consumed: what is on the clipboard now copies.
+            let text = serde_json::json!({"format": ASSETS_CLIPBOARD_FORMAT, "cut": false, "paths": moved});
+            gui::set_clipboard_text(&serde_json::to_string(&text).unwrap_or_default());
+            self.cut_asset.clear();
+        }
+        self.select_new_asset(out.clone());
+        let verb = if cut { "Moved to" } else { "Pasted as" };
+        let msg = if ok == 1 { format!("{verb} {out}") } else { format!("Pasted {ok} assets into {folder}") };
+        self.set_status(&msg, 0);
         true
     }
 

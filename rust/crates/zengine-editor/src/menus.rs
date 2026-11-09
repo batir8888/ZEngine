@@ -144,15 +144,21 @@ impl EditorApp {
                 self.do_redo();
             }
             menu::separator();
-            if menu::menu_item("Cut", self.shortcut_text("Edit/Cut").as_deref(), false, editing && has_sel) {
-                self.cut_selection();
+            let asset_sel = !self.selected_asset.is_empty();
+            if menu::menu_item(
+                "Cut",
+                self.shortcut_text("Edit/Cut").as_deref(),
+                false,
+                (editing && has_sel) || asset_sel,
+            ) {
+                self.cut_command();
             }
-            if menu::menu_item("Copy", self.shortcut_text("Edit/Copy").as_deref(), false, has_sel) {
-                self.copy_selection();
+            if menu::menu_item("Copy", self.shortcut_text("Edit/Copy").as_deref(), false, has_sel || asset_sel) {
+                self.copy_command();
             }
-            let can_paste = editing && self.clipboard_has_objects();
+            let can_paste = (editing && self.clipboard_has_objects()) || self.clipboard_has_assets();
             if menu::menu_item("Paste", self.shortcut_text("Edit/Paste").as_deref(), false, can_paste) {
-                self.paste_objects();
+                self.paste_command();
             }
             if menu::menu_item("Duplicate", self.shortcut_text("Edit/Duplicate").as_deref(), false, has_sel) {
                 self.duplicate_selection();

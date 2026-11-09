@@ -339,6 +339,29 @@ fn project_shows_tiles_creates_renames_and_moves() {
     assert!(app.move_asset_to_folder("Assets/Brick.mat", "Assets/New Folder"));
     assert!(app.db().find_by_path("Assets/New Folder/Brick.mat").is_some());
     assert!(!app.move_asset_to_folder("Assets/New Folder", "Assets/New Folder"));
+    // Cut and copy go through the clipboard; pasting moves or copies (fresh GUIDs).
+    app.copy_assets_to_clipboard(&["Assets/New Folder/Brick.mat".into()], true);
+    assert!(app.clipboard_has_assets());
+    assert_eq!(app.cut_asset, "Assets/New Folder/Brick.mat");
+    assert!(app.paste_assets_into("Assets"));
+    assert!(app.db().find_by_path("Assets/Brick.mat").is_some());
+    assert!(app.db().find_by_path("Assets/New Folder/Brick.mat").is_none());
+    assert_eq!(app.selected_asset, "Assets/Brick.mat");
+    assert!(app.cut_asset.is_empty(), "the cut is consumed");
+    // The cut turned into a copy: pasting again duplicates.
+    assert!(app.paste_assets_into("Assets"));
+    assert!(app.db().find_by_path("Assets/Brick 1.mat").is_some());
+    // A copy keeps the source and takes " 1" on conflicts.
+    app.copy_assets_to_clipboard(&["Assets/Brick.mat".into()], false);
+    assert!(app.paste_assets_into("Assets/New Folder"));
+    assert!(app.db().find_by_path("Assets/New Folder/Brick.mat").is_some());
+    assert!(app.db().find_by_path("Assets/Brick.mat").is_some());
+    // The commands branch by context: with an asset selected they work on assets.
+    app.selected_asset = "Assets/Brick.mat".into();
+    assert!(app.run_command("Edit/Copy"));
+    assert!(gui::clipboard_text().contains("zengine.assets"));
+    assert!(app.run_command("Edit/Paste"));
+    assert!(app.db().find_by_path("Assets/Brick 2.mat").is_some());
     // Opening a folder enters it; the breadcrumb follows.
     app.open_asset("Assets/New Folder");
     assert_eq!(app.current_folder, "Assets/New Folder");
