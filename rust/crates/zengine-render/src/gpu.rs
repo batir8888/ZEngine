@@ -95,7 +95,8 @@ impl GraphicsApi {
         if cfg!(target_os = "emscripten") {
             vec![GraphicsApi::OpenGL] // WebGL 2
         } else if cfg!(windows) {
-            vec![GraphicsApi::D3D12]
+            // Both on the engine's own backends; Vulkan is the second choice (backlog G-1, stage 2).
+            vec![GraphicsApi::D3D12, GraphicsApi::Vulkan]
         } else {
             vec![GraphicsApi::Vulkan]
         }

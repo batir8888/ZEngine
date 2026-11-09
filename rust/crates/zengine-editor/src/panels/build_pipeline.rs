@@ -1075,7 +1075,8 @@ impl EditorApp {
                 &compute,
                 &effects,
                 extra,
-                target == Target::Windows,
+                // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux too.
+                !web,
             );
             drop(db);
             // Stages of earlier builds that this one does not use leave the staging folder.

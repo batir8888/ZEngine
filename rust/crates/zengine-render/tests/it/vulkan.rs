@@ -841,6 +841,22 @@ fn builtin_programs_make_vulkan_pipelines() {
     assert_eq!(made, BUILTIN_PROGRAMS.len());
 }
 
+/// A build's shaders: the own Vulkan backend finds everything it compiles among the SPIR-V and the DXIL listings a
+/// build ships, so a player without DXC runs on it.
+#[cfg(windows)]
+#[test]
+fn builds_ship_what_its_own_vulkan_compiles() {
+    if std::env::var_os(crate::common::ALONE).is_some() {
+        return;
+    }
+    if Device::new(true).is_err() {
+        eprintln!("SKIP: no Vulkan device with the validation layer");
+        return;
+    }
+    let own = [("ZENGINE_OWN_BACKEND", "vulkan".as_ref()), ("ZENGINE_VULKAN_DEBUG", "1".as_ref())];
+    crate::common::alone_with("precompile::builds_ship_the_variants_their_materials_use", &own);
+}
+
 /// A wall, a block in front of it and a light with shadows: what the two backends must draw alike.
 #[cfg(windows)]
 fn lit_scene(light_type: i32) -> zengine_scene::Scene {
