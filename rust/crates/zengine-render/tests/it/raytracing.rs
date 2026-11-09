@@ -30,12 +30,12 @@ fn rt_renderer() -> Option<Renderer> {
     #[cfg(windows)]
     {
         let r = Renderer::headless().unwrap();
-        assert!(r.is_own_d3d12(), "the own backend");
+        assert!(r.is_own_d3d12() || r.is_own_vulkan(), "the own backend");
         if !r.ray_tracing() {
-            eprintln!("SKIP: no ray queries (DXR 1.1) on the own D3D12 device");
+            eprintln!("SKIP: no ray queries on the own device ({})", r.description());
             return None;
         }
-        println!("ray queries on the own D3D12 backend");
+        println!("ray queries on {}", r.description());
         Some(r)
     }
     #[cfg(not(windows))]

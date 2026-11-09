@@ -89,9 +89,13 @@ pub fn compile_stage(
     Ok((spirv_bytes(&words), listing))
 }
 
-/// A compute kernel with ray queries: not on this backend yet.
-pub fn compile_ray_kernel(_source: &str, entry: &str, _defines: &[String]) -> Result<(Vec<u8>, String), String> {
-    Err(format!("{entry}: ray queries are not made on Vulkan yet"))
+/// A compute kernel with ray queries as pipelines take it (SPIR-V for Vulkan 1.2 with `SPV_KHR_ray_query`), with
+/// DXC's listing of the same kernel as DXIL, bound where its registers say, as [`compile_stage`] does.
+pub fn compile_ray_kernel(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
+    let mut words = crate::passthrough::spirv(source, entry, defines)?;
+    let (_, listing) = crate::passthrough::dxil(source, entry, defines)?;
+    spirv::bind_by_registers(&mut words, &crate::passthrough::dxil_registers(&listing)?);
+    Ok((spirv_bytes(&words), listing))
 }
 
 fn check<T>(what: &str, r: Result<T, vk::Result>) -> Result<T, String> {
@@ -416,6 +420,10 @@ struct Inner {
     physical: vk::PhysicalDevice,
     device: ash::Device,
     push: ash::khr::push_descriptor::Device,
+    /// Ray tracing structures (None: the adapter has no ray queries).
+    accel: Option<ash::khr::acceleration_structure::Device>,
+    /// What addresses of scratch memory of builds must be multiples of.
+    scratch_align: u64,
     surfaces: ash::khr::surface::Instance,
     swapchains: ash::khr::swapchain::Device,
     family: u32,
@@ -622,8 +630,11 @@ impl Inner {
             size(vk::DescriptorType::SAMPLED_IMAGE, 8),
             size(vk::DescriptorType::STORAGE_BUFFER, 4),
             size(vk::DescriptorType::STORAGE_IMAGE, 2),
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::ACCELERATION_STRUCTURE_KHR, descriptor_count: 64 },
         ];
-        let info = vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(&sizes);
+        // The last kind exists only with ray tracing.
+        let sizes = &sizes[..if self.accel.is_some() { 4 } else { 3 }];
+        let info = vk::DescriptorPoolCreateInfo::default().max_sets(POOL_SETS).pool_sizes(sizes);
         // SAFETY: the description points at a local alive for the call.
         unsafe { check("descriptor pool", self.device.create_descriptor_pool(&info, None)) }
     }
@@ -874,13 +885,15 @@ impl Device {
                     return Err(e);
                 }
             };
-            let DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts } = parts;
+            let DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts, rays } = parts;
             let (constants_layout, samplers_layout, base_layout) = layouts;
             let memory = instance.get_physical_device_memory_properties(adapter.physical);
             let families = instance.get_physical_device_queue_family_properties(adapter.physical);
             let timestamps = families[adapter.family as usize].timestamp_valid_bits > 0;
             let inner = Inner {
                 push: ash::khr::push_descriptor::Device::new(&instance, &device),
+                accel: rays.map(|_| ash::khr::acceleration_structure::Device::new(&instance, &device)),
+                scratch_align: rays.unwrap_or(1),
                 surfaces: ash::khr::surface::Instance::new(&entry, &instance),
                 swapchains: ash::khr::swapchain::Device::new(&instance, &device),
                 queue: Mutex::new(device.get_device_queue(adapter.family, 0)),
@@ -896,7 +909,7 @@ impl Device {
                 in_flight: Mutex::new(Vec::new()),
                 recycled: Mutex::new(Recycled::default()),
                 upload_chunks: AtomicU64::new(0),
-                allocator: Allocator::new(&memory),
+                allocator: Allocator::new(&memory, rays.is_some()),
                 constants_layout,
                 samplers_layout,
                 base_layout,
@@ -989,9 +1002,26 @@ impl Device {
 
             // Everything the device has, but the costly checks of every access and sparse memory.
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-            let mut have = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12);
+            let mut structures = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+            let mut queries = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let mut have = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut v12)
+                .push_next(&mut structures)
+                .push_next(&mut queries);
             instance.get_physical_device_features2(physical, &mut have);
             let mut core = have.features;
+            // Ray queries in compute kernels: the structures, the queries and what both need.
+            let found = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
+            let ray_extensions = [
+                ash::khr::acceleration_structure::NAME,
+                ash::khr::ray_query::NAME,
+                ash::khr::deferred_host_operations::NAME,
+            ];
+            let ray_queries =
+                ray_extensions.iter().all(|name| found.iter().any(|e| e.extension_name_as_c_str() == Ok(*name)))
+                    && structures.acceleration_structure == vk::TRUE
+                    && queries.ray_query == vk::TRUE
+                    && v12.buffer_device_address == vk::TRUE;
             core.robust_buffer_access = vk::FALSE;
             core.sparse_binding = vk::FALSE;
             core.sparse_residency_buffer = vk::FALSE;
@@ -1004,8 +1034,13 @@ impl Device {
             core.sparse_residency_aliased = vk::FALSE;
             // DXC lays cbuffers out as D3D does (`-fvk-use-dx-layout`), which the scalar rules allow.
             let scalar = v12.scalar_block_layout == vk::TRUE;
-            let mut on12 =
-                vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).scalar_block_layout(scalar);
+            let mut on12 = vk::PhysicalDeviceVulkan12Features::default()
+                .timeline_semaphore(true)
+                .scalar_block_layout(scalar)
+                .buffer_device_address(ray_queries);
+            let mut on_structures =
+                vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
+            let mut on_queries = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut on13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
             let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
             let mut features = vk::PhysicalDeviceFeatures2::default()
@@ -1013,14 +1048,20 @@ impl Device {
                 .push_next(&mut on12)
                 .push_next(&mut on13)
                 .push_next(&mut robust);
+            if ray_queries {
+                features = features.push_next(&mut on_structures).push_next(&mut on_queries);
+            }
             let priorities = [1.0];
             let queues =
                 [vk::DeviceQueueCreateInfo::default().queue_family_index(adapter.family).queue_priorities(&priorities)];
-            let extensions = [
+            let mut extensions = vec![
                 ash::khr::swapchain::NAME.as_ptr(),
                 ash::khr::push_descriptor::NAME.as_ptr(),
                 ash::ext::robustness2::NAME.as_ptr(),
             ];
+            if ray_queries {
+                extensions.extend(ray_extensions.iter().map(|name| name.as_ptr()));
+            }
             let info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
                 .enabled_extension_names(&extensions)
@@ -1042,7 +1083,14 @@ impl Device {
                 } else {
                     vk::Format::D32_SFLOAT_S8_UINT
                 };
-            Ok(DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts })
+            let mut scratch = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            if ray_queries {
+                let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut scratch);
+                instance.get_physical_device_properties2(physical, &mut properties);
+            }
+            let scratch_align = (scratch.min_acceleration_structure_scratch_offset_alignment as u64).max(1);
+            let rays = ray_queries.then_some(scratch_align);
+            Ok(DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts, rays })
         }
     }
 
@@ -1863,6 +1911,7 @@ impl Device {
                 targets: None,
                 rendering: false,
                 binds: [Binds::default(), Binds::default()],
+                constants: [([vk::DescriptorBufferInfo::default(); MAX_CB_SLOTS as usize], 0); 2],
                 storage: [false; 2],
                 uav_written: false,
                 error: None,
@@ -1933,9 +1982,10 @@ impl Device {
         self.inner.wait(self.inner.signalled.load(Ordering::SeqCst))
     }
 
-    /// Whether compute kernels can trace rays: not on this backend yet.
+    /// Whether compute kernels can trace rays (`VK_KHR_ray_query`): what [`CommandList::build_blas`] and
+    /// [`CommandList::build_tlas`] need.
     pub fn ray_queries(&self) -> bool {
-        false
+        self.inner.accel.is_some()
     }
 
     /// The pixels of the view's first mip and layer as tightly packed rows (blocks for compressed formats), top row
@@ -1995,6 +2045,8 @@ struct DeviceParts {
     depth_stencil: vk::Format,
     timeline: vk::Semaphore,
     layouts: (vk::DescriptorSetLayout, vk::DescriptorSetLayout, vk::PipelineLayout),
+    /// With ray queries: the alignment of scratch memory of builds.
+    rays: Option<u64>,
 }
 
 /// The window's surface.
@@ -2303,10 +2355,48 @@ pub enum Bind<'a> {
     Accel(&'a AccelStructure),
 }
 
-/// A ray tracing acceleration structure: not made on this backend yet ([`Device::ray_queries`] is false), so there
-/// is never one.
+struct AccelInner {
+    inner: Arc<Inner>,
+    handle: vk::AccelerationStructureKHR,
+    buffer: vk::Buffer,
+    allocation: Allocation,
+    /// What instances of a top level structure point at.
+    address: u64,
+    id: u64,
+    /// A top level structure keeps the bottom level ones its instances point at.
+    _blas: Vec<Arc<AccelStructure>>,
+}
+
+impl Drop for AccelInner {
+    fn drop(&mut self) {
+        // SAFETY: lists keep the structures they build or bind until the GPU is done.
+        unsafe {
+            if let Some(accel) = &self.inner.accel {
+                accel.destroy_acceleration_structure(self.handle, None);
+            }
+            self.inner.device.destroy_buffer(self.buffer, None);
+        }
+        self.inner.allocator.free(&self.inner.device, &self.allocation);
+    }
+}
+
+/// A ray tracing acceleration structure in a buffer of its own. A top level one keeps the bottom level ones its
+/// instances point at.
 pub struct AccelStructure {
-    _never: std::convert::Infallible,
+    inner: Arc<AccelInner>,
+}
+
+/// An instance of a top level acceleration structure, as `VkAccelerationStructureInstanceKHR` lays it out.
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C)]
+struct InstanceDesc {
+    /// Row-major 3x4 object-to-world transform.
+    transform: [f32; 12],
+    /// Custom index (24 bits) and mask (8 bits).
+    id_mask: u32,
+    /// Shader binding table offset (24 bits) and flags (8 bits).
+    offset_flags: u32,
+    blas: u64,
 }
 
 /// What a list remembers of a [`Bind`] until the draw that needs it has its pipeline.
@@ -2316,6 +2406,7 @@ enum Bound {
     /// The view as shaders read it and as storage (either may be null).
     Texture(vk::ImageView, vk::ImageView),
     Buffer(vk::Buffer, u64, u64),
+    Accel(vk::AccelerationStructureKHR),
 }
 
 /// The textures and storage of draws or of dispatches, and the sets made of them.
@@ -2371,6 +2462,9 @@ pub struct CommandList {
     rendering: bool,
     /// Of draws and of dispatches.
     binds: [Binds; 2],
+    /// Constant buffers `b0..` of draws and of dispatches, and which of them were set since the last one (a bit per
+    /// slot): pushed together before the next.
+    constants: [([vk::DescriptorBufferInfo; MAX_CB_SLOTS as usize], u32); 2],
     /// Storage is bound for draws, for dispatches.
     storage: [bool; 2],
     /// A draw or dispatch with storage ran since the last barrier on storage.
@@ -2677,22 +2771,42 @@ impl CommandList {
     }
 
     /// Points `b<slot>` of the next draws or dispatches at `buffer` from `offset`, which has `left` bytes from there:
-    /// like a root descriptor of D3D12, the binding has no size of its own, so it shows the shader all there is.
+    /// like a root descriptor of D3D12, the binding has no size of its own, so it shows the shader all there is. The
+    /// descriptors set since the last draw are pushed together before the next ([`Self::push_constants`]).
     fn push_buffer(&mut self, slot: u32, buffer: vk::Buffer, offset: u64, left: u64) {
-        let info = [vk::DescriptorBufferInfo { buffer, offset, range: left.min(self.inner.cb_range) }];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_binding(slot)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .buffer_info(&info);
-        // SAFETY: the buffer is kept by the list; every pipeline's layout starts with the base layout's sets, so what
-        // is pushed through it stays bound.
+        let pending = &mut self.constants[self.compute as usize];
+        pending.0[slot as usize] = vk::DescriptorBufferInfo { buffer, offset, range: left.min(self.inner.cb_range) };
+        pending.1 |= 1 << slot;
+    }
+
+    /// Pushes the constant buffers set since the last draw (`compute`: dispatch), in one call.
+    fn push_constants(&mut self, compute: bool) {
+        let (infos, dirty) = &mut self.constants[compute as usize];
+        if *dirty == 0 {
+            return;
+        }
+        let mut writes = [vk::WriteDescriptorSet::default(); MAX_CB_SLOTS as usize];
+        let mut count = 0;
+        for slot in 0..MAX_CB_SLOTS {
+            if *dirty & (1 << slot) != 0 {
+                writes[count] = vk::WriteDescriptorSet::default()
+                    .dst_binding(slot)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(std::slice::from_ref(&infos[slot as usize]));
+                count += 1;
+            }
+        }
+        *dirty = 0;
+        let point = if compute { vk::PipelineBindPoint::COMPUTE } else { vk::PipelineBindPoint::GRAPHICS };
+        // SAFETY: the buffers are kept by the list; every pipeline's layout starts with the base layout's sets, so
+        // what is pushed through it stays bound.
         unsafe {
             self.inner.push.cmd_push_descriptor_set(
                 self.buffer,
-                self.bind_point(),
+                point,
                 self.inner.base_layout,
                 SET_CONSTANTS,
-                &[write],
+                &writes[..count],
             )
         };
     }
@@ -2722,7 +2836,13 @@ impl CommandList {
                 self.use_buffer(buf, if storage { BufferState::Storage } else { BufferState::Read });
                 (Bound::Buffer(buf.inner.buffer, r.offset, r.size), [buf.inner.id, r.offset, r.size, 2])
             }
-            Bind::Accel(a) => match a._never {},
+            Bind::Accel(a) => {
+                if storage {
+                    return Err("an acceleration structure is not storage".into());
+                }
+                self.keep(&a.inner);
+                (Bound::Accel(a.inner.handle), [a.inner.id, 0, 0, 3])
+            }
         })
     }
 
@@ -2811,6 +2931,7 @@ impl CommandList {
         let count: usize = layout.bindings.iter().map(|b| b.count as usize).sum();
         // Filled before the writes point into them.
         let (mut images, mut buffers) = (Vec::with_capacity(count), Vec::with_capacity(count));
+        let mut accels = Vec::with_capacity(count);
         for b in &layout.bindings {
             for element in 0..b.count {
                 let at = bound.get((b.register + element) as usize).copied().unwrap_or(Bound::None);
@@ -2834,6 +2955,8 @@ impl CommandList {
                     (Kind::Buffer, Bound::Buffer(buffer, offset, range)) => {
                         buffers.push(vk::DescriptorBufferInfo { buffer, offset, range })
                     }
+                    (Kind::Accel, Bound::None) => accels.push(vk::AccelerationStructureKHR::null()),
+                    (Kind::Accel, Bound::Accel(handle)) => accels.push(handle),
                     (kind, _) => {
                         let class = if storage { 'u' } else { 't' };
                         return Err(format!(
@@ -2844,6 +2967,19 @@ impl CommandList {
                 }
             }
         }
+        // The structures of a write hang off it; one per register of that kind, each with its own slice.
+        let mut accel_at = 0;
+        let mut accel_infos: Vec<_> = layout
+            .bindings
+            .iter()
+            .filter(|b| b.kind == Kind::Accel)
+            .map(|b| {
+                accel_at += b.count as usize;
+                vk::WriteDescriptorSetAccelerationStructureKHR::default()
+                    .acceleration_structures(&accels[accel_at - b.count as usize..accel_at])
+            })
+            .collect();
+        let mut accel_infos = accel_infos.iter_mut();
         let (mut image_at, mut buffer_at) = (0, 0);
         let writes: Vec<_> = layout
             .bindings
@@ -2854,7 +2990,11 @@ impl CommandList {
                     .dst_set(set)
                     .dst_binding(b.register)
                     .descriptor_type(descriptor_type(b.kind));
-                if b.kind == Kind::Buffer {
+                if b.kind == Kind::Accel {
+                    let mut write = write.push_next(accel_infos.next().expect("one per register"));
+                    write.descriptor_count = b.count;
+                    write
+                } else if b.kind == Kind::Buffer {
                     buffer_at += n;
                     write.buffer_info(&buffers[buffer_at - n..buffer_at])
                 } else {
@@ -3134,17 +3274,143 @@ impl CommandList {
         Ok(())
     }
 
-    /// A bottom level acceleration structure of a triangle mesh: not on this backend yet.
-    pub fn build_blas(&mut self, _positions: &[[f32; 3]], _indices: &[u32]) -> Result<Arc<AccelStructure>, String> {
-        Err("Vulkan: acceleration structures are not made yet".into())
+    /// A buffer of `data` for a build to read by address, kept by the list; its address.
+    fn build_input(&mut self, data: &[u8]) -> Result<u64, String> {
+        use vk::BufferUsageFlags as U;
+        let usage = U::SHADER_DEVICE_ADDRESS | U::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR;
+        let size = (data.len() as u64).max(4).next_multiple_of(4);
+        let (buffer, allocation) = self.inner.buffer(size, usage, true)?;
+        // SAFETY: the buffer's memory is mapped and holds `data.len()` bytes; the address is of a buffer made with
+        // the usage that allows it.
+        let address = unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), allocation.mapped, data.len());
+            self.inner.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer))
+        };
+        let id = self.inner.id();
+        let state = AtomicU8::new(BufferState::Read as u8);
+        self.keep(&Arc::new(BufferInner { inner: self.inner.clone(), buffer, allocation, id, state }));
+        Ok(address)
     }
 
-    /// A top level acceleration structure of instances: not on this backend yet.
+    /// A bottom level acceleration structure of a triangle mesh (`positions`, 32-bit `indices`), opaque, built for
+    /// fast tracing; complete for the builds and dispatches recorded after it. Needs [`Device::ray_queries`].
+    pub fn build_blas(&mut self, positions: &[[f32; 3]], indices: &[u32]) -> Result<Arc<AccelStructure>, String> {
+        let vertices = self.build_input(bytemuck::cast_slice(positions))?;
+        let index = self.build_input(bytemuck::cast_slice(indices))?;
+        let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
+            .vertex_format(vk::Format::R32G32B32_SFLOAT)
+            .vertex_data(vk::DeviceOrHostAddressConstKHR { device_address: vertices })
+            .vertex_stride(12)
+            .max_vertex(positions.len().saturating_sub(1) as u32)
+            .index_type(vk::IndexType::UINT32)
+            .index_data(vk::DeviceOrHostAddressConstKHR { device_address: index });
+        let geometry = vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
+            .geometry(vk::AccelerationStructureGeometryDataKHR { triangles })
+            .flags(vk::GeometryFlagsKHR::OPAQUE);
+        let kind = vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL;
+        self.build_accel(kind, geometry, (indices.len() / 3) as u32, Vec::new())
+    }
+
+    /// A top level acceleration structure of `instances`: bottom level structure, row-major 3x4 object-to-world
+    /// transform, custom id (24 bits) and mask. It keeps the bottom level structures.
     pub fn build_tlas(
         &mut self,
-        _instances: &[(&Arc<AccelStructure>, [f32; 12], u32, u8)],
+        instances: &[(&Arc<AccelStructure>, [f32; 12], u32, u8)],
     ) -> Result<Arc<AccelStructure>, String> {
-        Err("Vulkan: acceleration structures are not made yet".into())
+        let mut descs: Vec<InstanceDesc> = instances
+            .iter()
+            .map(|&(blas, transform, id, mask)| InstanceDesc {
+                transform,
+                id_mask: (id & 0xFF_FFFF) | (mask as u32) << 24,
+                offset_flags: 0,
+                blas: blas.inner.address,
+            })
+            .collect();
+        let count = descs.len() as u32;
+        // A build of no instances still names a buffer.
+        if descs.is_empty() {
+            descs.push(bytemuck::Zeroable::zeroed());
+        }
+        let address = self.build_input(bytemuck::cast_slice(&descs))?;
+        let data = vk::AccelerationStructureGeometryInstancesDataKHR::default()
+            .data(vk::DeviceOrHostAddressConstKHR { device_address: address });
+        let geometry = vk::AccelerationStructureGeometryKHR::default()
+            .geometry_type(vk::GeometryTypeKHR::INSTANCES)
+            .geometry(vk::AccelerationStructureGeometryDataKHR { instances: data });
+        let kind = vk::AccelerationStructureTypeKHR::TOP_LEVEL;
+        self.build_accel(kind, geometry, count, instances.iter().map(|i| i.0.clone()).collect())
+    }
+
+    fn build_accel(
+        &mut self,
+        kind: vk::AccelerationStructureTypeKHR,
+        geometry: vk::AccelerationStructureGeometryKHR<'_>,
+        primitives: u32,
+        blas: Vec<Arc<AccelStructure>>,
+    ) -> Result<Arc<AccelStructure>, String> {
+        let i = self.inner.clone();
+        let Some(accel) = &i.accel else { return Err("Vulkan: this GPU has no ray queries".into()) };
+        self.end_rendering();
+        let geometries = [geometry];
+        let mut build = vk::AccelerationStructureBuildGeometryInfoKHR::default()
+            .ty(kind)
+            .flags(vk::BuildAccelerationStructureFlagsKHR::PREFER_FAST_TRACE)
+            .mode(vk::BuildAccelerationStructureModeKHR::BUILD)
+            .geometries(&geometries);
+        use vk::BufferUsageFlags as U;
+        // SAFETY: the descriptions point at locals alive for the calls; the buffers and the structure are kept by
+        // the list, the inputs' buffers too (`build_input`).
+        unsafe {
+            let mut sizes = vk::AccelerationStructureBuildSizesInfoKHR::default();
+            let on = vk::AccelerationStructureBuildTypeKHR::DEVICE;
+            accel.get_acceleration_structure_build_sizes(on, &build, &[primitives], &mut sizes);
+            let usage = U::ACCELERATION_STRUCTURE_STORAGE_KHR | U::SHADER_DEVICE_ADDRESS;
+            let (buffer, allocation) = i.buffer(sizes.acceleration_structure_size.max(4), usage, false)?;
+            let info = vk::AccelerationStructureCreateInfoKHR::default()
+                .buffer(buffer)
+                .size(sizes.acceleration_structure_size)
+                .ty(kind);
+            let handle = match accel.create_acceleration_structure(&info, None) {
+                Ok(h) => h,
+                Err(e) => {
+                    i.device.destroy_buffer(buffer, None);
+                    i.allocator.free(&i.device, &allocation);
+                    return Err(format!("Vulkan acceleration structure: {e}"));
+                }
+            };
+            let of = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
+            let address = accel.get_acceleration_structure_device_address(&of);
+            let (inner, id) = (i.clone(), i.id());
+            let made = Arc::new(AccelInner { inner, handle, buffer, allocation, address, id, _blas: blas });
+            self.keep(&made);
+            // Scratch memory from an address the device takes.
+            let usage = U::STORAGE_BUFFER | U::SHADER_DEVICE_ADDRESS;
+            let (scratch, allocation) = i.buffer(sizes.build_scratch_size + i.scratch_align, usage, false)?;
+            let start = i.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(scratch));
+            let state = AtomicU8::new(BufferState::Storage as u8);
+            self.keep(&Arc::new(BufferInner { inner: i.clone(), buffer: scratch, allocation, id: i.id(), state }));
+            build = build
+                .dst_acceleration_structure(handle)
+                .scratch_data(vk::DeviceOrHostAddressKHR { device_address: start.next_multiple_of(i.scratch_align) });
+            let range = vk::AccelerationStructureBuildRangeInfoKHR::default().primitive_count(primitives);
+            accel.cmd_build_acceleration_structures(self.buffer, &[build], &[&[range]]);
+            // Complete for what reads it next: a top level build, a dispatch.
+            let barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_WRITE_KHR)
+                .dst_access_mask(vk::AccessFlags::ACCELERATION_STRUCTURE_READ_KHR);
+            let build_stage = vk::PipelineStageFlags::ACCELERATION_STRUCTURE_BUILD_KHR;
+            i.device.cmd_pipeline_barrier(
+                self.buffer,
+                build_stage,
+                build_stage | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            );
+            Ok(Arc::new(AccelStructure { inner: made }))
+        }
     }
 
     /// Storage written by earlier draws or dispatches is complete before the next one with storage.
@@ -3176,6 +3442,7 @@ impl CommandList {
     /// What a draw needs first: storage complete, the rendering scope open and the sets bound.
     fn before_draw(&mut self) -> bool {
         self.storage_barrier(false);
+        self.push_constants(false);
         self.bind_sets(false);
         self.begin_rendering();
         self.rendering && self.error.is_none()
@@ -3234,6 +3501,7 @@ impl CommandList {
         debug_assert!(self.compute, "dispatch without a compute pipeline");
         self.end_rendering();
         self.storage_barrier(true);
+        self.push_constants(true);
         self.bind_sets(true);
         self.error.is_none()
     }
