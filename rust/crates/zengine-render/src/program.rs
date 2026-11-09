@@ -402,6 +402,17 @@ pub(crate) fn shipped_caches() -> Vec<PathBuf> {
     SHIPPED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Whether a build's cache in use holds DXIL (builds made before the own D3D12 backend have SPIR-V only).
+#[cfg(windows)]
+pub(crate) fn shipped_has_dxil() -> bool {
+    shipped_caches()
+        .iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flatten()
+        .flatten()
+        .any(|f| f.path().extension().is_some_and(|x| x == "dxil"))
+}
+
 /// How many stages this thread compiled (or took from the user's cache) while shipped caches were set: the
 /// variants a build did not precompile.
 pub fn shipped_misses() -> usize {

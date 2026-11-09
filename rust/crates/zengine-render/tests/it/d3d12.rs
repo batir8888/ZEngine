@@ -25,8 +25,8 @@ use zengine_render::rhi::{
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::vfx::{VfxAsset, VfxBlock, VfxBurst, VfxOperator, VfxValue};
 use zengine_render::{
-    DrawMode, FrameEvent, RenderTarget, Renderer, TextureStreaming, UiBatch, UiDrawData, UiVertex, ViewParams, gpu,
-    merge_ui_batches,
+    DrawMode, FrameEvent, GraphicsApi, RenderTarget, Renderer, TextureStreaming, UiBatch, UiDrawData, UiVertex,
+    ViewParams, gpu, merge_ui_batches,
 };
 use zengine_scene::components::{
     Grid, GridLayout, Light, Light2D, MeshRenderer, Particle, ParticleSystem, PostSettings, ShadowCaster2D,
@@ -2424,6 +2424,64 @@ fn the_renderer_presents_to_a_window_on_its_own_d3d12() {
     assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
     let messages = r.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+/// The list of graphics APIs picks the backend of a window, in its order, and a window the own backend gave up can
+/// go on wgpu in the same process (the fallback when the own backend fails after its device is made).
+#[test]
+fn the_list_of_graphics_apis_picks_the_backend_of_a_window() {
+    if !alone("d3d12::the_list_of_graphics_apis_picks_the_backend_of_a_window") {
+        return;
+    }
+    let window = zengine_platform::Window::create("ZEngine API list test", 96, 64, false).expect("a window");
+    let present = |r: &mut Renderer| {
+        for _ in 0..3 {
+            r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
+            r.present(false);
+        }
+    };
+    let (own, wgpu) = (GraphicsApi::OwnD3D12, GraphicsApi::D3D12);
+    let mut r = Renderer::for_window(&[own, wgpu], &window).expect("the own backend");
+    assert!(r.is_own_d3d12() && r.description().contains("ZEngine"), "{}", r.description());
+    assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
+    present(&mut r);
+    // The light baker follows the window's backend: the two do not share a process.
+    let mut db = AssetDatabase::new();
+    let room = super::gpu_bake::room(&mut db);
+    let scene = BakeScene::from_scene(&mut db, &room);
+    assert!(GpuBaker::new(&scene).unwrap().is_own_d3d12());
+    drop(r);
+    let mut r = Renderer::for_window(&[wgpu, own], &window).expect("wgpu after the own backend");
+    assert!(!r.is_own_d3d12() && r.gpu().is_some(), "{}", r.description());
+    assert!(r.description().contains("wgpu"), "{}", r.description());
+    present(&mut r);
+    assert!(GpuBaker::new(&scene).is_ok_and(|b| !b.is_own_d3d12()));
+}
+
+/// Without a compiler or a build's DXIL the own backend has no shaders: the next API takes the window at once, and a
+/// list of only the own backend says why it cannot.
+#[test]
+fn the_own_backend_gives_way_without_shaders() {
+    let test = "d3d12::the_own_backend_gives_way_without_shaders";
+    if std::env::var_os(ALONE).is_none() {
+        alone_with(test, &[("ZENGINE_DXC", "off".as_ref())]);
+        return;
+    }
+    let window = zengine_platform::Window::create("ZEngine API fallback test", 96, 64, false).expect("a window");
+    let e = Renderer::for_window(&[GraphicsApi::OwnD3D12], &window).err().expect("no shaders");
+    assert!(e.contains("no DXC") && e.contains("(ZEngine)"), "{e}");
+    let r = Renderer::for_window(&[GraphicsApi::OwnD3D12, GraphicsApi::D3D12], &window).expect("wgpu");
+    assert!(!r.is_own_d3d12(), "{}", r.description());
+}
+
+/// Saved settings keep their meaning: `d3d12` is wgpu's, the own backend has a key of its own, and only Windows has it.
+#[test]
+fn the_keys_of_the_graphics_apis_keep_their_meaning() {
+    assert_eq!(GraphicsApi::from_key("d3d12"), Some(GraphicsApi::D3D12));
+    assert_eq!(GraphicsApi::from_key("d3d12-own"), Some(GraphicsApi::OwnD3D12));
+    assert_eq!(GraphicsApi::supported(), [GraphicsApi::OwnD3D12, GraphicsApi::D3D12]);
+    assert_eq!(GraphicsApi::OwnD3D12.backend(), None);
+    assert_eq!(GraphicsApi::from_backend(wgpu::Backend::Dx12), Some(GraphicsApi::D3D12));
 }
 
 /// The model of [`Column`].

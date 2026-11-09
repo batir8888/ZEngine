@@ -96,6 +96,14 @@ pub fn dxc_path() -> &'static Path {
     &DXC
 }
 
+/// Whether [`dxc_path`] leads to a DXC on this machine.
+pub fn found() -> bool {
+    let dxc = dxc_path();
+    !dxc.as_os_str().is_empty()
+        && (dxc.is_file()
+            || std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(dxc).is_file())))
+}
+
 /// Compiles `source` (with `#include`s already resolved) to SPIR-V words. `defines` are `NAME` or `NAME=VALUE`.
 /// Errors carry DXC's diagnostics.
 pub fn compile(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
