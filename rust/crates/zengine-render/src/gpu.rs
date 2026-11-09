@@ -72,13 +72,17 @@ fn instance_descriptor(backends: Option<wgpu::Backends>, dxc: bool) -> wgpu::Ins
 /// A graphics API the renderer runs on (the editor's Preferences list them in priority order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GraphicsApi {
+    /// Direct3D 12 on the engine's own backend (Windows; backlog G-1). wgpu never sees it.
+    OwnD3D12,
+    /// Direct3D 12 through wgpu, the fallback until the own backend replaces it.
     D3D12,
     Vulkan,
     /// WebGL 2 in web builds (native builds have it in tests only, which check what web builds run on).
     OpenGL,
 }
 
-const ALL_APIS: [GraphicsApi; 3] = [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL];
+const ALL_APIS: [GraphicsApi; 4] =
+    [GraphicsApi::OwnD3D12, GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL];
 
 impl GraphicsApi {
     /// The APIs of this platform, in the default priority order.
@@ -86,7 +90,7 @@ impl GraphicsApi {
         if cfg!(target_os = "emscripten") {
             vec![GraphicsApi::OpenGL] // WebGL 2
         } else if cfg!(windows) {
-            vec![GraphicsApi::D3D12]
+            vec![GraphicsApi::OwnD3D12, GraphicsApi::D3D12]
         } else {
             vec![GraphicsApi::Vulkan]
         }
@@ -94,15 +98,17 @@ impl GraphicsApi {
 
     pub fn name(self) -> &'static str {
         match self {
-            GraphicsApi::D3D12 => "Direct3D 12",
+            GraphicsApi::OwnD3D12 => "Direct3D 12 (ZEngine)",
+            GraphicsApi::D3D12 => "Direct3D 12 (wgpu)",
             GraphicsApi::Vulkan => "Vulkan",
             GraphicsApi::OpenGL => "OpenGL",
         }
     }
 
-    /// The name in settings files.
+    /// The name in settings files. `d3d12` stays wgpu's: projects and preferences saved before the own backend mean it.
     pub fn key(self) -> &'static str {
         match self {
+            GraphicsApi::OwnD3D12 => "d3d12-own",
             GraphicsApi::D3D12 => "d3d12",
             GraphicsApi::Vulkan => "vulkan",
             GraphicsApi::OpenGL => "opengl",
@@ -113,16 +119,18 @@ impl GraphicsApi {
         ALL_APIS.into_iter().find(|g| g.key() == key)
     }
 
-    pub fn backend(self) -> wgpu::Backend {
+    /// wgpu's backend for this API (None: the engine's own backend).
+    pub fn backend(self) -> Option<wgpu::Backend> {
         match self {
-            GraphicsApi::D3D12 => wgpu::Backend::Dx12,
-            GraphicsApi::Vulkan => wgpu::Backend::Vulkan,
-            GraphicsApi::OpenGL => wgpu::Backend::Gl,
+            GraphicsApi::OwnD3D12 => None,
+            GraphicsApi::D3D12 => Some(wgpu::Backend::Dx12),
+            GraphicsApi::Vulkan => Some(wgpu::Backend::Vulkan),
+            GraphicsApi::OpenGL => Some(wgpu::Backend::Gl),
         }
     }
 
     pub fn from_backend(b: wgpu::Backend) -> Option<GraphicsApi> {
-        ALL_APIS.into_iter().find(|g| g.backend() == b)
+        ALL_APIS.into_iter().find(|g| g.backend() == Some(b))
     }
 }
 
@@ -226,7 +234,11 @@ impl Gpu {
                     "DXC's dxcompiler.dll was not found: shaders compile with FXC, which takes much longer"
                 );
             }
-            match open(Some(api.backend().into())) {
+            let Some(backend) = api.backend() else {
+                errors.push(format!("{}: not a wgpu backend", api.name()));
+                continue;
+            };
+            match open(Some(backend.into())) {
                 Ok(r) => return Ok(r),
                 Err(e) => {
                     if i + 1 < order.len() {
@@ -247,7 +259,8 @@ impl Gpu {
 
     /// A device without a window on `api` (tools, tests).
     pub fn headless_api(api: GraphicsApi) -> Result<Arc<Gpu>, String> {
-        Self::new(wgpu::Instance::new(instance_descriptor(Some(api.backend().into()), true)), None)
+        let backend = api.backend().ok_or_else(|| format!("{}: not a wgpu backend", api.name()))?;
+        Self::new(wgpu::Instance::new(instance_descriptor(Some(backend.into()), true)), None)
     }
 
     /// A device without a window with ray queries when the adapter has them (tests).

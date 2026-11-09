@@ -55,6 +55,8 @@ mod sprite_quads;
 mod streaming;
 mod vt;
 pub use backend::{OWN_BACKEND_VAR, Renderer};
+#[cfg(windows)]
+pub(crate) use backend::{d3d12_debug, own_d3d12_in_use};
 use draw_list::{DrawKind, DrawList, DrawRec};
 use frame::Item;
 use streaming::{Cover, StreamHint, Streaming};

@@ -863,6 +863,16 @@ impl Device {
             if options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_2.0 {
                 return Err(format!("D3D12: {name} has resource binding tier 1"));
             }
+            // All shaders are DXIL of shader model 6.0 at least.
+            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_0 };
+            let has_model = device.CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                &mut model as *mut _ as *mut std::ffi::c_void,
+                size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32,
+            );
+            if has_model.is_err() || model.HighestShaderModel.0 < D3D_SHADER_MODEL_6_0.0 {
+                return Err(format!("D3D12: {name} has no shader model 6"));
+            }
             let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
             let ray_queries = device
                 .CheckFeatureSupport(

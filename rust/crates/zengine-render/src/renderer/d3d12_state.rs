@@ -153,7 +153,7 @@ impl D3d12State {
     }
 
     pub fn description(&self) -> String {
-        "Direct3D 12 (ZEngine)".to_owned()
+        format!("Direct3D 12 (ZEngine) on {}", self.device.name)
     }
 
     pub fn has_gpu_mesh(&self, mesh: &Arc<Mesh>) -> bool {

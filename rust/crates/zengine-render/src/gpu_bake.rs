@@ -261,12 +261,13 @@ pub struct GpuBaker {
 
 impl GpuBaker {
     /// Uploads `scene`; an error when there is no GPU that can do it (a software one would be slower than the CPU). On
-    /// the engine's own D3D12 backend when [`OWN_BACKEND_VAR`](crate::renderer::OWN_BACKEND_VAR) is `d3d12`
-    /// (`ZENGINE_D3D12_DEBUG=1` adds the debug layer), else on wgpu.
+    /// the engine's own D3D12 backend when the window's renderer is on it or
+    /// [`OWN_BACKEND_VAR`](crate::renderer::OWN_BACKEND_VAR) is `d3d12` (`ZENGINE_D3D12_DEBUG=1` adds the debug layer),
+    /// else on wgpu.
     pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
         #[cfg(windows)]
-        if std::env::var(crate::renderer::OWN_BACKEND_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("d3d12")) {
-            return Self::new_d3d12(scene, std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1"));
+        if crate::renderer::own_d3d12_in_use() {
+            return Self::new_d3d12(scene, crate::renderer::d3d12_debug());
         }
         Self::new_wgpu(scene)
     }

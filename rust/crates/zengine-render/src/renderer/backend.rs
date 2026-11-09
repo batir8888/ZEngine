@@ -1,8 +1,8 @@
 //! The renderer behind one face for every graphics backend (backlog G-1). Each method picks the backend's state;
 //! the methods themselves are documented on the backends (wgpu: [`WgpuState`]).
 //!
-//! The engine's own D3D12 backend ([`D3d12State`], Windows) has render targets, the UI pass and read-back so far;
-//! it is chosen only by `ZENGINE_OWN_BACKEND=d3d12` (or [`Renderer::headless_d3d12`]) until it can do what wgpu does.
+//! The engine's own D3D12 backend ([`D3d12State`], Windows) is [`GraphicsApi::OwnD3D12`] in the list of graphics APIs
+//! of a window; without a window it takes `ZENGINE_OWN_BACKEND=d3d12` (or [`Renderer::headless_d3d12`]).
 //! Parts the backends share move up here as plain data when the second backend needs them, as the UI pass shares
 //! [`super::merge_ui_batches`] and the pipeline cache [`crate::program::RenderStates`].
 
@@ -10,6 +10,8 @@
 use super::d3d12_state::D3d12State;
 use super::occlusion::OcclusionCounts;
 use super::*;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use zengine_gi::realtime::ProbeStats;
 
 pub struct Renderer {
@@ -33,8 +35,26 @@ fn own_d3d12() -> bool {
 
 /// Whether `ZENGINE_D3D12_DEBUG=1` asks for the D3D12 debug layer.
 #[cfg(windows)]
-fn d3d12_debug() -> bool {
+pub(crate) fn d3d12_debug() -> bool {
     std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1")
+}
+
+/// Whether the last window renderer went on the own D3D12 backend.
+#[cfg(windows)]
+static WINDOW_ON_OWN_D3D12: AtomicBool = AtomicBool::new(false);
+
+/// Whether other GPU work of this process (the light baker) belongs on the own D3D12 backend: it and a wgpu device
+/// on Direct3D 12 do not go together in one process.
+#[cfg(windows)]
+pub(crate) fn own_d3d12_in_use() -> bool {
+    own_d3d12() || WINDOW_ON_OWN_D3D12.load(Ordering::Relaxed)
+}
+
+/// Whether the own D3D12 backend can get its shaders: from DXC or from the DXIL of a build. Without them it would
+/// start and then fail at the first pipeline, past the point where another API can take over.
+#[cfg(windows)]
+fn own_d3d12_has_shaders() -> bool {
+    crate::dxc::found() || crate::program::shipped_has_dxil()
 }
 
 impl Renderer {
@@ -159,15 +179,64 @@ impl Renderer {
         }
     }
 
+    /// A renderer presenting to `window`, on the first API of `order` that works. `ZENGINE_OWN_BACKEND=d3d12` puts
+    /// the own D3D12 backend before the list; `WGPU_BACKEND` (or an empty `order`) leaves the choice to wgpu.
     pub fn for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<Renderer, String> {
         #[cfg(windows)]
         if own_d3d12() {
-            match D3d12State::for_window(window, d3d12_debug()) {
-                Ok(d) => return Ok(Renderer { backend: Backend::D3d12(Box::new(d)) }),
-                Err(e) => log_warn!("Renderer: the engine's own D3D12 backend failed ({e}), using wgpu (backlog G-1)"),
+            match Self::own_d3d12_for_window(window) {
+                Ok(r) => return Ok(r),
+                Err(e) => log_warn!("Renderer: the engine's own D3D12 backend failed ({e})"),
             }
         }
-        Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::for_window(order, window)?)) })
+        let wgpu_only = std::env::var_os("WGPU_BACKEND").is_some();
+        let mut errors = Vec::new();
+        for (i, api) in order.iter().enumerate() {
+            if *api == GraphicsApi::OwnD3D12 && wgpu_only {
+                continue;
+            }
+            let opened = if *api == GraphicsApi::OwnD3D12 {
+                Self::own_d3d12_for_window(window)
+            } else {
+                Self::wgpu_for_window(&[*api], window)
+            };
+            match opened {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    if let Some(next) = order.get(i + 1) {
+                        log_warn!("{}: {e}; trying {}", api.name(), next.name());
+                    }
+                    errors.push(format!("{}: {e}", api.name()));
+                }
+            }
+        }
+        if errors.is_empty() {
+            return Self::wgpu_for_window(&[], window);
+        }
+        Err(format!("No graphics API works ({})", errors.join("; ")))
+    }
+
+    fn wgpu_for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<Renderer, String> {
+        let state = WgpuState::for_window(order, window)?;
+        #[cfg(windows)]
+        WINDOW_ON_OWN_D3D12.store(false, Ordering::Relaxed);
+        Ok(Renderer { backend: Backend::Wgpu(Box::new(state)) })
+    }
+
+    #[cfg(windows)]
+    fn own_d3d12_for_window(window: &zengine_platform::Window) -> Result<Renderer, String> {
+        if !own_d3d12_has_shaders() {
+            return Err("no DXC and no DXIL in the build to take shaders from".to_owned());
+        }
+        let state = D3d12State::for_window(window, d3d12_debug())?;
+        log_info!("GPU: {}", state.description());
+        WINDOW_ON_OWN_D3D12.store(true, Ordering::Relaxed);
+        Ok(Renderer { backend: Backend::D3d12(Box::new(state)) })
+    }
+
+    #[cfg(not(windows))]
+    fn own_d3d12_for_window(_: &zengine_platform::Window) -> Result<Renderer, String> {
+        Err("only on Windows".to_owned())
     }
 
     pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) {
