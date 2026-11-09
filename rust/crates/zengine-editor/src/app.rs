@@ -1144,7 +1144,7 @@ impl EditorApp {
         window.set_message_hook(Some(Box::new(gui::process_event)));
         window.consume_resize();
         let renderer = if headless {
-            let mut r = Renderer::headless()?;
+            let mut r = Renderer::headless_for(&self.prefs.graphics_apis)?;
             r.resize_backbuffer(window.width(), window.height());
             r
         } else {
