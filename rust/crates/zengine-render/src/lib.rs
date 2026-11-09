@@ -1,8 +1,8 @@
-//! ZEngine renderer: the engine's own D3D12 on Windows, wgpu on the other platforms.
+//! ZEngine renderer: the engine's own D3D12 and Vulkan on Windows, its own Vulkan on Linux, wgpu in web builds.
 //!
 //! Port of Renderer, Shader and ShaderGraph. HLSL stays the shader language: built-in shaders, `.shader`
-//! assets and generated shader graph code go through DXC, to DXIL on Windows, elsewhere to SPIR-V and through naga
-//! into wgpu.
+//! assets and generated shader graph code go through DXC, to DXIL for D3D12 and SPIR-V for Vulkan, in web builds to
+//! SPIR-V and through naga into wgpu.
 
 pub mod capture;
 pub mod cb;
@@ -37,7 +37,7 @@ pub mod vfx;
 pub mod vulkan;
 
 pub use capture::FrameEvent;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub use gpu::Gpu;
 pub use gpu::GraphicsApi;
 pub use renderer::occlusion::OcclusionCounts;

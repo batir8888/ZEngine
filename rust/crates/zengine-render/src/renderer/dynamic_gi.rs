@@ -14,16 +14,16 @@ use zengine_gi::scene::{Rgb, linear};
 use zengine_math::{Color, Vec3, f16_bits};
 use zengine_scene::Scene;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use super::WgpuState;
 use super::draw_list::{DrawGpu, DrawKind, List};
 use super::environment::AutoSky;
 use super::gi::ProbeGpu;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use super::gi::WgpuProbes;
 use super::{LightInfo, ViewParams};
 use crate::cb::FrameCb;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::resources::View;
 
 /// Views with probes of their own at most; others read those of the view used last.
@@ -600,7 +600,7 @@ fn start_probes<P: ProbeGpu>(
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// [`DynamicGi::update`] on wgpu: the views of the textures.
     pub(super) fn update_dynamic_gi(

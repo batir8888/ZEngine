@@ -8,17 +8,17 @@
 //! page tables that changed. Devices without writable fragment storage or view formats (OpenGL) compile the shader
 //! with `ZE_VT_FALLBACK`: the property is then an ordinary texture.
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use zengine_assets::{Texture, TextureFormat};
 use zengine_core::FastMap;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use super::{Gpu, WgpuState};
 use crate::resources::View;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::resources::next_id;
 use crate::shader::{PropertyType, ShaderAsset};
 
@@ -407,7 +407,7 @@ impl<T> VirtualTexturing<T> {
 
 /// The GPU objects of virtual texturing on wgpu.
 #[derive(Default)]
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(super) struct VtResources {
     cache: Option<(wgpu::Texture, View, View)>,
     feedback: Option<(u64, wgpu::Buffer, u32)>,
@@ -415,13 +415,13 @@ pub(super) struct VtResources {
     spare: Option<wgpu::Buffer>,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 struct WgpuVt<'a> {
     gpu: &'a Gpu,
     resources: &'a mut VtResources,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl VtGpu for WgpuVt<'_> {
     type Table = wgpu::Texture;
 
@@ -546,10 +546,10 @@ impl VtGpu for WgpuVt<'_> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// Whether virtual textures work on this device (else shaders get `ZE_VT_FALLBACK`: ordinary textures).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn supports_virtual_textures(&self) -> bool {
         // `downlevel`: the flags the device lacks.
         let need = wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE | wgpu::DownlevelFlags::VIEW_FORMATS;
@@ -562,14 +562,14 @@ impl WgpuState {
     }
 
     /// [`VirtualTexturing::virtual_texture`].
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub(super) fn virtual_texture(&mut self, tex: &Arc<Texture>) -> Option<(View, [f32; 4])> {
         self.vt.virtual_texture(tex, &mut WgpuVt { gpu: &self.gpu, resources: &mut self.vt_resources })
     }
 
     /// The shared resources of virtual texture properties: the cache (sRGB and linear views, t14 / t15, sampler
     /// s14) and the feedback buffer (u1).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub(super) fn vt_shared(&self) -> Option<(View, View, (u64, wgpu::Buffer))> {
         let (_, srgb, linear) = self.vt_resources.cache.as_ref()?;
         let (id, buffer, _) = self.vt_resources.feedback.as_ref()?;
@@ -577,7 +577,7 @@ impl WgpuState {
     }
 
     /// Once per view: [`VirtualTexturing::update`].
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub(super) fn update_virtual_textures(&mut self) {
         self.vt.update(&mut WgpuVt { gpu: &self.gpu, resources: &mut self.vt_resources });
     }

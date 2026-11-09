@@ -5,27 +5,27 @@
 use zengine_math::Mat4;
 
 use crate::resources::{BackendTexture, View};
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 use crate::rhi;
 
 /// A texture format in the terms of the platform's backend.
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 pub type BackendFormat = rhi::Format;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub type BackendFormat = wgpu::TextureFormat;
 
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 pub const COLOR_FORMAT: rhi::Format = rhi::Format::Rgba8Unorm;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 pub const COLOR_SRGB: rhi::Format = rhi::Format::Rgba8UnormSrgb;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub const COLOR_SRGB: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// Depth and stencil (Stencil blocks of shader passes) of the views.
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 pub const DEPTH_FORMAT: rhi::Format = rhi::Format::Depth24Stencil8;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 
 /// What the denoiser of screen-space global illumination accumulated for one camera in a target: two pairs of
@@ -75,15 +75,15 @@ pub struct RenderTarget {
     pub(crate) gi_history: Option<GiHistory>,
     pub(crate) exposure: Option<ExposureHistory>,
     /// Occlusion culling of the cameras drawing into this target.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub(crate) occlusion: Vec<crate::renderer::occlusion::ViewCulling>,
     /// The same on the engine's own backends: the views' state of the backend that draws into the target.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     pub(crate) occlusion_own: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl RenderTarget {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> RenderTarget {
         let (w, h) = (width.max(1), height.max(1));
         let color_desc = |format, view_formats| wgpu::TextureDescriptor {
@@ -142,15 +142,15 @@ impl RenderTarget {
             has_prev: false,
             gi_history: None,
             exposure: None,
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             occlusion: Vec::new(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             occlusion_own: None,
         }
     }
 
     /// A target of one of the engine's own backends, from its textures and views.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     pub(crate) fn from_own(
         (width, height): (u32, u32),
         color: BackendTexture,
@@ -177,7 +177,7 @@ impl RenderTarget {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         if (width.max(1), height.max(1)) != (self.width, self.height) {
             *self = RenderTarget::new(device, width, height);
@@ -185,14 +185,14 @@ impl RenderTarget {
     }
 
     /// The colour contents as RGBA8 rows (top row first). Waits for the GPU.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn readback(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Vec<u8>> {
         readback_texture(device, queue, &self.color, self.width, self.height)
     }
 }
 
 /// Copies a 4-byte-per-pixel texture to the CPU.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub fn readback_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,

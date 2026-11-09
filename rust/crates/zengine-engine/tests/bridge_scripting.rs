@@ -2007,10 +2007,7 @@ public class GpuProbe : MonoBehaviour
 
 /// RayTracingAccelerationStructure from scripts, on a device with ray queries (skipped without one).
 fn ray_tracing(e: &Engine, root: &Path) {
-    #[cfg(windows)]
     let rt = zengine_render::Renderer::headless();
-    #[cfg(not(windows))]
-    let rt = zengine_render::Gpu::headless_ray_tracing().and_then(zengine_render::Renderer::new);
     // Lent for the ticks, as the player and the editor hand their renderer to scripts (it takes precedence over the
     // shared one of the compute section).
     let Some(mut rt) = rt.ok().filter(|r| r.ray_tracing()) else {

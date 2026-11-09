@@ -2,15 +2,15 @@
 //! pass and keyword combination, the property constant buffer (b2) and the property textures (t4.. / s4..).
 
 use std::collections::BTreeSet;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::Json;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::dxc::Stage;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::program::{LayoutOverrides, Program, build_stage, compile_cached_reflect, input_semantics};
 use crate::program::{instance_input_locations, lightmap_input_location, mesh_input_locations};
 use crate::shader::{PropertyType, ShaderAsset, ShaderPass, expand_includes, resolve_include, shader_globals};
@@ -35,7 +35,7 @@ pub const NO_GBUFFER_VARIANT: &str = "no g-buffer variant";
 const LIT_FUNCTIONS: [&str; 4] = ["ZEnginePBR", "ZEnginePBRAmbient", "ZEnginePBRParts", "ZEngineLit"];
 
 /// A compiled variant of a shader asset's pass.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub struct CustomProgram {
     pub program: Arc<Program>,
     /// Locations of POSITION, NORMAL, TEXCOORD0 in the vertex input (255: unused).
@@ -304,7 +304,7 @@ pub fn reflected_inputs(
 }
 
 /// Compiles the vertex and fragment entries of pass `pass` of `s` with `keywords` defined.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub fn build(
     device: &wgpu::Device,
     db: &AssetDatabase,

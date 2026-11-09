@@ -32,25 +32,15 @@ windows = { version = "0.62", features = [
     "Win32_System_Threading",
 ] }
 
-# The engine's own Vulkan backend (backlog G-1, stage 2): the next API of Linux, built and tested on Windows too.
+# The engine's own Vulkan backend (backlog G-1, stage 2): the API of Linux, and the second one of Windows.
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 ash = "0.38"
 raw-window-handle = "0.6"
 
-# Everything else still renders through wgpu; Windows does not compile it.
-[target.'cfg(not(windows))'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "naga-ir"] }
-naga = { version = "30", features = ["spv-in"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["vulkan"] }
-
+# Web builds still render through wgpu (WebGL 2); no other platform compiles it.
 [target.'cfg(target_os = "emscripten")'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["gles"] }
-
-# Tests of native builds check on desktop OpenGL what web builds run on.
-[target.'cfg(all(not(windows), not(target_os = "emscripten")))'.dev-dependencies]
-wgpu = { version = "30", default-features = false, features = ["gles"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "naga-ir", "gles"] }
+naga = { version = "30", features = ["spv-in"] }
 
 [dev-dependencies]
 tempfile.workspace = true

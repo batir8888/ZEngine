@@ -31,10 +31,10 @@ pub(super) trait DrawGpu {
 }
 
 /// The wgpu backend's.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(super) struct WgpuDraws;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl DrawGpu for WgpuDraws {
     type Mesh = Arc<GpuMesh>;
     type Skin = UniformRef;
@@ -48,9 +48,9 @@ impl DrawGpu for WgpuDraws {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(super) type DrawList = List<WgpuDraws>;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(super) type DrawRec = Rec<WgpuDraws>;
 
 /// Renderable object of a scene, kept across frames ([`List`]) and shared by the shadow passes and the main pass.
@@ -61,7 +61,7 @@ pub(super) struct Rec<G: DrawGpu> {
     pub(super) layer: i32,
     pub(super) slot: u32,
     /// The object's name while the frame is captured (frame debugger events), else empty.
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
     pub(super) name: String,
     pub(super) mesh: Arc<Mesh>,
     pub(super) gpu: G::Mesh,
@@ -144,7 +144,7 @@ pub(super) struct List<G: DrawGpu> {
     /// a chunk's instance data on its way there, the chunks' bounds.
     instance_buffers: Vec<G::Instances>,
     /// Culling on the GPU of the big ones, by batch ([`super::instance_cull`]).
-    #[cfg_attr(windows, allow(dead_code))]
+    #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
     pub(super) culls: Vec<Option<G::Cull>>,
     instance_scratch: Vec<InstanceData>,
     chunk_bounds: Vec<Aabb>,
@@ -726,10 +726,10 @@ impl<G: DrawGpu> List<G> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuState {
     /// Fills `frame_draws` with this view's draws: slots of `draws`, the list of `scene`'s renderers.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub(super) fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
         select_list(&mut self.draws, &mut self.other_draws, &mut self.gathers, scene.uid());
         let (meshes, device) = (&mut self.meshes, &self.gpu.device);
@@ -878,7 +878,7 @@ impl<G: DrawGpu> List<G> {
 /// of `matrices` (written for the next submission); `bounds` gets the world bounds of each chunk of instances of a
 /// mesh bounded by `mesh`.
 #[allow(clippy::too_many_arguments)]
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_instance_buffer(
     gpu: &Gpu,
     opengl: bool,

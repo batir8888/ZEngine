@@ -8,25 +8,29 @@
 //! about two seconds and the rest of the machine waits for it meanwhile.
 
 use std::sync::atomic::Ordering;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use wgpu::util::DeviceExt;
 use zengine_gi::{BakeScene, ProbeSum, RayTracer, TexelSum, TracePass, TracerFactory};
 use zengine_math::Vec3;
 
+// The baker runs on the platform's own backend: the two have one interface.
 #[cfg(windows)]
-use crate::d3d12::{self, Bind};
+use crate::d3d12 as gpu;
 use crate::dxc::Stage;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::gpu::Gpu;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::program::build_stage;
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 use crate::rhi::{BufferRange, BufferUsage};
+#[cfg(not(windows))]
+use crate::vulkan as gpu;
+use gpu::Bind;
 
 /// HLSL, compiled through the shader cache: baking needs DXC (the editor and `zengine` have it), and the engine's own
 /// backends take it as they take the renderer's shaders.
@@ -243,17 +247,17 @@ impl GpuScene {
 
 /// Where a baker traces: a wgpu device of its own, or a device of the engine's own D3D12 backend (backlog G-1).
 enum Backend {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     Wgpu(WgpuBaker),
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     D3d12(D3d12Baker),
 }
 
 /// The buffers of one [`Run`]: its units, its output and the copy the output is read back from.
 enum RunBuffers {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     Wgpu(WgpuRun),
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     D3d12(D3d12Run),
 }
 
@@ -271,16 +275,20 @@ impl GpuBaker {
     pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
         #[cfg(windows)]
         {
-            Self::new_d3d12(scene, crate::renderer::d3d12_debug())
+            Self::new_own(scene, crate::renderer::d3d12_debug())
         }
-        #[cfg(not(windows))]
+        #[cfg(all(not(windows), not(target_os = "emscripten")))]
+        {
+            Self::new_own(scene, crate::renderer::vulkan_debug())
+        }
+        #[cfg(target_os = "emscripten")]
         {
             Self::new_wgpu(scene)
         }
     }
 
     /// [`GpuBaker::new`] on a wgpu device of its own.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new_wgpu(scene: &BakeScene) -> Result<GpuBaker, String> {
         let g = GpuScene::new(scene);
         Ok(Self::with(Backend::Wgpu(WgpuBaker::new(&g)?), scene, &g))
@@ -289,6 +297,12 @@ impl GpuBaker {
     /// [`GpuBaker::new`] on a device of the engine's own D3D12 backend, with its debug layer if `debug`.
     #[cfg(windows)]
     pub fn new_d3d12(scene: &BakeScene, debug: bool) -> Result<GpuBaker, String> {
+        Self::new_own(scene, debug)
+    }
+
+    /// [`GpuBaker::new`] on a device of the platform's own backend (D3D12 on Windows, Vulkan elsewhere), with its
+    /// debug layer if `debug`.
+    pub fn new_own(scene: &BakeScene, debug: bool) -> Result<GpuBaker, String> {
         let g = GpuScene::new(scene);
         Ok(Self::with(Backend::D3d12(D3d12Baker::new(&g, debug)?), scene, &g))
     }
@@ -320,12 +334,12 @@ impl GpuBaker {
 
     /// What the D3D12 debug layer reported (nothing on wgpu or without the layer).
     pub fn debug_messages(&self) -> Vec<String> {
-        #[cfg(windows)]
+        #[cfg(not(target_os = "emscripten"))]
         {
             let Backend::D3d12(b) = &self.backend;
             b.device.debug_messages()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "emscripten")]
         Vec::new()
     }
 
@@ -365,9 +379,9 @@ impl GpuBaker {
         let n = run.units.len();
         let size = (n.min(MOST_UNITS) * run.stride * size_of::<[f32; 4]>()) as u64;
         let buffers = match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(b) => RunBuffers::Wgpu(b.buffers(run.units, size)),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::D3d12(b) => RunBuffers::D3d12(b.buffers(run.units, size)?),
         };
         let budget = matches!(run.kernel, Kernel::ProbeDirect | Kernel::TexelDirect) as usize;
@@ -399,11 +413,11 @@ impl GpuBaker {
                 let bytes = (count * run.stride * size_of::<[f32; 4]>()) as u64;
                 let mut read = |data: &[[f32; 4]]| out(first, data);
                 match (&mut self.backend, &buffers) {
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "emscripten")]
                     (Backend::Wgpu(b), RunBuffers::Wgpu(r)) => {
                         b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
                     }
-                    #[cfg(windows)]
+                    #[cfg(not(target_os = "emscripten"))]
                     (Backend::D3d12(b), RunBuffers::D3d12(r)) => {
                         b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
                     }
@@ -430,7 +444,7 @@ impl GpuBaker {
 /// The baker's wgpu device. It is a device of its own, not the one the editor draws with: it can ask for the buffer
 /// sizes a large scene needs, it works while the editor runs on OpenGL, and a device lost to it costs a bake, not the
 /// editor (the job goes on on the CPU).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 struct WgpuBaker {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -445,16 +459,16 @@ struct WgpuBaker {
     error: Arc<Mutex<Option<String>>>,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 struct WgpuRun {
     group: wgpu::BindGroup,
     output: wgpu::Buffer,
     staging: wgpu::Buffer,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl WgpuBaker {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn new(g: &GpuScene) -> Result<WgpuBaker, String> {
         let instance = Gpu::new_instance();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -585,7 +599,7 @@ impl WgpuBaker {
     }
 
     /// The buffers of a run of `units` with `size` bytes of output.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn buffers(&self, units: &[Unit], size: u64) -> WgpuRun {
         let units = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("baker units"),
@@ -621,7 +635,7 @@ impl WgpuBaker {
     }
 
     /// One dispatch of `kernel` over `count` units, its first `bytes` of output to `read`.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn dispatch(
         &mut self,
         r: &WgpuRun,
@@ -665,10 +679,10 @@ impl WgpuBaker {
 
 /// The baker on a device of the engine's own D3D12 backend: also a device of its own, for the same reasons. The
 /// kernels are bake.hlsl compiled to DXIL in the registers of the root signature.
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 struct D3d12Baker {
-    device: d3d12::Device,
-    pipelines: Vec<d3d12::Pipeline>,
+    device: gpu::Device,
+    pipelines: Vec<gpu::Pipeline>,
     nodes: Structured,
     tris: Structured,
     surfaces: Structured,
@@ -676,31 +690,31 @@ struct D3d12Baker {
 }
 
 /// A structured buffer and the range its view takes.
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 struct Structured {
-    buffer: d3d12::Buffer,
+    buffer: gpu::Buffer,
     range: BufferRange,
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 impl Structured {
     fn bind(&self) -> Bind<'_> {
         Bind::Buffer(&self.buffer, self.range)
     }
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 struct D3d12Run {
     units: Structured,
     output: Structured,
-    staging: d3d12::Buffer,
+    staging: gpu::Buffer,
 }
 
 /// A buffer of `data` (one zeroed element of `stride` bytes when empty: a view cannot be) recorded into `list`.
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 fn structured(
-    device: &d3d12::Device,
-    list: &mut d3d12::CommandList,
+    device: &gpu::Device,
+    list: &mut gpu::CommandList,
     data: &[u8],
     stride: usize,
 ) -> Result<Structured, String> {
@@ -711,15 +725,15 @@ fn structured(
     Ok(Structured { buffer, range: BufferRange { offset: 0, size: data.len() as u64, stride: stride as u32 } })
 }
 
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 impl D3d12Baker {
     fn new(g: &GpuScene, debug: bool) -> Result<D3d12Baker, String> {
-        let device = d3d12::Device::new(debug).map_err(|e| format!("cannot bake on D3D12: {e}"))?;
+        let device = gpu::Device::new(debug).map_err(|e| format!("cannot bake on {}: {e}", gpu::NAME))?;
         let pipelines = KERNELS
             .iter()
             .map(|&entry| {
-                let (dxil, _) = crate::program::compile_dxil_cached(SOURCE, entry, Stage::Compute, &[])?;
-                device.create_compute_pipeline(&dxil)
+                let (code, _) = gpu::compile_stage(SOURCE, entry, Stage::Compute, &[])?;
+                device.create_compute_pipeline(&code)
             })
             .collect::<Result<Vec<_>, String>>()
             .map_err(|e| format!("bake.hlsl: {e}"))?;
@@ -729,7 +743,7 @@ impl D3d12Baker {
         let surfaces = structured(&device, &mut list, bytemuck::cast_slice(&g.surfaces), size_of::<GpuSurface>())?;
         let lights = structured(&device, &mut list, bytemuck::cast_slice(&g.lights), size_of::<GpuLight>())?;
         device.submit(list)?;
-        zengine_core::log_info!("Baking on {} (the engine's own D3D12)", device.name);
+        zengine_core::log_info!("Baking on {} (the engine's own {})", device.name, gpu::NAME);
         Ok(D3d12Baker { device, pipelines, nodes, tris, surfaces, lights })
     }
 

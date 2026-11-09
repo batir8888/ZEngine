@@ -1,13 +1,13 @@
 //! The wgpu device: one per process, shared by every renderer, window surface and offscreen target.
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::path::PathBuf;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Optional features used when the adapter has them (each has a fallback).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 const WANTED: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
     .union(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER)
     .union(wgpu::Features::POLYGON_MODE_LINE)
@@ -37,7 +37,7 @@ pub fn ray_tracing_requested() -> bool {
 }
 
 /// The DXC library wgpu's DX12 backend can load: next to the executable (`dxc/bin/x64`) or by the DXC in use.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn dxcompiler_dll() -> Option<PathBuf> {
     let name = if cfg!(windows) { "dxcompiler.dll" } else { "libdxcompiler.so" };
     let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "x64" };
@@ -55,7 +55,7 @@ fn dxcompiler_dll() -> Option<PathBuf> {
 /// pipelines from HLSL at their first use, in every run: DXC takes about 2 s over the first frame where FXC takes
 /// 30 s to 2 min, so DXC is asked for when its library is found (`WGPU_DX12_COMPILER` chooses another). wgpu's DX12 is
 /// only the reference of the tests of the own backend.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn instance_descriptor(backends: Option<wgpu::Backends>) -> wgpu::InstanceDescriptor {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
     match backends {
@@ -126,7 +126,7 @@ impl GraphicsApi {
     }
 
     /// wgpu's backend for this API (None: the engine's own backend).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn backend(self) -> Option<wgpu::Backend> {
         match self {
             GraphicsApi::D3D12 => None,
@@ -135,13 +135,13 @@ impl GraphicsApi {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn from_backend(b: wgpu::Backend) -> Option<GraphicsApi> {
         ALL_APIS.into_iter().find(|g| g.backend() == Some(b))
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub struct Gpu {
     pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
@@ -149,16 +149,16 @@ pub struct Gpu {
     pub queue: wgpu::Queue,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl Gpu {
     /// A device for the platform's backend (D3D12 on Windows, Vulkan on Linux). `surface` makes the adapter able to present to it.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Arc<Gpu>, String> {
         Self::new_with(instance, surface, RAY_TRACING.load(Ordering::Relaxed))
     }
 
     /// [`Gpu::new`], with ray queries when `ray_tracing` and the adapter has them.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new_with(
         instance: wgpu::Instance,
         surface: Option<&wgpu::Surface<'_>>,
@@ -209,7 +209,7 @@ impl Gpu {
         Ok(Arc::new(Gpu { instance, adapter, device, queue }))
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new_instance() -> wgpu::Instance {
         wgpu::Instance::new(instance_descriptor(None))
     }
@@ -217,7 +217,7 @@ impl Gpu {
     /// A device on the first API of `order` that works, falling back to the next ones, with the window surface
     /// `make_surface` creates for its instance. `WGPU_BACKEND` (or an empty `order`) picks the backend as
     /// [`Gpu::new_instance`] does.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn with_priority(
         order: &[GraphicsApi],
         make_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, String>,
@@ -249,20 +249,20 @@ impl Gpu {
     }
 
     /// A device without a window (tools, tests, headless runs).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn headless() -> Result<Arc<Gpu>, String> {
         Self::new(Self::new_instance(), None)
     }
 
     /// A device without a window on `api` (tools, tests).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn headless_api(api: GraphicsApi) -> Result<Arc<Gpu>, String> {
         let backend = api.backend().ok_or_else(|| format!("{}: not a wgpu backend", api.name()))?;
         Self::new(wgpu::Instance::new(instance_descriptor(Some(backend.into()))), None)
     }
 
     /// A device without a window with ray queries when the adapter has them (tests).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn headless_ray_tracing() -> Result<Arc<Gpu>, String> {
         Self::new_with(Self::new_instance(), None, true)
     }
@@ -276,12 +276,12 @@ impl Gpu {
     }
 
     /// The device has ray queries (inline ray tracing in compute shaders).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn ray_tracing(&self) -> bool {
         self.has(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn has(&self, f: wgpu::Features) -> bool {
         self.device.features().contains(f)
     }

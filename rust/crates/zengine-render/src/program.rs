@@ -1,5 +1,5 @@
 //! Shader programs: HLSL entry points compiled with DXC (cached on disk), and what a pipeline is made of whatever the
-//! backend ([`PipelineKey`], [`RenderStates`]). Off Windows (`cfg(not(windows))`, the only code here that sees wgpu and
+//! backend ([`PipelineKey`], [`RenderStates`]). Off Windows (`cfg(target_os = "emscripten")`, the only code here that sees wgpu and
 //! naga) stages are reflected with naga and wgpu pipelines built from them for the vertex layouts and render states a
 //! draw needs.
 //!
@@ -7,24 +7,24 @@
 //! bound with dynamic offsets into the frame's [`crate::uniforms::UniformArena`], so one bind group per set of
 //! textures and samplers serves every draw.
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use std::sync::{Mutex, Weak};
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use zengine_core::FastMap;
 use zengine_core::log_warn;
 
 use crate::dxc::Stage;
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 use crate::dxc::{CB_BASE, SAMPLER_BASE, SRV_BASE, UAV_BASE};
 use crate::{dxc, rhi};
 
@@ -50,7 +50,7 @@ pub enum BindKind {
 }
 
 #[derive(Clone, Debug)]
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub struct Binding {
     pub binding: u32,
     pub name: String,
@@ -58,7 +58,7 @@ pub struct Binding {
     pub visibility: wgpu::ShaderStages,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl Binding {
     /// The D3D register of the binding ("b0", "t3", "s1", "u0").
     pub fn register(&self) -> String {
@@ -76,7 +76,7 @@ impl Binding {
 }
 
 /// Resources a program uses, from the naga module of one stage.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub fn reflect(module: &naga::Module, stage: wgpu::ShaderStages) -> Vec<Binding> {
     let mut out = Vec::new();
     for (_, g) in module.global_variables.iter() {
@@ -118,7 +118,7 @@ pub fn reflect(module: &naga::Module, stage: wgpu::ShaderStages) -> Vec<Binding>
 }
 
 /// Bindings of several stages merged (same binding: visibilities combined, the larger buffer size kept).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn merge(stages: &[Vec<Binding>]) -> Vec<Binding> {
     let mut map: BTreeMap<u32, Binding> = BTreeMap::new();
     for b in stages.iter().flatten() {
@@ -220,7 +220,7 @@ pub fn instance_input_locations(semantics: &[(String, u32)]) -> Option<[u8; 7]> 
 }
 
 /// A compiled stage: the naga module and its entry point.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub struct StageCode {
     pub module: wgpu::ShaderModule,
     pub entry: String,
@@ -252,7 +252,7 @@ impl StageSource {
 
 /// `source` as a shared string: the same text gets the same one while a stage keeps it (keyword variants of a
 /// shader format their source anew, the built-in stages pass one string). Texts of another length are not compared.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn shared_source(source: &str) -> Arc<str> {
     static SHARED: Mutex<Vec<Weak<str>>> = Mutex::new(Vec::new());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
@@ -266,7 +266,7 @@ fn shared_source(source: &str) -> Arc<str> {
 }
 
 /// The colour outputs of entry point `entry` (highest `@location` + 1).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn fragment_outputs(module: &naga::Module, entry: &str) -> u32 {
     let Some(ep) = module.entry_points.iter().find(|e| e.name == entry) else { return 0 };
     let Some(result) = &ep.function.result else { return 0 };
@@ -281,11 +281,11 @@ fn fragment_outputs(module: &naga::Module, entry: &str) -> u32 {
     .unwrap_or(0)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A vertex (+ fragment) or compute program with its bind group layout.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub struct Program {
     pub id: u64,
     pub name: String,
@@ -297,14 +297,14 @@ pub struct Program {
     pub pipeline_layout: wgpu::PipelineLayout,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl Program {
     /// Constant buffer bindings in binding order: the order of the dynamic offsets.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn uniform_bindings(&self) -> impl Iterator<Item = &Binding> {
         self.bindings.iter().filter(|b| matches!(b.kind, BindKind::Uniform { .. }))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn binding(&self, binding: u32) -> Option<&Binding> {
         self.bindings.iter().find(|b| b.binding == binding)
     }
@@ -325,13 +325,13 @@ pub struct LayoutOverrides {
 
 /// Library bindings every program reads without filtering: the shadow maps as plain depth values (`shadowMapRaw`,
 /// `localShadowMapRaw` of zengine.hlsl; soft shadows search them for blockers).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 const RAW_DEPTH_TEXTURES: [u32; 2] = [SRV_BASE + 25, SRV_BASE + 26];
 /// The point sampler they are read with (`samRaw`), in a register other programs use for filtering samplers.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 const RAW_SAMPLERS: [u32; 1] = [SAMPLER_BASE + 2];
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn layout_entries(bindings: &[Binding], ov: &LayoutOverrides) -> Vec<wgpu::BindGroupLayoutEntry> {
     let reads_raw_depth = bindings.iter().any(|b| RAW_DEPTH_TEXTURES.contains(&b.binding));
     bindings
@@ -441,7 +441,7 @@ pub(crate) fn shipped_caches() -> Vec<PathBuf> {
 }
 
 /// Whether a build's cache in use holds DXIL (builds made before the own D3D12 backend have SPIR-V only).
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) fn shipped_has_dxil() -> bool {
     shipped_caches()
         .iter()
@@ -640,7 +640,7 @@ pub fn precompile_dxil_stage(
 }
 
 /// One stage: DXC, then naga (parse + validate), then a wgpu shader module.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub fn build_stage(
     device: &wgpu::Device,
     source: &str,
@@ -681,7 +681,7 @@ pub fn build_stage(
 /// one phi read another one already stored (the GPU baker's next ray origin took the new direction once DXC's
 /// `--simplify-instructions` folded the origin into the phi). Such values go to temporaries before the first store: a
 /// parallel copy.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn parallel_loop_phis(module: &mut naga::Module) {
     let functions = module.functions.iter_mut().map(|(_, f)| f);
     for f in functions.chain(module.entry_points.iter_mut().map(|e| &mut e.function)) {
@@ -692,7 +692,7 @@ fn parallel_loop_phis(module: &mut naga::Module) {
 
 /// Stores the values of the body that the `continuing` blocks of the loops in `block` store in local variables into
 /// temporaries first (see [`parallel_loop_phis`]).
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn parallel_phi_stores(
     block: &mut naga::Block,
     expressions: &mut naga::Arena<naga::Expression>,
@@ -764,7 +764,7 @@ fn parallel_phi_stores(
 }
 
 /// Adds the expressions `block` emits, at any depth, to `out`.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn emitted(block: &naga::Block, out: &mut HashSet<naga::Handle<naga::Expression>>) {
     use naga::Statement;
     for stmt in block.iter() {
@@ -785,10 +785,10 @@ fn emitted(block: &naga::Block, out: &mut HashSet<naga::Handle<naga::Expression>
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl Program {
     /// A render program from its stages (`fs` may be absent for depth-only passes).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new(
         device: &wgpu::Device,
         name: &str,
@@ -814,13 +814,13 @@ impl Program {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new_compute(device: &wgpu::Device, name: &str, cs: StageCode) -> Program {
         Self::new_compute_with(device, name, cs, &LayoutOverrides::default())
     }
 
     /// [`Program::new_compute`] with layout overrides (unfilterable textures).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new_compute_with(device: &wgpu::Device, name: &str, cs: StageCode, ov: &LayoutOverrides) -> Program {
         let bindings = merge(std::slice::from_ref(&cs.bindings));
         let (bind_group_layout, pipeline_layout) = Self::layouts(device, name, &bindings, ov);
@@ -836,7 +836,7 @@ impl Program {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn layouts(
         device: &wgpu::Device,
         name: &str,
@@ -1075,7 +1075,7 @@ impl StencilKey {
 }
 
 impl PipelineKey {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new(
         program: &Program,
         vertex: VertexKind,
@@ -1184,7 +1184,7 @@ impl RenderStates {
 }
 
 /// A format of the wgpu half as a [`PipelineKey`] holds it.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub(crate) fn key_format(f: wgpu::TextureFormat) -> rhi::Format {
     use wgpu::TextureFormat as T;
     match f {
@@ -1207,7 +1207,7 @@ pub(crate) fn key_format(f: wgpu::TextureFormat) -> rhi::Format {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_format(f: rhi::Format) -> wgpu::TextureFormat {
     use wgpu::TextureFormat as T;
     match f {
@@ -1229,7 +1229,7 @@ fn wgpu_format(f: rhi::Format) -> wgpu::TextureFormat {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_compare(c: rhi::Compare) -> wgpu::CompareFunction {
     use wgpu::CompareFunction as C;
     match c {
@@ -1244,7 +1244,7 @@ fn wgpu_compare(c: rhi::Compare) -> wgpu::CompareFunction {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_stencil_op(o: rhi::StencilOp) -> wgpu::StencilOperation {
     use wgpu::StencilOperation as O;
     match o {
@@ -1259,7 +1259,7 @@ fn wgpu_stencil_op(o: rhi::StencilOp) -> wgpu::StencilOperation {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_blend(c: rhi::BlendComponent) -> wgpu::BlendComponent {
     use wgpu::BlendFactor as F;
     let factor = |f| match f {
@@ -1284,7 +1284,7 @@ fn wgpu_blend(c: rhi::BlendComponent) -> wgpu::BlendComponent {
     wgpu::BlendComponent { src_factor: factor(c.src), dst_factor: factor(c.dst), operation }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_targets(states: &RenderStates) -> Vec<Option<wgpu::ColorTargetState>> {
     let target = |t: &rhi::ColorTarget| wgpu::ColorTargetState {
         format: wgpu_format(t.format),
@@ -1294,7 +1294,7 @@ fn wgpu_targets(states: &RenderStates) -> Vec<Option<wgpu::ColorTargetState>> {
     states.targets.iter().map(|t| Some(target(t))).collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_depth_stencil(states: &RenderStates) -> Option<wgpu::DepthStencilState> {
     states.depth.as_ref().map(|d| wgpu::DepthStencilState {
         format: wgpu_format(d.format),
@@ -1318,7 +1318,7 @@ fn wgpu_depth_stencil(states: &RenderStates) -> Option<wgpu::DepthStencilState> 
     })
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_primitive(states: &RenderStates) -> wgpu::PrimitiveState {
     wgpu::PrimitiveState {
         topology: match states.topology {
@@ -1341,7 +1341,7 @@ fn wgpu_primitive(states: &RenderStates) -> wgpu::PrimitiveState {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 fn wgpu_vertex_format(f: rhi::VertexFormat) -> wgpu::VertexFormat {
     match f {
         rhi::VertexFormat::Float32 => wgpu::VertexFormat::Float32,
@@ -1354,22 +1354,22 @@ fn wgpu_vertex_format(f: rhi::VertexFormat) -> wgpu::VertexFormat {
 }
 
 /// Render pipelines by key; built on first use.
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 pub struct PipelineCache {
     pipelines: FastMap<PipelineKey, wgpu::RenderPipeline>,
     /// What the device cannot do (OpenGL): pipelines leave it out.
     pub downlevel: wgpu::DownlevelFlags,
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "emscripten")]
 impl PipelineCache {
     /// A cache for a device that lacks the `missing` downlevel capabilities.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new(missing: wgpu::DownlevelFlags) -> Self {
         PipelineCache { pipelines: FastMap::default(), downlevel: missing }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn get(&mut self, device: &wgpu::Device, program: &Program, key: &PipelineKey) -> &wgpu::RenderPipeline {
         debug_assert_eq!(key.program, program.id);
         let missing = self.downlevel;

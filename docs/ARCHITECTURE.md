@@ -8,7 +8,7 @@
 └──────────────────────────────────────┬─────────────────────────────────────────┘   └─────────┬──────────┘
                                        │ крейты cargo-воркспейса rust/                          │
 ┌──────────────────────────────── zengine-engine (Rust) ────────────────────────────────────────────────────┐
-│ Engine ── zengine-scene (Scene, компоненты, SceneSerializer) ── zengine-assets ── zengine-render (D3D12, wgpu, -gi)    │
+│ Engine ── zengine-scene (Scene, компоненты, SceneSerializer) ── zengine-assets ── zengine-render (D3D12, Vulkan, -gi)  │
 │        ├─ zengine-physics (Rapier) ├─ zengine-audio (cpal)  ├─ zengine-script ── ManagedRuntime (hostfxr)       │
 │        ├─ zengine-anim            ├─ zengine-ui (UITK, шрифты) ├─ zengine-nav, zengine-tilemap ├─ Profiler        │
 └─────────────────────────────────────────────────┬────────────────────────────────────────────────────────┘
@@ -56,11 +56,11 @@
 ## Конвенции
 
 * Левосторонняя система координат, Y вверх, строки‑векторы (`v * M`), порядок Эйлера Z→X→Y.
-* Лицевые грани по часовой стрелке (как в D3D; рендерер на wgpu сохраняет это соглашение).
+* Лицевые грани по часовой стрелке (как в D3D; Vulkan и wgpu сохраняют это соглашение).
 * Освещение в линейном пространстве; цель рендеринга `Rgba8UnormSrgb`; цвета в данных — sRGB.
-* Шейдеры пишутся на HLSL; на Windows DXC компилирует их в DXIL для своего бэкенда D3D12, на Linux и в вебе — в SPIR-V, который naga переводит для wgpu (Vulkan, GL).
-* wgpu и naga заменяются своими бэкендами (G-1 в `docs/BACKLOG.md`): D3D12 (`zengine-render/src/d3d12.rs`, единственный API
-  Windows), затем Vulkan и WebGL 2.
+* Шейдеры пишутся на HLSL; DXC компилирует их в DXIL для своего D3D12 и в SPIR-V для своего Vulkan (отражение — по листингу DXIL), в вебе SPIR-V переводит naga для wgpu (WebGL 2).
+* wgpu и naga заменяются своими бэкендами (G-1 в `docs/BACKLOG.md`): D3D12 (`zengine-render/src/d3d12.rs`) и Vulkan
+  (`vulkan.rs`; Windows и Linux) с одним рендерером на оба (`renderer/own`), затем WebGL 2.
 * Ссылки на ассеты: `"builtin:<Имя>"` или 32‑символьный GUID; ссылки на объекты сцены в полях скриптов
   хранятся как `{"$ref": id}` и переназначаются при инстанцировании.
 

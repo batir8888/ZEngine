@@ -1,14 +1,15 @@
 //! The renderer behind one face for every graphics backend (backlog G-1). Each method picks the backend's state;
 //! the methods themselves are documented on the backends (wgpu: [`WgpuState`]).
 //!
-//! Windows renders on the engine's own D3D12 backend ([`D3d12State`]), the other platforms on wgpu.
+//! Windows renders on the engine's own D3D12 or Vulkan backend, Linux on its own Vulkan (one renderer built for
+//! each, `renderer/own`), web builds on wgpu.
 //! Parts the backends share move up here as plain data when the second backend needs them, as the UI pass shares
 //! [`super::merge_ui_batches`] and the pipeline cache [`crate::program::RenderStates`].
 
 use super::occlusion::OcclusionCounts;
 #[cfg(windows)]
 use super::own_d3d12::state::State as D3d12State;
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 use super::own_vulkan::state::State as VulkanState;
 use super::*;
 use zengine_gi::realtime::ProbeStats;
@@ -18,27 +19,28 @@ pub struct Renderer {
 }
 
 enum Backend {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     Wgpu(Box<WgpuState>),
     #[cfg(windows)]
     D3d12(Box<D3d12State>),
     /// The same renderer on the engine's own Vulkan backend (backlog G-1, stage 2): asked for by
     /// [`OWN_BACKEND_VAR`] while it is brought up.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     Vulkan(Box<VulkanState>),
 }
 
 /// `ZENGINE_OWN_BACKEND=vulkan` runs the renderer on the engine's own Vulkan backend instead of the platform's API
 /// (`ZENGINE_VULKAN_DEBUG=1` adds the validation layer).
+#[cfg(not(target_os = "emscripten"))]
 pub const OWN_BACKEND_VAR: &str = "ZENGINE_OWN_BACKEND";
 
-#[cfg(windows)]
+#[cfg(not(target_os = "emscripten"))]
 fn own_vulkan_asked() -> bool {
     std::env::var(OWN_BACKEND_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("vulkan"))
 }
 
-#[cfg(windows)]
-fn vulkan_debug() -> bool {
+#[cfg(not(target_os = "emscripten"))]
+pub(crate) fn vulkan_debug() -> bool {
     std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1")
 }
 
@@ -50,13 +52,13 @@ pub(crate) fn d3d12_debug() -> bool {
 
 /// Whether the own backends can get their shaders: from DXC or from the DXIL of a build (Vulkan reads its listings
 /// next to the build's SPIR-V). Without them a renderer would start and then fail at the first pipeline.
-#[cfg(windows)]
-fn own_d3d12_has_shaders() -> bool {
+#[cfg(not(target_os = "emscripten"))]
+fn own_has_shaders() -> bool {
     crate::dxc::found() || crate::program::shipped_has_dxil()
 }
 
 impl Renderer {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn new(gpu: Arc<Gpu>) -> Result<Renderer, String> {
         Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::new(gpu)?)) })
     }
@@ -64,18 +66,18 @@ impl Renderer {
     /// A renderer without a window on the platform's backend (`ZENGINE_D3D12_DEBUG=1` adds the debug layer to the
     /// engine's own D3D12 one).
     pub fn headless() -> Result<Renderer, String> {
-        #[cfg(windows)]
+        #[cfg(not(target_os = "emscripten"))]
         {
             Self::headless_for(&[])
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "emscripten")]
         {
             Self::headless_wgpu()
         }
     }
 
     /// A renderer without a window on wgpu.
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn headless_wgpu() -> Result<Renderer, String> {
         Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::headless()?)) })
     }
@@ -83,14 +85,16 @@ impl Renderer {
     /// A renderer without a window on the first API of `order` that works, as [`Renderer::for_window`] picks them
     /// (players and editors with `--headless`).
     pub fn headless_for(order: &[GraphicsApi]) -> Result<Renderer, String> {
-        #[cfg(windows)]
+        #[cfg(not(target_os = "emscripten"))]
         {
             Self::first_own(order, |api| match api {
                 GraphicsApi::Vulkan => Self::own_vulkan(VulkanState::headless(vulkan_debug())),
-                _ => Self::own_d3d12_chosen(|| D3d12State::headless(d3d12_debug())),
+                #[cfg(windows)]
+                GraphicsApi::D3D12 => Self::own_d3d12_chosen(|| D3d12State::headless(d3d12_debug())),
+                other => Err(format!("{} is not an API of this platform", other.name())),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "emscripten")]
         {
             Self::first_working(order, |_| Self::headless_wgpu())
         }
@@ -103,14 +107,14 @@ impl Renderer {
     }
 
     /// A renderer without a window on the engine's own Vulkan backend; `debug`: with the validation layer.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     pub fn headless_vulkan(debug: bool) -> Result<Renderer, String> {
         Self::own_vulkan(VulkanState::headless(debug))
     }
 
     /// The renderer of the first of the engine's own APIs in `order` that opens (empty: the platform's order);
     /// [`OWN_BACKEND_VAR`] puts Vulkan first.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     fn first_own(
         order: &[GraphicsApi],
         open: impl Fn(GraphicsApi) -> Result<Renderer, String>,
@@ -144,9 +148,9 @@ impl Renderer {
 
     /// The renderer of an opened Vulkan state. Its shaders are the SPIR-V of a build with the listings of its DXIL,
     /// or DXC's.
-    #[cfg(windows)]
+    #[cfg(not(target_os = "emscripten"))]
     fn own_vulkan(state: Result<VulkanState, String>) -> Result<Renderer, String> {
-        if !own_d3d12_has_shaders() {
+        if !own_has_shaders() {
             return Err("Vulkan has no shaders: the build carries none and DXC was not found \
                         (scripts/fetch-dxc.ps1 fetches it, ZENGINE_DXC names another)"
                 .to_owned());
@@ -159,8 +163,9 @@ impl Renderer {
     /// Whether this renderer runs on the engine's own Vulkan backend.
     pub fn is_own_vulkan(&self) -> bool {
         match &self.backend {
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(_) => true,
+            #[allow(unreachable_patterns)]
             _ => false,
         }
     }
@@ -168,11 +173,11 @@ impl Renderer {
     /// Whether this renderer runs on the engine's own D3D12 backend.
     pub fn is_own_d3d12(&self) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(_) => false,
             #[cfg(windows)]
             Backend::D3d12(_) => true,
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(_) => false,
         }
     }
@@ -180,11 +185,11 @@ impl Renderer {
     /// The graphics API and adapter, for the user.
     pub fn description(&self) -> String {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.gpu().description(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.description(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.description(),
         }
     }
@@ -192,11 +197,11 @@ impl Renderer {
     /// Whether scripts can trace rays (ray queries).
     pub fn ray_tracing(&self) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.gpu().ray_tracing(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.ray_tracing(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.ray_tracing(),
         }
     }
@@ -204,101 +209,101 @@ impl Renderer {
     /// The D3D12 debug layer's messages so far (empty on wgpu and without the layer).
     pub fn debug_messages(&self) -> Vec<String> {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(_) => Vec::new(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.debug_messages(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.debug_messages(),
         }
     }
 
     /// wgpu's device (None on the engine's own backend).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn gpu(&self) -> Option<&Arc<Gpu>> {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => Some(w.gpu()),
             #[cfg(windows)]
             Backend::D3d12(_) => None,
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(_) => None,
         }
     }
 
     pub fn has_gpu_mesh(&self, mesh: &Arc<Mesh>) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.has_gpu_mesh(mesh),
             #[cfg(windows)]
             Backend::D3d12(d) => d.has_gpu_mesh(mesh),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.has_gpu_mesh(mesh),
         }
     }
 
     pub fn has_gpu_texture(&self, texture: &Arc<Texture>) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.has_gpu_texture(texture),
             #[cfg(windows)]
             Backend::D3d12(d) => d.has_gpu_texture(texture),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.has_gpu_texture(texture),
         }
     }
 
     pub fn stats(&self) -> &RendererStats {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.stats(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.stats(),
         }
     }
 
     pub fn restore_stats(&mut self, s: RendererStats) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.restore_stats(s),
             #[cfg(windows)]
             Backend::D3d12(d) => d.restore_stats(s),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.restore_stats(s),
         }
     }
 
     pub fn create_render_target(&self, width: u32, height: u32) -> RenderTarget {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.create_render_target(width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.create_render_target(width, height),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.create_render_target(width, height),
         }
     }
 
     pub fn readback_rgba(&self, rt: &RenderTarget) -> Option<Vec<u8>> {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.readback_rgba(rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.readback_rgba(rt),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.readback_rgba(rt),
         }
     }
 
     pub fn resize_render_target(&self, rt: &mut RenderTarget, width: u32, height: u32) {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.resize_render_target(rt, width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.resize_render_target(rt, width, height),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.resize_render_target(rt, width, height),
         }
     }
@@ -306,14 +311,16 @@ impl Renderer {
     /// A renderer presenting to `window`, on the first API of `order` that works. Windows has the engine's own
     /// Direct3D 12 and, second by default, its own Vulkan. `WGPU_BACKEND` (or an empty `order`) leaves the choice on the other platforms to wgpu.
     pub fn for_window(order: &[GraphicsApi], window: &zengine_platform::Window) -> Result<Renderer, String> {
-        #[cfg(windows)]
+        #[cfg(not(target_os = "emscripten"))]
         {
             Self::first_own(order, |api| match api {
                 GraphicsApi::Vulkan => Self::own_vulkan(VulkanState::for_window(window, vulkan_debug())),
-                _ => Self::own_d3d12_chosen(|| D3d12State::for_window(window, d3d12_debug())),
+                #[cfg(windows)]
+                GraphicsApi::D3D12 => Self::own_d3d12_chosen(|| D3d12State::for_window(window, d3d12_debug())),
+                other => Err(format!("{} is not an API of this platform", other.name())),
             })
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "emscripten")]
         {
             Self::first_working(order, |apis| {
                 Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::for_window(apis, window)?)) })
@@ -322,7 +329,7 @@ impl Renderer {
     }
 
     /// The renderer of the first API of `order` that opens; `wgpu` gets the APIs it may use (empty: its own choice).
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     fn first_working(
         order: &[GraphicsApi],
         wgpu: impl Fn(&[GraphicsApi]) -> Result<Renderer, String>,
@@ -350,7 +357,7 @@ impl Renderer {
         if std::env::var_os("WGPU_BACKEND").is_some() {
             log_warn!("WGPU_BACKEND is ignored: Windows renders on the engine's own Direct3D 12");
         }
-        if !own_d3d12_has_shaders() {
+        if !own_has_shaders() {
             return Err("Direct3D 12 has no shaders: the build carries no DXIL and DXC was not found \
                         (scripts\\fetch-dxc.ps1 fetches it, ZENGINE_DXC names another)"
                 .to_owned());
@@ -360,69 +367,69 @@ impl Renderer {
         Ok(Renderer { backend: Backend::D3d12(Box::new(state)) })
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn set_surface(&mut self, surface: Option<wgpu::Surface<'static>>, width: u32, height: u32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.set_surface(surface, width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_surface(surface, width, height),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.set_surface(surface, width, height),
         }
     }
 
     pub fn backbuffer(&mut self) -> &mut RenderTarget {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.backbuffer(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.backbuffer(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.backbuffer(),
         }
     }
 
     pub fn resize_backbuffer(&mut self, width: u32, height: u32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.resize_backbuffer(width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.resize_backbuffer(width, height),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.resize_backbuffer(width, height),
         }
     }
 
     pub fn begin_backbuffer(&mut self, rgba: [f32; 4]) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.begin_backbuffer(rgba),
             #[cfg(windows)]
             Backend::D3d12(d) => d.begin_backbuffer(rgba),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.begin_backbuffer(rgba),
         }
     }
 
     pub fn present(&mut self, vsync: bool) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.present(vsync),
             #[cfg(windows)]
             Backend::D3d12(d) => d.present(vsync),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.present(vsync),
         }
     }
 
     pub fn show_backbuffer(&mut self, target: &View, format: crate::target::BackendFormat, cw: u32, ch: u32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.show_backbuffer(target, format, cw, ch),
             #[cfg(windows)]
             Backend::D3d12(d) => d.show_backbuffer(target, format, cw, ch),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.show_backbuffer(target, format, cw, ch),
         }
     }
@@ -435,121 +442,121 @@ impl Renderer {
         tex: &Arc<Texture>,
     ) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.render_to_texture(db, scene, vp, tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_to_texture(db, scene, vp, tex),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.render_to_texture(db, scene, vp, tex),
         }
     }
 
     pub fn render_texture_target(&mut self, tex: &Arc<Texture>) -> Option<&mut RenderTarget> {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.render_texture_target(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_texture_target(tex),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.render_texture_target(tex),
         }
     }
 
     pub fn texture_view(&mut self, tex: &Arc<Texture>) -> Option<View> {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.texture_view(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.texture_view(tex),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.texture_view(tex),
         }
     }
 
     pub fn set_frame_capture(&mut self, on: bool, limit: i32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.set_frame_capture(on, limit),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_frame_capture(on, limit),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.set_frame_capture(on, limit),
         }
     }
 
     pub fn frame_events(&self) -> &[FrameEvent] {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.frame_events(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.frame_events(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.frame_events(),
         }
     }
 
     pub fn gpu_timing_available(&self) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.gpu_timing_available(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_timing_available(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.gpu_timing_available(),
         }
     }
 
     pub fn gpu_pass_parts_timed(&self) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.gpu_pass_parts_timed(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_pass_parts_timed(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.gpu_pass_parts_timed(),
         }
     }
 
     pub fn collect_gpu_timings(&mut self, wait: bool) -> Vec<(&'static str, f64)> {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.collect_gpu_timings(wait),
             #[cfg(windows)]
             Backend::D3d12(d) => d.collect_gpu_timings(wait),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.collect_gpu_timings(wait),
         }
     }
 
     pub fn draw_line(&mut self, a: Vec3, b: Vec3, c: Color, depth_test: bool) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.draw_line(a, b, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_line(a, b, c, depth_test),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_line(a, b, c, depth_test),
         }
     }
 
     pub fn draw_box(&mut self, b: &Aabb, c: Color, depth_test: bool) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.draw_box(b, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_box(b, c, depth_test),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_box(b, c, depth_test),
         }
     }
 
     pub fn draw_oriented_box(&mut self, world: &Mat4, center: Vec3, ext: Vec3, c: Color, depth_test: bool) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.draw_oriented_box(world, center, ext, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_oriented_box(world, center, ext, c, depth_test),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_oriented_box(world, center, ext, c, depth_test),
         }
     }
@@ -557,44 +564,44 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_circle(&mut self, center: Vec3, u: Vec3, v: Vec3, r: f32, c: Color, depth_test: bool, segments: u32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.draw_circle(center, u, v, r, c, depth_test, segments),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_circle(center, u, v, r, c, depth_test, segments),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_circle(center, u, v, r, c, depth_test, segments),
         }
     }
 
     pub fn draw_arrow_head(&mut self, tip: Vec3, dir: Vec3, length: f32, radius: f32, c: Color, depth_test: bool) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.draw_arrow_head(tip, dir, length, radius, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_arrow_head(tip, dir, length, radius, c, depth_test),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_arrow_head(tip, dir, length, radius, c, depth_test),
         }
     }
 
     pub fn stash_lines(&mut self) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.stash_lines(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.stash_lines(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.stash_lines(),
         }
     }
 
     pub fn restore_lines(&mut self) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.restore_lines(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.restore_lines(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.restore_lines(),
         }
     }
@@ -607,126 +614,126 @@ impl Renderer {
         rt: &mut RenderTarget,
     ) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.render_scene(db, scene, vp, rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_scene(db, scene, vp, rt),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.render_scene(db, scene, vp, rt),
         }
     }
 
     pub fn shaders(&mut self) -> &mut ShaderLibrary {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.shaders(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.shaders(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.shaders(),
         }
     }
 
     pub fn shader_error(&self, project_path: &str) -> &str {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.shader_error(project_path),
             #[cfg(windows)]
             Backend::D3d12(d) => d.shader_error(project_path),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.shader_error(project_path),
         }
     }
 
     pub fn take_low_res(&mut self, width: u32, height: u32, scale: f32) -> RenderTarget {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.take_low_res(width, height, scale),
             #[cfg(windows)]
             Backend::D3d12(d) => d.take_low_res(width, height, scale),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.take_low_res(width, height, scale),
         }
     }
 
     pub fn put_low_res(&mut self, rt: RenderTarget) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.put_low_res(rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.put_low_res(rt),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.put_low_res(rt),
         }
     }
 
     pub fn upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.upscale(src, dst, fsr, sharpness),
             #[cfg(windows)]
             Backend::D3d12(d) => d.upscale(src, dst, fsr, sharpness),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.upscale(src, dst, fsr, sharpness),
         }
     }
 
     pub fn draw_ui(&mut self, data: &UiDrawData, rt: &RenderTarget) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.draw_ui(data, rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_ui(data, rt),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_ui(data, rt),
         }
     }
 
     pub fn draw_ui_gamma(&mut self, data: &UiDrawData) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.draw_ui_gamma(data),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_ui_gamma(data),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_ui_gamma(data),
         }
     }
 
     pub fn gpu_memory_mb(&self) -> f64 {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.gpu_memory_mb(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_memory_mb(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.gpu_memory_mb(),
         }
     }
 
     pub fn reload_shaders(&mut self) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.reload_shaders(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.reload_shaders(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.reload_shaders(),
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "emscripten")]
     pub fn report(e: &str) {
         WgpuState::report(e)
     }
 
     pub fn compute_find_kernel(&mut self, db: &mut AssetDatabase, shader_ref: &str, name: &str) -> i32 {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_find_kernel(db, shader_ref, name),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_find_kernel(db, shader_ref, name),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_find_kernel(db, shader_ref, name),
         }
     }
@@ -738,22 +745,22 @@ impl Renderer {
         kernel: i32,
     ) -> Option<[u32; 3]> {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_thread_group_size(db, shader_ref, kernel),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_thread_group_size(db, shader_ref, kernel),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_thread_group_size(db, shader_ref, kernel),
         }
     }
 
     pub fn compute_set_value(&mut self, db: &mut AssetDatabase, shader_ref: &str, name: &str, data: &[u8]) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_set_value(db, shader_ref, name, data),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_value(db, shader_ref, name, data),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_set_value(db, shader_ref, name, data),
         }
     }
@@ -767,11 +774,11 @@ impl Renderer {
         buffer: i32,
     ) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_set_buffer(db, shader_ref, kernel, name, buffer),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_buffer(db, shader_ref, kernel, name, buffer),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_set_buffer(db, shader_ref, kernel, name, buffer),
         }
     }
@@ -786,77 +793,77 @@ impl Renderer {
         z: u32,
     ) -> bool {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_dispatch(db, shader_ref, kernel, x, y, z),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_dispatch(db, shader_ref, kernel, x, y, z),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_dispatch(db, shader_ref, kernel, x, y, z),
         }
     }
 
     pub fn compute_create_buffer(&mut self, count: i32, stride: i32) -> i32 {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_create_buffer(count, stride),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_create_buffer(count, stride),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_create_buffer(count, stride),
         }
     }
 
     pub fn compute_set_data(&mut self, buffer: i32, data: &[u8], offset: usize) -> bool {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_set_data(buffer, data, offset),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_data(buffer, data, offset),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_set_data(buffer, data, offset),
         }
     }
 
     pub fn compute_get_data(&mut self, buffer: i32, out: &mut [u8], offset: usize) -> bool {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_get_data(buffer, out, offset),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_get_data(buffer, out, offset),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_get_data(buffer, out, offset),
         }
     }
 
     pub fn compute_release_buffer(&mut self, buffer: i32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.compute_release_buffer(buffer),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_release_buffer(buffer),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_release_buffer(buffer),
         }
     }
 
     pub fn rtas_create(&mut self, automatic: bool, layer_mask: u32) -> i32 {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.rtas_create(automatic, layer_mask),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_create(automatic, layer_mask),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_create(automatic, layer_mask),
         }
     }
 
     pub fn rtas_release(&mut self, rtas: i32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.rtas_release(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_release(rtas),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_release(rtas),
         }
     }
@@ -871,22 +878,22 @@ impl Renderer {
         id: u32,
     ) -> i32 {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.rtas_add_renderer(db, scene, rtas, go, mask, id),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_add_renderer(db, scene, rtas, go, mask, id),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_add_renderer(db, scene, rtas, go, mask, id),
         }
     }
 
     pub fn rtas_remove(&mut self, rtas: i32, handle: i32, go: ObjectId) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.rtas_remove(rtas, handle, go),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_remove(rtas, handle, go),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_remove(rtas, handle, go),
         }
     }
@@ -901,209 +908,209 @@ impl Renderer {
         id: Option<u32>,
     ) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.rtas_update(db, scene, rtas, go, mask, id),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_update(db, scene, rtas, go, mask, id),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_update(db, scene, rtas, go, mask, id),
         }
     }
 
     pub fn rtas_clear(&mut self, rtas: i32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.rtas_clear(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_clear(rtas),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_clear(rtas),
         }
     }
 
     pub fn rtas_instance_count(&self, rtas: i32) -> usize {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.rtas_instance_count(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_instance_count(rtas),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_instance_count(rtas),
         }
     }
 
     pub fn rtas_build(&mut self, db: &mut AssetDatabase, scene: &mut Scene, rtas: i32) -> bool {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.rtas_build(db, scene, rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_build(db, scene, rtas),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_build(db, scene, rtas),
         }
     }
 
     pub fn lighting_stats(&self) -> ProbeStats {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.lighting_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_stats(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.lighting_stats(),
         }
     }
 
     pub fn lighting_settled(&self) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.lighting_settled(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_settled(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.lighting_settled(),
         }
     }
 
     pub fn lighting_refined(&self) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.lighting_refined(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_refined(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.lighting_refined(),
         }
     }
 
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.update_effects(db, scene, time),
             #[cfg(windows)]
             Backend::D3d12(d) => d.update_effects(db, scene, time),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.update_effects(db, scene, time),
         }
     }
 
     pub fn effect_particles(&mut self, component: ObjectId) -> Option<Vec<[f32; 16]>> {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.effect_particles(component),
             #[cfg(windows)]
             Backend::D3d12(d) => d.effect_particles(component),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.effect_particles(component),
         }
     }
 
     pub fn effect_alive_count(&mut self, component: ObjectId) -> Option<u32> {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.effect_alive_count(component),
             #[cfg(windows)]
             Backend::D3d12(d) => d.effect_alive_count(component),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.effect_alive_count(component),
         }
     }
 
     pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.set_occlusion_min_triangles(triangles),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_occlusion_min_triangles(triangles),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.set_occlusion_min_triangles(triangles),
         }
     }
 
     pub fn occlusion_counts(&self, rt: &RenderTarget, camera: u64) -> Option<OcclusionCounts> {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.occlusion_counts(rt, camera),
             #[cfg(windows)]
             Backend::D3d12(d) => d.occlusion_counts(rt, camera),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.occlusion_counts(rt, camera),
         }
     }
 
     pub fn bake_reflection_probes(&mut self) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.bake_reflection_probes(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.bake_reflection_probes(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.bake_reflection_probes(),
         }
     }
 
     pub fn set_texture_streaming(&mut self, settings: Option<TextureStreaming>) {
         match &mut self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.set_texture_streaming(settings),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_texture_streaming(settings),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.set_texture_streaming(settings),
         }
     }
 
     pub fn streaming_stats(&self) -> StreamingStats {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.streaming_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.streaming_stats(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.streaming_stats(),
         }
     }
 
     pub fn loaded_mip_level(&self, tex: &Arc<Texture>) -> Option<u32> {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.loaded_mip_level(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.loaded_mip_level(tex),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.loaded_mip_level(tex),
         }
     }
 
     pub fn supports_virtual_textures(&self) -> bool {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.supports_virtual_textures(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.supports_virtual_textures(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.supports_virtual_textures(),
         }
     }
 
     pub fn virtual_texture_stats(&self) -> VirtualTextureStats {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.virtual_texture_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.virtual_texture_stats(),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.virtual_texture_stats(),
         }
     }
 
     pub fn virtual_texture_residency(&self, tex: &Arc<Texture>) -> Option<(u32, usize)> {
         match &self.backend {
-            #[cfg(not(windows))]
+            #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.virtual_texture_residency(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.virtual_texture_residency(tex),
-            #[cfg(windows)]
+            #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.virtual_texture_residency(tex),
         }
     }
