@@ -157,11 +157,16 @@ fn presents_to_a_window_and_resizes() {
     }
     assert!(buffers.len() >= 2, "the back buffers take turns");
 
+    // The buffer taken is shown before the chain is replaced: it keeps its size for this frame.
     device.resize_swapchain(&mut chain, 48, 16).unwrap();
+    assert_eq!(chain.size(), (48, 16));
+    assert_eq!((chain.back_buffer().width, chain.back_buffer().height), (64, 32));
+    device.present(&mut chain, device.command_list().unwrap(), true).unwrap();
     let back = chain.back_buffer();
     // A window keeps its own size on most systems: the chain has the size the window system gives.
     let (w, h) = (back.width, back.height);
     assert!((w, h) == (48, 16) || (w, h) == (64, 32), "{w}x{h}");
+    assert_eq!(chain.size(), (w, h));
     let mut list = device.command_list().unwrap();
     list.clear(back, [0.0, 1.0, 0.0, 1.0]);
     device.submit(list).unwrap();
