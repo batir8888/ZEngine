@@ -10,7 +10,7 @@ use serde_json::json;
 use zengine_assets::{AssetDatabase, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
 use zengine_core::files;
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
-use zengine_render::{Gpu, GraphicsApi, Renderer, ViewParams};
+use zengine_render::{Gpu, Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain, register_builtin_components};
 
@@ -25,11 +25,9 @@ fn renderer() -> Option<Renderer> {
     }
 }
 
-/// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none. With
-/// `ZENGINE_OWN_BACKEND=d3d12` (as `d3d12::ray_queries_on_its_own_d3d12` runs these tests) the engine's own D3D12
-/// backend.
+/// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none.
 fn rt_renderer() -> Option<Renderer> {
-    if std::env::var(zengine_render::renderer::OWN_BACKEND_VAR).is_ok_and(|v| v == "d3d12") {
+    if cfg!(windows) {
         let r = Renderer::headless().unwrap();
         assert!(r.is_own_d3d12(), "the own backend");
         if !r.ray_tracing() {
@@ -407,25 +405,6 @@ fn frames_on_a_ray_tracing_device_match() {
     let Some(mut rt) = rt_renderer() else { return };
     let Some(mut plain) = renderer() else { return };
     assert_frames_match(&lit_objects_frame(&mut rt), &lit_objects_frame(&mut plain));
-}
-
-/// On DX12 FXC, the fallback of adapters DXC gives no device on, draws what DXC does. (Without a window the first
-/// adapter is often a Vulkan one, so the test names the API.)
-#[cfg(windows)]
-#[test]
-fn frames_compiled_with_fxc_match() {
-    register_builtin_components();
-    let (dxc, fxc) = match (Gpu::headless_api(GraphicsApi::D3D12), Gpu::headless_fxc()) {
-        (Ok(d), Ok(f)) => (d, f),
-        (Err(e), _) | (_, Err(e)) if std::env::var_os("CI").is_some() => {
-            eprintln!("skipped: {e}");
-            return;
-        }
-        (Err(e), _) | (_, Err(e)) => panic!("{e}"),
-    };
-    assert_eq!(fxc.adapter.get_info().backend, wgpu::Backend::Dx12);
-    let (mut dxc, mut fxc) = (Renderer::new(dxc).unwrap(), Renderer::new(fxc).unwrap());
-    assert_frames_match(&lit_objects_frame(&mut dxc), &lit_objects_frame(&mut fxc));
 }
 
 fn assert_frames_match(a: &[u8], b: &[u8]) {

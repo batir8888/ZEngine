@@ -21,10 +21,9 @@ naga = { version = "30", features = ["spv-in"] }
 pollster = "1"
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 
-# One graphics API per platform.
+# One graphics API per platform. Windows renders on the engine's own D3D12 backend (backlog G-1); these are the versions
+# winit uses.
 [target.'cfg(windows)'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["dx12"] }
-# The engine's own D3D12 backend (backlog G-1); the versions wgpu-hal and winit use.
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -45,6 +44,10 @@ wgpu = { version = "30", default-features = false, features = ["gles"] }
 # Tests of native builds check on desktop OpenGL what web builds run on.
 [target.'cfg(not(target_os = "emscripten"))'.dev-dependencies]
 wgpu = { version = "30", default-features = false, features = ["gles"] }
+
+# The picture the tests of the own D3D12 backend compare against.
+[target.'cfg(windows)'.dev-dependencies]
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -1985,14 +1985,10 @@ public class GpuProbe : MonoBehaviour
     host(e, "GpuHost", "GpuProbe");
     assert!(e.enter_play());
     tick(e, 3, DT);
-    for n in [
-        "Supported:True",
-        "Compute:8:109:325",
-        "HasKernel:False",
-        "Block:2.5:1:True",
-        "Keyword:True:False",
-        "Inline:False",
-    ] {
+    let inline = if gpu.borrow().ray_tracing() { "Inline:True" } else { "Inline:False" };
+    for n in
+        ["Supported:True", "Compute:8:109:325", "HasKernel:False", "Block:2.5:1:True", "Keyword:True:False", inline]
+    {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     assert_eq!(zengine_render::shader::shader_globals().values.get("_GlobalWind").map(|v| v.x), Some(0.5));
@@ -2011,16 +2007,17 @@ public class GpuProbe : MonoBehaviour
 
 /// RayTracingAccelerationStructure from scripts, on a device with ray queries (skipped without one).
 fn ray_tracing(e: &Engine, root: &Path) {
-    let gpu = match zengine_render::Gpu::headless_ray_tracing() {
-        Ok(g) if g.ray_tracing() => g,
-        _ => {
-            println!("ray tracing from scripts: no ray queries, skipped");
-            return;
-        }
+    let rt = if cfg!(windows) {
+        zengine_render::Renderer::headless()
+    } else {
+        zengine_render::Gpu::headless_ray_tracing().and_then(zengine_render::Renderer::new)
     };
     // Lent for the ticks, as the player and the editor hand their renderer to scripts (it takes precedence over the
     // shared one of the compute section).
-    let mut rt = zengine_render::Renderer::new(gpu).unwrap();
+    let Some(mut rt) = rt.ok().filter(|r| r.ray_tracing()) else {
+        println!("ray tracing from scripts: no ray queries, skipped");
+        return;
+    };
     write(&root.join("Assets/Shaders/Trace.compute"), TRACE);
     write(&root.join("Assets/Shaders/Shoot.raytrace"), SHOOT);
     e.db().borrow_mut().refresh();

@@ -268,6 +268,15 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
     out
 }
 
+/// What of local light `l` decides its shadow, the start of a slice's signature.
+pub(super) fn local_light_hash(l: &LightInfo) -> std::hash::DefaultHasher {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    l.light_type.hash(&mut h);
+    h.write(bytemuck::cast_slice(&[l.pos.x, l.pos.y, l.pos.z, l.range, l.dir.x, l.dir.y, l.dir.z, l.spot_half]));
+    h
+}
+
 /// Shadow slices a local light takes: six faces of a point light, one of a spot light.
 pub(super) fn local_slices_of(l: &LightInfo) -> usize {
     if l.light_type == 1 { 6 } else { 1 }

@@ -959,31 +959,6 @@ impl EditorApp {
                     target.name()
                 )),
             }
-        } else if target == Target::Windows {
-            // DX12: wgpu compiles pipelines at the game's start with DXC's library, much faster than with FXC (and
-            // ray queries need its shader model 6.5).
-            let arch = target.dxc_arch();
-            let dxc = support.dxc.clone();
-            match dxc.as_ref().map(|d| d.join("bin").join(arch)).filter(|b| b.join("dxcompiler.dll").is_file()) {
-                Some(bin) => {
-                    for n in ["dxcompiler.dll", "dxil.dll"] {
-                        if bin.join(n).is_file() {
-                            put(&mut r, &bin.join(n), &format!("dxc/bin/{arch}/{n}"));
-                        }
-                    }
-                    let dxc = dxc.expect("found");
-                    for f in std::fs::read_dir(&dxc).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
-                        let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        if f.is_file() && (n.starts_with("LICENSE") || n.starts_with("LICENCE")) {
-                            put(&mut r, &f, &format!("dxc/{n}"));
-                        }
-                    }
-                }
-                None => r.warnings.push(
-                    "DXC's dxcompiler.dll was not found; on DX12 the game starts much slower (FXC) and has no ray tracing"
-                        .into(),
-                ),
-            }
         }
         let server_skips = |p: &Path| {
             server

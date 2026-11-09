@@ -118,6 +118,8 @@ pub(super) struct ScenePass {
     /// The lights that had local shadow slices, per GI view, and the light each slice held.
     holders: FastMap<u64, FastSet<ObjectId>>,
     slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
+    /// What each slice was last drawn from.
+    drawn_slices: [crate::renderer::LocalSlice; LOCAL_SHADOW_SLICES],
     /// The sky of automatic lighting.
     auto_sky: Option<AutoSky>,
     /// The probe grids of the scene's baked lighting.
@@ -341,6 +343,33 @@ impl Casters {
     }
 }
 
+/// What local light `l` and the casters it reaches look like now, as on wgpu: a slice drawn from the same signature
+/// is still right. None: casters that change by themselves, or that have shaders of their own.
+fn local_signature(l: &LightInfo, draws: &[Draw], casters: &Casters, tail_version: u64) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let reached = |c: &&Caster| {
+        let b = &draws[c.draw as usize].r.bounds;
+        !b.is_valid() || (clamp_point(l.pos, b) - l.pos).length() <= l.range
+    };
+    if casters.own.iter().map(|o| &o.caster).any(|c| reached(&c)) {
+        return None;
+    }
+    let mut h = frame::local_light_hash(l);
+    for c in casters.plain.iter().chain(&casters.cut).filter(reached) {
+        if c.skin {
+            return None;
+        }
+        let d = &draws[c.draw as usize];
+        c.mesh.hash(&mut h);
+        match &d.r.instances {
+            Some(i) => (tail_version, i.batch, i.first, i.count).hash(&mut h),
+            None => h.write(bytemuck::bytes_of(&d.r.world.m)),
+        }
+        (Arc::as_ptr(&d.mat) as usize, d.r.tint.a.to_bits(), c.two_sided).hash(&mut h);
+    }
+    Some(h.finish() | 1)
+}
+
 /// What a shadow pass draws with: programs, cutout materials, the time of the view.
 struct ShadowContext<'a> {
     shadow: &'a DxilProgram,
@@ -427,6 +456,7 @@ impl ScenePass {
             local: None,
             holders: FastMap::default(),
             slices: [None; LOCAL_SHADOW_SLICES],
+            drawn_slices: [Default::default(); LOCAL_SHADOW_SLICES],
             auto_sky: None,
             baked: None,
             probes: DynamicGi::default(),
@@ -679,6 +709,7 @@ impl D3d12State {
             let layers = slice_count.next_power_of_two().clamp(16, LOCAL_SHADOW_SLICES);
             pass.local = Some(ShadowMap::new(device, LOCAL_SHADOW_SIZE, layers)?);
             pass.slices = [None; LOCAL_SHADOW_SLICES];
+            pass.drawn_slices = [Default::default(); LOCAL_SHADOW_SLICES];
             for l in lights.iter().filter(|l| l.slice >= 0) {
                 let s = l.slice as usize;
                 pass.slices[s..s + frame::local_slices_of(l)].fill(l.id);
@@ -1014,9 +1045,29 @@ impl D3d12State {
         };
         let casters =
             (!cascades.is_empty() || slice_count > 0).then(|| Casters::new(&draws, &cutouts, own_casters, &no_shadow));
+        // A slice drawn for the same light and casters as they are now is kept (the frame debugger records every pass).
+        let mut kept = [false; LOCAL_SHADOW_SLICES];
+        if let Some(casters) = casters.as_ref().filter(|_| slice_count > 0) {
+            for l in lights.iter().filter(|l| l.slice >= 0) {
+                let signature = if capture.capturing {
+                    None
+                } else {
+                    local_signature(l, &draws, casters, draw_list.tail_version())
+                };
+                for (slice, kept) in kept.iter_mut().enumerate().skip(l.slice as usize).take(frame::local_slices_of(l))
+                {
+                    let held = crate::renderer::LocalSlice {
+                        light: l.id,
+                        signature: signature.map_or(0, |h| h ^ slice as u64),
+                    };
+                    *kept = signature.is_some() && pass.drawn_slices[slice] == held;
+                    pass.drawn_slices[slice] = held;
+                }
+            }
+        }
         let views =
             cascades.iter().enumerate().map(|(c, m)| (m, &pass.cascades.as_ref().expect("made").layers[c], None));
-        let local_views = local_vp.iter().enumerate().filter_map(|(s, (m, light))| {
+        let local_views = local_vp.iter().enumerate().filter(|(s, _)| !kept[*s]).filter_map(|(s, (m, light))| {
             let l = &lights[(*light)?];
             Some((m, &pass.local.as_ref().expect("made").layers[s], Some((l.pos, l.range))))
         });

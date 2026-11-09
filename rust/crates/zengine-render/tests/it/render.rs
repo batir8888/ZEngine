@@ -24,6 +24,18 @@ fn renderer() -> Option<Renderer> {
     }
 }
 
+/// A renderer on wgpu, for tests that reach into its device.
+fn wgpu_renderer() -> Option<Renderer> {
+    match Renderer::headless_wgpu() {
+        Ok(r) => Some(r),
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("skipped: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
 fn mesh(scene: &mut Scene, name: &str, pos: Vec3, mesh: Option<&str>, material: Option<&str>) -> u32 {
     let go = scene.create(name, None);
     scene.transform_mut(go).local_position = pos;
@@ -191,7 +203,7 @@ fn opengl_shows_the_back_buffer_encoded() {
         Err(e) => return eprintln!("skipped: no OpenGL ({e})"),
     };
     let mut gl = Renderer::new(gpu).unwrap();
-    let Some(mut primary) = renderer() else { return };
+    let Some(mut primary) = wgpu_renderer() else { return };
     let shown = |r: &mut Renderer, rgba: [f32; 4]| {
         r.resize_backbuffer(SIZE, SIZE);
         r.begin_backbuffer(rgba);
@@ -256,7 +268,7 @@ fn opengl_draws_the_editor_interface() {
         Err(e) => return eprintln!("skipped: no OpenGL ({e})"),
     };
     let mut gl = Renderer::new(gpu).unwrap();
-    let Some(mut primary) = renderer() else { return };
+    let Some(mut primary) = wgpu_renderer() else { return };
     let icon = Arc::new(Texture {
         width: 1,
         height: 1,
