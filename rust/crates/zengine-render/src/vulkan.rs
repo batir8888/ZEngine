@@ -44,6 +44,8 @@ const UPLOAD_CHUNK: u64 = 1 << 20;
 const RECYCLED_UPLOAD: u64 = 64 << 20;
 /// Command lists kept for reuse.
 const RECYCLED_LISTS: usize = 16;
+/// Lists the GPU may be behind by: past this a submit waits for the oldest (each holds its pools and upload memory).
+const MAX_IN_FLIGHT: usize = 32;
 /// Descriptor pools kept for reuse.
 const RECYCLED_POOLS: usize = 64;
 /// Where constants start in upload memory, and the size they are rounded up to (D3D12's, which every device's
@@ -798,6 +800,27 @@ impl Device {
     /// [`ADAPTER_VAR`] names. `debug` turns on the validation layer of the Vulkan SDK, with its checks of
     /// synchronization; see [`Device::debug_messages`].
     pub fn new(debug: bool) -> Result<Device, String> {
+        // Dozen (Vulkan over D3D12) is the last resort, and listing it loads the D3D12 drivers of every adapter into
+        // the process (about 40 MB here): the loader leaves it out unless nothing else works or the user chose.
+        #[cfg(windows)]
+        {
+            const DISABLE: &str = "VK_LOADER_DRIVERS_DISABLE";
+            if std::env::var_os(DISABLE).is_none() && std::env::var_os(ADAPTER_VAR).is_none() {
+                // SAFETY: the process environment of Windows is locked by its own calls; the variable is the
+                // loader's, read while the instance is made, and no other code of the engine reads it.
+                unsafe { std::env::set_var(DISABLE, "*dzn*") };
+                let opened = Device::open(debug);
+                // SAFETY: as above.
+                unsafe { std::env::remove_var(DISABLE) };
+                if opened.is_ok() {
+                    return opened;
+                }
+            }
+        }
+        Device::open(debug)
+    }
+
+    fn open(debug: bool) -> Result<Device, String> {
         // SAFETY: plain Vulkan calls; every description points at locals that outlive the call, and what is created
         // before a failure is destroyed.
         unsafe {
@@ -1237,6 +1260,7 @@ impl Device {
             _ => vk::ImageAspectFlags::COLOR,
         };
         let shared = Arc::new(TextureResource {
+            kept: AtomicU64::new(0),
             inner: self.inner.clone(),
             image,
             allocation,
@@ -1346,6 +1370,7 @@ impl Device {
         };
         Ok(View {
             inner: Arc::new(ViewInner {
+                kept: AtomicU64::new(0),
                 texture: tex.clone(),
                 id: i.id(),
                 sampled,
@@ -1752,6 +1777,7 @@ impl Device {
             let pipeline = made.map_err(|(_, e)| format!("Vulkan graphics pipeline: {e}"))?[0];
             Ok(Pipeline {
                 inner: Arc::new(PipelineInner {
+                    kept: AtomicU64::new(0),
                     inner: i.clone(),
                     pipeline,
                     layout,
@@ -1783,7 +1809,15 @@ impl Device {
             i.device.destroy_shader_module(module, None);
             let pipeline = made.map_err(|(_, e)| format!("Vulkan compute pipeline: {e}"))?[0];
             Ok(Pipeline {
-                inner: Arc::new(PipelineInner { inner: i.clone(), pipeline, layout, textures, storage, compute: true }),
+                inner: Arc::new(PipelineInner {
+                    kept: AtomicU64::new(0),
+                    inner: i.clone(),
+                    pipeline,
+                    layout,
+                    textures,
+                    storage,
+                    compute: true,
+                }),
             })
         }
     }
@@ -1802,7 +1836,7 @@ impl Device {
         let info = vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(count);
         // SAFETY: plain creation call.
         let pool = unsafe { check("timestamp queries", i.device.create_query_pool(&info, None))? };
-        Ok(TimestampHeap { inner: Arc::new(TimestampInner { inner: i.clone(), pool }) })
+        Ok(TimestampHeap { inner: Arc::new(TimestampInner { kept: AtomicU64::new(0), inner: i.clone(), pool }) })
     }
 
     /// Ticks per second of the timestamps of the queue.
@@ -1831,6 +1865,7 @@ impl Device {
         let (buffer, allocation) = self.inner.buffer(size, flags, host)?;
         Ok(Buffer {
             inner: Arc::new(BufferInner {
+                kept: AtomicU64::new(0),
                 inner: self.inner.clone(),
                 buffer,
                 allocation,
@@ -1901,6 +1936,7 @@ impl Device {
             i.device.cmd_set_stencil_reference(buffer, vk::StencilFaceFlags::FRONT_AND_BACK, 0);
             Ok(CommandList {
                 inner: i.clone(),
+                id: i.id(),
                 pool,
                 buffer,
                 uploads: Vec::new(),
@@ -1957,7 +1993,16 @@ impl Device {
                 descriptors: std::mem::take(&mut list.descriptors),
                 _keep: std::mem::take(&mut list.keep),
             };
-            i.in_flight.lock().unwrap().push((value, submitted));
+            let ahead = {
+                let mut in_flight = i.in_flight.lock().unwrap();
+                in_flight.push((value, submitted));
+                in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
+            };
+            drop(queue);
+            // Without a window nothing else paces the CPU: it waits here for the GPU to come within reach.
+            if let Some(oldest) = ahead {
+                i.wait(oldest)?;
+            }
             Ok(value)
         }
     }
@@ -2093,8 +2138,28 @@ fn surface(i: &Inner, window: &zengine_platform::Window) -> Result<vk::SurfaceKH
     }
 }
 
+/// What lists keep alive until the GPU is done with them. A list keeps a thing once: `kept` is the id of the list
+/// that kept it last, so a thing used by every draw of a list costs the list one entry.
+trait Kept: Send + Sync + 'static {
+    fn kept(&self) -> &AtomicU64;
+}
+
+macro_rules! kept {
+    ($($name:ty),*) => {
+        $(impl Kept for $name {
+            fn kept(&self) -> &AtomicU64 {
+                &self.kept
+            }
+        })*
+    };
+}
+
+kept!(TextureResource, ViewInner, BufferInner, PipelineInner, TimestampInner, AccelInner);
+
 /// A texture's image and the state the recorded lists leave each subresource in.
 struct TextureResource {
+    /// See [`Kept`].
+    kept: AtomicU64,
     inner: Arc<Inner>,
     image: vk::Image,
     /// None: a swap chain's image.
@@ -2124,6 +2189,8 @@ impl Drop for TextureResource {
 }
 
 struct ViewInner {
+    /// See [`Kept`].
+    kept: AtomicU64,
     texture: Arc<TextureResource>,
     id: u64,
     /// As shaders read it (null: not sampled).
@@ -2225,6 +2292,8 @@ impl Drop for Swapchain {
 }
 
 struct PipelineInner {
+    /// See [`Kept`].
+    kept: AtomicU64,
     inner: Arc<Inner>,
     pipeline: vk::Pipeline,
     layout: vk::PipelineLayout,
@@ -2305,6 +2374,8 @@ impl PipelineCache {
 }
 
 struct TimestampInner {
+    /// See [`Kept`].
+    kept: AtomicU64,
     inner: Arc<Inner>,
     pool: vk::QueryPool,
 }
@@ -2322,6 +2393,8 @@ pub struct TimestampHeap {
 }
 
 struct BufferInner {
+    /// See [`Kept`].
+    kept: AtomicU64,
     inner: Arc<Inner>,
     buffer: vk::Buffer,
     allocation: Allocation,
@@ -2356,6 +2429,8 @@ pub enum Bind<'a> {
 }
 
 struct AccelInner {
+    /// See [`Kept`].
+    kept: AtomicU64,
     inner: Arc<Inner>,
     handle: vk::AccelerationStructureKHR,
     buffer: vk::Buffer,
@@ -2444,6 +2519,8 @@ struct UploadChunk {
 /// compute pipeline is set, the dispatches) that follow.
 pub struct CommandList {
     inner: Arc<Inner>,
+    /// Of this list among the device's: what [`Kept`] things are marked with.
+    id: u64,
     /// Null once submitted.
     pool: vk::CommandPool,
     buffer: vk::CommandBuffer,
@@ -2521,9 +2598,8 @@ impl CommandList {
     }
 
     /// Keeps `what` alive until the GPU is done with the list.
-    fn keep<T: Send + Sync + 'static>(&mut self, what: &Arc<T>) {
-        let same = |last: &Arc<dyn Send + Sync>| std::ptr::addr_eq(Arc::as_ptr(last), Arc::as_ptr(what));
-        if !self.keep.last().is_some_and(same) {
+    fn keep<T: Kept>(&mut self, what: &Arc<T>) {
+        if what.kept().swap(self.id, Ordering::Relaxed) != self.id {
             self.keep.push(what.clone());
         }
     }
@@ -3012,6 +3088,16 @@ impl CommandList {
     /// those that changed.
     fn bind_sets(&mut self, compute: bool) {
         let slot = compute as usize;
+        // Most draws change neither their pipeline's layout nor what they read.
+        if let Some(p) = &self.pipelines[slot] {
+            let state = &self.binds[slot];
+            let made = |set: Option<(u64, vk::DescriptorSet)>, layout: &SetLayout| {
+                layout.bindings.is_empty() || set.is_some_and(|(id, _)| id == layout.id)
+            };
+            if state.layout == p.layout && made(state.texture_set, &p.textures) && made(state.storage_set, &p.storage) {
+                return;
+            }
+        }
         let Some(p) = self.pipelines[slot].clone() else {
             self.error.get_or_insert_with(|| "Vulkan: a draw or dispatch without a pipeline".into());
             return;
@@ -3288,7 +3374,14 @@ impl CommandList {
         };
         let id = self.inner.id();
         let state = AtomicU8::new(BufferState::Read as u8);
-        self.keep(&Arc::new(BufferInner { inner: self.inner.clone(), buffer, allocation, id, state }));
+        self.keep(&Arc::new(BufferInner {
+            kept: AtomicU64::new(0),
+            inner: self.inner.clone(),
+            buffer,
+            allocation,
+            id,
+            state,
+        }));
         Ok(address)
     }
 
@@ -3382,14 +3475,30 @@ impl CommandList {
             let of = vk::AccelerationStructureDeviceAddressInfoKHR::default().acceleration_structure(handle);
             let address = accel.get_acceleration_structure_device_address(&of);
             let (inner, id) = (i.clone(), i.id());
-            let made = Arc::new(AccelInner { inner, handle, buffer, allocation, address, id, _blas: blas });
+            let made = Arc::new(AccelInner {
+                kept: AtomicU64::new(0),
+                inner,
+                handle,
+                buffer,
+                allocation,
+                address,
+                id,
+                _blas: blas,
+            });
             self.keep(&made);
             // Scratch memory from an address the device takes.
             let usage = U::STORAGE_BUFFER | U::SHADER_DEVICE_ADDRESS;
             let (scratch, allocation) = i.buffer(sizes.build_scratch_size + i.scratch_align, usage, false)?;
             let start = i.device.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(scratch));
             let state = AtomicU8::new(BufferState::Storage as u8);
-            self.keep(&Arc::new(BufferInner { inner: i.clone(), buffer: scratch, allocation, id: i.id(), state }));
+            self.keep(&Arc::new(BufferInner {
+                kept: AtomicU64::new(0),
+                inner: i.clone(),
+                buffer: scratch,
+                allocation,
+                id: i.id(),
+                state,
+            }));
             build = build
                 .dst_acceleration_structure(handle)
                 .scratch_data(vk::DeviceOrHostAddressKHR { device_address: start.next_multiple_of(i.scratch_align) });
