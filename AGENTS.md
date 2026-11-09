@@ -88,7 +88,9 @@ cargo test -p zengine-render --test it shaders::
   `Gpu` на Windows нет, нужен `#[cfg]`, а не `cfg!`.
 - DXC с SPIR-V кладёт в `rust/.dxc` скрипт `scripts\fetch-dxc.ps1` (или путь в `ZENGINE_DXC`); без него GPU-тесты
   шейдеров падают. Тестам своего Vulkan (`vulkan::`) нужен слой проверки из Vulkan SDK (`winget install
-  KhronosGroup.VulkanSDK`), без него они пишут SKIP. Тестам скриптинга нужен .NET 10 SDK, `managed` они собирают сами. Редактору и плееру из
+  KhronosGroup.VulkanSDK`), без него они пишут SKIP. Рендерер для D3D12 и Vulkan — один исходник (`renderer/own`, собирается дважды);
+  после правок в нём прогонять тесты и на Vulkan: `ZENGINE_OWN_BACKEND=vulkan ZENGINE_VULKAN_DEBUG=1 cargo test -p
+  zengine-render --test it -- --skip d3d12:: --skip raytracing:: --nocapture` и искать в выводе `Vulkan validation`. Тестам скриптинга нужен .NET 10 SDK, `managed` они собирают сами. Редактору и плееру из
   `rust/target` путь к управляемому слою задаёт `ZENGINE_MANAGED_DIR`; без него live-тесты `zengine-cli` пишут SKIP.
 - **Тесты.** Интеграционные тесты крейта — один бинарник `tests/it/main.rs`, файлы `tests/it/*.rs` — его модули.
   Новый файл класть в `tests/it/` и добавлять `mod` в `main.rs`: без `mod` его тесты молча не запускаются.

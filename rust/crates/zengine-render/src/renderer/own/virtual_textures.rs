@@ -1,12 +1,12 @@
-//! Virtual textures on the own D3D12 backend: the GPU's side of [`super::super::vt`]. What a texture's first use in a
+//! Virtual textures on the engine's own backends: the GPU's side of [`super::super::vt`]. What a texture's first use in a
 //! view needs is written on the view's list, the tiles the feedback asks for on a list of their own before it.
 
 use std::sync::Arc;
 
 use super::*;
-use crate::d3d12::{self, Bind};
 use crate::renderer::vt::{VirtualTexturing, VtGpu};
 use crate::rhi::{BufferRange, BufferUsage, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
+use gpu::{self, Bind};
 
 enum Reading {
     /// Copied on a list that is not submitted yet.
@@ -20,16 +20,16 @@ struct Resources {
     /// The cache: sRGB and linear views.
     cache: Option<(View, View)>,
     /// The feedback buffer and its words.
-    feedback: Option<(Arc<d3d12::Buffer>, u32)>,
-    readback: Option<(d3d12::Buffer, Reading)>,
-    spare: Option<d3d12::Buffer>,
+    feedback: Option<(Arc<gpu::Buffer>, u32)>,
+    readback: Option<(gpu::Buffer, Reading)>,
+    spare: Option<gpu::Buffer>,
     /// s14: filtering between the texels of a tile.
-    sampler: Option<d3d12::Sampler>,
+    sampler: Option<gpu::Sampler>,
 }
 
 struct Gpu<'a> {
-    device: &'a d3d12::Device,
-    list: &'a mut d3d12::CommandList,
+    device: &'a gpu::Device,
+    list: &'a mut gpu::CommandList,
     resources: &'a mut Resources,
     failed: Option<String>,
 }
@@ -41,16 +41,16 @@ impl Gpu<'_> {
 }
 
 impl VtGpu for Gpu<'_> {
-    type Table = d3d12::Texture;
+    type Table = gpu::Texture;
 
-    fn create_table(&mut self, dims: [u32; 2], levels: u32) -> Option<(d3d12::Texture, View)> {
+    fn create_table(&mut self, dims: [u32; 2], levels: u32) -> Option<(gpu::Texture, View)> {
         let mut desc = TextureDesc::d2(dims[0], dims[1], Format::R32Uint, Usage::SAMPLED);
         desc.mips = levels;
         let table = self.device.create_texture(&desc);
         let table = self.checked(table)?;
         let view = self.device.create_view(&table, &whole(&desc));
         let view = self.checked(view)?;
-        Some((table, View::d3d12(Arc::new(view))))
+        Some((table, View::own(Arc::new(view))))
     }
 
     fn create_cache(&mut self, size: u32) -> Option<()> {
@@ -62,7 +62,7 @@ impl VtGpu for Gpu<'_> {
         let srgb = self.checked(srgb)?;
         let linear = self.device.create_view(&texture, &ViewDesc { format: Some(Format::Rgba8Unorm), ..whole(&desc) });
         let linear = self.checked(linear)?;
-        self.resources.cache = Some((View::d3d12(Arc::new(srgb)), View::d3d12(Arc::new(linear))));
+        self.resources.cache = Some((View::own(Arc::new(srgb)), View::own(Arc::new(linear))));
         Some(())
     }
 
@@ -78,12 +78,12 @@ impl VtGpu for Gpu<'_> {
     }
 
     fn write_tile(&mut self, x: u32, y: u32, size: u32, texels: &[u8]) {
-        let Some(view) = self.resources.cache.as_ref().and_then(|(srgb, _)| srgb.as_d3d12()).cloned() else { return };
+        let Some(view) = self.resources.cache.as_ref().and_then(|(srgb, _)| srgb.as_own()).cloned() else { return };
         let written = self.list.write_texture_box(&view, [x, y, 0], [size, size, 1], texels);
         self.checked(written);
     }
 
-    fn write_table(&mut self, table: &d3d12::Texture, level: u32, _size: [u32; 2], pages: &[u32]) {
+    fn write_table(&mut self, table: &gpu::Texture, level: u32, _size: [u32; 2], pages: &[u32]) {
         let written = self.list.write_texture(table, level, 0, bytemuck::cast_slice(pages));
         self.checked(written);
     }
@@ -121,16 +121,16 @@ impl VtGpu for Gpu<'_> {
     }
 }
 
-/// Virtual texturing on D3D12.
+/// Virtual texturing on the GPU.
 #[derive(Default)]
 pub(super) struct VirtualTextures {
-    pub policy: VirtualTexturing<d3d12::Texture>,
+    pub policy: VirtualTexturing<gpu::Texture>,
     resources: Resources,
 }
 
 impl VirtualTextures {
     /// Once per view, before the view's list is made.
-    pub fn update(&mut self, device: &d3d12::Device) -> Result<(), String> {
+    pub fn update(&mut self, device: &gpu::Device) -> Result<(), String> {
         if !self.policy.active() {
             return Ok(());
         }
@@ -150,8 +150,8 @@ impl VirtualTextures {
     /// The page table and the constants of the property showing `tex` (white when it cannot be virtual).
     pub fn property(
         &mut self,
-        device: &d3d12::Device,
-        list: &mut d3d12::CommandList,
+        device: &gpu::Device,
+        list: &mut gpu::CommandList,
         tex: Option<Arc<Texture>>,
     ) -> Result<Option<(View, [f32; 4])>, String> {
         let mut gpu = Gpu { device, list, resources: &mut self.resources, failed: None };
@@ -163,7 +163,7 @@ impl VirtualTextures {
     }
 
     /// The views of the cache (sRGB, linear) and its sampler.
-    pub fn cache(&mut self, device: &d3d12::Device) -> Result<Option<(View, View, d3d12::Sampler)>, String> {
+    pub fn cache(&mut self, device: &gpu::Device) -> Result<Option<(View, View, gpu::Sampler)>, String> {
         let Some((srgb, linear)) = self.resources.cache.clone() else { return Ok(None) };
         let sampler = match self.resources.sampler {
             Some(s) => s,
@@ -176,13 +176,13 @@ impl VirtualTextures {
     }
 
     /// The buffer of u1, which shaders mark the pages they sample in.
-    pub fn feedback(&self) -> Option<Arc<d3d12::Buffer>> {
+    pub fn feedback(&self) -> Option<Arc<gpu::Buffer>> {
         self.resources.feedback.as_ref().map(|f| f.0.clone())
     }
 }
 
 /// Lets the next draws mark the pages they sample in `feedback` (u1).
-pub(super) fn bind_feedback(list: &mut d3d12::CommandList, feedback: &d3d12::Buffer) -> Result<(), String> {
+pub(super) fn bind_feedback(list: &mut gpu::CommandList, feedback: &gpu::Buffer) -> Result<(), String> {
     let range = BufferRange { offset: 0, size: feedback.size, stride: 4 };
     list.set_unordered_storage(&[Bind::None, Bind::Buffer(feedback, range)])
 }

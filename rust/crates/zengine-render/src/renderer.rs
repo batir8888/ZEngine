@@ -44,10 +44,26 @@ use crate::{custom, resources, rhi};
 
 mod backend;
 mod custom_material;
+/// The renderer on the engine's own backends: one source ([`own`](own_d3d12::state)), built once per backend with
+/// the backend's module as `gpu`.
 #[cfg(windows)]
-mod d3d12_state;
+mod own_d3d12 {
+    use super::*;
+    use crate::d3d12 as gpu;
+    // One source built once per backend, on purpose.
+    #[allow(clippy::duplicate_mod)]
+    #[path = "../own/mod.rs"]
+    pub(crate) mod state;
+}
 #[cfg(windows)]
-pub(crate) use d3d12_state::occlusion::ViewCulling as D3d12ViewCulling;
+mod own_vulkan {
+    use super::*;
+    use crate::vulkan as gpu;
+    // One source built once per backend, on purpose.
+    #[allow(clippy::duplicate_mod)]
+    #[path = "../own/mod.rs"]
+    pub(crate) mod state;
+}
 mod debug_lines;
 mod draw_list;
 mod dynamic_gi;

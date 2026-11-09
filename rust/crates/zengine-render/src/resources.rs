@@ -47,14 +47,83 @@ impl View {
         View { id: next_id(), view: BackendView::D3d12(view), decoded: false }
     }
 
-    /// The D3D12 view (None: one of wgpu).
+    /// The D3D12 view (None: one of another backend).
     #[cfg(windows)]
     pub fn as_d3d12(&self) -> Option<&Arc<crate::d3d12::View>> {
-        match &self.view {
+        self.backend_view()
+    }
+
+    /// A view of one of the engine's own backends.
+    #[cfg(windows)]
+    pub(crate) fn own<V: OwnView>(view: Arc<V>) -> Self {
+        View { id: next_id(), view: V::wrap(view), decoded: false }
+    }
+
+    /// The view of the engine's own backend `V` (None: one of another backend).
+    #[cfg(windows)]
+    pub(crate) fn backend_view<V: OwnView>(&self) -> Option<&Arc<V>> {
+        V::of(&self.view)
+    }
+}
+
+/// A view of one of the engine's own backends, as [`BackendView`] holds it: the renderer's state is built once per
+/// backend and names its views through this.
+#[cfg(windows)]
+pub(crate) trait OwnView: Sized {
+    fn wrap(view: Arc<Self>) -> BackendView;
+    fn of(view: &BackendView) -> Option<&Arc<Self>>;
+}
+
+#[cfg(windows)]
+impl OwnView for crate::d3d12::View {
+    fn wrap(view: Arc<Self>) -> BackendView {
+        BackendView::D3d12(view)
+    }
+    fn of(view: &BackendView) -> Option<&Arc<Self>> {
+        match view {
             BackendView::D3d12(v) => Some(v),
-            #[cfg(not(windows))]
-            BackendView::Wgpu(_) => None,
+            _ => None,
         }
+    }
+}
+
+#[cfg(windows)]
+impl OwnView for crate::vulkan::View {
+    fn wrap(view: Arc<Self>) -> BackendView {
+        BackendView::Vulkan(view)
+    }
+    fn of(view: &BackendView) -> Option<&Arc<Self>> {
+        match view {
+            BackendView::Vulkan(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl BackendTexture {
+    pub(crate) fn own<T: OwnTexture>(texture: Arc<T>) -> Self {
+        T::wrap(texture)
+    }
+}
+
+/// A texture of one of the engine's own backends, as [`BackendTexture`] holds it.
+#[cfg(windows)]
+pub(crate) trait OwnTexture: Sized {
+    fn wrap(texture: Arc<Self>) -> BackendTexture;
+}
+
+#[cfg(windows)]
+impl OwnTexture for crate::d3d12::Texture {
+    fn wrap(texture: Arc<Self>) -> BackendTexture {
+        BackendTexture::D3d12(texture)
+    }
+}
+
+#[cfg(windows)]
+impl OwnTexture for crate::vulkan::Texture {
+    fn wrap(texture: Arc<Self>) -> BackendTexture {
+        BackendTexture::Vulkan(texture)
     }
 }
 
@@ -66,6 +135,9 @@ pub enum BackendView {
     Wgpu(wgpu::TextureView),
     #[cfg(windows)]
     D3d12(Arc<crate::d3d12::View>),
+    /// Of the engine's own Vulkan backend (on Windows for now: backlog G-1, stage 2).
+    #[cfg(windows)]
+    Vulkan(Arc<crate::vulkan::View>),
 }
 
 #[cfg(not(windows))]
@@ -87,6 +159,8 @@ pub enum BackendTexture {
     Wgpu(wgpu::Texture),
     #[cfg(windows)]
     D3d12(Arc<crate::d3d12::Texture>),
+    #[cfg(windows)]
+    Vulkan(Arc<crate::vulkan::Texture>),
 }
 
 #[cfg(not(windows))]

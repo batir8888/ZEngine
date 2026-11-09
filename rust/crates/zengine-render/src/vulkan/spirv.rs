@@ -67,6 +67,7 @@ enum Type {
     Pointer { to: u32 },
 }
 
+const OP_NAME: u32 = 5;
 const OP_ENTRY_POINT: u32 = 15;
 const OP_TYPE_IMAGE: u32 = 25;
 const OP_TYPE_SAMPLER: u32 = 26;
@@ -87,6 +88,39 @@ const CLASS_UNIFORM_CONSTANT: u32 = 0;
 const CLASS_UNIFORM: u32 = 2;
 const CLASS_STORAGE_BUFFER: u32 = 12;
 const DIM_BUFFER: u32 = 5;
+
+/// Gives each resource of a stage's SPIR-V (`words`) the binding of its register in `registers` (name -> class `b`,
+/// `t`, `s` or `u` and number, as `passthrough::dxil_registers` reads them from the listing of the same stage's
+/// DXIL), at the bases of `dxc.rs`. A resource the listing does not name keeps its binding.
+pub fn bind_by_registers(words: &mut [u32], registers: &std::collections::BTreeMap<String, (char, u32)>) {
+    let mut names: HashMap<u32, String> = HashMap::new();
+    let mut bindings: Vec<(u32, usize)> = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let (count, op) = ((words[i] >> 16) as usize, words[i] & 0xffff);
+        if count == 0 || i + count > words.len() {
+            return;
+        }
+        let a = &words[i + 1..i + count];
+        match (op, a.len()) {
+            (OP_NAME, 2..) => drop(names.insert(a[0], string(&a[1..]))),
+            (OP_DECORATE, 3..) if a[1] == DECORATION_BINDING => bindings.push((a[0], i + 3)),
+            _ => {}
+        }
+        i += count;
+    }
+    for (id, at) in bindings {
+        let Some(&(class, register)) = names.get(&id).and_then(|n| registers.get(n)) else { continue };
+        let base = match class {
+            'b' => CB_BASE,
+            't' => SRV_BASE,
+            's' => SAMPLER_BASE,
+            'u' => UAV_BASE,
+            _ => continue,
+        };
+        words[at] = base + register;
+    }
+}
 
 /// A null-terminated string of SPIR-V words.
 fn string(words: &[u32]) -> String {

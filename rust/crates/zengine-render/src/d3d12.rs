@@ -69,6 +69,27 @@ const GPU_SAMPLERS: u32 = 2048;
 /// Descriptors per non-shader-visible heap block.
 const CPU_BLOCK: u32 = 256;
 
+/// The API's name, for users.
+pub const NAME: &str = "Direct3D 12";
+
+/// A render program's code as [`PipelineCache`] takes it.
+pub type Program = DxilProgram;
+
+/// A stage as pipelines take it: DXIL through the disk cache, with DXC's listing (what the renderer reflects).
+pub fn compile_stage(
+    source: &str,
+    entry: &str,
+    stage: crate::dxc::Stage,
+    defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    crate::program::compile_dxil_cached(source, entry, stage, defines)
+}
+
+/// A compute kernel with ray queries as pipelines take it (shader model 6.5), with DXC's listing.
+pub fn compile_ray_kernel(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
+    crate::passthrough::dxil(source, entry, defines)
+}
+
 fn check<T>(what: &str, r: windows::core::Result<T>) -> Result<T, String> {
     r.map_err(|e| format!("D3D12 {what}: {e}"))
 }
@@ -1335,7 +1356,7 @@ impl Device {
 
     /// Ends a frame: `list` (usually empty by now) moves the back buffer to the present state and is submitted, then
     /// the chain shows the buffer, at the next vertical blank with `vsync`. The fence value ends the presentation too.
-    pub fn present(&self, s: &Swapchain, mut list: CommandList, vsync: bool) -> Result<u64, String> {
+    pub fn present(&self, s: &mut Swapchain, mut list: CommandList, vsync: bool) -> Result<u64, String> {
         list.transition(s.back_buffer(), D3D12_RESOURCE_STATE_PRESENT);
         self.submit(list)?;
         // SAFETY: the queue has the commands that leave the buffer in the present state.

@@ -4,7 +4,7 @@
 //!
 //! What both backends share is here ([`Compute`]: kernels by name, values set by name, buffers by id, what a dispatch
 //! binds); each backend builds the kernels' pipelines and records the dispatches: wgpu below, the engine's own D3D12
-//! backend in `renderer/d3d12_state/compute.rs`.
+//! backend in `renderer/own/compute.rs`.
 
 use std::collections::{BTreeMap, HashMap};
 #[cfg(not(windows))]

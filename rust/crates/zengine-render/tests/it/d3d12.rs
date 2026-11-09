@@ -409,7 +409,7 @@ fn presents_to_a_window_and_resizes() {
             "frame {frame}: {:?}",
             &px[..4]
         );
-        device.present(&chain, device.command_list().unwrap(), false).unwrap();
+        device.present(&mut chain, device.command_list().unwrap(), false).unwrap();
     }
     assert_eq!(buffers.len(), 2, "the two back buffers take turns");
 
@@ -420,7 +420,7 @@ fn presents_to_a_window_and_resizes() {
     list.clear(back, [0.0, 1.0, 0.0, 1.0]);
     device.submit(list).unwrap();
     assert!(device.read_back(back).unwrap().chunks(4).all(|p| p == [0, 255, 0, 255]));
-    device.present(&chain, device.command_list().unwrap(), true).unwrap();
+    device.present(&mut chain, device.command_list().unwrap(), true).unwrap();
     device.wait_idle().unwrap();
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");

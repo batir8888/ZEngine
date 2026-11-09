@@ -1,17 +1,16 @@
-//! Materials with their own shaders on the engine's own D3D12 backend: programs by shader file version, pass and
+//! Materials with their own shaders on the engine's own backends: programs by shader file version, pass and
 //! keywords, and what a view's draws of a material share. Which variant a pass takes and its states are decided as on
 //! wgpu ([`crate::renderer::custom_material`]).
 
-use super::scene::{D3d12Draws, TextureSamplers};
+use super::scene::{OwnDraws, TextureSamplers};
 use super::*;
-use crate::program::compile_dxil_cached;
 use crate::renderer::custom_material::{self, VariantOptions};
 use crate::renderer::draw_list::Rec;
 use crate::{custom, dxil_reflect, rhi};
 
 /// A compiled variant of a shader asset's pass.
 pub(super) struct CustomProgram {
-    pub program: DxilProgram,
+    pub program: Program,
     /// Locations of POSITION, NORMAL, TEXCOORD0 in the vertex input (255: unused).
     inputs: [u8; 3],
     /// Locations of the instance rows in an instanced variant.
@@ -24,14 +23,14 @@ pub(super) struct CustomProgram {
 fn build(db: &AssetDatabase, s: &ShaderAsset, pass: usize, keywords: &[String]) -> Result<CustomProgram, String> {
     let (source, defines) = custom::vertex_input(db, s, pass, keywords)?;
     let p = &s.passes[pass];
-    let (vs, listing) = compile_dxil_cached(&source, &p.vertex_entry, Stage::Vertex, &defines)?;
+    let (vs, listing) = gpu::compile_stage(&source, &p.vertex_entry, Stage::Vertex, &defines)?;
     let semantics = dxil_reflect::input_semantics(&listing)?;
     let (inputs, instance, lightmap) = custom::reflected_inputs(s, keywords, &semantics)?;
     let (fs_source, fs_entry, fs_defines) =
         custom::fragment_input(db, s, pass, keywords)?.ok_or_else(|| custom::NO_GBUFFER_VARIANT.to_owned())?;
-    let (ps, listing) = compile_dxil_cached(&fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
+    let (ps, listing) = gpu::compile_stage(&fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
     let outputs = dxil_reflect::output_targets(&listing)?;
-    let program = DxilProgram { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs };
+    let program = Program { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs };
     Ok(CustomProgram { program, inputs, instance, lightmap })
 }
 
@@ -43,7 +42,7 @@ pub(super) struct PassDraw {
 }
 
 /// Register, view and sampler of each texture property.
-pub(super) type CustomTextures = Vec<(u32, View, d3d12::Sampler)>;
+pub(super) type CustomTextures = Vec<(u32, View, gpu::Sampler)>;
 
 /// What the draws of a material with its own shader share in a view.
 pub(super) struct CustomMaterial {
@@ -54,10 +53,10 @@ pub(super) struct CustomMaterial {
     /// A pass reads the lightmap.
     lightmap: bool,
     /// The textures of the GrabPasses, from t12 in the order of [`ShaderAsset::grab_names`].
-    pub grab_views: Vec<Arc<d3d12::Texture>>,
+    pub grab_views: Vec<Arc<gpu::Texture>>,
     pub grabs: Vec<Grab>,
     /// The buffer that the shader's virtual textures mark the pages they sample in.
-    pub feedback: Option<Arc<d3d12::Buffer>>,
+    pub feedback: Option<Arc<gpu::Buffer>>,
 }
 
 /// Copies the view so far into `texture` before the pass with index `before`.
@@ -66,7 +65,7 @@ pub(super) struct Grab {
     pub name: String,
     /// For every object (else the first of the view that names it).
     pub each: bool,
-    pub texture: Arc<d3d12::Texture>,
+    pub texture: Arc<gpu::Texture>,
 }
 
 /// One run of draws with a material's own shader: what it draws with, and the constants and textures of a renderer
@@ -102,7 +101,7 @@ pub(super) struct Customs {
     /// By material, shader, into shadow maps, instanced, lightmapped.
     view: FastMap<(usize, usize, bool, bool, bool), Vec<Variant>>,
     /// GrabPass textures by name, with the format and size they were made for.
-    grabs: FastMap<String, (Arc<d3d12::Texture>, GrabSize)>,
+    grabs: FastMap<String, (Arc<gpu::Texture>, GrabSize)>,
     black: Option<View>,
     gray: Option<View>,
     bump: Option<View>,
@@ -115,12 +114,12 @@ impl Customs {
     }
 
     /// What a texture register no property fills reads, as on wgpu.
-    pub fn black(&mut self, device: &d3d12::Device) -> Result<View, String> {
+    pub fn black(&mut self, device: &gpu::Device) -> Result<View, String> {
         made(&mut self.black, device, [0, 0, 0, 255])
     }
 }
 
-fn made(slot: &mut Option<View>, device: &d3d12::Device, rgba: [u8; 4]) -> Result<View, String> {
+fn made(slot: &mut Option<View>, device: &gpu::Device, rgba: [u8; 4]) -> Result<View, String> {
     if slot.is_none() {
         *slot = Some(solid_texture(device, rgba)?);
     }
@@ -129,15 +128,15 @@ fn made(slot: &mut Option<View>, device: &d3d12::Device, rgba: [u8; 4]) -> Resul
 
 /// What building a view's custom materials works with.
 pub(super) struct Context<'a> {
-    pub device: &'a d3d12::Device,
+    pub device: &'a gpu::Device,
     pub db: &'a mut AssetDatabase,
     pub shaders: &'a mut ShaderLibrary,
     pub errors: &'a mut HashMap<String, String>,
     pub textures: &'a mut Textures,
     pub customs: &'a mut Customs,
     pub samplers: &'a mut TextureSamplers,
-    pub linear: d3d12::Sampler,
-    pub list: &'a mut d3d12::CommandList,
+    pub linear: gpu::Sampler,
+    pub list: &'a mut gpu::CommandList,
     pub virtual_textures: &'a mut super::virtual_textures::VirtualTextures,
 }
 
@@ -150,7 +149,7 @@ impl Context<'_> {
         targets: &MainTargets,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
-        r: &Rec<D3d12Draws>,
+        r: &Rec<OwnDraws>,
         instanced: bool,
         lightmap: Option<[f32; 4]>,
     ) -> Result<Option<CustomRun>, String> {
@@ -166,7 +165,7 @@ impl Context<'_> {
         &mut self,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
-        r: &Rec<D3d12Draws>,
+        r: &Rec<OwnDraws>,
         instanced: bool,
     ) -> Result<Option<CustomRun>, String> {
         let Some(material) = self.frame_material(s, mat, &r.keywords, None, instanced, false)? else { return Ok(None) };
@@ -178,7 +177,7 @@ impl Context<'_> {
         &mut self,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
-        r: &Rec<D3d12Draws>,
+        r: &Rec<OwnDraws>,
         instanced: bool,
         material: Arc<CustomMaterial>,
         lightmap: Option<[f32; 4]>,
@@ -216,7 +215,7 @@ impl Context<'_> {
     }
 
     /// GrabPass texture `name`, made anew when the view's format or size is another.
-    fn grab_texture(&mut self, name: &str, what: GrabSize) -> Result<Arc<d3d12::Texture>, String> {
+    fn grab_texture(&mut self, name: &str, what: GrabSize) -> Result<Arc<gpu::Texture>, String> {
         if let Some((texture, made)) = self.customs.grabs.get(name)
             && *made == what
         {
