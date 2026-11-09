@@ -551,9 +551,11 @@
      (`own_d3d12_in_use`). `WGPU_BACKEND` оставляет выбор за wgpu, `ZENGINE_OWN_BACKEND=d3d12` ставит свой бэкенд
      перед списком. Тесты `d3d12::the_list_of_graphics_apis_picks_the_backend_of_a_window`,
      `the_own_backend_gives_way_without_shaders`, `the_keys_of_the_graphics_apis_keep_their_meaning`.
-     Ограничения: сохранённый список без `d3d12-own` (редактор, в котором уже нажимали Apply или сохраняли настройки, и
-     проекты с `graphicsApis`) остаётся на wgpu, пока пункт не включат; `--headless` редактора и плеера, а значит и
-     `scripts\bench.cmd`, список не читают и работают на wgpu без `ZENGINE_OWN_BACKEND=d3d12`.
+     `--headless` редактора и плеера (а значит и `scripts\bench.cmd`) читает тот же список через
+     `Renderer::headless_for`; `Renderer::headless` инструментов и тестов остаётся на wgpu. Замеры до 2026-11-09 — на
+     wgpu, сравнивать с ними можно только прогоны с `WGPU_BACKEND=dx12`.
+     Ограничение: сохранённый список без `d3d12-own` (редактор, где настройки уже сохранялись, и проекты с
+     `graphicsApis`) остаётся на wgpu, пока пункт не включат.
    - Дальше: Vulkan (`ash`) по отдельному согласованному плану.
    - Ограничения: `Renderer` на D3D12 не создаёт ни одного объекта wgpu (`Gpu` нет).
 

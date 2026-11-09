@@ -261,7 +261,7 @@ pub struct GpuBaker {
 
 impl GpuBaker {
     /// Uploads `scene`; an error when there is no GPU that can do it (a software one would be slower than the CPU). On
-    /// the engine's own D3D12 backend when the window's renderer is on it or
+    /// the engine's own D3D12 backend when the renderer of the window or the headless run is on it or
     /// [`OWN_BACKEND_VAR`](crate::renderer::OWN_BACKEND_VAR) is `d3d12` (`ZENGINE_D3D12_DEBUG=1` adds the debug layer),
     /// else on wgpu.
     pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {

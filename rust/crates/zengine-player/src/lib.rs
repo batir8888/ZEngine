@@ -351,14 +351,19 @@ impl FpsMeter {
 fn create_window(args: &Args) -> Result<(Window, Renderer), String> {
     let (w, h) = (args.width.max(1) as u32, args.height.max(1) as u32);
     let window = Window::create("ZEngine Player", w, h, true).map_err(|e| format!("Failed to create window: {e}"))?;
+    let renderer = Renderer::for_window(&graphics_order(args), &window)?;
+    Ok((window, renderer))
+}
+
+/// The project's graphics APIs this platform has, in order (the platform's order when the project sets none).
+fn graphics_order(args: &Args) -> Vec<GraphicsApi> {
     let keys = zengine_engine::ProjectSettings::read(&args.project).graphics_apis;
     let mut order: Vec<GraphicsApi> = keys.iter().filter_map(|k| GraphicsApi::from_key(k.trim())).collect();
     order.retain(|g| GraphicsApi::supported().contains(g));
     if order.is_empty() {
         order = GraphicsApi::supported();
     }
-    let renderer = Renderer::for_window(&order, &window)?;
-    Ok((window, renderer))
+    order
 }
 
 /// The game: a window (or an offscreen target with `--headless`), the renderer and the engine, then the frame loop
@@ -427,7 +432,7 @@ impl Game {
         }
         zengine_render::gpu::request_ray_tracing(zengine_engine::ProjectSettings::read(&args.project).ray_tracing);
         let (window, mut renderer) = if args.headless {
-            match Renderer::headless() {
+            match Renderer::headless_for(&graphics_order(&args)) {
                 Ok(r) => (None, r),
                 Err(e) => {
                     log_error!("Renderer initialization failed: {e}");

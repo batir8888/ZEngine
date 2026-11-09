@@ -2458,6 +2458,37 @@ fn the_list_of_graphics_apis_picks_the_backend_of_a_window() {
     assert!(GpuBaker::new(&scene).is_ok_and(|b| !b.is_own_d3d12()));
 }
 
+/// Runs without a window take the list too, and `Renderer::headless` of tools and tests stays on wgpu.
+#[test]
+fn the_list_of_graphics_apis_picks_the_backend_without_a_window() {
+    if !alone("d3d12::the_list_of_graphics_apis_picks_the_backend_without_a_window") {
+        return;
+    }
+    let (own, wgpu) = (GraphicsApi::OwnD3D12, GraphicsApi::D3D12);
+    let r = Renderer::headless_for(&[own, wgpu]).expect("the own backend");
+    assert!(r.is_own_d3d12(), "{}", r.description());
+    assert_eq!(gpu::devices_made(), 0, "the own backend made a wgpu device");
+    drop(r);
+    let r = Renderer::headless_for(&[wgpu, own]).expect("wgpu");
+    assert!(!r.is_own_d3d12() && r.gpu().is_some(), "{}", r.description());
+    drop(r);
+    assert!(!Renderer::headless().expect("wgpu").is_own_d3d12());
+}
+
+/// `WGPU_BACKEND` measures or debugs wgpu whatever the list says.
+#[test]
+fn wgpu_backend_leaves_the_list_to_wgpu() {
+    let test = "d3d12::wgpu_backend_leaves_the_list_to_wgpu";
+    if std::env::var_os(ALONE).is_none() {
+        alone_with(test, &[("WGPU_BACKEND", "dx12".as_ref())]);
+        return;
+    }
+    let r = Renderer::headless_for(&[GraphicsApi::OwnD3D12, GraphicsApi::D3D12]).expect("wgpu");
+    assert!(!r.is_own_d3d12(), "{}", r.description());
+    let r = Renderer::headless_for(&[GraphicsApi::OwnD3D12]).expect("wgpu");
+    assert!(!r.is_own_d3d12(), "{}", r.description());
+}
+
 /// Without a compiler or a build's DXIL the own backend has no shaders: the next API takes the window at once, and a
 /// list of only the own backend says why it cannot.
 #[test]
@@ -2471,6 +2502,9 @@ fn the_own_backend_gives_way_without_shaders() {
     let e = Renderer::for_window(&[GraphicsApi::OwnD3D12], &window).err().expect("no shaders");
     assert!(e.contains("no DXC") && e.contains("(ZEngine)"), "{e}");
     let r = Renderer::for_window(&[GraphicsApi::OwnD3D12, GraphicsApi::D3D12], &window).expect("wgpu");
+    assert!(!r.is_own_d3d12(), "{}", r.description());
+    drop(r);
+    let r = Renderer::headless_for(&[GraphicsApi::OwnD3D12, GraphicsApi::D3D12]).expect("wgpu");
     assert!(!r.is_own_d3d12(), "{}", r.description());
 }
 
