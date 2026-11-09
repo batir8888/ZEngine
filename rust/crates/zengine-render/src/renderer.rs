@@ -46,22 +46,27 @@ mod backend;
 mod custom_material;
 /// The renderer on the engine's own backends: one source ([`own`](own_d3d12::state)), built once per backend with
 /// the backend's module as `gpu`.
+///
+/// The directory comes from `path` on the inline module: `../own/mod.rs` would go through a `renderer/own_vulkan`
+/// directory that does not exist, which only Windows forgives.
 #[cfg(windows)]
+#[path = "renderer/own"]
 mod own_d3d12 {
     use super::*;
     use crate::d3d12 as gpu;
     // One source built once per backend, on purpose.
     #[allow(clippy::duplicate_mod)]
-    #[path = "../own/mod.rs"]
+    #[path = "mod.rs"]
     pub(crate) mod state;
 }
 #[cfg(not(target_os = "emscripten"))]
+#[path = "renderer/own"]
 mod own_vulkan {
     use super::*;
     use crate::vulkan as gpu;
     // One source built once per backend, on purpose.
     #[allow(clippy::duplicate_mod)]
-    #[path = "../own/mod.rs"]
+    #[path = "mod.rs"]
     pub(crate) mod state;
 }
 mod debug_lines;
