@@ -46,6 +46,9 @@ use crate::rhi::{
 const UPLOAD_CHUNK: u64 = 1 << 20;
 /// Upload memory kept for reuse after the GPU is done with it; past this it is freed.
 const RECYCLED_UPLOAD: u64 = 64 << 20;
+/// Lists the GPU may be behind by: past this a submit waits for the oldest (each holds its allocator and upload
+/// memory).
+const MAX_IN_FLIGHT: usize = 32;
 /// Command lists kept for reuse.
 const RECYCLED_LISTS: usize = 16;
 /// Where constant buffers may start, and the size they are rounded up to.
@@ -1665,7 +1668,15 @@ impl Device {
             _textures: list.textures,
             ring_end: list.ring_end,
         };
-        i.in_flight.lock().unwrap().push((value, submitted));
+        let ahead = {
+            let mut in_flight = i.in_flight.lock().unwrap();
+            in_flight.push((value, submitted));
+            in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
+        };
+        // Without a window nothing else paces the CPU: it waits here for the GPU to come within reach.
+        if let Some(oldest) = ahead {
+            i.wait(oldest)?;
+        }
         Ok(value)
     }
 
