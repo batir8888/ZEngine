@@ -1,14 +1,14 @@
-//! GPU timers on the own D3D12 backend (backlog G-1): the `"GPU.<pass>"` tracks of [`crate::capture::GpuTimers`], from
+//! GPU timers on the engine's own backends (backlog G-1): the `"GPU.<pass>"` tracks of [`crate::capture::GpuTimers`], from
 //! timestamps a list writes anywhere between its commands. Results are read once the list's fence has passed.
 
+use super::gpu;
 use crate::capture::{QUERIES, SLOTS, add_timing, publish_timings};
-use crate::d3d12;
 use crate::rhi::BufferUsage;
 
 /// The queries of one list and where their results go.
 struct Slot {
-    heap: d3d12::TimestampHeap,
-    readback: d3d12::Buffer,
+    heap: gpu::TimestampHeap,
+    readback: gpu::Buffer,
     /// (track, begin query) of the spans timed in this slot.
     spans: Vec<(&'static str, u32)>,
     /// The fence of the list that wrote the slot, until its results are read.
@@ -29,7 +29,7 @@ pub(super) struct Timers {
 pub(super) type Span = Option<u32>;
 
 impl Timers {
-    pub(super) fn new(device: &d3d12::Device) -> Timers {
+    pub(super) fn new(device: &gpu::Device) -> Timers {
         let frequency = device.timestamp_frequency().unwrap_or(0);
         let slot = || -> Result<Slot, String> {
             Ok(Slot {
@@ -53,7 +53,7 @@ impl Timers {
     }
 
     /// Starts a span of `list` on `track`; None when it goes untimed.
-    pub(super) fn begin(&mut self, list: &mut d3d12::CommandList, track: &'static str) -> Span {
+    pub(super) fn begin(&mut self, list: &mut gpu::CommandList, track: &'static str) -> Span {
         if self.current.is_none() {
             self.current = self.slots.iter().position(|s| s.fence.is_none() && s.spans.is_empty());
         }
@@ -67,14 +67,14 @@ impl Timers {
         Some(begin + 1)
     }
 
-    pub(super) fn end(&mut self, list: &mut d3d12::CommandList, span: Span) {
+    pub(super) fn end(&mut self, list: &mut gpu::CommandList, span: Span) {
         if let (Some(end), Some(i)) = (span, self.current) {
             list.write_timestamp(&self.slots[i].heap, end);
         }
     }
 
     /// Resolves the spans of `list` (call before submitting it).
-    pub(super) fn resolve(&mut self, list: &mut d3d12::CommandList) {
+    pub(super) fn resolve(&mut self, list: &mut gpu::CommandList) {
         if let Some(i) = self.current {
             let slot = &self.slots[i];
             list.resolve_timestamps(&slot.heap, slot.spans.len() as u32 * 2, &slot.readback);
@@ -96,7 +96,7 @@ impl Timers {
     }
 
     /// Adds the results that arrived to the profiler (`wait`: block until every slot in flight is done).
-    pub(super) fn harvest(&mut self, device: &d3d12::Device, wait: bool) {
+    pub(super) fn harvest(&mut self, device: &gpu::Device, wait: bool) {
         let mut out = Vec::new();
         for slot in &mut self.slots {
             let Some(fence) = slot.fence else { continue };

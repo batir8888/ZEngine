@@ -5,9 +5,11 @@
 //! Parts the backends share move up here as plain data when the second backend needs them, as the UI pass shares
 //! [`super::merge_ui_batches`] and the pipeline cache [`crate::program::RenderStates`].
 
-#[cfg(windows)]
-use super::d3d12_state::D3d12State;
 use super::occlusion::OcclusionCounts;
+#[cfg(windows)]
+use super::own_d3d12::state::State as D3d12State;
+#[cfg(windows)]
+use super::own_vulkan::state::State as VulkanState;
 use super::*;
 use zengine_gi::realtime::ProbeStats;
 
@@ -20,6 +22,24 @@ enum Backend {
     Wgpu(Box<WgpuState>),
     #[cfg(windows)]
     D3d12(Box<D3d12State>),
+    /// The same renderer on the engine's own Vulkan backend (backlog G-1, stage 2): asked for by
+    /// [`OWN_BACKEND_VAR`] while it is brought up.
+    #[cfg(windows)]
+    Vulkan(Box<VulkanState>),
+}
+
+/// `ZENGINE_OWN_BACKEND=vulkan` runs the renderer on the engine's own Vulkan backend instead of the platform's API
+/// (`ZENGINE_VULKAN_DEBUG=1` adds the validation layer).
+pub const OWN_BACKEND_VAR: &str = "ZENGINE_OWN_BACKEND";
+
+#[cfg(windows)]
+fn own_vulkan_asked() -> bool {
+    std::env::var(OWN_BACKEND_VAR).is_ok_and(|v| v.eq_ignore_ascii_case("vulkan"))
+}
+
+#[cfg(windows)]
+fn vulkan_debug() -> bool {
+    std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1")
 }
 
 /// Whether `ZENGINE_D3D12_DEBUG=1` asks for the D3D12 debug layer.
@@ -46,6 +66,9 @@ impl Renderer {
     pub fn headless() -> Result<Renderer, String> {
         #[cfg(windows)]
         {
+            if own_vulkan_asked() {
+                return Self::own_vulkan(VulkanState::headless(vulkan_debug()));
+            }
             Self::own_d3d12_chosen(|| D3d12State::headless(d3d12_debug()))
         }
         #[cfg(not(windows))]
@@ -80,6 +103,32 @@ impl Renderer {
         Ok(Renderer { backend: Backend::D3d12(Box::new(D3d12State::headless(debug)?)) })
     }
 
+    /// A renderer without a window on the engine's own Vulkan backend; `debug`: with the validation layer.
+    #[cfg(windows)]
+    pub fn headless_vulkan(debug: bool) -> Result<Renderer, String> {
+        Self::own_vulkan(VulkanState::headless(debug))
+    }
+
+    /// The renderer of an opened Vulkan state. Its shaders come from DXC only: builds do not carry them yet.
+    #[cfg(windows)]
+    fn own_vulkan(state: Result<VulkanState, String>) -> Result<Renderer, String> {
+        if !crate::dxc::found() {
+            return Err("Vulkan has no shaders: DXC was not found (scripts/fetch-dxc.ps1 fetches it)".to_owned());
+        }
+        let state = state?;
+        log_info!("GPU: {}", state.description());
+        Ok(Renderer { backend: Backend::Vulkan(Box::new(state)) })
+    }
+
+    /// Whether this renderer runs on the engine's own Vulkan backend.
+    pub fn is_own_vulkan(&self) -> bool {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::Vulkan(_) => true,
+            _ => false,
+        }
+    }
+
     /// Whether this renderer runs on the engine's own D3D12 backend.
     pub fn is_own_d3d12(&self) -> bool {
         match &self.backend {
@@ -87,6 +136,8 @@ impl Renderer {
             Backend::Wgpu(_) => false,
             #[cfg(windows)]
             Backend::D3d12(_) => true,
+            #[cfg(windows)]
+            Backend::Vulkan(_) => false,
         }
     }
 
@@ -97,6 +148,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.gpu().description(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.description(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.description(),
         }
     }
 
@@ -107,6 +160,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.gpu().ray_tracing(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.ray_tracing(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.ray_tracing(),
         }
     }
 
@@ -117,6 +172,8 @@ impl Renderer {
             Backend::Wgpu(_) => Vec::new(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.debug_messages(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.debug_messages(),
         }
     }
 
@@ -128,6 +185,8 @@ impl Renderer {
             Backend::Wgpu(w) => Some(w.gpu()),
             #[cfg(windows)]
             Backend::D3d12(_) => None,
+            #[cfg(windows)]
+            Backend::Vulkan(_) => None,
         }
     }
 
@@ -137,6 +196,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.has_gpu_mesh(mesh),
             #[cfg(windows)]
             Backend::D3d12(d) => d.has_gpu_mesh(mesh),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.has_gpu_mesh(mesh),
         }
     }
 
@@ -146,6 +207,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.has_gpu_texture(texture),
             #[cfg(windows)]
             Backend::D3d12(d) => d.has_gpu_texture(texture),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.has_gpu_texture(texture),
         }
     }
 
@@ -155,6 +218,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.stats(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.stats(),
         }
     }
 
@@ -164,6 +229,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.restore_stats(s),
             #[cfg(windows)]
             Backend::D3d12(d) => d.restore_stats(s),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.restore_stats(s),
         }
     }
 
@@ -173,6 +240,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.create_render_target(width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.create_render_target(width, height),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.create_render_target(width, height),
         }
     }
 
@@ -182,6 +251,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.readback_rgba(rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.readback_rgba(rt),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.readback_rgba(rt),
         }
     }
 
@@ -191,6 +262,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.resize_render_target(rt, width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.resize_render_target(rt, width, height),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.resize_render_target(rt, width, height),
         }
     }
 
@@ -200,6 +273,9 @@ impl Renderer {
         #[cfg(windows)]
         {
             let _ = order;
+            if own_vulkan_asked() {
+                return Self::own_vulkan(VulkanState::for_window(window, vulkan_debug()));
+            }
             Self::own_d3d12_chosen(|| D3d12State::for_window(window, d3d12_debug()))
         }
         #[cfg(not(windows))]
@@ -256,6 +332,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.set_surface(surface, width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_surface(surface, width, height),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.set_surface(surface, width, height),
         }
     }
 
@@ -265,6 +343,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.backbuffer(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.backbuffer(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.backbuffer(),
         }
     }
 
@@ -274,6 +354,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.resize_backbuffer(width, height),
             #[cfg(windows)]
             Backend::D3d12(d) => d.resize_backbuffer(width, height),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.resize_backbuffer(width, height),
         }
     }
 
@@ -283,6 +365,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.begin_backbuffer(rgba),
             #[cfg(windows)]
             Backend::D3d12(d) => d.begin_backbuffer(rgba),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.begin_backbuffer(rgba),
         }
     }
 
@@ -292,6 +376,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.present(vsync),
             #[cfg(windows)]
             Backend::D3d12(d) => d.present(vsync),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.present(vsync),
         }
     }
 
@@ -301,6 +387,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.show_backbuffer(target, format, cw, ch),
             #[cfg(windows)]
             Backend::D3d12(d) => d.show_backbuffer(target, format, cw, ch),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.show_backbuffer(target, format, cw, ch),
         }
     }
 
@@ -316,6 +404,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.render_to_texture(db, scene, vp, tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_to_texture(db, scene, vp, tex),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.render_to_texture(db, scene, vp, tex),
         }
     }
 
@@ -325,6 +415,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.render_texture_target(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_texture_target(tex),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.render_texture_target(tex),
         }
     }
 
@@ -334,6 +426,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.texture_view(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.texture_view(tex),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.texture_view(tex),
         }
     }
 
@@ -343,6 +437,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.set_frame_capture(on, limit),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_frame_capture(on, limit),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.set_frame_capture(on, limit),
         }
     }
 
@@ -352,6 +448,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.frame_events(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.frame_events(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.frame_events(),
         }
     }
 
@@ -361,6 +459,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.gpu_timing_available(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_timing_available(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.gpu_timing_available(),
         }
     }
 
@@ -370,6 +470,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.gpu_pass_parts_timed(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_pass_parts_timed(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.gpu_pass_parts_timed(),
         }
     }
 
@@ -379,6 +481,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.collect_gpu_timings(wait),
             #[cfg(windows)]
             Backend::D3d12(d) => d.collect_gpu_timings(wait),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.collect_gpu_timings(wait),
         }
     }
 
@@ -388,6 +492,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.draw_line(a, b, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_line(a, b, c, depth_test),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.draw_line(a, b, c, depth_test),
         }
     }
 
@@ -397,6 +503,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.draw_box(b, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_box(b, c, depth_test),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.draw_box(b, c, depth_test),
         }
     }
 
@@ -406,6 +514,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.draw_oriented_box(world, center, ext, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_oriented_box(world, center, ext, c, depth_test),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.draw_oriented_box(world, center, ext, c, depth_test),
         }
     }
 
@@ -416,6 +526,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.draw_circle(center, u, v, r, c, depth_test, segments),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_circle(center, u, v, r, c, depth_test, segments),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.draw_circle(center, u, v, r, c, depth_test, segments),
         }
     }
 
@@ -425,6 +537,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.draw_arrow_head(tip, dir, length, radius, c, depth_test),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_arrow_head(tip, dir, length, radius, c, depth_test),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.draw_arrow_head(tip, dir, length, radius, c, depth_test),
         }
     }
 
@@ -434,6 +548,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.stash_lines(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.stash_lines(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.stash_lines(),
         }
     }
 
@@ -443,6 +559,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.restore_lines(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.restore_lines(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.restore_lines(),
         }
     }
 
@@ -458,6 +576,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.render_scene(db, scene, vp, rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.render_scene(db, scene, vp, rt),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.render_scene(db, scene, vp, rt),
         }
     }
 
@@ -467,6 +587,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.shaders(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.shaders(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.shaders(),
         }
     }
 
@@ -476,6 +598,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.shader_error(project_path),
             #[cfg(windows)]
             Backend::D3d12(d) => d.shader_error(project_path),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.shader_error(project_path),
         }
     }
 
@@ -485,6 +609,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.take_low_res(width, height, scale),
             #[cfg(windows)]
             Backend::D3d12(d) => d.take_low_res(width, height, scale),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.take_low_res(width, height, scale),
         }
     }
 
@@ -494,6 +620,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.put_low_res(rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.put_low_res(rt),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.put_low_res(rt),
         }
     }
 
@@ -503,6 +631,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.upscale(src, dst, fsr, sharpness),
             #[cfg(windows)]
             Backend::D3d12(d) => d.upscale(src, dst, fsr, sharpness),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.upscale(src, dst, fsr, sharpness),
         }
     }
 
@@ -512,6 +642,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.draw_ui(data, rt),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_ui(data, rt),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.draw_ui(data, rt),
         }
     }
 
@@ -521,6 +653,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.draw_ui_gamma(data),
             #[cfg(windows)]
             Backend::D3d12(d) => d.draw_ui_gamma(data),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.draw_ui_gamma(data),
         }
     }
 
@@ -530,6 +664,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.gpu_memory_mb(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.gpu_memory_mb(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.gpu_memory_mb(),
         }
     }
 
@@ -539,6 +675,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.reload_shaders(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.reload_shaders(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.reload_shaders(),
         }
     }
 
@@ -553,6 +691,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_find_kernel(db, shader_ref, name),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_find_kernel(db, shader_ref, name),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_find_kernel(db, shader_ref, name),
         }
     }
 
@@ -567,6 +707,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_thread_group_size(db, shader_ref, kernel),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_thread_group_size(db, shader_ref, kernel),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_thread_group_size(db, shader_ref, kernel),
         }
     }
 
@@ -576,6 +718,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_set_value(db, shader_ref, name, data),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_value(db, shader_ref, name, data),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_set_value(db, shader_ref, name, data),
         }
     }
 
@@ -592,6 +736,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_set_buffer(db, shader_ref, kernel, name, buffer),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_buffer(db, shader_ref, kernel, name, buffer),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_set_buffer(db, shader_ref, kernel, name, buffer),
         }
     }
 
@@ -609,6 +755,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_dispatch(db, shader_ref, kernel, x, y, z),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_dispatch(db, shader_ref, kernel, x, y, z),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_dispatch(db, shader_ref, kernel, x, y, z),
         }
     }
 
@@ -618,6 +766,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_create_buffer(count, stride),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_create_buffer(count, stride),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_create_buffer(count, stride),
         }
     }
 
@@ -627,6 +777,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_set_data(buffer, data, offset),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_set_data(buffer, data, offset),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_set_data(buffer, data, offset),
         }
     }
 
@@ -636,6 +788,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_get_data(buffer, out, offset),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_get_data(buffer, out, offset),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_get_data(buffer, out, offset),
         }
     }
 
@@ -645,6 +799,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.compute_release_buffer(buffer),
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_release_buffer(buffer),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.compute_release_buffer(buffer),
         }
     }
 
@@ -654,6 +810,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.rtas_create(automatic, layer_mask),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_create(automatic, layer_mask),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.rtas_create(automatic, layer_mask),
         }
     }
 
@@ -663,6 +821,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.rtas_release(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_release(rtas),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.rtas_release(rtas),
         }
     }
 
@@ -680,6 +840,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.rtas_add_renderer(db, scene, rtas, go, mask, id),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_add_renderer(db, scene, rtas, go, mask, id),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.rtas_add_renderer(db, scene, rtas, go, mask, id),
         }
     }
 
@@ -689,6 +851,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.rtas_remove(rtas, handle, go),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_remove(rtas, handle, go),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.rtas_remove(rtas, handle, go),
         }
     }
 
@@ -706,6 +870,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.rtas_update(db, scene, rtas, go, mask, id),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_update(db, scene, rtas, go, mask, id),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.rtas_update(db, scene, rtas, go, mask, id),
         }
     }
 
@@ -715,6 +881,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.rtas_clear(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_clear(rtas),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.rtas_clear(rtas),
         }
     }
 
@@ -724,6 +892,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.rtas_instance_count(rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_instance_count(rtas),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.rtas_instance_count(rtas),
         }
     }
 
@@ -733,6 +903,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.rtas_build(db, scene, rtas),
             #[cfg(windows)]
             Backend::D3d12(d) => d.rtas_build(db, scene, rtas),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.rtas_build(db, scene, rtas),
         }
     }
 
@@ -742,6 +914,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.lighting_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_stats(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.lighting_stats(),
         }
     }
 
@@ -751,6 +925,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.lighting_settled(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_settled(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.lighting_settled(),
         }
     }
 
@@ -760,6 +936,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.lighting_refined(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.lighting_refined(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.lighting_refined(),
         }
     }
 
@@ -769,6 +947,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.update_effects(db, scene, time),
             #[cfg(windows)]
             Backend::D3d12(d) => d.update_effects(db, scene, time),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.update_effects(db, scene, time),
         }
     }
 
@@ -778,6 +958,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.effect_particles(component),
             #[cfg(windows)]
             Backend::D3d12(d) => d.effect_particles(component),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.effect_particles(component),
         }
     }
 
@@ -787,6 +969,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.effect_alive_count(component),
             #[cfg(windows)]
             Backend::D3d12(d) => d.effect_alive_count(component),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.effect_alive_count(component),
         }
     }
 
@@ -796,6 +980,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.set_occlusion_min_triangles(triangles),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_occlusion_min_triangles(triangles),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.set_occlusion_min_triangles(triangles),
         }
     }
 
@@ -805,6 +991,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.occlusion_counts(rt, camera),
             #[cfg(windows)]
             Backend::D3d12(d) => d.occlusion_counts(rt, camera),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.occlusion_counts(rt, camera),
         }
     }
 
@@ -814,6 +1002,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.bake_reflection_probes(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.bake_reflection_probes(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.bake_reflection_probes(),
         }
     }
 
@@ -823,6 +1013,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.set_texture_streaming(settings),
             #[cfg(windows)]
             Backend::D3d12(d) => d.set_texture_streaming(settings),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.set_texture_streaming(settings),
         }
     }
 
@@ -832,6 +1024,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.streaming_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.streaming_stats(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.streaming_stats(),
         }
     }
 
@@ -841,6 +1035,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.loaded_mip_level(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.loaded_mip_level(tex),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.loaded_mip_level(tex),
         }
     }
 
@@ -850,6 +1046,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.supports_virtual_textures(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.supports_virtual_textures(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.supports_virtual_textures(),
         }
     }
 
@@ -859,6 +1057,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.virtual_texture_stats(),
             #[cfg(windows)]
             Backend::D3d12(d) => d.virtual_texture_stats(),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.virtual_texture_stats(),
         }
     }
 
@@ -868,6 +1068,8 @@ impl Renderer {
             Backend::Wgpu(w) => w.virtual_texture_residency(tex),
             #[cfg(windows)]
             Backend::D3d12(d) => d.virtual_texture_residency(tex),
+            #[cfg(windows)]
+            Backend::Vulkan(d) => d.virtual_texture_residency(tex),
         }
     }
 }

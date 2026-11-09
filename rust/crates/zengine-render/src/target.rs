@@ -77,9 +77,9 @@ pub struct RenderTarget {
     /// Occlusion culling of the cameras drawing into this target.
     #[cfg(not(windows))]
     pub(crate) occlusion: Vec<crate::renderer::occlusion::ViewCulling>,
-    /// The same on the engine's own D3D12 backend.
+    /// The same on the engine's own backends: the views' state of the backend that draws into the target.
     #[cfg(windows)]
-    pub(crate) occlusion_d3d12: Vec<crate::renderer::D3d12ViewCulling>,
+    pub(crate) occlusion_own: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl RenderTarget {
@@ -145,45 +145,36 @@ impl RenderTarget {
             #[cfg(not(windows))]
             occlusion: Vec::new(),
             #[cfg(windows)]
-            occlusion_d3d12: Vec::new(),
+            occlusion_own: None,
         }
     }
 
-    /// A target of the engine's own D3D12 backend: the same formats and views as on wgpu (the colour texture viewed
-    /// as sRGB to draw into and as UNORM to read; the depth one sampled and drawn into).
+    /// A target of one of the engine's own backends, from its textures and views.
     #[cfg(windows)]
-    pub fn new_d3d12(device: &crate::d3d12::Device, width: u32, height: u32) -> Result<RenderTarget, String> {
-        use crate::rhi::{Format, TextureDesc, Usage, ViewDesc, ViewDimension};
-        use std::sync::Arc;
-        let (w, h) = (width.max(1), height.max(1));
-        let mut desc = TextureDesc::d2(w, h, Format::Rgba8Unorm, Usage::RENDER_TARGET | Usage::SAMPLED);
-        desc.other_format = true;
-        let color = Arc::new(device.create_texture(&desc)?);
-        let view = |format| ViewDesc { dimension: ViewDimension::D2, format: Some(format), mips: 0..1, layers: 0..1 };
-        let srgb_view = View::d3d12(Arc::new(device.create_view(&color, &view(Format::Rgba8UnormSrgb))?));
-        let unorm_view = View::d3d12(Arc::new(device.create_view(&color, &view(Format::Rgba8Unorm))?));
-        let depth = TextureDesc::d2(w, h, Format::Depth24Stencil8, Usage::DEPTH | Usage::SAMPLED);
-        let depth = Arc::new(device.create_texture(&depth)?);
-        let depth_view = View::d3d12(Arc::new(device.create_view(&depth, &view(Format::Depth24Stencil8))?));
-        Ok(RenderTarget {
-            width: w,
-            height: h,
-            color: BackendTexture::D3d12(color),
+    pub(crate) fn from_own(
+        (width, height): (u32, u32),
+        color: BackendTexture,
+        srgb_view: View,
+        unorm_view: View,
+        depth: BackendTexture,
+        depth_view: View,
+    ) -> RenderTarget {
+        RenderTarget {
+            width,
+            height,
+            color,
             srgb_view,
             unorm_view,
             unorm_format: COLOR_FORMAT,
-            depth: BackendTexture::D3d12(depth),
+            depth,
             depth_target: depth_view.clone(),
             depth_view,
             prev_view_proj: Mat4::IDENTITY,
             has_prev: false,
             gi_history: None,
             exposure: None,
-            #[cfg(not(windows))]
-            occlusion: Vec::new(),
-            #[cfg(windows)]
-            occlusion_d3d12: Vec::new(),
-        })
+            occlusion_own: None,
+        }
     }
 
     #[cfg(not(windows))]

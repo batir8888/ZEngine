@@ -1,4 +1,4 @@
-//! Reflection probes on the engine's own D3D12 backend (backlog G-1): the cube array of the probes' cubemaps, each
+//! Reflection probes on the engine's own backends (backlog G-1): the cube array of the probes' cubemaps, each
 //! face drawn by the scene pass into a target of its own and copied into the array. The mips are filtered in a
 //! texture of their own and copied in, since a 2D view of an array reads its first layer only. Which probes a view
 //! takes, their slots and when they are drawn again are shared with wgpu ([`ProbeSlots`]).
@@ -13,10 +13,10 @@ use zengine_scene::components::ReflectionProbe;
 /// The cube array of the probes' cubemaps (RGBA8 viewed as sRGB, `size` x `size` faces with a full mip chain) and
 /// the texture a face's mips are filtered in.
 pub(super) struct ProbeArray {
-    texture: d3d12::Texture,
+    texture: gpu::Texture,
     /// All the cubemaps, as the scene pass samples them (t20).
-    pub(super) view: d3d12::View,
-    chain: d3d12::Texture,
+    pub(super) view: gpu::View,
+    chain: gpu::Texture,
     size: u32,
     mips: u32,
 }
@@ -29,13 +29,13 @@ pub(super) struct Probes {
     /// The target the faces are drawn into.
     target: Option<RenderTarget>,
     /// The mip filter and its sampler (linear, clamped), made on first use.
-    filter: Option<(DxilProgram, d3d12::Sampler)>,
+    filter: Option<(Program, gpu::Sampler)>,
     /// Set while a probe's faces are drawn: they see no probes.
     in_probe: bool,
 }
 
 /// A view of mip `mip` of layer `layer` of `t`, as sRGB.
-fn level(device: &d3d12::Device, t: &d3d12::Texture, layer: u32, mip: u32) -> Result<d3d12::View, String> {
+fn level(device: &gpu::Device, t: &gpu::Texture, layer: u32, mip: u32) -> Result<gpu::View, String> {
     let dimension = if t.desc().layers > 1 { ViewDimension::D2Array } else { ViewDimension::D2 };
     let desc =
         ViewDesc { dimension, format: Some(Format::Rgba8UnormSrgb), mips: mip..mip + 1, layers: layer..layer + 1 };
@@ -43,7 +43,7 @@ fn level(device: &d3d12::Device, t: &d3d12::Texture, layer: u32, mip: u32) -> Re
 }
 
 impl Probes {
-    fn make_array(device: &d3d12::Device, size: u32) -> Result<ProbeArray, String> {
+    fn make_array(device: &gpu::Device, size: u32) -> Result<ProbeArray, String> {
         let mips = size.ilog2() + 1;
         let mut desc = TextureDesc::d2(size, size, Format::Rgba8Unorm, Usage::SAMPLED);
         (desc.layers, desc.mips, desc.other_format) = (6 * SLOTS as u32, mips, true);
@@ -62,7 +62,7 @@ impl Probes {
     }
 }
 
-impl D3d12State {
+impl State {
     /// Draws the cubemaps of the probes view `vp` needs, as on wgpu (see [`ProbeSlots::assign`]), and puts them into
     /// `f`. Views drawn for probes see only the sky.
     pub(super) fn update_probes(
@@ -110,7 +110,7 @@ impl D3d12State {
         let size = self.reflection.array.as_ref().expect("made").size;
         let mut rt = match self.reflection.target.take().filter(|t| t.width == size) {
             Some(t) => t,
-            None => RenderTarget::new_d3d12(&self.device, size, size)?,
+            None => render_target(&self.device, size, size)?,
         };
         if self.reflection.filter.is_none() {
             let sampler = self.device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?;
@@ -136,10 +136,10 @@ impl D3d12State {
 
     /// The face drawn into `rt` and its mips into layer `layer` of the array.
     fn copy_face(&mut self, rt: &RenderTarget, layer: u32) -> Result<(), String> {
-        let D3d12State { device, pipelines, reflection: probes, .. } = self;
+        let State { device, pipelines, reflection: probes, .. } = self;
         let a = probes.array.as_ref().expect("made");
         let (program, sampler) = probes.filter.as_ref().expect("made");
-        let face = rt.unorm_view.as_d3d12().ok_or("a target of another renderer")?;
+        let face = rt.unorm_view.as_own().ok_or("a target of another renderer")?;
         let mut list = device.command_list()?;
         list.copy_texture(face, &level(device, &a.texture, layer, 0)?);
         list.copy_texture(face, &level(device, &a.chain, 0, 0)?);

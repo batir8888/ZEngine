@@ -1,4 +1,4 @@
-//! The scene pass on the engine's own D3D12 backend (backlog G-1, meshes, shadows and the sky): the mesh renderers lit
+//! The scene pass on the engine's own backends (backlog G-1, meshes, shadows and the sky): the mesh renderers lit
 //! by the scene's lights (the directional ones and, through the light grid, point and spot lights) with the directional
 //! light's cascades and the local lights' shadow slices, over the sky (a gradient, the scene's panorama or the
 //! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
@@ -14,11 +14,10 @@
 
 use super::custom;
 use super::instance_cull::{self, InstanceCull};
-use super::light_probes::{D3d12Probes, ProbeViews};
+use super::light_probes::{OwnProbes, ProbeViews};
 use super::occlusion::ViewCulling;
 use super::*;
 use crate::cb::{InstanceData, ObjectCb};
-use crate::d3d12::Bind;
 use crate::renderer::custom_material;
 use crate::renderer::draw_list::{self, DrawGpu, Rec};
 use crate::renderer::dynamic_gi::DynamicGi;
@@ -32,27 +31,28 @@ use crate::renderer::occlusion::RECORD;
 use crate::renderer::sprite_quads::LitQuads;
 use crate::rhi;
 use crate::rhi::{BufferRange, BufferUsage, Compare};
+use gpu::Bind;
 use zengine_gi::SkyImage;
 
 /// A mesh on the GPU: 32-byte vertices (position, normal, UV) and 32-bit indices; a skinned one with its skin stream
 /// (joints and weights, the second vertex buffer) and the joints its vertices reference.
-pub(in crate::renderer) struct D3d12Mesh {
+pub(in crate::renderer) struct OwnMesh {
     id: u64,
-    vb: d3d12::Buffer,
-    ib: d3d12::Buffer,
+    vb: gpu::Buffer,
+    ib: gpu::Buffer,
     indices: u32,
-    skin: Option<d3d12::Buffer>,
+    skin: Option<gpu::Buffer>,
     skin_joints: u32,
 }
 
 /// A depth array the shadow passes draw into a layer at a time and the main pass samples whole.
 struct ShadowMap {
-    layers: Vec<d3d12::View>,
-    array: d3d12::View,
+    layers: Vec<gpu::View>,
+    array: gpu::View,
 }
 
 impl ShadowMap {
-    fn new(device: &d3d12::Device, size: u32, layers: usize) -> Result<ShadowMap, String> {
+    fn new(device: &gpu::Device, size: u32, layers: usize) -> Result<ShadowMap, String> {
         let mut desc = TextureDesc::d2(size, size, Format::Depth32Float, Usage::DEPTH | Usage::SAMPLED);
         desc.layers = layers as u32;
         let texture = device.create_texture(&desc)?;
@@ -65,55 +65,55 @@ impl ShadowMap {
 
 /// What the scene pass makes on first use and keeps.
 pub(super) struct ScenePass {
-    mesh: DxilProgram,
+    mesh: Program,
     /// Meshes writing the g-buffer too.
-    mesh_g: DxilProgram,
+    mesh_g: Program,
     /// Runs of one mesh drawn instanced, without and with the g-buffer.
-    mesh_inst: DxilProgram,
-    mesh_inst_g: DxilProgram,
+    mesh_inst: Program,
+    mesh_inst_g: Program,
     /// Lightmapped meshes (the lightmap UVs as a second stream), without and with the g-buffer.
-    mesh_lm: DxilProgram,
-    mesh_lm_g: DxilProgram,
+    mesh_lm: Program,
+    mesh_lm_g: Program,
     /// The three with the targets of screen-space global illumination as well.
-    mesh_gi: DxilProgram,
-    mesh_inst_gi: DxilProgram,
-    mesh_lm_gi: DxilProgram,
+    mesh_gi: Program,
+    mesh_inst_gi: Program,
+    mesh_lm_gi: Program,
     /// Skinned meshes (the bone palette in b4, joints and weights as a second stream), plain, with the g-buffer and
     /// with the GI targets.
-    skinned: DxilProgram,
-    skinned_g: DxilProgram,
-    skinned_gi: DxilProgram,
+    skinned: Program,
+    skinned_g: Program,
+    skinned_gi: Program,
     /// Shadow casters: depth only, and with clip() for cutout materials; the same of skinned ones.
-    shadow: DxilProgram,
-    shadow_cutout: DxilProgram,
-    shadow_skinned: DxilProgram,
-    shadow_cutout_skinned: DxilProgram,
-    sky: DxilProgram,
+    shadow: Program,
+    shadow_cutout: Program,
+    shadow_skinned: Program,
+    shadow_cutout_skinned: Program,
+    sky: Program,
     /// Gizmos and debug lines.
-    line: DxilProgram,
+    line: Program,
     /// Sprites and tilemaps without 2D lights.
-    sprite: DxilProgram,
+    sprite: Program,
     /// Sprites and tilemaps under 2D lights.
-    lit_sprite: DxilProgram,
+    lit_sprite: Program,
     /// The rows of the 2D shadow maps (grown as needed) and how many fit.
     shadow_2d: Option<(View, u32)>,
     /// Particle systems: a quad per instance, turned to the camera.
-    billboard: DxilProgram,
+    billboard: Program,
     /// Scratch: the instances of a view's particle systems.
     particle_instances: Vec<crate::cb::ParticleInstance>,
     /// s0 of materials without a texture and of the sky.
-    linear: d3d12::Sampler,
+    linear: gpu::Sampler,
     /// s1: shadow map comparisons, lit outside the map.
-    compare: d3d12::Sampler,
+    compare: gpu::Sampler,
     /// s3 (reflection probes) and the unused s2 and s4: linear, clamped.
-    clamped: d3d12::Sampler,
+    clamped: gpu::Sampler,
     /// s2: shadow maps read as values.
-    point: d3d12::Sampler,
+    point: gpu::Sampler,
     by_texture: TextureSamplers,
     white: View,
     grid: LightGrid,
     /// The light grid's cells (t33), grown as needed.
-    cells: Option<d3d12::Buffer>,
+    cells: Option<gpu::Buffer>,
     cascades: Option<ShadowMap>,
     local: Option<ShadowMap>,
     /// The lights that had local shadow slices, per GI view, and the light each slice held.
@@ -128,7 +128,7 @@ pub(super) struct ScenePass {
     /// The real-time light probes of automatic lighting.
     pub(super) probes: DynamicGi<ProbeViews>,
     /// The lightmaps of baked lighting.
-    lightmaps: LightmapState<D3d12LightmapMesh>,
+    lightmaps: LightmapState<OwnLightmapMesh>,
     /// The last view-projection of each camera (`ViewParams::history`): motion blur.
     history: FastMap<u64, Mat4>,
     /// Big entity batches culled on the GPU.
@@ -166,11 +166,11 @@ const MESH_SRVS: usize = 34;
 
 /// Samplers of textures by their import settings: filter, wrap, anisotropy.
 #[derive(Default)]
-pub(super) struct TextureSamplers(FastMap<(i32, i32, i32), d3d12::Sampler>);
+pub(super) struct TextureSamplers(FastMap<(i32, i32, i32), gpu::Sampler>);
 
 impl TextureSamplers {
     /// The sampler for a texture's import settings, as on wgpu (`Samplers::for_texture`).
-    pub(super) fn get(&mut self, device: &d3d12::Device, tex: &Texture) -> Result<d3d12::Sampler, String> {
+    pub(super) fn get(&mut self, device: &gpu::Device, tex: &Texture) -> Result<gpu::Sampler, String> {
         let key = (tex.filter_mode.clamp(0, 2), tex.wrap_mode.clamp(0, 2), tex.aniso_level.clamp(1, 16));
         if let Some(s) = self.0.get(&key) {
             return Ok(*s);
@@ -193,12 +193,12 @@ impl TextureSamplers {
 /// What the mesh draws of a view read besides their material: the sky, reflection probes, light probes, shadow maps
 /// and the light grid's cells.
 struct SceneViews<'a> {
-    sky: Option<&'a d3d12::View>,
-    reflections: Option<&'a d3d12::View>,
-    probes: Option<&'a [d3d12::View; 3]>,
-    cascades: Option<&'a d3d12::View>,
-    local: Option<&'a d3d12::View>,
-    cells: Option<(&'a d3d12::Buffer, BufferRange)>,
+    sky: Option<&'a gpu::View>,
+    reflections: Option<&'a gpu::View>,
+    probes: Option<&'a [gpu::View; 3]>,
+    cascades: Option<&'a gpu::View>,
+    local: Option<&'a gpu::View>,
+    cells: Option<(&'a gpu::Buffer, BufferRange)>,
 }
 
 impl<'a> SceneViews<'a> {
@@ -230,7 +230,7 @@ struct LitRun {
     event: Option<FrameEvent>,
     view: Option<View>,
     normal: Option<View>,
-    sampler: d3d12::Sampler,
+    sampler: gpu::Sampler,
     count: u32,
     layer: f32,
     caster: f32,
@@ -241,32 +241,32 @@ struct MaterialBinds {
     cb: MaterialCb,
     /// Texture registers and views: albedo, normal map, metallic-roughness, occlusion, emission.
     views: Vec<(usize, View)>,
-    sampler: d3d12::Sampler,
+    sampler: gpu::Sampler,
 }
 
-/// What the D3D12 backend keeps of a draw list record: the mesh's buffers, a skinned one's bone palette of this frame
+/// What the backend keeps of a draw list record: the mesh's buffers, a skinned one's bone palette of this frame
 /// and the instance buffers of entity batches.
-pub(in crate::renderer) struct D3d12Draws;
+pub(in crate::renderer) struct OwnDraws;
 
-impl DrawGpu for D3d12Draws {
-    type Mesh = Arc<D3d12Mesh>;
+impl DrawGpu for OwnDraws {
+    type Mesh = Arc<OwnMesh>;
     type Skin = Arc<Vec<[f32; 16]>>;
-    type Instances = Arc<d3d12::Buffer>;
+    type Instances = Arc<gpu::Buffer>;
     type Cull = ();
-    fn deformable(mesh: &Arc<D3d12Mesh>) -> bool {
+    fn deformable(mesh: &Arc<OwnMesh>) -> bool {
         mesh.skin.is_some()
     }
-    fn skin_joints(mesh: &Arc<D3d12Mesh>) -> u32 {
+    fn skin_joints(mesh: &Arc<OwnMesh>) -> u32 {
         mesh.skin_joints
     }
 }
 
-pub(in crate::renderer) type DrawList = draw_list::List<D3d12Draws>;
+pub(in crate::renderer) type DrawList = draw_list::List<OwnDraws>;
 
 /// One mesh renderer of the view, in the camera's frustum or only casting shadows into it: its record, the record's
 /// slot in the draw list and its material.
 struct Draw<'a> {
-    r: &'a Rec<D3d12Draws>,
+    r: &'a Rec<OwnDraws>,
     slot: u32,
     mat: Arc<Material>,
 }
@@ -311,7 +311,7 @@ impl Casters {
     /// `own`: by draw, what a ShadowCaster pass draws and whether instanced; `none`: draws whose shaders cast nothing.
     fn new(
         draws: &[Draw],
-        cutouts: &FastMap<usize, (MaterialCb, Option<View>, d3d12::Sampler)>,
+        cutouts: &FastMap<usize, (MaterialCb, Option<View>, gpu::Sampler)>,
         mut own: FastMap<u32, (custom::CustomRun, bool)>,
         none: &FastSet<u32>,
     ) -> Casters {
@@ -373,33 +373,33 @@ fn local_signature(l: &LightInfo, draws: &[Draw], casters: &Casters, tail_versio
 
 /// What a shadow pass draws with: programs, cutout materials, the time of the view.
 struct ShadowContext<'a> {
-    shadow: &'a DxilProgram,
-    shadow_cutout: &'a DxilProgram,
-    shadow_skinned: &'a DxilProgram,
-    shadow_cutout_skinned: &'a DxilProgram,
-    white: &'a d3d12::View,
+    shadow: &'a Program,
+    shadow_cutout: &'a Program,
+    shadow_skinned: &'a Program,
+    shadow_cutout_skinned: &'a Program,
+    white: &'a gpu::View,
     /// Constants, albedo and sampler of cutout materials by address.
-    cutouts: &'a FastMap<usize, (MaterialCb, Option<View>, d3d12::Sampler)>,
+    cutouts: &'a FastMap<usize, (MaterialCb, Option<View>, gpu::Sampler)>,
     custom_samplers: CustomSamplers,
-    black: &'a d3d12::View,
+    black: &'a gpu::View,
     time: f32,
 }
 
 /// The samplers every custom shader can read.
 #[derive(Clone, Copy)]
 struct CustomSamplers {
-    linear: d3d12::Sampler,
-    compare: d3d12::Sampler,
-    point: d3d12::Sampler,
-    clamped: d3d12::Sampler,
+    linear: gpu::Sampler,
+    compare: gpu::Sampler,
+    point: gpu::Sampler,
+    clamped: gpu::Sampler,
 }
 
 /// What a draw with a custom shader reads: black where no property writes, then the properties' `textures`.
 fn custom_binds<'a>(
     samplers: &CustomSamplers,
-    black: &'a d3d12::View,
+    black: &'a gpu::View,
     textures: &'a custom::CustomTextures,
-) -> Result<([Bind<'a>; MESH_SRVS], [d3d12::Sampler; CUSTOM_SAMPLERS]), String> {
+) -> Result<([Bind<'a>; MESH_SRVS], [gpu::Sampler; CUSTOM_SAMPLERS]), String> {
     // Shadow comparisons in s1, shadow maps read as values in s2, reflection probes in s3.
     let mut table = [samplers.linear; CUSTOM_SAMPLERS];
     (table[1], table[2], table[3]) = (samplers.compare, samplers.point, samplers.clamped);
@@ -408,14 +408,14 @@ fn custom_binds<'a>(
         binds[reg] = Bind::Texture(black);
     }
     for (reg, view, sampler) in textures {
-        binds[*reg as usize] = Bind::Texture(view.as_d3d12().ok_or("a texture of another renderer")?);
+        binds[*reg as usize] = Bind::Texture(view.as_own().ok_or("a texture of another renderer")?);
         table[*reg as usize] = *sampler;
     }
     Ok((binds, table))
 }
 
 impl ScenePass {
-    fn new(device: &d3d12::Device) -> Result<ScenePass, String> {
+    fn new(device: &gpu::Device) -> Result<ScenePass, String> {
         let mut linear = SamplerDesc::new(Filter::Linear, Address::Repeat);
         linear.anisotropy = 8;
         let mut compare = SamplerDesc::new(Filter::Linear, Address::BorderWhite);
@@ -423,17 +423,17 @@ impl ScenePass {
         compare.compare = Some(Compare::LessEqual);
         Ok(ScenePass {
             mesh: builtin_program("VSMesh", Some("PSMesh"))?,
-            mesh_g: DxilProgram { outputs: 2, ..builtin_program("VSMesh", Some("PSMeshG"))? },
+            mesh_g: Program { outputs: 2, ..builtin_program("VSMesh", Some("PSMeshG"))? },
             mesh_inst: builtin_program("VSMeshInst", Some("PSMesh"))?,
-            mesh_inst_g: DxilProgram { outputs: 2, ..builtin_program("VSMeshInst", Some("PSMeshG"))? },
+            mesh_inst_g: Program { outputs: 2, ..builtin_program("VSMeshInst", Some("PSMeshG"))? },
             mesh_lm: builtin_program("VSMeshLM", Some("PSMesh"))?,
-            mesh_lm_g: DxilProgram { outputs: 2, ..builtin_program("VSMeshLM", Some("PSMeshG"))? },
-            mesh_gi: DxilProgram { outputs: 4, ..builtin_program("VSMesh", Some("PSMeshGI"))? },
-            mesh_inst_gi: DxilProgram { outputs: 4, ..builtin_program("VSMeshInst", Some("PSMeshGI"))? },
-            mesh_lm_gi: DxilProgram { outputs: 4, ..builtin_program("VSMeshLM", Some("PSMeshGI"))? },
+            mesh_lm_g: Program { outputs: 2, ..builtin_program("VSMeshLM", Some("PSMeshG"))? },
+            mesh_gi: Program { outputs: 4, ..builtin_program("VSMesh", Some("PSMeshGI"))? },
+            mesh_inst_gi: Program { outputs: 4, ..builtin_program("VSMeshInst", Some("PSMeshGI"))? },
+            mesh_lm_gi: Program { outputs: 4, ..builtin_program("VSMeshLM", Some("PSMeshGI"))? },
             skinned: builtin_program("VSSkinned", Some("PSMesh"))?,
-            skinned_g: DxilProgram { outputs: 2, ..builtin_program("VSSkinned", Some("PSMeshG"))? },
-            skinned_gi: DxilProgram { outputs: 4, ..builtin_program("VSSkinned", Some("PSMeshGI"))? },
+            skinned_g: Program { outputs: 2, ..builtin_program("VSSkinned", Some("PSMeshG"))? },
+            skinned_gi: Program { outputs: 4, ..builtin_program("VSSkinned", Some("PSMeshGI"))? },
             shadow: builtin_program("VSMeshInst", None)?,
             shadow_cutout: builtin_program("VSMeshInst", Some("PSShadowCutout"))?,
             shadow_skinned: builtin_program("VSSkinned", None)?,
@@ -469,7 +469,7 @@ impl ScenePass {
     }
 }
 
-impl D3d12State {
+impl State {
     /// The scene pass: see the module's documentation.
     pub(super) fn try_render_scene(
         &mut self,
@@ -478,10 +478,10 @@ impl D3d12State {
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
     ) -> Result<(), String> {
-        let (Some(color), Some(depth)) = (rt.srgb_view.as_d3d12().cloned(), rt.depth_target.as_d3d12().cloned()) else {
+        let (Some(color), Some(depth)) = (rt.srgb_view.as_own().cloned(), rt.depth_target.as_own().cloned()) else {
             return Err("a target of another renderer".into());
         };
-        let depth_sampled = rt.depth_view.as_d3d12().cloned().ok_or("a target of another renderer")?;
+        let depth_sampled = rt.depth_view.as_own().cloned().ok_or("a target of another renderer")?;
         // Reflection probes first: their cubemaps are drawn with this same pass.
         let mut probe_cb = FrameCb::zeroed();
         self.update_probes(db, scene, vp, &mut probe_cb)?;
@@ -505,7 +505,7 @@ impl D3d12State {
             light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(light_clusters::BUFFER_LIGHTS));
         self.stats.lights = lights.len() as i32;
         let lod = crate::sprites::compute_lods(db, scene, vp);
-        let D3d12State {
+        let State {
             device,
             pipelines,
             textures,
@@ -589,9 +589,9 @@ impl D3d12State {
         }
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
         // batch (written below by the list the meshes' uploads hold), the others a record per instance.
-        let mut written: Vec<(Arc<d3d12::Buffer>, Vec<InstanceData>)> = Vec::new();
+        let mut written: Vec<(Arc<gpu::Buffer>, Vec<InstanceData>)> = Vec::new();
         let spare = &mut pass.spare_instances;
-        let mut upload_chunks = |buffers: &mut Vec<Arc<d3d12::Buffer>>,
+        let mut upload_chunks = |buffers: &mut Vec<Arc<gpu::Buffer>>,
                                  data: &mut Vec<InstanceData>,
                                  k: usize,
                                  matrices: &[Mat4],
@@ -622,7 +622,7 @@ impl D3d12State {
             draw_list.invalidate(); // its records without a mesh are made again
             return Err(e);
         }
-        let mut lightmap_gpu = D3d12Lightmaps { device, list: &mut list, failed: None };
+        let mut lightmap_gpu = OwnLightmaps { device, list: &mut list, failed: None };
         pass.lightmaps.update(&mut lightmap_gpu, db, scene);
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
@@ -764,7 +764,7 @@ impl D3d12State {
         (f.probe_params, f.probe_count) = (probe_cb.probe_params, probe_cb.probe_count);
         let reflections = reflection.array.as_ref().filter(|_| probe_cb.probe_count[0] > 0.0).map(|a| &a.view);
         // The ambient light of probes: baked ones, else those of automatic lighting.
-        let mut probe_gpu = D3d12Probes { device, list: &mut list, failed: None };
+        let mut probe_gpu = OwnProbes { device, list: &mut list, failed: None };
         let probes = match gi::update_gi(&mut pass.baked, &mut probe_gpu, db, scene, vp, &mut f) {
             Some(baked) => Some(baked),
             None => {
@@ -915,10 +915,10 @@ impl D3d12State {
                     let rows = n.next_power_of_two().max(4);
                     let desc = TextureDesc::d2(SHADOW_BINS, rows, Format::Rg32Float, Usage::SAMPLED);
                     let texture = device.create_texture(&desc)?;
-                    pass.shadow_2d = Some((View::d3d12(Arc::new(device.create_view(&texture, &whole(&desc))?)), rows));
+                    pass.shadow_2d = Some((View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)), rows));
                 }
                 let view = pass.shadow_2d.as_ref().expect("made").0.clone();
-                let target = view.as_d3d12().expect("made on D3D12");
+                let target = view.as_own().expect("made here");
                 list.write_texture_box(target, [0; 3], [SHADOW_BINS, n, 1], bytemuck::cast_slice(&l.rows.concat()))?;
                 l.shadow = Some(view);
             }
@@ -974,7 +974,7 @@ impl D3d12State {
         }
         // Visual effects (simulated by `update_effects`): what each draws with.
         let effect_runs = if vp.particles {
-            let mesh_of = |m: &Arc<Mesh>| -> Result<Option<Arc<D3d12Mesh>>, String> {
+            let mesh_of = |m: &Arc<Mesh>| -> Result<Option<Arc<OwnMesh>>, String> {
                 if let Some(g) = meshes.get(m) {
                     return Ok(Some(g));
                 }
@@ -1032,7 +1032,7 @@ impl D3d12State {
         }
         let custom_samplers =
             CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
-        let white = pass.white.as_d3d12().expect("white");
+        let white = pass.white.as_own().expect("white");
         let shadows = ShadowContext {
             shadow: &pass.shadow,
             shadow_cutout: &pass.shadow_cutout,
@@ -1041,7 +1041,7 @@ impl D3d12State {
             white,
             cutouts: &cutouts,
             custom_samplers,
-            black: custom_black.as_d3d12().ok_or("a texture of another renderer")?,
+            black: custom_black.as_own().ok_or("a texture of another renderer")?,
             time: vp.time,
         };
         let casters =
@@ -1217,8 +1217,8 @@ impl D3d12State {
             .collect();
         // Objects baked with lightmaps, as on wgpu: shaded, one at a time (each has its own lightmap rectangle), with
         // their lightmap meshes.
-        let mut lightmap_gpu = D3d12Lightmaps { device, list: &mut list, failed: None };
-        let mut lightmapped: Vec<Option<Lightmapped<D3d12LightmapMesh>>> = runs
+        let mut lightmap_gpu = OwnLightmaps { device, list: &mut list, failed: None };
+        let mut lightmapped: Vec<Option<Lightmapped<OwnLightmapMesh>>> = runs
             .iter()
             .map(|&(run, _)| {
                 let r = draws[run[0].rec].r;
@@ -1320,7 +1320,7 @@ impl D3d12State {
         };
         timers.end(&mut list, span);
         list.bind_for_draws();
-        let set_targets = |list: &mut d3d12::CommandList| match (&gbuffer, &gi_targets) {
+        let set_targets = |list: &mut gpu::CommandList| match (&gbuffer, &gi_targets) {
             (Some(g), Some([indirect, diffuse])) => list.set_targets(&[target, g, indirect, diffuse], Some(&depth)),
             (Some(g), None) => list.set_targets(&[target, g], Some(&depth)),
             _ => list.set_targets(&[target], Some(&depth)),
@@ -1335,7 +1335,7 @@ impl D3d12State {
         list.set_constants(7, bytemuck::cast_slice(&light_rows))?;
         let cascade_map = pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array);
         let local_map = pass.local.as_ref().filter(|_| slice_count > 0).map(|m| &m.array);
-        let sky = sky.as_ref().map(|v| v.as_d3d12().ok_or("a texture of another renderer")).transpose()?;
+        let sky = sky.as_ref().map(|v| v.as_own().ok_or("a texture of another renderer")).transpose()?;
         if vp.use_skybox && !vp.keep_color && capture.record(|| crate::capture::sky_event(sky.is_some())) {
             // A fullscreen triangle at the far plane, under everything.
             let mut key = PipelineKey::with_id(pass.sky.id, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
@@ -1370,7 +1370,7 @@ impl D3d12State {
         // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
         // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
         let mut grabbed: Vec<String> = Vec::new();
-        let mut draw_runs = |list: &mut d3d12::CommandList,
+        let mut draw_runs = |list: &mut gpu::CommandList,
                              timers: &mut super::timers::Timers,
                              capture: &mut Capture,
                              part: Part,
@@ -1428,7 +1428,7 @@ impl D3d12State {
                 let lightmap = if overlay { None } else { lightmapped[k].as_ref() };
                 let r = d.r;
                 let tris = (r.gpu.indices / 3) as i32;
-                let mesh: &D3d12Mesh = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
+                let mesh: &OwnMesh = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
                 // A custom shader's passes are draws of their own.
                 let passes = custom.map_or(1, |c| c.material.passes.len() as i32);
                 // The statistics count a run once (opaque ones before the culling decides), as on wgpu.
@@ -1459,7 +1459,7 @@ impl D3d12State {
                     let props = c.props.as_deref().unwrap_or(&c.material.props);
                     list.set_constants(2, bytemuck::cast_slice(props))?;
                     let textures = c.textures.as_ref().unwrap_or(&c.material.textures);
-                    let black = custom_black.as_d3d12().ok_or("a texture of another renderer")?;
+                    let black = custom_black.as_own().ok_or("a texture of another renderer")?;
                     let (mut binds, mut samplers) = custom_binds(&custom_samplers, black, textures)?;
                     scene_views.bind(&mut binds);
                     for (i, grab) in c.material.grab_views.iter().enumerate() {
@@ -1468,7 +1468,7 @@ impl D3d12State {
                         samplers[reg] = pass.clamped;
                     }
                     if let Some(lm) = lightmap {
-                        binds[24] = Bind::Texture(lm.atlas.as_d3d12().ok_or("a texture of another renderer")?);
+                        binds[24] = Bind::Texture(lm.atlas.as_own().ok_or("a texture of another renderer")?);
                         list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
                     }
                     list.set_samplers(&samplers)?;
@@ -1576,11 +1576,11 @@ impl D3d12State {
                         binds[reg] = Bind::Texture(white);
                     }
                     for (reg, v) in &mb.views {
-                        binds[*reg] = Bind::Texture(v.as_d3d12().ok_or("a texture of another renderer")?);
+                        binds[*reg] = Bind::Texture(v.as_own().ok_or("a texture of another renderer")?);
                     }
                     scene_views.bind(&mut binds);
                     if let Some(lm) = lightmap {
-                        binds[24] = Bind::Texture(lm.atlas.as_d3d12().ok_or("a texture of another renderer")?);
+                        binds[24] = Bind::Texture(lm.atlas.as_own().ok_or("a texture of another renderer")?);
                     }
                     list.set_resources(&binds)?;
                 }
@@ -1734,16 +1734,16 @@ impl D3d12State {
                 o.tint = [run.layer, run.caster, if run.normal.is_some() { 1.0 } else { 0.0 }, 0.0];
                 list.set_constants(1, bytemuck::bytes_of(&o))?;
                 let mut binds = [Bind::None; COOKIES + 4];
-                binds[ALBEDO] = Bind::Texture(run.view.as_ref().map_or(Some(white), View::as_d3d12).ok_or(foreign)?);
+                binds[ALBEDO] = Bind::Texture(run.view.as_ref().map_or(Some(white), View::as_own).ok_or(foreign)?);
                 if let Some(n) = &run.normal {
-                    binds[NORMAL] = Bind::Texture(n.as_d3d12().ok_or(foreign)?);
+                    binds[NORMAL] = Bind::Texture(n.as_own().ok_or(foreign)?);
                 }
                 if let Some(s) = &l.shadow {
-                    binds[SHADOW] = Bind::Texture(s.as_d3d12().ok_or(foreign)?);
+                    binds[SHADOW] = Bind::Texture(s.as_own().ok_or(foreign)?);
                 }
                 for (i, c) in l.cookies.iter().enumerate() {
                     if let Some(c) = c {
-                        binds[COOKIES + i] = Bind::Texture(c.as_d3d12().ok_or(foreign)?);
+                        binds[COOKIES + i] = Bind::Texture(c.as_own().ok_or(foreign)?);
                     }
                 }
                 list.set_resources(&binds)?;
@@ -1769,7 +1769,7 @@ impl D3d12State {
                 {
                     continue;
                 }
-                let view = view.as_ref().map_or(Some(white), View::as_d3d12).ok_or("a texture of another renderer")?;
+                let view = view.as_ref().map_or(Some(white), View::as_own).ok_or("a texture of another renderer")?;
                 list.set_resources(&[Bind::Texture(view)])?;
                 // The shader's sampler is `s2`.
                 list.set_samplers(&[*sampler; 3])?;
@@ -1800,7 +1800,7 @@ impl D3d12State {
                 key.depth_mode = DepthMode::Test;
                 key.blend = if *additive { Blend::Additive } else { Blend::Alpha };
                 list.set_pipeline(pipelines.get(device, &pass.billboard, &key)?);
-                let view = view.as_ref().map_or(Some(white), View::as_d3d12).ok_or("a texture of another renderer")?;
+                let view = view.as_ref().map_or(Some(white), View::as_own).ok_or("a texture of another renderer")?;
                 list.set_resources(&[Bind::Texture(view)])?;
                 list.draw_from(6, *count, 0, *first);
                 stats.draw_calls += 1;
@@ -1826,7 +1826,7 @@ impl D3d12State {
             list.set_constants(6, bytemuck::bytes_of(&run.cb))?;
             let mut binds = [Bind::None; 8];
             binds[5] = Bind::Buffer(&run.buffer, super::effects::particle_range(run.capacity));
-            let view = run.view.as_ref().map_or(Some(white), View::as_d3d12).ok_or("a texture of another renderer")?;
+            let view = run.view.as_ref().map_or(Some(white), View::as_own).ok_or("a texture of another renderer")?;
             binds[6] = Bind::Texture(view);
             if let Some((sort, entries)) = &run.sort {
                 binds[7] = Bind::Buffer(sort, super::effects::sort_range(*entries));
@@ -1929,7 +1929,7 @@ impl D3d12State {
 /// A shadow map's view: what it sees and where it draws; with `reach`, only casters within that sphere.
 struct ShadowView<'a> {
     view_proj: &'a Mat4,
-    target: &'a d3d12::View,
+    target: &'a gpu::View,
     reach: Option<(Vec3, f32)>,
 }
 
@@ -1941,9 +1941,9 @@ type ShadowInputs<'a, 'b> = (&'a ShadowContext<'a>, &'a [Draw<'a>], &'a Casters,
 /// batches the map sees enough of are culled on the GPU.
 #[allow(clippy::too_many_arguments)]
 fn shadow_pass(
-    list: &mut d3d12::CommandList,
-    device: &d3d12::Device,
-    pipelines: &mut d3d12::PipelineCache,
+    list: &mut gpu::CommandList,
+    device: &gpu::Device,
+    pipelines: &mut gpu::PipelineCache,
     (cx, draws, casters, recorded): ShadowInputs<'_, '_>,
     draw_list: &DrawList,
     cull: &mut InstanceCull,
@@ -1965,7 +1965,7 @@ fn shadow_pass(
                 !b.is_valid() || (clamp_point(p, b) - p).length() <= r
             })
     };
-    let key_of = |program: &DxilProgram, vertex: VertexKind, two_sided: bool| {
+    let key_of = |program: &Program, vertex: VertexKind, two_sided: bool| {
         let mut key = PipelineKey::with_id(program.id, vertex, None, Some(SHADOW_FORMAT));
         key.depth_bias = SHADOW_BIAS;
         key.slope_bias_milli = SHADOW_SLOPE_BIAS_MILLI;
@@ -1978,7 +1978,7 @@ fn shadow_pass(
     // Runs of one mesh (and sidedness) drawn instanced; chunks of entity batches from their batch's buffer; skinned
     // casters one at a time with their bone palettes (`programs`: for meshes, for skinned ones).
     let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
-    let mut draw_runs = |list: &mut d3d12::CommandList, programs: [&DxilProgram; 2], run: &[&Caster]| {
+    let mut draw_runs = |list: &mut gpu::CommandList, programs: [&Program; 2], run: &[&Caster]| {
         let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin);
         for same in run.chunk_by(|a, b| key(a) == key(b)) {
             let (mesh, two_sided) = (&draws[same[0].draw as usize].r.gpu, same[0].two_sided);
@@ -2048,7 +2048,7 @@ fn shadow_pass(
         o.tint = cb::color(draws[group[0].draw as usize].r.tint);
         list.set_constants(1, bytemuck::bytes_of(&o))?;
         list.set_constants(2, bytemuck::bytes_of(cb))?;
-        let albedo = albedo.as_ref().and_then(View::as_d3d12).map_or(cx.white, |v| v.as_ref());
+        let albedo = albedo.as_ref().and_then(View::as_own).map_or(cx.white, |v| v.as_ref());
         list.set_resources(&[Bind::Texture(albedo)])?;
         list.set_samplers(&[*sampler])?;
         draw_runs(list, [cx.shadow_cutout, cx.shadow_cutout_skinned], group)?;
@@ -2087,7 +2087,7 @@ fn shadow_pass(
 }
 
 /// A sky image as a texture with its mips, as on wgpu; None for an empty one.
-fn sky_texture(device: &d3d12::Device, image: &SkyImage) -> Result<Option<View>, String> {
+fn sky_texture(device: &gpu::Device, image: &SkyImage) -> Result<Option<View>, String> {
     if image.mips.is_empty() {
         return Ok(None);
     }
@@ -2099,31 +2099,31 @@ fn sky_texture(device: &d3d12::Device, image: &SkyImage) -> Result<Option<View>,
         list.write_texture(&texture, level as u32, 0, bytes)?;
     }
     device.submit(list)?;
-    Ok(Some(View::d3d12(Arc::new(device.create_view(&texture, &whole(&desc))?))))
+    Ok(Some(View::own(Arc::new(device.create_view(&texture, &whole(&desc))?))))
 }
 
-/// A lightmapped renderer's mesh on D3D12: the split vertices and the lightmap UVs (the second stream).
-pub(in crate::renderer) struct D3d12LightmapMesh {
-    mesh: D3d12Mesh,
-    uv2: d3d12::Buffer,
+/// A lightmapped renderer's mesh on the GPU: the split vertices and the lightmap UVs (the second stream).
+pub(in crate::renderer) struct OwnLightmapMesh {
+    mesh: OwnMesh,
+    uv2: gpu::Buffer,
 }
 
-/// [`LightmapGpu`] on D3D12, through the frame's list; the first failure kept for the pass to return.
-struct D3d12Lightmaps<'a> {
-    device: &'a d3d12::Device,
-    list: &'a mut d3d12::CommandList,
+/// [`LightmapGpu`] here, through the frame's list; the first failure kept for the pass to return.
+struct OwnLightmaps<'a> {
+    device: &'a gpu::Device,
+    list: &'a mut gpu::CommandList,
     failed: Option<String>,
 }
 
-impl D3d12Lightmaps<'_> {
+impl OwnLightmaps<'_> {
     fn try_atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Result<View, String> {
         let desc = TextureDesc::d2(width, height, Format::Rgba16Float, Usage::SAMPLED);
         let texture = self.device.create_texture(&desc)?;
         self.list.write_texture(&texture, 0, 0, texels)?;
-        Ok(View::d3d12(Arc::new(self.device.create_view(&texture, &whole(&desc))?)))
+        Ok(View::own(Arc::new(self.device.create_view(&texture, &whole(&desc))?)))
     }
 
-    fn try_mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Result<D3d12LightmapMesh, String> {
+    fn try_mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Result<OwnLightmapMesh, String> {
         let index_bytes: &[u8] = bytemuck::cast_slice(indices);
         let vb = self.device.create_buffer(vertices.len() as u64, BufferUsage::VERTEX)?;
         let ib = self.device.create_buffer(index_bytes.len() as u64, BufferUsage::INDEX)?;
@@ -2132,29 +2132,25 @@ impl D3d12Lightmaps<'_> {
         self.list.write_buffer(&ib, 0, index_bytes)?;
         self.list.write_buffer(&uv, 0, uv2)?;
         let mesh =
-            D3d12Mesh { id: resources::next_id(), vb, ib, indices: indices.len() as u32, skin: None, skin_joints: 0 };
-        Ok(D3d12LightmapMesh { mesh, uv2: uv })
+            OwnMesh { id: resources::next_id(), vb, ib, indices: indices.len() as u32, skin: None, skin_joints: 0 };
+        Ok(OwnLightmapMesh { mesh, uv2: uv })
     }
 }
 
-impl LightmapGpu for D3d12Lightmaps<'_> {
-    type Mesh = D3d12LightmapMesh;
+impl LightmapGpu for OwnLightmaps<'_> {
+    type Mesh = OwnLightmapMesh;
 
     fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View> {
         self.try_atlas(width, height, texels).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
     }
 
-    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<D3d12LightmapMesh> {
+    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<OwnLightmapMesh> {
         self.try_mesh(vertices, indices, uv2).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
     }
 }
 
 /// `mesh` on the GPU, written by `list`; None without vertices or indices.
-fn upload_mesh(
-    device: &d3d12::Device,
-    list: &mut d3d12::CommandList,
-    mesh: &Mesh,
-) -> Result<Option<D3d12Mesh>, String> {
+fn upload_mesh(device: &gpu::Device, list: &mut gpu::CommandList, mesh: &Mesh) -> Result<Option<OwnMesh>, String> {
     if mesh.vertices.is_empty() || mesh.indices.is_empty() {
         return Ok(None);
     }
@@ -2173,5 +2169,5 @@ fn upload_mesh(
         None => (None, 0),
     };
     let indices = mesh.indices.len() as u32;
-    Ok(Some(D3d12Mesh { id: resources::next_id(), vb, ib, indices, skin, skin_joints }))
+    Ok(Some(OwnMesh { id: resources::next_id(), vb, ib, indices, skin, skin_joints }))
 }

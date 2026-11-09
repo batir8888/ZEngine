@@ -840,3 +840,93 @@ fn builtin_programs_make_vulkan_pipelines() {
     assert!(failures.is_empty(), "{failures:#?}");
     assert_eq!(made, BUILTIN_PROGRAMS.len());
 }
+
+/// A wall, a block in front of it and a light with shadows: what the two backends must draw alike.
+#[cfg(windows)]
+fn lit_scene(light_type: i32) -> zengine_scene::Scene {
+    use zengine_math::{Color, Quat, Vec3};
+    use zengine_scene::components::{Light, MeshRenderer};
+    let mut sc = zengine_scene::Scene::new();
+    sc.settings.ambient = Color::rgba(0.1, 0.1, 0.2, 1.0);
+    sc.settings.light_falloff = 0;
+    let wall = sc.create("Wall", None);
+    let id = sc.add_component(wall, "MeshRenderer").unwrap();
+    sc.get_as_mut::<MeshRenderer>(id).unwrap().mesh = "builtin:Quad".into();
+    {
+        let mut t = sc.transform_mut(wall);
+        t.local_position = Vec3::new(0.0, 0.0, 3.0);
+        t.local_scale = Vec3::new(12.0, 12.0, 1.0);
+    }
+    let block = sc.create("Block", None);
+    let id = sc.add_component(block, "MeshRenderer").unwrap();
+    sc.get_as_mut::<MeshRenderer>(id).unwrap().mesh = "builtin:Cube".into();
+    {
+        let mut t = sc.transform_mut(block);
+        t.local_position = Vec3::new(0.5, 1.0, -1.5);
+        t.local_rotation = Quat::angle_axis(30.0, Vec3::new(0.3, 1.0, 0.2).normalize());
+        t.local_scale = Vec3::new(1.5, 0.8, 0.8);
+    }
+    let l = sc.create("Light", None);
+    let id = sc.add_component(l, "Light").unwrap();
+    {
+        let li = sc.get_as_mut::<Light>(id).unwrap();
+        li.light_type = light_type;
+        li.range = 30.0;
+        li.spot_angle = 80.0;
+        li.shadows = true;
+    }
+    let mut t = sc.transform_mut(l);
+    t.local_rotation = Quat::look_rotation(Vec3::FORWARD + Vec3::RIGHT * 0.25 + Vec3::UP * 0.1, Vec3::UP);
+    t.local_position = Vec3::new(0.0, 0.0, if light_type == 0 { -6.0 } else { -3.0 });
+    drop(t);
+    sc
+}
+
+/// The renderer is one source for D3D12 and Vulkan: the same scenes (directional, point and spot light with shadows,
+/// post-processing on) come out alike on both, top row first on both, and the validation layer has nothing to say.
+#[cfg(windows)]
+#[test]
+fn the_renderer_draws_the_same_on_vulkan_and_d3d12() {
+    use zengine_math::{Color, Mat4, Vec3};
+    use zengine_render::{Renderer, ViewParams};
+    if Device::new(true).is_err() {
+        eprintln!("SKIP: no Vulkan device with the validation layer");
+        return;
+    }
+    zengine_scene::components::register_builtin_components();
+    let mut vulkan = Renderer::headless_vulkan(true).unwrap();
+    let mut d3d12 = Renderer::headless_d3d12(false).unwrap();
+    assert!(vulkan.is_own_vulkan() && !vulkan.is_own_d3d12() && vulkan.description().starts_with("Vulkan on "));
+    assert!(d3d12.is_own_d3d12() && !d3d12.is_own_vulkan());
+    const SIZE: u32 = 64;
+    let cam = Vec3::new(0.0, 0.0, -8.0);
+    let frame = |r: &mut Renderer, light: i32| {
+        let mut db = zengine_assets::AssetDatabase::new();
+        let mut rt = r.create_render_target(SIZE, SIZE);
+        let vp = ViewParams {
+            view: Mat4::look_at_lh(cam, cam + Vec3::FORWARD, Vec3::UP),
+            proj: Mat4::ortho_lh(12.0, 12.0, 0.1, 30.0),
+            camera_pos: cam,
+            clear_color: Color::rgba(0.0, 0.2, 0.0, 1.0),
+            use_skybox: false,
+            draw_debug_lines: false,
+            shadows: true,
+            ..Default::default()
+        };
+        r.render_scene(&mut db, &mut lit_scene(light), &vp, &mut rt);
+        r.readback_rgba(&rt).unwrap()
+    };
+    for light in 0..3 {
+        let (a, b) = (frame(&mut d3d12, light), frame(&mut vulkan, light));
+        assert_eq!(a.len(), (SIZE * SIZE * 4) as usize);
+        // Not a flat picture: the wall is lit and shaded, the block is not the wall.
+        let reds: std::collections::HashSet<u8> = a.chunks(4).map(|p| p[0]).collect();
+        assert!(reds.len() > 8, "light {light}: {} shades of red", reds.len());
+        // Rasterization and filtering may differ by a step at edges; nothing else may.
+        let far = a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 2));
+        let far = far.count();
+        assert!(far <= 16, "light {light}: {far} pixels differ between D3D12 and Vulkan");
+    }
+    let messages = vulkan.debug_messages();
+    assert!(messages.is_empty(), "validation layer: {messages:#?}");
+}

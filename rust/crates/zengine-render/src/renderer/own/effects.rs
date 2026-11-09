@@ -1,38 +1,38 @@
-//! Visual effects on the engine's own D3D12 backend (backlog G-1): the programs of `.vfx` graphs compiled to DXIL, the
+//! Visual effects on the engine's own backends (backlog G-1): the programs of `.vfx` graphs compiled for the backend, the
 //! particle buffer of each VisualEffect component, the simulation (once per frame, on a list of its own) and what a
 //! view sorts and draws. The spawn state and the constants are those of wgpu ([`crate::renderer::effects`]).
 
 use zengine_scene::components::VisualEffect;
 
-use super::scene::D3d12Mesh;
+use super::scene::OwnMesh;
 use super::*;
-use crate::d3d12::Bind;
 use crate::dxc::Stage;
 use crate::renderer::effects::{
     EffectSim, EffectStep, VfxCb, draw_cb, effect_asset, effect_capacity, effect_texture, sort_steps,
 };
 use crate::rhi::{BufferRange, BufferUsage};
 use crate::vfx::{MAX_VFX_CAPACITY, VFX_DEFINES, VFX_PARTICLE_BYTES, VfxAsset};
+use gpu::Bind;
 
 /// The compiled stages of an effect graph.
 pub(super) struct Programs {
     pub asset: Arc<VfxAsset>,
-    spawn: d3d12::Pipeline,
-    update: d3d12::Pipeline,
-    sort_keys: d3d12::Pipeline,
-    sort_step: d3d12::Pipeline,
-    pub draw: DxilProgram,
+    spawn: gpu::Pipeline,
+    update: gpu::Pipeline,
+    sort_keys: gpu::Pipeline,
+    sort_step: gpu::Pipeline,
+    pub draw: Program,
     /// Output as meshes.
-    pub draw_mesh: DxilProgram,
+    pub draw_mesh: Program,
 }
 
 /// One VisualEffect component's particles and spawn state.
 struct Effect {
     programs: Arc<Programs>,
     sim: EffectSim,
-    buffer: Arc<d3d12::Buffer>,
+    buffer: Arc<gpu::Buffer>,
     /// Sorted outputs: the (key, slot) buffer and its entries (a power of two).
-    sort: Option<(Arc<d3d12::Buffer>, u32)>,
+    sort: Option<(Arc<gpu::Buffer>, u32)>,
 }
 
 /// The visual effects of the renderer.
@@ -50,10 +50,10 @@ pub(super) struct Effects {
 pub(super) struct EffectRun {
     pub programs: Arc<Programs>,
     pub cb: VfxCb,
-    pub buffer: Arc<d3d12::Buffer>,
+    pub buffer: Arc<gpu::Buffer>,
     pub capacity: u32,
-    pub sort: Option<(Arc<d3d12::Buffer>, u32)>,
-    pub mesh: Option<Arc<D3d12Mesh>>,
+    pub sort: Option<(Arc<gpu::Buffer>, u32)>,
+    pub mesh: Option<Arc<OwnMesh>>,
     pub view: Option<View>,
     /// The frame debugger's event, while capturing.
     pub event: Option<FrameEvent>,
@@ -68,22 +68,22 @@ pub(super) fn sort_range(entries: u32) -> BufferRange {
 }
 
 /// Generates, expands and compiles an effect graph's stages.
-fn build(device: &d3d12::Device, db: &AssetDatabase, path: &str) -> Result<Programs, String> {
+fn build(device: &gpu::Device, db: &AssetDatabase, path: &str) -> Result<Programs, String> {
     let (asset, source) = effect_asset(db, path)?;
     let defines: Vec<String> = VFX_DEFINES.map(str::to_owned).to_vec();
-    let kernel = |entry: &str| -> Result<d3d12::Pipeline, String> {
-        let (dxil, _) = crate::program::compile_dxil_cached(&source, entry, Stage::Compute, &defines)
-            .map_err(|e| format!("{path}: {e}"))?;
+    let kernel = |entry: &str| -> Result<gpu::Pipeline, String> {
+        let (dxil, _) =
+            gpu::compile_stage(&source, entry, Stage::Compute, &defines).map_err(|e| format!("{path}: {e}"))?;
         device.create_compute_pipeline(&dxil).map_err(|e| format!("{path}: {entry}: {e}"))
     };
-    let draw_program = |vs_entry: &str| -> Result<DxilProgram, String> {
+    let draw_program = |vs_entry: &str| -> Result<Program, String> {
         let stage = |entry: &str, stage: Stage| {
-            crate::program::compile_dxil_cached(&source, entry, stage, &defines).map_err(|e| format!("{path}: {e}"))
+            gpu::compile_stage(&source, entry, stage, &defines).map_err(|e| format!("{path}: {e}"))
         };
         let (vs, listing) = stage(vs_entry, Stage::Vertex)?;
         let (ps, _) = stage("PSVfx", Stage::Fragment)?;
         let semantics = crate::dxil_reflect::input_semantics(&listing)?;
-        Ok(DxilProgram { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs: 1 })
+        Ok(Program { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs: 1 })
     };
     Ok(Programs {
         spawn: kernel("CSSpawn")?,
@@ -101,7 +101,7 @@ impl Effects {
     /// logged and kept as the asset's shader error).
     fn programs(
         &mut self,
-        device: &d3d12::Device,
+        device: &gpu::Device,
         db: &mut AssetDatabase,
         r: &str,
         errors: &mut HashMap<String, String>,
@@ -135,13 +135,13 @@ impl Effects {
     #[allow(clippy::too_many_arguments)]
     pub fn runs(
         &mut self,
-        device: &d3d12::Device,
+        device: &gpu::Device,
         db: &mut AssetDatabase,
         scene: &Scene,
         vp: &ViewParams<'_>,
         capturing: bool,
         textures: &mut Textures,
-        mut gpu_mesh: impl FnMut(&Arc<Mesh>) -> Result<Option<Arc<D3d12Mesh>>, String>,
+        mut gpu_mesh: impl FnMut(&Arc<Mesh>) -> Result<Option<Arc<OwnMesh>>, String>,
         hidden: impl Fn(&Scene, ObjectId) -> bool,
     ) -> Result<Vec<EffectRun>, String> {
         let mut ids: Vec<ObjectId> = self.states.keys().copied().collect();
@@ -186,7 +186,7 @@ impl Effects {
 }
 
 /// Sorts the particles of sorted effects by distance to the view's camera, before its main pass.
-pub(super) fn sort_runs(list: &mut d3d12::CommandList, runs: &[EffectRun]) -> Result<(), String> {
+pub(super) fn sort_runs(list: &mut gpu::CommandList, runs: &[EffectRun]) -> Result<(), String> {
     for run in runs {
         let Some((sort, n)) = &run.sort else { continue };
         let n = *n;
@@ -206,7 +206,7 @@ pub(super) fn sort_runs(list: &mut d3d12::CommandList, runs: &[EffectRun]) -> Re
     Ok(())
 }
 
-impl D3d12State {
+impl State {
     /// Advances every enabled VisualEffect of `scene` to `time` (seconds): events, spawning and the update kernel.
     /// Called once per frame before the views are drawn (each view only draws the particles).
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
@@ -216,7 +216,7 @@ impl D3d12State {
     }
 
     fn simulate_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) -> Result<(), String> {
-        let D3d12State { device, effects, shader_errors, .. } = self;
+        let State { device, effects, shader_errors, .. } = self;
         let depth = effects.depth.clone();
         let mut live = FastSet::default();
         let mut work: Vec<(ObjectId, EffectStep)> = Vec::new();
@@ -248,7 +248,7 @@ impl D3d12State {
         }
         let mut srvs = [Bind::None; 9];
         if let Some((view, ..)) = &depth {
-            srvs[8] = Bind::Texture(view.as_d3d12().ok_or("a target of another renderer")?);
+            srvs[8] = Bind::Texture(view.as_own().ok_or("a target of another renderer")?);
         }
         let mut list = device.command_list()?;
         for (cid, step) in work {
@@ -258,7 +258,7 @@ impl D3d12State {
                 list.clear_buffer(&st.buffer, 0, capacity as u64 * VFX_PARTICLE_BYTES)?;
             }
             let storage = [Bind::Buffer(&st.buffer, particle_range(capacity))];
-            let mut run = |kernel: &d3d12::Pipeline, x: u32, y: u32| -> Result<(), String> {
+            let mut run = |kernel: &gpu::Pipeline, x: u32, y: u32| -> Result<(), String> {
                 list.set_pipeline(kernel);
                 list.set_constants(6, bytemuck::bytes_of(&step.cb))?;
                 list.set_resources(&srvs)?;

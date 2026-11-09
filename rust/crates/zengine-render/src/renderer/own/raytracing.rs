@@ -1,4 +1,4 @@
-//! Ray tracing acceleration structures of scripts on the engine's own D3D12 backend (DXR 1.1, backlog G-1): the
+//! Ray tracing acceleration structures of scripts on the engine's own backends (DXR 1.1, backlog G-1): the
 //! instances are kept as on wgpu ([`RtasSet`]); a build records the bottom level structures of new meshes and the
 //! top level one in one list. Compute kernels trace them with ray queries ([`super::compute`]).
 
@@ -7,9 +7,9 @@ use std::sync::Arc;
 use super::*;
 use crate::raytracing::{RtasSet, custom_id, instance_transform, mesh_key};
 
-pub(super) type D3d12Rtas = RtasSet<d3d12::AccelStructure, Arc<d3d12::AccelStructure>>;
+pub(super) type OwnRtas = RtasSet<gpu::AccelStructure, Arc<gpu::AccelStructure>>;
 
-impl D3d12State {
+impl State {
     /// Whether scripts can trace rays: a GPU with DXR 1.1.
     pub fn ray_tracing(&self) -> bool {
         self.device.ray_queries()
@@ -74,7 +74,7 @@ impl D3d12State {
         }
         let Some(instances) = self.rtas.instances(db, scene, rtas) else { return false };
         let (device, set) = (&self.device, &mut self.rtas);
-        let mut build = || -> Result<Arc<d3d12::AccelStructure>, String> {
+        let mut build = || -> Result<Arc<gpu::AccelStructure>, String> {
             let mut list = device.command_list()?;
             for (_, mesh) in set.missing(&instances) {
                 let positions: Vec<[f32; 3]> =

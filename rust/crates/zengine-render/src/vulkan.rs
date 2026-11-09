@@ -66,6 +66,34 @@ const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
 /// Picks the adapter whose name contains the value.
 pub const ADAPTER_VAR: &str = "ZENGINE_VULKAN_ADAPTER";
 
+/// The API's name, for users.
+pub const NAME: &str = "Vulkan";
+
+/// A render program's code as [`PipelineCache`] takes it.
+pub type Program = SpirvProgram;
+
+/// A stage as pipelines take it: SPIR-V through the disk cache, with DXC's listing of the same stage as DXIL, which
+/// is what the renderer reflects on every backend (a second compile of the stage, cached too). Each resource is
+/// bound where its DXIL register says.
+pub fn compile_stage(
+    source: &str,
+    entry: &str,
+    stage: crate::dxc::Stage,
+    defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    let mut words = crate::program::compile_cached(source, entry, stage, defines)?;
+    let (_, listing) = crate::program::compile_dxil_cached(source, entry, stage, defines)?;
+    // The registers DXIL has: resources declared without one, or with a `[[vk::binding]]` for wgpu's layouts, are
+    // numbered otherwise in SPIR-V, and the renderer binds by what the listing says.
+    spirv::bind_by_registers(&mut words, &crate::passthrough::dxil_registers(&listing)?);
+    Ok((spirv_bytes(&words), listing))
+}
+
+/// A compute kernel with ray queries: not on this backend yet.
+pub fn compile_ray_kernel(_source: &str, entry: &str, _defines: &[String]) -> Result<(Vec<u8>, String), String> {
+    Err(format!("{entry}: ray queries are not made on Vulkan yet"))
+}
+
 fn check<T>(what: &str, r: Result<T, vk::Result>) -> Result<T, String> {
     r.map_err(|e| format!("Vulkan {what}: {e}"))
 }
@@ -2174,6 +2202,8 @@ pub struct SpirvProgram {
     pub id: u64,
     pub vs: Vec<u8>,
     pub ps: Option<Vec<u8>>,
+    /// The vertex stage's input semantics, as D3D12 needs them: vertex attributes go by location here.
+    pub semantics: Vec<(String, u32)>,
     pub outputs: u32,
 }
 
@@ -2269,6 +2299,14 @@ pub enum Bind<'a> {
     None,
     Texture(&'a View),
     Buffer(&'a Buffer, BufferRange),
+    /// A top level acceleration structure (texture registers only).
+    Accel(&'a AccelStructure),
+}
+
+/// A ray tracing acceleration structure: not made on this backend yet ([`Device::ray_queries`] is false), so there
+/// is never one.
+pub struct AccelStructure {
+    _never: std::convert::Infallible,
 }
 
 /// What a list remembers of a [`Bind`] until the draw that needs it has its pipeline.
@@ -2473,9 +2511,16 @@ impl CommandList {
         if b.usage.contains(BufferUsage::MAP_READ) {
             return;
         }
-        let from = BufferState::from_u8(b.inner.state.swap(to as u8, Ordering::Relaxed));
-        // Writes to storage are ordered by `storage_barrier`.
-        if from == to || from == BufferState::Fresh {
+        let mut from = BufferState::from_u8(b.inner.state.swap(to as u8, Ordering::Relaxed));
+        if from == BufferState::Fresh {
+            // A new buffer reads zero, as on D3D12 (particles that are not alive, counters): filled before its
+            // first use.
+            self.end_rendering();
+            // SAFETY: the list keeps the buffer.
+            unsafe { self.inner.device.cmd_fill_buffer(self.buffer, b.inner.buffer, 0, vk::WHOLE_SIZE, 0) };
+            from = BufferState::CopyDest;
+        } else if from == to {
+            // Writes to storage are ordered by `storage_barrier`.
             return;
         }
         self.end_rendering();
@@ -2677,6 +2722,7 @@ impl CommandList {
                 self.use_buffer(buf, if storage { BufferState::Storage } else { BufferState::Read });
                 (Bound::Buffer(buf.inner.buffer, r.offset, r.size), [buf.inner.id, r.offset, r.size, 2])
             }
+            Bind::Accel(a) => match a._never {},
         })
     }
 
@@ -3086,6 +3132,19 @@ impl CommandList {
             )
         };
         Ok(())
+    }
+
+    /// A bottom level acceleration structure of a triangle mesh: not on this backend yet.
+    pub fn build_blas(&mut self, _positions: &[[f32; 3]], _indices: &[u32]) -> Result<Arc<AccelStructure>, String> {
+        Err("Vulkan: acceleration structures are not made yet".into())
+    }
+
+    /// A top level acceleration structure of instances: not on this backend yet.
+    pub fn build_tlas(
+        &mut self,
+        _instances: &[(&Arc<AccelStructure>, [f32; 12], u32, u8)],
+    ) -> Result<Arc<AccelStructure>, String> {
+        Err("Vulkan: acceleration structures are not made yet".into())
     }
 
     /// Storage written by earlier draws or dispatches is complete before the next one with storage.

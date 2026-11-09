@@ -1,4 +1,4 @@
-//! Compute shaders of scripts on the engine's own D3D12 backend (backlog G-1): kernels compiled to DXIL and reflected
+//! Compute shaders of scripts on the engine's own backends (backlog G-1): kernels compiled for the backend and reflected
 //! from DXC's listing (no naga), each dispatch on a list of its own, buffers in GPU memory read back through a copy.
 //! What the kernels bind and the values set by name are shared with wgpu ([`crate::compute::Compute`]). Kernels with
 //! ray queries (shader model 6.5, DXR 1.1) trace the acceleration structures of [`super::raytracing`].
@@ -8,29 +8,29 @@ use std::sync::Arc;
 
 use super::*;
 use crate::compute::{Dispatch, KERNEL_DEFINES, Kernel};
-use crate::d3d12::Bind;
-use crate::d3d12::{SRV_SLOTS, UAV_SLOTS};
 use crate::dxc::{CB_BASE, MAX_CB_SLOTS, SRV_BASE, Stage, UAV_BASE};
 use crate::rhi::{BufferRange, BufferUsage};
+use gpu::Bind;
+use gpu::{SRV_SLOTS, UAV_SLOTS};
 
 /// A kernel's pipeline, and the buffers it reads or writes as raw bytes (`ByteAddressBuffer`): their views are raw,
 /// those of the others structured with the buffer's stride.
-pub(super) struct D3d12Kernel {
-    pipeline: d3d12::Pipeline,
+pub(super) struct OwnKernel {
+    pipeline: gpu::Pipeline,
     raw: BTreeSet<String>,
 }
 
-pub(super) type D3d12Compute = crate::compute::Compute<D3d12Kernel, d3d12::Buffer>;
+pub(super) type OwnCompute = crate::compute::Compute<OwnKernel, gpu::Buffer>;
 
-fn build_kernel(device: &d3d12::Device, source: &str, path: &str, name: &str) -> Result<Kernel<D3d12Kernel>, String> {
+fn build_kernel(device: &gpu::Device, source: &str, path: &str, name: &str) -> Result<Kernel<OwnKernel>, String> {
     let defines = KERNEL_DEFINES.map(str::to_owned);
     let compiled = if crate::passthrough::uses_ray_queries(source) {
         if !device.ray_queries() {
             return Err(format!("{path}: kernel {name}: this GPU has no ray queries (DXR 1.1)"));
         }
-        crate::passthrough::dxil(source, name, &defines)
+        gpu::compile_ray_kernel(source, name, &defines)
     } else {
-        crate::program::compile_dxil_cached(source, name, Stage::Compute, &defines)
+        gpu::compile_stage(source, name, Stage::Compute, &defines)
     };
     let (dxil, listing) = compiled.map_err(|e| format!("{path}: {e}"))?;
     let reflection = crate::dxil_reflect::reflect(&listing).map_err(|e| format!("{path}: kernel {name}: {e}"))?;
@@ -49,14 +49,14 @@ fn build_kernel(device: &d3d12::Device, source: &str, path: &str, name: &str) ->
     }
     let pipeline = device.create_compute_pipeline(&dxil).map_err(|e| format!("{path}: kernel {name}: {e}"))?;
     let raw = crate::dxil_reflect::raw_buffers(&listing)?;
-    Ok(Kernel::from_reflection(name, D3d12Kernel { pipeline, raw }, &reflection))
+    Ok(Kernel::from_reflection(name, OwnKernel { pipeline, raw }, &reflection))
 }
 
 /// Records `d` with `groups` thread groups and submits it; `tlas`: its acceleration structures by binding.
 fn run(
-    device: &d3d12::Device,
-    d: &Dispatch<'_, D3d12Kernel, d3d12::Buffer>,
-    tlas: &[(u32, Arc<d3d12::AccelStructure>)],
+    device: &gpu::Device,
+    d: &Dispatch<'_, OwnKernel, gpu::Buffer>,
+    tlas: &[(u32, Arc<gpu::AccelStructure>)],
     groups: [u32; 3],
 ) -> Result<(), String> {
     let mut list = device.command_list()?;
@@ -94,12 +94,12 @@ fn run(
     device.submit(list).map(|_| ())
 }
 
-impl D3d12State {
+impl State {
     fn compute_state(
         &mut self,
         db: &mut AssetDatabase,
         shader_ref: &str,
-    ) -> Option<&mut crate::compute::ComputeState<D3d12Kernel>> {
+    ) -> Option<&mut crate::compute::ComputeState<OwnKernel>> {
         let device = &self.device;
         let mut build = |source: &str, path: &str, name: &str| build_kernel(device, source, path, name);
         self.compute.state(&mut self.shaders, &mut self.shader_errors, db, shader_ref, &mut build)

@@ -1,4 +1,4 @@
-//! Light probes on the engine's own D3D12 backend (backlog G-1): the textures of baked and real-time probes
+//! Light probes on the engine's own backends (backlog G-1): the textures of baked and real-time probes
 //! ([`crate::renderer::gi`], [`crate::renderer::dynamic_gi`]), made and written by the scene pass's list.
 
 use super::*;
@@ -6,19 +6,19 @@ use crate::renderer::gi::ProbeGpu;
 use crate::rhi::Dimension;
 
 /// The three probe textures, as the scene pass binds them (t21, t22, t23).
-pub(super) type ProbeViews = Arc<[d3d12::View; 3]>;
+pub(super) type ProbeViews = Arc<[gpu::View; 3]>;
 
 /// The largest side of a 3D texture (`D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION`).
 const LIMIT_3D: u32 = 2048;
 
-/// [`ProbeGpu`] on D3D12, through the frame's list; the first failure kept for the pass to return.
-pub(super) struct D3d12Probes<'a> {
-    pub(super) device: &'a d3d12::Device,
-    pub(super) list: &'a mut d3d12::CommandList,
+/// [`ProbeGpu`] here, through the frame's list; the first failure kept for the pass to return.
+pub(super) struct OwnProbes<'a> {
+    pub(super) device: &'a gpu::Device,
+    pub(super) list: &'a mut gpu::CommandList,
     pub(super) failed: Option<String>,
 }
 
-impl D3d12Probes<'_> {
+impl OwnProbes<'_> {
     fn try_make(&mut self, size: [u32; 3], data: &[Vec<u8>; 3]) -> Result<ProbeViews, String> {
         let [width, height, depth] = size;
         let desc = TextureDesc {
@@ -37,12 +37,12 @@ impl D3d12Probes<'_> {
             self.list.write_texture(&texture, 0, 0, bytes)?;
             views.push(self.device.create_view(&texture, &whole(&desc))?);
         }
-        let views: [d3d12::View; 3] = views.try_into().map_err(|_| "three probe textures")?;
+        let views: [gpu::View; 3] = views.try_into().map_err(|_| "three probe textures")?;
         Ok(Arc::new(views))
     }
 }
 
-impl ProbeGpu for D3d12Probes<'_> {
+impl ProbeGpu for OwnProbes<'_> {
     type Textures = ProbeViews;
 
     fn limit(&self) -> u32 {
