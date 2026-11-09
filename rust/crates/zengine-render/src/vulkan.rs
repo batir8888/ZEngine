@@ -1452,6 +1452,7 @@ impl Device {
                 buffers: Vec::new(),
                 current: 0,
                 vsync: true,
+                wanted: None,
                 acquired: fence,
                 ready: Vec::new(),
             };
@@ -1593,22 +1594,23 @@ impl Device {
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => true,
             Err(e) => return Err(format!("Vulkan present: {e}")),
         };
-        if stale || vsync != s.vsync {
+        let (w, h) = s.size();
+        let resized = s.wanted.take().is_some();
+        if stale || resized || vsync != s.vsync {
             s.vsync = vsync;
-            let back = s.back_buffer();
-            let (w, h) = (back.width, back.height);
             self.build_swapchain(s, w, h)?;
         } else if let Err(e) = self.acquire(s) {
-            let back = s.back_buffer();
-            let (w, h) = (back.width, back.height);
             self.build_swapchain(s, w, h).map_err(|_| e)?;
         }
         Ok(value)
     }
 
-    /// Gives the chain's buffers a new size (the window's, after it was resized). Waits for the GPU.
+    /// Gives the chain's buffers a new size (the window's, after it was resized) at the end of the next
+    /// [`Device::present`]. Not now: a buffer is taken at this point, and NVIDIA's driver on Wayland crashed when a
+    /// chain was replaced with a buffer taken and never shown.
     pub fn resize_swapchain(&self, s: &mut Swapchain, width: u32, height: u32) -> Result<(), String> {
-        self.build_swapchain(s, width.max(1), height.max(1))
+        s.wanted = Some((width.max(1), height.max(1)));
+        Ok(())
     }
 
     /// A pipeline drawing triangles into one RGBA8 target with vertex and pixel shader SPIR-V (see
@@ -2257,6 +2259,8 @@ pub struct Swapchain {
     /// The buffer taken to draw into.
     current: u32,
     vsync: bool,
+    /// The size asked for by [`Device::resize_swapchain`], until the next [`Device::present`] gives it.
+    wanted: Option<(u32, u32)>,
     /// Signalled when the window gives the next buffer.
     acquired: vk::Fence,
     /// Signalled when the frame's last list is done: what the presentation waits for. One per buffer: a
@@ -2268,6 +2272,19 @@ impl Swapchain {
     /// The buffer this frame draws into, until [`Device::present`].
     pub fn back_buffer(&self) -> &Texture {
         &self.buffers[self.current as usize]
+    }
+
+    /// The size of the buffers, or the size they are about to get.
+    pub fn size(&self) -> (u32, u32) {
+        self.wanted.unwrap_or_else(|| {
+            let back = self.back_buffer();
+            (back.width, back.height)
+        })
+    }
+
+    /// False once replacing the buffers failed: the chain cannot be used any more.
+    pub fn has_buffers(&self) -> bool {
+        !self.buffers.is_empty()
     }
 }
 

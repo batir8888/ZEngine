@@ -205,14 +205,12 @@ impl State {
                 Err(e) => self.failed("back buffer", &e),
             }
         }
-        if let Some(chain) = &mut self.swapchain {
-            let back = chain.back_buffer();
-            if (back.width, back.height) != (w, h)
-                && let Err(e) = self.device.resize_swapchain(chain, w, h)
-            {
-                self.failed("resizing the window's buffers", &e);
-                self.swapchain = None;
-            }
+        if let Some(chain) = &mut self.swapchain
+            && chain.size() != (w, h)
+            && let Err(e) = self.device.resize_swapchain(chain, w, h)
+        {
+            self.failed("resizing the window's buffers", &e);
+            self.swapchain = None;
         }
     }
 
@@ -238,7 +236,7 @@ impl State {
             self.show_backbuffer_in(&mut list, back, format, w, h)?;
             self.device.present(&mut chain, list, vsync)
         });
-        self.swapchain = Some(chain);
+        self.swapchain = chain.has_buffers().then_some(chain);
         if let Err(e) = result {
             self.failed("presenting", &e);
         }
