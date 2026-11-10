@@ -1880,6 +1880,17 @@ impl Swapchain {
         // SAFETY: reading the chain's index.
         &self.buffers[unsafe { self.chain.GetCurrentBackBufferIndex() } as usize]
     }
+
+    /// The size of the buffers.
+    pub fn size(&self) -> (u32, u32) {
+        let back = self.back_buffer();
+        (back.width, back.height)
+    }
+
+    /// False once replacing the buffers failed: the chain cannot be used any more.
+    pub fn has_buffers(&self) -> bool {
+        !self.buffers.is_empty()
+    }
 }
 
 /// Shaders and fixed-function state for draws or dispatches; see [`Device::create_render_pipeline`] and
