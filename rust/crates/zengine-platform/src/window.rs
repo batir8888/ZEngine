@@ -2,7 +2,7 @@
 //! [`Window::pump_messages`] once per frame.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use winit::application::ApplicationHandler;
@@ -401,13 +401,26 @@ impl State {
     }
 }
 
+/// The clipboard handle lives for the whole process: arboard's X11 backend stops serving the selection when
+/// its last handle is dropped, and a session without a clipboard manager (bare Wayland + XWayland) loses the
+/// copied data at once. One shared handle keeps the server alive; a failed init is retried on the next call.
+static CLIPBOARD: LazyLock<Mutex<Option<arboard::Clipboard>>> = LazyLock::new(|| Mutex::new(None));
+
+fn with_clipboard<T>(f: impl FnOnce(&mut arboard::Clipboard) -> T) -> Option<T> {
+    let mut cb = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    if cb.is_none() {
+        *cb = arboard::Clipboard::new().ok();
+    }
+    cb.as_mut().map(f)
+}
+
 /// Text on the system clipboard. Empty when there is none.
 pub fn clipboard_text() -> String {
-    arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default()
+    with_clipboard(|c| c.get_text().unwrap_or_default()).unwrap_or_default()
 }
 
 pub fn set_clipboard_text(text: &str) {
-    if let Ok(mut c) = arboard::Clipboard::new() {
+    with_clipboard(|c| {
         let _ = c.set_text(text);
-    }
+    });
 }
