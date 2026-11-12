@@ -1,13 +1,15 @@
 # Installs a .NET SDK with the wasm-tools workload into rust/.dotnet: it builds the web player with C# scripts
 # (managed/ZEngine.Web, scripts/players.ps1 -Rid web). A separate SDK, because installing a workload into the system's
-# .NET (Program Files) needs administrator rights. The workload brings Emscripten 3.1.56, the version of rust/.emsdk.
-param([string]$Version = "10.0.401")
+# .NET (Program Files) needs administrator rights. The workload brings Emscripten 6.0.2 (.NET 11); rust/.emsdk is
+# still 3.1.56 — the web player with .NET needs the emsdk update first (see docs/BACKLOG.md, "Долг").
+param([string]$Version = "11.0.100")
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $dest = Join-Path $root "rust\.dotnet"
 $exe = Join-Path $dest $(if ($IsLinux -or $IsMacOS) { "dotnet" } else { "dotnet.exe" })
-if (-not (Test-Path $exe)) {
+$installed = if (Test-Path $exe) { (& $exe --version) } else { "" }
+if ($installed -notlike "$($Version.Split('.')[0]).*") {
     $installer = Join-Path ([IO.Path]::GetTempPath()) "dotnet-install.ps1"
     Invoke-WebRequest https://dot.net/v1/dotnet-install.ps1 -OutFile $installer -UseBasicParsing
     & $installer -Version $Version -InstallDir $dest -NoPath

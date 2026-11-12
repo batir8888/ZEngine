@@ -15,7 +15,7 @@
 ## Требования
 
 * Windows 10/11 x64 с GPU Direct3D 12 (основная платформа); Linux с Vulkan собирается, но пока не проверен
-* Rust 1.99.1 (`rustup`), .NET 10 SDK
+* Rust 1.99.1 (`rustup`), .NET 11 SDK
 * DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
   (dxc.exe из Windows SDK собран без SPIR-V); на Linux — см. [Сборка на Linux](#сборка-на-linux)
 * Доступ в интернет при первой сборке (crates.io, NuGet-пакет Roslyn)
@@ -50,23 +50,23 @@ powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\
 Быстрый путь — `scripts/build-linux.sh`: проверяет инструменты и заголовки, скачивает DXC в `rust/.dxc`, собирает
 release и кладёт рядом с бинарниками в `rust/target/release` всё нужное для запуска (`managed/` — без него C#-скрипты
 не компилируются, `packages/`, `fonts/`, `dxc/`), так что `rust/target/release/zengine-editor` сразу работает (`--debug`, `--test` — ещё и тесты, `--dist [папка]` — переносимая папка как у `dist.ps1`, без `pwsh`;
-`--help` — все флаги). Если .NET 10 SDK не найден, скрипт ставит его в `~/.dotnet`
+`--help` — все флаги). Если .NET 11 SDK не найден, скрипт ставит его в `~/.dotnet`
 (`dotnet-install.sh` от Microsoft, без sudo); остальные системные пакеты (шаг 1) и Rust (шаг 2) он не ставит. Ниже — то же вручную.
 
 1. Системные пакеты: компилятор C и `pkg-config`, заголовки ALSA (звук, cpal) и libudev (геймпады, gilrs),
    драйвер Vulkan. Debian / Ubuntu:
 
    ```bash
-   sudo apt install build-essential pkg-config libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 dotnet-sdk-10.0
+   sudo apt install build-essential pkg-config libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 dotnet-sdk-11.0
    ```
 
    Fedora:
 
    ```bash
-   sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel systemd-devel vulkan-loader mesa-vulkan-drivers libxkbcommon-x11 dotnet-sdk-10.0
+   sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel systemd-devel vulkan-loader mesa-vulkan-drivers libxkbcommon-x11 dotnet-sdk-11.0
    ```
 
-   Если в репозиториях дистрибутива нет .NET 10, поставьте SDK скриптом `dotnet-install.sh` с сайта Microsoft.
+   Если в репозиториях дистрибутива нет .NET 11, поставьте SDK скриптом `dotnet-install.sh` с сайта Microsoft.
 2. Rust через [rustup](https://rustup.rs); нужная версия (1.99.1) подтянется сама по `rust/rust-toolchain.toml`.
 3. DXC с выводом SPIR-V: из того же релиза, что берёт `scripts/fetch-dxc.ps1`
    ([v1.9.2609](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609)), скачайте архив
@@ -129,7 +129,7 @@ Linux-плеер с Windows собирается кросс-компиляцие
 `x86_64-pc-windows-gnu`). Linux-сборка, сделанная на Windows, дополнительно упаковывается в `<папка>.tar.gz`: только
 так сохраняется бит исполнения у плеера. Переносите на Linux этот архив, а не папку.
 
-NativeAOT нужен .NET 10 SDK и линкер платформы: на Windows — Visual Studio с «Desktop development with C++», на
+NativeAOT нужен .NET 11 SDK и линкер платформы: на Windows — Visual Studio с «Desktop development with C++», на
 Linux — clang или gcc. Редактор пишет `Library\AotBuild\GameAssembly.csproj` и вызывает `dotnet publish`. Первая
 сборка скачивает ILCompiler из NuGet, следующие занимают около 15 с. Для компиляции нужен вариант ZEngine.dll без
 Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вручную —
@@ -153,9 +153,10 @@ Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вру
 `.wasm`). Звук запускается после первого клика или нажатия клавиши — так требуют браузеры.
 
 Плееры для браузера редактор берёт из `players\web\` (с .NET — из `players\web\dotnet\`). Их собирают Emscripten SDK
-3.1.56 и, для плеера с .NET, отдельный .NET SDK с workload `wasm-tools` в `rust\.dotnet` (в системный .NET workload
-без прав администратора не поставить; workload приносит свой Emscripten той же версии). Оба скрипта скачивают около
-1,5 ГБ:
+3.1.56 и, для плеера с .NET, отдельный .NET SDK 11 с workload `wasm-tools` в `rust\.dotnet` (в системный .NET workload
+без прав администратора не поставить). Внимание: workload .NET 11 приносит Emscripten 6.0.2, а `rust\.emsdk` пока
+3.1.56 — плеер со скриптами после перехода на .NET 11 не пересобран, см. «Долг» в `docs/BACKLOG.md`. Оба скрипта
+скачивают около 1,5 ГБ:
 
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1        rem Emscripten SDK в rust\.emsdk

@@ -6,8 +6,8 @@
        wasm-tools workload); the published _framework/ folder is players/web/dotnet/. Game builds only add their script
        assemblies (to game.pak): the interpreter runs them, so a game build needs no relink. -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <LangVersion>14.0</LangVersion>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>15.0</LangVersion>
     <OutputType>Exe</OutputType>
     <AssemblyName>ZEngine.Web</AssemblyName>
     <RootNamespace>ZEngine.Web</RootNamespace>

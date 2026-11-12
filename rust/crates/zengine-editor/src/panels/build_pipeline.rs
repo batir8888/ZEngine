@@ -377,7 +377,7 @@ fn aot_project(rid: &str, zengine: &Path, scripts: &[PathBuf], rd_xml: bool, dev
         r#"<Project Sdk="Microsoft.NET.Sdk">
   <!-- Written by the ZEngine editor for NativeAOT player builds (rewritten by every build). -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <OutputType>Library</OutputType>
     <AssemblyName>GameAssembly</AssemblyName>
     <EnableDefaultItems>false</EnableDefaultItems>
@@ -445,7 +445,7 @@ fn publish_aot(
     tick: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let dotnet = dotnet_sdk().ok_or(
-        "NativeAOT needs the .NET 10 SDK (https://dot.net), and the platform linker: Visual Studio's \"Desktop \
+        "NativeAOT needs the .NET 11 SDK (https://dot.net), and the platform linker: Visual Studio's \"Desktop \
          development with C++\" on Windows, clang or gcc on Linux",
     )?;
     let project = dir.join("GameAssembly.csproj");
@@ -1013,7 +1013,7 @@ impl EditorApp {
                 }
             }
             Err(err) => r.warnings.push(format!(
-                "The .NET runtime was not bundled ({err}); players will need .NET 10 installed for C# scripts"
+                "The .NET runtime was not bundled ({err}); players will need .NET 11 installed for C# scripts"
             )),
         }
         if !server && let Ok(rd) = std::fs::read_dir(self.exe_dir.join("fonts")) {
