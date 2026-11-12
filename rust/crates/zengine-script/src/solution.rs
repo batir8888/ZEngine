@@ -231,7 +231,7 @@ pub fn build_csproj(managed_dir: &Path, spec: &CsprojSpec) -> String {
     o += "  </PropertyGroup>\r\n";
     o += "  <Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" />\r\n";
     o += "  <PropertyGroup>\r\n";
-    o += "    <TargetFramework>net10.0</TargetFramework>\r\n";
+    o += "    <TargetFramework>net11.0</TargetFramework>\r\n";
     o += "    <LangVersion>latest</LangVersion>\r\n";
     o += &format!("    <AssemblyName>{name}</AssemblyName>\r\n");
     o += "    <RootNamespace></RootNamespace>\r\n";

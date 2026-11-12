@@ -172,11 +172,11 @@ try {
     } finally { Pop-Location }
     Copy-Item -Force $built (Join-Path $out $exe)
 
-    # ---- the .NET runtime: the version this machine's newest .NET 10 runtime has ----
-    Need "dotnet" "Install the .NET 10 SDK."
-    $version = & dotnet --list-runtimes | ForEach-Object { if ($_ -match "^Microsoft\.NETCore\.App (10\.\d+\.\d+) ") { $Matches[1] } } |
+    # ---- the .NET runtime: the version this machine's newest .NET 11 runtime has ----
+    Need "dotnet" "Install the .NET 11 SDK."
+    $version = & dotnet --list-runtimes | ForEach-Object { if ($_ -match "^Microsoft\.NETCore\.App (11\.\d+\.\d+) ") { $Matches[1] } } |
         Sort-Object { [Version]$_ } | Select-Object -Last 1
-    if (-not $version) { throw "no .NET 10 runtime installed (dotnet --list-runtimes)" }
+    if (-not $version) { throw "no .NET 11 runtime installed (dotnet --list-runtimes)" }
     Write-Host "=== .NET runtime $version for $Rid"
     $id = "microsoft.netcore.app.runtime.$Rid"
     $pkgZip = Join-Path $tmp "$id.zip"
@@ -189,7 +189,7 @@ try {
     $fw = Join-Path $dotnet "shared/Microsoft.NETCore.App/$version"
     New-Item -ItemType Directory -Force $fxr, $fw | Out-Null
     $hostfxr = if ($Rid -eq "win-x64") { "hostfxr.dll" } else { "libhostfxr.so" }
-    Copy-Item (Join-Path $pkg "runtimes/$Rid/lib/net10.0/*") $fw
+    Copy-Item (Join-Path $pkg "runtimes/$Rid/lib/net11.0/*") $fw
     Get-ChildItem (Join-Path $pkg "runtimes/$Rid/native") | ForEach-Object {
         Copy-Item $_.FullName $(if ($_.Name -eq $hostfxr) { $fxr } else { $fw })
     }

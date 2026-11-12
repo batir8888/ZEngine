@@ -387,7 +387,7 @@ impl ManagedRuntime {
         // installed one. hostfxr takes the .NET root from its own location.
         let hostfxr_path = bundled_hostfxr(managed_dir).or_else(find_hostfxr).ok_or_else(|| {
             format!(
-                "{HOSTFXR_LIB} not found: no '{}' folder and no .NET 10 runtime installed",
+                "{HOSTFXR_LIB} not found: no '{}' folder and no .NET 11 runtime installed",
                 bundled_dotnet_root(managed_dir).display()
             )
         })?;

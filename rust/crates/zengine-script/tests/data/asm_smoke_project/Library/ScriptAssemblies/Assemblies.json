@@ -18,6 +18,7 @@
       "defines": [
         "MY_DEFINE",
         "NET10_0_OR_GREATER",
+        "NET11_0_OR_GREATER",
         "OTHER",
         "ZENGINE",
         "ZENGINE_EDITOR",
@@ -45,6 +46,7 @@
       "defines": [
         "MY_DEFINE",
         "NET10_0_OR_GREATER",
+        "NET11_0_OR_GREATER",
         "OTHER",
         "ZENGINE",
         "ZENGINE_EDITOR",
@@ -72,6 +74,7 @@
       "defines": [
         "MY_DEFINE",
         "NET10_0_OR_GREATER",
+        "NET11_0_OR_GREATER",
         "OTHER",
         "ZENGINE",
         "ZENGINE_EDITOR",
@@ -101,6 +104,7 @@
         "HAS_ZENGINE",
         "MY_DEFINE",
         "NET10_0_OR_GREATER",
+        "NET11_0_OR_GREATER",
         "OTHER",
         "ZENGINE",
         "ZENGINE_EDITOR",
@@ -129,6 +133,7 @@
       "defines": [
         "MY_DEFINE",
         "NET10_0_OR_GREATER",
+        "NET11_0_OR_GREATER",
         "OTHER",
         "ZENGINE",
         "ZENGINE_EDITOR",
@@ -166,6 +171,7 @@
       "defines": [
         "MY_DEFINE",
         "NET10_0_OR_GREATER",
+        "NET11_0_OR_GREATER",
         "OTHER",
         "ZENGINE",
         "ZENGINE_EDITOR",

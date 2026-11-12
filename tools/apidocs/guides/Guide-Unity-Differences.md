@@ -11,7 +11,7 @@ API ZEngine строится по образцу Unity, поэтому боль�
 | | Unity | ZEngine |
 |---|---|---|
 | Пространства имён | `UnityEngine`, `UnityEditor` | `ZEngine`, `ZEngineEditor` (`using UnityEngine;` не компилируется) |
-| Язык и рантайм | C# + Mono / IL2CPP | C# 14, .NET 10, **CoreCLR** (JIT); Mono и AOT нет |
+| Язык и рантайм | C# + Mono / IL2CPP | C# 14, .NET 11, **CoreCLR** (JIT); Mono и AOT нет |
 | Платформа | Много платформ | Windows x64, Direct3D 11 |
 | Тестовый атрибут корутин | `[UnityTest]` | `[ZEngineTest]` |
 | `InitializeOnLoad` | основной способ | работает, но устарел — используйте `[OnCodeInitializing]` / `[OnCodeLoaded]` |

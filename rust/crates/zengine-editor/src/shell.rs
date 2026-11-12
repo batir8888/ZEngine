@@ -464,7 +464,7 @@ impl EditorApp {
         logo.set_generate_visual_content(progress::paint_logo);
         f.begin_box("");
         f.text("ZEngine Editor", "start-title");
-        f.text("Rust engine core  \u{2022}  .NET 10 / C# 14 scripting on CoreCLR", "start-sub");
+        f.text("Rust engine core  \u{2022}  .NET 11 / C# 14 scripting on CoreCLR", "start-sub");
         f.end();
         f.end();
         f.begin_box("start-buttons");
