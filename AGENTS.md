@@ -2,7 +2,7 @@
 
 ZEngine — редактор и рантайм интерактивных 3D/2D-приложений с API скриптов в духе Unity (ТЗ — `docs/TZ.md`,
 покрытие — `docs/COVERAGE.md`). Движок, редактор, плеер и CLI написаны на Rust (cargo-воркспейс `rust/`, тулчейн
-1.99.1), рендер — свои D3D12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V), wgpu только в вебе (HLSL → DXC → SPIR-V → naga), физика Rapier, звук cpal + symphonia. Скрипты на
+1.100.0), рендер — свои D3D12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V), wgpu только в вебе (HLSL → DXC → SPIR-V → naga), физика Rapier, звук cpal + symphonia. Скрипты на
 C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`managed/ZEngine`). Прежняя C++-версия есть только в
 ветке `cpp-deprecated`. Движок переименован из Prism в ZEngine, папка репозитория по-прежнему `PrismEngine`;
 оставшиеся строки с `PrismEngine` (например, в `zengine-script/tests/it/solution.rs`) не трогать. Основная

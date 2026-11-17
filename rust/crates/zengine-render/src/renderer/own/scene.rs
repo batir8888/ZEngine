@@ -747,8 +747,8 @@ impl State {
         }
         f.fog_color = cb::color(st.fog_color);
         f.fog_params = [if vp.fog { st.fog_mode as f32 } else { 0.0 }, st.fog_density, st.fog_start, st.fog_end];
-        for c in 0..3 {
-            f.ambient[c] *= st.ambient_intensity;
+        for a in &mut f.ambient[..3] {
+            *a *= st.ambient_intensity;
         }
         let sky_tex = if st.sky_texture.is_empty() { None } else { db.load_texture(&st.sky_texture.clone()) };
         let sky = match &sky_tex {

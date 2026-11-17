@@ -1,6 +1,6 @@
 # Rust port
 
-ZEngine was rewritten in Rust (toolchain pinned to **1.99.1** in `rust/rust-toolchain.toml`); the
+ZEngine was rewritten in Rust (toolchain pinned to **1.100.0** in `rust/rust-toolchain.toml`); the
 code lives in the `rust/` cargo workspace. Every module is ported (engine, player and editor) and the C++
 tree has been removed from `main`: the last C++ version is the `cpp-deprecated` branch. C++ file names
 below and in the crates' docs (`engine/src/...`, `editor/src/...`, `tests/smoke_*.cpp`) refer to that
