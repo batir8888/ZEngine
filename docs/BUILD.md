@@ -15,7 +15,7 @@
 ## Требования
 
 * Windows 10/11 x64 с GPU Direct3D 12 (основная платформа); Linux с Vulkan собирается, но пока не проверен
-* Rust 1.99.1 (`rustup`), .NET 11 SDK
+* Rust 1.100.0 (`rustup`), .NET 11 SDK
 * DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
   (dxc.exe из Windows SDK собран без SPIR-V); на Linux — см. [Сборка на Linux](#сборка-на-linux)
 * Доступ в интернет при первой сборке (crates.io, NuGet-пакет Roslyn)
@@ -67,7 +67,7 @@ release и кладёт рядом с бинарниками в `rust/target/rel
    ```
 
    Если в репозиториях дистрибутива нет .NET 11, поставьте SDK скриптом `dotnet-install.sh` с сайта Microsoft.
-2. Rust через [rustup](https://rustup.rs); нужная версия (1.99.1) подтянется сама по `rust/rust-toolchain.toml`.
+2. Rust через [rustup](https://rustup.rs); нужная версия (1.100.0) подтянется сама по `rust/rust-toolchain.toml`.
 3. DXC с выводом SPIR-V: из того же релиза, что берёт `scripts/fetch-dxc.ps1`
    ([v1.9.2609](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609)), скачайте архив
    `linux_dxc_*.x86_x64.tar.gz` и распакуйте в `rust/.dxc`, чтобы получилось `rust/.dxc/bin/dxc`:

@@ -988,8 +988,8 @@ pub fn apply_model_import_settings(model: &mut ModelData, s: &ModelImportSetting
                 v.position *= s.scale;
             }
             for bp in &mut m.bind_poses {
-                for c in 0..3 {
-                    bp.m[3][c] *= s.scale;
+                for t in &mut bp.m[3][..3] {
+                    *t *= s.scale;
                 }
             }
         }
