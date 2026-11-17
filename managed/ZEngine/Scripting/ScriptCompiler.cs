@@ -119,7 +119,7 @@ namespace ZEngine
         }
     }
 
-    // Compiles Assets/**/*.cs with Roslyn (C# 14 until the package with C# 15 ships, .NET 11 APIs) into script assemblies (see AssemblyLayout).
+    // Compiles Assets/**/*.cs with Roslyn (C# 15, .NET 11 APIs) into script assemblies (see AssemblyLayout).
 #if !ZENGINE_AOT
     internal static class ScriptCompiler
     {
