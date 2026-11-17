@@ -836,10 +836,6 @@ D3D12, wgpu и naga в её сборках нет. Идёт этап 2 (Vulkan):
   линкуется с `rust/.emsdk` 3.1.56 (`scripts/fetch-emsdk.ps1`) — ABI двух версий Emscripten может не совпасть.
   Нужен emsdk 6.0.x и проверка связки (`scripts/players.ps1 -Rid web`); заодно пересмотреть обход wasm-opt в
   `zengine-player/build.rs` и `egl_web.rs` (писались под 3.1.56). Десктопные сборки .NET 11 проверены.
-- Roslyn в редакторе — пакет 5.9.0 (C# 14): стабильного пакета с C# 15 на NuGet ещё нет (в SDK .NET 11 лежит
-  5.12, он не опубликован). Скрипты компилируются с `LanguageVersion.Latest` = C# 14, пока пакет не выйдет;
-  `ZEngine.dll` собирается SDK-компилятором с C# 15. Поднять пакет, когда появится, и заменить «C# 14» на «C# 15»
-  в описаниях скриптов (README, `docs/SCRIPTING.md`, `docs/COVERAGE.md`, справка API, стартовый экран и меню Help).
 
 ## Освещение
 

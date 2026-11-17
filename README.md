@@ -3,7 +3,7 @@
 # ZEngine
 
 Редактор и рантайм интерактивных 3D- и 2D-приложений с API скриптов в духе Unity. Движок, редактор и плеер написаны
-на Rust, игровой код пишется на C# 14 и .NET 11.
+на Rust, игровой код пишется на C# 15 и .NET 11.
 
 ![Редактор ZEngine: сцена из шаблона проекта, у сферы открыт Inspector со скриптом Bobbing](docs/images/editor.png)
 
@@ -49,7 +49,7 @@
 
 ### Скрипты на C#
 
-* C# 14 на .NET 11 / CoreCLR, компиляция Roslyn прямо в редакторе, сборки `.asmdef`.
+* C# 15 на .NET 11 / CoreCLR, компиляция Roslyn прямо в редакторе, сборки `.asmdef`.
 * `MonoBehaviour`, корутины, события столкновений, сериализуемые поля в Inspector, `ScriptableObject`.
 * Математика в стиле Unity.Mathematics (`float3`, `quaternion`, `math`), задачи Jobs, Native-коллекции, ECS.
 * Тесты: `[Test]`, `[TestCase]`, `[ZEngineTest]`, запуск из окна или командной строки с отчётом NUnit XML.
@@ -159,7 +159,7 @@ zengine.exe commands                               rem список всех к�
 |---|---|
 | Движок и редактор | Rust, cargo-воркспейс `rust/`, собственный UI Toolkit |
 | Рендер | свои Direct3D 12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V); wgpu в вебе (HLSL → DXC → SPIR-V → naga) |
-| Скрипты | C# 14, .NET 11, CoreCLR через hostfxr, Roslyn |
+| Скрипты | C# 15, .NET 11, CoreCLR через hostfxr, Roslyn |
 | Физика и звук | Rapier; cpal и symphonia |
 
 Лицензии сторонних компонентов перечислены в [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md).

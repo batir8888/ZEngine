@@ -395,7 +395,7 @@ namespace ZEngine
         // Like LoadScene, but reports whether the scene file was found and the load was requested.
         public static bool TryLoadScene(string nameOrPath)
         {
-            string p = ResolvePath(nameOrPath);
+            string? p = ResolvePath(nameOrPath);
             if (p == null) { Debug.LogError($"LoadScene: scene '{nameOrPath}' was not found"); return false; }
             fixed (byte* s = Native.Utf8(p)) Native.Api.SceneLoad(s);
             return true;
@@ -426,7 +426,7 @@ namespace ZEngine
         internal static string Normalize(string p) => (p ?? "").Replace('\\', '/').ToLowerInvariant();
 
         // Project-relative scene path for a name or path, or null when no such scene exists.
-        internal static string ResolvePath(string nameOrPath)
+        internal static string? ResolvePath(string nameOrPath)
         {
             if (string.IsNullOrWhiteSpace(nameOrPath)) return null;
             string wanted = nameOrPath.Replace('\\', '/');
@@ -447,8 +447,8 @@ namespace ZEngine
 
     public class SceneLoadOperation
     {
-        readonly string _path;
-        internal SceneLoadOperation(string path) { _path = path; }
+        readonly string? _path;
+        internal SceneLoadOperation(string? path) { _path = path; }
         // False when the scene was not found (the load was never requested).
         public bool isValid => _path != null;
         public bool isDone => _path == null || SceneManager.Normalize(Native.ServiceString("scene.activePath")) == SceneManager.Normalize(_path);

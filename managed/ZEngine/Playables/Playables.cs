@@ -196,7 +196,7 @@ namespace ZEngine.Playables
 
         ScriptPlayable(PlayableGraph g, int inputCount, T behaviour) : base(g, inputCount) { _behaviour = behaviour; }
 
-        public static ScriptPlayable<T> Create(PlayableGraph graph, int inputCount = 0) => Create(graph, new T(), inputCount);
+        public static new ScriptPlayable<T> Create(PlayableGraph graph, int inputCount = 0) => Create(graph, new T(), inputCount);
         public static ScriptPlayable<T> Create(PlayableGraph graph, T template, int inputCount = 0)
         {
             var p = new ScriptPlayable<T>(graph, inputCount, template);
@@ -445,7 +445,7 @@ namespace ZEngine.Animations
         readonly Dictionary<int, bool> _additive = new();
         readonly Dictionary<int, string[]> _masks = new();
         AnimationLayerMixerPlayable(PlayableGraph g, int inputCount) : base(g, inputCount) { }
-        public static AnimationLayerMixerPlayable Create(PlayableGraph graph, int inputCount = 0) => new(graph, inputCount);
+        public static new AnimationLayerMixerPlayable Create(PlayableGraph graph, int inputCount = 0) => new(graph, inputCount);
 
         public void SetLayerAdditive(uint layerIndex, bool value) => _additive[(int)layerIndex] = value;
         public bool IsLayerAdditive(uint layerIndex) => _additive.TryGetValue((int)layerIndex, out bool v) && v;
