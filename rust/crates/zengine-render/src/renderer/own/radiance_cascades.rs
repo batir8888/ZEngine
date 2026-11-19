@@ -1,0 +1,655 @@
+//! The light probes of the out-of-the-box lighting (`ViewParams::auto_lighting`) on the engine's own backends: radiance
+//! cascades traced on the GPU (`radiance_cascades.hlsl`) through a two-level tree of the scene
+//! ([`crate::renderer::rc_scene`]). Five grids of probes around the camera, twice the spacing each; a frame traces
+//! about [`RAYS_PER_FRAME`] rays, coarse grids first, and the grids end up in the same three 3D textures and constants
+//! as baked probes. Baked probes of a scene take precedence.
+
+use super::light_probes::ProbeViews;
+use super::timers::Timers;
+use super::*;
+use crate::renderer::draw_list::{DrawGpu, List};
+use crate::renderer::environment::AutoSky;
+use crate::renderer::rc_scene::{
+    BOXES, CASCADES, COUNTS, Gather, PROBES, REACH, RcScene, SIDES, SPACINGS, corner_around, gpu_lights, gpu_sky,
+    kernel_source, left_centre, rt_lights,
+};
+use crate::rhi::{BufferRange, BufferUsage, Dimension};
+use gpu::Bind;
+use std::collections::hash_map::Entry;
+use zengine_gi::SkyImage;
+use zengine_gi::realtime::{RtLight, RtObject};
+use zengine_math::f16_bits;
+
+/// Views with probes of their own at most; others read those of the view used last.
+const MAX_VIEWS: usize = 3;
+/// Frames a view keeps its probes unused, and a scene its trees.
+const UNUSED_FRAMES: u64 = 300;
+/// Frames between two looks at a scene whose objects change, at least (per thousand objects as well).
+const OBJECTS_EVERY: u32 = 4;
+/// How far off a surface the grids are sampled, in spacings; what is behind a wall is out of reach anyway.
+const GI_BIAS: f32 = 0.5;
+/// Probes the camera may leave the middle of a grid by before it moves.
+const SLACK: f32 = 2.0;
+/// Rounds of rays of every grid after a change before its light counts as there, and as smooth; then the grids rest.
+const SETTLED_ROUNDS: u32 = 8;
+const REFINED_ROUNDS: u32 = 24;
+/// Rounds the probes near an object that changed keep of what they had, and all of them when a light or the sky did.
+const RENEWED_OBJECTS: f32 = 1.0;
+const RENEWED_LIGHTS: f32 = 2.0;
+/// Rays a frame traces at most.
+pub(super) const RAYS_PER_FRAME: u32 = 1 << 18;
+/// Threads of a group of the kernels.
+const GROUP: u32 = 64;
+
+/// `RcParams` of the kernels.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    corner: [[i32; 4]; CASCADES],
+    grid: [[f32; 4]; CASCADES],
+    ambient: [[f32; 4]; 3],
+    cascade: u32,
+    first: u32,
+    count: u32,
+    lights: u32,
+    jitter: [f32; 2],
+    top_nodes: u32,
+    boxes: u32,
+    box_lo: [[f32; 4]; BOXES],
+    box_hi: [[f32; 4]; BOXES],
+}
+
+struct Kernels {
+    trace: gpu::Pipeline,
+    renew: gpu::Pipeline,
+    texels: gpu::Pipeline,
+    rays: gpu::Pipeline,
+}
+
+impl Kernels {
+    fn new(device: &gpu::Device) -> Result<Kernels, String> {
+        let source = kernel_source();
+        let kernel = |entry: &str| -> Result<gpu::Pipeline, String> {
+            let (code, _) = gpu::compile_stage(&source, entry, Stage::Compute, &[])?;
+            device.create_compute_pipeline(&code)
+        };
+        Ok(Kernels {
+            trace: kernel("CSTrace")?,
+            renew: kernel("CSRenew")?,
+            texels: kernel("CSTexels")?,
+            rays: kernel("CSRays")?,
+        })
+    }
+}
+
+/// A buffer of the scene that grows: `capacity` items.
+#[derive(Default)]
+struct Grown {
+    buffer: Option<gpu::Buffer>,
+    capacity: usize,
+    /// Items written.
+    written: usize,
+}
+
+impl Grown {
+    /// Writes `items` from `from` on (all of them when the buffer is made anew).
+    fn upload<T: bytemuck::Pod>(
+        &mut self,
+        device: &gpu::Device,
+        list: &mut gpu::CommandList,
+        items: &[T],
+        mut from: usize,
+    ) -> Result<(), String> {
+        if self.buffer.is_none() || self.capacity < items.len() {
+            self.capacity = items.len().next_power_of_two().max(64);
+            let size = (self.capacity * std::mem::size_of::<T>()) as u64;
+            self.buffer = Some(device.create_buffer(size, BufferUsage::READ | BufferUsage::STORAGE)?);
+            from = 0;
+        }
+        let stride = std::mem::size_of::<T>();
+        if from < items.len() {
+            let b = self.buffer.as_ref().expect("made");
+            list.write_buffer(b, (from * stride) as u64, bytemuck::cast_slice(&items[from..]))?;
+        }
+        self.written = items.len();
+        Ok(())
+    }
+
+    fn bind<T>(&self) -> Bind<'_> {
+        let stride = std::mem::size_of::<T>();
+        match &self.buffer {
+            Some(b) => {
+                Bind::Buffer(b, BufferRange { offset: 0, size: (self.capacity * stride) as u64, stride: stride as u32 })
+            }
+            None => Bind::None,
+        }
+    }
+}
+
+/// The trees, maps, lights and sky of a scene on the GPU.
+#[derive(Default)]
+struct SceneRays {
+    data: RcScene,
+    nodes: Grown,
+    tris: Grown,
+    tile_info: Grown,
+    texels: Grown,
+    instances: Grown,
+    top: Grown,
+    lights: Grown,
+    sky: Grown,
+    pools: u64,
+    placed: u64,
+    light_list: Vec<RtLight>,
+    sky_image: Option<Arc<SkyImage>>,
+    ambient: [[f32; 4]; 3],
+    objects_version: u64,
+    objects_age: u32,
+    last_used: u64,
+}
+
+impl SceneRays {
+    /// Takes the objects; the boxes of what changed.
+    fn set_objects(&mut self, objects: Vec<RtObject>) -> Vec<Aabb> {
+        self.data.set_objects(objects)
+    }
+
+    /// Takes the lights and the sky; whether either changed.
+    fn set_light(&mut self, lights: Vec<RtLight>, sky: &Arc<SkyImage>) -> bool {
+        let new_sky = self.sky_image.as_ref().is_none_or(|s| !Arc::ptr_eq(s, sky));
+        let new_lights = self.light_list != lights;
+        if new_sky {
+            self.sky_image = Some(sky.clone());
+            self.ambient = sky.ambient;
+        }
+        if new_lights {
+            self.light_list = lights;
+        }
+        new_sky || new_lights
+    }
+
+    /// Writes what changed into the buffers.
+    fn upload(&mut self, device: &gpu::Device, list: &mut gpu::CommandList) -> Result<(), String> {
+        let d = &self.data;
+        let fresh = self.pools != d.pools;
+        let from = |g: &Grown| if fresh { 0 } else { g.written };
+        let (n, t, ti, tx) = (from(&self.nodes), from(&self.tris), from(&self.tile_info), from(&self.texels));
+        self.nodes.upload(device, list, &d.nodes, n)?;
+        self.tris.upload(device, list, &d.tris, t)?;
+        self.tile_info.upload(device, list, &d.tile_info, ti)?;
+        self.texels.upload(device, list, &d.texels, tx)?;
+        self.pools = d.pools;
+        if self.placed != d.placed || self.instances.buffer.is_none() {
+            self.instances.upload(device, list, &d.instances, 0)?;
+            self.top.upload(device, list, &d.top, 0)?;
+            self.placed = d.placed;
+        }
+        Ok(())
+    }
+
+    fn upload_light(&mut self, device: &gpu::Device, list: &mut gpu::CommandList) -> Result<(), String> {
+        self.lights.upload(device, list, &gpu_lights(&self.light_list), 0)?;
+        if let Some(sky) = &self.sky_image {
+            self.sky.upload(device, list, &gpu_sky(sky), 0)?;
+        }
+        Ok(())
+    }
+
+    /// t0..t7 of the kernels.
+    fn binds(&self) -> [Bind<'_>; 8] {
+        use crate::renderer::rc_scene::{GpuInstance, GpuLight, GpuNode, GpuTri};
+        [
+            self.nodes.bind::<GpuNode>(),
+            self.tris.bind::<GpuTri>(),
+            self.instances.bind::<GpuInstance>(),
+            self.top.bind::<GpuNode>(),
+            self.tile_info.bind::<[u32; 4]>(),
+            self.texels.bind::<[f32; 4]>(),
+            self.lights.bind::<GpuLight>(),
+            self.sky.bind::<[f32; 4]>(),
+        ]
+    }
+}
+
+/// Where the directions of grid `c` start in `far`, in records (the finest grid keeps none: no grid merges it).
+fn far_offset(c: usize) -> u32 {
+    (1..c).map(|k| PROBES as u32 * SIDES[k] * SIDES[k]).sum()
+}
+
+/// The probes of a view: their buffers and textures, and where the rounds of rays stand.
+struct ViewProbes {
+    scene: u64,
+    far: gpu::Buffer,
+    light: gpu::Buffer,
+    stamps: gpu::Buffer,
+    walls: gpu::Buffer,
+    textures: ProbeViews,
+    corners: [[i32; 3]; CASCADES],
+    /// The corners the textures hold.
+    shown: [[i32; 3]; CASCADES],
+    /// Rounds finished per grid, and since the last change.
+    rounds: [u32; CASCADES],
+    since: [u32; CASCADES],
+    /// The grid and the slot the next rays start at.
+    cursor: (usize, u32),
+    /// Boxes of changes (lower and upper corner; the rounds kept in w of the lower).
+    renew: Vec<([f32; 4], [f32; 4])>,
+    /// The textures are behind the buffers.
+    stale: bool,
+    updates: u64,
+    rays: u64,
+    last_used: u64,
+}
+
+impl ViewProbes {
+    fn new(
+        device: &gpu::Device,
+        list: &mut gpu::CommandList,
+        scene: u64,
+        camera: Vec3,
+        ambient: &[[f32; 4]; 3],
+    ) -> Result<ViewProbes, String> {
+        let storage = BufferUsage::READ | BufferUsage::STORAGE;
+        let far = device.create_buffer(far_offset(CASCADES) as u64 * 8, storage)?;
+        let light = device.create_buffer((CASCADES * PROBES * 64) as u64, storage)?;
+        let stamps = device.create_buffer((CASCADES * PROBES * 16) as u64, storage)?;
+        list.clear_buffer(&stamps, 0, stamps.size)?;
+        let walls = device.create_buffer((CASCADES * PROBES * 16) as u64, storage)?;
+        let [nx, ny, nz] = COUNTS.map(|n| n as u32);
+        // The grids side by side, then what they know about walls in their cells (in the red texture).
+        let width = nx * CASCADES as u32 * 2;
+        let desc = TextureDesc {
+            width,
+            height: ny,
+            layers: nz,
+            mips: 1,
+            format: Format::Rgba16Float,
+            dimension: Dimension::D3,
+            usage: Usage::SAMPLED | Usage::STORAGE,
+            other_format: false,
+        };
+        let mut views = Vec::with_capacity(3);
+        let half = |v: [f32; 4]| -> Vec<u8> { v.iter().flat_map(|v| f16_bits(*v).to_le_bytes()).collect() };
+        for (ch, texel) in ambient.iter().enumerate() {
+            let texture = device.create_texture(&desc)?;
+            // Until the first rays, the light of the sky everywhere, and no walls.
+            let none = if ch == 0 { [2.0, 2.0, 2.0, 0.0] } else { [0.0; 4] };
+            let row = [half(*texel).repeat(width as usize / 2), half(none).repeat(width as usize / 2)].concat();
+            let bytes = row.repeat((ny * nz) as usize);
+            list.write_texture(&texture, 0, 0, &bytes)?;
+            views.push(device.create_view(&texture, &whole(&desc))?);
+        }
+        let textures: [gpu::View; 3] = views.try_into().map_err(|_| "three probe textures")?;
+        let corners = std::array::from_fn(|c| corner_around(camera, SPACINGS[c]));
+        Ok(ViewProbes {
+            scene,
+            far,
+            light,
+            stamps,
+            walls,
+            textures: Arc::new(textures),
+            corners,
+            shown: corners,
+            rounds: [0; CASCADES],
+            since: [0; CASCADES],
+            cursor: (CASCADES - 1, 0),
+            renew: Vec::new(),
+            stale: false,
+            updates: 0,
+            rays: 0,
+            last_used: 0,
+        })
+    }
+
+    /// Moves the grids the camera has left the middle of.
+    fn follow(&mut self, camera: Vec3) {
+        for c in 0..CASCADES {
+            if left_centre(self.corners[c], camera, SPACINGS[c], SLACK) {
+                self.corners[c] = corner_around(camera, SPACINGS[c]);
+                self.since[c] = 0;
+                self.stale = true;
+            }
+        }
+    }
+
+    /// Something changed in `boxes` (all of the world: None) and probes there keep `rounds` rounds at most; objects in
+    /// boxes, which may have moved walls, lights everywhere.
+    fn renew_in(&mut self, boxes: Option<&[Aabb]>, rounds: f32) {
+        match boxes {
+            Some(b) => self
+                .renew
+                .extend(b.iter().map(|b| ([b.min.x, b.min.y, b.min.z, rounds], [b.max.x, b.max.y, b.max.z, 1.0]))),
+            None => self.renew.push(([-1e30, -1e30, -1e30, rounds], [1e30, 1e30, 1e30, 0.0])),
+        }
+        self.since = [0; CASCADES];
+    }
+
+    fn settled(&self) -> bool {
+        self.since.iter().all(|&s| s >= SETTLED_ROUNDS)
+    }
+
+    fn refined(&self) -> bool {
+        self.since.iter().all(|&s| s >= REFINED_ROUNDS)
+    }
+
+    fn params(&self, scene: &SceneRays) -> Params {
+        let corner = std::array::from_fn(|c| {
+            let [x, y, z] = self.corners[c];
+            [x, y, z, far_offset(c) as i32]
+        });
+        let grid = std::array::from_fn(|c| {
+            let s = SPACINGS[c];
+            let reach = if c + 1 < CASCADES { s * REACH } else { 1e30 };
+            let from = if c > 0 { SPACINGS[c - 1] * REACH } else { 0.0 };
+            [s, reach, from, SIDES[c] as f32]
+        });
+        Params {
+            corner,
+            grid,
+            ambient: scene.ambient,
+            cascade: 0,
+            first: 0,
+            count: 0,
+            lights: scene.light_list.len() as u32,
+            jitter: [0.0; 2],
+            top_nodes: scene.data.top.len() as u32,
+            boxes: 0,
+            box_lo: [[0.0; 4]; BOXES],
+            box_hi: [[0.0; 4]; BOXES],
+        }
+    }
+
+    /// Records this frame's work: the boxes of changes, rounds of rays up to the budget, the textures.
+    fn record(
+        &mut self,
+        list: &mut gpu::CommandList,
+        kernels: &Kernels,
+        scene: &SceneRays,
+        budget: u32,
+    ) -> Result<(), String> {
+        let mut p = self.params(scene);
+        let storage = |list: &mut gpu::CommandList, s: &Self| {
+            list.set_storage(&[
+                Bind::Buffer(&s.far, BufferRange { offset: 0, size: s.far.size, stride: 8 }),
+                Bind::Buffer(&s.light, BufferRange { offset: 0, size: s.light.size, stride: 16 }),
+                Bind::Buffer(&s.stamps, BufferRange { offset: 0, size: s.stamps.size, stride: 16 }),
+                Bind::Texture(&s.textures[0]),
+                Bind::Texture(&s.textures[1]),
+                Bind::Texture(&s.textures[2]),
+                Bind::None,
+                Bind::Buffer(&s.walls, BufferRange { offset: 0, size: s.walls.size, stride: 16 }),
+            ])
+        };
+        let all = (CASCADES * PROBES) as u32;
+        if !self.renew.is_empty() {
+            if self.renew.len() > BOXES {
+                // One box around them all, keeping the fewest rounds.
+                let mut lo = [f32::MAX, f32::MAX, f32::MAX, f32::MAX];
+                let mut hi = [f32::MIN; 4];
+                for (l, h) in &self.renew {
+                    (0..3).for_each(|a| (lo[a], hi[a]) = (lo[a].min(l[a]), hi[a].max(h[a])));
+                    (lo[3], hi[3]) = (lo[3].min(l[3]), hi[3].max(h[3]));
+                }
+                self.renew = vec![(lo, hi)];
+            }
+            for (k, (lo, hi)) in self.renew.iter().enumerate() {
+                (p.box_lo[k], p.box_hi[k]) = (*lo, *hi);
+            }
+            p.boxes = self.renew.len() as u32;
+            self.renew.clear();
+            list.set_pipeline(&kernels.renew);
+            list.set_constants(0, bytemuck::bytes_of(&p))?;
+            storage(list, self)?;
+            list.dispatch(all.div_ceil(GROUP), 1, 1);
+            p.boxes = 0;
+        }
+        let mut budget = if self.refined() { 0 } else { budget };
+        let traced = budget > 0;
+        if traced {
+            list.set_pipeline(&kernels.trace);
+            list.set_resources(&scene.binds())?;
+        }
+        while budget > 0 {
+            let (c, first) = self.cursor;
+            let dirs = SIDES[c] * SIDES[c];
+            let per = GROUP / dirs;
+            let count = ((budget / dirs).max(per) / per * per).min(PROBES as u32 - first);
+            let round = self.rounds[c] as f32;
+            (p.cascade, p.first, p.count) = (c as u32, first, count);
+            p.jitter = [(0.5 + round * 0.754_877_7).fract(), (0.5 + round * 0.569_840_3).fract()];
+            list.set_constants(0, bytemuck::bytes_of(&p))?;
+            storage(list, self)?;
+            list.dispatch(count.div_ceil(per), 1, 1);
+            budget = budget.saturating_sub(count * dirs);
+            self.updates += count as u64;
+            self.rays += (count * dirs) as u64;
+            self.cursor.1 += count;
+            if self.cursor.1 >= PROBES as u32 {
+                self.rounds[c] += 1;
+                self.since[c] += 1;
+                self.cursor = (if c == 0 { CASCADES - 1 } else { c - 1 }, 0);
+            }
+        }
+        if traced || self.stale || p.boxes > 0 {
+            list.set_pipeline(&kernels.texels);
+            list.set_constants(0, bytemuck::bytes_of(&p))?;
+            storage(list, self)?;
+            list.dispatch(all.div_ceil(GROUP), 1, 1);
+            self.shown = self.corners;
+            self.stale = false;
+        }
+        Ok(())
+    }
+}
+
+/// What the radiance cascades of a renderer keep.
+#[derive(Default)]
+pub(super) struct Cascades {
+    kernels: Option<Kernels>,
+    scenes: FastMap<u64, SceneRays>,
+    views: FastMap<u64, ViewProbes>,
+    gather: Gather,
+    frame: u64,
+}
+
+impl Cascades {
+    /// Keeps the probes of this view going and fills the frame constants; the textures, None where there are none
+    /// (see [`ViewParams::gi_view`]). `auto_sky` is the backend's sky of `update_environment`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update<G: DrawGpu>(
+        &mut self,
+        device: &gpu::Device,
+        list: &mut gpu::CommandList,
+        timers: &mut Timers,
+        draws: &List<G>,
+        auto_sky: Option<&AutoSky>,
+        db: &mut AssetDatabase,
+        scene: &Scene,
+        vp: &ViewParams<'_>,
+        lights: &[LightInfo],
+        f: &mut FrameCb,
+    ) -> Result<Option<ProbeViews>, String> {
+        if !vp.auto_lighting || !vp.scene_lighting {
+            return Ok(None);
+        }
+        self.frame += 1;
+        let frame = self.frame;
+        let uid = scene.uid();
+        self.views.retain(|k, p| *k == vp.gi_view || frame - p.last_used < UNUSED_FRAMES);
+        let views = &self.views;
+        self.scenes
+            .retain(|k, s| *k == uid || views.values().any(|v| v.scene == *k) || frame - s.last_used < UNUSED_FRAMES);
+        let mut key = vp.gi_view;
+        if key != 0 {
+            if self.views.get(&key).is_some_and(|p| p.scene != uid) {
+                self.views.remove(&key);
+            }
+            if !self.views.contains_key(&key) && self.views.len() >= MAX_VIEWS {
+                key = 0;
+            }
+        }
+        if key != 0 {
+            if self.kernels.is_none() {
+                self.kernels = Some(Kernels::new(device)?);
+            }
+            let span = timers.begin(list, "GPU.Probes");
+            let done = self.step(device, list, key, draws, auto_sky, db, scene, vp, lights, f);
+            timers.end(list, span);
+            list.bind_for_draws();
+            done?;
+        }
+        let probes = match self.views.get(&key) {
+            Some(p) => Some(p),
+            None => self.views.values().filter(|p| p.scene == uid).max_by_key(|p| p.last_used),
+        };
+        Ok(probes.map(|p| {
+            let [nx, ny, nz] = COUNTS.map(|n| n as f32);
+            let width = nx * CASCADES as f32 * 2.0;
+            for (k, (corner, &s)) in p.shown.iter().zip(&SPACINGS).enumerate() {
+                let o = Vec3::new(corner[0] as f32, corner[1] as f32, corner[2] as f32) * s;
+                let top = o + Vec3::new(nx - 1.0, ny - 1.0, nz - 1.0) * s;
+                f.gi_min[k] = [o.x, o.y, o.z, s];
+                f.gi_max[k] = [top.x, top.y, top.z, 0.0];
+                f.gi_bias[k] = [s * GI_BIAS, s * GI_BIAS, s * GI_BIAS, 0.0];
+                f.gi_first[k] = [(k as f32 * nx + 0.5) / width, 0.5 / ny, 0.5 / nz, (k + CASCADES) as f32 * nx];
+                f.gi_extent[k] = [(nx - 1.0) / width, (ny - 1.0) / ny, (nz - 1.0) / nz, 0.0];
+            }
+            f.gi_count = [CASCADES as f32, 0.0, 0.0, 0.0];
+            p.textures.clone()
+        }))
+    }
+
+    /// The frame's news of the scene of view `key` and its rays.
+    #[allow(clippy::too_many_arguments)]
+    fn step<G: DrawGpu>(
+        &mut self,
+        device: &gpu::Device,
+        list: &mut gpu::CommandList,
+        key: u64,
+        draws: &List<G>,
+        auto_sky: Option<&AutoSky>,
+        db: &mut AssetDatabase,
+        scene: &Scene,
+        vp: &ViewParams<'_>,
+        lights: &[LightInfo],
+        f: &FrameCb,
+    ) -> Result<(), String> {
+        let (frame, uid) = (self.frame, scene.uid());
+        let sky = self.gather.probe_sky(auto_sky, scene, f);
+        let fresh_scene = !self.scenes.contains_key(&uid);
+        let rays = self.scenes.entry(uid).or_default();
+        rays.last_used = frame;
+        let version = draws.version();
+        rays.objects_age += 1;
+        let changed = if fresh_scene
+            || rays.objects_version != version && rays.objects_age >= OBJECTS_EVERY.max(draws.len() as u32 / 1000)
+        {
+            rays.objects_version = version;
+            rays.objects_age = 0;
+            let boxes = rays.set_objects(self.gather.rt_objects(draws, db, scene));
+            Some(boxes)
+        } else {
+            None
+        };
+        let new_light = rays.set_light(rt_lights(lights), &sky);
+        rays.upload(device, list)?;
+        if new_light || rays.lights.buffer.is_none() {
+            rays.upload_light(device, list)?;
+        }
+        if let Entry::Vacant(e) = self.views.entry(key) {
+            e.insert(ViewProbes::new(device, list, uid, vp.camera_pos, &rays.ambient)?);
+        }
+        for v in self.views.values_mut().filter(|v| v.scene == uid) {
+            if let Some(boxes) = changed.as_ref().filter(|b| !b.is_empty()) {
+                v.renew_in(Some(boxes), RENEWED_OBJECTS);
+            }
+            if new_light {
+                v.renew_in(None, RENEWED_LIGHTS);
+            }
+        }
+        let rays = &self.scenes[&uid];
+        let kernels = self.kernels.as_ref().expect("made");
+        let p = self.views.get_mut(&key).expect("made");
+        p.last_used = frame;
+        p.follow(vp.camera_pos);
+        p.record(list, kernels, rays, RAYS_PER_FRAME)
+    }
+
+    /// What the light probes of all views have done.
+    pub(super) fn stats(&self) -> ProbeStats {
+        let mut all = ProbeStats::default();
+        for p in self.views.values() {
+            let wait = |goal: u32| p.since.iter().map(|&s| goal.saturating_sub(s) as usize).sum::<usize>() * PROBES;
+            all.add(&ProbeStats {
+                updates: p.updates,
+                rays: p.rays,
+                lit: CASCADES * PROBES,
+                pending: wait(SETTLED_ROUNDS),
+                refining: wait(REFINED_ROUNDS),
+                ..Default::default()
+            });
+        }
+        all
+    }
+
+    /// The light probes of every view have all their light (tools and tests that want a finished picture; a game just
+    /// sees light settle within a moment); `version` is the draw list's. They may still be making it smoother.
+    pub(super) fn settled(&self, version: u64) -> bool {
+        self.views
+            .values()
+            .all(|p| p.settled() && self.scenes.get(&p.scene).is_none_or(|s| s.objects_version == version))
+    }
+
+    /// The light probes of every view have nothing left to trace at all.
+    pub(super) fn refined(&self, version: u64) -> bool {
+        self.views
+            .values()
+            .all(|p| p.refined() && self.scenes.get(&p.scene).is_none_or(|s| s.objects_version == version))
+    }
+
+    /// The oracle of tests: rays (origin and how far, direction and from where) through `objects`; per ray the nearest
+    /// hit and the nearest from there on (t, instance, triangle, back: t -1 for none), and whether anything is in the
+    /// way at all. Instances are in the order of the tree over them: [`Self::instance_ids`] says which is which.
+    pub(super) fn trace_rays(
+        &mut self,
+        device: &gpu::Device,
+        objects: Vec<RtObject>,
+        rays: &[[f32; 8]],
+    ) -> Result<(Vec<[f32; 12]>, Vec<u64>), String> {
+        if self.kernels.is_none() {
+            self.kernels = Some(Kernels::new(device)?);
+        }
+        let mut scene = SceneRays::default();
+        scene.set_objects(objects);
+        let mut list = device.command_list()?;
+        scene.upload(device, &mut list)?;
+        scene.upload_light(device, &mut list)?;
+        let mut input = Grown::default();
+        input.upload(device, &mut list, rays, 0)?;
+        let bytes = (rays.len().max(1) * 48) as u64;
+        let output = device.create_buffer(bytes, BufferUsage::STORAGE | BufferUsage::READ)?;
+        let staging = device.create_buffer(bytes, BufferUsage::MAP_READ)?;
+        let kernels = self.kernels.as_ref().expect("made");
+        let probes = ViewProbes::new(device, &mut list, 0, Vec3::ZERO, &scene.ambient)?;
+        let mut p = probes.params(&scene);
+        p.count = rays.len() as u32;
+        list.set_pipeline(&kernels.rays);
+        list.set_constants(0, bytemuck::bytes_of(&p))?;
+        let mut resources: Vec<Bind> = scene.binds().to_vec();
+        resources.push(match &input.buffer {
+            Some(b) => Bind::Buffer(b, BufferRange { offset: 0, size: b.size, stride: 16 }),
+            None => Bind::None,
+        });
+        list.set_resources(&resources)?;
+        let mut storage = vec![Bind::None; 6];
+        storage.push(Bind::Buffer(&output, BufferRange { offset: 0, size: bytes, stride: 16 }));
+        list.set_storage(&storage)?;
+        list.dispatch((rays.len() as u32).div_ceil(GROUP), 1, 1);
+        list.copy_buffer(&output, 0, &staging, 0, bytes);
+        device.submit(list)?;
+        let data = device.read_buffer_start(&staging, bytes)?;
+        let hits = bytemuck::pod_collect_to_vec::<u8, f32>(&data);
+        let out = hits.as_chunks::<12>().0.iter().take(rays.len()).copied().collect();
+        Ok((out, scene.data.instance_ids().to_vec()))
+    }
+}

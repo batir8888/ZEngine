@@ -71,7 +71,6 @@ mod own_vulkan {
 }
 mod debug_lines;
 mod draw_list;
-mod dynamic_gi;
 mod effects;
 mod environment;
 mod frame;
@@ -82,6 +81,8 @@ mod lightmaps;
 mod lights2d;
 pub(crate) mod occlusion;
 mod probes;
+#[cfg(not(target_os = "emscripten"))]
+mod rc_scene;
 mod sprite_quads;
 mod streaming;
 mod vt;
@@ -1035,7 +1036,6 @@ pub(crate) struct WgpuState {
     /// The uploaded light probe grid of baked lighting.
     gi: Option<gi::GiVolume<Arc<gi::ProbeTextures>>>,
     auto_sky: Option<environment::AutoSky>,
-    dynamic_gi: dynamic_gi::DynamicGi<Arc<gi::ProbeTextures>>,
     /// Shadow maps of 2D point lights.
     shadow_2d: Option<lights2d::ShadowMap2d>,
     /// The lightmaps of baked lighting.
@@ -1401,7 +1401,6 @@ impl WgpuState {
             in_probe: false,
             gi: None,
             auto_sky: None,
-            dynamic_gi: Default::default(),
             shadow_2d: None,
             lightmaps: Default::default(),
             occlusion: occlusion::Occlusion::new(),
@@ -2606,10 +2605,8 @@ impl WgpuState {
         let wire_ok = self.gpu.has(wgpu::Features::POLYGON_MODE_LINE);
         f.debug_params[0] = draw_mode as i32 as f32;
         f.time_params = time_params(vp.time);
-        let gi_views = match self.update_baked_gi(db, scene, vp, &mut f) {
-            Some(baked) => Some(baked),
-            None => self.update_dynamic_gi(db, scene, vp, &all_lights, &mut f),
-        };
+        // Real-time light probes (radiance cascades) are only on the engine's own backends.
+        let gi_views = self.update_baked_gi(db, scene, vp, &mut f);
         self.update_lightmaps(db, scene);
         let frame_ref = self.push_cb(&f);
 
@@ -4766,5 +4763,23 @@ impl WgpuState {
     /// Logs a failure of the built-in shader compile (used by callers that want to continue without a renderer).
     pub fn report(e: &str) {
         log_error!("Renderer: {e}");
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+impl WgpuState {
+    /// Real-time light probes are only on the engine's own backends: none here.
+    pub fn lighting_stats(&self) -> zengine_gi::realtime::ProbeStats {
+        Default::default()
+    }
+
+    /// No real-time light probes to wait for.
+    pub fn lighting_settled(&self) -> bool {
+        true
+    }
+
+    /// No real-time light probes to wait for.
+    pub fn lighting_refined(&self) -> bool {
+        true
     }
 }

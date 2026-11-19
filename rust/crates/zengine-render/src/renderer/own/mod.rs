@@ -12,7 +12,7 @@ use super::streaming::Store;
 use super::*;
 use crate::rhi;
 use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
-use zengine_gi::realtime::ProbeStats;
+use zengine_gi::realtime::{ProbeStats, RtObject};
 
 mod compute;
 mod custom;
@@ -21,6 +21,7 @@ mod instance_cull;
 mod light_probes;
 pub(super) mod occlusion;
 mod post;
+mod radiance_cascades;
 mod raytracing;
 mod reflection_probes;
 mod scene;
@@ -615,6 +616,17 @@ impl State {
 
     pub fn lighting_refined(&self) -> bool {
         self.scene.as_ref().is_none_or(|p| p.probes.refined(self.draws.version()))
+    }
+
+    pub fn probe_rays(
+        &mut self,
+        objects: Vec<RtObject>,
+        rays: &[[f32; 8]],
+    ) -> Result<(Vec<[f32; 12]>, Vec<u64>), String> {
+        if self.scene.is_none() {
+            self.scene = Some(scene::ScenePass::new(&self.device)?);
+        }
+        self.scene.as_mut().expect("made").probes.trace_rays(&self.device, objects, rays)
     }
 
     pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {

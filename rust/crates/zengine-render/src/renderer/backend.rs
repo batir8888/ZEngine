@@ -12,7 +12,7 @@ use super::own_d3d12::state::State as D3d12State;
 #[cfg(not(target_os = "emscripten"))]
 use super::own_vulkan::state::State as VulkanState;
 use super::*;
-use zengine_gi::realtime::ProbeStats;
+use zengine_gi::realtime::{ProbeStats, RtObject};
 
 pub struct Renderer {
     backend: Backend,
@@ -981,6 +981,25 @@ impl Renderer {
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.lighting_refined(),
         }
+    }
+
+    /// Tests of the real-time light probes: `rays` (origin and how far, direction and from where) through `objects` on
+    /// the GPU. Per ray the nearest hit, the nearest from `from` on (t, instance, triangle, back face; t -1 for none) and
+    /// whether anything is in the way; and the ids of the objects of the instances. None on wgpu.
+    #[doc(hidden)]
+    pub fn probe_rays(&mut self, objects: Vec<RtObject>, rays: &[[f32; 8]]) -> Option<(Vec<[f32; 12]>, Vec<u64>)> {
+        let traced = match &mut self.backend {
+            #[cfg(target_os = "emscripten")]
+            Backend::Wgpu(_) => {
+                _ = (objects, rays);
+                Err("wgpu has no real-time light probes".to_string())
+            }
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.probe_rays(objects, rays),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.probe_rays(objects, rays),
+        };
+        traced.inspect_err(|e| zengine_core::log_error!("Probe rays: {e}")).ok()
     }
 
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
