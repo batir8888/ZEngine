@@ -73,14 +73,11 @@ pub(super) trait ProbeGpu {
     fn limit(&self) -> u32;
     /// Three textures of `size` texels filled with `data` (rows, then slices); None when that failed (and was said).
     fn make(&mut self, label: &str, size: [u32; 3], data: [Vec<u8>; 3]) -> Option<Self::Textures>;
-    /// Writes `bytes` into a box of `size` texels at column `x` of texture `ch`.
-    fn write(&mut self, textures: &Self::Textures, ch: usize, x: u32, size: [u32; 3], bytes: &[u8]);
 }
 
 /// Probe textures on wgpu.
 #[cfg(target_os = "emscripten")]
 pub(super) struct ProbeTextures {
-    textures: [wgpu::Texture; 3],
     pub(super) views: [View; 3],
 }
 
@@ -116,22 +113,7 @@ impl ProbeGpu for WgpuProbes<'_> {
             )
         });
         let views = [0, 1, 2].map(|c| View::new(textures[c].create_view(&Default::default())));
-        Some(Arc::new(ProbeTextures { textures, views }))
-    }
-
-    fn write(&mut self, textures: &Arc<ProbeTextures>, ch: usize, x: u32, size: [u32; 3], bytes: &[u8]) {
-        let [width, height, depth] = size;
-        self.0.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &textures.textures[ch],
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y: 0, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 8), rows_per_image: Some(height) },
-            wgpu::Extent3d { width, height, depth_or_array_layers: depth },
-        );
+        Some(Arc::new(ProbeTextures { views }))
     }
 }
 

@@ -19,6 +19,7 @@ mod occlusion;
 mod particles;
 mod pipeline_states;
 mod precompile;
+mod probe_rays;
 mod probes;
 mod raytracing;
 mod render;

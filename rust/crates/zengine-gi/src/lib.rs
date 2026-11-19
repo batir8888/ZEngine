@@ -16,7 +16,7 @@ pub mod lightmap;
 pub mod realtime;
 pub mod scene;
 pub mod sky;
-mod tile;
+pub mod tile;
 pub mod trace;
 pub mod unwrap;
 

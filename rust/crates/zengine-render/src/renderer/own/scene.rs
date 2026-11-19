@@ -20,7 +20,6 @@ use super::*;
 use crate::cb::{InstanceData, ObjectCb};
 use crate::renderer::custom_material;
 use crate::renderer::draw_list::{self, DrawGpu, Rec};
-use crate::renderer::dynamic_gi::DynamicGi;
 use crate::renderer::environment::{self, AutoSky};
 use crate::renderer::frame::{self, Item};
 use crate::renderer::gi::{self, GiVolume};
@@ -126,7 +125,7 @@ pub(super) struct ScenePass {
     /// The probe grids of the scene's baked lighting.
     baked: Option<GiVolume<ProbeViews>>,
     /// The real-time light probes of automatic lighting.
-    pub(super) probes: DynamicGi<ProbeViews>,
+    pub(super) probes: super::radiance_cascades::Cascades,
     /// The lightmaps of baked lighting.
     lightmaps: LightmapState<OwnLightmapMesh>,
     /// The last view-projection of each camera (`ViewParams::history`): motion blur.
@@ -415,7 +414,7 @@ fn custom_binds<'a>(
 }
 
 impl ScenePass {
-    fn new(device: &gpu::Device) -> Result<ScenePass, String> {
+    pub(super) fn new(device: &gpu::Device) -> Result<ScenePass, String> {
         let mut linear = SamplerDesc::new(Filter::Linear, Address::Repeat);
         linear.anisotropy = 8;
         let mut compare = SamplerDesc::new(Filter::Linear, Address::BorderWhite);
@@ -460,7 +459,7 @@ impl ScenePass {
             drawn_slices: [Default::default(); LOCAL_SHADOW_SLICES],
             auto_sky: None,
             baked: None,
-            probes: DynamicGi::default(),
+            probes: Default::default(),
             lightmaps: LightmapState::default(),
             history: FastMap::default(),
             cull: InstanceCull::default(),
@@ -765,16 +764,18 @@ impl State {
         let reflections = reflection.array.as_ref().filter(|_| probe_cb.probe_count[0] > 0.0).map(|a| &a.view);
         // The ambient light of probes: baked ones, else those of automatic lighting.
         let mut probe_gpu = OwnProbes { device, list: &mut list, failed: None };
-        let probes = match gi::update_gi(&mut pass.baked, &mut probe_gpu, db, scene, vp, &mut f) {
-            Some(baked) => Some(baked),
-            None => {
-                let auto_sky = pass.auto_sky.as_ref();
-                pass.probes.update(&mut probe_gpu, draw_list, auto_sky, db, scene, vp, &all_lights, &mut f)
-            }
-        };
+        let baked = gi::update_gi(&mut pass.baked, &mut probe_gpu, db, scene, vp, &mut f);
         if let Some(e) = probe_gpu.failed {
             return Err(e);
         }
+        let probes = match baked {
+            Some(baked) => Some(baked),
+            None => {
+                let auto_sky = pass.auto_sky.as_ref();
+                let (cascades, all) = (&mut pass.probes, &all_lights);
+                cascades.update(device, &mut list, timers, draw_list, auto_sky, db, scene, vp, all, &mut f)?
+            }
+        };
 
         // Material constants and textures, once per material per view.
         let mut materials: FastMap<usize, MaterialBinds> = FastMap::default();

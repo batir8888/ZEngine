@@ -199,10 +199,12 @@ impl<G: DrawGpu> List<G> {
     pub(super) fn bounds(&self) -> &AabbSoa {
         &self.bounds
     }
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     pub(super) fn version(&self) -> u64 {
         self.version
     }
     /// The records (renderers and instance batches) with their slots.
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     pub(super) fn live_records(&self) -> impl Iterator<Item = (usize, &Rec<G>)> {
         self.recs.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
     }

@@ -11,8 +11,9 @@ use crate::scene::{Rgb, to_linear};
 pub const SKY_WIDTH: u32 = 256;
 pub const SKY_HEIGHT: u32 = 128;
 /// Size of what rays read.
-const COARSE_WIDTH: usize = 32;
-const COARSE_HEIGHT: usize = 16;
+/// Texels per row and rows of what rays read ([`SkyImage::coarse`]).
+pub const COARSE_WIDTH: usize = 32;
+pub const COARSE_HEIGHT: usize = 16;
 
 const EARTH: f64 = 6_360e3;
 const TOP: f64 = 6_420e3;
@@ -185,6 +186,11 @@ impl SkyImage {
         let x = ((u * COARSE_WIDTH as f32) as usize).min(COARSE_WIDTH - 1);
         let y = ((v * COARSE_HEIGHT as f32) as usize).min(COARSE_HEIGHT - 1);
         self.coarse[y * COARSE_WIDTH + x]
+    }
+
+    /// What [`SkyImage::sample`] reads: `COARSE_WIDTH` x `COARSE_HEIGHT`, x fastest, the first row looking up.
+    pub fn coarse(&self) -> &[Rgb] {
+        &self.coarse
     }
 
     /// The ambient light of a surface facing `n`.
