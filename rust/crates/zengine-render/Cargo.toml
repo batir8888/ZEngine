@@ -16,7 +16,6 @@ zengine-tilemap.workspace = true
 zengine-gi.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
-pollster = "1"
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 
 # One graphics API per platform. Windows renders on the engine's own D3D12 backend (backlog G-1); these are the versions
@@ -41,6 +40,7 @@ raw-window-handle = "0.6"
 [target.'cfg(target_os = "emscripten")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "naga-ir", "gles"] }
 naga = { version = "30", features = ["spv-in"] }
+pollster = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
