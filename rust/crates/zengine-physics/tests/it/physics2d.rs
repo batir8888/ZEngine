@@ -172,6 +172,19 @@ fn gravity_scale_and_kinematic() {
     w.set_gravity(Vec2::new(0.0, 9.81));
     run(&mut w, &mut s, 30, None);
     assert!(pos(&s, crate_).y > 0.8);
+
+    // A move and a turn in the same step both apply: the kinematic body takes the pose, the dynamic one gets both
+    // velocities.
+    w.move_position(pusher, Vec2::new(-20.0, 5.0));
+    w.move_rotation(pusher, 30.0);
+    let at = pos(&s, floater);
+    w.move_position(floater, Vec2::new(at.x + 0.1, at.y));
+    w.move_rotation(floater, 10.0);
+    let (lin, ang) = w.velocity(floater).expect("body");
+    assert!((lin.x - 5.0).abs() < 0.01 && (ang - 500.0).abs() < 0.5, "{lin:?} {ang}");
+    run(&mut w, &mut s, 1, None);
+    assert!((pos(&s, pusher) - Vec3::new(-20.0, 5.0, 0.0)).length() < 1e-3, "{:?}", pos(&s, pusher));
+    assert!((s.rotation(pusher).to_euler().z - 30.0).abs() < 0.1);
 }
 
 #[test]

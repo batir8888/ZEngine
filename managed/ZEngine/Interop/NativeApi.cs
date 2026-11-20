@@ -148,6 +148,19 @@ namespace ZEngine.Interop
         // ECS rendering: the instance batches of the scene (per batch "mesh material ", four ints and 16 floats per
         // instance)
         public delegate* unmanaged[Cdecl]<byte*, int*, int, float*, void> RenderInstances;
+
+        // 2D bodies (addressed by game object) and 2D queries
+        public delegate* unmanaged[Cdecl]<uint, float*, int> Rb2dGetVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> Rb2dSetVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float, void> Rb2dSetAngularVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float*, float*, int, void> Rb2dAddForce;
+        public delegate* unmanaged[Cdecl]<uint, float, int, void> Rb2dAddTorque;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> Rb2dMovePosition;
+        public delegate* unmanaged[Cdecl]<uint, float, void> Rb2dMoveRotation;
+        public delegate* unmanaged[Cdecl]<int, float*, int, int, float*, uint*, int, int> Phys2dQuery;
+
+        // NavMeshAgent state (component id): 18 floats
+        public delegate* unmanaged[Cdecl]<uint, float*, int> NavAgentState;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

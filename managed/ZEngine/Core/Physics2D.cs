@@ -25,9 +25,9 @@ namespace ZEngine
         internal static string Id(uint id) => id.ToString(CultureInfo.InvariantCulture);
     }
 
-    public sealed class Rigidbody2D : Behaviour
+    public sealed unsafe class Rigidbody2D : Behaviour
     {
-        string Go => P2D.Id(gameObject.id);
+        string Go => P2D.Id(goId);
         public RigidbodyType2D bodyType { get => (RigidbodyType2D)Native.GetInt(id, "bodyType"); set => Native.SetInt(id, "bodyType", (int)value); }
         public bool isKinematic { get => bodyType == RigidbodyType2D.Kinematic; set => bodyType = value ? RigidbodyType2D.Kinematic : RigidbodyType2D.Dynamic; }
         public float mass { get => Native.ServiceFloat("p2d.mass", Go) is > 0 and var m ? m : Native.GetFloat(id, "mass", 1f); set => Native.SetFloat(id, "mass", value); }
@@ -44,25 +44,35 @@ namespace ZEngine
 
         public float2 velocity
         {
-            get { var f = P2D.Floats(Native.ServiceString("p2d.velocity", Go)); return f.Length >= 2 ? new float2(f[0], f[1]) : float2.zero; }
-            set => Native.Service("p2d.setVelocity", Go, P2D.F(value.x) + " " + P2D.F(value.y));
+            get { float* v = stackalloc float[3]; Native.Api.Rb2dGetVelocity(goId, v); return new float2(v[0], v[1]); }
+            set { float* v = stackalloc float[2] { value.x, value.y }; Native.Api.Rb2dSetVelocity(goId, v); }
         }
         public float angularVelocity
         {
-            get { var f = P2D.Floats(Native.ServiceString("p2d.velocity", Go)); return f.Length >= 3 ? f[2] : 0f; }
-            set => Native.Service("p2d.setAngular", Go, P2D.F(value));
+            get { float* v = stackalloc float[3]; Native.Api.Rb2dGetVelocity(goId, v); return v[2]; }
+            set => Native.Api.Rb2dSetAngularVelocity(goId, value);
         }
         public float2 position => new(transform.position.x, transform.position.y);
         public float rotation => transform.eulerAngles.z;
 
         public void AddForce(float2 force, ForceMode2D mode = ForceMode2D.Force)
-            => Native.Service("p2d.force", Go, P2D.F(force.x) + " " + P2D.F(force.y) + " " + (int)mode);
+        {
+            float* f = stackalloc float[2] { force.x, force.y };
+            Native.Api.Rb2dAddForce(goId, f, null, (int)mode);
+        }
         public void AddForceAtPosition(float2 force, float2 position, ForceMode2D mode = ForceMode2D.Force)
-            => Native.Service("p2d.forceAt", Go, $"{P2D.F(force.x)} {P2D.F(force.y)} {P2D.F(position.x)} {P2D.F(position.y)} {(int)mode}");
-        public void AddTorque(float torque, ForceMode2D mode = ForceMode2D.Force) => Native.Service("p2d.torque", Go, P2D.F(torque) + " " + (int)mode);
+        {
+            float* f = stackalloc float[4] { force.x, force.y, position.x, position.y };
+            Native.Api.Rb2dAddForce(goId, f, f + 2, (int)mode);
+        }
+        public void AddTorque(float torque, ForceMode2D mode = ForceMode2D.Force) => Native.Api.Rb2dAddTorque(goId, torque, (int)mode);
         // Kinematic bodies: moves to the position over the next physics step (pushing dynamic bodies).
-        public void MovePosition(float2 position) => Native.Service("p2d.move", Go, P2D.F(position.x) + " " + P2D.F(position.y));
-        public void MoveRotation(float angle) => Native.Service("p2d.rotate", Go, P2D.F(angle));
+        public void MovePosition(float2 position)
+        {
+            float* p = stackalloc float[2] { position.x, position.y };
+            Native.Api.Rb2dMovePosition(goId, p);
+        }
+        public void MoveRotation(float angle) => Native.Api.Rb2dMoveRotation(goId, angle);
         public bool IsAwake() => Native.ServiceFloat("p2d.isAwake", Go) != 0f;
         public void WakeUp() => Native.Service("p2d.setAwake", Go, "1");
         public void Sleep() => Native.Service("p2d.setAwake", Go, "0");
@@ -235,15 +245,11 @@ namespace ZEngine
         public Rigidbody2D? rigidbody => collider?.attachedRigidbody;
         public static implicit operator bool(RaycastHit2D h) => h.colliderId != 0;
 
-        internal static RaycastHit2D Parse(string s)
+        // One hit of Phys2dQuery: point, normal, distance, fraction and game object, collider.
+        internal static unsafe RaycastHit2D From(float* h, uint* ids) => new RaycastHit2D
         {
-            var f = P2D.Floats(s);
-            if (f.Length < 9 || f[0] == 0) return default;
-            return new RaycastHit2D
-            {
-                goId = (uint)f[1], colliderId = (uint)f[2], point = new float2(f[3], f[4]), normal = new float2(f[5], f[6]), distance = f[7], fraction = f[8],
-            };
-        }
+            goId = ids[0], colliderId = ids[1], point = new float2(h[0], h[1]), normal = new float2(h[2], h[3]), distance = h[4], fraction = h[5],
+        };
     }
 
     public struct ContactPoint2D
@@ -286,41 +292,96 @@ namespace ZEngine
             set => Native.Service("p2d.setGravity", "", P2D.F(value.x) + " " + P2D.F(value.y));
         }
 
-        static string Opt(int mask) => mask.ToString(CultureInfo.InvariantCulture) + (queriesHitTriggers ? " 1" : " 0");
-        static string N(params float[] v) => string.Join(' ', Array.ConvertAll(v, P2D.F));
+        // Phys2dQuery kinds: casts (one hit), every hit of a raycast, overlaps (game objects).
+        const int RaycastKind = 0, CircleCastKind = 1, BoxCastKind = 2, RaycastAllKind = 3, CircleKind = 4, BoxKind = 5, PointKind = 6;
+        // Results that fit on the stack; more are fetched again into arrays.
+        const int StackResults = 32;
 
-        public static RaycastHit2D Raycast(float2 origin, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
-            => RaycastHit2D.Parse(Native.ServiceString("p2d.raycast", N(origin.x, origin.y, direction.x, direction.y, float.IsInfinity(distance) ? 1e6f : distance), Opt(layerMask)));
-        public static RaycastHit2D[] RaycastAll(float2 origin, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        static float Far(float distance) => float.IsInfinity(distance) ? 1e6f : distance;
+        static int Triggers => queriesHitTriggers ? 1 : 0;
+
+        static unsafe RaycastHit2D Cast(int kind, float* args, int layerMask)
         {
-            var list = new List<RaycastHit2D>();
-            foreach (string h in Native.ServiceStringLarge("p2d.raycastAll", N(origin.x, origin.y, direction.x, direction.y, float.IsInfinity(distance) ? 1e6f : distance), Opt(layerMask))
-                                     .Split(';', StringSplitOptions.RemoveEmptyEntries))
-                if (RaycastHit2D.Parse(h) is { } hit && hit) list.Add(hit);
+            float* h = stackalloc float[6];
+            uint* ids = stackalloc uint[2];
+            return Native.Api.Phys2dQuery(kind, args, layerMask, Triggers, h, ids, 1) > 0 ? RaycastHit2D.From(h, ids) : default;
+        }
+
+        static unsafe RaycastHit2D[] Hits(int kind, float* args, int layerMask)
+        {
+            float* h = stackalloc float[6 * StackResults];
+            uint* ids = stackalloc uint[2 * StackResults];
+            int n = Native.Api.Phys2dQuery(kind, args, layerMask, Triggers, h, ids, StackResults);
+            if (n <= StackResults) return Hits(h, ids, n);
+            var hb = new float[6 * n];
+            var ib = new uint[2 * n];
+            fixed (float* hp = hb)
+            fixed (uint* ip = ib)
+                return Hits(hp, ip, Math.Min(Native.Api.Phys2dQuery(kind, args, layerMask, Triggers, hp, ip, n), n));
+        }
+        static unsafe RaycastHit2D[] Hits(float* h, uint* ids, int n)
+        {
+            var hits = new RaycastHit2D[n];
+            for (int i = 0; i < n; i++) hits[i] = RaycastHit2D.From(h + i * 6, ids + i * 2);
+            return hits;
+        }
+
+        static unsafe Collider2D[] Colliders(int kind, float* args, int layerMask)
+        {
+            uint* ids = stackalloc uint[StackResults];
+            int n = Native.Api.Phys2dQuery(kind, args, layerMask, Triggers, null, ids, StackResults);
+            if (n <= StackResults) return Colliders(ids, n);
+            var all = new uint[n];
+            fixed (uint* p = all) return Colliders(p, Math.Min(Native.Api.Phys2dQuery(kind, args, layerMask, Triggers, null, p, n), n));
+        }
+        static unsafe Collider2D[] Colliders(uint* ids, int n)
+        {
+            var list = new List<Collider2D>(n);
+            for (int i = 0; i < n; i++)
+                if (GameObject.FromId(ids[i])?.GetComponent<Collider2D>() is { } c) list.Add(c);
             return list.ToArray();
+        }
+
+        public static unsafe RaycastHit2D Raycast(float2 origin, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        {
+            float* a = stackalloc float[5] { origin.x, origin.y, direction.x, direction.y, Far(distance) };
+            return Cast(RaycastKind, a, layerMask);
+        }
+        public static unsafe RaycastHit2D[] RaycastAll(float2 origin, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        {
+            float* a = stackalloc float[5] { origin.x, origin.y, direction.x, direction.y, Far(distance) };
+            return Hits(RaycastAllKind, a, layerMask);
         }
         public static RaycastHit2D Linecast(float2 start, float2 end, int layerMask = DefaultRaycastLayers)
             => Raycast(start, end - start, math.length(end - start), layerMask);
 
-        static Collider2D[] Colliders(string ids)
+        public static unsafe Collider2D[] OverlapCircleAll(float2 point, float radius, int layerMask = AllLayers)
         {
-            var list = new List<Collider2D>();
-            foreach (string s in ids.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-                if (GameObject.FromId(uint.Parse(s, CultureInfo.InvariantCulture))?.GetComponent<Collider2D>() is { } c) list.Add(c);
-            return list.ToArray();
+            float* a = stackalloc float[3] { point.x, point.y, radius };
+            return Colliders(CircleKind, a, layerMask);
         }
-        public static Collider2D[] OverlapCircleAll(float2 point, float radius, int layerMask = AllLayers)
-            => Colliders(Native.ServiceStringLarge("p2d.overlapCircle", N(point.x, point.y, radius), Opt(layerMask)));
         public static Collider2D? OverlapCircle(float2 point, float radius, int layerMask = AllLayers) => OverlapCircleAll(point, radius, layerMask) is { Length: > 0 } a ? a[0] : null;
-        public static Collider2D[] OverlapBoxAll(float2 point, float2 size, float angle, int layerMask = AllLayers)
-            => Colliders(Native.ServiceStringLarge("p2d.overlapBox", N(point.x, point.y, size.x, size.y, angle), Opt(layerMask)));
+        public static unsafe Collider2D[] OverlapBoxAll(float2 point, float2 size, float angle, int layerMask = AllLayers)
+        {
+            float* a = stackalloc float[5] { point.x, point.y, size.x, size.y, angle };
+            return Colliders(BoxKind, a, layerMask);
+        }
         public static Collider2D? OverlapBox(float2 point, float2 size, float angle, int layerMask = AllLayers) => OverlapBoxAll(point, size, angle, layerMask) is { Length: > 0 } a ? a[0] : null;
-        public static Collider2D[] OverlapPointAll(float2 point, int layerMask = AllLayers)
-            => Colliders(Native.ServiceStringLarge("p2d.overlapPoint", N(point.x, point.y), Opt(layerMask)));
+        public static unsafe Collider2D[] OverlapPointAll(float2 point, int layerMask = AllLayers)
+        {
+            float* a = stackalloc float[2] { point.x, point.y };
+            return Colliders(PointKind, a, layerMask);
+        }
         public static Collider2D? OverlapPoint(float2 point, int layerMask = AllLayers) => OverlapPointAll(point, layerMask) is { Length: > 0 } a ? a[0] : null;
-        public static RaycastHit2D CircleCast(float2 origin, float radius, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
-            => RaycastHit2D.Parse(Native.ServiceString("p2d.circleCast", N(origin.x, origin.y, radius, direction.x, direction.y, float.IsInfinity(distance) ? 1e6f : distance), Opt(layerMask)));
-        public static RaycastHit2D BoxCast(float2 origin, float2 size, float angle, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
-            => RaycastHit2D.Parse(Native.ServiceString("p2d.boxCast", N(origin.x, origin.y, size.x, size.y, angle, direction.x, direction.y, float.IsInfinity(distance) ? 1e6f : distance), Opt(layerMask)));
+        public static unsafe RaycastHit2D CircleCast(float2 origin, float radius, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        {
+            float* a = stackalloc float[6] { origin.x, origin.y, radius, direction.x, direction.y, Far(distance) };
+            return Cast(CircleCastKind, a, layerMask);
+        }
+        public static unsafe RaycastHit2D BoxCast(float2 origin, float2 size, float angle, float2 direction, float distance = float.PositiveInfinity, int layerMask = DefaultRaycastLayers)
+        {
+            float* a = stackalloc float[8] { origin.x, origin.y, size.x, size.y, angle, direction.x, direction.y, Far(distance) };
+            return Cast(BoxCastKind, a, layerMask);
+        }
     }
 }

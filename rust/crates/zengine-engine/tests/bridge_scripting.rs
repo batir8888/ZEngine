@@ -986,14 +986,45 @@ public class Physics2DProbe : MonoBehaviour
         var poly = new GameObject("Poly").AddComponent<PolygonCollider2D>();
         poly.transform.position = new float3(-6, 0, 0);
         poly.points = new[] { new float2(-1, 0), new float2(1, 0), new float2(0, 2) };
+        Body("Spinner", 20, false).gameObject.AddComponent<CircleCollider2D>();
+        Body("Pusher", 24, false).gameObject.AddComponent<BoxCollider2D>();
+        Body("Mover", 30, true).gameObject.AddComponent<BoxCollider2D>();
     }
+    static Rigidbody2D Body(string name, float x, bool kinematic)
+    {
+        var go = new GameObject(name);
+        go.transform.position = new float3(x, 10, 0);
+        var b = go.AddComponent<Rigidbody2D>();
+        b.gravityScale = 0f;
+        if (kinematic) b.bodyType = RigidbodyType2D.Kinematic;
+        return b;
+    }
+    static Rigidbody2D Find(string name) => GameObject.Find(name).GetComponent<Rigidbody2D>();
     void OnCollisionEnter2D(Collision2D c) { if (hits++ == 0) first = c.gameObject.name + ":" + (c.contactCount > 0 && c.GetContact(0).normal.y > 0.5f); }
     void OnTriggerEnter2D(Collider2D other) => triggers++;
     void OnTriggerExit2D(Collider2D other) => exits++;
     void FixedUpdate()
     {
         if (++frame == 90) rb.AddForce(new float2(3, 0), ForceMode2D.Impulse);   // after landing
+        if (frame == 100)
+        {
+            Find("Spinner").AddTorque(2f, ForceMode2D.Impulse);
+            Find("Pusher").AddForceAtPosition(new float2(0, 1), new float2(24.5f, 10), ForceMode2D.Impulse);   // up at the right edge: spins CCW
+            Find("Mover").MovePosition(new float2(31, 10));
+            Find("Mover").MoveRotation(45f);
+        }
         if (frame != 150) return;
+        Rigidbody2D spinner = Find("Spinner"), pusher = Find("Pusher");
+        Transform mover = GameObject.Find("Mover").transform;
+        string moved = $"{spinner.angularVelocity > 1f}:{pusher.velocity.y > 0.1f && pusher.angularVelocity > 1f}:{spinner.velocity.x == 0f}:" +
+                       $"{(int)math.round(mover.position.x)}:{(int)math.round(mover.eulerAngles.z)}";
+        spinner.velocity = new float2(2, -1);
+        spinner.angularVelocity = 90f;
+        RaycastHit2D bc = Physics2D.BoxCast(new float2(-6, 5), new float2(0.4f, 0.4f), 0f, new float2(0f, -1f));
+        Collider2D box = Physics2D.OverlapBox(new float2(transform.position.x, transform.position.y), new float2(0.2f, 0.2f), 0f);
+        Collider2D point = Physics2D.OverlapPoint(new float2(-20, -0.5f));
+        new GameObject($"P2DB:{moved}:{spinner.velocity.x:0.0}:{spinner.velocity.y:0.0}:{spinner.angularVelocity:0.0}:" +
+                       $"{(bc ? (int)math.round(bc.distance * 10) : -1)}:{(bc ? bc.collider.name : "none")}:{box?.name}:{point?.name}:{Physics2D.OverlapCircleAll(new float2(0, -0.5f), 40f).Length}");
         RaycastHit2D hit = Physics2D.Raycast(new float2(transform.position.x, 10), new float2(0f, -1f));
         int all = Physics2D.RaycastAll(new float2(transform.position.x, 10), new float2(0f, -1f), 50f).Length;
         Collider2D? over = Physics2D.OverlapCircle(new float2(transform.position.x, transform.position.y), 0.1f);
@@ -1041,6 +1072,12 @@ public class Physics2DProbe : MonoBehaviour
     // Hit the floor from above; passed through the gate trigger; ray hits the hero's top (y 1.0); hero + floor;
     // circle cast stops on the triangle's apex (5 - 2 - 0.2 = 2.8); the hinge keeps its 1 m radius; impulse moved it.
     assert_eq!(p2d, "P2D:True:Floor:True:1:1:Hero:10:2:Hero:28:Gate:10:True:3:True:-9.81:1.0");
+    // Torque and an off-centre impulse spin the bodies; the kinematic body went where it was moved; velocities read
+    // back as set; the box cast stops on the apex like the circle cast; the overlaps find the hero, the floor and all
+    // seven solid colliders.
+    let bodies = named(e, "P2DB:");
+    println!("{bodies}");
+    assert_eq!(bodies, "P2DB:True:True:True:31:45:2.0:-1.0:90.0:28:Poly:Hero:Floor:7");
     e.exit_play();
     assert!(!e.physics_2d().borrow().active());
 }

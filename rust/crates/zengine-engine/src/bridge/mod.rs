@@ -388,6 +388,7 @@ pub fn native_api() -> NativeApi {
     physics::fill(&mut a);
     systems::fill(&mut a);
     services::fill(&mut a);
+    world::fill(&mut a);
     a
 }
 

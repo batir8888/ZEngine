@@ -29,6 +29,22 @@ pub type PhysQueryFn = unsafe extern "C" fn(
     cap: i32,
 ) -> i32;
 
+/// `NativeApi::phys2d_query`. `args` by kind: 0 raycast (origin xy, direction xy, distance), 1 circle cast (origin xy,
+/// radius, direction xy, distance), 2 box cast (origin xy, size xy, angle, direction xy, distance), 3 every hit of a
+/// raycast (as 0), 4 overlap circle (centre xy, radius), 5 overlap box (centre xy, size xy, angle), 6 overlap point
+/// (xy). Casts write point xy, normal xy, distance and fraction (6 floats) to `hits` and the game object and collider
+/// (2 ids) to `ids` per hit; overlaps write game objects to `ids`. Returns the number of hits or objects, which may be
+/// more than the `cap` written.
+pub type Phys2dQueryFn = unsafe extern "C" fn(
+    kind: i32,
+    args: *const f32,
+    layer_mask: i32,
+    triggers: i32,
+    hits: *mut f32,
+    ids: *mut u32,
+    cap: i32,
+) -> i32;
+
 /// Functions the engine exposes to managed code. The engine fills the table (its port of `ScriptBridge.cpp`) and
 /// hands it to [`crate::ScriptSystem::initialize`]; the managed side copies it during initialization.
 #[repr(C)]
@@ -237,6 +253,22 @@ pub struct NativeApi {
     /// instance, batch after batch.
     pub render_instances:
         Option<unsafe extern "C" fn(refs: *const u8, batches: *const i32, count: i32, matrices: *const f32)>,
+
+    // 2D bodies (addressed by game object)
+    /// Linear velocity xy and angular velocity (degrees per second); zeros and 0 without a body.
+    pub rb2d_get_velocity: Option<unsafe extern "C" fn(go: u32, out: *mut f32) -> i32>,
+    pub rb2d_set_velocity: Option<unsafe extern "C" fn(go: u32, xy: *const f32)>,
+    pub rb2d_set_angular_velocity: Option<unsafe extern "C" fn(go: u32, degrees_per_second: f32)>,
+    /// Force xy at the centre of mass, or at the world point `at` (xy) when it is not null.
+    pub rb2d_add_force: Option<unsafe extern "C" fn(go: u32, force: *const f32, at: *const f32, mode: i32)>,
+    pub rb2d_add_torque: Option<unsafe extern "C" fn(go: u32, torque: f32, mode: i32)>,
+    pub rb2d_move_position: Option<unsafe extern "C" fn(go: u32, xy: *const f32)>,
+    pub rb2d_move_rotation: Option<unsafe extern "C" fn(go: u32, degrees: f32)>,
+    pub phys2d_query: Option<Phys2dQueryFn>,
+    /// NavMeshAgent state (component id), 18 floats: has path, remaining distance (1e30 without a destination), is
+    /// stopped, path status, velocity(3), on an off-mesh link, on the navmesh, destination(3), next position(3),
+    /// steering target(3). Returns 0 (and writes nothing) for other components.
+    pub nav_agent_state: Option<unsafe extern "C" fn(comp: u32, out: *mut f32) -> i32>,
 }
 
 impl NativeApi {
@@ -365,7 +397,8 @@ impl Default for ManagedApi {
 
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
-const _: () = assert!(size_of::<NativeApi>() == 8 + 110 * P);
+// The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
+const _: () = assert!(size_of::<NativeApi>() == (8 + 119 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -386,6 +419,8 @@ const _: () = assert!(offset_of!(NativeApi, http_begin) == 8 + 101 * P);
 const _: () = assert!(offset_of!(NativeApi, compute_call) == 8 + 106 * P);
 const _: () = assert!(offset_of!(NativeApi, tf_write_many) == 8 + 108 * P);
 const _: () = assert!(offset_of!(NativeApi, render_instances) == 8 + 109 * P);
+const _: () = assert!(offset_of!(NativeApi, rb2d_get_velocity) == 8 + 110 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_agent_state) == 8 + 118 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);
