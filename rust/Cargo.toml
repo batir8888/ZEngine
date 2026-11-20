@@ -22,8 +22,6 @@ zengine-anim = { path = "crates/zengine-anim" }
 zengine-audio = { path = "crates/zengine-audio" }
 zengine-nav = { path = "crates/zengine-nav" }
 zengine-tilemap = { path = "crates/zengine-tilemap" }
-zengine-editor = { path = "crates/zengine-editor" }
-zengine-player = { path = "crates/zengine-player" }
 zengine-engine = { path = "crates/zengine-engine" }
 zengine-render = { path = "crates/zengine-render" }
 zengine-script = { path = "crates/zengine-script" }
