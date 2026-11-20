@@ -27,6 +27,7 @@
 | Rapier | отложено | Остаётся. Вернуться, если физика станет узким местом: на больших островах тел его солвер медленнее Box3D (Physics500) |
 | Модель пользователя Unity: GameObject, компоненты, Inspector, префабы, жизненный цикл MonoBehaviour | открыто | Рекомендация разбора — оставить: её знают люди и агенты, на неё переносятся игры. Копировать внутренности Unity при этом не обязательно |
 | Entities, Jobs, Burst, Collections (~13,7 тыс. строк C#) | открыто | Развивать как копию Unity или заморозить на текущем уровне; см. A-6 |
+| .NET и скрипты на C# (2026-11-20) | направление: убрать | Замена не выбрана, план на согласовании; см. A-7. До решения C# остаётся рабочим |
 
 ## Архитектура
 
@@ -161,6 +162,73 @@
 
 Что делать: решение пользователя — заморозить или развивать. Если развивать — держать данные сущностей там, где их
 читает движок, вместо синхронизации двух копий.
+
+### A-7. Убрать .NET из движка
+
+Статус: направление (2026-11-20). Пользователь хочет убрать .NET; замена скриптам на C# не выбрана. Ниже — карта
+зависимостей и черновик плана на согласование, удалять до согласования нечего.
+
+Где .NET сейчас (строки по `wc -l`, 2026-11-20):
+
+- `managed/ZEngine` — 45,6 тыс. строк C#. Только на C# и без пары в Rust: Entities 7,5 тыс., Collections 3,8,
+  Jobs 1,7, Burst 0,7, InputSystem 0,76 (действия и привязки считает C# поверх сырого ввода), Timeline 0,66 и
+  Playables 0,6 (вычисление графа), корутины и `Invoke` (`Core/MonoBehaviour.cs`), `ScriptableObject`, атрибуты
+  инспектора, тестовый фреймворк 1,0, API расширений редактора `EditorApi` 3,7 (меню, окна, инспекторы, Handles,
+  `ScriptedImporter`, `[CliCommand]`, `BuildHooks`). Math 13,3 тыс. (10,5 из них генерирует `tools/mathgen`)
+  дублирует `zengine-math`. Остальное — обёртки над движком: Core 4,9, UIElements 1,0, Networking, Tilemaps, AI.
+- `zengine-script` — 3,05 тыс.: `runtime.rs` (hostfxr, NativeAOT, вход Mono) 518, `system.rs` (жизненный цикл,
+  схема полей, компиляция) 1552, `interop.rs` 429, `solution.rs` (sln, csproj) 347, `templates.rs` 165.
+- `zengine-engine/src/bridge` — 4,0 тыс.: 119 функций `extern "C"` в таблице `NativeApi`, около 170 сервисов по
+  имени через `engine_call`, обратно 20 функций `ManagedApi` и 70 команд JSON (`inputUpdate`, `playablesUpdate`,
+  `timelinePreview`, `inspectorGUI`, `importAsset` и др.). Таблица — C ABI и к .NET не привязана.
+- Редактор — около 8 тыс. строк только про скрипты: `editor_scripting.rs` 1484 и `handles.rs` 1016 (хост
+  расширений), `script_fields.rs` 1587, `entities_window.rs` 550, `script_ide.rs` 298, `vs_automation.rs` 247,
+  `test_runner_window.rs` 132; плюс части `build_pipeline.rs` (CoreCLR, NativeAOT, Mono для веба),
+  `timeline_window.rs`, `app.rs`, `panels.rs`, `menus.rs`.
+- Форматы: компонент `Script` в сценах и префабах — `scriptType` (полное имя класса, без GUID) и `fields` (JSON,
+  ссылки `$ref`, `$asset`, `$member`); `.asset` у `ScriptableObject` — те же два поля. К C# привязаны только имена
+  классов, `.asmdef` и `Library/ScriptAssemblies`.
+- Сборка и поставка: `scripts/dist.ps1`, `players.ps1`, `fetch-dotnet-wasm.ps1`, `build-linux.sh` ставят SDK и
+  кладут рантайм в `dist/managed` и `players/<rid>/dotnet`.
+- CLI и remote: `scripts compile|eval|new|solution|exec`, `cmd`, `test`, `schema script|api`, `doctor`.
+- Тесты только про C#: около 7 тыс. строк (`bridge_scripting.rs` 3468, `bridge_assemblies.rs` 938,
+  `scripting_tools.rs` 987, `zengine-script/tests` 1210, `scripting.rs` 273), частично `bench_micro.rs` и
+  `zengine-cli/tests/it/live.rs`.
+- Документы и инструменты: `docs/SCRIPTING.md` 1931, `docs/API_GAP.md` 910, `tools/apidocs` (вики API, 406 примеров),
+  генераторы `mathgen`, `entitiesgen`, `collectionsgen`.
+- Содержимое на C#: шаблоны нового проекта (`scaffold.rs`: FlyCamera, Spinner, Bobbing), пакеты
+  `com.zengine.motion` и `com.zengine.debug-gizmos` (170 строк), скрипты bench-проектов, игры MessMonsters и NNS.
+
+Что уходит вместе с .NET: A-2 (мост по строкам) и A-6 (два мира объектов) в нынешнем виде, долг про веб-плеер
+(Mono browser-wasm 11 против emsdk 3.1.56) и запрет WebGPU из-за Emscripten (G-1), рантайм в поставке игр.
+
+Варианты замены (не выбрано):
+
+| Вариант | За | Против |
+|---|---|---|
+| Rust: крейт проекта, `cargo` собирает cdylib, редактор перезагружает его | Один язык с движком; AOT без рантайма в игре; в вебе линкуется статически; Jobs, Burst и Collections не нужны | Пользователю нужны rustup и линкер MSVC; сборка — секунды и десятки секунд против ~1 с у Roslyn; у Rust нет стабильного ABI — остаётся таблица C ABI; состояние при перезагрузке переносится только через поля |
+| Встраиваемый язык (Luau через `mlua` или подобный) | Без SDK; перезагрузка мгновенная; работает в вебе | Медленнее в разы; динамическая типизация; ECS и задачи на нём не сделать; API писать заново |
+| WASM-модули (wasmtime на десктопе, браузер в вебе) | Стабильный ABI, песочница, язык скриптов любой | Цена вызова на границе; тяжёлая зависимость; отладка хуже; API писать заново |
+| Только удалить | Быстро | Движок без игровой логики, игры и пакеты не работают |
+
+Этапы (общие для любой замены, порядок держит `main` рабочим):
+
+1. Решения пользователя: язык; судьба Entities, Timeline и Playables, InputSystem, расширений редактора, тестового
+   фреймворка; что делать с MessMonsters и NNS; нужен ли веб со скриптами на время перехода.
+2. Отвязать `ScriptSystem` от рантайма: жизненный цикл, сообщения и схема полей — за трейтом, .NET — одна из
+   реализаций под фичей cargo. Движок, редактор и плеер собираются и проходят тесты без неё.
+3. Новый рантайм и API поверх той же таблицы `NativeApi`: жизненный цикл, GameObject, компоненты, Transform, ввод,
+   физика, звук, UI; схема полей для инспектора; перезагрузка в редакторе; сборка игры. Мерить теми же кейсами
+   `scripts.*` из `bench_micro`.
+4. Перенести в Rust то, что считает только C#: действия InputSystem, вычисление Timeline и Playables, события
+   анимации, замена корутинам.
+5. Редактор, CLI и remote: поля скриптов, создание скрипта и шаблоны, открытие в IDE, статус сборки и Safe Mode,
+   команды `scripts`, `test`, `schema`; расширения редактора — по решению из шага 1.
+6. Перенести содержимое: шаблоны нового проекта, пакеты, bench-проекты, затем игры. Миграция проекта
+   (`ProjectVersion`) для `scriptType`.
+7. Удалить `managed/`, хостинг .NET, бэкенды сборки CoreCLR, NativeAOT и Mono, шаги .NET в `scripts/`, тесты,
+   `SCRIPTING.md`, `API_GAP.md`, `tools/apidocs`, генераторы; обновить ТЗ, README, AGENTS.md. Критерий: MessMonsters
+   собирается и проходит свои прогоны, `scripts.*` не медленнее C#.
 
 ## Графика
 
@@ -852,6 +920,12 @@ D3D12, wgpu и naga в её сборках нет. Идёт этап 2 (Vulkan):
   линкуется с `rust/.emsdk` 3.1.56 (`scripts/fetch-emsdk.ps1`) — ABI двух версий Emscripten может не совпасть.
   Нужен emsdk 6.0.x и проверка связки (`scripts/players.ps1 -Rid web`); заодно пересмотреть обход wasm-opt в
   `zengine-player/build.rs` и `egl_web.rs` (писались под 3.1.56). Десктопные сборки .NET 11 проверены.
+- Тесты `zengine-render` (`tests/it`) один раз зависли в полном `cargo test --workspace` (2026-11-20): процесс
+  33 минуты стоял с нулевым CPU, все 41 поток в ожидании, не закончились
+  `vulkan::descriptor_pools_come_back_behind_the_gpu`, `vulkan::the_renderer_draws_the_same_on_vulkan_and_d3d12` и
+  `precompile::builds_ship_the_variants_their_materials_use`. Повтор не воспроизвёл: по одному тесты проходят за
+  0,6–1,7 с, весь бинарник — 190 тестов за 29 с. Похоже на взаимную блокировку двух устройств в одном процессе;
+  при повторе снять стеки потоков до остановки процесса.
 
 ## Освещение
 
