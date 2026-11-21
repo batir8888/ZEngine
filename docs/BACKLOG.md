@@ -847,11 +847,6 @@ D3D12, wgpu и naga в её сборках нет. Идёт этап 2 (Vulkan):
   переиндексация, `rust/crates/zengine-scene/src/storage.rs`, `scene.rs`). Массовое удаление через `retain` в порядке.
   Мешает играм, которые часто добавляют и снимают компоненты на больших сценах.
 - `renderer.rs` — 5,4 тыс. строк; распиливать вместе с A-5.
-- Веб-плеер со скриптами после перехода на .NET 11 (2026-11-12) не пересобран: Mono browser-wasm 11 собран
-  Emscripten 6.0.3 (`wasm-props.json` пакета `Microsoft.NETCore.App.Runtime.Mono.browser-wasm` 11.0.0), а движок
-  линкуется с `rust/.emsdk` 3.1.56 (`scripts/fetch-emsdk.ps1`) — ABI двух версий Emscripten может не совпасть.
-  Нужен emsdk 6.0.x и проверка связки (`scripts/players.ps1 -Rid web`); заодно пересмотреть обход wasm-opt в
-  `zengine-player/build.rs` и `egl_web.rs` (писались под 3.1.56). Десктопные сборки .NET 11 проверены.
 - Тесты `zengine-render` (`tests/it`) один раз зависли в полном `cargo test --workspace` (2026-11-20): процесс
   33 минуты стоял с нулевым CPU, все 41 поток в ожидании, не закончились
   `vulkan::descriptor_pools_come_back_behind_the_gpu`, `vulkan::the_renderer_draws_the_same_on_vulkan_and_d3d12` и

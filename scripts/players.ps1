@@ -32,7 +32,9 @@ $targetDir = if ($Config -eq "Release") { "dist" } else { "debug" }
 
 if ($Rid -eq "web") {
     $emsdk = Join-Path $root "rust/.emsdk"
-    if (-not (Test-Path (Join-Path $emsdk "upstream/emscripten/emcc.bat"))) {
+    # emcc.exe in Emscripten 6 (emcc.bat in 3.1.x), emcc on Linux.
+    $emcc = @("emcc.exe", "emcc.bat", "emcc") | Where-Object { Test-Path (Join-Path $emsdk "upstream/emscripten/$_") }
+    if (-not $emcc) {
         throw "The Emscripten SDK is not in rust/.emsdk: run scripts/fetch-emsdk.ps1"
     }
     $node = Get-ChildItem (Join-Path $emsdk "node") -Directory | Select-Object -First 1
@@ -40,6 +42,11 @@ if ($Rid -eq "web") {
     $env:EMSDK = $emsdk
     $env:PATH = (@((Join-Path $emsdk "upstream/emscripten"), (Join-Path $node.FullName "bin"), $python.FullName) -join
         [IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $env:PATH
+    # rustc (the linker) and cc-rs (C code of dependencies such as ufbx) call emcc.bat on Windows: give them the
+    # compiler the SDK has.
+    $env:CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER = $emcc
+    $env:CC_wasm32_unknown_emscripten = $emcc
+    $env:AR_wasm32_unknown_emscripten = $emcc -replace "^emcc", "emar"
     $triple = "wasm32-unknown-emscripten"
     Write-Host "=== Web player ($triple)"
     Push-Location (Join-Path $root "rust")

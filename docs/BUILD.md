@@ -153,10 +153,9 @@ Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вру
 `.wasm`). Звук запускается после первого клика или нажатия клавиши — так требуют браузеры.
 
 Плееры для браузера редактор берёт из `players\web\` (с .NET — из `players\web\dotnet\`). Их собирают Emscripten SDK
-3.1.56 и, для плеера с .NET, отдельный .NET SDK 11 с workload `wasm-tools` в `rust\.dotnet` (в системный .NET workload
-без прав администратора не поставить). Внимание: workload .NET 11 приносит Emscripten 6.0.2, а `rust\.emsdk` пока
-3.1.56 — плеер со скриптами после перехода на .NET 11 не пересобран, см. «Долг» в `docs/BACKLOG.md`. Оба скрипта
-скачивают около 1,5 ГБ:
+6.0.2 в `rust\.emsdk` и, для плеера с .NET, отдельный .NET SDK 11 с workload `wasm-tools` в `rust\.dotnet` (в системный
+.NET workload без прав администратора не поставить). Версия Emscripten — та же, что приносит workload .NET 11: он
+линкует движок с Mono в один модуль. Оба скрипта скачивают около 1,5 ГБ:
 
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1        rem Emscripten SDK в rust\.emsdk
@@ -167,8 +166,8 @@ powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web    rem и�
 Ограничения: нет теней, пробников отражений, compute-шейдеров и VFX Graph; нет HTTP-запросов, геймпадов и буфера
 обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
 (без AOT), они не могут вызывать нативный код (`DllImport`, `[UnmanagedCallersOnly]`), сборки не выгружаются.
-Модули wasm не оптимизируются `wasm-opt`, библиотека классов .NET не триммируется: сборка со скриптами весит
-около 45 МБ, без них — около 20 МБ.
+Библиотека классов .NET не триммируется: сборка со скриптами весит около 42 МБ, без них — около 17 МБ. Исключения wasm —
+стандартные (`exnref`, как у Mono в .NET 11): нужен Chrome или Edge 137+, Firefox 131+, Safari 18.4+.
 
 ## Профили cargo
 

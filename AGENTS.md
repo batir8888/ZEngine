@@ -84,7 +84,8 @@ cargo test -p zengine-render --test it shaders::
 - Clippy сейчас без предупреждений — так и держать.
 - Половина wgpu в `zengine-render` под `#[cfg(target_os = "emscripten")]` собирается только для веба. После правок
   рендера проверять её: `cargo check -p zengine-player --target wasm32-unknown-emscripten` (`EMSDK` — `rust/.emsdk`,
-  `rust/.emsdk/upstream/emscripten` в `PATH`). Linux собирает свой Vulkan без D3D12: кросс-проверка
+  `rust/.emsdk/upstream/emscripten` в `PATH`, `CC_wasm32_unknown_emscripten=emcc.exe`: cc-rs зовёт `emcc.bat`, которого в
+  Emscripten 6 нет). Linux собирает свой Vulkan без D3D12: кросс-проверка
   `cargo-zigbuild check --workspace --all-targets --target x86_64-unknown-linux-gnu.2.28` (zig из pip-пакета
   `ziglang` в `PATH`, `--config` с заглушками link для libudev и alsa). `Gpu` есть только в вебе; D3D12 — под
   `#[cfg(windows)]`.
