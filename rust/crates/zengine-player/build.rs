@@ -6,12 +6,16 @@
 //! directly and never reaches wasm-bindgen's intrinsics: those stay undefined (a warning at link time; a call would
 //! abort with the symbol's name).
 //!
-//! The link does not run Binaryen's wasm-opt (`-O0`, and `WASM_BIGINT` so no i64 legalization pass is needed): the
-//! code is already optimized by rustc, and Emscripten 3.1.56's wasm-opt rejects the target features newer LLVM
-//! records (`--enable-bulk-memory-opt`).
+//! The link runs Binaryen's wasm-opt (`-O2`: 18% smaller than rustc's code alone) and passes 64-bit integers to
+//! JavaScript as BigInt (`WASM_BIGINT`).
 //!
-//! `eglGetProcAddress` is wrapped: zengine-render's `egl_web` gives glow the GL sync functions with the signature
-//! it calls them with.
+//! The heap stays a plain `ArrayBuffer` (`GROWABLE_ARRAYBUFFERS=0`): with a resizable one (Emscripten 6 picks it when
+//! the browser has it) `TextDecoder.decode` throws on views of the heap, and Emscripten's own `UTF8ToString` uses it.
+//!
+//! Wasm exceptions are the standardized ones (`try_table`/`exnref`), as in .NET 11's Mono for browser-wasm (the
+//! player with .NET links the same engine into Mono's module, and a module may not mix the two): rustc and its
+//! prebuilt std and compiler_builtins emit the legacy instructions, and Binaryen translates them after the link
+//! (`--translate-to-exnref`).
 
 fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("emscripten") {
@@ -25,15 +29,17 @@ fn main() {
         "-lEGL",
         "-lGL",
         "-sALLOW_MEMORY_GROWTH=1",
+        "-sGROWABLE_ARRAYBUFFERS=0",
+        "-sWASM_LEGACY_EXCEPTIONS=0",
+        "-sBINARYEN_EXTRA_PASSES=--translate-to-exnref",
         "-sINITIAL_MEMORY=268435456",
         "-sSTACK_SIZE=8388608",
         "-sENVIRONMENT=web",
         "-sFORCE_FILESYSTEM=1",
         "-sERROR_ON_UNDEFINED_SYMBOLS=0",
         "-sWASM_BIGINT=1",
-        "-O0",
+        "-O2",
         "-sEXPORTED_RUNTIME_METHODS=FS,addRunDependency,removeRunDependency",
-        "-Wl,--wrap=eglGetProcAddress",
     ] {
         println!("cargo:rustc-link-arg-bins={arg}");
     }

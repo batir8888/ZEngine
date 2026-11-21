@@ -1,7 +1,7 @@
 # Installs a .NET SDK with the wasm-tools workload into rust/.dotnet: it builds the web player with C# scripts
 # (managed/ZEngine.Web, scripts/players.ps1 -Rid web). A separate SDK, because installing a workload into the system's
-# .NET (Program Files) needs administrator rights. The workload brings Emscripten 6.0.2 (.NET 11); rust/.emsdk is
-# still 3.1.56 — the web player with .NET needs the emsdk update first (see docs/BACKLOG.md, "Долг").
+# .NET (Program Files) needs administrator rights. The workload brings Emscripten 6.0.2 (.NET 11), the version
+# scripts/fetch-emsdk.ps1 installs into rust/.emsdk: the engine and the .NET runtime are linked into one module.
 param([string]$Version = "11.0.100")
 
 $ErrorActionPreference = "Stop"

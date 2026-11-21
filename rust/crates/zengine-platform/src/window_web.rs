@@ -152,7 +152,7 @@ impl Window {
         // SAFETY: plain HTML5 API calls on the page's canvas.
         unsafe {
             if on {
-                emscripten_request_fullscreen(CANVAS.as_ptr(), 1);
+                emscripten_request_fullscreen(CANVAS.as_ptr(), true);
             } else {
                 emscripten_exit_fullscreen();
             }
@@ -162,7 +162,7 @@ impl Window {
     pub fn is_fullscreen(&self) -> bool {
         let mut s = EmscriptenFullscreenChangeEvent::zeroed();
         // SAFETY: the API fills the struct.
-        unsafe { emscripten_get_fullscreen_status(&mut s) == 0 && s.is_fullscreen != 0 }
+        unsafe { emscripten_get_fullscreen_status(&mut s) == 0 && s.is_fullscreen }
     }
 
     pub fn scale_factor(&self) -> f32 {
@@ -195,7 +195,7 @@ impl Window {
         unsafe {
             emscripten_run_script(script.as_ptr());
             if lock == CursorLock::Locked && self.lock != CursorLock::Locked {
-                emscripten_request_pointerlock(CANVAS.as_ptr(), 1);
+                emscripten_request_pointerlock(CANVAS.as_ptr(), true);
             } else if lock != CursorLock::Locked && self.lock == CursorLock::Locked {
                 emscripten_exit_pointerlock();
             }
@@ -247,24 +247,42 @@ fn install_callbacks() {
     let canvas = CANVAS.as_ptr();
     // SAFETY: callbacks with the documented signatures; they run on this thread between frames.
     unsafe {
-        emscripten_set_keydown_callback_on_thread(EVENT_TARGET_WINDOW, std::ptr::null_mut(), 1, on_key, CALLING_THREAD);
-        emscripten_set_keyup_callback_on_thread(EVENT_TARGET_WINDOW, std::ptr::null_mut(), 1, on_key, CALLING_THREAD);
-        emscripten_set_mousedown_callback_on_thread(canvas, std::ptr::null_mut(), 1, on_mouse, CALLING_THREAD);
+        emscripten_set_keydown_callback_on_thread(
+            EVENT_TARGET_WINDOW,
+            std::ptr::null_mut(),
+            true,
+            on_key,
+            CALLING_THREAD,
+        );
+        emscripten_set_keyup_callback_on_thread(
+            EVENT_TARGET_WINDOW,
+            std::ptr::null_mut(),
+            true,
+            on_key,
+            CALLING_THREAD,
+        );
+        emscripten_set_mousedown_callback_on_thread(canvas, std::ptr::null_mut(), true, on_mouse, CALLING_THREAD);
         // Releases and moves outside the canvas still count (a drag that leaves it).
         emscripten_set_mouseup_callback_on_thread(
             EVENT_TARGET_WINDOW,
             std::ptr::null_mut(),
-            1,
+            true,
             on_mouse,
             CALLING_THREAD,
         );
-        emscripten_set_mousemove_callback_on_thread(canvas, std::ptr::null_mut(), 1, on_mouse, CALLING_THREAD);
-        emscripten_set_wheel_callback_on_thread(canvas, std::ptr::null_mut(), 1, on_wheel, CALLING_THREAD);
-        emscripten_set_touchstart_callback_on_thread(canvas, std::ptr::null_mut(), 1, on_touch, CALLING_THREAD);
-        emscripten_set_touchmove_callback_on_thread(canvas, std::ptr::null_mut(), 1, on_touch, CALLING_THREAD);
-        emscripten_set_touchend_callback_on_thread(canvas, std::ptr::null_mut(), 1, on_touch, CALLING_THREAD);
-        emscripten_set_touchcancel_callback_on_thread(canvas, std::ptr::null_mut(), 1, on_touch, CALLING_THREAD);
-        emscripten_set_blur_callback_on_thread(EVENT_TARGET_WINDOW, std::ptr::null_mut(), 1, on_blur, CALLING_THREAD);
+        emscripten_set_mousemove_callback_on_thread(canvas, std::ptr::null_mut(), true, on_mouse, CALLING_THREAD);
+        emscripten_set_wheel_callback_on_thread(canvas, std::ptr::null_mut(), true, on_wheel, CALLING_THREAD);
+        emscripten_set_touchstart_callback_on_thread(canvas, std::ptr::null_mut(), true, on_touch, CALLING_THREAD);
+        emscripten_set_touchmove_callback_on_thread(canvas, std::ptr::null_mut(), true, on_touch, CALLING_THREAD);
+        emscripten_set_touchend_callback_on_thread(canvas, std::ptr::null_mut(), true, on_touch, CALLING_THREAD);
+        emscripten_set_touchcancel_callback_on_thread(canvas, std::ptr::null_mut(), true, on_touch, CALLING_THREAD);
+        emscripten_set_blur_callback_on_thread(
+            EVENT_TARGET_WINDOW,
+            std::ptr::null_mut(),
+            true,
+            on_blur,
+            CALLING_THREAD,
+        );
         // The context menu would cover the game on right clicks.
         emscripten_run_script(c"document.getElementById('canvas').oncontextmenu = (e) => e.preventDefault()".as_ptr());
     }
@@ -307,14 +325,14 @@ extern "C" fn on_key(kind: c_int, e: *const EmscriptenKeyboardEvent, _: *mut c_v
     }
     // `key` is the typed text for printable keys ("a", "Ф", " "), a name otherwise ("Shift", "ArrowLeft").
     let key = utf8_field(&e.key);
-    if down && key.chars().count() == 1 && keys::types_text(e.ctrl_key != 0 || e.meta_key != 0, e.alt_key != 0) {
+    if down && key.chars().count() == 1 && keys::types_text(e.ctrl_key || e.meta_key, e.alt_key) {
         let mut st = input::input();
         for c in key.chars() {
             st.on_event(&InputEvent::Char(c));
         }
     }
     INPUT_COUNT.set(INPUT_COUNT.get() + 1);
-    EmBool::from(handled)
+    handled
 }
 
 extern "C" fn on_mouse(kind: c_int, e: *const EmscriptenMouseEvent, _: *mut c_void) -> EmBool {
@@ -342,7 +360,7 @@ extern "C" fn on_mouse(kind: c_int, e: *const EmscriptenMouseEvent, _: *mut c_vo
         }
         _ => {}
     }
-    0
+    false
 }
 
 extern "C" fn on_wheel(_: c_int, e: *const EmscriptenWheelEvent, _: *mut c_void) -> EmBool {
@@ -355,14 +373,14 @@ extern "C" fn on_wheel(_: c_int, e: *const EmscriptenWheelEvent, _: *mut c_void)
         _ => -e.delta_y,
     };
     feed(InputEvent::Wheel(notches as f32));
-    1 // the page must not scroll under the game
+    true // the page must not scroll under the game
 }
 
 extern "C" fn on_touch(kind: c_int, e: *const EmscriptenTouchEvent, _: *mut c_void) -> EmBool {
     // SAFETY: the API passes a valid event for the duration of the call.
     let e = unsafe { &*e };
     let ended = matches!(kind, EMSCRIPTEN_EVENT_TOUCHEND | EMSCRIPTEN_EVENT_TOUCHCANCEL);
-    for t in e.touches.iter().take(e.num_touches.clamp(0, 32) as usize).filter(|t| t.is_changed != 0) {
+    for t in e.touches.iter().take(e.num_touches.clamp(0, 32) as usize).filter(|t| t.is_changed) {
         feed(InputEvent::Pointer(PointerSample {
             kind: PointerKind::Touch,
             id: t.identifier,
@@ -374,18 +392,18 @@ extern "C" fn on_touch(kind: c_int, e: *const EmscriptenTouchEvent, _: *mut c_vo
             ..Default::default()
         }));
     }
-    1 // no emulated mouse events, no scrolling or zooming the page
+    true // no emulated mouse events, no scrolling or zooming the page
 }
 
 extern "C" fn on_blur(_: c_int, _: *const c_void, _: *mut c_void) -> EmBool {
     feed(InputEvent::FocusLost);
-    0
+    false
 }
 
 // ------------------------------------------------------------------------------------------------ html5.h
 
-/// `EM_BOOL` (an int in Emscripten 3.1.56).
-type EmBool = c_int;
+/// `EM_BOOL`: C `bool` since Emscripten 3.1.62 (an int before; it changes the layout of the event structs).
+type EmBool = bool;
 
 const EMSCRIPTEN_EVENT_KEYDOWN: c_int = 2;
 const EMSCRIPTEN_EVENT_MOUSEDOWN: c_int = 5;
