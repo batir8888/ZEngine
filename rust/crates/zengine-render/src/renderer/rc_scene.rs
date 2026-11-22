@@ -45,6 +45,9 @@ const MAX_TRIANGLES: usize = 4_000_000;
 /// Triangles the pools keep for meshes no longer used before they are made again from those in use.
 const SPARE_TRIANGLES: usize = 1_000_000;
 
+/// The entry points of [`kernel_source`].
+pub(crate) const KERNELS: [&str; 4] = ["CSTrace", "CSRenew", "CSTexels", "CSRays"];
+
 /// The kernels of the cascades, the constants they share with this file first.
 pub(crate) fn kernel_source() -> String {
     let [nx, ny, nz] = COUNTS;

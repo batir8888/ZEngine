@@ -1,0 +1,2736 @@
+//! The engine's own WebGPU backend for web builds (backlog G-1, stage 3), with the same interface as `vulkan.rs`:
+//! the device the page's loader asked the browser for, command lists, textures with views, samplers, uploads,
+//! clears, read-back, draws and dispatches of pipelines made from DXC's SPIR-V, and the page's canvas as a swap chain.
+//! It runs on Emscripten's `emdawnwebgpu` port (webgpu.h implemented on the browser's WebGPU, [`ffi`]).
+//!
+//! Shaders: the SPIR-V of a build is placed into sets by kind as on Vulkan ([`spirv::place`]), naga translates it to
+//! WGSL, and the bind group layouts come from naga's reflection of the same module. Groups are the sets: constant
+//! buffers `b0..` (group 0, uniform buffers with dynamic offsets into the list's upload memory), samplers `s0..`
+//! (group 1), textures and read-only buffers `t0..` (group 2), storage `u0..` (group 3). WebGPU has no empty
+//! bindings, so a register left empty gets a small resource of the kind the shader reads.
+//!
+//! WebGPU tracks the state of every resource itself: no barriers or layouts here. Clip space and front faces are
+//! D3D's already. Draws go into render passes the list opens at the first draw after its targets are set and closes
+//! before anything that is not a draw; dispatches go into compute passes the same way. Writes recorded into a list
+//! (buffers, textures, constants) go through upload buffers mapped at creation and copies, so they happen in the
+//! list's order (the queue's own writes would all happen before the list).
+//!
+//! A browser cannot wait for the GPU: callbacks of the queue and of mapped buffers run when the page's frame returns
+//! to the browser. [`Device::reached`] says when a list is done, and a [`BufferUsage::MAP_READ`] buffer a list copied
+//! into is mapped and read into memory by then ([`Device::read_buffer_now`]). Reads that would wait fail.
+
+#![allow(non_snake_case, non_upper_case_globals)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::{c_char, c_int, c_void};
+use std::ops::{Deref, Range};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::dxc::MAX_CB_SLOTS;
+use crate::program::{PipelineKey, RenderStates};
+use crate::rhi::{
+    Address, BlendFactor, BlendOp, BufferRange, BufferUsage, ColorTarget, Compare, Cull, Dimension, Filter, Format,
+    PipelineDesc, SamplerDesc, StencilOp, TextureDesc, Topology, Usage, VertexFormat, ViewDesc, ViewDimension,
+};
+
+mod ffi;
+#[path = "vulkan/spirv.rs"]
+pub mod spirv;
+
+use ffi::*;
+use spirv::{SET_CONSTANTS, SET_SAMPLERS, SET_STORAGE, SET_TEXTURES};
+
+unsafe extern "C" {
+    fn emscripten_run_script_int(script: *const c_char) -> c_int;
+}
+
+/// Upload memory is taken in chunks of this size (or the size of a larger write).
+const UPLOAD_CHUNK: u64 = 1 << 20;
+/// Bytes past the end of every upload chunk: a constant buffer binding shows the shader its whole struct, which
+/// may be longer than the constants written last into a chunk.
+const CHUNK_TAIL: u64 = 65536;
+/// Where constants start in upload memory, and the size they are rounded up to (WebGPU's offset alignment).
+const CB_ALIGN: u64 = 256;
+/// Rows of buffer-texture copies are this many bytes apart.
+const ROW_ALIGN: u32 = 256;
+/// Texture registers `t0..` a draw can use.
+pub const SRV_SLOTS: u32 = 48;
+/// Sampler registers `s0..` (WebGPU's limit per stage).
+pub const SAMPLER_SLOTS: u32 = 16;
+/// Storage registers `u0..`.
+pub const UAV_SLOTS: u32 = 16;
+
+/// The API's name, for users.
+pub const NAME: &str = "WebGPU";
+
+/// A render program's code as [`PipelineCache`] takes it.
+pub type Program = SpirvProgram;
+
+const WHOLE_SIZE: u64 = u64::MAX;
+const DEPTH_SLICE_UNDEFINED: u32 = u32::MAX;
+
+/// A stage as pipelines take it: the SPIR-V of the build with DXC's listing of the same stage as DXIL, which is what
+/// the renderer reflects on every backend. Each resource is bound where its DXIL register says.
+pub fn compile_stage(
+    source: &str,
+    entry: &str,
+    stage: crate::dxc::Stage,
+    defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    let mut words = crate::program::compile_cached(source, entry, stage, defines)?;
+    let (_, listing) = crate::program::compile_dxil_cached(source, entry, stage, defines)?;
+    spirv::bind_by_registers(&mut words, &crate::passthrough::dxil_registers(&listing)?);
+    Ok((spirv_bytes(&words), listing))
+}
+
+/// Browsers have no ray queries.
+pub fn compile_ray_kernel(_source: &str, _entry: &str, _defines: &[String]) -> Result<(Vec<u8>, String), String> {
+    Err("WebGPU has no ray queries".into())
+}
+
+/// A stage's SPIR-V words as the bytes pipelines take ([`PipelineDesc`]).
+pub fn spirv_bytes(words: &[u32]) -> Vec<u8> {
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// A struct of webgpu.h with every field zero: null pointers and chains, the `Undefined` / `BindingNotUsed` of
+/// every enum.
+fn zeroed<T: Copy>() -> T {
+    // SAFETY: only used for webgpu.h's plain C structs, whose fields are integers, raw pointers and optional function
+    // pointers: all-zero is a valid value of each.
+    unsafe { std::mem::zeroed() }
+}
+
+fn label(s: &str) -> WGPUStringView {
+    WGPUStringView { data: s.as_ptr() as *const c_char, length: s.len() }
+}
+
+fn format(f: Format) -> WGPUTextureFormat {
+    match f {
+        Format::R8Unorm => WGPUTextureFormat_R8Unorm,
+        Format::Rgba8Unorm => WGPUTextureFormat_RGBA8Unorm,
+        Format::Rgba8UnormSrgb => WGPUTextureFormat_RGBA8UnormSrgb,
+        Format::Bgra8Unorm => WGPUTextureFormat_BGRA8Unorm,
+        Format::Bgra8UnormSrgb => WGPUTextureFormat_BGRA8UnormSrgb,
+        Format::Rgba16Float => WGPUTextureFormat_RGBA16Float,
+        Format::R32Float => WGPUTextureFormat_R32Float,
+        Format::Rg32Float => WGPUTextureFormat_RG32Float,
+        Format::R32Uint => WGPUTextureFormat_R32Uint,
+        Format::Bc1 => WGPUTextureFormat_BC1RGBAUnorm,
+        Format::Bc1Srgb => WGPUTextureFormat_BC1RGBAUnormSrgb,
+        Format::Bc3 => WGPUTextureFormat_BC3RGBAUnorm,
+        Format::Bc3Srgb => WGPUTextureFormat_BC3RGBAUnormSrgb,
+        Format::Depth32Float => WGPUTextureFormat_Depth32Float,
+        Format::Depth24Stencil8 => WGPUTextureFormat_Depth24PlusStencil8,
+    }
+}
+
+/// Formats a texture of `f` may be used for as storage.
+fn storage_capable(f: Format) -> bool {
+    matches!(f, Format::Rgba8Unorm | Format::Rgba16Float | Format::R32Float | Format::Rg32Float | Format::R32Uint)
+}
+
+fn view_dimension(d: ViewDimension) -> WGPUTextureViewDimension {
+    match d {
+        ViewDimension::D1 => WGPUTextureViewDimension_1D,
+        ViewDimension::D2 => WGPUTextureViewDimension_2D,
+        ViewDimension::D2Array => WGPUTextureViewDimension_2DArray,
+        ViewDimension::Cube => WGPUTextureViewDimension_Cube,
+        ViewDimension::CubeArray => WGPUTextureViewDimension_CubeArray,
+        ViewDimension::D3 => WGPUTextureViewDimension_3D,
+    }
+}
+
+fn filter(f: Filter) -> WGPUFilterMode {
+    match f {
+        Filter::Nearest => WGPUFilterMode_Nearest,
+        Filter::Linear => WGPUFilterMode_Linear,
+    }
+}
+
+fn address(a: Address) -> WGPUAddressMode {
+    match a {
+        Address::Repeat => WGPUAddressMode_Repeat,
+        Address::Mirror => WGPUAddressMode_MirrorRepeat,
+        // WebGPU has no border colour: the edge is the nearest thing.
+        Address::Clamp | Address::Border | Address::BorderWhite => WGPUAddressMode_ClampToEdge,
+    }
+}
+
+fn compare(c: Compare) -> WGPUCompareFunction {
+    match c {
+        Compare::Never => WGPUCompareFunction_Never,
+        Compare::Less => WGPUCompareFunction_Less,
+        Compare::Equal => WGPUCompareFunction_Equal,
+        Compare::LessEqual => WGPUCompareFunction_LessEqual,
+        Compare::Greater => WGPUCompareFunction_Greater,
+        Compare::NotEqual => WGPUCompareFunction_NotEqual,
+        Compare::GreaterEqual => WGPUCompareFunction_GreaterEqual,
+        Compare::Always => WGPUCompareFunction_Always,
+    }
+}
+
+fn vertex_format(f: VertexFormat) -> WGPUVertexFormat {
+    match f {
+        VertexFormat::Float32 => WGPUVertexFormat_Float32,
+        VertexFormat::Float32x2 => WGPUVertexFormat_Float32x2,
+        VertexFormat::Float32x3 => WGPUVertexFormat_Float32x3,
+        VertexFormat::Float32x4 => WGPUVertexFormat_Float32x4,
+        VertexFormat::Uint32 => WGPUVertexFormat_Uint32,
+        VertexFormat::Uint8x4 => WGPUVertexFormat_Uint8x4,
+    }
+}
+
+fn blend_factor(f: BlendFactor) -> WGPUBlendFactor {
+    match f {
+        BlendFactor::Zero => WGPUBlendFactor_Zero,
+        BlendFactor::One => WGPUBlendFactor_One,
+        BlendFactor::SrcAlpha => WGPUBlendFactor_SrcAlpha,
+        BlendFactor::OneMinusSrcAlpha => WGPUBlendFactor_OneMinusSrcAlpha,
+        BlendFactor::DstAlpha => WGPUBlendFactor_DstAlpha,
+        BlendFactor::OneMinusDstAlpha => WGPUBlendFactor_OneMinusDstAlpha,
+        BlendFactor::SrcColor => WGPUBlendFactor_Src,
+        BlendFactor::OneMinusSrcColor => WGPUBlendFactor_OneMinusSrc,
+        BlendFactor::DstColor => WGPUBlendFactor_Dst,
+        BlendFactor::OneMinusDstColor => WGPUBlendFactor_OneMinusDst,
+    }
+}
+
+fn blend_op(o: BlendOp) -> WGPUBlendOperation {
+    match o {
+        BlendOp::Add => WGPUBlendOperation_Add,
+        BlendOp::Subtract => WGPUBlendOperation_Subtract,
+        BlendOp::ReverseSubtract => WGPUBlendOperation_ReverseSubtract,
+        BlendOp::Min => WGPUBlendOperation_Min,
+        BlendOp::Max => WGPUBlendOperation_Max,
+    }
+}
+
+fn stencil_op(o: StencilOp) -> WGPUStencilOperation {
+    match o {
+        StencilOp::Keep => WGPUStencilOperation_Keep,
+        StencilOp::Zero => WGPUStencilOperation_Zero,
+        StencilOp::Replace => WGPUStencilOperation_Replace,
+        StencilOp::IncrementClamp => WGPUStencilOperation_IncrementClamp,
+        StencilOp::DecrementClamp => WGPUStencilOperation_DecrementClamp,
+        StencilOp::Invert => WGPUStencilOperation_Invert,
+        StencilOp::IncrementWrap => WGPUStencilOperation_IncrementWrap,
+        StencilOp::DecrementWrap => WGPUStencilOperation_DecrementWrap,
+    }
+}
+
+fn topology(t: Topology) -> WGPUPrimitiveTopology {
+    match t {
+        Topology::TriangleList => WGPUPrimitiveTopology_TriangleList,
+        Topology::TriangleStrip => WGPUPrimitiveTopology_TriangleStrip,
+        Topology::LineList => WGPUPrimitiveTopology_LineList,
+        Topology::LineStrip => WGPUPrimitiveTopology_LineStrip,
+        Topology::PointList => WGPUPrimitiveTopology_PointList,
+    }
+}
+
+/// What a binding of a bind group layout takes, as the shader declares it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum EntryKind {
+    /// A uniform buffer with a dynamic offset; `size`: the struct's.
+    Uniform {
+        size: u64,
+    },
+    /// `filtering`: false for a point sampler that reads depth textures as floats.
+    Sampler {
+        comparison: bool,
+        filtering: bool,
+    },
+    Texture {
+        sample: WGPUTextureSampleType,
+        dim: WGPUTextureViewDimension,
+    },
+    StorageTexture {
+        access: WGPUStorageTextureAccess,
+        format: WGPUTextureFormat,
+        dim: WGPUTextureViewDimension,
+    },
+    Buffer {
+        read_only: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Entry {
+    binding: u32,
+    visibility: WGPUShaderStage,
+    kind: EntryKind,
+}
+
+/// A bind group layout, made once per list of entries.
+struct GroupLayout {
+    layout: WGPUBindGroupLayout,
+    entries: Vec<Entry>,
+    id: u64,
+}
+
+// SAFETY: web builds run on one thread.
+unsafe impl Send for GroupLayout {}
+// SAFETY: as above.
+unsafe impl Sync for GroupLayout {}
+
+/// A stage translated to WGSL, with the bindings it reads (by group).
+struct Translated {
+    wgsl: String,
+    entry: String,
+    entries: [Vec<Entry>; 4],
+}
+
+/// The WGSL of a stage's SPIR-V (`code`: the words as little-endian bytes), with the layout entries its resources
+/// need. Storage the code only reads becomes read-only, and storage textures it only writes write-only: that is what
+/// WebGPU allows in vertex shaders and for most formats.
+fn translate(code: &[u8], stage: WGPUShaderStage) -> Result<Translated, String> {
+    use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, StorageAccess, TypeInner};
+    let placed = spirv::place(code)?;
+    let bytes = spirv_bytes(&placed.words);
+    let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
+    let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
+        .map_err(|e| format!("{}: SPIR-V not understood by naga: {e}", placed.entry))?;
+    let caps = naga::valid::Capabilities::CUBE_ARRAY_TEXTURES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+    let validate = |m: &naga::Module| {
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(m)
+            .map_err(|e| format!("{}: {}", placed.entry, e.into_inner()))
+    };
+    let info = validate(&module)?;
+    let index = module
+        .entry_points
+        .iter()
+        .position(|e| e.name == placed.entry)
+        .ok_or_else(|| format!("{}: no such entry point", placed.entry))?;
+    let uses = info.get_entry_point(index);
+    let sampled: std::collections::HashSet<_> = uses.sampling_set.iter().map(|k| k.image).collect();
+    // `zengine.hlsl` reads the shadow maps as plain depth values through its point sampler `samRaw`: WebGPU samples
+    // depth textures as floats only unfiltered, with a non-filtering sampler.
+    let raw: std::collections::HashSet<_> =
+        module.global_variables.iter().filter(|(_, v)| v.name.as_deref() == Some("samRaw")).map(|(h, _)| h).collect();
+    let unfiltered: std::collections::HashSet<_> =
+        uses.sampling_set.iter().filter(|k| raw.contains(&k.sampler)).map(|k| k.image).collect();
+
+    // Narrow what the code declares to what it does.
+    let handles: Vec<_> = module.global_variables.iter().map(|(h, _)| h).collect();
+    for &h in &handles {
+        let used = uses[h];
+        let var = &module.global_variables[h];
+        let (read, write) = (used.contains(naga::valid::GlobalUse::READ), used.contains(naga::valid::GlobalUse::WRITE));
+        if let AddressSpace::Storage { access } = var.space
+            && access.contains(StorageAccess::STORE)
+            && !write
+            && !used.contains(naga::valid::GlobalUse::ATOMIC)
+        {
+            module.global_variables[h].space = AddressSpace::Storage { access: StorageAccess::LOAD };
+        }
+        let var = &module.global_variables[h];
+        if let TypeInner::Image { dim, arrayed, class: ImageClass::Storage { format, access } } =
+            module.types[var.ty].inner
+        {
+            let narrowed = match (read, write) {
+                (false, true) => StorageAccess::STORE,
+                (true, false) => StorageAccess::LOAD,
+                _ => access,
+            };
+            if narrowed != access {
+                let ty = naga::Type {
+                    name: None,
+                    inner: TypeInner::Image { dim, arrayed, class: ImageClass::Storage { format, access: narrowed } },
+                };
+                let ty = module.types.insert(ty, naga::Span::UNDEFINED);
+                module.global_variables[h].ty = ty;
+            }
+        }
+    }
+    let info = validate(&module)?;
+
+    let mut entries: [Vec<Entry>; 4] = Default::default();
+    for (h, var) in module.global_variables.iter() {
+        let Some(binding) = &var.binding else { continue };
+        if uses[h].is_empty() {
+            continue;
+        }
+        let group = binding.group as usize;
+        if group >= 4 {
+            return Err(format!("{}: bind group {group}", placed.entry));
+        }
+        let dim = |dim: ImageDimension, arrayed: bool| match (dim, arrayed) {
+            (ImageDimension::D1, _) => WGPUTextureViewDimension_1D,
+            (ImageDimension::D2, false) => WGPUTextureViewDimension_2D,
+            (ImageDimension::D2, true) => WGPUTextureViewDimension_2DArray,
+            (ImageDimension::D3, _) => WGPUTextureViewDimension_3D,
+            (ImageDimension::Cube, false) => WGPUTextureViewDimension_Cube,
+            (ImageDimension::Cube, true) => WGPUTextureViewDimension_CubeArray,
+        };
+        let kind = match (&module.types[var.ty].inner, var.space) {
+            (_, AddressSpace::Uniform) => {
+                let size = module.types[var.ty].inner.size(module.to_ctx()) as u64;
+                EntryKind::Uniform { size: size.next_multiple_of(16) }
+            }
+            (_, AddressSpace::Storage { access }) => {
+                EntryKind::Buffer { read_only: !access.contains(StorageAccess::STORE) }
+            }
+            (TypeInner::Sampler { comparison }, _) => {
+                EntryKind::Sampler { comparison: *comparison, filtering: !raw.contains(&h) }
+            }
+            (TypeInner::Image { dim: d, arrayed, class }, _) => match *class {
+                ImageClass::Sampled { kind, .. } => EntryKind::Texture {
+                    sample: match kind {
+                        ScalarKind::Sint => WGPUTextureSampleType_Sint,
+                        ScalarKind::Uint => WGPUTextureSampleType_Uint,
+                        // Depth textures are read with loads, as floats: they need an unfilterable binding.
+                        _ if !sampled.contains(&h) || unfiltered.contains(&h) => {
+                            WGPUTextureSampleType_UnfilterableFloat
+                        }
+                        _ => WGPUTextureSampleType_Float,
+                    },
+                    dim: dim(*d, *arrayed),
+                },
+                ImageClass::Depth { .. } => {
+                    EntryKind::Texture { sample: WGPUTextureSampleType_Depth, dim: dim(*d, *arrayed) }
+                }
+                ImageClass::Storage { format, access } => EntryKind::StorageTexture {
+                    access: match (access.contains(StorageAccess::LOAD), access.contains(StorageAccess::STORE)) {
+                        (true, false) => WGPUStorageTextureAccess_ReadOnly,
+                        (false, true) => WGPUStorageTextureAccess_WriteOnly,
+                        _ => WGPUStorageTextureAccess_ReadWrite,
+                    },
+                    format: storage_format(format)?,
+                    dim: dim(*d, *arrayed),
+                },
+                _ => return Err(format!("{}: an image of an unknown class", placed.entry)),
+            },
+            (TypeInner::BindingArray { .. }, _) => {
+                return Err(format!("{}: arrays of resources are not in WebGPU", placed.entry));
+            }
+            (other, _) => return Err(format!("{}: a binding of {other:?}", placed.entry)),
+        };
+        entries[group].push(Entry { binding: binding.binding, visibility: stage, kind });
+    }
+    for e in &mut entries {
+        e.sort_by_key(|e| e.binding);
+    }
+
+    let body = naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
+        .map_err(|e| format!("{}: WGSL: {e}", placed.entry))?;
+    // Derivatives and implicit-LOD samples under branches are as fine as in HLSL.
+    let wgsl = format!("diagnostic(off, derivative_uniformity);\n{body}");
+    Ok(Translated { wgsl, entry: placed.entry, entries })
+}
+
+fn storage_format(f: naga::StorageFormat) -> Result<WGPUTextureFormat, String> {
+    use naga::StorageFormat as S;
+    Ok(match f {
+        S::Rgba8Unorm => WGPUTextureFormat_RGBA8Unorm,
+        S::Bgra8Unorm => WGPUTextureFormat_BGRA8Unorm,
+        S::Rgba16Float => WGPUTextureFormat_RGBA16Float,
+        S::Rgba32Float => WGPUTextureFormat_RGBA32Float,
+        S::R32Float => WGPUTextureFormat_R32Float,
+        S::Rg32Float => WGPUTextureFormat_RG32Float,
+        S::R32Uint => WGPUTextureFormat_R32Uint,
+        S::R32Sint => WGPUTextureFormat_R32Sint,
+        S::R8Unorm => WGPUTextureFormat_R8Unorm,
+        other => return Err(format!("storage textures of {other:?}")),
+    })
+}
+
+/// The entries of several stages as one layout per group: a binding two stages use must be the same in both.
+fn merge(stages: &[&Translated]) -> Result<[Vec<Entry>; 4], String> {
+    let mut out: [Vec<Entry>; 4] = Default::default();
+    for (group, merged) in out.iter_mut().enumerate() {
+        let mut by_binding: BTreeMap<u32, Entry> = BTreeMap::new();
+        for s in stages {
+            for e in &s.entries[group] {
+                match by_binding.get_mut(&e.binding) {
+                    None => {
+                        by_binding.insert(e.binding, *e);
+                    }
+                    Some(have) => {
+                        have.visibility |= e.visibility;
+                        match (&mut have.kind, e.kind) {
+                            (a, b) if *a == b => {}
+                            (EntryKind::Uniform { size }, EntryKind::Uniform { size: other }) => {
+                                *size = (*size).max(other)
+                            }
+                            (
+                                EntryKind::Texture { sample, dim },
+                                EntryKind::Texture { sample: other, dim: other_dim },
+                            ) if *dim == other_dim => {
+                                if other == WGPUTextureSampleType_Float {
+                                    *sample = other;
+                                }
+                            }
+                            (a, b) => {
+                                return Err(format!(
+                                    "group {group} binding {}: {a:?} in one stage, {b:?} in another",
+                                    e.binding
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *merged = by_binding.into_values().collect();
+    }
+    Ok(out)
+}
+
+/// A small resource for an empty register of a kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DummyKey {
+    Texture(WGPUTextureSampleType, WGPUTextureViewDimension),
+    /// By binding as well: writable storage of one dispatch must not alias.
+    Storage(WGPUTextureFormat, WGPUTextureViewDimension, u32),
+    Buffer(u32),
+}
+
+struct SamplerState {
+    made: HashMap<SamplerDesc, u32>,
+    samplers: Vec<WGPUSampler>,
+    /// Bind groups of samplers by layout and samplers: they live as long as the device.
+    groups: HashMap<(u64, Vec<u32>), WGPUBindGroup>,
+}
+
+struct Inner {
+    device: WGPUDevice,
+    queue: WGPUQueue,
+    instance: WGPUInstance,
+    storage_align: u64,
+    /// The last id given to a view, buffer or layout.
+    ids: AtomicU64,
+    /// The fence value of the last submitted list, and of the last one the GPU is done with.
+    submitted: AtomicU64,
+    done: AtomicU64,
+    /// Read-back buffers still mapping, by the fence value of the list that wrote them.
+    mapping: Mutex<BTreeMap<u64, u32>>,
+    samplers: Mutex<SamplerState>,
+    layouts: Mutex<HashMap<Vec<Entry>, Arc<GroupLayout>>>,
+    /// The bind group of the empty layout.
+    empty_group: Mutex<Option<WGPUBindGroup>>,
+    dummies: Mutex<HashMap<DummyKey, (WGPUTexture, WGPUTextureView, WGPUBuffer)>>,
+    /// Zeroes for constant buffers nothing was set for.
+    zero_constants: WGPUBuffer,
+    float32_filterable: bool,
+}
+
+// SAFETY: web builds run on one thread; the handles never leave it.
+unsafe impl Send for Inner {}
+// SAFETY: as above.
+unsafe impl Sync for Inner {}
+
+impl Inner {
+    fn id(&self) -> u64 {
+        self.ids.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn buffer(&self, size: u64, usage: WGPUBufferUsage, mapped: bool) -> WGPUBuffer {
+        let desc = WGPUBufferDescriptor { usage, size, mappedAtCreation: mapped as WGPUBool, ..zeroed() };
+        // SAFETY: a plain creation call; WebGPU reports what is wrong with the description asynchronously.
+        unsafe { wgpuDeviceCreateBuffer(self.device, &desc) }
+    }
+
+    /// The layout of `entries` (made once).
+    fn group_layout(&self, entries: &[Entry]) -> Arc<GroupLayout> {
+        let mut layouts = self.layouts.lock().unwrap();
+        if let Some(l) = layouts.get(entries) {
+            return l.clone();
+        }
+        let raw: Vec<WGPUBindGroupLayoutEntry> = entries
+            .iter()
+            .map(|e| {
+                let mut r = WGPUBindGroupLayoutEntry { binding: e.binding, visibility: e.visibility, ..zeroed() };
+                match e.kind {
+                    EntryKind::Uniform { size } => {
+                        r.buffer.r#type = WGPUBufferBindingType_Uniform;
+                        r.buffer.hasDynamicOffset = 1;
+                        r.buffer.minBindingSize = size;
+                    }
+                    EntryKind::Buffer { read_only } => {
+                        r.buffer.r#type = if read_only {
+                            WGPUBufferBindingType_ReadOnlyStorage
+                        } else {
+                            WGPUBufferBindingType_Storage
+                        };
+                    }
+                    EntryKind::Sampler { comparison, filtering } => {
+                        r.sampler.r#type = match (comparison, filtering) {
+                            (true, _) => WGPUSamplerBindingType_Comparison,
+                            (false, true) => WGPUSamplerBindingType_Filtering,
+                            (false, false) => WGPUSamplerBindingType_NonFiltering,
+                        };
+                    }
+                    EntryKind::Texture { sample, dim } => {
+                        // Without `float32-filterable` 32-bit float textures sample unfiltered.
+                        r.texture.sampleType = if sample == WGPUTextureSampleType_Float && !self.float32_filterable {
+                            WGPUTextureSampleType_UnfilterableFloat
+                        } else {
+                            sample
+                        };
+                        r.texture.viewDimension = dim;
+                    }
+                    EntryKind::StorageTexture { access, format, dim } => {
+                        r.storageTexture.access = access;
+                        r.storageTexture.format = format;
+                        r.storageTexture.viewDimension = dim;
+                    }
+                }
+                r
+            })
+            .collect();
+        let desc = WGPUBindGroupLayoutDescriptor { entryCount: raw.len(), entries: raw.as_ptr(), ..zeroed() };
+        // SAFETY: the description points at locals alive for the call.
+        let layout = unsafe { wgpuDeviceCreateBindGroupLayout(self.device, &desc) };
+        let made = Arc::new(GroupLayout { layout, entries: entries.to_vec(), id: self.id() });
+        layouts.insert(entries.to_vec(), made.clone());
+        made
+    }
+
+    /// A bind group of `layout` holding `entries`.
+    fn bind_group(&self, layout: &GroupLayout, entries: &[WGPUBindGroupEntry]) -> WGPUBindGroup {
+        let desc = WGPUBindGroupDescriptor {
+            layout: layout.layout,
+            entryCount: entries.len(),
+            entries: entries.as_ptr(),
+            ..zeroed()
+        };
+        // SAFETY: the description points at locals alive for the call and at live resources.
+        unsafe { wgpuDeviceCreateBindGroup(self.device, &desc) }
+    }
+
+    fn empty_group(&self) -> WGPUBindGroup {
+        let mut g = self.empty_group.lock().unwrap();
+        *g.get_or_insert_with(|| {
+            let layout = self.group_layout(&[]);
+            self.bind_group(&layout, &[])
+        })
+    }
+
+    /// The view of a small texture or the buffer for an empty register of `key`.
+    fn dummy(&self, key: DummyKey) -> (WGPUTextureView, WGPUBuffer) {
+        let mut dummies = self.dummies.lock().unwrap();
+        if let Some(&(_, view, buffer)) = dummies.get(&key) {
+            return (view, buffer);
+        }
+        let made = match key {
+            DummyKey::Buffer(_) => {
+                let usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+                (std::ptr::null_mut(), std::ptr::null_mut(), self.buffer(256, usage, false))
+            }
+            DummyKey::Texture(_, dim) | DummyKey::Storage(_, dim, _) => {
+                let format = match key {
+                    DummyKey::Storage(f, ..) => f,
+                    DummyKey::Texture(WGPUTextureSampleType_Uint, _) => WGPUTextureFormat_R32Uint,
+                    DummyKey::Texture(WGPUTextureSampleType_Sint, _) => WGPUTextureFormat_R32Sint,
+                    DummyKey::Texture(WGPUTextureSampleType_Depth, _) => WGPUTextureFormat_Depth32Float,
+                    _ => WGPUTextureFormat_RGBA8Unorm,
+                };
+                let usage = if matches!(key, DummyKey::Storage(..)) {
+                    WGPUTextureUsage_StorageBinding
+                } else {
+                    WGPUTextureUsage_TextureBinding
+                };
+                let cube = dim == WGPUTextureViewDimension_Cube || dim == WGPUTextureViewDimension_CubeArray;
+                let dimension = match dim {
+                    WGPUTextureViewDimension_1D => WGPUTextureDimension_1D,
+                    WGPUTextureViewDimension_3D => WGPUTextureDimension_3D,
+                    _ => WGPUTextureDimension_2D,
+                };
+                let desc = WGPUTextureDescriptor {
+                    usage,
+                    dimension,
+                    size: WGPUExtent3D { width: 1, height: 1, depthOrArrayLayers: if cube { 6 } else { 1 } },
+                    format,
+                    mipLevelCount: 1,
+                    sampleCount: 1,
+                    ..zeroed()
+                };
+                // SAFETY: plain creation calls on a description alive for them.
+                unsafe {
+                    let texture = wgpuDeviceCreateTexture(self.device, &desc);
+                    let view_desc = WGPUTextureViewDescriptor {
+                        format,
+                        dimension: dim,
+                        baseMipLevel: 0,
+                        mipLevelCount: 1,
+                        baseArrayLayer: 0,
+                        arrayLayerCount: if cube { 6 } else { 1 },
+                        aspect: WGPUTextureAspect_All,
+                        ..zeroed()
+                    };
+                    (texture, wgpuTextureCreateView(texture, &view_desc), std::ptr::null_mut())
+                }
+            }
+        };
+        dummies.insert(key, made);
+        (made.1, made.2)
+    }
+
+    /// Called back by the queue when the GPU is done with the list of fence `value`.
+    fn finished(&self, value: u64) {
+        self.done.fetch_max(value, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        // SAFETY: nothing uses the device's objects any more.
+        unsafe {
+            for (_, (texture, view, buffer)) in self.dummies.get_mut().unwrap().drain() {
+                if !view.is_null() {
+                    wgpuTextureViewRelease(view);
+                }
+                if !texture.is_null() {
+                    wgpuTextureRelease(texture);
+                }
+                if !buffer.is_null() {
+                    wgpuBufferRelease(buffer);
+                }
+            }
+            let s = self.samplers.get_mut().unwrap();
+            for (_, g) in s.groups.drain() {
+                wgpuBindGroupRelease(g);
+            }
+            for &sampler in &s.samplers {
+                wgpuSamplerRelease(sampler);
+            }
+            if let Some(g) = self.empty_group.get_mut().unwrap().take() {
+                wgpuBindGroupRelease(g);
+            }
+            for (_, l) in self.layouts.get_mut().unwrap().drain() {
+                wgpuBindGroupLayoutRelease(l.layout);
+            }
+            wgpuBufferRelease(self.zero_constants);
+            wgpuQueueRelease(self.queue);
+            wgpuInstanceRelease(self.instance);
+            wgpuDeviceRelease(self.device);
+        }
+    }
+}
+
+/// The GPU, as the page's loader opened it (`Module.preinitializedWebGPUDevice`).
+pub struct Device {
+    inner: Arc<Inner>,
+    /// The adapter's name, as far as the browser tells it.
+    pub name: String,
+}
+
+impl Device {
+    /// The device the page asked the browser for; an error when it got none (no WebGPU: the page renders with
+    /// WebGL 2). `debug` is not used: browsers report validation errors in the console.
+    pub fn new(_debug: bool) -> Result<Device, String> {
+        // SAFETY: a constant script; the device is the page's, and the calls are plain getters.
+        unsafe {
+            if emscripten_run_script_int(c"Module['preinitializedWebGPUDevice'] ? 1 : 0".as_ptr()) == 0 {
+                return Err("the browser gave the page no WebGPU device".into());
+            }
+            let device = emscripten_webgpu_get_device();
+            if device.is_null() {
+                return Err("the browser gave the page no WebGPU device".into());
+            }
+            let mut limits: WGPULimits = zeroed();
+            wgpuDeviceGetLimits(device, &mut limits);
+            let float32_filterable = wgpuDeviceHasFeature(device, WGPUFeatureName_Float32Filterable) != 0;
+            let mut inner = Inner {
+                device,
+                queue: wgpuDeviceGetQueue(device),
+                instance: wgpuCreateInstance(std::ptr::null()),
+                storage_align: (limits.minStorageBufferOffsetAlignment as u64).max(4),
+                ids: AtomicU64::new(0),
+                submitted: AtomicU64::new(0),
+                done: AtomicU64::new(0),
+                mapping: Mutex::new(BTreeMap::new()),
+                samplers: Mutex::new(SamplerState {
+                    made: HashMap::new(),
+                    samplers: Vec::new(),
+                    groups: HashMap::new(),
+                }),
+                layouts: Mutex::new(HashMap::new()),
+                empty_group: Mutex::new(None),
+                dummies: Mutex::new(HashMap::new()),
+                zero_constants: std::ptr::null_mut(),
+                float32_filterable,
+            };
+            inner.zero_constants = inner.buffer(CHUNK_TAIL, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, false);
+            let mut info: WGPUAdapterInfo = zeroed();
+            let name = if wgpuDeviceGetAdapterInfo(device, &mut info) == WGPUStatus_Success {
+                let text = |s: WGPUStringView| match s.data.is_null() {
+                    true => String::new(),
+                    false => {
+                        String::from_utf8_lossy(std::slice::from_raw_parts(s.data as *const u8, s.length)).into_owned()
+                    }
+                };
+                let parts = [text(info.vendor), text(info.architecture), text(info.description)];
+                wgpuAdapterInfoFreeMembers(info);
+                parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" ")
+            } else {
+                String::new()
+            };
+            let name = if name.is_empty() { "the browser's GPU".to_owned() } else { name };
+            Ok(Device { inner: Arc::new(inner), name })
+        }
+    }
+
+    pub fn create_texture(&self, desc: &TextureDesc) -> Result<Texture, String> {
+        let mut desc = desc.clone();
+        desc.width = desc.width.max(1);
+        desc.height = if desc.dimension == Dimension::D1 { 1 } else { desc.height.max(1) };
+        desc.layers = desc.layers.max(1);
+        desc.mips = if desc.dimension == Dimension::D1 { 1 } else { desc.mips.max(1) };
+        let f = desc.format;
+        // Every texture can be uploaded to, copied and read back, but depth with stencil.
+        let mut usage = if f == Format::Depth24Stencil8 {
+            WGPUTextureUsage_None
+        } else {
+            WGPUTextureUsage_CopySrc | WGPUTextureUsage_CopyDst
+        };
+        if desc.usage.contains(Usage::SAMPLED) {
+            usage |= WGPUTextureUsage_TextureBinding;
+        }
+        if desc.usage.contains(Usage::RENDER_TARGET) || desc.usage.contains(Usage::DEPTH) {
+            usage |= WGPUTextureUsage_RenderAttachment;
+        }
+        if desc.usage.contains(Usage::STORAGE) && storage_capable(f) {
+            usage |= WGPUTextureUsage_StorageBinding;
+        }
+        let twin = [format(if f.is_srgb() { f.linear() } else { f.srgb() })];
+        let d3 = desc.dimension == Dimension::D3;
+        let raw = WGPUTextureDescriptor {
+            usage,
+            dimension: match desc.dimension {
+                Dimension::D1 => WGPUTextureDimension_1D,
+                Dimension::D2 => WGPUTextureDimension_2D,
+                Dimension::D3 => WGPUTextureDimension_3D,
+            },
+            size: WGPUExtent3D { width: desc.width, height: desc.height, depthOrArrayLayers: desc.layers },
+            format: format(f),
+            mipLevelCount: desc.mips,
+            sampleCount: 1,
+            viewFormatCount: (desc.other_format && twin[0] != format(f)) as usize,
+            viewFormats: twin.as_ptr(),
+            ..zeroed()
+        };
+        let _ = d3;
+        // SAFETY: a plain creation call on a description alive for it.
+        let texture = unsafe { wgpuDeviceCreateTexture(self.inner.device, &raw) };
+        if texture.is_null() {
+            return Err(format!("WebGPU: no texture of {}x{} {:?}", desc.width, desc.height, f));
+        }
+        let shared = Arc::new(TextureResource { _device: self.inner.clone(), texture, usage, desc });
+        let d = &shared.desc;
+        let full = ViewDesc { dimension: d.view_dimension(), format: None, mips: 0..d.mips, layers: 0..d.layers };
+        Ok(Texture { view: self.view(&shared, &full)? })
+    }
+
+    /// Another view of `t` (other mips or layers, a cube, the sRGB or linear twin).
+    pub fn create_view(&self, t: &Texture, desc: &ViewDesc) -> Result<View, String> {
+        self.view(&t.view.inner.texture, desc)
+    }
+
+    fn view(&self, tex: &Arc<TextureResource>, v: &ViewDesc) -> Result<View, String> {
+        let d = &tex.desc;
+        let f = v.format.unwrap_or(d.format);
+        let (mips, layers) = (v.mips.clone(), v.layers.clone());
+        assert!(mips.end <= d.mips && !mips.is_empty(), "view mips {mips:?} of {}", d.mips);
+        let d3 = d.dimension == Dimension::D3;
+        assert!(d3 || layers.end <= d.layers && !layers.is_empty(), "view layers {layers:?} of {}", d.layers);
+        let layers = if d3 { 0..1 } else { layers };
+        // An sRGB view of a texture with storage is not storage.
+        let mut usage = tex.usage;
+        if f.is_srgb() || !storage_capable(f) {
+            usage &= !WGPUTextureUsage_StorageBinding;
+        }
+        let make =
+            |dim: WGPUTextureViewDimension, aspect: WGPUTextureAspect, mips: Range<u32>, layers: Range<u32>, usage| {
+                // A view of the depth of a depth-stencil texture has the depth's format.
+                let depth_of_stencil = aspect == WGPUTextureAspect_DepthOnly && f == Format::Depth24Stencil8;
+                let desc = WGPUTextureViewDescriptor {
+                    format: if depth_of_stencil { WGPUTextureFormat_Depth24Plus } else { format(f) },
+                    dimension: dim,
+                    baseMipLevel: mips.start,
+                    mipLevelCount: mips.len() as u32,
+                    baseArrayLayer: layers.start,
+                    arrayLayerCount: layers.len() as u32,
+                    aspect,
+                    usage,
+                    ..zeroed()
+                };
+                // SAFETY: a view of a texture the view keeps; the description is a local alive for the call.
+                unsafe { wgpuTextureCreateView(tex.texture, &desc) }
+            };
+        let (width, height) = d.mip_size(mips.start);
+        let read_aspect = if f.is_depth() { WGPUTextureAspect_DepthOnly } else { WGPUTextureAspect_All };
+        let mut owned = Vec::new();
+        let sampled = if d.usage.contains(Usage::SAMPLED) {
+            let view = make(
+                view_dimension(v.dimension),
+                read_aspect,
+                mips.clone(),
+                layers.clone(),
+                WGPUTextureUsage_TextureBinding,
+            );
+            owned.push(view);
+            view
+        } else {
+            std::ptr::null_mut()
+        };
+        let one_mip = mips.len() == 1;
+        // Targets are one layer each (WebGPU has no layered rendering): a 2D view per layer, or one 3D view and a
+        // slice per layer.
+        let mut targets = Vec::new();
+        if one_mip && usage & WGPUTextureUsage_RenderAttachment != 0 {
+            if d3 {
+                let slices = (d.layers >> mips.start).max(1);
+                let view = make(
+                    WGPUTextureViewDimension_3D,
+                    WGPUTextureAspect_All,
+                    mips.clone(),
+                    0..1,
+                    WGPUTextureUsage_RenderAttachment,
+                );
+                owned.push(view);
+                targets.extend((0..slices).map(|s| (view, s)));
+            } else {
+                for layer in layers.clone() {
+                    let view = make(
+                        WGPUTextureViewDimension_2D,
+                        WGPUTextureAspect_All,
+                        mips.clone(),
+                        layer..layer + 1,
+                        WGPUTextureUsage_RenderAttachment,
+                    );
+                    owned.push(view);
+                    targets.push((view, DEPTH_SLICE_UNDEFINED));
+                }
+            }
+        }
+        let storage = if one_mip && usage & WGPUTextureUsage_StorageBinding != 0 {
+            let dim = match v.dimension {
+                ViewDimension::Cube | ViewDimension::CubeArray => WGPUTextureViewDimension_2DArray,
+                other => view_dimension(other),
+            };
+            let view = make(dim, WGPUTextureAspect_All, mips.clone(), layers.clone(), WGPUTextureUsage_StorageBinding);
+            owned.push(view);
+            view
+        } else {
+            std::ptr::null_mut()
+        };
+        Ok(View {
+            inner: Arc::new(ViewInner {
+                texture: tex.clone(),
+                id: self.inner.id(),
+                sampled,
+                storage,
+                targets,
+                owned,
+                mips,
+                layers,
+            }),
+            width,
+            height,
+        })
+    }
+
+    /// An RGBA8 texture to draw into and sample.
+    pub fn create_render_texture(&self, width: u32, height: u32) -> Result<Texture, String> {
+        let usage = Usage::RENDER_TARGET | Usage::SAMPLED;
+        self.create_texture(&TextureDesc::d2(width, height, Format::Rgba8Unorm, usage))
+    }
+
+    /// The sampler of `desc` (made once).
+    pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, String> {
+        let mut state = self.inner.samplers.lock().unwrap();
+        if let Some(&id) = state.made.get(desc) {
+            return Ok(Sampler { id });
+        }
+        let linear = desc.min == Filter::Linear && desc.mag == Filter::Linear && desc.mip == Filter::Linear;
+        let raw = WGPUSamplerDescriptor {
+            addressModeU: address(desc.address[0]),
+            addressModeV: address(desc.address[1]),
+            addressModeW: address(desc.address[2]),
+            magFilter: filter(desc.mag),
+            minFilter: filter(desc.min),
+            mipmapFilter: match desc.mip {
+                Filter::Nearest => WGPUMipmapFilterMode_Nearest,
+                Filter::Linear => WGPUMipmapFilterMode_Linear,
+            },
+            lodMinClamp: 0.0,
+            lodMaxClamp: 32.0,
+            compare: desc.compare.map_or(WGPUCompareFunction_Undefined, compare),
+            // Anisotropy needs every filter linear.
+            maxAnisotropy: if linear { desc.anisotropy.clamp(1, 16) as u16 } else { 1 },
+            ..zeroed()
+        };
+        // SAFETY: a plain creation call; samplers live as long as the device.
+        let sampler = unsafe { wgpuDeviceCreateSampler(self.inner.device, &raw) };
+        let id = state.samplers.len() as u32;
+        state.samplers.push(sampler);
+        state.made.insert(*desc, id);
+        Ok(Sampler { id })
+    }
+
+    /// The page's canvas (`#canvas`) as a swap chain, at the window's size.
+    pub fn create_swapchain(&self, window: &zengine_platform::Window) -> Result<Swapchain, String> {
+        let (w, h) = (window.width(), window.height());
+        // emdawnwebgpu reads the selector up to its NUL, whatever the length says.
+        let selector = c"#canvas";
+        let source = WGPUEmscriptenSurfaceSourceCanvasHTMLSelector {
+            chain: WGPUChainedStruct {
+                next: std::ptr::null_mut(),
+                sType: WGPUSType_EmscriptenSurfaceSourceCanvasHTMLSelector,
+            },
+            selector: WGPUStringView { data: selector.as_ptr(), length: selector.count_bytes() },
+        };
+        let desc = WGPUSurfaceDescriptor { nextInChain: &source.chain as *const _ as *mut _, ..zeroed() };
+        // SAFETY: the description chains a local alive for the call.
+        let surface = unsafe { wgpuInstanceCreateSurface(self.inner.instance, &desc) };
+        if surface.is_null() {
+            return Err("WebGPU: no surface on the canvas".into());
+        }
+        let mut s = Swapchain { inner: self.inner.clone(), surface, back: None, wanted: None };
+        self.build_swapchain(&mut s, w.max(1), h.max(1))?;
+        Ok(s)
+    }
+
+    fn build_swapchain(&self, s: &mut Swapchain, width: u32, height: u32) -> Result<(), String> {
+        let config = WGPUSurfaceConfiguration {
+            device: self.inner.device,
+            format: WGPUTextureFormat_RGBA8Unorm,
+            usage: WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopyDst,
+            width,
+            height,
+            alphaMode: WGPUCompositeAlphaMode_Opaque,
+            presentMode: WGPUPresentMode_Fifo,
+            ..zeroed()
+        };
+        // SAFETY: the configuration is a local alive for the call.
+        unsafe { wgpuSurfaceConfigure(s.surface, &config) };
+        let usage = Usage::RENDER_TARGET | Usage::SAMPLED;
+        s.back = Some(self.create_texture(&TextureDesc::d2(width, height, Format::Rgba8Unorm, usage))?);
+        Ok(())
+    }
+
+    /// Copies the frame drawn into the chain's buffer to the canvas, which the browser shows when the page's frame
+    /// returns. The fence value is the list's.
+    pub fn present(&self, s: &mut Swapchain, mut list: CommandList, _vsync: bool) -> Result<u64, String> {
+        let back = s.back.as_ref().ok_or("WebGPU: a swap chain without buffers")?;
+        let mut current: WGPUSurfaceTexture = zeroed();
+        // SAFETY: the surface is configured; the texture is the canvas's for this frame.
+        unsafe { wgpuSurfaceGetCurrentTexture(s.surface, &mut current) };
+        if current.texture.is_null() {
+            return Err("WebGPU: the canvas gave no texture".into());
+        }
+        list.end_passes();
+        let size = WGPUExtent3D { width: back.width, height: back.height, depthOrArrayLayers: 1 };
+        let from = WGPUTexelCopyTextureInfo {
+            texture: back.inner.texture.texture,
+            mipLevel: 0,
+            origin: zeroed(),
+            aspect: WGPUTextureAspect_All,
+        };
+        let to = WGPUTexelCopyTextureInfo { texture: current.texture, ..from };
+        // SAFETY: both textures are alive; the copy is of the size both have.
+        unsafe { wgpuCommandEncoderCopyTextureToTexture(list.encoder, &from, &to, &size) };
+        let value = self.submit(list);
+        // SAFETY: the canvas's texture was only copied into; the browser keeps it until it shows it.
+        unsafe { wgpuTextureRelease(current.texture) };
+        if let Some((w, h)) = s.wanted.take() {
+            self.build_swapchain(s, w, h)?;
+        }
+        value
+    }
+
+    /// Gives the chain's buffers a new size at the end of the next [`Device::present`].
+    pub fn resize_swapchain(&self, s: &mut Swapchain, width: u32, height: u32) -> Result<(), String> {
+        s.wanted = Some((width.max(1), height.max(1)));
+        Ok(())
+    }
+
+    /// A pipeline drawing triangles into one RGBA8 target with vertex and pixel shader SPIR-V, without vertex
+    /// buffers, depth, blending or culling.
+    pub fn create_pipeline(&self, vs: &[u8], ps: &[u8]) -> Result<Pipeline, String> {
+        let target = ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 15 };
+        self.create_render_pipeline(&PipelineDesc {
+            vs,
+            ps: Some(ps),
+            vertex: &[],
+            semantics: &[],
+            targets: &[target],
+            depth: None,
+            topology: Topology::TriangleList,
+            cull: Cull::None,
+            wireframe: false,
+        })
+    }
+
+    fn module(&self, t: &Translated) -> WGPUShaderModule {
+        let source = WGPUShaderSourceWGSL {
+            chain: WGPUChainedStruct { next: std::ptr::null_mut(), sType: WGPUSType_ShaderSourceWGSL },
+            code: label(&t.wgsl),
+        };
+        let desc =
+            WGPUShaderModuleDescriptor { nextInChain: &source.chain as *const _ as *mut _, label: label(&t.entry) };
+        // SAFETY: the description chains a local alive for the call.
+        unsafe { wgpuDeviceCreateShaderModule(self.inner.device, &desc) }
+    }
+
+    /// The pipeline layout of `entries` (four groups, empty ones too), with the groups' layouts.
+    fn layout(&self, entries: &[Vec<Entry>; 4]) -> (WGPUPipelineLayout, [Arc<GroupLayout>; 4]) {
+        let groups = [0, 1, 2, 3].map(|g| self.inner.group_layout(&entries[g]));
+        let raw: Vec<WGPUBindGroupLayout> = groups.iter().map(|g| g.layout).collect();
+        let desc = WGPUPipelineLayoutDescriptor { bindGroupLayoutCount: 4, bindGroupLayouts: raw.as_ptr(), ..zeroed() };
+        // SAFETY: the description points at a local alive for the call.
+        (unsafe { wgpuDeviceCreatePipelineLayout(self.inner.device, &desc) }, groups)
+    }
+
+    /// A graphics pipeline of `d` (shaders in SPIR-V; vertex attributes by their locations).
+    pub fn create_render_pipeline(&self, d: &PipelineDesc) -> Result<Pipeline, String> {
+        let vs = translate(d.vs, WGPUShaderStage_Vertex)?;
+        let ps = d.ps.map(|ps| translate(ps, WGPUShaderStage_Fragment)).transpose()?;
+        let stages: Vec<&Translated> = std::iter::once(&vs).chain(&ps).collect();
+        let entries = merge(&stages)?;
+        let (layout, groups) = self.layout(&entries);
+        let attributes: Vec<Vec<WGPUVertexAttribute>> = d
+            .vertex
+            .iter()
+            .map(|l| {
+                l.attributes
+                    .iter()
+                    .map(|a| WGPUVertexAttribute {
+                        nextInChain: std::ptr::null_mut(),
+                        format: vertex_format(a.format),
+                        offset: a.offset as u64,
+                        shaderLocation: a.location,
+                    })
+                    .collect()
+            })
+            .collect();
+        let buffers: Vec<WGPUVertexBufferLayout> = d
+            .vertex
+            .iter()
+            .zip(&attributes)
+            .map(|(l, a)| WGPUVertexBufferLayout {
+                nextInChain: std::ptr::null_mut(),
+                stepMode: if l.instance { WGPUVertexStepMode_Instance } else { WGPUVertexStepMode_Vertex },
+                arrayStride: l.stride as u64,
+                attributeCount: a.len(),
+                attributes: a.as_ptr(),
+            })
+            .collect();
+        let blends: Vec<Option<WGPUBlendState>> = d
+            .targets
+            .iter()
+            .map(|t| {
+                t.blend.map(|b| WGPUBlendState {
+                    color: WGPUBlendComponent {
+                        operation: blend_op(b.color.op),
+                        srcFactor: blend_factor(b.color.src),
+                        dstFactor: blend_factor(b.color.dst),
+                    },
+                    alpha: WGPUBlendComponent {
+                        operation: blend_op(b.alpha.op),
+                        srcFactor: blend_factor(b.alpha.src),
+                        dstFactor: blend_factor(b.alpha.dst),
+                    },
+                })
+            })
+            .collect();
+        let targets: Vec<WGPUColorTargetState> = d
+            .targets
+            .iter()
+            .zip(&blends)
+            .map(|(t, b)| WGPUColorTargetState {
+                nextInChain: std::ptr::null_mut(),
+                format: format(t.format),
+                blend: b.as_ref().map_or(std::ptr::null(), |b| b as *const _),
+                writeMask: (t.write_mask & 15) as WGPUColorWriteMask,
+            })
+            .collect();
+        let depth = d.depth.map(|z| {
+            let face = match z.stencil {
+                Some(s) => WGPUStencilFaceState {
+                    compare: compare(s.compare),
+                    failOp: stencil_op(s.fail),
+                    depthFailOp: stencil_op(s.depth_fail),
+                    passOp: stencil_op(s.pass),
+                },
+                None => WGPUStencilFaceState {
+                    compare: WGPUCompareFunction_Always,
+                    failOp: WGPUStencilOperation_Keep,
+                    depthFailOp: WGPUStencilOperation_Keep,
+                    passOp: WGPUStencilOperation_Keep,
+                },
+            };
+            WGPUDepthStencilState {
+                nextInChain: std::ptr::null_mut(),
+                format: format(z.format),
+                depthWriteEnabled: if z.write { WGPUOptionalBool_True } else { WGPUOptionalBool_False },
+                depthCompare: compare(z.compare),
+                stencilFront: face,
+                stencilBack: face,
+                stencilReadMask: z.stencil.map_or(0xFF, |s| s.read_mask as u32),
+                stencilWriteMask: z.stencil.map_or(0, |s| s.write_mask as u32),
+                depthBias: z.bias,
+                depthBiasSlopeScale: z.slope_bias,
+                depthBiasClamp: z.bias_clamp,
+            }
+        });
+        let vs_module = self.module(&vs);
+        let ps_module = ps.as_ref().map(|p| self.module(p));
+        let fragment = ps.as_ref().zip(ps_module).map(|(p, m)| WGPUFragmentState {
+            nextInChain: std::ptr::null_mut(),
+            module: m,
+            entryPoint: label(&p.entry),
+            constantCount: 0,
+            constants: std::ptr::null(),
+            targetCount: targets.len(),
+            targets: targets.as_ptr(),
+        });
+        let line = matches!(d.topology, Topology::LineList | Topology::LineStrip | Topology::PointList);
+        let desc = WGPURenderPipelineDescriptor {
+            nextInChain: std::ptr::null_mut(),
+            label: label(&vs.entry),
+            layout,
+            vertex: WGPUVertexState {
+                nextInChain: std::ptr::null_mut(),
+                module: vs_module,
+                entryPoint: label(&vs.entry),
+                constantCount: 0,
+                constants: std::ptr::null(),
+                bufferCount: buffers.len(),
+                buffers: buffers.as_ptr(),
+            },
+            primitive: WGPUPrimitiveState {
+                nextInChain: std::ptr::null_mut(),
+                topology: topology(d.topology),
+                stripIndexFormat: WGPUIndexFormat_Undefined,
+                // D3D's clip space: a clockwise triangle is a front face.
+                frontFace: WGPUFrontFace_CW,
+                cullMode: match d.cull {
+                    Cull::None => WGPUCullMode_None,
+                    Cull::Front => WGPUCullMode_Front,
+                    Cull::Back => WGPUCullMode_Back,
+                },
+                unclippedDepth: 0,
+            },
+            depthStencil: depth.as_ref().map_or(std::ptr::null(), |z| z as *const _),
+            multisample: WGPUMultisampleState {
+                nextInChain: std::ptr::null_mut(),
+                count: 1,
+                mask: !0,
+                alphaToCoverageEnabled: 0,
+            },
+            fragment: fragment.as_ref().map_or(std::ptr::null(), |f| f as *const _),
+        };
+        let _ = line;
+        // SAFETY: the description points at locals alive for the call; the modules and layout are released after
+        // (the pipeline keeps them).
+        let pipeline = unsafe {
+            let p = wgpuDeviceCreateRenderPipeline(self.inner.device, &desc);
+            wgpuShaderModuleRelease(vs_module);
+            if let Some(m) = ps_module {
+                wgpuShaderModuleRelease(m);
+            }
+            wgpuPipelineLayoutRelease(layout);
+            p
+        };
+        if pipeline.is_null() {
+            return Err(format!("WebGPU: no render pipeline of {}", vs.entry));
+        }
+        Ok(Pipeline {
+            inner: Arc::new(PipelineInner { inner: self.inner.clone(), raw: Raw::Render(pipeline), groups }),
+        })
+    }
+
+    /// A compute pipeline of compute shader SPIR-V.
+    pub fn create_compute_pipeline(&self, cs: &[u8]) -> Result<Pipeline, String> {
+        let cs = translate(cs, WGPUShaderStage_Compute)?;
+        let (layout, groups) = self.layout(&cs.entries);
+        let module = self.module(&cs);
+        let desc = WGPUComputePipelineDescriptor {
+            nextInChain: std::ptr::null_mut(),
+            label: label(&cs.entry),
+            layout,
+            compute: WGPUComputeState {
+                nextInChain: std::ptr::null_mut(),
+                module,
+                entryPoint: label(&cs.entry),
+                constantCount: 0,
+                constants: std::ptr::null(),
+            },
+        };
+        // SAFETY: as for render pipelines.
+        let pipeline = unsafe {
+            let p = wgpuDeviceCreateComputePipeline(self.inner.device, &desc);
+            wgpuShaderModuleRelease(module);
+            wgpuPipelineLayoutRelease(layout);
+            p
+        };
+        if pipeline.is_null() {
+            return Err(format!("WebGPU: no compute pipeline of {}", cs.entry));
+        }
+        Ok(Pipeline {
+            inner: Arc::new(PipelineInner { inner: self.inner.clone(), raw: Raw::Compute(pipeline), groups }),
+        })
+    }
+
+    /// Browsers do not say how much memory a page's GPU objects take.
+    pub fn memory_used(&self) -> u64 {
+        0
+    }
+
+    /// Browsers have no timestamps between commands (only at the bounds of passes).
+    pub fn create_timestamps(&self, _count: u32) -> Result<TimestampHeap, String> {
+        Err("WebGPU: no timestamps between commands".into())
+    }
+
+    pub fn timestamp_frequency(&self) -> Result<u64, String> {
+        Err("WebGPU: no timestamps between commands".into())
+    }
+
+    /// A buffer of `size` bytes: in GPU memory, or for [`BufferUsage::MAP_READ`] one the GPU copies into and lists
+    /// map for reading when they are done ([`Device::read_buffer_now`]).
+    pub fn create_buffer(&self, size: u64, usage: BufferUsage) -> Result<Buffer, String> {
+        let size = size.max(4).next_multiple_of(4);
+        let map = usage.contains(BufferUsage::MAP_READ);
+        let flags = if map {
+            WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst
+        } else {
+            WGPUBufferUsage_CopySrc
+                | WGPUBufferUsage_CopyDst
+                | WGPUBufferUsage_Uniform
+                | WGPUBufferUsage_Storage
+                | WGPUBufferUsage_Vertex
+                | WGPUBufferUsage_Index
+                | WGPUBufferUsage_Indirect
+        };
+        let buffer = self.inner.buffer(size, flags, false);
+        if buffer.is_null() {
+            return Err(format!("WebGPU: no buffer of {size} bytes"));
+        }
+        Ok(Buffer {
+            inner: Arc::new(BufferInner {
+                buffer,
+                id: self.inner.id(),
+                size,
+                read: map.then(|| Mutex::new(vec![0; size as usize])),
+            }),
+            size,
+            usage,
+        })
+    }
+
+    /// Fails: a browser cannot wait for the GPU.
+    pub fn read_buffer(&self, _b: &Buffer) -> Result<Vec<u8>, String> {
+        Err(NO_WAIT.into())
+    }
+
+    /// The contents of a [`BufferUsage::MAP_READ`] buffer as the last list that copied into it left them, once
+    /// [`Device::reached`] its fence value.
+    pub fn read_buffer_now(&self, b: &Buffer) -> Result<Vec<u8>, String> {
+        let read = b.inner.read.as_ref().expect("reading back a buffer without MAP_READ");
+        Ok(read.lock().unwrap().clone())
+    }
+
+    /// Fails: a browser cannot wait for the GPU.
+    pub fn read_buffer_start(&self, _b: &Buffer, _len: u64) -> Result<Vec<u8>, String> {
+        Err(NO_WAIT.into())
+    }
+
+    /// A list to record into; [`Device::submit`] runs it.
+    pub fn command_list(&self) -> Result<CommandList, String> {
+        let desc: WGPUCommandEncoderDescriptor = zeroed();
+        // SAFETY: a plain creation call.
+        let encoder = unsafe { wgpuDeviceCreateCommandEncoder(self.inner.device, &desc) };
+        Ok(CommandList {
+            inner: self.inner.clone(),
+            encoder,
+            render: std::ptr::null_mut(),
+            compute_pass: std::ptr::null_mut(),
+            uploads: Vec::new(),
+            keep: Vec::new(),
+            groups: Vec::new(),
+            maps: Vec::new(),
+            pipelines: [None, None],
+            compute: false,
+            targets: None,
+            binds: [Binds::default(), Binds::default()],
+            draw: DrawState::default(),
+            storage: [false; 2],
+            uav_written: false,
+            error: None,
+        })
+    }
+
+    /// Closes `list` and queues it; the returned fence value is reached when the GPU is done with it (and the
+    /// read-back buffers it copied into are read). An error of the list's draws comes out here.
+    pub fn submit(&self, mut list: CommandList) -> Result<u64, String> {
+        let i = &self.inner;
+        list.end_passes();
+        if let Some(e) = list.error.take() {
+            return Err(e);
+        }
+        let value = i.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+        // SAFETY: the encoder is the list's; uploads are unmapped before the queue sees them; what the commands use
+        // is kept by the list until they are queued (WebGPU keeps it from there).
+        unsafe {
+            let desc: WGPUCommandBufferDescriptor = zeroed();
+            let commands = wgpuCommandEncoderFinish(list.encoder, &desc);
+            for chunk in &list.uploads {
+                wgpuBufferUnmap(chunk.buffer);
+            }
+            wgpuQueueSubmit(i.queue, 1, &commands);
+            wgpuCommandBufferRelease(commands);
+            let done = WGPUQueueWorkDoneCallbackInfo {
+                nextInChain: std::ptr::null_mut(),
+                mode: WGPUCallbackMode_AllowSpontaneous,
+                callback: Some(work_done),
+                userdata1: Arc::into_raw(i.clone()) as *mut c_void,
+                userdata2: value as usize as *mut c_void,
+            };
+            wgpuQueueOnSubmittedWorkDone(i.queue, done);
+            let maps = std::mem::take(&mut list.maps);
+            if !maps.is_empty() {
+                *i.mapping.lock().unwrap().entry(value).or_default() += maps.len() as u32;
+            }
+            for b in maps {
+                let size = b.size as usize;
+                let buffer = b.buffer;
+                let info = WGPUBufferMapCallbackInfo {
+                    nextInChain: std::ptr::null_mut(),
+                    mode: WGPUCallbackMode_AllowSpontaneous,
+                    callback: Some(mapped),
+                    userdata1: Box::into_raw(Box::new((i.clone(), b, value))) as *mut c_void,
+                    userdata2: std::ptr::null_mut(),
+                };
+                wgpuBufferMapAsync(buffer, WGPUMapMode_Read, 0, size, info);
+            }
+        }
+        Ok(value)
+    }
+
+    /// Returns at once: a browser cannot wait for the GPU ([`Device::reached`] says when it is done).
+    pub fn wait(&self, _value: u64) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Whether the GPU has reached fence `value` (of [`Device::submit`]) and the read-back buffers of the lists up
+    /// to it are read.
+    pub fn reached(&self, value: u64) -> bool {
+        let i = &self.inner;
+        i.done.load(Ordering::SeqCst) >= value && i.mapping.lock().unwrap().range(..=value).next().is_none()
+    }
+
+    /// Upload chunks are made per list.
+    pub fn upload_chunks_made(&self) -> u64 {
+        0
+    }
+
+    /// Returns at once, as [`Device::wait`].
+    pub fn wait_idle(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Browsers have no ray queries.
+    pub fn ray_queries(&self) -> bool {
+        false
+    }
+
+    /// Fails: a browser cannot wait for the GPU.
+    pub fn read_back(&self, _v: &View) -> Result<Vec<u8>, String> {
+        Err(NO_WAIT.into())
+    }
+
+    /// Browsers print validation errors in the console.
+    pub fn debug_messages(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+const NO_WAIT: &str = "WebGPU: a browser page cannot wait for the GPU";
+
+/// The queue's callback for a list the GPU is done with: `userdata1` holds a reference to the device's [`Inner`],
+/// `userdata2` the fence value.
+unsafe extern "C" fn work_done(
+    _status: WGPUQueueWorkDoneStatus,
+    _m: WGPUStringView,
+    inner: *mut c_void,
+    value: *mut c_void,
+) {
+    // SAFETY: `submit` leaked one reference for this call.
+    let inner = unsafe { Arc::from_raw(inner as *const Inner) };
+    inner.finished(value as usize as u64);
+}
+
+/// A read-back buffer's mapping callback: reads its contents, unmaps it, and counts it as read.
+unsafe extern "C" fn mapped(status: WGPUMapAsyncStatus, _m: WGPUStringView, data: *mut c_void, _: *mut c_void) {
+    // SAFETY: `submit` leaked the box for this call.
+    let (inner, b, value) = *unsafe { Box::from_raw(data as *mut (Arc<Inner>, Arc<BufferInner>, u64)) };
+    if status == WGPUMapAsyncStatus_Success
+        && let Some(read) = &b.read
+    {
+        let mut out = read.lock().unwrap();
+        // SAFETY: the buffer is mapped for reading over its whole size, and `out` holds as many bytes.
+        unsafe {
+            wgpuBufferReadMappedRange(b.buffer, 0, out.as_mut_ptr() as *mut c_void, out.len());
+            wgpuBufferUnmap(b.buffer);
+        }
+    }
+    let mut mapping = inner.mapping.lock().unwrap();
+    if let Some(n) = mapping.get_mut(&value) {
+        *n -= 1;
+        if *n == 0 {
+            mapping.remove(&value);
+        }
+    }
+}
+
+/// A texture and what it may be used for.
+struct TextureResource {
+    /// Keeps the device alive.
+    _device: Arc<Inner>,
+    texture: WGPUTexture,
+    usage: WGPUTextureUsage,
+    desc: TextureDesc,
+}
+
+impl Drop for TextureResource {
+    fn drop(&mut self) {
+        // SAFETY: lists keep the textures they use until they are queued; WebGPU waits for queued work.
+        unsafe {
+            wgpuTextureDestroy(self.texture);
+            wgpuTextureRelease(self.texture);
+        }
+    }
+}
+
+struct ViewInner {
+    texture: Arc<TextureResource>,
+    id: u64,
+    /// As shaders read it (null: not sampled).
+    sampled: WGPUTextureView,
+    /// As storage (null: more than one mip, or not storage).
+    storage: WGPUTextureView,
+    /// As targets, one per layer with the slice of a 3D view (empty: more than one mip, or not a target).
+    targets: Vec<(WGPUTextureView, u32)>,
+    owned: Vec<WGPUTextureView>,
+    mips: Range<u32>,
+    layers: Range<u32>,
+}
+
+impl Drop for ViewInner {
+    fn drop(&mut self) {
+        for &view in &self.owned {
+            // SAFETY: lists keep the views they use until they are queued.
+            unsafe { wgpuTextureViewRelease(view) };
+        }
+    }
+}
+
+// SAFETY: web builds run on one thread.
+unsafe impl Send for TextureResource {}
+// SAFETY: as above.
+unsafe impl Sync for TextureResource {}
+// SAFETY: as above.
+unsafe impl Send for ViewInner {}
+// SAFETY: as above.
+unsafe impl Sync for ViewInner {}
+
+/// Part of a texture as shaders read it ([`CommandList::set_textures`]) and, for one mip, as a target.
+pub struct View {
+    inner: Arc<ViewInner>,
+    /// Of the first mip.
+    pub width: u32,
+    pub height: u32,
+}
+
+impl View {
+    pub fn desc(&self) -> &TextureDesc {
+        &self.inner.texture.desc
+    }
+
+    fn target(&self) -> (WGPUTextureView, u32) {
+        assert!(!self.inner.targets.is_empty(), "a render target view");
+        self.inner.targets[0]
+    }
+}
+
+/// A texture, and its default view (every mip and layer) through `Deref`.
+pub struct Texture {
+    view: View,
+}
+
+impl Deref for Texture {
+    type Target = View;
+    fn deref(&self) -> &View {
+        &self.view
+    }
+}
+
+/// A sampler state, made once per description ([`Device::create_sampler`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Sampler {
+    id: u32,
+}
+
+/// The page's canvas: frames are drawn into a texture of the chain and copied to the canvas by
+/// [`Device::present`] (the canvas's own texture lasts only until the page's frame returns).
+pub struct Swapchain {
+    inner: Arc<Inner>,
+    surface: WGPUSurface,
+    back: Option<Texture>,
+    /// The size asked for by [`Device::resize_swapchain`], until the next [`Device::present`] gives it.
+    wanted: Option<(u32, u32)>,
+}
+
+impl Swapchain {
+    /// The buffer frames are drawn into.
+    pub fn back_buffer(&self) -> &Texture {
+        self.back.as_ref().expect("a swap chain with buffers")
+    }
+
+    /// The size of the buffers, or the size they are about to get.
+    pub fn size(&self) -> (u32, u32) {
+        self.wanted.unwrap_or_else(|| {
+            let back = self.back_buffer();
+            (back.width, back.height)
+        })
+    }
+
+    /// False once replacing the buffers failed: the chain cannot be used any more.
+    pub fn has_buffers(&self) -> bool {
+        self.back.is_some()
+    }
+}
+
+impl Drop for Swapchain {
+    fn drop(&mut self) {
+        self.back = None;
+        // SAFETY: nothing draws to the surface any more.
+        unsafe {
+            wgpuSurfaceUnconfigure(self.surface);
+            wgpuSurfaceRelease(self.surface);
+        }
+        let _ = &self.inner;
+    }
+}
+
+enum Raw {
+    Render(WGPURenderPipeline),
+    Compute(WGPUComputePipeline),
+}
+
+struct PipelineInner {
+    inner: Arc<Inner>,
+    raw: Raw,
+    /// The layouts of groups 0 to 3.
+    groups: [Arc<GroupLayout>; 4],
+}
+
+impl PipelineInner {
+    fn compute(&self) -> bool {
+        matches!(self.raw, Raw::Compute(_))
+    }
+}
+
+impl Drop for PipelineInner {
+    fn drop(&mut self) {
+        // SAFETY: lists keep the pipelines they use until they are queued.
+        unsafe {
+            match self.raw {
+                Raw::Render(p) => wgpuRenderPipelineRelease(p),
+                Raw::Compute(p) => wgpuComputePipelineRelease(p),
+            }
+        }
+        let _ = &self.inner;
+    }
+}
+
+// SAFETY: web builds run on one thread.
+unsafe impl Send for PipelineInner {}
+// SAFETY: as above.
+unsafe impl Sync for PipelineInner {}
+
+/// Shaders and fixed-function state for draws or dispatches; see [`Device::create_render_pipeline`] and
+/// [`Device::create_compute_pipeline`].
+pub struct Pipeline {
+    inner: Arc<PipelineInner>,
+}
+
+/// A render program's SPIR-V for [`PipelineCache`]: the stages (see [`spirv_bytes`]) and the colour targets the
+/// pixel stage writes.
+pub struct SpirvProgram {
+    /// `Program::id`: the key's `program`.
+    pub id: u64,
+    pub vs: Vec<u8>,
+    pub ps: Option<Vec<u8>>,
+    /// The vertex stage's input semantics, as D3D12 needs them: vertex attributes go by location here.
+    pub semantics: Vec<(String, u32)>,
+    pub outputs: u32,
+}
+
+/// Graphics pipelines by `program::PipelineKey`, built on first use: the fixed-function state comes from the same
+/// `program::RenderStates` as on D3D12.
+#[derive(Default)]
+pub struct PipelineCache {
+    pipelines: HashMap<PipelineKey, Pipeline>,
+    created: usize,
+}
+
+impl PipelineCache {
+    pub fn get(&mut self, device: &Device, program: &SpirvProgram, key: &PipelineKey) -> Result<&Pipeline, String> {
+        if !self.pipelines.contains_key(key) {
+            if key.program != program.id {
+                return Err(format!("the key is of program {}, not {}", key.program, program.id));
+            }
+            let outputs = program.ps.as_ref().map(|_| program.outputs);
+            // WebGPU clamps depth bias.
+            let states = RenderStates::new(key, outputs, false);
+            let vertex = key.vertex.buffers();
+            let pipeline = device.create_render_pipeline(&PipelineDesc {
+                vs: &program.vs,
+                ps: program.ps.as_deref().filter(|_| states.fragment),
+                vertex: &vertex,
+                semantics: &[],
+                targets: &states.targets,
+                depth: states.depth,
+                topology: states.topology,
+                cull: states.cull,
+                wireframe: states.wireframe,
+            })?;
+            self.created += 1;
+            self.pipelines.insert(*key, pipeline);
+        }
+        Ok(&self.pipelines[key])
+    }
+
+    /// Pipelines created so far (a cleared cache keeps counting).
+    pub fn created(&self) -> usize {
+        self.created
+    }
+
+    pub fn clear(&mut self) {
+        self.pipelines.clear();
+    }
+}
+
+/// Timestamp queries: browsers have none between commands ([`Device::create_timestamps`] fails).
+pub struct TimestampHeap {
+    _never: std::convert::Infallible,
+}
+
+struct BufferInner {
+    buffer: WGPUBuffer,
+    id: u64,
+    size: u64,
+    /// Of a [`BufferUsage::MAP_READ`] buffer: its contents as the last mapping read them.
+    read: Option<Mutex<Vec<u8>>>,
+}
+
+impl Drop for BufferInner {
+    fn drop(&mut self) {
+        // SAFETY: lists keep the buffers they use until they are queued; WebGPU waits for queued work.
+        unsafe {
+            wgpuBufferDestroy(self.buffer);
+            wgpuBufferRelease(self.buffer);
+        }
+    }
+}
+
+// SAFETY: web builds run on one thread.
+unsafe impl Send for BufferInner {}
+// SAFETY: as above.
+unsafe impl Sync for BufferInner {}
+
+/// Memory for vertices, indices, shader data or indirect arguments; see [`Device::create_buffer`].
+pub struct Buffer {
+    inner: Arc<BufferInner>,
+    pub size: u64,
+    usage: BufferUsage,
+}
+
+/// What a register of a table holds.
+#[derive(Clone, Copy)]
+pub enum Bind<'a> {
+    None,
+    Texture(&'a View),
+    Buffer(&'a Buffer, BufferRange),
+    /// A top level acceleration structure (texture registers only; browsers have none).
+    Accel(&'a AccelStructure),
+}
+
+/// A ray tracing acceleration structure: browsers have none ([`CommandList::build_blas`] fails).
+pub struct AccelStructure {
+    _never: std::convert::Infallible,
+}
+
+/// What a list remembers of a [`Bind`] until the draw that needs it has its pipeline.
+#[derive(Clone, Copy, PartialEq)]
+enum Bound {
+    None,
+    /// The view as shaders read it and as storage (either may be null).
+    Texture(WGPUTextureView, WGPUTextureView),
+    Buffer(WGPUBuffer, u64, u64),
+}
+
+/// The bindings of draws or of dispatches, and the bind groups made of them.
+#[derive(Default)]
+struct Binds {
+    /// Constant buffers `b0..`: the buffer with its id, and the offset.
+    constants: [Option<(WGPUBuffer, u64, u64)>; MAX_CB_SLOTS as usize],
+    samplers: Vec<u32>,
+    textures: Vec<Bound>,
+    /// Ids of what `textures` holds: the same key is the same group.
+    textures_key: Vec<[u64; 4]>,
+    storage: Vec<Bound>,
+    /// The groups made of them, with the id of the layout they were made for; None: to make before the next draw.
+    texture_group: Option<(u64, WGPUBindGroup)>,
+    storage_group: Option<(u64, WGPUBindGroup)>,
+    /// Groups of constants made by this list, by layout and buffers.
+    constant_groups: HashMap<(u64, Vec<u64>), WGPUBindGroup>,
+    /// What the open pass has set at each group: the group and its dynamic offsets.
+    set: [Option<(WGPUBindGroup, Vec<u32>)>; 4],
+}
+
+/// The draw state of a list, set again on each render pass it opens.
+#[derive(Default)]
+struct DrawState {
+    vertex: Vec<Option<(WGPUBuffer, u64)>>,
+    index: Option<(WGPUBuffer, u64, bool)>,
+    viewport: Option<[f32; 6]>,
+    scissor: Option<[u32; 4]>,
+    stencil: u32,
+    /// The pipeline set in the open pass.
+    pipeline: Option<WGPURenderPipeline>,
+}
+
+/// The targets of the draws of a list.
+struct Targets {
+    colors: Vec<(WGPUTextureView, u32)>,
+    depth: Option<(WGPUTextureView, bool)>,
+    /// Their size: WebGPU wants scissor rectangles inside it.
+    size: (u32, u32),
+}
+
+/// Upload memory of a list: a buffer mapped at creation, unmapped when the list is submitted.
+struct UploadChunk {
+    buffer: WGPUBuffer,
+    mapped: *mut u8,
+    size: u64,
+    used: u64,
+}
+
+/// Commands recorded for [`Device::submit`]. Constants, tables and vertex buffers set apply to the draws (or, after a
+/// compute pipeline is set, the dispatches) that follow.
+pub struct CommandList {
+    inner: Arc<Inner>,
+    encoder: WGPUCommandEncoder,
+    /// The open render pass, or null.
+    render: WGPURenderPassEncoder,
+    /// The open compute pass, or null.
+    compute_pass: WGPUComputePassEncoder,
+    uploads: Vec<UploadChunk>,
+    /// What the recorded commands use, alive until the list is queued.
+    keep: Vec<Arc<dyn Send + Sync>>,
+    /// Bind groups made for the list, released once it is queued.
+    groups: Vec<WGPUBindGroup>,
+    /// Read-back buffers the list copies into: mapped once it is done.
+    maps: Vec<Arc<BufferInner>>,
+    /// The pipeline of draws and of dispatches.
+    pipelines: [Option<Arc<PipelineInner>>; 2],
+    /// The pipeline set last is a compute pipeline: bindings go to dispatches.
+    compute: bool,
+    targets: Option<Targets>,
+    /// Of draws and of dispatches.
+    binds: [Binds; 2],
+    draw: DrawState,
+    /// Storage is bound for draws, for dispatches.
+    storage: [bool; 2],
+    /// A draw with storage ran in the open render pass.
+    uav_written: bool,
+    /// The first error of a draw or dispatch (they return nothing), for [`Device::submit`].
+    error: Option<String>,
+}
+
+impl CommandList {
+    /// Closes the open render or compute pass: what follows is not a draw (or not a dispatch).
+    fn end_passes(&mut self) {
+        // SAFETY: the passes are the list's own, open.
+        unsafe {
+            if !self.render.is_null() {
+                wgpuRenderPassEncoderEnd(self.render);
+                wgpuRenderPassEncoderRelease(self.render);
+                self.render = std::ptr::null_mut();
+            }
+            if !self.compute_pass.is_null() {
+                wgpuComputePassEncoderEnd(self.compute_pass);
+                wgpuComputePassEncoderRelease(self.compute_pass);
+                self.compute_pass = std::ptr::null_mut();
+            }
+        }
+        self.draw.pipeline = None;
+        for b in &mut self.binds {
+            b.set = Default::default();
+        }
+        self.uav_written = false;
+    }
+
+    /// Opens a render pass on the targets set, keeping what they hold, and sets the draw state again.
+    fn begin_render(&mut self) {
+        if !self.render.is_null() {
+            return;
+        }
+        self.end_passes();
+        let Some(t) = &self.targets else {
+            self.error.get_or_insert_with(|| "WebGPU: a draw without targets".into());
+            return;
+        };
+        let colors: Vec<WGPURenderPassColorAttachment> = t
+            .colors
+            .iter()
+            .map(|&(view, slice)| WGPURenderPassColorAttachment {
+                nextInChain: std::ptr::null_mut(),
+                view,
+                depthSlice: slice,
+                resolveTarget: std::ptr::null_mut(),
+                loadOp: WGPULoadOp_Load,
+                storeOp: WGPUStoreOp_Store,
+                clearValue: zeroed(),
+            })
+            .collect();
+        let depth = t.depth.map(|(view, stencil)| depth_attachment(view, stencil, None));
+        self.render = self.begin_pass(&colors, depth.as_ref());
+        let d = &self.draw;
+        // SAFETY: the pass was just opened; the buffers are kept by the list.
+        unsafe {
+            for (slot, v) in d.vertex.iter().enumerate() {
+                if let Some((buffer, offset)) = *v {
+                    wgpuRenderPassEncoderSetVertexBuffer(self.render, slot as u32, buffer, offset, WHOLE_SIZE);
+                }
+            }
+            if let Some((buffer, offset, wide)) = d.index {
+                let f = if wide { WGPUIndexFormat_Uint32 } else { WGPUIndexFormat_Uint16 };
+                wgpuRenderPassEncoderSetIndexBuffer(self.render, buffer, f, offset, WHOLE_SIZE);
+            }
+            if let Some([x, y, w, h, near, far]) = d.viewport {
+                wgpuRenderPassEncoderSetViewport(self.render, x, y, w, h, near, far);
+            }
+            if let Some(rect) = d.scissor {
+                let [x, y, w, h] = clip_scissor(rect, t.size);
+                wgpuRenderPassEncoderSetScissorRect(self.render, x, y, w, h);
+            }
+            wgpuRenderPassEncoderSetStencilReference(self.render, d.stencil);
+        }
+    }
+
+    fn begin_pass(
+        &self,
+        colors: &[WGPURenderPassColorAttachment],
+        depth: Option<&WGPURenderPassDepthStencilAttachment>,
+    ) -> WGPURenderPassEncoder {
+        let desc = WGPURenderPassDescriptor {
+            colorAttachmentCount: colors.len(),
+            colorAttachments: colors.as_ptr(),
+            depthStencilAttachment: depth.map_or(std::ptr::null(), |d| d as *const _),
+            ..zeroed()
+        };
+        // SAFETY: the description points at locals alive for the call and at views the list keeps.
+        unsafe { wgpuCommandEncoderBeginRenderPass(self.encoder, &desc) }
+    }
+
+    /// Keeps `what` alive until the list is queued.
+    fn keep(&mut self, what: Arc<dyn Send + Sync>) {
+        self.keep.push(what);
+    }
+
+    /// Fills render target view `v` (every layer) with `rgba`.
+    pub fn clear(&mut self, v: &View, rgba: [f32; 4]) {
+        assert!(!v.inner.targets.is_empty(), "a render target view");
+        self.end_passes();
+        self.keep(v.inner.clone());
+        let clear = WGPUColor { r: rgba[0] as f64, g: rgba[1] as f64, b: rgba[2] as f64, a: rgba[3] as f64 };
+        for &(view, slice) in &v.inner.targets {
+            let color = WGPURenderPassColorAttachment {
+                nextInChain: std::ptr::null_mut(),
+                view,
+                depthSlice: slice,
+                resolveTarget: std::ptr::null_mut(),
+                loadOp: WGPULoadOp_Clear,
+                storeOp: WGPUStoreOp_Store,
+                clearValue: clear,
+            };
+            let pass = self.begin_pass(&[color], None);
+            // SAFETY: a pass that only clears.
+            unsafe {
+                wgpuRenderPassEncoderEnd(pass);
+                wgpuRenderPassEncoderRelease(pass);
+            }
+        }
+    }
+
+    /// Fills the depth view `v` with `depth` (and its stencil with `stencil`).
+    pub fn clear_depth(&mut self, v: &View, depth: f32, stencil: u8) {
+        assert!(!v.inner.targets.is_empty(), "a depth-stencil view");
+        self.end_passes();
+        self.keep(v.inner.clone());
+        let has_stencil = v.desc().format.has_stencil();
+        for &(view, _) in &v.inner.targets {
+            let attachment = depth_attachment(view, has_stencil, Some((depth, stencil)));
+            let pass = self.begin_pass(&[], Some(&attachment));
+            // SAFETY: a pass that only clears.
+            unsafe {
+                wgpuRenderPassEncoderEnd(pass);
+                wgpuRenderPassEncoderRelease(pass);
+            }
+        }
+    }
+
+    /// The next draws go to all of `t` (one mip).
+    pub fn set_target(&mut self, t: &View) {
+        self.set_targets(&[t], None);
+    }
+
+    /// The next draws go to `colors` and `depth` (views of one mip and one layer each, of one size), with the
+    /// viewport and scissor covering them.
+    pub fn set_targets(&mut self, colors: &[&View], depth: Option<&View>) {
+        self.end_passes();
+        let mut views = Vec::with_capacity(colors.len());
+        for &v in colors {
+            if v.inner.targets.len() > 1 {
+                self.error.get_or_insert_with(|| "WebGPU: draws into more than one layer at once".into());
+            }
+            views.push(v.target());
+            self.keep(v.inner.clone());
+        }
+        let depth_view = depth.map(|v| {
+            self.keep(v.inner.clone());
+            (v.target().0, v.desc().format.has_stencil())
+        });
+        let first = colors.first().copied().or(depth);
+        let (width, height) = first.map_or((1, 1), |v| (v.width, v.height));
+        self.targets = Some(Targets { colors: views, depth: depth_view, size: (width, height) });
+        self.set_viewport(0.0, 0.0, width as f32, height as f32, 0.0..1.0);
+        self.set_scissor(0, 0, width, height);
+    }
+
+    /// The pipeline of the next draws or dispatches.
+    pub fn set_pipeline(&mut self, p: &Pipeline) {
+        let compute = p.inner.compute();
+        self.compute = compute;
+        self.keep(p.inner.clone());
+        self.pipelines[compute as usize] = Some(p.inner.clone());
+    }
+
+    /// The bindings set from here on are for draws: after dispatches, before the next draw's pipeline is set.
+    pub fn bind_for_draws(&mut self) {
+        self.compute = false;
+    }
+
+    /// Constant buffer `b<slot>` of the next draws reads a copy of `data`; other draws keep theirs.
+    pub fn set_constants(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
+        assert!(slot < MAX_CB_SLOTS, "constant buffer b{slot}");
+        let len = (data.len() as u64).max(1).next_multiple_of(CB_ALIGN);
+        let (buffer, offset, dst) = self.upload_space(len, CB_ALIGN)?;
+        // SAFETY: the space holds `len >= data.len()` bytes of the mapped chunk.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        self.binds[self.compute as usize].constants[slot as usize] = Some((buffer, buffer as usize as u64, offset));
+        Ok(())
+    }
+
+    /// Constant buffer `b<slot>` reads `b` from `offset` (a multiple of 256).
+    pub fn set_constant_buffer(&mut self, slot: u32, b: &Buffer, offset: u64) {
+        assert!(slot < MAX_CB_SLOTS, "constant buffer b{slot}");
+        self.keep(b.inner.clone());
+        self.binds[self.compute as usize].constants[slot as usize] = Some((b.inner.buffer, b.inner.id, offset));
+    }
+
+    /// Texture registers `t0..` of the next draws read `views` (None: nothing there).
+    pub fn set_textures(&mut self, views: &[Option<&View>]) -> Result<(), String> {
+        let binds: Vec<Bind> = views.iter().map(|v| v.map_or(Bind::None, Bind::Texture)).collect();
+        self.set_resources(&binds)
+    }
+
+    /// What a register holds from here on, with the key that tells it from any other.
+    fn bound(&mut self, b: &Bind) -> Result<(Bound, [u64; 4]), String> {
+        Ok(match *b {
+            Bind::None => (Bound::None, [0; 4]),
+            Bind::Texture(v) => {
+                self.keep(v.inner.clone());
+                (Bound::Texture(v.inner.sampled, v.inner.storage), [v.inner.id, 0, 0, 1])
+            }
+            Bind::Buffer(buf, r) => {
+                if r.offset % self.inner.storage_align != 0 {
+                    return Err(format!(
+                        "WebGPU: a buffer bound from offset {}, not a multiple of {}",
+                        r.offset, self.inner.storage_align
+                    ));
+                }
+                self.keep(buf.inner.clone());
+                (Bound::Buffer(buf.inner.buffer, r.offset, r.size), [buf.inner.id, r.offset, r.size, 2])
+            }
+            Bind::Accel(a) => match a._never {},
+        })
+    }
+
+    /// Registers `t0..` of the next draws or dispatches: textures and read-only buffers.
+    pub fn set_resources(&mut self, binds: &[Bind]) -> Result<(), String> {
+        assert!(binds.len() as u32 <= SRV_SLOTS, "{} resources", binds.len());
+        let (mut bound, mut key) = (Vec::with_capacity(binds.len()), Vec::with_capacity(binds.len()));
+        for b in binds {
+            let (b, k) = self.bound(b)?;
+            bound.push(b);
+            key.push(k);
+        }
+        let state = &mut self.binds[self.compute as usize];
+        if key != state.textures_key {
+            state.textures = bound;
+            state.textures_key = key;
+            state.texture_group = None;
+        }
+        Ok(())
+    }
+
+    /// Registers `u0..` of the next draws or dispatches: storage textures (views of one mip) and buffers. Draws with
+    /// storage come after the storage writes of the draws before (dispatches always do).
+    pub fn set_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
+        self.set_unordered_storage(binds)?;
+        self.storage[self.compute as usize] = !binds.is_empty();
+        Ok(())
+    }
+
+    /// [`Self::set_storage`] for writes that may happen in any order.
+    pub fn set_unordered_storage(&mut self, binds: &[Bind]) -> Result<(), String> {
+        assert!(binds.len() as u32 <= UAV_SLOTS, "{} storage bindings", binds.len());
+        let mut bound = Vec::with_capacity(binds.len());
+        for b in binds {
+            bound.push(self.bound(b)?.0);
+        }
+        self.storage[self.compute as usize] = false;
+        let state = &mut self.binds[self.compute as usize];
+        state.storage = bound;
+        state.storage_group = None;
+        Ok(())
+    }
+
+    /// Sampler registers `s0..` of the next draws or dispatches.
+    pub fn set_samplers(&mut self, samplers: &[Sampler]) -> Result<(), String> {
+        assert!(samplers.len() as u32 <= SAMPLER_SLOTS, "{} samplers", samplers.len());
+        self.binds[self.compute as usize].samplers = samplers.iter().map(|s| s.id).collect();
+        Ok(())
+    }
+
+    /// The entries of a group of `layout` holding `bound` at its bindings; an empty one gets a small resource.
+    fn entries(&self, layout: &GroupLayout, bound: &[Bound], storage: bool) -> Result<Vec<WGPUBindGroupEntry>, String> {
+        let i = &self.inner;
+        layout
+            .entries
+            .iter()
+            .map(|e| {
+                let mut r = WGPUBindGroupEntry { binding: e.binding, ..zeroed() };
+                let at = bound.get(e.binding as usize).copied().unwrap_or(Bound::None);
+                match (e.kind, at) {
+                    (EntryKind::Texture { sample, dim }, Bound::None) => {
+                        r.textureView = i.dummy(DummyKey::Texture(sample, dim)).0;
+                    }
+                    (EntryKind::Texture { .. }, Bound::Texture(view, _)) if !view.is_null() => r.textureView = view,
+                    (EntryKind::StorageTexture { format, dim, .. }, Bound::None) => {
+                        r.textureView = i.dummy(DummyKey::Storage(format, dim, e.binding)).0;
+                    }
+                    (EntryKind::StorageTexture { .. }, Bound::Texture(_, view)) if !view.is_null() => {
+                        r.textureView = view
+                    }
+                    (EntryKind::Buffer { .. }, Bound::None) => {
+                        r.buffer = i.dummy(DummyKey::Buffer(e.binding)).1;
+                        r.size = WHOLE_SIZE;
+                    }
+                    (EntryKind::Buffer { .. }, Bound::Buffer(buffer, offset, size)) => {
+                        r.buffer = buffer;
+                        r.offset = offset;
+                        r.size = size;
+                    }
+                    (kind, _) => {
+                        let class = if storage { 'u' } else { 't' };
+                        return Err(format!(
+                            "WebGPU: register {class}{} holds something else than the {kind:?} its shader reads",
+                            e.binding
+                        ));
+                    }
+                }
+                Ok(r)
+            })
+            .collect()
+    }
+
+    /// The bind groups of the next draw (`compute`: dispatch), made where what they hold changed, and the dynamic
+    /// offsets of the constants.
+    fn groups(&mut self, compute: bool) -> Option<[(WGPUBindGroup, Vec<u32>); 4]> {
+        let slot = compute as usize;
+        let Some(p) = self.pipelines[slot].clone() else {
+            self.error.get_or_insert_with(|| "WebGPU: a draw or dispatch without a pipeline".into());
+            return None;
+        };
+        let i = self.inner.clone();
+        let empty = i.empty_group();
+        let mut out: [(WGPUBindGroup, Vec<u32>); 4] = Default::default();
+        for (index, layout) in p.groups.iter().enumerate() {
+            let index = index as u32;
+            if layout.entries.is_empty() {
+                out[index as usize] = (empty, Vec::new());
+                continue;
+            }
+            let group = match index {
+                SET_CONSTANTS => {
+                    let b = &self.binds[slot];
+                    let picked: Vec<(WGPUBuffer, u64, u64)> = layout
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            b.constants.get(e.binding as usize).copied().flatten().unwrap_or((i.zero_constants, 0, 0))
+                        })
+                        .collect();
+                    let key = (layout.id, picked.iter().map(|c| c.1).collect::<Vec<_>>());
+                    let offsets = picked.iter().map(|c| c.2 as u32).collect();
+                    let group = match b.constant_groups.get(&key) {
+                        Some(&g) => g,
+                        None => {
+                            let entries: Vec<WGPUBindGroupEntry> = layout
+                                .entries
+                                .iter()
+                                .zip(&picked)
+                                .map(|(e, c)| {
+                                    let size = match e.kind {
+                                        EntryKind::Uniform { size } => size,
+                                        _ => 0,
+                                    };
+                                    WGPUBindGroupEntry { binding: e.binding, buffer: c.0, offset: 0, size, ..zeroed() }
+                                })
+                                .collect();
+                            let g = i.bind_group(layout, &entries);
+                            self.groups.push(g);
+                            self.binds[slot].constant_groups.insert(key, g);
+                            g
+                        }
+                    };
+                    (group, offsets)
+                }
+                SET_SAMPLERS => {
+                    let ids: Vec<u32> = layout
+                        .entries
+                        .iter()
+                        .map(|e| self.binds[slot].samplers.get(e.binding as usize).copied().unwrap_or(u32::MAX))
+                        .collect();
+                    let mut s = i.samplers.lock().unwrap();
+                    let key = (layout.id, ids);
+                    let group = match s.groups.get(&key) {
+                        Some(&g) => g,
+                        None => {
+                            let mut missing = None;
+                            let entries: Vec<WGPUBindGroupEntry> = layout
+                                .entries
+                                .iter()
+                                .zip(&key.1)
+                                .map(|(e, &id)| {
+                                    let sampler = s.samplers.get(id as usize).copied().unwrap_or_else(|| {
+                                        missing = Some(e.binding);
+                                        std::ptr::null_mut()
+                                    });
+                                    WGPUBindGroupEntry { binding: e.binding, sampler, ..zeroed() }
+                                })
+                                .collect();
+                            if let Some(b) = missing {
+                                drop(s);
+                                self.error.get_or_insert_with(|| format!("WebGPU: no sampler at s{b}"));
+                                return None;
+                            }
+                            let g = i.bind_group(layout, &entries);
+                            s.groups.insert(key, g);
+                            g
+                        }
+                    };
+                    (group, Vec::new())
+                }
+                _ => {
+                    let storage = index == SET_STORAGE;
+                    let b = &self.binds[slot];
+                    let current = if storage { b.storage_group } else { b.texture_group };
+                    let group = match current {
+                        Some((id, g)) if id == layout.id => g,
+                        _ => {
+                            let bound = if storage { b.storage.clone() } else { b.textures.clone() };
+                            let entries = match self.entries(layout, &bound, storage) {
+                                Ok(e) => e,
+                                Err(e) => {
+                                    self.error.get_or_insert(e);
+                                    return None;
+                                }
+                            };
+                            let g = i.bind_group(layout, &entries);
+                            self.groups.push(g);
+                            let b = &mut self.binds[slot];
+                            *(if storage { &mut b.storage_group } else { &mut b.texture_group }) = Some((layout.id, g));
+                            g
+                        }
+                    };
+                    let _ = SET_TEXTURES;
+                    (group, Vec::new())
+                }
+            };
+            out[index as usize] = group;
+        }
+        Some(out)
+    }
+
+    /// Vertex buffer `slot` of the next draws reads `b` from `offset`, at the stride of the pipeline's layout.
+    pub fn set_vertex_buffer(&mut self, slot: u32, b: &Buffer, offset: u64) {
+        self.keep(b.inner.clone());
+        self.vertex(slot, b.inner.buffer, offset);
+    }
+
+    fn vertex(&mut self, slot: u32, buffer: WGPUBuffer, offset: u64) {
+        let slots = &mut self.draw.vertex;
+        if slots.len() <= slot as usize {
+            slots.resize(slot as usize + 1, None);
+        }
+        slots[slot as usize] = Some((buffer, offset));
+        if !self.render.is_null() {
+            // SAFETY: the pass is open; the buffer is kept by the list.
+            unsafe { wgpuRenderPassEncoderSetVertexBuffer(self.render, slot, buffer, offset, WHOLE_SIZE) };
+        }
+    }
+
+    /// Vertex buffer `slot` of the next draws reads a copy of `data`.
+    pub fn set_vertex_data(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
+        let (buffer, offset, dst) = self.upload_space(data.len().max(4) as u64, 16)?;
+        // SAFETY: the space holds `data.len()` bytes of the mapped chunk.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        self.vertex(slot, buffer, offset);
+        Ok(())
+    }
+
+    /// The index buffer of the next indexed draws: `b` from `offset`, 32-bit indices or 16-bit.
+    pub fn set_index_buffer(&mut self, b: &Buffer, offset: u64, wide: bool) {
+        self.keep(b.inner.clone());
+        self.draw.index = Some((b.inner.buffer, offset, wide));
+        if !self.render.is_null() {
+            let f = if wide { WGPUIndexFormat_Uint32 } else { WGPUIndexFormat_Uint16 };
+            // SAFETY: the pass is open; the buffer is kept by the list.
+            unsafe { wgpuRenderPassEncoderSetIndexBuffer(self.render, b.inner.buffer, f, offset, WHOLE_SIZE) };
+        }
+    }
+
+    /// The stencil reference value of the next draws.
+    pub fn set_stencil_reference(&mut self, reference: u32) {
+        self.draw.stencil = reference;
+        if !self.render.is_null() {
+            // SAFETY: plain state call on the open pass.
+            unsafe { wgpuRenderPassEncoderSetStencilReference(self.render, reference) };
+        }
+    }
+
+    /// Clips the next draws to a rectangle of the targets.
+    pub fn set_scissor(&mut self, x: u32, y: u32, width: u32, height: u32) {
+        self.draw.scissor = Some([x, y, width, height]);
+        if !self.render.is_null()
+            && let Some(t) = &self.targets
+        {
+            let [x, y, w, h] = clip_scissor([x, y, width, height], t.size);
+            // SAFETY: plain state call on the open pass.
+            unsafe { wgpuRenderPassEncoderSetScissorRect(self.render, x, y, w, h) };
+        }
+    }
+
+    /// Maps the next draws to part of the targets (and of the depth range).
+    pub fn set_viewport(&mut self, x: f32, y: f32, width: f32, height: f32, depth: Range<f32>) {
+        self.draw.viewport = Some([x, y, width, height, depth.start, depth.end]);
+        if !self.render.is_null() {
+            // SAFETY: plain state call on the open pass.
+            unsafe { wgpuRenderPassEncoderSetViewport(self.render, x, y, width, height, depth.start, depth.end) };
+        }
+    }
+
+    /// Copies `data` into `b` at `offset` (a multiple of 4; the copy is rounded up to whole 4-byte words).
+    pub fn write_buffer(&mut self, b: &Buffer, offset: u64, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let size = (data.len() as u64).next_multiple_of(4).min(b.size.saturating_sub(offset));
+        let (upload, at, dst) = self.upload_space(size, 4)?;
+        // SAFETY: the space holds `size >= data.len()` bytes (or all of the buffer from `offset`) of the chunk.
+        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len().min(size as usize)) };
+        self.end_passes();
+        self.keep(b.inner.clone());
+        // SAFETY: both buffers are kept by the list; the ranges lie inside them.
+        unsafe { wgpuCommandEncoderCopyBufferToBuffer(self.encoder, upload, at, b.inner.buffer, offset, size) };
+        Ok(())
+    }
+
+    /// Zeroes `size` bytes of `b` from `offset`.
+    pub fn clear_buffer(&mut self, b: &Buffer, offset: u64, size: u64) -> Result<(), String> {
+        self.end_passes();
+        self.keep(b.inner.clone());
+        let size = size.next_multiple_of(4).min(b.size.saturating_sub(offset));
+        // SAFETY: the buffer is kept by the list; the range lies inside it.
+        unsafe { wgpuCommandEncoderClearBuffer(self.encoder, b.inner.buffer, offset, size) };
+        Ok(())
+    }
+
+    pub fn write_timestamp(&mut self, heap: &TimestampHeap, _index: u32) {
+        match heap._never {}
+    }
+
+    pub fn resolve_timestamps(&mut self, heap: &TimestampHeap, _count: u32, _dst: &Buffer) {
+        match heap._never {}
+    }
+
+    /// Copies `size` bytes of `src` from `src_offset` to `dst` at `dst_offset`. A [`BufferUsage::MAP_READ`] `dst`
+    /// is read once the list is done ([`Device::read_buffer_now`]).
+    pub fn copy_buffer(&mut self, src: &Buffer, src_offset: u64, dst: &Buffer, dst_offset: u64, size: u64) {
+        self.end_passes();
+        self.keep(src.inner.clone());
+        self.keep(dst.inner.clone());
+        if dst.usage.contains(BufferUsage::MAP_READ) && !self.maps.iter().any(|m| Arc::ptr_eq(m, &dst.inner)) {
+            self.maps.push(dst.inner.clone());
+        }
+        // SAFETY: both buffers are kept by the list; the ranges lie inside them.
+        unsafe {
+            wgpuCommandEncoderCopyBufferToBuffer(
+                self.encoder,
+                src.inner.buffer,
+                src_offset,
+                dst.inner.buffer,
+                dst_offset,
+                size.next_multiple_of(4),
+            )
+        };
+    }
+
+    /// Copies the first mip and layer of `src` to those of `dst` (same size and format family).
+    pub fn copy_texture(&mut self, src: &View, dst: &View) {
+        self.copy_region(src, dst, [0, 0], [0, 0], [src.width, src.height]);
+    }
+
+    /// Copies the `size` rectangle of `src` at `from` to `dst` at `to` (the first mip and layer of each view).
+    pub fn copy_texture_rect(&mut self, src: &View, from: [u32; 2], dst: &View, to: [u32; 2], size: [u32; 2]) {
+        self.copy_region(src, dst, from, to, size);
+    }
+
+    fn copy_region(&mut self, src: &View, dst: &View, from: [u32; 2], to: [u32; 2], size: [u32; 2]) {
+        self.end_passes();
+        self.keep(src.inner.clone());
+        self.keep(dst.inner.clone());
+        let info = |v: &View, at: [u32; 2]| {
+            let d3 = v.desc().dimension == Dimension::D3;
+            WGPUTexelCopyTextureInfo {
+                texture: v.inner.texture.texture,
+                mipLevel: v.inner.mips.start,
+                origin: WGPUOrigin3D { x: at[0], y: at[1], z: if d3 { 0 } else { v.inner.layers.start } },
+                aspect: WGPUTextureAspect_All,
+            }
+        };
+        let (s, d) = (info(src, from), info(dst, to));
+        let (_, b) = src.desc().format.block();
+        let extent = WGPUExtent3D {
+            width: size[0].next_multiple_of(b),
+            height: size[1].next_multiple_of(b),
+            depthOrArrayLayers: 1,
+        };
+        // SAFETY: both textures are kept by the list.
+        unsafe { wgpuCommandEncoderCopyTextureToTexture(self.encoder, &s, &d, &extent) };
+    }
+
+    /// Copies `data` (tightly packed rows of pixels or blocks, layer after layer of a 3D mip) into mip `mip` of layer
+    /// `layer` of `t`.
+    pub fn write_texture(&mut self, t: &Texture, mip: u32, layer: u32, data: &[u8]) -> Result<(), String> {
+        let d = &t.view.inner.texture.desc;
+        let d3 = d.dimension == Dimension::D3;
+        let (w, h) = d.mip_size(mip);
+        let slices = if d3 { (d.layers >> mip).max(1) } else { 1 };
+        let tex = t.view.inner.clone();
+        self.write_region(&tex, mip, if d3 { 0 } else { layer }, [0; 3], [w, h, slices], data)
+    }
+
+    /// Copies `data` (tightly packed rows of pixels, slice after slice) into the box of `size` pixels at `origin` of the
+    /// first mip and layer of the texture of `v` (not block-compressed).
+    pub fn write_texture_box(&mut self, v: &View, origin: [u32; 3], size: [u32; 3], data: &[u8]) -> Result<(), String> {
+        self.write_region(&v.inner.clone(), 0, 0, origin, size, data)
+    }
+
+    fn write_region(
+        &mut self,
+        v: &Arc<ViewInner>,
+        mip: u32,
+        layer: u32,
+        origin: [u32; 3],
+        size: [u32; 3],
+        data: &[u8],
+    ) -> Result<(), String> {
+        let tex = &v.texture;
+        let [w, h, depth] = size;
+        let f = tex.desc.format;
+        let (row, rows) = f.rows(w, h);
+        let need = row as usize * rows as usize * depth as usize;
+        if data.len() < need {
+            return Err(format!("WebGPU: {} bytes for a texture region of {need}", data.len()));
+        }
+        // Copies take rows 256 bytes apart.
+        let pitch = row.next_multiple_of(ROW_ALIGN);
+        let total = pitch as u64 * rows as u64 * depth as u64;
+        let (buffer, offset, dst) = self.upload_space(total.max(4), 256)?;
+        for r in 0..rows as usize * depth as usize {
+            // SAFETY: row `r` of the space holds `pitch >= row` bytes; `data` has `need` bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(r * row as usize),
+                    dst.add(r * pitch as usize),
+                    row as usize,
+                )
+            };
+        }
+        self.end_passes();
+        self.keep(v.clone());
+        let (_, b) = f.block();
+        let source = WGPUTexelCopyBufferInfo {
+            layout: WGPUTexelCopyBufferLayout { offset, bytesPerRow: pitch, rowsPerImage: rows },
+            buffer,
+        };
+        let d3 = tex.desc.dimension == Dimension::D3;
+        let destination = WGPUTexelCopyTextureInfo {
+            texture: tex.texture,
+            mipLevel: mip,
+            origin: WGPUOrigin3D { x: origin[0], y: origin[1], z: if d3 { origin[2] } else { layer } },
+            aspect: WGPUTextureAspect_All,
+        };
+        let extent =
+            WGPUExtent3D { width: w.next_multiple_of(b), height: h.next_multiple_of(b), depthOrArrayLayers: depth };
+        // SAFETY: the texture is kept by the list, like the upload chunk.
+        unsafe { wgpuCommandEncoderCopyBufferToTexture(self.encoder, &source, &destination, &extent) };
+        Ok(())
+    }
+
+    /// Fails: browsers have no ray tracing.
+    pub fn build_blas(&mut self, _positions: &[[f32; 3]], _indices: &[u32]) -> Result<Arc<AccelStructure>, String> {
+        Err("WebGPU has no ray tracing".into())
+    }
+
+    /// Fails: browsers have no ray tracing.
+    pub fn build_tlas(
+        &mut self,
+        _instances: &[(&Arc<AccelStructure>, [f32; 12], u32, u8)],
+    ) -> Result<Arc<AccelStructure>, String> {
+        Err("WebGPU has no ray tracing".into())
+    }
+
+    /// What a draw needs first: the render pass open, storage written by the draws before complete, the pipeline
+    /// and the bind groups set.
+    fn before_draw(&mut self) -> bool {
+        if self.storage[0] && self.uav_written && !self.render.is_null() {
+            // A pass is one scope for WebGPU: storage writes of its draws are not ordered.
+            self.end_passes();
+        }
+        let Some(groups) = self.groups(false) else { return false };
+        self.begin_render();
+        if self.render.is_null() || self.error.is_some() {
+            return false;
+        }
+        let Some(Raw::Render(pipeline)) = self.pipelines[0].as_ref().map(|p| &p.raw) else {
+            self.error.get_or_insert_with(|| "WebGPU: a draw with a compute pipeline".into());
+            return false;
+        };
+        let pipeline = *pipeline;
+        // SAFETY: the pass is open; the pipeline and groups are kept by the list.
+        unsafe {
+            if self.draw.pipeline != Some(pipeline) {
+                wgpuRenderPassEncoderSetPipeline(self.render, pipeline);
+                self.draw.pipeline = Some(pipeline);
+            }
+            for (index, (group, offsets)) in groups.into_iter().enumerate() {
+                let set = &mut self.binds[0].set[index];
+                if set.as_ref().is_none_or(|(g, o)| *g != group || *o != offsets) {
+                    wgpuRenderPassEncoderSetBindGroup(
+                        self.render,
+                        index as u32,
+                        group,
+                        offsets.len(),
+                        offsets.as_ptr(),
+                    );
+                    *set = Some((group, offsets));
+                }
+            }
+        }
+        if self.storage[0] {
+            self.uav_written = true;
+        }
+        true
+    }
+
+    /// Draws `vertices` vertices (`SV_VertexID` from 0) `instances` times.
+    pub fn draw(&mut self, vertices: u32, instances: u32) {
+        self.draw_from(vertices, instances, 0, 0);
+    }
+
+    /// Draws `vertices` vertices from `first_vertex`, `instances` times from `first_instance`.
+    pub fn draw_from(&mut self, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) {
+        if self.before_draw() {
+            // SAFETY: the state was set by the list's own methods.
+            unsafe { wgpuRenderPassEncoderDraw(self.render, vertices, instances, first_vertex, first_instance) };
+        }
+    }
+
+    /// Draws `indices` indices of the index buffer from `first_index` (plus `base_vertex`), `instances` times from
+    /// `first_instance`.
+    pub fn draw_indexed(
+        &mut self,
+        indices: u32,
+        instances: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    ) {
+        if self.before_draw() {
+            // SAFETY: the state was set by the list's own methods.
+            unsafe {
+                wgpuRenderPassEncoderDrawIndexed(
+                    self.render,
+                    indices,
+                    instances,
+                    first_index,
+                    base_vertex,
+                    first_instance,
+                )
+            };
+        }
+    }
+
+    /// An indexed draw with its arguments (index count, instance count, first index, base vertex, first instance:
+    /// five 32-bit values) read from `args` at `offset`.
+    pub fn draw_indexed_indirect(&mut self, args: &Buffer, offset: u64) {
+        self.keep(args.inner.clone());
+        if self.before_draw() {
+            // SAFETY: the arguments lie in a buffer the list keeps.
+            unsafe { wgpuRenderPassEncoderDrawIndexedIndirect(self.render, args.inner.buffer, offset) };
+        }
+    }
+
+    /// What a dispatch needs first: the compute pass open, the pipeline and the bind groups set.
+    fn before_dispatch(&mut self) -> bool {
+        debug_assert!(self.compute, "dispatch without a compute pipeline");
+        let Some(groups) = self.groups(true) else { return false };
+        if self.compute_pass.is_null() {
+            self.end_passes();
+            let desc: WGPUComputePassDescriptor = zeroed();
+            // SAFETY: a plain call on the list's encoder.
+            self.compute_pass = unsafe { wgpuCommandEncoderBeginComputePass(self.encoder, &desc) };
+        }
+        if self.error.is_some() {
+            return false;
+        }
+        let Some(Raw::Compute(pipeline)) = self.pipelines[1].as_ref().map(|p| &p.raw) else {
+            self.error.get_or_insert_with(|| "WebGPU: a dispatch with a render pipeline".into());
+            return false;
+        };
+        // SAFETY: the pass is open; the pipeline and groups are kept by the list. WebGPU keeps the pipeline set
+        // across dispatches; setting it again is cheap.
+        unsafe {
+            wgpuComputePassEncoderSetPipeline(self.compute_pass, *pipeline);
+            for (index, (group, offsets)) in groups.into_iter().enumerate() {
+                let set = &mut self.binds[1].set[index];
+                if set.as_ref().is_none_or(|(g, o)| *g != group || *o != offsets) {
+                    wgpuComputePassEncoderSetBindGroup(
+                        self.compute_pass,
+                        index as u32,
+                        group,
+                        offsets.len(),
+                        offsets.as_ptr(),
+                    );
+                    *set = Some((group, offsets));
+                }
+            }
+        }
+        true
+    }
+
+    /// Runs the compute pipeline on `x` x `y` x `z` thread groups.
+    pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
+        if self.before_dispatch() {
+            // SAFETY: the state was set by the list's own methods.
+            unsafe { wgpuComputePassEncoderDispatchWorkgroups(self.compute_pass, x, y, z) };
+        }
+    }
+
+    /// A dispatch with its group counts (three 32-bit values) read from `args` at `offset`.
+    pub fn dispatch_indirect(&mut self, args: &Buffer, offset: u64) {
+        self.keep(args.inner.clone());
+        if self.before_dispatch() {
+            // SAFETY: the arguments lie in a buffer the list keeps.
+            unsafe { wgpuComputePassEncoderDispatchWorkgroupsIndirect(self.compute_pass, args.inner.buffer, offset) };
+        }
+    }
+
+    /// `len` bytes of the list's upload memory at `align`: the buffer, the offset in it and the mapped address.
+    fn upload_space(&mut self, len: u64, align: u64) -> Result<(WGPUBuffer, u64, *mut u8), String> {
+        let fits = |c: &UploadChunk| c.used.next_multiple_of(align) + len <= c.size;
+        if !self.uploads.last().is_some_and(fits) {
+            let size = len.max(UPLOAD_CHUNK);
+            let usage =
+                WGPUBufferUsage_CopySrc | WGPUBufferUsage_Uniform | WGPUBufferUsage_Vertex | WGPUBufferUsage_Index;
+            let buffer = self.inner.buffer(size + CHUNK_TAIL, usage, true);
+            // SAFETY: the buffer was mapped at creation over its whole size.
+            let mapped = unsafe { wgpuBufferGetMappedRange(buffer, 0, (size + CHUNK_TAIL) as usize) } as *mut u8;
+            if buffer.is_null() || mapped.is_null() {
+                return Err(format!("WebGPU: no upload memory of {size} bytes"));
+            }
+            self.uploads.push(UploadChunk { buffer, mapped, size, used: 0 });
+        }
+        let chunk = self.uploads.last_mut().expect("an upload chunk");
+        let offset = chunk.used.next_multiple_of(align);
+        chunk.used = offset + len;
+        // SAFETY: `offset + len` lies inside the mapped chunk.
+        Ok((chunk.buffer, offset, unsafe { chunk.mapped.add(offset as usize) }))
+    }
+}
+
+/// `rect` (x, y, width, height) inside targets of `size`.
+fn clip_scissor([x, y, w, h]: [u32; 4], (width, height): (u32, u32)) -> [u32; 4] {
+    let (x, y) = (x.min(width), y.min(height));
+    [x, y, w.min(width - x), h.min(height - y)]
+}
+
+fn depth_attachment(
+    view: WGPUTextureView,
+    stencil: bool,
+    clear: Option<(f32, u8)>,
+) -> WGPURenderPassDepthStencilAttachment {
+    let load = if clear.is_some() { WGPULoadOp_Clear } else { WGPULoadOp_Load };
+    WGPURenderPassDepthStencilAttachment {
+        nextInChain: std::ptr::null_mut(),
+        view,
+        depthLoadOp: load,
+        depthStoreOp: WGPUStoreOp_Store,
+        depthClearValue: clear.map_or(0.0, |c| c.0),
+        depthReadOnly: 0,
+        stencilLoadOp: if stencil { load } else { WGPULoadOp_Undefined },
+        stencilStoreOp: if stencil { WGPUStoreOp_Store } else { WGPUStoreOp_Undefined },
+        stencilClearValue: clear.map_or(0, |c| c.1 as u32),
+        stencilReadOnly: 0,
+    }
+}
+
+impl Drop for CommandList {
+    fn drop(&mut self) {
+        self.end_passes();
+        // SAFETY: the list's own objects: queued ones are kept by WebGPU, unqueued ones are dropped with it.
+        unsafe {
+            for chunk in self.uploads.drain(..) {
+                wgpuBufferDestroy(chunk.buffer);
+                wgpuBufferRelease(chunk.buffer);
+            }
+            for g in self.groups.drain(..) {
+                wgpuBindGroupRelease(g);
+            }
+            wgpuCommandEncoderRelease(self.encoder);
+        }
+    }
+}

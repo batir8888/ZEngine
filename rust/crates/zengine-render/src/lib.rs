@@ -35,6 +35,8 @@ pub mod uniforms;
 pub mod vfx;
 #[cfg(not(target_os = "emscripten"))]
 pub mod vulkan;
+#[cfg(target_os = "emscripten")]
+pub mod webgpu;
 
 pub use capture::FrameEvent;
 #[cfg(target_os = "emscripten")]

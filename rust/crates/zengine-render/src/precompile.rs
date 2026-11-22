@@ -22,7 +22,7 @@ use crate::compute::{KERNEL_DEFINES, kernel_source};
 use crate::custom;
 use crate::dxc::Stage;
 use crate::program::{precompile_dxil_stage, precompile_stage};
-use crate::renderer::{BUILTIN_STAGES, culling_kernels};
+use crate::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
 use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
 use crate::shaders::ShaderLibrary;
 use crate::vfx::{VFX_DEFINES, VFX_STAGES, VfxAsset, effect_source};
@@ -126,7 +126,7 @@ pub fn precompile_with(
     for (entry, stage) in BUILTIN_STAGES {
         jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
     }
-    for (source, entry) in culling_kernels() {
+    for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()) {
         jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, Vec::new(), false));
     }
     let mut library = ShaderLibrary::default();

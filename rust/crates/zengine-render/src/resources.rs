@@ -54,13 +54,11 @@ impl View {
     }
 
     /// A view of one of the engine's own backends.
-    #[cfg(not(target_os = "emscripten"))]
     pub(crate) fn own<V: OwnView>(view: Arc<V>) -> Self {
         View { id: next_id(), view: V::wrap(view), decoded: false }
     }
 
     /// The view of the engine's own backend `V` (None: one of another backend).
-    #[cfg(not(target_os = "emscripten"))]
     pub(crate) fn backend_view<V: OwnView>(&self) -> Option<&Arc<V>> {
         V::of(&self.view)
     }
@@ -68,7 +66,6 @@ impl View {
 
 /// A view of one of the engine's own backends, as [`BackendView`] holds it: the renderer's state is built once per
 /// backend and names its views through this.
-#[cfg(not(target_os = "emscripten"))]
 pub(crate) trait OwnView: Sized {
     fn wrap(view: Arc<Self>) -> BackendView;
     fn of(view: &BackendView) -> Option<&Arc<Self>>;
@@ -101,7 +98,6 @@ impl OwnView for crate::vulkan::View {
     }
 }
 
-#[cfg(not(target_os = "emscripten"))]
 impl BackendTexture {
     pub(crate) fn own<T: OwnTexture>(texture: Arc<T>) -> Self {
         T::wrap(texture)
@@ -109,7 +105,6 @@ impl BackendTexture {
 }
 
 /// A texture of one of the engine's own backends, as [`BackendTexture`] holds it.
-#[cfg(not(target_os = "emscripten"))]
 pub(crate) trait OwnTexture: Sized {
     fn wrap(texture: Arc<Self>) -> BackendTexture;
 }
@@ -128,6 +123,26 @@ impl OwnTexture for crate::vulkan::Texture {
     }
 }
 
+#[cfg(target_os = "emscripten")]
+impl OwnView for crate::webgpu::View {
+    fn wrap(view: Arc<Self>) -> BackendView {
+        BackendView::WebGpu(view)
+    }
+    fn of(view: &BackendView) -> Option<&Arc<Self>> {
+        match view {
+            BackendView::WebGpu(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(target_os = "emscripten")]
+impl OwnTexture for crate::webgpu::Texture {
+    fn wrap(texture: Arc<Self>) -> BackendTexture {
+        BackendTexture::WebGpu(texture)
+    }
+}
+
 /// A texture view of the backend that made it (backlog G-1). The renderer on wgpu reaches its views through `Deref`:
 /// it only ever holds views it made, so a D3D12 view there is two renderers mixed up.
 #[derive(Clone)]
@@ -139,6 +154,9 @@ pub enum BackendView {
     /// Of the engine's own Vulkan backend (on Windows for now: backlog G-1, stage 2).
     #[cfg(not(target_os = "emscripten"))]
     Vulkan(Arc<crate::vulkan::View>),
+    /// Of the engine's own WebGPU backend (web builds; WebGL 2 runs on wgpu).
+    #[cfg(target_os = "emscripten")]
+    WebGpu(Arc<crate::webgpu::View>),
 }
 
 #[cfg(target_os = "emscripten")]
@@ -150,6 +168,7 @@ impl std::ops::Deref for BackendView {
             BackendView::Wgpu(v) => v,
             #[cfg(windows)]
             BackendView::D3d12(_) => panic!("a view of the D3D12 renderer given to the wgpu one"),
+            BackendView::WebGpu(_) => panic!("a view of the WebGPU renderer given to the wgpu one"),
         }
     }
 }
@@ -162,6 +181,8 @@ pub enum BackendTexture {
     D3d12(Arc<crate::d3d12::Texture>),
     #[cfg(not(target_os = "emscripten"))]
     Vulkan(Arc<crate::vulkan::Texture>),
+    #[cfg(target_os = "emscripten")]
+    WebGpu(Arc<crate::webgpu::Texture>),
 }
 
 #[cfg(target_os = "emscripten")]
@@ -173,6 +194,7 @@ impl std::ops::Deref for BackendTexture {
             BackendTexture::Wgpu(t) => t,
             #[cfg(windows)]
             BackendTexture::D3d12(_) => panic!("a texture of the D3D12 renderer given to the wgpu one"),
+            BackendTexture::WebGpu(_) => panic!("a texture of the WebGPU renderer given to the wgpu one"),
         }
     }
 }

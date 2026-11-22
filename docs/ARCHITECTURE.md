@@ -58,9 +58,10 @@
 * Левосторонняя система координат, Y вверх, строки‑векторы (`v * M`), порядок Эйлера Z→X→Y.
 * Лицевые грани по часовой стрелке (как в D3D; Vulkan и wgpu сохраняют это соглашение).
 * Освещение в линейном пространстве; цель рендеринга `Rgba8UnormSrgb`; цвета в данных — sRGB.
-* Шейдеры пишутся на HLSL; DXC компилирует их в DXIL для своего D3D12 и в SPIR-V для своего Vulkan (отражение — по листингу DXIL), в вебе SPIR-V переводит naga для wgpu (WebGL 2).
-* wgpu и naga заменяются своими бэкендами (G-1 в `docs/BACKLOG.md`): D3D12 (`zengine-render/src/d3d12.rs`) и Vulkan
-  (`vulkan.rs`; Windows и Linux) с одним рендерером на оба (`renderer/own`), затем WebGL 2.
+* Шейдеры пишутся на HLSL; DXC компилирует их в DXIL для своего D3D12 и в SPIR-V для своего Vulkan (отражение — по листингу DXIL), в вебе SPIR-V переводит naga прямо в плеере: в WGSL для своего WebGPU и в GLSL ES для wgpu (WebGL 2).
+* wgpu и naga заменяются своими бэкендами (G-1 в `docs/BACKLOG.md`): D3D12 (`zengine-render/src/d3d12.rs`), Vulkan
+  (`vulkan.rs`; Windows и Linux) и WebGPU (`webgpu.rs` на `webgpu.h` порта `emdawnwebgpu`; веб) с одним рендерером на
+  все (`renderer/own`, собирается для каждого бэкенда). wgpu остался запасным WebGL 2 в вебе.
 * Ссылки на ассеты: `"builtin:<Имя>"` или 32‑символьный GUID; ссылки на объекты сцены в полях скриптов
   хранятся как `{"$ref": id}` и переназначаются при инстанцировании.
 

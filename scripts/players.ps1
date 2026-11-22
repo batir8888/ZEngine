@@ -82,11 +82,28 @@ if ($Rid -eq "web") {
         $env:DOTNET_ROOT = $dotnetRoot
         $env:DOTNET_MULTILEVEL_LOOKUP = "0"
         $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+        # The workload's Emscripten cache is frozen, and the WebGPU port (--use-port=emdawnwebgpu) is not in it: link
+        # with a copy of it next to the SDK, the port the Emscripten SDK already fetched put in (the link builds it).
+        # Without its sanity.txt (the compiler's path on Microsoft's build machine) Emscripten keeps the copy instead of
+        # clearing it.
+        $sdkCache = Get-ChildItem (Join-Path $dotnetRoot "packs") -Directory -Filter "Microsoft.NET.Runtime.Emscripten.*.Cache.*" |
+            ForEach-Object { Get-ChildItem $_.FullName -Directory } | Sort-Object Name | Select-Object -Last 1
+        $emCache = Join-Path $dotnetRoot "emcache"
+        if (-not (Test-Path (Join-Path $emCache "sysroot"))) {
+            Copy-Item -Recurse -Force (Join-Path $sdkCache.FullName "tools/emscripten/cache") $emCache
+            Remove-Item -Force (Join-Path $emCache "sanity.txt")
+        }
+        $sdkPorts = Join-Path $emsdk "upstream/emscripten/cache/ports"
+        if (-not (Test-Path (Join-Path $emCache "ports/emdawnwebgpu")) -and (Test-Path (Join-Path $sdkPorts "emdawnwebgpu"))) {
+            New-Item -ItemType Directory -Force (Join-Path $emCache "ports") | Out-Null
+            Copy-Item -Recurse -Force (Join-Path $sdkPorts "emdawnwebgpu*") (Join-Path $emCache "ports")
+        }
         try {
             & $dotnet build (Join-Path $root "managed/ZEngine/ZEngine.csproj") -c Release -p:ZEngineWeb=true `
                 -p:BaseIntermediateOutputPath=obj/web/ -o (Join-Path $tmp "zengine")
             if ($LASTEXITCODE -ne 0) { throw "dotnet build of ZEngine (web flavor) failed" }
             & $dotnet publish (Join-Path $root "managed/ZEngine.Web/ZEngine.Web.csproj") -c Release -o (Join-Path $tmp "publish") `
+                "-p:WasmCachePath=$emCache$([IO.Path]::DirectorySeparatorChar)" `
                 "-p:ZEngineWebDll=$(Join-Path $tmp 'zengine/ZEngine.dll')" `
                 "-p:ZEngineNativeLib=$(Join-Path $root "rust/target/$triple/$targetDir/libzengine_player.a")"
             if ($LASTEXITCODE -ne 0) { throw "dotnet publish of managed/ZEngine.Web failed" }

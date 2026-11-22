@@ -85,15 +85,17 @@ pub enum GraphicsApi {
     Vulkan,
     /// WebGL 2 in web builds (native builds have it in tests only, which check what web builds run on).
     OpenGL,
+    /// WebGPU in web builds, on the engine's own backend (backlog G-1); WebGL 2 is the fallback.
+    WebGpu,
 }
 
-const ALL_APIS: [GraphicsApi; 3] = [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL];
+const ALL_APIS: [GraphicsApi; 4] = [GraphicsApi::D3D12, GraphicsApi::Vulkan, GraphicsApi::OpenGL, GraphicsApi::WebGpu];
 
 impl GraphicsApi {
     /// The APIs of this platform, in the default priority order.
     pub fn supported() -> Vec<GraphicsApi> {
         if cfg!(target_os = "emscripten") {
-            vec![GraphicsApi::OpenGL] // WebGL 2
+            vec![GraphicsApi::WebGpu, GraphicsApi::OpenGL] // WebGL 2 where the browser has no WebGPU
         } else if cfg!(windows) {
             // Both on the engine's own backends; Vulkan is the second choice (backlog G-1, stage 2).
             vec![GraphicsApi::D3D12, GraphicsApi::Vulkan]
@@ -107,6 +109,7 @@ impl GraphicsApi {
             GraphicsApi::D3D12 => "Direct3D 12",
             GraphicsApi::Vulkan => "Vulkan",
             GraphicsApi::OpenGL => "OpenGL",
+            GraphicsApi::WebGpu => "WebGPU",
         }
     }
 
@@ -116,6 +119,7 @@ impl GraphicsApi {
             GraphicsApi::D3D12 => "d3d12",
             GraphicsApi::Vulkan => "vulkan",
             GraphicsApi::OpenGL => "opengl",
+            GraphicsApi::WebGpu => "webgpu",
         }
     }
 
@@ -132,6 +136,7 @@ impl GraphicsApi {
             GraphicsApi::D3D12 => None,
             GraphicsApi::Vulkan => Some(wgpu::Backend::Vulkan),
             GraphicsApi::OpenGL => Some(wgpu::Backend::Gl),
+            GraphicsApi::WebGpu => None,
         }
     }
 

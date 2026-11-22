@@ -39,7 +39,8 @@ raw-window-handle = "0.6"
 # Web builds still render through wgpu (WebGL 2); no other platform compiles it.
 [target.'cfg(target_os = "emscripten")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "naga-ir", "gles"] }
-naga = { version = "30", features = ["spv-in"] }
+# WGSL: the own WebGPU backend translates the shipped SPIR-V when it makes pipelines.
+naga = { version = "30", features = ["spv-in", "wgsl-out"] }
 pollster = "1"
 
 [dev-dependencies]

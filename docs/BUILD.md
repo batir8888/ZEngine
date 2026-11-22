@@ -140,8 +140,11 @@ Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вру
 
 ## Веб-сборки
 
-Платформа Web в Build Settings (и `zengine build --target web`) собирает игру для браузера с WebGL 2: `index.html`,
-плеер и `game.pak` (сцены, ассеты и шейдеры, заранее скомпилированные под WebGL). Плееров два:
+Платформа Web в Build Settings (и `zengine build --target web`) собирает игру для браузера: `index.html`, плеер и
+`game.pak` (сцены, ассеты и шейдеры, заранее скомпилированные для обоих API браузера). Плеер рисует через WebGPU — свой
+бэкенд движка на `webgpu.h` (порт `emdawnwebgpu` Emscripten), тот же рендерер, что на D3D12 и Vulkan. Где браузер не даёт
+WebGPU, он берёт WebGL 2 (через wgpu, с урезанной графикой, см. ограничения ниже); `?webgl` в адресе страницы включает
+WebGL 2 принудительно. Плееров два:
 
 * игра без скриптов C# получает лёгкий плеер — `zengine-player.js` и `zengine_player.wasm`;
 * игра со скриптами — плеер с .NET в `_framework\`: рантайм Mono для browser-wasm и движок, слинкованные в один
@@ -155,7 +158,9 @@ Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вру
 Плееры для браузера редактор берёт из `players\web\` (с .NET — из `players\web\dotnet\`). Их собирают Emscripten SDK
 6.0.2 в `rust\.emsdk` и, для плеера с .NET, отдельный .NET SDK 11 с workload `wasm-tools` в `rust\.dotnet` (в системный
 .NET workload без прав администратора не поставить). Версия Emscripten — та же, что приносит workload .NET 11: он
-линкует движок с Mono в один модуль. Оба скрипта скачивают около 1,5 ГБ:
+линкует движок с Mono в один модуль. Порт `emdawnwebgpu` Emscripten SDK скачивает при первой сборке плеера; кэш
+Emscripten у workload заморожен, поэтому `players.ps1` линкует плеер с .NET с копией этого кэша в `rust\.dotnet\emcache`
+(около 400 МБ) и кладёт туда порт. Оба скрипта скачивают около 1,5 ГБ:
 
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1        rem Emscripten SDK в rust\.emsdk
@@ -163,8 +168,9 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-dotnet-wasm.ps1  rem .NET
 powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web    rem или scripts\dist.ps1 -Players web
 ```
 
-Ограничения: нет теней, пробников отражений, compute-шейдеров и VFX Graph; нет HTTP-запросов, геймпадов и буфера
-обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
+Ограничения: браузер не ждёт GPU, поэтому чтение с GPU в тот же момент не работает (`ComputeBuffer.GetData`,
+`ScreenCapture.CaptureScreenshot` возвращают ошибку); шейдеры, которых нет в сборке, не компилируются. На WebGL 2
+вдобавок нет теней, пробников отражений, compute-шейдеров и VFX Graph. Нет HTTP-запросов, геймпадов и буфера обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
 (без AOT), они не могут вызывать нативный код (`DllImport`, `[UnmanagedCallersOnly]`), сборки не выгружаются.
 Библиотека классов .NET не триммируется: сборка со скриптами весит около 42 МБ, без них — около 17 МБ. Исключения wasm —
 стандартные (`exnref`, как у Mono в .NET 11): нужен Chrome или Edge 137+, Firefox 131+, Safari 18.4+.
