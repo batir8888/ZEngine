@@ -10,6 +10,8 @@ pub mod compute;
 pub mod custom;
 #[cfg(windows)]
 pub mod d3d12;
+#[cfg(not(target_os = "emscripten"))]
+mod driver;
 pub mod dxc;
 pub mod dxil_reflect;
 #[cfg(target_os = "emscripten")]

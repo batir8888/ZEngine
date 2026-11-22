@@ -672,6 +672,9 @@ struct Inner {
     /// Argument layouts of indirect indexed draws and dispatches.
     draw_indexed_signature: ID3D12CommandSignature,
     dispatch_signature: ID3D12CommandSignature,
+    /// Last: the driver objects go with the driver lock held. A D3D12 device goes with the last reference to any of
+    /// its objects, so every object that outlives its call holds the `Inner` (as its last field, too).
+    teardown: crate::driver::Teardown,
 }
 
 /// See [`Inner::recycled`].
@@ -792,6 +795,7 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.wait(self.signalled.load(Ordering::SeqCst));
+        self.teardown.begin();
         // SAFETY: the event was created by `Device::new` and nothing waits on it any more.
         unsafe {
             let _ = CloseHandle(self.event);
@@ -824,7 +828,6 @@ fn descriptor_heap(
 /// A D3D12 device on the high-performance adapter, with one direct queue.
 pub struct Device {
     factory: IDXGIFactory6,
-    inner: Arc<Inner>,
     /// The debug layer's messages (with `debug`).
     info: Option<ID3D12InfoQueue>,
     /// DXGI's (swap chains), with `debug`.
@@ -833,6 +836,8 @@ pub struct Device {
     memory: Option<IDXGIAdapter3>,
     /// The adapter's name.
     pub name: String,
+    /// Last, see [`Inner::teardown`].
+    inner: Arc<Inner>,
 }
 
 impl Device {
@@ -840,6 +845,7 @@ impl Device {
     /// preference. `debug` turns on the D3D12 debug layer for the whole process (from then on every device has it);
     /// see [`Device::debug_messages`].
     pub fn new(debug: bool) -> Result<Device, String> {
+        let _driver = crate::driver::lock();
         // SAFETY: plain D3D12/DXGI calls; every out pointer is a local that outlives the call.
         unsafe {
             let mut flags = DXGI_CREATE_FACTORY_FLAGS(0);
@@ -1014,6 +1020,7 @@ impl Device {
                 root,
                 ring,
                 samplers,
+                teardown: Default::default(),
             };
             let memory = factory.EnumAdapterByLuid::<IDXGIAdapter3>(inner.device.GetAdapterLuid()).ok();
             Ok(Device { factory, inner: Arc::new(inner), info, dxgi_info, memory, name })
@@ -1087,6 +1094,7 @@ impl Device {
             states: Mutex::new(vec![state; subresources as usize]),
             planes: if desc.format.has_stencil() { 2 } else { 1 },
             desc,
+            _device: self.inner.clone(),
         });
         let d = &shared.desc;
         let full = ViewDesc { dimension: d.view_dimension(), format: None, mips: 0..d.mips, layers: 0..d.layers };
@@ -1509,7 +1517,13 @@ impl Device {
         // SAFETY: the description points into the shader code, the elements and their names, and the root
         // signature, all alive for the call.
         let state = unsafe { check("graphics pipeline", self.inner.device.CreateGraphicsPipelineState(&desc))? };
-        Ok(Pipeline { state, compute: false, strides: d.vertex.iter().map(|v| v.stride).collect(), topology: ia })
+        Ok(Pipeline {
+            state,
+            compute: false,
+            strides: d.vertex.iter().map(|v| v.stride).collect(),
+            topology: ia,
+            _device: self.inner.clone(),
+        })
     }
 
     /// A compute pipeline of compute shader DXIL.
@@ -1522,7 +1536,7 @@ impl Device {
         // SAFETY: the description points into the code and the root signature, alive for the call.
         let state = unsafe { check("compute pipeline", self.inner.device.CreateComputePipelineState(&desc))? };
         let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        Ok(Pipeline { state, compute: true, strides: Vec::new(), topology })
+        Ok(Pipeline { state, compute: true, strides: Vec::new(), topology, _device: self.inner.clone() })
     }
 
     /// Bytes of the adapter's local memory this process uses, as the OS counts them (0: unknown).
@@ -1542,7 +1556,7 @@ impl Device {
         let mut heap: Option<ID3D12QueryHeap> = None;
         // SAFETY: the description lives through the call, which fills `heap`.
         unsafe { check("timestamp queries", self.inner.device.CreateQueryHeap(&desc, &mut heap))? };
-        Ok(TimestampHeap { heap: heap.ok_or("timestamp queries: no heap")? })
+        Ok(TimestampHeap { heap: heap.ok_or("timestamp queries: no heap")?, _device: self.inner.clone() })
     }
 
     /// Ticks per second of the timestamps of the queue.
@@ -1565,7 +1579,7 @@ impl Device {
             };
             buffer_with_flags(&self.inner.device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON, flags)?
         };
-        Ok(Buffer { resource, size, usage })
+        Ok(Buffer { resource, size, usage, _device: self.inner.clone() })
     }
 
     /// The contents of a [`BufferUsage::MAP_READ`] buffer. Waits for the GPU.
@@ -1809,6 +1823,9 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         let _ = self.wait_idle();
+        // Textures of lists in flight hold the `Inner`: let them go even when the wait failed (a removed device
+        // completes everything), or nothing would drop it.
+        self.inner.retire();
     }
 }
 
@@ -1820,6 +1837,7 @@ struct TextureResource {
     states: Mutex<Vec<D3D12_RESOURCE_STATES>>,
     /// Depth and stencil are two planes, moved together.
     planes: u32,
+    _device: Arc<Inner>,
 }
 
 impl TextureResource {
@@ -1831,7 +1849,6 @@ impl TextureResource {
 
 /// Part of a texture as shaders read it ([`CommandList::set_textures`]) and, for one mip, as a target.
 pub struct View {
-    texture: Arc<TextureResource>,
     srv: Option<CpuDescriptor>,
     /// Storage view (one mip).
     uav: Option<CpuDescriptor>,
@@ -1842,6 +1859,8 @@ pub struct View {
     /// Of the first mip.
     pub width: u32,
     pub height: u32,
+    /// Last: after the descriptors, see [`Inner::teardown`].
+    texture: Arc<TextureResource>,
 }
 
 impl View {
@@ -1901,6 +1920,7 @@ pub struct Pipeline {
     /// Of each vertex buffer slot.
     strides: Vec<u32>,
     topology: D3D_PRIMITIVE_TOPOLOGY,
+    _device: Arc<Inner>,
 }
 
 /// A render program's DXIL for [`PipelineCache`]: the stages (see `program::compile_dxil_cached`), the vertex
@@ -1963,12 +1983,14 @@ impl PipelineCache {
 /// Timestamp queries ([`Device::create_timestamps`]).
 pub struct TimestampHeap {
     heap: ID3D12QueryHeap,
+    _device: Arc<Inner>,
 }
 
 pub struct Buffer {
     resource: ID3D12Resource,
     pub size: u64,
     usage: BufferUsage,
+    _device: Arc<Inner>,
 }
 
 impl Buffer {
@@ -1997,6 +2019,7 @@ pub enum Bind<'a> {
 pub struct AccelStructure {
     resource: ID3D12Resource,
     _blas: Vec<Arc<AccelStructure>>,
+    _device: Arc<Inner>,
 }
 
 impl AccelStructure {
@@ -2033,7 +2056,6 @@ unsafe impl Send for UploadChunk {}
 /// Commands recorded for [`Device::submit`]. Constants, tables and vertex buffers set apply to the draws (or, after a
 /// compute pipeline is set, the dispatches) that follow.
 pub struct CommandList {
-    inner: Arc<Inner>,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     /// Constants, vertices and texture or buffer data the commands read.
@@ -2060,6 +2082,8 @@ pub struct CommandList {
     storage: [bool; 2],
     /// A draw or dispatch with storage ran since the last UAV barrier.
     uav_written: bool,
+    /// Last, see [`Inner::teardown`].
+    inner: Arc<Inner>,
 }
 
 impl CommandList {
@@ -2748,7 +2772,7 @@ impl CommandList {
         }
         self.keep.push(scratch.into());
         self.keep.push(result.clone().into());
-        Ok(Arc::new(AccelStructure { resource: result, _blas: blas }))
+        Ok(Arc::new(AccelStructure { resource: result, _blas: blas, _device: self.inner.clone() }))
     }
 
     /// Copies `data` into the list's upload memory at an alignment of `align`; the copy's GPU address.
