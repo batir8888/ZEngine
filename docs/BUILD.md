@@ -32,7 +32,18 @@ cargo build --release
 исполняемыми файлами (`managed\`, `packages\`, `fonts\`, `dxc\`):
 
 ```bat
-powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\ (-Config Debug, -Prefix <папка>)
+scripts\build-release.cmd    rem → dist\ для выпуска игр: плеер с fat LTO
+scripts\build-fast.cmd       rem → dist\ быстрее: всё с thin LTO
+```
+
+Оба — обёртки над `scripts\dist.ps1` (без `-Fast` и с ним) и передают ему свои аргументы (`-Config Debug`,
+`-Prefix <папка>`, `-Players ...`). Плееры для сборки игр под каждую площадку — отдельными скриптами, в
+`dist\players\<rid>\` (обёртки над `scripts\players.ps1 -Rid ...`, подробности ниже):
+
+```bat
+scripts\player-windows.cmd   rem players\win-x64\
+scripts\player-linux.cmd     rem players\linux-x64\ (кросс-компиляция cargo-zigbuild)
+scripts\player-web.cmd       rem players\web\ (WebGPU и WebGL 2, плеер с .NET)
 ```
 
 Управляемый слой (ZEngine.dll и Roslyn) по умолчанию прекомпилируется ReadyToRun — редактор стартует и впервые
@@ -118,7 +129,7 @@ Linux x64 с любой из этих ОС, со скриптами на одн�
 папки в `ZENGINE_PLAYERS_DIR`. Их раскладывает dist-скрипт:
 
 ```bat
-powershell -ExecutionPolicy Bypass -File scripts\dist.ps1 -Players linux-x64   rem или отдельно: scripts\players.ps1 -Rid linux-x64
+scripts\player-linux.cmd   rem или вместе с dist: scripts\build-release.cmd -Players linux-x64
 ```
 
 Linux-плеер с Windows собирается кросс-компиляцией: `cargo install cargo-zigbuild`, zig (`pip install ziglang` или
@@ -165,7 +176,7 @@ Emscripten у workload заморожен, поэтому `players.ps1` линк
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1        rem Emscripten SDK в rust\.emsdk
 powershell -ExecutionPolicy Bypass -File scripts\fetch-dotnet-wasm.ps1  rem .NET SDK + wasm-tools в rust\.dotnet
-powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web    rem или scripts\dist.ps1 -Players web
+scripts\player-web.cmd                                                 rem или scripts\build-release.cmd -Players web
 ```
 
 Ограничения: браузер не ждёт GPU, поэтому чтение с GPU в тот же момент не работает (`ComputeBuffer.GetData`,

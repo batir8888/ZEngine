@@ -54,7 +54,7 @@ C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`manag
 | `zengine-bench` | генератор проекта для бенчмарков (`zengine-bench-gen`) |
 | `managed/ZEngine`, `managed/ZEngine.Web` | ZEngine.dll: API скриптов, загрузчик сборок, Roslyn; хост .NET веб-плеера (Mono browser-wasm + движок) |
 | `packages/`, `assets/` | встроенные пакеты `com.zengine.*`; шрифт по умолчанию, логотип и иконки |
-| `scripts/`, `tools/` | DXC, `dist.ps1`, `bench.cmd`, `build-linux.sh`; генератор справки API, сравнение бенчмарков, логотип |
+| `scripts/`, `tools/` | DXC, `dist.ps1` (обёртки `build-fast.cmd`, `build-release.cmd`), `players.ps1` (`player-windows.cmd`, `player-linux.cmd`, `player-web.cmd`), `bench.cmd`, `build-linux.sh`; генератор справки API, сравнение бенчмарков, логотип |
 | `docs/` | ТЗ, архитектура, скрипты, CLI, покрытие, пробелы API, бэклог, заметки о переносе на Rust |
 
 `dist/` и `rust/target/` — результаты сборки, в git не входят.
