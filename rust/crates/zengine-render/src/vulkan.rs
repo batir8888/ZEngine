@@ -459,6 +459,8 @@ struct Inner {
     storage_align: u64,
     /// Nanoseconds per timestamp tick (0: the queue has no timestamps).
     timestamp_period: f32,
+    /// Last: the device and the instance go with the driver lock held.
+    teardown: crate::driver::Teardown,
 }
 
 impl Inner {
@@ -690,6 +692,7 @@ impl Drop for Inner {
         // SAFETY: the last reference: no list, resource or swap chain of the device is left.
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.teardown.begin();
             self.retire();
             let r = std::mem::take(&mut *self.recycled.lock().unwrap());
             for (pool, _) in r.lists {
@@ -821,6 +824,7 @@ impl Device {
     }
 
     fn open(debug: bool) -> Result<Device, String> {
+        let _driver = crate::driver::lock();
         // SAFETY: plain Vulkan calls; every description points at locals that outlive the call, and what is created
         // before a failure is destroyed.
         unsafe {
@@ -945,6 +949,7 @@ impl Device {
                 cb_range: (limits.max_uniform_buffer_range as u64).min(CB_RANGE),
                 storage_align: limits.min_storage_buffer_offset_alignment.max(1),
                 timestamp_period: if timestamps { limits.timestamp_period } else { 0.0 },
+                teardown: Default::default(),
             };
             Ok(Device { inner: Arc::new(inner), name: adapter.name })
         }

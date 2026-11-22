@@ -867,18 +867,6 @@ Windows и Linux.
   переиндексация, `rust/crates/zengine-scene/src/storage.rs`, `scene.rs`). Массовое удаление через `retain` в порядке.
   Мешает играм, которые часто добавляют и снимают компоненты на больших сценах.
 - `renderer.rs` — 5,4 тыс. строк; распиливать вместе с A-5.
-- Тесты `zengine-render` (`tests/it`) один раз зависли в полном `cargo test --workspace` (2026-11-20): процесс
-  33 минуты стоял с нулевым CPU, все 41 поток в ожидании, не закончились
-  `vulkan::descriptor_pools_come_back_behind_the_gpu`, `vulkan::the_renderer_draws_the_same_on_vulkan_and_d3d12` и
-  `precompile::builds_ship_the_variants_their_materials_use`. Повтор не воспроизвёл: по одному тесты проходят за
-  0,6–1,7 с, весь бинарник — 190 тестов за 29 с. Повторилось 2026-11-22, стеки сняты (dbghelp `StackWalk64` по живому
-  процессу): взаимная блокировка в драйвере NVIDIA. Поток `gpu_bake::bake_with` уничтожает устройство D3D12
-  (`drop` `zengine_gi::bake::Tracer` → `nvwgf2umx` → `nvcuda64`, держит его критическую секцию) и ждёт SRW-замок
-  `nvoglv64`; поток `vulkan::Device::open` (загрузчик → слой проверки → `graphics-hook64` OBS → `nvoglv64`, держит
-  этот замок) ждёт критическую секцию `nvcuda64`. Остальные тесты Vulkan стоят на секции загрузчика `vulkan-1`.
-  В игре и редакторе API один на процесс, ловят только тесты, где D3D12 и Vulkan идут параллельно. Что делать:
-  один процессный замок вокруг создания и уничтожения устройств обоих API (`d3d12.rs`, `vulkan.rs`) или такие
-  тесты — по одному (`alone`).
 
 ## Освещение
 
