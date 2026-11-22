@@ -35,7 +35,7 @@
 //! window of `progress.rs` can draw frames of its own: the steps with their times, the file being copied, and Cancel,
 //! checked between files and steps (it kills a running `dotnet publish`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Instant, SystemTime};
@@ -1115,7 +1115,37 @@ impl EditorApp {
             step(&mut r, "Compile shaders", &mut step_start);
         }
 
-        // ---- content (everything under Assets but script sources and assembly definitions) ----
+        // ---- OBJ meshes: parsed into their import cache, which goes in place of the OBJ files (below) ----
+        {
+            let mut db = self.db();
+            let objs: Vec<String> = db
+                .all()
+                .iter()
+                .filter(|x| x.asset_type == AssetType::Mesh && x.path.to_ascii_lowercase().ends_with(".obj"))
+                .map(|x| x.guid.to_string())
+                .collect();
+            for g in &objs {
+                db.load_mesh(g);
+            }
+        }
+
+        // ---- sources left out: textures and OBJ meshes go as their import cache alone when it is up to date (the
+        // player reads it without the source; CacheOnlyAssets.json gives its asset database their records), and the
+        // import cache goes only for assets the project still has (it keeps the cache of deleted ones) ----
+        let (cache_only, live) = {
+            let db = self.db();
+            let live: HashSet<String> = db.all().iter().map(|x| x.guid.to_string()).collect();
+            let cache_only: BTreeMap<String, String> = db
+                .all()
+                .iter()
+                .filter(|x| !(server && x.asset_type == AssetType::Texture)) // servers ship no textures
+                .filter(|x| db.current_import_cache(x).is_some())
+                .map(|x| (x.path.clone(), x.guid.to_string()))
+                .collect();
+            (cache_only, live)
+        };
+
+        // ---- content (everything under Assets but script sources, assembly definitions and the sources above) ----
         progress!("Copy content", 0.0, "");
         let root = self.project_root.clone();
         let is_script = |p: &Path| matches!(inner_ext(p).as_str(), ".cs" | ".asmdef" | ".asmref");
@@ -1126,6 +1156,9 @@ impl EditorApp {
                 continue;
             }
             let rel = rel_path(f, &root);
+            if cache_only.contains_key(&rel) {
+                continue;
+            }
             progress!("Copy content", 0.6 * i as f32 / n, &rel);
             put(&mut r, f, &rel);
         }
@@ -1145,15 +1178,24 @@ impl EditorApp {
                 if rel.contains("~/") || rel.starts_with('.') {
                     continue; // Samples~, .git, ...
                 }
-                if is_script(&f) || server_skips(&f) {
+                let rel = format!("Packages/{name}/{rel}");
+                if is_script(&f) || server_skips(&f) || cache_only.contains_key(&rel) {
                     continue;
                 }
-                put(&mut r, &f, &format!("Packages/{name}/{rel}"));
+                put(&mut r, &f, &rel);
             }
             if let Some(err) = err {
                 copy_ok = false;
                 r.warnings.push(format!("Package copy aborted: {err}"));
             }
+        }
+        if !cache_only.is_empty() {
+            let index = root.join("Library").join("BuildCacheOnlyAssets.json");
+            let assets: Vec<Json> = cache_only.iter().map(|(path, guid)| json!({"guid": guid, "path": path})).collect();
+            let text = serde_json::to_string_pretty(&json!({"assets": assets})).unwrap_or_default();
+            let _ = zengine_core::files::write_text_file(&index, &text);
+            put(&mut r, &index, zengine_assets::CACHE_ONLY_ASSETS);
+            log_info!("Build: {} source file(s) left out, their import cache goes instead", cache_only.len());
         }
         // Artifacts of imported assets (texture cache, ScriptedImporter output): the player loads them as they are.
         let (files, err) = walk_files(&root.join("Library").join("Imported"));
@@ -1163,6 +1205,9 @@ impl EditorApp {
                 continue; // servers draw nothing
             }
             let rel = rel_path(f, &root);
+            if rel.split('/').nth(2).is_none_or(|guid| !live.contains(guid)) {
+                continue; // the cache of an asset that was deleted or got another GUID
+            }
             progress!("Copy content", 0.8 + 0.2 * i as f32 / n, &rel);
             put(&mut r, f, &rel);
         }
