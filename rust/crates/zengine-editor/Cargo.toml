@@ -13,7 +13,7 @@ zengine-math.workspace = true
 zengine-platform.workspace = true
 zengine-scene.workspace = true
 zengine-project.workspace = true
-zengine-assets.workspace = true
+zengine-assets = { workspace = true, features = ["basis-encoder"] }
 zengine-render.workspace = true
 zengine-physics.workspace = true
 zengine-anim.workspace = true

@@ -174,6 +174,14 @@ pub enum TextureFormat {
     Rgba8 = 0,
     Bc1 = 1,
     Bc3 = 2,
+    /// An ETC1S KTX2 file in `mips[0]` (web builds' cache files only: loading transcodes it to one of the others).
+    Basis = 3,
+    /// ETC2 RGB8 (ETC1 blocks transcoded from Basis, phones and tablets), sampled with alpha 1.
+    Etc2Rgb = 4,
+    /// ETC2 RGBA8 (EAC alpha).
+    Etc2Rgba = 5,
+    /// ASTC 4x4 (LDR), where a GPU has ASTC and no ETC2.
+    Astc4x4 = 6,
 }
 
 impl TextureFormat {
@@ -181,6 +189,10 @@ impl TextureFormat {
         match v {
             1 => TextureFormat::Bc1,
             2 => TextureFormat::Bc3,
+            3 => TextureFormat::Basis,
+            4 => TextureFormat::Etc2Rgb,
+            5 => TextureFormat::Etc2Rgba,
+            6 => TextureFormat::Astc4x4,
             _ => TextureFormat::Rgba8,
         }
     }

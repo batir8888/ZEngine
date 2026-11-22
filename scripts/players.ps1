@@ -42,11 +42,12 @@ if ($Rid -eq "web") {
     $env:EMSDK = $emsdk
     $env:PATH = (@((Join-Path $emsdk "upstream/emscripten"), (Join-Path $node.FullName "bin"), $python.FullName) -join
         [IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $env:PATH
-    # rustc (the linker) and cc-rs (C code of dependencies such as ufbx) call emcc.bat on Windows: give them the
-    # compiler the SDK has.
+    # rustc (the linker) and cc-rs (C and C++ code such as ufbx and Basis Universal) call emcc.bat on Windows: give
+    # them the compilers the SDK has.
     $env:CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER = $emcc
     $env:CC_wasm32_unknown_emscripten = $emcc
     $env:AR_wasm32_unknown_emscripten = $emcc -replace "^emcc", "emar"
+    $env:CXX_wasm32_unknown_emscripten = $emcc -replace "^emcc", "em++"
     $triple = "wasm32-unknown-emscripten"
     Write-Host "=== Web player ($triple)"
     Push-Location (Join-Path $root "rust")

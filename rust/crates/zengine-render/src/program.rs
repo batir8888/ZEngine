@@ -1215,6 +1215,12 @@ pub(crate) fn key_format(f: wgpu::TextureFormat) -> rhi::Format {
         T::Bc1RgbaUnormSrgb => rhi::Format::Bc1Srgb,
         T::Bc3RgbaUnorm => rhi::Format::Bc3,
         T::Bc3RgbaUnormSrgb => rhi::Format::Bc3Srgb,
+        T::Etc2Rgb8Unorm => rhi::Format::Etc2Rgb,
+        T::Etc2Rgb8UnormSrgb => rhi::Format::Etc2RgbSrgb,
+        T::Etc2Rgba8Unorm => rhi::Format::Etc2Rgba,
+        T::Etc2Rgba8UnormSrgb => rhi::Format::Etc2RgbaSrgb,
+        T::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm } => rhi::Format::Astc4x4,
+        T::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::UnormSrgb } => rhi::Format::Astc4x4Srgb,
         T::Depth32Float => rhi::Format::Depth32Float,
         T::Depth24PlusStencil8 => rhi::Format::Depth24Stencil8,
         _ => panic!("format {f:?} has no counterpart in the pipeline keys"),
@@ -1222,7 +1228,7 @@ pub(crate) fn key_format(f: wgpu::TextureFormat) -> rhi::Format {
 }
 
 #[cfg(target_os = "emscripten")]
-fn wgpu_format(f: rhi::Format) -> wgpu::TextureFormat {
+pub(crate) fn wgpu_format(f: rhi::Format) -> wgpu::TextureFormat {
     use wgpu::TextureFormat as T;
     match f {
         rhi::Format::R8Unorm => T::R8Unorm,
@@ -1238,6 +1244,12 @@ fn wgpu_format(f: rhi::Format) -> wgpu::TextureFormat {
         rhi::Format::Bc1Srgb => T::Bc1RgbaUnormSrgb,
         rhi::Format::Bc3 => T::Bc3RgbaUnorm,
         rhi::Format::Bc3Srgb => T::Bc3RgbaUnormSrgb,
+        rhi::Format::Etc2Rgb => T::Etc2Rgb8Unorm,
+        rhi::Format::Etc2RgbSrgb => T::Etc2Rgb8UnormSrgb,
+        rhi::Format::Etc2Rgba => T::Etc2Rgba8Unorm,
+        rhi::Format::Etc2RgbaSrgb => T::Etc2Rgba8UnormSrgb,
+        rhi::Format::Astc4x4 => T::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::Unorm },
+        rhi::Format::Astc4x4Srgb => T::Astc { block: wgpu::AstcBlock::B4x4, channel: wgpu::AstcChannel::UnormSrgb },
         rhi::Format::Depth32Float => T::Depth32Float,
         rhi::Format::Depth24Stencil8 => T::Depth24PlusStencil8,
     }

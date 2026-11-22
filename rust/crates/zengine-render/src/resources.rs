@@ -8,6 +8,8 @@ use wgpu::util::DeviceExt;
 use zengine_assets::{Mesh, Texture, TextureFormat};
 use zengine_core::FastMap;
 
+use crate::rhi;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_id() -> u64 {
@@ -362,6 +364,23 @@ fn is_compressed(tex: &Texture) -> bool {
     tex.format != TextureFormat::Rgba8 && !tex.mips.is_empty()
 }
 
+/// The GPU format of a texture's levels, read without sRGB decoding (its [`rhi::Format::srgb`] twin for sRGB
+/// textures); None for a Basis file, which loading transcodes (never drawn as one).
+pub fn level_format(tex: &Texture) -> Option<rhi::Format> {
+    if !is_compressed(tex) {
+        return Some(rhi::Format::Rgba8Unorm);
+    }
+    match tex.format {
+        TextureFormat::Rgba8 => Some(rhi::Format::Rgba8Unorm),
+        TextureFormat::Bc1 => Some(rhi::Format::Bc1),
+        TextureFormat::Bc3 => Some(rhi::Format::Bc3),
+        TextureFormat::Etc2Rgb => Some(rhi::Format::Etc2Rgb),
+        TextureFormat::Etc2Rgba => Some(rhi::Format::Etc2Rgba),
+        TextureFormat::Astc4x4 => Some(rhi::Format::Astc4x4),
+        TextureFormat::Basis => None,
+    }
+}
+
 /// The mipmaps made for an RGBA8 texture, levels 1.. (none for compressed textures, which carry theirs, or without
 /// mipmaps).
 pub fn generate_mips(tex: &Texture) -> Vec<Vec<u8>> {
@@ -419,21 +438,17 @@ pub fn upload_levels(
     }
     let (w, h) = (((tex.width as u32) >> top).max(1), ((tex.height as u32) >> top).max(1));
     let compressed = is_compressed(tex);
-    let (format, srgb_format) = if compressed {
-        if !device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
-            return None;
-        }
-        let bc3 = tex.format == TextureFormat::Bc3;
-        (
-            if bc3 { wgpu::TextureFormat::Bc3RgbaUnorm } else { wgpu::TextureFormat::Bc1RgbaUnorm },
-            if bc3 { wgpu::TextureFormat::Bc3RgbaUnormSrgb } else { wgpu::TextureFormat::Bc1RgbaUnormSrgb },
-        )
-    } else {
-        if levels[0].len() < (w * h * 4) as usize {
-            return None;
-        }
-        (wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb)
+    let linear = level_format(tex)?;
+    let feature = match linear {
+        rhi::Format::Bc1 | rhi::Format::Bc3 => wgpu::Features::TEXTURE_COMPRESSION_BC,
+        rhi::Format::Etc2Rgb | rhi::Format::Etc2Rgba => wgpu::Features::TEXTURE_COMPRESSION_ETC2,
+        rhi::Format::Astc4x4 => wgpu::Features::TEXTURE_COMPRESSION_ASTC,
+        _ => wgpu::Features::empty(),
     };
+    if !device.features().contains(feature) || !compressed && levels[0].len() < (w * h * 4) as usize {
+        return None;
+    }
+    let (format, srgb_format) = (crate::program::wgpu_format(linear), crate::program::wgpu_format(linear.srgb()));
     let own = if tex.srgb { srgb_format } else { format };
     let (format, srgb_format) = if view_formats { (format, srgb_format) } else { (own, own) };
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -449,7 +464,7 @@ pub fn upload_levels(
     for (level, data) in levels.iter().enumerate() {
         let (lw, lh) = ((w >> level).max(1), (h >> level).max(1));
         let (bytes_per_row, rows, extent) = if compressed {
-            let block = if tex.format == TextureFormat::Bc3 { 16 } else { 8 };
+            let block = linear.block().0;
             let (bw, bh) = (lw.div_ceil(4), lh.div_ceil(4));
             (bw * block, bh, wgpu::Extent3d { width: bw * 4, height: bh * 4, depth_or_array_layers: 1 })
         } else {

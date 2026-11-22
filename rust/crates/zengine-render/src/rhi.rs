@@ -19,6 +19,13 @@ pub enum Format {
     Bc1Srgb,
     Bc3,
     Bc3Srgb,
+    /// ETC2 and ASTC: web builds' textures on phones and tablets (transcoded from Basis at load).
+    Etc2Rgb,
+    Etc2RgbSrgb,
+    Etc2Rgba,
+    Etc2RgbaSrgb,
+    Astc4x4,
+    Astc4x4Srgb,
     Depth32Float,
     Depth24Stencil8,
 }
@@ -37,8 +44,13 @@ impl Format {
             | Format::Depth32Float
             | Format::Depth24Stencil8 => (4, 1),
             Format::Rgba16Float | Format::Rg32Float => (8, 1),
-            Format::Bc1 | Format::Bc1Srgb => (8, 4),
-            Format::Bc3 | Format::Bc3Srgb => (16, 4),
+            Format::Bc1 | Format::Bc1Srgb | Format::Etc2Rgb | Format::Etc2RgbSrgb => (8, 4),
+            Format::Bc3
+            | Format::Bc3Srgb
+            | Format::Etc2Rgba
+            | Format::Etc2RgbaSrgb
+            | Format::Astc4x4
+            | Format::Astc4x4Srgb => (16, 4),
         }
     }
 
@@ -57,7 +69,16 @@ impl Format {
     }
 
     pub fn is_srgb(self) -> bool {
-        matches!(self, Format::Rgba8UnormSrgb | Format::Bgra8UnormSrgb | Format::Bc1Srgb | Format::Bc3Srgb)
+        matches!(
+            self,
+            Format::Rgba8UnormSrgb
+                | Format::Bgra8UnormSrgb
+                | Format::Bc1Srgb
+                | Format::Bc3Srgb
+                | Format::Etc2RgbSrgb
+                | Format::Etc2RgbaSrgb
+                | Format::Astc4x4Srgb
+        )
     }
 
     /// The same memory read without sRGB decoding.
@@ -67,6 +88,9 @@ impl Format {
             Format::Bgra8UnormSrgb => Format::Bgra8Unorm,
             Format::Bc1Srgb => Format::Bc1,
             Format::Bc3Srgb => Format::Bc3,
+            Format::Etc2RgbSrgb => Format::Etc2Rgb,
+            Format::Etc2RgbaSrgb => Format::Etc2Rgba,
+            Format::Astc4x4Srgb => Format::Astc4x4,
             f => f,
         }
     }
@@ -78,6 +102,9 @@ impl Format {
             Format::Bgra8Unorm => Format::Bgra8UnormSrgb,
             Format::Bc1 => Format::Bc1Srgb,
             Format::Bc3 => Format::Bc3Srgb,
+            Format::Etc2Rgb => Format::Etc2RgbSrgb,
+            Format::Etc2Rgba => Format::Etc2RgbaSrgb,
+            Format::Astc4x4 => Format::Astc4x4Srgb,
             f => f,
         }
     }

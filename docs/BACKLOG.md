@@ -874,17 +874,21 @@ Windows и Linux.
   14 МБ вместо 271 МБ; запекание по-прежнему пишет JSON, перепаковывает сборка (`packed_lighting`);
 - в `game.pak` (`ZENGPAK2`) файлы сжаты deflate по одному, страница распаковывает их `DecompressionStream` по мере
   скачивания и не держит пакет целиком;
-- `.wasm` плеера и `_framework` идут сжатыми как `<имя>.z` (`web_name`, `withResourceLoader` в `index-dotnet.html`).
+- `.wasm` плеера и `_framework` идут сжатыми как `<имя>.z` (`web_name`, `withResourceLoader` в `index-dotnet.html`);
+- текстуры со сжатием `Normal` идут как Basis ETC1S в KTX2 (крейт `zengine-basisu`, `import::basis_texture_cache`,
+  шаг сборки «Encode web textures», кэш в `Library/BuildTextures`), плеер перекодирует их при загрузке в BC1/BC3,
+  ETC2, ASTC 4×4 или RGBA8 (`import::transcode_basis`), а BC из кэша на GPU без BC распаковывает на CPU
+  (`import::decode_bc`).
 
-Итог у Norilsk (с восемью текстурами, переведёнными с `"compression": "None"` на `Normal`): `game.pak` 72 МБ,
-`_framework` 16 МБ, первый кадр в headless Edge через 5,4 с вместо 8,2 с. Осталось:
+Итог у Norilsk (с восемью текстурами, переведёнными с `"compression": "None"` на `Normal`): `game.pak` 35 МБ (72 МБ с
+BC, 910 МБ вначале), `_framework` 16 МБ, первый кадр в headless Edge через 6–7 с, как и с BC. Кодирование 167 текстур —
+34 с, повторная сборка с кэшем — 11 мс; wasm плеера стал больше на 0,9 МБ (транскодер). Осталось:
 
-- Текстуры — 54 МБ из 72: 167 штук, 151 в BC1 (40 МБ) и 16 в BC3 (13 МБ), почти все 1024² с мипами (45 МБ);
-  без deflate — 113 МБ. Дальше — Basis/KTX2 или уменьшение `maxSize` для веба.
+- ETC2 и ASTC не проверены на настоящих устройствах (на машине разработки Intel с BC); проверены BC и RGBA8 (Edge без
+  запроса сжатых форматов). ETC1S грубее BC на цветных границах: для текстур, где это видно, нужна настройка
+  качества или UASTC (он заметно крупнее ETC1S).
 - Текстуры с `"compression": "None"` в `.meta` идут несжатым RGBA8 без мипов; сборка настройку не переопределяет.
-- Устройства без BC (WebGL 2 на wgpu, мобильный WebGPU): `resources.rs` (`create_texture` для wgpu) возвращает None
-  для BC1/BC3, а у своего WebGPU нет запасного пути — сжатые текстуры пропадают. Нужна распаковка на CPU или
-  второй формат (ETC2/ASTC) в сборке.
+  Размер не уменьшается: отдельного `maxSize` для веба нет.
 - Штамп кэша импорта — время записи и размер исходника, единицы времени на Windows и Unix разные (`file_time`): кэш
   из проекта, импортированного на Windows, в Linux-редакторе недействителен.
 

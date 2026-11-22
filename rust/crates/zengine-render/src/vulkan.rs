@@ -483,6 +483,12 @@ impl Inner {
             Format::Bc1Srgb => vk::Format::BC1_RGBA_SRGB_BLOCK,
             Format::Bc3 => vk::Format::BC3_UNORM_BLOCK,
             Format::Bc3Srgb => vk::Format::BC3_SRGB_BLOCK,
+            Format::Etc2Rgb => vk::Format::ETC2_R8G8B8_UNORM_BLOCK,
+            Format::Etc2RgbSrgb => vk::Format::ETC2_R8G8B8_SRGB_BLOCK,
+            Format::Etc2Rgba => vk::Format::ETC2_R8G8B8A8_UNORM_BLOCK,
+            Format::Etc2RgbaSrgb => vk::Format::ETC2_R8G8B8A8_SRGB_BLOCK,
+            Format::Astc4x4 => vk::Format::ASTC_4X4_UNORM_BLOCK,
+            Format::Astc4x4Srgb => vk::Format::ASTC_4X4_SRGB_BLOCK,
             Format::Depth32Float => vk::Format::D32_SFLOAT,
             Format::Depth24Stencil8 => self.depth_stencil,
         }

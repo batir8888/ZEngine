@@ -163,11 +163,12 @@ impl BuildReport {
 pub const BUILD_CANCELLED: &str = "Build cancelled";
 
 /// The steps of a build in order, with their weights in the progress bar (rough shares of a first build's time).
-const BUILD_STEPS: [(&str, f32); 12] = [
+const BUILD_STEPS: [(&str, f32); 13] = [
     ("Validate and compile editor scripts", 10.0),
     ("Pre-process callbacks", 1.0),
     ("Copy engine", 8.0),
     ("Import textures", 10.0),
+    ("Encode web textures", 15.0),
     ("Compile shaders", 20.0),
     ("Copy content", 20.0),
     ("Compile player scripts", 12.0),
@@ -849,6 +850,7 @@ impl EditorApp {
                 .copied()
                 .filter(|(name, _)| match *name {
                     "Import textures" | "Compile shaders" => !server,
+                    "Encode web textures" => target == Target::Web && !server,
                     "NativeAOT compile" => aot && target != Target::Web,
                     "Compile player scripts" => target != Target::Web,
                     "Pack tar.gz" => target == Target::Linux && !cfg!(unix),
@@ -1123,6 +1125,8 @@ impl EditorApp {
         step(&mut r, "Copy engine", &mut step_start);
 
         // ---- texture import cache: every texture decoded (and compressed) now, so the player loads ready data ----
+        // (web builds: the files that go in place of the BC ones, by the path of the import cache they replace)
+        let mut web_textures: BTreeMap<String, PathBuf> = BTreeMap::new();
         if !server {
             progress!("Import textures", 0.0, "");
             let mut db = self.db();
@@ -1134,6 +1138,59 @@ impl EditorApp {
                 log_info!("Build: imported {decoded} texture(s) into the cache");
             }
             step(&mut r, "Import textures", &mut step_start);
+
+            // ---- web textures: the BC import cache of each compressed texture goes as an ETC1S KTX2 file, which
+            // the player transcodes to what the GPU samples (BC, ETC2, ASTC, else RGBA8), staged in
+            // Library/BuildTextures and kept for the next build while the source and its settings stay ----
+            if web {
+                progress!("Encode web textures", 0.0, "");
+                let db = self.db();
+                let staging =
+                    self.project_root.join("Library").join("BuildTextures").join(zengine_assets::import::BASIS_PARAMS);
+                let jobs: Vec<(String, zengine_assets::import::TextureJob)> =
+                    textures.iter().filter_map(|g| Some((g.clone(), db.make_texture_job(g)?))).collect();
+                drop(db);
+                let encoded = std::sync::atomic::AtomicUsize::new(0);
+                let staged: Vec<std::sync::Mutex<Option<PathBuf>>> =
+                    jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+                // In batches of a few per worker, so that the progress window moves and can cancel.
+                let batch = zengine_platform::JobSystem::get().worker_count().max(1) * 2;
+                for start in (0..jobs.len()).step_by(batch) {
+                    let end = (start + batch).min(jobs.len());
+                    progress!("Encode web textures", start as f32 / jobs.len() as f32, &jobs[start].1.name);
+                    zengine_platform::JobSystem::get().parallel_for(end - start, |i| {
+                        let (guid, job) = &jobs[start + i];
+                        let file = staging.join(guid).join("texture.ptex");
+                        let settings = zengine_assets::import::settings_hash(&job.settings);
+                        let stamp = zengine_assets::import::source_stamp(&job.file);
+                        let current = zengine_assets::import::texture_cache_current(&file, stamp, settings)
+                            && matches!(
+                                zengine_assets::import::texture_cache_format(&job.cache),
+                                Some(zengine_assets::TextureFormat::Bc1 | zengine_assets::TextureFormat::Bc3)
+                            );
+                        let made = current
+                            || zengine_assets::import::basis_texture_cache(job).is_some_and(|bytes| {
+                                encoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+                                    && std::fs::write(&file, bytes).is_ok()
+                            });
+                        if made {
+                            *staged[start + i].lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+                        }
+                    });
+                }
+                for ((guid, _), file) in jobs.iter().zip(staged) {
+                    if let Some(file) = file.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        web_textures.insert(format!("Library/Imported/{guid}/texture.ptex"), file);
+                    }
+                }
+                log_info!(
+                    "Build: {} texture(s) go as ETC1S ({} encoded now)",
+                    web_textures.len(),
+                    encoded.into_inner()
+                );
+                step(&mut r, "Encode web textures", &mut step_start);
+            }
             progress!("Compile shaders", 0.0, "Built-in programs, material variants and compute kernels");
 
             // ---- shaders: the built-in programs, the variants of the shaders the materials use and the compute
@@ -1307,7 +1364,7 @@ impl EditorApp {
                 continue; // the cache of an asset that was deleted or got another GUID
             }
             progress!("Copy content", 0.8 + 0.2 * i as f32 / n, &rel);
-            put(&mut r, f, &rel);
+            put(&mut r, web_textures.get(&rel).unwrap_or(f), &rel);
         }
         if let Some(err) = err {
             copy_ok = false;
