@@ -422,6 +422,32 @@ pub fn texture_bytes(t: &wgpu::Texture) -> u64 {
         .sum()
 }
 
+/// Makes a depth texture readable by shaders without a sampler (`Load`, `texelFetch` in GLSL). OpenGL ES 3.0 counts
+/// a depth texture whose own filters are not NEAREST as incomplete when no comparison is set, and an incomplete
+/// texture reads 0; wgpu's GL backend leaves a new texture's filters at the GL defaults (linear) and resets them only
+/// for unfilterable colour formats. Post-processing, Hi-Z and soft particles read the depth buffer with `Load`, so
+/// on WebGL they all saw a depth of 0 (on ANGLE over Vulkan or OpenGL, as on Linux, SSAO then darkened everything).
+/// Sampler objects, which comparisons and filtered reads bind, override these filters.
+#[cfg(target_os = "emscripten")]
+pub fn nearest_depth_filters(device: &wgpu::Device, texture: &wgpu::Texture) {
+    use glow::HasContext;
+    use wgpu::hal::gles::TextureInner;
+    // SAFETY: the raw texture is only given filters, on the device's own context, and left unbound.
+    unsafe {
+        let (Some(device), Some(texture)) =
+            (device.as_hal::<wgpu::hal::api::Gles>(), texture.as_hal::<wgpu::hal::api::Gles>())
+        else {
+            return;
+        };
+        let TextureInner::Texture { raw, target } = texture.inner else { return };
+        let gl = device.context().lock();
+        gl.bind_texture(target, Some(raw));
+        gl.tex_parameter_i32(target, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+        gl.tex_parameter_i32(target, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+        gl.bind_texture(target, None);
+    }
+}
+
 /// Uploads levels `top..` of `tex` (`levels` starts at level `top`): a texture the size of level `top` (mipmap
 /// streaming).
 #[cfg(target_os = "emscripten")]
@@ -706,6 +732,7 @@ impl Fallbacks {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
+        nearest_depth_filters(device, &depth_tex);
         // Cleared to 1 (far) once, so comparisons with it pass (lit).
         {
             let view = depth_tex.create_view(&Default::default());

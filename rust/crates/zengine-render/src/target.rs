@@ -115,6 +115,7 @@ impl RenderTarget {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        crate::resources::nearest_depth_filters(device, &depth);
         RenderTarget {
             width: w,
             height: h,
