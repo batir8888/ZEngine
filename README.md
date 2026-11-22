@@ -67,7 +67,7 @@
 
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\fetch-dxc.ps1
-powershell -ExecutionPolicy Bypass -File scripts\dist.ps1
+scripts\build-release.cmd
 dist\zengine-editor.exe
 ```
 
