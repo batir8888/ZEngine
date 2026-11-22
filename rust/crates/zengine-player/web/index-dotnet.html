@@ -87,6 +87,35 @@
     }
   }
 
+  // WebGPU, when the browser has it (`?webgl` in the address asks for WebGL 2): the engine renders on the device
+  // opened here (Module.preinitializedWebGPUDevice), with all the adapter's limits and the features it uses. Without
+  // one it renders with WebGL 2.
+  async function openWebGpu() {
+    if (!navigator.gpu || new URLSearchParams(location.search).has('webgl')) return null;
+    try {
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (!adapter) return null;
+      const wanted = ['float32-filterable', 'indirect-first-instance', 'texture-compression-bc', 'shader-f16'];
+      const requiredLimits = {};
+      for (const name in adapter.limits) requiredLimits[name] = adapter.limits[name];
+      const device = await adapter.requestDevice({
+        requiredFeatures: wanted.filter((f) => adapter.features.has(f)),
+        requiredLimits,
+      });
+      let errors = 0;
+      device.addEventListener('uncapturederror', (e) => {
+        if (++errors <= 20) console.error(`WebGPU: ${e.error.message}`);
+      });
+      device.lost.then((info) => {
+        if (info.reason !== 'destroyed') fail(`The GPU device was lost: ${info.message}`);
+      });
+      return device;
+    } catch (e) {
+      console.warn(`WebGPU: ${e.message ?? e}; rendering with WebGL 2`);
+      return null;
+    }
+  }
+
   // glow (wgpu's GL layer) links wasm-bindgen, whose imports come from modules of its own; on Emscripten they are
   // never called, so they only need to exist. The .NET loader instantiates the module, so its imports get them here.
   function wasmBindgenStubs() {
@@ -108,9 +137,18 @@
 
   async function start() {
     const pak = fetchWithProgress('game.pak', (f) => { fill.style.width = `${Math.round(f * 100)}%`; });
+    const device = await openWebGpu();
+    if (!device && !document.createElement('canvas').getContext('webgl2')) {
+      fail('This browser has neither WebGPU nor WebGL 2.');
+      return;
+    }
     const { dotnet } = await import('./_framework/dotnet.js');
     const runtime = await dotnet
-      .withModuleConfig({ canvas, onAbort: (what) => fail(`The game stopped: ${what}`) })
+      .withModuleConfig({
+        canvas,
+        preinitializedWebGPUDevice: device,
+        onAbort: (what) => fail(`The game stopped: ${what}`),
+      })
       .withApplicationArgumentsFromQuery()
       .create();
     statusText.textContent = 'Starting…';
@@ -123,11 +161,7 @@
 
   canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); fail('The WebGL context was lost; reload the page.'); });
   canvas.addEventListener('pointerdown', () => canvas.focus());
-  if (!document.createElement('canvas').getContext('webgl2')) {
-    fail('This browser has no WebGL 2.');
-  } else {
-    start().catch((e) => fail(`Could not start the game: ${e.message ?? e}`));
-  }
+  start().catch((e) => fail(`Could not start the game: ${e.message ?? e}`));
 </script>
 </body>
 </html>

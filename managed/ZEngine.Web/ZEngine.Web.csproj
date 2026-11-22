@@ -26,11 +26,12 @@
     <WasmNativeStrip>false</WasmNativeStrip>
     <EmccStackSize>8MB</EmccStackSize>
     <EmccInitialHeapSize>268435456</EmccInitialHeapSize>
-    <!-- As zengine-player's build.rs links the web player without .NET: WebGL 2 through EGL, a plain ArrayBuffer
+    <!-- As zengine-player's build.rs links the web player without .NET: WebGPU through the emdawnwebgpu port,
+         WebGL 2 through EGL, a plain ArrayBuffer
          heap, the engine's legacy Wasm exception instructions translated to the standardized ones Mono uses, and
          undefined symbols left to abort if called: wasm-bindgen's intrinsics, which glow links but never calls on
          Emscripten. -->
-    <EmccExtraLDFlags>-sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGROWABLE_ARRAYBUFFERS=0 -sBINARYEN_EXTRA_PASSES=--translate-to-exnref -lEGL -lGL -sERROR_ON_UNDEFINED_SYMBOLS=0 --profiling-funcs</EmccExtraLDFlags>
+    <EmccExtraLDFlags>-sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGROWABLE_ARRAYBUFFERS=0 -sBINARYEN_EXTRA_PASSES=--translate-to-exnref -lEGL -lGL --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=0 --profiling-funcs</EmccExtraLDFlags>
     <ZEngineSources>$(MSBuildThisFileDirectory)..\ZEngine\</ZEngineSources>
   </PropertyGroup>
 

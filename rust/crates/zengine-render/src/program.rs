@@ -509,13 +509,27 @@ pub fn compile_cached_reflect(source: &str, entry: &str, stage: Stage, defines: 
     cached(source, entry, stage, defines, true)
 }
 
-/// Defines the stages of web builds compile with (WebGL 2: no cube map arrays, so no reflection probes); a web
-/// player adds them to every stage, and the editor precompiles web builds with them.
+/// Defines the stages of web builds compile with on WebGL 2 (no cube map arrays, so no reflection probes); a web
+/// player on WebGL 2 adds them to every stage, and the editor precompiles web builds with them as well as without
+/// (WebGPU runs the stages of the other platforms).
 pub const WEB_DEFINES: [&str; 1] = ["ZENGINE_WEBGL=1"];
+
+/// Whether a web player's stages get [`WEB_DEFINES`]: until the renderer opens WebGPU.
+#[cfg(target_os = "emscripten")]
+static WEBGL_STAGES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// A web player's stages from here on are WebGL 2's (`true`, with [`WEB_DEFINES`]) or WebGPU's.
+#[cfg(target_os = "emscripten")]
+pub(crate) fn set_webgl_stages(on: bool) {
+    WEBGL_STAGES.store(on, Ordering::Relaxed);
+}
 
 fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: bool) -> Result<Vec<u32>, String> {
     #[cfg(target_os = "emscripten")]
-    let defines = &[defines, &WEB_DEFINES.map(str::to_owned)].concat();
+    let defines = &match WEBGL_STAGES.load(Ordering::Relaxed) {
+        true => [defines, &WEB_DEFINES.map(str::to_owned)].concat(),
+        false => defines.to_vec(),
+    };
     let name = cache_name(source, entry, stage, defines, reflect);
     let shipped = SHIPPED.read().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some(words) = shipped.iter().find_map(|d| read_spirv(&d.join(&name))) {

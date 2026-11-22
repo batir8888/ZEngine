@@ -208,14 +208,14 @@ impl PostPass {
                 _ => render_target(device, dst.width, dst.height)?,
             };
             let between = view(&mid)?;
-            fs.pass(list, &self.easu, &between, mid.unorm_format, &p, &[Some(&from)])?;
+            fs.pass(list, &self.easu, &between, mid.own_unorm_format(), &p, &[Some(&from)])?;
             // RCAS reads the upscaled image at its own size.
             let mut q = p;
             q.v[36..38].copy_from_slice(&[dst.width as f32, dst.height as f32]);
-            fs.pass(list, &self.rcas, &to, dst.unorm_format, &q, &[Some(&between)])?;
+            fs.pass(list, &self.rcas, &to, dst.own_unorm_format(), &q, &[Some(&between)])?;
             self.fsr_mid = Some(mid);
         } else {
-            fs.pass(list, &self.copy, &to, dst.unorm_format, &p, &[Some(&from)])?;
+            fs.pass(list, &self.copy, &to, dst.own_unorm_format(), &p, &[Some(&from)])?;
         }
         Ok(())
     }
@@ -476,8 +476,8 @@ impl PostPass {
         let view = |v: &View| v.as_own().cloned().ok_or("a target of another renderer");
         let (from, to) = (view(&src.unorm_view)?, view(&rt.unorm_view)?);
         let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
-        fs.pass(list, &self.copy, &from, src.unorm_format, &c, &[Some(&to)])?;
-        fs.pass(list, &self.fxaa, &to, rt.unorm_format, &c, &[Some(&from)])?;
+        fs.pass(list, &self.copy, &from, src.own_unorm_format(), &c, &[Some(&to)])?;
+        fs.pass(list, &self.fxaa, &to, rt.own_unorm_format(), &c, &[Some(&from)])?;
         self.fxaa_src = Some(src);
         Ok(())
     }

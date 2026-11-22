@@ -11,6 +11,8 @@ use super::occlusion::OcclusionCounts;
 use super::own_d3d12::state::State as D3d12State;
 #[cfg(not(target_os = "emscripten"))]
 use super::own_vulkan::state::State as VulkanState;
+#[cfg(target_os = "emscripten")]
+use super::own_webgpu::state::State as WebGpuState;
 use super::*;
 use zengine_gi::realtime::{ProbeStats, RtObject};
 
@@ -27,6 +29,9 @@ enum Backend {
     /// [`OWN_BACKEND_VAR`] while it is brought up.
     #[cfg(not(target_os = "emscripten"))]
     Vulkan(Box<VulkanState>),
+    /// The same renderer on the engine's own WebGPU backend (web builds; [`Backend::Wgpu`] is the WebGL 2 fallback).
+    #[cfg(target_os = "emscripten")]
+    WebGpu(Box<WebGpuState>),
 }
 
 /// `ZENGINE_OWN_BACKEND=vulkan` runs the renderer on the engine's own Vulkan backend instead of the platform's API
@@ -165,6 +170,8 @@ impl Renderer {
         match &self.backend {
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(_) => true,
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(_) => false,
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -179,6 +186,8 @@ impl Renderer {
             Backend::D3d12(_) => true,
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(_) => false,
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(_) => false,
         }
     }
 
@@ -191,6 +200,8 @@ impl Renderer {
             Backend::D3d12(d) => d.description(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.description(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.description(),
         }
     }
 
@@ -203,6 +214,8 @@ impl Renderer {
             Backend::D3d12(d) => d.ray_tracing(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.ray_tracing(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.ray_tracing(),
         }
     }
 
@@ -215,6 +228,8 @@ impl Renderer {
             Backend::D3d12(d) => d.debug_messages(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.debug_messages(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.debug_messages(),
         }
     }
 
@@ -228,6 +243,8 @@ impl Renderer {
             Backend::D3d12(_) => None,
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(_) => None,
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(_) => None,
         }
     }
 
@@ -239,6 +256,8 @@ impl Renderer {
             Backend::D3d12(d) => d.has_gpu_mesh(mesh),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.has_gpu_mesh(mesh),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.has_gpu_mesh(mesh),
         }
     }
 
@@ -250,6 +269,8 @@ impl Renderer {
             Backend::D3d12(d) => d.has_gpu_texture(texture),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.has_gpu_texture(texture),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.has_gpu_texture(texture),
         }
     }
 
@@ -261,6 +282,8 @@ impl Renderer {
             Backend::D3d12(d) => d.stats(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.stats(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.stats(),
         }
     }
 
@@ -272,6 +295,8 @@ impl Renderer {
             Backend::D3d12(d) => d.restore_stats(s),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.restore_stats(s),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.restore_stats(s),
         }
     }
 
@@ -283,6 +308,8 @@ impl Renderer {
             Backend::D3d12(d) => d.create_render_target(width, height),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.create_render_target(width, height),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.create_render_target(width, height),
         }
     }
 
@@ -294,6 +321,8 @@ impl Renderer {
             Backend::D3d12(d) => d.readback_rgba(rt),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.readback_rgba(rt),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.readback_rgba(rt),
         }
     }
 
@@ -305,6 +334,8 @@ impl Renderer {
             Backend::D3d12(d) => d.resize_render_target(rt, width, height),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.resize_render_target(rt, width, height),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.resize_render_target(rt, width, height),
         }
     }
 
@@ -322,8 +353,20 @@ impl Renderer {
         }
         #[cfg(target_os = "emscripten")]
         {
-            Self::first_working(order, |apis| {
-                Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::for_window(apis, window)?)) })
+            // WebGPU first where the page got a device, WebGL 2 on wgpu after it.
+            let order = if order.is_empty() { GraphicsApi::supported() } else { order.to_vec() };
+            Self::first_working(&order, |apis| match apis {
+                [GraphicsApi::WebGpu] => {
+                    crate::program::set_webgl_stages(false);
+                    let state = WebGpuState::for_window(window, false)
+                        .inspect_err(|_| crate::program::set_webgl_stages(true))?;
+                    log_info!("GPU: {}", state.description());
+                    Ok(Renderer { backend: Backend::WebGpu(Box::new(state)) })
+                }
+                _ => {
+                    crate::program::set_webgl_stages(true);
+                    Ok(Renderer { backend: Backend::Wgpu(Box::new(WgpuState::for_window(apis, window)?)) })
+                }
             })
         }
     }
@@ -376,6 +419,8 @@ impl Renderer {
             Backend::D3d12(d) => d.set_surface(surface, width, height),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.set_surface(surface, width, height),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(_) => _ = (surface, width, height),
         }
     }
 
@@ -387,6 +432,8 @@ impl Renderer {
             Backend::D3d12(d) => d.backbuffer(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.backbuffer(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.backbuffer(),
         }
     }
 
@@ -398,6 +445,8 @@ impl Renderer {
             Backend::D3d12(d) => d.resize_backbuffer(width, height),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.resize_backbuffer(width, height),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.resize_backbuffer(width, height),
         }
     }
 
@@ -409,6 +458,8 @@ impl Renderer {
             Backend::D3d12(d) => d.begin_backbuffer(rgba),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.begin_backbuffer(rgba),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.begin_backbuffer(rgba),
         }
     }
 
@@ -420,6 +471,8 @@ impl Renderer {
             Backend::D3d12(d) => d.present(vsync),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.present(vsync),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.present(vsync),
         }
     }
 
@@ -431,6 +484,8 @@ impl Renderer {
             Backend::D3d12(d) => d.show_backbuffer(target, format, cw, ch),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.show_backbuffer(target, format, cw, ch),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.show_backbuffer(target, crate::program::key_format(format), cw, ch),
         }
     }
 
@@ -448,6 +503,8 @@ impl Renderer {
             Backend::D3d12(d) => d.render_to_texture(db, scene, vp, tex),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.render_to_texture(db, scene, vp, tex),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.render_to_texture(db, scene, vp, tex),
         }
     }
 
@@ -459,6 +516,8 @@ impl Renderer {
             Backend::D3d12(d) => d.render_texture_target(tex),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.render_texture_target(tex),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.render_texture_target(tex),
         }
     }
 
@@ -470,6 +529,8 @@ impl Renderer {
             Backend::D3d12(d) => d.texture_view(tex),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.texture_view(tex),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.texture_view(tex),
         }
     }
 
@@ -481,6 +542,8 @@ impl Renderer {
             Backend::D3d12(d) => d.set_frame_capture(on, limit),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.set_frame_capture(on, limit),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.set_frame_capture(on, limit),
         }
     }
 
@@ -492,6 +555,8 @@ impl Renderer {
             Backend::D3d12(d) => d.frame_events(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.frame_events(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.frame_events(),
         }
     }
 
@@ -503,6 +568,8 @@ impl Renderer {
             Backend::D3d12(d) => d.gpu_timing_available(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.gpu_timing_available(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.gpu_timing_available(),
         }
     }
 
@@ -514,6 +581,8 @@ impl Renderer {
             Backend::D3d12(d) => d.gpu_pass_parts_timed(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.gpu_pass_parts_timed(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.gpu_pass_parts_timed(),
         }
     }
 
@@ -525,6 +594,8 @@ impl Renderer {
             Backend::D3d12(d) => d.collect_gpu_timings(wait),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.collect_gpu_timings(wait),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.collect_gpu_timings(wait),
         }
     }
 
@@ -536,6 +607,8 @@ impl Renderer {
             Backend::D3d12(d) => d.draw_line(a, b, c, depth_test),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_line(a, b, c, depth_test),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.draw_line(a, b, c, depth_test),
         }
     }
 
@@ -547,6 +620,8 @@ impl Renderer {
             Backend::D3d12(d) => d.draw_box(b, c, depth_test),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_box(b, c, depth_test),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.draw_box(b, c, depth_test),
         }
     }
 
@@ -558,6 +633,8 @@ impl Renderer {
             Backend::D3d12(d) => d.draw_oriented_box(world, center, ext, c, depth_test),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_oriented_box(world, center, ext, c, depth_test),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.draw_oriented_box(world, center, ext, c, depth_test),
         }
     }
 
@@ -570,6 +647,8 @@ impl Renderer {
             Backend::D3d12(d) => d.draw_circle(center, u, v, r, c, depth_test, segments),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_circle(center, u, v, r, c, depth_test, segments),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.draw_circle(center, u, v, r, c, depth_test, segments),
         }
     }
 
@@ -581,6 +660,8 @@ impl Renderer {
             Backend::D3d12(d) => d.draw_arrow_head(tip, dir, length, radius, c, depth_test),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_arrow_head(tip, dir, length, radius, c, depth_test),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.draw_arrow_head(tip, dir, length, radius, c, depth_test),
         }
     }
 
@@ -592,6 +673,8 @@ impl Renderer {
             Backend::D3d12(d) => d.stash_lines(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.stash_lines(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.stash_lines(),
         }
     }
 
@@ -603,6 +686,8 @@ impl Renderer {
             Backend::D3d12(d) => d.restore_lines(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.restore_lines(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.restore_lines(),
         }
     }
 
@@ -620,6 +705,8 @@ impl Renderer {
             Backend::D3d12(d) => d.render_scene(db, scene, vp, rt),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.render_scene(db, scene, vp, rt),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.render_scene(db, scene, vp, rt),
         }
     }
 
@@ -631,6 +718,8 @@ impl Renderer {
             Backend::D3d12(d) => d.shaders(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.shaders(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.shaders(),
         }
     }
 
@@ -642,6 +731,8 @@ impl Renderer {
             Backend::D3d12(d) => d.shader_error(project_path),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.shader_error(project_path),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.shader_error(project_path),
         }
     }
 
@@ -653,6 +744,8 @@ impl Renderer {
             Backend::D3d12(d) => d.take_low_res(width, height, scale),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.take_low_res(width, height, scale),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.take_low_res(width, height, scale),
         }
     }
 
@@ -664,6 +757,8 @@ impl Renderer {
             Backend::D3d12(d) => d.put_low_res(rt),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.put_low_res(rt),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.put_low_res(rt),
         }
     }
 
@@ -675,6 +770,8 @@ impl Renderer {
             Backend::D3d12(d) => d.upscale(src, dst, fsr, sharpness),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.upscale(src, dst, fsr, sharpness),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.upscale(src, dst, fsr, sharpness),
         }
     }
 
@@ -686,6 +783,8 @@ impl Renderer {
             Backend::D3d12(d) => d.draw_ui(data, rt),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_ui(data, rt),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.draw_ui(data, rt),
         }
     }
 
@@ -697,6 +796,8 @@ impl Renderer {
             Backend::D3d12(d) => d.draw_ui_gamma(data),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.draw_ui_gamma(data),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.draw_ui_gamma(data),
         }
     }
 
@@ -708,6 +809,8 @@ impl Renderer {
             Backend::D3d12(d) => d.gpu_memory_mb(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.gpu_memory_mb(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.gpu_memory_mb(),
         }
     }
 
@@ -719,6 +822,8 @@ impl Renderer {
             Backend::D3d12(d) => d.reload_shaders(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.reload_shaders(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.reload_shaders(),
         }
     }
 
@@ -735,6 +840,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_find_kernel(db, shader_ref, name),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_find_kernel(db, shader_ref, name),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_find_kernel(db, shader_ref, name),
         }
     }
 
@@ -751,6 +858,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_thread_group_size(db, shader_ref, kernel),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_thread_group_size(db, shader_ref, kernel),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_thread_group_size(db, shader_ref, kernel),
         }
     }
 
@@ -762,6 +871,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_set_value(db, shader_ref, name, data),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_set_value(db, shader_ref, name, data),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_set_value(db, shader_ref, name, data),
         }
     }
 
@@ -780,6 +891,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_set_buffer(db, shader_ref, kernel, name, buffer),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_set_buffer(db, shader_ref, kernel, name, buffer),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_set_buffer(db, shader_ref, kernel, name, buffer),
         }
     }
 
@@ -799,6 +912,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_dispatch(db, shader_ref, kernel, x, y, z),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_dispatch(db, shader_ref, kernel, x, y, z),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_dispatch(db, shader_ref, kernel, x, y, z),
         }
     }
 
@@ -810,6 +925,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_create_buffer(count, stride),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_create_buffer(count, stride),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_create_buffer(count, stride),
         }
     }
 
@@ -821,6 +938,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_set_data(buffer, data, offset),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_set_data(buffer, data, offset),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_set_data(buffer, data, offset),
         }
     }
 
@@ -832,6 +951,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_get_data(buffer, out, offset),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_get_data(buffer, out, offset),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_get_data(buffer, out, offset),
         }
     }
 
@@ -843,6 +964,8 @@ impl Renderer {
             Backend::D3d12(d) => d.compute_release_buffer(buffer),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_release_buffer(buffer),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_release_buffer(buffer),
         }
     }
 
@@ -854,6 +977,8 @@ impl Renderer {
             Backend::D3d12(d) => d.rtas_create(automatic, layer_mask),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_create(automatic, layer_mask),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.rtas_create(automatic, layer_mask),
         }
     }
 
@@ -865,6 +990,8 @@ impl Renderer {
             Backend::D3d12(d) => d.rtas_release(rtas),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_release(rtas),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.rtas_release(rtas),
         }
     }
 
@@ -884,6 +1011,8 @@ impl Renderer {
             Backend::D3d12(d) => d.rtas_add_renderer(db, scene, rtas, go, mask, id),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_add_renderer(db, scene, rtas, go, mask, id),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.rtas_add_renderer(db, scene, rtas, go, mask, id),
         }
     }
 
@@ -895,6 +1024,8 @@ impl Renderer {
             Backend::D3d12(d) => d.rtas_remove(rtas, handle, go),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_remove(rtas, handle, go),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.rtas_remove(rtas, handle, go),
         }
     }
 
@@ -914,6 +1045,8 @@ impl Renderer {
             Backend::D3d12(d) => d.rtas_update(db, scene, rtas, go, mask, id),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_update(db, scene, rtas, go, mask, id),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.rtas_update(db, scene, rtas, go, mask, id),
         }
     }
 
@@ -925,6 +1058,8 @@ impl Renderer {
             Backend::D3d12(d) => d.rtas_clear(rtas),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_clear(rtas),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.rtas_clear(rtas),
         }
     }
 
@@ -936,6 +1071,8 @@ impl Renderer {
             Backend::D3d12(d) => d.rtas_instance_count(rtas),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_instance_count(rtas),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.rtas_instance_count(rtas),
         }
     }
 
@@ -947,6 +1084,8 @@ impl Renderer {
             Backend::D3d12(d) => d.rtas_build(db, scene, rtas),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.rtas_build(db, scene, rtas),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.rtas_build(db, scene, rtas),
         }
     }
 
@@ -958,6 +1097,8 @@ impl Renderer {
             Backend::D3d12(d) => d.lighting_stats(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.lighting_stats(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.lighting_stats(),
         }
     }
 
@@ -969,6 +1110,8 @@ impl Renderer {
             Backend::D3d12(d) => d.lighting_settled(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.lighting_settled(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.lighting_settled(),
         }
     }
 
@@ -980,6 +1123,8 @@ impl Renderer {
             Backend::D3d12(d) => d.lighting_refined(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.lighting_refined(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.lighting_refined(),
         }
     }
 
@@ -998,6 +1143,8 @@ impl Renderer {
             Backend::D3d12(d) => d.probe_rays(objects, rays),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.probe_rays(objects, rays),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.probe_rays(objects, rays),
         };
         traced.inspect_err(|e| zengine_core::log_error!("Probe rays: {e}")).ok()
     }
@@ -1010,6 +1157,8 @@ impl Renderer {
             Backend::D3d12(d) => d.update_effects(db, scene, time),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.update_effects(db, scene, time),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.update_effects(db, scene, time),
         }
     }
 
@@ -1021,6 +1170,8 @@ impl Renderer {
             Backend::D3d12(d) => d.effect_particles(component),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.effect_particles(component),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.effect_particles(component),
         }
     }
 
@@ -1032,6 +1183,8 @@ impl Renderer {
             Backend::D3d12(d) => d.effect_alive_count(component),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.effect_alive_count(component),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.effect_alive_count(component),
         }
     }
 
@@ -1043,6 +1196,8 @@ impl Renderer {
             Backend::D3d12(d) => d.set_occlusion_min_triangles(triangles),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.set_occlusion_min_triangles(triangles),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.set_occlusion_min_triangles(triangles),
         }
     }
 
@@ -1054,6 +1209,8 @@ impl Renderer {
             Backend::D3d12(d) => d.occlusion_counts(rt, camera),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.occlusion_counts(rt, camera),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.occlusion_counts(rt, camera),
         }
     }
 
@@ -1065,6 +1222,8 @@ impl Renderer {
             Backend::D3d12(d) => d.bake_reflection_probes(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.bake_reflection_probes(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.bake_reflection_probes(),
         }
     }
 
@@ -1076,6 +1235,8 @@ impl Renderer {
             Backend::D3d12(d) => d.set_texture_streaming(settings),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.set_texture_streaming(settings),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.set_texture_streaming(settings),
         }
     }
 
@@ -1087,6 +1248,8 @@ impl Renderer {
             Backend::D3d12(d) => d.streaming_stats(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.streaming_stats(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.streaming_stats(),
         }
     }
 
@@ -1098,6 +1261,8 @@ impl Renderer {
             Backend::D3d12(d) => d.loaded_mip_level(tex),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.loaded_mip_level(tex),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.loaded_mip_level(tex),
         }
     }
 
@@ -1109,6 +1274,8 @@ impl Renderer {
             Backend::D3d12(d) => d.supports_virtual_textures(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.supports_virtual_textures(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.supports_virtual_textures(),
         }
     }
 
@@ -1120,6 +1287,8 @@ impl Renderer {
             Backend::D3d12(d) => d.virtual_texture_stats(),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.virtual_texture_stats(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.virtual_texture_stats(),
         }
     }
 
@@ -1131,6 +1300,8 @@ impl Renderer {
             Backend::D3d12(d) => d.virtual_texture_residency(tex),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.virtual_texture_residency(tex),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.virtual_texture_residency(tex),
         }
     }
 }

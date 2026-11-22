@@ -1,5 +1,6 @@
-//! Link options of the web player (wasm32-unknown-emscripten): WebGL 2 through EGL for wgpu's GL backend, a growing
-//! heap, a stack for the engine's deep frames, and the runtime functions the page's loader uses to unpack the game
+//! Link options of the web player (wasm32-unknown-emscripten): WebGPU through Emscripten's `emdawnwebgpu` port (webgpu.h
+//! for the engine's own backend; the port is fetched into Emscripten's cache by the first link), WebGL 2 through EGL
+//! for wgpu's GL backend (the fallback), a growing heap, a stack for the engine's deep frames, and the runtime functions the page's loader uses to unpack the game
 //! into the virtual file system (`FS`) before `main` runs.
 //!
 //! glow (wgpu's GL layer) links wasm-bindgen on every wasm32 target, but on Emscripten it calls the GL functions
@@ -28,6 +29,7 @@ fn main() {
         "-sFULL_ES3=1",
         "-lEGL",
         "-lGL",
+        "--use-port=emdawnwebgpu",
         "-sALLOW_MEMORY_GROWTH=1",
         "-sGROWABLE_ARRAYBUFFERS=0",
         "-sWASM_LEGACY_EXCEPTIONS=0",

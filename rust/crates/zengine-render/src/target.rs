@@ -5,7 +5,6 @@
 use zengine_math::Mat4;
 
 use crate::resources::{BackendTexture, View};
-#[cfg(not(target_os = "emscripten"))]
 use crate::rhi;
 
 /// A texture format in the terms of the platform's backend.
@@ -78,7 +77,6 @@ pub struct RenderTarget {
     #[cfg(target_os = "emscripten")]
     pub(crate) occlusion: Vec<crate::renderer::occlusion::ViewCulling>,
     /// The same on the engine's own backends: the views' state of the backend that draws into the target.
-    #[cfg(not(target_os = "emscripten"))]
     pub(crate) occlusion_own: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -144,13 +142,11 @@ impl RenderTarget {
             exposure: None,
             #[cfg(target_os = "emscripten")]
             occlusion: Vec::new(),
-            #[cfg(not(target_os = "emscripten"))]
             occlusion_own: None,
         }
     }
 
     /// A target of one of the engine's own backends, from its textures and views.
-    #[cfg(not(target_os = "emscripten"))]
     pub(crate) fn from_own(
         (width, height): (u32, u32),
         color: BackendTexture,
@@ -173,8 +169,18 @@ impl RenderTarget {
             has_prev: false,
             gi_history: None,
             exposure: None,
+            #[cfg(target_os = "emscripten")]
+            occlusion: Vec::new(),
             occlusion_own: None,
         }
+    }
+
+    /// The format of `unorm_view` in the terms of the engine's own backends.
+    pub(crate) fn own_unorm_format(&self) -> rhi::Format {
+        #[cfg(target_os = "emscripten")]
+        return crate::program::key_format(self.unorm_format);
+        #[cfg(not(target_os = "emscripten"))]
+        self.unorm_format
     }
 
     #[cfg(target_os = "emscripten")]

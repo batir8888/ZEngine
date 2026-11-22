@@ -69,6 +69,24 @@ mod own_vulkan {
     #[path = "mod.rs"]
     pub(crate) mod state;
 }
+#[cfg(target_os = "emscripten")]
+#[path = "renderer/own"]
+mod own_webgpu {
+    use super::*;
+    use crate::rhi::Format;
+    use crate::webgpu as gpu;
+    // The shared source names formats in the engine's terms; wgpu's (WebGL 2) are the crate's in web builds.
+    pub(crate) const COLOR_FORMAT: Format = Format::Rgba8Unorm;
+    pub(crate) const COLOR_SRGB: Format = Format::Rgba8UnormSrgb;
+    pub(crate) const DEPTH_FORMAT: Format = Format::Depth24Stencil8;
+    pub(crate) const SHADOW_FORMAT: Format = Format::Depth32Float;
+    pub(crate) const HDR_FORMAT: Format = Format::Rgba16Float;
+    pub(crate) const GBUFFER_FORMAT: Format = Format::Rgba16Float;
+    // One source built once per backend, on purpose.
+    #[allow(clippy::duplicate_mod)]
+    #[path = "mod.rs"]
+    pub(crate) mod state;
+}
 mod debug_lines;
 mod draw_list;
 mod effects;
@@ -81,7 +99,6 @@ mod lightmaps;
 mod lights2d;
 pub(crate) mod occlusion;
 mod probes;
-#[cfg(not(target_os = "emscripten"))]
 mod rc_scene;
 mod sprite_quads;
 mod streaming;
@@ -1228,6 +1245,12 @@ pub fn culling_kernels() -> [(String, &'static str); 7] {
         (instances.clone(), "CSOcclusionBatchEarly"),
         (instances, "CSOcclusionBatchLate"),
     ]
+}
+
+/// The radiance cascades' kernels: source and entry point (builds precompile them; web players compile nothing).
+pub fn cascade_kernels() -> impl Iterator<Item = (String, &'static str)> {
+    let source = rc_scene::kernel_source();
+    rc_scene::KERNELS.into_iter().map(move |entry| (source.clone(), entry))
 }
 
 /// The shader module of culling kernel `entry` (of [`culling_kernels`]); panics when it cannot be compiled.

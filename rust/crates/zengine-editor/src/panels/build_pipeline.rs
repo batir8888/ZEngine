@@ -1041,7 +1041,8 @@ impl EditorApp {
             // ---- shaders: the built-in programs, the variants of the shaders the materials use and the compute
             // kernels, compiled into Library/ShaderCache so that the player does not run DXC for them (the variants
             // of shader_feature keywords no material enables are stripped)
-            // (web builds: WebGL 2 variants, without compute kernels and visual effects, which need compute)
+            // (web builds: WebGPU's, which are those of the other platforms, and WebGL 2's, without compute kernels
+            // and visual effects, which need compute)
             let staging =
                 self.project_root.join("Library").join(if web { "ShaderVariantsWeb" } else { "ShaderVariants" });
             let mut db = self.db();
@@ -1063,21 +1064,34 @@ impl EditorApp {
                     _ => {}
                 }
             }
-            if web {
-                (compute, effects) = (Vec::new(), Vec::new());
-            }
-            let extra: &[&str] = if web { &zengine_render::program::WEB_DEFINES } else { &[] };
-            let shaders = zengine_render::precompile::precompile_with(
+            // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux and WebGPU in browsers too.
+            let mut shaders = zengine_render::precompile::precompile_with(
                 &mut db,
                 &staging,
                 &materials,
                 &shader_refs,
                 &compute,
                 &effects,
-                extra,
-                // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux too.
-                !web,
+                &[],
+                true,
             );
+            if web {
+                // WebGL 2, where the browser has no WebGPU: stages of their own, without compute.
+                let gl = zengine_render::precompile::precompile_with(
+                    &mut db,
+                    &staging,
+                    &materials,
+                    &shader_refs,
+                    &[],
+                    &[],
+                    &zengine_render::program::WEB_DEFINES,
+                    false,
+                );
+                shaders.files.extend(gl.files);
+                shaders.files.sort();
+                shaders.files.dedup();
+                shaders.errors.extend(gl.errors);
+            }
             drop(db);
             // Stages of earlier builds that this one does not use leave the staging folder.
             for f in std::fs::read_dir(&staging).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
