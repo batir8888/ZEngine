@@ -4246,6 +4246,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "texpresso",
+ "zengine-assets",
+ "zengine-basisu",
  "zengine-core",
  "zengine-math",
  "zengine-platform",
@@ -4266,6 +4268,14 @@ dependencies = [
  "zengine-core",
  "zengine-math",
  "zengine-scene",
+]
+
+[[package]]
+name = "zengine-basisu"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "zengine-basisu",
 ]
 
 [[package]]

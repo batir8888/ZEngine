@@ -1,0 +1,19 @@
+[package]
+name = "zengine-basisu"
+description = "ZEngine's Basis Universal: ETC1S KTX2 textures for web builds, transcoded at load to what the GPU samples."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[features]
+# The ETC1S encoder (the editor's builds); players only transcode.
+encoder = []
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[dev-dependencies]
+# The tests encode their own files.
+zengine-basisu = { path = ".", features = ["encoder"] }

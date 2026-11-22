@@ -513,6 +513,16 @@ fn player_build_copies_the_game_incrementally() {
     // game.pak (the game with shaders precompiled for WebGL 2), and Build And Run opens the page.
     app.engine.settings_mut().build_target = 2;
     app.engine.settings_mut().product_name = "A <Web> Game".into();
+    // A compressed texture: BC in the project's import cache, ETC1S (Basis) in the web build.
+    let px: Vec<u8> = (0..32 * 32).flat_map(|i| [(i % 32 * 8) as u8, (i / 32 * 8) as u8, 70, 255]).collect();
+    assert!(zengine_assets::save_png(&app.project_root.join("Assets/Web.png"), 32, 32, &px));
+    app.db().refresh();
+    let mut s = app.db().texture_import_settings("Assets/Web.png");
+    s.compression = 1;
+    assert!(app.db().set_texture_import_settings("Assets/Web.png", &s));
+    let web_tex = app.db().ref_from_path("Assets/Web.png");
+    let web_ptex = format!("Library/Imported/{web_tex}/texture.ptex");
+    let format_of = |ptex: &[u8]| i32::from_le_bytes(ptex[40..44].try_into().unwrap());
     let web_out = dir.path().join("WebOut");
     let (ok, msg) = app.build_player(&web_out);
     assert!(!ok && msg.contains(&format!("players{}web", std::path::MAIN_SEPARATOR)), "{msg}");
@@ -556,18 +566,24 @@ fn player_build_copies_the_game_incrementally() {
         if rel == "ProjectSettings/ProjectSettings.json" {
             assert_eq!(data, std::fs::read(app.project_root.join("Library/WebBuild").join(rel)).unwrap());
         }
+        if rel == web_ptex {
+            assert_eq!(format_of(&data), zengine_assets::TextureFormat::Basis as i32, "the web build's texture");
+        }
     }
     assert_eq!(at, pak.len());
     assert!(deflated > 0, "{index:?}");
     let paths: Vec<&str> = index.iter().map(|f| f["path"].as_str().unwrap()).collect();
     assert!(paths.contains(&start.as_str()), "{paths:?}");
     assert!(paths.contains(&"ProjectSettings/ProjectSettings.json"), "{paths:?}");
+    assert!(paths.contains(&web_ptex.as_str()), "{paths:?}");
+    let project_ptex = std::fs::read(app.project_root.join(&web_ptex)).unwrap();
+    assert_eq!(format_of(&project_ptex), zengine_assets::TextureFormat::Bc1 as i32, "the project keeps BC");
     assert!(!paths.iter().any(|p| p.starts_with("managed/") || p.starts_with("dotnet/")), "{paths:?}");
     let shaders = paths.iter().filter(|p| p.starts_with("Library/ShaderCache/")).count();
     assert!(shaders >= zengine_render::renderer::BUILTIN_STAGES.len(), "{shaders} precompiled stages");
     let r = &app.build_pipeline.last_build;
     assert_eq!(r.platform, "WebGL");
-    assert!(r.steps.iter().any(|s| s.0 == "Pack web"));
+    assert!(r.steps.iter().any(|s| s.0 == "Pack web") && r.steps.iter().any(|s| s.0 == "Encode web textures"));
     assert_eq!(app.build_pipeline.last_build_exe, web_out.join("index.html"));
     // Build And Run serves the folder: the page, the player, nothing outside the folder.
     let url = zengine_editor::panels::web_server::serve(&web_out).unwrap();

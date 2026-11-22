@@ -121,6 +121,12 @@ fn format(f: Format) -> WGPUTextureFormat {
         Format::Bc1Srgb => WGPUTextureFormat_BC1RGBAUnormSrgb,
         Format::Bc3 => WGPUTextureFormat_BC3RGBAUnorm,
         Format::Bc3Srgb => WGPUTextureFormat_BC3RGBAUnormSrgb,
+        Format::Etc2Rgb => WGPUTextureFormat_ETC2RGB8Unorm,
+        Format::Etc2RgbSrgb => WGPUTextureFormat_ETC2RGB8UnormSrgb,
+        Format::Etc2Rgba => WGPUTextureFormat_ETC2RGBA8Unorm,
+        Format::Etc2RgbaSrgb => WGPUTextureFormat_ETC2RGBA8UnormSrgb,
+        Format::Astc4x4 => WGPUTextureFormat_ASTC4x4Unorm,
+        Format::Astc4x4Srgb => WGPUTextureFormat_ASTC4x4UnormSrgb,
         Format::Depth32Float => WGPUTextureFormat_Depth32Float,
         Format::Depth24Stencil8 => WGPUTextureFormat_Depth24PlusStencil8,
     }
@@ -734,6 +740,18 @@ impl Device {
             let mut limits: WGPULimits = zeroed();
             wgpuDeviceGetLimits(device, &mut limits);
             let float32_filterable = wgpuDeviceHasFeature(device, WGPUFeatureName_Float32Filterable) != 0;
+            // The compressed families the page got (it asks for each the adapter has): what Basis textures become.
+            let has = |f| wgpuDeviceHasFeature(device, f) != 0;
+            zengine_assets::import::set_gpu_compression(
+                [
+                    (WGPUFeatureName_TextureCompressionBC, zengine_assets::import::GPU_BC),
+                    (WGPUFeatureName_TextureCompressionETC2, zengine_assets::import::GPU_ETC2),
+                    (WGPUFeatureName_TextureCompressionASTC, zengine_assets::import::GPU_ASTC),
+                ]
+                .into_iter()
+                .filter(|&(f, _)| has(f))
+                .fold(0, |families, (_, bit)| families | bit),
+            );
             let mut inner = Inner {
                 device,
                 queue: wgpuDeviceGetQueue(device),

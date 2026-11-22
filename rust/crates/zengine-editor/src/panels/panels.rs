@@ -1815,7 +1815,15 @@ impl EditorApp {
                 ));
             }
             if tex.format != TextureFormat::Rgba8 {
-                let f = if tex.format == TextureFormat::Bc3 { "BC3" } else { "BC1" };
+                let f = match tex.format {
+                    TextureFormat::Bc3 => "BC3",
+                    TextureFormat::Bc1 => "BC1",
+                    TextureFormat::Etc2Rgb => "ETC2 RGB",
+                    TextureFormat::Etc2Rgba => "ETC2 RGBA",
+                    TextureFormat::Astc4x4 => "ASTC 4x4",
+                    TextureFormat::Basis => "Basis ETC1S",
+                    TextureFormat::Rgba8 => "RGBA8",
+                };
                 ui::text_disabled(&format!("{f}, {} mip levels", tex.mips.len()));
             } else if s.compression == 1 && (tex.width % 4 != 0 || tex.height % 4 != 0) {
                 ui::text_disabled("Not compressed: the size is not a multiple of 4");

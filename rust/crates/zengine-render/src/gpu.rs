@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 /// Optional features used when the adapter has them (each has a fallback).
 #[cfg(target_os = "emscripten")]
 const WANTED: wgpu::Features = wgpu::Features::TEXTURE_COMPRESSION_BC
+    .union(wgpu::Features::TEXTURE_COMPRESSION_ETC2)
+    .union(wgpu::Features::TEXTURE_COMPRESSION_ASTC)
     .union(wgpu::Features::ADDRESS_MODE_CLAMP_TO_BORDER)
     .union(wgpu::Features::POLYGON_MODE_LINE)
     .union(wgpu::Features::TIMESTAMP_QUERY)
@@ -208,6 +210,17 @@ impl Gpu {
         } else if ray_tracing {
             zengine_core::log_warn!("Ray tracing: this GPU or graphics API has no ray queries (DX12 needs DXC)");
         }
+        // The compressed families the device has: what Basis textures become.
+        zengine_assets::import::set_gpu_compression(
+            [
+                (wgpu::Features::TEXTURE_COMPRESSION_BC, zengine_assets::import::GPU_BC),
+                (wgpu::Features::TEXTURE_COMPRESSION_ETC2, zengine_assets::import::GPU_ETC2),
+                (wgpu::Features::TEXTURE_COMPRESSION_ASTC, zengine_assets::import::GPU_ASTC),
+            ]
+            .into_iter()
+            .filter(|&(f, _)| features.contains(f))
+            .fold(0, |families, (_, bit)| families | bit),
+        );
         let info = adapter.get_info();
         zengine_core::log_info!("GPU: {} ({:?}, {:?})", info.name, info.backend, info.device_type);
         DEVICES.fetch_add(1, Ordering::Relaxed);

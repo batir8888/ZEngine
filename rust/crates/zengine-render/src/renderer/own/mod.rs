@@ -850,15 +850,9 @@ fn upload_levels(
     let levels = resources::texture_levels(tex, generated);
     let Some(levels) = levels.get(top as usize..).filter(|l| !l.is_empty()) else { return Ok(None) };
     let (w, h) = (((tex.width as u32) >> top).max(1), ((tex.height as u32) >> top).max(1));
-    let compressed = tex.format != zengine_assets::TextureFormat::Rgba8 && !tex.mips.is_empty();
-    let format = match (compressed, tex.format == zengine_assets::TextureFormat::Bc3, tex.srgb) {
-        (true, false, false) => Format::Bc1,
-        (true, false, true) => Format::Bc1Srgb,
-        (true, true, false) => Format::Bc3,
-        (true, true, true) => Format::Bc3Srgb,
-        (false, _, false) => Format::Rgba8Unorm,
-        (false, _, true) => Format::Rgba8UnormSrgb,
-    };
+    let Some(linear_format) = resources::level_format(tex) else { return Ok(None) };
+    let compressed = linear_format != Format::Rgba8Unorm;
+    let format = if tex.srgb { linear_format.srgb() } else { linear_format };
     if !compressed && levels.first().is_none_or(|l| l.len() < (w * h * 4) as usize) {
         return Ok(None);
     }
@@ -872,13 +866,7 @@ fn upload_levels(
     }
     device.submit(list)?;
     let view = View::own(Arc::new(device.create_view(&texture, &whole(&desc))?));
-    let linear = match format {
-        Format::Rgba8UnormSrgb => Some(Format::Rgba8Unorm),
-        Format::Bc1Srgb => Some(Format::Bc1),
-        Format::Bc3Srgb => Some(Format::Bc3),
-        _ => None,
-    };
-    let linear = match linear {
+    let linear = match (format != linear_format).then_some(linear_format) {
         Some(format) => {
             let desc = ViewDesc { format: Some(format), ..whole(&desc) };
             View::own(Arc::new(device.create_view(&texture, &desc)?))

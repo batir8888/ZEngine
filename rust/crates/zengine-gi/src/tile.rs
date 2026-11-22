@@ -53,7 +53,12 @@ impl Tile {
             let block_bytes = match t.format {
                 TextureFormat::Bc1 => 8,
                 TextureFormat::Bc3 => 16,
-                TextureFormat::Rgba8 => return None,
+                // (ETC2 and ASTC only exist in players, Basis only in their files)
+                TextureFormat::Rgba8
+                | TextureFormat::Basis
+                | TextureFormat::Etc2Rgb
+                | TextureFormat::Etc2Rgba
+                | TextureFormat::Astc4x4 => return None,
             };
             // The first mip that still has as many pixels as the tile has texels: what it shows is averaged already.
             let level = (0..t.mips.len()).rev().find(|&l| (width >> l) >= tw && (height >> l) >= th).unwrap_or(0);

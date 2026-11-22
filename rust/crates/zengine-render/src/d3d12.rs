@@ -263,6 +263,13 @@ fn dxgi(f: Format) -> DXGI_FORMAT {
         Format::Bc1Srgb => DXGI_FORMAT_BC1_UNORM_SRGB,
         Format::Bc3 => DXGI_FORMAT_BC3_UNORM,
         Format::Bc3Srgb => DXGI_FORMAT_BC3_UNORM_SRGB,
+        // Not in D3D12: textures only get them on GPUs that have them (web builds on phones).
+        Format::Etc2Rgb
+        | Format::Etc2RgbSrgb
+        | Format::Etc2Rgba
+        | Format::Etc2RgbaSrgb
+        | Format::Astc4x4
+        | Format::Astc4x4Srgb => DXGI_FORMAT_UNKNOWN,
         Format::Depth32Float => DXGI_FORMAT_D32_FLOAT,
         Format::Depth24Stencil8 => DXGI_FORMAT_D24_UNORM_S8_UINT,
     }
