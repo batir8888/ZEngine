@@ -14,11 +14,22 @@
   #bar { height: 6px; margin-top: 10px; background: #333; border-radius: 3px; overflow: hidden; }
   #fill { height: 100%; width: 0; background: #4c8dff; transition: width 0.1s; }
   #status.error { color: #ff7b7b; white-space: pre-wrap; text-align: left; }
+  #gpu-hint {
+    display: none; position: absolute; top: 12px; left: 50%; transform: translateX(-50%); box-sizing: border-box;
+    width: max-content; max-width: min(640px, calc(100vw - 32px)); padding: 10px 36px 10px 14px;
+    font: 13px/1.4 system-ui, sans-serif; color: #eee; background: rgba(20, 20, 20, 0.9); border: 1px solid #555;
+    border-radius: 6px;
+  }
+  #gpu-hint button {
+    position: absolute; top: 4px; right: 4px; width: 28px; height: 28px; border: 0; background: none; color: #aaa;
+    font-size: 18px; cursor: pointer;
+  }
 </style>
 </head>
 <body>
 <canvas id="canvas" tabindex="-1"></canvas>
 <div id="status"><div id="text">Loading…</div><div id="bar"><div id="fill"></div></div></div>
+<div id="gpu-hint" role="status"><span></span><button type="button" aria-label="Close">×</button></div>
 <script>
   // ZEngine web player. game.pak holds the built game ("ZENGPAK2", a little-endian u32 index length, the JSON
   // index [{path, size, packed}], then the files back to back, raw-deflated to `packed` bytes where that helps); it
@@ -97,6 +108,45 @@
     await Promise.all(inflating);
   }
 
+  // Whether the page got an integrated Intel GPU on Windows. Chromium there ignores `powerPreference` and gives every
+  // page the GPU Windows assigns to the browser, on a laptop the integrated one: only the player can change that, in
+  // the Windows graphics settings. WebGPU names the architecture (the discrete Arc ones are "gen-12hp", "xe-2hpg"),
+  // WebGL 2 the renderer (the discrete Arc ones are "Arc(TM) A770", "Arc(TM) B580"). AMD's integrated and discrete
+  // GPUs share the names, so they go without the hint.
+  let webGpuInfo = null;
+  function integratedGpu(webGpu) {
+    if (!/Windows/.test(navigator.userAgent)) return false;
+    if (webGpu) return webGpuInfo?.vendor === 'intel' && !/hp/.test(webGpuInfo.architecture ?? '');
+    const gl = document.createElement('canvas').getContext('webgl2');
+    const debug = gl?.getExtension('WEBGL_debug_renderer_info');
+    const renderer = debug ? String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)) : '';
+    gl?.getExtension('WEBGL_lose_context')?.loseContext();
+    return /Intel/.test(renderer) && !/Arc\(TM\) [AB]\d/.test(renderer);
+  }
+
+  // A note over the game on how to move the browser to the discrete GPU; closing it hides it on this site for good.
+  function showGpuHint() {
+    try {
+      if (localStorage.getItem('zengine.gpuHint') === 'closed') return;
+    } catch {}
+    const hint = document.getElementById('gpu-hint');
+    hint.querySelector('span').textContent = navigator.language.startsWith('ru')
+      ? 'Игра идёт на встроенной видеокарте Intel. Если в компьютере есть видеокарта NVIDIA или AMD, назначьте её ' +
+        'браузеру: Параметры Windows → Система → Дисплей → Графика → браузер → «Высокая производительность», затем ' +
+        'перезапустите браузер.'
+      : 'The game runs on the integrated Intel GPU. If this computer has an NVIDIA or AMD graphics card, give it to ' +
+        'the browser: Windows Settings → System → Display → Graphics → the browser → High performance, then restart ' +
+        'the browser.';
+    hint.querySelector('button').addEventListener('click', () => {
+      hint.style.display = 'none';
+      try {
+        localStorage.setItem('zengine.gpuHint', 'closed');
+      } catch {}
+      canvas.focus();
+    });
+    hint.style.display = 'block';
+  }
+
   // WebGPU, when the browser has it (`?webgl` in the address asks for WebGL 2): the engine renders on the device
   // opened here (Module.preinitializedWebGPUDevice), with all the adapter's limits and the features it uses. Without
   // one it renders with WebGL 2.
@@ -105,6 +155,7 @@
     try {
       const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
       if (!adapter) return null;
+      webGpuInfo = adapter.info ?? null;
       const wanted = ['float32-filterable', 'indirect-first-instance', 'texture-compression-bc',
         'texture-compression-etc2', 'texture-compression-astc', 'shader-f16'];
       const requiredLimits = {};
@@ -160,13 +211,18 @@
         })
         .catch((e) => fail(`Could not load the game: ${e.message}`));
     }],
-    onRuntimeInitialized: () => { statusBox.style.display = 'none'; canvas.focus(); },
+    onRuntimeInitialized: () => {
+      statusBox.style.display = 'none';
+      canvas.focus();
+      if (integrated) showGpuHint();
+    },
     print: (text) => { console.log(text); remember(text); },
     printErr: (text) => { console.warn(text); remember(text); },
     onAbort: (what) => fail(`The game stopped: ${what}\n\n${recent.join('\n')}`),
     onExit: (code) => { if (code !== 0) fail(`The game stopped (exit code ${code}).\n\n${recent.join('\n')}`); },
   };
 
+  let integrated = false;
   // The last lines of the log, shown when the game stops.
   const recent = [];
   function remember(text) {
@@ -181,6 +237,7 @@
       return;
     }
     Module.preinitializedWebGPUDevice = device;
+    integrated = integratedGpu(device !== null);
     const script = document.createElement('script');
     script.src = 'zengine-player.js';
     script.onerror = () => fail('Could not load zengine-player.js');
