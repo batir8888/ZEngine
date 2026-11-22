@@ -42,6 +42,8 @@ wgpu = { version = "30", default-features = false, features = ["std", "parking_l
 # WGSL: the own WebGPU backend translates the shipped SPIR-V when it makes pipelines.
 naga = { version = "30", features = ["spv-in", "wgsl-out"] }
 pollster = "1"
+# The GL calls of wgpu's backend that wgpu has no API for (resources::nearest_depth_filters); the version wgpu-hal uses.
+glow = "0.17"
 
 [dev-dependencies]
 tempfile.workspace = true

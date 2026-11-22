@@ -521,6 +521,8 @@ struct Inner {
     /// Zeroes for constant buffers nothing was set for.
     zero_constants: WGPUBuffer,
     float32_filterable: bool,
+    /// The device's storage buffers, storage textures and sampled textures per shader stage.
+    stage_limits: [u32; 3],
 }
 
 // SAFETY: web builds run on one thread; the handles never leave it.
@@ -771,6 +773,11 @@ impl Device {
                 dummies: Mutex::new(HashMap::new()),
                 zero_constants: std::ptr::null_mut(),
                 float32_filterable,
+                stage_limits: [
+                    limits.maxStorageBuffersPerShaderStage,
+                    limits.maxStorageTexturesPerShaderStage,
+                    limits.maxSampledTexturesPerShaderStage,
+                ],
             };
             inner.zero_constants = inner.buffer(CHUNK_TAIL, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, false);
             let mut info: WGPUAdapterInfo = zeroed();
@@ -1096,6 +1103,30 @@ impl Device {
     }
 
     /// The pipeline layout of `entries` (four groups, empty ones too), with the groups' layouts.
+    /// An error when a stage of `entry` binds more storage buffers, storage textures or sampled textures than the
+    /// device allows (browsers give as few as 8 storage buffers, 4 storage textures and 16 sampled textures): WebGPU
+    /// would make an invalid pipeline, and every command buffer that uses it would be rejected, the frame black.
+    fn check_limits(&self, entries: &[Vec<Entry>; 4], entry: &str) -> Result<(), String> {
+        for stage in [WGPUShaderStage_Vertex, WGPUShaderStage_Fragment, WGPUShaderStage_Compute] {
+            let mut counts = [0u32; 3];
+            for e in entries.iter().flatten().filter(|e| e.visibility & stage != 0) {
+                match e.kind {
+                    EntryKind::Buffer { .. } => counts[0] += 1,
+                    EntryKind::StorageTexture { .. } => counts[1] += 1,
+                    EntryKind::Texture { .. } => counts[2] += 1,
+                    EntryKind::Uniform { .. } | EntryKind::Sampler { .. } => {}
+                }
+            }
+            let names = ["storage buffers", "storage textures", "sampled textures"];
+            for ((count, limit), name) in counts.into_iter().zip(self.inner.stage_limits).zip(names) {
+                if count > limit {
+                    return Err(format!("WebGPU: {entry} binds {count} {name} in a stage, the GPU allows {limit}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn layout(&self, entries: &[Vec<Entry>; 4]) -> (WGPUPipelineLayout, [Arc<GroupLayout>; 4]) {
         let groups = [0, 1, 2, 3].map(|g| self.inner.group_layout(&entries[g]));
         let raw: Vec<WGPUBindGroupLayout> = groups.iter().map(|g| g.layout).collect();
@@ -1110,6 +1141,7 @@ impl Device {
         let ps = d.ps.map(|ps| translate(ps, WGPUShaderStage_Fragment)).transpose()?;
         let stages: Vec<&Translated> = std::iter::once(&vs).chain(&ps).collect();
         let entries = merge(&stages)?;
+        self.check_limits(&entries, &vs.entry)?;
         let (layout, groups) = self.layout(&entries);
         let attributes: Vec<Vec<WGPUVertexAttribute>> = d
             .vertex
@@ -1266,6 +1298,7 @@ impl Device {
     /// A compute pipeline of compute shader SPIR-V.
     pub fn create_compute_pipeline(&self, cs: &[u8]) -> Result<Pipeline, String> {
         let cs = translate(cs, WGPUShaderStage_Compute)?;
+        self.check_limits(&cs.entries, &cs.entry)?;
         let (layout, groups) = self.layout(&cs.entries);
         let module = self.module(&cs);
         let desc = WGPUComputePipelineDescriptor {

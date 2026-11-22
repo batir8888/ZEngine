@@ -16,6 +16,7 @@ use crate::renderer::rc_scene::{
 use crate::rhi::{BufferRange, BufferUsage, Dimension};
 use gpu::Bind;
 use std::collections::hash_map::Entry;
+use zengine_core::log_warn;
 use zengine_gi::SkyImage;
 use zengine_gi::realtime::{RtLight, RtObject};
 use zengine_math::f16_bits;
@@ -446,6 +447,9 @@ impl ViewProbes {
 #[derive(Default)]
 pub(super) struct Cascades {
     kernels: Option<Kernels>,
+    /// The kernels could not be made on this GPU (a browser's WebGPU with fewer storage buffers per stage than
+    /// `CSTrace` binds): there is no automatic lighting, rather than no picture.
+    unsupported: bool,
     scenes: FastMap<u64, SceneRays>,
     views: FastMap<u64, ViewProbes>,
     gather: Gather,
@@ -469,7 +473,7 @@ impl Cascades {
         lights: &[LightInfo],
         f: &mut FrameCb,
     ) -> Result<Option<ProbeViews>, String> {
-        if !vp.auto_lighting || !vp.scene_lighting {
+        if !vp.auto_lighting || !vp.scene_lighting || self.unsupported {
             return Ok(None);
         }
         self.frame += 1;
@@ -490,7 +494,14 @@ impl Cascades {
         }
         if key != 0 {
             if self.kernels.is_none() {
-                self.kernels = Some(Kernels::new(device)?);
+                match Kernels::new(device) {
+                    Ok(k) => self.kernels = Some(k),
+                    Err(e) => {
+                        log_warn!("automatic lighting is off: {e}");
+                        self.unsupported = true;
+                        return Ok(None);
+                    }
+                }
             }
             let span = timers.begin(list, "GPU.Probes");
             let done = self.step(device, list, key, draws, auto_sky, db, scene, vp, lights, f);
