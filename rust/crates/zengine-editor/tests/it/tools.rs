@@ -525,28 +525,51 @@ fn player_build_copies_the_game_incrementally() {
     let mut names: Vec<String> =
         std::fs::read_dir(&web_out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
-    assert_eq!(names, ["game.pak", "index.html", "zengine-player.js", "zengine_player.wasm"]);
-    assert_eq!(std::fs::read(web_out.join("zengine_player.wasm")).unwrap(), b"wasm");
+    assert_eq!(names, ["game.pak", "index.html", "zengine-player.js", "zengine_player.wasm.z"]);
+    let mut wasm = Vec::new();
+    let z = std::fs::read(web_out.join("zengine_player.wasm.z")).unwrap();
+    std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(&z[..]), &mut wasm).unwrap();
+    assert_eq!(wasm, b"wasm", "WebAssembly goes deflated");
     let page = std::fs::read_to_string(web_out.join("index.html")).unwrap();
     assert!(page.contains("<title>A &lt;Web&gt; Game</title>") && page.contains("game.pak"), "{page}");
+    assert!(page.contains("fetchWasm('zengine_player.wasm')") && page.contains("deflate-raw"), "{page}");
     let pak = std::fs::read(web_out.join("game.pak")).unwrap();
-    assert_eq!(&pak[..8], b"ZENGPAK1");
+    assert_eq!(&pak[..8], b"ZENGPAK2");
     let len = u32::from_le_bytes(pak[8..12].try_into().unwrap()) as usize;
     let index: Vec<Json> = serde_json::from_slice(&pak[12..12 + len]).unwrap();
+    // Files deflate shrinks go raw-deflated (`packed` bytes), the others as they are; each unpacks to its source.
+    let mut at = 12 + len;
+    let mut deflated = 0;
+    for f in &index {
+        let (rel, size) = (f["path"].as_str().unwrap(), f["size"].as_u64().unwrap() as usize);
+        let stored = &pak[at..at + f["packed"].as_u64().map_or(size, |n| n as usize)];
+        at += stored.len();
+        let data = if f.get("packed").is_some() {
+            deflated += 1;
+            let mut d = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(stored), &mut d).unwrap();
+            d
+        } else {
+            stored.to_vec()
+        };
+        assert_eq!(data.len(), size, "{rel}");
+        if rel == "ProjectSettings/ProjectSettings.json" {
+            assert_eq!(data, std::fs::read(app.project_root.join("Library/WebBuild").join(rel)).unwrap());
+        }
+    }
+    assert_eq!(at, pak.len());
+    assert!(deflated > 0, "{index:?}");
     let paths: Vec<&str> = index.iter().map(|f| f["path"].as_str().unwrap()).collect();
     assert!(paths.contains(&start.as_str()), "{paths:?}");
     assert!(paths.contains(&"ProjectSettings/ProjectSettings.json"), "{paths:?}");
     assert!(!paths.iter().any(|p| p.starts_with("managed/") || p.starts_with("dotnet/")), "{paths:?}");
     let shaders = paths.iter().filter(|p| p.starts_with("Library/ShaderCache/")).count();
     assert!(shaders >= zengine_render::renderer::BUILTIN_STAGES.len(), "{shaders} precompiled stages");
-    let sizes: u64 = index.iter().map(|f| f["size"].as_u64().unwrap()).sum();
-    assert_eq!(pak.len() as u64, 12 + len as u64 + sizes);
     let r = &app.build_pipeline.last_build;
     assert_eq!(r.platform, "WebGL");
     assert!(r.steps.iter().any(|s| s.0 == "Pack web"));
     assert_eq!(app.build_pipeline.last_build_exe, web_out.join("index.html"));
-    // Build And Run serves the folder: the page, the module as application/wasm (instantiateStreaming needs it),
-    // nothing outside the folder.
+    // Build And Run serves the folder: the page, the player, nothing outside the folder.
     let url = zengine_editor::panels::web_server::serve(&web_out).unwrap();
     let addr = url.trim_start_matches("http://").trim_end_matches('/').to_owned();
     let get = |path: &str| {
@@ -560,9 +583,8 @@ fn player_build_copies_the_game_incrementally() {
     };
     let page = get("/");
     assert!(page.starts_with("HTTP/1.1 200") && page.contains("A &lt;Web&gt; Game"), "{page}");
-    let wasm = get("/zengine_player.wasm");
-    assert!(wasm.starts_with("HTTP/1.1 200") && wasm.contains("Content-Type: application/wasm"), "{wasm}");
-    assert!(wasm.ends_with("\r\n\r\nwasm"), "{wasm}");
+    let js = get("/zengine-player.js");
+    assert!(js.starts_with("HTTP/1.1 200") && js.ends_with("\r\n\r\njs"), "{js}");
     assert!(get("/../Cargo.toml").starts_with("HTTP/1.1 403"));
     assert!(get("/nope.js").starts_with("HTTP/1.1 404"));
     app.shutdown();
@@ -584,6 +606,16 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     let orphan = root.join("Library/Imported/0123456789abcdef0123456789abcdef");
     std::fs::create_dir_all(&orphan).unwrap();
     std::fs::write(orphan.join("texture.ptex"), b"PTEX of a deleted texture").unwrap();
+    // Baked lighting as the bake writes it (JSON); builds ship it packed, the lightmaps as half floats.
+    let lighting = zengine_gi::LightingData {
+        lightmaps: vec![zengine_gi::Lightmap {
+            width: 2,
+            height: 1,
+            texels: vec![[0.25, 1.5, 3.0], [0.1, 0.0, 70000.0]],
+        }],
+        ..Default::default()
+    };
+    std::fs::write(root.join("Assets/Main.lighting"), lighting.to_json().to_string()).unwrap();
     app.db().refresh();
     let wall = app.db().ref_from_path("Assets/Wall.png");
     let tri = app.db().ref_from_path("Assets/Tri.obj");
@@ -618,6 +650,16 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     let t = player.load_texture(&wall).expect("texture from its cache");
     assert_eq!((t.width, t.height), (16, 16));
     assert_eq!(player.load_mesh(&tri).expect("mesh from its cache").vertices.len(), 3);
+    let shipped = std::fs::read(out.join("Assets/Main.lighting")).unwrap();
+    assert!(shipped.starts_with(zengine_gi::data::PACKED_MAGIC));
+    let back = zengine_gi::LightingData::from_bytes(&shipped).unwrap();
+    let halfs: Vec<[f32; 3]> = lighting.lightmaps[0]
+        .texels
+        .iter()
+        .map(|t| t.map(|v| zengine_math::f32_from_f16(zengine_math::f16_bits(v))))
+        .collect();
+    assert_eq!(back.lightmaps[0].texels, halfs);
+    assert_eq!(back.lightmaps[0].texels[1][2], f32::INFINITY, "past the half range, as the GPU gets it");
 
     // A changed source goes again (its cache is stale until the next import).
     std::thread::sleep(std::time::Duration::from_millis(20));

@@ -865,21 +865,28 @@ Windows и Linux.
 
 ### B-1. Вес сборок
 
-Статус: открыто (2026-11-22). Веб-сборка Norilsk Night Shift весила 910 МБ (`game.pak`, 1659 файлов). С 2026-11-22
-сборка не везёт кэш импорта удалённых ассетов (224 МБ) и исходники текстур и OBJ, у которых кэш свежий (187 МБ):
-`AssetDatabase::current_import_cache`, список `Library/CacheOnlyAssets.json`, плеер читает кэш без исходника
-(`run_texture_job`, `load_obj` со штампом 0). `game.pak` Norilsk стал 500 МБ, из них 271 МБ — лайтмапы, 214 МБ —
-текстуры. Осталось:
+Статус: открыто (2026-11-22). Веб-сборка Norilsk Night Shift весила 953 МБ: `game.pak` 910 МБ (1659 файлов) и
+`_framework` 43 МБ. Сделано 2026-11-22:
 
-- Лайтмапы: `LightingData.lighting` — JSON с base64 RGB float32 (12 байт на тексель), 16 карт 1024² — 271 МБ;
-  сырые данные 201 МБ, zlib — 37 МБ. Двоичный формат с half или RGB9E5 — 67 МБ, BC6H — 17 МБ.
-- Текстуры с `"compression": "None"` в `.meta` идут несжатым RGBA8 без мипов (у Norilsk 8 карт — 122 МБ); сборка
-  настройку не переопределяет.
+- сборка не везёт кэш импорта удалённых ассетов и исходники текстур и OBJ со свежим кэшем
+  (`AssetDatabase::current_import_cache`, `Library/CacheOnlyAssets.json`);
+- `.lighting` идёт упакованным (`LightingData::to_packed`: half-float с разделёнными байтами и zlib), у Norilsk —
+  14 МБ вместо 271 МБ; запекание по-прежнему пишет JSON, перепаковывает сборка (`packed_lighting`);
+- в `game.pak` (`ZENGPAK2`) файлы сжаты deflate по одному, страница распаковывает их `DecompressionStream` по мере
+  скачивания и не держит пакет целиком;
+- `.wasm` плеера и `_framework` идут сжатыми как `<имя>.z` (`web_name`, `withResourceLoader` в `index-dotnet.html`).
+
+Итог у Norilsk (с восемью текстурами, переведёнными с `"compression": "None"` на `Normal`): `game.pak` 72 МБ,
+`_framework` 16 МБ, первый кадр в headless Edge через 5,4 с вместо 8,2 с. Осталось:
+
+- Текстуры — 54 МБ из 72 (BC1/BC3, 113 МБ без deflate). Дальше — Basis/KTX2 или уменьшение `maxSize` для веба.
+- Лайтмапы в памяти — `Vec<[f32; 3]>` (`zengine-gi/src/data.rs`, `Lightmap::texels`): у Norilsk 201 МБ в куче wasm,
+  хотя GPU получает half. Хранить half, а то и отдавать атлас GPU прямо из файла.
+- Текстуры с `"compression": "None"` в `.meta` идут несжатым RGBA8 без мипов; сборка настройку не переопределяет.
 - Устройства без BC (WebGL 2 на wgpu, мобильный WebGPU): `resources.rs` (`create_texture` для wgpu) возвращает None
   для BC1/BC3, а у своего WebGPU нет запасного пути — сжатые текстуры пропадают. Нужна распаковка на CPU или
   второй формат (ETC2/ASTC) в сборке.
-- Веб: страница плеера качает `game.pak` целиком в память и копирует в MEMFS; сжатия при передаче нет
-  (`web_server.rs`, `python -m http.server` тоже не сжимает). Нужны `.br`/`.gz` рядом и загрузка по частям.
+- `_framework` не обрезан (trimming выключен, см. сигнатуры интерпретатора Mono) — 43 МБ без сжатия.
 - Штамп кэша импорта — время записи и размер исходника, единицы времени на Windows и Unix разные (`file_time`): кэш
   из проекта, импортированного на Windows, в Linux-редакторе недействителен.
 

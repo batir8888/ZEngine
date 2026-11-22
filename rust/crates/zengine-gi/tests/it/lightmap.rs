@@ -109,4 +109,15 @@ fn lightmaps_bake_and_round_trip() {
     assert!(lm.texels.iter().all(|t| t[0] <= 0.5 + 0.1));
     let back = LightingData::from_json(&data.to_json()).unwrap();
     assert_eq!(back, *data);
+    // The packed form builds ship: the same data with the lightmaps rounded to half floats, as the GPU gets them.
+    let packed = data.to_packed();
+    assert!(packed.starts_with(zengine_gi::data::PACKED_MAGIC));
+    let back = LightingData::from_bytes(&packed).unwrap();
+    let mut halfs = (*data).clone();
+    for t in halfs.lightmaps.iter_mut().flat_map(|l| l.texels.iter_mut()).flatten() {
+        *t = zengine_math::f32_from_f16(zengine_math::f16_bits(*t));
+    }
+    assert_eq!(back, halfs);
+    assert_eq!(LightingData::from_bytes(data.to_json().to_string().as_bytes()).unwrap(), *data);
+    assert!(LightingData::from_bytes(&packed[..packed.len() / 2]).is_none());
 }

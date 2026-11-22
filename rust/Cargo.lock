@@ -4376,6 +4376,7 @@ dependencies = [
 name = "zengine-gi"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "serde_json",
  "tempfile",
  "zengine-assets",

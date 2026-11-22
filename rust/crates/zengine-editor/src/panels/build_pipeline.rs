@@ -266,6 +266,39 @@ impl Target {
 /// The files of the web player (`players/web/`, or a cargo target folder).
 const WEB_PLAYER_FILES: [&str; 2] = ["zengine-player.js", "zengine_player.wasm"];
 
+/// The name a web player file goes out as: WebAssembly raw-deflated as `<name>.z` (the pages inflate it with
+/// `DecompressionStream("deflate-raw")`; it shrinks to about a third), the rest as it is.
+fn web_name(rel: &str) -> String {
+    if rel.ends_with(".wasm") { format!("{rel}.z") } else { rel.to_owned() }
+}
+
+/// Puts the web player file `src` at `dst` (named by [`web_name`]): a `.wasm` deflated, staged in `staged` and
+/// deflated again only when `src` is newer.
+fn sync_web_file(src: &Path, staged: &Path, dst: &Path, r: &mut BuildReport) -> bool {
+    if !src.to_string_lossy().ends_with(".wasm") {
+        return sync_file(src, dst, r);
+    }
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let current = matches!((modified(src), modified(staged)), (Some(s), Some(t)) if t >= s);
+    if !current {
+        use std::io::Write;
+        let deflated = std::fs::read(src).and_then(|bytes| {
+            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+            z.write_all(&bytes)?;
+            z.finish()
+        });
+        let staged_ok = deflated.and_then(|d| {
+            std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")))?;
+            std::fs::write(staged, d)
+        });
+        if let Err(e) = staged_ok {
+            r.warnings.push(format!("Cannot compress {}: {e}", src.display()));
+            return false;
+        }
+    }
+    sync_file(staged, dst, r)
+}
+
 /// The page of a web build: loads `game.pak` and starts the player (`{{PRODUCT_NAME}}` is the title).
 const WEB_INDEX_HTML: &str = include_str!("../../../zengine-player/web/index.html");
 
@@ -276,34 +309,72 @@ const WEB_DOTNET_INDEX_HTML: &str = include_str!("../../../zengine-player/web/in
 /// managed/ZEngine.Web publishes it.
 const WEB_DOTNET_DIR: &str = "dotnet";
 
-/// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK1`, the length of the index as a
-/// little-endian u32, the index (JSON `[{"path", "size"}]`, paths relative to the game folder), then the files back
-/// to back. The page unpacks it into the player's virtual file system before the game starts. Returns its size.
+/// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK2`, the length of the index as a
+/// little-endian u32, the JSON index `[{path, size, packed}]`, then the files back to back. A file that deflate makes
+/// at least a tenth smaller goes raw-deflated, `packed` bytes long (the page inflates it with
+/// `DecompressionStream("deflate-raw")`); the others go as they are, without `packed`. Returns the package's size.
 fn write_web_pak(dir: &Path, rels: &BTreeSet<String>, pak: &Path) -> Result<u64, String> {
     use std::io::Write;
-    let mut files = Vec::new();
-    for rel in rels {
-        let size = std::fs::metadata(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?.len();
-        files.push((rel, size));
-    }
-    let index: Vec<Json> = files.iter().map(|(rel, size)| json!({"path": rel, "size": size})).collect();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rels: Vec<&String> = rels.iter().collect();
+    // Each file as it goes in (its bytes, deflated or not) and its size, compressed on all cores.
+    let next = AtomicUsize::new(0);
+    let pack = |rel: &str| -> Result<(Vec<u8>, u64, bool), String> {
+        let bytes = std::fs::read(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+        let size = bytes.len() as u64;
+        let ext = rel.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+        let packed_already = matches!(ext.as_str(), "ogg" | "mp3" | "png" | "jpg" | "jpeg" | "webp" | "lighting");
+        if bytes.len() >= 1024 && !packed_already {
+            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            if let Ok(d) = z.write_all(&bytes).and_then(|_| z.finish())
+                && d.len() * 10 <= bytes.len() * 9
+            {
+                return Ok((d, size, true));
+            }
+        }
+        Ok((bytes, size, false))
+    };
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(rels.len().max(1));
+    let mut packed: Vec<(usize, Result<(Vec<u8>, u64, bool), String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(rel) = rels.get(i) else { break done };
+                        done.push((i, pack(rel)));
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    packed.sort_by_key(|(i, _)| *i);
+    let files = packed.into_iter().map(|(_, f)| f).collect::<Result<Vec<_>, String>>()?;
+    let index: Vec<Json> = rels
+        .iter()
+        .zip(&files)
+        .map(|(rel, (data, size, deflated))| {
+            let mut e = json!({"path": rel, "size": size});
+            if *deflated {
+                e["packed"] = data.len().into();
+            }
+            e
+        })
+        .collect();
     let index = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
     let file = std::fs::File::create(pak).map_err(|e| format!("{}: {e}", pak.display()))?;
     let mut out = std::io::BufWriter::new(file);
     let write_err = |e: std::io::Error| format!("{}: {e}", pak.display());
-    out.write_all(b"ZENGPAK1").map_err(write_err)?;
+    out.write_all(b"ZENGPAK2").map_err(write_err)?;
     out.write_all(&(index.len() as u32).to_le_bytes()).map_err(write_err)?;
     out.write_all(&index).map_err(write_err)?;
-    for (rel, size) in &files {
-        let src = std::fs::File::open(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
-        // Exactly the size in the index, even if the file changed meanwhile.
-        let copied = std::io::copy(&mut std::io::Read::take(src, *size), &mut out).map_err(write_err)?;
-        if copied != *size {
-            return Err(format!("{rel} changed while the build was packed"));
-        }
+    for (data, _, _) in &files {
+        out.write_all(data).map_err(write_err)?;
     }
     out.flush().map_err(write_err)?;
-    Ok(12 + index.len() as u64 + files.iter().map(|(_, size)| size).sum::<u64>())
+    Ok(12 + index.len() as u64 + files.iter().map(|(data, _, _)| data.len() as u64).sum::<u64>())
 }
 
 /// `text` with the HTML special characters escaped.
@@ -581,6 +652,33 @@ fn rel_path(p: &Path, base: &Path) -> String {
 }
 
 /// The extension of a file, or of the asset a .meta file belongs to (lowercase, with the dot).
+/// The baked lighting file `src` (asset path `rel`) in the packed form builds ship (half-float lightmaps, deflated:
+/// [`zengine_gi::LightingData::to_packed`]), staged in `Library/BuildLighting/`; None for other files and for one
+/// that is packed already or unreadable (it goes as it is).
+fn packed_lighting(src: &Path, root: &Path, rel: &str) -> Option<PathBuf> {
+    if !rel.to_ascii_lowercase().ends_with(".lighting") {
+        return None;
+    }
+    let staged = root.join("Library").join("BuildLighting").join(rel);
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(s), Some(t)) = (modified(src), modified(&staged))
+        && t >= s
+    {
+        return Some(staged); // packed by an earlier build
+    }
+    let bytes = std::fs::read(src).ok()?;
+    if bytes.starts_with(zengine_gi::data::PACKED_MAGIC) {
+        return None;
+    }
+    let Some(data) = zengine_gi::LightingData::from_bytes(&bytes) else {
+        log_warn!("Build: {rel} is not lighting data, copied as it is");
+        return None;
+    };
+    std::fs::create_dir_all(staged.parent()?).ok()?;
+    std::fs::write(&staged, data.to_packed()).ok()?;
+    Some(staged)
+}
+
 fn inner_ext(p: &Path) -> String {
     let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
     let e = ext(p);
@@ -1160,7 +1258,7 @@ impl EditorApp {
                 continue;
             }
             progress!("Copy content", 0.6 * i as f32 / n, &rel);
-            put(&mut r, f, &rel);
+            put(&mut r, &packed_lighting(f, &root, &rel).unwrap_or_else(|| f.clone()), &rel);
         }
         if let Some(err) = err {
             copy_ok = false;
@@ -1182,7 +1280,7 @@ impl EditorApp {
                 if is_script(&f) || server_skips(&f) || cache_only.contains_key(&rel) {
                     continue;
                 }
-                put(&mut r, &f, &rel);
+                put(&mut r, &packed_lighting(&f, &root, &rel).unwrap_or(f), &rel);
             }
             if let Some(err) = err {
                 copy_ok = false;
@@ -1381,35 +1479,43 @@ impl EditorApp {
                 Ok(size) => files.push(("game.pak".to_string(), size)),
                 Err(err) => return fail(r, format!("Cannot pack the game: {err}")),
             }
-            // The player of the other kind may be left from an earlier build.
+            // The player of the other kind may be left from an earlier build, and files of earlier versions of this
+            // one (uncompressed before 2026-11-22).
             let framework = web_out.join("_framework");
-            if web_scripts {
-                for name in WEB_PLAYER_FILES {
+            let deflated = self.project_root.join("Library").join("WebPlayer");
+            for name in WEB_PLAYER_FILES {
+                if web_scripts || web_name(name) != name {
                     let _ = std::fs::remove_file(web_out.join(name));
                 }
+                if web_scripts {
+                    let _ = std::fs::remove_file(web_out.join(web_name(name)));
+                }
+            }
+            if web_scripts {
                 let src = player.join("_framework");
                 let (found, err) = walk_files(&src);
                 if let Some(err) = err {
                     return fail(r, format!("Cannot read the web player {}: {err}", src.display()));
                 }
                 let rels: BTreeSet<String> = found.iter().map(|f| rel_path(f, &src)).collect();
-                // Files of an earlier version of the player go.
+                let names: BTreeSet<String> = rels.iter().map(|rel| web_name(rel)).collect();
                 for f in walk_files(&framework).0 {
-                    if !rels.contains(&rel_path(&f, &framework)) {
+                    if !names.contains(&rel_path(&f, &framework)) {
                         let _ = std::fs::remove_file(f);
                     }
                 }
                 for rel in &rels {
-                    let dst = framework.join(rel);
-                    sync_file(&src.join(rel), &dst, &mut r);
-                    files.push((format!("_framework/{rel}"), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+                    let (name, staged) = (web_name(rel), deflated.join("_framework").join(web_name(rel)));
+                    let dst = framework.join(&name);
+                    sync_web_file(&src.join(rel), &staged, &dst, &mut r);
+                    files.push((format!("_framework/{name}"), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
                 }
             } else {
                 let _ = std::fs::remove_dir_all(&framework);
-                for name in WEB_PLAYER_FILES {
-                    let dst = web_out.join(name);
-                    sync_file(&player.join(name), &dst, &mut r);
-                    files.push((name.to_string(), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+                for name in WEB_PLAYER_FILES.map(web_name) {
+                    let dst = web_out.join(&name);
+                    sync_web_file(&player.join(name.trim_end_matches(".z")), &deflated.join(&name), &dst, &mut r);
+                    files.push((name, std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
                 }
             }
             let template = if web_scripts { WEB_DOTNET_INDEX_HTML } else { WEB_INDEX_HTML };

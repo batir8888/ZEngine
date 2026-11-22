@@ -967,7 +967,7 @@ int offset;
     let (ok, msg) = app.build_player(&web_out);
     assert!(ok, "{msg}");
     assert_eq!(app.build_pipeline.last_build.scripting_backend, "Mono");
-    assert!(!web_out.join("zengine_player.wasm").exists());
+    assert!(!web_out.join("zengine_player.wasm").exists() && !web_out.join("zengine_player.wasm.z").exists());
     assert_eq!(std::fs::read_to_string(web_out.join("_framework/dotnet.js")).unwrap(), "js");
     let page = std::fs::read_to_string(web_out.join("index.html")).unwrap();
     assert!(page.contains("./_framework/dotnet.js") && page.contains("game.pak"), "{page}");
@@ -981,7 +981,9 @@ int offset;
     write(&framework.join("dotnet.native.wasm"), "new");
     let (ok, msg) = app.build_player(&web_out);
     assert!(ok, "{msg}");
-    assert!(!web_out.join("_framework/old.wasm").exists() && web_out.join("_framework/dotnet.native.wasm").is_file());
+    assert!(
+        !web_out.join("_framework/old.wasm.z").exists() && web_out.join("_framework/dotnet.native.wasm.z").is_file()
+    );
     std::fs::remove_dir_all(&players).unwrap();
     app.shutdown();
 }

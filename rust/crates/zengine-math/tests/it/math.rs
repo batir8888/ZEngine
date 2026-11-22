@@ -67,3 +67,17 @@ fn ray_queries() {
     grown.encapsulate(&b.transformed(&Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0))));
     assert!(near3(grown.center(), Vec3::new(10.0, 0.0, 0.0)));
 }
+
+#[test]
+fn halves_round_trip_exactly() {
+    for h in 0..=u16::MAX {
+        let f = f32_from_f16(h);
+        if f.is_nan() {
+            assert!(f16_bits(f) & 0x7c00 == 0x7c00, "{h:#x}");
+        } else {
+            assert_eq!(f16_bits(f), h, "{h:#x} -> {f}");
+        }
+    }
+    assert_eq!(f32_from_f16(f16_bits(1.5)), 1.5);
+    assert_eq!(f32_from_f16(0x0001), 2.0f32.powi(-24));
+}
