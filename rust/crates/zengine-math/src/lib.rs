@@ -39,6 +39,24 @@ pub fn f16_bits(f: f32) -> u16 {
     sign | (h + round) as u16
 }
 
+/// IEEE half-precision bits as an f32 (exact: `f16_bits` gives the bits back).
+pub fn f32_from_f16(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let man = (h & 0x3ff) as u32;
+    let bits = match exp {
+        0 if man == 0 => sign,
+        0 => {
+            // subnormal: shift the mantissa up until its leading one is the implicit bit
+            let lead = man.leading_zeros() - 21; // zeros above bit 10 within the 11-bit field
+            sign | ((113 - lead) << 23) | ((man << lead) & 0x3ff) << 13
+        }
+        31 => sign | 0x7f80_0000 | man << 13,
+        _ => sign | ((exp + 112) << 23) | man << 13,
+    };
+    f32::from_bits(bits)
+}
+
 #[inline]
 pub fn clamp(v: f32, a: f32, b: f32) -> f32 {
     if v < a {
