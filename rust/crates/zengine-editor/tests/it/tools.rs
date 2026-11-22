@@ -568,6 +568,71 @@ fn player_build_copies_the_game_incrementally() {
     app.shutdown();
 }
 
+/// Textures and OBJ meshes go as their import cache alone (the player reads it without the source); the cache of
+/// assets the project no longer has stays out.
+#[test]
+fn player_build_ships_the_import_cache_instead_of_the_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    app.exe_dir = fake_editor_dir(dir.path());
+    let root = app.project_root.clone();
+    let px: Vec<u8> = (0..16 * 16).flat_map(|i| [(i * 3) as u8, 90, 30, 255]).collect();
+    assert!(zengine_assets::save_png(&root.join("Assets/Wall.png"), 16, 16, &px));
+    std::fs::write(root.join("Assets/Bad.png"), b"not an image").unwrap();
+    std::fs::write(root.join("Assets/Tri.obj"), b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let orphan = root.join("Library/Imported/0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("texture.ptex"), b"PTEX of a deleted texture").unwrap();
+    app.db().refresh();
+    let wall = app.db().ref_from_path("Assets/Wall.png");
+    let tri = app.db().ref_from_path("Assets/Tri.obj");
+    let start = app.engine.settings().start_scene.clone();
+    app.engine.settings_mut().build_scenes = vec![zengine_engine::BuildScene { path: start, enabled: true }];
+
+    let out = dir.path().join("Out");
+    let (ok, msg) = app.build_player(&out);
+    assert!(ok, "{msg}");
+    assert!(!out.join("Assets/Wall.png").exists() && out.join("Assets/Wall.png.meta").is_file());
+    assert!(out.join(format!("Library/Imported/{wall}/texture.ptex")).is_file());
+    assert!(!out.join("Assets/Tri.obj").exists() && out.join("Assets/Tri.obj.meta").is_file());
+    assert!(out.join(format!("Library/Imported/{tri}/mesh.pmesh")).is_file());
+    assert!(out.join("Assets/Bad.png").is_file(), "no cache: the source goes");
+    assert!(!out.join("Library/Imported/0123456789abcdef0123456789abcdef").exists());
+    let text = std::fs::read_to_string(out.join(zengine_assets::CACHE_ONLY_ASSETS)).unwrap();
+    let index: Json = serde_json::from_str(&text).unwrap();
+    let listed: Vec<(&str, &str)> = index["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["path"].as_str().unwrap(), a["guid"].as_str().unwrap()))
+        .collect();
+    assert!(listed.contains(&("Assets/Wall.png", wall.as_str())), "{listed:?}");
+    assert!(listed.contains(&("Assets/Tri.obj", tri.as_str())), "{listed:?}");
+    assert!(!listed.iter().any(|a| a.0 == "Assets/Bad.png"), "{listed:?}");
+
+    // The build folder as the player opens it: the assets have records and load from the cache.
+    let mut player = zengine_assets::AssetDatabase::new();
+    player.set_project_root(&out);
+    player.refresh();
+    let t = player.load_texture(&wall).expect("texture from its cache");
+    assert_eq!((t.width, t.height), (16, 16));
+    assert_eq!(player.load_mesh(&tri).expect("mesh from its cache").vertices.len(), 3);
+
+    // A changed source goes again (its cache is stale until the next import).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(root.join("Assets/Tri.obj"), b"v 0 0 0\nv 2 0 0\nv 0 2 0\nv 2 2 0\nf 1 2 3\nf 2 4 3\n").unwrap();
+    app.db().invalidate_caches();
+    let (ok, msg) = app.build_player(&out);
+    assert!(ok, "{msg}");
+    assert!(!out.join("Assets/Tri.obj").exists(), "the build imports OBJ meshes first");
+    let mut player = zengine_assets::AssetDatabase::new();
+    player.set_project_root(&out);
+    player.refresh();
+    assert_eq!(player.load_mesh(&tri).unwrap().vertices.len(), 4, "the new mesh: two triangles on four vertices");
+    app.shutdown();
+}
+
 fn zengine_player_boot(out: &Path) -> bool {
     let text = std::fs::read_to_string(out.join("boot.json")).unwrap_or_default();
     serde_json::from_str::<Json>(&text).ok().and_then(|j| j.get("server").and_then(Json::as_bool)).unwrap_or(false)

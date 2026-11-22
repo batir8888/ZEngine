@@ -144,6 +144,26 @@ fn vertex_bytes(v: &Vertex, out: &mut Vec<u8>) {
     }
 }
 
+/// The first `n` bytes of a file (fewer when it is shorter).
+fn read_head(file: &Path, n: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(n);
+    std::fs::File::open(file).ok()?.take(n as u64).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
+/// Whether the mesh cache `file` was made from the source whose [`source_stamp`] is `stamp` (header only).
+pub fn mesh_cache_current(file: &Path, stamp: u64) -> bool {
+    read_head(file, MESH_HEADER).is_some_and(|d| {
+        d.len() == MESH_HEADER
+            && &d[0..4] == b"PMSH"
+            && u32::from_le_bytes(rd(&d, 4)) == MESH_CACHE_VERSION
+            && u64::from_le_bytes(rd(&d, 8)) == stamp
+    })
+}
+
+/// The cached mesh made from the source whose [`source_stamp`] is `stamp`. A `stamp` of 0 (no source file: a
+/// player build ships the cache in its place) takes the cache whatever it was made from.
 pub fn read_mesh_cache(file: &Path, stamp: u64, name: &str) -> Option<Mesh> {
     let d = files::read_binary_file(file).ok()?;
     if d.len() < MESH_HEADER || &d[0..4] != b"PMSH" {
@@ -153,7 +173,10 @@ pub fn read_mesh_cache(file: &Path, stamp: u64, name: &str) -> Option<Mesh> {
     let st = u64::from_le_bytes(rd(&d, 8));
     let nv = u64::from_le_bytes(rd(&d, 16)) as usize;
     let ni = u64::from_le_bytes(rd(&d, 24)) as usize;
-    if version != MESH_CACHE_VERSION || st != stamp || d.len() != MESH_HEADER + nv * VERTEX_BYTES + ni * 4 {
+    if version != MESH_CACHE_VERSION
+        || (stamp != 0 && st != stamp)
+        || d.len() != MESH_HEADER + nv * VERTEX_BYTES + ni * 4
+    {
         return None;
     }
     let f = |off: usize| f32::from_le_bytes(rd(&d, off));
@@ -381,6 +404,21 @@ const TEXTURE_CACHE_VERSION: u32 = 1;
 /// The C++ header struct: 68 bytes of fields padded to 72.
 const TEXTURE_HEADER: usize = 72;
 
+/// Whether the texture cache `file` was made from the source whose [`source_stamp`] is `stamp` with the import
+/// settings whose [`settings_hash`] is `settings` (header only).
+pub fn texture_cache_current(file: &Path, stamp: u64, settings: u64) -> bool {
+    read_head(file, TEXTURE_HEADER).is_some_and(|d| {
+        d.len() == TEXTURE_HEADER
+            && &d[0..4] == b"PTEX"
+            && u32::from_le_bytes(rd(&d, 4)) == TEXTURE_CACHE_VERSION
+            && u64::from_le_bytes(rd(&d, 8)) == stamp
+            && u64::from_le_bytes(rd(&d, 16)) == settings
+    })
+}
+
+/// Fills `job.tex` from its cache when that was made from the source whose [`source_stamp`] is `stamp` with the
+/// settings whose [`settings_hash`] is `settings`. A `stamp` of 0 (no source file: a player build ships the cache in
+/// its place) takes the cache whatever it was made from.
 pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bool {
     if job.cache.as_os_str().is_empty() {
         return false;
@@ -392,7 +430,7 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
     let u32_at = |o: usize| u32::from_le_bytes(rd(&d, o));
     let i32_at = |o: usize| i32::from_le_bytes(rd(&d, o));
     let u64_at = |o: usize| u64::from_le_bytes(rd(&d, o));
-    if u32_at(4) != TEXTURE_CACHE_VERSION || u64_at(8) != stamp || u64_at(16) != settings {
+    if u32_at(4) != TEXTURE_CACHE_VERSION || (stamp != 0 && (u64_at(8) != stamp || u64_at(16) != settings)) {
         return false;
     }
     let mut tex = Texture {
@@ -469,8 +507,10 @@ pub fn write_texture_cache(job: &TextureJob, stamp: u64, settings: u64) {
 
 /// Cache, else decode (and cache the result). Returns whether the file had to be decoded.
 pub fn run_texture_job(job: &mut TextureJob) -> bool {
+    // Without the source file (stamp 0) the cache is all there is: a player build leaves out the images it ships
+    // the cache of.
     let (stamp, settings) = (source_stamp(&job.file), settings_hash(&job.settings));
-    if stamp != 0 && read_texture_cache(job, stamp, settings) {
+    if read_texture_cache(job, stamp, settings) {
         return false;
     }
     if decode_texture_file(job) && stamp != 0 {

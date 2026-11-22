@@ -13,7 +13,8 @@ pub mod primitives;
 mod types;
 
 pub use database::{
-    AssetDatabase, BUILTIN_MATERIALS, BUILTIN_TEXTURES, ChangedFn, ImportFn, ImportHooks, SubAssetProvider,
+    AssetDatabase, BUILTIN_MATERIALS, BUILTIN_TEXTURES, CACHE_ONLY_ASSETS, ChangedFn, ImportFn, ImportHooks,
+    SubAssetProvider,
 };
 pub use import::save_png;
 pub use picking::{RaycastHit, hierarchy_bounds, object_bounds, raycast, screen_ray};
