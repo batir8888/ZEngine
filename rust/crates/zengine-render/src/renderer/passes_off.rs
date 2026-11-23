@@ -36,7 +36,9 @@ fn bit(name: &str) -> u32 {
 }
 
 fn off() -> u32 {
-    OFF.load(Ordering::Relaxed) | ALWAYS_OFF
+    // Occlusion culling is compute work: off in the renderer's mode without compute.
+    let no_compute = if crate::program::no_compute() { 1 << 10 } else { 0 };
+    OFF.load(Ordering::Relaxed) | ALWAYS_OFF | no_compute
 }
 
 /// Turns off the passes of a comma-separated list of [`PASS_NAMES`] (empty: none); an unknown name is an error and
@@ -98,6 +100,8 @@ mod tests {
     fn web_builds_never_draw_ssrtgi() {
         assert_eq!(PASS_NAMES[4], "ssrtgi");
         assert_eq!(ALWAYS_OFF, if cfg!(target_os = "emscripten") { bit("ssrtgi") } else { 0 });
+        // What `off` turns off without compute.
+        assert_eq!(1 << 10, bit("occlusion"));
     }
 
     #[test]

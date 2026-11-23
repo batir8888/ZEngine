@@ -31,7 +31,9 @@ pub(super) struct InstanceCull {
 
 /// Is `r` a chunk of a batch whose instances the GPU culls (big enough, its mesh with bounds)?
 pub(super) fn on_gpu(r: &Rec<OwnDraws>) -> bool {
-    r.instances.as_ref().is_some_and(|c| c.total >= MIN_INSTANCES) && r.mesh.bounds.is_valid()
+    r.instances.as_ref().is_some_and(|c| c.total >= MIN_INSTANCES)
+        && r.mesh.bounds.is_valid()
+        && !crate::program::no_compute()
 }
 
 /// The big batches among the chunks of a shadow map (`slots`) that the map sees enough of to cull them on the GPU, as

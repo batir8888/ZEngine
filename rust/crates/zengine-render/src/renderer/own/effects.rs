@@ -216,6 +216,10 @@ impl State {
     }
 
     fn simulate_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) -> Result<(), String> {
+        // Effects run on compute kernels: none in the mode without compute.
+        if crate::program::no_compute() {
+            return Ok(());
+        }
         let State { device, effects, shader_errors, .. } = self;
         let depth = effects.depth.clone();
         let mut live = FastSet::default();

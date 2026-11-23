@@ -874,19 +874,24 @@ Windows и Linux.
      uniform-блоки и текстурные юниты), чтение через PBO и `fenceSync` на следующем кадре, загрузчик функций GL с
      прямой ссылкой на `glGetBufferSubData`. Это несколько сессий; до паритета (картинка Norilsk на ANGLE D3D11, Vulkan и
      GL, FPS не ниже wgpu) WebGL 2 остаётся на wgpu.
-   - План первых шагов WebGL 2 на `glow` (2026-11-23, в коде не начат):
-     1. Разделить `ZENGINE_WEBGL` в `zengine.hlsl`: сейчас он значит сразу пять вещей — лампы в константах (нет
-        storage-буферов), нет карт теней (это ограничение рендерера wgpu на GL, а не WebGL 2: свой бэкенд тени
-        нарисует), нет массивов кубов (зонды отражений), нет `textureQueryLevels` и развёрнутый цикл ламп с
-        постоянными индексами для ANGLE. Своему WebGL 2 нужны все, кроме теней: отдельные дефайны (например,
-        `ZENGINE_LIGHT_CONSTANTS`, `ZENGINE_NO_CUBE_ARRAYS`, `ZENGINE_GLES`), `ZENGINE_WEBGL` — их сумма для wgpu.
-     2. Режим общего рендерера без compute, сначала на своём D3D12 под переменной окружения: отсечение экземпляров
-        только чанками на CPU (`instance_cull::on_gpu` — false), без окклюзии (`occlusion.rs`), без каскадов излучения
-        и compute-проходов `effects.rs`, лампы в константах — `frame::light_rows(…, grid: false, …)` без
-        `frame::light_grid` и шейдеры с `ZENGINE_LIGHT_CONSTANTS`. Приёмка — зеркальный тест против обычного пути
-        (`tests/it/d3d12.rs`): та же картинка при не больше `cb::MAX_LIGHTS` ламп в виде, числа вызовов могут
-        отличаться.
-     3. Бэкенд `gpu` на `glow` с API `webgpu.rs`, GLSL ES из сборки и чтение через PBO — по оценке выше.
+   - WebGL 2 на `glow`, шаги 1–2 сделаны (2026-11-23):
+     1. `ZENGINE_WEBGL` в `zengine.hlsl` разделён на пять дефайнов и теперь лишь включает их все (для wgpu):
+        `ZENGINE_LIGHT_CONSTANTS` (лампы в константах, без сетки), `ZENGINE_NO_SHADOW_MAPS`, `ZENGINE_NO_CUBE_ARRAYS`
+        (без зондов отражений), `ZENGINE_NO_REALTIME_PROBES`, `ZENGINE_GLES` (развёрнутый цикл ламп, без
+        `textureQueryLevels`). Препроцессированные шейдеры с `ZENGINE_WEBGL` и без него совпадают с прежними байт в байт.
+        С `ZENGINE_LIGHT_CONSTANTS` без `ZENGINE_NO_SHADOW_MAPS` в `b7` остаются только матрицы локальных теней
+        (256 строк).
+     2. Режим общего рендерера без compute — `ZENGINE_NO_COMPUTE=1` (`program::no_compute`): отсечение экземпляров
+        только на CPU (`instance_cull::on_gpu` — false, а с ним и непрямые отрисовки), окклюзия выключена
+        (`passes_off`), нет каскадов излучения и проходов `effects.rs` (VFX нет вовсе), в кадре до `cb::MAX_LIGHTS`
+        ламп в константах, в строках ламп — только матрицы теней (`frame::shadow_rows`), стадии компилируются с
+        `program::NO_COMPUTE_DEFINES` (и так же называются в кэше сборки). Зеркальный тест
+        `d3d12::the_renderer_without_compute_draws_what_it_draws_with_it`: направленная, точечная и прожекторная лампа
+        с тенями под отладочным слоем — та же картинка (не больше 4 пикселей с разницей больше 2). Слоем проверки Vulkan
+        режим тоже чист. Весь прогон тестов под `ZENGINE_NO_COMPUTE=1` падает только на
+        `precompile::builds_ship_the_variants_their_materials_use` (ждёт живой VFX).
+     3. Дальше: бэкенд `gpu` на `glow` с API `webgpu.rs`, GLSL ES из сборки и чтение через PBO — по оценке выше; в вебе
+        режим без compute включать бэкендом, а не переменной окружения.
 4. wgpu и naga — из зависимостей. На Windows сделано (2026-11-09), на Linux — 2026-11-10; веб — после WebGL 2 на
    `glow`. naga остаётся в редакторе и `zengine` (перевод в WGSL при сборке игры), пока его не заменит свой
    перевод или DXC научится WGSL. `scripts\dist.ps1 -Fast` собирает плеер вместе с редактором, и фича `wgsl`

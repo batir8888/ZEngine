@@ -500,8 +500,10 @@ impl State {
         let view_proj = vp.view * vp.proj;
         let frustum = Frustum::from_view_proj(&view_proj);
         let mut all_lights = frame::gather_lights(scene, vp, true);
-        let mut lights =
-            light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(light_clusters::BUFFER_LIGHTS));
+        // Without compute the lights are those of the frame constants, as on WebGL 2.
+        let no_compute = crate::program::no_compute();
+        let most = if no_compute { cb::MAX_LIGHTS } else { light_clusters::BUFFER_LIGHTS };
+        let mut lights = light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(most));
         if crate::renderer::passes_off::is_off("local-lights") {
             lights.retain(|l| l.light_type == 0);
         }
@@ -740,13 +742,17 @@ impl State {
         for (a, l) in all_lights.iter_mut().zip(&lights).take_while(|(_, l)| l.light_type == 0) {
             *a = l.clone();
         }
-        // The own backends always have the light buffer and grid (WebGPU too: its stages are not WebGL's).
-        let mut light_rows = frame::light_rows(&lights, do_shadow, true, slice_count * 4, &mut f);
+        // The own backends have the light buffer and grid (WebGPU too: its stages are not WebGL's); without compute
+        // the light rows hold only the view-projections of the local shadow slices.
+        let mut light_rows = frame::light_rows(&lights, do_shadow, !no_compute, slice_count * 4, &mut f);
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
-        let grid = !lights.is_empty();
+        let grid = !lights.is_empty() && !no_compute;
+        let slices: Vec<Mat4> = local_vp.iter().map(|(m, _)| *m).collect();
         if grid {
-            let slices: Vec<Mat4> = local_vp.iter().map(|(m, _)| *m).collect();
             frame::light_grid(&lights, directional, &slices, &mut light_rows, &mut pass.grid, vp, &mut f);
+        } else if no_compute {
+            light_rows.clear();
+            frame::shadow_rows(&slices, &mut light_rows, &mut f);
         }
         f.fog_color = cb::color(st.fog_color);
         f.fog_params = [if vp.fog { st.fog_mode as f32 } else { 0.0 }, st.fog_density, st.fog_start, st.fog_end];
@@ -774,6 +780,8 @@ impl State {
         }
         let probes = match baked {
             Some(baked) => Some(baked),
+            // The cascades are compute kernels.
+            None if no_compute => None,
             None => {
                 let auto_sky = pass.auto_sky.as_ref();
                 let (cascades, all) = (&mut pass.probes, &all_lights);
