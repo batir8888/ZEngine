@@ -2526,6 +2526,12 @@ public class JobsProbe : MonoBehaviour
         bool right = math.all(output[777] == new float3(1554f, 2f, 0f)) && sum.Value == 2f * n;
         var seen = new NativeHashSet<int>(16, Allocator.Temp);
         for (int i = 0; i < n; i++) seen.Add(threads[i]);
+        // On a busy CPU (all the test processes of a nextest run) one worker can take every batch: schedule again.
+        for (int tries = 0; seen.Count < 2 && tries < 20; tries++)
+        {
+            new ScaleJob { Input = input, Output = output, Threads = threads, Scale = 2f }.Schedule(n, 256).Complete();
+            for (int i = 0; i < n; i++) seen.Add(threads[i]);
+        }
         new GameObject("Jobs1:" + right + ":" + (seen.Count > 1) + ":" + mainAccess + ":" + conflict + ":" + scale.IsCompleted);
         input.Dispose();
         output.Dispose();

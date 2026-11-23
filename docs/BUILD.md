@@ -226,9 +226,16 @@ scripts\player-web.cmd                                                 rem ил�
 
 ```bat
 cd rust
-cargo test --workspace
+cargo nextest run --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+`cargo nextest` (`cargo install cargo-nextest --locked`) запускает каждый тест в своём процессе и все бинарники сразу:
+40–60 с против 144 с у `cargo test --workspace`, который идёт по бинарникам по очереди (на прогретом ноутбуке
+94–105 с против 125 с). Его настройки —
+`rust/.config/nextest.toml`: ZEngine.dll для тестов скриптинга собирается один раз (`tools/nextest/managed.py`, нужен
+`python`), долгие тесты стартуют первыми, тесты, которым нельзя идти параллельно, собраны в группы. `cargo test`
+по-прежнему работает, в том числе для одного теста или фильтра.
 
 Интеграционные тесты крейта собраны в один исполняемый файл `tests/it/main.rs`, файлы `tests/it/*.rs` — его модули:
 так крейт и его зависимости линкуются один раз, а не на каждый файл (exe с PDB — сотни МБ). Новый файл тестов
