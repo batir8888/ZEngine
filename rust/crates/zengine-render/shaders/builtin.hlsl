@@ -680,7 +680,7 @@ GiTargets PSGiSpatial(FsOut i) {
                 float3 sn = DecodeNormal(extraTex.Load(GiFullPixel(float2(at) + 0.5)).xy);
                 float nw = max(dot(n, sn), 0.0);
                 nw *= nw; nw *= nw; nw *= nw;
-                float h = (x == 0 ? 1.0 : 0.5) * (y == 0 ? 1.0 : 0.5);
+                float h = (x == 0 ? 1.0f : 0.5f) * (y == 0 ? 1.0f : 0.5f);
                 float w = h * nw * saturate(1.0 - abs(s.z - z) / (0.02 * z + 0.02)) * (s.z > 0.0 ? 1.0 : 0.0);
                 gi += giATex.Load(int3(at, 0)) * w;
                 bent += s.xy * w;

@@ -23,10 +23,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory6,
-    IDXGIOutput, IDXGISwapChain3,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIAdapter3,
+    IDXGIFactory6, IDXGIOutput, IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_DEBUG_DXGI, DXGI_INFO_QUEUE_MESSAGE, DXGI_INFO_QUEUE_MESSAGE_SEVERITY_WARNING, DXGIGetDebugInterface1,
@@ -850,8 +850,9 @@ pub struct Device {
 
 impl Device {
     /// The first hardware adapter that makes a feature level 11.0 device of resource binding tier 2 or more, by GPU
-    /// preference. `debug` turns on the D3D12 debug layer for the whole process (from then on every device has it);
-    /// see [`Device::debug_messages`].
+    /// preference: the fastest GPU, or with `ZENGINE_GPU_PREFERENCE=low-power` the most frugal one (the integrated GPU of
+    /// a laptop, to measure what a game costs there). `debug` turns on the D3D12 debug layer for the whole process
+    /// (from then on every device has it); see [`Device::debug_messages`].
     pub fn new(debug: bool) -> Result<Device, String> {
         let _driver = crate::driver::lock();
         // SAFETY: plain D3D12/DXGI calls; every out pointer is a local that outlives the call.
@@ -866,11 +867,13 @@ impl Device {
                 flags = DXGI_CREATE_FACTORY_DEBUG;
             }
             let factory: IDXGIFactory6 = check("DXGI factory", CreateDXGIFactory2(flags))?;
+            let preference = match std::env::var("ZENGINE_GPU_PREFERENCE").as_deref() {
+                Ok("low-power") => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                _ => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            };
             let mut found = None;
             for i in 0.. {
-                let Ok(adapter) =
-                    factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-                else {
+                let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, preference) else {
                     break;
                 };
                 let desc = check("adapter description", adapter.GetDesc1())?;

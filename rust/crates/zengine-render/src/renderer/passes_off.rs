@@ -26,8 +26,17 @@ pub const PASS_NAMES: [&str; 15] = [
 
 static OFF: AtomicU32 = AtomicU32::new(0);
 
+/// Passes web builds never draw: screen-space GI (SSRTGI) costs a browser on an integrated GPU more than it gives
+/// (Norilsk, Intel UHD: 2.4-4 ms of a 15.6 ms frame); their indirect light comes from baked lighting or the radiance
+/// cascades.
+const ALWAYS_OFF: u32 = if cfg!(target_os = "emscripten") { 1 << 4 } else { 0 };
+
 fn bit(name: &str) -> u32 {
     1 << PASS_NAMES.iter().position(|n| *n == name).expect("a pass name")
+}
+
+fn off() -> u32 {
+    OFF.load(Ordering::Relaxed) | ALWAYS_OFF
 }
 
 /// Turns off the passes of a comma-separated list of [`PASS_NAMES`] (empty: none); an unknown name is an error and
@@ -46,12 +55,12 @@ pub fn set_passes_off(list: &str) -> Result<(), String> {
 
 /// Whether the pass `name` (one of [`PASS_NAMES`]) is turned off.
 pub(super) fn is_off(name: &str) -> bool {
-    OFF.load(Ordering::Relaxed) & bit(name) != 0
+    off() & bit(name) != 0
 }
 
 /// `vp` without the passes turned off, or `None` when none are.
 pub(super) fn view<'a>(vp: &ViewParams<'a>) -> Option<ViewParams<'a>> {
-    if OFF.load(Ordering::Relaxed) == 0 {
+    if off() == 0 {
         return None;
     }
     let mut v = vp.clone();
@@ -84,6 +93,12 @@ pub(super) fn view<'a>(vp: &ViewParams<'a>) -> Option<ViewParams<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_builds_never_draw_ssrtgi() {
+        assert_eq!(PASS_NAMES[4], "ssrtgi");
+        assert_eq!(ALWAYS_OFF, if cfg!(target_os = "emscripten") { bit("ssrtgi") } else { 0 });
+    }
 
     #[test]
     fn names_turn_passes_off() {
