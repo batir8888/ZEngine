@@ -6,6 +6,7 @@
 //!              [--record <dir> [--record-fps N]]   (every frame as <dir>/frame_000001.png..., game time at N fps)
 //!              [--server | -batchmode -nographics] [--tickrate N]
 //!              [--bench out.json [--warmup N]]   (uncapped; --frames N measured frames, default 600)
+//!              [--render-off bloom,shadows,...]   (profiling: these passes are not drawn, zengine_render::PASS_NAMES)
 //!              [--fps N]   (0 VSync, N > 0 FPS cap, -1 unlimited; default: unlimited)
 //!              [--show-fps] [--fullscreen]
 //!              [--no-audio] [--log-file <path>]
@@ -45,6 +46,8 @@ pub struct Args {
     pub bench: PathBuf,
     /// Benchmark frames run before measuring.
     pub warmup: i32,
+    /// Passes not drawn, comma-separated (profiling: a pass's cost as the frame time without it).
+    pub render_off: String,
     /// Initial frame pacing as the editor's "FPS limit" preference: 0 VSync, > 0 FPS cap, -1 unlimited.
     /// `None`: the editor's preference when run as `zengine-player` (development), else VSync.
     pub fps: Option<i32>,
@@ -79,6 +82,7 @@ impl Args {
             height: 720,
             bench: PathBuf::new(),
             warmup: 120,
+            render_off: String::new(),
             fps: None,
             show_fps: false,
             fullscreen: false,
@@ -126,6 +130,7 @@ impl Args {
                 "--height" => int(&mut it, &mut a.height),
                 "--bench" => a.bench = next(&mut it).into(),
                 "--warmup" => int(&mut it, &mut a.warmup),
+                "--render-off" => a.render_off = next(&mut it).to_string_lossy().into_owned(),
                 "--show-fps" => a.show_fps = true,
                 "--fullscreen" => a.fullscreen = true,
                 "--no-audio" => a.no_audio = true,
