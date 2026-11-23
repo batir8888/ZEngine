@@ -594,7 +594,7 @@ void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float 
     float3 L;
     float3 radiance = ZEngineLightRadianceTo(i, N, wpos, true, L);
     float NdL = saturate(dot(N, L));
-    if (NdL <= 0.0) return;
+    if (NdL <= 0.0 || !any(radiance > 0.0)) return;   // facing away, or out of the light's reach
     float3 H = normalize(L + V);
     float NdH = saturate(dot(N, H)), VdH = saturate(dot(V, H));
     float d = NdH * NdH * (a2 - 1.0) + 1.0;

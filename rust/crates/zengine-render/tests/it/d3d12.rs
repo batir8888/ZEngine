@@ -983,7 +983,14 @@ fn builtin_programs_make_d3d12_pipelines() {
     let mut globals = Vec::new();
     for (entry, b) in &built {
         match b {
-            Ok(b) => failures.extend(binding_problems(entry, &b.listing, &mut globals)),
+            Ok(b) => {
+                failures.extend(binding_problems(entry, &b.listing, &mut globals));
+                // Integrated GPUs (Intel UHD) have no doubles: the pipeline fails with E_INVALIDARG there. DXC computes
+                // in double what only float literals feed, e.g. `(a ? 1.0 : 0.5) * (b ? 1.0 : 0.5)`.
+                if b.listing.contains("Double-precision floating point") {
+                    failures.push(format!("{entry}: double-precision math (write the literals with an f suffix)"));
+                }
+            }
             Err(e) => failures.push(format!("{entry}: {e}")),
         }
     }
