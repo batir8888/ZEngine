@@ -301,6 +301,32 @@ fn sync_web_file(src: &Path, staged: &Path, dst: &Path, r: &mut BuildReport) -> 
     sync_file(staged, dst, r)
 }
 
+/// The boot config of the .NET web player, the JSON `dotnet.js` carries between `/*json-start*/` and `/*json-end*/`:
+/// where it starts and ends in `js`, and the config. None for a `dotnet.js` without one.
+fn web_boot_config(js: &str) -> Option<(usize, usize, Json)> {
+    const START: &str = "/*json-start*/";
+    let start = js.find(START)? + START.len();
+    let end = start + js[start..].find("/*json-end*/")?;
+    Some((start, end, serde_json::from_str(&js[start..end]).ok()?))
+}
+
+/// The assemblies the .NET web player starts from: its main assembly and the core assemblies of its boot config.
+fn web_boot_roots(js: &str) -> Option<Vec<String>> {
+    let (_, _, config) = web_boot_config(js)?;
+    let mut roots = vec![config.get("mainAssemblyName")?.as_str()?.to_owned()];
+    let core = config.pointer("/resources/coreAssembly").and_then(Json::as_array).into_iter().flatten();
+    roots.extend(core.filter_map(|a| a.get("name")?.as_str()).map(|n| n.trim_end_matches(".wasm").to_owned()));
+    Some(roots)
+}
+
+/// `dotnet.js` with its boot config no longer listing the assemblies `drop` (file names).
+fn web_boot_without(js: &str, drop: &HashSet<String>) -> Option<String> {
+    let (start, end, mut config) = web_boot_config(js)?;
+    let list = config.pointer_mut("/resources/assembly")?.as_array_mut()?;
+    list.retain(|a| a.get("name").and_then(Json::as_str).is_none_or(|n| !drop.contains(n)));
+    Some(format!("{}{}{}", &js[..start], serde_json::to_string_pretty(&config).ok()?, &js[end..]))
+}
+
 /// The page of a web build: loads `game.pak` and starts the player (`{{PRODUCT_NAME}}` is the title).
 const WEB_INDEX_HTML: &str = include_str!("../../../zengine-player/web/index.html");
 
@@ -915,13 +941,14 @@ impl EditorApp {
                 Err(err) => return fail(r, err),
             }
         };
-        // Scripting backend: --scripting-backend, else the Build Settings choice.
+        // Scripting backend: --scripting-backend, else the Build Settings choice. The web player's scripts always run
+        // on Mono's interpreter, whatever the choice (with NativeAOT they went to Library/AotBuild, not to game.pak).
         let aot = match self.args.scripting_backend.as_str() {
             "aot" => true,
             "coreclr" => false,
             "" => e.settings().scripting_backend == 1,
             other => return fail(r, format!("Unknown scripting backend '{other}' (coreclr, aot)")),
-        };
+        } && !web;
         r.scripting_backend = if web_scripts {
             "Mono"
         } else if web {
@@ -1557,7 +1584,40 @@ impl EditorApp {
                 if let Some(err) = err {
                     return fail(r, format!("Cannot read the web player {}: {err}", src.display()));
                 }
-                let rels: BTreeSet<String> = found.iter().map(|f| rel_path(f, &src)).collect();
+                let mut rels: BTreeSet<String> = found.iter().map(|f| rel_path(f, &src)).collect();
+                // The assemblies of the base library the game cannot reach stay out, and the boot config of
+                // dotnet.js no longer lists them (the runtime downloads every assembly it lists).
+                let mut boot = src.join("dotnet.js");
+                let js = std::fs::read_to_string(&boot).unwrap_or_default();
+                if let Some(roots) = web_boot_roots(&js) {
+                    let scripts = out_dir.join("Library").join("ScriptAssemblies");
+                    let cmd = json!({"cmd": "webAssemblies", "framework": src.to_string_lossy(),
+                        "scripts": scripts.to_string_lossy(), "roots": roots});
+                    let reply = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
+                    let drop: HashSet<String> = reply
+                        .get("drop")
+                        .and_then(Json::as_array)
+                        .map(|a| a.iter().filter_map(Json::as_str).map(str::to_owned).collect())
+                        .unwrap_or_default();
+                    let staged = deflated.join("_framework").join("dotnet.js");
+                    match web_boot_without(&js, &drop) {
+                        Some(trimmed) if !drop.is_empty() => {
+                            let current = std::fs::read_to_string(&staged).is_ok_and(|t| t == trimmed);
+                            let _ = std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")));
+                            if current || std::fs::write(&staged, &trimmed).is_ok() {
+                                let total = reply.get("assemblies").and_then(Json::as_u64).unwrap_or(0);
+                                let kept = total.saturating_sub(drop.len() as u64);
+                                log_info!("Build: the web player takes {kept} of its {total} assemblies");
+                                rels.retain(|rel| !drop.contains(rel));
+                                boot = staged;
+                            }
+                        }
+                        _ => {
+                            let why = reply.get("error").and_then(Json::as_str).unwrap_or("none to leave out");
+                            log_warn!("Build: the web player takes all its assemblies ({why})");
+                        }
+                    }
+                }
                 let names: BTreeSet<String> = rels.iter().map(|rel| web_name(rel)).collect();
                 for f in walk_files(&framework).0 {
                     if !names.contains(&rel_path(&f, &framework)) {
@@ -1567,7 +1627,8 @@ impl EditorApp {
                 for rel in &rels {
                     let (name, staged) = (web_name(rel), deflated.join("_framework").join(web_name(rel)));
                     let dst = framework.join(&name);
-                    sync_web_file(&src.join(rel), &staged, &dst, &mut r);
+                    let from = if rel == "dotnet.js" { boot.clone() } else { src.join(rel) };
+                    sync_web_file(&from, &staged, &dst, &mut r);
                     files.push((format!("_framework/{name}"), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
                 }
             } else {
