@@ -35,9 +35,9 @@ windows = { version = "0.62", features = [
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 ash = "0.38"
 raw-window-handle = "0.6"
-# WGSL of web builds: the editor translates the SPIR-V of the stages WebGPU runs when it builds a game (wgsl.rs,
-# feature `wgsl`). Players do not, so naga stays out of them.
-naga = { version = "30", features = ["spv-in", "wgsl-out"], optional = true }
+# WGSL and GLSL ES of web builds: the editor translates the SPIR-V of the stages WebGPU and WebGL 2 run when it builds a
+# game (wgsl.rs, glsl.rs, features `wgsl` and `glsl`). Players do not, so naga stays out of them.
+naga = { version = "30", features = ["spv-in", "wgsl-out", "glsl-out"], optional = true }
 
 # Web builds still render through wgpu (WebGL 2); no other platform compiles it.
 [target.'cfg(target_os = "emscripten")'.dependencies]
@@ -51,10 +51,12 @@ glow = "0.17"
 [features]
 # Translating stages to WGSL for web builds (the editor and the command line build games; players do not).
 wgsl = ["dep:naga"]
+# Translating stages to GLSL ES 3.00 for the WebGL 2 backend of web builds.
+glsl = ["dep:naga"]
 
 [dev-dependencies]
 # The tests build web shader caches too.
-zengine-render = { path = ".", features = ["wgsl"] }
+zengine-render = { path = ".", features = ["wgsl", "glsl"] }
 tempfile.workspace = true
 # GLSL ES output: the web shaders are checked as wgpu's GL backend translates them.
 naga = { version = "30", features = ["spv-in", "glsl-out", "wgsl-in"] }

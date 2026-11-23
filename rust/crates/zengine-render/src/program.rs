@@ -10,9 +10,9 @@
 #[cfg(target_os = "emscripten")]
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::HashMap;
 #[cfg(target_os = "emscripten")]
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -525,21 +525,53 @@ pub(crate) fn set_webgl_stages(on: bool) {
     WEBGL_STAGES.store(on, Ordering::Relaxed);
 }
 
-/// The renderer's mode without compute shaders and storage buffers in draws (`ZENGINE_NO_COMPUTE=1`, read once): what
-/// the own WebGL 2 backend will run, tried on D3D12 and Vulkan first. No GPU instance culling, occlusion culling,
-/// radiance cascades or visual effects; the view's most significant lights (at most `cb::MAX_LIGHTS`) in the frame
-/// constants, and every stage compiled with [`NO_COMPUTE_DEFINES`].
+/// The renderer's mode without compute shaders and storage buffers in draws: what the own WebGL 2 backend runs
+/// ([`set_no_compute`]), on D3D12 and Vulkan with `ZENGINE_NO_COMPUTE=1` (read once). No GPU instance culling,
+/// occlusion culling, radiance cascades or visual effects; the view's most significant lights (at most
+/// `cb::MAX_LIGHTS`) in the frame constants, and every stage compiled with [`NO_COMPUTE_DEFINES`].
 pub fn no_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("ZENGINE_NO_COMPUTE").is_some_and(|v| !v.is_empty() && v != "0"))
+    NO_COMPUTE.load(Ordering::Relaxed)
+        || *ON.get_or_init(|| std::env::var_os("ZENGINE_NO_COMPUTE").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Set by a backend without compute (WebGL 2) before it compiles anything.
+static NO_COMPUTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The renderer runs without compute from here on ([`no_compute`]): the WebGL 2 backend turns it on when it opens.
+pub fn set_no_compute() {
+    NO_COMPUTE.store(true, Ordering::Relaxed);
 }
 
 /// Defines of every stage in the mode without compute ([`no_compute`]): see the top of `zengine.hlsl`.
 pub const NO_COMPUTE_DEFINES: [&str; 2] = ["ZENGINE_LIGHT_CONSTANTS=1", "ZENGINE_NO_REALTIME_PROBES=1"];
 
-/// `defines` with those of the renderer's mode ([`NO_COMPUTE_DEFINES`] when [`no_compute`]).
+/// `defines` with those of the renderer's mode ([`NO_COMPUTE_DEFINES`] when [`no_compute`], unless there already).
 fn mode_defines(defines: &[String]) -> std::borrow::Cow<'_, [String]> {
-    if no_compute() { [defines, &NO_COMPUTE_DEFINES.map(str::to_owned)].concat().into() } else { defines.into() }
+    let missing = NO_COMPUTE_DEFINES.iter().filter(|d| !defines.iter().any(|x| x == *d));
+    if no_compute() && missing.clone().next().is_some() {
+        defines.iter().cloned().chain(missing.map(|d| (*d).to_owned())).collect::<Vec<_>>().into()
+    } else {
+        defines.into()
+    }
+}
+
+/// Defines of every stage the own WebGL 2 backend runs, on top of the mode without compute ([`webgl_defines`]):
+/// GLSL ES 3.00 has no cube map arrays (no reflection probes) and no `textureQueryLevels`, and ANGLE on Direct3D 11
+/// links the lit shaders only with the light arrays read at constant indices.
+pub const WEBGL_DEFINES: [&str; 2] = ["ZENGINE_NO_CUBE_ARRAYS=1", "ZENGINE_GLES=1"];
+
+/// The defines a stage of `defines` compiles with on the own WebGL 2 backend: [`WEBGL_DEFINES`], then
+/// [`NO_COMPUTE_DEFINES`], in this order everywhere, since cache names hash them (the editor precompiling a web
+/// build runs with compute, the web player without).
+pub fn webgl_defines(defines: &[String]) -> Vec<String> {
+    let mut all = defines.to_vec();
+    for d in WEBGL_DEFINES.iter().chain(&NO_COMPUTE_DEFINES) {
+        if !all.iter().any(|x| x == d) {
+            all.push((*d).to_owned());
+        }
+    }
+    all
 }
 
 fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: bool) -> Result<Vec<u32>, String> {
@@ -731,6 +763,70 @@ pub fn shipped_wgsl(source: &str, entry: &str, stage: Stage, defines: &[String])
     Err(format!("{entry} ({stage:?}) was not translated to WGSL when the game was built"))
 }
 
+/// The cache file name of a stage's GLSL ([`crate::glsl`]): a hash of what its SPIR-V and DXIL come from.
+fn glsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
+    let key = hash_parts(&[
+        source,
+        entry,
+        &format!("{stage:?}"),
+        &defines.join(";"),
+        &dxc::dxil_stage_flavour(),
+        "naga-glsl-es300-1",
+    ]);
+    format!("{key:016x}.{}", crate::glsl::EXTENSION)
+}
+
+/// Puts a stage's GLSL ES 3.00 into `dir`, a web build's shader cache: the own WebGL 2 backend's stage
+/// ([`crate::vulkan::compile_stage`], the SPIR-V bound by DXIL registers) translated by naga ([`crate::glsl`]).
+/// `defines` are the backend's already ([`webgl_defines`]).
+#[cfg(all(feature = "glsl", not(target_os = "emscripten")))]
+pub fn precompile_glsl_stage(
+    dir: &Path,
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<PathBuf, String> {
+    let file = dir.join(glsl_file_name(source, entry, stage, defines));
+    if file.is_file() {
+        return Ok(file);
+    }
+    let (code, _) = crate::vulkan::compile_stage(source, entry, stage, defines)?;
+    let glsl = crate::glsl::translate(&code, stage)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(&file, glsl.to_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// Players build no games: only the editor and the command line translate stages to GLSL (feature `glsl`).
+#[cfg(not(all(feature = "glsl", not(target_os = "emscripten"))))]
+pub fn precompile_glsl_stage(
+    _dir: &Path,
+    _source: &str,
+    entry: &str,
+    stage: Stage,
+    _defines: &[String],
+) -> Result<PathBuf, String> {
+    Err(format!("{entry} ({stage:?}): this build does not translate shaders to GLSL (feature glsl)"))
+}
+
+/// The name a web player on WebGL 2 looks a stage of `defines` ([`webgl_defines`] already) up by in the build's
+/// shader cache.
+pub fn glsl_file_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
+    glsl_cache_name(source, entry, stage, &mode_defines(defines))
+}
+
+/// A stage's GLSL from the build's shader cache ([`precompile_glsl_stage`]): web players translate nothing.
+#[cfg(target_os = "emscripten")]
+pub fn shipped_glsl(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
+    let name = glsl_file_name(source, entry, stage, defines);
+    if let Some(bytes) = shipped_caches().iter().find_map(|d| std::fs::read(d.join(&name)).ok()) {
+        return Ok(bytes);
+    }
+    SHIPPED_MISSES.with(|m| m.set(m.get() + 1));
+    Err(format!("{entry} ({stage:?}) was not translated to GLSL when the game was built"))
+}
+
 /// One stage: DXC, then naga (parse + validate), then a wgpu shader module.
 #[cfg(target_os = "emscripten")]
 pub fn build_stage(
@@ -747,7 +843,7 @@ pub fn build_stage(
     let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
     let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
         .map_err(|e| format!("{entry}: SPIR-V not understood by naga: {e}"))?;
-    parallel_loop_phis(&mut module);
+    crate::glsl::parallel_loop_phis(&mut module);
     naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
         .validate(&module)
         .map_err(|e| format!("{entry}: {}", e.into_inner()))?;
@@ -765,116 +861,6 @@ pub fn build_stage(
     let source =
         StageSource { source: shared_source(source), entry: entry.to_owned(), stage, defines: defines.to_vec() };
     Ok(StageCode { module: wgpu_module, entry: entry.to_owned(), bindings, outputs, source: Some(source) })
-}
-
-/// Works around naga's backends for HLSL and GLSL, which write a loop's `continuing` block at the top of the loop: an
-/// expression of the body that a store in `continuing` uses is written again there, so a load in it reads the variable
-/// after the stores before it. naga's SPIR-V front end lowers the phis of a loop to such stores, and the next value of
-/// one phi read another one already stored (the GPU baker's next ray origin took the new direction once DXC's
-/// `--simplify-instructions` folded the origin into the phi). Such values go to temporaries before the first store: a
-/// parallel copy.
-#[cfg(target_os = "emscripten")]
-fn parallel_loop_phis(module: &mut naga::Module) {
-    let functions = module.functions.iter_mut().map(|(_, f)| f);
-    for f in functions.chain(module.entry_points.iter_mut().map(|e| &mut e.function)) {
-        let naga::Function { body, expressions, local_variables, .. } = f;
-        parallel_phi_stores(body, expressions, local_variables);
-    }
-}
-
-/// Stores the values of the body that the `continuing` blocks of the loops in `block` store in local variables into
-/// temporaries first (see [`parallel_loop_phis`]).
-#[cfg(target_os = "emscripten")]
-fn parallel_phi_stores(
-    block: &mut naga::Block,
-    expressions: &mut naga::Arena<naga::Expression>,
-    locals: &mut naga::Arena<naga::LocalVariable>,
-) {
-    use naga::{Expression, Span, Statement};
-    for (stmt, _) in block.span_iter_mut() {
-        match stmt {
-            Statement::Block(b) => parallel_phi_stores(b, expressions, locals),
-            Statement::If { accept, reject, .. } => {
-                parallel_phi_stores(accept, expressions, locals);
-                parallel_phi_stores(reject, expressions, locals);
-            }
-            Statement::Switch { cases, .. } => {
-                cases.iter_mut().for_each(|c| parallel_phi_stores(&mut c.body, expressions, locals))
-            }
-            Statement::Loop { body, continuing, .. } => {
-                parallel_phi_stores(body, expressions, locals);
-                parallel_phi_stores(continuing, expressions, locals);
-                let mut inside = HashSet::new();
-                emitted(continuing, &mut inside);
-                // The stores of values from the body, to local variables: (statement, its variable's type).
-                let late: Vec<(usize, naga::Handle<naga::Type>)> = continuing
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, stmt)| match *stmt {
-                        Statement::Store { pointer, value } if !inside.contains(&value) => match expressions[pointer] {
-                            Expression::LocalVariable(l) if !expressions[value].needs_pre_emit() => {
-                                Some((i, locals[l].ty))
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .collect();
-                let stores = continuing.iter().filter(|s| matches!(s, Statement::Store { .. })).count();
-                if late.is_empty() || stores < 2 {
-                    continue;
-                }
-                let temps: Vec<_> = late
-                    .iter()
-                    .map(|&(_, ty)| {
-                        let local = locals.append(naga::LocalVariable { name: None, ty, init: None }, Span::default());
-                        expressions.append(Expression::LocalVariable(local), Span::default())
-                    })
-                    .collect();
-                let first_load = expressions.len();
-                let loads: Vec<_> = temps
-                    .iter()
-                    .map(|&t| expressions.append(Expression::Load { pointer: t }, Span::default()))
-                    .collect();
-                let mut front = naga::Block::new();
-                let mut stmts: Vec<(Statement, Span)> = std::mem::take(continuing).span_into_iter().collect();
-                for ((i, _), (&temp, &load)) in late.iter().zip(temps.iter().zip(&loads)) {
-                    if let Statement::Store { value, .. } = &mut stmts[*i].0 {
-                        front.push(Statement::Store { pointer: temp, value: *value }, Span::default());
-                        *value = load;
-                    }
-                }
-                front.push(Statement::Emit(expressions.range_from(first_load)), Span::default());
-                for (stmt, span) in stmts {
-                    front.push(stmt, span);
-                }
-                *continuing = front;
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Adds the expressions `block` emits, at any depth, to `out`.
-#[cfg(target_os = "emscripten")]
-fn emitted(block: &naga::Block, out: &mut HashSet<naga::Handle<naga::Expression>>) {
-    use naga::Statement;
-    for stmt in block.iter() {
-        match stmt {
-            Statement::Emit(range) => out.extend(range.clone()),
-            Statement::Block(b) => emitted(b, out),
-            Statement::If { accept, reject, .. } => {
-                emitted(accept, out);
-                emitted(reject, out);
-            }
-            Statement::Switch { cases, .. } => cases.iter().for_each(|c| emitted(&c.body, out)),
-            Statement::Loop { body, continuing, .. } => {
-                emitted(body, out);
-                emitted(continuing, out);
-            }
-            _ => {}
-        }
-    }
 }
 
 #[cfg(target_os = "emscripten")]

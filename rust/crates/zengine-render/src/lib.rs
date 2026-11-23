@@ -16,6 +16,7 @@ pub mod dxc;
 pub mod dxil_reflect;
 #[cfg(target_os = "emscripten")]
 mod egl_web;
+pub mod glsl;
 pub mod gpu;
 // Lighting bakes run in the editor and the CLI; wgpu types are not Send in web builds.
 #[cfg(not(target_os = "emscripten"))]

@@ -1261,7 +1261,7 @@ impl EditorApp {
                 outputs,
             );
             if web {
-                // WebGL 2, where the browser has no WebGPU: stages of their own, without compute.
+                // WebGL 2, where the browser has no WebGPU: GLSL stages of their own, without compute.
                 let gl = zengine_render::precompile::precompile_with(
                     &mut db,
                     &staging,
@@ -1269,7 +1269,7 @@ impl EditorApp {
                     &shader_refs,
                     &[],
                     &[],
-                    &zengine_render::program::WEB_DEFINES,
+                    &[],
                     Outputs::WEBGL,
                 );
                 shaders.files.extend(gl.files);
