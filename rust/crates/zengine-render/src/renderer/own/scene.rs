@@ -502,6 +502,9 @@ impl State {
         let mut all_lights = frame::gather_lights(scene, vp, true);
         let mut lights =
             light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(light_clusters::BUFFER_LIGHTS));
+        if crate::renderer::passes_off::is_off("local-lights") {
+            lights.retain(|l| l.light_type == 0);
+        }
         self.stats.lights = lights.len() as i32;
         let lod = crate::sprites::compute_lods(db, scene, vp);
         let State {

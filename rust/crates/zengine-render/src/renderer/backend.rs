@@ -752,6 +752,8 @@ impl Renderer {
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
     ) {
+        let off = passes_off::view(vp);
+        let vp = off.as_ref().unwrap_or(vp);
         match &mut self.backend {
             #[cfg(target_os = "emscripten")]
             Backend::Wgpu(w) => w.render_scene(db, scene, vp, rt),

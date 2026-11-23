@@ -98,12 +98,14 @@ mod light_clusters;
 mod lightmaps;
 mod lights2d;
 pub(crate) mod occlusion;
+mod passes_off;
 mod probes;
 mod rc_scene;
 mod sprite_quads;
 mod streaming;
 mod vt;
 pub use backend::{PendingReadBack, Renderer};
+pub use passes_off::{PASS_NAMES, set_passes_off};
 #[cfg(windows)]
 pub(crate) use backend::d3d12_debug;
 #[cfg(all(not(windows), not(target_os = "emscripten")))]

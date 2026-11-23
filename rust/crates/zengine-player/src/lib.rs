@@ -88,6 +88,11 @@ pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
         if args.server { "ZEngine Server" } else { "ZEngine Player" },
         None,
     );
+    match zengine_render::set_passes_off(&args.render_off) {
+        Ok(()) if !args.render_off.is_empty() => log_info!("Passes not drawn (--render-off): {}", args.render_off),
+        Ok(()) => {}
+        Err(e) => log_warn!("--render-off: {e}"),
+    }
     #[cfg(target_os = "emscripten")]
     if !args.server {
         return run_player_web(args, exe_dir);
