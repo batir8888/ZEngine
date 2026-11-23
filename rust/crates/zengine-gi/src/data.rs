@@ -4,6 +4,9 @@
 //! colour channel: `c(n) = a + b . n` (the first two bands of spherical harmonics of the incoming light, convolved
 //! with the cosine lobe and divided by pi).
 
+use std::borrow::Cow;
+use std::io::Read;
+
 use serde_json::{Map, json};
 use zengine_core::{Json, base64};
 use zengine_math::{Aabb, Vec3};
@@ -118,17 +121,122 @@ impl Blobs<'_> {
     }
 }
 
-/// The bytes of a binary field (either form; empty when it is missing or points outside `area`).
-fn field_bytes<'a>(j: Option<&Json>, area: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
-    use std::borrow::Cow;
+/// `[offset, length]` of a binary field in the packed form.
+fn span(j: &[Json]) -> Option<(u64, u64)> {
     match j {
-        Some(Json::String(s)) => Cow::Owned(base64::decode(s)),
-        Some(Json::Array(a)) if a.len() == 2 => {
-            let at = a[0].as_u64().unwrap_or(u64::MAX) as usize;
-            let end = at.saturating_add(a[1].as_u64().unwrap_or(0) as usize);
-            Cow::Borrowed(area.get(at..end).unwrap_or(&[]))
+        [at, len] => Some((at.as_u64()?, len.as_u64()?)),
+        _ => None,
+    }
+}
+
+/// The byte area binary fields point into: all of it in memory, or the packed form's decompressor read front to back
+/// as the fields ask for them. They are asked in the order [`LightingData::to_packed`] wrote them; what lies between
+/// is decompressed and dropped, so a read that skips the lightmaps never holds them.
+enum Area<'a> {
+    Bytes(&'a [u8]),
+    Stream {
+        r: &'a mut dyn Read,
+        /// Bytes read so far.
+        pos: u64,
+        /// The end of the furthest field skipped ([`Area::len`]): the area must reach it.
+        end: u64,
+        /// A field could not be read (the file is cut short, or the fields are out of order).
+        failed: bool,
+    },
+}
+
+impl<'a> Area<'a> {
+    /// The bytes of a binary field (either form; empty when it is missing or cannot be read).
+    fn bytes(&mut self, j: Option<&Json>) -> Cow<'a, [u8]> {
+        let empty = Cow::Borrowed(&[][..]);
+        let (at, len) = match j {
+            Some(Json::String(s)) => return Cow::Owned(base64::decode(s)),
+            Some(Json::Array(a)) => match span(a) {
+                Some(s) => s,
+                None => return empty,
+            },
+            _ => return empty,
+        };
+        match self {
+            Area::Bytes(area) => {
+                let area: &'a [u8] = area;
+                let range = usize::try_from(at).ok().zip(usize::try_from(at.saturating_add(len)).ok());
+                Cow::Borrowed(range.and_then(|(a, b)| area.get(a..b)).unwrap_or(&[]))
+            }
+            Area::Stream { r, pos, failed, .. } => {
+                let mut v = Vec::new();
+                let read = at >= *pos
+                    && std::io::copy(&mut (&mut **r).take(at - *pos), &mut std::io::sink()).ok() == Some(at - *pos)
+                    && usize::try_from(len).is_ok_and(|n| v.try_reserve_exact(n).is_ok())
+                    && (&mut **r).take(len).read_to_end(&mut v).is_ok();
+                if read && v.len() as u64 == len {
+                    *pos = at + len;
+                    Cow::Owned(v)
+                } else {
+                    *failed = true;
+                    empty
+                }
+            }
         }
-        _ => Cow::Borrowed(&[]),
+    }
+
+    /// The length of a binary field, without reading it (0 when it is missing or outside the area).
+    fn len(&mut self, j: Option<&Json>) -> u64 {
+        match (j, self) {
+            (Some(Json::String(s)), _) => {
+                let pad = s.bytes().rev().take_while(|&c| c == b'=').count();
+                ((s.len() / 4 * 3).saturating_sub(pad)) as u64
+            }
+            (Some(Json::Array(a)), Area::Bytes(area)) => {
+                span(a).filter(|&(at, len)| at.saturating_add(len) <= area.len() as u64).map_or(0, |(_, len)| len)
+            }
+            (Some(Json::Array(a)), Area::Stream { end, .. }) => span(a).map_or(0, |(at, len)| {
+                *end = (*end).max(at.saturating_add(len));
+                len
+            }),
+            _ => 0,
+        }
+    }
+
+    /// Whether every field read so far could be read.
+    fn ok(&self) -> bool {
+        !matches!(self, Area::Stream { failed: true, .. })
+    }
+
+    /// Whether every field could be read, and a streamed area reaches the end of each field skipped and ends whole.
+    fn finish(&mut self) -> bool {
+        match self {
+            Area::Bytes(_) => true,
+            Area::Stream { r, pos, end, failed } => {
+                let rest = end.saturating_sub(*pos);
+                let sink = &mut std::io::sink();
+                !*failed
+                    && std::io::copy(&mut (&mut **r).take(rest), sink).ok() == Some(rest)
+                    && std::io::copy(&mut **r, sink).is_ok()
+            }
+        }
+    }
+}
+
+/// What [`LightingData::from_json_with`] does with the lightmaps' texels.
+enum Texels<'f> {
+    /// Reads them into the lightmaps.
+    Keep,
+    /// Leaves them in the file: the lightmaps keep only their sizes.
+    Skip,
+    /// Hands them to the function, one atlas at a time (it returns false to stop), and reads nothing after them.
+    Each(&'f mut dyn FnMut(u32, u32, Halfs) -> bool),
+}
+
+/// The texels of one lightmap atlas as half floats, as the packed form holds them.
+pub struct Halfs<'a>(&'a [u8]);
+
+impl Halfs<'_> {
+    /// R, g, b of each texel, rows from the top.
+    pub fn texels(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
+        let (lo, hi) = self.0.split_at(self.0.len() / 2);
+        let half = |l: u8, h: u8| zengine_math::f32_from_f16(u16::from_le_bytes([l, h]));
+        lo.as_chunks::<3>().0.iter().zip(hi.as_chunks::<3>().0).map(move |(l, h)| [0, 1, 2].map(|c| half(l[c], h[c])))
     }
 }
 
@@ -207,10 +315,57 @@ impl LightingData {
             std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(z), &mut raw).ok()?;
             let len = u32::from_le_bytes(*raw.first_chunk::<4>()?) as usize;
             let header = raw.get(4..4 + len)?;
-            return Self::from_json_with(&serde_json::from_slice(header).ok()?, &raw[4 + len..]);
+            let header = serde_json::from_slice(header).ok()?;
+            return Self::from_json_with(&header, &mut Area::Bytes(&raw[4 + len..]), Texels::Keep);
         }
         let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
         Self::from_json(&serde_json::from_slice(text).ok()?)
+    }
+
+    /// The data of a `.lighting` file in either form, of the packed form without the lightmaps' texels (their sizes
+    /// only; [`read_atlases`](Self::read_atlases) gives them). Never holds them: the packed form is decompressed as
+    /// it is read.
+    pub fn from_reader_light(mut r: impl Read) -> Option<LightingData> {
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).ok()?;
+        if magic != *PACKED_MAGIC {
+            let mut bytes = magic.to_vec();
+            r.read_to_end(&mut bytes).ok()?;
+            return Self::from_bytes(&bytes);
+        }
+        Self::from_packed_stream(&mut flate2::read::ZlibDecoder::new(r), Texels::Skip)
+    }
+
+    /// The lightmap atlases of a `.lighting` file in either form one at a time, to `f` (width, height, texels; it
+    /// returns false to stop). False when the file has no lightmaps or they cannot all be read: an atlas
+    /// renderers point into by index may be missing after those `f` got.
+    pub fn read_atlases(mut r: impl Read, mut f: impl FnMut(u32, u32, Halfs) -> bool) -> bool {
+        let mut magic = [0u8; 8];
+        if r.read_exact(&mut magic).is_err() {
+            return false;
+        }
+        let data = if magic == *PACKED_MAGIC {
+            Self::from_packed_stream(&mut flate2::read::ZlibDecoder::new(r), Texels::Each(&mut f))
+        } else {
+            let mut bytes = magic.to_vec();
+            let text = r.read_to_end(&mut bytes).ok().map(|_| bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
+            let j = text.and_then(|t| serde_json::from_slice(t).ok());
+            j.and_then(|j| Self::from_json_with(&j, &mut Area::Bytes(&[]), Texels::Each(&mut f)))
+        };
+        data.is_some_and(|d| !d.lightmaps.is_empty())
+    }
+
+    /// The packed form after its magic: the length of the header, the header, the area read as its fields ask.
+    fn from_packed_stream(r: &mut dyn Read, texels: Texels) -> Option<LightingData> {
+        let mut len = [0u8; 4];
+        r.read_exact(&mut len).ok()?;
+        let len = u32::from_le_bytes(len) as u64;
+        let mut header = Vec::new();
+        if (&mut *r).take(len).read_to_end(&mut header).ok()? as u64 != len {
+            return None;
+        }
+        let header = serde_json::from_slice(&header).ok()?;
+        Self::from_json_with(&header, &mut Area::Stream { r, pos: 0, end: 0, failed: false }, texels)
     }
 
     fn to_json_with(&self, blobs: &mut Blobs) -> Json {
@@ -270,10 +425,10 @@ impl LightingData {
 
     /// The data of the JSON form.
     pub fn from_json(j: &Json) -> Option<LightingData> {
-        Self::from_json_with(j, &[])
+        Self::from_json_with(j, &mut Area::Bytes(&[]), Texels::Keep)
     }
 
-    fn from_json_with(j: &Json, area: &[u8]) -> Option<LightingData> {
+    fn from_json_with(j: &Json, area: &mut Area, mut texels: Texels) -> Option<LightingData> {
         if j.get("format").and_then(Json::as_str) != Some("zengine.lighting") {
             return None;
         }
@@ -288,7 +443,7 @@ impl LightingData {
             if counts.len() != 3 || counts.iter().any(|&c| c < 2) {
                 continue;
             }
-            let floats = floats(&field_bytes(g.get("probes"), area));
+            let floats = floats(&area.bytes(g.get("probes")));
             let n = (counts[0] * counts[1] * counts[2]) as usize;
             if floats.len() != n * 12 {
                 continue;
@@ -304,14 +459,43 @@ impl LightingData {
         for l in j.get("lightmaps").and_then(Json::as_array).into_iter().flatten() {
             let size = |k: &str| l.get(k).and_then(Json::as_u64).unwrap_or(0) as u32;
             let (width, height) = (size("width"), size("height"));
-            let floats = match l.get("halfs") {
-                Some(h) => from_planar_halfs(&field_bytes(Some(h), area)),
-                None => floats(&field_bytes(l.get("texels"), area)),
-            };
-            if width == 0 || height == 0 || floats.len() != (width * height * 3) as usize {
-                return None; // renderers point into the atlases by index: all or nothing
+            // Renderers point into the atlases by index: all or nothing.
+            let n = width as u64 * height as u64 * 3;
+            if n == 0 {
+                return None;
             }
-            data.lightmaps.push(Lightmap { width, height, texels: floats.as_chunks::<3>().0.to_vec() });
+            let (halfs, field) = match l.get("halfs") {
+                Some(h) => (true, Some(h)),
+                None => (false, l.get("texels")),
+            };
+            let texels = match &mut texels {
+                Texels::Keep => {
+                    let bytes = area.bytes(field);
+                    let floats = if halfs { from_planar_halfs(&bytes) } else { floats(&bytes) };
+                    if floats.len() as u64 != n {
+                        return None;
+                    }
+                    floats.as_chunks::<3>().0.to_vec()
+                }
+                Texels::Skip => {
+                    if area.len(field) != n * if halfs { 2 } else { 4 } {
+                        return None;
+                    }
+                    Vec::new()
+                }
+                Texels::Each(f) => {
+                    let bytes = area.bytes(field);
+                    let bytes = if halfs { bytes } else { Cow::Owned(planar_halfs(floats(&bytes).into_iter())) };
+                    if bytes.len() as u64 != n * 2 || !f(width, height, Halfs(&bytes)) {
+                        return None;
+                    }
+                    Vec::new()
+                }
+            };
+            data.lightmaps.push(Lightmap { width, height, texels });
+        }
+        if matches!(texels, Texels::Each(_)) {
+            return area.ok().then_some(data);
         }
         for e in j.get("renderers").and_then(Json::as_array).into_iter().flatten() {
             let rect: Vec<u32> = e
@@ -336,27 +520,30 @@ impl LightingData {
             });
         }
         for u in j.get("meshUvs").and_then(Json::as_array).into_iter().flatten() {
-            let bytes = |k: &str| field_bytes(u.get(k), area);
-            let uv2: Vec<[f32; 2]> = floats(&bytes("uv2")).as_chunks::<2>().0.to_vec();
-            let remap = u32s(&bytes("remap"));
+            // In the order they were written (a streamed area reads front to back).
+            let remap = u32s(&area.bytes(u.get("remap")));
+            let indices = u32s(&area.bytes(u.get("indices")));
+            let uv2: Vec<[f32; 2]> = floats(&area.bytes(u.get("uv2"))).as_chunks::<2>().0.to_vec();
             if uv2.len() != remap.len() {
                 continue;
             }
             data.mesh_uvs.push(LightmapUvs {
                 mesh: u.get("mesh").and_then(Json::as_str).unwrap_or("").to_owned(),
                 remap,
-                indices: u32s(&bytes("indices")),
+                indices,
                 uv2,
             });
         }
-        Some(data)
+        area.finish().then_some(data)
     }
 }
 
 /// Lighting data by asset reference, read again when its file changes.
 static CACHE: std::sync::Mutex<Option<(String, u64, std::sync::Arc<LightingData>)>> = std::sync::Mutex::new(None);
 
-/// The lighting data of asset `r` (a `.lighting` file in either form), cached until the file changes.
+/// The lighting data of asset `r` (a `.lighting` file in either form), cached until the file changes. Of the packed
+/// form (builds) the lightmaps come without their texels, which only the GPU needs: [`atlases`] reads them from the
+/// file one at a time.
 pub fn load(db: &zengine_assets::AssetDatabase, r: &str) -> Option<std::sync::Arc<LightingData>> {
     if r.is_empty() {
         return None;
@@ -373,7 +560,17 @@ pub fn load(db: &zengine_assets::AssetDatabase, r: &str) -> Option<std::sync::Ar
     {
         return Some(d.clone());
     }
-    let data = std::sync::Arc::new(LightingData::from_bytes(&std::fs::read(&path).ok()?)?);
+    let open = || std::fs::File::open(&path).ok().map(std::io::BufReader::new);
+    // A packed file whose fields are out of order cannot be streamed: read whole.
+    let data = LightingData::from_reader_light(open()?)
+        .or_else(|| LightingData::from_bytes(&std::fs::read(&path).ok()?))
+        .map(std::sync::Arc::new)?;
     *c = Some((r.to_owned(), stamp, data.clone()));
     Some(data)
+}
+
+/// The lightmap atlases of asset `r` one at a time ([`LightingData::read_atlases`]).
+pub fn atlases(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u32, Halfs) -> bool) -> bool {
+    let path = db.absolute_path(&db.path_from_ref(r));
+    std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlases(std::io::BufReader::new(file), f))
 }
