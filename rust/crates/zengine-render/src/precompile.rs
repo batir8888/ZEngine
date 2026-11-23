@@ -21,7 +21,9 @@ use zengine_core::{Json, log_warn};
 use crate::compute::{KERNEL_DEFINES, kernel_source};
 use crate::custom;
 use crate::dxc::Stage;
-use crate::program::{precompile_dxil_stage, precompile_stage, precompile_wgsl_stage};
+use crate::program::{
+    precompile_dxil_stage, precompile_glsl_stage, precompile_stage, precompile_wgsl_stage, webgl_defines,
+};
 use crate::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
 use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
 use crate::shaders::ShaderLibrary;
@@ -94,21 +96,24 @@ type Job = (Arc<String>, String, Stage, Vec<String>, bool);
 /// What a build's cache holds of each stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outputs {
-    /// SPIR-V: Vulkan and wgpu (WebGL 2) run it.
+    /// SPIR-V: Vulkan runs it.
     pub spirv: bool,
     /// DXIL with DXC's listing, which the engine's own backends reflect (D3D12 runs the code).
     pub dxil: bool,
     /// WGSL for the own WebGPU backend of web builds ([`crate::wgsl`]).
     pub wgsl: bool,
+    /// GLSL ES 3.00 for the own WebGL 2 backend of web builds ([`crate::glsl`]): the graphics stages only, compiled
+    /// with [`webgl_defines`].
+    pub glsl: bool,
 }
 
 impl Outputs {
     /// Desktop builds: SPIR-V and DXIL.
-    pub const DESKTOP: Outputs = Outputs { spirv: true, dxil: true, wgsl: false };
+    pub const DESKTOP: Outputs = Outputs { spirv: true, dxil: true, wgsl: false, glsl: false };
     /// Web builds on WebGPU: WGSL, with the DXIL listing it is reflected by.
-    pub const WEBGPU: Outputs = Outputs { spirv: false, dxil: true, wgsl: true };
-    /// Web builds on WebGL 2 (wgpu): SPIR-V only.
-    pub const WEBGL: Outputs = Outputs { spirv: true, dxil: false, wgsl: false };
+    pub const WEBGPU: Outputs = Outputs { spirv: false, dxil: true, wgsl: true, glsl: false };
+    /// Web builds on WebGL 2: GLSL, with the DXIL listing it is reflected by, of the graphics stages.
+    pub const WEBGL: Outputs = Outputs { spirv: false, dxil: true, wgsl: false, glsl: true };
 }
 
 /// Compiles into `dir` the built-in programs, the variants of the shaders `materials` use (`shaders`: every shader
@@ -126,8 +131,8 @@ pub fn precompile(
     precompile_with(db, dir, materials, shaders, compute, effects, &[], Outputs::DESKTOP)
 }
 
-/// [`precompile`] with `extra` defines added to every stage, as the player of another platform adds them (web
-/// builds: [`crate::program::WEB_DEFINES`]), as `outputs` says.
+/// [`precompile`] with `extra` defines added to every stage, as the player of another platform adds them, as `outputs`
+/// says ([`Outputs::WEBGL`]: the defines of the WebGL 2 backend too, and no compute kernels).
 #[allow(clippy::too_many_arguments)]
 pub fn precompile_with(
     db: &mut AssetDatabase,
@@ -300,8 +305,14 @@ pub fn precompile_with(
             Err(e) => report.errors.push(e),
         }
     }
+    if outputs.glsl {
+        jobs.retain(|job| job.2 != Stage::Compute);
+    }
     for job in &mut jobs {
         job.3.extend(extra.iter().map(|d| (*d).to_owned()));
+        if outputs.glsl {
+            job.3 = webgl_defines(&job.3);
+        }
     }
     for r in compile_all(&jobs, dir, outputs) {
         match r {
@@ -340,6 +351,9 @@ fn compile_all(jobs: &[Job], dir: &Path, outputs: Outputs) -> Vec<Result<PathBuf
                     }
                     if outputs.wgsl && !*reflect {
                         push(tagged(precompile_wgsl_stage(dir, source, entry, *stage, defines)));
+                    }
+                    if outputs.glsl && !*reflect {
+                        push(tagged(precompile_glsl_stage(dir, source, entry, *stage, defines)));
                     }
                 }
             });

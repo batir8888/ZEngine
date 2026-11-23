@@ -7,10 +7,11 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::files;
 use zengine_math::{Color, Mat4, Quat, Vec3};
+use zengine_render::dxc::Stage;
 use zengine_render::precompile::{Outputs, nearest_variant, pass_variants, precompile, precompile_with};
-use zengine_render::program::{add_shipped_cache, remove_shipped_cache, shipped_misses};
+use zengine_render::program::{add_shipped_cache, glsl_file_name, remove_shipped_cache, shipped_misses, webgl_defines};
 use zengine_render::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
-use zengine_render::shader::ShaderAsset;
+use zengine_render::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY};
 use zengine_render::wgsl::WgslStage;
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
@@ -233,28 +234,29 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(count("Assets/Lit.shader", "0"), 1);
     let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert_eq!(again.files, report.files);
-    // Web builds: WebGPU runs WGSL reflected by the DXIL listing, WebGL 2 (wgpu) SPIR-V alone.
+    // Web builds: WebGPU runs WGSL reflected by the DXIL listing, WebGL 2 GLSL of the graphics stages (no compute
+    // kernels and no visual effects, which the player without compute does not draw).
     let kind = |files: &[PathBuf], ext: &str| files.iter().filter(|f| f.extension().is_some_and(|e| e == ext)).count();
-    let kinds = |files: &[PathBuf]| (kind(files, "spv"), kind(files, "dxil"), kind(files, "wgsl"));
-    let mut web = |dir: &str, outputs| {
-        let r = precompile_with(
-            &mut db,
-            &root.join("Build").join(dir),
-            &mats,
-            &shaders,
-            std::slice::from_ref(&compute),
-            &effects,
-            &[],
-            outputs,
-        );
+    let kinds = |files: &[PathBuf]| (kind(files, "spv"), kind(files, "dxil"), kind(files, "wgsl"), kind(files, "glsl"));
+    let mut web = |dir: &str, outputs, compute: &[String], effects: &[String]| {
+        let r =
+            precompile_with(&mut db, &root.join("Build").join(dir), &mats, &shaders, compute, effects, &[], outputs);
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         r.files
     };
-    let (webgpu, webgl) = (web("WebGpuCache", Outputs::WEBGPU), web("WebGlCache", Outputs::WEBGL));
+    let webgpu = web("WebGpuCache", Outputs::WEBGPU, std::slice::from_ref(&compute), &effects);
+    let webgl = web("WebGlCache", Outputs::WEBGL, &[], &[]);
     let spirv = kind(&report.files, "spv");
-    assert_eq!(kinds(&report.files), (spirv, dxil(&report.files), 0));
-    assert_eq!(kinds(&webgpu), (0, dxil(&report.files), dxil(&report.files)));
-    assert_eq!(kinds(&webgl), (spirv, 0, 0));
+    assert_eq!(kinds(&report.files), (spirv, dxil(&report.files), 0, 0));
+    assert_eq!(kinds(&webgpu), (0, dxil(&report.files), dxil(&report.files), 0));
+    let graphics = BUILTIN_STAGES.iter().filter(|s| s.1 != Stage::Compute).count() + 11 * 2 + 2 + 4;
+    assert_eq!(kinds(&webgl), (0, graphics, 0, graphics));
+    // The web player, without compute, looks the built-in stages up by the names the build gave them.
+    let builtin = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+    for (entry, stage) in BUILTIN_STAGES.into_iter().filter(|s| s.1 != Stage::Compute) {
+        let name = glsl_file_name(&builtin, entry, stage, &webgl_defines(&[]));
+        assert!(webgl.iter().any(|f| f.ends_with(&name)), "{entry}: {name}");
+    }
     // The WGSL of every stage is valid WGSL, with the bindings the player lays out.
     for f in webgpu.iter().filter(|f| f.extension().is_some_and(|e| e == "wgsl")) {
         let stage = WgslStage::from_bytes(&std::fs::read(f).unwrap()).unwrap();
