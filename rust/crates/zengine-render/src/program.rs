@@ -488,7 +488,8 @@ pub fn precompile_stage(
     defines: &[String],
     reflect: bool,
 ) -> Result<PathBuf, String> {
-    let file = dir.join(cache_name(source, entry, stage, defines, reflect));
+    // Named by what the stage compiles with: the renderer looks it up so ([`cached`]).
+    let file = dir.join(cache_name(source, entry, stage, &mode_defines(defines), reflect));
     if file.is_file() {
         return Ok(file);
     }
@@ -524,7 +525,25 @@ pub(crate) fn set_webgl_stages(on: bool) {
     WEBGL_STAGES.store(on, Ordering::Relaxed);
 }
 
+/// The renderer's mode without compute shaders and storage buffers in draws (`ZENGINE_NO_COMPUTE=1`, read once): what
+/// the own WebGL 2 backend will run, tried on D3D12 and Vulkan first. No GPU instance culling, occlusion culling,
+/// radiance cascades or visual effects; the view's most significant lights (at most `cb::MAX_LIGHTS`) in the frame
+/// constants, and every stage compiled with [`NO_COMPUTE_DEFINES`].
+pub fn no_compute() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("ZENGINE_NO_COMPUTE").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+/// Defines of every stage in the mode without compute ([`no_compute`]): see the top of `zengine.hlsl`.
+pub const NO_COMPUTE_DEFINES: [&str; 2] = ["ZENGINE_LIGHT_CONSTANTS=1", "ZENGINE_NO_REALTIME_PROBES=1"];
+
+/// `defines` with those of the renderer's mode ([`NO_COMPUTE_DEFINES`] when [`no_compute`]).
+fn mode_defines(defines: &[String]) -> std::borrow::Cow<'_, [String]> {
+    if no_compute() { [defines, &NO_COMPUTE_DEFINES.map(str::to_owned)].concat().into() } else { defines.into() }
+}
+
 fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: bool) -> Result<Vec<u32>, String> {
+    let defines = &*mode_defines(defines);
     #[cfg(target_os = "emscripten")]
     let defines = &match WEBGL_STAGES.load(Ordering::Relaxed) {
         true => [defines, &WEB_DEFINES.map(str::to_owned)].concat(),
@@ -558,7 +577,7 @@ fn cached(source: &str, entry: &str, stage: Stage, defines: &[String], reflect: 
 
 /// The cache file of a stage's DXIL (see [`compile_dxil_cached`]) in the user's cache.
 pub fn dxil_cache_file(source: &str, entry: &str, stage: Stage, defines: &[String]) -> PathBuf {
-    cache_dir().join(dxil_cache_name(source, entry, stage, defines))
+    cache_dir().join(dxil_cache_name(source, entry, stage, &mode_defines(defines)))
 }
 
 /// A hash of the source, entry point, stage, defines and how DXC compiles DXIL. DXC's own version is left out:
@@ -598,6 +617,7 @@ pub fn compile_dxil_cached(
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
     DXIL_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    let defines = &*mode_defines(defines);
     let name = dxil_cache_name(source, entry, stage, defines);
     let shipped = shipped_caches();
     if let Some(hit) = shipped.iter().find_map(|d| read_dxil(&d.join(&name))) {
@@ -643,7 +663,7 @@ pub fn precompile_dxil_stage(
     stage: Stage,
     defines: &[String],
 ) -> Result<PathBuf, String> {
-    let file = dir.join(dxil_cache_name(source, entry, stage, defines));
+    let file = dir.join(dxil_cache_name(source, entry, stage, &mode_defines(defines)));
     if file.is_file() {
         return Ok(file);
     }

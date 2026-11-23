@@ -446,6 +446,14 @@ pub(super) fn light_rows(
     light_rows
 }
 
+/// The view-projections of the local shadow slices after `light_rows`, four rows each, and where they start.
+pub(super) fn shadow_rows(local_vp: &[Mat4], light_rows: &mut Vec<[f32; 4]>, f: &mut FrameCb) {
+    f.light_grid[3] = light_rows.len() as f32;
+    for m in local_vp {
+        light_rows.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
+    }
+}
+
 /// The rest of the light buffer and the light grid: the view-projections of the local shadow slices go after the
 /// lights' rows, the point and spot lights (after the `directional` ones) into `grid` for `vp`, with where they are
 /// in the frame constants.
@@ -458,10 +466,7 @@ pub(super) fn light_grid(
     vp: &ViewParams<'_>,
     f: &mut FrameCb,
 ) {
-    f.light_grid[3] = light_rows.len() as f32;
-    for m in local_vp {
-        light_rows.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
-    }
+    shadow_rows(local_vp, light_rows, f);
     let spheres: Vec<(u32, Vec3, f32)> = lights
         .iter()
         .enumerate()
