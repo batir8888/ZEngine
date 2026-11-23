@@ -697,6 +697,19 @@ cs.Dispatch(k, 1024 / 64, 1, 1);
 buffer.GetData(results);
 ```
 
+`GetData` ждёт GPU. В браузере ждать нельзя, и там он бросает `InvalidOperationException`; буфер читают
+`AsyncGPUReadback` из `ZEngine.Rendering` — он не останавливает кадр ни на какой платформе. Копия уходит на GPU сразу,
+байты приходят через кадр или позже, обратный вызов — перед `Update`:
+
+```csharp
+AsyncGPUReadback.Request(buffer, r =>
+{
+    if (!r.hasError) Use(r.GetData<float4>());  // NativeArray на этот кадр (Allocator.Temp)
+});
+var req = AsyncGPUReadback.Request(buffer, 64, 0);  // 64 байта с начала буфера
+if (req.done) ...                                   // или req.WaitForCompletion() — в браузере только когда done
+```
+
 Ядра пишутся только на HLSL. WGSL-ядра (`#pragma language wgsl`) с 2026-11-07 не поддерживаются: такой файл
 даёт ошибку шейдера с просьбой переписать ядро на HLSL.
 

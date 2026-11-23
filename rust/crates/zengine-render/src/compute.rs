@@ -496,35 +496,6 @@ impl WgpuState {
         true
     }
 
-    /// Reads `out.len()` bytes at `offset` (waits for the GPU).
-    #[cfg(target_os = "emscripten")]
-    pub fn compute_get_data(&mut self, buffer: i32, out: &mut [u8], offset: usize) -> bool {
-        let Some(b) = self.compute.buffer_to_read(buffer, offset, out.len()) else { return false };
-        let total = b.count * b.stride;
-        let device = &self.gpu().device;
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("compute readback"),
-            size: total as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut enc = device.create_command_encoder(&Default::default());
-        enc.copy_buffer_to_buffer(&b.buffer, 0, &staging, 0, total as u64);
-        self.gpu().queue.submit([enc.finish()]);
-        let slice = staging.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let _ = self.gpu().device.poll(wgpu::PollType::wait_indefinitely());
-        if !matches!(rx.recv(), Ok(Ok(()))) {
-            return false;
-        }
-        let Ok(data) = slice.get_mapped_range() else { return false };
-        out.copy_from_slice(&data[offset..offset + out.len()]);
-        true
-    }
-
     pub fn compute_release_buffer(&mut self, buffer: i32) {
         self.compute.release_buffer(buffer);
     }

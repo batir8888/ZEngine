@@ -71,6 +71,8 @@ pub(crate) struct State {
     /// Materials with their own shaders.
     custom: custom::Customs,
     compute: compute::OwnCompute,
+    /// Reads of compute buffers that do not wait for the GPU, by id ([`State::compute_read_start`]).
+    compute_reads: compute::Reads,
     /// Ray tracing acceleration structures of scripts, bottom level structures by mesh.
     rtas: raytracing::OwnRtas,
     occlusion: occlusion::Occlusion,
@@ -122,6 +124,7 @@ impl State {
             shader_errors: HashMap::new(),
             custom: Default::default(),
             compute: Default::default(),
+            compute_reads: Default::default(),
             rtas: Default::default(),
             occlusion: Default::default(),
             ui_vertices: Vec::new(),
@@ -186,6 +189,19 @@ impl State {
     pub fn readback_rgba(&self, rt: &RenderTarget) -> Option<Vec<u8>> {
         let view = rt.unorm_view.as_own()?;
         self.device.read_back(view).map_err(|e| self.failed("read-back", &e)).ok()
+    }
+
+    /// Starts copying the pixels of `rt` to memory without waiting for the GPU (browsers cannot).
+    #[cfg(target_os = "emscripten")]
+    pub fn readback_rgba_start(&self, rt: &RenderTarget) -> Option<gpu::PendingReadBack> {
+        let view = rt.unorm_view.as_own()?;
+        self.device.read_back_start(view).map_err(|e| self.failed("read-back", &e)).ok()
+    }
+
+    /// The pixels of a [`State::readback_rgba_start`] once the GPU copied them: `Some(None)` when the copy failed.
+    #[cfg(target_os = "emscripten")]
+    pub fn readback_rgba_take(&self, r: &gpu::PendingReadBack) -> Option<Option<Vec<u8>>> {
+        self.device.read_back_take(r).map(|px| px.map_err(|e| self.failed("read-back", &e)).ok())
     }
 
     pub fn resize_render_target(&self, rt: &mut RenderTarget, width: u32, height: u32) {

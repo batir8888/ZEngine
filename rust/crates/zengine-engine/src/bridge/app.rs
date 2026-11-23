@@ -9,9 +9,7 @@ use zengine_platform::http::{self, HttpRequestSpec, PollState};
 use zengine_platform::input;
 use zengine_script::NativeApi;
 
-use super::{
-    bridge, copy_str, editor_hooks, guard, has_renderer, read_color, read3, read3_at, text, with_renderer, write,
-};
+use super::{bridge, copy_str, editor_hooks, guard, read_color, read3, read3_at, text, with_renderer, write};
 use crate::DebugLine;
 
 // ---- application ---------------------------------------------------------------------------------------------------
@@ -280,7 +278,7 @@ unsafe extern "C" fn compute_call(
 ) -> i32 {
     bridge("compute_call", -1, |e| {
         if op == 9 {
-            return has_renderer() as i32;
+            return with_renderer(|r| r.compute_shaders()).unwrap_or(false) as i32;
         }
         // SAFETY: NUL-terminated strings.
         let (mut shader, name) = unsafe { (text(s1), text(s2)) };
@@ -370,6 +368,18 @@ unsafe extern "C" fn compute_call(
             17 => r.rtas_build(&mut db, &mut e.scene().borrow_mut(), int(0)) as i32,
             18 => r.rtas_instance_count(int(0)) as i32,
             19 => r.ray_tracing() as i32,
+            // Reads that do not wait for the GPU (AsyncGPUReadback): start (ints: buffer, offset, length) gives an
+            // id, poll (ints: id, wait) fills `data` with 1, or tells 0 while the copy runs and -1 when it failed.
+            20 => r.compute_read_start(int(0), int(1).max(0) as usize, int(2).max(0) as usize),
+            21 => {
+                let buf: &mut [u8] = if data.is_null() || data_len == 0 {
+                    &mut []
+                } else {
+                    // SAFETY: `bytes` writable bytes.
+                    unsafe { std::slice::from_raw_parts_mut(data.cast::<u8>(), data_len) }
+                };
+                r.compute_read_poll(int(0), buf, int(1) != 0)
+            }
             _ => -1,
         })
         .unwrap_or(-1)

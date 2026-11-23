@@ -7,10 +7,11 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::files;
 use zengine_math::{Color, Mat4, Quat, Vec3};
-use zengine_render::precompile::{nearest_variant, pass_variants, precompile};
+use zengine_render::precompile::{Outputs, nearest_variant, pass_variants, precompile, precompile_with};
 use zengine_render::program::{add_shipped_cache, remove_shipped_cache, shipped_misses};
 use zengine_render::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
 use zengine_render::shader::ShaderAsset;
+use zengine_render::wgsl::WgslStage;
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
@@ -232,19 +233,41 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(count("Assets/Lit.shader", "0"), 1);
     let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert_eq!(again.files, report.files);
-    // Web builds carry no DXIL.
-    let linux = root.join("Build").join("WebCache");
-    let other = zengine_render::precompile::precompile_with(
-        &mut db,
-        &linux,
-        &mats,
-        &shaders,
-        std::slice::from_ref(&compute),
-        &effects,
-        &[],
-        false,
-    );
-    assert_eq!((other.files.len(), dxil(&other.files)), (report.files.len() - dxil(&report.files), 0));
+    // Web builds: WebGPU runs WGSL reflected by the DXIL listing, WebGL 2 (wgpu) SPIR-V alone.
+    let kind = |files: &[PathBuf], ext: &str| files.iter().filter(|f| f.extension().is_some_and(|e| e == ext)).count();
+    let kinds = |files: &[PathBuf]| (kind(files, "spv"), kind(files, "dxil"), kind(files, "wgsl"));
+    let mut web = |dir: &str, outputs| {
+        let r = precompile_with(
+            &mut db,
+            &root.join("Build").join(dir),
+            &mats,
+            &shaders,
+            std::slice::from_ref(&compute),
+            &effects,
+            &[],
+            outputs,
+        );
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        r.files
+    };
+    let (webgpu, webgl) = (web("WebGpuCache", Outputs::WEBGPU), web("WebGlCache", Outputs::WEBGL));
+    let spirv = kind(&report.files, "spv");
+    assert_eq!(kinds(&report.files), (spirv, dxil(&report.files), 0));
+    assert_eq!(kinds(&webgpu), (0, dxil(&report.files), dxil(&report.files)));
+    assert_eq!(kinds(&webgl), (spirv, 0, 0));
+    // The WGSL of every stage is valid WGSL, with the bindings the player lays out.
+    for f in webgpu.iter().filter(|f| f.extension().is_some_and(|e| e == "wgsl")) {
+        let stage = WgslStage::from_bytes(&std::fs::read(f).unwrap()).unwrap();
+        assert_eq!(WgslStage::from_bytes(&stage.to_bytes()).unwrap(), stage);
+        let module = naga::front::wgsl::parse_str(&stage.wgsl).unwrap_or_else(|e| panic!("{}: {e}", stage.entry));
+        // pack2x16float and the like (the GI kernels' half-float data) are core WGSL; naga asks for a capability.
+        let caps =
+            naga::valid::Capabilities::CUBE_ARRAY_TEXTURES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}: {e:?}", stage.entry));
+        assert!(module.entry_points.iter().any(|e| e.name == stage.entry), "{}", stage.entry);
+    }
 
     // ---- the player: everything it compiles is in the shipped cache, the built-in programs included
     add_shipped_cache(cache.clone());

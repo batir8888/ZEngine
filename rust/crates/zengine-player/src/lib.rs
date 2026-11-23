@@ -28,7 +28,7 @@ use zengine_engine::{BenchRecorder, Engine, EngineConfig, camera_passes, draw_ca
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
 use zengine_platform::{FrameLimiter, Profiler, Window, crash, input, os, profile, profiler};
-use zengine_render::{GraphicsApi, RenderTarget, Renderer, UiDrawData, ViewParams};
+use zengine_render::{GraphicsApi, PendingReadBack, RenderTarget, Renderer, UiDrawData, ViewParams};
 
 pub use args::{Args, is_server_build};
 pub use signals::{request_stop, reset_stop, stop_requested};
@@ -412,6 +412,8 @@ struct Game {
     load_end: Instant,
     gc_before: Json,
     recorder: Option<record::Recorder>,
+    /// ScreenCapture files whose frame is still being read back (a browser cannot wait for the GPU).
+    shots: Vec<(Vec<PathBuf>, PendingReadBack)>,
     last: Instant,
     frame: i32,
     limiter: FrameLimiter,
@@ -526,6 +528,7 @@ impl Game {
             load_end,
             gc_before: Json::Null,
             recorder,
+            shots: Vec::new(),
             last: Instant::now(),
             frame: 0,
             limiter: FrameLimiter::new(),
@@ -581,7 +584,7 @@ impl Game {
         }
         draw_frame(renderer, engine, target, &mut self.ui);
         let shots = engine.take_screenshot_requests();
-        if !shots.is_empty() || self.recorder.is_some() {
+        if self.recorder.is_some() {
             match renderer.readback_rgba(target) {
                 Some(px) => {
                     Engine::save_screenshots(&shots, target.width, target.height, &px);
@@ -591,7 +594,19 @@ impl Game {
                 }
                 None => log_error!("Frame readback failed (screenshot / recording)"),
             }
+        } else if !shots.is_empty() {
+            self.shots.push((shots, renderer.readback_rgba_start(target)));
         }
+        self.shots.retain_mut(|(paths, pending)| match renderer.readback_rgba_take(pending) {
+            None => true,
+            Some(px) => {
+                match px {
+                    Some(px) => Engine::save_screenshots(paths, pending.width, pending.height, &px),
+                    None => log_error!("Frame readback failed (screenshot)"),
+                }
+                false
+            }
+        });
         self.frame += 1;
         let frame = self.frame;
         let last_frame = !self.benchmark && args.frames > 0 && frame >= args.frames;

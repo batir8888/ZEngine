@@ -653,6 +653,64 @@ pub fn precompile_dxil_stage(
     Ok(file)
 }
 
+/// The cache file name of a stage's WGSL ([`crate::wgsl`]): a hash of what its SPIR-V and DXIL come from.
+#[cfg(any(feature = "wgsl", target_os = "emscripten"))]
+fn wgsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
+    let key = hash_parts(&[
+        source,
+        entry,
+        &format!("{stage:?}"),
+        &defines.join(";"),
+        &dxc::dxil_stage_flavour(),
+        "naga-wgsl-1",
+    ]);
+    format!("{key:016x}.{}", crate::wgsl::EXTENSION)
+}
+
+/// Puts a stage's WGSL into `dir`, a web build's shader cache: the own WebGPU backend's stage
+/// ([`crate::vulkan::compile_stage`], the SPIR-V bound by DXIL registers) translated by naga ([`crate::wgsl`]).
+#[cfg(all(feature = "wgsl", not(target_os = "emscripten")))]
+pub fn precompile_wgsl_stage(
+    dir: &Path,
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<PathBuf, String> {
+    let file = dir.join(wgsl_cache_name(source, entry, stage, defines));
+    if file.is_file() {
+        return Ok(file);
+    }
+    let (code, _) = crate::vulkan::compile_stage(source, entry, stage, defines)?;
+    let wgsl = crate::wgsl::translate(&code)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(&file, wgsl.to_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// Players build no games: only the editor and the command line translate stages to WGSL (feature `wgsl`).
+#[cfg(not(all(feature = "wgsl", not(target_os = "emscripten"))))]
+pub fn precompile_wgsl_stage(
+    _dir: &Path,
+    _source: &str,
+    entry: &str,
+    stage: Stage,
+    _defines: &[String],
+) -> Result<PathBuf, String> {
+    Err(format!("{entry} ({stage:?}): this build does not translate shaders to WGSL (feature wgsl)"))
+}
+
+/// A stage's WGSL from the build's shader cache ([`precompile_wgsl_stage`]): web players translate nothing.
+#[cfg(target_os = "emscripten")]
+pub fn shipped_wgsl(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
+    let name = wgsl_cache_name(source, entry, stage, defines);
+    if let Some(bytes) = shipped_caches().iter().find_map(|d| std::fs::read(d.join(&name)).ok()) {
+        return Ok(bytes);
+    }
+    SHIPPED_MISSES.with(|m| m.set(m.get() + 1));
+    Err(format!("{entry} ({stage:?}) was not translated to WGSL when the game was built"))
+}
+
 /// One stage: DXC, then naga (parse + validate), then a wgpu shader module.
 #[cfg(target_os = "emscripten")]
 pub fn build_stage(

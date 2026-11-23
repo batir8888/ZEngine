@@ -23,7 +23,7 @@
 |---|---|---|
 | Паритет API с Unity | решено: не цель | Доля закрытого API Unity (1648 из 36 960 членов, 347 из 4476 типов) — не мерило прогресса. `API_GAP.md` — справочник, а не план: API добавляется, когда его просят игры (MessMonsters, NNS) или задача |
 | Совместимость с C++-версией | решено: снята | Документы обновлены, `compat.rs` проверяет только, что старые сцены открываются со всеми данными. Форматы меняются через шаги миграции проекта (`ProjectVersion`, FR-PRJ-04). От C++ остались: кэш импорта `Library/Imported` в раскладке C++, соглашения моста (`%g`, длины строк, `engine_call`; см. A-2), структура редактора (`EditorApp` с полями как в C++, модуль на файл панели), порт Yoga 3.2.1, коды клавиш Win32 — менять по месту, когда мешают |
-| wgpu и naga | решено: уйти | Windows на своих D3D12 и Vulkan, Linux на своём Vulkan; крейты wgpu и naga остались только в веб-сборках (2026-11-10). Веб с 2026-11-22 рисует своим WebGPU, wgpu — запасной WebGL 2, naga переводит шейдеры в плеере. См. G-1 |
+| wgpu и naga | решено: уйти | Windows на своих D3D12 и Vulkan, Linux на своём Vulkan; крейты wgpu и naga остались только в веб-сборках (2026-11-10). Веб с 2026-11-22 рисует своим WebGPU (WGSL готовит редактор при сборке), wgpu и naga — только запасной WebGL 2. См. G-1 |
 | Rapier | отложено | Остаётся. Вернуться, если физика станет узким местом: на больших островах тел его солвер медленнее Box3D (Physics500) |
 | Модель пользователя Unity: GameObject, компоненты, Inspector, префабы, жизненный цикл MonoBehaviour | открыто | Рекомендация разбора — оставить: её знают люди и агенты, на неё переносятся игры. Копировать внутренности Unity при этом не обязательно |
 | Entities, Jobs, Burst, Collections (~13,7 тыс. строк C#) | открыто | Развивать как копию Unity или заморозить на текущем уровне; см. A-6 |
@@ -839,20 +839,40 @@ Windows и Linux.
      порта Emscripten `emdawnwebgpu` (привязки — `webgpu/ffi.rs`, генератор `tools/webgpu/gen_ffi.py`); общий рендерер
      собирается для него третий раз (`own_webgpu` в `renderer.rs`). Страница плеера сама просит адаптер и устройство
      (`Module.preinitializedWebGPUDevice`), нет WebGPU или `?webgl` в адресе — плеер берёт WebGL 2 на wgpu (в том же
-     модуле wasm). Шейдеры: SPIR-V и листинг DXIL из сборки, привязки по регистрам DXIL, naga переводит в WGSL при
-     создании конвейера; раскладки групп — из отражения naga. Браузер не ждёт GPU: `wait` ничего не ждёт, буферы
-     `MAP_READ` отображаются после отправки (`reached` и `read_buffer_now` работают), `read_buffer`,
-     `read_buffer_start` и `read_back` — ошибка. Сборка игры для веба везёт стадии обоих API и ядра каскадов
-     излучения (`cascade_kernels`). Проверено в headless Edge (Intel UHD): тестовая сцена с тенями и атмосферой без
-     ошибок проверки WebGPU, скрипты C# в плеере с .NET, `?webgl`.
-   - Осталось: WebGL 2 на `glow`; WGSL при сборке игры вместо naga в плеере (naga переводит каждую стадию при первом
-     конвейере, время не мерили); асинхронные `ComputeBuffer.GetData`, `ScreenCapture` и лучи каскадов для
-     инструментов (`read_buffer`, `read_back` на WebGPU — ошибка); бенчмарки в браузере; проверка на других GPU и
+     модуле wasm). Шейдеры: WGSL и раскладки групп готовит редактор при сборке игры (`rust/crates/zengine-render/src/wgsl.rs`,
+     фича `wgsl` у `zengine-render`: перевод в WGSL есть в редакторе и `zengine`, в плеерах нет; веб-плеер держит
+     naga только для SPIR-V запасного WebGL 2), плеер берёт `.wgsl` из
+     кэша сборки (`program::shipped_wgsl`) вместе с листингом DXIL. Браузер не ждёт GPU: `wait` ничего не ждёт,
+     буферы `MAP_READ` отображаются после отправки (`reached` и `read_buffer_now` работают), `read_buffer` и
+     `read_back` — ошибка. Чтение без ожидания (2026-11-22): `Rendering.AsyncGPUReadback` для compute-буферов
+     (`compute_read_start` / `compute_read_poll`), `ScreenCapture` пишет файл через кадр-два
+     (`Renderer::readback_rgba_start` / `readback_rgba_take`), `ComputeBuffer.GetData` в вебе бросает исключение с
+     подсказкой. На WebGL 2 `SystemInfo.supportsComputeShaders` — false. Сборка игры для веба везёт стадии обоих
+     API и ядра каскадов излучения (`cascade_kernels`). Проверено в headless Edge (Intel UHD): тестовая сцена с
+     тенями и атмосферой без ошибок проверки WebGPU, скрипты C# в плеере с .NET, `?webgl`, проба с compute,
+     `AsyncGPUReadback` и `ScreenCapture`.
+   - Осталось: WebGL 2 на `glow` (с ним вернуть на WebGL 2 `ScreenCapture` и `ComputeBuffer.GetData`: wgpu
+     отображает буферы `MAP_READ` через `glGetBufferSubData`, которого нет в таблице `eglGetProcAddress` Emscripten,
+     и страница падает с `Aborted()`; эти два пути на WebGL 2 теперь возвращают ошибку, а остальные чтения wgpu —
+     `capture.rs`, `effects.rs`, `occlusion.rs`, `vt.rs` — в Norilsk на WebGL 2 не встречаются, но упадут так же);
+     бенчмарки в браузере; проверка на других GPU и
      браузерах (Firefox, Safari), устройства без BC-сжатия; GPU-тесты бэкенда (в `cargo test` его нет: только сборка
      для wasm). Текстура глубины, которую `zengine.hlsl` читает через точечный `samRaw`, узнаётся по имени сэмплера
      (`webgpu.rs`, раскладка групп).
+   - Оценка WebGL 2 на `glow` (2026-11-23), до начала работы. Общий рендерер (`renderer/own`, ~6,3 тыс. строк)
+     рассчитан на compute и storage-буферы, которых в WebGL 2 нет: отсечение инстансов и окклюзия (`instance_cull.rs`,
+     `occlusion.rs`, Hi-Z), каскады излучения (`radiance_cascades.rs`), два прохода `effects.rs`, сетка ламп
+     (`StructuredBuffer zengineLightGrid` в `zengine.hlsl`) и непрямые отрисовки (`draw_indexed_indirect`, 16 мест в
+     `scene.rs`). Нужно: режим общего рендерера без compute (отсечение на CPU, прямые отрисовки, лампы в константах,
+     как в `ZENGINE_WEBGL`-вариантах шейдеров), бэкенд `gpu` на `glow` с тем же API, что у `webgpu.rs` (~2,7 тыс.
+     строк), GLSL ES 3.0 из сборки (naga glsl-out в редакторе, по образцу `wgsl.rs`, с раскладкой регистров DXIL в
+     uniform-блоки и текстурные юниты), чтение через PBO и `fenceSync` на следующем кадре, загрузчик функций GL с
+     прямой ссылкой на `glGetBufferSubData`. Это несколько сессий; до паритета (картинка Norilsk на ANGLE D3D11, Vulkan и
+     GL, FPS не ниже wgpu) WebGL 2 остаётся на wgpu.
 4. wgpu и naga — из зависимостей. На Windows сделано (2026-11-09), на Linux — 2026-11-10; веб — после WebGL 2 на
-   `glow` и WGSL при сборке.
+   `glow`. naga остаётся в редакторе и `zengine` (перевод в WGSL при сборке игры), пока его не заменит свой
+   перевод или DXC научится WGSL. `scripts\dist.ps1 -Fast` собирает плеер вместе с редактором, и фича `wgsl`
+   тогда попадает и в плеер (cargo объединяет фичи): плеер из `dist-thin` тяжелее на naga.
 
 Порядок работы: `renderer.rs` и соседние файлы постоянно правят сессии освещения — переводить по файлу, короткими
 коммитами, заранее объявляя файлы. С A-5 (граф проходов) не объединять: барьеры бэкенд выводит сам на границах

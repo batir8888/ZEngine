@@ -4520,6 +4520,7 @@ dependencies = [
  "zengine-gi",
  "zengine-math",
  "zengine-platform",
+ "zengine-render",
  "zengine-scene",
  "zengine-tilemap",
 ]
