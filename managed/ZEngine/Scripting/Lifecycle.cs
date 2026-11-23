@@ -138,6 +138,8 @@ namespace ZEngine
 #if !ZENGINE_AOT
                 case "aotDirectives":   // NativeAOT build: rd.xml for the generic instantiations of the player's scripts
                     return AotDirectives.Write(root);
+                case "webAssemblies":   // web build with scripts: the assemblies of _framework/ the game can reach
+                    return WebAssemblies.Find(root);
                 case "codeOptimization":   // editor: the next compilation builds Debug or Release assemblies
                     ScriptCompiler.EditorRelease = root.GetProperty("release").GetBoolean();
                     return "{\"ok\":true}";
