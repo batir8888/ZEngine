@@ -2,7 +2,7 @@
 //! module once per backend, with the backend's module (`d3d12.rs`, `vulkan.rs`: the same interface) as `gpu`. It draws: windows (a swap chain the back buffer is copied to),
 //! render targets, the UI pass, read-back and the scene pass of meshes, shadows and the sky ([`scene`]) with
 //! post-processing ([`post`]), compute shaders of scripts ([`compute`]) and their ray tracing structures
-//! ([`raytracing`]), and visual effects ([`effects`]). It makes no wgpu object.
+//! ([`raytracing`]), and visual effects ([`effects`]).
 
 use std::sync::{Mutex, Weak};
 
@@ -53,7 +53,7 @@ pub(crate) struct State {
     virtual_textures: virtual_textures::VirtualTextures,
     textures: Textures,
     meshes: Cache<Mesh, scene::OwnMesh>,
-    /// The mesh renderers of the scene drawn last and of a few others, kept across frames as on wgpu; scratch: what
+    /// The mesh renderers of the scene drawn last and of a few others, kept across frames; scratch: what
     /// a view's frustum keeps of them, by slot.
     draws: scene::DrawList,
     other_draws: Vec<scene::DrawList>,
@@ -182,7 +182,7 @@ impl State {
     }
 
     pub fn create_render_target(&self, width: u32, height: u32) -> RenderTarget {
-        // Like wgpu, which panics on a texture it cannot make: there is nothing to return.
+        // A texture the device cannot make leaves nothing to return.
         render_target(&self.device, width, height).unwrap_or_else(|e| panic!("{} render target: {e}", gpu::NAME))
     }
 
@@ -417,7 +417,7 @@ impl State {
         self.capture.publish();
     }
 
-    /// The view `vp` into the `rect` (x, y, width, height) of `rt` only, as on wgpu: drawn into a target of the
+    /// The view `vp` into the `rect` (x, y, width, height) of `rt` only: drawn into a target of the
     /// rectangle's size (with `keep_color`, what `rt` holds there copied in first) and copied into place.
     fn render_viewport(
         &mut self,
@@ -474,7 +474,7 @@ impl State {
     }
 
     /// Upscales `src` into `dst`: FidelityFX Super Resolution 1 when `fsr` (sharpened by `sharpness` stops), else
-    /// bilinear, as on wgpu.
+    /// bilinear.
     pub fn upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) {
         if let Err(e) = self.try_upscale(src, dst, fsr, sharpness) {
             self.failed("upscaling", &e);
@@ -491,7 +491,7 @@ impl State {
         self.device.submit(list).map(drop)
     }
 
-    /// The UI pass: the batches merged as on wgpu ([`merge_ui_batches`]), alpha-blended over `rt`.
+    /// The UI pass: the batches merged ([`merge_ui_batches`]), alpha-blended over `rt`.
     pub fn draw_ui(&mut self, data: &UiDrawData, rt: &RenderTarget) {
         if data.vertices.is_empty() {
             return;
@@ -593,7 +593,7 @@ impl State {
     }
 
     /// Draws UI geometry with gamma-space colours into the back buffer (the editor's interface): blended on its linear
-    /// view, as on wgpu outside OpenGL.
+    /// view.
     pub fn draw_ui_gamma(&mut self, data: &UiDrawData) {
         if data.vertices.is_empty() {
             return;
@@ -696,7 +696,7 @@ impl State {
     }
 }
 
-/// A target of `width` x `height`: the same formats and views as on wgpu (the colour texture viewed as sRGB to draw
+/// A target of `width` x `height`: the same formats and views (the colour texture viewed as sRGB to draw
 /// into and as UNORM to read; the depth one sampled and drawn into).
 fn render_target(device: &gpu::Device, width: u32, height: u32) -> Result<RenderTarget, String> {
     use crate::resources::BackendTexture;
@@ -822,7 +822,7 @@ fn render_texture(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Textu
     Ok(views)
 }
 
-/// The views of `tex` on the GPU, in its own encoding and linear (as on wgpu), uploaded on first use with its mip chain
+/// The views of `tex` on the GPU, in its own encoding and linear, uploaded on first use with its mip chain
 /// (generated for RGBA8, imported for BC1/BC3; of a streamed texture, the levels its objects need); a render texture's
 /// target (black while a camera draws into it). None for a texture without pixels.
 fn upload(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Texture>) -> Result<Option<(View, View)>, String> {

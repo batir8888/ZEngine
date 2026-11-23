@@ -3,26 +3,15 @@
 //! (ComputeShader / ComputeBuffer).
 //!
 //! What both backends share is here ([`Compute`]: kernels by name, values set by name, buffers by id, what a dispatch
-//! binds); each backend builds the kernels' pipelines and records the dispatches: wgpu below, the engine's own D3D12
-//! backend in `renderer/own/compute.rs`.
+//! binds); each backend builds the kernels' pipelines and records the dispatches (`renderer/own/compute.rs`).
 
 use std::collections::{BTreeMap, HashMap};
-#[cfg(target_os = "emscripten")]
-use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
 use zengine_core::log_error;
 
-#[cfg(target_os = "emscripten")]
-use crate::dxc::Stage;
-#[cfg(target_os = "emscripten")]
-use crate::gpu::Gpu;
 use crate::passthrough::Reflection;
 use crate::program::BindKind;
-#[cfg(target_os = "emscripten")]
-use crate::program::{Program, build_stage};
-#[cfg(target_os = "emscripten")]
-use crate::renderer::WgpuState;
 use crate::shader::{ComputeShaderAsset, expand_includes, resolve_include};
 use crate::shaders::ShaderLibrary;
 
@@ -126,8 +115,6 @@ impl<P> ComputeState<P> {
 }
 
 pub(crate) struct ComputeBuffer<B> {
-    #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
-    pub id: u64,
     pub buffer: B,
     pub count: usize,
     pub stride: usize,
@@ -248,8 +235,7 @@ impl<P, B> Compute<P, B> {
         let Some(buffer) = make((count as u64) * (stride as u64)) else { return 0 };
         let id = self.next_buffer;
         self.next_buffer += 1;
-        let b =
-            ComputeBuffer { id: crate::resources::next_id(), buffer, count: count as usize, stride: stride as usize };
+        let b = ComputeBuffer { buffer, count: count as usize, stride: stride as usize };
         self.buffers.insert(id, b);
         id
     }
@@ -276,23 +262,6 @@ impl<P, B> Compute<P, B> {
     }
 }
 
-/// A kernel's program and pipeline on wgpu.
-#[cfg(target_os = "emscripten")]
-pub(crate) type WgpuKernel = (Arc<Program>, wgpu::ComputePipeline);
-
-/// Constant names, offsets and sizes of a uniform struct (naga reflection of `$Globals` / cbuffers).
-#[cfg(target_os = "emscripten")]
-fn struct_vars(module: &naga::Module, ty: naga::Handle<naga::Type>, index: usize, out: &mut BTreeMap<String, Var>) {
-    if let naga::TypeInner::Struct { members, .. } = &module.types[ty].inner {
-        for m in members {
-            if let Some(name) = &m.name {
-                let size = module.types[m.ty].inner.size(module.to_ctx()) as usize;
-                out.insert(name.clone(), Var { cbuffer: index, offset: m.offset as usize, size });
-            }
-        }
-    }
-}
-
 /// The HLSL of a .compute asset with its includes expanded: what its kernels compile from (with [`KERNEL_DEFINES`]).
 pub fn kernel_source(db: &AssetDatabase, asset: &ComputeShaderAsset) -> Result<String, String> {
     let mut resolve = |name: &str, from: &str| resolve_include(db, name, from);
@@ -300,203 +269,3 @@ pub fn kernel_source(db: &AssetDatabase, asset: &ComputeShaderAsset) -> Result<S
 }
 
 pub const KERNEL_DEFINES: [&str; 1] = ["ZENGINE=1"];
-
-/// The compute pipeline of a kernel's program on wgpu.
-#[cfg(target_os = "emscripten")]
-fn wgpu_pipeline(gpu: &Gpu, program: &Program, path: &str, name: &str) -> Result<wgpu::ComputePipeline, String> {
-    let device = &gpu.device;
-    let cs = program.cs.as_ref().expect("compute stage");
-    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(name),
-        layout: Some(&program.pipeline_layout),
-        module: &cs.module,
-        entry_point: Some(&cs.entry),
-        compilation_options: Default::default(),
-        cache: None,
-    });
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        return Err(format!("{path}: kernel {name}: {e}"));
-    }
-    Ok(pipeline)
-}
-
-/// A kernel of an HLSL source with ray queries: passthrough to the device ([`crate::passthrough`]).
-#[cfg(target_os = "emscripten")]
-fn build_ray_query_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kernel<WgpuKernel>, String> {
-    let defines = KERNEL_DEFINES.map(str::to_owned);
-    let (stage, reflection) = crate::passthrough::build(gpu, source, path, name, &defines)?;
-    let program = Arc::new(Program::new_compute(&gpu.device, name, stage));
-    let pipeline = wgpu_pipeline(gpu, &program, path, name)?;
-    Ok(Kernel::from_reflection(name, (program, pipeline), &reflection))
-}
-
-#[cfg(target_os = "emscripten")]
-fn build_kernel(gpu: &Gpu, source: &str, path: &str, name: &str) -> Result<Kernel<WgpuKernel>, String> {
-    if crate::passthrough::uses_ray_queries(source) {
-        return build_ray_query_kernel(gpu, source, path, name);
-    }
-    let device = &gpu.device;
-    let defines = KERNEL_DEFINES.map(str::to_owned);
-    let stage = build_stage(device, source, name, Stage::Compute, &defines)?;
-    // Reflection again from the naga module for constant names and the thread group size.
-    let words = crate::program::compile_cached(source, name, Stage::Compute, &defines)?;
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-    let module = naga::front::spv::parse_u8_slice(&bytes, &options).map_err(|e| format!("{path}: {e}"))?;
-    // Kernels bind constants, buffers and acceleration structures only (bind_compute fills nothing else).
-    if let Some(b) = stage.bindings.iter().find(|b| {
-        !matches!(b.kind, BindKind::Uniform { .. } | BindKind::Storage { .. } | BindKind::AccelerationStructure)
-    }) {
-        return Err(format!("{path}: kernel {name}: '{}' is not a buffer or an acceleration structure", b.name));
-    }
-    let mut kernel = Kernel::failed(name);
-    kernel.group = module.entry_points.iter().find(|e| e.name == name).map_or([1, 1, 1], |e| e.workgroup_size);
-    for (_, g) in module.global_variables.iter() {
-        let Some(b) = &g.binding else { continue };
-        match g.space {
-            naga::AddressSpace::Uniform => {
-                let size = module.types[g.ty].inner.size(module.to_ctx()) as usize;
-                struct_vars(&module, g.ty, kernel.cbuffers.len(), &mut kernel.vars);
-                kernel.cbuffers.push((b.binding, size));
-            }
-            naga::AddressSpace::Storage { access } => {
-                kernel.resources.insert(
-                    g.name.clone().unwrap_or_default(),
-                    (b.binding, access.contains(naga::StorageAccess::STORE)),
-                );
-            }
-            naga::AddressSpace::Handle
-                if matches!(module.types[g.ty].inner, naga::TypeInner::AccelerationStructure { .. }) =>
-            {
-                kernel.accels.insert(g.name.clone().unwrap_or_default(), b.binding);
-            }
-            _ => {}
-        }
-    }
-    let program = Arc::new(Program::new_compute(device, name, stage));
-    kernel.pipeline = Some((program.clone(), wgpu_pipeline(gpu, &program, path, name)?));
-    Ok(kernel)
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    #[cfg(target_os = "emscripten")]
-    fn compute_state(&mut self, db: &mut AssetDatabase, shader_ref: &str) -> Option<&mut ComputeState<WgpuKernel>> {
-        let gpu = self.gpu().clone();
-        let mut build = |source: &str, path: &str, name: &str| build_kernel(&gpu, source, path, name);
-        self.compute.state(&mut self.shaders, &mut self.shader_errors, db, shader_ref, &mut build)
-    }
-
-    /// Index of a kernel (-1 when missing or not compiled).
-    pub fn compute_find_kernel(&mut self, db: &mut AssetDatabase, shader_ref: &str, name: &str) -> i32 {
-        self.compute_state(db, shader_ref).map_or(-1, |st| st.find_kernel(name))
-    }
-
-    /// The `[numthreads]` of a kernel.
-    pub fn compute_thread_group_size(
-        &mut self,
-        db: &mut AssetDatabase,
-        shader_ref: &str,
-        kernel: i32,
-    ) -> Option<[u32; 3]> {
-        self.compute_state(db, shader_ref)?.thread_group_size(kernel)
-    }
-
-    /// Sets a constant by name (raw bytes, as the script wrote them).
-    pub fn compute_set_value(&mut self, db: &mut AssetDatabase, shader_ref: &str, name: &str, data: &[u8]) {
-        if let Some(st) = self.compute_state(db, shader_ref) {
-            st.set_value(name, data);
-        }
-    }
-
-    /// Sets a buffer, or an acceleration structure ([`Renderer::rtas_create`]), of a kernel (negative: of all of
-    /// them) by name.
-    pub fn compute_set_buffer(
-        &mut self,
-        db: &mut AssetDatabase,
-        shader_ref: &str,
-        kernel: i32,
-        name: &str,
-        buffer: i32,
-    ) {
-        if let Some(st) = self.compute_state(db, shader_ref) {
-            st.set_buffer(kernel, name, buffer);
-        }
-    }
-
-    /// Runs a kernel with `x * y * z` thread groups (submitted at once). False when it cannot run.
-    #[cfg(target_os = "emscripten")]
-    pub fn compute_dispatch(
-        &mut self,
-        db: &mut AssetDatabase,
-        shader_ref: &str,
-        kernel: i32,
-        x: u32,
-        y: u32,
-        z: u32,
-    ) -> bool {
-        if self.compute_state(db, shader_ref).is_none() {
-            return false;
-        }
-        let Some(d) = self.compute.dispatch(shader_ref, kernel) else { return false };
-        let (program, pipeline) = d.pipeline.clone();
-        let kernel_name = d.kernel.to_owned();
-        let storage: Vec<_> = d.buffers.iter().map(|(binding, _, b)| (*binding, b.id, b.buffer.clone())).collect();
-        let accels: Vec<(u32, String, i32)> =
-            d.accels.iter().map(|(b, name, id)| (*b, name.to_string(), *id)).collect();
-        let constants = d.constants;
-        let mut tlas = Vec::new();
-        for (binding, name, id) in accels {
-            let Some(t) = self.rtas_tlas(id) else {
-                log_error!("Compute kernel {kernel_name}: the acceleration structure of '{name}' is not built");
-                return false;
-            };
-            tlas.push((binding, t));
-        }
-        let mut binds = crate::renderer::ComputeBinds { cbs: Vec::new(), storage, tlas, textures: Vec::new() };
-        for (binding, data) in &constants {
-            let r = self.push_uniform_bytes(data);
-            binds.cbs.push((*binding, r));
-        }
-        let (group, offsets) = self.bind_compute(&program, &binds);
-        let mut enc =
-            self.gpu().device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("compute") });
-        {
-            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some(&program.name),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&pipeline);
-            pass.set_bind_group(0, &group, &offsets);
-            pass.dispatch_workgroups(x.max(1), y.max(1), z.max(1));
-        }
-        self.submit_encoder(enc);
-        true
-    }
-
-    /// A structured buffer of `count` elements of `stride` bytes; returns its id (0 on failure).
-    #[cfg(target_os = "emscripten")]
-    pub fn compute_create_buffer(&mut self, count: i32, stride: i32) -> i32 {
-        let device = self.gpu().device.clone();
-        self.compute.create_buffer(count, stride, |size| {
-            Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("compute buffer"),
-                size,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            }))
-        })
-    }
-
-    /// Writes whole elements at `offset` bytes. False when it does not fit or is not element-aligned.
-    pub fn compute_set_data(&mut self, buffer: i32, data: &[u8], offset: usize) -> bool {
-        let Some(b) = self.compute.buffer_to_write(buffer, offset, data.len()) else { return false };
-        self.gpu().queue.write_buffer(&b.buffer, offset as u64, data);
-        true
-    }
-
-    pub fn compute_release_buffer(&mut self, buffer: i32) {
-        self.compute.release_buffer(buffer);
-    }
-}

@@ -1,5 +1,5 @@
-//! Occlusion culling of a camera's main pass on the engine's own backends (backlog G-1), as on wgpu
-//! ([`crate::renderer::occlusion`], which explains the two steps): the CPU gathers the same items ([`Gather`]), the
+//! Occlusion culling of a camera's main pass on the engine's own backends (backlog G-1;
+//! [`crate::renderer::occlusion`] explains the two steps): the CPU gathers the same items ([`Gather`]), the
 //! same kernels decide the draws, and the history goes back to the CPU without stalling it: the list that
 //! copies it gives a fence value, and the next frame of the view reads the copy once the GPU has reached it.
 

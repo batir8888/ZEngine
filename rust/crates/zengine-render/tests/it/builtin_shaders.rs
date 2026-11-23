@@ -67,7 +67,7 @@ fn builtin_shaders_pass_naga() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The own WebGL 2 backend runs every built-in stage compiled with its defines (shadow maps on): naga must turn each
+/// The own WebGL 2 backend runs every built-in stage compiled with its defines (no shadow maps): naga must turn each
 /// into GLSL ES 3.00 ([`glsl::translate`]: no cube map arrays, std140 blocks where DXC put the constants) within
 /// WebGL 2's 16 texture units per stage, and read the light arrays at constant indices only (ANGLE on Direct3D 11
 /// fails to link the lit shaders otherwise).

@@ -1,5 +1,5 @@
-//! Instances of big entity batches culled one by one on the GPU, on the engine's own backends (backlog G-1), as
-//! on wgpu ([`crate::renderer::instance_cull`]): before a view draws such a batch, `CSInstanceCull` copies the
+//! Instances of big entity batches culled one by one on the GPU, on the engine's own backends (backlog G-1; the
+//! constants in [`crate::renderer::instance_cull`]): before a view draws such a batch, `CSInstanceCull` copies the
 //! instances inside the view's frustum to the batch's buffer of visible instances and counts them in its indirect
 //! arguments. A batch has one such buffer whatever the number of views: each view culls right before its draws, and
 //! the list's barriers order the views.
@@ -18,7 +18,7 @@ pub(super) type Culled = (Arc<gpu::Buffer>, Arc<gpu::Buffer>);
 struct CullBatch {
     input: Arc<gpu::Buffer>,
     visible: Arc<gpu::Buffer>,
-    /// Two records, as on wgpu: the one used here and the late draw of occlusion culling.
+    /// Two records: the one used here and the late draw of occlusion culling.
     args: Arc<gpu::Buffer>,
 }
 
@@ -36,8 +36,8 @@ pub(super) fn on_gpu(r: &Rec<OwnDraws>) -> bool {
         && !crate::program::no_compute()
 }
 
-/// The big batches among the chunks of a shadow map (`slots`) that the map sees enough of to cull them on the GPU, as
-/// on wgpu: a chunk of each.
+/// The big batches among the chunks of a shadow map (`slots`) that the map sees enough of to cull them on the GPU: a
+/// chunk of each.
 pub(super) fn big_in_view(draw_list: &DrawList, slots: impl Iterator<Item = usize>) -> SmallVec<[(u32, usize); 4]> {
     // Batch, a chunk, instances of its chunks in view.
     let mut big: SmallVec<[(u32, usize, u32); 4]> = SmallVec::new();

@@ -1,6 +1,6 @@
 //! Baking global illumination on the GPU (Unity's Progressive GPU): `shaders/bake.hlsl` traces what a
 //! [`zengine_gi::BakeJob`] asks for over the BVH of its scene, in compute shaders on any DX12, Vulkan or Metal GPU
-//! (no ray tracing hardware needed), on wgpu or the engine's own D3D12 backend (backlog G-1).
+//! (no ray tracing hardware needed), on the engine's own D3D12 or Vulkan backend (backlog G-1).
 //!
 //! The baker has a device of its own, not the one the editor draws with: it can ask for the buffer sizes a large scene
 //! needs, it works while the editor runs on OpenGL, and a device lost to it costs a bake, not the editor (the job goes
@@ -8,13 +8,9 @@
 //! about two seconds and the rest of the machine waits for it meanwhile.
 
 use std::sync::atomic::Ordering;
-#[cfg(target_os = "emscripten")]
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytemuck::{Pod, Zeroable};
-#[cfg(target_os = "emscripten")]
-use wgpu::util::DeviceExt;
 use zengine_gi::{BakeScene, ProbeSum, RayTracer, TexelSum, TracePass, TracerFactory};
 use zengine_math::Vec3;
 
@@ -22,11 +18,6 @@ use zengine_math::Vec3;
 #[cfg(windows)]
 use crate::d3d12 as gpu;
 use crate::dxc::Stage;
-#[cfg(target_os = "emscripten")]
-use crate::gpu::Gpu;
-#[cfg(target_os = "emscripten")]
-use crate::program::build_stage;
-#[cfg(not(target_os = "emscripten"))]
 use crate::rhi::{BufferRange, BufferUsage};
 #[cfg(not(windows))]
 use crate::vulkan as gpu;
@@ -245,19 +236,13 @@ impl GpuScene {
     }
 }
 
-/// Where a baker traces: a wgpu device of its own, or a device of the engine's own D3D12 backend (backlog G-1).
+/// Where a baker traces: a device of the platform's own backend (backlog G-1).
 enum Backend {
-    #[cfg(target_os = "emscripten")]
-    Wgpu(WgpuBaker),
-    #[cfg(not(target_os = "emscripten"))]
     D3d12(D3d12Baker),
 }
 
 /// The buffers of one [`Run`]: its units, its output and the copy the output is read back from.
 enum RunBuffers {
-    #[cfg(target_os = "emscripten")]
-    Wgpu(WgpuRun),
-    #[cfg(not(target_os = "emscripten"))]
     D3d12(D3d12Run),
 }
 
@@ -271,27 +256,16 @@ pub struct GpuBaker {
 
 impl GpuBaker {
     /// Uploads `scene`; an error when there is no GPU that can do it (a software one would be slower than the CPU). On
-    /// the engine's own D3D12 backend on Windows (`ZENGINE_D3D12_DEBUG=1` adds the debug layer), else on wgpu.
+    /// the engine's own D3D12 backend on Windows (`ZENGINE_D3D12_DEBUG=1` adds the debug layer), else on Vulkan.
     pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
         #[cfg(windows)]
         {
             Self::new_own(scene, crate::renderer::d3d12_debug())
         }
-        #[cfg(all(not(windows), not(target_os = "emscripten")))]
+        #[cfg(not(windows))]
         {
             Self::new_own(scene, crate::renderer::vulkan_debug())
         }
-        #[cfg(target_os = "emscripten")]
-        {
-            Self::new_wgpu(scene)
-        }
-    }
-
-    /// [`GpuBaker::new`] on a wgpu device of its own.
-    #[cfg(target_os = "emscripten")]
-    pub fn new_wgpu(scene: &BakeScene) -> Result<GpuBaker, String> {
-        let g = GpuScene::new(scene);
-        Ok(Self::with(Backend::Wgpu(WgpuBaker::new(&g)?), scene, &g))
     }
 
     /// [`GpuBaker::new`] on a device of the engine's own D3D12 backend, with its debug layer if `debug`.
@@ -332,15 +306,10 @@ impl GpuBaker {
         cfg!(windows)
     }
 
-    /// What the D3D12 debug layer reported (nothing on wgpu or without the layer).
+    /// What the debug layer reported (nothing without the layer).
     pub fn debug_messages(&self) -> Vec<String> {
-        #[cfg(not(target_os = "emscripten"))]
-        {
-            let Backend::D3d12(b) = &self.backend;
-            b.device.debug_messages()
-        }
-        #[cfg(target_os = "emscripten")]
-        Vec::new()
+        let Backend::D3d12(b) = &self.backend;
+        b.device.debug_messages()
     }
 
     /// The nearest hit of each ray (origin, direction): distance and triangle index of the scene. The traversal alone
@@ -379,9 +348,6 @@ impl GpuBaker {
         let n = run.units.len();
         let size = (n.min(MOST_UNITS) * run.stride * size_of::<[f32; 4]>()) as u64;
         let buffers = match &mut self.backend {
-            #[cfg(target_os = "emscripten")]
-            Backend::Wgpu(b) => RunBuffers::Wgpu(b.buffers(run.units, size)),
-            #[cfg(not(target_os = "emscripten"))]
             Backend::D3d12(b) => RunBuffers::D3d12(b.buffers(run.units, size)?),
         };
         let budget = matches!(run.kernel, Kernel::ProbeDirect | Kernel::TexelDirect) as usize;
@@ -413,11 +379,6 @@ impl GpuBaker {
                 let bytes = (count * run.stride * size_of::<[f32; 4]>()) as u64;
                 let mut read = |data: &[[f32; 4]]| out(first, data);
                 match (&mut self.backend, &buffers) {
-                    #[cfg(target_os = "emscripten")]
-                    (Backend::Wgpu(b), RunBuffers::Wgpu(r)) => {
-                        b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
-                    }
-                    #[cfg(not(target_os = "emscripten"))]
                     (Backend::D3d12(b), RunBuffers::D3d12(r)) => {
                         b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
                     }
@@ -441,245 +402,8 @@ impl GpuBaker {
     }
 }
 
-/// The baker's wgpu device. It is a device of its own, not the one the editor draws with: it can ask for the buffer
-/// sizes a large scene needs, it works while the editor runs on OpenGL, and a device lost to it costs a bake, not the
-/// editor (the job goes on on the CPU).
-#[cfg(target_os = "emscripten")]
-struct WgpuBaker {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
-    layout: wgpu::BindGroupLayout,
-    pipelines: Vec<wgpu::ComputePipeline>,
-    params: wgpu::Buffer,
-    nodes: wgpu::Buffer,
-    tris: wgpu::Buffer,
-    surfaces: wgpu::Buffer,
-    lights: wgpu::Buffer,
-    /// The first error the device reported outside an error scope (a lost device, memory running out).
-    error: Arc<Mutex<Option<String>>>,
-}
-
-#[cfg(target_os = "emscripten")]
-struct WgpuRun {
-    group: wgpu::BindGroup,
-    output: wgpu::Buffer,
-    staging: wgpu::Buffer,
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuBaker {
-    #[cfg(target_os = "emscripten")]
-    fn new(g: &GpuScene) -> Result<WgpuBaker, String> {
-        let instance = Gpu::new_instance();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: false,
-            compatible_surface: None,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| format!("no GPU adapter: {e}"))?;
-        let info = adapter.get_info();
-        if info.device_type == wgpu::DeviceType::Cpu || info.backend == wgpu::Backend::Gl {
-            return Err(format!("{} ({:?}) cannot bake", info.name, info.backend));
-        }
-        let most = adapter.limits();
-        let limits = wgpu::Limits {
-            max_storage_buffer_binding_size: most.max_storage_buffer_binding_size,
-            max_buffer_size: most.max_buffer_size,
-            ..wgpu::Limits::default()
-        };
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("ZEngine baker"),
-            required_limits: limits,
-            ..Default::default()
-        }))
-        .map_err(|e| format!("cannot create the GPU device: {e}"))?;
-        let error = Arc::new(Mutex::new(None));
-        let sink = error.clone();
-        device.on_uncaptured_error(Arc::new(move |e| {
-            let mut slot = sink.lock().unwrap_or_else(|p: std::sync::PoisonError<_>| p.into_inner());
-            slot.get_or_insert_with(|| e.to_string());
-        }));
-
-        let most_binding = device.limits().max_storage_buffer_binding_size;
-        if g.tris.len() as u64 * size_of::<GpuTri>() as u64 > most_binding {
-            return Err(format!("{} triangles do not fit in a buffer of {most_binding} bytes", g.tris.len()));
-        }
-
-        let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
-            binding,
-            visibility: wgpu::ShaderStages::COMPUTE,
-            ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Storage { read_only },
-                has_dynamic_offset: false,
-                min_binding_size: None,
-            },
-            count: None,
-        };
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("baker"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                storage(1, true),
-                storage(2, true),
-                storage(3, true),
-                storage(4, true),
-                storage(5, true),
-                storage(6, false),
-            ],
-        });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("baker"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let shaders: Result<Vec<_>, String> =
-            KERNELS.iter().map(|&entry| build_stage(&device, SOURCE, entry, Stage::Compute, &[])).collect();
-        let pipelines = shaders.map(|shaders| {
-            KERNELS
-                .iter()
-                .zip(&shaders)
-                .map(|(&entry, shader)| {
-                    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                        label: Some(entry),
-                        layout: Some(&pipeline_layout),
-                        module: &shader.module,
-                        entry_point: Some(entry),
-                        compilation_options: Default::default(),
-                        cache: None,
-                    })
-                })
-                .collect::<Vec<_>>()
-        });
-        // Popped before any return: a compile failure leaves no scope behind on the device.
-        let invalid = pollster::block_on(scope.pop());
-        let pipelines = pipelines.map_err(|e| format!("bake.hlsl: {e}"))?;
-        if let Some(e) = invalid {
-            return Err(format!("bake.hlsl: {e}"));
-        }
-
-        let buffer = |label, contents: &[u8]| {
-            // A binding cannot be empty (a scene with no lights or no geometry).
-            let contents = if contents.is_empty() { &[0u8; 96][..] } else { contents };
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(label),
-                contents,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-        };
-        let baker = WgpuBaker {
-            params: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("baker params"),
-                size: size_of::<Params>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            nodes: buffer("baker nodes", bytemuck::cast_slice(&g.nodes)),
-            tris: buffer("baker triangles", bytemuck::cast_slice(&g.tris)),
-            surfaces: buffer("baker surfaces", bytemuck::cast_slice(&g.surfaces)),
-            lights: buffer("baker lights", bytemuck::cast_slice(&g.lights)),
-            layout,
-            pipelines,
-            error,
-            device,
-            queue,
-        };
-        zengine_core::log_info!("Baking on {} ({:?})", info.name, info.backend);
-        Ok(baker)
-    }
-
-    /// The buffers of a run of `units` with `size` bytes of output.
-    #[cfg(target_os = "emscripten")]
-    fn buffers(&self, units: &[Unit], size: u64) -> WgpuRun {
-        let units = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("baker units"),
-            contents: bytemuck::cast_slice(units),
-            usage: wgpu::BufferUsages::STORAGE,
-        });
-        let output = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("baker output"),
-            size,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("baker readback"),
-            size,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("baker"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.nodes.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.tris.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.surfaces.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.lights.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: units.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: output.as_entire_binding() },
-            ],
-        });
-        WgpuRun { group, output, staging }
-    }
-
-    /// One dispatch of `kernel` over `count` units, its first `bytes` of output to `read`.
-    #[cfg(target_os = "emscripten")]
-    fn dispatch(
-        &mut self,
-        r: &WgpuRun,
-        kernel: Kernel,
-        params: &Params,
-        count: usize,
-        bytes: u64,
-        read: &mut dyn FnMut(&[[f32; 4]]),
-    ) -> Result<(), String> {
-        self.queue.write_buffer(&self.params, 0, bytemuck::bytes_of(params));
-        let mut enc = self.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_compute_pass(&Default::default());
-            pass.set_pipeline(&self.pipelines[kernel as usize]);
-            pass.set_bind_group(0, &r.group, &[]);
-            pass.dispatch_workgroups((count as u32).div_ceil(32), 1, 1);
-        }
-        enc.copy_buffer_to_buffer(&r.output, 0, &r.staging, 0, bytes);
-        self.queue.submit([enc.finish()]);
-        let slice = r.staging.slice(..bytes);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
-        if let Some(e) = self.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            return Err(e);
-        }
-        match rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e.to_string()),
-            Err(e) => return Err(e.to_string()),
-        }
-        let view = slice.get_mapped_range().map_err(|e| e.to_string())?;
-        read(bytemuck::cast_slice(&view));
-        drop(view);
-        r.staging.unmap();
-        Ok(())
-    }
-}
-
 /// The baker on a device of the engine's own D3D12 backend: also a device of its own, for the same reasons. The
 /// kernels are bake.hlsl compiled to DXIL in the registers of the root signature.
-#[cfg(not(target_os = "emscripten"))]
 struct D3d12Baker {
     device: gpu::Device,
     pipelines: Vec<gpu::Pipeline>,
@@ -690,20 +414,17 @@ struct D3d12Baker {
 }
 
 /// A structured buffer and the range its view takes.
-#[cfg(not(target_os = "emscripten"))]
 struct Structured {
     buffer: gpu::Buffer,
     range: BufferRange,
 }
 
-#[cfg(not(target_os = "emscripten"))]
 impl Structured {
     fn bind(&self) -> Bind<'_> {
         Bind::Buffer(&self.buffer, self.range)
     }
 }
 
-#[cfg(not(target_os = "emscripten"))]
 struct D3d12Run {
     units: Structured,
     output: Structured,
@@ -711,7 +432,6 @@ struct D3d12Run {
 }
 
 /// A buffer of `data` (one zeroed element of `stride` bytes when empty: a view cannot be) recorded into `list`.
-#[cfg(not(target_os = "emscripten"))]
 fn structured(
     device: &gpu::Device,
     list: &mut gpu::CommandList,
@@ -725,7 +445,6 @@ fn structured(
     Ok(Structured { buffer, range: BufferRange { offset: 0, size: data.len() as u64, stride: stride as u32 } })
 }
 
-#[cfg(not(target_os = "emscripten"))]
 impl D3d12Baker {
     fn new(g: &GpuScene, debug: bool) -> Result<D3d12Baker, String> {
         let device = gpu::Device::new(debug).map_err(|e| format!("cannot bake on {}: {e}", gpu::NAME))?;

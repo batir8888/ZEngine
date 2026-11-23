@@ -39,13 +39,8 @@ raw-window-handle = "0.6"
 # game (wgsl.rs, glsl.rs, features `wgsl` and `glsl`). Players do not, so naga stays out of them.
 naga = { version = "30", features = ["spv-in", "wgsl-out", "glsl-out"], optional = true }
 
-# Web builds still render through wgpu (WebGL 2); no other platform compiles it.
+# The engine's own WebGL 2 backend of web builds (webgl.rs; WebGPU goes through emdawnwebgpu, webgpu.rs).
 [target.'cfg(target_os = "emscripten")'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "naga-ir", "gles"] }
-# The SPIR-V of the WebGL 2 fallback goes to wgpu as naga modules (WebGPU runs the WGSL of the build).
-naga = { version = "30", features = ["spv-in"] }
-pollster = "1"
-# The GL calls of wgpu's backend that wgpu has no API for (resources::nearest_depth_filters); the version wgpu-hal uses.
 glow = "0.17"
 
 [features]
@@ -58,7 +53,7 @@ glsl = ["dep:naga"]
 # The tests build web shader caches too.
 zengine-render = { path = ".", features = ["wgsl", "glsl"] }
 tempfile.workspace = true
-# GLSL ES output: the web shaders are checked as wgpu's GL backend translates them.
+# naga's view of the SPIR-V stages: validation and reflection checks, and the WGSL and GLSL ES of web builds.
 naga = { version = "30", features = ["spv-in", "glsl-out", "wgsl-in"] }
 bytemuck = "1"
 image = { workspace = true, features = ["png"] }

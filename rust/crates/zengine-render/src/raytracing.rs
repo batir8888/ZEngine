@@ -1,22 +1,16 @@
 //! Ray tracing acceleration structures (RayTracingAccelerationStructure): instances of meshes with their
 //! transforms, a bottom level structure per mesh and a top level one per build. Compute kernels trace rays through
-//! them with ray queries: on wgpu (DX12 and Vulkan devices made with the project's Ray Tracing setting) and on the
-//! engine's own D3D12 backend (DXR 1.1, backlog G-1). [`RtasSet`] keeps what both share; the builds are the
-//! backends'.
+//! them with ray queries on the engine's own D3D12 and Vulkan backends (DXR 1.1 and its Vulkan equivalent, backlog
+//! G-1). [`RtasSet`] keeps what they share; the builds are the backends'.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use zengine_assets::{AssetDatabase, Mesh, Vertex};
-#[cfg(target_os = "emscripten")]
-use zengine_core::log_error;
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Mat4, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain};
-
-#[cfg(target_os = "emscripten")]
-use crate::renderer::WgpuState;
 
 /// `id` of an instance that takes its index in the structure as its custom data (Unity's default 0xFFFFFFFF).
 pub const INSTANCE_ID_INDEX: u32 = u32::MAX;
@@ -311,153 +305,5 @@ impl<T, B> RtasSet<T, B> {
             r.tlas = Some(tlas);
             r.built = count;
         }
-    }
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// A new acceleration structure; returns its id.
-    pub fn rtas_create(&mut self, automatic: bool, layer_mask: u32) -> i32 {
-        self.rtas.create(automatic, layer_mask)
-    }
-
-    pub fn rtas_release(&mut self, rtas: i32) {
-        self.rtas.release(rtas);
-    }
-
-    /// See [`RtasSet::add_renderer`].
-    pub fn rtas_add_renderer(
-        &mut self,
-        db: &mut AssetDatabase,
-        scene: &mut Scene,
-        rtas: i32,
-        go: ObjectId,
-        mask: u8,
-        id: u32,
-    ) -> i32 {
-        self.rtas.add_renderer(db, scene, rtas, go, mask, id)
-    }
-
-    /// See [`RtasSet::remove`].
-    pub fn rtas_remove(&mut self, rtas: i32, handle: i32, go: ObjectId) {
-        self.rtas.remove(rtas, handle, go);
-    }
-
-    /// See [`RtasSet::update`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn rtas_update(
-        &mut self,
-        db: &mut AssetDatabase,
-        scene: &mut Scene,
-        rtas: i32,
-        go: ObjectId,
-        mask: Option<u8>,
-        id: Option<u32>,
-    ) {
-        self.rtas.update(db, scene, rtas, go, mask, id);
-    }
-
-    pub fn rtas_clear(&mut self, rtas: i32) {
-        self.rtas.clear(rtas);
-    }
-
-    /// Instances of the last build.
-    pub fn rtas_instance_count(&self, rtas: i32) -> usize {
-        self.rtas.instance_count(rtas)
-    }
-
-    /// The top level structure of the last build.
-    #[cfg(target_os = "emscripten")]
-    pub(crate) fn rtas_tlas(&self, rtas: i32) -> Option<Arc<wgpu::Tlas>> {
-        self.rtas.tlas(rtas)
-    }
-
-    /// Builds the structure from its instances (an automatic one gathers the scene's mesh renderers first): new
-    /// meshes get their bottom level structure, then the top level one is made again. False without ray queries.
-    #[cfg(target_os = "emscripten")]
-    pub fn rtas_build(&mut self, db: &mut AssetDatabase, scene: &mut Scene, rtas: i32) -> bool {
-        if !self.gpu().ray_tracing() {
-            log_error!(
-                "RayTracingAccelerationStructure.Build: ray tracing is off (Project Settings > Ray Tracing, \
-                 a DX12 or Vulkan GPU with ray tracing)"
-            );
-            return false;
-        }
-        let Some(instances) = self.rtas.instances(db, scene, rtas) else { return false };
-        let device = self.gpu().device.clone();
-        // Bottom level structures of meshes not seen yet (positions and indices in their own BLAS_INPUT buffers).
-        let mut fresh = Vec::new();
-        for (key, mesh) in self.rtas.missing(&instances) {
-            use wgpu::util::DeviceExt;
-            let positions: Vec<[f32; 3]> =
-                mesh.vertices.iter().map(|v| [v.position.x, v.position.y, v.position.z]).collect();
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("blas vertices"),
-                contents: bytemuck::cast_slice(&positions),
-                usage: wgpu::BufferUsages::BLAS_INPUT,
-            });
-            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("blas indices"),
-                contents: bytemuck::cast_slice(&mesh.indices),
-                usage: wgpu::BufferUsages::BLAS_INPUT,
-            });
-            let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-                vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count: positions.len() as u32,
-                index_format: Some(wgpu::IndexFormat::Uint32),
-                index_count: Some(mesh.indices.len() as u32),
-                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-            };
-            let blas = device.create_blas(
-                &wgpu::CreateBlasDescriptor {
-                    label: Some(&mesh.name),
-                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                },
-                wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
-            );
-            self.rtas.insert_blas(&mesh, blas);
-            fresh.push((key, size, vb, ib));
-        }
-        let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
-            label: Some("tlas"),
-            max_instances: instances.len().max(1) as u32,
-            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
-            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-        });
-        for (i, (mesh, world, mask, id)) in instances.iter().enumerate() {
-            let blas = self.rtas.blas(mesh_key(mesh));
-            tlas[i] = Some(wgpu::TlasInstance::new(blas, instance_transform(world), custom_id(i, *id), *mask));
-        }
-        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rtas build") });
-        {
-            let geometries: Vec<_> = fresh
-                .iter()
-                .map(|(_, size, vb, ib)| {
-                    vec![wgpu::BlasTriangleGeometry {
-                        size,
-                        vertex_buffer: vb,
-                        first_vertex: 0,
-                        vertex_stride: 12,
-                        index_buffer: Some(ib),
-                        first_index: Some(0),
-                        transform_buffer: None,
-                        transform_buffer_offset: None,
-                    }]
-                })
-                .collect();
-            let entries: Vec<wgpu::BlasBuildEntry<'_>> = fresh
-                .iter()
-                .zip(geometries)
-                .map(|((key, ..), g)| wgpu::BlasBuildEntry {
-                    blas: self.rtas.blas(*key),
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(g),
-                })
-                .collect();
-            enc.build_acceleration_structures(entries.iter(), std::iter::once(&tlas));
-        }
-        self.submit_encoder(enc);
-        self.rtas.built(rtas, Arc::new(tlas), instances.len());
-        true
     }
 }

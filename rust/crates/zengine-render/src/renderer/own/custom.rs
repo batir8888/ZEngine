@@ -1,6 +1,6 @@
 //! Materials with their own shaders on the engine's own backends: programs by shader file version, pass and
-//! keywords, and what a view's draws of a material share. Which variant a pass takes and its states are decided as on
-//! wgpu ([`crate::renderer::custom_material`]).
+//! keywords, and what a view's draws of a material share. Which variant a pass takes and its states are decided in
+//! [`crate::renderer::custom_material`].
 
 use super::scene::{OwnDraws, TextureSamplers};
 use super::*;
@@ -19,7 +19,7 @@ pub(super) struct CustomProgram {
     lightmap: Option<u8>,
 }
 
-/// Compiles the entries of pass `pass` of `s` with `keywords` defined, as `custom::build` does for wgpu.
+/// Compiles the entries of pass `pass` of `s` with `keywords` defined.
 fn build(db: &AssetDatabase, s: &ShaderAsset, pass: usize, keywords: &[String]) -> Result<CustomProgram, String> {
     let (source, defines) = custom::vertex_input(db, s, pass, keywords)?;
     let p = &s.passes[pass];
@@ -113,7 +113,7 @@ impl Customs {
         self.view.clear();
     }
 
-    /// What a texture register no property fills reads, as on wgpu.
+    /// What a texture register no property fills reads.
     pub fn black(&mut self, device: &gpu::Device) -> Result<View, String> {
         made(&mut self.black, device, [0, 0, 0, 255])
     }

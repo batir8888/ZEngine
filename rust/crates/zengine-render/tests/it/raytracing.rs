@@ -27,35 +27,14 @@ fn renderer() -> Option<Renderer> {
 
 /// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none.
 fn rt_renderer() -> Option<Renderer> {
-    #[cfg(not(target_os = "emscripten"))]
-    {
-        let r = Renderer::headless().unwrap();
-        assert!(r.is_own_d3d12() || r.is_own_vulkan(), "the own backend");
-        if !r.ray_tracing() {
-            eprintln!("SKIP: no ray queries on the own device ({})", r.description());
-            return None;
-        }
-        println!("ray queries on {}", r.description());
-        Some(r)
+    let r = Renderer::headless().unwrap();
+    assert!(r.is_own_d3d12() || r.is_own_vulkan(), "the own backend");
+    if !r.ray_tracing() {
+        eprintln!("SKIP: no ray queries on the own device ({})", r.description());
+        return None;
     }
-    #[cfg(target_os = "emscripten")]
-    {
-        let gpu = match zengine_render::Gpu::headless_ray_tracing() {
-            Ok(g) => g,
-            Err(e) if std::env::var_os("CI").is_some() => {
-                eprintln!("skipped: {e}");
-                return None;
-            }
-            Err(e) => panic!("{e}"),
-        };
-        let info = gpu.adapter.get_info();
-        if !gpu.ray_tracing() {
-            eprintln!("skipped: no ray queries on {} ({:?})", info.name, info.backend);
-            return None;
-        }
-        println!("ray queries on {} ({:?})", info.name, info.backend);
-        Some(Renderer::new(gpu).unwrap())
-    }
+    println!("ray queries on {}", r.description());
+    Some(r)
 }
 
 fn compute(db: &mut AssetDatabase, root: &Path, name: &str, text: &str) -> String {

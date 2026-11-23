@@ -1,6 +1,6 @@
 //! Post-processing on the engine's own backends (backlog G-1): the HDR image of the scene pass through
 //! screen-space reflections, ambient occlusion, depth of field, bloom and automatic exposure into the target, and FXAA
-//! over a finished image, with wgpu's programs, constants and order of passes; screen-space global illumination
+//! over a finished image; screen-space global illumination
 //! first, its trace denoised over the frames of the target's history.
 
 use super::*;
@@ -72,7 +72,7 @@ pub(super) struct PostPass {
     /// s2: linear, clamped.
     sampler: gpu::Sampler,
     pub(super) textures: PostTextures,
-    /// Advances a sixtieth of a second per post-processed frame (film grain), as on wgpu.
+    /// Advances a sixtieth of a second per post-processed frame (film grain).
     time: f32,
     /// What FXAA reads: a copy of the target.
     fxaa_src: Option<RenderTarget>,
@@ -101,7 +101,7 @@ pub(super) struct Fullscreen<'a> {
 
 impl Fullscreen<'_> {
     /// One fullscreen triangle of `program` into `target` (cleared to black first), sources bound to t0.., the
-    /// constants to b3, as wgpu's `post_pass`.
+    /// constants to b3.
     pub(super) fn pass(
         &mut self,
         list: &mut gpu::CommandList,
@@ -115,7 +115,7 @@ impl Fullscreen<'_> {
     }
 
     /// [`Fullscreen::pass`] into several `targets` of `format`, and the frame's constants to b0 (with the sampler of
-    /// light probes, s3) where the program reads them, as wgpu's `post_pass_with`.
+    /// light probes, s3) where the program reads them.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pass_with(
         &mut self,
@@ -177,7 +177,7 @@ impl PostPass {
         })
     }
 
-    /// Upscales `src` into `dst` as wgpu's `upscale`: FidelityFX Super Resolution 1 (EASU, then RCAS sharpening by
+    /// Upscales `src` into `dst`: FidelityFX Super Resolution 1 (EASU, then RCAS sharpening by
     /// `sharpness` stops, 0 the sharpest) when `fsr`, else bilinear. Both hold encoded (sRGB) colours.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upscale(
@@ -208,14 +208,14 @@ impl PostPass {
                 _ => render_target(device, dst.width, dst.height)?,
             };
             let between = view(&mid)?;
-            fs.pass(list, &self.easu, &between, mid.own_unorm_format(), &p, &[Some(&from)])?;
+            fs.pass(list, &self.easu, &between, mid.unorm_format, &p, &[Some(&from)])?;
             // RCAS reads the upscaled image at its own size.
             let mut q = p;
             q.v[36..38].copy_from_slice(&[dst.width as f32, dst.height as f32]);
-            fs.pass(list, &self.rcas, &to, dst.own_unorm_format(), &q, &[Some(&between)])?;
+            fs.pass(list, &self.rcas, &to, dst.unorm_format, &q, &[Some(&between)])?;
             self.fsr_mid = Some(mid);
         } else {
-            fs.pass(list, &self.copy, &to, dst.own_unorm_format(), &p, &[Some(&from)])?;
+            fs.pass(list, &self.copy, &to, dst.unorm_format, &p, &[Some(&from)])?;
         }
         Ok(())
     }
@@ -241,7 +241,7 @@ impl PostPass {
         Ok((hdr, g, gi))
     }
 
-    /// Screen-space ray-traced global illumination, as wgpu's `run_global_illumination`: traces at the preset's
+    /// Screen-space ray-traced global illumination: traces at the preset's
     /// size, denoises over the frames of `rt`'s history and returns the image with its indirect light corrected.
     #[allow(clippy::too_many_arguments)]
     fn global_illumination(
@@ -325,8 +325,7 @@ impl PostPass {
         fs.pass(list, &self.copy, hdr, HDR_FORMAT, &PostCb::zeroed(), &[Some(source)])
     }
 
-    /// Post-processing of `hdr` (and the g-buffer when reflections or global illumination are on) into `rt`, as
-    /// wgpu's `run_post_process`.
+    /// Post-processing of `hdr` (and the g-buffer when reflections or global illumination are on) into `rt`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
@@ -459,7 +458,7 @@ impl PostPass {
         fs.pass(list, &self.composite, target, COLOR_SRGB, &c, &srcs)
     }
 
-    /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it, as on wgpu.
+    /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it.
     pub(super) fn fxaa(
         &mut self,
         list: &mut gpu::CommandList,
@@ -476,8 +475,8 @@ impl PostPass {
         let view = |v: &View| v.as_own().cloned().ok_or("a target of another renderer");
         let (from, to) = (view(&src.unorm_view)?, view(&rt.unorm_view)?);
         let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
-        fs.pass(list, &self.copy, &from, src.own_unorm_format(), &c, &[Some(&to)])?;
-        fs.pass(list, &self.fxaa, &to, rt.own_unorm_format(), &c, &[Some(&from)])?;
+        fs.pass(list, &self.copy, &from, src.unorm_format, &c, &[Some(&to)])?;
+        fs.pass(list, &self.fxaa, &to, rt.unorm_format, &c, &[Some(&from)])?;
         self.fxaa_src = Some(src);
         Ok(())
     }

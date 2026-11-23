@@ -128,7 +128,7 @@ impl Window {
         })
     }
 
-    /// The native window, for creating a wgpu surface and for UI backends.
+    /// The native window, for the renderer's surface and for UI backends.
     pub fn native(&self) -> &Arc<NativeWindow> {
         self.state.window.as_ref().expect("window exists after create")
     }
