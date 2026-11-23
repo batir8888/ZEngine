@@ -76,7 +76,7 @@ C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`manag
 
 ```bat
 cargo build --release
-cargo test --workspace
+cargo nextest run --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p zengine-render --test it shaders::
 ```
@@ -100,6 +100,14 @@ cargo test -p zengine-render --test it shaders::
   Новый файл класть в `tests/it/` и добавлять `mod` в `main.rs`: без `mod` его тесты молча не запускаются.
   Отдельными бинарниками остаются только тесты, запускающие CoreCLR (он стартует один раз на процесс): `bench_micro`,
   `bridge_assemblies`, `bridge_scripting`, `scripting` (engine), `scripting_tools` (editor), `runtime` (script).
+- **nextest.** Полный прогон — `cargo nextest run --workspace` (`cargo install cargo-nextest --locked`): каждый тест в
+  своём процессе, все бинарники сразу: 40–60 с против 144 с у `cargo test --workspace`, который запускает бинарники
+  по очереди (2026-11-23; на прогретом ноутбуке 94–105 с против 125 с, хвост держит `bridge_scripting`, см. «Долг» в
+  бэклоге). Заодно не падает `console_filters` из-за общего лога. Настройки в `rust/.config/nextest.toml`: setup-скрипт `tools/nextest/managed.py` один раз
+  собирает ZEngine.dll и даёт `ZENGINE_MANAGED_DIR` только CoreCLR-тестам и `server::` плеера; самые долгие тесты
+  стартуют первыми; `auto_lighting::` и `live::` идут по одному (их мьютексы действуют только внутри процесса).
+  Тесты бегут на полностью занятом процессоре: проверка вида «успел ли второй поток» должна переживать такую
+  нагрузку. `cargo test` для отдельных тестов и фильтров работает как раньше.
 - **Профили.** `dev`: свои крейты `opt-level = 1`, зависимости `3`, отладочная информация — только номера строк.
   `release` — для бенчмарков и тестов в release. `scripts\dist.ps1` параллельно собирает плеер в `dist` (fat LTO,
   он уходит в игры) и редактор с `zengine` в `dist-thin` (thin LTO); `-Fast` — всё в `dist-thin`.
