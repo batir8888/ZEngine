@@ -2591,7 +2591,8 @@ impl WgpuState {
             *a = l.clone();
         }
         // A row per property of every light: the light buffer has them all, the frame constants the first ones.
-        let mut light_rows = frame::light_rows(&lights, do_shadow, slice_count * 4, &mut f);
+        let mut light_rows =
+            frame::light_rows(&lights, do_shadow, light_clusters::LIGHT_BUFFER, slice_count * 4, &mut f);
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let (mut light_storage, mut light_rows_ref) = (None, None);
         if light_clusters::LIGHT_BUFFER && !lights.is_empty() {
