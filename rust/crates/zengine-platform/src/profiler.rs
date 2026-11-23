@@ -291,7 +291,13 @@ pub fn process_cpu_ms() -> f64 {
     (t(11) + t(12)) / CLK_TCK * 1000.0
 }
 
-#[cfg(not(windows))]
+/// In a browser: the module's linear memory, which grows to the most the game ever held and never shrinks.
+#[cfg(target_os = "emscripten")]
+pub fn process_memory_mb() -> f64 {
+    core::arch::wasm32::memory_size::<0>() as f64 * 65536.0 / (1024.0 * 1024.0)
+}
+
+#[cfg(not(any(windows, target_os = "emscripten")))]
 pub fn process_memory_mb() -> f64 {
     // /proc/self/statm: size resident shared ... in pages (4 KiB on the supported targets).
     let Ok(s) = std::fs::read_to_string("/proc/self/statm") else { return 0.0 };

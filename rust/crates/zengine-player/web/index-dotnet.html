@@ -236,6 +236,8 @@
         onAbort: (what) => fail(`The game stopped: ${what}`),
       })
       .withApplicationArgumentsFromQuery()
+      // the player reads them here: Mono's Main keeps its own (`?arg=--bench&arg=bench.json`, one value per arg)
+      .withEnvironmentVariable('ZENGINE_ARGS', new URLSearchParams(location.search).getAll('arg').join('\n'))
       // the assemblies and the runtime (.wasm) come deflated; the scripts (.js) as they are
       .withResourceLoader((type, name, url) => (url.split('?')[0].endsWith('.wasm') ? fetchWasm(url) : undefined))
       .create();

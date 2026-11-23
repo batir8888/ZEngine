@@ -46,7 +46,17 @@ pub fn player_main() -> i32 {
     } else {
         os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default()
     };
-    let args = Args::parse(std::env::args_os(), &exe_dir);
+    let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Web builds with C# start in Mono's Main, which keeps the page's arguments (`?arg=` in the address) to itself:
+    // the page passes them in ZENGINE_ARGS too, one per line.
+    if cfg!(target_os = "emscripten")
+        && let Ok(extra) = std::env::var("ZENGINE_ARGS")
+        && argv.len() <= 1
+    {
+        argv.resize(1, "zengine-player".into());
+        argv.extend(extra.lines().filter(|a| !a.is_empty()).map(Into::into));
+    }
+    let args = Args::parse(argv, &exe_dir);
     // A game keeps full speed when its window loses focus or is hidden (benchmarks run without one).
     os::disable_power_throttling();
     run(args, &exe_dir)
@@ -732,6 +742,9 @@ fn finish_bench(
         let _ = std::fs::create_dir_all(dir);
     }
     let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+    // A browser's files are gone with the page: the result goes to the console as well.
+    #[cfg(target_os = "emscripten")]
+    log_info!("Benchmark result: {result}");
     if let Err(e) = zengine_core::files::write_text_file(&args.bench, &text) {
         log_error!("Could not write {}: {e}", args.bench.display());
     }
