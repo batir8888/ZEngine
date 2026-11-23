@@ -39,6 +39,22 @@ pub fn f16_bits(f: f32) -> u16 {
     sign | (h + round) as u16
 }
 
+/// R, g, b as a shared-exponent RGB9E5 texel (9-bit mantissas, 5-bit exponent, bias 15; DXGI R9G9B9E5_SHAREDEXP):
+/// negative values and NaN become 0, values past the largest (65408) and infinity the largest.
+pub fn rgb9e5(c: [f32; 3]) -> u32 {
+    const MAX: f32 = 65408.0;
+    let c = c.map(|v| if v > 0.0 { v.min(MAX) } else { 0.0 });
+    let max = c[0].max(c[1]).max(c[2]);
+    // The exponent that puts the largest channel's leading one at the mantissa's top bit (at least -15).
+    let mut e = (((max.to_bits() >> 23) & 0xff) as i32 - 127).max(-16) + 16;
+    let quantum = |e: i32| 2f32.powi(e - 24);
+    if (max / quantum(e) + 0.5).floor() >= 512.0 {
+        e += 1;
+    }
+    let m = c.map(|v| ((v / quantum(e) + 0.5).floor() as u32).min(511));
+    m[0] | m[1] << 9 | m[2] << 18 | (e as u32) << 27
+}
+
 /// IEEE half-precision bits as an f32 (exact: `f16_bits` gives the bits back).
 pub fn f32_from_f16(h: u16) -> f32 {
     let sign = ((h & 0x8000) as u32) << 16;

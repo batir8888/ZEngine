@@ -12,6 +12,8 @@ pub enum Format {
     Bgra8Unorm,
     Bgra8UnormSrgb,
     Rgba16Float,
+    /// Three 9-bit mantissas sharing a 5-bit exponent (no sign, no alpha): lightmaps, half of Rgba16Float.
+    Rgb9e5,
     R32Float,
     Rg32Float,
     R32Uint,
@@ -39,6 +41,7 @@ impl Format {
             | Format::Rgba8UnormSrgb
             | Format::Bgra8Unorm
             | Format::Bgra8UnormSrgb
+            | Format::Rgb9e5
             | Format::R32Float
             | Format::R32Uint
             | Format::Depth32Float

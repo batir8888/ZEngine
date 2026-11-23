@@ -108,6 +108,7 @@ fn format(f: Format) -> WGPUTextureFormat {
         Format::Bgra8Unorm => WGPUTextureFormat_BGRA8Unorm,
         Format::Bgra8UnormSrgb => WGPUTextureFormat_BGRA8UnormSrgb,
         Format::Rgba16Float => WGPUTextureFormat_RGBA16Float,
+        Format::Rgb9e5 => WGPUTextureFormat_RGB9E5Ufloat,
         Format::R32Float => WGPUTextureFormat_R32Float,
         Format::Rg32Float => WGPUTextureFormat_RG32Float,
         Format::R32Uint => WGPUTextureFormat_R32Uint,

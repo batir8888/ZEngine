@@ -2118,7 +2118,7 @@ struct OwnLightmaps<'a> {
 
 impl OwnLightmaps<'_> {
     fn try_atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Result<View, String> {
-        let desc = TextureDesc::d2(width, height, Format::Rgba16Float, Usage::SAMPLED);
+        let desc = TextureDesc::d2(width, height, Format::Rgb9e5, Usage::SAMPLED);
         let texture = self.device.create_texture(&desc)?;
         self.list.write_texture(&texture, 0, 0, texels)?;
         Ok(View::own(Arc::new(self.device.create_view(&texture, &whole(&desc))?)))

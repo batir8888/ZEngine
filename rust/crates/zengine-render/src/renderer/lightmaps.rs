@@ -1,6 +1,6 @@
-//! Lightmaps of baked lighting (FR-GFX-09): the atlases as Rgba16Float textures, and per lightmapped renderer its
-//! atlas, UV transform and a copy of its mesh with the lightmap UVs (vertices split where the UV charts meet) as a
-//! second vertex stream. Shared by the backends: each makes the textures and buffers ([`LightmapGpu`]).
+//! Lightmaps of baked lighting (FR-GFX-09): the atlases as RGB9E5 textures, and per lightmapped renderer its atlas,
+//! UV transform and a copy of its mesh with the lightmap UVs (vertices split where the UV charts meet) as a second
+//! vertex stream. Shared by the backends: each makes the textures and buffers ([`LightmapGpu`]).
 
 use std::sync::Arc;
 
@@ -15,15 +15,15 @@ use zengine_scene::Scene;
 use super::WgpuState;
 #[cfg(target_os = "emscripten")]
 use crate::gpu::Gpu;
+use crate::resources::View;
 #[cfg(target_os = "emscripten")]
 use crate::resources::{GpuMesh, next_id};
-use crate::resources::{View, f16_bits};
 
 /// What a backend makes lightmaps of.
 pub(super) trait LightmapGpu {
     /// A lightmapped renderer's mesh.
     type Mesh;
-    /// An atlas of `width` x `height` Rgba16Float texels.
+    /// An atlas of `width` x `height` RGB9E5 texels.
     fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View>;
     /// A mesh of `vertices` (mesh layout), `indices` and lightmap UVs (location 3, two floats per vertex).
     fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<Self::Mesh>;
@@ -83,18 +83,32 @@ impl<M> LightmapState<M> {
         }
         let mut state = LightmapState { source: key, ..Default::default() };
         if let Some(d) = &data {
-            // An atlas that cannot be made leaves its renderers to the probes (`lightmap_of` finds no atlas).
-            for lm in &d.lightmaps {
-                let mut bytes = Vec::with_capacity(lm.texels.len() * 8);
-                for t in &lm.texels {
-                    for v in [t[0], t[1], t[2], 1.0] {
-                        bytes.extend_from_slice(&f16_bits(v).to_le_bytes());
+            // An atlas that cannot be made leaves its renderers and those of the atlases after it to the probes
+            // (`lightmap_of` finds no atlas).
+            let bytes = |texels: &mut dyn Iterator<Item = [f32; 3]>| -> Vec<u8> {
+                texels.flat_map(|t| zengine_math::rgb9e5(t).to_le_bytes()).collect()
+            };
+            if d.lightmaps.iter().all(|l| !l.texels.is_empty()) {
+                // The JSON form (the editor's): the texels came with the data.
+                for lm in &d.lightmaps {
+                    match gpu.atlas(lm.width, lm.height, &bytes(&mut lm.texels.iter().copied())) {
+                        Some(v) => state.atlases.push(v),
+                        None => break,
                     }
                 }
-                match gpu.atlas(lm.width, lm.height, &bytes) {
-                    Some(v) => state.atlases.push(v),
-                    None => break,
-                }
+            } else {
+                // The packed form (builds): the atlases come from the file one at a time, never all in memory.
+                let atlases = &mut state.atlases;
+                zengine_gi::data::atlases(db, &scene.settings.lighting_data, |width, height, halfs| {
+                    let same = d.lightmaps.get(atlases.len()).is_some_and(|l| (l.width, l.height) == (width, height));
+                    match same.then(|| gpu.atlas(width, height, &bytes(&mut halfs.texels()))).flatten() {
+                        Some(v) => {
+                            atlases.push(v);
+                            true
+                        }
+                        None => false,
+                    }
+                });
             }
             for (i, e) in d.renderers.iter().enumerate() {
                 state.by_object.insert(e.object, i);
@@ -168,7 +182,7 @@ impl LightmapGpu for WgpuLightmaps<'_> {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
+                format: wgpu::TextureFormat::Rgb9e5Ufloat,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
