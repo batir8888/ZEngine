@@ -10,7 +10,9 @@ use zengine_math::{Frustum, Mat4, Vec3};
 
 use super::LightInfo;
 
-/// Web builds compile their shaders with ZENGINE_WEBGL: no light buffer, the first lights of the frame constants.
+/// The wgpu renderer (WebGL 2 in web builds) compiles its shaders with ZENGINE_WEBGL: no light buffer, the first
+/// lights of the frame constants. The own backends, WebGPU included, always have the buffer.
+#[cfg(target_os = "emscripten")]
 pub(super) const LIGHT_BUFFER: bool = !cfg!(target_arch = "wasm32");
 
 pub(super) const CELLS_X: usize = 16;

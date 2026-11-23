@@ -390,8 +390,16 @@ pub(super) fn local_faces(l: &mut LightInfo) -> SmallVec<[Mat4; 6]> {
 }
 
 /// A row per property of every light (the light buffer has them all, `extra` more rows to come), and the first lights
-/// with the light counts in the frame constants; `do_shadow`: the first light casts the directional shadow.
-pub(super) fn light_rows(lights: &[LightInfo], do_shadow: bool, extra: usize, f: &mut FrameCb) -> Vec<[f32; 4]> {
+/// with the light counts in the frame constants; `do_shadow`: the first light casts the directional shadow. `grid`:
+/// the shaders find the point and spot lights in the light grid ([`light_grid`]) and visit only the directional ones
+/// in a plain loop; without it (WebGL 2) the loop visits every light of the constants.
+pub(super) fn light_rows(
+    lights: &[LightInfo],
+    do_shadow: bool,
+    grid: bool,
+    extra: usize,
+    f: &mut FrameCb,
+) -> Vec<[f32; 4]> {
     let mut light_rows: Vec<[f32; 4]> = Vec::with_capacity(lights.len() * light_clusters::LIGHT_ROWS + extra);
     for (i, l) in lights.iter().enumerate() {
         let d = l.dir.normalize();
@@ -429,7 +437,7 @@ pub(super) fn light_rows(lights: &[LightInfo], do_shadow: bool, extra: usize, f:
         }
     }
     let directional = lights.iter().filter(|l| l.light_type == 0).count();
-    let visit = if light_clusters::LIGHT_BUFFER { directional } else { lights.len() };
+    let visit = if grid { directional } else { lights.len() };
     f.params = [visit as f32, if do_shadow { 1.0 } else { 0.0 }, 1.0 / SHADOW_SIZE as f32, 0.0];
     for s in &mut f.light_shadow[lights.len().min(cb::MAX_LIGHTS)..] {
         s[0] = -1.0;

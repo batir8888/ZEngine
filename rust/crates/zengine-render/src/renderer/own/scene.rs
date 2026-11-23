@@ -737,7 +737,8 @@ impl State {
         for (a, l) in all_lights.iter_mut().zip(&lights).take_while(|(_, l)| l.light_type == 0) {
             *a = l.clone();
         }
-        let mut light_rows = frame::light_rows(&lights, do_shadow, slice_count * 4, &mut f);
+        // The own backends always have the light buffer and grid (WebGPU too: its stages are not WebGL's).
+        let mut light_rows = frame::light_rows(&lights, do_shadow, true, slice_count * 4, &mut f);
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let grid = !lights.is_empty();
         if grid {
