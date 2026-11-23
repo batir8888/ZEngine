@@ -1,6 +1,5 @@
 # cargo nextest run --workspace: every test in its own process, all the test binaries at once. `cargo test` runs the
 # binaries one after another (2026-11-23: 144 s against 40-60 s here, 125 s against 94-105 s on a heat-soaked laptop).
-# The last to finish is bridge_scripting, one test of 19-37 s alone (docs/BACKLOG.md, «Долг»).
 
 experimental = ["setup-scripts"]
 
@@ -21,7 +20,7 @@ command = 'python ../tools/nextest/managed.py'
 slow-timeout = { period = "60s" }
 
 [[profile.default.scripts]]
-filter = 'binary(bridge_scripting) | binary(bridge_assemblies) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
+filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
 setup = 'managed'
 
 [[profile.default.overrides]]
@@ -35,7 +34,7 @@ test-group = 'live-editor'
 # The longest tests start first: the run lasts as long as the last of them. CoreCLR starts, Roslyn compiles and the
 # JIT warms up in each of these processes, which slow down most when they share the CPU.
 [[profile.default.overrides]]
-filter = 'binary(bridge_scripting) | binary(bridge_assemblies) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools)'
+filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools)'
 priority = 100
 
 [[profile.default.overrides]]

@@ -231,8 +231,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 `cargo nextest` (`cargo install cargo-nextest --locked`) запускает каждый тест в своём процессе и все бинарники сразу:
-40–60 с против 144 с у `cargo test --workspace`, который идёт по бинарникам по очереди (на прогретом ноутбуке
-94–105 с против 125 с). Его настройки —
+45–71 с против 125–144 с у `cargo test --workspace`, который идёт по бинарникам по очереди. Его настройки —
 `rust/.config/nextest.toml`: ZEngine.dll для тестов скриптинга собирается один раз (`tools/nextest/managed.py`, нужен
 `python`), долгие тесты стартуют первыми, тесты, которым нельзя идти параллельно, собраны в группы. `cargo test`
 по-прежнему работает, в том числе для одного теста или фильтра.
@@ -241,9 +240,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 так крейт и его зависимости линкуются один раз, а не на каждый файл (exe с PDB — сотни МБ). Новый файл тестов
 кладите в `tests/it/` и добавляйте `mod` в `main.rs`: без него файл не компилируется и его тесты молча не
 запускаются, а файл прямо в `tests/` cargo соберёт отдельным exe. Отдельными остаются тесты, запускающие CoreCLR (он
-стартует один раз на процесс): `bench_micro`, `bridge_assemblies`, `bridge_scripting`, `scripting` в
-`zengine-engine`, `scripting_tools` в `zengine-editor`, `runtime` в `zengine-script`. Один модуль:
-`cargo test -p zengine-render --test it shaders::`.
+стартует один раз на процесс): `bench_micro`, `bridge_assemblies`, `bridge_scripting`, `bridge_services`,
+`bridge_entities`, `scripting` в `zengine-engine`, `scripting_tools` в `zengine-editor`, `runtime` в `zengine-script`.
+Один модуль: `cargo test -p zengine-render --test it shaders::`.
 
 ## Бенчмарки
 
