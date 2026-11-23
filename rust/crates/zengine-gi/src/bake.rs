@@ -381,7 +381,7 @@ fn on_tracer(shared: &Shared, trace: impl FnOnce(&mut dyn RayTracer) -> Result<b
     let mut slot = shared.tracer.lock().unwrap_or_else(|e| e.into_inner());
     if matches!(*slot, Tracer::Pending(_)) {
         let Tracer::Pending(make) = std::mem::replace(&mut *slot, Tracer::Cpu) else { unreachable!() };
-        // wgpu panics when a device is lost, and that must not end the job's thread.
+        // A tracer that panics (a lost device) must not end the job's thread.
         match panics::catch(|| make(&shared.scene)).and_then(|r| r) {
             Ok(t) => *slot = Tracer::Ready(t),
             Err(e) => log_warn!("Baking on the CPU: {e}"),

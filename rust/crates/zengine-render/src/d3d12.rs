@@ -1937,7 +1937,7 @@ pub struct Pipeline {
 /// A render program's DXIL for [`PipelineCache`]: the stages (see `program::compile_dxil_cached`), the vertex
 /// stage's input semantics (`program::input_semantics`) and the colour targets the pixel stage writes.
 pub struct DxilProgram {
-    /// `Program::id` of the same program on wgpu: the key's `program`.
+    /// The program's id: the key's `program`.
     pub id: u64,
     pub vs: Vec<u8>,
     pub ps: Option<Vec<u8>>,
@@ -1945,8 +1945,8 @@ pub struct DxilProgram {
     pub outputs: u32,
 }
 
-/// Graphics pipelines by `program::PipelineKey`, built on first use, like `program::PipelineCache` on wgpu: the
-/// fixed-function state comes from the same `program::RenderStates`.
+/// Graphics pipelines by `program::PipelineKey`, built on first use: the fixed-function state comes from
+/// `program::RenderStates`.
 #[derive(Default)]
 pub struct PipelineCache {
     pipelines: HashMap<PipelineKey, Pipeline>,

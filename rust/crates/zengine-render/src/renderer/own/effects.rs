@@ -1,6 +1,6 @@
 //! Visual effects on the engine's own backends (backlog G-1): the programs of `.vfx` graphs compiled for the backend, the
 //! particle buffer of each VisualEffect component, the simulation (once per frame, on a list of its own) and what a
-//! view sorts and draws. The spawn state and the constants are those of wgpu ([`crate::renderer::effects`]).
+//! view sorts and draws. The spawn state and the constants are in [`crate::renderer::effects`].
 
 use zengine_scene::components::VisualEffect;
 

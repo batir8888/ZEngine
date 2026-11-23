@@ -32,8 +32,8 @@ impl std::fmt::Display for WindowError {
 
 impl std::error::Error for WindowError {}
 
-/// The canvas as a surface target: wgpu's GL backend on Emscripten draws to the canvas of the WebGL context and
-/// takes a web handle (`data-raw-handle="1"` in the page).
+/// The page's canvas as a window handle (a web handle, `data-raw-handle="1"` in the page): the web backends draw to
+/// the canvas they find by its selector.
 pub struct NativeWindow;
 
 impl HasWindowHandle for NativeWindow {

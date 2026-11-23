@@ -1,8 +1,9 @@
-//! ZEngine renderer: the engine's own D3D12 and Vulkan on Windows, its own Vulkan on Linux, wgpu in web builds.
+//! ZEngine renderer: the engine's own D3D12 and Vulkan on Windows, its own Vulkan on Linux, its own WebGPU and
+//! WebGL 2 in web builds.
 //!
 //! Port of Renderer, Shader and ShaderGraph. HLSL stays the shader language: built-in shaders, `.shader`
-//! assets and generated shader graph code go through DXC, to DXIL for D3D12 and SPIR-V for Vulkan, in web builds to
-//! SPIR-V and through naga into wgpu.
+//! assets and generated shader graph code go through DXC, to DXIL for D3D12 and SPIR-V for Vulkan; web builds carry
+//! the WGSL and GLSL ES naga translated that SPIR-V to when the editor built the game.
 
 pub mod capture;
 pub mod cb;
@@ -14,11 +15,9 @@ pub mod d3d12;
 mod driver;
 pub mod dxc;
 pub mod dxil_reflect;
-#[cfg(target_os = "emscripten")]
-mod egl_web;
 pub mod glsl;
 pub mod gpu;
-// Lighting bakes run in the editor and the CLI; wgpu types are not Send in web builds.
+// Lighting bakes run in the editor and the CLI.
 #[cfg(not(target_os = "emscripten"))]
 pub mod gpu_bake;
 pub mod passthrough;
@@ -34,17 +33,16 @@ pub mod shaders;
 pub mod sprites;
 pub mod target;
 mod tilemaps;
-pub mod uniforms;
 pub mod vfx;
 #[cfg(not(target_os = "emscripten"))]
 pub mod vulkan;
+#[cfg(target_os = "emscripten")]
+pub mod webgl;
 #[cfg(target_os = "emscripten")]
 pub mod webgpu;
 pub mod wgsl;
 
 pub use capture::FrameEvent;
-#[cfg(target_os = "emscripten")]
-pub use gpu::Gpu;
 pub use gpu::GraphicsApi;
 pub use renderer::occlusion::OcclusionCounts;
 pub use renderer::{

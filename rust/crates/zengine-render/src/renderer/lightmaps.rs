@@ -4,20 +4,12 @@
 
 use std::sync::Arc;
 
-#[cfg(target_os = "emscripten")]
-use wgpu::util::DeviceExt;
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{FastMap, ObjectId};
 use zengine_gi::LightingData;
 use zengine_scene::Scene;
 
-#[cfg(target_os = "emscripten")]
-use super::WgpuState;
-#[cfg(target_os = "emscripten")]
-use crate::gpu::Gpu;
 use crate::resources::View;
-#[cfg(target_os = "emscripten")]
-use crate::resources::{GpuMesh, next_id};
 
 /// What a backend makes lightmaps of.
 pub(super) trait LightmapGpu {
@@ -27,13 +19,6 @@ pub(super) trait LightmapGpu {
     fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View>;
     /// A mesh of `vertices` (mesh layout), `indices` and lightmap UVs (location 3, two floats per vertex).
     fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<Self::Mesh>;
-}
-
-/// A lightmapped renderer's mesh on wgpu: the split vertices and the lightmap UVs (location 3).
-#[cfg(target_os = "emscripten")]
-pub(super) struct LightmapMesh {
-    pub(super) gpu: Arc<GpuMesh>,
-    pub(super) uv2: wgpu::Buffer,
 }
 
 /// What a lightmapped renderer draws with.
@@ -162,87 +147,5 @@ impl<M> LightmapState<M> {
     /// Whether object `go` has a lightmap (lightmapped draws are not instanced).
     pub(super) fn is_lightmapped(&self, go: ObjectId) -> bool {
         self.by_object.contains_key(&go)
-    }
-}
-
-/// [`LightmapGpu`] on wgpu.
-#[cfg(target_os = "emscripten")]
-struct WgpuLightmaps<'a>(&'a Gpu);
-
-#[cfg(target_os = "emscripten")]
-impl LightmapGpu for WgpuLightmaps<'_> {
-    type Mesh = LightmapMesh;
-
-    fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View> {
-        let t = self.0.device.create_texture_with_data(
-            &self.0.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("lightmap"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgb9e5Ufloat,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            texels,
-        );
-        Some(View::new(t.create_view(&Default::default())))
-    }
-
-    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<LightmapMesh> {
-        let device = &self.0.device;
-        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lightmapped mesh"),
-            contents: vertices,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lightmapped mesh"),
-            contents: bytemuck::cast_slice(indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let uv2 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lightmap uvs"),
-            contents: uv2,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        Some(LightmapMesh {
-            gpu: Arc::new(GpuMesh {
-                id: next_id(),
-                vb,
-                ib,
-                skin_vb: None,
-                skin_joints: 0,
-                index_count: indices.len() as u32,
-                vertex_count: (vertices.len() / 32) as u32,
-            }),
-            uv2,
-        })
-    }
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// Brings the lightmaps up to date with the scene's lighting data.
-    pub(super) fn update_lightmaps(&mut self, db: &AssetDatabase, scene: &Scene) {
-        self.lightmaps.update(&mut WgpuLightmaps(&self.gpu), db, scene);
-    }
-
-    /// The lightmap of object `go` drawing `mesh` (None: not lightmapped, or baked with another mesh).
-    pub(super) fn lightmap_of(
-        &mut self,
-        db: &mut AssetDatabase,
-        go: ObjectId,
-        mesh: &Arc<Mesh>,
-    ) -> Option<Lightmapped<LightmapMesh>> {
-        self.lightmaps.lightmap_of(&mut WgpuLightmaps(&self.gpu), db, go, mesh)
-    }
-
-    /// Whether object `go` has a lightmap (lightmapped draws are not instanced).
-    pub(super) fn is_lightmapped(&self, go: ObjectId) -> bool {
-        self.lightmaps.is_lightmapped(go)
     }
 }

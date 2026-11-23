@@ -279,7 +279,7 @@ fn compile_args(
         .flat_map(|(flag, base)| [flag.to_string(), base.to_string(), "0".to_string()]),
     );
     args.extend(["-fvk-bind-globals".into(), (CB_BASE + MAX_CB_SLOTS - 1).to_string(), "0".into()]);
-    // No -fvk-invert-y: wgpu's clip space is +Y up like D3D's, and it flips for Vulkan itself.
+    // No -fvk-invert-y: the Vulkan backend flips its viewport, so clip space stays +Y up like D3D's.
     args.extend(defines.iter().map(|d| format!("-D{d}")));
     args.extend(extra.iter().map(|s| s.to_string()));
     args.extend(["-Fo".into(), spv.to_string_lossy().into_owned(), hlsl.to_string_lossy().into_owned()]);

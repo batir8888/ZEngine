@@ -1,11 +1,12 @@
 //! Link options of the web player (wasm32-unknown-emscripten): WebGPU through Emscripten's `emdawnwebgpu` port (webgpu.h
-//! for the engine's own backend; the port is fetched into Emscripten's cache by the first link), WebGL 2 through EGL
-//! for wgpu's GL backend (the fallback), a growing heap, a stack for the engine's deep frames, and the runtime functions the page's loader uses to unpack the game
-//! into the virtual file system (`FS`) before `main` runs.
+//! for the engine's own backend; the port is fetched into Emscripten's cache by the first link), WebGL 2 through
+//! Emscripten's GL library for the own WebGL 2 backend (the fallback), a growing heap, a stack for the engine's deep
+//! frames, and the runtime functions the page's loader uses to unpack the game into the virtual file system (`FS`)
+//! before `main` runs.
 //!
-//! glow (wgpu's GL layer) links wasm-bindgen on every wasm32 target, but on Emscripten it calls the GL functions
-//! directly and never reaches wasm-bindgen's intrinsics: those stay undefined (a warning at link time; a call would
-//! abort with the symbol's name).
+//! glow (the WebGL 2 backend's GL layer) links wasm-bindgen on every wasm32 target, but on Emscripten it calls the GL
+//! functions directly and never reaches wasm-bindgen's intrinsics: those stay undefined (a warning at link time; a call
+//! would abort with the symbol's name).
 //!
 //! The link runs Binaryen's wasm-opt (`-O2`: 18% smaller than rustc's code alone) and passes 64-bit integers to
 //! JavaScript as BigInt (`WASM_BIGINT`).
@@ -27,7 +28,6 @@ fn main() {
         "-sMIN_WEBGL_VERSION=2",
         "-sMAX_WEBGL_VERSION=2",
         "-sFULL_ES3=1",
-        "-lEGL",
         "-lGL",
         "--use-port=emdawnwebgpu",
         "-sALLOW_MEMORY_GROWTH=1",

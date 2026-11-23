@@ -2,7 +2,7 @@
 
 ZEngine — редактор и рантайм интерактивных 3D/2D-приложений с API скриптов в духе Unity (ТЗ — `docs/TZ.md`,
 покрытие — `docs/COVERAGE.md`). Движок, редактор, плеер и CLI написаны на Rust (cargo-воркспейс `rust/`, тулчейн
-1.100.0), рендер — свои D3D12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V), wgpu только в вебе (HLSL → DXC → SPIR-V → naga), физика Rapier, звук cpal + symphonia. Скрипты на
+1.100.0), рендер — свои D3D12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V), свои WebGPU и WebGL 2 в вебе (SPIR-V переводит naga при сборке игры), физика Rapier, звук cpal + symphonia. Скрипты на
 C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`managed/ZEngine`). Прежняя C++-версия есть только в
 ветке `cpp-deprecated`. Движок переименован из Prism в ZEngine, папка репозитория по-прежнему `PrismEngine`;
 оставшиеся строки с `PrismEngine` (например, в `zengine-script/tests/it/solution.rs`) не трогать. Основная
@@ -47,7 +47,7 @@ C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`manag
 |---|---|
 | `rust/crates/zengine-core`, `-math`, `-platform` | базовые типы, GUID, JSON, логи; математика (левосторонняя, Y вверх, `v * M`); окно, ввод, задачи, HTTP, крэш-репорты |
 | `zengine-scene`, `-assets`, `-project` | GameObject/Component/Transform и JSON сцен; база ассетов, импорт, префабы; формат проекта, блокировка редактора, VCS |
-| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свои D3D12 и Vulkan, wgpu в вебе); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
+| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свои D3D12, Vulkan, WebGPU и WebGL 2); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
 | `zengine-physics`, `-audio`, `-nav`, `-tilemap` | Rapier 3D/2D; звук; навигация; тайлмапы |
 | `zengine-script`, `-engine` | хостинг .NET и система скриптов; рантайм: настройки, сцена, Play, мост C# ↔ движок |
 | `zengine-editor`, `-player`, `-cli`, `-remote` | редактор; плеер; CLI `zengine` для разработчиков и агентов; сервер управления (JSON-RPC) |
@@ -65,7 +65,7 @@ C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`manag
 
 - Перед крупной работой (архитектура, рендер, мост C#, форматы файлов, API) прочитать бэклог: где его решения
   расходятся с ТЗ, верны решения. Сейчас это значит: паритет API с Unity — не цель (`docs/API_GAP.md` — справочник,
-  а не план), совместимость с C++-версией не держим, с wgpu и naga собираемся уходить.
+  а не план), совместимость с C++-версией не держим, wgpu ушёл, naga остался только в инструменте сборки игры.
 - Пункт со статусом «направление» не начинать без плана, согласованного с пользователем.
 - Нашли ограничение или отложили работу — добавить пункт с фактами (файл, функция, замер). Закрыли пункт — удалить
   его в том же коммите.
@@ -82,7 +82,7 @@ cargo test -p zengine-render --test it shaders::
 ```
 
 - Clippy сейчас без предупреждений — так и держать.
-- Половина wgpu в `zengine-render` под `#[cfg(target_os = "emscripten")]` собирается только для веба. После правок
+- Веб-бэкенды `zengine-render` (`webgpu.rs`, `webgl.rs`) под `#[cfg(target_os = "emscripten")]` собираются только для веба. После правок
   рендера проверять её: `cargo check -p zengine-player --target wasm32-unknown-emscripten` (`EMSDK` — `rust/.emsdk`,
   `rust/.emsdk/upstream/emscripten` в `PATH`, `CC_wasm32_unknown_emscripten=emcc.exe`, а для Basis Universal ещё
   `CXX_wasm32_unknown_emscripten=em++.exe` и `AR_wasm32_unknown_emscripten=emar.exe`: cc-rs зовёт `emcc.bat`,

@@ -281,7 +281,7 @@ mod std140 {
 /// one phi read another one already stored (the GPU baker's next ray origin took the new direction once DXC's
 /// `--simplify-instructions` folded the origin into the phi). Such values go to temporaries before the first store: a
 /// parallel copy.
-#[cfg(any(all(feature = "glsl", not(target_os = "emscripten")), target_os = "emscripten"))]
+#[cfg(all(feature = "glsl", not(target_os = "emscripten")))]
 pub(crate) fn parallel_loop_phis(module: &mut naga::Module) {
     let functions = module.functions.iter_mut().map(|(_, f)| f);
     for f in functions.chain(module.entry_points.iter_mut().map(|e| &mut e.function)) {
@@ -292,7 +292,7 @@ pub(crate) fn parallel_loop_phis(module: &mut naga::Module) {
 
 /// Stores the values of the body that the `continuing` blocks of the loops in `block` store in local variables into
 /// temporaries first (see [`parallel_loop_phis`]).
-#[cfg(any(all(feature = "glsl", not(target_os = "emscripten")), target_os = "emscripten"))]
+#[cfg(all(feature = "glsl", not(target_os = "emscripten")))]
 fn parallel_phi_stores(
     block: &mut naga::Block,
     expressions: &mut naga::Arena<naga::Expression>,
@@ -366,7 +366,7 @@ fn parallel_phi_stores(
 }
 
 /// Adds the expressions `block` emits, at any depth, to `out`.
-#[cfg(any(all(feature = "glsl", not(target_os = "emscripten")), target_os = "emscripten"))]
+#[cfg(all(feature = "glsl", not(target_os = "emscripten")))]
 fn emitted(block: &naga::Block, out: &mut std::collections::HashSet<naga::Handle<naga::Expression>>) {
     use naga::Statement;
     for stmt in block.iter() {

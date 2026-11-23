@@ -1,7 +1,7 @@
 //! Reflection probes on the engine's own backends (backlog G-1): the cube array of the probes' cubemaps, each
 //! face drawn by the scene pass into a target of its own and copied into the array. The mips are filtered in a
 //! texture of their own and copied in, since a 2D view of an array reads its first layer only. Which probes a view
-//! takes, their slots and when they are drawn again are shared with wgpu ([`ProbeSlots`]).
+//! takes, their slots and when they are drawn again are decided by [`ProbeSlots`].
 
 use super::post::Fullscreen;
 use super::*;
@@ -63,7 +63,7 @@ impl Probes {
 }
 
 impl State {
-    /// Draws the cubemaps of the probes view `vp` needs, as on wgpu (see [`ProbeSlots::assign`]), and puts them into
+    /// Draws the cubemaps of the probes view `vp` needs (see [`ProbeSlots::assign`]), and puts them into
     /// `f`. Views drawn for probes see only the sky.
     pub(super) fn update_probes(
         &mut self,

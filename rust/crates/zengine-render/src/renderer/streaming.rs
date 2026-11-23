@@ -13,11 +13,7 @@ use zengine_core::FastMap;
 use zengine_math::Aabb;
 
 use super::ViewParams;
-#[cfg(target_os = "emscripten")]
-use super::WgpuState;
 use crate::resources;
-#[cfg(target_os = "emscripten")]
-use crate::resources::GpuTexture;
 
 /// Texture streaming of a view (Project Settings, Quality); None in [`super::ViewParams`] uploads whole textures.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -296,73 +292,5 @@ impl Streaming {
     pub fn loaded_level(&self, tex: &Arc<Texture>) -> Option<u32> {
         let e = self.entries.get(&(Arc::as_ptr(tex) as usize))?;
         (e.asset.strong_count() > 0).then_some(e.loaded)
-    }
-}
-
-#[cfg(target_os = "emscripten")]
-impl Store for WgpuState {
-    fn holds(&self, key: usize) -> bool {
-        self.textures.contains_key(key)
-    }
-
-    fn other_bytes(&self, streamed: &dyn Fn(usize) -> bool) -> u64 {
-        let others = self.textures.iter().filter(|(k, _)| !streamed(*k));
-        others.map(|(_, g)| resources::texture_bytes(&g.texture)).sum()
-    }
-
-    fn upload(&mut self, tex: &Arc<Texture>, generated: &[Vec<u8>], top: u32) -> bool {
-        let Some(g) = self.upload_streamed(tex, generated, top) else { return false };
-        self.textures.insert(tex, Arc::new(g));
-        true
-    }
-
-    fn forget(&mut self, key: usize) {
-        self.textures.remove_key(key);
-    }
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// The GPU copy of streamed texture `tex` (None: not streamable, upload it whole), recording the level the
-    /// current object needs.
-    #[cfg(target_os = "emscripten")]
-    pub(super) fn streamed_texture(&mut self, tex: &Arc<Texture>) -> Option<Arc<GpuTexture>> {
-        let (top, generated) = self.streaming.request(tex)?;
-        if let Some(g) = self.textures.get(tex) {
-            return Some(g);
-        }
-        let g = Arc::new(self.upload_streamed(tex, &generated, top)?);
-        self.textures.insert(tex, g.clone());
-        Some(g)
-    }
-
-    #[cfg(target_os = "emscripten")]
-    fn upload_streamed(&self, tex: &Texture, generated: &[Vec<u8>], top: u32) -> Option<GpuTexture> {
-        let levels = resources::texture_levels(tex, generated);
-        let view_formats = !self.pipelines.downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
-        let from = levels.get(top as usize..)?;
-        resources::upload_levels(&self.gpu.device, &self.gpu.queue, tex, from, top, view_formats)
-    }
-
-    /// Once per view: [`Streaming::update`].
-    pub(super) fn update_streaming(&mut self) {
-        let mut streaming = std::mem::take(&mut self.streaming);
-        streaming.update(self);
-        self.streaming = streaming;
-    }
-
-    /// Streams textures with Streaming Mipmaps within `settings` (None: whole textures, as without streaming).
-    pub fn set_texture_streaming(&mut self, settings: Option<TextureStreaming>) {
-        self.streaming.settings = settings;
-    }
-
-    /// Texture memory and streaming counters as of the last view drawn.
-    pub fn streaming_stats(&self) -> StreamingStats {
-        self.streaming.stats
-    }
-
-    /// The mip level streamed texture `tex` has on the GPU (None: not streamed).
-    pub fn loaded_mip_level(&self, tex: &Arc<Texture>) -> Option<u32> {
-        self.streaming.loaded_level(tex)
     }
 }

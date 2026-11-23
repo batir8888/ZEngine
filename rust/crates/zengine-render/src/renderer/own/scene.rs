@@ -2,13 +2,13 @@
 //! by the scene's lights (the directional ones and, through the light grid, point and spot lights) with the directional
 //! light's cascades and the local lights' shadow slices, over the sky (a gradient, the scene's panorama or the
 //! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
-//! image (and the g-buffer of reflections) that [`super::post`] finishes, as on wgpu; with the ambient light of baked or
+//! image (and the g-buffer of reflections) that [`super::post`] finishes; with the ambient light of baked or
 //! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
 //! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
 //! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
 //! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; sprites and tilemaps after the
 //! meshes (lit by the view's 2D lights), then the billboards of particle systems and the visual effects; gizmos and
-//! debug lines last, as on wgpu: those with depth testing, then those over everything. The debug views as on wgpu:
+//! debug lines last: those with depth testing, then those over everything. The debug views:
 //! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). Materials with
 //! their own shaders draw their forward passes in the place of the built-in draw ([`super::custom`]).
 
@@ -136,7 +136,7 @@ pub(super) struct ScenePass {
     spare_instances: Vec<Vec<InstanceData>>,
 }
 
-/// What occlusion culling makes of a run of the main pass (wgpu: `Prepared::indirect`).
+/// What occlusion culling makes of a run of the main pass.
 enum Culling {
     /// Drawn plainly: in the first part of the pass (opaque runs), or in its place.
     Plain,
@@ -168,7 +168,7 @@ const MESH_SRVS: usize = 34;
 pub(super) struct TextureSamplers(FastMap<(i32, i32, i32), gpu::Sampler>);
 
 impl TextureSamplers {
-    /// The sampler for a texture's import settings, as on wgpu (`Samplers::for_texture`).
+    /// The sampler for a texture's import settings.
     pub(super) fn get(&mut self, device: &gpu::Device, tex: &Texture) -> Result<gpu::Sampler, String> {
         let key = (tex.filter_mode.clamp(0, 2), tex.wrap_mode.clamp(0, 2), tex.aniso_level.clamp(1, 16));
         if let Some(s) = self.0.get(&key) {
@@ -251,7 +251,6 @@ impl DrawGpu for OwnDraws {
     type Mesh = Arc<OwnMesh>;
     type Skin = Arc<Vec<[f32; 16]>>;
     type Instances = Arc<gpu::Buffer>;
-    type Cull = ();
     fn deformable(mesh: &Arc<OwnMesh>) -> bool {
         mesh.skin.is_some()
     }
@@ -343,7 +342,7 @@ impl Casters {
     }
 }
 
-/// What local light `l` and the casters it reaches look like now, as on wgpu: a slice drawn from the same signature
+/// What local light `l` and the casters it reaches look like now: a slice drawn from the same signature
 /// is still right. None: casters that change by themselves, or that have shaders of their own.
 fn local_signature(l: &LightInfo, draws: &[Draw], casters: &Casters, tail_version: u64) -> Option<u64> {
     use std::hash::{Hash, Hasher};
@@ -543,7 +542,7 @@ impl State {
             }
         }
 
-        // ---- the view's mesh renderers, from the scene's draw list (kept across frames, as on wgpu, and in its
+        // ---- the view's mesh renderers, from the scene's draw list (kept across frames, and in its
         // order); those outside the frustum cast shadows
         let items_start = std::time::Instant::now();
         let mut list = device.command_list()?;
@@ -685,15 +684,16 @@ impl State {
         frame::sort_items(&mut opaque, &mut transparent);
         cpu_track("CPU.Items", items_start);
 
-        // ---- shadows: the directional light's cascades, then the local lights' slices, as on wgpu
+        // ---- shadows: the directional light's cascades, then the local lights' slices
         let mut f = FrameCb::zeroed();
+        let shadows = vp.shadows && !crate::program::no_shadow_maps();
         let do_shadow =
-            vp.shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
+            shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
         let cascades =
             if do_shadow { frame::cascades(vp, lights[0].dir.normalize(), &scene_bounds, &mut f) } else { Vec::new() };
         let mut local_vp = Vec::new();
         let mut slice_count = 0;
-        if vp.shadows && scene_bounds.is_valid() {
+        if shadows && scene_bounds.is_valid() {
             let holders = pass.holders.entry(vp.gi_view).or_default();
             let chosen = frame::local_shadow_lights(&lights, &frustum, vp.camera_pos, holders);
             slice_count = frame::place_local_shadows(&pass.slices, &mut lights, &chosen);
@@ -721,7 +721,7 @@ impl State {
             }
         }
 
-        // ---- lights and frame constants, as on wgpu
+        // ---- lights and frame constants
         let st = &scene.settings;
         frame::view_constants(&mut f, vp, st);
         // The sky of automatic lighting, which also colours the sun.
@@ -1007,7 +1007,7 @@ impl State {
         let shadows_start = std::time::Instant::now();
         customs_state.begin_view();
         let custom_black = customs_state.black(device)?;
-        // Casters with their shaders' ShadowCaster passes, and those whose shaders cast nothing, as on wgpu.
+        // Casters with their shaders' ShadowCaster passes, and those whose shaders cast nothing.
         let (mut own_casters, mut no_shadow) = (FastMap::default(), FastSet::default());
         if !cascades.is_empty() || slice_count > 0 {
             let mut context = custom::Context {
@@ -1148,7 +1148,7 @@ impl State {
         if !vp.keep_depth {
             list.clear_depth(&depth, 1.0, 0);
         }
-        // Occlusion culling of this camera's main pass, as on wgpu: when the frustum leaves enough triangles.
+        // Occlusion culling of this camera's main pass: when the frustum leaves enough triangles.
         let triangles: u64 = opaque
             .iter()
             .chain(&transparent)
@@ -1188,7 +1188,7 @@ impl State {
                 culled.push((c.batch, buffers));
             }
         }
-        // Instanced runs, as on wgpu: consecutive opaque items with the same mesh, material, tint and shadow
+        // Instanced runs: consecutive opaque items with the same mesh, material, tint and shadow
         // receiving, none skinned, fading between LOD levels or lightmapped. Transparent ones one at a time, back to
         // front.
         let lightmaps = &pass.lightmaps;
@@ -1228,7 +1228,7 @@ impl State {
             .map(|run| (run, false))
             .chain(transparent.chunks(1).map(|run| (run, true)))
             .collect();
-        // Objects baked with lightmaps, as on wgpu: shaded, one at a time (each has its own lightmap rectangle), with
+        // Objects baked with lightmaps: shaded, one at a time (each has its own lightmap rectangle), with
         // their lightmap meshes.
         let mut lightmap_gpu = OwnLightmaps { device, list: &mut list, failed: None };
         let mut lightmapped: Vec<Option<Lightmapped<OwnLightmapMesh>>> = runs
@@ -1243,7 +1243,7 @@ impl State {
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
-        // Runs with their own shaders, as on wgpu: not the skinned ones, nor in the views of geometry (there the built-in
+        // Runs with their own shaders: not the skinned ones, nor in the views of geometry (there the built-in
         // path draws them, as it does shaders that cannot be used).
         let main_targets = custom::MainTargets {
             color: main_format,
@@ -1444,7 +1444,7 @@ impl State {
                 let mesh: &OwnMesh = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
                 // A custom shader's passes are draws of their own.
                 let passes = custom.map_or(1, |c| c.material.passes.len() as i32);
-                // The statistics count a run once (opaque ones before the culling decides), as on wgpu.
+                // The statistics count a run once (opaque ones before the culling decides).
                 if !late && plan.is_some() {
                     let counts = run.iter().map(|it| draws[it.rec].r.instances.as_ref().map_or(1, |c| c.count as i32));
                     let (calls, objects) = if batch.is_some() {
@@ -1949,7 +1949,7 @@ struct ShadowView<'a> {
 /// The shadow programs and casters of a view; the last answers whether a caster is drawn (the frame debugger's limit).
 type ShadowInputs<'a, 'b> = (&'a ShadowContext<'a>, &'a [Draw<'a>], &'a Casters, &'b mut dyn FnMut(&Caster) -> bool);
 
-/// The depth of the `casters` among `draws` that `view` sees, as on wgpu: one instanced draw per mesh, cutout casters
+/// The depth of the `casters` among `draws` that `view` sees: one instanced draw per mesh, cutout casters
 /// per material and alpha. The frustum culls the draw list's `bounds` four at a time into `visible`; big entity
 /// batches the map sees enough of are culled on the GPU.
 #[allow(clippy::too_many_arguments)]
@@ -2099,7 +2099,7 @@ fn shadow_pass(
     Ok(())
 }
 
-/// A sky image as a texture with its mips, as on wgpu; None for an empty one.
+/// A sky image as a texture with its mips; None for an empty one.
 fn sky_texture(device: &gpu::Device, image: &SkyImage) -> Result<Option<View>, String> {
     if image.mips.is_empty() {
         return Ok(None);

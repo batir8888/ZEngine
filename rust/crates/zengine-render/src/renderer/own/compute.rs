@@ -1,6 +1,6 @@
 //! Compute shaders of scripts on the engine's own backends (backlog G-1): kernels compiled for the backend and reflected
 //! from DXC's listing (no naga), each dispatch on a list of its own, buffers in GPU memory read back through a copy.
-//! What the kernels bind and the values set by name are shared with wgpu ([`crate::compute::Compute`]). Kernels with
+//! What the kernels bind and the values set by name are the backends' common part ([`crate::compute::Compute`]). Kernels with
 //! ray queries (shader model 6.5, DXR 1.1) trace the acceleration structures of [`super::raytracing`].
 
 use std::collections::BTreeSet;
@@ -49,7 +49,7 @@ fn build_kernel(device: &gpu::Device, source: &str, path: &str, name: &str) -> R
     };
     let (dxil, listing) = compiled.map_err(|e| format!("{path}: {e}"))?;
     let reflection = crate::dxil_reflect::reflect(&listing).map_err(|e| format!("{path}: kernel {name}: {e}"))?;
-    // Kernels bind constants and buffers only, as on wgpu, in the registers of the root signature.
+    // Kernels bind constants and buffers only, in the registers of the root signature.
     for (binding, rname, kind) in &reflection.resources {
         let (base, slots, class) = match kind {
             BindKind::Uniform { .. } => (CB_BASE, MAX_CB_SLOTS, 'b'),

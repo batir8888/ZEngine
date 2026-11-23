@@ -2,16 +2,10 @@
 //! pass and keyword combination, the property constant buffer (b2) and the property textures (t4.. / s4..).
 
 use std::collections::BTreeSet;
-#[cfg(target_os = "emscripten")]
-use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::Json;
 
-#[cfg(target_os = "emscripten")]
-use crate::dxc::Stage;
-#[cfg(target_os = "emscripten")]
-use crate::program::{LayoutOverrides, Program, build_stage, compile_cached_reflect, input_semantics};
 use crate::program::{instance_input_locations, lightmap_input_location, mesh_input_locations};
 use crate::shader::{PropertyType, ShaderAsset, ShaderPass, expand_includes, resolve_include, shader_globals};
 
@@ -33,18 +27,6 @@ const GBUFFER_ENTRY: &str = "ZEngineGBufferFrag";
 pub const NO_GBUFFER_VARIANT: &str = "no g-buffer variant";
 /// The library functions that light a surface (they all go through ZEnginePBRParts).
 const LIT_FUNCTIONS: [&str; 4] = ["ZEnginePBR", "ZEnginePBRAmbient", "ZEnginePBRParts", "ZEngineLit"];
-
-/// A compiled variant of a shader asset's pass.
-#[cfg(target_os = "emscripten")]
-pub struct CustomProgram {
-    pub program: Arc<Program>,
-    /// Locations of POSITION, NORMAL, TEXCOORD0 in the vertex input (255: unused).
-    pub inputs: [u8; 3],
-    /// Locations of the instance rows in an instanced variant.
-    pub instance: Option<[u8; 7]>,
-    /// Location of the lightmap UVs in a [`LIGHTMAP`] variant.
-    pub lightmap: Option<u8>,
-}
 
 /// Whether pass `p` of `s` draws lightmapped objects with their lightmap: a forward pass whose own code (its program
 /// or the shader's HLSLINCLUDE blocks, not an included file) has ZENGINE_TRANSFER_LIGHTMAP.
@@ -301,28 +283,6 @@ pub fn reflected_inputs(
         ));
     }
     Ok((inputs, instance, lightmap))
-}
-
-/// Compiles the vertex and fragment entries of pass `pass` of `s` with `keywords` defined.
-#[cfg(target_os = "emscripten")]
-pub fn build(
-    device: &wgpu::Device,
-    db: &AssetDatabase,
-    s: &ShaderAsset,
-    pass: usize,
-    keywords: &[String],
-) -> Result<CustomProgram, String> {
-    let (source, defines) = vertex_input(db, s, pass, keywords)?;
-    let p = &s.passes[pass];
-    let semantics = input_semantics(&compile_cached_reflect(&source, &p.vertex_entry, Stage::Vertex, &defines)?);
-    let (inputs, instance, lightmap) = reflected_inputs(s, keywords, &semantics)?;
-    let vs = build_stage(device, &source, &p.vertex_entry, Stage::Vertex, &defines)?;
-    let (fs_source, fs_entry, fs_defines) =
-        fragment_input(db, s, pass, keywords)?.ok_or_else(|| NO_GBUFFER_VARIANT.to_owned())?;
-    let fs = build_stage(device, &fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
-    let name = if p.name.is_empty() { s.name.clone() } else { format!("{} ({})", s.name, p.name) };
-    let program = Arc::new(Program::new(device, &name, vs, Some(fs), &LayoutOverrides::default()));
-    Ok(CustomProgram { program, inputs, instance, lightmap })
 }
 
 /// The program key: shader reference, file stamp, pass and active keywords.

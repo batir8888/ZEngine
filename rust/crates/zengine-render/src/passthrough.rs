@@ -1,20 +1,13 @@
 //! HLSL compute kernels with inline ray tracing (`RaytracingAccelerationStructure`, `RayQuery<>`): naga cannot read
-//! DXC's ray query SPIR-V, so these kernels go to the device as they are (wgpu passthrough shaders): SPIR-V on
-//! Vulkan, DXIL on DX12. The bindings come from the SPIR-V (names, kinds, constant buffer layouts) and, on DX12,
-//! from the registers DXC gave the DXIL (its resource binding table); the bind group layout is made to match the
-//! root signature wgpu derives from it (registers in entry order per kind, gaps filled with unused entries).
+//! DXC's ray query SPIR-V, so these kernels go to the device as DXC compiles them: SPIR-V on Vulkan, DXIL on D3D12.
+//! The bindings come from the SPIR-V (names, kinds, constant buffer layouts) and, on D3D12, from the registers DXC
+//! gave the DXIL (its resource binding table).
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::dxc;
-#[cfg(target_os = "emscripten")]
-use crate::dxc::{CB_BASE, SRV_BASE, UAV_BASE};
-#[cfg(target_os = "emscripten")]
-use crate::gpu::Gpu;
 use crate::program::BindKind;
-#[cfg(target_os = "emscripten")]
-use crate::program::{Binding, StageCode};
 
 /// A kernel source that traces rays from HLSL.
 pub fn uses_ray_queries(source: &str) -> bool {
@@ -277,49 +270,6 @@ pub fn dxil_registers(listing: &str) -> Result<BTreeMap<String, (char, u32)>, St
     Ok(out)
 }
 
-/// The bindings for DX12: each resource at the binding its DXIL register gives (CB_BASE / SRV_BASE / UAV_BASE +
-/// register), and unused entries in the gaps, so that wgpu's root signature (registers per kind in entry order)
-/// matches the DXIL.
-#[cfg(target_os = "emscripten")]
-fn dx12_bindings(
-    spirv: &Reflection,
-    registers: &BTreeMap<String, (char, u32)>,
-) -> Result<Vec<(u32, String, BindKind)>, String> {
-    let mut out = Vec::new();
-    for (_, name, kind) in &spirv.resources {
-        let Some(&(class, reg)) = registers.get(name) else { continue }; // optimized out of the DXIL
-        let base = match (class, kind) {
-            ('b', BindKind::Uniform { .. }) => CB_BASE,
-            ('t', BindKind::Storage { .. } | BindKind::AccelerationStructure) => SRV_BASE,
-            ('u', BindKind::Storage { .. }) => UAV_BASE,
-            _ => return Err(format!("'{name}': unexpected register {class}{reg}")),
-        };
-        let kind = match (class, kind) {
-            ('t', BindKind::Storage { .. }) => BindKind::Storage { read_only: true },
-            ('u', BindKind::Storage { .. }) => BindKind::Storage { read_only: false },
-            _ => kind.clone(),
-        };
-        out.push((base + reg, name.clone(), kind));
-    }
-    // Fill the register gaps of each kind.
-    for (base, filler) in [
-        (CB_BASE, BindKind::Uniform { size: 16 }),
-        (SRV_BASE, BindKind::Storage { read_only: true }),
-        (UAV_BASE, BindKind::Storage { read_only: false }),
-    ] {
-        let used: Vec<u32> = out.iter().map(|x| x.0).filter(|b| (base..base + 16).contains(b)).collect();
-        if let Some(&max) = used.iter().max() {
-            for b in base..max {
-                if !used.contains(&b) {
-                    out.push((b, String::new(), filler.clone()));
-                }
-            }
-        }
-    }
-    out.sort_by_key(|x| x.0);
-    Ok(out)
-}
-
 // ---- compiling and caching -----------------------------------------------------------------------------------------
 
 fn cache_file(source: &str, entry: &str, defines: &[String], kind: &str) -> String {
@@ -392,63 +342,4 @@ pub fn precompile(
         files.push(file);
     }
     Ok(files)
-}
-
-/// The stage of a ray tracing kernel for the device's API (SPIR-V on Vulkan, DXIL on DX12) and its reflection
-/// (bindings as the stage expects them).
-#[cfg(target_os = "emscripten")]
-pub fn build(
-    gpu: &Gpu,
-    source: &str,
-    path: &str,
-    entry: &str,
-    defines: &[String],
-) -> Result<(StageCode, Reflection), String> {
-    if !gpu.ray_tracing() || !gpu.has(wgpu::Features::PASSTHROUGH_SHADERS) {
-        return Err(format!(
-            "{path}: ray queries need the Ray Tracing project setting (Project Settings > Ray Tracing, then a restart) \
-             and a DX12 or Vulkan GPU with ray tracing"
-        ));
-    }
-    let words = spirv(source, entry, defines).map_err(|e| format!("{path}: {e}"))?;
-    let mut reflection = reflect_spirv(&words, entry).map_err(|e| format!("{path}: {e}"))?;
-    let backend = gpu.adapter.get_info().backend;
-    let entry_point = wgpu::PassthroughShaderEntryPoint {
-        name: entry.to_owned().into(),
-        workgroup_size: (reflection.group[0], reflection.group[1], reflection.group[2]),
-    };
-    let mut desc = wgpu::ShaderModuleDescriptorPassthrough {
-        label: Some(entry),
-        entry_points: vec![entry_point].into(),
-        ..Default::default()
-    };
-    let dxil_code;
-    match backend {
-        wgpu::Backend::Vulkan => desc.spirv = Some(words.into()),
-        wgpu::Backend::Dx12 => {
-            let (code, listing) = dxil(source, entry, defines).map_err(|e| format!("{path}: {e}"))?;
-            let registers = dxil_registers(&listing).map_err(|e| format!("{path}: {e}"))?;
-            reflection.resources = dx12_bindings(&reflection, &registers).map_err(|e| format!("{path}: {e}"))?;
-            dxil_code = code;
-            desc.dxil = Some(dxil_code.as_slice().into());
-        }
-        other => return Err(format!("{path}: HLSL ray queries run on Vulkan and DX12, not on {other:?}")),
-    }
-    let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-    // SAFETY: DXC's output for this device's API; the bindings were reflected from it above.
-    let module = unsafe { gpu.device.create_shader_module_passthrough(desc) };
-    if let Some(e) = pollster::block_on(scope.pop()) {
-        return Err(format!("{path}: {e}"));
-    }
-    let bindings = reflection
-        .resources
-        .iter()
-        .map(|(binding, name, kind)| Binding {
-            binding: *binding,
-            name: name.clone(),
-            kind: kind.clone(),
-            visibility: wgpu::ShaderStages::COMPUTE,
-        })
-        .collect();
-    Ok((StageCode { module, entry: entry.to_owned(), bindings, outputs: 0, source: None }, reflection))
 }

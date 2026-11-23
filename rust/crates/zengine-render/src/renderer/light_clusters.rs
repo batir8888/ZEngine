@@ -3,17 +3,9 @@
 //! lights around it and their number has no fixed limit. Web builds (WebGL 2) have no storage buffers: they get the
 //! view's most significant lights in the frame constants.
 
-#[cfg(target_os = "emscripten")]
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use zengine_math::{Frustum, Mat4, Vec3};
 
 use super::LightInfo;
-
-/// The wgpu renderer (WebGL 2 in web builds) compiles its shaders with ZENGINE_WEBGL: no light buffer, the first
-/// lights of the frame constants. The own backends, WebGPU included, always have the buffer.
-#[cfg(target_os = "emscripten")]
-pub(super) const LIGHT_BUFFER: bool = !cfg!(target_arch = "wasm32");
 
 pub(super) const CELLS_X: usize = 16;
 pub(super) const CELLS_Y: usize = 9;
@@ -190,40 +182,6 @@ impl LightGrid {
             }
         }
         [GRID_NEAR, per_doubling]
-    }
-}
-
-/// A storage buffer that grows, rewritten view after view: every view is submitted before the next one writes it.
-#[cfg(target_os = "emscripten")]
-pub(super) struct GrowingBuffer {
-    pub buffer: wgpu::Buffer,
-    pub id: u64,
-}
-
-#[cfg(target_os = "emscripten")]
-static NEXT_BUFFER: AtomicU64 = AtomicU64::new(1);
-
-#[cfg(target_os = "emscripten")]
-impl GrowingBuffer {
-    #[cfg(target_os = "emscripten")]
-    pub fn write(
-        slot: &mut Option<GrowingBuffer>,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        data: &[u8],
-        name: &str,
-    ) {
-        let need = data.len().max(16) as u64;
-        if slot.as_ref().is_none_or(|b| b.buffer.size() < need) {
-            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(name),
-                size: need.next_power_of_two().max(4096),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            *slot = Some(GrowingBuffer { buffer, id: NEXT_BUFFER.fetch_add(1, Ordering::Relaxed) | 1 << 45 });
-        }
-        queue.write_buffer(&slot.as_ref().expect("just made").buffer, 0, data);
     }
 }
 
