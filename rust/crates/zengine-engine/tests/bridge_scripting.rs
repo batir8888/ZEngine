@@ -1980,9 +1980,14 @@ fn shaders(e: &Engine, root: &Path) {
     write(
         &root.join("Assets/Scripts/GpuProbe.cs"),
         r#"using ZEngine;
+using ZEngine.Rendering;
 
 public class GpuProbe : MonoBehaviour
 {
+    ComputeBuffer _async;
+
+    void OnDestroy() { _async?.Release(); }
+
     void Start()
     {
         new GameObject("Supported:" + SystemInfo.supportsComputeShaders);
@@ -1999,6 +2004,14 @@ public class GpuProbe : MonoBehaviour
         buf.GetData(data);
         new GameObject("Compute:" + gx + ":" + data[3] + ":" + data[15]);
         new GameObject("HasKernel:" + cs.HasKernel("Nope"));
+        // Reads that do not wait: the callback comes at a later frame; WaitForCompletion waits where it can.
+        _async = new ComputeBuffer(16, sizeof(int));
+        _async.SetData(data);
+        AsyncGPUReadback.Request(_async, 8, 12, r => new GameObject("Async:" + r.done + ":" + r.hasError + ":" + r.GetData<int>()[0] + ":" + r.GetData<int>().Length));
+        var w = AsyncGPUReadback.Request(_async);
+        w.WaitForCompletion();
+        new GameObject("Wait:" + w.done + ":" + w.GetData<int>()[15]);
+        try { AsyncGPUReadback.Request(_async, 8, 60); } catch (System.ArgumentException) { new GameObject("AsyncRange"); }
 
         var r = GameObject.CreatePrimitive(PrimitiveType.Cube).GetComponent<MeshRenderer>();
         var block = new MaterialPropertyBlock();
@@ -2023,9 +2036,17 @@ public class GpuProbe : MonoBehaviour
     assert!(e.enter_play());
     tick(e, 3, DT);
     let inline = if gpu.borrow().ray_tracing() { "Inline:True" } else { "Inline:False" };
-    for n in
-        ["Supported:True", "Compute:8:109:325", "HasKernel:False", "Block:2.5:1:True", "Keyword:True:False", inline]
-    {
+    for n in [
+        "Supported:True",
+        "Compute:8:109:325",
+        "HasKernel:False",
+        "Async:True:False:109:2",
+        "Wait:True:325",
+        "AsyncRange",
+        "Block:2.5:1:True",
+        "Keyword:True:False",
+        inline,
+    ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     assert_eq!(zengine_render::shader::shader_globals().values.get("_GlobalWind").map(|v| v.x), Some(0.5));

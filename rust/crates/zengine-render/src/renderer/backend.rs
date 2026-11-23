@@ -16,6 +16,20 @@ use super::own_webgpu::state::State as WebGpuState;
 use super::*;
 use zengine_gi::realtime::{ProbeStats, RtObject};
 
+/// Pixels of a render target on their way to memory ([`Renderer::readback_rgba_start`]), of `width` x `height`.
+pub struct PendingReadBack {
+    inner: Option<Pending>,
+    pub width: u32,
+    pub height: u32,
+}
+
+enum Pending {
+    #[cfg(not(target_os = "emscripten"))]
+    Ready(Option<Vec<u8>>),
+    #[cfg(target_os = "emscripten")]
+    WebGpu(crate::webgpu::PendingReadBack),
+}
+
 pub struct Renderer {
     backend: Backend,
 }
@@ -205,6 +219,14 @@ impl Renderer {
         }
     }
 
+    /// Whether compute kernels run: everywhere but on WebGL 2.
+    pub fn compute_shaders(&self) -> bool {
+        #[cfg(target_os = "emscripten")]
+        return !matches!(self.backend, Backend::Wgpu(_));
+        #[cfg(not(target_os = "emscripten"))]
+        true
+    }
+
     /// Whether scripts can trace rays (ray queries).
     pub fn ray_tracing(&self) -> bool {
         match &self.backend {
@@ -310,6 +332,38 @@ impl Renderer {
             Backend::Vulkan(d) => d.create_render_target(width, height),
             #[cfg(target_os = "emscripten")]
             Backend::WebGpu(d) => d.create_render_target(width, height),
+        }
+    }
+
+    /// Starts reading the pixels of `rt` back ([`Renderer::readback_rgba`] waits for the GPU, which a browser cannot):
+    /// [`Renderer::readback_rgba_take`] has them, at once on the desktop and frames later in a browser.
+    pub fn readback_rgba_start(&self, rt: &RenderTarget) -> PendingReadBack {
+        let inner = match &self.backend {
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.readback_rgba_start(rt).map(Pending::WebGpu),
+            #[cfg(target_os = "emscripten")]
+            Backend::Wgpu(_) => {
+                // wgpu reads buffers back with glGetBufferSubData, which Emscripten's eglGetProcAddress does not
+                // give out: the read would abort the page.
+                zengine_core::log_error!("Reading pixels back is not available on WebGL 2 yet");
+                None
+            }
+            #[cfg(not(target_os = "emscripten"))]
+            _ => Some(Pending::Ready(self.readback_rgba(rt))),
+        };
+        PendingReadBack { inner, width: rt.width, height: rt.height }
+    }
+
+    /// The pixels of a [`Renderer::readback_rgba_start`] once they are read: `Some(None)` when reading failed.
+    pub fn readback_rgba_take(&self, r: &mut PendingReadBack) -> Option<Option<Vec<u8>>> {
+        match (&self.backend, &mut r.inner) {
+            (_, None) => Some(None),
+            #[cfg(not(target_os = "emscripten"))]
+            (_, Some(Pending::Ready(px))) => Some(px.take()),
+            #[cfg(target_os = "emscripten")]
+            (Backend::WebGpu(d), Some(Pending::WebGpu(p))) => d.readback_rgba_take(p),
+            #[cfg(target_os = "emscripten")]
+            _ => Some(None),
         }
     }
 
@@ -946,13 +1000,45 @@ impl Renderer {
     pub fn compute_get_data(&mut self, buffer: i32, out: &mut [u8], offset: usize) -> bool {
         match &mut self.backend {
             #[cfg(target_os = "emscripten")]
-            Backend::Wgpu(w) => w.compute_get_data(buffer, out, offset),
+            // The read maps the buffer, which wgpu does with glGetBufferSubData: missing in Emscripten (see
+            // `readback_rgba_start`), it would abort the page.
+            Backend::Wgpu(_) => false,
             #[cfg(windows)]
             Backend::D3d12(d) => d.compute_get_data(buffer, out, offset),
             #[cfg(not(target_os = "emscripten"))]
             Backend::Vulkan(d) => d.compute_get_data(buffer, out, offset),
             #[cfg(target_os = "emscripten")]
             Backend::WebGpu(d) => d.compute_get_data(buffer, out, offset),
+        }
+    }
+
+    /// Starts reading a compute buffer without waiting for the GPU: the read's id, 0 when it cannot start.
+    pub fn compute_read_start(&mut self, buffer: i32, offset: usize, len: usize) -> i32 {
+        match &mut self.backend {
+            // WebGL 2 has no compute shaders.
+            #[cfg(target_os = "emscripten")]
+            Backend::Wgpu(_) => 0,
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.compute_read_start(buffer, offset, len),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.compute_read_start(buffer, offset, len),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_read_start(buffer, offset, len),
+        }
+    }
+
+    /// A read [`Renderer::compute_read_start`] started: 1 when its bytes are in `out`, 0 while the GPU has not copied
+    /// them, -1 for a read that failed or is not there. `wait` waits for the GPU first (not in a browser).
+    pub fn compute_read_poll(&mut self, id: i32, out: &mut [u8], wait: bool) -> i32 {
+        match &mut self.backend {
+            #[cfg(target_os = "emscripten")]
+            Backend::Wgpu(_) => -1,
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.compute_read_poll(id, out, wait),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.compute_read_poll(id, out, wait),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.compute_read_poll(id, out, wait),
         }
     }
 

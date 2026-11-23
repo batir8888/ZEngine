@@ -39,6 +39,7 @@ pub mod vfx;
 pub mod vulkan;
 #[cfg(target_os = "emscripten")]
 pub mod webgpu;
+pub mod wgsl;
 
 pub use capture::FrameEvent;
 #[cfg(target_os = "emscripten")]
@@ -46,7 +47,7 @@ pub use gpu::Gpu;
 pub use gpu::GraphicsApi;
 pub use renderer::occlusion::OcclusionCounts;
 pub use renderer::{
-    DrawMode, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDraw, UiDrawData, UiGpuVertex,
-    UiVertex, ViewParams, VirtualTextureStats, merge_ui_batches,
+    DrawMode, PendingReadBack, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDraw, UiDrawData,
+    UiGpuVertex, UiVertex, ViewParams, VirtualTextureStats, merge_ui_batches,
 };
 pub use target::RenderTarget;

@@ -195,9 +195,12 @@ powershell -ExecutionPolicy Bypass -File scripts\fetch-dotnet-wasm.ps1  rem .NET
 scripts\player-web.cmd                                                 rem или scripts\build-release.cmd -Players web
 ```
 
-Ограничения: браузер не ждёт GPU, поэтому чтение с GPU в тот же момент не работает (`ComputeBuffer.GetData`,
-`ScreenCapture.CaptureScreenshot` возвращают ошибку); шейдеры, которых нет в сборке, не компилируются. На WebGL 2
-вдобавок нет теней, пробников отражений, compute-шейдеров и VFX Graph. Нет HTTP-запросов, геймпадов и буфера обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
+Ограничения: браузер не ждёт GPU, поэтому `ComputeBuffer.GetData` бросает исключение — буферы читает
+`AsyncGPUReadback` (см. SCRIPTING.md); `ScreenCapture.CaptureScreenshot` пишет файл через кадр-другой после
+запроса. Шейдеры, которых нет в сборке, не компилируются: WGSL для WebGPU делает редактор при сборке игры (WebGL 2
+пока переводит SPIR-V в GLSL прямо в плеере). На WebGL 2
+вдобавок нет теней, пробников отражений, compute-шейдеров (`SystemInfo.supportsComputeShaders` — false), VFX Graph и
+`ScreenCapture`. Нет HTTP-запросов, геймпадов и буфера обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
 (без AOT), они не могут вызывать нативный код (`DllImport`, `[UnmanagedCallersOnly]`), сборки не выгружаются.
 Библиотека классов .NET не триммируется: сборка со скриптами весит около 42 МБ, без них — около 17 МБ. Исключения wasm —
 стандартные (`exnref`, как у Mono в .NET 11): нужен Chrome или Edge 137+, Firefox 131+, Safari 18.4+.

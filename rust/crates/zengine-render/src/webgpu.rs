@@ -1,13 +1,13 @@
 //! The engine's own WebGPU backend for web builds (backlog G-1, stage 3), with the same interface as `vulkan.rs`:
 //! the device the page's loader asked the browser for, command lists, textures with views, samplers, uploads,
-//! clears, read-back, draws and dispatches of pipelines made from DXC's SPIR-V, and the page's canvas as a swap chain.
-//! It runs on Emscripten's `emdawnwebgpu` port (webgpu.h implemented on the browser's WebGPU, [`ffi`]).
+//! clears, read-back, draws and dispatches of pipelines made from the build's WGSL, and the page's canvas as a swap
+//! chain. It runs on Emscripten's `emdawnwebgpu` port (webgpu.h implemented on the browser's WebGPU, [`ffi`]).
 //!
-//! Shaders: the SPIR-V of a build is placed into sets by kind as on Vulkan ([`spirv::place`]), naga translates it to
-//! WGSL, and the bind group layouts come from naga's reflection of the same module. Groups are the sets: constant
-//! buffers `b0..` (group 0, uniform buffers with dynamic offsets into the list's upload memory), samplers `s0..`
-//! (group 1), textures and read-only buffers `t0..` (group 2), storage `u0..` (group 3). WebGPU has no empty
-//! bindings, so a register left empty gets a small resource of the kind the shader reads.
+//! Shaders: the build translated the SPIR-V the own backends take to WGSL ([`crate::wgsl`]), with the bind group
+//! layouts naga's reflection of the same module tells. Groups are the sets: constant buffers `b0..` (group 0, uniform
+//! buffers with dynamic offsets into the list's upload memory), samplers `s0..` (group 1), textures and read-only
+//! buffers `t0..` (group 2), storage `u0..` (group 3). WebGPU has no empty bindings, so a register left empty gets a
+//! small resource of the kind the shader reads.
 //!
 //! WebGPU tracks the state of every resource itself: no barriers or layouts here. Clip space and front faces are
 //! D3D's already. Draws go into render passes the list opens at the first draw after its targets are set and closes
@@ -70,28 +70,22 @@ pub type Program = SpirvProgram;
 const WHOLE_SIZE: u64 = u64::MAX;
 const DEPTH_SLICE_UNDEFINED: u32 = u32::MAX;
 
-/// A stage as pipelines take it: the SPIR-V of the build with DXC's listing of the same stage as DXIL, which is what
-/// the renderer reflects on every backend. Each resource is bound where its DXIL register says.
+/// A stage as pipelines take it: the WGSL the build made of it ([`crate::wgsl`]) with DXC's listing of the same stage
+/// as DXIL, which is what the renderer reflects on every backend. Each resource is bound where its DXIL register says.
 pub fn compile_stage(
     source: &str,
     entry: &str,
     stage: crate::dxc::Stage,
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
-    let mut words = crate::program::compile_cached(source, entry, stage, defines)?;
+    let code = crate::program::shipped_wgsl(source, entry, stage, defines)?;
     let (_, listing) = crate::program::compile_dxil_cached(source, entry, stage, defines)?;
-    spirv::bind_by_registers(&mut words, &crate::passthrough::dxil_registers(&listing)?);
-    Ok((spirv_bytes(&words), listing))
+    Ok((code, listing))
 }
 
 /// Browsers have no ray queries.
 pub fn compile_ray_kernel(_source: &str, _entry: &str, _defines: &[String]) -> Result<(Vec<u8>, String), String> {
     Err("WebGPU has no ray queries".into())
-}
-
-/// A stage's SPIR-V words as the bytes pipelines take ([`PipelineDesc`]).
-pub fn spirv_bytes(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 /// A struct of webgpu.h with every field zero: null pointers and chains, the `Undefined` / `BindingNotUsed` of
@@ -288,159 +282,56 @@ struct Translated {
     entries: [Vec<Entry>; 4],
 }
 
-/// The WGSL of a stage's SPIR-V (`code`: the words as little-endian bytes), with the layout entries its resources
-/// need. Storage the code only reads becomes read-only, and storage textures it only writes write-only: that is what
-/// WebGPU allows in vertex shaders and for most formats.
-fn translate(code: &[u8], stage: WGPUShaderStage) -> Result<Translated, String> {
-    use naga::{AddressSpace, ImageClass, ImageDimension, ScalarKind, StorageAccess, TypeInner};
-    let placed = spirv::place(code)?;
-    let bytes = spirv_bytes(&placed.words);
-    let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-    let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
-        .map_err(|e| format!("{}: SPIR-V not understood by naga: {e}", placed.entry))?;
-    let caps = naga::valid::Capabilities::CUBE_ARRAY_TEXTURES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
-    let validate = |m: &naga::Module| {
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
-            .validate(m)
-            .map_err(|e| format!("{}: {}", placed.entry, e.into_inner()))
+/// A stage of the build's shader cache ([`compile_stage`]) with the layout entries of its resources.
+fn load_stage(code: &[u8], stage: WGPUShaderStage) -> Result<Translated, String> {
+    use crate::wgsl::{Access, EntryKind as K, SampleType, StorageFormat as F, ViewDim};
+    let s = crate::wgsl::WgslStage::from_bytes(code)?;
+    let dim = |d: ViewDim| match d {
+        ViewDim::D1 => WGPUTextureViewDimension_1D,
+        ViewDim::D2 => WGPUTextureViewDimension_2D,
+        ViewDim::D2Array => WGPUTextureViewDimension_2DArray,
+        ViewDim::D3 => WGPUTextureViewDimension_3D,
+        ViewDim::Cube => WGPUTextureViewDimension_Cube,
+        ViewDim::CubeArray => WGPUTextureViewDimension_CubeArray,
     };
-    let info = validate(&module)?;
-    let index = module
-        .entry_points
-        .iter()
-        .position(|e| e.name == placed.entry)
-        .ok_or_else(|| format!("{}: no such entry point", placed.entry))?;
-    let uses = info.get_entry_point(index);
-    let sampled: std::collections::HashSet<_> = uses.sampling_set.iter().map(|k| k.image).collect();
-    // `zengine.hlsl` reads the shadow maps as plain depth values through its point sampler `samRaw`: WebGPU samples
-    // depth textures as floats only unfiltered, with a non-filtering sampler.
-    let raw: std::collections::HashSet<_> =
-        module.global_variables.iter().filter(|(_, v)| v.name.as_deref() == Some("samRaw")).map(|(h, _)| h).collect();
-    let unfiltered: std::collections::HashSet<_> =
-        uses.sampling_set.iter().filter(|k| raw.contains(&k.sampler)).map(|k| k.image).collect();
-
-    // Narrow what the code declares to what it does.
-    let handles: Vec<_> = module.global_variables.iter().map(|(h, _)| h).collect();
-    for &h in &handles {
-        let used = uses[h];
-        let var = &module.global_variables[h];
-        let (read, write) = (used.contains(naga::valid::GlobalUse::READ), used.contains(naga::valid::GlobalUse::WRITE));
-        if let AddressSpace::Storage { access } = var.space
-            && access.contains(StorageAccess::STORE)
-            && !write
-            && !used.contains(naga::valid::GlobalUse::ATOMIC)
-        {
-            module.global_variables[h].space = AddressSpace::Storage { access: StorageAccess::LOAD };
-        }
-        let var = &module.global_variables[h];
-        if let TypeInner::Image { dim, arrayed, class: ImageClass::Storage { format, access } } =
-            module.types[var.ty].inner
-        {
-            let narrowed = match (read, write) {
-                (false, true) => StorageAccess::STORE,
-                (true, false) => StorageAccess::LOAD,
-                _ => access,
-            };
-            if narrowed != access {
-                let ty = naga::Type {
-                    name: None,
-                    inner: TypeInner::Image { dim, arrayed, class: ImageClass::Storage { format, access: narrowed } },
-                };
-                let ty = module.types.insert(ty, naga::Span::UNDEFINED);
-                module.global_variables[h].ty = ty;
-            }
-        }
-    }
-    let info = validate(&module)?;
-
-    let mut entries: [Vec<Entry>; 4] = Default::default();
-    for (h, var) in module.global_variables.iter() {
-        let Some(binding) = &var.binding else { continue };
-        if uses[h].is_empty() {
-            continue;
-        }
-        let group = binding.group as usize;
-        if group >= 4 {
-            return Err(format!("{}: bind group {group}", placed.entry));
-        }
-        let dim = |dim: ImageDimension, arrayed: bool| match (dim, arrayed) {
-            (ImageDimension::D1, _) => WGPUTextureViewDimension_1D,
-            (ImageDimension::D2, false) => WGPUTextureViewDimension_2D,
-            (ImageDimension::D2, true) => WGPUTextureViewDimension_2DArray,
-            (ImageDimension::D3, _) => WGPUTextureViewDimension_3D,
-            (ImageDimension::Cube, false) => WGPUTextureViewDimension_Cube,
-            (ImageDimension::Cube, true) => WGPUTextureViewDimension_CubeArray,
-        };
-        let kind = match (&module.types[var.ty].inner, var.space) {
-            (_, AddressSpace::Uniform) => {
-                let size = module.types[var.ty].inner.size(module.to_ctx()) as u64;
-                EntryKind::Uniform { size: size.next_multiple_of(16) }
-            }
-            (_, AddressSpace::Storage { access }) => {
-                EntryKind::Buffer { read_only: !access.contains(StorageAccess::STORE) }
-            }
-            (TypeInner::Sampler { comparison }, _) => {
-                EntryKind::Sampler { comparison: *comparison, filtering: !raw.contains(&h) }
-            }
-            (TypeInner::Image { dim: d, arrayed, class }, _) => match *class {
-                ImageClass::Sampled { kind, .. } => EntryKind::Texture {
-                    sample: match kind {
-                        ScalarKind::Sint => WGPUTextureSampleType_Sint,
-                        ScalarKind::Uint => WGPUTextureSampleType_Uint,
-                        // Depth textures are read with loads, as floats: they need an unfilterable binding.
-                        _ if !sampled.contains(&h) || unfiltered.contains(&h) => {
-                            WGPUTextureSampleType_UnfilterableFloat
-                        }
-                        _ => WGPUTextureSampleType_Float,
-                    },
-                    dim: dim(*d, *arrayed),
-                },
-                ImageClass::Depth { .. } => {
-                    EntryKind::Texture { sample: WGPUTextureSampleType_Depth, dim: dim(*d, *arrayed) }
-                }
-                ImageClass::Storage { format, access } => EntryKind::StorageTexture {
-                    access: match (access.contains(StorageAccess::LOAD), access.contains(StorageAccess::STORE)) {
-                        (true, false) => WGPUStorageTextureAccess_ReadOnly,
-                        (false, true) => WGPUStorageTextureAccess_WriteOnly,
-                        _ => WGPUStorageTextureAccess_ReadWrite,
-                    },
-                    format: storage_format(format)?,
-                    dim: dim(*d, *arrayed),
-                },
-                _ => return Err(format!("{}: an image of an unknown class", placed.entry)),
+    let kind = |k: K| match k {
+        K::Uniform { size } => EntryKind::Uniform { size },
+        K::Sampler { comparison, filtering } => EntryKind::Sampler { comparison, filtering },
+        K::Texture { sample, dim: d } => EntryKind::Texture {
+            sample: match sample {
+                SampleType::Float => WGPUTextureSampleType_Float,
+                SampleType::UnfilterableFloat => WGPUTextureSampleType_UnfilterableFloat,
+                SampleType::Depth => WGPUTextureSampleType_Depth,
+                SampleType::Sint => WGPUTextureSampleType_Sint,
+                SampleType::Uint => WGPUTextureSampleType_Uint,
             },
-            (TypeInner::BindingArray { .. }, _) => {
-                return Err(format!("{}: arrays of resources are not in WebGPU", placed.entry));
-            }
-            (other, _) => return Err(format!("{}: a binding of {other:?}", placed.entry)),
-        };
-        entries[group].push(Entry { binding: binding.binding, visibility: stage, kind });
-    }
-    for e in &mut entries {
-        e.sort_by_key(|e| e.binding);
-    }
-
-    let body = naga::back::wgsl::write_string(&module, &info, naga::back::wgsl::WriterFlags::empty())
-        .map_err(|e| format!("{}: WGSL: {e}", placed.entry))?;
-    // Derivatives and implicit-LOD samples under branches are as fine as in HLSL.
-    let wgsl = format!("diagnostic(off, derivative_uniformity);\n{body}");
-    Ok(Translated { wgsl, entry: placed.entry, entries })
-}
-
-fn storage_format(f: naga::StorageFormat) -> Result<WGPUTextureFormat, String> {
-    use naga::StorageFormat as S;
-    Ok(match f {
-        S::Rgba8Unorm => WGPUTextureFormat_RGBA8Unorm,
-        S::Bgra8Unorm => WGPUTextureFormat_BGRA8Unorm,
-        S::Rgba16Float => WGPUTextureFormat_RGBA16Float,
-        S::Rgba32Float => WGPUTextureFormat_RGBA32Float,
-        S::R32Float => WGPUTextureFormat_R32Float,
-        S::Rg32Float => WGPUTextureFormat_RG32Float,
-        S::R32Uint => WGPUTextureFormat_R32Uint,
-        S::R32Sint => WGPUTextureFormat_R32Sint,
-        S::R8Unorm => WGPUTextureFormat_R8Unorm,
-        other => return Err(format!("storage textures of {other:?}")),
-    })
+            dim: dim(d),
+        },
+        K::StorageTexture { access, format, dim: d } => EntryKind::StorageTexture {
+            access: match access {
+                Access::Read => WGPUStorageTextureAccess_ReadOnly,
+                Access::Write => WGPUStorageTextureAccess_WriteOnly,
+                Access::ReadWrite => WGPUStorageTextureAccess_ReadWrite,
+            },
+            format: match format {
+                F::Rgba8Unorm => WGPUTextureFormat_RGBA8Unorm,
+                F::Bgra8Unorm => WGPUTextureFormat_BGRA8Unorm,
+                F::Rgba16Float => WGPUTextureFormat_RGBA16Float,
+                F::Rgba32Float => WGPUTextureFormat_RGBA32Float,
+                F::R32Float => WGPUTextureFormat_R32Float,
+                F::Rg32Float => WGPUTextureFormat_RG32Float,
+                F::R32Uint => WGPUTextureFormat_R32Uint,
+                F::R32Sint => WGPUTextureFormat_R32Sint,
+                F::R8Unorm => WGPUTextureFormat_R8Unorm,
+            },
+            dim: dim(d),
+        },
+        K::Buffer { read_only } => EntryKind::Buffer { read_only },
+    };
+    let entries = s
+        .entries
+        .map(|g| g.iter().map(|e| Entry { binding: e.binding, visibility: stage, kind: kind(e.kind) }).collect());
+    Ok(Translated { wgsl: s.wgsl, entry: s.entry, entries })
 }
 
 /// The entries of several stages as one layout per group: a binding two stages use must be the same in both.
@@ -1137,8 +1028,8 @@ impl Device {
 
     /// A graphics pipeline of `d` (shaders in SPIR-V; vertex attributes by their locations).
     pub fn create_render_pipeline(&self, d: &PipelineDesc) -> Result<Pipeline, String> {
-        let vs = translate(d.vs, WGPUShaderStage_Vertex)?;
-        let ps = d.ps.map(|ps| translate(ps, WGPUShaderStage_Fragment)).transpose()?;
+        let vs = load_stage(d.vs, WGPUShaderStage_Vertex)?;
+        let ps = d.ps.map(|ps| load_stage(ps, WGPUShaderStage_Fragment)).transpose()?;
         let stages: Vec<&Translated> = std::iter::once(&vs).chain(&ps).collect();
         let entries = merge(&stages)?;
         self.check_limits(&entries, &vs.entry)?;
@@ -1297,7 +1188,7 @@ impl Device {
 
     /// A compute pipeline of compute shader SPIR-V.
     pub fn create_compute_pipeline(&self, cs: &[u8]) -> Result<Pipeline, String> {
-        let cs = translate(cs, WGPUShaderStage_Compute)?;
+        let cs = load_stage(cs, WGPUShaderStage_Compute)?;
         self.check_limits(&cs.entries, &cs.entry)?;
         let (layout, groups) = self.layout(&cs.entries);
         let module = self.module(&cs);
@@ -1490,9 +1381,33 @@ impl Device {
         false
     }
 
-    /// Fails: a browser cannot wait for the GPU.
+    /// Fails: a browser cannot wait for the GPU ([`Device::read_back_start`] does not).
     pub fn read_back(&self, _v: &View) -> Result<Vec<u8>, String> {
         Err(NO_WAIT.into())
+    }
+
+    /// Starts copying the view's first mip and layer (not block-compressed) to memory; [`Device::read_back_take`]
+    /// has the pixels once the GPU is done.
+    pub fn read_back_start(&self, v: &View) -> Result<PendingReadBack, String> {
+        let (row, rows) = v.desc().format.rows(v.width, v.height);
+        // Rows of a texture copy start at multiples of 256 bytes.
+        let pitch = row.next_multiple_of(256);
+        let buffer = self.create_buffer(pitch as u64 * rows as u64, BufferUsage::MAP_READ)?;
+        let mut list = self.command_list()?;
+        list.copy_view_to_buffer(v, &buffer, pitch, rows);
+        let fence = self.submit(list)?;
+        Ok(PendingReadBack { buffer, fence, row, pitch })
+    }
+
+    /// The pixels of a [`Device::read_back_start`] as tightly packed rows, top row first, once the GPU copied them.
+    pub fn read_back_take(&self, r: &PendingReadBack) -> Option<Result<Vec<u8>, String>> {
+        if !self.reached(r.fence) {
+            return None;
+        }
+        Some(self.read_buffer_now(&r.buffer).map(|data| {
+            let (row, pitch) = (r.row as usize, r.pitch as usize);
+            data.chunks(pitch).flat_map(|line| &line[..row.min(line.len())]).copied().collect()
+        }))
     }
 
     /// Browsers print validation errors in the console.
@@ -1502,6 +1417,15 @@ impl Device {
 }
 
 const NO_WAIT: &str = "WebGPU: a browser page cannot wait for the GPU";
+
+/// A copy of a texture on its way to memory ([`Device::read_back_start`]).
+pub struct PendingReadBack {
+    buffer: Buffer,
+    fence: u64,
+    /// Bytes of a row of pixels, and between rows in `buffer`.
+    row: u32,
+    pitch: u32,
+}
 
 /// The queue's callback for a list the GPU is done with: `userdata1` holds a reference to the device's [`Inner`],
 /// `userdata2` the fence value.
@@ -1711,8 +1635,8 @@ pub struct Pipeline {
     inner: Arc<PipelineInner>,
 }
 
-/// A render program's SPIR-V for [`PipelineCache`]: the stages (see [`spirv_bytes`]) and the colour targets the
-/// pixel stage writes.
+/// A render program for [`PipelineCache`]: the stages ([`compile_stage`]) and the colour targets the pixel stage
+/// writes.
 pub struct SpirvProgram {
     /// `Program::id`: the key's `program`.
     pub id: u64,
@@ -2456,6 +2380,28 @@ impl CommandList {
                 size.next_multiple_of(4),
             )
         };
+    }
+
+    /// Copies the first mip and layer of `v` to `dst` as `rows` rows `pitch` bytes apart, which
+    /// [`Device::read_back_take`] reads once the list is done.
+    fn copy_view_to_buffer(&mut self, v: &View, dst: &Buffer, pitch: u32, rows: u32) {
+        self.end_passes();
+        self.keep(v.inner.clone());
+        self.keep(dst.inner.clone());
+        self.maps.push(dst.inner.clone());
+        let source = WGPUTexelCopyTextureInfo {
+            texture: v.inner.texture.texture,
+            mipLevel: v.inner.mips.start,
+            origin: WGPUOrigin3D { x: 0, y: 0, z: v.inner.layers.start },
+            aspect: WGPUTextureAspect_All,
+        };
+        let destination = WGPUTexelCopyBufferInfo {
+            layout: WGPUTexelCopyBufferLayout { offset: 0, bytesPerRow: pitch, rowsPerImage: rows },
+            buffer: dst.inner.buffer,
+        };
+        let extent = WGPUExtent3D { width: v.width, height: v.height, depthOrArrayLayers: 1 };
+        // SAFETY: the texture and the buffer are kept by the list; the buffer holds `rows` rows of `pitch` bytes.
+        unsafe { wgpuCommandEncoderCopyTextureToBuffer(self.encoder, &source, &destination, &extent) };
     }
 
     /// Copies the first mip and layer of `src` to those of `dst` (same size and format family).

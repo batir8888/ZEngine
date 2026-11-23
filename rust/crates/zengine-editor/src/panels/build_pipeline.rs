@@ -44,6 +44,7 @@ use serde_json::{Map, json};
 use zengine_assets::AssetType;
 use zengine_core::{Json, log, log_error, log_info, log_warn};
 use zengine_math::Vec2;
+use zengine_render::precompile::Outputs;
 
 use crate::app::{Dialog, EditorApp};
 use crate::platform;
@@ -1219,7 +1220,9 @@ impl EditorApp {
                     _ => {}
                 }
             }
-            // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux and WebGPU in browsers too.
+            // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux and WebGPU in browsers too, which
+            // runs the WGSL translated here.
+            let outputs = if web { Outputs::WEBGPU } else { Outputs::DESKTOP };
             let mut shaders = zengine_render::precompile::precompile_with(
                 &mut db,
                 &staging,
@@ -1228,7 +1231,7 @@ impl EditorApp {
                 &compute,
                 &effects,
                 &[],
-                true,
+                outputs,
             );
             if web {
                 // WebGL 2, where the browser has no WebGPU: stages of their own, without compute.
@@ -1240,7 +1243,7 @@ impl EditorApp {
                     &[],
                     &[],
                     &zengine_render::program::WEB_DEFINES,
-                    false,
+                    Outputs::WEBGL,
                 );
                 shaders.files.extend(gl.files);
                 shaders.files.sort();

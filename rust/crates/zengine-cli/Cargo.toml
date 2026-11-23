@@ -22,7 +22,7 @@ zengine-gi.workspace = true
 zengine-math.workspace = true
 zengine-project.workspace = true
 zengine-remote.workspace = true
-zengine-render.workspace = true
+zengine-render = { workspace = true, features = ["wgsl"] }
 zengine-scene.workspace = true
 zengine-script.workspace = true
 

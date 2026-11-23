@@ -103,7 +103,7 @@ mod rc_scene;
 mod sprite_quads;
 mod streaming;
 mod vt;
-pub use backend::Renderer;
+pub use backend::{PendingReadBack, Renderer};
 #[cfg(windows)]
 pub(crate) use backend::d3d12_debug;
 #[cfg(all(not(windows), not(target_os = "emscripten")))]
