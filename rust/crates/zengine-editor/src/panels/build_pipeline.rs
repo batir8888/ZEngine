@@ -327,6 +327,21 @@ fn web_boot_without(js: &str, drop: &HashSet<String>) -> Option<String> {
     Some(format!("{}{}{}", &js[..start], serde_json::to_string_pretty(&config).ok()?, &js[end..]))
 }
 
+/// The version of a web build the page names its files by (`{{BUILD_VERSION}}`): a hash of the contents of the
+/// files `files` of `web_out`. The page keeps what it downloaded under it (Cache API) and asks for `<file>?v=<it>`,
+/// so a rebuilt game is never mixed with files of the previous one, whatever caching the hosting does.
+fn web_build_version(web_out: &Path, files: &[(String, u64)]) -> String {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    let mut names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    names.sort_unstable();
+    for name in names {
+        h.write(name.as_bytes());
+        h.write(&std::fs::read(web_out.join(name)).unwrap_or_default());
+    }
+    format!("{:016x}", h.finish())
+}
+
 /// The page of a web build: loads `game.pak` and starts the player (`{{PRODUCT_NAME}}` is the title).
 const WEB_INDEX_HTML: &str = include_str!("../../../zengine-player/web/index.html");
 
@@ -744,6 +759,37 @@ impl EditorApp {
             .map(Path::to_path_buf)
     }
 
+    /// The fonts a build ships in `fonts/`, as (source, path in the build): `fonts/` next to the editor (dist
+    /// layout), else the repository's `assets/fonts` laid out as `scripts/dist.ps1` does (an editor run from
+    /// `rust/target`). Web players have no system fonts to fall back to: without `DefaultFont.ttf` they draw no text.
+    fn build_fonts(&self) -> Vec<(PathBuf, String)> {
+        if let Ok(rd) = std::fs::read_dir(self.exe_dir.join("fonts")) {
+            let mut fonts: Vec<(PathBuf, String)> = rd
+                .filter_map(|x| x.ok().map(|x| x.path()))
+                .filter(|p| p.is_file())
+                .map(|f| {
+                    let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    (f, format!("fonts/{n}"))
+                })
+                .collect();
+            fonts.sort();
+            if fonts.iter().any(|(_, rel)| rel == "fonts/DefaultFont.ttf") {
+                return fonts;
+            }
+        }
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts");
+        [
+            ("Roboto-Medium.ttf", "DefaultFont.ttf"),
+            ("Inter-Regular.ttf", "Inter-Regular.ttf"),
+            ("Inter-SemiBold.ttf", "Inter-SemiBold.ttf"),
+            ("Inter-OFL.txt", "Inter-OFL.txt"),
+        ]
+        .into_iter()
+        .map(|(src, dst)| (repo.join(src), format!("fonts/{dst}")))
+        .filter(|(f, _)| f.is_file())
+        .collect()
+    }
+
     /// The prebuilt players of every platform: `players/` next to the editor, else `ZENGINE_PLAYERS_DIR`.
     fn players_dir(&self) -> PathBuf {
         let local = self.exe_dir.join("players");
@@ -1144,10 +1190,17 @@ impl EditorApp {
                 "The .NET runtime was not bundled ({err}); players will need .NET 11 installed for C# scripts"
             )),
         }
-        if !server && let Ok(rd) = std::fs::read_dir(self.exe_dir.join("fonts")) {
-            for f in rd.filter_map(|x| x.ok().map(|x| x.path())).filter(|p| p.is_file()) {
-                let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                put(&mut r, &f, &format!("fonts/{n}"));
+        if !server {
+            let fonts = self.build_fonts();
+            if !fonts.iter().any(|(_, rel)| rel == "fonts/DefaultFont.ttf") {
+                r.warnings.push(format!(
+                    "fonts/DefaultFont.ttf was not found next to the editor ({}); {}",
+                    self.exe_dir.display(),
+                    if web { "UI text will not show in the browser" } else { "players fall back to system fonts" }
+                ));
+            }
+            for (f, rel) in fonts {
+                put(&mut r, &f, &rel);
             }
         }
         step(&mut r, "Copy engine", &mut step_start);
@@ -1640,7 +1693,9 @@ impl EditorApp {
                 }
             }
             let template = if web_scripts { WEB_DOTNET_INDEX_HTML } else { WEB_INDEX_HTML };
-            let page = template.replace("{{PRODUCT_NAME}}", &html_escape(&e.settings().product_name));
+            let page = template
+                .replace("{{PRODUCT_NAME}}", &html_escape(&e.settings().product_name))
+                .replace("{{BUILD_VERSION}}", &web_build_version(&web_out, &files));
             if let Err(err) = zengine_core::files::write_text_file(web_out.join("index.html"), &page) {
                 return fail(r, format!("Cannot write index.html: {err}"));
             }

@@ -576,6 +576,8 @@ fn player_build_copies_the_game_incrementally() {
     assert!(paths.contains(&start.as_str()), "{paths:?}");
     assert!(paths.contains(&"ProjectSettings/ProjectSettings.json"), "{paths:?}");
     assert!(paths.contains(&web_ptex.as_str()), "{paths:?}");
+    // The browser has no system fonts: an editor without fonts/ (run from rust/target) ships the repository's.
+    assert!(paths.contains(&"fonts/DefaultFont.ttf"), "{paths:?}");
     let project_ptex = std::fs::read(app.project_root.join(&web_ptex)).unwrap();
     assert_eq!(format_of(&project_ptex), zengine_assets::TextureFormat::Bc1 as i32, "the project keeps BC");
     assert!(!paths.iter().any(|p| p.starts_with("managed/") || p.starts_with("dotnet/")), "{paths:?}");
@@ -588,19 +590,29 @@ fn player_build_copies_the_game_incrementally() {
     // Build And Run serves the folder: the page, the player, nothing outside the folder.
     let url = zengine_editor::panels::web_server::serve(&web_out).unwrap();
     let addr = url.trim_start_matches("http://").trim_end_matches('/').to_owned();
-    let get = |path: &str| {
+    let get_with = |path: &str, headers: &str| {
         use std::io::{Read, Write};
         let mut s = std::net::TcpStream::connect(&addr).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}\r\n").unwrap();
         s.shutdown(std::net::Shutdown::Write).unwrap();
         let mut text = String::new();
         s.read_to_string(&mut text).unwrap();
         text
     };
+    let get = |path: &str| get_with(path, "");
     let page = get("/");
     assert!(page.starts_with("HTTP/1.1 200") && page.contains("A &lt;Web&gt; Game"), "{page}");
-    let js = get("/zengine-player.js");
+    let js = get("/zengine-player.js?v=1");
     assert!(js.starts_with("HTTP/1.1 200") && js.ends_with("\r\n\r\njs"), "{js}");
+    // A file the browser has is answered with 304 and no body, until a build rewrites it.
+    let tag = js.lines().find_map(|l| l.strip_prefix("ETag: ")).expect("an ETag").to_owned();
+    let again = get_with("/zengine-player.js", &format!("If-None-Match: {tag}\r\n"));
+    assert!(again.starts_with("HTTP/1.1 304") && again.ends_with("\r\n\r\n"), "{again}");
+    let other = get_with("/zengine-player.js", "If-None-Match: \"0-0\"\r\n");
+    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+    // The page names the files by the build's version (a hash of their contents) and keeps them under it.
+    let version = page.split("const BUILD = '").nth(1).and_then(|s| s.split('\'').next()).unwrap_or("");
+    assert!(version.len() == 16 && version.chars().all(|c| c.is_ascii_hexdigit()), "{version:?}");
     assert!(get("/../Cargo.toml").starts_with("HTTP/1.1 403"));
     assert!(get("/nope.js").starts_with("HTTP/1.1 404"));
     app.shutdown();

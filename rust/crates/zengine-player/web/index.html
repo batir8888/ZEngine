@@ -46,19 +46,54 @@
     document.getElementById('bar').style.display = 'none';
   }
 
-  // A WebAssembly file of the player: the build ships it raw-deflated as `<name>.z`.
-  async function fetchWasm(url) {
-    const [path, query] = url.split('?');
-    const response = await fetch(`${path}.z${query === undefined ? '' : `?${query}`}`);
-    if (!response.ok) throw new Error(`${path}.z: HTTP ${response.status}`);
-    const wasm = response.body.pipeThrough(new DecompressionStream('deflate-raw'));
-    return new Response(wasm, { headers: { 'Content-Type': 'application/wasm' } });
+  // The version of this build, a hash of its files. The page asks for `<file>?v=<version>` and keeps what it
+  // downloaded in the Cache API under that address: opening the same build again takes nothing from the network,
+  // whatever caching the hosting does, and a rebuilt game never mixes with files of the previous one. Without the
+  // Cache API (a page neither on https nor on localhost) the files come from the network every time.
+  const BUILD = '{{BUILD_VERSION}}';
+  const versioned = (name) => `${name}?v=${BUILD}`;
+  const store = (globalThis.caches ? caches.open(`zengine ${new URL('.', location.href).pathname}`) : Promise.reject(new Error('no Cache API')))
+    .catch((e) => { console.warn(`Cache: ${e.message ?? e}; the game downloads every time`); return null; });
+
+  // The response for the file `name` of this build: from the page's cache, else `download()` (what it gives is kept
+  // for the next time; a download that fails or stops halfway is not).
+  async function cachedFetch(name, download) {
+    const cache = await store;
+    const key = new URL(versioned(name), location.href).href;
+    const hit = cache && await cache.match(key).catch(() => undefined);
+    if (hit) return hit;
+    const response = await download();
+    cache?.put(key, response.clone()).catch((e) => console.warn(`Cache: ${name} was not kept (${e.message ?? e})`));
+    return response;
+  }
+
+  // Once the game runs: the files of other builds leave the cache.
+  async function dropOtherBuilds() {
+    const cache = await store;
+    for (const request of await cache?.keys() ?? []) {
+      if (new URL(request.url).searchParams.get('v') !== BUILD) await cache.delete(request);
+    }
+  }
+
+  // A WebAssembly file of the player: the build ships it raw-deflated as `<name>.z`; the page keeps it inflated, and
+  // the browser keeps its compiled code with it.
+  function fetchWasm(url) {
+    const path = url.split('?')[0];
+    return cachedFetch(path, async () => {
+      const response = await fetch(versioned(`${path}.z`));
+      if (!response.ok) throw new Error(`${path}.z: HTTP ${response.status}`);
+      const wasm = response.body.pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Response(wasm, { headers: { 'Content-Type': 'application/wasm' } });
+    });
   }
 
   // Reads game.pak as it downloads and hands each file to `put(path, bytes)`, so the package is never held whole.
   async function loadPak(url, onProgress, put) {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+    const response = await cachedFetch(url, async () => {
+      const r = await fetch(versioned(url));
+      if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+      return r;
+    });
     // A compressed transfer reports the compressed length: the progress is then approximate.
     const total = Number(response.headers.get('Content-Length')) || 0;
     const reader = response.body.getReader();
@@ -215,6 +250,7 @@
       statusBox.style.display = 'none';
       canvas.focus();
       if (integrated) showGpuHint();
+      dropOtherBuilds().catch(() => {});
     },
     print: (text) => { console.log(text); remember(text); },
     printErr: (text) => { console.warn(text); remember(text); },
@@ -239,7 +275,7 @@
     Module.preinitializedWebGPUDevice = device;
     integrated = integratedGpu(device !== null);
     const script = document.createElement('script');
-    script.src = 'zengine-player.js';
+    script.src = versioned('zengine-player.js');
     script.onerror = () => fail('Could not load zengine-player.js');
     document.body.appendChild(script);
   });
