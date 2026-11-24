@@ -238,6 +238,19 @@ impl Halfs<'_> {
         let half = |l: u8, h: u8| zengine_math::f32_from_f16(u16::from_le_bytes([l, h]));
         lo.as_chunks::<3>().0.iter().zip(hi.as_chunks::<3>().0).map(move |(l, h)| [0, 1, 2].map(|c| half(l[c], h[c])))
     }
+
+    /// The texels as RGB9E5, four little-endian bytes each, rows from the top. A plain loop into a buffer of the
+    /// final size: collecting a flat_map of `texels` took 0.6 s of a Norilsk web start for its 16 atlases.
+    pub fn rgb9e5_bytes(&self) -> Vec<u8> {
+        let (lo, hi) = self.0.split_at(self.0.len() / 2);
+        let (lo, hi) = (lo.as_chunks::<3>().0, hi.as_chunks::<3>().0);
+        let mut out = vec![0u8; lo.len() * 4];
+        for ((o, l), h) in out.as_chunks_mut::<4>().0.iter_mut().zip(lo).zip(hi) {
+            let t = [0, 1, 2].map(|c| zengine_math::f32_from_f16(u16::from_le_bytes([l[c], h[c]])));
+            *o = zengine_math::rgb9e5(t).to_le_bytes();
+        }
+        out
+    }
 }
 
 fn f32_bytes(v: impl Iterator<Item = f32>) -> Vec<u8> {

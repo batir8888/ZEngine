@@ -47,11 +47,14 @@ pub fn rgb9e5(c: [f32; 3]) -> u32 {
     let max = c[0].max(c[1]).max(c[2]);
     // The exponent that puts the largest channel's leading one at the mantissa's top bit (at least -15).
     let mut e = (((max.to_bits() >> 23) & 0xff) as i32 - 127).max(-16) + 16;
-    let quantum = |e: i32| 2f32.powi(e - 24);
-    if (max / quantum(e) + 0.5).floor() >= 512.0 {
+    // 1 / quantum, 2^(24 - e), built from its bits (no powi: lightmap atlases convert millions of texels). Scaling
+    // by a power of two is exact, so the product rounds as dividing by the quantum would.
+    let scale = |e: i32| f32::from_bits(((24 - e + 127) as u32) << 23);
+    if (max * scale(e) + 0.5).floor() >= 512.0 {
         e += 1;
     }
-    let m = c.map(|v| ((v / quantum(e) + 0.5).floor() as u32).min(511));
+    let s = scale(e);
+    let m = c.map(|v| ((v * s + 0.5).floor() as u32).min(511));
     m[0] | m[1] << 9 | m[2] << 18 | (e as u32) << 27
 }
 

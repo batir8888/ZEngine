@@ -70,13 +70,14 @@ impl<M> LightmapState<M> {
         if let Some(d) = &data {
             // An atlas that cannot be made leaves its renderers and those of the atlases after it to the probes
             // (`lightmap_of` finds no atlas).
-            let bytes = |texels: &mut dyn Iterator<Item = [f32; 3]>| -> Vec<u8> {
-                texels.flat_map(|t| zengine_math::rgb9e5(t).to_le_bytes()).collect()
-            };
             if d.lightmaps.iter().all(|l| !l.texels.is_empty()) {
                 // The JSON form (the editor's): the texels came with the data.
                 for lm in &d.lightmaps {
-                    match gpu.atlas(lm.width, lm.height, &bytes(&mut lm.texels.iter().copied())) {
+                    let mut bytes = vec![0u8; lm.texels.len() * 4];
+                    for (o, t) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&lm.texels) {
+                        *o = zengine_math::rgb9e5(*t).to_le_bytes();
+                    }
+                    match gpu.atlas(lm.width, lm.height, &bytes) {
                         Some(v) => state.atlases.push(v),
                         None => break,
                     }
@@ -86,7 +87,7 @@ impl<M> LightmapState<M> {
                 let atlases = &mut state.atlases;
                 zengine_gi::data::atlases(db, &scene.settings.lighting_data, |width, height, halfs| {
                     let same = d.lightmaps.get(atlases.len()).is_some_and(|l| (l.width, l.height) == (width, height));
-                    match same.then(|| gpu.atlas(width, height, &bytes(&mut halfs.texels()))).flatten() {
+                    match same.then(|| gpu.atlas(width, height, &halfs.rgb9e5_bytes())).flatten() {
                         Some(v) => {
                             atlases.push(v);
                             true
