@@ -132,7 +132,10 @@ fn lightmaps_bake_and_round_trip() {
     let atlases = |bytes: &[u8]| {
         let mut atlases = Vec::new();
         let read = LightingData::read_atlases(bytes, |width, height, halfs| {
-            atlases.push(Lightmap { width, height, texels: halfs.texels().collect() });
+            let texels: Vec<[f32; 3]> = halfs.texels().collect();
+            let rgb9e5: Vec<u8> = texels.iter().flat_map(|t| zengine_math::rgb9e5(*t).to_le_bytes()).collect();
+            assert_eq!(halfs.rgb9e5_bytes(), rgb9e5);
+            atlases.push(Lightmap { width, height, texels });
             true
         });
         read.then_some(atlases)
