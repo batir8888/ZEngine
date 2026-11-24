@@ -1138,6 +1138,11 @@ impl Device {
         Ok(())
     }
 
+    /// The GPU's time per frame is not measured on this backend (WebGPU measures it for dynamic resolution).
+    pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
+        None
+    }
+
     /// Whether the GPU is done with the list of fence `value`.
     pub fn reached(&self, value: u64) -> bool {
         let i = &self.inner;

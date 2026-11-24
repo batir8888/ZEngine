@@ -168,6 +168,10 @@ impl State {
         format!("{} on {}", gpu::NAME, self.device.name)
     }
 
+    pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
+        self.device.take_gpu_time()
+    }
+
     pub fn has_gpu_mesh(&self, mesh: &Arc<Mesh>) -> bool {
         self.meshes.contains(mesh)
     }

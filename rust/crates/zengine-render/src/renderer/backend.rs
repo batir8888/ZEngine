@@ -216,6 +216,21 @@ impl Renderer {
         }
     }
 
+    /// How long the GPU worked on the presented frames it finished since the last call, in milliseconds, and their
+    /// number; `None` when none finished, and always on backends that do not measure it (only WebGPU does).
+    pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.take_gpu_time(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.take_gpu_time(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.take_gpu_time(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.take_gpu_time(),
+        }
+    }
+
     /// Whether compute kernels run: everywhere but on WebGL 2.
     pub fn compute_shaders(&self) -> bool {
         #[cfg(target_os = "emscripten")]

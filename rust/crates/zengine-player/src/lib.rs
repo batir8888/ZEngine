@@ -14,6 +14,7 @@
 //! - `--remote`: the control server for agents ([`remote`]), in the player and the dedicated server.
 
 mod args;
+mod dynamic_resolution;
 mod record;
 pub mod remote;
 mod signals;
@@ -259,15 +260,34 @@ pub fn fallback_view_params(engine: &Engine, width: u32, height: u32) -> ViewPar
 /// Draws one frame of the game into `rt`: the scene through its cameras (render texture cameras first, then those
 /// of display `display` by depth; the fallback view without one), then the UI on top. `ui` is reused.
 pub fn draw_frame(renderer: &mut Renderer, engine: &Engine, rt: &mut RenderTarget, ui: &mut UiDrawData) {
+    draw_frame_at(renderer, engine, rt, ui, None);
+}
+
+/// [`draw_frame`] with the scenes at `dynamic_scale` of the window when that is below the project's render scale
+/// (dynamic resolution; FSR 1 when the project upscales with neither bilinear nor FSR 1, kept for FSR 3.1).
+fn draw_frame_at(
+    renderer: &mut Renderer,
+    engine: &Engine,
+    rt: &mut RenderTarget,
+    ui: &mut UiDrawData,
+    dynamic_scale: Option<f32>,
+) {
     // Visual effects advance once per frame; the cameras only draw them.
     renderer.update_effects(&mut engine.db().borrow_mut(), &engine.scene().borrow(), engine.time.get() as f32);
     renderer.set_texture_streaming(engine.settings().texture_streaming());
     // Upscaling (Project Settings): the scene at the render scale, then up to the window (AMD FSR 1 or bilinear);
     // the UI at full size.
-    let (upscaling, scale, sharpness) = {
+    let (mut upscaling, mut scale, sharpness) = {
         let s = engine.settings();
         (s.upscaling, s.render_scale, s.fsr_sharpness)
     };
+    if let Some(d) = dynamic_scale
+        && upscaling != 3
+        && d < (if upscaling == 0 { 1.0 } else { scale }) - 1e-3
+    {
+        upscaling = if upscaling == 0 { 2 } else { upscaling };
+        scale = d;
+    }
     let mut low =
         (matches!(upscaling, 1 | 2) && scale < 0.999).then(|| renderer.take_low_res(rt.width, rt.height, scale));
     let scene_rt = low.as_mut().unwrap_or(rt);
@@ -434,6 +454,7 @@ struct Game {
     last: Instant,
     frame: i32,
     limiter: FrameLimiter,
+    dynamic_resolution: dynamic_resolution::DynamicResolution,
     ui: UiDrawData, // reused every frame
     last_cursor: (i32, i32),
     remote: Option<remote::Remote>,
@@ -548,6 +569,7 @@ impl Game {
             last: Instant::now(),
             frame: 0,
             limiter: FrameLimiter::new(),
+            dynamic_resolution: Default::default(),
             ui: UiDrawData::default(),
             last_cursor: (-1, -1),
             remote,
@@ -598,7 +620,16 @@ impl Game {
         if window.is_some() {
             std::mem::swap(renderer.backbuffer(), target);
         }
-        draw_frame(renderer, engine, target, &mut self.ui);
+        // Benchmarks keep the project's scale, so that their numbers compare.
+        let gpu = renderer.take_gpu_time();
+        let dynamic = {
+            let s = engine.settings();
+            (s.dynamic_resolution && !self.benchmark && s.upscaling != 3).then(|| {
+                let max = if matches!(s.upscaling, 1 | 2) { s.render_scale } else { 1.0 };
+                self.dynamic_resolution.update(gpu, max)
+            })
+        };
+        draw_frame_at(renderer, engine, target, &mut self.ui, dynamic);
         let shots = engine.take_screenshot_requests();
         if self.recorder.is_some() {
             match renderer.readback_rgba(target) {

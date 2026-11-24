@@ -1921,6 +1921,9 @@ public class Jumper : MonoBehaviour
 * **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг, bloom, виньетка, цвет).
 * **Апскейлинг** (Project Settings → Upscaling): сцена рисуется в разрешении Render Scale (0.25–1) от окна и
   поднимается билинейно или AMD FidelityFX Super Resolution 1 (FSR Sharpness — резкость); UI — в полном разрешении.
+  Dynamic resolution (`dynamicResolution`, включено по умолчанию): где плеер знает время GPU на кадр (сейчас —
+  WebGPU), он опускает масштаб ниже Render Scale (не ниже 0,5), пока GPU не успевает 60 кадров в секунду, и
+  возвращает, когда запас появляется; без апскейлинга кадр поднимает FSR 1. С FSR 3.1 и в `--bench` масштаб не меняется.
 * **Стриминг мипов** (Project Settings → Texture Streaming, флаг Streaming Mipmaps в настройках импорта текстуры):
   на GPU у текстуры только уровни, нужные объектам по их размеру на экране, в пределах бюджета памяти; из скриптов —
   `QualitySettings.streamingMipmapsActive`, `streamingMipmapsMemoryBudget` (МБ), `streamingMipmapsMaxLevelReduction`

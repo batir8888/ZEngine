@@ -1145,6 +1145,12 @@ impl EditorApp {
             false,
         );
         f.note("FSR 3.1 uses motion and previous frames to reconstruct detail. WebGL 2 uses FSR 1. UI renders at display resolution.");
+        f.bool(
+            "Dynamic resolution",
+            |a| a.engine.settings().dynamic_resolution,
+            |a, v| a.engine.settings_mut().dynamic_resolution = v,
+        );
+        f.note("WebGPU builds lower the render scale (to half at most) while the GPU misses 60 FPS. Not with FSR 3.1.");
         f.end();
         // Ray tracing: devices with ray queries for compute kernels (RayTracingAccelerationStructure).
         begin_group(f, "Ray Tracing");
