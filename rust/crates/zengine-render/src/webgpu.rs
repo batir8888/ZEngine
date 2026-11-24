@@ -12,8 +12,8 @@
 //! WebGPU tracks the state of every resource itself: no barriers or layouts here. Clip space and front faces are
 //! D3D's already. Draws go into render passes the list opens at the first draw after its targets are set and closes
 //! before anything that is not a draw; dispatches go into compute passes the same way. Writes recorded into a list
-//! (buffers, textures, constants) go through upload buffers mapped at creation and copies, so they happen in the
-//! list's order (the queue's own writes would all happen before the list).
+//! (buffers, textures, constants) use distinct ranges of the list's upload buffers, filled before submit. Copies from
+//! those ranges to the actual resources stay in command order.
 //!
 //! A browser cannot wait for the GPU: callbacks of the queue and of mapped buffers run when the page's frame returns
 //! to the browser. [`Device::reached`] says when a list is done, and a [`BufferUsage::MAP_READ`] buffer a list copied
@@ -427,8 +427,8 @@ impl Inner {
         self.ids.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn buffer(&self, size: u64, usage: WGPUBufferUsage, mapped: bool) -> WGPUBuffer {
-        let desc = WGPUBufferDescriptor { usage, size, mappedAtCreation: mapped as WGPUBool, ..zeroed() };
+    fn buffer(&self, size: u64, usage: WGPUBufferUsage) -> WGPUBuffer {
+        let desc = WGPUBufferDescriptor { usage, size, ..zeroed() };
         // SAFETY: a plain creation call; WebGPU reports what is wrong with the description asynchronously.
         unsafe { wgpuDeviceCreateBuffer(self.device, &desc) }
     }
@@ -518,7 +518,7 @@ impl Inner {
         let made = match key {
             DummyKey::Buffer(_) => {
                 let usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
-                (std::ptr::null_mut(), std::ptr::null_mut(), self.buffer(256, usage, false))
+                (std::ptr::null_mut(), std::ptr::null_mut(), self.buffer(256, usage))
             }
             DummyKey::Texture(_, dim) | DummyKey::Storage(_, dim, _) => {
                 let format = match key {
@@ -671,7 +671,7 @@ impl Device {
                     limits.maxSampledTexturesPerShaderStage,
                 ],
             };
-            inner.zero_constants = inner.buffer(CHUNK_TAIL, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst, false);
+            inner.zero_constants = inner.buffer(CHUNK_TAIL, WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst);
             let mut info: WGPUAdapterInfo = zeroed();
             let name = if wgpuDeviceGetAdapterInfo(device, &mut info) == WGPUStatus_Success {
                 let text = |s: WGPUStringView| match s.data.is_null() {
@@ -1250,7 +1250,7 @@ impl Device {
                 | WGPUBufferUsage_Index
                 | WGPUBufferUsage_Indirect
         };
-        let buffer = self.inner.buffer(size, flags, false);
+        let buffer = self.inner.buffer(size, flags);
         if buffer.is_null() {
             return Err(format!("WebGPU: no buffer of {size} bytes"));
         }
@@ -1317,13 +1317,13 @@ impl Device {
             return Err(e);
         }
         let value = i.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-        // SAFETY: the encoder is the list's; uploads are unmapped before the queue sees them; what the commands use
-        // is kept by the list until they are queued (WebGPU keeps it from there).
+        // SAFETY: each upload buffer belongs to this list; its word-aligned data is live for the write. Resources
+        // stay alive until the commands are queued (WebGPU keeps them from there).
         unsafe {
             let desc: WGPUCommandBufferDescriptor = zeroed();
             let commands = wgpuCommandEncoderFinish(list.encoder, &desc);
             for chunk in &list.uploads {
-                wgpuBufferUnmap(chunk.buffer);
+                wgpuQueueWriteBuffer(i.queue, chunk.buffer, 0, chunk.data.as_ptr().cast(), chunk.data.len());
             }
             wgpuQueueSubmit(i.queue, 1, &commands);
             wgpuCommandBufferRelease(commands);
@@ -1791,12 +1791,11 @@ struct Targets {
     size: (u32, u32),
 }
 
-/// Upload memory of a list: a buffer mapped at creation, unmapped when the list is submitted.
+/// A list stages writes in wasm memory and sends the used prefix to this GPU buffer before queuing its commands.
 struct UploadChunk {
     buffer: WGPUBuffer,
-    mapped: *mut u8,
+    data: Vec<u8>,
     size: u64,
-    used: u64,
 }
 
 /// Commands recorded for [`Device::submit`]. Constants, tables and vertex buffers set apply to the draws (or, after a
@@ -2010,8 +2009,7 @@ impl CommandList {
         assert!(slot < MAX_CB_SLOTS, "constant buffer b{slot}");
         let len = (data.len() as u64).max(1).next_multiple_of(CB_ALIGN);
         let (buffer, offset, dst) = self.upload_space(len, CB_ALIGN)?;
-        // SAFETY: the space holds `len >= data.len()` bytes of the mapped chunk.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        dst[..data.len()].copy_from_slice(data);
         self.binds[self.compute as usize].constants[slot as usize] = Some((buffer, buffer as usize as u64, offset));
         Ok(())
     }
@@ -2280,8 +2278,7 @@ impl CommandList {
     /// Vertex buffer `slot` of the next draws reads a copy of `data`.
     pub fn set_vertex_data(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
         let (buffer, offset, dst) = self.upload_space(data.len().max(4) as u64, 16)?;
-        // SAFETY: the space holds `data.len()` bytes of the mapped chunk.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len()) };
+        dst[..data.len()].copy_from_slice(data);
         self.vertex(slot, buffer, offset);
         Ok(())
     }
@@ -2334,8 +2331,8 @@ impl CommandList {
         }
         let size = (data.len() as u64).next_multiple_of(4).min(b.size.saturating_sub(offset));
         let (upload, at, dst) = self.upload_space(size, 4)?;
-        // SAFETY: the space holds `size >= data.len()` bytes (or all of the buffer from `offset`) of the chunk.
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len().min(size as usize)) };
+        let n = data.len().min(dst.len());
+        dst[..n].copy_from_slice(&data[..n]);
         self.end_passes();
         self.keep(b.inner.clone());
         // SAFETY: both buffers are kept by the list; the ranges lie inside them.
@@ -2478,14 +2475,8 @@ impl CommandList {
         let total = pitch as u64 * rows as u64 * depth as u64;
         let (buffer, offset, dst) = self.upload_space(total.max(4), 256)?;
         for r in 0..rows as usize * depth as usize {
-            // SAFETY: row `r` of the space holds `pitch >= row` bytes; `data` has `need` bytes.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr().add(r * row as usize),
-                    dst.add(r * pitch as usize),
-                    row as usize,
-                )
-            };
+            let (src, at) = (r * row as usize, r * pitch as usize);
+            dst[at..at + row as usize].copy_from_slice(&data[src..src + row as usize]);
         }
         self.end_passes();
         self.keep(v.clone());
@@ -2667,26 +2658,29 @@ impl CommandList {
         }
     }
 
-    /// `len` bytes of the list's upload memory at `align`: the buffer, the offset in it and the mapped address.
-    fn upload_space(&mut self, len: u64, align: u64) -> Result<(WGPUBuffer, u64, *mut u8), String> {
-        let fits = |c: &UploadChunk| c.used.next_multiple_of(align) + len <= c.size;
+    /// Reserves a distinct range for the next command. Queue writes take whole words; the GPU's untouched tail
+    /// stays zero for shader blocks longer than the last constants. Mapping the entire chunk through Emscripten
+    /// would copy its full capacity on every unmap, even for lists containing only a few constants.
+    fn upload_space(&mut self, len: u64, align: u64) -> Result<(WGPUBuffer, u64, &mut [u8]), String> {
+        let bytes = len.next_multiple_of(4);
+        let fits = |c: &UploadChunk| (c.data.len() as u64).next_multiple_of(align) + bytes <= c.size;
         if !self.uploads.last().is_some_and(fits) {
-            let size = len.max(UPLOAD_CHUNK);
-            let usage =
-                WGPUBufferUsage_CopySrc | WGPUBufferUsage_Uniform | WGPUBufferUsage_Vertex | WGPUBufferUsage_Index;
-            let buffer = self.inner.buffer(size + CHUNK_TAIL, usage, true);
-            // SAFETY: the buffer was mapped at creation over its whole size.
-            let mapped = unsafe { wgpuBufferGetMappedRange(buffer, 0, (size + CHUNK_TAIL) as usize) } as *mut u8;
-            if buffer.is_null() || mapped.is_null() {
+            let size = bytes.max(UPLOAD_CHUNK);
+            let usage = WGPUBufferUsage_CopySrc
+                | WGPUBufferUsage_CopyDst
+                | WGPUBufferUsage_Uniform
+                | WGPUBufferUsage_Vertex
+                | WGPUBufferUsage_Index;
+            let buffer = self.inner.buffer(size + CHUNK_TAIL, usage);
+            if buffer.is_null() {
                 return Err(format!("WebGPU: no upload memory of {size} bytes"));
             }
-            self.uploads.push(UploadChunk { buffer, mapped, size, used: 0 });
+            self.uploads.push(UploadChunk { buffer, data: Vec::new(), size });
         }
         let chunk = self.uploads.last_mut().expect("an upload chunk");
-        let offset = chunk.used.next_multiple_of(align);
-        chunk.used = offset + len;
-        // SAFETY: `offset + len` lies inside the mapped chunk.
-        Ok((chunk.buffer, offset, unsafe { chunk.mapped.add(offset as usize) }))
+        let offset = (chunk.data.len() as u64).next_multiple_of(align);
+        chunk.data.resize((offset + bytes) as usize, 0);
+        Ok((chunk.buffer, offset, &mut chunk.data[offset as usize..(offset + len) as usize]))
     }
 }
 
