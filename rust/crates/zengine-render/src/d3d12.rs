@@ -1734,6 +1734,11 @@ impl Device {
         self.inner.wait(value)
     }
 
+    /// The GPU's time per frame is not measured on this backend (WebGPU measures it for dynamic resolution).
+    pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
+        None
+    }
+
     /// Whether the GPU has reached fence `value` (of [`Device::submit`]), without waiting.
     pub fn reached(&self, value: u64) -> bool {
         // SAFETY: reading the fence's value.

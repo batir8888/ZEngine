@@ -431,6 +431,25 @@ struct Inner {
     float32_filterable: bool,
     /// The device's storage buffers, storage textures and sampled textures per shader stage.
     stage_limits: [u32; 3],
+    /// How long the GPU worked on each presented frame ([`Device::take_gpu_time`]).
+    timing: Mutex<FrameTiming>,
+}
+
+/// Times the GPU's work per presented frame without timestamp queries: from the first list of a frame (or the end of
+/// the frame before, whichever is later) to the queue's callback for its present. The callback runs once the page's
+/// frame returns, so a frame the GPU finished early counts the rest of the page's frame too: an overestimate. The
+/// callbacks often come two at once, the first with both frames' time: what is taken is the time of all the frames
+/// finished since the last take over their number.
+#[derive(Default)]
+struct FrameTiming {
+    /// When the first list after the last present was submitted.
+    open: Option<std::time::Instant>,
+    /// The fence value of each present the GPU is not done with, and when its frame's first list was submitted.
+    presents: std::collections::VecDeque<(u64, std::time::Instant)>,
+    last_done: Option<std::time::Instant>,
+    /// The time of the frames the GPU finished since the last take, and their number.
+    busy_ms: f32,
+    frames: u32,
 }
 
 // SAFETY: web builds run on one thread; the handles never leave it.
@@ -588,6 +607,23 @@ impl Inner {
     /// Called back by the queue when the GPU is done with the list of fence `value`.
     fn finished(&self, value: u64) {
         self.done.fetch_max(value, Ordering::SeqCst);
+        let mut t = self.timing.lock().unwrap();
+        let now = std::time::Instant::now();
+        // Several frames can finish in one callback: the GPU was busy from the first one's start (or the last
+        // finish) until now.
+        let mut first = None;
+        while let Some(&(v, start)) = t.presents.front()
+            && v <= value
+        {
+            t.presents.pop_front();
+            first.get_or_insert(start);
+            t.frames += 1;
+        }
+        if let Some(start) = first {
+            let from = t.last_done.map_or(start, |d| d.max(start));
+            t.busy_ms += now.saturating_duration_since(from).as_secs_f32() * 1000.0;
+            t.last_done = Some(now);
+        }
     }
 }
 
@@ -671,6 +707,7 @@ impl Device {
                 ids: AtomicU64::new(0),
                 submitted: AtomicU64::new(0),
                 done: AtomicU64::new(0),
+                timing: Mutex::new(FrameTiming::default()),
                 mapping: Mutex::new(BTreeMap::new()),
                 samplers: Mutex::new(SamplerState {
                     made: HashMap::new(),
@@ -959,7 +996,11 @@ impl Device {
             return Err("WebGPU: the canvas gave no texture".into());
         }
         list.end_passes();
-        let size = WGPUExtent3D { width: back.width, height: back.height, depthOrArrayLayers: 1 };
+        // The canvas may already have its new size while the buffer keeps the old one until the end of this present
+        // (`resize_swapchain`): a copy bigger than either texture would get the whole command buffer rejected.
+        // SAFETY: the canvas's texture is alive until it is released below.
+        let (cw, ch) = unsafe { (wgpuTextureGetWidth(current.texture), wgpuTextureGetHeight(current.texture)) };
+        let size = WGPUExtent3D { width: back.width.min(cw), height: back.height.min(ch), depthOrArrayLayers: 1 };
         let from = WGPUTexelCopyTextureInfo {
             texture: back.inner.texture.texture,
             mipLevel: 0,
@@ -970,6 +1011,12 @@ impl Device {
         // SAFETY: both textures are alive; the copy is of the size both have.
         unsafe { wgpuCommandEncoderCopyTextureToTexture(list.encoder, &from, &to, &size) };
         let value = self.submit(list);
+        if let Ok(v) = value {
+            let mut t = self.inner.timing.lock().unwrap();
+            if let Some(start) = t.open.take() {
+                t.presents.push_back((v, start));
+            }
+        }
         // SAFETY: the canvas's texture was only copied into; the browser keeps it until it shows it.
         unsafe { wgpuTextureRelease(current.texture) };
         if let Some((w, h)) = s.wanted.take() {
@@ -1335,6 +1382,7 @@ impl Device {
             return Err(e);
         }
         let value = i.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+        i.timing.lock().unwrap().open.get_or_insert_with(std::time::Instant::now);
         // Retire groups from old scenes even when the cache never fills.
         if value.is_multiple_of(64) {
             i.texture_groups.lock().unwrap().retain(|_, g| value - g.last_submit <= 64);
@@ -1380,6 +1428,14 @@ impl Device {
     /// Returns at once: a browser cannot wait for the GPU ([`Device::reached`] says when it is done).
     pub fn wait(&self, _value: u64) -> Result<(), String> {
         Ok(())
+    }
+
+    /// How long the GPU worked on the presented frames it finished since the last call, in milliseconds, and their
+    /// number (`None` when none did).
+    pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
+        let mut t = self.inner.timing.lock().unwrap();
+        let frames = std::mem::take(&mut t.frames);
+        (frames > 0).then(|| (std::mem::take(&mut t.busy_ms), frames))
     }
 
     /// Whether the GPU has reached fence `value` (of [`Device::submit`]) and the read-back buffers of the lists up
