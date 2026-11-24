@@ -269,6 +269,10 @@ pub struct NativeApi {
     /// stopped, path status, velocity(3), on an off-mesh link, on the navmesh, destination(3), next position(3),
     /// steering target(3). Returns 0 (and writes nothing) for other components.
     pub nav_agent_state: Option<unsafe extern "C" fn(comp: u32, out: *mut f32) -> i32>,
+    /// An Animator parameter (component id, NUL-terminated name): `op` 0 sets it to `value` (floats, ints and bools
+    /// alike), 1 reads it into `result`, 2 sets a trigger, 3 resets one. Returns 1 when the parameter exists.
+    pub anim_param:
+        Option<unsafe extern "C" fn(comp: u32, op: i32, name: *const c_char, value: f32, result: *mut f32) -> i32>,
 }
 
 impl NativeApi {
@@ -398,7 +402,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 119 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 120 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -421,6 +425,7 @@ const _: () = assert!(offset_of!(NativeApi, tf_write_many) == 8 + 108 * P);
 const _: () = assert!(offset_of!(NativeApi, render_instances) == 8 + 109 * P);
 const _: () = assert!(offset_of!(NativeApi, rb2d_get_velocity) == 8 + 110 * P);
 const _: () = assert!(offset_of!(NativeApi, nav_agent_state) == 8 + 118 * P);
+const _: () = assert!(offset_of!(NativeApi, anim_param) == 8 + 119 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

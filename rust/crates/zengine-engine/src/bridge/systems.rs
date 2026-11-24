@@ -110,6 +110,36 @@ unsafe extern "C" fn comp_call(
     })
 }
 
+/// `NativeApi::anim_param`: an Animator parameter without the method name and allocations of [`comp_call`].
+unsafe extern "C" fn anim_param(comp: u32, op: i32, name: *const c_char, value: f32, result: *mut f32) -> i32 {
+    bridge("anim_param", 0, |e| {
+        if name.is_null() {
+            return 0;
+        }
+        // SAFETY: a NUL-terminated name.
+        let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name) }.to_str() else { return 0 };
+        let scene = e.scene().borrow();
+        if !scene.component(comp).is_some_and(|c| c.data.is::<Animator>()) {
+            return 0;
+        }
+        let mut an = e.animation().borrow_mut();
+        let mut db = e.db().borrow_mut();
+        match op {
+            0 => an.set_float(&mut db, &scene, comp, name, value) as i32,
+            1 => match an.get_float(&mut db, &scene, comp, name) {
+                Some(v) => {
+                    // SAFETY: one float.
+                    unsafe { write(result, &[v]) };
+                    1
+                }
+                None => 0,
+            },
+            2 | 3 => an.set_trigger(&mut db, &scene, comp, name, op == 2) as i32,
+            _ => 0,
+        }
+    })
+}
+
 /// String-valued component queries ("CurrentState", "CurrentStateInLayer:<n>"); the length, -1 when unknown.
 unsafe extern "C" fn comp_query_string(comp: u32, method: *const c_char, buf: *mut c_char, cap: i32) -> i32 {
     bridge("comp_query_string", -1, |e| {
@@ -152,6 +182,7 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.audio_stop = Some(audio_stop);
     a.audio_is_playing = Some(audio_is_playing);
     a.comp_call = Some(comp_call);
+    a.anim_param = Some(anim_param);
     a.comp_query_string = Some(comp_query_string);
     a.ui_pointer_over = Some(ui_pointer_over);
 }
