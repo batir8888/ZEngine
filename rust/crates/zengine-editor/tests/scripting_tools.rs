@@ -1042,7 +1042,7 @@ int offset;
     assert!(!web_out.join("_framework/Assembly-CSharp-Editor.wasm.z").exists());
     assert!(web_out.join("_framework/old.wasm.z").is_file(), "a module that is no assembly goes as it is");
     let page = std::fs::read_to_string(web_out.join("index.html")).unwrap();
-    assert!(page.contains("./_framework/dotnet.js") && page.contains("game.pak"), "{page}");
+    assert!(page.contains("./_framework/${versioned('dotnet.js')}") && page.contains("game.pak"), "{page}");
     let pak = std::fs::read(web_out.join("game.pak")).unwrap();
     let len = u32::from_le_bytes(pak[8..12].try_into().unwrap()) as usize;
     let index: Vec<Json> = serde_json::from_slice(&pak[12..12 + len]).unwrap();
