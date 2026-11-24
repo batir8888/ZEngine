@@ -150,7 +150,8 @@ pub fn precompile_with(
     for (entry, stage) in BUILTIN_STAGES {
         jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
     }
-    for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()) {
+    for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()).chain(crate::renderer::fsr3_kernels())
+    {
         jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, Vec::new(), false));
     }
     let mut library = ShaderLibrary::default();

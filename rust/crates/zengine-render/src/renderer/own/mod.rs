@@ -25,6 +25,7 @@ mod radiance_cascades;
 mod raytracing;
 mod reflection_probes;
 mod scene;
+mod temporal;
 mod timers;
 mod virtual_textures;
 
@@ -62,6 +63,7 @@ pub(crate) struct State {
     scene: Option<scene::ScenePass>,
     /// Post-processing and FXAA.
     post: Option<post::PostPass>,
+    temporal: Option<temporal::Programs>,
     timers: timers::Timers,
     capture: Capture,
     stats: RendererStats,
@@ -119,6 +121,7 @@ impl State {
             visible: Vec::new(),
             scene: None,
             post: None,
+            temporal: None,
             stats: RendererStats::default(),
             shaders: ShaderLibrary::default(),
             shader_errors: HashMap::new(),
@@ -410,11 +413,54 @@ impl State {
         }
         let _p = zengine_platform::profile!("Render.Scene");
         db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
-        if let Err(e) = self.try_render_scene(db, scene, vp, rt) {
+        let result = if let Some((scale, sharpness)) =
+            vp.temporal_upscale.filter(|_| !vp.keep_color && !vp.keep_depth && !self.capture.on)
+        {
+            self.render_temporal(db, scene, vp, rt, scale, sharpness)
+        } else {
+            if !vp.keep_color {
+                rt.temporal = None;
+            }
+            self.try_render_scene(db, scene, vp, rt, None)
+        };
+        if let Err(e) = result {
             self.timers.discard();
             self.failed("the scene pass", &e);
         }
         self.capture.publish();
+    }
+
+    fn render_temporal(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        dst: &mut RenderTarget,
+        scale: f32,
+        sharpness: f32,
+    ) -> Result<(), String> {
+        let mut low = self.take_low_res(dst.width, dst.height, scale);
+        let result = (|| {
+            if crate::program::no_compute() {
+                self.try_render_scene(db, scene, vp, &mut low, None)?;
+                return self.try_upscale(&low, dst, true, 2.0 * (1.0 - sharpness));
+            }
+            if self.temporal.is_none() {
+                self.temporal = Some(temporal::Programs::new(&self.device)?);
+            }
+            let size = [low.width, low.height, dst.width, dst.height];
+            let camera = (scene.uid(), vp.history);
+            let mut history = match dst.temporal.take().and_then(|h| h.downcast::<temporal::History>().ok()) {
+                Some(h) if h.size == size && h.camera == camera => h,
+                _ => Box::new(temporal::History::new(&self.device, size, camera)?),
+            };
+            let jittered = history.start(vp);
+            self.try_render_scene(db, scene, &jittered, &mut low, Some((&mut history, dst, vp)))?;
+            dst.temporal = Some(history);
+            Ok(())
+        })();
+        self.put_low_res(low);
+        result
     }
 
     /// The view `vp` into the `rect` (x, y, width, height) of `rt` only: drawn into a target of the

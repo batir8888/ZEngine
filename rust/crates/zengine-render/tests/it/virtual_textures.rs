@@ -166,7 +166,8 @@ fn builds_precompile_virtual_texture_shaders_both_ways() {
     assert_eq!(report.variants, 1);
     let builtin = zengine_render::renderer::BUILTIN_STAGES.len()
         + zengine_render::renderer::culling_kernels().len()
-        + zengine_render::renderer::cascade_kernels().count();
+        + zengine_render::renderer::cascade_kernels().count()
+        + zengine_render::renderer::fsr3_kernels().len();
     // Again as DXIL, without the vertex stages with semantics.
     assert_eq!(report.files.len(), builtin + 2 * 3 + 1 + builtin + 2 * 2);
 }

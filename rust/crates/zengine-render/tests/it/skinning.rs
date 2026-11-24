@@ -106,6 +106,17 @@ fn skinned_mesh_follows_its_bones() {
     assert!(lit(&mut r, &mut db, &mut scene, &mut rt, 20, 32), "left half follows bone 0");
     assert!(!lit(&mut r, &mut db, &mut scene, &mut rt, 44, 32), "right half moved away with bone 1");
     assert!(lit(&mut r, &mut db, &mut scene, &mut rt, 44, 14), "right half is now above");
+
+    // Change the pose of just one bone after the temporal display history has converged.
+    let temporal = ViewParams { temporal_upscale: Some((0.67, 0.8)), ..vp };
+    for _ in 0..8 {
+        r.render_scene(&mut db, &mut scene, &temporal, &mut rt);
+    }
+    scene.transform_mut(b1).local_position = Vec3::ZERO;
+    r.render_scene(&mut db, &mut scene, &temporal, &mut rt);
+    let moved = r.readback_rgba(&rt).unwrap();
+    assert!(moved[(14 * 64 + 44) * 4] < 30, "the former bone pose leaves no bright trail");
+    assert!(moved[(32 * 64 + 44) * 4] > 150, "the returning bone covers its new pixels");
 }
 
 /// A wall, the two-bone strip 1.5 in front of it turned by `turn`, and a light that moves its shadow by 1.125 to the

@@ -77,6 +77,7 @@ mod draw_list;
 mod effects;
 mod environment;
 mod frame;
+mod fsr3;
 mod gi;
 mod instance_cull;
 mod light_clusters;
@@ -186,6 +187,8 @@ pub struct ViewParams<'a> {
     pub viewport: Option<[u32; 4]>,
     /// Motion blur history: a camera's id when several cameras draw into one target (0: the target's own).
     pub history: u64,
+    /// Temporal super resolution for this view (render scale, sharpness).
+    pub temporal_upscale: Option<(f32, f32)>,
     /// Only objects with all of these static flags are drawn (0: every object); baked reflection probes.
     pub static_flags: i32,
     /// Occlusion culling on the GPU: objects hidden behind what the view draws are not drawn ([`occlusion`]).
@@ -224,6 +227,7 @@ impl Default for ViewParams<'_> {
             fxaa: false,
             viewport: None,
             history: 0,
+            temporal_upscale: None,
             static_flags: 0,
             occlusion_culling: true,
         }
@@ -506,10 +510,15 @@ const EXPOSURE_SPEED: f32 = 1.5;
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 37] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 42] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
+    ("VSMotion", Stage::Vertex),
+    ("VSSkinMotion", Stage::Vertex),
+    ("PSMotion", Stage::Fragment),
+    ("PSCameraMotion", Stage::Fragment),
+    ("PSDisplayDepth", Stage::Fragment),
     ("VSMeshLM", Stage::Vertex),
     ("VSSky", Stage::Vertex),
     ("VSLine", Stage::Vertex),
@@ -565,7 +574,12 @@ pub fn culling_kernels() -> [(String, &'static str); 7] {
     ]
 }
 
-/// The radiance cascades' kernels: source and entry point (builds precompile them; web players compile nothing).
+/// FSR 3.1 compute stages compiled into the game's shader cache.
+pub fn fsr3_kernels() -> impl ExactSizeIterator<Item = (String, &'static str)> {
+    fsr3::KERNELS.into_iter().map(|source| (source.to_owned(), "CS"))
+}
+
+/// The compute kernels of real-time light probes.
 pub fn cascade_kernels() -> impl Iterator<Item = (String, &'static str)> {
     let source = rc_scene::kernel_source();
     rc_scene::KERNELS.into_iter().map(move |entry| (source.clone(), entry))

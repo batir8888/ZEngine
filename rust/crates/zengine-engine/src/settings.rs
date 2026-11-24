@@ -13,7 +13,7 @@ use zengine_math::{Vec2, Vec3};
 use zengine_nav::{NAV_MAX_AREAS, NavArea, default_nav_areas};
 
 /// Upscaling modes of [`ProjectSettings::upscaling`] by value.
-pub const UPSCALING_NAMES: [&str; 3] = ["Off", "Bilinear", "FSR 1"];
+pub const UPSCALING_NAMES: [&str; 4] = ["Off", "Bilinear", "FSR 1", "FSR 3.1"];
 
 /// A scene of the Build Settings list.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,7 +79,7 @@ pub struct ProjectSettings {
     /// The graphics APIs the game tries, in order (keys: d3d12, vulkan, metal, opengl); empty: the platform's
     /// default order.
     pub graphics_apis: Vec<String>,
-    /// Upscaling of the game's frames: 0 off, 1 bilinear, 2 AMD FidelityFX Super Resolution 1; the scenes are drawn at
+    /// Upscaling of the game's frames: 0 off, 1 bilinear, 2 AMD FSR 1, 3 AMD FSR 3.1; the scenes are drawn at
     /// `render_scale` (0.25..1) of the window, the UI at full size. `fsr_sharpness` 0..1 (1 the sharpest).
     pub upscaling: i32,
     pub render_scale: f32,
@@ -165,6 +165,10 @@ fn floats(j: &Json, key: &str, len: usize) -> Option<Vec<f32>> {
 }
 
 impl ProjectSettings {
+    pub fn temporal_upscale(&self) -> Option<(f32, f32)> {
+        (self.upscaling == 3).then_some((self.render_scale, self.fsr_sharpness))
+    }
+
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
     pub const KEYS: [&'static str; 37] = [
         "productName",
@@ -347,7 +351,7 @@ impl ProjectSettings {
             j.insert("graphicsApis".into(), json!(self.graphics_apis));
         }
         if self.upscaling != 0 {
-            j.insert("upscaling".into(), json!(UPSCALING_NAMES[self.upscaling.clamp(0, 2) as usize]));
+            j.insert("upscaling".into(), json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize]));
             j.insert("renderScale".into(), f(self.render_scale));
             j.insert("fsrSharpness".into(), f(self.fsr_sharpness));
         }
@@ -394,7 +398,7 @@ impl ProjectSettings {
             ("autoLighting", json!(self.auto_lighting)),
             ("rayTracing", json!(self.ray_tracing)),
             ("graphicsApis", json!(self.graphics_apis)),
-            ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 2) as usize])),
+            ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize])),
             ("renderScale", f(self.render_scale)),
             ("fsrSharpness", f(self.fsr_sharpness)),
             ("streamingMipmaps", json!(self.texture_streaming)),

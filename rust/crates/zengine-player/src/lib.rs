@@ -268,11 +268,13 @@ pub fn draw_frame(renderer: &mut Renderer, engine: &Engine, rt: &mut RenderTarge
         let s = engine.settings();
         (s.upscaling, s.render_scale, s.fsr_sharpness)
     };
-    let mut low = (upscaling != 0 && scale < 0.999).then(|| renderer.take_low_res(rt.width, rt.height, scale));
+    let mut low =
+        (matches!(upscaling, 1 | 2) && scale < 0.999).then(|| renderer.take_low_res(rt.width, rt.height, scale));
     let scene_rt = low.as_mut().unwrap_or(rt);
     let passes = camera_passes(engine, scene_rt.width, scene_rt.height, 0, &base_view_params(engine));
     if !draw_camera_passes(renderer, engine, &passes, scene_rt) {
-        let vp = fallback_view_params(engine, scene_rt.width, scene_rt.height);
+        let mut vp = fallback_view_params(engine, scene_rt.width, scene_rt.height);
+        vp.temporal_upscale = engine.settings().temporal_upscale();
         renderer.render_scene(&mut engine.db().borrow_mut(), &mut engine.scene().borrow_mut(), &vp, scene_rt);
     }
     if let Some(low) = low {
@@ -499,8 +501,7 @@ impl Game {
         let scene_path = start_scene(&engine, &args);
         let benchmark = !args.bench.as_os_str().is_empty();
         let mut bench = benchmark.then(|| {
-            let name =
-                Path::new(&scene_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = Path::new(&scene_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             BenchRecorder::new(&name, args.warmup, if args.frames > 0 { args.frames } else { 600 })
         });
         let load_start = Instant::now();

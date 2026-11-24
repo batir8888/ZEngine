@@ -105,7 +105,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     float3 N = normalize(i.nrm);
     if (!front) N = -N;
     if (misc3.x > 0.5) {
-        float3 tn = normalTex.Sample(samLinear, i.uv * tiling.xy).xyz * 2.0 - 1.0;
+        float3 tn = normalTex.SampleBias(samLinear, i.uv * tiling.xy, debugParams.w).xyz * 2.0 - 1.0;
         tn.xy *= misc3.y;
         N = PerturbNormal(N, i.wpos, i.uv * tiling.xy, tn);
     }
@@ -113,14 +113,14 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     float3 albedo = ToLinear(matColor.rgb * tint.rgb);
     float alpha = matColor.a * tint.a;
     if (misc.w > 0.5) {
-        float4 t = albedoTex.Sample(samLinear, i.uv * tiling.xy);
+        float4 t = albedoTex.SampleBias(samLinear, i.uv * tiling.xy, debugParams.w);
         albedo *= t.rgb;
         alpha *= t.a;
     }
     if (misc2.x > 0.5 && misc2.x < 1.5) clip(alpha - misc2.y);
     float outAlpha = misc2.x > 1.5 ? saturate(alpha) : 1.0;
     float3 em = ToLinear(emission.rgb);
-    if (misc5.z > 0.5) em *= emissionTex.Sample(samLinear, i.uv * tiling.xy).rgb;
+    if (misc5.z > 0.5) em *= emissionTex.SampleBias(samLinear, i.uv * tiling.xy, debugParams.w).rgb;
     // Scene view draw modes.
     int dm = (int)(debugParams.x + 0.5);
     if (dm == 3) return float4(albedo + em, outAlpha);                       // unlit: textures and colors only
@@ -154,11 +154,11 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     float metallic = misc4.x, roughness = misc4.y, ao = 1.0;
     float2 muv = i.uv * tiling.xy;
     if (misc5.x > 0.5) {
-        float3 mr = metalRoughTex.Sample(samLinear, muv).rgb;   // glTF layout: G roughness, B metallic
+        float3 mr = metalRoughTex.SampleBias(samLinear, muv, debugParams.w).rgb;   // glTF layout: G roughness, B metallic
         roughness *= mr.g;
         metallic *= mr.b;
     }
-    if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.Sample(samLinear, muv).r, misc4.z);
+    if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.SampleBias(samLinear, muv, debugParams.w).r, misc4.z);
     if (dm == 4) metallic = 0.0;
     // Lightmapped objects take their ambient light from the lightmap, the others from the probes / the scene.
     float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos);
@@ -177,7 +177,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
 // The shadow of a cutout material: light comes through its holes.
 void PSShadowCutout(VSOut i) {
     float alpha = matColor.a * tint.a;
-    if (misc.w > 0.5) alpha *= albedoTex.Sample(samLinear, i.uv * tiling.xy).a;
+    if (misc.w > 0.5) alpha *= albedoTex.SampleBias(samLinear, i.uv * tiling.xy, debugParams.w).a;
     clip(alpha - misc2.y);
 }
 
@@ -279,6 +279,45 @@ FsOut VSFull(uint id : SV_VertexID) {
     o.uv = p;
     o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return o;
+}
+// Motion goes from the current pixel to its previous unjittered UV, including deformation.
+float2 MotionUV(float4 p) { return p.xy / max(p.w, 0.00001) * float2(0.5,-0.5); }
+float4 PSCameraMotion(FsOut i) : SV_Target {
+    float4 clip = float4(i.uv * float2(2,-2) + float2(-1,1), SceneDepth(i.uv), 1);
+    float4 wp = mul(clip, pInvViewProj);
+    return float4(MotionUV(mul(wp,pPrevViewProj)) - MotionUV(mul(wp,pViewProj)),0,1);
+}
+float PSDisplayDepth(FsOut i) : SV_Depth { return SceneDepth(i.uv + p0.xy); }
+
+struct MotionVertex {float4 pos : SV_POSITION; float4 current : TEXCOORD0; float4 previous : TEXCOORD1;};
+MotionVertex ProjectMotion(float4 now,float4 last) {
+    MotionVertex o;
+    o.pos = mul(now,viewProj);
+    o.current = mul(now,pViewProj);
+    o.previous = mul(last,pPrevViewProj);
+    return o;
+}
+struct MotionInstance {
+    float3 pos : POSITION;
+    float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2;
+    float4 p0 : PREVWORLD0; float4 p1 : PREVWORLD1; float4 p2 : PREVWORLD2;
+};
+MotionVertex VSMotion(MotionInstance i) {
+    float4 p = float4(i.pos,1);
+    return ProjectMotion(float4(dot(p,i.w0),dot(p,i.w1),dot(p,i.w2),1),
+                         float4(dot(p,i.p0),dot(p,i.p1),dot(p,i.p2),1));
+}
+cbuffer PreviousSkin : register(b6) { row_major float4x4 oldBones[256]; };
+struct MotionSkin { float3 pos : POSITION; uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; };
+MotionVertex VSSkinMotion(MotionSkin i) {
+    float4x4 now = bones[i.joints.x]*i.weights.x + bones[i.joints.y]*i.weights.y +
+                   bones[i.joints.z]*i.weights.z + bones[i.joints.w]*i.weights.w;
+    float4x4 last = oldBones[i.joints.x]*i.weights.x + oldBones[i.joints.y]*i.weights.y +
+                    oldBones[i.joints.z]*i.weights.z + oldBones[i.joints.w]*i.weights.w;
+    return ProjectMotion(mul(float4(i.pos,1),now),mul(float4(i.pos,1),last));
+}
+float4 PSMotion(MotionVertex i) : SV_Target {
+    return float4(MotionUV(i.previous) - MotionUV(i.current),0,1);
 }
 SamplerState samPostLin : register(s2);
 float4 PSBright(FsOut i) : SV_Target {
@@ -427,7 +466,9 @@ float GradientNoise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06
 float4 PSSsr(FsOut i) : SV_Target {
     float d = SceneDepth(i.uv);
     if (d >= 0.99999) return 0;
-    float4 g = extraTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * p9.xy, 0));
+    uint2 materialSize;
+    extraTex.GetDimensions(materialSize.x, materialSize.y);
+    float4 g = extraTex.Load(int3(clamp(i.uv + p14.zw, 0.0, 0.9999) * materialSize, 0));
     if (g.z < 0.05) return 0;
     float3 p = WorldFromDepth(i.uv, d);
     float3 n = DecodeNormal(g.xy);

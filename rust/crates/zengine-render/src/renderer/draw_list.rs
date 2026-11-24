@@ -152,6 +152,8 @@ pub(super) struct InstanceRange<B> {
     pub buffer: B,
     /// Chunked batch (instance buffer) index: chunks of one batch draw together.
     pub batch: u32,
+    /// Position in the scene batch list, including batches drawn without an instance buffer.
+    pub source: usize,
     pub first: u32,
     pub count: u32,
     /// Instances of the whole batch.
@@ -609,7 +611,7 @@ impl<G: DrawGpu> List<G> {
         self.drop_tail();
         let tail = self.recs.len();
         let mut chunked = 0;
-        for b in scene.instances() {
+        for (source, b) in scene.instances().iter().enumerate() {
             let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
             let Some(gpu) = gpu_mesh(&mesh) else { continue };
             let mat = db.load_material(&b.material);
@@ -647,6 +649,7 @@ impl<G: DrawGpu> List<G> {
                         instances: Some(InstanceRange {
                             buffer: buffer.clone(),
                             batch: chunked as u32,
+                            source,
                             first: (k * CHUNK_INSTANCES) as u32,
                             count: ws.len() as u32,
                             total: b.matrices.len() as u32,

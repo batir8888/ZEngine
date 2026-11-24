@@ -5,6 +5,7 @@
 | Компонент | Лицензия | Назначение |
 |---|---|---|
 | wgpu, naga | MIT / Apache-2.0 | рендеринг (Direct3D 12 / Vulkan / Metal), перевод шейдеров |
+| AMD FidelityFX FSR 3.1.6 ([FidelityFX SDK v2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/upscalers/fsr3)) | MIT, уведомления AMD включены в исходники | шейдеры временного апскейла в `zengine-render/shaders/fsr3`, с адаптацией ресурсов и редукций для WebGPU |
 | DirectX Shader Compiler (поставляется в `dxc/`) | LLVM (University of Illinois/NCSA), MIT, Microsoft — тексты лицензий в `dxc/` | компиляция HLSL в SPIR-V |
 | winit | Apache-2.0 | окна и ввод |
 | gilrs | MIT / Apache-2.0 | геймпады |
