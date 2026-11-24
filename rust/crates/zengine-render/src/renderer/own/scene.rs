@@ -271,6 +271,7 @@ struct Draw<'a> {
 
 /// A shadow caster among the view's draws, sorted once per frame for every shadow pass: plain casters by mesh and
 /// sidedness, cutout ones by material and alpha (`group`), then mesh. Kept small: they are sorted every frame.
+#[derive(Clone, Copy)]
 struct Caster {
     draw: u32,
     slot: u32,
@@ -306,6 +307,12 @@ struct Casters {
 }
 
 impl Casters {
+    /// The plain, cutout and own casters, for [`seen_casters`] on other threads (`Caster`s hold no GPU objects; the
+    /// own ones are copied out of their runs).
+    fn lists(&self) -> (&[Caster], &[Caster], Vec<Caster>) {
+        (&self.plain, &self.cut, self.own.iter().map(|o| o.caster).collect())
+    }
+
     /// `own`: by draw, what a ShadowCaster pass draws and whether instanced; `none`: draws whose shaders cast nothing.
     fn new(
         draws: &[Draw],
@@ -1091,22 +1098,50 @@ impl State {
             let l = &lights[(*light)?];
             Some((m, &pass.local.as_ref().expect("made").layers[s], Some((l.pos, l.range))))
         });
-        for (m, target, reach) in views.chain(local_views) {
+        let views: Vec<_> = views.chain(local_views).collect();
+        let mut seen_lists = Vec::with_capacity(views.len());
+        if let Some(casters) = casters.as_ref().filter(|_| !views.is_empty()) {
+            let (plain, cut, own) = casters.lists();
+            let lists = [plain, cut, &own[..]];
+            // The draws' bounds only for maps of local lights (cascades take every caster in their frustum).
+            let reach = views.iter().any(|v| v.2.is_some());
+            let bounds: Vec<Aabb> = draws.iter().filter(|_| reach).map(|d| d.r.bounds).collect();
+            let frustum_bounds = draw_list.bounds();
+            if capture.capturing {
+                // In the frame debugger's order: map by map, every caster recorded as an event.
+                let mut recorded = |c: &Caster| {
+                    capture.record(|| {
+                        let r = draws[c.draw as usize].r;
+                        let name = scene.get(r.go).map_or_else(String::new, |g| g.name.clone());
+                        let (triangles, vertices) = ((r.mesh.indices.len() / 3) as i32, r.mesh.vertices.len() as i32);
+                        crate::capture::shadow_event(&name, &r.mesh.name, triangles, vertices)
+                    })
+                };
+                for &(m, _, reach) in &views {
+                    seen_lists.push(seen_casters(&lists, &bounds, frustum_bounds, visible, m, reach, &mut recorded));
+                }
+            } else {
+                // Which casters each map sees is most of the CPU's part of drawing it: on the workers, every map at
+                // once (Meshes5k has 52 maps a frame: 4 cascades and 8 point lights' cubes).
+                let at: Vec<(Mat4, Option<(Vec3, f32)>)> = views.iter().map(|&(m, _, reach)| (*m, reach)).collect();
+                let out: Vec<std::sync::Mutex<SeenCasters>> = at.iter().map(|_| Default::default()).collect();
+                zengine_platform::JobSystem::get().parallel_for(at.len(), |i| {
+                    SHADOW_VISIBLE.with_borrow_mut(|visible| {
+                        let (m, reach) = &at[i];
+                        let seen = seen_casters(&lists, &bounds, frustum_bounds, visible, m, *reach, &mut |_| true);
+                        *out[i].lock().unwrap_or_else(|e| e.into_inner()) = seen;
+                    })
+                });
+                seen_lists.extend(out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())));
+            }
+        }
+        for (&(m, target, reach), seen_casters) in views.iter().zip(&seen_lists) {
             let casters = casters.as_ref().expect("made");
-            let seen = ShadowView { view_proj: m, target, reach };
+            let seen = ShadowView { view_proj: m, target };
             let cull = &mut pass.cull;
             let span = timers.begin(&mut list, if reach.is_none() { "GPU.Shadows" } else { "GPU.Local shadows" });
-            let mut recorded = |c: &Caster| {
-                capture.record(|| {
-                    let r = draws[c.draw as usize].r;
-                    let name = scene.get(r.go).map_or_else(String::new, |g| g.name.clone());
-                    let (triangles, vertices) = ((r.mesh.indices.len() / 3) as i32, r.mesh.vertices.len() as i32);
-                    crate::capture::shadow_event(&name, &r.mesh.name, triangles, vertices)
-                })
-            };
-            let events: &mut dyn FnMut(&Caster) -> bool = &mut recorded;
-            let context = (&shadows, &draws[..], casters, events);
-            shadow_pass(&mut list, device, pipelines, context, draw_list, cull, visible, &seen)?;
+            let context = (&shadows, &draws[..], casters, seen_casters);
+            shadow_pass(&mut list, device, pipelines, context, draw_list, cull, &seen)?;
             timers.end(&mut list, span);
             stats.shadow_passes += 1;
         }
@@ -2142,28 +2177,65 @@ fn motion(
     Ok(cb)
 }
 
-/// A shadow map's view: what it sees and where it draws; with `reach`, only casters within that sphere.
+/// A shadow map's view: what it sees and where it draws.
 struct ShadowView<'a> {
     view_proj: &'a Mat4,
     target: &'a gpu::View,
-    reach: Option<(Vec3, f32)>,
 }
 
-/// The shadow programs and casters of a view; the last answers whether a caster is drawn (the frame debugger's limit).
-type ShadowInputs<'a, 'b> = (&'a ShadowContext<'a>, &'a [Draw<'a>], &'a Casters, &'b mut dyn FnMut(&Caster) -> bool);
+/// The shadow programs and casters of a view, and which of those it sees ([`seen_casters`]).
+type ShadowInputs<'a> = (&'a ShadowContext<'a>, &'a [Draw<'a>], &'a Casters, &'a SeenCasters);
 
-/// The depth of the `casters` among `draws` that `view` sees: one instanced draw per mesh, cutout casters
-/// per material and alpha. The frustum culls the draw list's `bounds` four at a time into `visible`; big entity
-/// batches the map sees enough of are culled on the GPU.
-#[allow(clippy::too_many_arguments)]
+thread_local! {
+    /// The frustum's answer per draw-list slot, for [`seen_casters`] on each worker.
+    static SHADOW_VISIBLE: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The casters a shadow map sees: indices into the plain, cutout and own lists of [`Casters`].
+#[derive(Default)]
+struct SeenCasters {
+    plain: Vec<u32>,
+    cut: Vec<u32>,
+    own: Vec<u32>,
+}
+
+/// Which of the casters (`lists`: [`Casters::lists`]) the map of `view_proj` sees: the frustum culls the draw list's
+/// `frustum_bounds` four at a time into `visible`; with `reach`, only casters whose `bounds` (by draw) touch that
+/// sphere. `recorded` answers whether a caster is drawn (the frame debugger's limit).
+fn seen_casters(
+    lists: &[&[Caster]; 3],
+    bounds: &[Aabb],
+    frustum_bounds: &AabbSoa,
+    visible: &mut Vec<bool>,
+    view_proj: &Mat4,
+    reach: Option<(Vec3, f32)>,
+    recorded: &mut dyn FnMut(&Caster) -> bool,
+) -> SeenCasters {
+    Frustum::from_view_proj(view_proj).cull(frustum_bounds, visible);
+    let visible = &*visible;
+    let casts = |c: &Caster| {
+        visible[c.slot as usize]
+            && reach.is_none_or(|(p, r)| {
+                let b = &bounds[c.draw as usize];
+                !b.is_valid() || (clamp_point(p, b) - p).length() <= r
+            })
+    };
+    let mut seen = |list: &[Caster]| -> Vec<u32> {
+        let it = list.iter().enumerate().filter(|(_, c)| casts(c) && recorded(c));
+        it.map(|(i, _)| i as u32).collect()
+    };
+    SeenCasters { plain: seen(lists[0]), cut: seen(lists[1]), own: seen(lists[2]) }
+}
+
+/// The depth of the `casters` among `draws` that `view` sees (`seen`): one instanced draw per mesh, cutout casters
+/// per material and alpha. Big entity batches the map sees enough of are culled on the GPU.
 fn shadow_pass(
     list: &mut gpu::CommandList,
     device: &gpu::Device,
     pipelines: &mut gpu::PipelineCache,
-    (cx, draws, casters, recorded): ShadowInputs<'_, '_>,
+    (cx, draws, casters, seen): ShadowInputs<'_>,
     draw_list: &DrawList,
     cull: &mut InstanceCull,
-    visible: &mut Vec<bool>,
     view: &ShadowView<'_>,
 ) -> Result<(), String> {
     list.clear_depth(view.target, 1.0, 0);
@@ -2172,15 +2244,6 @@ fn shadow_pass(
     frame.view_proj = cb::mat(view.view_proj);
     frame.time_params = time_params(cx.time);
     list.set_constants(0, bytemuck::bytes_of(&frame))?;
-    Frustum::from_view_proj(view.view_proj).cull(draw_list.bounds(), visible);
-    let visible = &*visible;
-    let casts = |c: &&Caster| {
-        visible[c.slot as usize]
-            && view.reach.is_none_or(|(p, r)| {
-                let b = &draws[c.draw as usize].r.bounds;
-                !b.is_valid() || (clamp_point(p, b) - p).length() <= r
-            })
-    };
     let key_of = |program: &Program, vertex: VertexKind, two_sided: bool| {
         let mut key = PipelineKey::with_id(program.id, vertex, None, Some(SHADOW_FORMAT));
         key.depth_bias = SHADOW_BIAS;
@@ -2253,10 +2316,10 @@ fn shadow_pass(
         }
         Ok::<(), String>(())
     };
-    let plain: Vec<&Caster> = casters.plain.iter().filter(casts).filter(|c| recorded(c)).collect();
+    let plain: Vec<&Caster> = seen.plain.iter().map(|&i| &casters.plain[i as usize]).collect();
     draw_runs(list, [cx.shadow, cx.shadow_skinned], &plain)?;
     // Cutout casters per material and alpha of the tint (what the pixels are dropped by), by mesh within.
-    let cut: Vec<&Caster> = casters.cut.iter().filter(casts).filter(|c| recorded(c)).collect();
+    let cut: Vec<&Caster> = seen.cut.iter().map(|&i| &casters.cut[i as usize]).collect();
     for group in cut.chunk_by(|a, b| a.group == b.group) {
         let (cb, albedo, sampler) = &cx.cutouts[&group[0].group.0];
         let mut o = ObjectCb::zeroed();
@@ -2271,7 +2334,7 @@ fn shadow_pass(
     }
     // Casters with a ShadowCaster pass: one draw each with their own program, properties and textures; instanced ones
     // together, of one pass, mesh and tint.
-    let own: Vec<&OwnCaster> = casters.own.iter().filter(|o| casts(&&o.caster) && recorded(&o.caster)).collect();
+    let own: Vec<&OwnCaster> = seen.own.iter().map(|&i| &casters.own[i as usize]).collect();
     for same in own.chunk_by(|a, b| a.instanced && a.key() == b.key()) {
         let (first, run) = (same[0], &same[0].run);
         let mesh = &draws[first.caster.draw as usize].r.gpu;
