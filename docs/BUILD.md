@@ -14,7 +14,7 @@
 
 ## Требования
 
-* Windows 10/11 x64 с GPU Direct3D 12 (основная платформа); Linux с Vulkan собирается, но пока не проверен
+* Windows 10/11 x64 с GPU Direct3D 12 (основная платформа) или Linux x86_64 с GPU Vulkan
 * Rust 1.100.0 (`rustup`), .NET 11 SDK
 * DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
   (dxc.exe из Windows SDK собран без SPIR-V); на Linux — см. [Сборка на Linux](#сборка-на-linux)
@@ -55,8 +55,7 @@ scripts\player-web.cmd       rem players\web\ (WebGPU и WebGL 2, плеер с 
 
 ## Сборка на Linux
 
-Сборка на Linux (x86_64, X11 или Wayland, GPU с Vulkan) пока не проверялась на реальной машине — если что-то
-не собирается, это ожидаемо, сообщайте.
+Работа Vulkan на Linux подтверждена на реальной машине. Способ сборки и оконная система в этом запуске неизвестны.
 
 Быстрый путь — `scripts/build-linux.sh`: проверяет инструменты и заголовки, скачивает DXC в `rust/.dxc`, собирает
 release и кладёт рядом с бинарниками в `rust/target/release` всё нужное для запуска (`managed/` — без него C#-скрипты

@@ -148,7 +148,7 @@ zengine.exe commands                               rem список всех к�
 | Платформа | Графика | Скрипты в игре | Статус |
 |---|---|---|---|
 | Windows x64 | Direct3D 12 | CoreCLR, NativeAOT | основная: редактор и игры |
-| Linux x86_64 | Vulkan | CoreCLR, NativeAOT | собирается, на реальной машине не проверялся |
+| Linux x86_64 | Vulkan | CoreCLR, NativeAOT | работа Vulkan подтверждена на реальной машине |
 | Браузер | WebGL 2 | интерпретатор Mono | только игры, есть [ограничения](docs/BUILD.md#веб-сборки) |
 
 Как собирать игры под другую ОС с любой из настольных систем, сказано в [docs/BUILD.md](docs/BUILD.md#сборка-игр-под-другую-ос-и-nativeaot).
