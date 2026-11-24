@@ -220,7 +220,8 @@ fn builds_ship_the_variants_their_materials_use() {
     let stages = BUILTIN_STAGES.len()
         + zengine_render::vfx::VFX_STAGES.len()
         + culling_kernels().len()
-        + cascade_kernels().count();
+        + cascade_kernels().count()
+        + zengine_render::renderer::fsr3_kernels().len();
     assert_eq!(report.files.len() - dxil(&report.files), stages + 11 * 3 + 2 + 5 + 1 + 1);
     // The same stages as DXIL, but for the vertex stages with semantics (11 variants and the lightmapped one).
     assert_eq!(dxil(&report.files), stages + 11 * 2 + 2 + 4 + 1);

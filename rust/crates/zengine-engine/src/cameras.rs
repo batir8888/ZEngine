@@ -54,6 +54,7 @@ pub fn camera_passes(
         let rect = cam.pixel_rect(tw, th);
         let aspect = rect[2] as f32 / rect[3].max(1) as f32;
         let mut vp = base.clone();
+        vp.temporal_upscale = target.is_none().then(|| engine.settings().temporal_upscale()).flatten();
         vp.view = camera_view(&scene, go);
         vp.proj = cam.projection(aspect);
         vp.camera_pos = scene.position(go);

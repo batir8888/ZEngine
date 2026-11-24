@@ -120,7 +120,7 @@ impl State {
         let capture_on = std::mem::take(&mut self.capture.on); // probe views are not part of a captured frame
         let mut drawn = Ok(());
         for face in 0..6 {
-            drawn = self.try_render_scene(db, scene, &probes::face_view(vp, p, pos, face), &mut rt);
+            drawn = self.try_render_scene(db, scene, &probes::face_view(vp, p, pos, face), &mut rt, None);
             if drawn.is_ok() {
                 drawn = self.copy_face(&rt, (slot * 6 + face) as u32);
             }

@@ -1126,7 +1126,7 @@ impl EditorApp {
             "Upscaling",
             |_| zengine_engine::UPSCALING_NAMES.map(String::from).to_vec(),
             |a| a.engine.settings().upscaling,
-            |a, v| a.engine.settings_mut().upscaling = v.clamp(0, 2),
+            |a, v| a.engine.settings_mut().upscaling = v.clamp(0, 3),
         );
         f.range(
             "Render scale",
@@ -1144,7 +1144,7 @@ impl EditorApp {
             |a, v| a.engine.settings_mut().fsr_sharpness = v.clamp(0.0, 1.0),
             false,
         );
-        f.note("FSR 1: AMD FidelityFX Super Resolution (edge-adaptive upscaling and sharpening). The UI stays sharp.");
+        f.note("FSR 3.1 uses motion and previous frames to reconstruct detail. WebGL 2 uses FSR 1. UI renders at display resolution.");
         f.end();
         // Ray tracing: devices with ray queries for compute kernels (RayTracingAccelerationStructure).
         begin_group(f, "Ray Tracing");

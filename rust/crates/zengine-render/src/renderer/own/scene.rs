@@ -475,6 +475,7 @@ impl State {
         scene: &mut Scene,
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
+        mut temporal_frame: Option<(&mut super::temporal::History, &mut RenderTarget, &ViewParams<'_>)>,
     ) -> Result<(), String> {
         let (Some(color), Some(depth)) = (rt.srgb_view.as_own().cloned(), rt.depth_target.as_own().cloned()) else {
             return Err("a target of another renderer".into());
@@ -486,7 +487,8 @@ impl State {
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
         }
-        if (vp.post.enabled || vp.fxaa) && self.post.is_none() {
+        let temporal = temporal_frame.is_some();
+        if (vp.post.enabled || vp.fxaa || temporal) && self.post.is_none() {
             self.post = Some(super::post::PostPass::new(&self.device)?);
         }
         self.stats = RendererStats::default();
@@ -531,6 +533,7 @@ impl State {
             timers,
             capture,
             virtual_textures,
+            temporal: temporal_programs,
             ..
         } = self;
         let pass = pass.as_mut().expect("made");
@@ -768,6 +771,9 @@ impl State {
         f.sky_params = [if sky.is_some() { 1.0 } else { 0.0 }, st.sky_exposure, st.ambient_intensity, f.sky_params[3]];
         let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
         f.debug_params[0] = draw_mode as i32 as f32;
+        if let Some((history, _, _)) = &temporal_frame {
+            f.debug_params[3] = (rt.width as f32 / history.size[2] as f32).log2();
+        }
         f.time_params = time_params(vp.time);
         (f.probe_min, f.probe_max, f.probe_pos) = (probe_cb.probe_min, probe_cb.probe_max, probe_cb.probe_pos);
         (f.probe_params, f.probe_count) = (probe_cb.probe_params, probe_cb.probe_count);
@@ -1119,7 +1125,7 @@ impl State {
         };
         // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections and global
         // illumination, which also needs the indirect light apart and what bounced light multiplies).
-        let post_on = vp.post.enabled && !capture.stop_before_post(capture_view);
+        let post_on = (vp.post.enabled || temporal) && !capture.stop_before_post(capture_view);
         let shaded = draw_mode == DrawMode::Shaded;
         // The overdraw view adds up every object alone, without culling them on the GPU.
         let overdraw = draw_mode == DrawMode::Overdraw;
@@ -1382,6 +1388,7 @@ impl State {
         let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
         // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
         // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
+        let opaque_snapshot = temporal_frame.as_ref().map(|(h, _, _)| h.opaque.clone());
         let mut grabbed: Vec<String> = Vec::new();
         let mut draw_runs = |list: &mut gpu::CommandList,
                              timers: &mut super::timers::Timers,
@@ -1400,6 +1407,10 @@ impl State {
                     break;
                 }
                 if transparent_pass && !blending {
+                    if let Some(snapshot) = &opaque_snapshot {
+                        list.copy_texture(target, snapshot);
+                        set_targets(list);
+                    }
                     blending = true;
                     timers.end(list, section);
                     section = timers.begin(list, "GPU.Transparent");
@@ -1718,6 +1729,12 @@ impl State {
             draw_runs(&mut list, timers, capture, Part::All, None, &each, true)?;
             list.set_constants(0, bytemuck::bytes_of(&f))?;
         }
+        if transparent.is_empty()
+            && let Some(snapshot) = &opaque_snapshot
+        {
+            list.copy_texture(target, snapshot);
+            set_targets(&mut list);
+        }
         let record_start = std::time::Instant::now();
         // Sprites and tilemaps by batches, alpha blended, depth tested but not written: with the sprite program under
         // 2D lights, as plain quads without.
@@ -1860,32 +1877,43 @@ impl State {
         cpu_track("CPU.Record", record_start);
         let lines_start = std::time::Instant::now();
         // Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
-        if vp.draw_debug_lines
-            && !lines.is_empty()
-            && capture.record(|| crate::capture::lines_event((lines.depth.len() + lines.overlay.len()) as i32))
-        {
-            let depth_count = lines.join();
-            let all = &lines.depth;
-            list.set_vertex_data(0, bytemuck::cast_slice(all))?;
-            let all_count = all.len() as u32;
-            for (first, count, depth) in
-                [(0, depth_count, DepthMode::Test), (depth_count, all_count - depth_count, DepthMode::Off)]
+        let mut draw_lines = |list: &mut gpu::CommandList,
+                              pipelines: &mut gpu::PipelineCache,
+                              capture: &mut Capture,
+                              line_format: Format,
+                              g_formats: (Option<Format>, bool)|
+         -> Result<(), String> {
+            if vp.draw_debug_lines
+                && !lines.is_empty()
+                && capture.record(|| crate::capture::lines_event((lines.depth.len() + lines.overlay.len()) as i32))
             {
-                if count == 0 {
-                    continue;
+                let depth_count = lines.join();
+                let all = &lines.depth;
+                list.set_vertex_data(0, bytemuck::cast_slice(all))?;
+                let all_count = all.len() as u32;
+                for (first, count, depth) in
+                    [(0, depth_count, DepthMode::Test), (depth_count, all_count - depth_count, DepthMode::Off)]
+                {
+                    if count == 0 {
+                        continue;
+                    }
+                    let mut key =
+                        PipelineKey::with_id(pass.line.id, VertexKind::Line, Some(line_format), Some(DEPTH_FORMAT));
+                    (key.gbuffer, key.gbuffer_gi) = g_formats;
+                    key.topology = rhi::Topology::LineList;
+                    key.cull = rhi::Cull::None;
+                    key.blend = Blend::Alpha;
+                    key.depth_mode = depth;
+                    list.set_pipeline(pipelines.get(device, &pass.line, &key)?);
+                    list.draw_from(count, 1, first, 0);
                 }
-                let mut key =
-                    PipelineKey::with_id(pass.line.id, VertexKind::Line, Some(main_format), Some(DEPTH_FORMAT));
-                (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
-                key.topology = rhi::Topology::LineList;
-                key.cull = rhi::Cull::None;
-                key.blend = Blend::Alpha;
-                key.depth_mode = depth;
-                list.set_pipeline(pipelines.get(device, &pass.line, &key)?);
-                list.draw_from(count, 1, first, 0);
             }
+            lines.after_view(vp.draw_debug_lines);
+            Ok(())
+        };
+        if temporal_frame.is_none() {
+            draw_lines(&mut list, pipelines, capture, main_format, (g_format, gi_on))?;
         }
-        lines.after_view(vp.draw_debug_lines);
         if vp.particles {
             // Depth collisions of visual effects use what this view saw.
             effects.depth = Some((rt.depth_view.clone(), view_proj, rt.width, rt.height));
@@ -1912,9 +1940,85 @@ impl State {
                 frame: &f,
                 probes: probes.as_deref(),
             });
-            p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref(), gi.as_ref())?;
+            if let Some((history, dst, original)) = temporal_frame.take() {
+                let programs = temporal_programs.as_ref().expect("temporal pipelines");
+                let original_vp = original.view * original.proj;
+                let mut cb = motion(
+                    &mut list,
+                    device,
+                    pipelines,
+                    programs,
+                    history,
+                    scene,
+                    &draws,
+                    &opaque,
+                    &f,
+                    original_vp,
+                    &depth,
+                    &depth_sampled,
+                    pass.clamped,
+                )?;
+                let corrected = match gbuffer.as_deref().zip(gi.as_ref()) {
+                    Some((g, inputs)) => {
+                        Some(p.global_illumination(&mut list, device, pipelines, vp, rt, hdr, g, inputs)?)
+                    }
+                    None => None,
+                };
+                let output = history.resolve(
+                    &mut list,
+                    programs,
+                    corrected.as_deref().unwrap_or(hdr),
+                    hdr,
+                    &depth_sampled,
+                    &original.proj,
+                    original.temporal_upscale.expect("enabled").1,
+                )?;
+                let full = dst.srgb_view.as_own().cloned().ok_or("invalid temporal target")?;
+                let full_depth = dst.depth_target.as_own().cloned().ok_or("invalid depth target")?;
+                cb.v[0] = history.jitter[0] / rt.width as f32;
+                cb.v[1] = history.jitter[1] / rt.height as f32;
+                list.set_targets(&[], Some(&full_depth));
+                let mut key = PipelineKey::with_id(programs.depth.id, VertexKind::None, None, Some(DEPTH_FORMAT));
+                key.depth_mode = DepthMode::AlwaysWrite;
+                key.depth_only_fragment = true;
+                key.cull = rhi::Cull::None;
+                list.set_pipeline(pipelines.get(device, &programs.depth, &key)?);
+                list.set_resources(&[Bind::None, Bind::None, Bind::Texture(&depth_sampled)])?;
+                list.set_constants(3, bytemuck::bytes_of(&cb))?;
+                list.draw(3, 1);
+                dst.prev_view_proj = history.prev_vp;
+                dst.has_prev = history.frame > 1;
+                history.prev_vp = original_vp;
+                if original.post.enabled {
+                    let mut post_view = original.clone();
+                    if gi.is_some() {
+                        post_view.post.ssao = false;
+                    }
+                    p.run(
+                        &mut list,
+                        device,
+                        pipelines,
+                        &post_view,
+                        dst,
+                        &output,
+                        gbuffer.as_deref(),
+                        None,
+                        [cb.v[0], cb.v[1]],
+                    )?;
+                } else {
+                    let mut fs = super::post::Fullscreen { device, pipelines, sampler: pass.clamped };
+                    fs.pass(&mut list, &programs.copy, &full, COLOR_SRGB, &cb, &[Some(&output)])?;
+                }
+                list.set_targets(&[&full], Some(&full_depth));
+                let mut stable = f;
+                stable.view_proj = crate::cb::mat(&original_vp);
+                list.set_constants(0, bytemuck::bytes_of(&stable))?;
+                draw_lines(&mut list, pipelines, capture, COLOR_SRGB, (None, false))?;
+            } else {
+                p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref(), gi.as_ref(), [0.0; 2])?;
+            }
         }
-        if vp.fxaa {
+        if vp.fxaa && !temporal {
             post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?;
         }
         timers.end(&mut list, span);
@@ -1937,6 +2041,105 @@ impl State {
         }
         Ok(())
     }
+}
+
+/// Depth supplies camera motion. Replay only meshes whose vertices moved against the final opaque depth,
+/// including the original instances of GPU-culled chunks and the previous pose of each skinned mesh.
+#[allow(clippy::too_many_arguments)]
+fn motion(
+    list: &mut gpu::CommandList,
+    device: &gpu::Device,
+    pipelines: &mut gpu::PipelineCache,
+    shaders: &super::temporal::Programs,
+    h: &mut super::temporal::History,
+    scene: &Scene,
+    draws: &[Draw],
+    opaque: &[Item],
+    frame: &FrameCb,
+    vp: Mat4,
+    depth: &gpu::View,
+    sampled: &gpu::View,
+    sampler: gpu::Sampler,
+) -> Result<crate::cb::PostCb, String> {
+    let mut cb = crate::cb::PostCb::zeroed();
+    let jittered = Mat4 { m: bytemuck::cast(frame.view_proj) };
+    cb.inv_view_proj = crate::cb::mat(&jittered.inverse());
+    cb.view_proj = crate::cb::mat(&vp);
+    cb.prev_view_proj = crate::cb::mat(&h.prev_vp);
+    cb.v[36..38].copy_from_slice(&[h.size[0] as f32, h.size[1] as f32]);
+    let mut fs = super::post::Fullscreen { device, pipelines, sampler };
+    fs.pass(list, &shaders.camera, &h.motion, HDR_FORMAT, &cb, &[None, None, Some(sampled)])?;
+    list.set_targets(&[&h.motion], Some(depth));
+    list.set_constants(0, bytemuck::bytes_of(frame))?;
+    let mut current = FastMap::default();
+    let mut data: Vec<[[f32; 4]; 6]> = Vec::new();
+    let instance = |now: &Mat4, last: &Mat4| {
+        let a = now.transposed().m;
+        let b = last.transposed().m;
+        [a[0], a[1], a[2], b[0], b[1], b[2]]
+    };
+    for item in opaque {
+        let draw = &draws[item.rec];
+        let r = draw.r;
+        let mesh = &r.gpu;
+        let id = (r.go, if r.go == 0 { draw.slot } else { 0 });
+        let old = h.objects.get(&id).filter(|entry| entry.0 == mesh.id);
+        data.clear();
+        let skin = if let Some(chunk) = &r.instances {
+            let batch = &scene.instances()[chunk.source].matrices;
+            if h.batch_version != scene.instances_version()
+                && let Some(last) = h.batches.get(chunk.source).filter(|b| b.len() == batch.len())
+            {
+                let range = chunk.first as usize..(chunk.first + chunk.count) as usize;
+                for (a, b) in batch[range.clone()].iter().zip(&last[range]) {
+                    if a != b {
+                        data.push(instance(a, b));
+                    }
+                }
+            }
+            None
+        } else {
+            current.insert(id, (mesh.id, r.world, r.skin.clone()));
+            if let Some(palette) = &r.skin {
+                old.and_then(|v| v.2.as_ref())
+                    .filter(|p| p.len() == palette.len() && *p != palette)
+                    .map(|p| (palette, p))
+            } else {
+                if let Some((_, previous, _)) = old
+                    && *previous != r.world
+                {
+                    data.push(instance(&r.world, previous));
+                }
+                None
+            }
+        };
+        let (program, vertex, count) = if let Some((now, old)) = skin {
+            list.set_constants(4, bytemuck::cast_slice(now))?;
+            list.set_constants(6, bytemuck::cast_slice(old))?;
+            list.set_vertex_buffer(1, mesh.skin.as_ref().expect("skinned mesh"), 0);
+            (&shaders.skin, VertexKind::MotionSkinned, 1)
+        } else if !data.is_empty() {
+            list.set_vertex_data(1, bytemuck::cast_slice(&data))?;
+            (&shaders.rigid, VertexKind::MotionInstanced, data.len() as u32)
+        } else {
+            continue;
+        };
+        let mut key = PipelineKey::with_id(program.id, vertex, Some(HDR_FORMAT), Some(DEPTH_FORMAT));
+        key.depth_mode = DepthMode::Compare(Compare::Equal, false);
+        if draw.mat.double_sided {
+            key.cull = rhi::Cull::None;
+        }
+        list.set_pipeline(pipelines.get(device, program, &key)?);
+        list.set_vertex_buffer(0, &mesh.vb, 0);
+        list.set_index_buffer(&mesh.ib, 0, true);
+        list.draw_indexed(mesh.indices, count, 0, 0, 0);
+    }
+    h.objects = current;
+    if h.batch_version != scene.instances_version() {
+        h.batches = scene.instances().iter().map(|b| b.matrices.clone()).collect();
+        h.batch_version = scene.instances_version();
+    }
+    Ok(cb)
 }
 
 /// A shadow map's view: what it sees and where it draws; with `reach`, only casters within that sphere.

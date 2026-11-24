@@ -244,7 +244,7 @@ impl PostPass {
     /// Screen-space ray-traced global illumination: traces at the preset's
     /// size, denoises over the frames of `rt`'s history and returns the image with its indirect light corrected.
     #[allow(clippy::too_many_arguments)]
-    fn global_illumination(
+    pub(super) fn global_illumination(
         &mut self,
         list: &mut gpu::CommandList,
         device: &gpu::Device,
@@ -337,6 +337,7 @@ impl PostPass {
         hdr: &gpu::View,
         gbuffer: Option<&gpu::View>,
         gi: Option<&GiInputs<'_>>,
+        material_uv_offset: [f32; 2],
     ) -> Result<(), String> {
         self.time += 1.0 / 60.0;
         let corrected = match gbuffer.zip(gi) {
@@ -398,7 +399,8 @@ impl PostPass {
             Some(g) => {
                 let div = if vp.post.ssr_half { 2 } else { 1 };
                 let a = ensure(device, &mut t.ssr, rt.width / div, rt.height / div)?;
-                let c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
+                let mut c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
+                c.gi[14..16].copy_from_slice(&material_uv_offset);
                 fs.pass(list, &self.ssr, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth), None, None, Some(g)])?;
                 Some(a)
             }

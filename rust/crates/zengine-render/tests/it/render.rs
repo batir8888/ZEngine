@@ -183,3 +183,88 @@ fn fsr_upscaling() {
     assert!(sf > sb * 1.1, "FSR is sharper than bilinear");
     assert!(ef < eb * 1.1 && ef < 15.0, "and as close to the full resolution frame");
 }
+
+/// Temporal reconstruction of thin geometry, disocclusion after an object moves and a camera cut.
+#[test]
+fn fsr3_temporal_reconstruction() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut sc = Scene::new();
+    let eye = Vec3::new(0.0, 1.6, -6.0);
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(55.0 * DEG2RAD, 320.0 / 180.0, 0.1, 80.0),
+        clear_color: Color::rgba(0.12, 0.14, 0.16, 1.0),
+        use_skybox: false,
+        shadows: false,
+        ..Default::default()
+    };
+    for i in 0..31 {
+        let rail = mesh(&mut sc, "Rail", Vec3::new(i as f32 * 0.16 - 2.4, 0.0, 1.0), None, None);
+        let mut t = sc.transform_mut(rail);
+        t.local_scale = Vec3::new(0.043, 2.7, 0.1);
+        t.local_rotation = Quat::euler(Vec3::new(0.0, 0.0, 17.0));
+    }
+    let ball = mesh(&mut sc, "Ball", Vec3::new(-1.0, 0.0, -1.1), Some("builtin:Sphere"), Some("builtin:Red"));
+    let mut rt = r.create_render_target(320, 180);
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    let reference = r.readback_rgba(&rt).unwrap();
+    let mut low = r.take_low_res(320, 180, 0.67);
+    r.render_scene(&mut db, &mut sc, &vp, &mut low);
+    r.upscale(&low, &rt, true, 0.4);
+    let spatial = r.readback_rgba(&rt).unwrap();
+    r.put_low_res(low);
+    vp.temporal_upscale = Some((0.67, 0.8));
+    for _ in 0..30 {
+        r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    }
+    let temporal = r.readback_rgba(&rt).unwrap();
+    let mae = |a: &[u8], b: &[u8]| {
+        a.iter()
+            .zip(b)
+            .enumerate()
+            .filter(|(i, _)| i % 4 != 3)
+            .map(|(_, (&x, &y))| f64::from(x.abs_diff(y)))
+            .sum::<f64>()
+            / (320.0 * 180.0 * 3.0)
+    };
+    let save = |name: &str, image: &[u8]| {
+        if let Some(dir) = std::env::var_os("ZENGINE_FSR_CAPTURES") {
+            image::save_buffer(
+                std::path::PathBuf::from(dir).join(format!("{name}.png")),
+                image,
+                320,
+                180,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
+    };
+    save("reference", &reference);
+    save("fsr1", &spatial);
+    save("fsr3", &temporal);
+    println!("FSR 1 {:.3}, FSR 3.1 {:.3}", mae(&spatial, &reference), mae(&temporal, &reference));
+    assert!(mae(&temporal, &reference) < mae(&spatial, &reference));
+    sc.transform_mut(ball).local_position.x = 1.0;
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    let moved = r.readback_rgba(&rt).unwrap();
+    save("moved", &moved);
+    let mut fresh = r.create_render_target(320, 180);
+    let native = ViewParams { temporal_upscale: None, ..vp.clone() };
+    r.render_scene(&mut db, &mut sc, &native, &mut fresh);
+    let moved_reference = r.readback_rgba(&fresh).unwrap();
+    // In the vacated silhouette the error must drop immediately.
+    let vacated: Vec<_> =
+        (0..reference.len()).step_by(4).filter(|&i| reference[i].abs_diff(moved_reference[i]) > 32).collect();
+    assert!(vacated.len() > 50);
+    let ghost = vacated.iter().map(|&i| u32::from(moved[i].abs_diff(moved_reference[i]))).sum::<u32>() as f32
+        / vacated.len() as f32;
+    println!("Changed silhouette mean error {ghost:.2}");
+    assert!(ghost < 20.0);
+    vp.history = 17;
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    r.render_scene(&mut db, &mut sc, &vp, &mut fresh);
+    assert_eq!(r.readback_rgba(&rt).unwrap(), r.readback_rgba(&fresh).unwrap());
+}

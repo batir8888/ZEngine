@@ -2872,6 +2872,7 @@ impl EditorApp {
             }
             let mut base = self.view_params_base();
             base.draw_debug_lines = true;
+            base.temporal_upscale = e.settings().temporal_upscale();
             // The scene's cameras: render texture cameras, then those of the shown display by depth.
             let passes = zengine_engine::camera_passes(&e, rt.width, rt.height, self.scene_view.game_display, &base);
             // The Frame Debugger records the Game view (all of its cameras).
