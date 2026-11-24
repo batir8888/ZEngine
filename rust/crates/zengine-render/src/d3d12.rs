@@ -23,10 +23,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIAdapter3,
-    IDXGIFactory6, IDXGIOutput, IDXGISwapChain3,
+    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
+    DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+    IDXGIAdapter3, IDXGIFactory6, IDXGIOutput, IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_DEBUG_DXGI, DXGI_INFO_QUEUE_MESSAGE, DXGI_INFO_QUEUE_MESSAGE_SEVERITY_WARNING, DXGIGetDebugInterface1,
@@ -1335,6 +1336,20 @@ impl Device {
     /// A swap chain showing frames in `window`, at the window's size.
     pub fn create_swapchain(&self, window: &zengine_platform::Window) -> Result<Swapchain, String> {
         let hwnd = hwnd(window)?;
+        // Without tearing a windowed flip-model chain waits for DWM even at sync interval 0: frames stop at the refresh
+        // rate and queue up (input lag). With it, `present` without VSync really is unlimited.
+        let mut tearing = windows::core::BOOL(0);
+        // SAFETY: the BOOL is a local of the size passed.
+        let tearing = unsafe {
+            self.factory.CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                &mut tearing as *mut _ as *mut _,
+                size_of_val(&tearing) as u32,
+            )
+        }
+        .is_ok()
+            && tearing.as_bool();
+        let flags = if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 };
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: window.width().max(1),
             Height: window.height().max(1),
@@ -1345,6 +1360,7 @@ impl Device {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            Flags: flags,
             ..Default::default()
         };
         // SAFETY: the description is a local; the window outlives the call (and the caller keeps it for the chain).
@@ -1357,7 +1373,7 @@ impl Device {
             check("window association", self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER))?;
             check("swap chain", chain.cast::<IDXGISwapChain3>())?
         };
-        let mut s = Swapchain { chain, buffers: Vec::new() };
+        let mut s = Swapchain { chain, buffers: Vec::new(), flags };
         self.take_back_buffers(&mut s)?;
         Ok(s)
     }
@@ -1381,8 +1397,10 @@ impl Device {
     pub fn present(&self, s: &mut Swapchain, mut list: CommandList, vsync: bool) -> Result<u64, String> {
         list.transition(s.back_buffer(), D3D12_RESOURCE_STATE_PRESENT);
         self.submit(list)?;
+        let tearing = !vsync && s.flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0;
+        let flags = if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
         // SAFETY: the queue has the commands that leave the buffer in the present state.
-        unsafe { check("present", s.chain.Present(vsync as u32, DXGI_PRESENT(0)).ok())? };
+        unsafe { check("present", s.chain.Present(vsync as u32, flags).ok())? };
         // The queue reads the buffer for the presentation: waits (a resize) must cover it.
         self.inner.signal()
     }
@@ -1396,7 +1414,13 @@ impl Device {
         unsafe {
             check(
                 "resizing the swap chain",
-                s.chain.ResizeBuffers(0, width.max(1), height.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)),
+                s.chain.ResizeBuffers(
+                    0,
+                    width.max(1),
+                    height.max(1),
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(s.flags as i32),
+                ),
             )?
         };
         self.take_back_buffers(s)
@@ -1902,6 +1926,8 @@ pub struct Sampler {
 pub struct Swapchain {
     chain: IDXGISwapChain3,
     buffers: Vec<Texture>,
+    /// The chain's DXGI_SWAP_CHAIN_FLAG bits (ALLOW_TEARING where the system supports it).
+    flags: u32,
 }
 
 impl Swapchain {
