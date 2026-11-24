@@ -393,6 +393,21 @@ struct SamplerState {
     groups: HashMap<(u64, Vec<u32>), WGPUBindGroup>,
 }
 
+/// Layout and identities of exactly the read-only resources the shader sees, including buffer ranges.
+type TextureGroupKey = (u64, Vec<[u64; 4]>);
+
+struct CachedTextureGroup {
+    raw: WGPUBindGroup,
+    last_submit: u64,
+}
+
+impl Drop for CachedTextureGroup {
+    fn drop(&mut self) {
+        // SAFETY: the cache owns one reference. Command lists have their own until submission.
+        unsafe { wgpuBindGroupRelease(self.raw) };
+    }
+}
+
 struct Inner {
     device: WGPUDevice,
     queue: WGPUQueue,
@@ -406,6 +421,7 @@ struct Inner {
     /// Read-back buffers still mapping, by the fence value of the list that wrote them.
     mapping: Mutex<BTreeMap<u64, u32>>,
     samplers: Mutex<SamplerState>,
+    texture_groups: Mutex<zengine_core::FastMap<TextureGroupKey, CachedTextureGroup>>,
     layouts: Mutex<HashMap<Vec<Entry>, Arc<GroupLayout>>>,
     /// The bind group of the empty layout.
     empty_group: Mutex<Option<WGPUBindGroup>>,
@@ -590,6 +606,7 @@ impl Drop for Inner {
                     wgpuBufferRelease(buffer);
                 }
             }
+            self.texture_groups.get_mut().unwrap().clear();
             let s = self.samplers.get_mut().unwrap();
             for (_, g) in s.groups.drain() {
                 wgpuBindGroupRelease(g);
@@ -660,6 +677,7 @@ impl Device {
                     samplers: Vec::new(),
                     groups: HashMap::new(),
                 }),
+                texture_groups: Mutex::default(),
                 layouts: Mutex::new(HashMap::new()),
                 empty_group: Mutex::new(None),
                 dummies: Mutex::new(HashMap::new()),
@@ -1317,6 +1335,10 @@ impl Device {
             return Err(e);
         }
         let value = i.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+        // Retire groups from old scenes even when the cache never fills.
+        if value.is_multiple_of(64) {
+            i.texture_groups.lock().unwrap().retain(|_, g| value - g.last_submit <= 64);
+        }
         // SAFETY: each upload buffer belongs to this list; its word-aligned data is live for the write. Resources
         // stay alive until the commands are queued (WebGPU keeps them from there).
         unsafe {
@@ -2138,6 +2160,35 @@ impl CommandList {
             .collect()
     }
 
+    /// A list-owned reference to a group of textures and read-only buffers. Views and buffers have unique device
+    /// ids, so recycling a native handle or replacing a view cannot revive an old binding.
+    fn texture_bind_group(&self, layout: &GroupLayout, b: &Binds) -> Result<WGPUBindGroup, String> {
+        let key = (
+            layout.id,
+            layout
+                .entries
+                .iter()
+                .map(|e| b.textures_key.get(e.binding as usize).copied().unwrap_or_default())
+                .collect(),
+        );
+        let i = &self.inner;
+        let submit = i.submitted.load(Ordering::Relaxed);
+        let mut cache = i.texture_groups.lock().unwrap();
+        if let Some(g) = cache.get_mut(&key) {
+            g.last_submit = submit;
+            // SAFETY: the cache keeps the handle alive; the caller takes this reference.
+            unsafe { wgpuBindGroupAddRef(g.raw) };
+            return Ok(g.raw);
+        }
+        let group = i.bind_group(layout, &self.entries(layout, &b.textures, false)?);
+        if cache.len() < 1024 {
+            // SAFETY: the newly created group belongs to the caller; the extra reference belongs to the cache.
+            unsafe { wgpuBindGroupAddRef(group) };
+            cache.insert(key, CachedTextureGroup { raw: group, last_submit: submit });
+        }
+        Ok(group)
+    }
+
     /// The bind groups of the next draw (`compute`: dispatch), made where what they hold changed, and the dynamic
     /// offsets of the constants.
     fn groups(&mut self, compute: bool) -> Option<[(WGPUBindGroup, Vec<u32>); 4]> {
@@ -2233,15 +2284,18 @@ impl CommandList {
                     let group = match current {
                         Some((id, g)) if id == layout.id => g,
                         _ => {
-                            let bound = if storage { b.storage.clone() } else { b.textures.clone() };
-                            let entries = match self.entries(layout, &bound, storage) {
-                                Ok(e) => e,
+                            let made = if storage {
+                                self.entries(layout, &b.storage, true).map(|entries| i.bind_group(layout, &entries))
+                            } else {
+                                self.texture_bind_group(layout, b)
+                            };
+                            let g = match made {
+                                Ok(g) => g,
                                 Err(e) => {
                                     self.error.get_or_insert(e);
                                     return None;
                                 }
                             };
-                            let g = i.bind_group(layout, &entries);
                             self.groups.push(g);
                             let b = &mut self.binds[slot];
                             *(if storage { &mut b.storage_group } else { &mut b.texture_group }) = Some((layout.id, g));
