@@ -171,6 +171,17 @@ fn collect_guids(text: &str, out: &mut Vec<String>) {
     }
 }
 
+/// Copies `src`'s .meta to `dst` with a fresh GUID (the copy keeps the import settings).
+fn copy_meta_new_guid(src: &Path, dst: &Path) {
+    let mut j = files::read_text_file(meta_path(src))
+        .ok()
+        .and_then(|t| parse_json(&t))
+        .filter(Json::is_object)
+        .unwrap_or(Json::Object(Map::new()));
+    j["guid"] = Guid::generate().to_string().into();
+    let _ = files::write_text_file(meta_path(dst), &pretty(&j));
+}
+
 fn new_meta(guid: Guid, folder: bool) -> String {
     let mut j = Map::new();
     j.insert("fileFormatVersion".into(), 1.into());
@@ -1081,13 +1092,52 @@ impl AssetDatabase {
         if dst_abs.exists() || std::fs::copy(&src, &dst_abs).is_err() {
             return None;
         }
-        let mut j = files::read_text_file(meta_path(&src))
-            .ok()
-            .and_then(|t| parse_json(&t))
-            .filter(Json::is_object)
-            .unwrap_or(Json::Object(Map::new()));
-        j["guid"] = Guid::generate().to_string().into();
-        let _ = files::write_text_file(meta_path(&dst_abs), &pretty(&j));
+        copy_meta_new_guid(&src, &dst_abs);
+        self.refresh();
+        Some(dst)
+    }
+
+    /// Copies an asset into a folder (a folder with everything inside); every copy gets a new GUID while the
+    /// import settings are kept. Returns the new path, or `None` on failure.
+    pub fn copy_asset_to_folder(&mut self, path: &str, folder: &str) -> Option<String> {
+        let rec = self.find_by_path(path).cloned()?;
+        if folder == path || folder.starts_with(&format!("{path}/")) {
+            return None;
+        }
+        let src_abs = self.absolute_path(path);
+        if !rec.is_folder {
+            let ext = Path::new(path).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+            let dst = self.unique_path(folder, &stem(path), &ext);
+            let dst_abs = self.absolute_path(&dst);
+            if dst_abs.exists() || std::fs::copy(&src_abs, &dst_abs).is_err() {
+                return None;
+            }
+            copy_meta_new_guid(&src_abs, &dst_abs);
+            self.refresh();
+            return Some(dst);
+        }
+        let name = Path::new(path).file_name()?.to_string_lossy().into_owned();
+        let dst = self.unique_path(folder, &name, "");
+        let dst_abs = self.absolute_path(&dst);
+        std::fs::create_dir_all(&dst_abs).ok()?;
+        // The database lists everything below the folder: files copy, subfolders are created.
+        let kids: Vec<(bool, String)> = self
+            .all()
+            .iter()
+            .filter(|r| r.path.starts_with(&format!("{path}/")))
+            .map(|r| (r.is_folder, r.path.clone()))
+            .collect();
+        for (is_folder, k) in &kids {
+            let to = dst_abs.join(&k[path.len() + 1..]);
+            let from = self.absolute_path(k);
+            if *is_folder {
+                std::fs::create_dir_all(&to).ok()?;
+            } else if std::fs::copy(&from, &to).is_err() {
+                return None;
+            }
+            copy_meta_new_guid(&from, &to);
+        }
+        copy_meta_new_guid(&src_abs, &dst_abs);
         self.refresh();
         Some(dst)
     }
