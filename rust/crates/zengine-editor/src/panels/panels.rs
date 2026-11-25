@@ -88,6 +88,10 @@ fn file_name(p: &str) -> String {
 pub fn parent_of(p: &str) -> String {
     p.rfind('/').map(|i| p[..i].to_string()).unwrap_or_default()
 }
+/// The project's top-level folders: the database is rooted in them, so they are not moved, renamed or deleted.
+pub fn is_project_root(p: &str) -> bool {
+    p == "Assets" || p == "Packages"
+}
 fn jstr(j: &Json, k: &str) -> String {
     j.get(k).and_then(Json::as_str).unwrap_or("").to_string()
 }
@@ -2466,7 +2470,7 @@ impl EditorApp {
 
     /// Renames an asset file or folder (keeps the extension and the .meta file).
     pub fn rename_asset(&mut self, path: &str, new_name: &str) -> bool {
-        if new_name.is_empty() {
+        if new_name.is_empty() || is_project_root(path) {
             return false;
         }
         let mut db = self.db();
@@ -2511,7 +2515,12 @@ impl EditorApp {
 
     /// Puts assets on the clipboard (a cut is a deferred move: the asset stays until it is pasted).
     pub fn copy_assets_to_clipboard(&mut self, paths: &[String], cut: bool) {
-        let paths: Vec<String> = paths.iter().filter(|p| self.db().find_by_path(p).is_some()).cloned().collect();
+        // The top-level folders are the database roots: they are copied as a whole at most, never cut.
+        let paths: Vec<String> = paths
+            .iter()
+            .filter(|p| self.db().find_by_path(p).is_some() && !(cut && is_project_root(p)))
+            .cloned()
+            .collect();
         if paths.is_empty() {
             return;
         }
@@ -2577,6 +2586,10 @@ impl EditorApp {
 
     /// Opens the Delete confirmation for an asset.
     pub fn request_delete_asset(&mut self, path: &str) {
+        if is_project_root(path) {
+            self.set_status(&format!("{path} is a project folder and cannot be deleted"), 0);
+            return;
+        }
         self.dialog_text = path.to_string();
         self.dialog = Dialog::DeleteAsset;
     }
