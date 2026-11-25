@@ -13,4 +13,4 @@ pub use asset::{
     Neighbor, PaletteCell, RuleOutput, RuleTransform, TileAsset, TileCollider, TileKind, TilePaletteAsset, TileRule,
 };
 pub use collider::{build_polygons, shape_key, update_tilemap_colliders};
-pub use resolve::{Resolved, frame_at, resolve, resolved_cells};
+pub use resolve::{Resolved, cached_cells, frame_at, resolve, resolved_cells};

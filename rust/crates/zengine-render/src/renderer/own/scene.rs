@@ -641,6 +641,7 @@ impl State {
             lights.retain(|l| l.light_type == 0);
         }
         self.stats.lights = lights.len() as i32;
+        // LOD levels for this view (kept on the LodGroups, and terrain bounds are made on the way: before the view).
         let lod = crate::sprites::compute_lods(db, scene, vp);
         let State {
             device,
@@ -766,6 +767,10 @@ impl State {
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
+        crate::tilemaps::resolve_tilemaps(db, scene);
+        // That was the update of the render world (the draw list, terrains, poses, entities, lightmaps, tilemap
+        // cells): the view reads the scene from here on, it does not change it (backlog A-7).
+        let scene: &Scene = scene;
         lap("CPU.Items.Tail", &mut stage);
         frustum.cull(draw_list.bounds(), visible);
         lap("CPU.Items.Cull", &mut stage);
