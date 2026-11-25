@@ -7,6 +7,7 @@
 //! only when the loaded assets change or a log no longer reaches back far enough.
 
 use std::ops::Index;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zengine_core::FastMap;
 use zengine_scene::{GameObject, StructureChange, SubtreeChange, Transform};
@@ -32,8 +33,9 @@ pub(super) trait DrawGpu {
 pub(super) struct Rec<G: DrawGpu> {
     pub(super) go: ObjectId,
     pub(super) kind: DrawKind,
-    /// The object's layer (culling masks) and transform slot.
+    /// The object's layer (culling masks), static flags (views of static objects) and transform slot.
     pub(super) layer: i32,
+    pub(super) static_flags: i32,
     pub(super) slot: u32,
     pub(super) mesh: Arc<Mesh>,
     pub(super) gpu: G::Mesh,
@@ -117,7 +119,15 @@ pub(super) struct List<G: DrawGpu> {
     instance_buffers: Vec<G::Instances>,
     instance_scratch: Vec<InstanceData>,
     chunk_bounds: Vec<Aabb>,
+    /// Stamp of the records' make-up (see [`List::structure`]).
+    structure: u64,
+    /// Terrain and skinned slots in `order`, listed for structure `deformed_at`.
+    deformed: Vec<u32>,
+    deformed_at: u64,
 }
+
+/// Structure stamps, unique across the lists of every scene.
+static STRUCTURE: AtomicU64 = AtomicU64::new(1);
 
 impl<G: DrawGpu> Default for List<G> {
     fn default() -> Self {
@@ -139,6 +149,9 @@ impl<G: DrawGpu> Default for List<G> {
             instance_buffers: Vec::new(),
             instance_scratch: Vec::new(),
             chunk_bounds: Vec::new(),
+            structure: 0,
+            deformed: Vec::new(),
+            deformed_at: 0,
         }
     }
 }
@@ -192,6 +205,29 @@ impl<G: DrawGpu> List<G> {
     /// Makes the list again on its next update (after a record could not be made for a passing reason).
     pub(super) fn invalidate(&mut self) {
         self.valid = false;
+    }
+    /// Changes (to a stamp no other list had) whenever records appear, go or are made again, or a terrain's mesh
+    /// changes: what only depends on the records' kinds, meshes, materials, tints and shadow settings (orders of
+    /// them kept across frames) holds while it stays. Moves, layers and bone poses leave it.
+    pub(super) fn structure(&self) -> u64 {
+        self.structure
+    }
+    fn restructure(&mut self) {
+        self.structure = STRUCTURE.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The terrain and skinned records (in `order`) with their kinds, listed again only when the structure changes.
+    pub(super) fn deformed(&mut self) -> Vec<(usize, DrawKind)> {
+        let full = |list: &Self| -> Vec<u32> {
+            let recs = &list.recs;
+            let deformed = |i: &&u32| recs[**i as usize].as_ref().is_some_and(|r| r.kind != DrawKind::Mesh);
+            list.order.iter().filter(deformed).copied().collect()
+        };
+        if self.deformed_at != self.structure {
+            self.deformed = full(self);
+            self.deformed_at = self.structure;
+        }
+        debug_assert_eq!(self.deformed, full(self), "terrain and skinned slots");
+        self.deformed.iter().map(|&i| (i as usize, self[i as usize].kind)).collect()
     }
     fn rec_mut(&mut self, i: usize) -> &mut Rec<G> {
         self.recs[i].as_mut().expect("live record")
@@ -405,14 +441,16 @@ impl<G: DrawGpu> List<G> {
                 Some(changes) => {
                     for &(_, go) in changes {
                         if let Some(&i) = list.index.get(&go) {
-                            list.rec_mut(i).layer = scene.get(go).map_or(0, |g| g.layer);
+                            let (layer, flags) = scene.get(go).map_or((0, 0), |g| (g.layer, g.static_flags));
+                            let r = list.rec_mut(i);
+                            (r.layer, r.static_flags) = (layer, flags);
                         }
                     }
                 }
                 None => {
                     for k in 0..list.order.len() {
                         let r = list.rec_mut(list.order[k] as usize);
-                        r.layer = scene.get(r.go).map_or(0, |g| g.layer);
+                        (r.layer, r.static_flags) = scene.get(r.go).map_or((0, 0), |g| (g.layer, g.static_flags));
                     }
                 }
             }
@@ -463,6 +501,7 @@ impl<G: DrawGpu> List<G> {
             return;
         }
         self.version += 1;
+        self.restructure();
         touched.sort_unstable();
         touched.dedup();
         let (mut freed, mut added) = (Vec::new(), Vec::new());
@@ -498,6 +537,7 @@ impl<G: DrawGpu> List<G> {
 
     fn rebuild(&mut self, db: &mut AssetDatabase, scene: &mut Scene, gpu_mesh: &mut GpuMeshOf<G>) {
         self.version += 1;
+        self.restructure();
         let mut objects: Vec<(u64, ObjectId)> = Vec::new();
         let mut add = |pairs: Vec<(ObjectId, ObjectId)>| {
             for (go, _) in pairs {
@@ -547,6 +587,7 @@ impl<G: DrawGpu> List<G> {
             go,
             kind,
             layer,
+            static_flags: scene.get(go).map_or(0, |g| g.static_flags),
             slot,
             mesh,
             gpu,
@@ -608,6 +649,7 @@ impl<G: DrawGpu> List<G> {
             return;
         }
         self.version += 1;
+        self.restructure();
         self.drop_tail();
         let tail = self.recs.len();
         let mut chunked = 0;
@@ -631,6 +673,7 @@ impl<G: DrawGpu> List<G> {
                         go: 0,
                         kind: DrawKind::Mesh,
                         layer: b.layer,
+                        static_flags: 0,
                         slot: u32::MAX,
                         mesh: mesh.clone(),
                         gpu: gpu.clone(),
@@ -670,6 +713,7 @@ impl<G: DrawGpu> List<G> {
                     go: 0,
                     kind: DrawKind::Mesh,
                     layer: b.layer,
+                    static_flags: 0,
                     slot: u32::MAX,
                     mesh: mesh.clone(),
                     gpu: gpu.clone(),
@@ -748,6 +792,7 @@ impl<G: DrawGpu> List<G> {
         let mesh = db.terrain_mesh(tid, terrain);
         if !Arc::ptr_eq(&mesh, &self[i].mesh) {
             self.version += 1;
+            self.restructure();
             let Some(gpu) = gpu_mesh(&mesh) else { return false };
             let r = self.rec_mut(i);
             r.mesh = mesh;

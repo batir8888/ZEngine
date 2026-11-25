@@ -491,6 +491,21 @@ pub(super) struct Item<'a> {
     pub dist: f32,
     /// Custom shader (None: built-in Standard/Unlit).
     pub shader: Option<Arc<ShaderAsset>>,
+    /// Opaque built-in materials: rank of the record's group (queue, material, mesh) among the draw list's, kept
+    /// across frames; [`NO_GROUP`] for the others.
+    pub group: u32,
+}
+
+/// [`Item::group`] of items grouped while sorting.
+pub(super) const NO_GROUP: u32 = u32::MAX;
+
+/// The render queue of a built-in material (Geometry, AlphaTest for cutout, Transparent).
+pub(super) fn builtin_queue(mat: &Material) -> u64 {
+    match mat.blend_mode {
+        2 => 3000,
+        1 => 2450,
+        _ => 2000,
+    }
 }
 
 /// The main pass's order of the draws.
@@ -500,9 +515,7 @@ pub(super) fn sort_items(opaque: &mut Vec<Item>, transparent: &mut Vec<Item>) {
     // moves while sorting. Transparent objects back to front within a queue.
     let queue = |i: &Item| match &i.shader {
         Some(s) => s.queue.clamp(0, 65535) as u64,
-        None if i.mat.blend_mode == 2 => 3000,
-        None if i.mat.blend_mode == 1 => 2450,
-        None => 2000,
+        None => builtin_queue(i.mat),
     };
     let mut keys: Vec<u128> = transparent
         .iter()
@@ -512,27 +525,43 @@ pub(super) fn sort_items(opaque: &mut Vec<Item>, transparent: &mut Vec<Item>) {
     keys.sort_unstable();
     permute(transparent, keys.iter().map(|&k| k as u32 as usize));
     // Opaque objects grouped by queue, shader, material and mesh (fewer state changes; shaders and materials by
-    // address), near to far within a group. Each item's group through a map (a few groups, often in runs), the
-    // groups in order, a counting sort by group, then each group by distance and list position.
+    // address), near to far within a group. Items of built-in materials bring their group's rank in the draw list
+    // (looked up by rank: built-in groups sort first in their queue, in rank order); the others' groups through a map
+    // (a few groups, often in runs). Then the groups in order, a counting sort by group, and each group by distance
+    // and list position.
     let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
+    let ranks = opaque.iter().map(|it| it.group).filter(|&g| g != NO_GROUP).max().map_or(0, |g| g as usize + 1);
+    let mut of_rank = vec![u32::MAX; ranks];
+    let mut keys: Vec<(u64, usize, usize, u64)> = Vec::new();
     let mut group_of: FastMap<(u64, usize, usize, u64), u32> = FastMap::default();
     let mut last = None;
     let mut groups: Vec<u32> = opaque
         .iter()
         .map(|it| {
-            let key = (queue(it), sp(it), Arc::as_ptr(it.mat) as usize, it.mesh);
+            if it.group != NO_GROUP {
+                let g = &mut of_rank[it.group as usize];
+                if *g == u32::MAX {
+                    *g = keys.len() as u32;
+                    keys.push((queue(it), 0, it.group as usize, 0));
+                }
+                return *g;
+            }
+            // After the ranked ones of the queue (a custom shader that did not load has no address).
+            let key = (queue(it), sp(it).max(1), Arc::as_ptr(it.mat) as usize, it.mesh);
             match last {
                 Some((k, g)) if k == key => g,
                 _ => {
-                    let next = group_of.len() as u32;
-                    let g = *group_of.entry(key).or_insert(next);
+                    let g = *group_of.entry(key).or_insert_with(|| {
+                        keys.push(key);
+                        keys.len() as u32 - 1
+                    });
                     last = Some((key, g));
                     g
                 }
             }
         })
         .collect();
-    let mut sorted: Vec<_> = group_of.into_iter().collect();
+    let mut sorted: Vec<_> = keys.into_iter().zip(0u32..).collect();
     sorted.sort_unstable();
     let mut rank = vec![0; sorted.len()];
     for (r, &(_, g)) in sorted.iter().enumerate() {
@@ -833,7 +862,7 @@ mod tests {
         let mut opaque: Vec<Item> = (0..2000)
             .map(|rec| {
                 let mat = &mats[next() as usize % 3];
-                Item { rec, mesh: next() as u64 % 5, mat, dist: (next() % 50) as f32, shader: None }
+                Item { rec, mesh: next() as u64 % 5, mat, dist: (next() % 50) as f32, shader: None, group: NO_GROUP }
             })
             .collect();
         let queue = |i: &Item| if i.mat.blend_mode == 1 { 2450 } else { 2000 };
@@ -846,7 +875,18 @@ mod tests {
                 .then(a.dist.total_cmp(&b.dist))
         });
         let expected: Vec<usize> = expected.iter().map(|i| i.rec).collect();
+        // The same with the groups' ranks of a draw list (dense, in the groups' order).
+        let mut ranked: Vec<Item> = opaque.iter().map(|i| Item { shader: None, ..*i }).collect();
+        let key = |i: &Item| (queue(i), Arc::as_ptr(i.mat) as usize, i.mesh);
+        let mut all: Vec<_> = ranked.iter().map(key).collect();
+        all.sort_unstable();
+        all.dedup();
+        for it in &mut ranked {
+            it.group = all.binary_search(&key(it)).expect("listed") as u32;
+        }
         sort_items(&mut opaque, &mut Vec::new());
         assert_eq!(opaque.iter().map(|i| i.rec).collect::<Vec<_>>(), expected);
+        sort_items(&mut ranked, &mut Vec::new());
+        assert_eq!(ranked.iter().map(|i| i.rec).collect::<Vec<_>>(), expected, "with ranks");
     }
 }
