@@ -482,11 +482,12 @@ pub(super) fn light_grid(
 }
 
 /// A mesh draw of the main pass.
-pub(super) struct Item {
+pub(super) struct Item<'a> {
     pub rec: usize,
     /// GPU mesh id, or a batch's for instance chunks (sort key).
     pub mesh: u64,
-    pub mat: Arc<Material>,
+    /// The record's material (or the default one), borrowed: no reference count per draw and frame.
+    pub mat: &'a Arc<Material>,
     pub dist: f32,
     /// Custom shader (None: built-in Standard/Unlit).
     pub shader: Option<Arc<ShaderAsset>>,
@@ -509,35 +510,53 @@ pub(super) fn sort_items(opaque: &mut Vec<Item>, transparent: &mut Vec<Item>) {
         .map(|(k, it)| (queue(it) as u128) << 64 | ((!order_bits(it.dist) as u128) << 32) | k as u128)
         .collect();
     keys.sort_unstable();
-    permute(transparent, &keys);
-    // Opaque objects grouped by shader, material and mesh (fewer state changes; by address and id, through
-    // their ranks), near to far within a group.
-    let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as u64);
-    let queue_ranks = Ranks::new(opaque.iter().map(queue));
-    let shader_ranks = Ranks::new(opaque.iter().map(sp));
-    let mat_ranks = Ranks::new(opaque.iter().map(|i| Arc::as_ptr(&i.mat) as u64));
-    let mesh_ranks = Ranks::new(opaque.iter().map(|i| i.mesh));
-    if queue_ranks.fits(4) && shader_ranks.fits(12) && mat_ranks.fits(24) && mesh_ranks.fits(24) {
-        keys.clear();
-        keys.extend(opaque.iter().enumerate().map(|(k, it)| {
-            let group = queue_ranks.of(queue(it)) << 60
-                | shader_ranks.of(sp(it)) << 48
-                | mat_ranks.of(Arc::as_ptr(&it.mat) as u64) << 24
-                | mesh_ranks.of(it.mesh);
-            (group as u128) << 64 | (order_bits(it.dist) as u128) << 32 | k as u128
-        }));
-        keys.sort_unstable();
-        permute(opaque, &keys);
-    } else {
-        opaque.sort_by(|a, b| {
-            queue(a)
-                .cmp(&queue(b))
-                .then(sp(a).cmp(&sp(b)))
-                .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
-                .then(a.mesh.cmp(&b.mesh))
-                .then(a.dist.total_cmp(&b.dist))
-        });
+    permute(transparent, keys.iter().map(|&k| k as u32 as usize));
+    // Opaque objects grouped by queue, shader, material and mesh (fewer state changes; shaders and materials by
+    // address), near to far within a group. Each item's group through a map (a few groups, often in runs), the
+    // groups in order, a counting sort by group, then each group by distance and list position.
+    let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
+    let mut group_of: FastMap<(u64, usize, usize, u64), u32> = FastMap::default();
+    let mut last = None;
+    let mut groups: Vec<u32> = opaque
+        .iter()
+        .map(|it| {
+            let key = (queue(it), sp(it), Arc::as_ptr(it.mat) as usize, it.mesh);
+            match last {
+                Some((k, g)) if k == key => g,
+                _ => {
+                    let next = group_of.len() as u32;
+                    let g = *group_of.entry(key).or_insert(next);
+                    last = Some((key, g));
+                    g
+                }
+            }
+        })
+        .collect();
+    let mut sorted: Vec<_> = group_of.into_iter().collect();
+    sorted.sort_unstable();
+    let mut rank = vec![0; sorted.len()];
+    for (r, &(_, g)) in sorted.iter().enumerate() {
+        rank[g as usize] = r as u32;
     }
+    let mut start = vec![0u32; sorted.len() + 1];
+    for g in &mut groups {
+        *g = rank[*g as usize];
+        start[*g as usize + 1] += 1;
+    }
+    for r in 0..sorted.len() {
+        start[r + 1] += start[r];
+    }
+    let mut fill = start.clone();
+    let mut order = vec![0u64; opaque.len()];
+    for (k, (&g, it)) in groups.iter().zip(opaque.iter()).enumerate() {
+        let at = &mut fill[g as usize];
+        order[*at as usize] = (order_bits(it.dist) as u64) << 32 | k as u64;
+        *at += 1;
+    }
+    for run in start.windows(2) {
+        order[run[0] as usize..run[1] as usize].sort_unstable();
+    }
+    permute(opaque, order.iter().map(|&k| k as u32 as usize));
 }
 
 /// The constants of material `mat` but for those its textures set (which maps it has).
@@ -795,4 +814,39 @@ pub(super) fn gi_constants(vp: &ViewParams<'_>, g: &GiFrame, (w, h): (u32, u32),
         spread,
         if vp.auto_lighting { GI_BRIGHTEST } else { 0.0 },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The opaque order is that of a stable sort by queue, shader, material, mesh and distance.
+    #[test]
+    fn sort_items_groups_then_near_to_far() {
+        let mats: Vec<Arc<Material>> =
+            (0..3).map(|i| Arc::new(Material { blend_mode: i % 2, ..Default::default() })).collect();
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let mut opaque: Vec<Item> = (0..2000)
+            .map(|rec| {
+                let mat = &mats[next() as usize % 3];
+                Item { rec, mesh: next() as u64 % 5, mat, dist: (next() % 50) as f32, shader: None }
+            })
+            .collect();
+        let queue = |i: &Item| if i.mat.blend_mode == 1 { 2450 } else { 2000 };
+        let mut expected: Vec<&Item> = opaque.iter().collect();
+        expected.sort_by(|a, b| {
+            queue(a)
+                .cmp(&queue(b))
+                .then((Arc::as_ptr(a.mat) as usize).cmp(&(Arc::as_ptr(b.mat) as usize)))
+                .then(a.mesh.cmp(&b.mesh))
+                .then(a.dist.total_cmp(&b.dist))
+        });
+        let expected: Vec<usize> = expected.iter().map(|i| i.rec).collect();
+        sort_items(&mut opaque, &mut Vec::new());
+        assert_eq!(opaque.iter().map(|i| i.rec).collect::<Vec<_>>(), expected);
+    }
 }

@@ -127,6 +127,18 @@ impl Cover {
         *c = c.max(px);
     }
 
+    /// Takes in what `other` took in.
+    pub fn merge(&mut self, other: Cover) {
+        if self.0.is_empty() {
+            *self = other;
+            return;
+        }
+        for (key, px) in other.0 {
+            let c = self.0.entry(key).or_insert(0.0);
+            *c = c.max(px);
+        }
+    }
+
     /// What the textures of `mat` are looked up as.
     pub fn hint(&self, mat: &Arc<Material>) -> StreamHint {
         self.0.get(&(Arc::as_ptr(mat) as usize)).map_or(StreamHint::Full, |&px| StreamHint::Pixels(px))

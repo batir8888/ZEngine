@@ -463,33 +463,10 @@ fn order_bits(f: f32) -> u32 {
     if b >> 31 == 1 { !b } else { b | 0x8000_0000 }
 }
 
-/// Ranks of a few distinct values (pointers, ids) in ascending order, for packed sort keys.
-struct Ranks(Vec<u64>);
-
-impl Ranks {
-    fn new(values: impl Iterator<Item = u64>) -> Ranks {
-        let mut v: Vec<u64> = Vec::new();
-        for x in values {
-            if v.last() != Some(&x) {
-                v.push(x); // runs of equal values are common (list order follows the scene)
-            }
-        }
-        v.sort_unstable();
-        v.dedup();
-        Ranks(v)
-    }
-    fn fits(&self, bits: u32) -> bool {
-        self.0.len() < 1 << bits
-    }
-    fn of(&self, x: u64) -> u64 {
-        self.0.binary_search(&x).unwrap_or(0) as u64
-    }
-}
-
-/// Reorders `items` by sorted `keys` whose low 32 bits are positions in `items`.
-fn permute<T>(items: &mut Vec<T>, keys: &[u128]) {
+/// Reorders `items` to the `order` of their positions (each once).
+fn permute<T>(items: &mut Vec<T>, order: impl Iterator<Item = usize>) {
     let mut old: Vec<Option<T>> = std::mem::take(items).into_iter().map(Some).collect();
-    items.extend(keys.iter().map(|&k| old[k as u32 as usize].take().expect("each position once")));
+    items.extend(order.map(|k| old[k].take().expect("each position once")));
 }
 
 fn clamp_point(c: Vec3, b: &Aabb) -> Vec3 {
