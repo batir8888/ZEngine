@@ -261,12 +261,36 @@ impl DrawGpu for OwnDraws {
 
 pub(in crate::renderer) type DrawList = draw_list::List<OwnDraws>;
 
+/// What the main view draws of a run of the draw list: its draws, the items of those in the frustum (`rec` counted
+/// from the run's first draw) and what the run adds to the view's totals.
+#[derive(Default)]
+struct Picked<'a> {
+    draws: Vec<Draw<'a>>,
+    /// Items of opaque built-in materials.
+    opaque: Vec<Item<'a>>,
+    /// Transparent and custom shader ones (whose shaders are not looked up yet), in order.
+    other: Vec<Item<'a>>,
+    culled: i32,
+    bounds: Aabb,
+    cover: Cover,
+}
+
+/// From how many records of the draw list on the main view picks its draws on the worker threads too
+/// (`ZENGINE_PARALLEL_ITEMS` sets it: 0 always, in runs as short as one record, a large number never).
+fn parallel_items() -> usize {
+    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        std::env::var("ZENGINE_PARALLEL_ITEMS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000)
+    })
+}
+
 /// One mesh renderer of the view, in the camera's frustum or only casting shadows into it: its record, the record's
 /// slot in the draw list and its material.
 struct Draw<'a> {
     r: &'a Rec<OwnDraws>,
     slot: u32,
-    mat: Arc<Material>,
+    /// The record's material (or the default one), borrowed.
+    mat: &'a Arc<Material>,
 }
 
 /// A shadow caster among the view's draws, sorted once per frame for every shadow pass: plain casters by mesh and
@@ -322,7 +346,7 @@ impl Casters {
     ) -> Casters {
         let (mut plain, mut cut, mut owned) = (Vec::new(), Vec::new(), Vec::new());
         for (i, d) in draws.iter().enumerate().filter(|(i, d)| d.r.cast_shadows && !none.contains(&(*i as u32))) {
-            let mat = Arc::as_ptr(&d.mat) as usize;
+            let mat = Arc::as_ptr(d.mat) as usize;
             let cutout = d.mat.blend_mode == 1 && cutouts.contains_key(&mat);
             let c = Caster {
                 draw: i as u32,
@@ -371,7 +395,7 @@ fn local_signature(l: &LightInfo, draws: &[Draw], casters: &Casters, tail_versio
             Some(i) => (tail_version, i.batch, i.first, i.count).hash(&mut h),
             None => h.write(bytemuck::bytes_of(&d.r.world.m)),
         }
-        (Arc::as_ptr(&d.mat) as usize, d.r.tint.a.to_bits(), c.two_sided).hash(&mut h);
+        (Arc::as_ptr(d.mat) as usize, d.r.tint.a.to_bits(), c.two_sided).hash(&mut h);
     }
     Some(h.finish() | 1)
 }
@@ -642,54 +666,120 @@ impl State {
         }
         frustum.cull(draw_list.bounds(), visible);
         let hidden = vp.hidden.filter(|h| !h.is_empty());
-        let (mut draws, mut opaque, mut transparent) = (Vec::new(), Vec::new(), Vec::new());
-        let mut scene_bounds = Aabb::default();
-        // The shader asset of each material with its own shader, looked up once per view.
-        let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
-        let (streaming, mut cover) = (textures.streaming.settings.is_some(), Cover::default());
+        let (streaming, height) = (textures.streaming.settings.is_some(), rt.height);
         // The renderers, then the entities (none in views of static objects, such as probe bakes).
+        let order = draw_list.order();
         let tail = if vp.static_flags == 0 { draw_list.tail_slots() } else { 0..0 };
-        for slot in draw_list.order().iter().copied().chain(tail.map(|s| s as u32)) {
-            let r = &draw_list[slot as usize];
-            if ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
-                || hidden.is_some_and(|h| h.contains(&r.go))
-                || (vp.static_flags != 0
-                    && scene.get(r.go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
-                || (!lod.hidden.is_empty() && lod.hidden.contains(&r.go))
-                || left_out.contains(&r.go)
-            {
-                continue;
-            }
-            if r.bounds.is_valid() {
-                scene_bounds.encapsulate(&r.bounds);
-            }
-            let mat = r.mat.clone().unwrap_or_else(|| default_mat.clone());
-            let seen = visible[slot as usize];
-            if !seen {
-                stats.culled += r.instances.as_ref().map_or(1, |c| c.count as i32);
-                if !r.cast_shadows {
+        let count = order.len() + tail.len();
+        let slot_at = |i: usize| if i < order.len() { order[i] } else { (tail.start + i - order.len()) as u32 };
+        // What the view draws of a run of the list (custom shaders are looked up after, in order: that needs `&mut`);
+        // `left_in`: whether a game object has the view's static flags (the scene is not shared across threads).
+        let pick = |run: std::ops::Range<usize>, left_in: &dyn Fn(ObjectId) -> bool| {
+            let n = run.len();
+            let mut p = Picked { draws: Vec::with_capacity(n), opaque: Vec::with_capacity(n), ..Default::default() };
+            for slot in run.map(slot_at) {
+                let r = &draw_list[slot as usize];
+                if ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
+                    || hidden.is_some_and(|h| h.contains(&r.go))
+                    || (vp.static_flags != 0 && !left_in(r.go))
+                    || (!lod.hidden.is_empty() && lod.hidden.contains(&r.go))
+                    || left_out.contains(&r.go)
+                {
                     continue;
                 }
-            }
-            if seen {
-                let dist = (r.world.translation() - vp.camera_pos).length();
-                if streaming {
-                    cover.note(&mat, &r.bounds, dist, vp, rt.height);
-                }
-                let shader = if Material::is_custom_shader(&mat.shader) {
-                    let key = Arc::as_ptr(&mat) as usize;
-                    shader_of.entry(key).or_insert_with(|| shaders.load(db, &mat.shader)).clone()
+                p.bounds.encapsulate(&r.bounds);
+                let mat = r.mat.as_ref().unwrap_or(&default_mat);
+                if visible[slot as usize] {
+                    let dist = (r.world.translation() - vp.camera_pos).length();
+                    if streaming {
+                        p.cover.note(mat, &r.bounds, dist, vp, height);
+                    }
+                    let item = Item { rec: p.draws.len(), mesh: r.gpu.id, mat, dist, shader: None };
+                    if mat.blend_mode == 2 || Material::is_custom_shader(&mat.shader) {
+                        p.other.push(item);
+                    } else {
+                        p.opaque.push(item);
+                    }
                 } else {
-                    None
-                };
-                let item = Item { rec: draws.len(), mesh: r.gpu.id, mat: mat.clone(), dist, shader };
+                    p.culled += r.instances.as_ref().map_or(1, |c| c.count as i32);
+                    if !r.cast_shadows {
+                        continue;
+                    }
+                }
+                p.draws.push(Draw { r, slot, mat });
+            }
+            p
+        };
+        // Long lists in runs on the workers too: BigWorld's 20 000 records take 0.23-0.33 ms on one thread, 0.13-0.16
+        // in 16 runs (and 0.06 more to join them); Meshes5k's 5 000 gain nothing.
+        let jobs = zengine_platform::JobSystem::get();
+        let at = parallel_items();
+        let forced = at == 0;
+        let runs = match count >= at && vp.static_flags == 0 {
+            true => (jobs.worker_count() + 1).min(count / if forced { 1 } else { 1024 }).max(1),
+            false => 1,
+        };
+        let picked: Vec<Picked> = if runs > 1 {
+            let out: Vec<std::sync::Mutex<Picked>> = (0..runs).map(|_| Default::default()).collect();
+            jobs.parallel_for(runs, |i| {
+                let run = pick(count * i / runs..count * (i + 1) / runs, &|_| true);
+                *out[i].lock().unwrap_or_else(|e| e.into_inner()) = run;
+            });
+            out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+        } else {
+            let flags = vp.static_flags;
+            vec![pick(0..count, &|go| scene.get(go).is_some_and(|g| g.static_flags & flags == flags))]
+        };
+        let mut draws = Vec::with_capacity(picked.iter().map(|p| p.draws.len()).sum());
+        let mut opaque = Vec::with_capacity(picked.iter().map(|p| p.opaque.len()).sum());
+        let mut transparent = Vec::new();
+        let (mut scene_bounds, mut cover) = (Aabb::default(), Cover::default());
+        // The shader asset of each material with its own shader, looked up once per view.
+        let mut shader_of: FastMap<usize, Option<Arc<ShaderAsset>>> = FastMap::default();
+        let picked_one = picked.len() == 1;
+        for mut p in picked {
+            let first = draws.len();
+            if picked_one {
+                draws = p.draws;
+            } else {
+                draws.append(&mut p.draws);
+            }
+            scene_bounds.encapsulate(&p.bounds);
+            stats.culled += p.culled;
+            cover.merge(p.cover);
+            if first != 0 {
+                p.opaque.iter_mut().for_each(|it| it.rec += first);
+            }
+            if picked_one {
+                opaque = p.opaque;
+            } else {
+                opaque.append(&mut p.opaque);
+            }
+            for mut item in p.other {
+                item.rec += first;
+                if Material::is_custom_shader(&item.mat.shader) {
+                    let key = Arc::as_ptr(item.mat) as usize;
+                    item.shader = shader_of.entry(key).or_insert_with(|| shaders.load(db, &item.mat.shader)).clone();
+                }
                 if item.mat.blend_mode == 2 || item.shader.as_ref().is_some_and(|s| s.transparent()) {
                     transparent.push(item)
                 } else {
                     opaque.push(item)
                 }
             }
-            draws.push(Draw { r, slot, mat });
+        }
+        // Forced runs (tests): a debug build checks them against one pass over the list.
+        #[cfg(debug_assertions)]
+        if runs > 1 && forced {
+            let one = pick(0..count, &|_| true);
+            assert!(one.draws.iter().map(|d| d.slot).eq(draws.iter().map(|d| d.slot)), "draws of the runs");
+            let recs = |items: &mut dyn Iterator<Item = usize>| {
+                let mut v: Vec<usize> = items.collect();
+                v.sort_unstable();
+                v
+            };
+            let (a, b) = (one.opaque.iter().chain(&one.other), opaque.iter().chain(&transparent));
+            assert_eq!(recs(&mut a.map(|i| i.rec)), recs(&mut b.map(|i| i.rec)), "items of the runs");
         }
         frame::sort_items(&mut opaque, &mut transparent);
         cpu_track("CPU.Items", items_start);
@@ -805,7 +895,7 @@ impl State {
         // Material constants and textures, once per material per view.
         let mut materials: FastMap<usize, MaterialBinds> = FastMap::default();
         for it in opaque.iter().chain(&transparent) {
-            let key = Arc::as_ptr(&it.mat) as usize;
+            let key = Arc::as_ptr(it.mat) as usize;
             if materials.contains_key(&key) {
                 continue;
             }
@@ -849,7 +939,7 @@ impl State {
         let mut cutouts = FastMap::default();
         if !cascades.is_empty() || slice_count > 0 {
             for d in draws.iter().filter(|d| d.r.cast_shadows && d.mat.blend_mode == 1) {
-                let key = Arc::as_ptr(&d.mat) as usize;
+                let key = Arc::as_ptr(d.mat) as usize;
                 if cutouts.contains_key(&key) {
                     continue;
                 }
@@ -860,7 +950,7 @@ impl State {
                 {
                     continue;
                 }
-                let mut cb = frame::material_cb(&d.mat);
+                let mut cb = frame::material_cb(d.mat);
                 let (mut albedo, mut sampler) = (None, pass.linear);
                 if !d.mat.albedo_map.is_empty()
                     && let Some(t) = db.load_texture(&d.mat.albedo_map)
@@ -1040,7 +1130,7 @@ impl State {
                 if !Material::is_custom_shader(&d.mat.shader) {
                     continue;
                 }
-                let key = Arc::as_ptr(&d.mat) as usize;
+                let key = Arc::as_ptr(d.mat) as usize;
                 let loaded = shader_of.entry(key).or_insert_with(|| context.shaders.load(context.db, &d.mat.shader));
                 let Some(s) = loaded.clone().filter(|s| s.errors.is_empty()) else { continue };
                 if !s.casts_shadows() {
@@ -1051,7 +1141,7 @@ impl State {
                     continue;
                 };
                 let instanced = d.r.block.is_none() && caster.instancing;
-                if let Some(run) = context.caster(&s, &d.mat, d.r, instanced)? {
+                if let Some(run) = context.caster(&s, d.mat, d.r, instanced)? {
                     own_casters.insert(i as u32, (run, instanced));
                 }
             }
@@ -1245,7 +1335,7 @@ impl State {
                 && ra.gpu.id == rb.gpu.id
                 && ra.skin.is_none()
                 && rb.skin.is_none()
-                && Arc::ptr_eq(&a.mat, &b.mat)
+                && Arc::ptr_eq(a.mat, b.mat)
                 && ra.receive_shadows == rb.receive_shadows
                 && ra.tint == rb.tint
                 && !lod.fade.contains_key(&ra.go)
@@ -1312,8 +1402,8 @@ impl State {
                 match it.shader.as_ref().filter(|_| r.skin.is_none() && !overdraw && draw_mode != DrawMode::Wireframe) {
                     Some(s) => {
                         let lightmap = lightmap.as_ref().map(|lm| lm.scale_offset);
-                        custom_context.textures.streaming.hint = cover.hint(&it.mat);
-                        custom_context.run(&main_targets, s, &it.mat, r, run.len() > 1, lightmap)
+                        custom_context.textures.streaming.hint = cover.hint(it.mat);
+                        custom_context.run(&main_targets, s, it.mat, r, run.len() > 1, lightmap)
                     }
                     None => Ok(None),
                 }
@@ -1462,7 +1552,7 @@ impl State {
                     let ev = frame::object_event(
                         &name,
                         &r.mesh,
-                        &run[0].mat,
+                        run[0].mat,
                         shader,
                         skinned,
                         fading,
@@ -1583,7 +1673,7 @@ impl State {
                     (bound_mat, bound_mesh) = (None, None);
                     continue;
                 }
-                let mat_key = Arc::as_ptr(&it.mat) as usize;
+                let mat_key = Arc::as_ptr(it.mat) as usize;
                 // Between single and instanced draws of one material only the pipeline changes; a lightmapped draw
                 // binds its lightmap too.
                 let rebind =
