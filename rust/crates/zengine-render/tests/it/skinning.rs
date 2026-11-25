@@ -230,3 +230,67 @@ fn a_double_sided_skinned_mesh_casts_from_behind() {
     let Some((lit, px)) = shaded_wall(&mut db, &mut one) else { return };
     assert!(wall_at(&px, 1.6) > lit - 10, "one-sided from behind: {}, {lit} lit", wall_at(&px, 1.6));
 }
+
+/// One renderer over a scene whose shadow casters change kind and material between frames: the orders the draw
+/// list keeps across frames (skinned slots, opaque groups, plain and cutout casters) follow, and a debug build
+/// checks each of them against working it out again.
+#[test]
+fn kept_caster_orders_follow_scene_edits() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Stub)));
+    let rgba = [255u8, 255, 0, 0].iter().flat_map(|&a| [255, 255, 255, a]).collect();
+    let t = Texture { width: 4, height: 1, mipmaps: false, rgba, ..Default::default() };
+    db.register_transient_texture("test:half", Some(Arc::new(t)));
+    let m = Material { blend_mode: 1, cutoff: 0.5, albedo_map: "test:half".into(), ..Default::default() };
+    db.register_transient_material("test:cutout", Some(Arc::new(m)));
+    db.register_transient_material("test:glass", Some(Arc::new(Material { blend_mode: 2, ..Default::default() })));
+    let mut scene = strip_before_a_wall("builtin:Default", Quat::IDENTITY);
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -8.0);
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::ortho_lh(12.0, 12.0, 0.1, 30.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let lit = wall_at(&r.readback_rgba(&rt).unwrap(), 1.6);
+    assert!(lit > 80, "the wall without shadows: {lit}");
+    vp.shadows = true;
+    // Whether the wall is shaded at x = 1.6 (by the whole caster; the cutout strip's solid half shades less of it).
+    let mut shade = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| {
+        r.render_scene(db, scene, &vp, &mut rt);
+        wall_at(&r.readback_rgba(&rt).unwrap(), 1.6) < lit - 50
+    };
+    assert!(shade(&mut r, &mut db, &mut scene), "the opaque strip");
+    let (strip, sm) = scene.first_of_each::<SkinnedMeshRenderer>()[0];
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().material = "test:cutout".into();
+    assert!(!shade(&mut r, &mut db, &mut scene), "the strip turned cutout");
+    scene.destroy_immediate(strip);
+    assert!(!shade(&mut r, &mut db, &mut scene), "the strip gone");
+    // A plain quad where the strip was (and one aside: the list grows past the slots it had), then turned glass
+    // (which casts no shadow).
+    let mut quads = [0; 2];
+    for (q, x) in quads.iter_mut().zip([0.0, -4.0]) {
+        let quad = scene.create("Quad", None);
+        *q = scene.add_component(quad, "MeshRenderer").unwrap();
+        scene.get_as_mut::<MeshRenderer>(*q).unwrap().mesh = "builtin:Quad".into();
+        let mut t = scene.transform_mut(quad);
+        t.local_position = Vec3::new(x, 0.0, -1.5);
+        t.local_scale = Vec3::new(2.0, 1.0, 1.0);
+    }
+    let id = quads[0];
+    assert!(shade(&mut r, &mut db, &mut scene), "the opaque quad");
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().material = "test:glass".into();
+    assert!(!shade(&mut r, &mut db, &mut scene), "the quad turned glass");
+}

@@ -19,9 +19,9 @@ use super::occlusion::ViewCulling;
 use super::*;
 use crate::cb::{InstanceData, ObjectCb};
 use crate::renderer::custom_material;
-use crate::renderer::draw_list::{self, DrawGpu, Rec};
+use crate::renderer::draw_list::{self, DrawGpu, DrawKind, Rec};
 use crate::renderer::environment::{self, AutoSky};
-use crate::renderer::frame::{self, Item};
+use crate::renderer::frame::{self, Item, NO_GROUP};
 use crate::renderer::gi::{self, GiVolume};
 use crate::renderer::light_clusters::{self, LightGrid};
 use crate::renderer::lightmaps::{LightmapGpu, LightmapState, Lightmapped};
@@ -134,6 +134,8 @@ pub(super) struct ScenePass {
     cull: InstanceCull,
     /// Instance data of entity batches once written, kept for the next uploads (they are large).
     spare_instances: Vec<Vec<InstanceData>>,
+    /// Orders of the draw list's records kept across frames.
+    orders: ListOrders,
 }
 
 /// What occlusion culling makes of a run of the main pass.
@@ -275,6 +277,13 @@ struct Picked<'a> {
     cover: Cover,
 }
 
+/// Adds the CPU time since `at` to profiler track `track` (a stage of a `CPU.*` track) and starts the next stage.
+fn lap(track: &'static str, at: &mut std::time::Instant) {
+    let now = std::time::Instant::now();
+    zengine_platform::profiler::Profiler::get().add(track, (now - *at).as_secs_f64() * 1000.0);
+    *at = now;
+}
+
 /// From how many records of the draw list on the main view picks its draws on the worker threads too
 /// (`ZENGINE_PARALLEL_ITEMS` sets it: 0 always, in runs as short as one record, a large number never).
 fn parallel_items() -> usize {
@@ -308,6 +317,63 @@ struct Caster {
     group: (usize, u32),
 }
 
+/// What only changes with the draw list's records ([`draw_list::List::structure`]), kept across frames instead of
+/// grouped and sorted again for every view.
+#[derive(Default)]
+struct ListOrders {
+    /// Structure of the list, asset epoch and default material they are for.
+    key: (u64, u64, usize),
+    /// By slot: the rank of the record's group of opaque built-in materials ([`Item::group`]), or [`NO_GROUP`].
+    rank: Vec<u32>,
+    /// The slots (renderers in order, then instance batches) in the order of plain and of cutout shadow casters
+    /// (stable sorts by the keys of [`Casters::new`]).
+    plain: Vec<u32>,
+    cut: Vec<u32>,
+}
+
+impl ListOrders {
+    fn refresh(&mut self, list: &draw_list::List<OwnDraws>, default: &Arc<Material>, epoch: u64) {
+        let key = (list.structure(), epoch, Arc::as_ptr(default) as usize);
+        if self.key == key && self.rank.len() == list.len() {
+            return;
+        }
+        self.key = key;
+        let slots: Vec<u32> = list.order().iter().copied().chain(list.tail_slots().map(|i| i as u32)).collect();
+        let mat = |r: &Rec<OwnDraws>| -> *const Material { Arc::as_ptr(r.mat.as_ref().unwrap_or(default)) };
+        let mut groups: Vec<(u64, usize, u64, u32)> = (slots.iter())
+            .filter_map(|&s| {
+                let r = &list[s as usize];
+                let m = r.mat.as_ref().unwrap_or(default);
+                let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
+                builtin.then(|| (frame::builtin_queue(m), mat(r) as usize, r.gpu.id, s))
+            })
+            .collect();
+        groups.sort_unstable();
+        self.rank.clear();
+        self.rank.resize(list.len(), NO_GROUP);
+        let (mut rank, mut last) = (0, None);
+        for (queue, m, mesh, slot) in groups {
+            if last.is_some_and(|l| l != (queue, m, mesh)) {
+                rank += 1;
+            }
+            last = Some((queue, m, mesh));
+            self.rank[slot as usize] = rank;
+        }
+        let skinned = |r: &Rec<OwnDraws>| matches!(r.kind, DrawKind::Skinned(_));
+        let two_sided = |r: &Rec<OwnDraws>| r.mat.as_ref().unwrap_or(default).double_sided;
+        self.plain.clone_from(&slots);
+        self.plain.sort_by_key(|&s| {
+            let r = &list[s as usize];
+            (r.gpu.id, two_sided(r), r.instances.is_some(), skinned(r))
+        });
+        self.cut = slots;
+        self.cut.sort_by_key(|&s| {
+            let r = &list[s as usize];
+            ((mat(r) as usize, r.tint.a.to_bits()), r.gpu.id, r.instances.is_some(), skinned(r))
+        });
+    }
+}
+
 /// A caster drawn by the ShadowCaster pass of its shader.
 struct OwnCaster {
     caster: Caster,
@@ -338,17 +404,23 @@ impl Casters {
     }
 
     /// `own`: by draw, what a ShadowCaster pass draws and whether instanced; `none`: draws whose shaders cast nothing.
+    /// Plain casters by mesh and sidedness, cutout ones by material and alpha: taken in the list's orders of them
+    /// (`orders`, for a list of `slots` slots) instead of sorted.
     fn new(
         draws: &[Draw],
         cutouts: &FastMap<usize, (MaterialCb, Option<View>, gpu::Sampler)>,
         mut own: FastMap<u32, (custom::CustomRun, bool)>,
         none: &FastSet<u32>,
+        orders: &ListOrders,
+        slots: usize,
     ) -> Casters {
-        let (mut plain, mut cut, mut owned) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, d) in draws.iter().enumerate().filter(|(i, d)| d.r.cast_shadows && !none.contains(&(*i as u32))) {
+        const NONE: u8 = 0;
+        const PLAIN: u8 = 1;
+        const CUT: u8 = 2;
+        let caster = |i: usize, cutout: bool| {
+            let d = &draws[i];
             let mat = Arc::as_ptr(d.mat) as usize;
-            let cutout = d.mat.blend_mode == 1 && cutouts.contains_key(&mat);
-            let c = Caster {
+            Caster {
                 draw: i as u32,
                 slot: d.slot,
                 mesh: d.r.gpu.id,
@@ -356,18 +428,46 @@ impl Casters {
                 chunk: d.r.instances.is_some(),
                 skin: d.r.skin.is_some(),
                 group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
-            };
+            }
+        };
+        // What each draw casts as, in draw order; then the plain and cutout ones in the list's orders.
+        let mut class = vec![NONE; draws.len()];
+        let mut owned = Vec::new();
+        let mut at = vec![u32::MAX; slots];
+        for (i, d) in draws.iter().enumerate() {
+            at[d.slot as usize] = i as u32;
+            if !d.r.cast_shadows || none.contains(&(i as u32)) {
+                continue;
+            }
+            let cutout = d.mat.blend_mode == 1 && cutouts.contains_key(&(Arc::as_ptr(d.mat) as usize));
             if let Some((run, instanced)) = own.remove(&(i as u32)) {
                 let t = d.r.tint;
+                let c = caster(i, cutout);
                 owned.push(OwnCaster { caster: c, run, instanced, tint: [t.r, t.g, t.b, t.a].map(f32::to_bits) });
-            } else if cutout {
-                cut.push(c)
             } else {
-                plain.push(c)
+                class[i] = if cutout { CUT } else { PLAIN };
             }
         }
-        plain.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin));
-        cut.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin));
+        let take = |order: &[u32], kind: u8| -> Vec<Caster> {
+            (order.iter().map(|&s| at[s as usize]))
+                .filter(|&i| i != u32::MAX && class[i as usize] == kind)
+                .map(|i| caster(i as usize, kind == CUT))
+                .collect()
+        };
+        let (plain, cut) = (take(&orders.plain, PLAIN), take(&orders.cut, CUT));
+        // A debug build checks them against sorting the draws' casters.
+        #[cfg(debug_assertions)]
+        {
+            let (class, caster) = (&class, &caster);
+            let of =
+                |kind: u8| (0..draws.len()).filter(move |&i| class[i] == kind).map(move |i| caster(i, kind == CUT));
+            let mut p: Vec<Caster> = of(PLAIN).collect();
+            p.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin));
+            let mut c: Vec<Caster> = of(CUT).collect();
+            c.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin));
+            assert!(p.iter().map(|c| c.draw).eq(plain.iter().map(|c| c.draw)), "plain casters");
+            assert!(c.iter().map(|c| c.draw).eq(cut.iter().map(|c| c.draw)), "cutout casters");
+        }
         owned.sort_by_cached_key(OwnCaster::key);
         Casters { plain, cut, own: owned }
     }
@@ -494,6 +594,7 @@ impl ScenePass {
             history: FastMap::default(),
             cull: InstanceCull::default(),
             spare_instances: Vec::new(),
+            orders: ListOrders::default(),
         })
     }
 }
@@ -579,6 +680,7 @@ impl State {
         // ---- the view's mesh renderers, from the scene's draw list (kept across frames, and in its
         // order); those outside the frustum cast shadows
         let items_start = std::time::Instant::now();
+        let mut stage = items_start;
         let mut list = device.command_list()?;
         let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
         draw_list::select_list(draw_list, other_draws, gathers, scene.uid());
@@ -600,12 +702,10 @@ impl State {
             }
         };
         draw_list.update(db, scene, &mut gpu_mesh);
+        lap("CPU.Items.Update", &mut stage);
         // Terrains: their meshes follow height edits. Skinned meshes: this frame's bone palettes, and bounds around
         // their bones. A terrain whose mesh is not on the GPU and a skinned mesh without bones are left out.
-        let deformed: Vec<(usize, DrawKind)> = (draw_list.order().iter())
-            .map(|&i| (i as usize, draw_list[i as usize].kind))
-            .filter(|(_, kind)| *kind != DrawKind::Mesh)
-            .collect();
+        let deformed = draw_list.deformed();
         let mut left_out = Vec::new();
         let mut palette = Vec::new();
         for (i, kind) in deformed {
@@ -624,6 +724,7 @@ impl State {
                 left_out.push(draw_list[i].go);
             }
         }
+        lap("CPU.Items.Deformed", &mut stage);
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
         // batch (written below by the list the meshes' uploads hold), the others a record per instance.
         let mut written: Vec<(Arc<gpu::Buffer>, Vec<InstanceData>)> = Vec::new();
@@ -659,12 +760,15 @@ impl State {
             draw_list.invalidate(); // its records without a mesh are made again
             return Err(e);
         }
+        pass.orders.refresh(draw_list, &default_mat, db.resolve_epoch());
         let mut lightmap_gpu = OwnLightmaps { device, list: &mut list, failed: None };
         pass.lightmaps.update(&mut lightmap_gpu, db, scene);
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
+        lap("CPU.Items.Tail", &mut stage);
         frustum.cull(draw_list.bounds(), visible);
+        lap("CPU.Items.Cull", &mut stage);
         let hidden = vp.hidden.filter(|h| !h.is_empty());
         let (streaming, height) = (textures.streaming.settings.is_some(), rt.height);
         // The renderers, then the entities (none in views of static objects, such as probe bakes).
@@ -672,16 +776,16 @@ impl State {
         let tail = if vp.static_flags == 0 { draw_list.tail_slots() } else { 0..0 };
         let count = order.len() + tail.len();
         let slot_at = |i: usize| if i < order.len() { order[i] } else { (tail.start + i - order.len()) as u32 };
-        // What the view draws of a run of the list (custom shaders are looked up after, in order: that needs `&mut`);
-        // `left_in`: whether a game object has the view's static flags (the scene is not shared across threads).
-        let pick = |run: std::ops::Range<usize>, left_in: &dyn Fn(ObjectId) -> bool| {
+        // What the view draws of a run of the list (custom shaders are looked up after, in order: that needs `&mut`).
+        let rank = &pass.orders.rank;
+        let pick = |run: std::ops::Range<usize>| {
             let n = run.len();
             let mut p = Picked { draws: Vec::with_capacity(n), opaque: Vec::with_capacity(n), ..Default::default() };
             for slot in run.map(slot_at) {
                 let r = &draw_list[slot as usize];
                 if ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
                     || hidden.is_some_and(|h| h.contains(&r.go))
-                    || (vp.static_flags != 0 && !left_in(r.go))
+                    || (r.static_flags & vp.static_flags) != vp.static_flags
                     || (!lod.hidden.is_empty() && lod.hidden.contains(&r.go))
                     || left_out.contains(&r.go)
                 {
@@ -694,7 +798,8 @@ impl State {
                     if streaming {
                         p.cover.note(mat, &r.bounds, dist, vp, height);
                     }
-                    let item = Item { rec: p.draws.len(), mesh: r.gpu.id, mat, dist, shader: None };
+                    let group = rank[slot as usize];
+                    let item = Item { rec: p.draws.len(), mesh: r.gpu.id, mat, dist, shader: None, group };
                     if mat.blend_mode == 2 || Material::is_custom_shader(&mat.shader) {
                         p.other.push(item);
                     } else {
@@ -715,21 +820,21 @@ impl State {
         let jobs = zengine_platform::JobSystem::get();
         let at = parallel_items();
         let forced = at == 0;
-        let runs = match count >= at && vp.static_flags == 0 {
+        let runs = match count >= at {
             true => (jobs.worker_count() + 1).min(count / if forced { 1 } else { 1024 }).max(1),
             false => 1,
         };
         let picked: Vec<Picked> = if runs > 1 {
             let out: Vec<std::sync::Mutex<Picked>> = (0..runs).map(|_| Default::default()).collect();
             jobs.parallel_for(runs, |i| {
-                let run = pick(count * i / runs..count * (i + 1) / runs, &|_| true);
+                let run = pick(count * i / runs..count * (i + 1) / runs);
                 *out[i].lock().unwrap_or_else(|e| e.into_inner()) = run;
             });
             out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
         } else {
-            let flags = vp.static_flags;
-            vec![pick(0..count, &|go| scene.get(go).is_some_and(|g| g.static_flags & flags == flags))]
+            vec![pick(0..count)]
         };
+        lap("CPU.Items.Pick", &mut stage);
         let mut draws = Vec::with_capacity(picked.iter().map(|p| p.draws.len()).sum());
         let mut opaque = Vec::with_capacity(picked.iter().map(|p| p.opaque.len()).sum());
         let mut transparent = Vec::new();
@@ -771,7 +876,7 @@ impl State {
         // Forced runs (tests): a debug build checks them against one pass over the list.
         #[cfg(debug_assertions)]
         if runs > 1 && forced {
-            let one = pick(0..count, &|_| true);
+            let one = pick(0..count);
             assert!(one.draws.iter().map(|d| d.slot).eq(draws.iter().map(|d| d.slot)), "draws of the runs");
             let recs = |items: &mut dyn Iterator<Item = usize>| {
                 let mut v: Vec<usize> = items.collect();
@@ -781,7 +886,9 @@ impl State {
             let (a, b) = (one.opaque.iter().chain(&one.other), opaque.iter().chain(&transparent));
             assert_eq!(recs(&mut a.map(|i| i.rec)), recs(&mut b.map(|i| i.rec)), "items of the runs");
         }
+        lap("CPU.Items.Merge", &mut stage);
         frame::sort_items(&mut opaque, &mut transparent);
+        lap("CPU.Items.Sort", &mut stage);
         cpu_track("CPU.Items", items_start);
 
         // ---- shadows: the directional light's cascades, then the local lights' slices
@@ -1108,6 +1215,7 @@ impl State {
         // ---- record
         super::effects::sort_runs(&mut list, &effect_runs)?;
         let shadows_start = std::time::Instant::now();
+        let mut stage = shadows_start;
         customs_state.begin_view();
         let custom_black = customs_state.black(device)?;
         // Casters with their shaders' ShadowCaster passes, and those whose shaders cast nothing.
@@ -1160,8 +1268,9 @@ impl State {
             black: custom_black.as_own().ok_or("a texture of another renderer")?,
             time: vp.time,
         };
-        let casters =
-            (!cascades.is_empty() || slice_count > 0).then(|| Casters::new(&draws, &cutouts, own_casters, &no_shadow));
+        let casters = (!cascades.is_empty() || slice_count > 0)
+            .then(|| Casters::new(&draws, &cutouts, own_casters, &no_shadow, &pass.orders, draw_list.len()));
+        lap("CPU.Shadows.Casters", &mut stage);
         // A slice drawn for the same light and casters as they are now is kept (the frame debugger records every pass).
         let mut kept = [false; LOCAL_SHADOW_SLICES];
         if let Some(casters) = casters.as_ref().filter(|_| slice_count > 0) {
@@ -1189,6 +1298,7 @@ impl State {
             Some((m, &pass.local.as_ref().expect("made").layers[s], Some((l.pos, l.range))))
         });
         let views: Vec<_> = views.chain(local_views).collect();
+        lap("CPU.Shadows.Signatures", &mut stage);
         let mut seen_lists = Vec::with_capacity(views.len());
         if let Some(casters) = casters.as_ref().filter(|_| !views.is_empty()) {
             let (plain, cut, own) = casters.lists();
@@ -1225,6 +1335,7 @@ impl State {
                 seen_lists.extend(out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())));
             }
         }
+        lap("CPU.Shadows.Seen", &mut stage);
         for (&(m, target, reach), seen_casters) in views.iter().zip(&seen_lists) {
             let casters = casters.as_ref().expect("made");
             let seen = ShadowView { view_proj: m, target };
@@ -1235,6 +1346,7 @@ impl State {
             timers.end(&mut list, span);
             stats.shadow_passes += 1;
         }
+        lap("CPU.Shadows.Record", &mut stage);
         cpu_track("CPU.Shadows", shadows_start);
         let cells = if grid {
             let words: &[u8] = bytemuck::cast_slice(&pass.grid.words);
