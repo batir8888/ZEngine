@@ -814,16 +814,18 @@ D3D12, wgpu и naga в её сборках нет. Идёт этап 2 (Vulkan):
        рисует сцену и пишет PNG (`zengine run --headless --screenshot`); плеер в окне на Wayland и на X11 даёт
        одинаковый снимок (`zengine player screenshot`); редактор открывает проект, рисует Meshes5k и UI, отдаёт
        снимок (`zengine editor screenshot`); DXC для Linux из `rust/.dxc` компилирует SPIR-V и DXIL, скрипты
-       собираются Roslyn. `cargo test --workspace` зелёный, кроме 14 тестов `vulkan::`: они пишут SKIP, потому что
-       в системе нет слоя проверки (`vulkan-validation-layers` в репозитории CachyOS есть, но не установлен).
-       `cargo clippy --workspace --all-targets` — без предупреждений;
+       собираются Roslyn. `cargo test --workspace` зелёный, `cargo clippy --workspace --all-targets` — без
+       предупреждений;
+     - слой проверки Vulkan (`vulkan-validation-layers` 1.4.363.1 из репозитория CachyOS): 14 тестов `vulkan::`
+       проходят под ним, весь набор `zengine-render` на Vulkan с `ZENGINE_VULKAN_DEBUG=1` — 159 passed, 1 ignored,
+       слой не сообщил ни одной ошибки за 84,5 с. Тест `vulkan::presents_to_a_window_and_resizes` теперь ждёт размер
+       цепочки по размеру окна: тайлинговый композитор (niri) даёт окну свой, а не запрошенные 64×32;
      - первые бенчмарки на Linux (release, headless, 1280×720, прогрев 60 кадров, 120 измеряемых; короткий прогрев,
        CPU и память не сравнивать с Windows на RTX 4050 — другая видеокарта и прогрев не сошёлся):
        Meshes5k 5,12 мс (p99 5,72), BigWorld 5,43 (6,29), Skinned50 0,76 (4,09), Textures100 0,71 (0,91),
        TwoD 1,06 (1,14), UIHeavy 0,57 (0,93);
-     - не проверено на Linux: слой проверки (тесты `vulkan::` не запускались), native Xorg (только XWayland),
-       звук (headless молчит) и геймпады, поведение при сворачивании и ручном изменении размера окна;
-       запасного бэкенда на Linux нет;
+     - не проверено на Linux: native Xorg (только XWayland), звук (headless молчит) и геймпады, поведение при
+       сворачивании и ручном изменении размера окна; запасного бэкенда на Linux нет;
      - осталось: мёртвый текст нативной половины wgpu (под `cfg(target_os = "emscripten")` в модулях, которые
        веб не собирает: wgpu-запекатель в `gpu_bake.rs`, поток кодировщика, DX12/Vulkan-ветки `gpu.rs` и
        `passthrough.rs`, тесты `render::opengl_*`) — убрать.
