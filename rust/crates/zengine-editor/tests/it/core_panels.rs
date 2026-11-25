@@ -8,7 +8,7 @@ use zengine_editor::gui;
 use zengine_editor::panels::panels::{asset_picker_entries, pretty, script_location_in};
 use zengine_math::{Vec2, Vec3};
 use zengine_scene::components::{MeshRenderer, SpriteRenderer};
-use zengine_ui::uitk::{DropdownField, Element, Label, TextField, Toggle, TreeView, VectorField};
+use zengine_ui::uitk::{DropdownField, Element, Event, EventType, Label, TextField, Toggle, TreeView, VectorField};
 
 const SIZE: Vec2 = Vec2 { x: 1600.0, y: 900.0 };
 
@@ -397,6 +397,90 @@ fn project_shows_tiles_creates_renames_and_moves() {
     );
     assert_eq!(app.dialog, Dialog::DeleteAsset);
     assert_eq!(app.dialog_text, "Assets/New Folder/Stone.mat");
+    app.shutdown();
+}
+
+#[test]
+fn project_tree_copies_cuts_and_pastes_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 2);
+    // Two folders in Assets.
+    assert!(app.run_test_command("project-create:Folder"));
+    app.renaming_asset.clear();
+    assert!(app.rename_asset("Assets/New Folder", "Source"));
+    assert!(app.run_test_command("project-create:Folder"));
+    app.renaming_asset.clear();
+    assert!(app.rename_asset("Assets/New Folder", "Dest"));
+    frames(&mut app, 2);
+
+    let root = panel_root(&app, "Project");
+    let row = |p: &str| -> Element {
+        root.query("", "proj-folder", "")
+            .into_iter()
+            .find(|r| r.user_value("path").and_then(|v| v.as_str().map(str::to_string)).as_deref() == Some(p))
+            .unwrap_or_else(|| panic!("tree row {p}"))
+    };
+    let press = |e: Element, ty: EventType| {
+        let mut ev = Event::new(ty);
+        ev.button = if ty == EventType::ContextClick { 1 } else { 0 };
+        e.send_event(&mut ev);
+    };
+
+    // A click on a folder row selects the folder as an asset and opens it in the content area.
+    press(row("Assets/Source"), EventType::PointerDown);
+    frames(&mut app, 1);
+    assert_eq!(app.selected_asset, "Assets/Source");
+    assert_eq!(app.current_folder, "Assets/Source");
+    // The Edit commands work on it: the cut is marked and its row is dimmed.
+    assert!(app.run_command("Edit/Cut"));
+    assert_eq!(app.cut_asset, "Assets/Source");
+    frames(&mut app, 1);
+    let dimmed: Vec<String> = root
+        .query("", "proj-folder--cut", "")
+        .iter()
+        .map(|r| r.user_value("path").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default())
+        .collect();
+    assert_eq!(dimmed, vec!["Assets/Source".to_string()]);
+    // Pasting into another folder of the tree moves it.
+    press(row("Assets/Dest"), EventType::PointerDown);
+    frames(&mut app, 1);
+    assert_eq!(app.current_folder, "Assets/Dest");
+    assert!(app.run_command("Edit/Paste"));
+    assert!(app.db().find_by_path("Assets/Dest/Source").is_some());
+    assert!(app.db().find_by_path("Assets/Source").is_none());
+    // Copy and paste from the tree duplicates as well (the tree is rebuilt after the move).
+    frames(&mut app, 2);
+    press(row("Assets/Dest/Source"), EventType::PointerDown);
+    frames(&mut app, 1);
+    assert!(app.run_command("Edit/Copy"));
+    press(row("Assets"), EventType::PointerDown);
+    frames(&mut app, 1);
+    assert!(app.run_command("Edit/Paste"));
+    assert!(app.db().find_by_path("Assets/Source").is_some());
+    assert!(app.db().find_by_path("Assets/Dest/Source").is_some(), "a copy keeps the source");
+    // Rename in place works on a tree row too (a folder opened in the content area has no tile of its own).
+    app.renaming_asset = "Assets/Dest".into();
+    frames(&mut app, 2);
+    let host = app.uitk_windows.get("Project").and_then(|w| w.host()).unwrap();
+    assert!(host.panel().overlay().q_as::<TextField>("", "proj-rename").is_some(), "the row edits its name");
+    app.renaming_asset.clear();
+    frames(&mut app, 1);
+    // The right button opens the asset menu on the row.
+    frames(&mut app, 2);
+    press(row("Assets/Dest"), EventType::ContextClick);
+    frames(&mut app, 1);
+    let overlay = app.menu_popup_host().panel().overlay();
+    assert!(
+        overlay.children().into_iter().any(|c| c.has_class("unity-menu-layer")),
+        "the folder's context menu is open"
+    );
+    // The project roots are database roots: not deleted, renamed or cut.
+    app.request_delete_asset("Assets");
+    assert!(app.dialog_text.is_empty());
+    assert!(!app.rename_asset("Assets", "Other"));
+    app.copy_assets_to_clipboard(&["Assets".into()], true);
+    assert!(app.cut_asset.is_empty());
     app.shutdown();
 }
 

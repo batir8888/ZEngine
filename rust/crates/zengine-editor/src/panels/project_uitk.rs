@@ -38,6 +38,7 @@ const PROJECT_USS: &str = r#"
 .proj-folder-icon { width: 14px; height: 11px; margin-right: 4px; flex-shrink: 0; }
 .proj-folder-name { padding: 0; white-space: nowrap; }
 .proj-folder--drop { background-color: var(--accent-soft); }
+.proj-folder--cut { opacity: 0.5; }
 .proj-grid-scroll { flex-grow: 1; }
 .proj-grid { flex-direction: row; flex-wrap: wrap; padding: 6px; }
 .proj-tile { margin: 3px; border-radius: 4px; }
@@ -93,6 +94,10 @@ pub struct State {
     selected_shown: String,
     /// The asset dimmed as cut, as it was shown (to update the class only on change).
     cut_shown: String,
+    /// The same path for the folder tree: rows read it when they are bound.
+    cut_tree: Rc<RefCell<String>>,
+    /// The cut folder dimmed in the tree, as it was shown (rebinds the rows only on change).
+    tree_cut_shown: String,
     pending_create: bool,
     pending_context: bool,
     pending_background: bool,
@@ -118,6 +123,8 @@ impl Default for State {
             folders_version: u64::MAX,
             selected_shown: String::new(),
             cut_shown: String::new(),
+            cut_tree: Rc::default(),
+            tree_cut_shown: String::new(),
             pending_create: false,
             pending_context: false,
             pending_background: false,
@@ -304,11 +311,42 @@ impl EditorApp {
             row.upcast()
         });
         {
-            let folders = folders.clone();
+            let (folders, cut) = (folders.clone(), self.project_uitk.cut_tree.clone());
             tree.set_bind_item(move |row, id, _| {
                 let path = folders.borrow().path(id).unwrap_or_default();
                 row.child_at(1).set_text(&file_name(&path));
+                let on = !cut.borrow().is_empty() && *cut.borrow() == path;
+                row.enable_class("proj-folder--cut", on);
                 row.set_user_value("path", path);
+            });
+        }
+        // A folder row is an asset like a tile: clicking it selects the folder, the right button opens the asset
+        // menu (Copy, Cut, Paste, Rename, Delete) for it, as the tiles of the content area do.
+        {
+            let q = q.clone();
+            tree.register_callback(EventType::PointerDown, move |e| {
+                let Some(row) = ancestor_with(e.target, "proj-folder") else { return };
+                if e.button != 0 && e.button != 1 {
+                    return;
+                }
+                let path = user_str(row, "path");
+                q.push(move |a: &mut EditorApp| {
+                    a.selected_asset = path.clone();
+                    a.current_folder = path;
+                });
+            });
+        }
+        {
+            let q = q.clone();
+            tree.register_callback(EventType::ContextClick, move |e| match ancestor_with(e.target, "proj-folder") {
+                Some(row) => {
+                    let path = user_str(row, "path");
+                    q.push(move |a: &mut EditorApp| {
+                        a.project_uitk.context_path = path;
+                        a.project_uitk.pending_context = true;
+                    });
+                }
+                None => q.push(|a: &mut EditorApp| a.project_uitk.pending_background = true),
             });
         }
         {
@@ -500,6 +538,12 @@ impl EditorApp {
                 t.enable_class("proj-tile--cut", on);
             }
         }
+        // The same for the folder tree: the rows read the path when they are bound, so rebind them on a change.
+        if self.project_uitk.tree_cut_shown != self.cut_asset {
+            self.project_uitk.tree_cut_shown = self.cut_asset.clone();
+            *self.project_uitk.cut_tree.borrow_mut() = self.cut_asset.clone();
+            tree.refresh_items();
+        }
 
         // Rename in place (F2, context menu "Rename", new folders).
         if !self.renaming_asset.is_empty() && self.project_uitk.renaming != self.renaming_asset {
@@ -611,7 +655,12 @@ impl EditorApp {
         let target = self.renaming_asset.clone();
         let Some(panel) = grid.panel() else { return };
         panel.update(0.0);
-        let tile = grid.children().into_iter().find(|t| user_str(*t, "path") == target);
+        // The name is edited on the tile; a folder picked in the tree has no tile (its contents are shown), so its
+        // row is used instead.
+        let tile = grid.children().into_iter().find(|t| user_str(*t, "path") == target).or_else(|| {
+            let tree = self.project_uitk.tree?;
+            tree.query("", "proj-folder", "").into_iter().find(|r| user_str(*r, "path") == target)
+        });
         let Some(tile) = tile else {
             self.renaming_asset.clear();
             return;
@@ -624,7 +673,12 @@ impl EditorApp {
             crate::form::px(wb.bottom() - 22.0),
             crate::form::px(wb.w + 12.0)
         ));
-        let folder = tile.user_value("folder").and_then(|v| v.as_bool()) == Some(true);
+        // Tiles carry the flag; a tree row is always a folder.
+        let folder = tile
+            .user_value("folder")
+            .and_then(|v| v.as_bool())
+            .or_else(|| self.db().find_by_path(&target).map(|r| r.is_folder))
+            .unwrap_or(false);
         let raw = panel.overlay().hierarchy_add(field);
         raw.set_value(&if folder { file_name(&target) } else { stem(&target) }, false);
         let q = self.project_uitk.queue.clone();
