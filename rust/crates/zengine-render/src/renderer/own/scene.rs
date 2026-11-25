@@ -326,10 +326,20 @@ struct ListOrders {
     /// By slot: the rank of the record's group of opaque built-in materials ([`Item::group`]), or [`NO_GROUP`].
     rank: Vec<u32>,
     /// The slots (renderers in order, then instance batches) in the order of plain and of cutout shadow casters
-    /// (stable sorts by the keys of [`Casters::new`]).
+    /// (stable sorts by the keys of [`Casters::new`]), and the casters they make but for the draw (side by side:
+    /// a view reads them in order instead of each record and material).
     plain: Vec<u32>,
     cut: Vec<u32>,
+    plain_casters: Vec<Caster>,
+    cut_casters: Vec<Caster>,
+    /// By slot: [`CASTS`] and [`CUTOUT_BLEND`].
+    flags: Vec<u8>,
 }
+
+/// [`ListOrders::flags`]: the record casts shadows.
+const CASTS: u8 = 1;
+/// [`ListOrders::flags`]: the record's material is cutout (a caster of the cutout pass when the view has its alpha).
+const CUTOUT_BLEND: u8 = 2;
 
 impl ListOrders {
     fn refresh(&mut self, list: &draw_list::List<OwnDraws>, default: &Arc<Material>, epoch: u64) {
@@ -371,6 +381,27 @@ impl ListOrders {
             let r = &list[s as usize];
             ((mat(r) as usize, r.tint.a.to_bits()), r.gpu.id, r.instances.is_some(), skinned(r))
         });
+        let caster = |s: u32, cutout: bool| {
+            let r = &list[s as usize];
+            Caster {
+                draw: u32::MAX,
+                slot: s,
+                mesh: r.gpu.id,
+                two_sided: two_sided(r),
+                chunk: r.instances.is_some(),
+                skin: skinned(r),
+                group: if cutout { (mat(r) as usize, r.tint.a.to_bits()) } else { (0, 0) },
+            }
+        };
+        self.plain_casters = self.plain.iter().map(|&s| caster(s, false)).collect();
+        self.cut_casters = self.cut.iter().map(|&s| caster(s, true)).collect();
+        self.flags.clear();
+        self.flags.resize(list.len(), 0);
+        for &s in &self.plain {
+            let r = &list[s as usize];
+            let cutout = r.mat.as_ref().unwrap_or(default).blend_mode == 1;
+            self.flags[s as usize] = if r.cast_shadows { CASTS } else { 0 } | if cutout { CUTOUT_BLEND } else { 0 };
+        }
     }
 }
 
@@ -430,31 +461,43 @@ impl Casters {
                 group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
             }
         };
-        // What each draw casts as, in draw order; then the plain and cutout ones in the list's orders.
+        // What each draw casts as, in draw order (from the list's flags: no record or material read but for cutout
+        // ones); then the plain and cutout ones in the list's orders, from the casters kept with them.
         let mut class = vec![NONE; draws.len()];
-        let mut owned = Vec::new();
         let mut at = vec![u32::MAX; slots];
         for (i, d) in draws.iter().enumerate() {
             at[d.slot as usize] = i as u32;
-            if !d.r.cast_shadows || none.contains(&(i as u32)) {
-                continue;
-            }
-            let cutout = d.mat.blend_mode == 1 && cutouts.contains_key(&(Arc::as_ptr(d.mat) as usize));
-            if let Some((run, instanced)) = own.remove(&(i as u32)) {
-                let t = d.r.tint;
-                let c = caster(i, cutout);
-                owned.push(OwnCaster { caster: c, run, instanced, tint: [t.r, t.g, t.b, t.a].map(f32::to_bits) });
-            } else {
+            let f = orders.flags[d.slot as usize];
+            if f & CASTS != 0 {
+                let cutout = f & CUTOUT_BLEND != 0 && cutouts.contains_key(&(Arc::as_ptr(d.mat) as usize));
                 class[i] = if cutout { CUT } else { PLAIN };
             }
         }
-        let take = |order: &[u32], kind: u8| -> Vec<Caster> {
-            (order.iter().map(|&s| at[s as usize]))
-                .filter(|&i| i != u32::MAX && class[i as usize] == kind)
-                .map(|i| caster(i as usize, kind == CUT))
+        for &i in none {
+            class[i as usize] = NONE;
+        }
+        // Own casters (by their shaders' passes; few) in draw order.
+        let mut by_draw: Vec<u32> = own.keys().copied().collect();
+        by_draw.sort_unstable();
+        let mut owned = Vec::with_capacity(by_draw.len());
+        for i in by_draw {
+            let (run, instanced) = own.remove(&i).expect("listed");
+            let d = &draws[i as usize];
+            let t = d.r.tint;
+            let c = caster(i as usize, class[i as usize] == CUT);
+            owned.push(OwnCaster { caster: c, run, instanced, tint: [t.r, t.g, t.b, t.a].map(f32::to_bits) });
+            class[i as usize] = NONE;
+        }
+        let take = |order: &[u32], kept: &[Caster], kind: u8| -> Vec<Caster> {
+            (order.iter().zip(kept))
+                .filter_map(|(&s, c)| {
+                    let i = at[s as usize];
+                    (i != u32::MAX && class[i as usize] == kind).then_some(Caster { draw: i, ..*c })
+                })
                 .collect()
         };
-        let (plain, cut) = (take(&orders.plain, PLAIN), take(&orders.cut, CUT));
+        let (plain, cut) =
+            (take(&orders.plain, &orders.plain_casters, PLAIN), take(&orders.cut, &orders.cut_casters, CUT));
         // A debug build checks them against sorting the draws' casters.
         #[cfg(debug_assertions)]
         {
@@ -465,8 +508,9 @@ impl Casters {
             p.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin));
             let mut c: Vec<Caster> = of(CUT).collect();
             c.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin));
-            assert!(p.iter().map(|c| c.draw).eq(plain.iter().map(|c| c.draw)), "plain casters");
-            assert!(c.iter().map(|c| c.draw).eq(cut.iter().map(|c| c.draw)), "cutout casters");
+            let all = |c: &Caster| (c.draw, c.slot, c.mesh, c.two_sided, c.chunk, c.skin, c.group);
+            assert!(p.iter().map(all).eq(plain.iter().map(all)), "plain casters");
+            assert!(c.iter().map(all).eq(cut.iter().map(all)), "cutout casters");
         }
         owned.sort_by_cached_key(OwnCaster::key);
         Casters { plain, cut, own: owned }
