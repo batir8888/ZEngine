@@ -20,7 +20,9 @@ pub fn editor_pid(root: &Path) -> Option<u32> {
     let r = probe.acquire(root);
     probe.release();
     if !temp_existed {
-        // acquire() creates Temp/; leave the project as it was.
+        // acquire() creates Temp/ and the lock file; on Unix the file stays after the flock is dropped, so remove
+        // it before the directory. Leave the project as it was either way.
+        let _ = std::fs::remove_file(root.join("Temp/EditorLock"));
         let _ = std::fs::remove_dir(root.join("Temp"));
     }
     r.err()

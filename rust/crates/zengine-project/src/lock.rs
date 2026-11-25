@@ -147,7 +147,15 @@ mod imp {
 
     pub fn acquire(path: &Path) -> Result<File, u32> {
         // std opens with O_CLOEXEC.
-        let f = OpenOptions::new().read(true).write(true).create(true).mode(0o644).open(path).map_err(|_| 0u32)?;
+        // The file is truncated below once the lock is taken; a failed acquire reads the current owner's pid.
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o644)
+            .open(path)
+            .map_err(|_| 0u32)?;
         // SAFETY: `f` owns a valid descriptor for the duration of the call.
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let mut buf = [0u8; 31];

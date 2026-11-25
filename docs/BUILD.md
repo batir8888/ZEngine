@@ -44,8 +44,10 @@ powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\
 
 ## Сборка на Linux
 
-Сборка на Linux (x86_64, X11 или Wayland, GPU с Vulkan) пока не проверялась на реальной машине — если что-то
-не собирается, это ожидаемо, сообщайте.
+Сборка на Linux (x86_64, X11 или Wayland, GPU с Vulkan) проверена запуском 2026-11-25 на CachyOS: NVIDIA RTX 3050
+Laptop (драйвер 620.70.06), Wayland (niri) и XWayland. Работают плеер и редактор в окне, headless-рендер со
+скриншотом и `cargo test --workspace`. Не проверены слой проверки Vulkan (`vulkan-validation-layers`, без него тесты
+`vulkan::` пишут SKIP), native Xorg, звук и геймпады.
 
 Быстрый путь — `scripts/build-linux.sh`: проверяет инструменты и заголовки, скачивает DXC в `rust/.dxc`, собирает
 release и кладёт рядом с бинарниками в `rust/target/release` всё нужное для запуска (`managed/` — без него C#-скрипты
