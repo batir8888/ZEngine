@@ -12,6 +12,8 @@ use crate::platform;
 
 /// Marks copied objects on the clipboard (Edit > Copy, Paste).
 pub const OBJECTS_CLIPBOARD_FORMAT: &str = "zengine.objects";
+/// Marks copied assets on the clipboard (Edit > Copy, Paste in the Project window).
+pub const ASSETS_CLIPBOARD_FORMAT: &str = "zengine.assets";
 
 impl EditorApp {
     // ------------------------------------------------------------------ selection
@@ -446,6 +448,43 @@ impl EditorApp {
     pub fn objects_context(&self) -> bool {
         let focused = crate::dock::with_dock(|d| d.focused_key().to_string());
         self.selected_asset.is_empty() && (self.scene_focused || self.scene_hovered || focused == "Hierarchy")
+    }
+
+    /// Whether asset commands (copy, paste) apply: an asset is selected, or the Project browser or the Content
+    /// Drawer is in use. The drawer is not a dock window: it counts while it is open (it takes the keys).
+    pub fn assets_context(&self) -> bool {
+        let focused = crate::dock::with_dock(|d| d.focused_key().to_string());
+        !self.selected_asset.is_empty() || self.content_drawer_open() || focused == "Project"
+    }
+
+    /// Edit > Copy for either context: the selected asset, else the selected objects.
+    pub fn copy_command(&mut self) {
+        if !self.selected_asset.is_empty() {
+            let path = self.selected_asset.clone();
+            self.copy_assets_to_clipboard(&[path], false);
+        } else if self.objects_context() {
+            self.copy_selection();
+        }
+    }
+
+    /// Edit > Cut for either context (a cut asset stays in place until it is pasted).
+    pub fn cut_command(&mut self) {
+        if !self.selected_asset.is_empty() {
+            let path = self.selected_asset.clone();
+            self.copy_assets_to_clipboard(&[path], true);
+        } else if self.objects_context() {
+            self.cut_selection();
+        }
+    }
+
+    /// Edit > Paste for either context: into the Project window's folder, else the scene objects.
+    pub fn paste_command(&mut self) {
+        if self.assets_context() && self.clipboard_has_assets() {
+            let folder = self.current_folder.clone();
+            self.paste_assets_into(&folder);
+        } else if self.objects_context() {
+            self.paste_objects();
+        }
     }
 
     /// Edit > Copy: the selected objects (with their children) go to the clipboard as text. Returns how many.

@@ -240,6 +240,42 @@ fn references_duplicates_and_packages() {
 }
 
 #[test]
+fn copies_into_folders_with_fresh_guids() {
+    let (dir, mut db) = project();
+    let root = dir.path();
+    let mat = serde_json::to_string(&Material::default().to_json()).unwrap();
+    write(root, "Assets/Mats/Red.mat", &mat);
+    write(root, "Assets/Mats/Sub/Blue.mat", &mat);
+    db.refresh();
+    let red = db.find_by_path("Assets/Mats/Red.mat").unwrap().guid.to_string();
+
+    // A file copies into another folder under its own name, with a fresh GUID and .meta.
+    let copy = db.copy_asset_to_folder("Assets/Mats/Red.mat", "Assets").unwrap();
+    assert_eq!(copy, "Assets/Red.mat");
+    assert_ne!(db.find_by_path(&copy).unwrap().guid.to_string(), red);
+    assert!(root.join("Assets/Red.mat.meta").exists());
+    // A taken name gets " 1".
+    assert_eq!(db.copy_asset_to_folder("Assets/Mats/Red.mat", "Assets").unwrap(), "Assets/Red 1.mat");
+
+    // A folder copies with everything inside; every GUID is fresh, .meta files included.
+    let src_guids: Vec<String> =
+        db.all().iter().filter(|r| r.path.starts_with("Assets/Mats/")).map(|r| r.guid.to_string()).collect();
+    let folder = db.copy_asset_to_folder("Assets/Mats", "Assets").unwrap();
+    assert_eq!(folder, "Assets/Mats 1");
+    assert!(root.join("Assets/Mats 1/Sub/Blue.mat").exists() && root.join("Assets/Mats 1.meta").exists());
+    let dst_guids: Vec<String> =
+        db.all().iter().filter(|r| r.path.starts_with("Assets/Mats 1/")).map(|r| r.guid.to_string()).collect();
+    assert_eq!(dst_guids.len(), src_guids.len());
+    assert!(dst_guids.iter().all(|g| !src_guids.contains(g)));
+    let meta = serde_json::from_str::<Json>(&files::read_text_file(root.join("Assets/Mats 1.meta")).unwrap()).unwrap();
+    assert_eq!(meta["folderAsset"], serde_json::json!(true));
+
+    // A folder does not copy into itself.
+    assert!(db.copy_asset_to_folder("Assets/Mats", "Assets/Mats").is_none());
+    assert!(db.copy_asset_to_folder("Assets/Mats", "Assets/Mats/Sub").is_none());
+}
+
+#[test]
 fn package_mounts_and_samples() {
     let (dir, mut db) = project();
     let root = dir.path();

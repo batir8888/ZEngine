@@ -262,21 +262,9 @@ impl EditorApp {
                 a.delete_selected();
             }
         });
-        self.add_command("Edit/Copy", "Global", "Ctrl+C", |a| {
-            if a.objects_context() {
-                a.copy_selection();
-            }
-        });
-        self.add_command("Edit/Cut", "Global", "Ctrl+X", |a| {
-            if a.objects_context() {
-                a.cut_selection();
-            }
-        });
-        self.add_command("Edit/Paste", "Global", "Ctrl+V", |a| {
-            if a.objects_context() {
-                a.paste_objects();
-            }
-        });
+        self.add_command("Edit/Copy", "Global", "Ctrl+C", |a| a.copy_command());
+        self.add_command("Edit/Cut", "Global", "Ctrl+X", |a| a.cut_command());
+        self.add_command("Edit/Paste", "Global", "Ctrl+V", |a| a.paste_command());
         self.add_command("Edit/Select All", "Global", "Ctrl+A", |a| {
             if a.objects_context() {
                 a.select_all_objects();

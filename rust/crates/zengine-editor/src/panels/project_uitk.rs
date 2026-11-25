@@ -45,6 +45,7 @@ const PROJECT_USS: &str = r#"
 .proj-tile--selected { background-color: var(--selection); }
 .proj-tile--selected:hover { background-color: var(--selection); }
 .proj-tile--drop { background-color: var(--accent-soft); }
+.proj-tile--cut { opacity: 0.5; }
 .proj-icon { margin: 6px 6px 0 6px; flex-grow: 1; }
 .proj-label { -unity-text-align: upper-center; padding: 0 3px 4px 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 90%; }
 .proj-empty { color: var(--text-muted); padding: 12px; }
@@ -90,6 +91,8 @@ pub struct State {
     crumbs_for: Option<(String, u64)>,
     folders_version: u64,
     selected_shown: String,
+    /// The asset dimmed as cut, as it was shown (to update the class only on change).
+    cut_shown: String,
     pending_create: bool,
     pending_context: bool,
     pending_background: bool,
@@ -114,6 +117,7 @@ impl Default for State {
             crumbs_for: None,
             folders_version: u64::MAX,
             selected_shown: String::new(),
+            cut_shown: String::new(),
             pending_create: false,
             pending_context: false,
             pending_background: false,
@@ -483,6 +487,17 @@ impl EditorApp {
             for t in grid.children() {
                 let on = !self.selected_asset.is_empty() && user_str(t, "path") == self.selected_asset;
                 t.enable_class("proj-tile--selected", on);
+            }
+        }
+        // A cut asset stays in place until pasted; its tile is dimmed.
+        if !self.cut_asset.is_empty() && self.db().find_by_path(&self.cut_asset).is_none() {
+            self.cut_asset.clear();
+        }
+        if self.project_uitk.cut_shown != self.cut_asset {
+            self.project_uitk.cut_shown = self.cut_asset.clone();
+            for t in grid.children() {
+                let on = !self.cut_asset.is_empty() && user_str(t, "path") == self.cut_asset;
+                t.enable_class("proj-tile--cut", on);
             }
         }
 
