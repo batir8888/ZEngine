@@ -425,3 +425,58 @@ fn model_blend_shapes_and_second_uvs() {
     let scaled = db.load_mesh(&format!("{r}#m0.0")).expect("mesh");
     check(&scaled, 2.0);
 }
+
+/// Quaternion keys exported on either side of the sphere (`q` next to `-q'`) play as the short turn between them:
+/// the strip's clip turns the upper bone by 45 degrees at 0.5 s with that key negated, and the node's rest rotation
+/// is the identity written as `-1`.
+#[test]
+fn rotation_keys_on_opposite_hemispheres_turn_the_short_way() {
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    install(&mut db);
+    let mut j: Json = serde_json::from_str(&build_gltf()).unwrap();
+    let (s45, c45) = (22.5f32.to_radians().sin(), 22.5f32.to_radians().cos());
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let mut buf: Vec<u8> = Vec::new();
+    for f in [0.0f32, 0.5, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -s45, -c45, 0.0, 0.0, s, s] {
+        buf.extend(f.to_le_bytes());
+    }
+    j["buffers"].as_array_mut().unwrap().push(
+        json!({"byteLength": buf.len(), "uri": format!("data:application/octet-stream;base64,{}", base64(&buf))}),
+    );
+    let views = j["bufferViews"].as_array_mut().unwrap();
+    let v = views.len();
+    views.push(json!({"buffer": 1, "byteOffset": 0, "byteLength": 12}));
+    views.push(json!({"buffer": 1, "byteOffset": 12, "byteLength": 48}));
+    let accessors = j["accessors"].as_array_mut().unwrap();
+    let a = accessors.len();
+    accessors.push(json!({"bufferView": v, "componentType": 5126, "count": 3, "type": "SCALAR"}));
+    accessors.push(json!({"bufferView": v + 1, "componentType": 5126, "count": 3, "type": "VEC4"}));
+    j["animations"][0]["samplers"][0] = json!({"input": a, "output": a + 1, "interpolation": "LINEAR"});
+    j["nodes"][2]["rotation"] = json!([0, 0, 0, -1]);
+    files::write_text_file(root.join("Assets/flip.gltf"), &j.to_string()).unwrap();
+    db.refresh();
+    let r = db.find_by_path("Assets/flip.gltf").unwrap().guid.to_string();
+
+    let clip = load_clip(&mut db, &format!("{r}#anim0")).expect("clip");
+    let curve = |p: &str| clip.bindings[clip.find("Armature/Bone0/Bone1", "Transform", p).unwrap()].curve.keys.clone();
+    let [x, y, z, w] = ["x", "y", "z", "w"].map(|c| curve(&format!("localRotation.{c}")));
+    let key = |k: usize| [x[k].value, y[k].value, z[k].value, w[k].value];
+    let dot = |a: [f32; 4], b: [f32; 4]| a.iter().zip(&b).map(|(a, b)| a * b).sum::<f32>();
+    assert!(dot(key(0), [0.0, 0.0, 0.0, -1.0]) > 0.99, "the first key on the rest rotation's side: {:?}", key(0));
+    assert!(dot(key(0), key(1)) > 0.9 && dot(key(1), key(2)) > 0.9, "{:?} {:?} {:?}", key(0), key(1), key(2));
+
+    let mut scene = Scene::new();
+    let container = instantiate_model(&mut db, &mut scene, &r, None).expect("instance");
+    let bone = find_named(&scene, "Bone1").unwrap();
+    for (t, degrees) in [(0.1, 9.0), (0.25, 22.5), (0.4, 36.0), (0.75, 67.5)] {
+        sample(&mut scene, container, &clip, t);
+        let q = scene.transform(bone).local_rotation;
+        let angle = 2.0 * q.w.abs().min(1.0).acos().to_degrees();
+        assert!(near(angle, degrees, 1.0) && q.x.abs() < 1e-4 && q.y.abs() < 1e-4, "{t} s: {angle} degrees, {q:?}");
+    }
+}

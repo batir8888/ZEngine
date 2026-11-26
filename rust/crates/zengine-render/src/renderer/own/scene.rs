@@ -1192,7 +1192,16 @@ impl State {
             }
             if let Some((_, v, _)) = tex(&mat.normal_map)? {
                 views.push((2, v));
-                cb.misc3 = [1.0, mat.normal_scale, 0.0, 0.0];
+                cb.misc3[..2].copy_from_slice(&[1.0, mat.normal_scale]);
+            }
+            // Detail maps, read raw: the colour's 0.5 grey is neutral.
+            if let Some((_, v, _)) = tex(&mat.detail_albedo_map)? {
+                views.push((8, v));
+                cb.misc5[3] = 1.0;
+            }
+            if let Some((_, v, _)) = tex(&mat.detail_normal_map)? {
+                views.push((9, v));
+                cb.misc3[2..].copy_from_slice(&[1.0, mat.detail_normal_scale]);
             }
             materials.insert(key, MaterialBinds { cb, views, sampler });
         }

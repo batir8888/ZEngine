@@ -645,7 +645,8 @@ impl Engine {
                 return;
             }
             seen.push(std::sync::Arc::as_ptr(&m));
-            for t in [&m.albedo_map, &m.normal_map, &m.metallic_roughness_map, &m.occlusion_map, &m.emission_map] {
+            let maps = [&m.albedo_map, &m.normal_map, &m.metallic_roughness_map, &m.occlusion_map, &m.emission_map];
+            for t in maps.into_iter().chain([&m.detail_albedo_map, &m.detail_normal_map]) {
                 if !t.is_empty() {
                     refs.push(t.clone());
                 }

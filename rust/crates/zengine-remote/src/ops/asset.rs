@@ -821,7 +821,10 @@ fn import_settings_set(
 
 // ------------------------------------------------------------------------------------------------ materials
 
-const MATERIAL_TEXTURES: [&str; 5] = ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap", "emissionMap"];
+const MATERIAL_TEXTURES: [&str; 7] =
+    ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap", "emissionMap", "detailAlbedoMap", "detailNormalMap"];
+/// Values `Material::to_json` leaves out while they hold their defaults.
+const MATERIAL_OPTIONAL: [&str; 3] = ["detailNormalScale", "detailTiling", "uv1Maps"];
 
 /// The shader value of a material: Standard / Unlit, or a shader asset as its GUID.
 fn shader_value(ws: &Workspace, v: &str, warnings: &mut Vec<String>) -> CliResult<String> {
@@ -879,7 +882,12 @@ fn apply_material(
         if k == "shader" {
             let s = v.as_str().ok_or_else(|| CliError::new(Kind::ValidationFailed, "'shader' expects a string"))?;
             v = json!(shader_value(ws, s, warnings)?);
-        } else if MATERIAL_TEXTURES.contains(&k.as_str()) || k == "properties" || k == "keywords" || known.contains(k) {
+        } else if MATERIAL_TEXTURES.contains(&k.as_str())
+            || MATERIAL_OPTIONAL.contains(&k.as_str())
+            || k == "properties"
+            || k == "keywords"
+            || known.contains(k)
+        {
             if MATERIAL_TEXTURES.contains(&k.as_str()) {
                 let s = v
                     .as_str()

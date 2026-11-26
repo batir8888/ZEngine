@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material, TextureImportSettings, save_png};
 use zengine_core::ObjectId;
-use zengine_math::{Color, Mat4, Quat, Vec3};
+use zengine_math::{Color, Mat4, Quat, Vec2, Vec3};
 use zengine_render::{RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{
@@ -357,6 +357,13 @@ fn fog_and_normal_maps() {
     let from_bottom = render(&mut db, &mut sc);
     println!("normal map +Y: lit from top {from_top}, from bottom {from_bottom}");
     assert!(from_top > from_bottom + 15, "normal map +Y: lit from top {from_top}, from bottom {from_bottom}");
+    // The detail normal map tilts the surface the same way, over a flat normal map (none here).
+    let detail = Material { detail_normal_map: nx.clone(), detail_tiling: Vec2::new(3.0, 3.0), ..mat.clone() };
+    let mut sc = lit_scene(&mut db, &mat_ref, &detail, Vec3::new(-1.0, 0.0, 0.6), "");
+    let from_right = render(&mut db, &mut sc);
+    let mut sc = lit_scene(&mut db, &mat_ref, &detail, Vec3::new(1.0, 0.0, 0.6), "");
+    let from_left = render(&mut db, &mut sc);
+    assert!(from_right > from_left + 15, "detail normal +X: lit from right {from_right}, from left {from_left}");
 
     // Linear fog blends towards the fog colour with distance.
     let mut sc = lit_scene(&mut db, &mat_ref, &mat, Vec3::new(0.0, 0.0, 1.0), "");

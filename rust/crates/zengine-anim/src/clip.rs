@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::Map;
 use zengine_core::Json;
+use zengine_math::Quat;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyMode {
@@ -192,6 +193,50 @@ pub(crate) fn get_i32(o: &Map<String, Json>, k: &str, def: i32) -> i32 {
 impl AnimationClip {
     pub fn recalculate_length(&mut self) {
         self.length = self.bindings.iter().map(|b| b.curve.end_time()).fold(0.0, f32::max);
+    }
+
+    /// Puts the rotation keys of each object on one side of the quaternion sphere: every key on the side of the one
+    /// before it, the first on the side of `rest` (the object's rest rotation, when known). The four components are
+    /// interpolated one by one, so neighbours `q` and `-q` (the same rotation, as exporters may write it) pass through
+    /// a near-zero quaternion between their keys and spin the bone for the frames that land there; clips blended
+    /// together would cancel each other the same way. Objects whose four curves do not share their key times are
+    /// left as they are.
+    pub fn continuous_rotations(&mut self, rest: impl Fn(&str) -> Option<Quat>) {
+        const PROPS: [&str; 4] = ["localRotation.x", "localRotation.y", "localRotation.z", "localRotation.w"];
+        let mut done: Vec<String> = Vec::new();
+        for b in 0..self.bindings.len() {
+            let (path, component) = (self.bindings[b].path.as_str(), self.bindings[b].component.as_str());
+            if self.bindings[b].property != PROPS[0] || done.iter().any(|d| d == path) {
+                continue;
+            }
+            done.push(path.to_owned());
+            let Some(at) = PROPS.map(|p| self.find(path, component, p)).into_iter().collect::<Option<Vec<_>>>() else {
+                continue;
+            };
+            let keys = |c: usize| &self.bindings[at[c]].curve.keys;
+            let n = keys(0).len();
+            if (1..4).any(|c| keys(c).len() != n || keys(c).iter().zip(keys(0)).any(|(a, b)| a.time != b.time)) {
+                continue;
+            }
+            let mut flip = Vec::with_capacity(n);
+            let mut prev = rest(path).map(|q| [q.x, q.y, q.z, q.w]);
+            for k in 0..n {
+                let mut q = [0, 1, 2, 3].map(|c| keys(c)[k].value);
+                let dot = prev.map_or(1.0, |p| p.iter().zip(&q).map(|(a, b)| a * b).sum::<f32>());
+                if dot < 0.0 {
+                    q = q.map(|v| -v);
+                }
+                flip.push(dot < 0.0);
+                prev = Some(q);
+            }
+            for i in at {
+                for (key, &f) in self.bindings[i].curve.keys.iter_mut().zip(&flip) {
+                    if f {
+                        key.value = -key.value;
+                    }
+                }
+            }
+        }
     }
 
     pub fn find(&self, path: &str, component: &str, property: &str) -> Option<usize> {

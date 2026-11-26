@@ -110,6 +110,12 @@ pub struct ModelData {
 
 impl ModelData {
     /// Path of a node below the instantiated container ("Armature/Hips/Spine").
+    /// The rest rotation of each node by its [`node_path`](Self::node_path), for
+    /// [`AnimationClip::continuous_rotations`].
+    pub(crate) fn rest_rotations(&self) -> HashMap<String, Quat> {
+        (0..self.nodes.len()).map(|i| (self.node_path(i), self.nodes[i].rotation)).collect()
+    }
+
     pub fn node_path(&self, node: usize) -> String {
         let mut parts = Vec::new();
         let mut n = Some(node);
@@ -696,6 +702,7 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
     }
 
     // ---- animations
+    let rests = model.rest_rotations();
     for (anim_index, aj) in array(doc, "animations").iter().enumerate() {
         let mut clip = AnimationClip {
             name: get_str(obj(aj), "name", &format!("Take {}", anim_index + 1)),
@@ -755,6 +762,7 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
                 }
             }
         }
+        clip.continuous_rotations(|path| rests.get(path).copied());
         clip.recalculate_length();
         model.clips.push(Some(Arc::new(clip)));
     }

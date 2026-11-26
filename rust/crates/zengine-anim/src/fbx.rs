@@ -363,6 +363,7 @@ pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
         .collect();
 
     // ---- animation stacks, baked
+    let rests = model.rest_rotations();
     for (si, stack) in scene.anim_stacks.iter().enumerate() {
         let bake = BakeOpts { trim_start_time: true, key_reduction_enabled: true, ..Default::default() };
         let baked = match ufbx::bake_anim(&scene, &stack.anim, bake) {
@@ -421,6 +422,7 @@ pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
         if clip.bindings.is_empty() {
             continue;
         }
+        clip.continuous_rotations(|path| rests.get(path).copied());
         clip.recalculate_length();
         model.clips.push(Some(Arc::new(clip)));
     }
