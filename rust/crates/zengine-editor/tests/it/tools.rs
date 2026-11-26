@@ -631,6 +631,17 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     assert!(zengine_assets::save_png(&root.join("Assets/Wall.png"), 16, 16, &px));
     std::fs::write(root.join("Assets/Bad.png"), b"not an image").unwrap();
     std::fs::write(root.join("Assets/Tri.obj"), b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    // A glTF model with its image in a file (B-7): the model reads it itself, so it goes as it is.
+    std::fs::create_dir_all(root.join("Assets/Tex")).unwrap();
+    std::fs::create_dir_all(root.join("Assets/Models")).unwrap();
+    assert!(zengine_assets::save_png(&root.join("Assets/Tex/Face Paint.png"), 16, 16, &px));
+    let gltf = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "images": [{"uri": "../Tex/Face%20Paint.png"}],
+        "textures": [{"source": 0}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+    });
+    std::fs::write(root.join("Assets/Models/Hero.gltf"), gltf.to_string()).unwrap();
     let orphan = root.join("Library/Imported/0123456789abcdef0123456789abcdef");
     std::fs::create_dir_all(&orphan).unwrap();
     std::fs::write(orphan.join("texture.ptex"), b"PTEX of a deleted texture").unwrap();
@@ -658,6 +669,9 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     assert!(!out.join("Assets/Tri.obj").exists() && out.join("Assets/Tri.obj.meta").is_file());
     assert!(out.join(format!("Library/Imported/{tri}/mesh.pmesh")).is_file());
     assert!(out.join("Assets/Bad.png").is_file(), "no cache: the source goes");
+    assert!(out.join("Assets/Tex/Face Paint.png").is_file(), "a glTF image goes as it is");
+    let hero = zengine_anim::load_gltf(&out.join("Assets/Models/Hero.gltf"), "G").expect("model in the build");
+    assert!(hero.textures[0].as_ref().is_some_and(|t| t.width == 16), "the model finds its image in the build");
     assert!(!out.join("Library/Imported/0123456789abcdef0123456789abcdef").exists());
     let text = std::fs::read_to_string(out.join(zengine_assets::CACHE_ONLY_ASSETS)).unwrap();
     let index: Json = serde_json::from_str(&text).unwrap();
@@ -670,6 +684,7 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     assert!(listed.contains(&("Assets/Wall.png", wall.as_str())), "{listed:?}");
     assert!(listed.contains(&("Assets/Tri.obj", tri.as_str())), "{listed:?}");
     assert!(!listed.iter().any(|a| a.0 == "Assets/Bad.png"), "{listed:?}");
+    assert!(!listed.iter().any(|a| a.0 == "Assets/Tex/Face Paint.png"), "{listed:?}");
 
     // The build folder as the player opens it: the assets have records and load from the cache.
     let mut player = zengine_assets::AssetDatabase::new();

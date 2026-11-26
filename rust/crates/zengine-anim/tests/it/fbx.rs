@@ -180,6 +180,43 @@ fn fbx_import() {
     assert!(near(scene.local_to_world(tri).translation().x, -2.0));
 }
 
+/// A texture the FBX does not embed loads from a file found next to it, and is listed among the files the model
+/// reads itself (player builds ship those as they are).
+#[test]
+fn fbx_external_texture() {
+    let dir = tempfile::tempdir().unwrap();
+    let texture = "\tTexture: 8000, \"Texture::Wall\", \"\" {\n\t\tType: \"TextureVideoClip\"\n\t\t\
+                   FileName: \"D:/Elsewhere/Tex/Wall.png\"\n\t\tRelativeFilename: \"Tex/Wall.png\"\n\t}\n";
+    let fbx = TRIANGLE_FBX
+        .replace("\tAnimationStack: 4000", &format!("{texture}\tAnimationStack: 4000"))
+        .replace("\tC: \"OO\",5000,4000", "\tC: \"OP\",8000,3000, \"DiffuseColor\"\n\tC: \"OO\",5000,4000");
+    let file = dir.path().join("Shapes.fbx");
+    files::write_text_file(&file, &fbx).unwrap();
+    std::fs::create_dir_all(dir.path().join("Tex")).unwrap();
+    let px: Vec<u8> = (0..8 * 4).flat_map(|i| [i as u8, 0, 0, 255]).collect();
+    assert!(zengine_assets::save_png(&dir.path().join("Tex/Wall.png"), 8, 4, &px));
+
+    let model = zengine_anim::load_fbx(&file, "G").expect("fbx");
+    assert!(model.textures.iter().flatten().any(|t| (t.width, t.height) == (8, 4)), "the texture from its file");
+    let images = zengine_anim::model_external_images(&file);
+    assert_eq!(images.len(), 1, "{images:?}");
+    assert!(images[0].ends_with("Tex/Wall.png") && images[0].is_file(), "{images:?}");
+}
+
+/// glTF images go by `uri` (URL-decoded, against the model's folder); data URIs and buffer views are the model's own.
+#[test]
+fn gltf_external_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("Hero.gltf");
+    let doc = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "images": [{"uri": "Tex/Face%20Paint.png"}, {"uri": "data:image/png;base64,AAAA"}, {"bufferView": 0}],
+    });
+    std::fs::write(&file, doc.to_string()).unwrap();
+    assert_eq!(zengine_anim::model_external_images(&file), vec![dir.path().join("Tex/Face Paint.png")]);
+    assert!(zengine_anim::model_external_images(&dir.path().join("missing.gltf")).is_empty());
+}
+
 #[test]
 fn fbx_errors() {
     let dir = tempfile::tempdir().unwrap();

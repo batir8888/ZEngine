@@ -441,6 +441,29 @@ fn load_texture_slot(r: &GltfReader, im: &Json) -> Option<Arc<Texture>> {
     Some(Arc::new(Texture { name: get_str(obj(im), "name", "Image"), width, height, rgba, ..Default::default() }))
 }
 
+/// Image files a model (.gltf, .glb, .fbx) loads from disk itself: glTF images with an external `uri`, resolved
+/// against the model's folder, and FBX textures it does not embed. A player build ships them as they are even when
+/// their own import cache is current.
+pub fn model_external_images(file: &Path) -> Vec<PathBuf> {
+    if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx")) {
+        return crate::fbx::fbx_external_images(file);
+    }
+    let Some(bytes) = files::read_binary_file(file).ok().filter(|b| b.len() >= 12) else { return Vec::new() };
+    let doc = if bytes.starts_with(b"glTF") {
+        serde_json::from_slice::<Json>(&read_glb(&bytes).0).ok()
+    } else {
+        serde_json::from_slice::<Json>(&bytes).ok()
+    };
+    let Some(doc) = doc else { return Vec::new() };
+    let base = file.parent().map(Path::to_owned).unwrap_or_default();
+    array(&doc, "images")
+        .iter()
+        .filter_map(|im| im.get("uri").and_then(Json::as_str))
+        .filter(|uri| !uri.starts_with("data:"))
+        .map(|uri| base.join(url_decode(uri)))
+        .collect()
+}
+
 /// Parses a .gltf (with external or embedded buffers) or .glb file. `model_ref` is the model's asset GUID; it is
 /// used to build the sub-asset references stored in materials and clips.
 pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
