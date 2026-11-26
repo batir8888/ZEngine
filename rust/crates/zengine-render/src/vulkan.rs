@@ -457,6 +457,9 @@ struct Inner {
     cb_range: u64,
     /// What offsets of buffer ranges bound to registers must be multiples of.
     storage_align: u64,
+    /// Draws one indirect draw may make (`maxDrawIndirectCount`); 1 without `multiDrawIndirect` and
+    /// `drawIndirectFirstInstance`.
+    max_draws: u32,
     /// Nanoseconds per timestamp tick (0: the queue has no timestamps).
     timestamp_period: f32,
     /// Last: the device and the instance go with the driver lock held.
@@ -919,7 +922,7 @@ impl Device {
                     return Err(e);
                 }
             };
-            let DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts, rays } = parts;
+            let DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts, rays, multi_draw } = parts;
             let (constants_layout, samplers_layout, base_layout) = layouts;
             let memory = instance.get_physical_device_memory_properties(adapter.physical);
             let families = instance.get_physical_device_queue_family_properties(adapter.physical);
@@ -955,6 +958,7 @@ impl Device {
                 max_anisotropy: limits.max_sampler_anisotropy,
                 cb_range: (limits.max_uniform_buffer_range as u64).min(CB_RANGE),
                 storage_align: limits.min_storage_buffer_offset_alignment.max(1),
+                max_draws: if multi_draw { limits.max_draw_indirect_count.max(1) } else { 1 },
                 timestamp_period: if timestamps { limits.timestamp_period } else { 0.0 },
                 teardown: Default::default(),
             };
@@ -1045,6 +1049,7 @@ impl Device {
                 .push_next(&mut queries);
             instance.get_physical_device_features2(physical, &mut have);
             let mut core = have.features;
+            let multi_draw = core.multi_draw_indirect == vk::TRUE && core.draw_indirect_first_instance == vk::TRUE;
             // Ray queries in compute kernels: the structures, the queries and what both need.
             let found = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
             let ray_extensions = [
@@ -1125,7 +1130,7 @@ impl Device {
             }
             let scratch_align = (scratch.min_acceleration_structure_scratch_offset_alignment as u64).max(1);
             let rays = ray_queries.then_some(scratch_align);
-            Ok(DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts, rays })
+            Ok(DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts, rays, multi_draw })
         }
     }
 
@@ -2111,6 +2116,8 @@ struct DeviceParts {
     layouts: (vk::DescriptorSetLayout, vk::DescriptorSetLayout, vk::PipelineLayout),
     /// With ray queries: the alignment of scratch memory of builds.
     rays: Option<u64>,
+    /// `multiDrawIndirect` and `drawIndirectFirstInstance` are on.
+    multi_draw: bool,
 }
 
 /// The window's surface.
@@ -3639,6 +3646,32 @@ impl CommandList {
         }
     }
 
+    /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: as few
+    /// `vkCmdDrawIndexedIndirect` reading them from the list's upload memory as `maxDrawIndirectCount` allows, or
+    /// direct draws on devices without `multiDrawIndirect` and `drawIndirectFirstInstance`.
+    pub fn draw_indexed_multi(&mut self, draws: &[crate::rhi::DrawIndexed]) -> Result<(), String> {
+        let most = self.inner.max_draws as usize;
+        if most < 2 {
+            for d in draws {
+                self.draw_indexed(d.indices, d.instances, d.first_index, d.base_vertex, d.first_instance);
+            }
+            return Ok(());
+        }
+        for part in draws.chunks(most) {
+            let bytes: &[u8] = bytemuck::cast_slice(part);
+            let (buffer, offset, dst, _) = self.upload_space(bytes.len() as u64, 4)?;
+            // SAFETY: the space holds `bytes.len()` bytes; the GPU reads it only after the list is submitted.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+            if self.before_draw() {
+                // SAFETY: the arguments lie in upload memory the list keeps.
+                unsafe {
+                    self.inner.device.cmd_draw_indexed_indirect(self.buffer, buffer, offset, part.len() as u32, 20)
+                };
+            }
+        }
+        Ok(())
+    }
+
     /// What a dispatch needs first: no rendering scope, storage complete and the sets bound.
     fn before_dispatch(&mut self) -> bool {
         debug_assert!(self.compute, "dispatch without a compute pipeline");
@@ -3686,7 +3719,8 @@ impl CommandList {
                     let size = len.max(UPLOAD_CHUNK);
                     self.inner.upload_chunks.fetch_add(1, Ordering::Relaxed);
                     use vk::BufferUsageFlags as U;
-                    let usage = U::TRANSFER_SRC | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER;
+                    let usage =
+                        U::TRANSFER_SRC | U::UNIFORM_BUFFER | U::VERTEX_BUFFER | U::INDEX_BUFFER | U::INDIRECT_BUFFER;
                     let (buffer, allocation) = self.inner.buffer(size, usage, true)?;
                     UploadChunk { buffer, allocation, size, used: 0 }
                 }

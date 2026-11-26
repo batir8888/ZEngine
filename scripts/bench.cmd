@@ -46,7 +46,7 @@ echo === Building the player
 "%EDITOR%" --project "%PROJ%" --build "%PROJ%\Build" || exit /b 1
 
 echo === Player
-for %%s in (Meshes5k Scripts2k Skinned50 Physics500 TwoD UIHeavy BigWorld Textures100 Anim200 Physics2D500) do (
+for %%s in (Meshes5k Scripts2k Skinned50 Physics500 TwoD UIHeavy BigWorld Kinds300 Textures100 Anim200 Physics2D500) do (
   "%PROJ%\Build\ZEngineBench.exe" --headless --scene Assets/Scenes/%%s.scene --bench "%OUT%\player-%%s.json" --frames %FRAMES% --warmup %WARMUP%
   if errorlevel 1 echo FAILED: player %%s
 )

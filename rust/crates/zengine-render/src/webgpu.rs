@@ -2713,6 +2713,15 @@ impl CommandList {
         }
     }
 
+    /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: direct draws
+    /// one by one (browsers have no multi-draw indirect).
+    pub fn draw_indexed_multi(&mut self, draws: &[crate::rhi::DrawIndexed]) -> Result<(), String> {
+        for d in draws {
+            self.draw_indexed(d.indices, d.instances, d.first_index, d.base_vertex, d.first_instance);
+        }
+        Ok(())
+    }
+
     /// What a dispatch needs first: the compute pass open, the pipeline and the bind groups set.
     fn before_dispatch(&mut self) -> bool {
         debug_assert!(self.compute, "dispatch without a compute pipeline");

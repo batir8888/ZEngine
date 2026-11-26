@@ -1831,6 +1831,15 @@ impl CommandList {
         self.inner.warn_once("WebGL 2 has no indirect draws: skipped".into());
     }
 
+    /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: direct draws
+    /// one by one (browsers have no multi-draw indirect).
+    pub fn draw_indexed_multi(&mut self, draws: &[crate::rhi::DrawIndexed]) -> Result<(), String> {
+        for d in draws {
+            self.draw_indexed(d.indices, d.instances, d.first_index, d.base_vertex, d.first_instance);
+        }
+        Ok(())
+    }
+
     /// WebGL 2 has no compute shaders: skipped (logged once).
     pub fn dispatch(&mut self, _x: u32, _y: u32, _z: u32) {
         self.inner.warn_once("WebGL 2 has no compute shaders: a dispatch is skipped".into());

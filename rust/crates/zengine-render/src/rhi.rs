@@ -262,6 +262,18 @@ impl SamplerDesc {
     }
 }
 
+/// One indexed draw of a multi-draw (`CommandList::draw_indexed_multi` of the backends), laid out as the indirect
+/// arguments of D3D12 and Vulkan: index count, instance count, first index, base vertex, first instance.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DrawIndexed {
+    pub indices: u32,
+    pub instances: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
 /// How a buffer may be used (combine with `|`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct BufferUsage(u32);

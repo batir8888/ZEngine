@@ -19,6 +19,7 @@ mod custom;
 mod effects;
 mod instance_cull;
 mod light_probes;
+mod mesh_pool;
 pub(super) mod occlusion;
 mod post;
 mod radiance_cascades;
@@ -54,6 +55,8 @@ pub(crate) struct State {
     virtual_textures: virtual_textures::VirtualTextures,
     textures: Textures,
     meshes: Cache<Mesh, scene::OwnMesh>,
+    /// The shared vertex and index buffers of `meshes`.
+    mesh_pool: mesh_pool::MeshPool,
     /// The mesh renderers of the scene drawn last and of a few others, kept across frames; scratch: what
     /// a view's frustum keeps of them, by slot.
     draws: scene::DrawList,
@@ -115,6 +118,7 @@ impl State {
             virtual_textures: Default::default(),
             textures: Textures::default(),
             meshes: Cache::default(),
+            mesh_pool: Default::default(),
             draws: Default::default(),
             other_draws: Vec::new(),
             gathers: 0,

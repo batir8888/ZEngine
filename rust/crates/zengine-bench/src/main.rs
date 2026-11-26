@@ -14,6 +14,7 @@
 //!   TwoD          256x256 tilemap, 2000 sprites in 4 sorting layers, 10 particle systems
 //!   UIHeavy       a canvas with 500 UI elements
 //!   BigWorld      20000 static meshes over 2 km (32 mesh/material pairs), a directional light with shadows
+//!   Kinds300      3000 renderers of 300 distinct meshes, 8 materials, 1 directional and 8 point lights with shadows
 //!   Textures100   100 cubes, each with its own 1024x1024 PNG (texture loading, first frame, memory)
 //!   Anim200       200 animators: transform and non-transform curves, an animation event per cycle
 //!   Physics2D500  500 dynamic 2D bodies falling onto a ground
@@ -796,6 +797,99 @@ fn scene_big_world(g: &Gen, a: &Assets) {
     g.save_scene(&mut s, "BigWorld");
 }
 
+/// Distinct meshes of Kinds300 (backlog G-3: shadow passes that switch meshes a lot).
+const KINDS: u32 = 300;
+
+/// A rock as OBJ text: a UV sphere of `seed`'s own segment counts with its radius pushed in and out by a hash, so
+/// that every seed is a mesh of its own (52-342 vertices).
+fn rock_obj(seed: u32) -> String {
+    let hash = |a: u32, b: u32| {
+        let h = (a.wrapping_mul(73856093) ^ b.wrapping_mul(19349663) ^ seed.wrapping_mul(83492791))
+            .wrapping_mul(2654435761);
+        (h >> 8) as f32 / (1u32 << 24) as f32
+    };
+    let (around, rings) = (6 + seed % 13, 4 + (seed / 13) % 9);
+    let mut obj = String::new();
+    let mut ring_points = Vec::new();
+    for r in 0..=rings {
+        let phi = PI * r as f32 / rings as f32;
+        for a in 0..=around {
+            // The seam column repeats the first: the same radius, its own UV.
+            let theta = 2.0 * PI * (a % around) as f32 / around as f32;
+            let k = if r == 0 || r == rings { 0 } else { a % around };
+            let radius = 0.35 + 0.25 * hash(r, k);
+            let n = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
+            ring_points.push((n * radius, n, a as f32 / around as f32, r as f32 / rings as f32));
+        }
+    }
+    for (p, n, u, v) in &ring_points {
+        obj += &format!("v {} {} {}\nvn {} {} {}\nvt {u} {v}\n", p.x, p.y + 0.5, p.z, n.x, n.y, n.z);
+    }
+    let at = |r: u32, a: u32| r * (around + 1) + a + 1;
+    for r in 0..rings {
+        for a in 0..around {
+            let (i0, i1, i2, i3) = (at(r, a), at(r, a + 1), at(r + 1, a + 1), at(r + 1, a));
+            obj += &format!(
+                "f {i0}/{i0}/{i0} {i1}/{i1}/{i1} {i2}/{i2}/{i2}\nf {i0}/{i0}/{i0} {i2}/{i2}/{i2} {i3}/{i3}/{i3}\n"
+            );
+        }
+    }
+    obj
+}
+
+/// 3000 renderers of 300 distinct meshes (ten each) and 8 standard materials, lit like Meshes5k: a directional and 8
+/// point lights with shadows.
+fn scene_kinds(g: &mut Gen, a: &Assets) {
+    let _ = std::fs::create_dir_all(g.root.join("Assets/Models/Rocks"));
+    for k in 0..KINDS {
+        g.write(&format!("Assets/Models/Rocks/Rock{k}.obj"), &rock_obj(k));
+    }
+    g.db.refresh();
+    let rocks: Vec<String> = (0..KINDS).map(|k| g.reference(&format!("Assets/Models/Rocks/Rock{k}.obj"))).collect();
+    if rocks.iter().any(String::is_empty) {
+        println!("  rock import failed");
+        return;
+    }
+    let mut s = Scene::new();
+    add_camera(&mut s, Vec3::new(0.0, 30.0, -70.0), Vec3::new(0.0, 0.0, 20.0), perspective());
+    add_sun(&mut s, true);
+    for i in 0..KINDS * 10 {
+        let (x, z) = (i % 60, i / 60);
+        let h = i.wrapping_mul(2654435761);
+        let go = s.create(&format!("Rock{i}"), None);
+        let mut t = s.transform_mut(go);
+        t.local_position = Vec3::new((x as f32 - 30.0) * 3.0, 0.0, z as f32 * 2.0);
+        t.local_rotation = Quat::euler(Vec3::new(0.0, (h % 360) as f32, 0.0));
+        let size = 1.0 + ((h >> 12) & 3) as f32 * 0.4;
+        t.local_scale = Vec3::new(size, size, size);
+        drop(t);
+        // Neighbours of one row are different meshes: mesh i * 7 mod 300 walks all of them in steps of seven.
+        mesh_renderer(&mut s, go, &rocks[(i * 7 % KINDS) as usize], &a.materials[(i % 8) as usize]);
+    }
+    let ground = s.create("Ground", None);
+    let mut t = s.transform_mut(ground);
+    t.local_position = Vec3::new(0.0, 0.0, 50.0);
+    t.local_scale = Vec3::new(20.0, 1.0, 12.0);
+    drop(t);
+    mesh_renderer(&mut s, ground, "builtin:Plane", "");
+    for i in 0..8 {
+        let go = s.create(&format!("Point Light {i}"), None);
+        s.transform_mut(go).local_position =
+            Vec3::new(((i % 4) as f32 - 1.5) * 25.0, 4.0, 15.0 + (i / 4) as f32 * 40.0);
+        s.add(
+            go,
+            Light {
+                light_type: LightType::Point as i32,
+                range: 18.0,
+                intensity: 2.0,
+                shadows: true,
+                ..Default::default()
+            },
+        );
+    }
+    g.save_scene(&mut s, "Kinds300");
+}
+
 fn scene_textures(g: &Gen, a: &Assets) {
     let mut s = Scene::new();
     add_camera(&mut s, Vec3::new(0.0, 14.0, -26.0), Vec3::new(0.0, 0.0, 4.0), perspective());
@@ -883,6 +977,7 @@ fn generate(root: &Path) -> Result<(), String> {
     scene_two_d(&g, &a);
     scene_ui(&g);
     scene_big_world(&g, &a);
+    scene_kinds(&mut g, &a);
     scene_textures(&g, &a);
     scene_anim(&g, &a);
     scene_physics_2d(&g, &a);
@@ -903,6 +998,7 @@ fn generate(root: &Path) -> Result<(), String> {
         "TwoD",
         "UIHeavy",
         "BigWorld",
+        "Kinds300",
         "Textures100",
         "Anim200",
         "Physics2D500",

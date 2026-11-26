@@ -2883,6 +2883,25 @@ impl CommandList {
         unsafe { self.list.ExecuteIndirect(&signature, 1, &args.resource, offset, None::<&ID3D12Resource>, 0) };
     }
 
+    /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: one
+    /// `ExecuteIndirect` reading them from the list's upload memory.
+    pub fn draw_indexed_multi(&mut self, draws: &[crate::rhi::DrawIndexed]) -> Result<(), String> {
+        if draws.is_empty() {
+            return Ok(());
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(draws);
+        let (buffer, offset, dst) = self.upload_space(bytes.len() as u64, 4)?;
+        // SAFETY: the space holds `bytes.len()` bytes; the GPU reads it only after the list is submitted.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        self.before_draw();
+        let signature = self.inner.draw_indexed_signature.clone();
+        // SAFETY: the arguments lie in upload memory the list keeps (always readable as indirect arguments).
+        unsafe {
+            self.list.ExecuteIndirect(&signature, draws.len() as u32, &buffer, offset, None::<&ID3D12Resource>, 0)
+        };
+        Ok(())
+    }
+
     /// Runs the compute pipeline on `x` x `y` x `z` thread groups.
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) {
         debug_assert!(self.compute, "dispatch without a compute pipeline");
