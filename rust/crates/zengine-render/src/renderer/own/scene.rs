@@ -15,6 +15,7 @@
 use super::custom;
 use super::instance_cull::{self, InstanceCull};
 use super::light_probes::{OwnProbes, ProbeViews};
+use super::mesh_pool;
 use super::occlusion::ViewCulling;
 use super::*;
 use crate::cb::{InstanceData, ObjectCb};
@@ -37,11 +38,30 @@ use zengine_gi::SkyImage;
 /// (joints and weights, the second vertex buffer) and the joints its vertices reference.
 pub(in crate::renderer) struct OwnMesh {
     id: u64,
-    vb: gpu::Buffer,
-    ib: gpu::Buffer,
+    /// The vertices and indices: a page of the mesh pool shared with other meshes ([`mesh_pool`]), or buffers of the
+    /// mesh's own ([`NO_PAGE`]: lightmapped copies), from `first_vertex` and `first_index`.
+    vb: Arc<gpu::Buffer>,
+    ib: Arc<gpu::Buffer>,
+    page: u32,
+    first_vertex: u32,
+    first_index: u32,
     indices: u32,
     skin: Option<gpu::Buffer>,
     skin_joints: u32,
+    _slot: Option<mesh_pool::Slot>,
+}
+
+/// [`OwnMesh::page`] of a mesh in buffers of its own.
+const NO_PAGE: u32 = u32::MAX;
+
+impl OwnMesh {
+    /// Where the mesh's vertices and indices start in its buffers, in bytes.
+    fn vb_offset(&self) -> u64 {
+        self.first_vertex as u64 * mesh_pool::VERTEX_BYTES
+    }
+    fn ib_offset(&self) -> u64 {
+        self.first_index as u64 * mesh_pool::INDEX_BYTES
+    }
 }
 
 /// A depth array the shadow passes draw into a layer at a time and the main pass samples whole.
@@ -671,6 +691,7 @@ impl State {
         self.capture.capturing = self.capture.on;
         let capture_view = self.capture.begin_view();
         self.meshes.prune();
+        self.mesh_pool.seal(&self.device)?;
         self.update_streaming()?;
         self.virtual_textures.update(&self.device)?;
 
@@ -694,6 +715,7 @@ impl State {
             scene: pass,
             post,
             meshes,
+            mesh_pool,
             stats,
             occlusion,
             draws: draw_list,
@@ -734,7 +756,7 @@ impl State {
             if let Some(g) = meshes.get(m) {
                 return Some(g);
             }
-            match upload_mesh(device, &mut list, m) {
+            match upload_mesh(device, mesh_pool, &mut list, m) {
                 Ok(g) => g.map(|g| {
                     let g = Arc::new(g);
                     meshes.insert(m, g.clone());
@@ -1250,7 +1272,7 @@ impl State {
                 if let Some(g) = meshes.get(m) {
                     return Ok(Some(g));
                 }
-                let Some(g) = upload_mesh(device, &mut list, m)? else { return Ok(None) };
+                let Some(g) = upload_mesh(device, mesh_pool, &mut list, m)? else { return Ok(None) };
                 let g = Arc::new(g);
                 meshes.insert(m, g.clone());
                 Ok(Some(g))
@@ -1786,8 +1808,8 @@ impl State {
                     if let Some(feedback) = &c.material.feedback {
                         super::virtual_textures::bind_feedback(list, feedback)?;
                     }
-                    list.set_vertex_buffer(0, &mesh.vb, 0);
-                    list.set_index_buffer(&mesh.ib, 0, true);
+                    list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                    list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
                     let n = run.len() as u32;
                     let mut indirect = None;
                     if let Some(Culling::Indirect(offset, step, stream)) = plan {
@@ -1901,8 +1923,8 @@ impl State {
                 list.set_constants(1, bytemuck::bytes_of(&o))?;
                 if bound_mesh != Some(mesh.id) {
                     bound_mesh = Some(mesh.id);
-                    list.set_vertex_buffer(0, &mesh.vb, 0);
-                    list.set_index_buffer(&mesh.ib, 0, true);
+                    list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                    list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
                 }
                 if let Some(lm) = lightmap {
                     list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
@@ -2152,8 +2174,8 @@ impl State {
             list.set_samplers(&[pass.clamped; 7])?;
             match &run.mesh {
                 Some(m) => {
-                    list.set_vertex_buffer(0, &m.vb, 0);
-                    list.set_index_buffer(&m.ib, 0, true);
+                    list.set_vertex_buffer(0, &m.vb, m.vb_offset());
+                    list.set_index_buffer(&m.ib, m.ib_offset(), true);
                     list.draw_indexed(m.indices, run.capacity, 0, 0, 0);
                 }
                 None => list.draw_from(run.capacity * 6, 1, 0, 0),
@@ -2416,8 +2438,8 @@ fn motion(
             key.cull = rhi::Cull::None;
         }
         list.set_pipeline(pipelines.get(device, program, &key)?);
-        list.set_vertex_buffer(0, &mesh.vb, 0);
-        list.set_index_buffer(&mesh.ib, 0, true);
+        list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+        list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
         list.draw_indexed(mesh.indices, count, 0, 0, 0);
     }
     h.objects = current;
@@ -2480,6 +2502,13 @@ fn seen_casters(
 
 /// The depth of the `casters` among `draws` that `view` sees (`seen`): one instanced draw per mesh, cutout casters
 /// per material and alpha. Big entity batches the map sees enough of are culled on the GPU.
+/// Whether the plain shadow casters of meshes in the pool are drawn by multi-draws (backlog G-3); `ZENGINE_MDI=0`
+/// draws them a mesh at a time, as before (A/B measurements).
+fn multi_draw_casters() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ZENGINE_MDI").map_or(true, |v| v != "0"))
+}
+
 fn shadow_pass(
     list: &mut gpu::CommandList,
     device: &gpu::Device,
@@ -2506,18 +2535,25 @@ fn shadow_pass(
         key
     };
     // Runs of one mesh (and sidedness) drawn instanced; chunks of entity batches from their batch's buffer; skinned
-    // casters one at a time with their bone palettes (`programs`: for meshes, for skinned ones).
+    // casters one at a time with their bone palettes (`programs`: for meshes, for skinned ones). With `multi`, the
+    // plain runs of meshes in the pool go together: a multi-draw per sidedness and page.
     let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
-    let mut draw_runs = |list: &mut gpu::CommandList, programs: [&Program; 2], run: &[&Caster]| {
+    let mut commands: Vec<rhi::DrawIndexed> = Vec::new();
+    let mut draw_runs = |list: &mut gpu::CommandList, programs: [&Program; 2], run: &[&Caster], multi: bool| {
         let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin);
+        let mut pooled: Vec<(bool, u32, &[&Caster])> = Vec::new();
         for same in run.chunk_by(|a, b| key(a) == key(b)) {
             let (mesh, two_sided) = (&draws[same[0].draw as usize].r.gpu, same[0].two_sided);
+            if multi && !same[0].skin && !same[0].chunk && mesh.page != NO_PAGE {
+                pooled.push((two_sided, mesh.page, same));
+                continue;
+            }
             if same[0].skin {
                 let program = programs[1];
                 list.set_pipeline(pipelines.get(device, program, &key_of(program, VertexKind::Skinned, two_sided))?);
-                list.set_vertex_buffer(0, &mesh.vb, 0);
+                list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
                 list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
-                list.set_index_buffer(&mesh.ib, 0, true);
+                list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
                 for c in same {
                     let palette = draws[c.draw as usize].r.skin.as_ref().ok_or("a skinned caster without bones")?;
                     list.set_constants(4, bytemuck::cast_slice(palette))?;
@@ -2541,8 +2577,8 @@ fn shadow_pass(
                 program,
                 &key_of(program, VertexKind::MeshInstanced, two_sided),
             )?);
-            list.set_vertex_buffer(0, &mesh.vb, 0);
-            list.set_index_buffer(&mesh.ib, 0, true);
+            list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+            list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
             for (visible, args) in &culled {
                 list.set_vertex_buffer(1, visible, 0);
                 list.draw_indexed_indirect(args, 0);
@@ -2565,10 +2601,38 @@ fn shadow_pass(
             list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
             list.draw_indexed(mesh.indices, same.len() as u32, 0, 0, 0);
         }
+        // The pooled runs: one page bound, the instances of all runs in one stream, a command per run.
+        pooled.sort_by_key(|&(two_sided, page, _)| (two_sided, page));
+        let program = programs[0];
+        for group in pooled.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (two_sided, page) = (group[0].0, &draws[group[0].2[0].draw as usize].r.gpu);
+            list.set_pipeline(pipelines.get(
+                device,
+                program,
+                &key_of(program, VertexKind::MeshInstanced, two_sided),
+            )?);
+            list.set_vertex_buffer(0, &page.vb, 0);
+            list.set_index_buffer(&page.ib, 0, true);
+            instances.clear();
+            commands.clear();
+            for &(_, _, same) in group {
+                let mesh = &draws[same[0].draw as usize].r.gpu;
+                commands.push(rhi::DrawIndexed {
+                    indices: mesh.indices,
+                    instances: same.len() as u32,
+                    first_index: mesh.first_index,
+                    base_vertex: mesh.first_vertex as i32,
+                    first_instance: instances.len() as u32,
+                });
+                instances.extend(same.iter().map(|c| InstanceData::new(&draws[c.draw as usize].r.world, None)));
+            }
+            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+            list.draw_indexed_multi(&commands)?;
+        }
         Ok::<(), String>(())
     };
     let plain: Vec<&Caster> = seen.plain.iter().map(|&i| &casters.plain[i as usize]).collect();
-    draw_runs(list, [cx.shadow, cx.shadow_skinned], &plain)?;
+    draw_runs(list, [cx.shadow, cx.shadow_skinned], &plain, multi_draw_casters())?;
     // Cutout casters per material and alpha of the tint (what the pixels are dropped by), by mesh within.
     let cut: Vec<&Caster> = seen.cut.iter().map(|&i| &casters.cut[i as usize]).collect();
     for group in cut.chunk_by(|a, b| a.group == b.group) {
@@ -2581,7 +2645,7 @@ fn shadow_pass(
         let albedo = albedo.as_ref().and_then(View::as_own).map_or(cx.white, |v| v.as_ref());
         list.set_resources(&[Bind::Texture(albedo)])?;
         list.set_samplers(&[*sampler])?;
-        draw_runs(list, [cx.shadow_cutout, cx.shadow_cutout_skinned], group)?;
+        draw_runs(list, [cx.shadow_cutout, cx.shadow_cutout_skinned], group, false)?;
     }
     // Casters with a ShadowCaster pass: one draw each with their own program, properties and textures; instanced ones
     // together, of one pass, mesh and tint.
@@ -2598,8 +2662,8 @@ fn shadow_pass(
         if let Some(feedback) = &run.material.feedback {
             super::virtual_textures::bind_feedback(list, feedback)?;
         }
-        list.set_vertex_buffer(0, &mesh.vb, 0);
-        list.set_index_buffer(&mesh.ib, 0, true);
+        list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+        list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
         if first.instanced {
             instances.clear();
             instances.extend(same.iter().map(|o| {
@@ -2661,8 +2725,18 @@ impl OwnLightmaps<'_> {
         self.list.write_buffer(&vb, 0, vertices)?;
         self.list.write_buffer(&ib, 0, index_bytes)?;
         self.list.write_buffer(&uv, 0, uv2)?;
-        let mesh =
-            OwnMesh { id: resources::next_id(), vb, ib, indices: indices.len() as u32, skin: None, skin_joints: 0 };
+        let mesh = OwnMesh {
+            id: resources::next_id(),
+            vb: Arc::new(vb),
+            ib: Arc::new(ib),
+            page: NO_PAGE,
+            first_vertex: 0,
+            first_index: 0,
+            indices: indices.len() as u32,
+            skin: None,
+            skin_joints: 0,
+            _slot: None,
+        };
         Ok(OwnLightmapMesh { mesh, uv2: uv })
     }
 }
@@ -2679,17 +2753,18 @@ impl LightmapGpu for OwnLightmaps<'_> {
     }
 }
 
-/// `mesh` on the GPU, written by `list`; None without vertices or indices.
-fn upload_mesh(device: &gpu::Device, list: &mut gpu::CommandList, mesh: &Mesh) -> Result<Option<OwnMesh>, String> {
+/// `mesh` on the GPU, in a page of `pool`, written by `list`; None without vertices or indices.
+fn upload_mesh(
+    device: &gpu::Device,
+    pool: &mesh_pool::MeshPool,
+    list: &mut gpu::CommandList,
+    mesh: &Mesh,
+) -> Result<Option<OwnMesh>, String> {
     if mesh.vertices.is_empty() || mesh.indices.is_empty() {
         return Ok(None);
     }
     let vertices = resources::mesh_vertex_bytes(mesh);
-    let indices: &[u8] = bytemuck::cast_slice(&mesh.indices);
-    let vb = device.create_buffer(vertices.len() as u64, BufferUsage::VERTEX)?;
-    let ib = device.create_buffer(indices.len() as u64, BufferUsage::INDEX)?;
-    list.write_buffer(&vb, 0, &vertices)?;
-    list.write_buffer(&ib, 0, indices)?;
+    let placed = pool.place(device, list, &vertices, bytemuck::cast_slice(&mesh.indices))?;
     let (skin, skin_joints) = match resources::mesh_skin_bytes(mesh) {
         Some((bytes, joints)) => {
             let skin = device.create_buffer(bytes.len() as u64, BufferUsage::VERTEX)?;
@@ -2698,6 +2773,16 @@ fn upload_mesh(device: &gpu::Device, list: &mut gpu::CommandList, mesh: &Mesh) -
         }
         None => (None, 0),
     };
-    let indices = mesh.indices.len() as u32;
-    Ok(Some(OwnMesh { id: resources::next_id(), vb, ib, indices, skin, skin_joints }))
+    Ok(Some(OwnMesh {
+        id: resources::next_id(),
+        vb: placed.vb,
+        ib: placed.ib,
+        page: placed.page,
+        first_vertex: placed.first_vertex,
+        first_index: placed.first_index,
+        indices: mesh.indices.len() as u32,
+        skin,
+        skin_joints,
+        _slot: Some(placed.slot),
+    }))
 }
