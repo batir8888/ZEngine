@@ -156,6 +156,8 @@ pub(super) struct ScenePass {
     spare_instances: Vec<Vec<InstanceData>>,
     /// Orders of the draw list's records kept across frames.
     orders: ListOrders,
+    /// Vertices of skinned renderers with blend shapes.
+    morphs: Morphs,
 }
 
 /// What occlusion culling makes of a run of the main pass.
@@ -265,13 +267,86 @@ struct MaterialBinds {
     sampler: gpu::Sampler,
 }
 
-/// What the backend keeps of a draw list record: the mesh's buffers, a skinned one's bone palette of this frame
-/// and the instance buffers of entity batches.
+/// What the backend keeps of a draw list record: the mesh's buffers, a skinned one's pose of this frame and the
+/// instance buffers of entity batches.
 pub(in crate::renderer) struct OwnDraws;
+
+/// The pose of a skinned record this frame: its bone palette and, with its blend shapes applied, the vertices it
+/// draws instead of the mesh's ([`Morphs`]).
+pub(in crate::renderer) struct OwnPose {
+    palette: Arc<Vec<[f32; 16]>>,
+    vertices: Option<Arc<gpu::Buffer>>,
+}
+
+impl OwnPose {
+    /// The vertex buffer and offset the record draws from.
+    fn vertices<'a>(&'a self, mesh: &'a OwnMesh) -> (&'a gpu::Buffer, u64) {
+        match &self.vertices {
+            Some(b) => (b, 0),
+            None => (&mesh.vb, mesh.vb_offset()),
+        }
+    }
+}
+
+/// The morphed vertices of a skinned renderer: written again when its weights or mesh change.
+#[derive(Default)]
+struct Morph {
+    buffer: Option<Arc<gpu::Buffer>>,
+    /// What the buffer holds: the mesh (its address and vertex count) and the weights.
+    mesh: (usize, usize),
+    weights: Vec<f32>,
+    /// The update that last drew it (unused ones are dropped).
+    used: u64,
+}
+
+/// The morphed vertices of the skinned renderers by scene and object, the count of updates and the vertices to write
+/// this update.
+#[derive(Default)]
+struct Morphs {
+    of: FastMap<(u64, ObjectId), Morph>,
+    update: u64,
+    vertices: Vec<zengine_assets::Vertex>,
+    writes: Vec<(Arc<gpu::Buffer>, Vec<u8>)>,
+}
+
+impl Morphs {
+    /// The vertices of skinned renderer `sid` with its blend shape weights applied to `mesh` (CPU morphing before
+    /// the GPU skinning), queued in `writes` when they change; None when no weight moves anything or without memory
+    /// for them (the mesh's own vertices).
+    fn of(
+        &mut self,
+        device: &gpu::Device,
+        scene: &Scene,
+        sid: ObjectId,
+        mesh: &Arc<zengine_assets::Mesh>,
+    ) -> Option<Arc<gpu::Buffer>> {
+        let weights = scene.get_as::<SkinnedMeshRenderer>(sid).map_or(&[][..], |s| &s.blend_shape_weights[..]);
+        let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
+        if weights.iter().all(|&w| w == 0.0) {
+            return None;
+        }
+        let m = self.of.entry((scene.uid(), sid)).or_default();
+        m.used = self.update;
+        let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
+        if let Some(b) = m.buffer.as_ref().filter(|_| m.mesh == key && m.weights == weights) {
+            return Some(b.clone());
+        }
+        let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
+        if m.buffer.as_ref().is_none_or(|b| b.size < size) {
+            // The lists that drew from the old buffer keep it until they finish.
+            m.buffer = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
+        }
+        mesh.morphed_vertices(weights, &mut self.vertices);
+        let buffer = m.buffer.clone().expect("made");
+        self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
+        (m.mesh, m.weights) = (key, weights.to_vec());
+        Some(buffer)
+    }
+}
 
 impl DrawGpu for OwnDraws {
     type Mesh = Arc<OwnMesh>;
-    type Skin = Arc<Vec<[f32; 16]>>;
+    type Skin = Arc<OwnPose>;
     type Instances = Arc<gpu::Buffer>;
     fn deformable(mesh: &Arc<OwnMesh>) -> bool {
         mesh.skin.is_some()
@@ -659,6 +734,7 @@ impl ScenePass {
             cull: InstanceCull::default(),
             spare_instances: Vec::new(),
             orders: ListOrders::default(),
+            morphs: Morphs::default(),
         })
     }
 }
@@ -775,12 +851,15 @@ impl State {
         let deformed = draw_list.deformed();
         let mut left_out = Vec::new();
         let mut palette = Vec::new();
+        pass.morphs.update += 1;
         for (i, kind) in deformed {
             let drawn = match kind {
                 DrawKind::Terrain(tid) => draw_list.update_terrain(db, scene, i, tid, &mut gpu_mesh),
                 DrawKind::Skinned(sid) => match draw_list.pose(scene, i, sid, &mut palette) {
                     Some(bounds) => {
-                        draw_list.posed(i, Arc::new(palette.clone()), bounds);
+                        // Blend shapes move the vertices within the padding of the bounds around the bones.
+                        let vertices = pass.morphs.of(device, scene, sid, &draw_list[i].mesh);
+                        draw_list.posed(i, Arc::new(OwnPose { palette: Arc::new(palette.clone()), vertices }), bounds);
                         true
                     }
                     None => false,
@@ -791,6 +870,8 @@ impl State {
                 left_out.push(draw_list[i].go);
             }
         }
+        let update = pass.morphs.update;
+        pass.morphs.of.retain(|_, m| m.used == update);
         lap("CPU.Items.Deformed", &mut stage);
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
         // batch (written below by the list the meshes' uploads hold), the others a record per instance.
@@ -822,6 +903,9 @@ impl State {
             list.write_buffer(&buffer, 0, bytemuck::cast_slice(&data))?;
             data.clear();
             pass.spare_instances.push(data);
+        }
+        for (buffer, bytes) in pass.morphs.writes.drain(..) {
+            list.write_buffer(&buffer, 0, &bytes)?;
         }
         if let Some(e) = upload_failed {
             draw_list.invalidate(); // its records without a mesh are made again
@@ -1861,10 +1945,10 @@ impl State {
                 // binds its lightmap too.
                 let rebind =
                     lightmap.is_some() || bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
-                let palette = r.skin.as_ref().filter(|_| lightmap.is_none());
+                let pose = r.skin.as_ref().filter(|_| lightmap.is_none());
                 let kind = if lightmap.is_some() {
                     2
-                } else if palette.is_some() {
+                } else if pose.is_some() {
                     3
                 } else {
                     instanced as u8
@@ -1921,18 +2005,21 @@ impl State {
                 let st = lightmap.map(|lm| lm.scale_offset);
                 let o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, st);
                 list.set_constants(1, bytemuck::bytes_of(&o))?;
-                if bound_mesh != Some(mesh.id) {
-                    bound_mesh = Some(mesh.id);
-                    list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                // Morphed vertices are the renderer's own: the next draw binds the mesh's again.
+                let morphed = pose.is_some_and(|p| p.vertices.is_some());
+                if bound_mesh != Some(mesh.id) || morphed {
+                    bound_mesh = if morphed { None } else { Some(mesh.id) };
+                    let (vb, offset) = pose.map_or((&*mesh.vb, mesh.vb_offset()), |p| p.vertices(mesh));
+                    list.set_vertex_buffer(0, vb, offset);
                     list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
                 }
                 if let Some(lm) = lightmap {
                     list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
                 }
-                if let Some(palette) = palette {
+                if let Some(pose) = pose {
                     // Vertices skinned into world space: the bone palette and the joints and weights.
                     list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
-                    list.set_constants(4, bytemuck::cast_slice(palette))?;
+                    list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
                 }
                 if let Some((visible, args)) = batch {
                     // A big batch: all its instances, culled on the GPU (with occlusion culling, a record per part).
@@ -2407,11 +2494,12 @@ fn motion(
             }
             None
         } else {
-            current.insert(id, (mesh.id, r.world, r.skin.clone()));
-            if let Some(palette) = &r.skin {
+            current.insert(id, (mesh.id, r.world, r.skin.as_ref().map(|p| p.palette.clone())));
+            if let Some(pose) = &r.skin {
+                // Changed weights alone leave no motion (backlog G-4).
                 old.and_then(|v| v.2.as_ref())
-                    .filter(|p| p.len() == palette.len() && *p != palette)
-                    .map(|p| (palette, p))
+                    .filter(|p| p.len() == pose.palette.len() && ***p != *pose.palette)
+                    .map(|p| (pose, p))
             } else {
                 if let Some((_, previous, _)) = old
                     && *previous != r.world
@@ -2421,8 +2509,10 @@ fn motion(
                 None
             }
         };
+        let mut vertices = (&*mesh.vb, mesh.vb_offset());
         let (program, vertex, count) = if let Some((now, old)) = skin {
-            list.set_constants(4, bytemuck::cast_slice(now))?;
+            vertices = now.vertices(mesh);
+            list.set_constants(4, bytemuck::cast_slice(&now.palette))?;
             list.set_constants(6, bytemuck::cast_slice(old))?;
             list.set_vertex_buffer(1, mesh.skin.as_ref().expect("skinned mesh"), 0);
             (&shaders.skin, VertexKind::MotionSkinned, 1)
@@ -2438,7 +2528,7 @@ fn motion(
             key.cull = rhi::Cull::None;
         }
         list.set_pipeline(pipelines.get(device, program, &key)?);
-        list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+        list.set_vertex_buffer(0, vertices.0, vertices.1);
         list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
         list.draw_indexed(mesh.indices, count, 0, 0, 0);
     }
@@ -2551,12 +2641,13 @@ fn shadow_pass(
             if same[0].skin {
                 let program = programs[1];
                 list.set_pipeline(pipelines.get(device, program, &key_of(program, VertexKind::Skinned, two_sided))?);
-                list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
                 list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
                 list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
                 for c in same {
-                    let palette = draws[c.draw as usize].r.skin.as_ref().ok_or("a skinned caster without bones")?;
-                    list.set_constants(4, bytemuck::cast_slice(palette))?;
+                    let pose = draws[c.draw as usize].r.skin.as_ref().ok_or("a skinned caster without bones")?;
+                    let (vb, offset) = pose.vertices(mesh);
+                    list.set_vertex_buffer(0, vb, offset);
+                    list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
                     list.draw_indexed(mesh.indices, 1, 0, 0, 0);
                 }
                 continue;

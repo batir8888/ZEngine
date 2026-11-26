@@ -273,6 +273,21 @@ pub struct NativeApi {
     /// alike), 1 reads it into `result`, 2 sets a trigger, 3 resets one. Returns 1 when the parameter exists.
     pub anim_param:
         Option<unsafe extern "C" fn(comp: u32, op: i32, name: *const c_char, value: f32, result: *mut f32) -> i32>,
+    /// The blend shapes of a SkinnedMeshRenderer (component id). `op` 0: their count; 1: the name of shape `index`
+    /// into `name` (`cap` bytes), its length; 2: the index of the NUL-terminated `name`, -1 without one; 3: the weights
+    /// from `index` into `values` (at most `count`), how many; 4: sets `count` weights from `index`, how many. -1 for
+    /// other components or shapes out of range.
+    pub blend_shapes: Option<
+        unsafe extern "C" fn(
+            comp: u32,
+            op: i32,
+            index: i32,
+            values: *mut f32,
+            count: i32,
+            name: *mut c_char,
+            cap: i32,
+        ) -> i32,
+    >,
 }
 
 impl NativeApi {
@@ -402,7 +417,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 120 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 121 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -426,6 +441,7 @@ const _: () = assert!(offset_of!(NativeApi, render_instances) == 8 + 109 * P);
 const _: () = assert!(offset_of!(NativeApi, rb2d_get_velocity) == 8 + 110 * P);
 const _: () = assert!(offset_of!(NativeApi, nav_agent_state) == 8 + 118 * P);
 const _: () = assert!(offset_of!(NativeApi, anim_param) == 8 + 119 * P);
+const _: () = assert!(offset_of!(NativeApi, blend_shapes) == 8 + 120 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

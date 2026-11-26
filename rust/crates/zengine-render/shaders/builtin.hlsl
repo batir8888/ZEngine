@@ -3,7 +3,7 @@ cbuffer MaterialCB : register(b2) {
     float4 emission;
     float4 misc;            // x: specular, y: shininess, z: unlit, w: has texture
     float4 tiling;          // xy
-    float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff
+    float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff, z: maps on uv1 (MapUv)
     float4 misc3;           // x: has normal map, y: normal scale
     float4 misc4;           // x: metallic, y: roughness, z: occlusion strength
     float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map
@@ -15,7 +15,7 @@ struct VSOut {
     float3 wpos : TEXCOORD0;
     float3 nrm : TEXCOORD1;
     float2 uv : TEXCOORD2;
-    float2 uv2 : TEXCOORD3;   // lightmap (lightmapped draws)
+    float2 uv2 : TEXCOORD3;   // lightmap (lightmapped draws), else the second UV set (uv of meshes without one)
 };
 
 VSOut VSMesh(VSIn i) {
@@ -25,7 +25,7 @@ VSOut VSMesh(VSIn i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)worldInvT);
     o.uv = i.uv;
-    o.uv2 = 0;
+    o.uv2 = i.uv;
     return o;
 }
 
@@ -57,13 +57,13 @@ VSOut VSMeshInst(VSInInst i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, n);
     o.uv = i.uv;
-    o.uv2 = 0;
+    o.uv2 = i.uv;
     return o;
 }
 
 struct VSInSkin {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
-    uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT;
+    uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; float2 uv1 : TEXCOORD1;
 };
 VSOut VSSkinned(VSInSkin i) {
     float4x4 m = bones[i.joints.x] * i.weights.x + bones[i.joints.y] * i.weights.y +
@@ -74,7 +74,7 @@ VSOut VSSkinned(VSInSkin i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)m);
     o.uv = i.uv;
-    o.uv2 = 0;
+    o.uv2 = i.uv1;
     return o;
 }
 
@@ -86,6 +86,14 @@ float3 DecodeNormal(float2 f) {
     float t = saturate(-n.z);
     n.xy += select(n.xy >= 0.0, -t, t);
     return normalize(n);
+}
+
+// The texture coordinates of a map (misc2.z bit: 1 albedo, 2 normal, 4 metallic/roughness, 8 occlusion, 16 emission):
+// the second set when the material asks for it, never on lightmapped draws (their uv2 is the lightmap's).
+float2 MapUv(VSOut i, uint bit) {
+    uint maps = lodFade.w > 0.5 ? 0u : (uint)(misc2.z + 0.5);
+    float2 uv = (maps & bit) != 0u ? i.uv2 : i.uv;
+    return uv * tiling.xy;
 }
 
 // The built-in material. `gbuf` (screen-space reflections): xy octahedral normal, z smoothness, w reflectance at
@@ -105,22 +113,23 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     float3 N = normalize(i.nrm);
     if (!front) N = -N;
     if (misc3.x > 0.5) {
-        float3 tn = normalTex.SampleBias(samLinear, i.uv * tiling.xy, debugParams.w).xyz * 2.0 - 1.0;
+        float2 nuv = MapUv(i, 2u);
+        float3 tn = normalTex.SampleBias(samLinear, nuv, debugParams.w).xyz * 2.0 - 1.0;
         tn.xy *= misc3.y;
-        N = PerturbNormal(N, i.wpos, i.uv * tiling.xy, tn);
+        N = PerturbNormal(N, i.wpos, nuv, tn);
     }
     float3 V = normalize(cameraPos.xyz - i.wpos);
     float3 albedo = ToLinear(matColor.rgb * tint.rgb);
     float alpha = matColor.a * tint.a;
     if (misc.w > 0.5) {
-        float4 t = albedoTex.SampleBias(samLinear, i.uv * tiling.xy, debugParams.w);
+        float4 t = albedoTex.SampleBias(samLinear, MapUv(i, 1u), debugParams.w);
         albedo *= t.rgb;
         alpha *= t.a;
     }
     if (misc2.x > 0.5 && misc2.x < 1.5) clip(alpha - misc2.y);
     float outAlpha = misc2.x > 1.5 ? saturate(alpha) : 1.0;
     float3 em = ToLinear(emission.rgb);
-    if (misc5.z > 0.5) em *= emissionTex.SampleBias(samLinear, i.uv * tiling.xy, debugParams.w).rgb;
+    if (misc5.z > 0.5) em *= emissionTex.SampleBias(samLinear, MapUv(i, 16u), debugParams.w).rgb;
     // Scene view draw modes.
     int dm = (int)(debugParams.x + 0.5);
     if (dm == 3) return float4(albedo + em, outAlpha);                       // unlit: textures and colors only
@@ -152,13 +161,12 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     if (misc.z > 0.5) return float4(lerp(albedo + em, ToLinear(fogColor.rgb), fog), outAlpha);
 
     float metallic = misc4.x, roughness = misc4.y, ao = 1.0;
-    float2 muv = i.uv * tiling.xy;
     if (misc5.x > 0.5) {
-        float3 mr = metalRoughTex.SampleBias(samLinear, muv, debugParams.w).rgb;   // glTF layout: G roughness, B metallic
+        float3 mr = metalRoughTex.SampleBias(samLinear, MapUv(i, 4u), debugParams.w).rgb;   // glTF layout: G roughness, B metallic
         roughness *= mr.g;
         metallic *= mr.b;
     }
-    if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.SampleBias(samLinear, muv, debugParams.w).r, misc4.z);
+    if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.SampleBias(samLinear, MapUv(i, 8u), debugParams.w).r, misc4.z);
     if (dm == 4) metallic = 0.0;
     // Lightmapped objects take their ambient light from the lightmap, the others from the probes / the scene.
     float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos);
@@ -177,7 +185,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
 // The shadow of a cutout material: light comes through its holes.
 void PSShadowCutout(VSOut i) {
     float alpha = matColor.a * tint.a;
-    if (misc.w > 0.5) alpha *= albedoTex.SampleBias(samLinear, i.uv * tiling.xy, debugParams.w).a;
+    if (misc.w > 0.5) alpha *= albedoTex.SampleBias(samLinear, MapUv(i, 1u), debugParams.w).a;
     clip(alpha - misc2.y);
 }
 

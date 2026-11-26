@@ -81,16 +81,18 @@ pub(crate) fn instance_transform(world: &Mat4) -> [f32; 12] {
     t
 }
 
-/// `mesh` posed by the joint matrices of `bones` (world space, as the skinning shader does it).
-fn skin_on_cpu(scene: &Scene, mesh: &Mesh, bones: &[ObjectId]) -> Mesh {
+/// `mesh` with its blend shapes at `blend_shape_weights`, posed by the joint matrices of `bones` (world space, as the
+/// skinning shader does it).
+fn skin_on_cpu(scene: &Scene, mesh: &Mesh, bones: &[ObjectId], blend_shape_weights: &[f32]) -> Mesh {
     let palette: Vec<Mat4> = (0..mesh.bind_poses.len())
         .map(|j| match bones.get(j) {
             Some(&b) if b != 0 && scene.is_alive(b) => mesh.bind_poses[j] * scene.local_to_world(b),
             _ => Mat4 { m: [[0.0; 4]; 4] },
         })
         .collect();
-    let vertices = mesh
-        .vertices
+    let mut morphed = Vec::new();
+    mesh.morphed_vertices(blend_shape_weights, &mut morphed); // the blend shapes before the bones, as drawn
+    let vertices = morphed
         .iter()
         .zip(&mesh.skin)
         .map(|(v, s)| {
@@ -135,7 +137,7 @@ fn renderer_geometry(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) ->
         };
         let bones: Vec<ObjectId> =
             sm.bones.as_array().map_or_else(Vec::new, |a| a.iter().map(|b| ref_id(b).unwrap_or(0)).collect());
-        return Some((Arc::new(skin_on_cpu(scene, &mesh, &bones)), Mat4::IDENTITY));
+        return Some((Arc::new(skin_on_cpu(scene, &mesh, &bones, &sm.blend_shape_weights)), Mat4::IDENTITY));
     }
     if let Some(id) = scene.find_component::<Terrain>(go)
         && enabled(scene, id)

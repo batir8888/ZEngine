@@ -13,14 +13,14 @@ use zengine_anim::{
     model_import_settings, resolve_animation_path, sample, set_model_import_settings,
 };
 use zengine_assets::{AssetDatabase, AssetType};
-use zengine_core::{ObjectId, files};
+use zengine_core::{Json, ObjectId, files};
 use zengine_math::Vec3;
 use zengine_scene::components::{
     Animator, MeshCollider, MeshRenderer, SkinnedMeshRenderer, register_builtin_components,
 };
 use zengine_scene::{Component, Scene};
 
-use crate::common::build_gltf;
+use crate::common::{base64, build_gltf};
 
 fn near(a: f32, b: f32, eps: f32) -> bool {
     (a - b).abs() < eps
@@ -298,4 +298,130 @@ fn glb_integer_indices() {
         // Winding reversed for the mirrored X.
         assert_eq!(p.mesh.as_ref().unwrap().indices, vec![0, 2, 1, 0, 3, 2]);
     }
+}
+
+/// The strip of [`build_gltf`] with first and second UVs, a dense morph target "Lift" (the upper vertices 0.25 along
+/// +X of the file), a sparse one "Push" (vertex 3 by 0.5 along Z, with a normal delta), the mesh's weights and the
+/// node's, and a normal map on the second UV set.
+fn morph_gltf() -> String {
+    let mut j: Json = serde_json::from_str(&build_gltf()).unwrap();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut put = |fs: &[f32]| {
+        let o = buf.len();
+        fs.iter().for_each(|f| buf.extend(f.to_le_bytes()));
+        (o, buf.len() - o)
+    };
+    let uv0 = put(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+    let uv1 = put(&[0.5, 0.5, 0.75, 0.5, 0.5, 0.75, 0.75, 0.75]);
+    let lift = put(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.25, 0.0, 0.0, 0.25, 0.0, 0.0]);
+    let push = put(&[0.0, 0.0, 0.5]);
+    let push_n = put(&[0.0, 1.0, 0.0]);
+    let index = {
+        let o = buf.len();
+        buf.extend(3u16.to_le_bytes());
+        buf.extend([0, 0]);
+        (o, 2)
+    };
+    let views = j["bufferViews"].as_array_mut().unwrap();
+    let first = views.len();
+    for (o, len) in [uv0, uv1, lift, push, push_n, index] {
+        views.push(json!({"buffer": 1, "byteOffset": o, "byteLength": len}));
+    }
+    j["buffers"].as_array_mut().unwrap().push(
+        json!({"byteLength": buf.len(), "uri": format!("data:application/octet-stream;base64,{}", base64(&buf))}),
+    );
+    let accessors = j["accessors"].as_array_mut().unwrap();
+    let a = accessors.len();
+    let sparse = |values: usize| {
+        json!({"componentType": 5126, "count": 4, "type": "VEC3", "sparse": {"count": 1,
+            "indices": {"bufferView": first + 5, "componentType": 5123}, "values": {"bufferView": values}}})
+    };
+    accessors.extend([
+        json!({"bufferView": first, "componentType": 5126, "count": 4, "type": "VEC2"}),
+        json!({"bufferView": first + 1, "componentType": 5126, "count": 4, "type": "VEC2"}),
+        json!({"bufferView": first + 2, "componentType": 5126, "count": 4, "type": "VEC3"}),
+        sparse(first + 3),
+        sparse(first + 4),
+    ]);
+    let mesh = &mut j["meshes"][0];
+    mesh["weights"] = json!([0.5, 0.0]);
+    mesh["extras"] = json!({"targetNames": ["Lift", "Push"]});
+    let prim = &mut mesh["primitives"][0];
+    prim["attributes"]["TEXCOORD_0"] = json!(a);
+    prim["attributes"]["TEXCOORD_1"] = json!(a + 1);
+    prim["targets"] = json!([{"POSITION": a + 2}, {"POSITION": a + 3, "NORMAL": a + 4}]);
+    j["materials"][0]["normalTexture"] = json!({"index": 0, "texCoord": 1});
+    j["nodes"][3]["weights"] = json!([0.25, -1.0]);
+    j.to_string()
+}
+
+/// glTF morph targets (dense and sparse, names, weights of the mesh and the node), the second UV set and a map on it;
+/// the targets follow the vertices through the import settings' normals and scale.
+#[test]
+fn model_blend_shapes_and_second_uvs() {
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    install(&mut db);
+    files::write_text_file(root.join("Assets/morph.gltf"), &morph_gltf()).unwrap();
+    db.refresh();
+    let r = db.find_by_path("Assets/morph.gltf").unwrap().guid.to_string();
+
+    let mesh = db.load_mesh(&format!("{r}#m0.0")).expect("mesh");
+    assert_eq!(mesh.uv1.len(), mesh.vertices.len());
+    let names: Vec<&str> = mesh.blend_shapes.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Lift", "Push"]);
+    assert_eq!(mesh.blend_shapes.iter().map(|b| b.default_weight).collect::<Vec<_>>(), [0.5, 0.0]);
+    let check = |mesh: &zengine_assets::Mesh, scale: f32| {
+        let (lift, push) = (&mesh.blend_shapes[0], &mesh.blend_shapes[1]);
+        assert!(!lift.vertices.is_empty() && lift.normals.is_empty());
+        for (k, &v) in lift.vertices.iter().enumerate() {
+            assert!(near(mesh.vertices[v as usize].position.y, 2.0 * scale, 1e-4), "Lift moves the upper vertices");
+            assert!((lift.positions[k] - Vec3::new(-0.25 * scale, 0.0, 0.0)).length() < 1e-5, "mirrored X");
+        }
+        assert!(!push.vertices.is_empty() && push.normals.len() == push.vertices.len());
+        for (k, &v) in push.vertices.iter().enumerate() {
+            let p = mesh.vertices[v as usize].position;
+            assert!(near(p.x, -0.5 * scale, 1e-4) && near(p.y, 2.0 * scale, 1e-4), "file vertex 3: {p:?}");
+            assert!((push.positions[k] - Vec3::new(0.0, 0.0, 0.5 * scale)).length() < 1e-5);
+            assert!((push.normals[k] - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-5);
+        }
+        // The second UVs stay with their vertices: (0.75, 0.75) at file vertex 3.
+        for (v, uv) in mesh.vertices.iter().zip(&mesh.uv1) {
+            assert!(near(uv.x, if v.position.x < 0.0 { 0.75 } else { 0.5 }, 1e-5), "{v:?} {uv:?}");
+            assert!(near(uv.y, if v.position.y > 1.0 * scale { 0.75 } else { 0.5 }, 1e-5), "{v:?} {uv:?}");
+        }
+        let mut morphed = Vec::new();
+        mesh.morphed_vertices(&[1.0, -1.0], &mut morphed);
+        for (v, m) in mesh.vertices.iter().zip(&morphed) {
+            let upper = v.position.y > 1.0 * scale;
+            let corner = upper && v.position.x < 0.0;
+            let want = v.position
+                + if upper { Vec3::new(-0.25 * scale, 0.0, 0.0) } else { Vec3::ZERO }
+                + if corner { Vec3::new(0.0, 0.0, -0.5 * scale) } else { Vec3::ZERO };
+            assert!((m.position - want).length() < 1e-4, "{m:?} != {want:?}");
+            assert!(near(m.normal.length(), 1.0, 1e-4));
+        }
+    };
+    check(&mesh, 1.0);
+    let mat = db.load_material(&format!("{r}#mat0")).unwrap();
+    assert_eq!(mat.uv1_maps, zengine_assets::Material::UV1_NORMAL);
+    let back = zengine_assets::Material::from_json(&mat.to_json(), "m");
+    assert_eq!(back.uv1_maps, mat.uv1_maps, "uv1Maps round trip");
+
+    // The node's weights win over the mesh's.
+    let mut scene = Scene::new();
+    instantiate_model(&mut db, &mut scene, &r, None).expect("instance");
+    let body = find_named(&scene, "Body").expect("Body");
+    let smr = scene.get_component::<SkinnedMeshRenderer>(body).unwrap();
+    assert_eq!(smr.blend_shape_weights, [0.25, -1.0]);
+
+    // Recalculated normals split and weld the vertices again, the scale scales the deltas.
+    let s = ModelImportSettings { scale: 2.0, normals: 1, ..Default::default() };
+    assert!(set_model_import_settings(&mut db, "Assets/morph.gltf", &s));
+    let scaled = db.load_mesh(&format!("{r}#m0.0")).expect("mesh");
+    check(&scaled, 2.0);
 }

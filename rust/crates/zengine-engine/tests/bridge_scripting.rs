@@ -18,7 +18,9 @@ use zengine_core::Json;
 use zengine_engine::Engine;
 use zengine_math::{Vec2, Vec3};
 use zengine_platform::input::{self, InputEvent};
-use zengine_scene::components::{Animator, BoxCollider2D, Camera, ScriptComponent, Tilemap, UIDocument};
+use zengine_scene::components::{
+    Animator, BoxCollider2D, Camera, ScriptComponent, SkinnedMeshRenderer, Tilemap, UIDocument,
+};
 use zengine_ui::uitk::TextField;
 
 #[test]
@@ -33,6 +35,7 @@ fn scripts_through_the_bridge() {
     scriptable_objects(&engine, &root);
     ui_toolkit(&engine, &root);
     animation(&engine, &root);
+    blend_shapes(&engine, &root);
     canvas_ui(&engine, &root);
     shaders(&engine, &root);
     component_lookup(&engine, &root);
@@ -1296,6 +1299,95 @@ public class AnimProbe : MonoBehaviour
     e.exit_play();
     let y = e.scene().borrow().transform(find(e, "AnimHero")).local_position.y;
     assert!(near(y, 0.0, 0.01)); // the pose is not kept after Stop
+}
+
+const SHAPE_PROBE_CS: &str = r#"using ZEngine;
+
+public class ShapeProbe : MonoBehaviour
+{
+    int frame;
+    void LateUpdate()
+    {
+        if (++frame != 2) return;
+        var s = GetComponent<SkinnedMeshRenderer>();
+        int blink = s.GetBlendShapeIndex("Blink");
+        bool before = s.GetBlendShapeWeight(0) == 0.25f;
+        s.SetBlendShapeWeight(blink, -0.5f);
+        bool negative = s.GetBlendShapeWeight(blink) == -0.5f;
+        int set = s.SetBlendShapeWeights(new float[] { 0.75f, 2f, 9f });
+        var got = new float[4];
+        int read = s.GetBlendShapeWeights(got);
+        bool threw = false;
+        try { s.SetBlendShapeWeight(2, 1f); } catch (System.ArgumentOutOfRangeException) { threw = true; }
+        new GameObject("Shapes:" + s.blendShapeCount + ":" + s.GetBlendShapeName(1) + ":" + blink + ":"
+                       + s.GetBlendShapeIndex("Nope") + ":" + before + ":" + negative + ":" + set + ":" + read + ":"
+                       + (got[0] == 0.75f) + ":" + (got[1] == 2f) + ":" + threw);
+    }
+}
+"#;
+
+/// Blend shapes from scripts (backlog G-4): names, lookup by name, weights one by one and in one call, any sign.
+fn blend_shapes(e: &Engine, root: &Path) {
+    // A skinned triangle with two morph targets, its buffer in a file of its own.
+    let mut bin: Vec<u8> = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend(f.to_le_bytes());
+    }
+    bin.extend([0u8; 12]); // joints
+    for _ in 0..3 {
+        for f in [1.0f32, 0.0, 0.0, 0.0] {
+            bin.extend(f.to_le_bytes());
+        }
+    }
+    for _ in 0..2 {
+        for f in [0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.0] {
+            bin.extend(f.to_le_bytes());
+        }
+    }
+    std::fs::create_dir_all(root.join("Assets/Shapes")).unwrap();
+    std::fs::write(root.join("Assets/Shapes/Face.bin"), &bin).unwrap();
+    let view = |o: usize, len: usize| json!({"buffer": 0, "byteOffset": o, "byteLength": len});
+    let acc = |v: usize, ct: u32, ty: &str| json!({"bufferView": v, "componentType": ct, "count": 3, "type": ty});
+    let gltf = json!({
+        "asset": {"version": "2.0"},
+        "buffers": [{"byteLength": bin.len(), "uri": "Face.bin"}],
+        "bufferViews": [view(0, 36), view(36, 12), view(48, 48), view(96, 36), view(132, 36)],
+        "accessors": [acc(0, 5126, "VEC3"), acc(1, 5121, "VEC4"), acc(2, 5126, "VEC4"), acc(3, 5126, "VEC3"),
+                      acc(4, 5126, "VEC3")],
+        "meshes": [{"name": "Face", "weights": [0.25, 0.0], "extras": {"targetNames": ["Smile", "Blink"]},
+            "primitives": [{"attributes": {"POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2},
+                            "targets": [{"POSITION": 3}, {"POSITION": 4}]}]}],
+        "skins": [{"joints": [1]}],
+        "nodes": [{"name": "Head", "mesh": 0, "skin": 0}, {"name": "Bone"}],
+        "scenes": [{"nodes": [0, 1]}],
+        "scene": 0,
+    });
+    write(&root.join("Assets/Shapes/Face.gltf"), &gltf.to_string());
+    write(&root.join("Assets/Scripts/ShapeProbe.cs"), SHAPE_PROBE_CS);
+    rebuild(e);
+    e.new_scene("Shapes");
+    e.db().borrow_mut().refresh();
+    let model = e.db().borrow().ref_from_path("Assets/Shapes/Face.gltf");
+    let head = {
+        let mut db = e.db().borrow_mut();
+        let mut s = e.scene().borrow_mut();
+        let root = zengine_anim::instantiate_model(&mut db, &mut s, &model, None).expect("model");
+        let head = s.objects().iter().copied().find(|&g| s.get(g).unwrap().name == "Head").expect("Head");
+        add_script(&mut s, head, "ShapeProbe");
+        assert!(s.get(root).is_some());
+        head
+    };
+    let weights = || {
+        let s = e.scene().borrow();
+        s.get_component::<SkinnedMeshRenderer>(head).unwrap().blend_shape_weights.clone()
+    };
+    assert_eq!(weights(), [0.25, 0.0], "the file's weights");
+    assert!(e.enter_play());
+    tick(e, 3, DT);
+    let n = "Shapes:2:Blink:1:-1:True:True:2:2:True:True:True";
+    assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Shapes")).collect::<Vec<_>>());
+    assert_eq!(weights(), [0.75, 2.0]);
+    e.exit_play();
 }
 
 fn canvas_ui(e: &Engine, root: &Path) {

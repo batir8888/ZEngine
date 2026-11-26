@@ -344,7 +344,7 @@ namespace ZEngine
     }
 
     // A mesh deformed by bone objects (models with skeletal animation get one per skinned mesh).
-    public sealed class SkinnedMeshRenderer : Renderer
+    public sealed unsafe class SkinnedMeshRenderer : Renderer
     {
         // One Transform per joint of the mesh's skin (null where the bone object is gone).
         public Transform?[] bones
@@ -370,5 +370,50 @@ namespace ZEngine
                 Native.Service("render.setBones", id.ToString(System.Globalization.CultureInfo.InvariantCulture), ids.ToString());
             }
         }
+
+        // Blend shapes (morph targets) of the mesh, and this renderer's weights of them: 1 is the full target, any
+        // sign or size works. Instantiating a model sets the weights of its file. They go through one direct function
+        // (NativeApi.BlendShapes): scripts set them every frame; set in Update or LateUpdate, they show the same frame.
+        public int blendShapeCount => Shapes(0, 0, null, 0);
+        public string GetBlendShapeName(int index)
+        {
+            byte* buf = stackalloc byte[256];
+            int n = Native.Api.BlendShapes(id, 1, index, null, 0, buf, 256);
+            if (n < 0) throw new ArgumentOutOfRangeException(nameof(index));
+            if (n < 256) return Native.FromUtf8(buf);
+            byte[] big = new byte[n + 1];
+            fixed (byte* b = big)
+            {
+                Native.Api.BlendShapes(id, 1, index, null, 0, b, big.Length);
+                return Native.FromUtf8(b);
+            }
+        }
+        // The index of the shape called `name`, -1 without one.
+        public int GetBlendShapeIndex(string name)
+        {
+            fixed (byte* n = Native.Id(name)) return Native.Api.BlendShapes(id, 2, 0, null, 0, n, 0);
+        }
+        public float GetBlendShapeWeight(int index)
+        {
+            float w = 0f;
+            if (Shapes(3, index, &w, 1) != 1) throw new ArgumentOutOfRangeException(nameof(index));
+            return w;
+        }
+        public void SetBlendShapeWeight(int index, float weight)
+        {
+            if (Shapes(4, index, &weight, 1) != 1) throw new ArgumentOutOfRangeException(nameof(index));
+        }
+        // Weights of the shapes from `start` on, in one call (as many as there are shapes past it); how many were set.
+        public int SetBlendShapeWeights(ReadOnlySpan<float> weights, int start = 0)
+        {
+            fixed (float* w = weights) return Math.Max(0, Shapes(4, start, w, weights.Length));
+        }
+        // The weights from `start` on into `weights`; how many were written.
+        public int GetBlendShapeWeights(Span<float> weights, int start = 0)
+        {
+            fixed (float* w = weights) return Math.Max(0, Shapes(3, start, w, weights.Length));
+        }
+
+        int Shapes(int op, int index, float* values, int count) => Native.Api.BlendShapes(id, op, index, values, count, null, 0);
     }
 }
