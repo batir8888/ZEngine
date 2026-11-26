@@ -2,13 +2,15 @@ cbuffer MaterialCB : register(b2) {
     float4 matColor;
     float4 emission;
     float4 misc;            // x: specular, y: shininess, z: unlit, w: has texture
-    float4 tiling;          // xy
+    float4 tiling;          // xy, zw: of the detail maps
     float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff, z: maps on uv1 (MapUv)
-    float4 misc3;           // x: has normal map, y: normal scale
+    float4 misc3;           // x: has normal map, y: normal scale, z: has detail normal map, w: its scale
     float4 misc4;           // x: metallic, y: roughness, z: occlusion strength
-    float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map
+    float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map, w: has detail albedo
 };
 Texture2D emissionTex : register(t19);   // colour (sRGB), multiplies the emission colour
+Texture2D detailAlbedoTex : register(t8);   // raw: twice its value multiplies the albedo (0.5 grey neutral)
+Texture2D detailNormalTex : register(t9);   // tangent space, over the normal map
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -88,12 +90,13 @@ float3 DecodeNormal(float2 f) {
     return normalize(n);
 }
 
-// The texture coordinates of a map (misc2.z bit: 1 albedo, 2 normal, 4 metallic/roughness, 8 occlusion, 16 emission):
-// the second set when the material asks for it, never on lightmapped draws (their uv2 is the lightmap's).
+// The texture coordinates of a map (misc2.z bit: 1 albedo, 2 normal, 4 metallic/roughness, 8 occlusion, 16 emission,
+// 32 the detail maps): the second set when the material asks for it, never on lightmapped draws (their uv2 is the
+// lightmap's).
 float2 MapUv(VSOut i, uint bit) {
     uint maps = lodFade.w > 0.5 ? 0u : (uint)(misc2.z + 0.5);
     float2 uv = (maps & bit) != 0u ? i.uv2 : i.uv;
-    return uv * tiling.xy;
+    return uv * (bit == 32u ? tiling.zw : tiling.xy);
 }
 
 // The built-in material. `gbuf` (screen-space reflections): xy octahedral normal, z smoothness, w reflectance at
@@ -118,6 +121,12 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
         tn.xy *= misc3.y;
         N = PerturbNormal(N, i.wpos, nuv, tn);
     }
+    if (misc3.z > 0.5) {   // the detail normal tilts the surface again, in the frame of its own coordinates
+        float2 duv = MapUv(i, 32u);
+        float3 dn = detailNormalTex.SampleBias(samLinear, duv, debugParams.w).xyz * 2.0 - 1.0;
+        dn.xy *= misc3.w;
+        N = PerturbNormal(N, i.wpos, duv, dn);
+    }
     float3 V = normalize(cameraPos.xyz - i.wpos);
     float3 albedo = ToLinear(matColor.rgb * tint.rgb);
     float alpha = matColor.a * tint.a;
@@ -126,6 +135,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
         albedo *= t.rgb;
         alpha *= t.a;
     }
+    if (misc5.w > 0.5) albedo *= detailAlbedoTex.SampleBias(samLinear, MapUv(i, 32u), debugParams.w).rgb * 2.0;
     if (misc2.x > 0.5 && misc2.x < 1.5) clip(alpha - misc2.y);
     float outAlpha = misc2.x > 1.5 ? saturate(alpha) : 1.0;
     float3 em = ToLinear(emission.rgb);

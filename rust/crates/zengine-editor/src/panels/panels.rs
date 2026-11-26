@@ -1697,6 +1697,27 @@ impl EditorApp {
             m.tiling = Vec2::new(tiling[0], tiling[1]);
             changed = true;
         }
+        ui::separator_text("Detail Maps");
+        changed |= self.asset_picker("Detail Albedo", &mut m.detail_albedo_map, "Texture");
+        changed |= self.asset_picker("Detail Normal", &mut m.detail_normal_map, "Texture");
+        if !m.detail_normal_map.is_empty() {
+            ui::begin_field("Detail Normal Scale");
+            changed |= ui::slider_float("##dnscale", &mut m.detail_normal_scale, 0.0, 3.0);
+        }
+        if !m.detail_albedo_map.is_empty() || !m.detail_normal_map.is_empty() {
+            ui::begin_field("Detail Tiling");
+            let mut tiling = [m.detail_tiling.x, m.detail_tiling.y];
+            if ui::drag_float2("##dtile", &mut tiling, 0.0, 0.0) {
+                m.detail_tiling = Vec2::new(tiling[0], tiling[1]);
+                changed = true;
+            }
+            ui::begin_field("Detail UV");
+            let mut set = i32::from(m.uv1_maps & Material::UV1_DETAIL != 0);
+            if ui::combo("##duv", &mut set, &["UV0", "UV1"]) {
+                m.uv1_maps = (m.uv1_maps & !Material::UV1_DETAIL) | if set == 1 { Material::UV1_DETAIL } else { 0 };
+                changed = true;
+            }
+        }
         ui::begin_field("Double Sided");
         changed |= ui::checkbox("##ds", &mut m.double_sided);
         ui::begin_field("Blend Mode");

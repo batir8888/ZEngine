@@ -324,10 +324,18 @@ impl SubAssetProvider for MorphStub {
         Some(Arc::new(Texture { width: 2, height: 1, rgba, ..Default::default() }))
     }
     fn material(&mut self, _: &mut AssetDatabase, _: &str, sub: &str) -> Option<Arc<Material>> {
+        // mat2, mat3: no albedo map, the texture as the detail colour on the second or the first UVs.
+        let detail = sub == "mat2" || sub == "mat3";
+        let tex = format!("{MORPHED}#tex0");
         Some(Arc::new(Material {
             shader: "Unlit".into(),
-            albedo_map: format!("{MORPHED}#tex0"),
-            uv1_maps: if sub == "mat1" { Material::UV1_ALBEDO } else { 0 },
+            albedo_map: if detail { String::new() } else { tex.clone() },
+            detail_albedo_map: if detail { tex } else { String::new() },
+            uv1_maps: match sub {
+                "mat1" => Material::UV1_ALBEDO,
+                "mat2" => Material::UV1_DETAIL,
+                _ => 0,
+            },
             ..Default::default()
         }))
     }
@@ -339,7 +347,7 @@ impl SubAssetProvider for MorphStub {
 }
 
 /// Blend shape weights are the renderer's: two strips of one mesh morph apart, a weight back at 0 draws the rest
-/// pose again; a material picks the second UV set of a skinned mesh per map.
+/// pose again; a material picks the second UV set of a skinned mesh per map, the detail maps included.
 #[test]
 fn blend_shapes_morph_each_renderer_and_maps_pick_their_uvs() {
     register_builtin_components();
@@ -406,4 +414,12 @@ fn blend_shapes_morph_each_renderer_and_maps_pick_their_uvs() {
     scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().material = format!("{MORPHED}#mat0");
     let first = frame(&mut r, &mut scene);
     assert!(first(20, 32) < 30, "the first UVs read the dark texel");
+
+    // The detail colour (twice its value over the albedo) on its own coordinates.
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().material = format!("{MORPHED}#mat2");
+    let detail = frame(&mut r, &mut scene);
+    assert!(detail(20, 32) > 150, "the detail map on the second UVs reads the bright texel");
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().material = format!("{MORPHED}#mat3");
+    let detail = frame(&mut r, &mut scene);
+    assert!(detail(20, 32) < 30, "the detail map on the first UVs reads the dark texel");
 }

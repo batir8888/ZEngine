@@ -1900,6 +1900,11 @@ public class Jumper : MonoBehaviour
 * **Второй UV** (glTF `TEXCOORD_1`): skinned-меши его сохраняют, карта материала с `texCoord: 1` читает его
   (`"uv1Maps": ["normalMap", ...]` в `.mat`: `albedoMap`, `normalMap`, `metallicRoughnessMap`, `occlusionMap`,
   `emissionMap`). У MeshRenderer карты всегда читают первый набор.
+* **Карты деталей** стандартного материала — вторая текстура того же назначения поверх основной (строчки, швы,
+  поры): `detailAlbedoMap` (умножает альбедо на удвоенное значение, серый 0,5 (128) ничего не меняет),
+  `detailNormalMap` с `detailNormalScale` и свой тайлинг `detailTiling`. По умолчанию они читают первую
+  развёртку, а с `"detailMaps"` в `uv1Maps` — вторую (в инспекторе материала: Detail Maps → Detail UV). Так
+  основная ткань может лежать на `TEXCOORD_0`, а строчки — на раскрое швов в `TEXCOORD_1`.
 * **Частицы**: GameObject → Particle System; свойства — в Inspector, из скрипта: `Play()`, `Stop()`, `Emit(n)`,
   `emissionRate`, `startColor` и др.
 * **Граф визуальных эффектов** (GPU-частицы, до миллионов): Create → Visual Effects → Visual Effect Graph создаёт

@@ -347,6 +347,18 @@ fn materials_and_builtins() {
     let m = Material { keywords: vec!["_EMISSION".into()], metallic: 0.5, ..Default::default() };
     assert_eq!(Material::from_json(&m.to_json(), ""), m);
     assert!(m.to_json().get("properties").is_none());
+    assert!(m.to_json().get("detailAlbedoMap").is_none(), "no detail keys without detail maps");
+    // Detail maps on the second UV set.
+    let detail = Material {
+        detail_albedo_map: "0123456789abcdef0123456789abcdef".into(),
+        detail_normal_map: "fedcba9876543210fedcba9876543210".into(),
+        detail_normal_scale: 0.5,
+        detail_tiling: zengine_math::Vec2::new(4.0, 8.0),
+        uv1_maps: Material::UV1_DETAIL | Material::UV1_NORMAL,
+        ..Default::default()
+    };
+    assert_eq!(Material::from_json(&detail.to_json(), ""), detail);
+    assert_eq!(detail.to_json()["uv1Maps"], serde_json::json!(["normalMap", "detailMaps"]));
 
     let path = db.create_material_asset("Assets", "Shiny");
     let r = db.ref_from_path(&path);

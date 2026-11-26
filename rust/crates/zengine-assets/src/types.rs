@@ -403,6 +403,14 @@ pub struct Material {
     /// Maps that read the second texture coordinates of the mesh ([`Mesh::uv1`]), as [`Material::UV1_ALBEDO`]
     /// and the other `UV1_*` bits; 0 = all read the first. Meshes without them read the first anyway.
     pub uv1_maps: u32,
+    /// Detail colour over the albedo (Standard shader): multiplied by twice its linear value, so 0.5 grey (128)
+    /// leaves the albedo as it is; empty = none.
+    pub detail_albedo_map: String,
+    /// Detail tangent-space normal map, applied over the normal map (seams, stitches, pores); empty = none.
+    pub detail_normal_map: String,
+    pub detail_normal_scale: f32,
+    /// Tiling of the detail maps, on top of the coordinates they read ([`Material::UV1_DETAIL`] picks the set).
+    pub detail_tiling: Vec2,
 }
 
 impl Default for Material {
@@ -430,6 +438,10 @@ impl Default for Material {
             shader_properties: Json::Object(Map::new()),
             keywords: Vec::new(),
             uv1_maps: 0,
+            detail_albedo_map: String::new(),
+            detail_normal_map: String::new(),
+            detail_normal_scale: 1.0,
+            detail_tiling: Vec2::new(1.0, 1.0),
         }
     }
 }
@@ -439,7 +451,8 @@ fn color_json(c: Color) -> Json {
 }
 
 /// JSON names of the [`Material::uv1_maps`] bits, lowest first.
-const UV1_MAP_NAMES: [&str; 5] = ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap", "emissionMap"];
+const UV1_MAP_NAMES: [&str; 6] =
+    ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap", "emissionMap", "detailMaps"];
 
 impl Material {
     pub const UV1_ALBEDO: u32 = 1;
@@ -447,6 +460,8 @@ impl Material {
     pub const UV1_METALLIC_ROUGHNESS: u32 = 4;
     pub const UV1_OCCLUSION: u32 = 8;
     pub const UV1_EMISSION: u32 = 16;
+    /// Both detail maps ([`Material::detail_albedo_map`], [`Material::detail_normal_map`]).
+    pub const UV1_DETAIL: u32 = 32;
 
     pub fn is_custom_shader(shader: &str) -> bool {
         shader.len() == 32
@@ -487,6 +502,15 @@ impl Material {
             let names = UV1_MAP_NAMES.iter().enumerate().filter(|(i, _)| self.uv1_maps & (1 << i) != 0);
             j.insert("uv1Maps".into(), names.map(|(_, n)| Json::from(*n)).collect());
         }
+        if !self.detail_albedo_map.is_empty() || !self.detail_normal_map.is_empty() {
+            j.insert("detailAlbedoMap".into(), self.detail_albedo_map.clone().into());
+            j.insert("detailNormalMap".into(), self.detail_normal_map.clone().into());
+            j.insert("detailNormalScale".into(), self.detail_normal_scale.into());
+            j.insert(
+                "detailTiling".into(),
+                Json::Array(vec![self.detail_tiling.x.into(), self.detail_tiling.y.into()]),
+            );
+        }
         Json::Object(j)
     }
 
@@ -522,9 +546,15 @@ impl Material {
         m.metallic_roughness_map = s("metallicRoughnessMap");
         m.occlusion_map = s("occlusionMap");
         m.occlusion_strength = clamp(f("occlusionStrength", 1.0), 0.0, 1.0);
-        if let Some(t) = o.get("tiling").and_then(Json::as_array).filter(|t| t.len() >= 2) {
-            m.tiling = Vec2::new(t[0].as_f64().unwrap_or(0.0) as f32, t[1].as_f64().unwrap_or(0.0) as f32);
-        }
+        let vec2 = |k: &str, d: Vec2| match o.get(k).and_then(Json::as_array).filter(|t| t.len() >= 2) {
+            Some(t) => Vec2::new(t[0].as_f64().unwrap_or(0.0) as f32, t[1].as_f64().unwrap_or(0.0) as f32),
+            None => d,
+        };
+        m.tiling = vec2("tiling", m.tiling);
+        m.detail_albedo_map = s("detailAlbedoMap");
+        m.detail_normal_map = s("detailNormalMap");
+        m.detail_normal_scale = f("detailNormalScale", 1.0);
+        m.detail_tiling = vec2("detailTiling", m.detail_tiling);
         m.double_sided = o.get("doubleSided").and_then(Json::as_bool).unwrap_or(false);
         m.blend_mode = match o.get("blendMode").and_then(Json::as_str).unwrap_or("Opaque") {
             "Cutout" => 1,
