@@ -59,7 +59,7 @@
 * Лицевые грани по часовой стрелке (как в D3D; Vulkan, WebGPU и WebGL 2 сохраняют это соглашение).
 * Освещение в линейном пространстве; цель рендеринга `Rgba8UnormSrgb`; цвета в данных — sRGB.
 * Шейдеры пишутся на HLSL; DXC компилирует их в DXIL для своего D3D12 и в SPIR-V для своего Vulkan (отражение — по листингу DXIL), в вебе SPIR-V переводит naga при сборке игры (в редакторе и `zengine`, не в плеере): в WGSL для своего WebGPU и в GLSL ES 3.00 для своего WebGL 2.
-* Бэкенды свои (G-1 в `docs/BACKLOG.md`, wgpu ушёл 2026-11-24): D3D12 (`zengine-render/src/d3d12.rs`), Vulkan
+* Бэкенды свои (wgpu ушёл 2026-11-24): D3D12 (`zengine-render/src/d3d12.rs`), Vulkan
   (`vulkan.rs`; Windows и Linux), WebGPU (`webgpu.rs` на `webgpu.h` порта `emdawnwebgpu`; веб) и WebGL 2 (`webgl.rs`
   на `glow`; запасной в вебе, рендерер там без compute) с одним рендерером на все (`renderer/own`, собирается для
   каждого бэкенда).
