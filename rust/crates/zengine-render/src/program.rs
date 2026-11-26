@@ -601,7 +601,7 @@ pub enum VertexKind {
     MotionSkinned,
     /// [`VertexKind::MeshMapped`] plus the per-instance stream, read at the given locations.
     MeshMappedInstanced([u8; 3], [u8; 7]),
-    /// Mesh vertices plus a second stream of joint indices (u8 x4) and weights.
+    /// Mesh vertices plus a second stream of joint indices (u8 x4), weights and the second UV set.
     Skinned,
     /// Mesh vertices plus a second stream of lightmap UVs (location 3).
     MeshLightmapped,
@@ -640,12 +640,16 @@ impl VertexKind {
                 vec![vertex(32, packed(&[(0, Float32x3)])), stream(96, true, packed(&columns))]
             }
             VertexKind::MotionSkinned => {
-                vec![vertex(32, packed(&[(0, Float32x3)])), vertex(20, packed(&[(1, Uint8x4), (2, Float32x4)]))]
+                let skin = packed(&[(1, Uint8x4), (2, Float32x4)]);
+                vec![vertex(32, packed(&[(0, Float32x3)])), vertex(crate::resources::SKIN_STRIDE, skin)]
             }
             VertexKind::MeshMappedInstanced(loc, inst) => {
                 vec![vertex(32, mapped(loc)), stream(112, true, mapped_instance_attributes(inst))]
             }
-            VertexKind::Skinned => vec![vertex(32, mesh()), vertex(20, packed(&[(3, Uint8x4), (4, Float32x4)]))],
+            VertexKind::Skinned => {
+                let skin = packed(&[(3, Uint8x4), (4, Float32x4), (5, Float32x2)]);
+                vec![vertex(32, mesh()), vertex(crate::resources::SKIN_STRIDE, skin)]
+            }
             VertexKind::MeshLightmapped => vec![vertex(32, mesh()), vertex(8, packed(&[(3, Float32x2)]))],
             VertexKind::MeshMappedLightmapped(loc, uv2) => {
                 vec![vertex(32, mapped(loc)), vertex(8, packed(&[(uv2 as u32, Float32x2)]))]

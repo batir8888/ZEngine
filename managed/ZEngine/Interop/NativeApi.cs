@@ -162,6 +162,8 @@ namespace ZEngine.Interop
         // NavMeshAgent state (component id): 18 floats
         public delegate* unmanaged[Cdecl]<uint, float*, int> NavAgentState;
         public delegate* unmanaged[Cdecl]<uint, int, byte*, float, float*, int> AnimParam;
+        // SkinnedMeshRenderer blend shapes (component id, op, index, values, count, name, cap)
+        public delegate* unmanaged[Cdecl]<uint, int, int, float*, int, byte*, int, int> BlendShapes;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

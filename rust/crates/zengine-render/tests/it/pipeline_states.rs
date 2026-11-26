@@ -147,7 +147,11 @@ fn vertex_layouts_of_each_kind() {
     assert_eq!((mesh[1].stride, mesh[1].instance, mesh[1].attributes.len()), (112, true, 7));
     assert_eq!(mesh[1].attributes[6], a(9, VertexFormat::Float32x4, 96));
     let skinned = VertexKind::Skinned.buffers();
-    assert_eq!(skinned[1].attributes, [a(3, VertexFormat::Uint8x4, 0), a(4, VertexFormat::Float32x4, 4)]);
+    assert_eq!(skinned[1].stride, 28);
+    assert_eq!(
+        skinned[1].attributes,
+        [a(3, VertexFormat::Uint8x4, 0), a(4, VertexFormat::Float32x4, 4), a(5, VertexFormat::Float32x2, 20)]
+    );
     let ui = VertexKind::Ui.buffers();
     assert_eq!((ui[0].stride, ui[0].attributes[4]), (52, a(4, VertexFormat::Uint32, 48)));
     let particles = VertexKind::ParticleInstance.buffers();

@@ -595,7 +595,7 @@ pub(super) fn material_cb(mat: &Material) -> MaterialCb {
     m.emission = cb::color(mat.emission);
     m.misc = [mat.specular, mat.shininess, if mat.shader == "Unlit" { 1.0 } else { 0.0 }, 0.0];
     m.tiling = [mat.tiling.x, mat.tiling.y, 0.0, 0.0];
-    m.misc2 = [mat.blend_mode as f32, mat.cutoff, 0.0, 0.0];
+    m.misc2 = [mat.blend_mode as f32, mat.cutoff, mat.uv1_maps as f32, 0.0];
     m.misc4 =
         [clamp(mat.metallic, 0.0, 1.0), clamp(mat.roughness, 0.0, 1.0), clamp(mat.occlusion_strength, 0.0, 1.0), 0.0];
     m

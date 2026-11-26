@@ -31,11 +31,95 @@ pub struct Mesh {
     pub skin: Vec<SkinWeight>,
     /// Inverse bind matrices, one per joint of the skin.
     pub bind_poses: Vec<Mat4>,
+    /// Second texture coordinates (glTF `TEXCOORD_1`), one per vertex; empty = none (maps set to read them read
+    /// `uv`). Skinned meshes carry them to the GPU ([`Material::uv1_maps`]).
+    pub uv1: Vec<Vec2>,
+    /// Morph targets: position and normal deltas added to the rest pose before skinning, by the weights of the
+    /// renderer that draws the mesh (`SkinnedMeshRenderer::blend_shape_weights`).
+    pub blend_shapes: Vec<BlendShape>,
+}
+
+/// One morph target of a mesh: the vertices it moves (ascending) with their position and normal deltas.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BlendShape {
+    pub name: String,
+    /// The weight of the mesh in the file (glTF `mesh.weights`), the renderer's until a script sets another.
+    pub default_weight: f32,
+    pub vertices: Vec<u32>,
+    pub positions: Vec<Vec3>,
+    /// Empty when the target moves no normals.
+    pub normals: Vec<Vec3>,
 }
 
 impl Mesh {
     pub fn is_skinned(&self) -> bool {
         !self.skin.is_empty()
+    }
+
+    /// Rebuilds the per-vertex data in a new order: new vertex `i` is old vertex `order[i]` (vertices may repeat
+    /// or drop out; indices are left to the caller). Skin weights, second UVs and morph deltas follow.
+    pub fn reorder_vertices(&mut self, order: &[u32]) {
+        let old_count = self.vertices.len();
+        self.vertices = order.iter().map(|&o| self.vertices[o as usize]).collect();
+        if self.skin.len() == old_count {
+            self.skin = order.iter().map(|&o| self.skin[o as usize]).collect();
+        }
+        if self.uv1.len() == old_count {
+            self.uv1 = order.iter().map(|&o| self.uv1[o as usize]).collect();
+        }
+        let mut at = vec![u32::MAX; old_count];
+        for shape in &mut self.blend_shapes {
+            for (k, &v) in shape.vertices.iter().enumerate() {
+                at[v as usize] = k as u32;
+            }
+            let (mut vertices, mut positions, mut normals) = (Vec::new(), Vec::new(), Vec::new());
+            for (new, &old) in order.iter().enumerate() {
+                let k = at[old as usize];
+                if k != u32::MAX {
+                    vertices.push(new as u32);
+                    positions.push(shape.positions[k as usize]);
+                    if let Some(n) = shape.normals.get(k as usize) {
+                        normals.push(*n);
+                    }
+                }
+            }
+            for &v in &shape.vertices {
+                at[v as usize] = u32::MAX;
+            }
+            if normals.len() != vertices.len() {
+                normals.clear();
+            }
+            (shape.vertices, shape.positions, shape.normals) = (vertices, positions, normals);
+        }
+    }
+
+    /// The vertices with the morph targets applied by `weights` (one per blend shape; missing ones count as 0,
+    /// any sign or size): positions and normals plus their weighted deltas, normals renormalized.
+    pub fn morphed_vertices(&self, weights: &[f32], out: &mut Vec<Vertex>) {
+        out.clear();
+        out.extend_from_slice(&self.vertices);
+        let mut normals_moved = false;
+        for (shape, &w) in self.blend_shapes.iter().zip(weights) {
+            if w == 0.0 {
+                continue;
+            }
+            for (k, &v) in shape.vertices.iter().enumerate() {
+                let Some(o) = out.get_mut(v as usize) else { continue };
+                o.position += shape.positions[k] * w;
+                if let Some(n) = shape.normals.get(k) {
+                    o.normal += *n * w;
+                    normals_moved = true;
+                }
+            }
+        }
+        if normals_moved {
+            for o in out.iter_mut() {
+                let len = o.normal.length();
+                if len > 1e-12 {
+                    o.normal *= 1.0 / len;
+                }
+            }
+        }
     }
 
     pub fn recalculate_bounds(&mut self) {
@@ -316,6 +400,9 @@ pub struct Material {
     pub shader_properties: Json,
     /// Enabled keywords of a custom shader.
     pub keywords: Vec<String>,
+    /// Maps that read the second texture coordinates of the mesh ([`Mesh::uv1`]), as [`Material::UV1_ALBEDO`]
+    /// and the other `UV1_*` bits; 0 = all read the first. Meshes without them read the first anyway.
+    pub uv1_maps: u32,
 }
 
 impl Default for Material {
@@ -342,6 +429,7 @@ impl Default for Material {
             cutoff: 0.5,
             shader_properties: Json::Object(Map::new()),
             keywords: Vec::new(),
+            uv1_maps: 0,
         }
     }
 }
@@ -350,7 +438,16 @@ fn color_json(c: Color) -> Json {
     Json::Array(vec![c.r.into(), c.g.into(), c.b.into(), c.a.into()])
 }
 
+/// JSON names of the [`Material::uv1_maps`] bits, lowest first.
+const UV1_MAP_NAMES: [&str; 5] = ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap", "emissionMap"];
+
 impl Material {
+    pub const UV1_ALBEDO: u32 = 1;
+    pub const UV1_NORMAL: u32 = 2;
+    pub const UV1_METALLIC_ROUGHNESS: u32 = 4;
+    pub const UV1_OCCLUSION: u32 = 8;
+    pub const UV1_EMISSION: u32 = 16;
+
     pub fn is_custom_shader(shader: &str) -> bool {
         shader.len() == 32
     }
@@ -385,6 +482,10 @@ impl Material {
         }
         if !self.keywords.is_empty() {
             j.insert("keywords".into(), self.keywords.clone().into());
+        }
+        if self.uv1_maps != 0 {
+            let names = UV1_MAP_NAMES.iter().enumerate().filter(|(i, _)| self.uv1_maps & (1 << i) != 0);
+            j.insert("uv1Maps".into(), names.map(|(_, n)| Json::from(*n)).collect());
         }
         Json::Object(j)
     }
@@ -436,6 +537,11 @@ impl Material {
         }
         if let Some(k) = o.get("keywords").and_then(Json::as_array) {
             m.keywords = k.iter().filter_map(Json::as_str).map(str::to_owned).collect();
+        }
+        for n in o.get("uv1Maps").and_then(Json::as_array).into_iter().flatten().filter_map(Json::as_str) {
+            if let Some(i) = UV1_MAP_NAMES.iter().position(|x| *x == n) {
+                m.uv1_maps |= 1 << i;
+            }
         }
         m
     }

@@ -2,7 +2,7 @@
 
 use std::ffi::c_char;
 
-use zengine_scene::components::{Animator, EmitterTransform, ParticleSystem};
+use zengine_scene::components::{Animator, EmitterTransform, ParticleSystem, SkinnedMeshRenderer};
 use zengine_script::NativeApi;
 
 use super::{atoi, bridge, copy_str, text, write};
@@ -140,6 +140,56 @@ unsafe extern "C" fn anim_param(comp: u32, op: i32, name: *const c_char, value: 
     })
 }
 
+/// `NativeApi::blend_shapes`: the blend shapes of a skinned renderer's mesh and their weights (scripts set them every
+/// frame, so without strings).
+unsafe extern "C" fn blend_shapes(
+    comp: u32,
+    op: i32,
+    index: i32,
+    values: *mut f32,
+    count: i32,
+    name: *mut c_char,
+    cap: i32,
+) -> i32 {
+    bridge("blend_shapes", -1, |e| {
+        let mut scene = e.scene().borrow_mut();
+        let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
+        let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else { return if op == 0 { 0 } else { -1 } };
+        let shapes = &mesh.blend_shapes;
+        let at = usize::try_from(index).ok().filter(|&i| i < shapes.len() || op == 0 || op == 2);
+        let n = usize::try_from(count).unwrap_or(0);
+        match (op, at) {
+            (0, _) => shapes.len() as i32,
+            // SAFETY: `cap` bytes.
+            (1, Some(i)) => unsafe { copy_str(&shapes[i].name, name, cap) },
+            (2, _) if !name.is_null() => {
+                // SAFETY: a NUL-terminated name.
+                let wanted = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+                shapes.iter().position(|s| s.name.as_bytes() == wanted).map_or(-1, |i| i as i32)
+            }
+            (3, Some(i)) => {
+                let n = n.min(shapes.len() - i);
+                let w: Vec<f32> = (i..i + n).map(|k| sm.blend_shape_weights.get(k).copied().unwrap_or(0.0)).collect();
+                // SAFETY: `count` >= n floats.
+                unsafe { write(values, &w) };
+                n as i32
+            }
+            (4, Some(i)) if !values.is_null() => {
+                let n = n.min(shapes.len() - i);
+                if sm.blend_shape_weights.len() < i + n {
+                    sm.blend_shape_weights.resize(i + n, 0.0);
+                }
+                for k in 0..n {
+                    // SAFETY: `count` >= n floats.
+                    sm.blend_shape_weights[i + k] = unsafe { *values.add(k) };
+                }
+                n as i32
+            }
+            _ => -1,
+        }
+    })
+}
+
 /// String-valued component queries ("CurrentState", "CurrentStateInLayer:<n>"); the length, -1 when unknown.
 unsafe extern "C" fn comp_query_string(comp: u32, method: *const c_char, buf: *mut c_char, cap: i32) -> i32 {
     bridge("comp_query_string", -1, |e| {
@@ -183,6 +233,7 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.audio_is_playing = Some(audio_is_playing);
     a.comp_call = Some(comp_call);
     a.anim_param = Some(anim_param);
+    a.blend_shapes = Some(blend_shapes);
     a.comp_query_string = Some(comp_query_string);
     a.ui_pointer_over = Some(ui_pointer_over);
 }

@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use serde_json::Map;
 use zengine_assets::import::decode_image_bytes;
-use zengine_assets::{AssetDatabase, AssetType, Material, Mesh, SkinWeight, Texture, Vertex};
+use zengine_assets::{AssetDatabase, AssetType, BlendShape, Material, Mesh, SkinWeight, Texture, Vertex};
 use zengine_core::{Json, ObjectId, files};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
@@ -29,6 +29,8 @@ pub struct ModelNode {
     pub scale: Vec3,
     pub mesh: Option<usize>,
     pub skin: Option<usize>,
+    /// Morph target weights of this node's mesh instance (glTF `node.weights`); empty = the mesh's own.
+    pub weights: Vec<f32>,
 }
 
 impl Default for ModelNode {
@@ -42,6 +44,7 @@ impl Default for ModelNode {
             scale: Vec3::ONE,
             mesh: None,
             skin: None,
+            weights: Vec::new(),
         }
     }
 }
@@ -238,6 +241,34 @@ fn decode_image(data: &[u8]) -> Option<(i32, i32, Vec<u8>)> {
 
 // ------------------------------------------------------------------------------------------------ glTF reader
 
+/// One accessor component at the start of `q` as a float (glTF component type `ct`).
+fn component(q: &[u8], ct: i64, normalized: bool) -> f32 {
+    match ct {
+        5126 => f32::from_le_bytes([q[0], q[1], q[2], q[3]]),
+        5121 => {
+            if normalized {
+                q[0] as f32 / 255.0
+            } else {
+                q[0] as f32
+            }
+        }
+        5120 => {
+            let s = q[0] as i8;
+            if normalized { (s as f32 / 127.0).max(-1.0) } else { s as f32 }
+        }
+        5123 => {
+            let s = u16::from_le_bytes([q[0], q[1]]);
+            if normalized { s as f32 / 65535.0 } else { s as f32 }
+        }
+        5122 => {
+            let s = i16::from_le_bytes([q[0], q[1]]);
+            if normalized { (s as f32 / 32767.0).max(-1.0) } else { s as f32 }
+        }
+        5125 => u32::from_le_bytes([q[0], q[1], q[2], q[3]]) as f32,
+        _ => 0.0,
+    }
+}
+
 struct GltfReader {
     doc: Json,
     buffers: Vec<Vec<u8>>,
@@ -275,8 +306,9 @@ impl GltfReader {
         Some((data, int(v, "byteStride", 0).max(0) as usize))
     }
 
-    /// Reads an accessor into floats (normalized integer types are converted to 0..1 / -1..1). Returns the values,
-    /// the component count per element and the element count.
+    /// Reads an accessor into floats (normalized integer types are converted to 0..1 / -1..1), with its sparse
+    /// substitutions (Blender writes shape keys that way) over the dense values or zeros. Returns the values, the
+    /// component count per element and the element count.
     fn read_floats(&self, accessor: i64) -> Option<(Vec<f32>, usize, usize)> {
         let a = array(&self.doc, "accessors").get(usize::try_from(accessor).ok()?)?;
         let comps = match get_str(obj(a), "type", "SCALAR").as_str() {
@@ -296,43 +328,51 @@ impl GltfReader {
             5122 | 5123 => 2,
             _ => 4,
         };
-        let mut out = vec![0.0f32; n * comps];
-        let Some(bv) = a.get("bufferView") else { return Some((out, comps, n)) }; // all zeros
-        let (p, stride) = self.view(bv.as_i64().unwrap_or(-1))?;
-        let base = int(a, "byteOffset", 0).max(0) as usize;
         let elem = csize * comps;
-        let step = if stride > 0 { stride } else { elem };
-        if n > 0 && base.checked_add(step.checked_mul(n - 1)?)?.checked_add(elem)? > p.len() {
-            return None;
-        }
-        for i in 0..n {
-            let e = base + step * i;
-            for c in 0..comps {
-                let q = &p[e + csize * c..];
-                out[i * comps + c] = match ct {
-                    5126 => f32::from_le_bytes([q[0], q[1], q[2], q[3]]),
-                    5121 => {
-                        if normalized {
-                            q[0] as f32 / 255.0
-                        } else {
-                            q[0] as f32
-                        }
-                    }
-                    5120 => {
-                        let s = q[0] as i8;
-                        if normalized { (s as f32 / 127.0).max(-1.0) } else { s as f32 }
-                    }
-                    5123 => {
-                        let s = u16::from_le_bytes([q[0], q[1]]);
-                        if normalized { s as f32 / 65535.0 } else { s as f32 }
-                    }
-                    5122 => {
-                        let s = i16::from_le_bytes([q[0], q[1]]);
-                        if normalized { (s as f32 / 32767.0).max(-1.0) } else { s as f32 }
-                    }
-                    5125 => u32::from_le_bytes([q[0], q[1], q[2], q[3]]) as f32,
-                    _ => 0.0,
+        let mut out = vec![0.0f32; n * comps];
+        if let Some(bv) = a.get("bufferView") {
+            let (p, stride) = self.view(bv.as_i64().unwrap_or(-1))?;
+            let base = int(a, "byteOffset", 0).max(0) as usize;
+            let step = if stride > 0 { stride } else { elem };
+            if n > 0 && base.checked_add(step.checked_mul(n - 1)?)?.checked_add(elem)? > p.len() {
+                return None;
+            }
+            for i in 0..n {
+                let e = base + step * i;
+                for c in 0..comps {
+                    out[i * comps + c] = component(&p[e + csize * c..], ct, normalized);
+                }
+            }
+        } // without one, all zeros (before the sparse values)
+        if let Some(sp) = a.get("sparse") {
+            let count = int(sp, "count", 0).max(0) as usize;
+            let (ij, vj) = (sp.get("indices")?, sp.get("values")?);
+            let (ip, _) = self.view(int(ij, "bufferView", -1))?;
+            let (vp, _) = self.view(int(vj, "bufferView", -1))?;
+            let (ibase, vbase) = (int(ij, "byteOffset", 0).max(0) as usize, int(vj, "byteOffset", 0).max(0) as usize);
+            let isize: usize = match int(ij, "componentType", 5125) {
+                5121 => 1,
+                5123 => 2,
+                _ => 4,
+            };
+            if ibase.checked_add(isize.checked_mul(count)?)? > ip.len()
+                || vbase.checked_add(elem.checked_mul(count)?)? > vp.len()
+            {
+                return None;
+            }
+            for k in 0..count {
+                let q = &ip[ibase + isize * k..];
+                let i = match isize {
+                    1 => q[0] as usize,
+                    2 => u16::from_le_bytes([q[0], q[1]]) as usize,
+                    _ => u32::from_le_bytes([q[0], q[1], q[2], q[3]]) as usize,
                 };
+                if i >= n {
+                    return None;
+                }
+                for c in 0..comps {
+                    out[i * comps + c] = component(&vp[vbase + elem * k + csize * c..], ct, normalized);
+                }
             }
         }
         Some((out, comps, n))
@@ -500,6 +540,20 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
     let mut materials = Vec::new();
     for mj in array(doc, "materials") {
         let mut m = Material { name: get_str(obj(mj), "name", "Material"), ..Default::default() };
+        // Maps read from TEXCOORD_1 (higher sets are not imported and read the first).
+        let pbr_null = Json::Null;
+        let pbr_j = mj.get("pbrMetallicRoughness").unwrap_or(&pbr_null);
+        for (bit, slot) in [
+            (Material::UV1_ALBEDO, pbr_j.get("baseColorTexture")),
+            (Material::UV1_NORMAL, mj.get("normalTexture")),
+            (Material::UV1_METALLIC_ROUGHNESS, pbr_j.get("metallicRoughnessTexture")),
+            (Material::UV1_OCCLUSION, mj.get("occlusionTexture")),
+            (Material::UV1_EMISSION, mj.get("emissiveTexture")),
+        ] {
+            if slot.is_some_and(|t| int(t, "texCoord", 0) == 1) {
+                m.uv1_maps |= bit;
+            }
+        }
         if let Some(pbr) = mj.get("pbrMetallicRoughness") {
             if let Some(c) = floats(pbr, "baseColorFactor", 4) {
                 m.color = Color::rgba(c[0], c[1], c[2], c[3]);
@@ -549,7 +603,7 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
     for (mesh_index, mj) in array(doc, "meshes").iter().enumerate() {
         let mut mm = ModelMesh { name: get_str(obj(mj), "name", &format!("Mesh{mesh_index}")), ..Default::default() };
         for pj in array(mj, "primitives") {
-            if let Some(mesh) = load_primitive(&r, pj, &mm.name) {
+            if let Some(mesh) = load_primitive(&r, pj, mj, &mm.name) {
                 mm.primitives.push(ModelPrimitive { mesh: Some(Arc::new(mesh)), material: index(pj, "material") });
             }
         }
@@ -564,6 +618,7 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
             n.name = get_str(obj(nj), "name", "");
             n.mesh = index(nj, "mesh");
             n.skin = index(nj, "skin");
+            n.weights = array(nj, "weights").iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect();
             if array(nj, "matrix").len() == 16 {
                 let m = floats(nj, "matrix", 16).unwrap_or_default();
                 (n.translation, n.rotation, n.scale) = flip_matrix(&m).decompose();
@@ -706,8 +761,9 @@ pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
     Ok(model)
 }
 
-/// One mesh primitive (triangles, strips or fans), converted to the engine's handedness. `None` skips it.
-fn load_primitive(r: &GltfReader, pj: &Json, name: &str) -> Option<Mesh> {
+/// One mesh primitive (triangles, strips or fans), converted to the engine's handedness, with the morph targets
+/// named by its mesh `mj` (`extras.targetNames`). `None` skips it.
+fn load_primitive(r: &GltfReader, pj: &Json, mj: &Json, name: &str) -> Option<Mesh> {
     let attrs = pj.get("attributes").unwrap_or(&Json::Null);
     let attr = |k: &str| attrs.get(k).map(|a| a.as_i64().unwrap_or(-1));
     let pos_acc = attr("POSITION")?;
@@ -722,6 +778,7 @@ fn load_primitive(r: &GltfReader, pj: &Json, name: &str) -> Option<Mesh> {
     let read = |k: &str, comps: usize| attr(k).and_then(|a| r.read_floats(a)).filter(|f| f.1 == comps).map(|f| f.0);
     let nrm = read("NORMAL", 3);
     let uv = read("TEXCOORD_0", 2);
+    let uv1 = read("TEXCOORD_1", 2);
     let skin = if attrs.get("JOINTS_0").is_some() && attrs.get("WEIGHTS_0").is_some() {
         read("JOINTS_0", 4).and_then(|j| read("WEIGHTS_0", 4).map(|w| (j, w)))
     } else {
@@ -737,6 +794,39 @@ fn load_primitive(r: &GltfReader, pj: &Json, name: &str) -> Option<Mesh> {
         if let Some(t) = &uv {
             v.uv = Vec2::new(t[i * 2], t[i * 2 + 1]);
         }
+    }
+    if let Some(t) = &uv1 {
+        mesh.uv1 = (0..count).map(|i| Vec2::new(t[i * 2], t[i * 2 + 1])).collect();
+    }
+    // Morph targets: only the vertices a target moves are kept.
+    let names = mj.get("extras").map_or(&[][..], |x| array(x, "targetNames"));
+    let weights = array(mj, "weights");
+    for (k, tj) in array(pj, "targets").iter().enumerate() {
+        let delta = |key: &str| {
+            let a = tj.get(key)?.as_i64()?;
+            r.read_floats(a).filter(|f| f.1 == 3 && f.2 == count).map(|f| f.0)
+        };
+        let (dp, dn) = (delta("POSITION"), delta("NORMAL"));
+        let mut shape = BlendShape {
+            name: names.get(k).and_then(Json::as_str).map_or_else(|| format!("Shape{k}"), str::to_owned),
+            default_weight: weights.get(k).and_then(Json::as_f64).unwrap_or(0.0) as f32,
+            ..Default::default()
+        };
+        let at = |f: &Option<Vec<f32>>, i: usize| {
+            f.as_ref().map_or(Vec3::ZERO, |f| flip_pos(f[i * 3], f[i * 3 + 1], f[i * 3 + 2]))
+        };
+        for i in 0..count {
+            let (p, n) = (at(&dp, i), at(&dn, i));
+            if p != Vec3::ZERO || n != Vec3::ZERO {
+                shape.vertices.push(i as u32);
+                shape.positions.push(p);
+                shape.normals.push(n);
+            }
+        }
+        if dn.is_none() {
+            shape.normals.clear();
+        }
+        mesh.blend_shapes.push(shape);
     }
     let src: Vec<u32> = match pj.get("indices") {
         Some(a) => r.read_indices(a.as_i64().unwrap_or(-1))?,
@@ -916,16 +1006,29 @@ fn key_of(v: Vec3) -> [i64; 3] {
     [k(v.x), k(v.y), k(v.z)]
 }
 
-/// Merges vertices with identical position, normal, uv and skinning (bitwise, like the C++ byte keys).
+/// Merges vertices with identical position, normal, uv, second uv and skinning (bitwise, like the C++ byte keys).
+/// Morph deltas follow the first vertex of each group.
 fn weld(m: &mut Mesh) {
     let skinned = m.is_skinned();
-    let mut verts = Vec::new();
-    let mut skin = Vec::new();
-    let mut seen: HashMap<([u32; 8], [u32; 5]), u32> = HashMap::new();
+    let has_uv1 = m.uv1.len() == m.vertices.len();
+    let mut order = Vec::new();
+    let mut seen: HashMap<([u32; 10], [u32; 5]), u32> = HashMap::new();
     let mut remap = vec![0u32; m.vertices.len()];
     for (i, v) in m.vertices.iter().enumerate() {
-        let vk = [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y]
-            .map(f32::to_bits);
+        let uv1 = if has_uv1 { m.uv1[i] } else { Vec2::default() };
+        let vk = [
+            v.position.x,
+            v.position.y,
+            v.position.z,
+            v.normal.x,
+            v.normal.y,
+            v.normal.z,
+            v.uv.x,
+            v.uv.y,
+            uv1.x,
+            uv1.y,
+        ]
+        .map(f32::to_bits);
         let sk = if skinned {
             let s = &m.skin[i];
             [
@@ -939,28 +1042,19 @@ fn weld(m: &mut Mesh) {
             [0; 5]
         };
         remap[i] = *seen.entry((vk, sk)).or_insert_with(|| {
-            verts.push(*v);
-            if skinned {
-                skin.push(m.skin[i]);
-            }
-            (verts.len() - 1) as u32
+            order.push(i as u32);
+            (order.len() - 1) as u32
         });
     }
     for idx in &mut m.indices {
         *idx = remap[*idx as usize];
     }
-    m.vertices = verts;
-    if skinned {
-        m.skin = skin;
-    }
+    m.reorder_vertices(&order);
 }
 
 /// Normals from the faces around each corner; faces meeting at more than `angle` degrees keep a hard edge.
 fn calculate_normals(m: &mut Mesh, angle: f32) {
-    let skinned = m.is_skinned();
     let tri_count = m.indices.len() / 3;
-    let mut verts = Vec::with_capacity(m.indices.len());
-    let mut skin = Vec::new();
     let mut face_n = Vec::with_capacity(tri_count);
     let mut corners_at: HashMap<[i64; 3], Vec<u32>> = HashMap::new(); // position -> corners
     for t in 0..tri_count {
@@ -969,15 +1063,14 @@ fn calculate_normals(m: &mut Mesh, angle: f32) {
         face_n.push((b - a).cross(c - a)); // area weighted
         for k in 0..3 {
             let src = m.indices[t * 3 + k] as usize;
-            verts.push(m.vertices[src]);
-            if skinned {
-                skin.push(m.skin[src]);
-            }
             corners_at.entry(key_of(m.vertices[src].position)).or_default().push((t * 3 + k) as u32);
         }
     }
+    // A vertex per corner (skin, second uv and morph deltas with it), then the corners' normals.
+    let corners: Vec<u32> = m.indices[..tri_count * 3].to_vec();
+    m.reorder_vertices(&corners);
     let cos_limit = (angle * DEG2RAD).cos();
-    for (corner, v) in verts.iter_mut().enumerate() {
+    for (corner, v) in m.vertices.iter_mut().enumerate() {
         let fn_ = face_n[corner / 3].normalize();
         let mut sum = Vec3::ZERO;
         for &other in corners_at.get(&key_of(v.position)).map_or(&[][..], Vec::as_slice) {
@@ -988,11 +1081,7 @@ fn calculate_normals(m: &mut Mesh, angle: f32) {
         }
         v.normal = if sum.length() > 1e-12 { sum.normalize() } else { fn_ };
     }
-    m.indices = (0..verts.len() as u32).collect();
-    m.vertices = verts;
-    if skinned {
-        m.skin = skin;
-    }
+    m.indices = (0..m.vertices.len() as u32).collect();
     weld(m);
 }
 
@@ -1009,6 +1098,9 @@ pub fn apply_model_import_settings(model: &mut ModelData, s: &ModelImportSetting
         if s.scale != 1.0 {
             for v in &mut m.vertices {
                 v.position *= s.scale;
+            }
+            for d in m.blend_shapes.iter_mut().flat_map(|b| b.positions.iter_mut()) {
+                *d *= s.scale;
             }
             for bp in &mut m.bind_poses {
                 for t in &mut bp.m[3][..3] {
@@ -1180,10 +1272,18 @@ pub fn instantiate_model(
                         Json::Object(o)
                     })
                     .collect();
+                // The node's morph weights, else the file's weights of the mesh; none when it has no blend shapes.
+                let shapes = prim.mesh.as_ref().map_or(&[][..], |m| m.blend_shapes.as_slice());
+                let blend_shape_weights = if n.weights.len() == shapes.len() {
+                    n.weights.clone()
+                } else {
+                    shapes.iter().map(|b| b.default_weight).collect()
+                };
                 let smr = SkinnedMeshRenderer {
                     mesh: mesh_ref,
                     material: mat_ref,
                     bones: Json::Array(bones),
+                    blend_shape_weights,
                     ..Default::default()
                 };
                 scene.add(target, smr);

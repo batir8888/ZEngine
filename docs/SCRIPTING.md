@@ -1890,6 +1890,16 @@ public class Jumper : MonoBehaviour
   автоматически; двойной клик (или
   «Instantiate», перетаскивание в Scene/Hierarchy) создаёт иерархию объектов с мешами, материалами, костями
   (`SkinnedMeshRenderer`) и `Animator` с первой анимацией. Подресурсы доступны в пикерах (`Модель/Меш`).
+* **Морфы** (blend shapes, цели морфинга glTF): у `SkinnedMeshRenderer` свои веса у каждого экземпляра —
+  `blendShapeCount`, `GetBlendShapeName(i)`, `GetBlendShapeIndex("Икры")` (−1, если такой нет),
+  `GetBlendShapeWeight(i)`, `SetBlendShapeWeight(i, w)` и пачкой `SetBlendShapeWeights(span, start)` /
+  `GetBlendShapeWeights(span, start)`. Вес 1 — цель целиком, допустимы отрицательные и больше 1 (в Unity шкала
+  0..100). Экземпляр модели получает веса файла (`weights` узла или сетки). Веса, заданные в `Update` или
+  `LateUpdate` (после анимации, например корректив по углу колена), видны в том же кадре. Морфы применяются на CPU
+  перед скиннингом, к изображению и теням; у `MeshRenderer` их нет.
+* **Второй UV** (glTF `TEXCOORD_1`): skinned-меши его сохраняют, карта материала с `texCoord: 1` читает его
+  (`"uv1Maps": ["normalMap", ...]` в `.mat`: `albedoMap`, `normalMap`, `metallicRoughnessMap`, `occlusionMap`,
+  `emissionMap`). У MeshRenderer карты всегда читают первый набор.
 * **Частицы**: GameObject → Particle System; свойства — в Inspector, из скрипта: `Play()`, `Stop()`, `Emit(n)`,
   `emissionRate`, `startColor` и др.
 * **Граф визуальных эффектов** (GPU-частицы, до миллионов): Create → Visual Effects → Visual Effect Graph создаёт

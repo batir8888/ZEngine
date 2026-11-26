@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use zengine_assets::{Mesh, Texture, TextureFormat};
+use zengine_assets::{Mesh, Texture, TextureFormat, Vertex};
 use zengine_core::FastMap;
 
 use crate::rhi;
@@ -245,8 +245,13 @@ impl<A, G> Cache<A, G> {
 
 /// The vertex stream of `mesh` on every backend: 32 bytes per vertex (position, normal, UV).
 pub fn mesh_vertex_bytes(mesh: &Mesh) -> Vec<u8> {
-    let mut vbytes = Vec::with_capacity(mesh.vertices.len() * 32);
-    for v in &mesh.vertices {
+    vertex_bytes(&mesh.vertices)
+}
+
+/// The vertex stream of `vertices` ([`mesh_vertex_bytes`]).
+pub fn vertex_bytes(vertices: &[Vertex]) -> Vec<u8> {
+    let mut vbytes = Vec::with_capacity(vertices.len() * 32);
+    for v in vertices {
         for f in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y] {
             vbytes.extend_from_slice(&f.to_le_bytes());
         }
@@ -254,17 +259,22 @@ pub fn mesh_vertex_bytes(mesh: &Mesh) -> Vec<u8> {
     vbytes
 }
 
-/// The skin stream of a skinned mesh (20 bytes a vertex: four joint indices, four weights) and the joints its vertices
-/// reference; None for a mesh without skin data for every vertex.
+/// The skin stream of a skinned mesh (28 bytes a vertex: four joint indices, four weights, the second UV set or the
+/// first when it has none) and the joints its vertices reference; None for a mesh without skin data for every vertex.
+/// Bytes a vertex of [`mesh_skin_bytes`].
+pub const SKIN_STRIDE: u32 = 28;
+
 pub fn mesh_skin_bytes(mesh: &Mesh) -> Option<(Vec<u8>, u32)> {
     if !mesh.is_skinned() || mesh.skin.len() != mesh.vertices.len() {
         return None;
     }
     let joints = mesh.skin.iter().flat_map(|w| w.joints).max().map_or(0, |j| j as u32 + 1);
-    let mut s = Vec::with_capacity(mesh.skin.len() * 20);
-    for w in &mesh.skin {
+    let uv1 = mesh.uv1.len() == mesh.vertices.len();
+    let mut s = Vec::with_capacity(mesh.skin.len() * SKIN_STRIDE as usize);
+    for (i, w) in mesh.skin.iter().enumerate() {
         s.extend_from_slice(&w.joints);
-        for f in w.weights {
+        let uv = if uv1 { mesh.uv1[i] } else { mesh.vertices[i].uv };
+        for f in w.weights.into_iter().chain([uv.x, uv.y]) {
             s.extend_from_slice(&f.to_le_bytes());
         }
     }

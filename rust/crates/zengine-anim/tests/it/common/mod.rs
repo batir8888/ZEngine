@@ -3,7 +3,7 @@
 use serde_json::json;
 use zengine_core::Json;
 
-fn base64(d: &[u8]) -> String {
+pub fn base64(d: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for c in d.chunks(3) {

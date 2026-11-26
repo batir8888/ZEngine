@@ -382,6 +382,9 @@ pub struct SkinnedMeshRenderer {
     pub receive_shadows: bool,
     /// `[{"$ref": object id}, ...]`, one entry per joint of the mesh's skin.
     pub bones: Json,
+    /// Weights of the mesh's blend shapes by index (any sign or size; missing ones count as 0), applied to the rest
+    /// pose before skinning. Instantiating a model fills them with the file's weights.
+    pub blend_shape_weights: Vec<f32>,
     // The renderer keeps the resolved bone-transform cache (C++ `boneTransforms_` / `boneVersion_`).
 }
 
@@ -394,6 +397,7 @@ impl Default for SkinnedMeshRenderer {
             cast_shadows: true,
             receive_shadows: true,
             bones: Json::Array(Vec::new()),
+            blend_shape_weights: Vec::new(),
         }
     }
 }
@@ -420,6 +424,17 @@ impl Component for SkinnedMeshRenderer {
         ar.raw(&p("bones").hidden(), &mut self.bones);
         if ar.reading() && !self.bones.is_array() {
             self.bones = Json::Array(Vec::new());
+        }
+        // Written only when there are any, so meshes without blend shapes keep their scene text.
+        let mut weights = Json::from(self.blend_shape_weights.clone());
+        if ar.reading() || !self.blend_shape_weights.is_empty() {
+            ar.raw(&p("blendShapeWeights").hidden(), &mut weights);
+        }
+        if ar.reading() {
+            self.blend_shape_weights = weights
+                .as_array()
+                .map(|a| a.iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect())
+                .unwrap_or_default();
         }
     }
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
