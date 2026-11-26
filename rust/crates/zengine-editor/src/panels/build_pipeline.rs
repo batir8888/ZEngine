@@ -690,6 +690,21 @@ fn walk_files(dir: &Path) -> (Vec<PathBuf>, Option<String>) {
 }
 
 /// `p` relative to `base` with '/' separators.
+/// `p` with `.` and `..` resolved lexically (glTF image URIs may climb out of the model's folder).
+fn lexical_normal(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn rel_path(p: &Path, base: &Path) -> String {
     p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
@@ -1373,10 +1388,19 @@ impl EditorApp {
         let (cache_only, live) = {
             let db = self.db();
             let live: HashSet<String> = db.all().iter().map(|x| x.guid.to_string()).collect();
+            // Images a model loads as plain files (glTF URIs, FBX textures it does not embed) go as they are.
+            let model_images: HashSet<PathBuf> = db
+                .all()
+                .iter()
+                .filter(|x| x.asset_type == AssetType::Model)
+                .flat_map(|x| zengine_anim::model_external_images(&db.absolute_path(&x.path)))
+                .map(|p| lexical_normal(&p))
+                .collect();
             let cache_only: BTreeMap<String, String> = db
                 .all()
                 .iter()
                 .filter(|x| !(server && x.asset_type == AssetType::Texture)) // servers ship no textures
+                .filter(|x| !model_images.contains(&lexical_normal(&db.absolute_path(&x.path))))
                 .filter(|x| db.current_import_cache(x).is_some())
                 .map(|x| (x.path.clone(), x.guid.to_string()))
                 .collect();
