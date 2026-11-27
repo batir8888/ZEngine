@@ -16,6 +16,7 @@ zengine-tilemap.workspace = true
 zengine-gi.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
+rustc-hash.workspace = true
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 
 # One graphics API per platform. Windows renders on the engine's own D3D12 backend (backlog G-1); these are the versions
