@@ -18,6 +18,9 @@
 //!   Textures100   100 cubes, each with its own 1024x1024 PNG (texture loading, first frame, memory)
 //!   Anim200       200 animators: transform and non-transform curves, an animation event per cycle
 //!   Physics2D500  500 dynamic 2D bodies falling onto a ground
+//!   Entities100k, Entities100kFew, Entities100kAll
+//!                 100000 entities drawn by EntitiesGraphicsSystem (4 RenderMesh values); none, 1 % or all of them
+//!                 move every frame
 //!   EditorScripts 300 [ExecuteAlways] scripts with OnDrawGizmos and a custom editor, one logging every frame
 //!                 (editor benchmark)
 //!
@@ -97,6 +100,71 @@ const EMPTY_CS: &str = r#"using ZEngine;
 public class BenchEmpty : MonoBehaviour
 {
     void Update() { }
+}
+"#;
+
+/// Entities100k*: the spawner (how many of the entities move) and the job moving them. Movers have their own
+/// archetype, so a frame changes only their chunks.
+const ENTITIES_CS: &str = r#"using ZEngine;
+using ZEngine.Collections;
+using ZEngine.Entities;
+using ZEngine.Rendering;
+using ZEngine.Transforms;
+
+public struct BenchSway : IComponentData { public float3 Start; }
+
+public struct BenchSwayJob : IJobEntity<RefRW<LocalTransform>, RefRO<BenchSway>>
+{
+    public float Time;
+    public void Execute(RefRW<LocalTransform> t, RefRO<BenchSway> s)
+    {
+        var p = s.ValueRO.Start;
+        p.y += math.sin(Time * 2f + p.x * 0.3f) * 0.5f;
+        t.ValueRW.Position = p;
+    }
+}
+
+public struct BenchSwaySystem : ISystem
+{
+    public void OnUpdate(ref SystemState state)
+    {
+        state.Dependency = SystemAPI.Query<RefRW<LocalTransform>, RefRO<BenchSway>>()
+            .ScheduleParallel(new BenchSwayJob { Time = (float)SystemAPI.Time.ElapsedTime }, state.Dependency);
+    }
+}
+
+public class BenchEntities : MonoBehaviour
+{
+    // Every how many entities one moves (0: none).
+    protected virtual int MoveEvery => 0;
+
+    void Start()
+    {
+        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        var still = em.CreateArchetype(typeof(LocalTransform), typeof(LocalToWorld), typeof(RenderMesh));
+        var moving = em.CreateArchetype(typeof(LocalTransform), typeof(LocalToWorld), typeof(RenderMesh), typeof(BenchSway));
+        string[] meshes = { "builtin:Cube", "builtin:Sphere" };
+        string[] materials = { "builtin:Red", "builtin:Green" };
+        for (int i = 0; i < 100000; i++)
+        {
+            bool moves = MoveEvery > 0 && i % MoveEvery == 0;
+            var e = em.CreateEntity(moves ? moving : still);
+            var p = new float3((i % 400 - 200) * 1.5f, 0f, (i / 400) * 1.5f);
+            em.SetComponentData(e, LocalTransform.FromPositionRotationScale(p, quaternion.identity, 0.8f));
+            em.SetSharedComponent(e, new RenderMesh(meshes[i / 400 % 2], materials[i % 400 / 200]));
+            if (moves) em.SetComponentData(e, new BenchSway { Start = p });
+        }
+    }
+}
+
+public class BenchEntitiesFew : BenchEntities
+{
+    protected override int MoveEvery => 100;
+}
+
+public class BenchEntitiesAll : BenchEntities
+{
+    protected override int MoveEvery => 1;
 }
 "#;
 
@@ -281,6 +349,7 @@ impl Gen {
         self.write("Assets/Scripts/BenchStep.cs", STEP_CS);
         self.write("Assets/Scripts/BenchGizmo.cs", GIZMO_CS);
         self.write("Assets/Scripts/BenchLogEveryFrame.cs", LOGGER_CS);
+        self.write("Assets/Scripts/BenchEntities.cs", ENTITIES_CS);
         self.write("Assets/Scripts/Editor/BenchGizmoEditor.cs", GIZMO_EDITOR_CS);
         self.write("Assets/Models/Tube.gltf", &build_skinned_gltf());
         self.write_texture("Assets/Sprites/Sheet.png", 64, 16, 4);
@@ -890,6 +959,21 @@ fn scene_kinds(g: &mut Gen, a: &Assets) {
     g.save_scene(&mut s, "Kinds300");
 }
 
+fn scene_entities(g: &Gen) {
+    for (name, spawner) in [
+        ("Entities100k", "BenchEntities"),
+        ("Entities100kFew", "BenchEntitiesFew"),
+        ("Entities100kAll", "BenchEntitiesAll"),
+    ] {
+        let mut s = Scene::new();
+        add_camera(&mut s, Vec3::new(0.0, 60.0, -60.0), Vec3::new(0.0, 0.0, 120.0), perspective());
+        add_sun(&mut s, true);
+        let go = s.create("Spawner", None);
+        script(&mut s, go, spawner);
+        g.save_scene(&mut s, name);
+    }
+}
+
 fn scene_textures(g: &Gen, a: &Assets) {
     let mut s = Scene::new();
     add_camera(&mut s, Vec3::new(0.0, 14.0, -26.0), Vec3::new(0.0, 0.0, 4.0), perspective());
@@ -982,6 +1066,7 @@ fn generate(root: &Path) -> Result<(), String> {
     scene_anim(&g, &a);
     scene_physics_2d(&g, &a);
     scene_editor_scripts(&g);
+    scene_entities(&g);
 
     // Project settings: sorting layers for the 2D scene, every scene in the build.
     let settings = root.join("ProjectSettings").join("ProjectSettings.json");
@@ -1002,6 +1087,9 @@ fn generate(root: &Path) -> Result<(), String> {
         "Textures100",
         "Anim200",
         "Physics2D500",
+        "Entities100k",
+        "Entities100kFew",
+        "Entities100kAll",
     ]
     .iter()
     .map(|s| BuildScene { path: format!("Assets/Scenes/{s}.scene"), enabled: true })

@@ -114,6 +114,13 @@ pub(super) struct List<G: DrawGpu> {
     /// them before it grows and makes them again when the batches change.
     tail: usize,
     tail_version: u64,
+    /// The latest move of the batches' instances the tail records follow ([`Scene::instances_moved`]); the batches
+    /// drawn a record per instance, by their first slot; the instance data of chunks moved by the last update on
+    /// their way to the buffers (batch, first instance, range of `moved_data`).
+    tail_moved: u64,
+    tail_plain: Vec<(usize, usize)>,
+    moved: Vec<(usize, u32, std::ops::Range<usize>)>,
+    moved_data: Vec<InstanceData>,
     /// GPU instance data of the chunked batches, by batch (kept across versions, grown when too small); scratch:
     /// a chunk's instance data on its way there, the chunks' bounds.
     instance_buffers: Vec<G::Instances>,
@@ -146,6 +153,10 @@ impl<G: DrawGpu> Default for List<G> {
             last_used: 0,
             tail: 0,
             tail_version: 0,
+            tail_moved: 0,
+            tail_plain: Vec::new(),
+            moved: Vec::new(),
+            moved_data: Vec::new(),
             instance_buffers: Vec::new(),
             instance_scratch: Vec::new(),
             chunk_bounds: Vec::new(),
@@ -156,8 +167,9 @@ impl<G: DrawGpu> Default for List<G> {
     }
 }
 
-/// Instances of a batch per chunk record: culled together, drawn from the batch's instance buffer.
-const CHUNK_INSTANCES: usize = 256;
+/// Instances of a batch per chunk record: culled together, drawn from the batch's instance buffer, moved together
+/// (the scene stamps the moves of these chunks).
+const CHUNK_INSTANCES: usize = zengine_scene::INSTANCE_CHUNK;
 
 /// The instances a chunk record draws: `count` from `first` of its batch's buffer.
 #[derive(Clone, Debug)]
@@ -171,12 +183,19 @@ pub(super) struct InstanceRange<B> {
     pub count: u32,
     /// Instances of the whole batch.
     pub total: u32,
+    /// The scene's stamp of the chunk's last move ([`Scene::instance_stamps`]; 0: as the batches were set).
+    pub stamp: u64,
 }
 
 impl<G: DrawGpu> List<G> {
     /// Version of the scene's instance batches the tail records were made for.
     pub(super) fn tail_version(&self) -> u64 {
         self.tail_version
+    }
+    /// The instance data of the chunks the last [`List::update_tail`] moved: into instance buffer, at instance.
+    pub(super) fn moved_instances(&self) -> impl Iterator<Item = (&G::Instances, u32, &[InstanceData])> {
+        (self.moved.iter())
+            .map(|(k, first, range)| (&self.instance_buffers[*k], *first, &self.moved_data[range.clone()]))
     }
     /// World bounds of every slot, by slot.
     pub(super) fn bounds(&self) -> &AabbSoa {
@@ -645,12 +664,17 @@ impl<G: DrawGpu> List<G> {
         gpu_mesh: &mut GpuMeshOf<G>,
         mut chunks: Option<&mut ChunkUpload<G>>,
     ) {
+        self.moved.clear();
         if self.tail_version == scene.instances_version() {
+            if self.tail_moved != scene.instances_moved() {
+                self.move_tail(scene);
+            }
             return;
         }
         self.version += 1;
         self.restructure();
         self.drop_tail();
+        self.tail_plain.clear();
         let tail = self.recs.len();
         let mut chunked = 0;
         for (source, b) in scene.instances().iter().enumerate() {
@@ -696,6 +720,7 @@ impl<G: DrawGpu> List<G> {
                             first: (k * CHUNK_INSTANCES) as u32,
                             count: ws.len() as u32,
                             total: b.matrices.len() as u32,
+                            stamp: scene.instance_stamps(source).get(k).copied().unwrap_or(0),
                         }),
                     }));
                     list.seqs.push(u64::MAX);
@@ -706,6 +731,7 @@ impl<G: DrawGpu> List<G> {
                 continue;
             }
             self.chunk_bounds = chunk_bounds;
+            self.tail_plain.push((source, self.recs.len()));
             let list = &mut *self;
             for w in &b.matrices {
                 let bounds = mesh_bounds(&mesh, w);
@@ -737,6 +763,50 @@ impl<G: DrawGpu> List<G> {
         self.instance_buffers.truncate(chunked);
         self.tail = tail;
         self.tail_version = scene.instances_version();
+        self.tail_moved = scene.instances_moved();
+    }
+
+    /// The records of the instance chunks moved since the last update, for the batches' new matrices: the bounds
+    /// (and the instance data, see [`List::moved_instances`]) of chunk records, the world of per-instance records.
+    fn move_tail(&mut self, scene: &Scene) {
+        let since = std::mem::replace(&mut self.tail_moved, scene.instances_moved());
+        self.moved_data.clear();
+        let batches = scene.instances();
+        for i in self.tail..self.recs.len() {
+            let Some(r) = self.recs[i].as_mut() else { continue };
+            let Some(c) = r.instances.as_mut() else { continue };
+            let stamp = scene.instance_stamps(c.source).get(c.first as usize / CHUNK_INSTANCES).copied().unwrap_or(0);
+            if stamp <= since {
+                continue;
+            }
+            c.stamp = stamp;
+            let (first, at) = (c.first as usize, self.moved_data.len());
+            let mut bounds = Aabb::default();
+            for w in &batches[c.source].matrices[first..first + c.count as usize] {
+                self.moved_data.push(instance_data(w));
+                if r.mesh.bounds.is_valid() {
+                    bounds.encapsulate(&r.mesh.bounds.transformed(w));
+                }
+            }
+            r.bounds = bounds;
+            r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
+            self.bounds.set(i, &bounds);
+            self.moved.push((c.batch as usize, c.first, at..self.moved_data.len()));
+        }
+        for &(source, slot) in &self.tail_plain {
+            let matrices = &batches[source].matrices;
+            for (k, _) in scene.instance_stamps(source).iter().enumerate().filter(|(_, s)| **s > since) {
+                for j in k * CHUNK_INSTANCES..((k + 1) * CHUNK_INSTANCES).min(matrices.len()) {
+                    let Some(r) = self.recs[slot + j].as_mut() else { continue };
+                    let w = &matrices[j];
+                    r.world = *w;
+                    r.normal = w.inverse().transposed();
+                    r.bounds = mesh_bounds(&r.mesh, w);
+                    self.bounds.set(slot + j, &r.bounds);
+                }
+            }
+        }
+        self.version += 1;
     }
 }
 

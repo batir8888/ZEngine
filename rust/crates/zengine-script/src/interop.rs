@@ -288,6 +288,10 @@ pub struct NativeApi {
             cap: i32,
         ) -> i32,
     >,
+    /// Moves instances of the scene's batches (ECS rendering, the batches as `render_instances` last set them):
+    /// three ints per range in `ranges` (batch, first instance, instance count), 16 floats per instance in
+    /// `matrices`, range after range. 1; 0 (nothing moved) when a range is not in the batches.
+    pub move_instances: Option<unsafe extern "C" fn(ranges: *const i32, count: i32, matrices: *const f32) -> i32>,
 }
 
 impl NativeApi {
@@ -417,7 +421,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 121 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 122 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -442,6 +446,7 @@ const _: () = assert!(offset_of!(NativeApi, rb2d_get_velocity) == 8 + 110 * P);
 const _: () = assert!(offset_of!(NativeApi, nav_agent_state) == 8 + 118 * P);
 const _: () = assert!(offset_of!(NativeApi, anim_param) == 8 + 119 * P);
 const _: () = assert!(offset_of!(NativeApi, blend_shapes) == 8 + 120 * P);
+const _: () = assert!(offset_of!(NativeApi, move_instances) == 8 + 121 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);
