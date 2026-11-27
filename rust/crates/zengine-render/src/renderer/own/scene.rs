@@ -1754,6 +1754,22 @@ impl State {
                 *lightmap = None;
             }
         }
+        // Instanced runs of built-in materials whose meshes lie in the pool: drawn from its page, so that neighbouring
+        // runs of a material go by one multi-draw ([`PooledRuns`], backlog G-3).
+        let multi = multi_draw_casters() && !capturing && !overdraw;
+        let pooled: Vec<bool> = (runs.iter().zip(&lightmapped).zip(&customs))
+            .map(|((&(run, transparent), lightmap), custom)| {
+                let r = draws[run[0].rec].r;
+                multi
+                    && !transparent
+                    && run.len() > 1
+                    && r.instances.is_none()
+                    && r.skin.is_none()
+                    && lightmap.is_none()
+                    && custom.is_none()
+                    && r.gpu.page != NO_PAGE
+            })
+            .collect();
         let batch_of = |run: &[Item]| {
             let batch = draws[run[0].rec].r.instances.as_ref().map(|c| c.batch);
             culled.iter().find(|c| Some(c.0) == batch).map(|c| &c.1)
@@ -1788,7 +1804,8 @@ impl State {
                     }
                     let recs = run.iter().map(|it| (draws[it.rec].slot as usize, draws[it.rec].r));
                     let indices = lightmap.as_ref().map_or(r.gpu.indices, |lm| lm.mesh.mesh.indices);
-                    match gather.add_run(recs, indices, transparent) {
+                    let geometry = if pooled[k] { (r.gpu.first_index, r.gpu.first_vertex as i32) } else { (0, 0) };
+                    match gather.add_run(recs, indices, geometry, transparent) {
                         Some((offset, step, stream)) => Culling::Indirect(offset, step, stream),
                         None => Culling::Plain,
                     }
@@ -1866,9 +1883,13 @@ impl State {
             let (mut bound_mat, mut bound_mesh) = (None, None);
             let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
             let mut blending = false;
+            let mut waiting: Option<PooledRuns> = None;
             for (k, &(run, transparent_pass)) in these.iter().enumerate() {
                 if (transparent_pass || k >= unculled) && part == Part::Early {
                     break;
+                }
+                if transparent_pass && let Some(w) = waiting.take() {
+                    w.draw(list)?;
                 }
                 if transparent_pass && !blending {
                     if let Some(snapshot) = &opaque_snapshot {
@@ -1940,6 +1961,36 @@ impl State {
                     (Some(Culling::Chunks(c)), _) => c.iter().any(|i| i.is_some() == late),
                 };
                 if !drawn {
+                    continue;
+                }
+                // A pooled run joins the ones waiting when it shares their state; else they are drawn first.
+                let pool = !overlay
+                    && pooled.get(k).copied().unwrap_or(false)
+                    && matches!(plan, None | Some(Culling::Plain | Culling::Indirect(_, Step::Both, true)));
+                let pool_object =
+                    frame::object_cb(true, &r.world, &r.normal, r.tint, (1.0, false), r.receive_shadows, None);
+                let pool_args = match plan {
+                    Some(Culling::Indirect(offset, Step::Both, true)) => {
+                        Some((view.expect("culling on"), if late { offset + RECORD } else { *offset }))
+                    }
+                    _ => None,
+                };
+                let pool_key = (Arc::as_ptr(it.mat) as usize, Arc::as_ptr(&mesh.vb) as usize);
+                if let Some(w) = waiting.take() {
+                    if pool && w.joins(pool_key, &pool_object, pool_args) {
+                        waiting = Some(w);
+                    } else {
+                        w.draw(list)?;
+                        bound_mesh = None;
+                    }
+                }
+                if let Some(w) = waiting.as_mut() {
+                    w.add(mesh, run.iter().map(|it| draws[it.rec].r), pool_args.is_some());
+                    if plan.is_none() {
+                        stats.draw_calls += 1;
+                        stats.objects += run.len() as i32;
+                        stats.triangles += tris * run.len() as i32;
+                    }
                     continue;
                 }
                 if let Some(c) = custom {
@@ -2077,6 +2128,19 @@ impl State {
                 let st = lightmap.map(|lm| lm.scale_offset);
                 let o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, st);
                 list.set_constants(1, bytemuck::bytes_of(&o))?;
+                if pool {
+                    // The first of pooled runs: its state is bound, its draw waits for the next runs.
+                    let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
+                    w.add(mesh, run.iter().map(|it| draws[it.rec].r), pool_args.is_some());
+                    waiting = Some(w);
+                    bound_mesh = None;
+                    if plan.is_none() {
+                        stats.draw_calls += 1;
+                        stats.objects += run.len() as i32;
+                        stats.triangles += tris * run.len() as i32;
+                    }
+                    continue;
+                }
                 // Morphed vertices are the renderer's own: the next draw binds the mesh's again.
                 let morphed = pose.is_some_and(|p| p.vertices.is_some());
                 if bound_mesh != Some(mesh.id) || morphed {
@@ -2167,6 +2231,9 @@ impl State {
                         }
                     }
                 }
+            }
+            if let Some(w) = waiting.take() {
+                w.draw(list)?;
             }
             timers.end(list, section);
             cpu_track(if blending { "CPU.Transparent" } else { "CPU.Opaque" }, started);
@@ -2662,8 +2729,70 @@ fn seen_casters(
     SeenCasters { plain: seen(lists[0]), cut: seen(lists[1]), own: seen(lists[2]) }
 }
 
-/// The depth of the `casters` among `draws` that `view` sees (`seen`): one instanced draw per mesh, cutout casters
-/// per material and alpha. Big entity batches the map sees enough of are culled on the GPU.
+/// Neighbouring instanced runs of the main pass with one material and object state whose meshes lie in one page of the
+/// mesh pool (backlog G-3): the page bound once, the runs drawn by one multi-draw, from instances of the list's
+/// own or, with occlusion culling, from the view's arguments (the runs' records follow each other, two per draw).
+struct PooledRuns<'a> {
+    /// Material and page.
+    key: (usize, usize),
+    object: ObjectCb,
+    page: &'a OwnMesh,
+    /// The view and the first run's record (the others follow it).
+    args: Option<(&'a ViewCulling, u64)>,
+    runs: u32,
+    commands: Vec<rhi::DrawIndexed>,
+    instances: Vec<InstanceData>,
+}
+
+impl<'a> PooledRuns<'a> {
+    fn new(key: (usize, usize), object: ObjectCb, page: &'a OwnMesh, args: Option<(&'a ViewCulling, u64)>) -> Self {
+        PooledRuns { key, object, page, args, runs: 0, commands: Vec::new(), instances: Vec::new() }
+    }
+
+    /// Whether a run of material and page `key`, `object` constants and arguments `args` is drawn with these.
+    fn joins(&self, key: (usize, usize), object: &ObjectCb, args: Option<(&ViewCulling, u64)>) -> bool {
+        let next = match (self.args, args) {
+            (Some((v, first)), Some((w, at))) => std::ptr::eq(v, w) && at == first + self.runs as u64 * 2 * RECORD,
+            (None, None) => true,
+            _ => false,
+        };
+        next && key == self.key && bytemuck::bytes_of(object) == bytemuck::bytes_of(&self.object)
+    }
+
+    /// A run of `mesh` (in the page) and its records: its instances and command, or (`indirect`) only counted.
+    fn add<'r>(&mut self, mesh: &OwnMesh, recs: impl Iterator<Item = &'r Rec<OwnDraws>>, indirect: bool) {
+        self.runs += 1;
+        if indirect {
+            return;
+        }
+        let first_instance = self.instances.len() as u32;
+        self.instances.extend(recs.map(|r| InstanceData::new(&r.world, Some(&r.normal))));
+        self.commands.push(rhi::DrawIndexed {
+            indices: mesh.indices,
+            instances: self.instances.len() as u32 - first_instance,
+            first_index: mesh.first_index,
+            base_vertex: mesh.first_vertex as i32,
+            first_instance,
+        });
+    }
+
+    fn draw(self, list: &mut gpu::CommandList) -> Result<(), String> {
+        list.set_vertex_buffer(0, &self.page.vb, 0);
+        list.set_index_buffer(&self.page.ib, 0, true);
+        match self.args {
+            Some((view, first)) => {
+                list.set_vertex_buffer(1, view.output(), 0);
+                list.draw_indexed_indirect_multi(view.args(), first, self.runs, 2 * RECORD as u32);
+            }
+            None => {
+                list.set_vertex_data(1, bytemuck::cast_slice(&self.instances))?;
+                list.draw_indexed_multi(&self.commands)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Whether the plain shadow casters of meshes in the pool are drawn by multi-draws (backlog G-3); `ZENGINE_MDI=0`
 /// draws them a mesh at a time, as before (A/B measurements).
 fn multi_draw_casters() -> bool {
@@ -2671,6 +2800,8 @@ fn multi_draw_casters() -> bool {
     *ON.get_or_init(|| std::env::var("ZENGINE_MDI").map_or(true, |v| v != "0"))
 }
 
+/// The depth of the `casters` among `draws` that `view` sees (`seen`): one instanced draw per mesh, cutout casters
+/// per material and alpha. Big entity batches the map sees enough of are culled on the GPU.
 fn shadow_pass(
     list: &mut gpu::CommandList,
     device: &gpu::Device,

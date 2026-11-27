@@ -274,6 +274,11 @@ pub struct DrawIndexed {
     pub first_instance: u32,
 }
 
+/// Bytes from one record of a [`DrawIndexed`] multi-draw read from a buffer
+/// (`CommandList::draw_indexed_indirect_multi`) to the next: records side by side, or every second one (the occlusion
+/// culling keeps two per draw, for its two steps).
+pub const DRAW_INDEXED_STRIDES: [u32; 2] = [20, 40];
+
 /// How a buffer may be used (combine with `|`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub struct BufferUsage(u32);

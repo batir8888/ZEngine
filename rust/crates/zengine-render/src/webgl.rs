@@ -1831,6 +1831,11 @@ impl CommandList {
         self.inner.warn_once("WebGL 2 has no indirect draws: skipped".into());
     }
 
+    /// [`Self::draw_indexed_indirect`].
+    pub fn draw_indexed_indirect_multi(&mut self, args: &Buffer, offset: u64, _count: u32, _stride: u32) {
+        self.draw_indexed_indirect(args, offset);
+    }
+
     /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: direct draws
     /// one by one (browsers have no multi-draw indirect).
     pub fn draw_indexed_multi(&mut self, draws: &[crate::rhi::DrawIndexed]) -> Result<(), String> {

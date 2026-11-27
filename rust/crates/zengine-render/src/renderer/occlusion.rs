@@ -130,9 +130,9 @@ impl Gather {
     }
 
     /// Adds a draw (its two records) with its instances from `first` of `output`: its index, and where its records are.
-    fn add_draw(&mut self, index_count: u32, first: u32) -> (u32, u64) {
+    fn add_draw(&mut self, index_count: u32, (first_index, base_vertex): (u32, i32), first: u32) -> (u32, u64) {
         let draw = self.args.len() as u32 / 2;
-        self.args.extend([[index_count, 0, 0, 0, first]; 2]);
+        self.args.extend([[index_count, 0, first_index, base_vertex as u32, first]; 2]);
         (draw, draw as u64 * 2 * RECORD)
     }
 
@@ -157,7 +157,7 @@ impl Gather {
             self.plain += count;
             (0, DRAWN, None)
         } else {
-            let (draw, records) = self.add_draw(index_count, 0);
+            let (draw, records) = self.add_draw(index_count, (0, 0), 0);
             let step = if transparent { Step::One } else { Step::Late };
             (draw, 0, Some((records + RECORD, step)))
         };
@@ -168,11 +168,14 @@ impl Gather {
 
     /// Adds `recs` (slots and records: one object, or an instanced run of two or more). None: a plain draw (some
     /// without bounds, or one object seen lately). Otherwise where the arguments of its draw are, when it draws, and
-    /// whether its instances come from the output buffer (from instance 0).
+    /// whether its instances come from the output buffer (from instance 0). A run of two or more draws from
+    /// `geometry` (first index and base vertex: of its mesh in a page of the mesh pool, or 0 for buffers bound at the
+    /// mesh).
     pub(super) fn add_run<'a, G: DrawGpu + 'a>(
         &mut self,
         recs: impl Iterator<Item = (usize, &'a Rec<G>)> + Clone,
         index_count: u32,
+        geometry: (u32, i32),
         transparent: bool,
     ) -> Option<(u64, Step, bool)> {
         if recs.clone().any(|(_, r)| !r.bounds.is_valid()) {
@@ -184,7 +187,7 @@ impl Gather {
             return self.add_object(rec, r, 1, index_count, transparent).map(|(offset, step)| (offset, step, false));
         }
         let first = self.output_used;
-        let (draw, records) = self.add_draw(index_count, first);
+        let (draw, records) = self.add_draw(index_count, geometry, first);
         for (rec, r) in recs {
             let (center, half) = center_half(&r.bounds);
             let (bit, source) = (rec as u32, self.input.len() as u32);

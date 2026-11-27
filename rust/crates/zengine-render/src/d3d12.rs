@@ -680,6 +680,8 @@ struct Inner {
     ray_queries: bool,
     /// Argument layouts of indirect indexed draws and dispatches.
     draw_indexed_signature: ID3D12CommandSignature,
+    /// The same every second record ([`crate::rhi::DRAW_INDEXED_STRIDES`]).
+    draw_indexed_pairs_signature: ID3D12CommandSignature,
     dispatch_signature: ID3D12CommandSignature,
     /// Last: the driver objects go with the driver lock held. A D3D12 device goes with the last reference to any of
     /// its objects, so every object that outlives its call holds the `Inner` (as its last field, too).
@@ -1006,6 +1008,11 @@ impl Device {
                 D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
                 size_of::<D3D12_DRAW_INDEXED_ARGUMENTS>() as u32,
             )?;
+            let draw_indexed_pairs_signature = command_signature(
+                &device,
+                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                2 * size_of::<D3D12_DRAW_INDEXED_ARGUMENTS>() as u32,
+            )?;
             let dispatch_signature = command_signature(
                 &device,
                 D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
@@ -1018,6 +1025,7 @@ impl Device {
                 null_srv,
                 null_uav,
                 draw_indexed_signature,
+                draw_indexed_pairs_signature,
                 dispatch_signature,
                 full_tables: options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_3.0,
                 ray_queries,
@@ -2881,6 +2889,21 @@ impl CommandList {
         let signature = self.inner.draw_indexed_signature.clone();
         // SAFETY: the arguments lie in a buffer the list keeps.
         unsafe { self.list.ExecuteIndirect(&signature, 1, &args.resource, offset, None::<&ID3D12Resource>, 0) };
+    }
+
+    /// `count` indexed draws with their arguments read from `args` at `offset`, `stride` bytes apart (one of
+    /// [`crate::rhi::DRAW_INDEXED_STRIDES`]): one `ExecuteIndirect`.
+    pub fn draw_indexed_indirect_multi(&mut self, args: &Buffer, offset: u64, count: u32, stride: u32) {
+        debug_assert!(crate::rhi::DRAW_INDEXED_STRIDES.contains(&stride), "indirect stride {stride}");
+        self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.before_draw();
+        let signature = if stride == crate::rhi::DRAW_INDEXED_STRIDES[0] {
+            self.inner.draw_indexed_signature.clone()
+        } else {
+            self.inner.draw_indexed_pairs_signature.clone()
+        };
+        // SAFETY: the arguments lie in a buffer the list keeps.
+        unsafe { self.list.ExecuteIndirect(&signature, count, &args.resource, offset, None::<&ID3D12Resource>, 0) };
     }
 
     /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: one

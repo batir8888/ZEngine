@@ -2713,6 +2713,14 @@ impl CommandList {
         }
     }
 
+    /// `count` indexed draws with their arguments read from `args` at `offset`, `stride` bytes apart: one
+    /// `drawIndexedIndirect` each (browsers have no multi-draw indirect).
+    pub fn draw_indexed_indirect_multi(&mut self, args: &Buffer, offset: u64, count: u32, stride: u32) {
+        for i in 0..count as u64 {
+            self.draw_indexed_indirect(args, offset + i * stride as u64);
+        }
+    }
+
     /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: direct draws
     /// one by one (browsers have no multi-draw indirect).
     pub fn draw_indexed_multi(&mut self, draws: &[crate::rhi::DrawIndexed]) -> Result<(), String> {
