@@ -3646,6 +3646,22 @@ impl CommandList {
         }
     }
 
+    /// `count` indexed draws with their arguments read from `args` at `offset`, `stride` bytes apart: as few
+    /// `vkCmdDrawIndexedIndirect` as `maxDrawIndirectCount` allows, or one per draw on devices without
+    /// `multiDrawIndirect`.
+    pub fn draw_indexed_indirect_multi(&mut self, args: &Buffer, offset: u64, count: u32, stride: u32) {
+        self.use_buffer(args, BufferState::Read);
+        let most = self.inner.max_draws.max(1);
+        let mut done = 0;
+        while done < count && self.before_draw() {
+            let n = (count - done).min(most);
+            let at = offset + done as u64 * stride as u64;
+            // SAFETY: the arguments lie in a buffer the list keeps.
+            unsafe { self.inner.device.cmd_draw_indexed_indirect(self.buffer, args.inner.buffer, at, n, stride) };
+            done += n;
+        }
+    }
+
     /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: as few
     /// `vkCmdDrawIndexedIndirect` reading them from the list's upload memory as `maxDrawIndirectCount` allows, or
     /// direct draws on devices without `multiDrawIndirect` and `drawIndirectFirstInstance`.
