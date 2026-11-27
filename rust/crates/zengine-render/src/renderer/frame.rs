@@ -269,9 +269,9 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
 }
 
 /// What of local light `l` decides its shadow, the start of a slice's signature.
-pub(super) fn local_light_hash(l: &LightInfo) -> std::hash::DefaultHasher {
+pub(super) fn local_light_hash(l: &LightInfo) -> rustc_hash::FxHasher {
     use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = rustc_hash::FxHasher::default();
     l.light_type.hash(&mut h);
     h.write(bytemuck::cast_slice(&[l.pos.x, l.pos.y, l.pos.z, l.range, l.dir.x, l.dir.y, l.dir.z, l.spot_half]));
     h

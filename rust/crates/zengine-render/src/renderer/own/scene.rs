@@ -612,31 +612,96 @@ impl Casters {
     }
 }
 
-/// What local light `l` and the casters it reaches look like now: a slice drawn from the same signature
-/// is still right. None: casters that change by themselves, or that have shaders of their own.
-fn local_signature(l: &LightInfo, draws: &[Draw], casters: &Casters, tail_version: u64) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    let reached = |c: &&Caster| {
-        let b = &draws[c.draw as usize].r.bounds;
-        !b.is_valid() || (clamp_point(l.pos, b) - l.pos).length() <= l.range
-    };
-    if casters.own.iter().map(|o| &o.caster).any(|c| reached(&c)) {
-        return None;
+/// What the local shadow signatures of a frame read of its casters, made once for all its lights: the bounds of the
+/// casters with shaders of their own, and (for the first light those do not reach) the plain and cutout casters'
+/// bounds by coordinate (invalid ones as boxes holding everything) with a hash of how each draws (None: skinned, it
+/// changes by itself).
+struct CasterKeys<'a> {
+    draws: &'a [Draw<'a>],
+    casters: &'a Casters,
+    tail_version: u64,
+    bounds: std::cell::OnceCell<AabbSoa>,
+    keys: std::cell::OnceCell<Vec<Option<u64>>>,
+}
+
+impl<'a> CasterKeys<'a> {
+    fn new(draws: &'a [Draw<'a>], casters: &'a Casters, tail_version: u64) -> Self {
+        CasterKeys { draws, casters, tail_version, bounds: Default::default(), keys: Default::default() }
     }
-    let mut h = frame::local_light_hash(l);
-    for c in casters.plain.iter().chain(&casters.cut).filter(reached) {
-        if c.skin {
+
+    fn bounds(&self) -> &AabbSoa {
+        self.bounds.get_or_init(|| {
+            let mut bounds = AabbSoa::default();
+            for c in self.casters.plain.iter().chain(&self.casters.cut) {
+                bounds.push(&self.draws[c.draw as usize].r.bounds);
+            }
+            bounds
+        })
+    }
+
+    fn keys(&self) -> &[Option<u64>] {
+        use std::hash::{Hash, Hasher};
+        self.keys.get_or_init(|| {
+            let casters = self.casters.plain.iter().chain(&self.casters.cut);
+            casters
+                .map(|c| {
+                    (!c.skin).then(|| {
+                        let d = &self.draws[c.draw as usize];
+                        let mut h = rustc_hash::FxHasher::default();
+                        c.mesh.hash(&mut h);
+                        match &d.r.instances {
+                            Some(i) => (self.tail_version, i.batch, i.first, i.count).hash(&mut h),
+                            None => h.write(bytemuck::bytes_of(&d.r.world.m)),
+                        }
+                        (Arc::as_ptr(d.mat) as usize, d.r.tint.a.to_bits(), c.two_sided).hash(&mut h);
+                        h.finish()
+                    })
+                })
+                .collect()
+        })
+    }
+
+    /// Whether light `l` reaches each box: [`seen_casters`]' test (an invalid box is always reached), by coordinate.
+    fn reached(b: &AabbSoa, l: &LightInfo, out: &mut Vec<bool>) {
+        let (p, r, n) = (l.pos, l.range, b.len());
+        // clamp, without its check that lo <= hi (which keeps the loop from being vectorized)
+        let axis = |lo: f32, hi: f32, c: f32| {
+            let d = c.max(lo).min(hi) - c;
+            d * d
+        };
+        out.clear();
+        out.resize(n, false);
+        let (lx, ly, lz) = (&b.min_x[..n], &b.min_y[..n], &b.min_z[..n]);
+        let (hx, hy, hz) = (&b.max_x[..n], &b.max_y[..n], &b.max_z[..n]);
+        for (i, o) in out.iter_mut().enumerate() {
+            let d2 = axis(lx[i], hx[i], p.x) + axis(ly[i], hy[i], p.y) + axis(lz[i], hz[i], p.z);
+            *o = d2.sqrt() <= r;
+        }
+        #[cfg(debug_assertions)]
+        for (i, &o) in out.iter().enumerate() {
+            let b = Aabb { min: Vec3::new(lx[i], ly[i], lz[i]), max: Vec3::new(hx[i], hy[i], hz[i]) };
+            assert_eq!(o, !b.is_valid() || (clamp_point(p, &b) - p).length() <= r, "reached by the light");
+        }
+    }
+
+    /// What local light `l` and the casters it reaches look like now: a slice drawn from the same signature
+    /// is still right. None: casters that change by themselves, or that have shaders of their own.
+    fn signature(&self, l: &LightInfo, scratch: &mut Vec<bool>) -> Option<u64> {
+        use std::hash::Hasher;
+        let reached = |c: &Caster| {
+            let b = &self.draws[c.draw as usize].r.bounds;
+            !b.is_valid() || (clamp_point(l.pos, b) - l.pos).length() <= l.range
+        };
+        if self.casters.own.iter().any(|o| reached(&o.caster)) {
             return None;
         }
-        let d = &draws[c.draw as usize];
-        c.mesh.hash(&mut h);
-        match &d.r.instances {
-            Some(i) => (tail_version, i.batch, i.first, i.count).hash(&mut h),
-            None => h.write(bytemuck::bytes_of(&d.r.world.m)),
+        Self::reached(self.bounds(), l, scratch);
+        let mut h = frame::local_light_hash(l);
+        for (_, key) in scratch.iter().zip(self.keys()).filter(|(r, _)| **r) {
+            h.write_u64((*key)?);
         }
-        (Arc::as_ptr(d.mat) as usize, d.r.tint.a.to_bits(), c.two_sided).hash(&mut h);
+        Some(h.finish() | 1)
     }
-    Some(h.finish() | 1)
 }
 
 /// What a shadow pass draws with: programs, cutout materials, the time of the view.
@@ -1438,12 +1503,10 @@ impl State {
         // A slice drawn for the same light and casters as they are now is kept (the frame debugger records every pass).
         let mut kept = [false; LOCAL_SHADOW_SLICES];
         if let Some(casters) = casters.as_ref().filter(|_| slice_count > 0) {
+            let keys = (!capture.capturing).then(|| CasterKeys::new(&draws, casters, draw_list.tail_version()));
+            let mut reached = Vec::new();
             for l in lights.iter().filter(|l| l.slice >= 0) {
-                let signature = if capture.capturing {
-                    None
-                } else {
-                    local_signature(l, &draws, casters, draw_list.tail_version())
-                };
+                let signature = keys.as_ref().and_then(|k| k.signature(l, &mut reached));
                 for (slice, kept) in kept.iter_mut().enumerate().skip(l.slice as usize).take(frame::local_slices_of(l))
                 {
                     let held = crate::renderer::LocalSlice {

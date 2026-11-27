@@ -4267,6 +4267,7 @@ dependencies = [
  "image",
  "naga",
  "raw-window-handle",
+ "rustc-hash",
  "serde_json",
  "smallvec",
  "tempfile",
