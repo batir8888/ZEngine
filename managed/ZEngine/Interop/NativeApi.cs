@@ -164,6 +164,8 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<uint, int, byte*, float, float*, int> AnimParam;
         // SkinnedMeshRenderer blend shapes (component id, op, index, values, count, name, cap)
         public delegate* unmanaged[Cdecl]<uint, int, int, float*, int, byte*, int, int> BlendShapes;
+        // Moved ECS instances: (batch, first, count) ranges, their matrices; 0 when a range is not in the batches
+        public delegate* unmanaged[Cdecl]<int*, int, float*, int> MoveInstances;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

@@ -650,7 +650,7 @@ impl<'a> CasterKeys<'a> {
                         let mut h = rustc_hash::FxHasher::default();
                         c.mesh.hash(&mut h);
                         match &d.r.instances {
-                            Some(i) => (self.tail_version, i.batch, i.first, i.count).hash(&mut h),
+                            Some(i) => (self.tail_version, i.batch, i.first, i.count, i.stamp).hash(&mut h),
                             None => h.write(bytemuck::bytes_of(&d.r.world.m)),
                         }
                         (Arc::as_ptr(d.mat) as usize, d.r.tint.a.to_bits(), c.two_sided).hash(&mut h);
@@ -968,6 +968,10 @@ impl State {
             list.write_buffer(&buffer, 0, bytemuck::cast_slice(&data))?;
             data.clear();
             pass.spare_instances.push(data);
+        }
+        for (buffer, first, data) in draw_list.moved_instances() {
+            let at = first as u64 * std::mem::size_of::<InstanceData>() as u64;
+            list.write_buffer(buffer, at, bytemuck::cast_slice(data))?;
         }
         for (buffer, bytes) in pass.morphs.writes.drain(..) {
             list.write_buffer(&buffer, 0, &bytes)?;
@@ -2621,9 +2625,11 @@ fn motion(
         data.clear();
         let skin = if let Some(chunk) = &r.instances {
             let batch = &scene.instances()[chunk.source].matrices;
-            if h.batch_version != scene.instances_version()
-                && let Some(last) = h.batches.get(chunk.source).filter(|b| b.len() == batch.len())
-            {
+            // New batches, or the same with this chunk moved since the last frame.
+            let moved = h.batch_version != scene.instances_version()
+                || (scene.instance_stamps(chunk.source).get(chunk.first as usize / zengine_scene::INSTANCE_CHUNK))
+                    .is_some_and(|&s| s > h.batch_moved);
+            if moved && let Some(last) = h.batches.get(chunk.source).filter(|b| b.len() == batch.len()) {
                 let range = chunk.first as usize..(chunk.first + chunk.count) as usize;
                 for (a, b) in batch[range.clone()].iter().zip(&last[range]) {
                     if a != b {
@@ -2675,7 +2681,19 @@ fn motion(
     if h.batch_version != scene.instances_version() {
         h.batches = scene.instances().iter().map(|b| b.matrices.clone()).collect();
         h.batch_version = scene.instances_version();
+    } else if h.batch_moved != scene.instances_moved() {
+        // Only the moved chunks.
+        const CHUNK: usize = zengine_scene::INSTANCE_CHUNK;
+        for (k, (b, last)) in scene.instances().iter().zip(&mut h.batches).enumerate() {
+            if last.len() == b.matrices.len() {
+                for (c, _) in scene.instance_stamps(k).iter().enumerate().filter(|(_, s)| **s > h.batch_moved) {
+                    let range = c * CHUNK..((c + 1) * CHUNK).min(last.len());
+                    last[range.clone()].copy_from_slice(&b.matrices[range]);
+                }
+            }
+        }
     }
+    h.batch_moved = scene.instances_moved();
     Ok(cb)
 }
 

@@ -554,8 +554,8 @@ public class RenderProbe : MonoBehaviour
 "#;
 
 /// ECS rendering: entities with RenderMesh become the scene's instance batches (one per RenderMesh value), handed
-/// over again only when they change, GameObject.ConvertToEntity keeps MeshRenderers visible, and exit Play clears
-/// them.
+/// over again only when they change (moved entities: only the matrices of their chunks), GameObject.ConvertToEntity
+/// keeps MeshRenderers visible, and exit Play clears them.
 fn entity_rendering(e: &Engine, root: &Path) {
     write(&root.join("Assets/Scripts/RenderProbe.cs"), RENDER_PROBE_CS);
     rebuild(e);
@@ -574,19 +574,21 @@ fn entity_rendering(e: &Engine, root: &Path) {
             })
             .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        (v, s.instances_version())
+        (v, s.instances_version(), s.instances_moved())
     };
-    let (v, version) = batches(e);
+    let (v, version, still) = batches(e);
     assert_eq!(v.len(), 3, "{v:?}");
     assert_eq!((v[0].2, v[0].3, v[0].4), (10, 3, 0.0), "{v:?}");
     assert_eq!((v[1].1.as_str(), v[1].2), ("builtin:Red", 20), "{v:?}");
     assert_eq!((v[2].0.as_str(), v[2].2, v[2].4), ("builtin:Sphere", 1, 5.0), "{v:?}");
     assert!(e.scene().borrow().find_by_name("Sphere").is_none(), "converted and destroyed");
     tick(e, 1, DT);
-    assert_eq!(batches(e).1, version, "nothing changed: the batches stay");
+    let (_, same, moved) = batches(e);
+    assert_eq!((same, moved), (version, still), "nothing changed: the batches stay");
     tick(e, 2, DT);
-    let (v, moved) = batches(e);
-    assert!(moved != version && v[1].4 == 7.0, "{v:?}");
+    // A moved entity: the same batches, its chunk moved.
+    let (v, same, moved) = batches(e);
+    assert!(same == version && moved != still && v[1].4 == 7.0, "{v:?}");
     e.exit_play();
     assert!(e.scene().borrow().instances().is_empty());
     std::fs::remove_file(root.join("Assets/Scripts/RenderProbe.cs")).unwrap();

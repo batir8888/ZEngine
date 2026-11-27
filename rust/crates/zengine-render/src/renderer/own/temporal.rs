@@ -97,6 +97,8 @@ pub(super) struct History {
     last: std::time::Instant,
     pub(super) objects: FastMap<(ObjectId, u32), PreviousObject>,
     pub(super) batch_version: u64,
+    /// The latest move of the batches' instances `batches` hold ([`Scene::instances_moved`]).
+    pub(super) batch_moved: u64,
     pub(super) batches: Vec<Vec<Mat4>>,
     pub(super) motion: Image,
     pub(super) opaque: Image,
@@ -152,6 +154,7 @@ impl History {
             last: std::time::Instant::now(),
             objects: Default::default(),
             batch_version: 0,
+            batch_moved: 0,
             batches: Vec::new(),
             reconstructed: device
                 .create_buffer(u64::from(w) * u64::from(h) * 4, rhi::BufferUsage::STORAGE | rhi::BufferUsage::READ)?,
