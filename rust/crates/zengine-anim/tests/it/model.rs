@@ -395,7 +395,7 @@ fn model_blend_shapes_and_second_uvs() {
             assert!(near(uv.y, if v.position.y > 1.0 * scale { 0.75 } else { 0.5 }, 1e-5), "{v:?} {uv:?}");
         }
         let mut morphed = Vec::new();
-        mesh.morphed_vertices(&[1.0, -1.0], &mut morphed);
+        mesh.deformed_vertices(&[1.0, -1.0], None, &mut morphed);
         for (v, m) in mesh.vertices.iter().zip(&morphed) {
             let upper = v.position.y > 1.0 * scale;
             let corner = upper && v.position.x < 0.0;

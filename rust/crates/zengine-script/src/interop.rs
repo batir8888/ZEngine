@@ -292,6 +292,31 @@ pub struct NativeApi {
     /// three ints per range in `ranges` (batch, first instance, instance count), 16 floats per instance in
     /// `matrices`, range after range. 1; 0 (nothing moved) when a range is not in the batches.
     pub move_instances: Option<unsafe extern "C" fn(ranges: *const i32, count: i32, matrices: *const f32) -> i32>,
+    /// The mesh of a SkinnedMeshRenderer (component id) as imported, without blend shapes and bones. `what` 0: its
+    /// vertex count; 1: its index count; 2, 3: the positions or normals of the vertices from `start` on, 3 floats each,
+    /// into `buffer` (room for `count` vertices); 4: the indices from `start` on, ints (room for `count`). Returns the
+    /// count asked for or written; 0 without a mesh; -1 for other components or a negative start.
+    pub mesh_data:
+        Option<unsafe extern "C" fn(comp: u32, what: i32, start: i32, buffer: *mut c_void, count: i32) -> i32>,
+    /// The sparse deformer of a SkinnedMeshRenderer (component id). `op` 0 binds one of `start` nodes to the
+    /// renderer's mesh from `count` entries (`vertices[i]` follows node `nodes[i]` by `weights[i]`), 1 when bound; 1
+    /// sets the position offsets of `count` nodes from `start` on from `positions` and, unless `normals` is null, their
+    /// normal offsets (3 floats a node), how many nodes (0 without a deformer for the mesh); 2 removes it, 1; 3 its
+    /// node count, 0 without one for the renderer's mesh. -1 for other components, lists out of range or values that
+    /// are not finite.
+    pub deformer: Option<
+        unsafe extern "C" fn(
+            comp: u32,
+            op: i32,
+            start: i32,
+            count: i32,
+            vertices: *const i32,
+            nodes: *const i32,
+            weights: *const f32,
+            positions: *const f32,
+            normals: *const f32,
+        ) -> i32,
+    >,
 }
 
 impl NativeApi {
@@ -421,7 +446,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 122 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 124 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -447,6 +472,8 @@ const _: () = assert!(offset_of!(NativeApi, nav_agent_state) == 8 + 118 * P);
 const _: () = assert!(offset_of!(NativeApi, anim_param) == 8 + 119 * P);
 const _: () = assert!(offset_of!(NativeApi, blend_shapes) == 8 + 120 * P);
 const _: () = assert!(offset_of!(NativeApi, move_instances) == 8 + 121 * P);
+const _: () = assert!(offset_of!(NativeApi, mesh_data) == 8 + 122 * P);
+const _: () = assert!(offset_of!(NativeApi, deformer) == 8 + 123 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

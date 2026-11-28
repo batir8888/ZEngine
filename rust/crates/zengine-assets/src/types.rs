@@ -3,6 +3,7 @@
 use serde_json::Map;
 use zengine_core::{Guid, Json};
 use zengine_math::{Aabb, Color, Mat4, Vec2, Vec3, clamp};
+use zengine_scene::components::VertexDeformer;
 
 /// Vertex layout shared with the import cache files (8 floats, like the C++ struct).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -94,8 +95,9 @@ impl Mesh {
     }
 
     /// The vertices with the morph targets applied by `weights` (one per blend shape; missing ones count as 0,
-    /// any sign or size): positions and normals plus their weighted deltas, normals renormalized.
-    pub fn morphed_vertices(&self, weights: &[f32], out: &mut Vec<Vertex>) {
+    /// any sign or size) and then `deformer` (one bound to this mesh): positions and normals plus their weighted
+    /// deltas and node offsets, normals renormalized.
+    pub fn deformed_vertices(&self, weights: &[f32], deformer: Option<&VertexDeformer>, out: &mut Vec<Vertex>) {
         out.clear();
         out.extend_from_slice(&self.vertices);
         let mut normals_moved = false;
@@ -111,6 +113,15 @@ impl Mesh {
                     normals_moved = true;
                 }
             }
+        }
+        if let Some(d) = deformer {
+            normals_moved |= d.moves_normals();
+            d.offsets(|v, position, normal| {
+                if let Some(o) = out.get_mut(v) {
+                    o.position += position;
+                    o.normal += normal;
+                }
+            });
         }
         if normals_moved {
             for o in out.iter_mut() {

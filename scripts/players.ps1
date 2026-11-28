@@ -99,6 +99,14 @@ if ($Rid -eq "web") {
             New-Item -ItemType Directory -Force (Join-Path $emCache "ports") | Out-Null
             Copy-Item -Recurse -Force (Join-Path $sdkPorts "emdawnwebgpu*") (Join-Path $emCache "ports")
         }
+        # The wasm build compiles runtime.c again only when the source changes, not the table of native call signatures
+        # it includes (wasm_m2n_invoke.g.h, made from NativeApi): with the old object a new signature aborts the game.
+        # Drop the compiled objects, a few seconds to make again.
+        $webObj = Join-Path $root "managed/ZEngine.Web/obj"
+        if (Test-Path $webObj) {
+            Get-ChildItem $webObj -Recurse -Filter *.o | Where-Object { $_.Directory.Parent.Name -eq "wasm" } |
+                Remove-Item -Force
+        }
         try {
             & $dotnet build (Join-Path $root "managed/ZEngine/ZEngine.csproj") -c Release -p:ZEngineWeb=true `
                 -p:BaseIntermediateOutputPath=obj/web/ -o (Join-Path $tmp "zengine")

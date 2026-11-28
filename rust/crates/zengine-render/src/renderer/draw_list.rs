@@ -814,11 +814,15 @@ impl<G: DrawGpu> List<G> {
     /// The bone palette (bind pose * bone world, then zero matrices up to the joints the vertices reference) of
     /// skinned record `i` into `palette`, and the bounds around its bones; None when it has no bones.
     pub(super) fn pose(&self, scene: &Scene, i: usize, sid: ObjectId, palette: &mut Vec<[f32; 16]>) -> Option<Aabb> {
-        if scene.get_as::<SkinnedMeshRenderer>(sid).is_none() || self[i].bones.is_empty() {
+        let renderer = scene.get_as::<SkinnedMeshRenderer>(sid)?;
+        if self[i].bones.is_empty() {
             return None;
         }
         let r = &self[i];
         let mesh = &r.mesh;
+        // How far the deformer moves vertices in mesh space, and the most the bones stretch it.
+        let reach = renderer.deformer_of(mesh.vertices.len()).map_or(0.0, |d| d.reach());
+        let mut stretch = 0.0f32;
         let joints = mesh.bind_poses.len().min(256);
         palette.clear();
         palette.resize(joints, cb::mat(&Mat4::IDENTITY));
@@ -828,12 +832,17 @@ impl<G: DrawGpu> List<G> {
         for (i, &b) in r.bones.iter().take(joints).enumerate() {
             if b != 0 && scene.is_alive(b) {
                 let w = scene.local_to_world(b);
-                palette[i] = cb::mat(&(mesh.bind_poses[i] * w));
+                let joint = mesh.bind_poses[i] * w;
+                palette[i] = cb::mat(&joint);
                 bounds.encapsulate_point(w.translation());
+                if reach > 0.0 {
+                    let axis = |a: usize| Vec3::new(joint.m[a][0], joint.m[a][1], joint.m[a][2]).length();
+                    stretch = stretch.max(axis(0)).max(axis(1)).max(axis(2));
+                }
             }
         }
         if bounds.is_valid() && mesh.bounds.is_valid() {
-            let pad = (mesh.bounds.extents().length() * 0.35).max(0.05);
+            let pad = (mesh.bounds.extents().length() * 0.35).max(0.05) + reach * stretch;
             let p = Vec3::new(pad, pad, pad);
             let (lo, hi) = (bounds.min - p, bounds.max + p);
             bounds.encapsulate_point(lo);

@@ -1301,7 +1301,8 @@ public class AnimProbe : MonoBehaviour
     assert!(near(y, 0.0, 0.01)); // the pose is not kept after Stop
 }
 
-const SHAPE_PROBE_CS: &str = r#"using ZEngine;
+const SHAPE_PROBE_CS: &str = r#"using System;
+using ZEngine;
 
 public class ShapeProbe : MonoBehaviour
 {
@@ -1322,6 +1323,34 @@ public class ShapeProbe : MonoBehaviour
         new GameObject("Shapes:" + s.blendShapeCount + ":" + s.GetBlendShapeName(1) + ":" + blink + ":"
                        + s.GetBlendShapeIndex("Nope") + ":" + before + ":" + negative + ":" + set + ":" + read + ":"
                        + (got[0] == 0.75f) + ":" + (got[1] == 2f) + ":" + threw);
+        Deform(s);
+    }
+
+    void Deform(SkinnedMeshRenderer s)
+    {
+        var positions = new float3[4];
+        var normals = new float3[3];
+        var indices = new int[8];
+        int read = s.GetVertices(positions);
+        bool mesh = s.vertexCount == 3 && s.indexCount == 3 && read == 3 && s.GetNormals(normals) == 3
+                    && s.GetTriangles(indices) == 3 && s.GetVertices(positions.AsSpan(0, 1), 2) == 1
+                    && s.GetVertices(positions, 3) == 0 && s.GetVertices(positions, -1) == 0
+                    && math.abs(math.length(normals[0]) - 1f) < 1e-3f && indices[0] + indices[1] + indices[2] == 3;
+        bool unbound = s.deformerNodeCount == 0 && s.SetDeformerOffsets(new float3[1]) == 0;
+        bool refused = false, uneven = false, nan = false, negative = false, lengths = false;
+        try { s.SetDeformer(1, new[] { 3 }, new[] { 0 }, new[] { 1f }); } catch (ArgumentException) { refused = true; }
+        try { s.SetDeformer(1, new[] { 0 }, new[] { 0, 0 }, new[] { 1f }); } catch (ArgumentException) { uneven = true; }
+        s.SetDeformer(2, new[] { 0, 1, 1 }, new[] { 0, 0, 1 }, new[] { 1f, 0.5f, 0.5f });
+        int set = s.SetDeformerOffsets(new[] { new float3(0, 1, 0), new float3(0, 0, 1), new float3(9, 9, 9) });
+        int last = s.SetDeformerOffsets(new[] { new float3(0, 0, 2) }, new[] { new float3(0, 0, 1) }, 1);
+        try { s.SetDeformerOffsets(new[] { new float3(float.NaN, 0, 0) }); } catch (ArgumentException) { nan = true; }
+        try { s.SetDeformerOffsets(new float3[1], default, -1); } catch (ArgumentOutOfRangeException) { negative = true; }
+        try { s.SetDeformerOffsets(new float3[2], new float3[1]); } catch (ArgumentException) { lengths = true; }
+        var copy = Instantiate(gameObject);
+        int copied = copy.GetComponent<SkinnedMeshRenderer>().deformerNodeCount;
+        Destroy(copy);
+        new GameObject("Deformer:" + mesh + ":" + unbound + ":" + refused + ":" + uneven + ":" + s.deformerNodeCount
+                       + ":" + set + ":" + last + ":" + nan + ":" + negative + ":" + lengths + ":" + copied);
     }
 }
 "#;
@@ -1387,7 +1416,22 @@ fn blend_shapes(e: &Engine, root: &Path) {
     let n = "Shapes:2:Blink:1:-1:True:True:2:2:True:True:True";
     assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Shapes")).collect::<Vec<_>>());
     assert_eq!(weights(), [0.75, 2.0]);
+    let n = "Deformer:True:True:True:True:2:2:1:True:True:True:0";
+    assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Deformer")).collect::<Vec<_>>());
+    {
+        let s = e.scene().borrow();
+        let d = s.get_component::<SkinnedMeshRenderer>(head).unwrap().deformer.as_deref().expect("bound");
+        let mut moved = Vec::new();
+        d.offsets(|v, p, normal| moved.push((v, p, normal)));
+        let (z, half) = (zengine_math::Vec3::new(0.0, 0.0, 1.0), zengine_math::Vec3::new(0.0, 0.5, 1.0));
+        let first = zengine_math::Vec3::new(0.0, 1.0, 0.0);
+        assert_eq!(moved, [(0, first, zengine_math::Vec3::ZERO), (1, half, z * 0.5)]);
+    }
     e.exit_play();
+    let s = e.scene().borrow();
+    assert!(
+        s.objects().iter().all(|&g| s.get_component::<SkinnedMeshRenderer>(g).is_none_or(|r| r.deformer.is_none()))
+    );
 }
 
 fn canvas_ui(e: &Engine, root: &Path) {
