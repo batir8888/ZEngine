@@ -11,11 +11,13 @@
 //! kernels), `Library/ScriptAssemblies/`, `ProjectSettings/ProjectSettings.json`, and `boot.json`
 //! (`{"server": true}`) for a dedicated server build. The player runs the build folder as its project.
 //!
-//! Other platforms: a build for another OS than the editor's takes that OS's prebuilt player, .NET runtime and
-//! shader compiler from `players/<rid>/` next to the editor (`zengine-player[.exe]`, `dotnet/`, `dxc/`; the dist
-//! scripts lay it out, `ZENGINE_PLAYERS_DIR` names another folder), as the C++ editor took them from
-//! `Players/<platform>/`. A Linux build made on Windows is also packed into `<output>.tar.gz`, which keeps the
-//! executable bits that a Windows file system does not store.
+//! Other platforms: a build for another OS than the editor's takes that OS's prebuilt player, managed runtime, .NET
+//! runtime and shader compiler from `players/<rid>/` next to the editor (`zengine-player[.exe]`, `managed/`,
+//! `dotnet/`, `dxc/`; the dist scripts lay it out, `ZENGINE_PLAYERS_DIR` names another folder), as the C++ editor
+//! took them from `Players/<platform>/`. The editor's own `managed/` never goes there: its ZEngine.dll is
+//! ReadyToRun code of the editor's OS, which the .NET runtime of another one refuses to load (0x8007000B). A Linux
+//! build made on Windows is also packed into `<output>.tar.gz`, which keeps the executable bits that a Windows file
+//! system does not store.
 //!
 //! Web (WebGL 2 in the browser): the player compiled to WebAssembly (`zengine-player.js` and
 //! `zengine_player.wasm` from `players/web/`, or the editor's cargo target folder in development), the page
@@ -428,6 +430,8 @@ fn html_escape(text: &str) -> String {
 /// What a player build of one platform takes from the editor's installation.
 struct PlayerSupport {
     exe: PathBuf,
+    /// The folder whose files go to the build's `managed/` (CoreCLR builds).
+    managed: PathBuf,
     /// The `dotnet/` files (source, path below `dotnet/`), or why there are none.
     dotnet: Result<Vec<(PathBuf, String)>, String>,
     /// The shader compiler's installation (`bin/<arch>` of the Windows release, `bin` + `lib` on Linux).
@@ -812,8 +816,8 @@ impl EditorApp {
         if local.is_dir() || env.is_empty() { local } else { PathBuf::from(env) }
     }
 
-    /// The player, .NET runtime and shader compiler of `target`: this machine's from the editor's folder and the
-    /// installed .NET, another OS's from `players/<rid>/`.
+    /// The player, managed and .NET runtimes and shader compiler of `target`: this machine's from the editor's
+    /// folder (`managed`) and the installed .NET, another OS's from `players/<rid>/`.
     fn player_support(&self, target: Target, managed: &Path) -> Result<PlayerSupport, String> {
         let name = target.player_file_name();
         let dir = self.players_dir().join(target.rid());
@@ -827,7 +831,7 @@ impl EditorApp {
                 ));
             }
             let dotnet = zengine_script::runtime_bundle_files(managed);
-            return Ok(PlayerSupport { exe, dotnet, dxc: self.build_dxc_dir() });
+            return Ok(PlayerSupport { exe, managed: managed.to_path_buf(), dotnet, dxc: self.build_dxc_dir() });
         }
         let exe = dir.join(name);
         if !exe.is_file() {
@@ -842,7 +846,8 @@ impl EditorApp {
         }
         let dotnet =
             zengine_script::target_runtime_bundle_files(&dir.join("dotnet"), managed, target == Target::Windows);
-        Ok(PlayerSupport { exe, dotnet, dxc: Some(dir.join("dxc")).filter(|d| d.is_dir()) })
+        let dxc = Some(dir.join("dxc")).filter(|d| d.is_dir());
+        Ok(PlayerSupport { exe, managed: dir.join("managed"), dotnet, dxc })
     }
 
     /// The folder with the web player: `players/web/` (editor distributions), else, for an editor run from a cargo
@@ -995,7 +1000,12 @@ impl EditorApp {
             None
         };
         let support = if web {
-            PlayerSupport { exe: PathBuf::new(), dotnet: Err("web builds have no .NET runtime".into()), dxc: None }
+            PlayerSupport {
+                exe: PathBuf::new(),
+                managed: PathBuf::new(),
+                dotnet: Err("web builds have no .NET runtime".into()),
+                dxc: None,
+            }
         } else {
             match self.player_support(target, &managed) {
                 Ok(s) => s,
@@ -1043,6 +1053,18 @@ impl EditorApp {
                      otherwise build it with `dotnet build managed/ZEngine -c Release -p:ZEngineAot=true \
                      -p:BaseIntermediateOutputPath=obj/aot/ -o <managed>/aot`.",
                     aot_zengine.display()
+                ),
+            );
+        }
+        if !aot && !web && target != Target::host() && !support.managed.join("ZEngine.dll").is_file() {
+            return fail(
+                r,
+                format!(
+                    "The managed runtime of the {} player was not found: {} is missing. Lay out players/{}/ again \
+                     (scripts/players.ps1, scripts/build-linux.sh --players).",
+                    target.name(),
+                    support.managed.join("ZEngine.dll").display(),
+                    target.rid()
                 ),
             );
         }
@@ -1174,7 +1196,7 @@ impl EditorApp {
         // .NET runtime to bundle.
         if !aot
             && !web
-            && let Ok(rd) = std::fs::read_dir(&managed)
+            && let Ok(rd) = std::fs::read_dir(&support.managed)
         {
             let mut entries: Vec<PathBuf> = rd.filter_map(|x| x.ok().map(|x| x.path())).collect();
             entries.sort();

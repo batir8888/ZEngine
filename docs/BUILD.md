@@ -124,8 +124,11 @@ Linux x64 с любой из этих ОС, со скриптами на одн�
 | CoreCLR (JIT) | `managed\` (ZEngine.dll и сборки скриптов) и `dotnet\` (рантайм .NET, ставить .NET игрокам не нужно) | любую |
 | NativeAOT | `managed\GameAssembly.dll` / `GameAssembly.so`: ZEngine и скрипты, скомпилированные в машинный код (без рантайма .NET, быстрее старт, меньше сборка) | только ОС, на которой работает редактор |
 
-Плеер, рантайм .NET и DXC другой ОС редактор берёт из `players\<rid>\` рядом с собой (`win-x64`, `linux-x64`) или из
-папки в `ZENGINE_PLAYERS_DIR`. Их раскладывает dist-скрипт:
+Плеер, ZEngine.dll (`managed\`), рантайм .NET и DXC другой ОС редактор берёт из `players\<rid>\` рядом с собой
+(`win-x64`, `linux-x64`) или из папки в `ZENGINE_PLAYERS_DIR`. Собственный `managed\` редактора в такую сборку не
+идёт: его ZEngine.dll — ReadyToRun-код под ОС редактора, и рантайм .NET другой ОС его не загружает
+(`Failed to bind managed entry point (0x8007000B)`). В `players\<rid>\managed\` лежит обычная IL-сборка. Всё это
+раскладывает dist-скрипт:
 
 ```bat
 scripts\player-linux.cmd   rem или вместе с dist: scripts\build-release.cmd -Players linux-x64
