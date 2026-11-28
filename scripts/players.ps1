@@ -2,6 +2,8 @@
 # Lays out <Prefix>/players/<rid>/ (default: dist/players/<rid>/): what the editor needs to build games for that OS
 # from this one (see "Сборка игр под другую ОС" in docs/BUILD.md):
 #   zengine-player(.exe)   the player of that OS
+#   managed/               ZEngine.dll for its games, plain IL: the ReadyToRun one of the editor's own managed/ loads
+#                          on the editor's OS only
 #   dotnet/                its .NET runtime (Microsoft.NETCore.App.Runtime.<rid> from NuGet, laid out like an
 #                          installation: host/fxr/<version>/, shared/Microsoft.NETCore.App/<version>/)
 #   dxc/                   its shader compiler (DirectXShaderCompiler release from GitHub)
@@ -205,8 +207,16 @@ try {
     } finally { Pop-Location }
     Copy-Item -Force $built (Join-Path $out $exe)
 
-    # ---- the .NET runtime: the version this machine's newest .NET 11 runtime has ----
+    # ---- ZEngine.dll, plain IL (Roslyn stays with the editor) ----
     Need "dotnet" "Install the .NET 11 SDK."
+    Write-Host "=== Managed runtime for $Rid"
+    $managed = Join-Path $out "managed"
+    if (Test-Path $managed) { Remove-Item -Recurse -Force $managed }
+    & dotnet build (Join-Path $root "managed/ZEngine/ZEngine.csproj") -c Release -o $managed --nologo -v:minimal
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build of ZEngine failed" }
+    Get-ChildItem $managed -Recurse -Include "*.pdb", "Microsoft.CodeAnalysis*.dll" | Remove-Item -Force
+
+    # ---- the .NET runtime: the version this machine's newest .NET 11 runtime has ----
     $version = & dotnet --list-runtimes | ForEach-Object { if ($_ -match "^Microsoft\.NETCore\.App (11\.\d+\.\d+) ") { $Matches[1] } } |
         Sort-Object { [Version]$_ } | Select-Object -Last 1
     if (-not $version) { throw "no .NET 11 runtime installed (dotnet --list-runtimes)" }

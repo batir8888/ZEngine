@@ -465,7 +465,8 @@ fn player_build_copies_the_game_incrementally() {
     let other_out = dir.path().join("OtherOut");
     let (ok, msg) = app.build_player(&other_out);
     assert!(!ok && msg.contains(&format!("players{}{}", std::path::MAIN_SEPARATOR, other.rid())), "{msg}");
-    // With players/<rid>/ (player, .NET runtime of that OS, DXC) the build takes everything platform-specific there.
+    // With players/<rid>/ (player, managed and .NET runtimes of that OS, DXC) the build takes everything
+    // platform-specific there.
     let players = app.exe_dir.join("players").join(other.rid());
     std::fs::create_dir_all(&players).unwrap();
     std::fs::write(players.join(other.player_file_name()), b"other player").unwrap();
@@ -476,8 +477,15 @@ fn player_build_copies_the_game_incrementally() {
     let fw = dotnet.join("shared/Microsoft.NETCore.App/10.0.7");
     std::fs::create_dir_all(&fw).unwrap();
     std::fs::write(fw.join("System.Private.CoreLib.dll"), b"c").unwrap();
+    // The editor's ZEngine.dll is compiled for its own OS: without the other one's the build fails.
+    let (ok, msg) = app.build_player(&other_out);
+    let missing = players.join("managed").join("ZEngine.dll");
+    assert!(!ok && msg.contains(&missing.display().to_string()), "{msg}");
+    std::fs::create_dir_all(players.join("managed")).unwrap();
+    std::fs::write(&missing, b"other managed").unwrap();
     let (ok, msg) = app.build_player(&other_out);
     assert!(ok, "{msg}");
+    assert_eq!(std::fs::read(other_out.join("managed/ZEngine.dll")).unwrap(), b"other managed");
     let exe = if other == Target::Windows { "Proj.exe" } else { "Proj" };
     assert_eq!(std::fs::read(other_out.join(exe)).unwrap(), b"other player");
     assert!(other_out.join("dotnet/host/fxr/10.0.7").join(other_fxr).is_file());

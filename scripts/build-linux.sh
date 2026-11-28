@@ -10,8 +10,8 @@
 #   --no-ready-to-run    plain IL build of the managed layer instead of ReadyToRun
 #   --skip-dxc           do not download DXC into rust/.dxc (use ZENGINE_DXC or dxc on PATH)
 #   --players            with --dist: also players/win-x64/ (the Windows player cross-compiled with mingw-w64, its
-#                        .NET runtime and DXC), so that the editor builds games for Windows too (scripts/players.ps1
-#                        does the same with pwsh)
+#                        ZEngine.dll, .NET runtime and DXC), so that the editor builds games for Windows too
+#                        (scripts/players.ps1 does the same with pwsh)
 # Without a .NET 11 SDK on PATH it is installed into ~/.dotnet (dotnet-install.sh, no sudo).
 # System packages are listed in docs/BUILD.md (Linux section).
 set -euo pipefail
@@ -173,8 +173,9 @@ lay_out_runtime() {
     fi
 }
 
-# players/win-x64: the Windows player (x86_64-pc-windows-gnu, mingw-w64), the .NET runtime of the same version as
-# this machine's (Microsoft.NETCore.App.Runtime.win-x64 from NuGet, laid out like an installation) and DXC.
+# players/win-x64: the Windows player (x86_64-pc-windows-gnu, mingw-w64), ZEngine.dll for its games (plain IL: the
+# ReadyToRun one of managed/ loads on Linux only), the .NET runtime of the same version as this machine's
+# (Microsoft.NETCore.App.Runtime.win-x64 from NuGet, laid out like an installation) and DXC.
 lay_out_windows_player() {
     local out="$1"
     need x86_64-w64-mingw32-gcc "Install mingw-w64 (Debian/Ubuntu: mingw-w64, Fedora: mingw64-gcc)."
@@ -186,6 +187,11 @@ lay_out_windows_player() {
     cargo build -p zengine-player --target x86_64-pc-windows-gnu "${profile_args[@]}"
     mkdir -p "$out"
     cp -f "$root/rust/target/x86_64-pc-windows-gnu/$profile_dir/zengine-player.exe" "$out/"
+
+    echo "=== Managed runtime for win-x64 -> $out/managed"
+    rm -rf "$out/managed"
+    dotnet build "$root/managed/ZEngine/ZEngine.csproj" -c Release -o "$out/managed" --nologo -v:minimal
+    find "$out/managed" \( -name '*.pdb' -o -name 'Microsoft.CodeAnalysis*.dll' \) -delete
 
     local version
     version="$(dotnet --list-runtimes | sed -n 's/^Microsoft\.NETCore\.App \(11\.[0-9]*\.[0-9]*\) .*/\1/p' | sort -V | tail -1)"
