@@ -415,5 +415,65 @@ namespace ZEngine
         }
 
         int Shapes(int op, int index, float* values, int count) => Native.Api.BlendShapes(id, op, index, values, count, null, 0);
+
+        // The renderer's mesh as imported (no blend shapes, deformer or bones), in mesh space: what a deformer is
+        // bound to. The importer's order and axes, not the model file's.
+        public int vertexCount => MeshData(0, 0, null, 0);
+        public int indexCount => MeshData(1, 0, null, 0);
+        // The vertex positions from `start` on into `into`; how many were written.
+        public int GetVertices(Span<float3> into, int start = 0)
+        {
+            fixed (float3* p = into) return MeshData(2, start, p, into.Length);
+        }
+        public int GetNormals(Span<float3> into, int start = 0)
+        {
+            fixed (float3* p = into) return MeshData(3, start, p, into.Length);
+        }
+        // Three indices a triangle, from index `start` on; how many indices were written.
+        public int GetTriangles(Span<int> into, int start = 0)
+        {
+            fixed (int* p = into) return MeshData(4, start, p, into.Length);
+        }
+
+        int MeshData(int what, int start, void* buffer, int count) => Math.Max(0, Native.Api.MeshData(id, what, start, buffer, count));
+
+        // A sparse deformer: a few nodes the script moves every frame, each vertex following some of them. A vertex
+        // moves by the sum of its nodes' offsets times their weights, in mesh space, after the blend shapes and before
+        // the bones. It belongs to this renderer and its current mesh and lives only at runtime: copies of the object,
+        // scene loads and another mesh start without one.
+        public int deformerNodeCount => Math.Max(0, Deform(3, 0, 0));
+        // Binds a deformer of `nodeCount` nodes (up to 65536), all at rest, replacing the one there was. Entry i makes
+        // vertex vertices[i] follow node nodes[i] by weights[i]; entries come in any order, entries of one vertex and
+        // node add up, a vertex without any does not move.
+        public void SetDeformer(int nodeCount, ReadOnlySpan<int> vertices, ReadOnlySpan<int> nodes, ReadOnlySpan<float> weights)
+        {
+            if (nodes.Length != vertices.Length || weights.Length != vertices.Length)
+                throw new ArgumentException("vertices, nodes and weights need the same length");
+            int bound;
+            fixed (int* v = vertices)
+            fixed (int* n = nodes)
+            fixed (float* w = weights)
+                bound = Native.Api.Deformer(id, 0, nodeCount, vertices.Length, v, n, w, null, null);
+            if (bound != 1)
+                throw new ArgumentException("no skinned mesh, a node count out of range, a vertex or node out of range or a weight that is not finite");
+        }
+        // The position offsets of the nodes from `start` on, and with `normals` (as many; empty keeps them) their normal
+        // offsets: added to the vertex normals the same way, then renormalized. How many nodes were set (0 without a
+        // deformer). Offsets set in Update or LateUpdate show the same frame.
+        public int SetDeformerOffsets(ReadOnlySpan<float3> positions, ReadOnlySpan<float3> normals = default, int start = 0)
+        {
+            if (!normals.IsEmpty && normals.Length != positions.Length)
+                throw new ArgumentException("normals need the length of positions", nameof(normals));
+            int set;
+            fixed (float3* p = positions)
+            fixed (float3* n = normals)
+                set = Native.Api.Deformer(id, 1, start, positions.Length, null, null, null, (float*)p, (float*)n);
+            if (set < 0 && start < 0) throw new ArgumentOutOfRangeException(nameof(start));
+            if (set < 0) throw new ArgumentException("an offset is not finite, or the renderer is destroyed");
+            return set;
+        }
+        public void ClearDeformer() => Deform(2, 0, 0);
+
+        int Deform(int op, int start, int count) => Native.Api.Deformer(id, op, start, count, null, null, null, null, null);
     }
 }

@@ -250,10 +250,13 @@ pub fn mesh_vertex_bytes(mesh: &Mesh) -> Vec<u8> {
 
 /// The vertex stream of `vertices` ([`mesh_vertex_bytes`]).
 pub fn vertex_bytes(vertices: &[Vertex]) -> Vec<u8> {
-    let mut vbytes = Vec::with_capacity(vertices.len() * 32);
-    for v in vertices {
-        for f in [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y] {
-            vbytes.extend_from_slice(&f.to_le_bytes());
+    // Filled in place: deformed meshes are written every frame, and appending float by float cost twice the
+    // deformation.
+    let mut vbytes = vec![0; vertices.len() * 32];
+    for (out, v) in vbytes.as_chunks_mut::<32>().0.iter_mut().zip(vertices) {
+        let floats = [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z, v.uv.x, v.uv.y];
+        for (o, f) in out.as_chunks_mut::<4>().0.iter_mut().zip(floats) {
+            *o = f.to_le_bytes();
         }
     }
     vbytes

@@ -166,6 +166,10 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<uint, int, int, float*, int, byte*, int, int> BlendShapes;
         // Moved ECS instances: (batch, first, count) ranges, their matrices; 0 when a range is not in the batches
         public delegate* unmanaged[Cdecl]<int*, int, float*, int> MoveInstances;
+        // The imported mesh of a SkinnedMeshRenderer (component id, what, start, buffer, count)
+        public delegate* unmanaged[Cdecl]<uint, int, int, void*, int, int> MeshData;
+        // SkinnedMeshRenderer deformer (component id, op, start, count, vertices, nodes, weights, positions, normals)
+        public delegate* unmanaged[Cdecl]<uint, int, int, int, int*, int*, float*, float*, float*, int> Deformer;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

@@ -1897,6 +1897,41 @@ public class Jumper : MonoBehaviour
   0..100). Экземпляр модели получает веса файла (`weights` узла или сетки). Веса, заданные в `Update` или
   `LateUpdate` (после анимации, например корректив по углу колена), видны в том же кадре. Морфы применяются на CPU
   перед скиннингом, к изображению и теням; у `MeshRenderer` их нет.
+* **Деформер вершин** `SkinnedMeshRenderer` — для деформаций, которых нет в ключах формы (посадка одежды, расчётная
+  сетка ткани): скрипт каждый кадр двигает несколько узлов, а движок разносит их смещения по вершинам.
+  * Сетка рендера, как её импортировал движок (без морфов и костей, в его порядке вершин и осях — не в порядке файла
+    модели): `vertexCount`, `indexCount`, `GetVertices(span, start)`, `GetNormals(span, start)`,
+    `GetTriangles(span, start)` возвращают число записанных элементов.
+  * Привязка, один раз: `SetDeformer(nodeCount, vertices, nodes, weights)` — запись `i` заставляет вершину
+    `vertices[i]` следовать за узлом `nodes[i]` с весом `weights[i]`. Порядок записей любой, записи одной вершины и
+    узла складываются, вершина без записей не движется. Узлов до 65536.
+  * Каждый кадр: `SetDeformerOffsets(positions, normals, start)` — смещения узлов в пространстве сетки. Вершина
+    сдвигается на сумму смещений своих узлов с их весами, после морфов и до костей. Нормали движок сам не
+    пересчитывает: если они меняются, передайте смещения нормалей узлов (складываются так же, затем нормаль
+    нормируется); без массива `normals` прежние смещения нормалей остаются.
+  * `deformerNodeCount` (0 без деформера), `ClearDeformer()`.
+  * Деформер принадлежит рендеру и его нынешней сетке и живёт только во время игры: у копии объекта (`Instantiate`),
+    после загрузки сцены и после смены сетки его нет. Границы объекта движок расширяет по наибольшему смещению.
+  * Цена на сетке в 30 тыс. вершин с четырьмя узлами на вершину и 130 узлами — около 0,35 мс CPU за кадр, в котором
+    смещения изменились (ноутбук, D3D12); без изменений — ничего.
+
+  ```csharp
+  var skin = GetComponent<SkinnedMeshRenderer>();
+  var rest = new float3[skin.vertexCount];
+  skin.GetVertices(rest);
+  // Два узла: верх и низ сетки, веса по высоте.
+  var vertices = new int[rest.Length * 2];
+  var nodes = new int[rest.Length * 2];
+  var weights = new float[rest.Length * 2];
+  for (int v = 0; v < rest.Length; v++)
+  {
+      float t = math.saturate(rest[v].y);
+      (vertices[2 * v], nodes[2 * v], weights[2 * v]) = (v, 0, 1f - t);
+      (vertices[2 * v + 1], nodes[2 * v + 1], weights[2 * v + 1]) = (v, 1, t);
+  }
+  skin.SetDeformer(2, vertices, nodes, weights);
+  skin.SetDeformerOffsets(new[] { float3.zero, new float3(0f, 0f, 0.1f) });
+  ```
 * **Второй UV** (glTF `TEXCOORD_1`): skinned-меши его сохраняют, карта материала с `texCoord: 1` читает его
   (`"uv1Maps": ["normalMap", ...]` в `.mat`: `albedoMap`, `normalMap`, `metallicRoughnessMap`, `occlusionMap`,
   `emissionMap`). У MeshRenderer карты всегда читают первый набор.

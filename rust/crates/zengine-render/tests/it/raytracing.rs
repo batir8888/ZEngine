@@ -12,7 +12,9 @@ use zengine_core::files;
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
-use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain, register_builtin_components};
+use zengine_scene::components::{
+    MeshRenderer, SkinnedMeshRenderer, Terrain, VertexDeformer, register_builtin_components,
+};
 
 fn renderer() -> Option<Renderer> {
     match Renderer::headless() {
@@ -496,6 +498,15 @@ fn skinned_meshes_and_terrains_are_traced() {
     r.rtas_update(&mut db, &mut scene, manual, strip, None, None);
     assert!(r.rtas_build(&mut db, &mut scene, manual));
     assert_eq!(t(&tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap()), [5.0, 6.0, -1.0]);
+    // A deformer moves the vertices before the bones: both halves a unit nearer.
+    let mesh = format!("{MODEL}#m0.0");
+    let n = db.load_mesh(&mesh).expect("strip").vertices.len();
+    let all: Vec<i32> = (0..n as i32).collect();
+    let mut d = VertexDeformer::new(&mesh, n, 1, &all, &vec![0; n], &vec![1.0; n]).expect("deformer");
+    d.set(0, &[0.0, 0.0, -1.0], &[]);
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().deformer = Some(Box::new(d));
+    assert!(r.rtas_build(&mut db, &mut scene, auto));
+    assert_eq!(t(&tracer.trace(&mut r, &mut db, auto, 0xFF).unwrap()), [4.0, 5.0, -1.0]);
 
     // A terrain stood up to face the rays, with a raised corner: hits where the CPU finds its height mesh.
     let mut scene = Scene::new();

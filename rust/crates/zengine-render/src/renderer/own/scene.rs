@@ -156,7 +156,7 @@ pub(super) struct ScenePass {
     spare_instances: Vec<Vec<InstanceData>>,
     /// Orders of the draw list's records kept across frames.
     orders: ListOrders,
-    /// Vertices of skinned renderers with blend shapes.
+    /// Vertices of skinned renderers with blend shapes or a deformer.
     morphs: Morphs,
 }
 
@@ -271,8 +271,8 @@ struct MaterialBinds {
 /// instance buffers of entity batches.
 pub(in crate::renderer) struct OwnDraws;
 
-/// The pose of a skinned record this frame: its bone palette and, with its blend shapes applied, the vertices it
-/// draws instead of the mesh's ([`Morphs`]).
+/// The pose of a skinned record this frame: its bone palette and, with its blend shapes or deformer applied, the
+/// vertices it draws instead of the mesh's ([`Morphs`]).
 pub(in crate::renderer) struct OwnPose {
     palette: Arc<Vec<[f32; 16]>>,
     vertices: Option<Arc<gpu::Buffer>>,
@@ -288,19 +288,21 @@ impl OwnPose {
     }
 }
 
-/// The morphed vertices of a skinned renderer: written again when its weights or mesh change.
+/// The morphed and deformed vertices of a skinned renderer: written again when its weights, deformer or mesh change.
 #[derive(Default)]
 struct Morph {
     buffer: Option<Arc<gpu::Buffer>>,
-    /// What the buffer holds: the mesh (its address and vertex count) and the weights.
+    /// What the buffer holds: the mesh (its address and vertex count), the weights and the deformer's version (0
+    /// without one).
     mesh: (usize, usize),
     weights: Vec<f32>,
+    deformer: u64,
     /// The update that last drew it (unused ones are dropped).
     used: u64,
 }
 
-/// The morphed vertices of the skinned renderers by scene and object, the count of updates and the vertices to write
-/// this update.
+/// The vertices of the skinned renderers that draw their own, by scene and object, the count of updates and the
+/// vertices to write this update.
 #[derive(Default)]
 struct Morphs {
     of: FastMap<(u64, ObjectId), Morph>,
@@ -310,9 +312,9 @@ struct Morphs {
 }
 
 impl Morphs {
-    /// The vertices of skinned renderer `sid` with its blend shape weights applied to `mesh` (CPU morphing before
-    /// the GPU skinning), queued in `writes` when they change; None when no weight moves anything or without memory
-    /// for them (the mesh's own vertices).
+    /// The vertices of skinned renderer `sid` with its blend shape weights and its deformer applied to `mesh` (on
+    /// the CPU before the GPU skinning), queued in `writes` when they change; None when neither moves anything or
+    /// without memory for them (the mesh's own vertices).
     fn of(
         &mut self,
         device: &gpu::Device,
@@ -320,15 +322,18 @@ impl Morphs {
         sid: ObjectId,
         mesh: &Arc<zengine_assets::Mesh>,
     ) -> Option<Arc<gpu::Buffer>> {
-        let weights = scene.get_as::<SkinnedMeshRenderer>(sid).map_or(&[][..], |s| &s.blend_shape_weights[..]);
+        let renderer = scene.get_as::<SkinnedMeshRenderer>(sid)?;
+        let weights = &renderer.blend_shape_weights;
         let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
-        if weights.iter().all(|&w| w == 0.0) {
+        let deformer = renderer.deformer_of(mesh.vertices.len()).filter(|d| !d.is_rest());
+        if deformer.is_none() && weights.iter().all(|&w| w == 0.0) {
             return None;
         }
+        let version = deformer.map_or(0, |d| d.version());
         let m = self.of.entry((scene.uid(), sid)).or_default();
         m.used = self.update;
         let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
-        if let Some(b) = m.buffer.as_ref().filter(|_| m.mesh == key && m.weights == weights) {
+        if let Some(b) = m.buffer.as_ref().filter(|_| m.mesh == key && m.weights == weights && m.deformer == version) {
             return Some(b.clone());
         }
         let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
@@ -336,10 +341,10 @@ impl Morphs {
             // The lists that drew from the old buffer keep it until they finish.
             m.buffer = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
         }
-        mesh.morphed_vertices(weights, &mut self.vertices);
+        mesh.deformed_vertices(weights, deformer, &mut self.vertices);
         let buffer = m.buffer.clone().expect("made");
         self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
-        (m.mesh, m.weights) = (key, weights.to_vec());
+        (m.mesh, m.weights, m.deformer) = (key, weights.to_vec(), version);
         Some(buffer)
     }
 }
@@ -922,7 +927,8 @@ impl State {
                 DrawKind::Terrain(tid) => draw_list.update_terrain(db, scene, i, tid, &mut gpu_mesh),
                 DrawKind::Skinned(sid) => match draw_list.pose(scene, i, sid, &mut palette) {
                     Some(bounds) => {
-                        // Blend shapes move the vertices within the padding of the bounds around the bones.
+                        // Blend shapes move the vertices within the padding of the bounds around the bones; the
+                        // padding grows by as far as the deformer reaches.
                         let vertices = pass.morphs.of(device, scene, sid, &draw_list[i].mesh);
                         draw_list.posed(i, Arc::new(OwnPose { palette: Arc::new(palette.clone()), vertices }), bounds);
                         true
@@ -2641,7 +2647,7 @@ fn motion(
         } else {
             current.insert(id, (mesh.id, r.world, r.skin.as_ref().map(|p| p.palette.clone())));
             if let Some(pose) = &r.skin {
-                // Changed weights alone leave no motion (backlog G-4).
+                // Changed weights or deformer offsets alone leave no motion (backlog, debts).
                 old.and_then(|v| v.2.as_ref())
                     .filter(|p| p.len() == pose.palette.len() && ***p != *pose.palette)
                     .map(|p| (pose, p))

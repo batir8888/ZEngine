@@ -2,6 +2,7 @@
 
 mod animation;
 mod audio;
+mod deformer;
 mod effects;
 mod light2d;
 mod navigation;
@@ -22,6 +23,7 @@ mod tests;
 
 pub use animation::Animator;
 pub use audio::{AudioListener, AudioReverbZone, AudioSource};
+pub use deformer::{MAX_DEFORMER_NODES, VertexDeformer};
 pub use effects::{EmitterTransform, Particle, ParticleSystem, VisualEffect, WindSource, WindZone};
 pub use light2d::{LIGHT2D_TYPE_NAMES, Light2D, Light2DType, NORMAL_MAP_QUALITY_NAMES, ShadowCaster2D};
 pub use navigation::{

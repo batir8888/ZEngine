@@ -4,7 +4,7 @@ use serde_json::Map;
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, DEG2RAD, Mat4, Vec2, Vec3};
 
-use super::ref_id;
+use super::{VertexDeformer, ref_id};
 use crate::{Archive, Component, Scene, p, p_asset, p_range};
 
 /// A camera rendering the scene.
@@ -385,6 +385,8 @@ pub struct SkinnedMeshRenderer {
     /// Weights of the mesh's blend shapes by index (any sign or size; missing ones count as 0), applied to the rest
     /// pose before skinning. Instantiating a model fills them with the file's weights.
     pub blend_shape_weights: Vec<f32>,
+    /// The deformer a script bound, applied after the blend shapes and before the bones; not stored in scenes.
+    pub deformer: Option<Box<VertexDeformer>>,
     // The renderer keeps the resolved bone-transform cache (C++ `boneTransforms_` / `boneVersion_`).
 }
 
@@ -398,11 +400,17 @@ impl Default for SkinnedMeshRenderer {
             receive_shadows: true,
             bones: Json::Array(Vec::new()),
             blend_shape_weights: Vec::new(),
+            deformer: None,
         }
     }
 }
 
 impl SkinnedMeshRenderer {
+    /// The deformer if it applies to the renderer's mesh, one of `vertex_count` vertices.
+    pub fn deformer_of(&self, vertex_count: usize) -> Option<&VertexDeformer> {
+        self.deformer.as_deref().filter(|d| d.applies_to(&self.mesh, vertex_count))
+    }
+
     /// The GameObjects of `bones` (`None` where the reference is missing or the object does not exist), one per
     /// entry. Port of C++ `BoneTransforms()` (the Transform lives inside the returned object).
     pub fn bone_objects(&self, scene: &Scene) -> Vec<Option<ObjectId>> {

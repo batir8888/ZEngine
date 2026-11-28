@@ -7,7 +7,9 @@ use zengine_assets::{AssetDatabase, BlendShape, Material, Mesh, SkinWeight, SubA
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
-use zengine_scene::components::{Light, MeshRenderer, SkinnedMeshRenderer, register_builtin_components};
+use zengine_scene::components::{
+    Light, MeshRenderer, SkinnedMeshRenderer, VertexDeformer, register_builtin_components,
+};
 
 const MODEL: &str = "0123456789abcdef0123456789abcdef";
 
@@ -422,4 +424,92 @@ fn blend_shapes_morph_each_renderer_and_maps_pick_their_uvs() {
     scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().material = format!("{MORPHED}#mat3");
     let detail = frame(&mut r, &mut scene);
     assert!(detail(20, 32) < 30, "the detail map on the first UVs reads the dark texel");
+}
+
+/// A deformer's nodes move the vertices that follow them, on top of the blend shapes and for its renderer only; at
+/// rest, removed or left from another mesh it draws the mesh's own pose. The bounds follow it: vertices moved far past
+/// the bones are not culled.
+#[test]
+fn a_deformer_moves_its_renderers_vertices_and_bounds() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(MorphStub)));
+    let mesh = format!("{MORPHED}#m0.0");
+    let mut scene = Scene::new();
+    let mut strip = |name: &str, y: f32| {
+        let b0 = scene.create(&format!("{name}0"), None);
+        let b1 = scene.create(&format!("{name}1"), None);
+        for b in [b0, b1] {
+            scene.transform_mut(b).local_position = Vec3::new(0.0, y, 0.0);
+        }
+        let go = scene.create(name, None);
+        let sm = scene.add_component(go, "SkinnedMeshRenderer").unwrap();
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
+        s.mesh = mesh.clone();
+        s.material = format!("{MORPHED}#mat1");
+        s.bones = json!([{"$ref": b0}, {"$ref": b1}]);
+        sm
+    };
+    let a = strip("A", 0.0);
+    strip("B", -1.2);
+    // Node 0 moves the right half whole, node 1 nothing.
+    let mut d = VertexDeformer::new(&mesh, 8, 2, &[4, 5, 6, 7], &[0; 4], &[1.0; 4]).unwrap();
+    d.set(0, &[0.0, 1.2, 0.0, 9.0, 9.0, 9.0], &[]);
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().deformer = Some(Box::new(d));
+    let mut rt = r.create_render_target(64, 64);
+    let look = |eye: Vec3| ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(eye.x, eye.y, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    let mut frame = |r: &mut Renderer, scene: &mut Scene, eye: Vec3| {
+        r.render_scene(&mut db, scene, &look(eye), &mut rt);
+        let px = r.readback_rgba(&rt).unwrap();
+        move |x: usize, y: usize| px[(y * 64 + x) * 4]
+    };
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let nodes = |scene: &mut Scene, offset: [f32; 3]| {
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap();
+        s.deformer.as_mut().unwrap().set(0, &offset, &[]).unwrap();
+    };
+
+    let lifted = frame(&mut r, &mut scene, eye);
+    assert!(lifted(20, 32) > 150, "A's left half stays");
+    assert!(lifted(44, 32) < 30, "A's right half is lifted away");
+    assert!(lifted(44, 14) > 150, "A's right half is above");
+    assert!(lifted(44, 54) > 150, "B keeps its rest pose");
+
+    // The blend shape lifts by 1.2 as well: together with the node moved down they cancel out.
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().blend_shape_weights = vec![1.0];
+    nodes(&mut scene, [0.0, -1.2, 0.0]);
+    let both = frame(&mut r, &mut scene, eye);
+    assert!(both(44, 32) > 150 && both(44, 14) < 30, "the shape and the node add up");
+
+    // At rest only the shape remains; without the weight either, the mesh's own pose.
+    nodes(&mut scene, [0.0; 3]);
+    let shaped = frame(&mut r, &mut scene, eye);
+    assert!(shaped(44, 14) > 150 && shaped(44, 32) < 30, "the shape alone");
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().blend_shape_weights = vec![0.0];
+    assert!(frame(&mut r, &mut scene, eye)(44, 32) > 150, "the rest pose");
+
+    // Far to the right, where only the moved vertices are: past the padding around the bones.
+    nodes(&mut scene, [20.0, 0.0, 0.0]);
+    let far = frame(&mut r, &mut scene, Vec3::new(20.5, 0.0, -1.0));
+    assert!(far(32, 32) > 150, "the moved half is drawn where only it is in view");
+
+    // A deformer bound to another mesh does nothing; neither does a removed one.
+    let other = VertexDeformer::new("other", 8, 1, &[4], &[0], &[1.0]).unwrap();
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().deformer = Some(Box::new(other));
+    nodes(&mut scene, [0.0, 1.2, 0.0]);
+    assert!(frame(&mut r, &mut scene, eye)(44, 32) > 150, "another mesh's deformer");
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().deformer = None;
+    assert!(frame(&mut r, &mut scene, eye)(44, 32) > 150, "no deformer");
 }
