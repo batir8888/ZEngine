@@ -326,6 +326,7 @@ fn build_atlas(font: FontArc, pixel_size: i32) -> Option<FontAtlas> {
             source_width: size as i32,
             source_height: size as i32,
             srgb: false,
+            mipmaps: false,
             rgba,
             ..Default::default()
         };
