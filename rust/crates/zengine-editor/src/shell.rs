@@ -185,6 +185,8 @@ impl EditorApp {
         menu_button(f, burger, |a| a.build_main_menus());
         let menus = f.begin_box("tb-menus");
         menus.set_style("flex-direction", "row");
+        menus.set_style("align-items", "center");
+        menus.set_style("flex-shrink", "0");
         menus.set_style("height", "100%");
         if self.has_project {
             self.build_menu_bar_ui(f);
