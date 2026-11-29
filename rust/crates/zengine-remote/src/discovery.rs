@@ -154,7 +154,7 @@ pub fn process_alive(pid: u32) -> bool {
         // A zombie (exited, not reaped yet) still has a /proc entry.
         return std::fs::read_to_string(p.join("stat"))
             .ok()
-            .and_then(|s| s.rsplit_once(')').map(|(_, r)| r.trim_start().chars().next() != Some('Z')))
+            .and_then(|s| s.rsplit_once(')').map(|(_, r)| !r.trim_start().starts_with('Z')))
             .unwrap_or(false);
     }
     true

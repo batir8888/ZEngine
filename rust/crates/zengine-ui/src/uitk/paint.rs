@@ -283,8 +283,9 @@ pub fn layout_text(
     box_width: f32,
     letter_spacing: f32,
 ) -> TextLayout {
-    let mut out = TextLayout { scale, ..Default::default() };
-    let px = ((font_size * scale).round() as i32).max(1);
+    let s = scale.max(0.01);
+    let mut out = TextLayout { scale: s, ..Default::default() };
+    let px = ((font_size * s).round() as i32).max(1);
     out.atlas = atlas_for(font, px);
     out.caret_x = vec![0.0; text.len() + 1];
     let Some(a) = out.atlas.clone() else {
@@ -293,18 +294,20 @@ pub fn layout_text(
         out.lines.push(TextLine { begin: 0, end: text.len(), x: 0.0, y: 0.0, width: 0.0 });
         return out;
     };
-    let k = 1.0 / (a.pixel_size as f32 / font_size.max(0.01)); // logical units per atlas pixel
+    // Draw rasterised glyphs 1:1 with physical pixels when the rounded atlas size matches.
+    let k = if font_size * s >= 0.5 { 1.0 / s } else { font_size.max(0.01) / a.pixel_size as f32 };
     out.line_height = (a.line_height * k).ceil();
     out.ascent = a.ascent * k;
     let mut lines: Vec<(usize, usize)> = Vec::new();
     break_lines(text, &a, k, max_width, wrap, letter_spacing, &mut lines);
-    // Place glyphs.
+    // Place glyphs on the physical pixel grid so bilinear sampling hits texel centres.
     let mut y = 0.0;
     for (lb, le) in lines {
         let mut lx = 0.0f32;
         let mut pv = 0u32;
         let mut j = lb;
         let glyph_start = out.glyphs.len();
+        let base = ((y + out.ascent) * s).round() / s;
         while j < le {
             let at = j;
             let cp = next_cp(text, &mut j);
@@ -314,11 +317,11 @@ pub fn layout_text(
             out.caret_x[at] = lx;
             let g = a.glyph(cp);
             if let Some(g) = g.filter(|_| cp != ' ' as u32) {
-                let base = y + out.ascent;
+                let gx = (lx * s).round() / s;
                 out.glyphs.push(Glyph {
-                    x0: lx + g.x0 * k,
+                    x0: gx + g.x0 * k,
                     y0: base + g.y0 * k,
-                    x1: lx + g.x1 * k,
+                    x1: gx + g.x1 * k,
                     y1: base + g.y1 * k,
                     u0: g.u0,
                     v0: g.v0,
@@ -335,10 +338,10 @@ pub fn layout_text(
         let bw = box_width.max(0.0);
         let col = align as usize % 3;
         if bw > 0.0 && col == 1 {
-            ox = ((bw - lx) * 0.5).floor();
+            ox = (((bw - lx) * 0.5) * s).floor() / s;
         }
         if bw > 0.0 && col == 2 {
-            ox = bw - lx;
+            ox = ((bw - lx) * s).round() / s;
         }
         if ox != 0.0 {
             for g in &mut out.glyphs[glyph_start..] {
@@ -359,11 +362,12 @@ pub fn layout_text(
 
 /// The size `layout_text` would give (without placing glyphs).
 pub fn measure_text(text: &str, font: &str, font_size: f32, scale: f32, max_width: f32, wrap: bool) -> Vec2 {
-    let px = ((font_size * scale).round() as i32).max(1);
+    let s = scale.max(0.01);
+    let px = ((font_size * s).round() as i32).max(1);
     let Some(a) = atlas_for(font, px) else {
         return Vec2::new(0.0, font_size * 1.2);
     };
-    let k = 1.0 / (a.pixel_size as f32 / font_size.max(0.01));
+    let k = if font_size * s >= 0.5 { 1.0 / s } else { font_size.max(0.01) / a.pixel_size as f32 };
     let line_height = (a.line_height * k).ceil();
     let mut lines: Vec<(usize, usize)> = Vec::new();
     break_lines(text, &a, k, max_width, wrap, 0.0, &mut lines);

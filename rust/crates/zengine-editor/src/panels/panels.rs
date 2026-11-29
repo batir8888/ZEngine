@@ -2341,9 +2341,27 @@ impl EditorApp {
         }
     }
 
+    /// The Project window's "+ Create" menu: the create entries plus "Import New Asset..." (the "Create" submenus
+    /// of the context menus keep import next to Paste instead).
+    pub fn draw_project_plus_create_items(&mut self) {
+        self.draw_project_create_items();
+        menu::separator();
+        if menu::menu_item("Import New Asset...", None, false, true) {
+            self.import_new_assets();
+        }
+    }
+
     /// Context menu items of an asset in the Project window; "Delete" sets `delete_request`.
     pub fn draw_asset_context_items(&mut self, rec: &AssetRecord, delete_request: &mut String) {
         let r = rec;
+        // A folder gets the same create entries as "+ Create"; the new asset goes into that folder.
+        if r.is_folder && menu::begin_menu("Create", true) {
+            let previous = std::mem::replace(&mut self.current_folder, r.path.clone());
+            self.draw_project_create_items();
+            self.current_folder = previous;
+            menu::end_menu();
+            menu::separator();
+        }
         if r.asset_type == AssetType::Scene && menu::menu_item("Open", None, false, true) {
             self.request_open_scene(&r.path);
         }
@@ -2417,31 +2435,13 @@ impl EditorApp {
         self.draw_script_menu_items("Assets/", 0, true);
     }
 
-    /// Context menu of the empty area of the Project window.
+    /// Context menu of the empty area of the Project window: a "Create" submenu with the same entries as
+    /// "+ Create", then clipboard and import actions.
     pub fn draw_project_background_items(&mut self) {
         let folder = self.current_folder.clone();
-        if menu::menu_item("Create Folder", None, false, true) {
-            self.new_folder_in_current();
-        }
-        if menu::menu_item("Create C# Script", None, false, true) {
-            let p = zengine_script::templates::create_script_asset(&mut self.db(), &folder, "NewBehaviour");
-            self.select_new_asset(p);
-        }
         if menu::begin_menu("Create", true) {
-            self.draw_script_template_menu();
+            self.draw_project_create_items();
             menu::end_menu();
-        }
-        if menu::menu_item("Create Material", None, false, true) {
-            let p = self.db().create_material_asset(&folder, "New Material");
-            self.select_new_asset(p);
-        }
-        if menu::menu_item("Create Animation Clip", None, false, true) {
-            let p = self.new_animation_asset("New Animation");
-            self.select_new_asset(p);
-        }
-        if menu::menu_item("Create Animator Controller", None, false, true) {
-            let p = self.new_controller_asset("New Controller");
-            self.select_new_asset(p);
         }
         menu::separator();
         if menu::menu_item("Paste", self.shortcut_text("Edit/Paste").as_deref(), false, self.clipboard_has_assets()) {

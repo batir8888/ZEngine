@@ -4,10 +4,9 @@
 use std::path::{Path, PathBuf};
 
 use zengine_script::solution::lexically_normal;
-use zengine_script::{
-    CsprojSpec, build_csproj, build_sln, build_slnx, project_guid, script_project_specs, script_solution_name,
-    write_script_solution,
-};
+use zengine_script::{CsprojSpec, project_guid, script_project_specs, script_solution_name, write_script_solution};
+#[cfg(windows)]
+use zengine_script::{build_csproj, build_sln, build_slnx};
 
 fn data(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("data").join(rel)
