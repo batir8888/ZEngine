@@ -150,3 +150,44 @@ fn taa_without_a_history_of_its_own_is_smaa() {
     let (smaa, fallback) = (part(Antialiasing::Smaa), part(taa));
     assert!(fallback == smaa);
 }
+
+#[test]
+fn smaa_helps_small_shapes_and_thin_bars() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut scene = scene(&mut db);
+    scene.clear();
+    let mut shape = |pos: Vec3, scale: Vec3| {
+        let go = scene.create("Box", None);
+        {
+            let mut t = scene.transform_mut(go);
+            t.local_position = pos;
+            t.local_scale = scale;
+        }
+        let id = scene.add_component(go, "MeshRenderer").unwrap();
+        scene.get_as_mut::<MeshRenderer>(id).unwrap().material = "test:white".into();
+    };
+    // Boxes some five pixels wide, and bars of one to three.
+    for k in 0..400 {
+        let at = Vec3::new(-2.6 + 0.27 * (k % 20) as f32, -2.6 + 0.2 * (k / 20) as f32, 0.0);
+        shape(at, Vec3::new(0.13, 0.1, 0.1));
+    }
+    for k in 0..9 {
+        let width = 0.045 * (1 + k % 3) as f32;
+        shape(Vec3::new(-2.4 + 0.6 * k as f32, 2.1, 0.0), Vec3::new(width, 1.2, 0.05));
+    }
+    for degrees in [3.0, 20.0, 45.0] {
+        let truth = reference(&mut r, &mut db, &mut scene, degrees);
+        let mut draw = |antialiasing: Antialiasing| {
+            let mut rt = r.create_render_target(SIZE, SIZE);
+            r.render_scene(&mut db, &mut scene, &view(degrees, antialiasing), &mut rt);
+            grey(&r, &rt)
+        };
+        let hard = draw(Antialiasing::Off);
+        let error = |image: &[f32]| edge_error(image, &truth, &hard);
+        let (off, fxaa, smaa) = (error(&hard), error(&draw(Antialiasing::Fxaa)), error(&draw(Antialiasing::Smaa)));
+        eprintln!("small shapes {degrees:>4} deg, edge RMSE: off {off:.1}, FXAA {fxaa:.1}, SMAA {smaa:.1}");
+        assert!(smaa < off * 0.95 && smaa < fxaa, "{degrees}: SMAA {smaa}, off {off}, FXAA {fxaa}");
+    }
+}
