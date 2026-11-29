@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use zengine_assets::Texture;
 use zengine_core::ObjectId;
-use zengine_render::{RenderTarget, Renderer, ViewParams};
+use zengine_render::{Antialiasing, RenderTarget, Renderer, ViewParams};
+use zengine_scene::Scene;
 use zengine_scene::components::{
     Camera, CameraClear, PostSettings, camera_view, post_process_disabled, resolve_camera_post,
 };
@@ -70,12 +71,22 @@ pub fn camera_passes(
         // 2D stays as it was authored, and an image over another camera's has been tone mapped once already.
         vp.auto_lighting = base.auto_lighting && !cam.orthographic && !vp.keep_color;
         vp.gi_view = go as u64;
-        vp.fxaa |= vp.auto_lighting && !post_process_disabled(&scene, go);
         vp.post = resolve_camera_post(&scene, Some(go), vp.camera_pos, vp.auto_lighting);
         if cam.physical {
             physical_focus(cam, &mut vp.post);
         }
         vp.viewport = (rect != [0, 0, tw, th]).then_some(rect);
+        let mode = antialiasing_mode(&scene, go, cam, engine.settings().antialiasing, &vp);
+        vp.antialiasing = match mode {
+            2 => Antialiasing::Fxaa,
+            3 => Antialiasing::Smaa,
+            // TAA blends the frames of a whole image of its own.
+            4 if target.is_none() && !vp.keep_color && vp.viewport.is_none() => {
+                Antialiasing::Taa { sharpness: engine.settings().fsr_sharpness }
+            }
+            4 => Antialiasing::Smaa,
+            _ => Antialiasing::Off,
+        };
         vp.history = cid as u64 | 1 << 32;
         // Debug lines and gizmos belong to the game view.
         vp.draw_debug_lines &= target.is_none();
@@ -83,6 +94,23 @@ pub fn camera_passes(
     }
     passes.sort_by_key(|(offscreen, depth, _)| (!offscreen, *depth)); // stable: scene order among equals
     passes.into_iter().map(|(_, _, p)| p).collect()
+}
+
+/// The anti-aliasing of the camera on `go` as a value of
+/// [`ANTIALIASING_NAMES`](crate::ANTIALIASING_NAMES) (1 off .. 4 TAA): its own choice, else the project's. A switched
+/// off PostProcess turns it off with the other effects.
+fn antialiasing_mode(scene: &Scene, go: ObjectId, cam: &Camera, project: i32, vp: &ViewParams<'_>) -> i32 {
+    if post_process_disabled(scene, go) {
+        return 1;
+    }
+    match (cam.antialiasing, project) {
+        // Auto: what the automatic look includes.
+        (0, 0) if vp.auto_lighting => 2,
+        // The project's choice is for the image: not again for a camera drawing over another's.
+        (0, mode) if mode != 0 && !vp.keep_color => mode,
+        (0, _) => 1,
+        (own, _) => own,
+    }
 }
 
 /// Depth of field of a physical camera: in focus at its focus distance, as deep as its lens, aperture and a 35 mm

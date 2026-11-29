@@ -251,6 +251,13 @@ namespace ZEngine
         }
         // Objects hidden behind what the camera draws are not drawn (found on the GPU each frame).
         public bool useOcclusionCulling { get => Native.GetBool(id, "useOcclusionCulling", true); set => Native.SetBool(id, "useOcclusionCulling", value); }
+        // How the camera's edges are smoothed (Default: QualitySettings.antiAliasing). A switched-off PostProcess
+        // turns it off. TAA gives SMAA to a camera of a part of the screen, of a texture or drawing over another.
+        public AntiAliasingMode antiAliasing
+        {
+            get => (AntiAliasingMode)Native.GetInt(id, "antialiasing");
+            set => Native.SetInt(id, "antialiasing", Math.Clamp((int)value, 0, 4));
+        }
         // The display (0 = Display 1) the camera draws on when it has no target texture.
         public int targetDisplay { get => Native.GetInt(id, "targetDisplay"); set => Native.SetInt(id, "targetDisplay", Math.Clamp(value, 0, 7)); }
 
@@ -281,6 +288,10 @@ namespace ZEngine
     }
 
     public enum CameraClearFlags { Skybox = 1, Color = 2, SolidColor = 2, Depth = 3, Nothing = 4 }
+
+    // Default: of a camera, the project's setting; of the project, FXAA on automatically lit 3D cameras. TAA is
+    // FSR 3.1 at full resolution (WebGL 2 draws SMAA instead).
+    public enum AntiAliasingMode { Default = 0, Off = 1, FXAA = 2, SMAA = 3, TAA = 4 }
 
     // Rectangle and Disc are area lights: baked only (lightmaps and probes), as in Unity's built-in pipeline.
     public enum LightType { Directional = 0, Point = 1, Spot = 2, Rectangle = 3, Disc = 4 }

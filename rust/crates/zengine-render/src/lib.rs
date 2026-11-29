@@ -46,7 +46,8 @@ pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;
 pub use renderer::occlusion::OcclusionCounts;
 pub use renderer::{
-    DrawMode, PASS_NAMES, PendingReadBack, Renderer, RendererStats, StreamingStats, TextureStreaming, UiBatch, UiDraw,
-    UiDrawData, UiGpuVertex, UiVertex, ViewParams, VirtualTextureStats, merge_ui_batches, set_passes_off,
+    Antialiasing, DrawMode, PASS_NAMES, PendingReadBack, Renderer, RendererStats, StreamingStats, TextureStreaming,
+    UiBatch, UiDraw, UiDrawData, UiGpuVertex, UiVertex, ViewParams, VirtualTextureStats, merge_ui_batches,
+    set_passes_off,
 };
 pub use target::RenderTarget;

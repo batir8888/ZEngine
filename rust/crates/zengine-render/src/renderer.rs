@@ -138,6 +138,21 @@ pub enum DrawMode {
     Mipmaps = 8,
 }
 
+/// How the edges of a view are smoothed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Antialiasing {
+    #[default]
+    Off,
+    /// FXAA over the finished image (gizmos and lines included).
+    Fxaa,
+    /// SMAA 1x over the finished image.
+    Smaa,
+    /// Temporal: FSR 3.1 at the target's own size over the jittered frames the target remembers, sharpened by
+    /// `sharpness` (0..1). Where there is no such history (WebGL 2, the frame debugger, a view that keeps the
+    /// colour, a part of a target) the view gets SMAA.
+    Taa { sharpness: f32 },
+}
+
 #[derive(Clone, Debug)]
 pub struct ViewParams<'a> {
     pub view: Mat4,
@@ -152,8 +167,8 @@ pub struct ViewParams<'a> {
     pub draw_mode: DrawMode,
     /// HDR + image effects when `post.enabled` (not ported yet: ignored).
     pub post: PostSettings,
-    /// FXAA over the finished image (gizmos and lines included): the editor's Scene view.
-    pub fxaa: bool,
+    /// How edges are smoothed.
+    pub antialiasing: Antialiasing,
     /// Editor scene visibility: objects not drawn.
     pub hidden: Option<&'a FastSet<ObjectId>>,
     /// Camera culling mask: objects on layers outside it are not drawn.
@@ -224,7 +239,7 @@ impl Default for ViewParams<'_> {
             transparency_sort_axis: Vec3::UP,
             keep_color: false,
             keep_depth: false,
-            fxaa: false,
+            antialiasing: Antialiasing::Off,
             viewport: None,
             history: 0,
             temporal_upscale: None,
@@ -487,7 +502,7 @@ const EXPOSURE_SPEED: f32 = 1.5;
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 42] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 45] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
@@ -530,6 +545,9 @@ pub const BUILTIN_STAGES: [(&str, Stage); 42] = [
     ("PSEasu", Stage::Fragment),
     ("PSRcas", Stage::Fragment),
     ("PSFxaa", Stage::Fragment),
+    ("PSSmaaEdges", Stage::Fragment),
+    ("PSSmaaWeights", Stage::Fragment),
+    ("PSSmaaBlend", Stage::Fragment),
 ];
 
 /// The compute kernels of GPU culling ([`occlusion`], [`instance_cull`]): HLSL sources and their entry points,

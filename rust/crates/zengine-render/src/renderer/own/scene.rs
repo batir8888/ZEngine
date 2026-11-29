@@ -830,7 +830,8 @@ impl State {
             self.scene = Some(ScenePass::new(&self.device)?);
         }
         let temporal = temporal_frame.is_some();
-        if (vp.post.enabled || vp.fxaa || temporal) && self.post.is_none() {
+        let spatial_aa = vp.antialiasing != Antialiasing::Off;
+        if (vp.post.enabled || spatial_aa || temporal) && self.post.is_none() {
             self.post = Some(super::post::PostPass::new(&self.device)?);
         }
         self.stats = RendererStats::default();
@@ -2476,7 +2477,9 @@ impl State {
             }
         }
         let post_start = std::time::Instant::now();
-        let span = (hdr.is_some() || vp.fxaa).then(|| timers.begin(&mut list, "GPU.PostProcess")).flatten();
+        let span = (hdr.is_some() || vp.antialiasing != Antialiasing::Off)
+            .then(|| timers.begin(&mut list, "GPU.PostProcess"))
+            .flatten();
         if keep_post && let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
             let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs {
                 indirect,
@@ -2515,7 +2518,6 @@ impl State {
                     hdr,
                     &depth_sampled,
                     &original.proj,
-                    original.temporal_upscale.expect("enabled").1,
                 )?;
                 let full = dst.srgb_view.as_own().cloned().ok_or("invalid temporal target")?;
                 let full_depth = dst.depth_target.as_own().cloned().ok_or("invalid depth target")?;
@@ -2562,8 +2564,15 @@ impl State {
                 p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref(), gi.as_ref(), [0.0; 2])?;
             }
         }
-        if vp.fxaa && !temporal {
-            post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?;
+        // A temporal frame is already smooth; temporal anti-aliasing that could not run falls back to SMAA.
+        if !temporal {
+            match vp.antialiasing {
+                Antialiasing::Off => {}
+                Antialiasing::Fxaa => post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?,
+                Antialiasing::Smaa | Antialiasing::Taa { .. } => {
+                    post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt)?
+                }
+            }
         }
         timers.end(&mut list, span);
         cpu_track("CPU.PostProcess", post_start);

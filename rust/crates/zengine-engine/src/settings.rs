@@ -15,6 +15,9 @@ use zengine_nav::{NAV_MAX_AREAS, NavArea, default_nav_areas};
 /// Upscaling modes of [`ProjectSettings::upscaling`] by value.
 pub const UPSCALING_NAMES: [&str; 4] = ["Off", "Bilinear", "FSR 1", "FSR 3.1"];
 
+/// Anti-aliasing modes of [`ProjectSettings::antialiasing`] by value (a camera counts the same from 1 on).
+pub const ANTIALIASING_NAMES: [&str; 5] = ["Auto", "Off", "FXAA", "SMAA", "TAA"];
+
 /// A scene of the Build Settings list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildScene {
@@ -79,8 +82,12 @@ pub struct ProjectSettings {
     /// The graphics APIs the game tries, in order (keys: d3d12, vulkan, metal, opengl); empty: the platform's
     /// default order.
     pub graphics_apis: Vec<String>,
+    /// Anti-aliasing of cameras that leave it to the project: 0 auto (FXAA on automatically lit cameras), 1 off,
+    /// 2 FXAA, 3 SMAA, 4 TAA ([`ANTIALIASING_NAMES`]).
+    pub antialiasing: i32,
     /// Upscaling of the game's frames: 0 off, 1 bilinear, 2 AMD FSR 1, 3 AMD FSR 3.1; the scenes are drawn at
-    /// `render_scale` (0.25..1) of the window, the UI at full size. `fsr_sharpness` 0..1 (1 the sharpest).
+    /// `render_scale` (0.25..1) of the window, the UI at full size. `fsr_sharpness` 0..1 (1 the sharpest), of TAA
+    /// too.
     pub upscaling: i32,
     pub render_scale: f32,
     pub fsr_sharpness: f32,
@@ -133,6 +140,7 @@ impl Default for ProjectSettings {
             auto_lighting: true,
             ray_tracing: false,
             graphics_apis: Vec::new(),
+            antialiasing: 0,
             upscaling: 0,
             render_scale: 1.0,
             fsr_sharpness: 0.9,
@@ -175,7 +183,7 @@ impl ProjectSettings {
     }
 
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 38] = [
+    pub const KEYS: [&'static str; 39] = [
         "productName",
         "companyName",
         "version",
@@ -205,6 +213,7 @@ impl ProjectSettings {
         "autoLighting",
         "rayTracing",
         "graphicsApis",
+        "antiAliasing",
         "upscaling",
         "renderScale",
         "fsrSharpness",
@@ -356,9 +365,15 @@ impl ProjectSettings {
         if !self.graphics_apis.is_empty() {
             j.insert("graphicsApis".into(), json!(self.graphics_apis));
         }
+        if self.antialiasing != 0 {
+            j.insert("antiAliasing".into(), json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 4) as usize]));
+        }
         if self.upscaling != 0 {
             j.insert("upscaling".into(), json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize]));
             j.insert("renderScale".into(), f(self.render_scale));
+        }
+        // TAA sharpens with it too, whatever asked for TAA.
+        if self.upscaling != 0 || self.fsr_sharpness != Self::default().fsr_sharpness {
             j.insert("fsrSharpness".into(), f(self.fsr_sharpness));
         }
         if !self.dynamic_resolution {
@@ -407,6 +422,7 @@ impl ProjectSettings {
             ("autoLighting", json!(self.auto_lighting)),
             ("rayTracing", json!(self.ray_tracing)),
             ("graphicsApis", json!(self.graphics_apis)),
+            ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 4) as usize])),
             ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize])),
             ("renderScale", f(self.render_scale)),
             ("fsrSharpness", f(self.fsr_sharpness)),
@@ -508,6 +524,11 @@ impl ProjectSettings {
         s.shadow_distance = get_f32(j, "shadowDistance", s.shadow_distance).clamp(1.0, 100000.0);
         s.auto_lighting = get_bool(j, "autoLighting", true);
         s.ray_tracing = get_bool(j, "rayTracing", false);
+        s.antialiasing = j
+            .get("antiAliasing")
+            .and_then(Json::as_str)
+            .and_then(|n| ANTIALIASING_NAMES.iter().position(|x| *x == n))
+            .unwrap_or(0) as i32;
         s.upscaling = j
             .get("upscaling")
             .and_then(Json::as_str)

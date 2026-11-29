@@ -94,6 +94,8 @@ pub(super) struct History {
     pub(super) prev_vp: Mat4,
     pub(super) jitter: [f32; 2],
     prev_jitter: [f32; 2],
+    /// 0..1, of the view drawn.
+    pub(super) sharpness: f32,
     last: std::time::Instant,
     pub(super) objects: FastMap<(ObjectId, u32), PreviousObject>,
     pub(super) batch_version: u64,
@@ -151,6 +153,7 @@ impl History {
             prev_vp: Mat4::IDENTITY,
             jitter: [0.0; 2],
             prev_jitter: [0.0; 2],
+            sharpness: 0.0,
             last: std::time::Instant::now(),
             objects: Default::default(),
             batch_version: 0,
@@ -204,7 +207,6 @@ impl History {
         composited: &gpu::View,
         depth: &gpu::View,
         projection: &Mat4,
-        sharpness: f32,
     ) -> Result<Image, String> {
         let [w, h, dw, dh] = self.size;
         let low = [w, h];
@@ -371,7 +373,7 @@ impl History {
             16,
             &[tex(exposure), tex(&self.color_history[next])],
             &[tex(&self.output)],
-            &[2.0f32.powf(-2.0 * (1.0 - sharpness.clamp(0.0, 1.0))).to_bits(), 0, 0, 0],
+            &[2.0f32.powf(-2.0 * (1.0 - self.sharpness.clamp(0.0, 1.0))).to_bits(), 0, 0, 0],
         )?;
         self.last = std::time::Instant::now();
         self.frame = self.frame.saturating_add(1);

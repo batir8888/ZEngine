@@ -322,6 +322,12 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             }
             1
         }
+        // QualitySettings.antiAliasing: the values of ProjectSettings::antialiasing.
+        "quality.getAntiAliasing" => r.num(e.settings().antialiasing as f32),
+        "quality.setAntiAliasing" => {
+            e.settings_mut().antialiasing = (f as i32).clamp(0, 4);
+            1
+        }
         // Texture memory counters of the renderer: "streaming pending uploads current desired target nonStreaming".
         "render.textureMemory" => {
             let s = super::with_renderer(|r| r.streaming_stats()).unwrap_or_default();
