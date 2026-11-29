@@ -105,6 +105,26 @@ fn viewport_rects_and_clear_flags() {
 }
 
 #[test]
+fn a_disabled_post_process_turns_fxaa_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(&tmp.path().join("Cameras"));
+    let id = camera(&e, "Main", |_| {});
+    let fxaa = |e: &Engine| {
+        let base = ViewParams { auto_lighting: true, ..Default::default() };
+        camera_passes(e, 64, 32, 0, &base)[0].vp.fxaa
+    };
+    assert!(fxaa(&e), "an automatically lit camera has FXAA");
+    let post = {
+        let mut s = e.scene().borrow_mut();
+        let go = s.component_owner(id).unwrap();
+        s.add_component(go, "PostProcess").unwrap()
+    };
+    assert!(fxaa(&e), "its own post-processing keeps it");
+    e.scene().borrow_mut().component_mut(post).unwrap().enabled = false;
+    assert!(!fxaa(&e), "switched off: no effects at all");
+}
+
+#[test]
 fn physical_cameras_take_the_field_of_view_from_the_lens() {
     // A 50 mm lens on a 24 mm tall sensor: about 27 degrees.
     assert!((focal_length_to_fov(50.0, 24.0) - 26.99).abs() < 0.01);
