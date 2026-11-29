@@ -478,6 +478,46 @@ impl Material {
         shader.len() == 32
     }
 
+    /// This material drawn with `shader` instead: its settings become the shader's properties (maps and values under
+    /// the names Unity's shaders give them), over which the material's own properties stay.
+    pub fn with_shader(&self, shader: &str) -> Material {
+        let mut p = Map::new();
+        let maps = [
+            ("_MainTex", &self.albedo_map),
+            ("_BumpMap", &self.normal_map),
+            ("_MetallicGlossMap", &self.metallic_roughness_map),
+            ("_OcclusionMap", &self.occlusion_map),
+            ("_EmissionMap", &self.emission_map),
+            ("_DetailAlbedoMap", &self.detail_albedo_map),
+            ("_DetailNormalMap", &self.detail_normal_map),
+        ];
+        for (name, map) in maps.into_iter().filter(|(_, map)| !map.is_empty()) {
+            p.insert(name.into(), map.clone().into());
+        }
+        let values = [
+            ("_Cutoff", if self.blend_mode == 1 { self.cutoff } else { 0.0 }),
+            ("_BumpScale", self.normal_scale),
+            ("_Metallic", self.metallic),
+            ("_Roughness", self.roughness),
+            ("_Specular", self.specular),
+            ("_OcclusionStrength", self.occlusion_strength),
+            ("_DetailNormalMapScale", self.detail_normal_scale),
+            ("_Uv1Maps", self.uv1_maps as f32),
+        ];
+        for (name, value) in values {
+            p.insert(name.into(), value.into());
+        }
+        p.insert("_Color".into(), color_json(self.color));
+        p.insert("_EmissionColor".into(), color_json(self.emission));
+        let st = |t: Vec2| Json::Array(vec![t.x.into(), t.y.into(), 0.0.into(), 0.0.into()]);
+        p.insert("_MainTex_ST".into(), st(self.tiling));
+        p.insert("_DetailAlbedoMap_ST".into(), st(self.detail_tiling));
+        if let Some(own) = self.shader_properties.as_object() {
+            p.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        Material { shader: shader.to_owned(), shader_properties: Json::Object(p), ..self.clone() }
+    }
+
     pub fn to_json(&self) -> Json {
         const BLEND: [&str; 3] = ["Opaque", "Cutout", "Transparent"];
         let mut j = Map::new();

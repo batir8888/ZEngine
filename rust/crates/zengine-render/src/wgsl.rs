@@ -187,9 +187,12 @@ pub fn translate(code: &[u8]) -> Result<WgslStage, String> {
         .map_err(|e| format!("{}: SPIR-V not understood by naga: {e}", placed.entry))?;
     let caps = naga::valid::Capabilities::CUBE_ARRAY_TEXTURES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
     let validate = |m: &naga::Module| {
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
-            .validate(m)
-            .map_err(|e| format!("{}: {}", placed.entry, e.into_inner()))
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps).validate(m).map_err(|e| {
+            // The causes as well: naga's own message only names the function.
+            let e = e.into_inner();
+            let causes = std::iter::successors(Some(&e as &dyn std::error::Error), |e| e.source());
+            format!("{}: {}", placed.entry, causes.map(ToString::to_string).collect::<Vec<_>>().join(": "))
+        })
     };
     let info = validate(&module)?;
     let index = module

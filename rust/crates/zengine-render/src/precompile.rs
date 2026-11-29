@@ -201,6 +201,15 @@ pub fn precompile_with(
                         .collect();
                     sets.extend(instanced);
                 }
+                // Skinned renderers take the skinned variants of the shaders that skin (never instanced).
+                if custom::takes_skinning(&s) && p.is_forward() {
+                    let skinned: Vec<Vec<String>> = sets
+                        .iter()
+                        .filter(|set| !set.iter().any(|k| k == custom::INSTANCING))
+                        .map(|set| set.iter().cloned().chain([custom::SKINNED.to_owned()]).collect())
+                        .collect();
+                    sets.extend(skinned);
+                }
                 // Lightmapped objects take the lightmap variants of the passes that read lightmaps (never instanced).
                 if custom::takes_lightmap(&s, p) {
                     let lightmapped: Vec<Vec<String>> = sets

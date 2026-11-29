@@ -12,6 +12,8 @@ pub(super) struct VariantOptions {
     pub main: bool,
     pub instanced: bool,
     pub lightmapped: bool,
+    /// A skinned renderer, drawn into the main pass.
+    pub skinned: bool,
     /// The main pass writes the g-buffer, and with `gi` the targets of screen-space global illumination.
     pub gbuffer: bool,
     pub gi: bool,
@@ -99,6 +101,9 @@ pub(super) fn pick_variant<P>(
     if options.instanced {
         active.push(custom::INSTANCING.into());
     }
+    if options.skinned {
+        active.push(custom::SKINNED.into());
+    }
     let p = &s.passes[pass];
     // A lightmapped object: the lightmap variant, the plain one when it does not build.
     let tries: &[bool] =
@@ -128,12 +133,19 @@ pub(super) fn pick_variant<P>(
     None
 }
 
-/// The vertex streams of a variant with these input locations (`instance`: of an instanced draw).
-pub(super) fn vertex_kind(inputs: [u8; 3], instance: Option<[u8; 7]>, lightmap: Option<u8>) -> VertexKind {
-    match (instance, lightmap) {
-        (Some(rows), _) => VertexKind::MeshMappedInstanced(inputs, rows),
-        (None, Some(uv)) => VertexKind::MeshMappedLightmapped(inputs, uv),
-        (None, None) => VertexKind::MeshMapped(inputs),
+/// The vertex streams of a variant with these input locations (`instance`: of an instanced draw, `skin`: of a
+/// skinned one).
+pub(super) fn vertex_kind(
+    inputs: [u8; 3],
+    instance: Option<[u8; 7]>,
+    lightmap: Option<u8>,
+    skin: Option<[u8; 3]>,
+) -> VertexKind {
+    match (instance, lightmap, skin) {
+        (_, _, Some(skin)) => VertexKind::MeshMappedSkinned(inputs, skin),
+        (Some(rows), _, None) => VertexKind::MeshMappedInstanced(inputs, rows),
+        (None, Some(uv), None) => VertexKind::MeshMappedLightmapped(inputs, uv),
+        (None, None, None) => VertexKind::MeshMapped(inputs),
     }
 }
 
