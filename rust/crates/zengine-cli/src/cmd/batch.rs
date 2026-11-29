@@ -705,7 +705,8 @@ mod tests {
 
     #[test]
     fn script_shots() {
-        let s = "{\"steps\": [ // first\n {\"wait\": 2, \"screenshot\": \"C:/x/a.png\"}, /* b */ {\"quit\": true}]}";
-        assert_eq!(script_screenshots(s), vec![PathBuf::from("C:/x/a.png")]);
+        // Relative paths are made absolute; a "C:/..." path is absolute only on Windows.
+        let s = "{\"steps\": [ // first\n {\"wait\": 2, \"screenshot\": \"shots/a.png\"}, /* b */ {\"quit\": true}]}";
+        assert_eq!(script_screenshots(s), vec![abs(Path::new("shots/a.png"))]);
     }
 }

@@ -201,7 +201,7 @@ impl EditorApp {
 
         // Menus: toolkit menus recorded from the shared menu code (it includes script-registered items).
         if std::mem::take(&mut self.project_uitk.pending_create) {
-            self.open_menu(|a| a.draw_project_create_items(), None);
+            self.open_menu(|a| a.draw_project_plus_create_items(), None);
         }
         if std::mem::take(&mut self.project_uitk.pending_context) {
             let path = self.project_uitk.context_path.clone();

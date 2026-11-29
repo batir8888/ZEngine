@@ -401,6 +401,70 @@ fn project_shows_tiles_creates_renames_and_moves() {
 }
 
 #[test]
+fn project_context_menus_share_the_plus_create_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 2);
+
+    let noop = || std::rc::Rc::new(|_: &[i32]| {});
+    let plus = zengine_editor::menu::record(&mut || app.draw_project_plus_create_items(), noop());
+    let background = zengine_editor::menu::record(&mut || app.draw_project_background_items(), noop());
+    assert!(app.run_test_command("project-create:Folder"));
+    app.renaming_asset.clear();
+    let rec = app.db().find_by_path("Assets/New Folder").cloned().unwrap();
+    let mut delete_request = String::new();
+    let folder = zengine_editor::menu::record(
+        &mut || {
+            delete_request.clear();
+            app.draw_asset_context_items(&rec, &mut delete_request);
+        },
+        noop(),
+    );
+    for path in [
+        "Folder",
+        "C# Script",
+        "Material",
+        "Render Texture",
+        "Shader/Lit Shader",
+        "Visual Effects/Visual Effect Graph",
+        "Input Actions",
+        "UI Toolkit/UI Document",
+        "2D/Rule Tile",
+        "Audio Mixer",
+        "Animation Clip",
+        "Animator Controller",
+        "Scene",
+    ] {
+        assert!(zengine_editor::menu::find_item(&plus, path).is_some(), "+ Create lacks {path}");
+        assert!(
+            zengine_editor::menu::find_item(&background, &format!("Create/{path}")).is_some(),
+            "the context menu lacks Create/{path}"
+        );
+        assert!(
+            zengine_editor::menu::find_item(&folder, &format!("Create/{path}")).is_some(),
+            "a folder's context menu lacks Create/{path}"
+        );
+    }
+    // The import action of the context menu moved into "+ Create".
+    assert!(zengine_editor::menu::find_item(&plus, "Import New Asset...").is_some());
+    assert!(zengine_editor::menu::find_item(&background, "Import New Asset...").is_some());
+
+    // The empty area creates in the open folder; a folder's menu creates inside the folder.
+    app.choose_menu_item(&mut |a: &mut EditorApp| a.draw_project_background_items(), "Create/Material");
+    assert_eq!(app.selected_asset, "Assets/New Material.mat");
+    app.choose_menu_item(
+        &mut |a: &mut EditorApp| {
+            let mut del = String::new();
+            a.draw_asset_context_items(&rec, &mut del);
+        },
+        "Create/Animation Clip",
+    );
+    assert!(app.db().find_by_path("Assets/New Folder/New Animation.anim").is_some());
+    assert_eq!(app.current_folder, "Assets");
+    app.shutdown();
+}
+
+#[test]
 fn project_tree_copies_cuts_and_pastes_folders() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path());

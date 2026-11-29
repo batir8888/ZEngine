@@ -975,3 +975,26 @@ fn uxml_and_binding() {
     db.set_project_root(Path::new(""));
     c.finish();
 }
+
+#[test]
+fn glyphs_snap_to_physical_pixels_without_mipmaps() {
+    let mut c = Checks::new();
+    for scale in [1.0f32, 1.25, 1.5] {
+        for align in [TextAnchor::UpperLeft, TextAnchor::UpperCenter, TextAnchor::UpperRight] {
+            let layout = layout_text("RECENT PROJECTS / My Project", "", 13.5, scale, 0.0, false, align, 240.0, 0.0);
+            let atlas = layout.atlas.as_ref().expect("font atlas");
+            check!(c, !atlas.texture.mipmaps);
+            check!(c, !layout.glyphs.is_empty());
+            let tex_w = atlas.texture.width as f32;
+            let tex_h = atlas.texture.height as f32;
+            for g in &layout.glyphs {
+                for v in [g.x0 * scale, g.y0 * scale, g.x1 * scale, g.y1 * scale] {
+                    check!(c, (v - v.round()).abs() < 1e-3);
+                }
+                check!(c, near((g.x1 - g.x0) * scale, (g.u1 - g.u0) * tex_w, 1e-3));
+                check!(c, near((g.y1 - g.y0) * scale, (g.v1 - g.v0) * tex_h, 1e-3));
+            }
+        }
+    }
+    c.finish();
+}

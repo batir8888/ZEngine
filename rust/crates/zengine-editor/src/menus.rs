@@ -474,6 +474,7 @@ impl EditorApp {
             },
             move |b, _a| {
                 b.current().set_style("flex-direction", "row");
+                b.current().set_style("align-items", "center");
                 b.current().set_style("height", "100%");
                 let buttons: Rc<RefCell<Vec<Handle<Button>>>> = Rc::new(RefCell::new(Vec::new()));
                 for (i, (title, enabled)) in titles.borrow().iter().enumerate() {
