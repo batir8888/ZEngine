@@ -335,7 +335,9 @@ impl UiHost {
         }
         size.x = size.x.max(1.0);
         size.y = size.y.max(1.0);
-        let origin = gui::cursor_screen_pos();
+        let raw_origin = gui::cursor_screen_pos();
+        let pr = gui::pixel_ratio();
+        let origin = Vec2::new((raw_origin.x * pr.x).round() / pr.x, (raw_origin.y * pr.y).round() / pr.y);
         self.origin = origin;
         self.follow_look();
         let p = self.panel.inner().clone();
