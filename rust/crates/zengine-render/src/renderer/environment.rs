@@ -11,8 +11,6 @@ use zengine_gi::sky::sun_transmittance;
 use zengine_math::{Color, Vec3};
 use zengine_scene::Scene;
 
-#[cfg(target_os = "emscripten")]
-use super::WgpuState;
 use super::{LightInfo, ViewParams};
 use crate::cb::FrameCb;
 use crate::resources::View;
@@ -38,57 +36,6 @@ fn sun_key(to_sun: Vec3, sun: Rgb) -> SkyKey {
     // A thousandth of a radian is well below what the sky shows.
     let quantized = [to_sun.x, to_sun.y, to_sun.z].map(|v| (v * 1000.0).round() as i32);
     SkyKey::Sun(quantized, sun.map(f32::to_bits))
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// [`update_environment`] with the sky uploaded as a wgpu texture.
-    #[cfg(target_os = "emscripten")]
-    pub(super) fn update_environment(
-        &mut self,
-        db: &mut AssetDatabase,
-        scene: &Scene,
-        vp: &ViewParams<'_>,
-        lights: &mut [LightInfo],
-        f: &mut FrameCb,
-    ) -> Option<View> {
-        let gpu = &self.gpu;
-        update_environment(&mut self.auto_sky, &mut |image| upload_sky(gpu, image), db, scene, vp, lights, f)
-    }
-}
-
-/// A sky image as a wgpu texture with its mips; None for an empty one.
-#[cfg(target_os = "emscripten")]
-fn upload_sky(gpu: &crate::gpu::Gpu, image: &SkyImage) -> Option<View> {
-    if image.mips.is_empty() {
-        return None;
-    }
-    let levels = image.mips.len() as u32;
-    let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("atmosphere"),
-        size: wgpu::Extent3d { width: image.width, height: image.height, depth_or_array_layers: 1 },
-        mip_level_count: levels,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba16Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    for (level, bytes) in image.mips.iter().enumerate() {
-        let (w, h) = ((image.width >> level).max(1), (image.height >> level).max(1));
-        gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &t,
-                mip_level: level as u32,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 8), rows_per_image: Some(h) },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-    }
-    Some(View::new(t.create_view(&Default::default())))
 }
 
 /// The sky of this view, up to date as far as one has been made (in `auto_sky`, its images uploaded by `upload`), its

@@ -55,6 +55,11 @@ pub(crate) struct PrefabEntry {
 pub const BUILTIN_MATERIALS: [&str; 7] = ["Default", "Checker", "Red", "Green", "Blue", "Yellow", "Unlit"];
 pub const BUILTIN_TEXTURES: [&str; 3] = ["White", "Checker", "Soft"];
 
+/// Project-relative file of a player build that lists the assets it ships as their import cache alone (textures,
+/// OBJ meshes), without their source files: `{"assets": [{"guid": "...", "path": "Assets/..."}]}`. Their `.meta`
+/// files stay, so import settings still read.
+pub const CACHE_ONLY_ASSETS: &str = "Library/CacheOnlyAssets.json";
+
 pub struct AssetDatabase {
     root: PathBuf,
     records: Vec<AssetRecord>,
@@ -87,6 +92,8 @@ pub struct AssetDatabase {
     class_cache: HashMap<String, (u64, String)>,
     /// Terrain component id -> (revision, mesh) for picking and bounds.
     terrain_meshes: HashMap<ObjectId, (u32, Arc<Mesh>)>,
+    /// Assets a player build ships without their source files ([`CACHE_ONLY_ASSETS`]): scans add them.
+    cache_only: Vec<AssetRecord>,
 }
 
 impl Default for AssetDatabase {
@@ -107,6 +114,21 @@ fn meta_path(p: &Path) -> PathBuf {
     let mut m = p.as_os_str().to_owned();
     m.push(".meta");
     PathBuf::from(m)
+}
+
+/// The records of a [`CACHE_ONLY_ASSETS`] file (none when there is no such file).
+fn read_cache_only(file: &Path) -> Vec<AssetRecord> {
+    let Some(j) = files::read_text_file(file).ok().and_then(|t| parse_json(&t)) else { return Vec::new() };
+    let items = j.get("assets").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+    items
+        .iter()
+        .filter_map(|a| {
+            let path = a.get("path").and_then(Json::as_str)?.to_owned();
+            let guid = Guid::parse(a.get("guid").and_then(Json::as_str)?);
+            let asset_type = AssetType::from_extension(&ext_lower(&path));
+            (!guid.is_null()).then_some(AssetRecord { guid, path, asset_type, is_folder: false })
+        })
+        .collect()
 }
 
 fn ext_lower(path: &str) -> String {
@@ -199,6 +221,7 @@ impl AssetDatabase {
             ref_cache: HashMap::new(),
             class_cache: HashMap::new(),
             terrain_meshes: HashMap::new(),
+            cache_only: Vec::new(),
         }
     }
 
@@ -211,6 +234,7 @@ impl AssetDatabase {
         } else {
             zengine_project::packages::PackageManager::read_mounts(root)
         };
+        self.cache_only = read_cache_only(&root.join(CACHE_ONLY_ASSETS));
         self.records.clear();
         self.by_guid.clear();
         self.by_path.clear();
@@ -386,6 +410,12 @@ impl AssetDatabase {
                 });
                 self.scan_directory(&dir, &mut fresh, &format!("{path}/"), &mut pending);
             }
+        }
+        if !self.cache_only.is_empty() {
+            let found: HashSet<&str> = fresh.iter().map(|r| r.path.as_str()).collect();
+            let missing: Vec<AssetRecord> =
+                self.cache_only.iter().filter(|r| !found.contains(r.path.as_str())).cloned().collect();
+            fresh.extend(missing);
         }
         // New .meta files (a first import writes thousands): on the worker threads, written in place.
         if !pending.is_empty() {
@@ -618,7 +648,8 @@ impl AssetDatabase {
         let cache = self.find_by_path(&path).map(|rec| self.imported_dir(&rec.guid.to_string()).join("mesh.pmesh"));
         let stamp = source_stamp(&file);
         let name = stem(&path);
-        if let Some(c) = cache.as_ref().filter(|_| stamp != 0)
+        // Without the source file (stamp 0) the cache is all there is: player builds leave out the OBJ files.
+        if let Some(c) = cache.as_ref()
             && let Some(m) = import::read_mesh_cache(c, stamp, &name)
         {
             return Some(m);
@@ -683,6 +714,30 @@ impl AssetDatabase {
             settings: self.texture_import_settings(&path),
             ..Default::default()
         })
+    }
+
+    /// The import cache that stands for an asset's source file when it is up to date with it and its import
+    /// settings (textures and OBJ meshes; None for other assets): a player build ships that file instead of the
+    /// source ([`CACHE_ONLY_ASSETS`]).
+    pub fn current_import_cache(&self, rec: &AssetRecord) -> Option<PathBuf> {
+        let file = self.absolute_path(&rec.path);
+        let stamp = source_stamp(&file);
+        if stamp == 0 {
+            return None;
+        }
+        let guid = rec.guid.to_string();
+        match rec.asset_type {
+            AssetType::Texture => {
+                let job = self.make_texture_job(&guid)?;
+                import::texture_cache_current(&job.cache, stamp, import::settings_hash(&job.settings))
+                    .then_some(job.cache)
+            }
+            AssetType::Mesh if ext_lower(&rec.path) == ".obj" => {
+                let cache = self.imported_dir(&guid).join("mesh.pmesh");
+                import::mesh_cache_current(&cache, stamp).then_some(cache)
+            }
+            _ => None,
+        }
     }
 
     /// Loads the textures in `refs` that are not cached yet, decoding them on worker threads.

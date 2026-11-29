@@ -80,6 +80,68 @@ fn import_cache_textures_and_meshes() {
 }
 
 #[test]
+fn player_builds_load_textures_and_obj_meshes_from_the_cache_alone() {
+    let (dir, mut db) = project();
+    let root = dir.path();
+    let px: Vec<u8> = (0..32 * 32).flat_map(|i| [(i % 32 * 8) as u8, 40, 200, 255]).collect();
+    std::fs::create_dir_all(root.join("Assets/Tex")).unwrap();
+    assert!(save_png(&root.join("Assets/Tex/Wall.png"), 32, 32, &px));
+    write(root, "Assets/Tri.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    write(root, "Assets/Bad.png", "not an image");
+    db.refresh();
+    let (tex, obj, bad) = (
+        db.ref_from_path("Assets/Tex/Wall.png"),
+        db.ref_from_path("Assets/Tri.obj"),
+        db.ref_from_path("Assets/Bad.png"),
+    );
+    let mut s = db.texture_import_settings("Assets/Tex/Wall.png");
+    s.compression = 1;
+    assert!(db.set_texture_import_settings("Assets/Tex/Wall.png", &s));
+    let record = |db: &AssetDatabase, p: &str| db.find_by_path(p).unwrap().clone();
+
+    // No cache yet: the sources have to go into a build.
+    assert!(db.current_import_cache(&record(&db, "Assets/Tex/Wall.png")).is_none());
+    assert!(db.current_import_cache(&record(&db, "Assets/Tri.obj")).is_none());
+    let t = db.load_texture(&tex).unwrap();
+    let m = db.load_mesh(&obj).unwrap();
+    assert!(db.load_texture(&bad).is_none());
+    assert_eq!(
+        db.current_import_cache(&record(&db, "Assets/Tex/Wall.png")),
+        Some(db.imported_dir(&tex).join("texture.ptex"))
+    );
+    assert_eq!(db.current_import_cache(&record(&db, "Assets/Tri.obj")), Some(db.imported_dir(&obj).join("mesh.pmesh")));
+    assert!(db.current_import_cache(&record(&db, "Assets/Bad.png")).is_none(), "no cache: the source goes");
+    // Other import settings or another source make the cache stale.
+    let max_size = s.max_size;
+    s.max_size = 16;
+    assert!(db.set_texture_import_settings("Assets/Tex/Wall.png", &s));
+    assert!(db.current_import_cache(&record(&db, "Assets/Tex/Wall.png")).is_none());
+    s.max_size = max_size;
+    assert!(db.set_texture_import_settings("Assets/Tex/Wall.png", &s));
+    assert!(db.current_import_cache(&record(&db, "Assets/Tex/Wall.png")).is_some());
+
+    // A player build: the sources left out (their .meta files stay), CacheOnlyAssets.json lists them.
+    std::fs::remove_file(root.join("Assets/Tex/Wall.png")).unwrap();
+    std::fs::remove_file(root.join("Assets/Tri.obj")).unwrap();
+    let index = serde_json::json!({"assets": [
+        {"guid": tex, "path": "Assets/Tex/Wall.png"},
+        {"guid": obj, "path": "Assets/Tri.obj"},
+    ]});
+    write(root, CACHE_ONLY_ASSETS, &index.to_string());
+    let mut player = AssetDatabase::new();
+    player.set_project_root(root);
+    player.refresh();
+    assert_eq!(player.ref_from_path("Assets/Tex/Wall.png"), tex);
+    assert_eq!(player.find_by_path("Assets/Tri.obj").unwrap().asset_type, AssetType::Mesh);
+    let pt = player.load_texture(&tex).expect("texture from its cache alone");
+    assert!(pt.format == TextureFormat::Bc1 && pt.mips == t.mips && pt.width == 32);
+    let pm = player.load_mesh(&obj).expect("mesh from its cache alone");
+    assert!(pm.indices == m.indices && pm.vertices[1].position == m.vertices[1].position);
+    assert!(!player.refresh(), "the listed assets are no change");
+    assert_eq!(player.all().iter().filter(|r| r.path == "Assets/Tri.obj").count(), 1);
+}
+
+#[test]
 fn sprite_border() {
     let (dir, mut db) = project();
     assert!(save_png(&dir.path().join("Assets/Panel.png"), 32, 32, &[255; 32 * 32 * 4]));
@@ -285,6 +347,18 @@ fn materials_and_builtins() {
     let m = Material { keywords: vec!["_EMISSION".into()], metallic: 0.5, ..Default::default() };
     assert_eq!(Material::from_json(&m.to_json(), ""), m);
     assert!(m.to_json().get("properties").is_none());
+    assert!(m.to_json().get("detailAlbedoMap").is_none(), "no detail keys without detail maps");
+    // Detail maps on the second UV set.
+    let detail = Material {
+        detail_albedo_map: "0123456789abcdef0123456789abcdef".into(),
+        detail_normal_map: "fedcba9876543210fedcba9876543210".into(),
+        detail_normal_scale: 0.5,
+        detail_tiling: zengine_math::Vec2::new(4.0, 8.0),
+        uv1_maps: Material::UV1_DETAIL | Material::UV1_NORMAL,
+        ..Default::default()
+    };
+    assert_eq!(Material::from_json(&detail.to_json(), ""), detail);
+    assert_eq!(detail.to_json()["uv1Maps"], serde_json::json!(["normalMap", "detailMaps"]));
 
     let path = db.create_material_asset("Assets", "Shiny");
     let r = db.ref_from_path(&path);

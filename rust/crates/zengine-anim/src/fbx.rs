@@ -6,7 +6,7 @@
 //! geometry, transforms and animation, so the rest of the conversion mirrors X exactly like the glTF importer.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ufbx::{
@@ -66,13 +66,7 @@ fn load_texture(t: &ufbx::Texture, base_dir: &Path) -> Option<Texture> {
         data = v.content.to_vec();
     }
     if data.is_empty() {
-        let name = Path::new(&*t.filename.replace('\\', "/")).file_name().map(|n| n.to_owned());
-        let mut candidates =
-            vec![Path::new(&*t.absolute_filename).to_owned(), base_dir.join(t.relative_filename.replace('\\', "/"))];
-        if let Some(n) = &name {
-            candidates.extend([base_dir.join(n), base_dir.join("textures").join(n), base_dir.join("Textures").join(n)]);
-        }
-        data = candidates
+        data = texture_file_candidates(t, base_dir)
             .iter()
             .filter(|p| !p.as_os_str().is_empty() && p.is_file())
             .find_map(|p| files::read_binary_file(p).ok().filter(|d| !d.is_empty()))?;
@@ -231,6 +225,34 @@ fn skin_weight(skin: &ufbx::SkinDeformer, vertex: usize) -> SkinWeight {
     s
 }
 
+/// Where an external texture of the file may be: its absolute and relative paths, then its name next to the FBX.
+fn texture_file_candidates(t: &ufbx::Texture, base_dir: &Path) -> Vec<PathBuf> {
+    let name = Path::new(&*t.filename.replace('\\', "/")).file_name().map(|n| n.to_owned());
+    let mut candidates =
+        vec![Path::new(&*t.absolute_filename).to_owned(), base_dir.join(t.relative_filename.replace('\\', "/"))];
+    if let Some(n) = &name {
+        candidates.extend([base_dir.join(n), base_dir.join("textures").join(n), base_dir.join("Textures").join(n)]);
+    }
+    candidates
+}
+
+/// The image files an .fbx loads from disk (the textures it does not embed), found as [`load_texture`] finds them.
+pub(crate) fn fbx_external_images(file: &Path) -> Vec<PathBuf> {
+    let Ok(bytes) = files::read_binary_file(file) else { return Vec::new() };
+    let opts = LoadOpts { ignore_missing_external_files: true, ..Default::default() };
+    let Ok(scene) = ufbx::load_memory(&bytes, opts) else { return Vec::new() };
+    let base_dir = file.parent().map(Path::to_owned).unwrap_or_default();
+    let embedded = |t: &ufbx::Texture| !t.content.is_empty() || t.video.as_ref().is_some_and(|v| !v.content.is_empty());
+    scene
+        .textures
+        .iter()
+        .filter(|t| t.type_ == TextureType::File && !embedded(t))
+        .filter_map(|t| {
+            texture_file_candidates(t, &base_dir).into_iter().find(|p| !p.as_os_str().is_empty() && p.is_file())
+        })
+        .collect()
+}
+
 /// Parses an .fbx file. `model_ref` is the model's asset GUID, used for the sub-asset references stored in
 /// materials.
 pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
@@ -341,6 +363,7 @@ pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
         .collect();
 
     // ---- animation stacks, baked
+    let rests = model.rest_rotations();
     for (si, stack) in scene.anim_stacks.iter().enumerate() {
         let bake = BakeOpts { trim_start_time: true, key_reduction_enabled: true, ..Default::default() };
         let baked = match ufbx::bake_anim(&scene, &stack.anim, bake) {
@@ -399,6 +422,7 @@ pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
         if clip.bindings.is_empty() {
             continue;
         }
+        clip.continuous_rotations(|path| rests.get(path).copied());
         clip.recalculate_length();
         model.clips.push(Some(Arc::new(clip)));
     }

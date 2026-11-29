@@ -3,8 +3,6 @@
 
 use std::sync::Arc;
 
-#[cfg(target_os = "emscripten")]
-use wgpu::util::DeviceExt;
 use zengine_assets::AssetDatabase;
 use zengine_core::log_warn;
 use zengine_gi::{LightingData, ProbeGrid};
@@ -13,13 +11,7 @@ use zengine_scene::Scene;
 use zengine_scene::components::ProbeVolume;
 
 use super::ViewParams;
-#[cfg(target_os = "emscripten")]
-use super::WgpuState;
 use crate::cb::{FrameCb, VIEW_GRIDS};
-#[cfg(target_os = "emscripten")]
-use crate::gpu::Gpu;
-#[cfg(target_os = "emscripten")]
-use crate::resources::View;
 use crate::resources::f16_bits;
 
 /// The uploaded probe grids of a lighting data.
@@ -73,66 +65,6 @@ pub(super) trait ProbeGpu {
     fn limit(&self) -> u32;
     /// Three textures of `size` texels filled with `data` (rows, then slices); None when that failed (and was said).
     fn make(&mut self, label: &str, size: [u32; 3], data: [Vec<u8>; 3]) -> Option<Self::Textures>;
-    /// Writes `bytes` into a box of `size` texels at column `x` of texture `ch`.
-    fn write(&mut self, textures: &Self::Textures, ch: usize, x: u32, size: [u32; 3], bytes: &[u8]);
-}
-
-/// Probe textures on wgpu.
-#[cfg(target_os = "emscripten")]
-pub(super) struct ProbeTextures {
-    textures: [wgpu::Texture; 3],
-    pub(super) views: [View; 3],
-}
-
-/// wgpu's [`ProbeGpu`].
-#[cfg(target_os = "emscripten")]
-pub(super) struct WgpuProbes<'a>(pub(super) &'a Gpu);
-
-#[cfg(target_os = "emscripten")]
-impl ProbeGpu for WgpuProbes<'_> {
-    type Textures = Arc<ProbeTextures>;
-
-    fn limit(&self) -> u32 {
-        self.0.device.limits().max_texture_dimension_3d
-    }
-
-    fn make(&mut self, label: &str, size: [u32; 3], data: [Vec<u8>; 3]) -> Option<Arc<ProbeTextures>> {
-        let [width, height, depth] = size;
-        let textures = data.map(|bytes| {
-            self.0.device.create_texture_with_data(
-                &self.0.queue,
-                &wgpu::TextureDescriptor {
-                    label: Some(label),
-                    size: wgpu::Extent3d { width, height, depth_or_array_layers: depth },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D3,
-                    format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                },
-                wgpu::util::TextureDataOrder::LayerMajor,
-                &bytes,
-            )
-        });
-        let views = [0, 1, 2].map(|c| View::new(textures[c].create_view(&Default::default())));
-        Some(Arc::new(ProbeTextures { textures, views }))
-    }
-
-    fn write(&mut self, textures: &Arc<ProbeTextures>, ch: usize, x: u32, size: [u32; 3], bytes: &[u8]) {
-        let [width, height, depth] = size;
-        self.0.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &textures.textures[ch],
-                mip_level: 0,
-                origin: wgpu::Origin3d { x, y: 0, z: 0 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytes,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 8), rows_per_image: Some(height) },
-            wgpu::Extent3d { width, height, depth_or_array_layers: depth },
-        );
-    }
 }
 
 /// Uploads the probe grids of the scene's lighting data (once per lighting data) and fills the frame constants of the
@@ -206,18 +138,4 @@ fn upload_grids<P: ProbeGpu>(gpu: &mut P, data: Arc<LightingData>) -> Option<GiV
     });
     let textures = gpu.make("light probes", [w, h, d], texels)?;
     Some(GiVolume { data, columns, size: [w, h, d], textures })
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// [`update_gi`] on wgpu: the views of the textures.
-    pub(super) fn update_baked_gi(
-        &mut self,
-        db: &AssetDatabase,
-        scene: &Scene,
-        vp: &ViewParams<'_>,
-        f: &mut FrameCb,
-    ) -> Option<[View; 3]> {
-        update_gi(&mut self.gi, &mut WgpuProbes(&self.gpu), db, scene, vp, f).map(|t| t.views.clone())
-    }
 }

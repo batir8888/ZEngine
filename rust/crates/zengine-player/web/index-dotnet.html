@@ -14,15 +14,27 @@
   #bar { height: 6px; margin-top: 10px; background: #333; border-radius: 3px; overflow: hidden; }
   #fill { height: 100%; width: 0; background: #4c8dff; transition: width 0.1s; }
   #status.error { color: #ff7b7b; white-space: pre-wrap; text-align: left; }
+  #gpu-hint {
+    display: none; position: absolute; top: 12px; left: 50%; transform: translateX(-50%); box-sizing: border-box;
+    width: max-content; max-width: min(640px, calc(100vw - 32px)); padding: 10px 36px 10px 14px;
+    font: 13px/1.4 system-ui, sans-serif; color: #eee; background: rgba(20, 20, 20, 0.9); border: 1px solid #555;
+    border-radius: 6px;
+  }
+  #gpu-hint button {
+    position: absolute; top: 4px; right: 4px; width: 28px; height: 28px; border: 0; background: none; color: #aaa;
+    font-size: 18px; cursor: pointer;
+  }
 </style>
 </head>
 <body>
 <canvas id="canvas" tabindex="-1"></canvas>
 <div id="status"><div id="text">Loading…</div><div id="bar"><div id="fill"></div></div></div>
+<div id="gpu-hint" role="status"><span></span><button type="button" aria-label="Close">×</button></div>
 <script type="module">
   // ZEngine web player with C# scripts: the .NET runtime (Mono, _framework/) with the engine linked in. game.pak holds
-  // the built game ("ZENGPAK1", a little-endian u32 index length, the JSON index [{path, size}], then the files back
-  // to back); it is unpacked into /game before Main starts the engine.
+  // the built game ("ZENGPAK2", a little-endian u32 index length, the JSON index [{path, size, packed}], then the
+  // files back to back, raw-deflated to `packed` bytes where that helps); it is unpacked into /game before Main starts
+  // the engine (the files that arrive before the runtime is up wait for it).
   const statusBox = document.getElementById('status');
   const statusText = document.getElementById('text');
   const fill = document.getElementById('fill');
@@ -46,44 +58,177 @@
     document.getElementById('bar').style.display = 'none';
   }
 
-  async function fetchWithProgress(url, onProgress) {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
-    const total = Number(response.headers.get('Content-Length')) || 0;
-    if (!response.body || !total) return new Uint8Array(await response.arrayBuffer());
-    // A compressed transfer reports the compressed length: the progress is then approximate.
-    const chunks = [];
-    let received = 0;
-    const reader = response.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-      received += value.length;
-      onProgress(Math.min(received / total, 1));
-    }
-    const data = new Uint8Array(received);
-    let offset = 0;
-    for (const c of chunks) {
-      data.set(c, offset);
-      offset += c.length;
-    }
-    return data;
+  // The version of this build, a hash of its files. The page asks for `<file>?v=<version>` and keeps what it
+  // downloaded in the Cache API under that address: opening the same build again takes nothing from the network,
+  // whatever caching the hosting does, and a rebuilt game never mixes with files of the previous one. Without the
+  // Cache API (a page neither on https nor on localhost) the files come from the network every time.
+  const BUILD = '{{BUILD_VERSION}}';
+  const versioned = (name) => `${name}?v=${BUILD}`;
+  const store = (globalThis.caches ? caches.open(`zengine ${new URL('.', location.href).pathname}`) : Promise.reject(new Error('no Cache API')))
+    .catch((e) => { console.warn(`Cache: ${e.message ?? e}; the game downloads every time`); return null; });
+
+  // The response for the file `name` of this build: from the page's cache, else `download()` (what it gives is kept
+  // for the next time; a download that fails or stops halfway is not).
+  async function cachedFetch(name, download) {
+    const cache = await store;
+    const key = new URL(versioned(name), location.href).href;
+    const hit = cache && await cache.match(key).catch(() => undefined);
+    if (hit) return hit;
+    const response = await download();
+    cache?.put(key, response.clone()).catch((e) => console.warn(`Cache: ${name} was not kept (${e.message ?? e})`));
+    return response;
   }
 
-  function unpack(Module, pak) {
-    const magic = new TextDecoder().decode(pak.subarray(0, 8));
-    if (magic !== 'ZENGPAK1') throw new Error('game.pak is not a ZEngine package');
-    const view = new DataView(pak.buffer, pak.byteOffset, pak.byteLength);
-    const indexLength = view.getUint32(8, true);
-    const index = JSON.parse(new TextDecoder().decode(pak.subarray(12, 12 + indexLength)));
-    let offset = 12 + indexLength;
+  // Once the game runs: the files of other builds leave the cache.
+  async function dropOtherBuilds() {
+    const cache = await store;
+    for (const request of await cache?.keys() ?? []) {
+      if (new URL(request.url).searchParams.get('v') !== BUILD) await cache.delete(request);
+    }
+  }
+
+  // A WebAssembly file of the player: the build ships it raw-deflated as `<name>.z`; the page keeps it inflated, and
+  // the browser keeps its compiled code with it.
+  function fetchWasm(url) {
+    const path = url.split('?')[0];
+    return cachedFetch(path, async () => {
+      const response = await fetch(versioned(`${path}.z`));
+      if (!response.ok) throw new Error(`${path}.z: HTTP ${response.status}`);
+      const wasm = response.body.pipeThrough(new DecompressionStream('deflate-raw'));
+      return new Response(wasm, { headers: { 'Content-Type': 'application/wasm' } });
+    });
+  }
+
+  // Reads game.pak as it downloads and hands each file to `put(path, bytes)`, so the package is never held whole.
+  async function loadPak(url, onProgress, put) {
+    const response = await cachedFetch(url, async () => {
+      const r = await fetch(versioned(url));
+      if (!r.ok) throw new Error(`${url}: HTTP ${r.status}`);
+      return r;
+    });
+    // A compressed transfer reports the compressed length: the progress is then approximate.
+    const total = Number(response.headers.get('Content-Length')) || 0;
+    const reader = response.body.getReader();
+    let chunk = new Uint8Array(0);
+    let at = 0;
+    let received = 0;
+    // The next `n` bytes of the download.
+    async function read(n) {
+      if (chunk.length - at >= n) {
+        at += n;
+        return chunk.subarray(at - n, at);
+      }
+      const out = new Uint8Array(n);
+      let filled = 0;
+      while (filled < n) {
+        if (at === chunk.length) {
+          const { done, value } = await reader.read();
+          if (done) throw new Error(`${url} ends early`);
+          chunk = value;
+          at = 0;
+          received += value.length;
+          if (total) onProgress(Math.min(received / total, 1));
+        }
+        const take = Math.min(n - filled, chunk.length - at);
+        out.set(chunk.subarray(at, at + take), filled);
+        filled += take;
+        at += take;
+      }
+      return out;
+    }
+    if (new TextDecoder().decode(await read(8)) !== 'ZENGPAK2') throw new Error(`${url} is not a package of this player`);
+    const length = await read(4);
+    const index = JSON.parse(new TextDecoder().decode(await read(new DataView(length.buffer, length.byteOffset, 4).getUint32(0, true))));
+    const inflating = [];
     for (const file of index) {
-      const slash = file.path.lastIndexOf('/');
-      const dir = slash < 0 ? '' : file.path.substring(0, slash);
-      const parent = Module.FS_createPath('/', 'game/' + dir, true, true);
-      Module.FS_createDataFile(parent, file.path.substring(slash + 1), pak.subarray(offset, offset + file.size), true, true, true);
-      offset += file.size;
+      const stored = await read(file.packed ?? file.size);
+      if (file.packed === undefined) {
+        put(file.path, stored);
+        continue;
+      }
+      const stream = new Blob([stored]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      inflating.push(new Response(stream).arrayBuffer().then((data) => {
+        if (data.byteLength !== file.size) throw new Error(`${url}: ${file.path} is damaged`);
+        put(file.path, new Uint8Array(data));
+      }));
+    }
+    await Promise.all(inflating);
+  }
+
+  // Writes `data` to /game/`file` in the runtime's file system.
+  function writeGameFile(Module, file, data) {
+    const slash = file.lastIndexOf('/');
+    const parent = Module.FS_createPath('/', 'game/' + (slash < 0 ? '' : file.substring(0, slash)), true, true);
+    Module.FS_createDataFile(parent, file.substring(slash + 1), data, true, true, true);
+  }
+
+  // Whether the page got an integrated Intel GPU on Windows. Chromium there ignores `powerPreference` and gives every
+  // page the GPU Windows assigns to the browser, on a laptop the integrated one: only the player can change that, in
+  // the Windows graphics settings. WebGPU names the architecture (the discrete Arc ones are "gen-12hp", "xe-2hpg"),
+  // WebGL 2 the renderer (the discrete Arc ones are "Arc(TM) A770", "Arc(TM) B580"). AMD's integrated and discrete
+  // GPUs share the names, so they go without the hint.
+  let webGpuInfo = null;
+  function integratedGpu(webGpu) {
+    if (!/Windows/.test(navigator.userAgent)) return false;
+    if (webGpu) return webGpuInfo?.vendor === 'intel' && !/hp/.test(webGpuInfo.architecture ?? '');
+    const gl = document.createElement('canvas').getContext('webgl2');
+    const debug = gl?.getExtension('WEBGL_debug_renderer_info');
+    const renderer = debug ? String(gl.getParameter(debug.UNMASKED_RENDERER_WEBGL)) : '';
+    gl?.getExtension('WEBGL_lose_context')?.loseContext();
+    return /Intel/.test(renderer) && !/Arc\(TM\) [AB]\d/.test(renderer);
+  }
+
+  // A note over the game on how to move the browser to the discrete GPU; closing it hides it on this site for good.
+  function showGpuHint() {
+    try {
+      if (localStorage.getItem('zengine.gpuHint') === 'closed') return;
+    } catch {}
+    const hint = document.getElementById('gpu-hint');
+    hint.querySelector('span').textContent = navigator.language.startsWith('ru')
+      ? 'Игра идёт на встроенной видеокарте Intel. Если в компьютере есть видеокарта NVIDIA или AMD, назначьте её ' +
+        'браузеру: Параметры Windows → Система → Дисплей → Графика → браузер → «Высокая производительность», затем ' +
+        'перезапустите браузер.'
+      : 'The game runs on the integrated Intel GPU. If this computer has an NVIDIA or AMD graphics card, give it to ' +
+        'the browser: Windows Settings → System → Display → Graphics → the browser → High performance, then restart ' +
+        'the browser.';
+    hint.querySelector('button').addEventListener('click', () => {
+      hint.style.display = 'none';
+      try {
+        localStorage.setItem('zengine.gpuHint', 'closed');
+      } catch {}
+      canvas.focus();
+    });
+    hint.style.display = 'block';
+  }
+
+  // WebGPU, when the browser has it (`?webgl` in the address asks for WebGL 2): the engine renders on the device
+  // opened here (Module.preinitializedWebGPUDevice), with all the adapter's limits and the features it uses. Without
+  // one it renders with WebGL 2.
+  async function openWebGpu() {
+    if (!navigator.gpu || new URLSearchParams(location.search).has('webgl')) return null;
+    try {
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (!adapter) return null;
+      webGpuInfo = adapter.info ?? null;
+      const wanted = ['float32-filterable', 'indirect-first-instance', 'texture-compression-bc',
+        'texture-compression-etc2', 'texture-compression-astc', 'shader-f16'];
+      const requiredLimits = {};
+      for (const name in adapter.limits) requiredLimits[name] = adapter.limits[name];
+      const device = await adapter.requestDevice({
+        requiredFeatures: wanted.filter((f) => adapter.features.has(f)),
+        requiredLimits,
+      });
+      let errors = 0;
+      device.addEventListener('uncapturederror', (e) => {
+        if (++errors <= 20) console.error(`WebGPU: ${e.error.message}`);
+      });
+      device.lost.then((info) => {
+        if (info.reason !== 'destroyed') fail(`The GPU device was lost: ${info.message}`);
+      });
+      return device;
+    } catch (e) {
+      console.warn(`WebGPU: ${e.message ?? e}; rendering with WebGL 2`);
+      return null;
     }
   }
 
@@ -107,27 +252,45 @@
   WebAssembly.instantiateStreaming = (source, imports) => instantiateStreaming(source, withStubs(imports));
 
   async function start() {
-    const pak = fetchWithProgress('game.pak', (f) => { fill.style.width = `${Math.round(f * 100)}%`; });
-    const { dotnet } = await import('./_framework/dotnet.js');
+    let module = null;
+    const early = [];
+    const put = (file, data) => (module ? writeGameFile(module, file, data) : early.push([file, data]));
+    const pak = loadPak('game.pak', (f) => { fill.style.width = `${Math.round(f * 100)}%`; }, put);
+    pak.catch(() => {}); // awaited below, after the runtime is up
+    const device = await openWebGpu();
+    if (!device && !document.createElement('canvas').getContext('webgl2')) {
+      fail('This browser has neither WebGPU nor WebGL 2.');
+      return;
+    }
+    const integrated = integratedGpu(device !== null);
+    const { dotnet } = await import(`./_framework/${versioned('dotnet.js')}`);
     const runtime = await dotnet
-      .withModuleConfig({ canvas, onAbort: (what) => fail(`The game stopped: ${what}`) })
+      .withModuleConfig({
+        canvas,
+        preinitializedWebGPUDevice: device,
+        onAbort: (what) => fail(`The game stopped: ${what}`),
+      })
       .withApplicationArgumentsFromQuery()
+      // the player reads them here: Mono's Main keeps its own (`?arg=--bench&arg=bench.json`, one value per arg)
+      .withEnvironmentVariable('ZENGINE_ARGS', new URLSearchParams(location.search).getAll('arg').join('\n'))
+      // the assemblies and the runtime (.wasm) come deflated; the scripts (.js) as they are
+      .withResourceLoader((type, name, url) => (url.split('?')[0].endsWith('.wasm') ? fetchWasm(url) : undefined))
       .create();
+    module = runtime.Module;
+    for (const [file, data] of early.splice(0)) writeGameFile(module, file, data);
+    await pak;
     statusText.textContent = 'Starting…';
-    unpack(runtime.Module, await pak);
     statusBox.style.display = 'none';
     canvas.focus();
+    if (integrated) showGpuHint();
+    dropOtherBuilds().catch(() => {});
     const code = await runtime.runMain();
     if (code !== 0) fail(`The game stopped (exit code ${code}).`);
   }
 
   canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); fail('The WebGL context was lost; reload the page.'); });
   canvas.addEventListener('pointerdown', () => canvas.focus());
-  if (!document.createElement('canvas').getContext('webgl2')) {
-    fail('This browser has no WebGL 2.');
-  } else {
-    start().catch((e) => fail(`Could not start the game: ${e.message ?? e}`));
-  }
+  start().catch((e) => fail(`Could not start the game: ${e.message ?? e}`));
 </script>
 </body>
 </html>

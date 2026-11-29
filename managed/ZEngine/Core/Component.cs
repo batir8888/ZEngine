@@ -251,6 +251,13 @@ namespace ZEngine
         }
         // Objects hidden behind what the camera draws are not drawn (found on the GPU each frame).
         public bool useOcclusionCulling { get => Native.GetBool(id, "useOcclusionCulling", true); set => Native.SetBool(id, "useOcclusionCulling", value); }
+        // How the camera's edges are smoothed (Default: QualitySettings.antiAliasing). A switched-off PostProcess
+        // turns it off. TAA gives SMAA to a camera of a part of the screen, of a texture or drawing over another.
+        public AntiAliasingMode antiAliasing
+        {
+            get => (AntiAliasingMode)Native.GetInt(id, "antialiasing");
+            set => Native.SetInt(id, "antialiasing", Math.Clamp((int)value, 0, 4));
+        }
         // The display (0 = Display 1) the camera draws on when it has no target texture.
         public int targetDisplay { get => Native.GetInt(id, "targetDisplay"); set => Native.SetInt(id, "targetDisplay", Math.Clamp(value, 0, 7)); }
 
@@ -281,6 +288,10 @@ namespace ZEngine
     }
 
     public enum CameraClearFlags { Skybox = 1, Color = 2, SolidColor = 2, Depth = 3, Nothing = 4 }
+
+    // Default: of a camera, the project's setting; of the project, SMAA on automatically lit 3D cameras. TAA is
+    // FSR 3.1 at full resolution (WebGL 2 draws SMAA instead).
+    public enum AntiAliasingMode { Default = 0, Off = 1, FXAA = 2, SMAA = 3, TAA = 4 }
 
     // Rectangle and Disc are area lights: baked only (lightmaps and probes), as in Unity's built-in pipeline.
     public enum LightType { Directional = 0, Point = 1, Spot = 2, Rectangle = 3, Disc = 4 }
@@ -344,7 +355,7 @@ namespace ZEngine
     }
 
     // A mesh deformed by bone objects (models with skeletal animation get one per skinned mesh).
-    public sealed class SkinnedMeshRenderer : Renderer
+    public sealed unsafe class SkinnedMeshRenderer : Renderer
     {
         // One Transform per joint of the mesh's skin (null where the bone object is gone).
         public Transform?[] bones
@@ -370,5 +381,110 @@ namespace ZEngine
                 Native.Service("render.setBones", id.ToString(System.Globalization.CultureInfo.InvariantCulture), ids.ToString());
             }
         }
+
+        // Blend shapes (morph targets) of the mesh, and this renderer's weights of them: 1 is the full target, any
+        // sign or size works. Instantiating a model sets the weights of its file. They go through one direct function
+        // (NativeApi.BlendShapes): scripts set them every frame; set in Update or LateUpdate, they show the same frame.
+        public int blendShapeCount => Shapes(0, 0, null, 0);
+        public string GetBlendShapeName(int index)
+        {
+            byte* buf = stackalloc byte[256];
+            int n = Native.Api.BlendShapes(id, 1, index, null, 0, buf, 256);
+            if (n < 0) throw new ArgumentOutOfRangeException(nameof(index));
+            if (n < 256) return Native.FromUtf8(buf);
+            byte[] big = new byte[n + 1];
+            fixed (byte* b = big)
+            {
+                Native.Api.BlendShapes(id, 1, index, null, 0, b, big.Length);
+                return Native.FromUtf8(b);
+            }
+        }
+        // The index of the shape called `name`, -1 without one.
+        public int GetBlendShapeIndex(string name)
+        {
+            fixed (byte* n = Native.Id(name)) return Native.Api.BlendShapes(id, 2, 0, null, 0, n, 0);
+        }
+        public float GetBlendShapeWeight(int index)
+        {
+            float w = 0f;
+            if (Shapes(3, index, &w, 1) != 1) throw new ArgumentOutOfRangeException(nameof(index));
+            return w;
+        }
+        public void SetBlendShapeWeight(int index, float weight)
+        {
+            if (Shapes(4, index, &weight, 1) != 1) throw new ArgumentOutOfRangeException(nameof(index));
+        }
+        // Weights of the shapes from `start` on, in one call (as many as there are shapes past it); how many were set.
+        public int SetBlendShapeWeights(ReadOnlySpan<float> weights, int start = 0)
+        {
+            fixed (float* w = weights) return Math.Max(0, Shapes(4, start, w, weights.Length));
+        }
+        // The weights from `start` on into `weights`; how many were written.
+        public int GetBlendShapeWeights(Span<float> weights, int start = 0)
+        {
+            fixed (float* w = weights) return Math.Max(0, Shapes(3, start, w, weights.Length));
+        }
+
+        int Shapes(int op, int index, float* values, int count) => Native.Api.BlendShapes(id, op, index, values, count, null, 0);
+
+        // The renderer's mesh as imported (no blend shapes, deformer or bones), in mesh space: what a deformer is
+        // bound to. The importer's order and axes, not the model file's.
+        public int vertexCount => MeshData(0, 0, null, 0);
+        public int indexCount => MeshData(1, 0, null, 0);
+        // The vertex positions from `start` on into `into`; how many were written.
+        public int GetVertices(Span<float3> into, int start = 0)
+        {
+            fixed (float3* p = into) return MeshData(2, start, p, into.Length);
+        }
+        public int GetNormals(Span<float3> into, int start = 0)
+        {
+            fixed (float3* p = into) return MeshData(3, start, p, into.Length);
+        }
+        // Three indices a triangle, from index `start` on; how many indices were written.
+        public int GetTriangles(Span<int> into, int start = 0)
+        {
+            fixed (int* p = into) return MeshData(4, start, p, into.Length);
+        }
+
+        int MeshData(int what, int start, void* buffer, int count) => Math.Max(0, Native.Api.MeshData(id, what, start, buffer, count));
+
+        // A sparse deformer: a few nodes the script moves every frame, each vertex following some of them. A vertex
+        // moves by the sum of its nodes' offsets times their weights, in mesh space, after the blend shapes and before
+        // the bones. It belongs to this renderer and its current mesh and lives only at runtime: copies of the object,
+        // scene loads and another mesh start without one.
+        public int deformerNodeCount => Math.Max(0, Deform(3, 0, 0));
+        // Binds a deformer of `nodeCount` nodes (up to 65536), all at rest, replacing the one there was. Entry i makes
+        // vertex vertices[i] follow node nodes[i] by weights[i]; entries come in any order, entries of one vertex and
+        // node add up, a vertex without any does not move.
+        public void SetDeformer(int nodeCount, ReadOnlySpan<int> vertices, ReadOnlySpan<int> nodes, ReadOnlySpan<float> weights)
+        {
+            if (nodes.Length != vertices.Length || weights.Length != vertices.Length)
+                throw new ArgumentException("vertices, nodes and weights need the same length");
+            int bound;
+            fixed (int* v = vertices)
+            fixed (int* n = nodes)
+            fixed (float* w = weights)
+                bound = Native.Api.Deformer(id, 0, nodeCount, vertices.Length, v, n, w, null, null);
+            if (bound != 1)
+                throw new ArgumentException("no skinned mesh, a node count out of range, a vertex or node out of range or a weight that is not finite");
+        }
+        // The position offsets of the nodes from `start` on, and with `normals` (as many; empty keeps them) their normal
+        // offsets: added to the vertex normals the same way, then renormalized. How many nodes were set (0 without a
+        // deformer). Offsets set in Update or LateUpdate show the same frame.
+        public int SetDeformerOffsets(ReadOnlySpan<float3> positions, ReadOnlySpan<float3> normals = default, int start = 0)
+        {
+            if (!normals.IsEmpty && normals.Length != positions.Length)
+                throw new ArgumentException("normals need the length of positions", nameof(normals));
+            int set;
+            fixed (float3* p = positions)
+            fixed (float3* n = normals)
+                set = Native.Api.Deformer(id, 1, start, positions.Length, null, null, null, (float*)p, (float*)n);
+            if (set < 0 && start < 0) throw new ArgumentOutOfRangeException(nameof(start));
+            if (set < 0) throw new ArgumentException("an offset is not finite, or the renderer is destroyed");
+            return set;
+        }
+        public void ClearDeformer() => Deform(2, 0, 0);
+
+        int Deform(int op, int start, int count) => Native.Api.Deformer(id, op, start, count, null, null, null, null, null);
     }
 }

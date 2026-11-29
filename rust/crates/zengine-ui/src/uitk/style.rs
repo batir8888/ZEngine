@@ -1398,26 +1398,18 @@ pub fn apply_property(
                 }
             }
             "border" | "border-left" | "border-top" | "border-right" | "border-bottom" => {
-                let side: i32 = match name {
-                    "border-left" => 0,
-                    "border-top" => 1,
-                    "border-right" => 2,
-                    "border-bottom" => 3,
-                    _ => -1,
+                let sides = match name {
+                    "border-left" => 0..1,
+                    "border-top" => 1..2,
+                    "border-right" => 2..3,
+                    "border-bottom" => 3..4,
+                    _ => 0..4,
                 };
                 for t in v {
                     if let Some(w) = float_conv(t) {
-                        for i in 0..4 {
-                            if side < 0 || side == i as i32 {
-                                s.border_width[i] = w;
-                            }
-                        }
+                        s.border_width[sides.clone()].fill(w);
                     } else if let Some(c) = token_to_color(t) {
-                        for i in 0..4 {
-                            if side < 0 || side == i as i32 {
-                                s.border_color[i] = c;
-                            }
-                        }
+                        s.border_color[sides.clone()].fill(c);
                     }
                 }
             }

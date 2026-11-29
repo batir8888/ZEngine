@@ -521,7 +521,7 @@ impl EditorApp {
         f.tip(
             "CoreCLR: the scripts run on the .NET runtime that goes along with the game.\nNativeAOT: the scripts and \
              the engine's C# layer are compiled to native code (GameAssembly.dll/.so; no .NET runtime, faster start). \
-             Needs the .NET 10 SDK and the platform linker (Visual Studio C++ tools, clang or gcc), and builds for \
+             Needs the .NET 11 SDK and the platform linker (Visual Studio C++ tools, clang or gcc), and builds for \
              this machine's OS only.",
         );
         let aot_other = f.help("NativeAOT builds for this machine's OS only: use CoreCLR for this platform.", 2);

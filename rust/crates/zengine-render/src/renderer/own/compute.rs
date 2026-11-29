@@ -1,6 +1,6 @@
 //! Compute shaders of scripts on the engine's own backends (backlog G-1): kernels compiled for the backend and reflected
 //! from DXC's listing (no naga), each dispatch on a list of its own, buffers in GPU memory read back through a copy.
-//! What the kernels bind and the values set by name are shared with wgpu ([`crate::compute::Compute`]). Kernels with
+//! What the kernels bind and the values set by name are the backends' common part ([`crate::compute::Compute`]). Kernels with
 //! ray queries (shader model 6.5, DXR 1.1) trace the acceleration structures of [`super::raytracing`].
 
 use std::collections::BTreeSet;
@@ -22,6 +22,21 @@ pub(super) struct OwnKernel {
 
 pub(super) type OwnCompute = crate::compute::Compute<OwnKernel, gpu::Buffer>;
 
+/// A copy of a compute buffer on its way to memory: the list's fence and the part of the buffer asked for.
+pub(super) struct PendingRead {
+    back: gpu::Buffer,
+    fence: u64,
+    offset: usize,
+    len: usize,
+}
+
+/// The reads of compute buffers not yet taken, by id (from 1).
+#[derive(Default)]
+pub(super) struct Reads {
+    pending: std::collections::BTreeMap<i32, PendingRead>,
+    last: i32,
+}
+
 fn build_kernel(device: &gpu::Device, source: &str, path: &str, name: &str) -> Result<Kernel<OwnKernel>, String> {
     let defines = KERNEL_DEFINES.map(str::to_owned);
     let compiled = if crate::passthrough::uses_ray_queries(source) {
@@ -34,7 +49,7 @@ fn build_kernel(device: &gpu::Device, source: &str, path: &str, name: &str) -> R
     };
     let (dxil, listing) = compiled.map_err(|e| format!("{path}: {e}"))?;
     let reflection = crate::dxil_reflect::reflect(&listing).map_err(|e| format!("{path}: kernel {name}: {e}"))?;
-    // Kernels bind constants and buffers only, as on wgpu, in the registers of the root signature.
+    // Kernels bind constants and buffers only, in the registers of the root signature.
     for (binding, rname, kind) in &reflection.resources {
         let (base, slots, class) = match kind {
             BindKind::Uniform { .. } => (CB_BASE, MAX_CB_SLOTS, 'b'),
@@ -205,6 +220,59 @@ impl State {
             Err(e) => {
                 self.failed("compute buffer reads", &e);
                 false
+            }
+        }
+    }
+
+    /// Starts reading `len` bytes of compute buffer `buffer` from `offset` without waiting for the GPU (browsers
+    /// cannot): the copy goes on a list of its own, and [`State::compute_read_poll`] takes the bytes once it is done.
+    /// The read's id, or 0 when the range is outside the buffer or the copy failed.
+    pub fn compute_read_start(&mut self, buffer: i32, offset: usize, len: usize) -> i32 {
+        let Some(b) = self.compute.buffer_to_read(buffer, offset, len) else { return 0 };
+        let size = (b.count * b.stride) as u64;
+        let start = || -> Result<PendingRead, String> {
+            let back = self.device.create_buffer(size, BufferUsage::MAP_READ)?;
+            let mut list = self.device.command_list()?;
+            list.copy_buffer(&b.buffer, 0, &back, 0, size);
+            let fence = self.device.submit(list)?;
+            Ok(PendingRead { back, fence, offset, len })
+        };
+        match start() {
+            Ok(read) => {
+                let reads = &mut self.compute_reads;
+                reads.last = reads.last.checked_add(1).unwrap_or(1);
+                reads.pending.insert(reads.last, read);
+                reads.last
+            }
+            Err(e) => {
+                self.failed("compute buffer reads", &e);
+                0
+            }
+        }
+    }
+
+    /// A read [`State::compute_read_start`] started: 1 when its bytes are in `out` (and the read is over), 0 while
+    /// the GPU has not copied them, -1 for a read that failed or is not there (`out` must be as long as the read).
+    /// `wait` waits for the copy first where the platform can.
+    pub fn compute_read_poll(&mut self, id: i32, out: &mut [u8], wait: bool) -> i32 {
+        let Some(read) = self.compute_reads.pending.get(&id) else { return -1 };
+        // A browser returns from the wait at once.
+        if wait && let Err(e) = self.device.wait(read.fence) {
+            self.failed("compute buffer reads", &e);
+        }
+        if !self.device.reached(read.fence) {
+            return 0;
+        }
+        let Some(read) = self.compute_reads.pending.remove(&id) else { return -1 };
+        match self.device.read_buffer_now(&read.back) {
+            Ok(data) if out.len() == read.len && read.offset + read.len <= data.len() => {
+                out.copy_from_slice(&data[read.offset..read.offset + read.len]);
+                1
+            }
+            Ok(_) => -1,
+            Err(e) => {
+                self.failed("compute buffer reads", &e);
+                -1
             }
         }
     }

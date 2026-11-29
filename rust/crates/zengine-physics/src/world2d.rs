@@ -1347,26 +1347,26 @@ impl Physics2DWorld {
     }
 
     /// Moves a body to `p` over the next step (kinematic bodies exactly; dynamic ones by velocity, like Box2D's
-    /// target transform over 1/50 s).
+    /// target transform over 1/50 s). Keeps a rotation requested by [`Self::move_rotation`] in the same step.
     pub fn move_position(&mut self, go: ObjectId, p: Vec2) {
         let Some(b) = self.body_mut(go) else { return };
-        let rot = *b.rotation();
-        Self::move_to(b, Pose::from_parts(v(p), rot));
+        if b.is_kinematic() {
+            let rot = b.next_position().rotation;
+            b.set_next_kinematic_position(Pose::from_parts(v(p), rot));
+        } else if b.is_dynamic() {
+            let cur = b.translation();
+            b.set_linvel((v(p) - cur) * 50.0, true);
+        }
     }
 
+    /// Turns a body to `deg` over the next step, like [`Self::move_position`] (and keeping its target position).
     pub fn move_rotation(&mut self, go: ObjectId, deg: f32) {
         let Some(b) = self.body_mut(go) else { return };
-        let t = b.translation();
-        Self::move_to(b, Pose::new(t, deg * DEG2RAD));
-    }
-
-    fn move_to(b: &mut rapier2d::dynamics::RigidBody, target: Pose) {
         if b.is_kinematic() {
-            b.set_next_kinematic_position(target);
+            let t = b.next_position().translation;
+            b.set_next_kinematic_position(Pose::new(t, deg * DEG2RAD));
         } else if b.is_dynamic() {
-            let cur = *b.position();
-            b.set_linvel((target.translation - cur.translation) * 50.0, true);
-            b.set_angvel(angle_delta(target.rotation.angle(), cur.rotation.angle()) * 50.0, true);
+            b.set_angvel(angle_delta(deg * DEG2RAD, b.rotation().angle()) * 50.0, true);
         }
     }
 

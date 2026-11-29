@@ -6,7 +6,7 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, create_builtin_mesh};
 use zengine_gi::lightmap::layout;
 use zengine_gi::unwrap::unwrap;
-use zengine_gi::{BakeJob, BakeScene, BakeSettings, LightingData, LightmapTarget};
+use zengine_gi::{BakeJob, BakeScene, BakeSettings, LightingData, Lightmap, LightmapTarget};
 use zengine_math::{Mat4, Vec3};
 
 /// Twice the signed area of a 2D triangle.
@@ -109,4 +109,41 @@ fn lightmaps_bake_and_round_trip() {
     assert!(lm.texels.iter().all(|t| t[0] <= 0.5 + 0.1));
     let back = LightingData::from_json(&data.to_json()).unwrap();
     assert_eq!(back, *data);
+    // The packed form builds ship: the same data with the lightmaps rounded to half floats, as the GPU gets them.
+    let packed = data.to_packed();
+    assert!(packed.starts_with(zengine_gi::data::PACKED_MAGIC));
+    let back = LightingData::from_bytes(&packed).unwrap();
+    let mut halfs = (*data).clone();
+    for t in halfs.lightmaps.iter_mut().flat_map(|l| l.texels.iter_mut()).flatten() {
+        *t = zengine_math::f32_from_f16(zengine_math::f16_bits(*t));
+    }
+    assert_eq!(back, halfs);
+    assert_eq!(LightingData::from_bytes(data.to_json().to_string().as_bytes()).unwrap(), *data);
+    assert!(LightingData::from_bytes(&packed[..packed.len() / 2]).is_none());
+    // What players read of it: the data without the texels, then the atlases from the file one at a time.
+    let light = LightingData::from_reader_light(&packed[..]).unwrap();
+    assert_eq!(
+        (&light.probe_grids, &light.renderers, &light.mesh_uvs),
+        (&back.probe_grids, &back.renderers, &back.mesh_uvs)
+    );
+    let sizes = |d: &LightingData| d.lightmaps.iter().map(|l| (l.width, l.height)).collect::<Vec<_>>();
+    assert_eq!(sizes(&light), sizes(&back));
+    assert!(light.lightmaps.iter().all(|l| l.texels.is_empty()));
+    let atlases = |bytes: &[u8]| {
+        let mut atlases = Vec::new();
+        let read = LightingData::read_atlases(bytes, |width, height, halfs| {
+            let texels: Vec<[f32; 3]> = halfs.texels().collect();
+            let rgb9e5: Vec<u8> = texels.iter().flat_map(|t| zengine_math::rgb9e5(*t).to_le_bytes()).collect();
+            assert_eq!(halfs.rgb9e5_bytes(), rgb9e5);
+            atlases.push(Lightmap { width, height, texels });
+            true
+        });
+        read.then_some(atlases)
+    };
+    assert_eq!(atlases(&packed).unwrap(), back.lightmaps);
+    assert_eq!(atlases(data.to_json().to_string().as_bytes()).unwrap(), back.lightmaps, "the JSON form, in halfs");
+    // Cut short: no data, and the atlas cut through is not handed over.
+    assert!(LightingData::from_reader_light(&packed[..packed.len() - 1]).is_none());
+    let cut = atlases(&packed[..packed.len() / 3]);
+    assert!(cut.is_none(), "{:?}", cut.map(|a| a.len()));
 }

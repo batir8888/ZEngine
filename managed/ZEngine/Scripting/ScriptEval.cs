@@ -132,7 +132,7 @@ namespace ZEngine
 
         static CSharpCompilation Compile(string source, string name)
         {
-            var symbols = new List<string> { "ZENGINE", "ZENGINE_EDITOR", "ZENGINE_STANDALONE", "NET10_0_OR_GREATER",
+            var symbols = new List<string> { "ZENGINE", "ZENGINE_EDITOR", "ZENGINE_STANDALONE", "NET10_0_OR_GREATER", "NET11_0_OR_GREATER",
                                              OperatingSystem.IsLinux() ? "ZENGINE_STANDALONE_LINUX" : "ZENGINE_STANDALONE_WIN" };
             var parse = new CSharpParseOptions(LanguageVersion.Latest, DocumentationMode.None, SourceCodeKind.Regular, symbols);
             SyntaxTree tree = CSharpSyntaxTree.ParseText(source, parse, "eval.g.cs", Encoding.UTF8);

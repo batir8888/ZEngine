@@ -2,8 +2,8 @@
 
 ZEngine — редактор и рантайм интерактивных 3D/2D-приложений с API скриптов в духе Unity (ТЗ — `docs/TZ.md`,
 покрытие — `docs/COVERAGE.md`). Движок, редактор, плеер и CLI написаны на Rust (cargo-воркспейс `rust/`, тулчейн
-1.99.1), рендер — свои D3D12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V), wgpu только в вебе (HLSL → DXC → SPIR-V → naga), физика Rapier, звук cpal + symphonia. Скрипты на
-C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`managed/ZEngine`). Прежняя C++-версия есть только в
+1.100.0), рендер — свои D3D12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V), свои WebGPU и WebGL 2 в вебе (SPIR-V переводит naga при сборке игры), физика Rapier, звук cpal + symphonia. Скрипты на
+C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`managed/ZEngine`). Прежняя C++-версия есть только в
 ветке `cpp-deprecated`. Движок переименован из Prism в ZEngine, папка репозитория по-прежнему `PrismEngine`;
 оставшиеся строки с `PrismEngine` (например, в `zengine-script/tests/it/solution.rs`) не трогать. Основная
 платформа — Windows; Linux собирается и проверен запуском на одной машине (2026-11-25, Wayland/XWayland, Vulkan,
@@ -48,14 +48,14 @@ C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`manag
 |---|---|
 | `rust/crates/zengine-core`, `-math`, `-platform` | базовые типы, GUID, JSON, логи; математика (левосторонняя, Y вверх, `v * M`); окно, ввод, задачи, HTTP, крэш-репорты |
 | `zengine-scene`, `-assets`, `-project` | GameObject/Component/Transform и JSON сцен; база ассетов, импорт, префабы; формат проекта, блокировка редактора, VCS |
-| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свои D3D12 и Vulkan, wgpu в вебе); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
+| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свои D3D12, Vulkan, WebGPU и WebGL 2); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
 | `zengine-physics`, `-audio`, `-nav`, `-tilemap` | Rapier 3D/2D; звук; навигация; тайлмапы |
 | `zengine-script`, `-engine` | хостинг .NET и система скриптов; рантайм: настройки, сцена, Play, мост C# ↔ движок |
 | `zengine-editor`, `-player`, `-cli`, `-remote` | редактор; плеер; CLI `zengine` для разработчиков и агентов; сервер управления (JSON-RPC) |
 | `zengine-bench` | генератор проекта для бенчмарков (`zengine-bench-gen`) |
 | `managed/ZEngine`, `managed/ZEngine.Web` | ZEngine.dll: API скриптов, загрузчик сборок, Roslyn; хост .NET веб-плеера (Mono browser-wasm + движок) |
 | `packages/`, `assets/` | встроенные пакеты `com.zengine.*`; шрифт по умолчанию, логотип и иконки |
-| `scripts/`, `tools/` | DXC, `dist.ps1`, `bench.cmd`, `build-linux.sh`; генератор справки API, сравнение бенчмарков, логотип |
+| `scripts/`, `tools/` | DXC, `dist.ps1` (обёртки `build-fast.cmd`, `build-release.cmd`), `players.ps1` (`player-windows.cmd`, `player-linux.cmd`, `player-web.cmd`), `bench.cmd`, `build-linux.sh`; генератор справки API, сравнение бенчмарков, логотип |
 | `docs/` | ТЗ, архитектура, скрипты, CLI, покрытие, пробелы API, бэклог, заметки о переносе на Rust |
 
 `dist/` и `rust/target/` — результаты сборки, в git не входят.
@@ -66,7 +66,7 @@ C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`manag
 
 - Перед крупной работой (архитектура, рендер, мост C#, форматы файлов, API) прочитать бэклог: где его решения
   расходятся с ТЗ, верны решения. Сейчас это значит: паритет API с Unity — не цель (`docs/API_GAP.md` — справочник,
-  а не план), совместимость с C++-версией не держим, с wgpu и naga собираемся уходить.
+  а не план), совместимость с C++-версией не держим, wgpu ушёл, naga остался только в инструменте сборки игры.
 - Пункт со статусом «направление» не начинать без плана, согласованного с пользователем.
 - Нашли ограничение или отложили работу — добавить пункт с фактами (файл, функция, замер). Закрыли пункт — удалить
   его в том же коммите.
@@ -77,15 +77,17 @@ C# 14 / .NET 10: CoreCLR через hostfxr, компиляция Roslyn (`manag
 
 ```bat
 cargo build --release
-cargo test --workspace
+cargo nextest run --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p zengine-render --test it shaders::
 ```
 
 - Clippy сейчас без предупреждений — так и держать.
-- Половина wgpu в `zengine-render` под `#[cfg(target_os = "emscripten")]` собирается только для веба. После правок
+- Веб-бэкенды `zengine-render` (`webgpu.rs`, `webgl.rs`) под `#[cfg(target_os = "emscripten")]` собираются только для веба. После правок
   рендера проверять её: `cargo check -p zengine-player --target wasm32-unknown-emscripten` (`EMSDK` — `rust/.emsdk`,
-  `rust/.emsdk/upstream/emscripten` в `PATH`). Linux собирает свой Vulkan без D3D12: кросс-проверка
+  `rust/.emsdk/upstream/emscripten` в `PATH`, `CC_wasm32_unknown_emscripten=emcc.exe`, а для Basis Universal ещё
+  `CXX_wasm32_unknown_emscripten=em++.exe` и `AR_wasm32_unknown_emscripten=emar.exe`: cc-rs зовёт `emcc.bat`,
+  `em++.bat` и `emar.bat`, которых в Emscripten 6 нет). Linux собирает свой Vulkan без D3D12: кросс-проверка
   `cargo-zigbuild check --workspace --all-targets --target x86_64-unknown-linux-gnu.2.28` (zig из pip-пакета
   `ziglang` в `PATH`, `--config` с заглушками link для libudev и alsa). `Gpu` есть только в вебе; D3D12 — под
   `#[cfg(windows)]`.
@@ -93,12 +95,23 @@ cargo test -p zengine-render --test it shaders::
   шейдеров падают. Тестам своего Vulkan (`vulkan::`) нужен слой проверки из Vulkan SDK (`winget install
   KhronosGroup.VulkanSDK`), без него они пишут SKIP. Рендерер для D3D12 и Vulkan — один исходник (`renderer/own`, собирается дважды);
   после правок в нём прогонять тесты и на Vulkan: `ZENGINE_OWN_BACKEND=vulkan ZENGINE_VULKAN_DEBUG=1 cargo test -p
-  zengine-render --test it -- --skip d3d12:: --nocapture` и искать в выводе `Vulkan validation`. Тестам скриптинга нужен .NET 10 SDK, `managed` они собирают сами. Редактору и плееру из
+  zengine-render --test it -- --skip d3d12:: --nocapture` и искать в выводе `Vulkan validation`. Тестам скриптинга нужен .NET 11 SDK, `managed` они собирают сами. Редактору и плееру из
   `rust/target` путь к управляемому слою задаёт `ZENGINE_MANAGED_DIR`; без него live-тесты `zengine-cli` пишут SKIP.
 - **Тесты.** Интеграционные тесты крейта — один бинарник `tests/it/main.rs`, файлы `tests/it/*.rs` — его модули.
   Новый файл класть в `tests/it/` и добавлять `mod` в `main.rs`: без `mod` его тесты молча не запускаются.
   Отдельными бинарниками остаются только тесты, запускающие CoreCLR (он стартует один раз на процесс): `bench_micro`,
-  `bridge_assemblies`, `bridge_scripting`, `scripting` (engine), `scripting_tools` (editor), `runtime` (script).
+  `bridge_assemblies`, `bridge_scripting`, `bridge_services`, `bridge_entities`, `scripting` (engine),
+  `scripting_tools` (editor), `runtime` (script). Три `bridge_*` с общим началом в `tests/bridge/mod.rs` — бывший
+  один тест на 24 с, разделённый по темам, чтобы nextest гонял их рядом (8, 8 и 3 с в одиночку).
+- **nextest.** Полный прогон — `cargo nextest run --workspace` (`cargo install cargo-nextest --locked`): каждый тест в
+  своём процессе, все бинарники сразу. 2026-11-23 на ноутбуке с 16 потоками: `cargo test --workspace`, который
+  запускает бинарники по очереди, — 125–144 с, nextest — 45–71 с (сильно зависит от того, прогрет ли ноутбук: под
+  полной нагрузкой он сбрасывает частоты, и тесты CoreCLR растягиваются в 3–4 раза). Заодно не падает
+  `console_filters` из-за общего лога. Настройки в `rust/.config/nextest.toml`: setup-скрипт
+  `tools/nextest/managed.py` один раз собирает ZEngine.dll и даёт `ZENGINE_MANAGED_DIR` только CoreCLR-тестам и
+  `server::` плеера; самые долгие тесты стартуют первыми; `auto_lighting::` и `live::` идут по одному (их мьютексы
+  действуют только внутри процесса). Тесты бегут на полностью занятом процессоре: проверка вида «успел ли второй
+  поток» должна переживать такую нагрузку. `cargo test` для отдельных тестов и фильтров работает как раньше.
 - **Профили.** `dev`: свои крейты `opt-level = 1`, зависимости `3`, отладочная информация — только номера строк.
   `release` — для бенчмарков и тестов в release. `scripts\dist.ps1` параллельно собирает плеер в `dist` (fat LTO,
   он уходит в игры) и редактор с `zengine` в `dist-thin` (thin LTO); `-Fast` — всё в `dist-thin`.

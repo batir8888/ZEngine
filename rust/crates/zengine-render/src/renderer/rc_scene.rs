@@ -1,0 +1,594 @@
+//! The scene as the radiance cascades of automatic lighting see it (`renderer/own/radiance_cascades.rs`), on the CPU:
+//! what the draw list and the scene's instance batches have that rays can hit, flattened into the buffers of
+//! `radiance_cascades.hlsl`. Rays go through a tree per mesh, kept for as long as the mesh is used, under a tree over
+//! the instances, made again whenever objects change (split in the middle along the longest side, as on the CPU).
+
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
+use zengine_core::{FastMap, log_warn};
+use zengine_gi::bvh::{Bvh, Triangle};
+use zengine_gi::realtime::{RtLight, RtObject};
+use zengine_gi::scene::{Rgb, linear};
+use zengine_gi::tile::Tile;
+use zengine_gi::{SkyImage, Surface};
+use zengine_math::{Aabb, Color, Vec3};
+use zengine_scene::Scene;
+
+use super::LightInfo;
+use super::draw_list::{DrawGpu, DrawKind, List};
+use super::environment::AutoSky;
+use crate::cb::FrameCb;
+
+/// Grids of probes around the camera, each with twice the spacing of the one before.
+pub(crate) const CASCADES: usize = 5;
+/// Probes of a grid along x, y and z.
+pub(crate) const COUNTS: [usize; 3] = [32, 16, 32];
+pub(crate) const PROBES: usize = COUNTS[0] * COUNTS[1] * COUNTS[2];
+pub(crate) const SPACINGS: [f32; CASCADES] = [1.0, 2.0, 4.0, 8.0, 16.0];
+/// Directions per side of a probe's octahedral map, per grid: as rays go further, they need to be closer together.
+/// 2, 4 or 8 (a group of the kernel takes 64 directions).
+pub(crate) const SIDES: [u32; CASCADES] = [4, 4, 8, 8, 8];
+/// How far rays of a grid go, in its spacings: twice the spacing of the next grid, whose probes take over from there
+/// (the last grid's go on and on).
+pub(crate) const REACH: f32 = 4.0;
+/// Boxes of changes `CSRenew` takes at once.
+pub(crate) const BOXES: usize = 8;
+/// Instances that go into rays at most, the largest ones: grass by the million would only take the room of what casts
+/// light's way.
+const MOST_INSTANCES: usize = 20_000;
+/// Instances' object ids have this bit, the rest are the batch and the instance in it.
+const INSTANCE_ID: u64 = 1 << 63;
+/// Triangles of a mesh at most (larger ones are left out).
+const MAX_TRIANGLES: usize = 4_000_000;
+/// Triangles the pools keep for meshes no longer used before they are made again from those in use.
+const SPARE_TRIANGLES: usize = 1_000_000;
+
+/// The entry points of [`kernel_source`].
+pub(crate) const KERNELS: [&str; 4] = ["CSTrace", "CSRenew", "CSTexels", "CSRays"];
+
+/// The kernels of the cascades, the constants they share with this file first.
+pub(crate) fn kernel_source() -> String {
+    let [nx, ny, nz] = COUNTS;
+    format!(
+        "#define CASCADES {CASCADES}\n#define NX {nx}\n#define NY {ny}\n#define NZ {nz}\n#define PROBES {PROBES}\n\
+         #define BOXES {BOXES}\n{}",
+        include_str!("../../shaders/radiance_cascades.hlsl")
+    )
+}
+
+/// `Node` of the shader: a node of a mesh's tree (absolute indices into the pools) or of the tree over instances.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GpuNode {
+    lo: [f32; 3],
+    first: u32,
+    hi: [f32; 3],
+    count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GpuTri {
+    p0: [f32; 3],
+    n0: u32,
+    e1: [f32; 3],
+    n1: u32,
+    e2: [f32; 3],
+    n2: u32,
+    uv01: [f32; 4],
+    uv2: [f32; 2],
+    pad: [u32; 2],
+}
+
+const DOUBLE_SIDED: u32 = 1;
+const CUTOUT: u32 = 2;
+const MIRRORED: u32 = 4;
+const MAPS: u32 = 8;
+const NONE: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GpuInstance {
+    inv: [[f32; 4]; 3],
+    lo: [f32; 3],
+    root: u32,
+    hi: [f32; 3],
+    flags: u32,
+    albedo: [f32; 3],
+    albedo_tile: u32,
+    emission: [f32; 3],
+    emission_tile: u32,
+    plain_albedo: [f32; 3],
+    alpha: f32,
+    plain_emission: [f32; 3],
+    cutoff: f32,
+    tiling: [f32; 2],
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct GpuLight {
+    position: [f32; 3],
+    kind: i32,
+    direction: [f32; 3],
+    range: f32,
+    color: [f32; 3],
+    cos_half: f32,
+    cos_inner: f32,
+    inverse_square: u32,
+    shadows: u32,
+    pad: u32,
+}
+
+fn v3(v: Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+/// A unit vector in two snorm16s of its octahedral mapping; `NONE` for one without length.
+fn pack_normal(n: Vec3) -> u32 {
+    let l = n.x.abs() + n.y.abs() + n.z.abs();
+    if !(l > 1e-6 && l.is_finite()) {
+        return NONE;
+    }
+    let (mut x, mut y) = (n.x / l, n.y / l);
+    if n.z < 0.0 {
+        let sign = |v: f32| if v >= 0.0 { 1.0 } else { -1.0 };
+        (x, y) = ((1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y));
+    }
+    let q = |v: f32| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16 as u32;
+    let packed = q(x) | q(y) << 16;
+    // Next to straight up, which NONE would be.
+    if packed == NONE { 0 } else { packed }
+}
+
+/// A mesh in the pools.
+struct PooledMesh {
+    /// Kept so that no other mesh takes its address, the key.
+    _mesh: Arc<Mesh>,
+    /// Its root in the node pool.
+    root: u32,
+    /// In its own space.
+    bounds: Aabb,
+    triangles: usize,
+}
+
+/// A map in the pools: where its texels start and its average colour, or None when it has no pixels here.
+type PooledTile = (Arc<Texture>, Option<(u32, Rgb)>);
+
+/// What rays hit, as the buffers of the kernels hold it.
+#[derive(Default)]
+pub(crate) struct RcScene {
+    meshes: FastMap<usize, PooledMesh>,
+    tiles: FastMap<usize, PooledTile>,
+    /// Pools that only grow but when they are made again: the GPU copies what came since it looked last.
+    pub(crate) nodes: Vec<GpuNode>,
+    pub(crate) tris: Vec<GpuTri>,
+    /// Offset into `texels`, width, height.
+    pub(crate) tile_info: Vec<[u32; 4]>,
+    pub(crate) texels: Vec<[f32; 4]>,
+    /// Counts up when the pools were made again.
+    pub(crate) pools: u64,
+    pub(crate) instances: Vec<GpuInstance>,
+    pub(crate) top: Vec<GpuNode>,
+    /// Counts up when `instances` and `top` change.
+    pub(crate) placed: u64,
+    /// The ids of the objects of `instances`, in their order.
+    ids: Vec<u64>,
+    objects: Vec<RtObject>,
+    too_large: FastMap<usize, ()>,
+}
+
+/// The rigid objects of an [`RtObject`] that would look the same to rays.
+fn same(a: &RtObject, b: &RtObject) -> bool {
+    a.world == b.world
+        && Arc::ptr_eq(&a.mesh, &b.mesh)
+        && a.tint == b.tint
+        && match (&a.material, &b.material) {
+            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+            (None, None) => true,
+            _ => false,
+        }
+}
+
+fn bounds_of(o: &RtObject) -> Aabb {
+    if o.mesh.bounds.is_valid() { o.mesh.bounds.transformed(&o.world) } else { Aabb::default() }
+}
+
+impl RcScene {
+    /// Takes the objects rays can hit; returned, the boxes of what changed (where an object was and where it is).
+    pub(crate) fn set_objects(&mut self, objects: Vec<RtObject>) -> Vec<Aabb> {
+        let before: FastMap<u64, &RtObject> = self.objects.iter().map(|o| (o.id, o)).collect();
+        let mut changed = Vec::new();
+        let mut kept = 0;
+        for o in &objects {
+            match before.get(&o.id) {
+                Some(b) if same(b, o) => kept += 1,
+                Some(b) => {
+                    kept += 1;
+                    changed.push(bounds_of(b));
+                    changed.push(bounds_of(o));
+                }
+                None => changed.push(bounds_of(o)),
+            }
+        }
+        if kept != self.objects.len() {
+            let ids: FastMap<u64, ()> = objects.iter().map(|o| (o.id, ())).collect();
+            changed.extend(self.objects.iter().filter(|o| !ids.contains_key(&o.id)).map(bounds_of));
+        }
+        drop(before);
+        changed.retain(|b| b.is_valid());
+        if changed.is_empty() && kept == self.objects.len() && kept == objects.len() && self.placed > 0 {
+            return changed;
+        }
+        self.objects = objects;
+        self.place();
+        changed
+    }
+
+    /// The tree of `mesh` in the pools, made on first use; None for a mesh rays leave out.
+    fn pooled(&mut self, mesh: &Arc<Mesh>) -> Option<(u32, Aabb)> {
+        let key = Arc::as_ptr(mesh) as usize;
+        if let Some(p) = self.meshes.get(&key) {
+            return Some((p.root, p.bounds));
+        }
+        let triangles = mesh.indices.len() / 3;
+        if triangles == 0 {
+            return None;
+        }
+        if triangles > MAX_TRIANGLES {
+            if self.too_large.insert(key, ()).is_none() {
+                log_warn!(
+                    "Real-time light probes leave out a mesh of {triangles} triangles: at most {MAX_TRIANGLES} go into \
+                     their rays"
+                );
+            }
+            return None;
+        }
+        let corners = mesh.indices.as_chunks::<3>().0;
+        let bvh =
+            Bvh::new(corners.iter().map(|t| Triangle { p: t.map(|i| mesh.vertices[i as usize].position) }).collect());
+        let (node_base, tri_base) = (self.nodes.len() as u32, self.tris.len() as u32);
+        for n in bvh.nodes() {
+            let first = if n.count > 0 { tri_base + n.first } else { node_base + n.first };
+            self.nodes.push(GpuNode { lo: v3(n.bounds.min), first, hi: v3(n.bounds.max), count: n.count });
+        }
+        for &i in bvh.order() {
+            let v = corners[i as usize].map(|k| &mesh.vertices[k as usize]);
+            let [p0, p1, p2] = [v[0].position, v[1].position, v[2].position];
+            self.tris.push(GpuTri {
+                p0: v3(p0),
+                n0: pack_normal(v[0].normal),
+                e1: v3(p1 - p0),
+                n1: pack_normal(v[1].normal),
+                e2: v3(p2 - p0),
+                n2: pack_normal(v[2].normal),
+                uv01: [v[0].uv.x, v[0].uv.y, v[1].uv.x, v[1].uv.y],
+                uv2: [v[2].uv.x, v[2].uv.y],
+                pad: [0; 2],
+            });
+        }
+        let bounds = bvh.bounds();
+        self.meshes.insert(key, PooledMesh { _mesh: mesh.clone(), root: node_base, bounds, triangles });
+        Some((node_base, bounds))
+    }
+
+    /// A map in the pools: its index and average, None without pixels here.
+    fn tile(&mut self, t: &Option<Arc<Texture>>) -> Option<(u32, Rgb)> {
+        let t = t.as_ref()?;
+        let key = Arc::as_ptr(t) as usize;
+        if let Some((_, pooled)) = self.tiles.get(&key) {
+            return *pooled;
+        }
+        let pooled = Tile::of(t).map(|tile| {
+            let (w, h) = tile.size();
+            self.tile_info.push([self.texels.len() as u32, w as u32, h as u32, 0]);
+            self.texels.extend_from_slice(tile.texels());
+            ((self.tile_info.len() - 1) as u32, tile.average())
+        });
+        self.tiles.insert(key, (t.clone(), pooled));
+        pooled
+    }
+
+    /// Makes the pools again from the meshes and maps in use when the others take too much room.
+    fn compact(&mut self) {
+        let used: FastMap<usize, ()> = self.objects.iter().map(|o| (Arc::as_ptr(&o.mesh) as usize, ())).collect();
+        let used_tris: usize = self.meshes.iter().filter(|(k, _)| used.contains_key(k)).map(|(_, m)| m.triangles).sum();
+        if self.tris.len() <= used_tris + SPARE_TRIANGLES {
+            return;
+        }
+        self.meshes.clear();
+        self.tiles.clear();
+        self.nodes.clear();
+        self.tris.clear();
+        self.tile_info.clear();
+        self.texels.clear();
+        self.pools += 1;
+    }
+
+    fn place(&mut self) {
+        self.compact();
+        let objects = std::mem::take(&mut self.objects);
+        let mut placed: Vec<GpuInstance> = Vec::with_capacity(objects.len());
+        let mut ids = Vec::with_capacity(objects.len());
+        for o in &objects {
+            let Some((root, local)) = self.pooled(&o.mesh) else { continue };
+            let bounds = local.transformed(&o.world);
+            let inverse = o.world.inverse();
+            let w = &o.world.m;
+            let det = Vec3::new(w[0][0], w[0][1], w[0][2])
+                .dot(Vec3::new(w[1][0], w[1][1], w[1][2]).cross(Vec3::new(w[2][0], w[2][1], w[2][2])));
+            let mut g = GpuInstance {
+                inv: std::array::from_fn(|j| std::array::from_fn(|i| inverse.m[i][j])),
+                lo: v3(bounds.min),
+                root,
+                hi: v3(bounds.max),
+                flags: if det < 0.0 { MIRRORED } else { 0 },
+                albedo: [0.8; 3],
+                albedo_tile: NONE,
+                emission: [0.0; 3],
+                emission_tile: NONE,
+                plain_albedo: [0.0; 3],
+                alpha: 1.0,
+                plain_emission: [0.0; 3],
+                cutoff: 0.0,
+                tiling: [1.0; 2],
+                pad: [0; 2],
+            };
+            if let Some(m) = &o.material {
+                let (albedo, emission) = (self.tile(&o.albedo_map), self.tile(&o.emission_map));
+                let of = |t: Option<(u32, Rgb)>| t.map_or([1.0; 3], |t| t.1);
+                let s = Surface::of(m, o.tint, of(albedo), of(emission));
+                (g.albedo, g.emission) = (s.albedo, s.emission);
+                if s.double_sided {
+                    g.flags |= DOUBLE_SIDED;
+                }
+                // Unlit surfaces glow with their map, which an average does well enough for light from afar.
+                if m.shader != "Unlit" && (albedo.is_some() || emission.is_some()) {
+                    let plain = Surface::of(m, o.tint, [1.0; 3], [1.0; 3]);
+                    (g.plain_albedo, g.plain_emission) = (plain.albedo, plain.emission);
+                    g.flags |= MAPS;
+                    g.albedo_tile = albedo.map_or(NONE, |t| t.0);
+                    g.emission_tile = emission.map_or(NONE, |t| t.0);
+                    g.tiling = [m.tiling.x, m.tiling.y];
+                    if m.blend_mode == 1 {
+                        g.flags |= CUTOUT;
+                        (g.alpha, g.cutoff) = (m.color.a * o.tint.a, m.cutoff);
+                    }
+                }
+            }
+            placed.push(g);
+            ids.push(o.id);
+        }
+        self.objects = objects;
+        let mut order: Vec<u32> = (0..placed.len() as u32).collect();
+        self.top.clear();
+        if !placed.is_empty() {
+            self.top.push(GpuNode { lo: [0.0; 3], first: 0, hi: [0.0; 3], count: placed.len() as u32 });
+            split(&mut self.top, &mut order, &placed, 0);
+        }
+        self.instances = order.iter().map(|&i| placed[i as usize]).collect();
+        self.ids = order.iter().map(|&i| ids[i as usize]).collect();
+        self.placed += 1;
+    }
+
+    /// The ids of the objects behind the instances of the kernels, in their order.
+    pub(crate) fn instance_ids(&self) -> &[u64] {
+        &self.ids
+    }
+}
+
+fn instance_bounds(g: &GpuInstance) -> Aabb {
+    Aabb { min: Vec3::new(g.lo[0], g.lo[1], g.lo[2]), max: Vec3::new(g.hi[0], g.hi[1], g.hi[2]) }
+}
+
+/// Splits node `node` of the tree over instances (`order` into `placed`) in the middle along its longest side.
+fn split(top: &mut Vec<GpuNode>, order: &mut [u32], placed: &[GpuInstance], node: usize) {
+    let (first, count) = (top[node].first as usize, top[node].count as usize);
+    let mut bounds = Aabb::default();
+    for &i in &order[first..first + count] {
+        bounds.encapsulate(&instance_bounds(&placed[i as usize]));
+    }
+    (top[node].lo, top[node].hi) = (v3(bounds.min), v3(bounds.max));
+    if count <= 2 {
+        return;
+    }
+    let d = bounds.max - bounds.min;
+    let axis = if d.x >= d.y && d.x >= d.z {
+        0
+    } else if d.y >= d.z {
+        1
+    } else {
+        2
+    };
+    let middle = |i: u32| placed[i as usize].lo[axis] + placed[i as usize].hi[axis];
+    let half = count / 2;
+    order[first..first + count].select_nth_unstable_by(half, |&a, &b| middle(a).total_cmp(&middle(b)));
+    let left = top.len();
+    top.push(GpuNode { lo: [0.0; 3], first: first as u32, hi: [0.0; 3], count: half as u32 });
+    top.push(GpuNode { lo: [0.0; 3], first: (first + half) as u32, hi: [0.0; 3], count: (count - half) as u32 });
+    top[node].first = left as u32;
+    top[node].count = 0;
+    split(top, order, placed, left);
+    split(top, order, placed, left + 1);
+}
+
+/// The lights as the kernels take them.
+pub(crate) fn gpu_lights(lights: &[RtLight]) -> Vec<GpuLight> {
+    lights
+        .iter()
+        .map(|l| GpuLight {
+            position: v3(l.position),
+            kind: l.kind,
+            direction: v3(l.direction),
+            range: l.range,
+            color: l.color,
+            cos_half: l.cos_half,
+            cos_inner: l.cos_inner,
+            inverse_square: l.inverse_square as u32,
+            shadows: l.shadows as u32,
+            pad: 0,
+        })
+        .collect()
+}
+
+/// The coarse image of the sky that rays read.
+pub(crate) fn gpu_sky(sky: &SkyImage) -> Vec<[f32; 4]> {
+    sky.coarse().iter().map(|c| [c[0], c[1], c[2], 0.0]).collect()
+}
+
+pub(crate) fn rt_lights(lights: &[LightInfo]) -> Vec<RtLight> {
+    lights
+        .iter()
+        .map(|l| RtLight {
+            kind: l.light_type,
+            position: l.pos,
+            direction: l.dir.normalize(),
+            color: [l.color.r, l.color.g, l.color.b],
+            range: l.range,
+            cos_half: l.cos_half,
+            cos_inner: l.cos_inner,
+            inverse_square: l.inverse_square,
+            shadows: l.shadows,
+        })
+        .collect()
+}
+
+/// A material with its albedo and emission maps.
+type MaterialMaps = (Arc<Material>, Option<Arc<Texture>>, Option<Arc<Texture>>);
+
+/// What the scene gives rays, gathered with what it takes to do that again quickly.
+#[derive(Default)]
+pub(crate) struct Gather {
+    /// Maps of a material, by its address, for as long as the assets stay.
+    maps: FastMap<usize, MaterialMaps>,
+    assets: u64,
+    /// The sky of scenes on their colours, and these colours.
+    colours: Option<(Rgb, Arc<SkyImage>)>,
+    /// It has been said that some instances are left out.
+    told_instances: bool,
+}
+
+impl Gather {
+    /// The maps of a material, kept for as long as the assets stay.
+    fn maps_of(&mut self, db: &mut AssetDatabase, m: &Arc<Material>) -> (Option<Arc<Texture>>, Option<Arc<Texture>>) {
+        let (_, a, e) = self.maps.entry(Arc::as_ptr(m) as usize).or_insert_with(|| {
+            let mut load = |name: &str| if name.is_empty() { None } else { db.load_texture(name) };
+            (m.clone(), load(&m.albedo_map), load(&m.emission_map))
+        });
+        (a.clone(), e.clone())
+    }
+
+    /// The rigid opaque objects of the draw list, and the scene's instance batches drawn in chunks.
+    pub(crate) fn rt_objects<G: DrawGpu>(
+        &mut self,
+        draws: &List<G>,
+        db: &mut AssetDatabase,
+        scene: &Scene,
+    ) -> Vec<RtObject> {
+        if self.assets != db.resolve_epoch() {
+            self.assets = db.resolve_epoch();
+            self.maps.clear();
+        }
+        let mut out = Vec::new();
+        for (i, r) in draws.live_records() {
+            if !matches!(r.kind, DrawKind::Mesh | DrawKind::Terrain(_))
+                || r.instances.is_some()
+                || r.mesh.is_skinned()
+                || r.mat.as_ref().is_some_and(|m| m.blend_mode == 2)
+            {
+                continue;
+            }
+            let (albedo_map, emission_map) = r.mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
+            out.push(RtObject {
+                id: i as u64,
+                mesh: r.mesh.clone(),
+                material: r.mat.clone(),
+                albedo_map,
+                emission_map,
+                tint: r.tint,
+                world: r.world,
+            });
+        }
+        self.add_instances(db, scene, &mut out);
+        out
+    }
+
+    /// Those of the batches that have no record of their own per instance.
+    fn add_instances(&mut self, db: &mut AssetDatabase, scene: &Scene, out: &mut Vec<RtObject>) {
+        let mut batches = Vec::new();
+        // Size, batch and instance.
+        let mut all: Vec<(f32, u32, u32)> = Vec::new();
+        for (at, b) in scene.instances().iter().enumerate() {
+            let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
+            let mat = db.load_material(&b.material);
+            if mesh.is_skinned()
+                || mat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader))
+            {
+                continue;
+            }
+            let size = (mesh.bounds.max - mesh.bounds.min).length();
+            for (i, w) in b.matrices.iter().enumerate() {
+                let scale = (0..3).fold(0.0f32, |s, a| s.max(Vec3::new(w.m[a][0], w.m[a][1], w.m[a][2]).length()));
+                all.push((size * scale, at as u32, i as u32));
+            }
+            let (albedo_map, emission_map) = mat.as_ref().map_or((None, None), |m| self.maps_of(db, m));
+            batches.push((at as u32, mesh, mat, albedo_map, emission_map));
+        }
+        if all.len() > MOST_INSTANCES {
+            if !self.told_instances {
+                self.told_instances = true;
+                log_warn!(
+                    "Real-time light probes take the largest {MOST_INSTANCES} of {} instances into their rays",
+                    all.len()
+                );
+            }
+            all.select_nth_unstable_by(MOST_INSTANCES, |a, b| b.0.total_cmp(&a.0));
+            all.truncate(MOST_INSTANCES);
+        }
+        out.reserve(all.len());
+        for (_, at, i) in all {
+            let Some((_, mesh, mat, albedo, emission)) = batches.iter().find(|b| b.0 == at) else { continue };
+            out.push(RtObject {
+                id: INSTANCE_ID | (at as u64) << 32 | i as u64,
+                mesh: mesh.clone(),
+                material: mat.clone(),
+                albedo_map: albedo.clone(),
+                emission_map: emission.clone(),
+                tint: Color::WHITE,
+                world: scene.instances()[at as usize].matrices[i as usize],
+            });
+        }
+    }
+
+    /// The sky rays of `scene` end in: the one of `update_environment`, else the scene's colours.
+    pub(crate) fn probe_sky(&mut self, auto_sky: Option<&AutoSky>, scene: &Scene, f: &FrameCb) -> Arc<SkyImage> {
+        if f.sky_params[3] > 0.0
+            && let Some(sky) = auto_sky
+        {
+            return sky.image.clone();
+        }
+        let st = &scene.settings;
+        let c = linear(st.ambient).map(|v| v * st.ambient_intensity);
+        match &self.colours {
+            Some((key, sky)) if *key == c => sky.clone(),
+            _ => {
+                let sky = Arc::new(SkyImage::colours(c));
+                self.colours = Some((c, sky.clone()));
+                sky
+            }
+        }
+    }
+}
+
+/// The first probe (in probes of `spacing`) of a grid centred on `camera`.
+pub(crate) fn corner_around(camera: Vec3, spacing: f32) -> [i32; 3] {
+    [0, 1, 2].map(|a| (camera[a] / spacing).round() as i32 - COUNTS[a] as i32 / 2)
+}
+
+/// Whether `camera` has left the middle of a grid at `corner` by more than `slack` probes.
+pub(crate) fn left_centre(corner: [i32; 3], camera: Vec3, spacing: f32, slack: f32) -> bool {
+    (0..3).any(|a| (camera[a] / spacing - (corner[a] + COUNTS[a] as i32 / 2) as f32).abs() > slack)
+}

@@ -15,6 +15,7 @@
       "references": [],
       "defines": [
         "NET10_0_OR_GREATER",
+        "NET11_0_OR_GREATER",
         "ZENGINE",
         "ZENGINE_EDITOR",
         "ZENGINE_INCLUDE_TESTS",

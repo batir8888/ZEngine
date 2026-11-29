@@ -1,0 +1,219 @@
+//! Shared vertex and index buffers of meshes (backlog G-3): a mesh is a range of vertices and a range of indices in a
+//! page of the pool, so one bind of a page serves the draws of many meshes (multi-draw indirect of shadow casters).
+//! Draws that bind one mesh bind its page from the mesh's offsets and stay as they were.
+//!
+//! A dropped mesh gives its ranges back once the GPU is past every list that could still read them: drops wait in
+//! `pending` until [`MeshPool::seal`] (at the start of a scene pass, when the lists of earlier frames are all
+//! submitted) tags them with a fence value, and allocations take them back when the GPU has reached it.
+
+use std::sync::{Arc, Mutex};
+
+use super::gpu;
+use crate::rhi::BufferUsage;
+
+/// Bytes of a vertex of a mesh's first stream (`resources::mesh_vertex_bytes`).
+pub(super) const VERTEX_BYTES: u64 = 32;
+/// Bytes of an index (32-bit indices).
+pub(super) const INDEX_BYTES: u64 = 4;
+/// Vertices of the first page; each new page doubles it up to [`MAX_PAGE_VERTICES`], and a mesh bigger than that
+/// gets a page of its own size.
+const FIRST_PAGE_VERTICES: u32 = 1 << 16;
+const MAX_PAGE_VERTICES: u32 = 1 << 20;
+/// Index room of a page per vertex of room (a triangle mesh has about two triangles a vertex).
+const INDICES_PER_VERTEX: u32 = 6;
+
+/// Free ranges of a page's buffer: sorted, disjoint and not touching.
+struct Free(Vec<(u32, u32)>);
+
+impl Free {
+    /// The start of `len` free elements, first fit.
+    fn take(&mut self, len: u32) -> Option<u32> {
+        let i = self.0.iter().position(|&(_, n)| n >= len)?;
+        let (start, n) = &mut self.0[i];
+        let at = *start;
+        (*start, *n) = (at + len, *n - len);
+        if *n == 0 {
+            self.0.remove(i);
+        }
+        Some(at)
+    }
+
+    /// Gives `len` elements from `start` back, merged with the free neighbours.
+    fn give(&mut self, start: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let i = self.0.partition_point(|&(s, _)| s < start);
+        debug_assert!(i == 0 || self.0[i - 1].0 + self.0[i - 1].1 <= start, "a range given back twice");
+        debug_assert!(i == self.0.len() || start + len <= self.0[i].0, "a range given back twice");
+        let joins_left = i > 0 && self.0[i - 1].0 + self.0[i - 1].1 == start;
+        let joins_right = i < self.0.len() && start + len == self.0[i].0;
+        match (joins_left, joins_right) {
+            (true, true) => {
+                self.0[i - 1].1 += len + self.0[i].1;
+                self.0.remove(i);
+            }
+            (true, false) => self.0[i - 1].1 += len,
+            (false, true) => self.0[i] = (start, len + self.0[i].1),
+            (false, false) => self.0.insert(i, (start, len)),
+        }
+    }
+}
+
+struct Page {
+    vb: Arc<gpu::Buffer>,
+    ib: Arc<gpu::Buffer>,
+    vertices: Free,
+    indices: Free,
+}
+
+/// Where a mesh lies: its page, first vertex and vertex count, first index and index count.
+#[derive(Clone, Copy)]
+struct Ranges {
+    page: u32,
+    vertices: (u32, u32),
+    indices: (u32, u32),
+}
+
+#[derive(Default)]
+struct Pool {
+    pages: Vec<Page>,
+    /// Ranges of dropped meshes not tagged yet, and tagged ones with the fence value the GPU must reach first.
+    pending: Vec<Ranges>,
+    sealed: Vec<(u64, Vec<Ranges>)>,
+}
+
+impl Pool {
+    fn give(&mut self, r: Ranges) {
+        let page = &mut self.pages[r.page as usize];
+        page.vertices.give(r.vertices.0, r.vertices.1);
+        page.indices.give(r.indices.0, r.indices.1);
+    }
+}
+
+/// The pool of a renderer's device.
+#[derive(Default)]
+pub(super) struct MeshPool(Arc<Mutex<Pool>>);
+
+/// A mesh's place in the pool, given back when dropped.
+pub(super) struct Slot {
+    pool: Arc<Mutex<Pool>>,
+    ranges: Ranges,
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.pool.lock().unwrap().pending.push(self.ranges);
+    }
+}
+
+/// A mesh written into the pool: its page's buffers, page number and first vertex and index there.
+pub(super) struct Placed {
+    pub vb: Arc<gpu::Buffer>,
+    pub ib: Arc<gpu::Buffer>,
+    pub page: u32,
+    pub first_vertex: u32,
+    pub first_index: u32,
+    pub slot: Slot,
+}
+
+impl MeshPool {
+    /// Writes a mesh's vertices ([`VERTEX_BYTES`] each) and 32-bit indices into free ranges of a page (a new page
+    /// when none has room), through `list`.
+    pub fn place(
+        &self,
+        device: &gpu::Device,
+        list: &mut gpu::CommandList,
+        vertices: &[u8],
+        indices: &[u8],
+    ) -> Result<Placed, String> {
+        let (nv, ni) = ((vertices.len() as u64 / VERTEX_BYTES) as u32, (indices.len() as u64 / INDEX_BYTES) as u32);
+        debug_assert!(nv > 0 && ni > 0, "an empty mesh");
+        let mut pool = self.0.lock().unwrap();
+        let reached: Vec<Ranges> = {
+            let (done, waiting): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut pool.sealed).into_iter().partition(|(fence, _)| device.reached(*fence));
+            pool.sealed = waiting;
+            done.into_iter().flat_map(|(_, r)| r).collect()
+        };
+        for r in reached {
+            pool.give(r);
+        }
+        let mut found = None;
+        for (n, page) in pool.pages.iter_mut().enumerate() {
+            let Some(v) = page.vertices.take(nv) else { continue };
+            match page.indices.take(ni) {
+                Some(i) => {
+                    found = Some((n, v, i));
+                    break;
+                }
+                None => page.vertices.give(v, nv),
+            }
+        }
+        let (n, v, i) = match found {
+            Some(at) => at,
+            None => {
+                let grown = FIRST_PAGE_VERTICES.saturating_mul(1 << pool.pages.len().min(4)).min(MAX_PAGE_VERTICES);
+                let room_v = grown.max(nv);
+                let room_i = (grown * INDICES_PER_VERTEX).max(ni);
+                let vb = device.create_buffer(room_v as u64 * VERTEX_BYTES, BufferUsage::VERTEX)?;
+                let ib = device.create_buffer(room_i as u64 * INDEX_BYTES, BufferUsage::INDEX)?;
+                pool.pages.push(Page {
+                    vb: Arc::new(vb),
+                    ib: Arc::new(ib),
+                    vertices: Free(vec![(nv, room_v - nv)]),
+                    indices: Free(vec![(ni, room_i - ni)]),
+                });
+                (pool.pages.len() - 1, 0, 0)
+            }
+        };
+        let page = &pool.pages[n];
+        list.write_buffer(&page.vb, v as u64 * VERTEX_BYTES, vertices)?;
+        list.write_buffer(&page.ib, i as u64 * INDEX_BYTES, indices)?;
+        let ranges = Ranges { page: n as u32, vertices: (v, nv), indices: (i, ni) };
+        Ok(Placed {
+            vb: page.vb.clone(),
+            ib: page.ib.clone(),
+            page: n as u32,
+            first_vertex: v,
+            first_index: i,
+            slot: Slot { pool: self.0.clone(), ranges },
+        })
+    }
+
+    /// Tags the ranges of meshes dropped so far with a fence the GPU reaches after every list submitted before (an
+    /// empty list's): call it when no list that could draw them is still being recorded.
+    pub fn seal(&self, device: &gpu::Device) -> Result<(), String> {
+        let pending = std::mem::take(&mut self.0.lock().unwrap().pending);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let fence = device.submit(device.command_list()?)?;
+        self.0.lock().unwrap().sealed.push((fence, pending));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Free;
+
+    #[test]
+    fn free_ranges_merge_and_split() {
+        let mut f = Free(vec![(0, 100)]);
+        assert_eq!(f.take(10), Some(0));
+        assert_eq!(f.take(20), Some(10));
+        assert_eq!(f.take(30), Some(30));
+        assert_eq!(f.0, vec![(60, 40)]);
+        f.give(10, 20);
+        assert_eq!(f.take(25), Some(60), "first fit skips a hole too small");
+        assert_eq!(f.take(15), Some(10));
+        f.give(0, 10);
+        f.give(30, 30);
+        assert_eq!(f.0, vec![(0, 10), (25, 35), (85, 15)]);
+        f.give(10, 15);
+        f.give(60, 25);
+        assert_eq!(f.0, vec![(0, 100)], "everything merges back into one range");
+        assert_eq!(f.take(101), None);
+    }
+}

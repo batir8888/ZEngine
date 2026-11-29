@@ -185,6 +185,9 @@ const CHANGE_LOG_CAP: usize = 1 << 16;
 static NEXT_SCENE_UID: AtomicU64 = AtomicU64::new(1);
 static NEXT_INSTANCES_VERSION: AtomicU64 = AtomicU64::new(1);
 
+/// Instances of a batch per move stamp ([`Scene::instance_stamps`]).
+pub const INSTANCE_CHUNK: usize = 256;
+
 /// Meshes drawn without game objects (ECS entities with a RenderMesh): one batch per mesh, material and settings, with
 /// the world matrices of its instances. The scripts hand them over whenever they change ([`Scene::set_instances`]).
 #[derive(Clone, Debug, Default)]
@@ -232,6 +235,10 @@ pub struct Scene {
     dirty_stack: Vec<ObjectId>,
     instances: Vec<InstanceBatch>,
     instances_version: u64,
+    /// By batch, per [`INSTANCE_CHUNK`] instances: the stamp of the last move of those (0: none since the batches
+    /// were set), and the latest of them.
+    instance_stamps: Vec<Vec<u64>>,
+    instances_moved: u64,
 }
 
 impl Default for Scene {
@@ -293,6 +300,8 @@ impl Scene {
             dirty_stack: Vec::new(),
             instances: Vec::new(),
             instances_version: 0,
+            instance_stamps: Vec::new(),
+            instances_moved: 0,
         }
     }
 
@@ -307,7 +316,46 @@ impl Scene {
     /// Replaces the instance batches; returns the previous ones (their buffers can be reused).
     pub fn set_instances(&mut self, batches: Vec<InstanceBatch>) -> Vec<InstanceBatch> {
         self.instances_version = NEXT_INSTANCES_VERSION.fetch_add(1, Ordering::Relaxed);
+        self.instance_stamps.resize_with(batches.len(), Vec::new);
+        for (stamps, b) in self.instance_stamps.iter_mut().zip(&batches) {
+            stamps.clear();
+            stamps.resize(b.matrices.len().div_ceil(INSTANCE_CHUNK), 0);
+        }
         std::mem::replace(&mut self.instances, batches)
+    }
+    /// Writes `matrices` over the instances of batch `batch` from `first` on, keeping the batches' version: the
+    /// chunks of [`INSTANCE_CHUNK`] instances whose matrices differ get a new stamp. Returns whether any did; nothing
+    /// is written past the batch's instances (false).
+    pub fn move_instances(&mut self, batch: usize, first: usize, matrices: &[Mat4]) -> bool {
+        let (Some(b), Some(stamps)) = (self.instances.get_mut(batch), self.instance_stamps.get_mut(batch)) else {
+            return false;
+        };
+        let Some(old) = b.matrices.get_mut(first..first + matrices.len()) else { return false };
+        let mut stamp = None;
+        let mut at = 0;
+        while at < matrices.len() {
+            // To the end of the chunk of instance `first + at`.
+            let k = (first + at) / INSTANCE_CHUNK;
+            let end = ((k + 1) * INSTANCE_CHUNK - first).min(matrices.len());
+            if old[at..end] != matrices[at..end] {
+                old[at..end].copy_from_slice(&matrices[at..end]);
+                stamps[k] = *stamp.get_or_insert_with(|| NEXT_INSTANCES_VERSION.fetch_add(1, Ordering::Relaxed));
+            }
+            at = end;
+        }
+        if let Some(stamp) = stamp {
+            self.instances_moved = stamp;
+        }
+        stamp.is_some()
+    }
+    /// Of batch `batch`, per [`INSTANCE_CHUNK`] instances: the stamp of their last [`Scene::move_instances`] (0: not
+    /// moved since the batches were set). Stamps are unique across scenes and grow.
+    pub fn instance_stamps(&self, batch: usize) -> &[u64] {
+        self.instance_stamps.get(batch).map_or(&[], Vec::as_slice)
+    }
+    /// The latest of the [`Scene::instance_stamps`] (0: none).
+    pub fn instances_moved(&self) -> u64 {
+        self.instances_moved
     }
 
     // ------------------------------------------------------------------ ids and versions

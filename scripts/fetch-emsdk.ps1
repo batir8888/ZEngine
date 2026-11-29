@@ -1,7 +1,7 @@
 # Installs the Emscripten SDK into rust/.emsdk for web builds (wasm32-unknown-emscripten).
 # The version is the one .NET's browser-wasm runtime is built with (workload manifest
 # microsoft.net.workload.emscripten.current), so the engine can later be linked into dotnet.native.wasm.
-param([string]$Version = "3.1.56")
+param([string]$Version = "6.0.2")
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot

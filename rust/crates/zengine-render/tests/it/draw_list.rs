@@ -353,6 +353,53 @@ fn instance_batches_draw_their_visible_chunks() {
     assert_eq!(center(&mut r, &mut db, &mut s, &shadowed, &mut rt), Seen::Red);
 }
 
+/// Instances moved in their batches (the same batches with other matrices, as the ECS hands them over each frame):
+/// only the moved chunks are made again, and they draw, cull and shadow where they are now.
+#[test]
+fn moved_instances_draw_where_they_moved() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    // Instances off to the side; `seen` at the centre of the view at depth `z` (None: none).
+    let matrices = |n: usize, seen: Option<usize>, z: f32| -> Vec<Mat4> {
+        (0..n)
+            .map(|i| {
+                let p = if Some(i) == seen { Vec3::new(0.0, 0.0, z) } else { Vec3::new(50.0 + i as f32 * 2.0, 0.0, z) };
+                Mat4::from_translation(p)
+            })
+            .collect()
+    };
+    let batch = |material: &str, matrices: Vec<Mat4>| InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: material.into(),
+        matrices,
+        layer: 0,
+        cast_shadows: true,
+        receive_shadows: true,
+    };
+    let shadowed = ViewParams { shadows: true, ..view(None, -1) };
+    let (red, green) = (matrices(3000, Some(2000), 1.0), matrices(700, None, 0.0));
+    s.set_instances(vec![batch("builtin:Red", red), batch("builtin:Green", green)]);
+    assert_eq!(center(&mut r, &mut db, &mut s, &shadowed, &mut rt), Seen::Red);
+    let version = s.instances_version();
+
+    // A green instance of a later chunk comes to the front, then goes away again.
+    assert!(s.move_instances(1, 0, &matrices(700, Some(600), 0.0)));
+    assert!(!s.move_instances(1, 0, &matrices(700, Some(600), 0.0)), "nothing moved");
+    assert_eq!(s.instances_version(), version, "the batches are the same");
+    assert_eq!(center(&mut r, &mut db, &mut s, &shadowed, &mut rt), Seen::Green);
+    assert_eq!(center(&mut r, &mut db, &mut s, &view(None, -1), &mut rt), Seen::Green);
+    // A range across a chunk border, from its own first instance.
+    assert!(s.move_instances(1, 500, &matrices(700, None, 0.0)[500..650]));
+    assert_eq!(center(&mut r, &mut db, &mut s, &shadowed, &mut rt), Seen::Red);
+
+    // The red one moves behind the camera: nothing.
+    assert!(s.move_instances(0, 0, &matrices(3000, Some(2000), -50.0)));
+    assert_eq!(center(&mut r, &mut db, &mut s, &shadowed, &mut rt), Seen::Nothing);
+    assert!(!s.move_instances(0, 2995, &matrices(10, None, 0.0)), "nothing past the batch's instances");
+}
+
 /// Frame times of 100k instanced cubes (a 316 x 316 grid seen from above at an angle, shadows on), static and moved
 /// every frame, at 256 x 256: `cargo test --release -p zengine-render --test it instance_frame_times -- --ignored
 /// --nocapture`.

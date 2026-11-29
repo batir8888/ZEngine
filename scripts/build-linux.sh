@@ -10,9 +10,9 @@
 #   --no-ready-to-run    plain IL build of the managed layer instead of ReadyToRun
 #   --skip-dxc           do not download DXC into rust/.dxc (use ZENGINE_DXC or dxc on PATH)
 #   --players            with --dist: also players/win-x64/ (the Windows player cross-compiled with mingw-w64, its
-#                        .NET runtime and DXC), so that the editor builds games for Windows too (scripts/players.ps1
-#                        does the same with pwsh)
-# Without a .NET 10 SDK on PATH it is installed into ~/.dotnet (dotnet-install.sh, no sudo).
+#                        ZEngine.dll, .NET runtime and DXC), so that the editor builds games for Windows too
+#                        (scripts/players.ps1 does the same with pwsh)
+# Without a .NET 11 SDK on PATH it is installed into ~/.dotnet (dotnet-install.sh, no sudo).
 # System packages are listed in docs/BUILD.md (Linux section).
 set -euo pipefail
 
@@ -82,28 +82,28 @@ fi
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 export DOTNET_NOLOGO=1
 
-# .NET 10 SDK: the one on PATH, else ~/.dotnet, else installed into ~/.dotnet with Microsoft's dotnet-install.sh
+# .NET 11 SDK: the one on PATH, else ~/.dotnet, else installed into ~/.dotnet with Microsoft's dotnet-install.sh
 # (no sudo). The editor finds ~/.dotnet by itself; DOTNET_ROOT is only needed when an older .NET is installed
 # system-wide (it is searched first).
-has_sdk10() { "$1" --list-sdks 2>/dev/null | grep -q '^10\.'; }
+has_sdk11() { "$1" --list-sdks 2>/dev/null | grep -q '^11\.'; }
 user_dotnet="$HOME/.dotnet"
-if command -v dotnet >/dev/null 2>&1 && has_sdk10 dotnet; then
+if command -v dotnet >/dev/null 2>&1 && has_sdk11 dotnet; then
     echo "=== .NET: $(command -v dotnet) (SDK $(dotnet --version))"
 else
-    if ! { [ -x "$user_dotnet/dotnet" ] && has_sdk10 "$user_dotnet/dotnet"; }; then
-        echo "=== .NET 10 SDK not found: installing into $user_dotnet"
+    if ! { [ -x "$user_dotnet/dotnet" ] && has_sdk11 "$user_dotnet/dotnet"; }; then
+        echo "=== .NET 11 SDK not found: installing into $user_dotnet"
         install_tmp="$(mktemp -d)"
         if command -v curl >/dev/null 2>&1; then
             curl -fsSL --retry 3 -o "$install_tmp/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh
         elif command -v wget >/dev/null 2>&1; then
             wget -q -O "$install_tmp/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh
         else
-            echo "error: curl or wget is needed to install .NET (or install dotnet-sdk-10.0 yourself)" >&2
+            echo "error: curl or wget is needed to install .NET (or install dotnet-sdk-11.0 yourself)" >&2
             exit 1
         fi
-        bash "$install_tmp/dotnet-install.sh" --channel 10.0 --install-dir "$user_dotnet"
+        bash "$install_tmp/dotnet-install.sh" --channel 11.0 --install-dir "$user_dotnet"
         rm -rf "$install_tmp"
-        has_sdk10 "$user_dotnet/dotnet" || { echo "error: .NET 10 SDK installation into $user_dotnet failed" >&2; exit 1; }
+        has_sdk11 "$user_dotnet/dotnet" || { echo "error: .NET 11 SDK installation into $user_dotnet failed" >&2; exit 1; }
     fi
     export DOTNET_ROOT="$user_dotnet"
     export PATH="$user_dotnet:$PATH"
@@ -144,7 +144,7 @@ fi
 # fonts/, dxc/. Without managed/ scripts are not compiled at all.
 lay_out_runtime() {
     local out="$1"
-    echo "=== Managed runtime (C# 14 / .NET 10) -> $out/managed"
+    echo "=== Managed runtime (C# 15 / .NET 11) -> $out/managed"
     rm -rf "$out/managed"
     local csproj="$root/managed/ZEngine/ZEngine.csproj"
     if [ "$ready_to_run" -eq 1 ]; then
@@ -173,8 +173,9 @@ lay_out_runtime() {
     fi
 }
 
-# players/win-x64: the Windows player (x86_64-pc-windows-gnu, mingw-w64), the .NET runtime of the same version as
-# this machine's (Microsoft.NETCore.App.Runtime.win-x64 from NuGet, laid out like an installation) and DXC.
+# players/win-x64: the Windows player (x86_64-pc-windows-gnu, mingw-w64), ZEngine.dll for its games (plain IL: the
+# ReadyToRun one of managed/ loads on Linux only), the .NET runtime of the same version as this machine's
+# (Microsoft.NETCore.App.Runtime.win-x64 from NuGet, laid out like an installation) and DXC.
 lay_out_windows_player() {
     local out="$1"
     need x86_64-w64-mingw32-gcc "Install mingw-w64 (Debian/Ubuntu: mingw-w64, Fedora: mingw64-gcc)."
@@ -187,9 +188,14 @@ lay_out_windows_player() {
     mkdir -p "$out"
     cp -f "$root/rust/target/x86_64-pc-windows-gnu/$profile_dir/zengine-player.exe" "$out/"
 
+    echo "=== Managed runtime for win-x64 -> $out/managed"
+    rm -rf "$out/managed"
+    dotnet build "$root/managed/ZEngine/ZEngine.csproj" -c Release -o "$out/managed" --nologo -v:minimal
+    find "$out/managed" \( -name '*.pdb' -o -name 'Microsoft.CodeAnalysis*.dll' \) -delete
+
     local version
-    version="$(dotnet --list-runtimes | sed -n 's/^Microsoft\.NETCore\.App \(10\.[0-9]*\.[0-9]*\) .*/\1/p' | sort -V | tail -1)"
-    [ -n "$version" ] || { echo "error: no .NET 10 runtime installed (dotnet --list-runtimes)" >&2; exit 1; }
+    version="$(dotnet --list-runtimes | sed -n 's/^Microsoft\.NETCore\.App \(11\.[0-9]*\.[0-9]*\) .*/\1/p' | sort -V | tail -1)"
+    [ -n "$version" ] || { echo "error: no .NET 11 runtime installed (dotnet --list-runtimes)" >&2; exit 1; }
     echo "=== .NET runtime $version for win-x64"
     local tmp id="microsoft.netcore.app.runtime.win-x64"
     tmp="$(mktemp -d)"
@@ -198,7 +204,7 @@ lay_out_windows_player() {
     rm -rf "$out/dotnet"
     local fxr="$out/dotnet/host/fxr/$version" fw="$out/dotnet/shared/Microsoft.NETCore.App/$version"
     mkdir -p "$fxr" "$fw"
-    cp "$tmp/pkg/runtimes/win-x64/lib/net10.0/"* "$tmp/pkg/runtimes/win-x64/native/"* "$fw/"
+    cp "$tmp/pkg/runtimes/win-x64/lib/net11.0/"* "$tmp/pkg/runtimes/win-x64/native/"* "$fw/"
     mv "$fw/hostfxr.dll" "$fxr/"
     cp "$tmp/pkg/LICENSE.TXT" "$out/dotnet/LICENSE.txt"
     cp "$tmp/pkg/THIRD-PARTY-NOTICES.TXT" "$out/dotnet/ThirdPartyNotices.txt"

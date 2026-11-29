@@ -119,7 +119,7 @@ namespace ZEngine
         }
     }
 
-    // Compiles Assets/**/*.cs with Roslyn (C# 14, .NET 10 APIs) into script assemblies (see AssemblyLayout).
+    // Compiles Assets/**/*.cs with Roslyn (C# 15, .NET 11 APIs) into script assemblies (see AssemblyLayout).
 #if !ZENGINE_AOT
     internal static class ScriptCompiler
     {
@@ -175,8 +175,8 @@ namespace ZEngine
             {
                 bool linuxTarget = platform == AssemblyLayout.LinuxPlayerPlatform || (platform == AssemblyLayout.EditorPlatform && OperatingSystem.IsLinux());
                 var baseDefines = platform == AssemblyLayout.WebPlayerPlatform
-                    ? new List<string> { "ZENGINE", "NET10_0_OR_GREATER", "ZENGINE_WEBGL" }
-                    : new List<string> { "ZENGINE", "NET10_0_OR_GREATER", "ZENGINE_STANDALONE", linuxTarget ? "ZENGINE_STANDALONE_LINUX" : "ZENGINE_STANDALONE_WIN" };
+                    ? new List<string> { "ZENGINE", "NET10_0_OR_GREATER", "NET11_0_OR_GREATER", "ZENGINE_WEBGL" }
+                    : new List<string> { "ZENGINE", "NET10_0_OR_GREATER", "NET11_0_OR_GREATER", "ZENGINE_STANDALONE", linuxTarget ? "ZENGINE_STANDALONE_LINUX" : "ZENGINE_STANDALONE_WIN" };
                 if (platform == AssemblyLayout.EditorPlatform) { baseDefines.Add("ZENGINE_EDITOR"); baseDefines.Add("ZENGINE_INCLUDE_TESTS"); }
                 foreach (string d in userDefines)
                     if (!string.IsNullOrWhiteSpace(d) && !baseDefines.Contains(d.Trim())) baseDefines.Add(d.Trim());

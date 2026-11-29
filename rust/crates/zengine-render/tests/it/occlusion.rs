@@ -236,6 +236,19 @@ fn an_instanced_run_of_objects_is_culled_one_by_one() {
 }
 
 #[test]
+fn instanced_runs_of_several_meshes_are_culled_one_by_one() {
+    // Runs of three meshes of the pool in one material: one multi-draw from the culling's records (backlog G-3).
+    let Some(mut lab) = Lab::new() else { return };
+    for (i, m) in grid(48).into_iter().enumerate() {
+        let (pos, _, scale) = m.decompose();
+        let go = object(&mut lab.scene, "builtin:Red", pos, scale);
+        lab.scene.get_component_mut::<MeshRenderer>(go).unwrap().mesh =
+            ["builtin:Cube", "builtin:Sphere", "builtin:Capsule"][i % 3].into();
+    }
+    half_hidden(&mut lab, 48);
+}
+
+#[test]
 fn transparent_objects_are_culled_behind_a_wall_and_drawn_before_it() {
     let Some(mut lab) = Lab::new() else { return };
     let glass = Material { color: Color::rgba(1.0, 0.0, 0.0, 0.9), blend_mode: 2, ..Default::default() };

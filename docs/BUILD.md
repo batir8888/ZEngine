@@ -14,8 +14,8 @@
 
 ## Требования
 
-* Windows 10/11 x64 с GPU Direct3D 12 (основная платформа); Linux с Vulkan собирается, но пока не проверен
-* Rust 1.99.1 (`rustup`), .NET 10 SDK
+* Windows 10/11 x64 с GPU Direct3D 12 (основная платформа) или Linux x86_64 с GPU Vulkan
+* Rust 1.100.0 (`rustup`), .NET 11 SDK
 * DirectX Shader Compiler с выводом SPIR-V: `scripts\fetch-dxc.ps1` кладёт официальный релиз в `rust\.dxc`
   (dxc.exe из Windows SDK собран без SPIR-V); на Linux — см. [Сборка на Linux](#сборка-на-linux)
 * Доступ в интернет при первой сборке (crates.io, NuGet-пакет Roslyn)
@@ -32,7 +32,18 @@ cargo build --release
 исполняемыми файлами (`managed\`, `packages\`, `fonts\`, `dxc\`):
 
 ```bat
-powershell -ExecutionPolicy Bypass -File scripts\dist.ps1          rem → dist\ (-Config Debug, -Prefix <папка>)
+scripts\build-release.cmd    rem → dist\ для выпуска игр: плеер с fat LTO
+scripts\build-fast.cmd       rem → dist\ быстрее: всё с thin LTO
+```
+
+Оба — обёртки над `scripts\dist.ps1` (без `-Fast` и с ним) и передают ему свои аргументы (`-Config Debug`,
+`-Prefix <папка>`, `-Players ...`). Плееры для сборки игр под каждую площадку — отдельными скриптами, в
+`dist\players\<rid>\` (обёртки над `scripts\players.ps1 -Rid ...`, подробности ниже):
+
+```bat
+scripts\player-windows.cmd   rem players\win-x64\
+scripts\player-linux.cmd     rem players\linux-x64\ (кросс-компиляция cargo-zigbuild)
+scripts\player-web.cmd       rem players\web\ (WebGPU и WebGL 2, плеер с .NET)
 ```
 
 Управляемый слой (ZEngine.dll и Roslyn) по умолчанию прекомпилируется ReadyToRun — редактор стартует и впервые
@@ -53,24 +64,24 @@ Laptop (драйвер 620.70.06), Wayland (niri) и XWayland. Работают 
 Быстрый путь — `scripts/build-linux.sh`: проверяет инструменты и заголовки, скачивает DXC в `rust/.dxc`, собирает
 release и кладёт рядом с бинарниками в `rust/target/release` всё нужное для запуска (`managed/` — без него C#-скрипты
 не компилируются, `packages/`, `fonts/`, `dxc/`), так что `rust/target/release/zengine-editor` сразу работает (`--debug`, `--test` — ещё и тесты, `--dist [папка]` — переносимая папка как у `dist.ps1`, без `pwsh`;
-`--help` — все флаги). Если .NET 10 SDK не найден, скрипт ставит его в `~/.dotnet`
+`--help` — все флаги). Если .NET 11 SDK не найден, скрипт ставит его в `~/.dotnet`
 (`dotnet-install.sh` от Microsoft, без sudo); остальные системные пакеты (шаг 1) и Rust (шаг 2) он не ставит. Ниже — то же вручную.
 
 1. Системные пакеты: компилятор C и `pkg-config`, заголовки ALSA (звук, cpal) и libudev (геймпады, gilrs),
    драйвер Vulkan. Debian / Ubuntu:
 
    ```bash
-   sudo apt install build-essential pkg-config libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 dotnet-sdk-10.0
+   sudo apt install build-essential pkg-config libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers libxkbcommon-x11-0 dotnet-sdk-11.0
    ```
 
    Fedora:
 
    ```bash
-   sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel systemd-devel vulkan-loader mesa-vulkan-drivers libxkbcommon-x11 dotnet-sdk-10.0
+   sudo dnf install gcc pkgconf-pkg-config alsa-lib-devel systemd-devel vulkan-loader mesa-vulkan-drivers libxkbcommon-x11 dotnet-sdk-11.0
    ```
 
-   Если в репозиториях дистрибутива нет .NET 10, поставьте SDK скриптом `dotnet-install.sh` с сайта Microsoft.
-2. Rust через [rustup](https://rustup.rs); нужная версия (1.99.1) подтянется сама по `rust/rust-toolchain.toml`.
+   Если в репозиториях дистрибутива нет .NET 11, поставьте SDK скриптом `dotnet-install.sh` с сайта Microsoft.
+2. Rust через [rustup](https://rustup.rs); нужная версия (1.100.0) подтянется сама по `rust/rust-toolchain.toml`.
 3. DXC с выводом SPIR-V: из того же релиза, что берёт `scripts/fetch-dxc.ps1`
    ([v1.9.2609](https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.9.2609)), скачайте архив
    `linux_dxc_*.x86_x64.tar.gz` и распакуйте в `rust/.dxc`, чтобы получилось `rust/.dxc/bin/dxc`:
@@ -117,11 +128,14 @@ Linux x64 с любой из этих ОС, со скриптами на одн�
 | CoreCLR (JIT) | `managed\` (ZEngine.dll и сборки скриптов) и `dotnet\` (рантайм .NET, ставить .NET игрокам не нужно) | любую |
 | NativeAOT | `managed\GameAssembly.dll` / `GameAssembly.so`: ZEngine и скрипты, скомпилированные в машинный код (без рантайма .NET, быстрее старт, меньше сборка) | только ОС, на которой работает редактор |
 
-Плеер, рантайм .NET и DXC другой ОС редактор берёт из `players\<rid>\` рядом с собой (`win-x64`, `linux-x64`) или из
-папки в `ZENGINE_PLAYERS_DIR`. Их раскладывает dist-скрипт:
+Плеер, ZEngine.dll (`managed\`), рантайм .NET и DXC другой ОС редактор берёт из `players\<rid>\` рядом с собой
+(`win-x64`, `linux-x64`) или из папки в `ZENGINE_PLAYERS_DIR`. Собственный `managed\` редактора в такую сборку не
+идёт: его ZEngine.dll — ReadyToRun-код под ОС редактора, и рантайм .NET другой ОС его не загружает
+(`Failed to bind managed entry point (0x8007000B)`). В `players\<rid>\managed\` лежит обычная IL-сборка. Всё это
+раскладывает dist-скрипт:
 
 ```bat
-powershell -ExecutionPolicy Bypass -File scripts\dist.ps1 -Players linux-x64   rem или отдельно: scripts\players.ps1 -Rid linux-x64
+scripts\player-linux.cmd   rem или вместе с dist: scripts\build-release.cmd -Players linux-x64
 ```
 
 Linux-плеер с Windows собирается кросс-компиляцией: `cargo install cargo-zigbuild`, zig (`pip install ziglang` или
@@ -132,7 +146,7 @@ Linux-плеер с Windows собирается кросс-компиляцие
 `x86_64-pc-windows-gnu`). Linux-сборка, сделанная на Windows, дополнительно упаковывается в `<папка>.tar.gz`: только
 так сохраняется бит исполнения у плеера. Переносите на Linux этот архив, а не папку.
 
-NativeAOT нужен .NET 10 SDK и линкер платформы: на Windows — Visual Studio с «Desktop development with C++», на
+NativeAOT нужен .NET 11 SDK и линкер платформы: на Windows — Visual Studio с «Desktop development with C++», на
 Linux — clang или gcc. Редактор пишет `Library\AotBuild\GameAssembly.csproj` и вызывает `dotnet publish`. Первая
 сборка скачивает ILCompiler из NuGet, следующие занимают около 15 с. Для компиляции нужен вариант ZEngine.dll без
 Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вручную —
@@ -143,34 +157,64 @@ Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вру
 
 ## Веб-сборки
 
-Платформа Web в Build Settings (и `zengine build --target web`) собирает игру для браузера с WebGL 2: `index.html`,
-плеер и `game.pak` (сцены, ассеты и шейдеры, заранее скомпилированные под WebGL). Плееров два:
+Платформа Web в Build Settings (и `zengine build --target web`) собирает игру для браузера: `index.html`, плеер и
+`game.pak` (сцены, ассеты и шейдеры, заранее скомпилированные для обоих API браузера). Плеер рисует через WebGPU — свой
+бэкенд движка на `webgpu.h` (порт `emdawnwebgpu` Emscripten), тот же рендерер, что на D3D12 и Vulkan. Где браузер не даёт
+WebGPU, он берёт WebGL 2 (свой бэкенд на `glow`, с урезанной графикой, см. ограничения ниже); `?webgl` в адресе страницы включает
+WebGL 2 принудительно. Плееров два:
 
-* игра без скриптов C# получает лёгкий плеер — `zengine-player.js` и `zengine_player.wasm`;
+* игра без скриптов C# получает лёгкий плеер — `zengine-player.js` и `zengine_player.wasm.z`;
 * игра со скриптами — плеер с .NET в `_framework\`: рантайм Mono для browser-wasm и движок, слинкованные в один
   модуль wasm. Скрипты компилируются под платформу WebGL (define `ZENGINE_WEBGL`, без `ZENGINE_STANDALONE`)
   и кладутся в `game.pak`; в браузере их выполняет интерпретатор Mono, так что пересобирать плеер под игру не нужно.
 
 Страницу нужно открывать с HTTP-сервера, не через `file://`: Build And Run сам раздаёт папку сборки на `127.0.0.1` и
-открывает её в браузере по умолчанию, для публикации подойдёт любой статический хостинг (MIME `application/wasm` для
-`.wasm`). Звук запускается после первого клика или нажатия клавиши — так требуют браузеры.
+открывает её в браузере по умолчанию, для публикации подойдёт любой статический хостинг, настраивать сжатие на нём не
+нужно. Сборка сжимает сама: файлы `.wasm` лежат как `<имя>.z` (deflate), в `game.pak` сжат каждый файл, которому это
+помогает, а запечённое освещение (`.lighting`) идёт в упакованном виде с лайтмапами в half-float. Страница распаковывает
+всё это в браузере (`DecompressionStream`) по мере скачивания. Звук запускается после первого клика или нажатия
+клавиши — так требуют браузеры.
+
+Скачанное страница хранит в Cache API браузера под версией сборки (хэш её файлов, адреса вида `game.pak?v=<версия>`):
+повторное открытие той же сборки берёт из сети только страницу и js-модули, а пересобранная игра скачивается заново
+и со старой не смешивается. Настраивать кэширование на хостинге поэтому не нужно; Cache API есть у страниц на https и
+на localhost. Шрифт текста по умолчанию едет в `game.pak` (`fonts/DefaultFont.ttf`): системных шрифтов у плеера в
+браузере нет.
+
+Сжатые текстуры (`Compression: Normal`) веб-сборка кладёт в формате Basis Universal: ETC1S в файле KTX2, со всеми
+мипами. Плеер при загрузке перекодирует его в то, что читает GPU: в BC1/BC3 в браузерах на ПК, в ETC2 или ASTC на
+телефонах и планшетах, а где нет ни одного из них — в несжатый RGBA8 (в 4–8 раз больше видеопамяти).
+Файл ETC1S в несколько раз меньше BC, но заметно грубее его на резких цветных границах. Кодирование
+долгое — от секунды до нескольких на текстуру, поэтому результат хранится в `Library\BuildTextures` и служит
+следующим сборкам, пока не изменятся исходник и его настройки импорта. Сборки под Windows и Linux остаются на BC.
+
+Видеокарту странице выбирает браузер. Chrome и Edge на Windows не смотрят на `powerPreference` (ни в WebGPU, ни в
+WebGL 2) и отдают всем страницам ту видеокарту, что Windows назначила браузеру, — на ноутбуке это встроенная. Страница
+видит это сама: на встроенной Intel под Windows она показывает поверх игры подсказку (по-русски или по-английски, по
+языку браузера), как назначить браузеру дискретную видеокарту в «Параметры → Система → Дисплей → Графика»; закрытая
+подсказка на этом сайте больше не появляется. Встроенные AMD от дискретных по имени не отличить, им подсказки нет.
 
 Плееры для браузера редактор берёт из `players\web\` (с .NET — из `players\web\dotnet\`). Их собирают Emscripten SDK
-3.1.56 и, для плеера с .NET, отдельный .NET SDK с workload `wasm-tools` в `rust\.dotnet` (в системный .NET workload
-без прав администратора не поставить; workload приносит свой Emscripten той же версии). Оба скрипта скачивают около
-1,5 ГБ:
+6.0.2 в `rust\.emsdk` и, для плеера с .NET, отдельный .NET SDK 11 с workload `wasm-tools` в `rust\.dotnet` (в системный
+.NET workload без прав администратора не поставить). Версия Emscripten — та же, что приносит workload .NET 11: он
+линкует движок с Mono в один модуль. Порт `emdawnwebgpu` Emscripten SDK скачивает при первой сборке плеера; кэш
+Emscripten у workload заморожен, поэтому `players.ps1` линкует плеер с .NET с копией этого кэша в `rust\.dotnet\emcache`
+(около 400 МБ) и кладёт туда порт. Оба скрипта скачивают около 1,5 ГБ:
 
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1        rem Emscripten SDK в rust\.emsdk
 powershell -ExecutionPolicy Bypass -File scripts\fetch-dotnet-wasm.ps1  rem .NET SDK + wasm-tools в rust\.dotnet
-powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web    rem или scripts\dist.ps1 -Players web
+scripts\player-web.cmd                                                 rem или scripts\build-release.cmd -Players web
 ```
 
-Ограничения: нет теней, пробников отражений, compute-шейдеров и VFX Graph; нет HTTP-запросов, геймпадов и буфера
-обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
+Ограничения: браузер не ждёт GPU, поэтому `ComputeBuffer.GetData` бросает исключение — буферы читает
+`AsyncGPUReadback` (см. SCRIPTING.md); `ScreenCapture.CaptureScreenshot` пишет файл через кадр-другой после
+запроса. Шейдеры, которых нет в сборке, не компилируются: WGSL для WebGPU и GLSL ES для WebGL 2 делает редактор при сборке игры. На WebGL 2
+вдобавок нет теней, пробников отражений, compute-шейдеров (`SystemInfo.supportsComputeShaders` — false) и VFX Graph,
+а первая сборка программы с освещением занимает несколько секунд (ANGLE на Intel UHD — 5–7 с). Нет HTTP-запросов, геймпадов и буфера обмена; потоков нет — задачи (Jobs) и декодирование звука идут на основном потоке. Скрипты выполняет интерпретатор
 (без AOT), они не могут вызывать нативный код (`DllImport`, `[UnmanagedCallersOnly]`), сборки не выгружаются.
-Модули wasm не оптимизируются `wasm-opt`, библиотека классов .NET не триммируется: сборка со скриптами весит
-около 45 МБ, без них — около 20 МБ.
+Библиотека классов .NET не триммируется: сборка со скриптами весит около 42 МБ, без них — около 17 МБ. Исключения wasm —
+стандартные (`exnref`, как у Mono в .NET 11): нужен Chrome или Edge 137+, Firefox 131+, Safari 18.4+.
 
 ## Профили cargo
 
@@ -193,17 +237,23 @@ powershell -ExecutionPolicy Bypass -File scripts\players.ps1 -Rid web    rem и�
 
 ```bat
 cd rust
-cargo test --workspace
+cargo nextest run --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+`cargo nextest` (`cargo install cargo-nextest --locked`) запускает каждый тест в своём процессе и все бинарники сразу:
+45–71 с против 125–144 с у `cargo test --workspace`, который идёт по бинарникам по очереди. Его настройки —
+`rust/.config/nextest.toml`: ZEngine.dll для тестов скриптинга собирается один раз (`tools/nextest/managed.py`, нужен
+`python`), долгие тесты стартуют первыми, тесты, которым нельзя идти параллельно, собраны в группы. `cargo test`
+по-прежнему работает, в том числе для одного теста или фильтра.
 
 Интеграционные тесты крейта собраны в один исполняемый файл `tests/it/main.rs`, файлы `tests/it/*.rs` — его модули:
 так крейт и его зависимости линкуются один раз, а не на каждый файл (exe с PDB — сотни МБ). Новый файл тестов
 кладите в `tests/it/` и добавляйте `mod` в `main.rs`: без него файл не компилируется и его тесты молча не
 запускаются, а файл прямо в `tests/` cargo соберёт отдельным exe. Отдельными остаются тесты, запускающие CoreCLR (он
-стартует один раз на процесс): `bench_micro`, `bridge_assemblies`, `bridge_scripting`, `scripting` в
-`zengine-engine`, `scripting_tools` в `zengine-editor`, `runtime` в `zengine-script`. Один модуль:
-`cargo test -p zengine-render --test it shaders::`.
+стартует один раз на процесс): `bench_micro`, `bridge_assemblies`, `bridge_scripting`, `bridge_services`,
+`bridge_entities`, `scripting` в `zengine-engine`, `scripting_tools` в `zengine-editor`, `runtime` в `zengine-script`.
+Один модуль: `cargo test -p zengine-render --test it shaders::`.
 
 ## Бенчмарки
 

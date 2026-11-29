@@ -1,39 +1,24 @@
-//! Lightmaps of baked lighting (FR-GFX-09): the atlases as Rgba16Float textures, and per lightmapped renderer its
-//! atlas, UV transform and a copy of its mesh with the lightmap UVs (vertices split where the UV charts meet) as a
-//! second vertex stream. Shared by the backends: each makes the textures and buffers ([`LightmapGpu`]).
+//! Lightmaps of baked lighting (FR-GFX-09): the atlases as RGB9E5 textures, and per lightmapped renderer its atlas,
+//! UV transform and a copy of its mesh with the lightmap UVs (vertices split where the UV charts meet) as a second
+//! vertex stream. Shared by the backends: each makes the textures and buffers ([`LightmapGpu`]).
 
 use std::sync::Arc;
 
-#[cfg(target_os = "emscripten")]
-use wgpu::util::DeviceExt;
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{FastMap, ObjectId};
 use zengine_gi::LightingData;
 use zengine_scene::Scene;
 
-#[cfg(target_os = "emscripten")]
-use super::WgpuState;
-#[cfg(target_os = "emscripten")]
-use crate::gpu::Gpu;
-#[cfg(target_os = "emscripten")]
-use crate::resources::{GpuMesh, next_id};
-use crate::resources::{View, f16_bits};
+use crate::resources::View;
 
 /// What a backend makes lightmaps of.
 pub(super) trait LightmapGpu {
     /// A lightmapped renderer's mesh.
     type Mesh;
-    /// An atlas of `width` x `height` Rgba16Float texels.
+    /// An atlas of `width` x `height` RGB9E5 texels.
     fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View>;
     /// A mesh of `vertices` (mesh layout), `indices` and lightmap UVs (location 3, two floats per vertex).
     fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<Self::Mesh>;
-}
-
-/// A lightmapped renderer's mesh on wgpu: the split vertices and the lightmap UVs (location 3).
-#[cfg(target_os = "emscripten")]
-pub(super) struct LightmapMesh {
-    pub(super) gpu: Arc<GpuMesh>,
-    pub(super) uv2: wgpu::Buffer,
 }
 
 /// What a lightmapped renderer draws with.
@@ -83,18 +68,33 @@ impl<M> LightmapState<M> {
         }
         let mut state = LightmapState { source: key, ..Default::default() };
         if let Some(d) = &data {
-            // An atlas that cannot be made leaves its renderers to the probes (`lightmap_of` finds no atlas).
-            for lm in &d.lightmaps {
-                let mut bytes = Vec::with_capacity(lm.texels.len() * 8);
-                for t in &lm.texels {
-                    for v in [t[0], t[1], t[2], 1.0] {
-                        bytes.extend_from_slice(&f16_bits(v).to_le_bytes());
+            // An atlas that cannot be made leaves its renderers and those of the atlases after it to the probes
+            // (`lightmap_of` finds no atlas).
+            if d.lightmaps.iter().all(|l| !l.texels.is_empty()) {
+                // The JSON form (the editor's): the texels came with the data.
+                for lm in &d.lightmaps {
+                    let mut bytes = vec![0u8; lm.texels.len() * 4];
+                    for (o, t) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&lm.texels) {
+                        *o = zengine_math::rgb9e5(*t).to_le_bytes();
+                    }
+                    match gpu.atlas(lm.width, lm.height, &bytes) {
+                        Some(v) => state.atlases.push(v),
+                        None => break,
                     }
                 }
-                match gpu.atlas(lm.width, lm.height, &bytes) {
-                    Some(v) => state.atlases.push(v),
-                    None => break,
-                }
+            } else {
+                // The packed form (builds): the atlases come from the file one at a time, never all in memory.
+                let atlases = &mut state.atlases;
+                zengine_gi::data::atlases(db, &scene.settings.lighting_data, |width, height, halfs| {
+                    let same = d.lightmaps.get(atlases.len()).is_some_and(|l| (l.width, l.height) == (width, height));
+                    match same.then(|| gpu.atlas(width, height, &halfs.rgb9e5_bytes())).flatten() {
+                        Some(v) => {
+                            atlases.push(v);
+                            true
+                        }
+                        None => false,
+                    }
+                });
             }
             for (i, e) in d.renderers.iter().enumerate() {
                 state.by_object.insert(e.object, i);
@@ -148,87 +148,5 @@ impl<M> LightmapState<M> {
     /// Whether object `go` has a lightmap (lightmapped draws are not instanced).
     pub(super) fn is_lightmapped(&self, go: ObjectId) -> bool {
         self.by_object.contains_key(&go)
-    }
-}
-
-/// [`LightmapGpu`] on wgpu.
-#[cfg(target_os = "emscripten")]
-struct WgpuLightmaps<'a>(&'a Gpu);
-
-#[cfg(target_os = "emscripten")]
-impl LightmapGpu for WgpuLightmaps<'_> {
-    type Mesh = LightmapMesh;
-
-    fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View> {
-        let t = self.0.device.create_texture_with_data(
-            &self.0.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("lightmap"),
-                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba16Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            texels,
-        );
-        Some(View::new(t.create_view(&Default::default())))
-    }
-
-    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<LightmapMesh> {
-        let device = &self.0.device;
-        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lightmapped mesh"),
-            contents: vertices,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lightmapped mesh"),
-            contents: bytemuck::cast_slice(indices),
-            usage: wgpu::BufferUsages::INDEX,
-        });
-        let uv2 = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("lightmap uvs"),
-            contents: uv2,
-            usage: wgpu::BufferUsages::VERTEX,
-        });
-        Some(LightmapMesh {
-            gpu: Arc::new(GpuMesh {
-                id: next_id(),
-                vb,
-                ib,
-                skin_vb: None,
-                skin_joints: 0,
-                index_count: indices.len() as u32,
-                vertex_count: (vertices.len() / 32) as u32,
-            }),
-            uv2,
-        })
-    }
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// Brings the lightmaps up to date with the scene's lighting data.
-    pub(super) fn update_lightmaps(&mut self, db: &AssetDatabase, scene: &Scene) {
-        self.lightmaps.update(&mut WgpuLightmaps(&self.gpu), db, scene);
-    }
-
-    /// The lightmap of object `go` drawing `mesh` (None: not lightmapped, or baked with another mesh).
-    pub(super) fn lightmap_of(
-        &mut self,
-        db: &mut AssetDatabase,
-        go: ObjectId,
-        mesh: &Arc<Mesh>,
-    ) -> Option<Lightmapped<LightmapMesh>> {
-        self.lightmaps.lightmap_of(&mut WgpuLightmaps(&self.gpu), db, go, mesh)
-    }
-
-    /// Whether object `go` has a lightmap (lightmapped draws are not instanced).
-    pub(super) fn is_lightmapped(&self, go: ObjectId) -> bool {
-        self.lightmaps.is_lightmapped(go)
     }
 }

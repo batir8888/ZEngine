@@ -46,7 +46,8 @@ namespace ZEngine.Rendering
 
     // Hands the entities with RenderMesh and LocalToWorld to the renderer: one batch per RenderMesh value with the
     // instances' world matrices. Runs at the end of the frame's simulation; when no chunk was changed or moved since
-    // the last run the renderer keeps the previous batches.
+    // the last run the renderer keeps the previous batches, and without structural changes it gets only the matrices
+    // of the chunks whose LocalToWorld changed.
     [UpdateInGroup(typeof(PresentationSystemGroup))]
     public sealed unsafe partial class EntitiesGraphicsSystem : SystemBase
     {
@@ -59,6 +60,7 @@ namespace ZEngine.Rendering
         int[] _infos = new int[64];
         float4x4[] _matrices = new float4x4[1024];
         byte[] _refs = new byte[1024];
+        int[] _ranges = new int[48];
 
         protected override void OnCreate()
         {
@@ -77,14 +79,11 @@ namespace ZEngine.Rendering
             uint since = LastSystemVersion;
             // The transform jobs mark LocalToWorld as changed when they run: wait for them before looking.
             _query.CompleteDependency();
-            bool changed = !_submitted || m.StructuralVersion != _structural;
-            ChunkIterator it = _query.Chunks();
-            while (!changed && it.Next(out Chunk* c))
-                changed = ChangeFilter.DidChange(Chunk.ChangeVersions(c)[c->Archetype->IndexOf(l2w)], since);
-            if (!changed) return;
+            int shared = TypeManager.GetTypeIndex<RenderMesh>();
+            ChunkIterator it;
+            if (_submitted && m.StructuralVersion == _structural && Move(l2w, shared, since)) return;
 
             // Batches by RenderMesh value, then the instances of each batch side by side.
-            int shared = TypeManager.GetTypeIndex<RenderMesh>();
             _batchOf.Clear();
             _values.Clear();
             int total = 0;
@@ -139,6 +138,38 @@ namespace ZEngine.Rendering
             Submit(_values.Count, total, bytesUsed);
             _submitted = true;
             _structural = m.StructuralVersion;
+        }
+
+        // The same chunks as at the last submit: the matrices of the changed ones, as ranges of their batches. False
+        // when the renderer no longer has those batches (another scene).
+        bool Move(int l2w, int shared, uint since)
+        {
+            Span<int> at = _values.Count <= 256 ? stackalloc int[_values.Count] : new int[_values.Count];
+            int ranges = 0, total = 0;
+            ChunkIterator it = _query.Chunks();
+            while (it.Next(out Chunk* c))
+            {
+                ArchetypeData* d = c->Archetype;
+                int b = _batchOf[d->SharedValues[d->IndexOf(shared)]];
+                if (ChangeFilter.DidChange(Chunk.ChangeVersions(c)[d->IndexOf(l2w)], since))
+                {
+                    if (_ranges.Length < (ranges + 1) * 3) Array.Resize(ref _ranges, _ranges.Length * 2);
+                    if (_matrices.Length < total + c->Count) Array.Resize(ref _matrices, Math.Max(total + c->Count, _matrices.Length * 2));
+                    _ranges[ranges * 3] = b;
+                    _ranges[ranges * 3 + 1] = at[b];
+                    _ranges[ranges * 3 + 2] = c->Count;
+                    ranges++;
+                    long bytes = (long)c->Count * sizeof(float4x4);
+                    fixed (float4x4* dst = _matrices)
+                        Buffer.MemoryCopy(Chunk.Column(c, d->IndexOf(l2w)), dst + total, bytes, bytes);
+                    total += c->Count;
+                }
+                at[b] += c->Count;
+            }
+            if (ranges == 0 || Native.Api.MoveInstances == null) return ranges == 0;
+            fixed (int* r = _ranges)
+            fixed (float4x4* matrices = _matrices)
+                return Native.Api.MoveInstances(r, ranges, (float*)matrices) != 0;
         }
 
         void AppendRef(ref int used, string? text)

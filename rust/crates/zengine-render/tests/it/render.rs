@@ -3,38 +3,15 @@
 //! compared with the C++ renderer's image of the same scene (`tests/data/smoke_render_cpp.png`).
 
 use std::collections::HashSet;
-#[cfg(target_os = "emscripten")]
-use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
-#[cfg(target_os = "emscripten")]
-use zengine_assets::Texture;
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec3};
-#[cfg(target_os = "emscripten")]
-use zengine_render::resources::View;
-#[cfg(target_os = "emscripten")]
-use zengine_render::target::readback_texture;
 use zengine_render::{Renderer, ViewParams};
-#[cfg(target_os = "emscripten")]
-use zengine_render::{UiBatch, UiDrawData, UiVertex};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, register_builtin_components};
 
 fn renderer() -> Option<Renderer> {
     match Renderer::headless() {
-        Ok(r) => Some(r),
-        Err(e) if std::env::var_os("CI").is_some() => {
-            eprintln!("skipped: {e}");
-            None
-        }
-        Err(e) => panic!("{e}"),
-    }
-}
-
-/// A renderer on wgpu, for tests that reach into its device.
-#[cfg(target_os = "emscripten")]
-fn wgpu_renderer() -> Option<Renderer> {
-    match Renderer::headless_wgpu() {
         Ok(r) => Some(r),
         Err(e) if std::env::var_os("CI").is_some() => {
             eprintln!("skipped: {e}");
@@ -142,251 +119,6 @@ fn smoke_scene_renders() {
     }
 }
 
-/// A lit ground with a cube and a sphere, 320 x 180, as RGBA8 rows; `upscale`: from half the size, with FSR or not.
-#[cfg(target_os = "emscripten")]
-fn shapes_frame(r: &mut Renderer, fxaa: bool, upscale: Option<bool>) -> Vec<u8> {
-    let mut db = AssetDatabase::new();
-    let mut scene = Scene::new();
-    mesh(&mut scene, "Ground", Vec3::ZERO, Some("builtin:Plane"), None);
-    let cube = mesh(&mut scene, "Cube", Vec3::new(-1.5, 0.5, 0.0), None, Some("builtin:Red"));
-    scene.transform_mut(cube).local_rotation = Quat::euler(Vec3::new(0.0, 30.0, 0.0));
-    mesh(&mut scene, "Sphere", Vec3::new(0.5, 0.5, 0.0), Some("builtin:Sphere"), Some("builtin:Blue"));
-    let light = scene.create("Light", None);
-    scene.transform_mut(light).local_rotation = Quat::euler(Vec3::new(50.0, -30.0, 0.0));
-    scene.add_component(light, "Light").unwrap();
-    let mut rt = r.create_render_target(320, 180);
-    let eye = Vec3::new(0.0, 3.5, -7.0);
-    let vp = ViewParams {
-        camera_pos: eye,
-        view: Mat4::look_at_lh(eye, Vec3::new(0.3, 0.6, 0.0), Vec3::UP),
-        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 320.0 / 180.0, 0.1, 100.0),
-        fxaa,
-        ..Default::default()
-    };
-    match upscale {
-        Some(fsr) => {
-            let mut low = r.take_low_res(320, 180, 0.5);
-            r.render_scene(&mut db, &mut scene, &vp, &mut low);
-            r.upscale(&low, &rt, fsr, 0.2);
-            r.put_low_res(low);
-        }
-        None => r.render_scene(&mut db, &mut scene, &vp, &mut rt),
-    }
-    r.readback_rgba(&rt).unwrap()
-}
-
-/// The same frame on OpenGL (the API of web builds) as on the primary one, but for the shadows (none on OpenGL): they
-/// stay within the shadowed parts of the image.
-#[test]
-#[cfg(target_os = "emscripten")]
-fn opengl_draws_the_same_frame() {
-    register_builtin_components();
-    let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
-        Ok(g) => g,
-        Err(e) => return eprintln!("skipped: no OpenGL ({e})"),
-    };
-    println!("OpenGL: {}", gpu.adapter.get_info().name);
-    let mut gl = Renderer::new(gpu).unwrap();
-    let Some(mut primary) = renderer() else { return };
-    let (a, b) = (shapes_frame(&mut gl, false, None), shapes_frame(&mut primary, false, None));
-    let colors: HashSet<[u8; 4]> = a.as_chunks::<4>().0.iter().step_by(31).copied().collect();
-    assert!(colors.len() > 20, "{} colours on OpenGL", colors.len());
-    let diff: f64 = a
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(b.as_chunks::<4>().0)
-        .map(|(x, y)| (0..3).map(|c| (x[c] as i32 - y[c] as i32).unsigned_abs()).max().unwrap() as f64)
-        .sum::<f64>()
-        / (320.0 * 180.0);
-    println!("OpenGL vs primary: mean channel difference {diff:.3}");
-    assert!(diff < 2.0, "mean channel difference {diff:.3}");
-}
-
-/// The window shows what the back buffer holds on OpenGL too, where it is an sRGB texture and reads decoded (web builds
-/// showed the frame without the gamma encode). The colours are of a sky, a floor and a dark corner, with UI over them.
-#[test]
-#[cfg(target_os = "emscripten")]
-fn opengl_shows_the_back_buffer_encoded() {
-    const SIZE: u32 = 8;
-    let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
-        Ok(g) => g,
-        Err(e) => return eprintln!("skipped: no OpenGL ({e})"),
-    };
-    let mut gl = Renderer::new(gpu).unwrap();
-    let Some(mut primary) = wgpu_renderer() else { return };
-    let shown = |r: &mut Renderer, rgba: [f32; 4]| {
-        r.resize_backbuffer(SIZE, SIZE);
-        r.begin_backbuffer(rgba);
-        // As the player does: the UI in linear colours on the frame, which then becomes the back buffer.
-        let (s, c) = (SIZE as f32, [0.2, 0.6, 0.1, 0.5]);
-        let v = |x, y| UiVertex { pos: [x, y], uv: [0.0, 0.0], color: c };
-        let ui = UiDrawData {
-            width: SIZE,
-            height: SIZE,
-            vertices: vec![v(s / 2.0, 0.0), v(s, 0.0), v(s, s), v(s / 2.0, 0.0), v(s, s), v(s / 2.0, s)],
-            batches: vec![UiBatch { first: 0, count: 6, texture: None, view: None, clip: None }],
-        };
-        let mut frame = r.create_render_target(SIZE, SIZE);
-        std::mem::swap(r.backbuffer(), &mut frame);
-        r.draw_ui(&ui, &frame);
-        std::mem::swap(r.backbuffer(), &mut frame);
-        let gpu = r.gpu().expect("wgpu").clone();
-        let stored = r.backbuffer().readback(&gpu.device, &gpu.queue).unwrap();
-        let window = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("window"),
-            size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target = View::new(window.create_view(&Default::default()));
-        r.show_backbuffer(&target, wgpu::TextureFormat::Rgba8Unorm, SIZE, SIZE);
-        (stored, readback_texture(&gpu.device, &gpu.queue, &window, SIZE, SIZE).unwrap())
-    };
-    let near = |a: &[u8], b: &[u8], levels: u8| a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= levels);
-    for rgba in [[0.655, 0.741, 0.824, 1.0], [0.855, 0.851, 0.847, 1.0], [0.02, 0.03, 0.04, 1.0]] {
-        let (stored, window) = shown(&mut gl, rgba);
-        assert!(near(&stored, &window, 1), "OpenGL: stored {:?}, shown {:?}", &stored[..4], &window[..4]);
-        let (stored, primary_window) = shown(&mut primary, rgba);
-        assert!(
-            near(&stored, &primary_window, 1),
-            "primary: stored {:?}, shown {:?}",
-            &stored[..4],
-            &primary_window[..4]
-        );
-        assert!(
-            near(&window, &primary_window, 2),
-            "OpenGL shows {:?} and {:?}, the primary API {:?} and {:?}",
-            &window[..4],
-            &window[(SIZE as usize - 1) * 4..SIZE as usize * 4],
-            &primary_window[..4],
-            &primary_window[(SIZE as usize - 1) * 4..SIZE as usize * 4]
-        );
-    }
-}
-
-/// The editor's interface on OpenGL, where the back buffer is an sRGB texture, looks as on the primary API: gamma-space
-/// colours stay as authored, blending stays in gamma space, and a render target shown in a panel keeps its brightness.
-#[test]
-#[cfg(target_os = "emscripten")]
-fn opengl_draws_the_editor_interface() {
-    const SIZE: u32 = 40;
-    let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
-        Ok(g) => g,
-        Err(e) => return eprintln!("skipped: no OpenGL ({e})"),
-    };
-    let mut gl = Renderer::new(gpu).unwrap();
-    let Some(mut primary) = wgpu_renderer() else { return };
-    let icon = Arc::new(Texture {
-        width: 1,
-        height: 1,
-        source_width: 1,
-        source_height: 1,
-        mipmaps: false,
-        srgb: false,
-        rgba: vec![200, 100, 50, 255],
-        ..Default::default()
-    });
-    let column = |x: u32, color: [f32; 4]| -> Vec<UiVertex> {
-        let (x0, x1, s) = (x as f32, x as f32 + 8.0, SIZE as f32);
-        let v = |x, y| UiVertex { pos: [x, y], uv: [0.5, 0.5], color };
-        vec![v(x0, 0.0), v(x1, 0.0), v(x1, s), v(x0, 0.0), v(x1, s), v(x0, s)]
-    };
-    let shown = |r: &mut Renderer| {
-        r.resize_backbuffer(SIZE, SIZE);
-        r.begin_backbuffer([0.2, 0.3, 0.4, 1.0]);
-        // A panel's render target: filled with a linear colour, read through its "encoded" view.
-        let panel = r.create_render_target(SIZE, SIZE);
-        let linear = UiDrawData {
-            width: SIZE,
-            height: SIZE,
-            vertices: (0..5).flat_map(|i| column(i * 8, [0.2, 0.6, 0.1, 1.0])).collect(),
-            batches: vec![UiBatch { first: 0, count: 30, texture: None, view: None, clip: None }],
-        };
-        r.draw_ui(&linear, &panel);
-        // Column 0 stays the background; 1 opaque, 2 half transparent, 3 the render target.
-        let ui = UiDrawData {
-            width: SIZE,
-            height: SIZE,
-            vertices: [column(8, [0.8, 0.2, 0.1, 1.0]), column(16, [1.0, 1.0, 1.0, 0.5]), column(24, [1.0; 4])]
-                .concat(),
-            batches: vec![
-                UiBatch { first: 0, count: 12, texture: None, view: None, clip: None },
-                UiBatch { first: 12, count: 6, texture: None, view: Some(panel.unorm_view.clone()), clip: None },
-            ],
-        };
-        r.draw_ui_gamma(&ui);
-        // A second draw in one frame, with a texture: what the first one left stays.
-        let ui = UiDrawData {
-            width: SIZE,
-            height: SIZE,
-            vertices: column(32, [1.0; 4]),
-            batches: vec![UiBatch { first: 0, count: 6, texture: Some(icon.clone()), view: None, clip: None }],
-        };
-        r.draw_ui_gamma(&ui);
-        let gpu = r.gpu().expect("wgpu").clone();
-        let stored = r.backbuffer().readback(&gpu.device, &gpu.queue).unwrap();
-        let window = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("window"),
-            size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target = View::new(window.create_view(&Default::default()));
-        r.show_backbuffer(&target, wgpu::TextureFormat::Rgba8Unorm, SIZE, SIZE);
-        (stored, readback_texture(&gpu.device, &gpu.queue, &window, SIZE, SIZE).unwrap())
-    };
-    let rgb = |image: &[u8], column: usize| {
-        let p = (20 * SIZE as usize + column * 8 + 4) * 4;
-        [image[p] as i32, image[p + 1] as i32, image[p + 2] as i32]
-    };
-    let (gl_stored, gl_window) = shown(&mut gl);
-    let (primary_stored, primary_window) = shown(&mut primary);
-    // The clear colour goes through a power of 2.2 and back through the sRGB curve, so it is a little off as authored.
-    let (clear, scene) = ([47, 75, 102], [124, 203, 89]);
-    let half_white = [151, 165, 179];
-    for (i, want) in [clear, [204, 51, 26], half_white, scene, [200, 100, 50]].into_iter().enumerate() {
-        for (name, image) in [
-            ("OpenGL stored", &gl_stored),
-            ("OpenGL window", &gl_window),
-            ("primary stored", &primary_stored),
-            ("primary window", &primary_window),
-        ] {
-            let got = rgb(image, i);
-            let off = (0..3).map(|c| (got[c] - want[c]).abs()).max().unwrap();
-            assert!(off <= 2, "{name}, column {i}: {got:?}, want {want:?}");
-        }
-    }
-}
-
-/// The passes over the finished image (FXAA, upscaling) read and write the encoded image directly everywhere but on
-/// OpenGL, where they read decoded and write encoded: the image keeps its brightness there.
-#[test]
-#[cfg(target_os = "emscripten")]
-fn opengl_post_passes_keep_the_brightness() {
-    let gpu = match zengine_render::Gpu::headless_api(zengine_render::GraphicsApi::OpenGL) {
-        Ok(g) => g,
-        Err(e) => return eprintln!("skipped: no OpenGL ({e})"),
-    };
-    let mut gl = Renderer::new(gpu).unwrap();
-    let mean = |a: &[u8]| a.iter().map(|c| *c as f64).sum::<f64>() / a.len() as f64;
-    let plain = mean(&shapes_frame(&mut gl, false, None));
-    let cases = [("FXAA", true, None), ("bilinear", false, Some(false)), ("FSR", false, Some(true))];
-    for (name, fxaa, upscale) in cases {
-        let m = mean(&shapes_frame(&mut gl, fxaa, upscale));
-        println!("{name}: mean {m:.2}, without {plain:.2}");
-        assert!((m - plain).abs() < 1.5, "{name}: mean {m:.2}, without {plain:.2}");
-    }
-}
-
 /// Upscaling a half resolution frame: AMD FSR 1 (EASU + RCAS) is sharper than bilinear and stays as close to the
 /// full resolution frame.
 #[test]
@@ -450,4 +182,89 @@ fn fsr_upscaling() {
     );
     assert!(sf > sb * 1.1, "FSR is sharper than bilinear");
     assert!(ef < eb * 1.1 && ef < 15.0, "and as close to the full resolution frame");
+}
+
+/// Temporal reconstruction of thin geometry, disocclusion after an object moves and a camera cut.
+#[test]
+fn fsr3_temporal_reconstruction() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut sc = Scene::new();
+    let eye = Vec3::new(0.0, 1.6, -6.0);
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(55.0 * DEG2RAD, 320.0 / 180.0, 0.1, 80.0),
+        clear_color: Color::rgba(0.12, 0.14, 0.16, 1.0),
+        use_skybox: false,
+        shadows: false,
+        ..Default::default()
+    };
+    for i in 0..31 {
+        let rail = mesh(&mut sc, "Rail", Vec3::new(i as f32 * 0.16 - 2.4, 0.0, 1.0), None, None);
+        let mut t = sc.transform_mut(rail);
+        t.local_scale = Vec3::new(0.043, 2.7, 0.1);
+        t.local_rotation = Quat::euler(Vec3::new(0.0, 0.0, 17.0));
+    }
+    let ball = mesh(&mut sc, "Ball", Vec3::new(-1.0, 0.0, -1.1), Some("builtin:Sphere"), Some("builtin:Red"));
+    let mut rt = r.create_render_target(320, 180);
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    let reference = r.readback_rgba(&rt).unwrap();
+    let mut low = r.take_low_res(320, 180, 0.67);
+    r.render_scene(&mut db, &mut sc, &vp, &mut low);
+    r.upscale(&low, &rt, true, 0.4);
+    let spatial = r.readback_rgba(&rt).unwrap();
+    r.put_low_res(low);
+    vp.temporal_upscale = Some((0.67, 0.8));
+    for _ in 0..30 {
+        r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    }
+    let temporal = r.readback_rgba(&rt).unwrap();
+    let mae = |a: &[u8], b: &[u8]| {
+        a.iter()
+            .zip(b)
+            .enumerate()
+            .filter(|(i, _)| i % 4 != 3)
+            .map(|(_, (&x, &y))| f64::from(x.abs_diff(y)))
+            .sum::<f64>()
+            / (320.0 * 180.0 * 3.0)
+    };
+    let save = |name: &str, image: &[u8]| {
+        if let Some(dir) = std::env::var_os("ZENGINE_FSR_CAPTURES") {
+            image::save_buffer(
+                std::path::PathBuf::from(dir).join(format!("{name}.png")),
+                image,
+                320,
+                180,
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        }
+    };
+    save("reference", &reference);
+    save("fsr1", &spatial);
+    save("fsr3", &temporal);
+    println!("FSR 1 {:.3}, FSR 3.1 {:.3}", mae(&spatial, &reference), mae(&temporal, &reference));
+    assert!(mae(&temporal, &reference) < mae(&spatial, &reference));
+    sc.transform_mut(ball).local_position.x = 1.0;
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    let moved = r.readback_rgba(&rt).unwrap();
+    save("moved", &moved);
+    let mut fresh = r.create_render_target(320, 180);
+    let native = ViewParams { temporal_upscale: None, ..vp.clone() };
+    r.render_scene(&mut db, &mut sc, &native, &mut fresh);
+    let moved_reference = r.readback_rgba(&fresh).unwrap();
+    // In the vacated silhouette the error must drop immediately.
+    let vacated: Vec<_> =
+        (0..reference.len()).step_by(4).filter(|&i| reference[i].abs_diff(moved_reference[i]) > 32).collect();
+    assert!(vacated.len() > 50);
+    let ghost = vacated.iter().map(|&i| u32::from(moved[i].abs_diff(moved_reference[i]))).sum::<u32>() as f32
+        / vacated.len() as f32;
+    println!("Changed silhouette mean error {ghost:.2}");
+    assert!(ghost < 20.0);
+    vp.history = 17;
+    r.render_scene(&mut db, &mut sc, &vp, &mut rt);
+    r.render_scene(&mut db, &mut sc, &vp, &mut fresh);
+    assert_eq!(r.readback_rgba(&rt).unwrap(), r.readback_rgba(&fresh).unwrap());
 }

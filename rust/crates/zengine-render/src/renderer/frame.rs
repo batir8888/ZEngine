@@ -269,9 +269,9 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
 }
 
 /// What of local light `l` decides its shadow, the start of a slice's signature.
-pub(super) fn local_light_hash(l: &LightInfo) -> std::hash::DefaultHasher {
+pub(super) fn local_light_hash(l: &LightInfo) -> rustc_hash::FxHasher {
     use std::hash::{Hash, Hasher};
-    let mut h = std::hash::DefaultHasher::new();
+    let mut h = rustc_hash::FxHasher::default();
     l.light_type.hash(&mut h);
     h.write(bytemuck::cast_slice(&[l.pos.x, l.pos.y, l.pos.z, l.range, l.dir.x, l.dir.y, l.dir.z, l.spot_half]));
     h
@@ -390,8 +390,16 @@ pub(super) fn local_faces(l: &mut LightInfo) -> SmallVec<[Mat4; 6]> {
 }
 
 /// A row per property of every light (the light buffer has them all, `extra` more rows to come), and the first lights
-/// with the light counts in the frame constants; `do_shadow`: the first light casts the directional shadow.
-pub(super) fn light_rows(lights: &[LightInfo], do_shadow: bool, extra: usize, f: &mut FrameCb) -> Vec<[f32; 4]> {
+/// with the light counts in the frame constants; `do_shadow`: the first light casts the directional shadow. `grid`:
+/// the shaders find the point and spot lights in the light grid ([`light_grid`]) and visit only the directional ones
+/// in a plain loop; without it (WebGL 2) the loop visits every light of the constants.
+pub(super) fn light_rows(
+    lights: &[LightInfo],
+    do_shadow: bool,
+    grid: bool,
+    extra: usize,
+    f: &mut FrameCb,
+) -> Vec<[f32; 4]> {
     let mut light_rows: Vec<[f32; 4]> = Vec::with_capacity(lights.len() * light_clusters::LIGHT_ROWS + extra);
     for (i, l) in lights.iter().enumerate() {
         let d = l.dir.normalize();
@@ -429,13 +437,21 @@ pub(super) fn light_rows(lights: &[LightInfo], do_shadow: bool, extra: usize, f:
         }
     }
     let directional = lights.iter().filter(|l| l.light_type == 0).count();
-    let visit = if light_clusters::LIGHT_BUFFER { directional } else { lights.len() };
+    let visit = if grid { directional } else { lights.len() };
     f.params = [visit as f32, if do_shadow { 1.0 } else { 0.0 }, 1.0 / SHADOW_SIZE as f32, 0.0];
     for s in &mut f.light_shadow[lights.len().min(cb::MAX_LIGHTS)..] {
         s[0] = -1.0;
     }
     f.shadow_params[0] = 1.0 / LOCAL_SHADOW_SIZE as f32;
     light_rows
+}
+
+/// The view-projections of the local shadow slices after `light_rows`, four rows each, and where they start.
+pub(super) fn shadow_rows(local_vp: &[Mat4], light_rows: &mut Vec<[f32; 4]>, f: &mut FrameCb) {
+    f.light_grid[3] = light_rows.len() as f32;
+    for m in local_vp {
+        light_rows.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
+    }
 }
 
 /// The rest of the light buffer and the light grid: the view-projections of the local shadow slices go after the
@@ -450,10 +466,7 @@ pub(super) fn light_grid(
     vp: &ViewParams<'_>,
     f: &mut FrameCb,
 ) {
-    f.light_grid[3] = light_rows.len() as f32;
-    for m in local_vp {
-        light_rows.extend_from_slice(&bytemuck::cast::<[f32; 16], [[f32; 4]; 4]>(cb::mat(m)));
-    }
+    shadow_rows(local_vp, light_rows, f);
     let spheres: Vec<(u32, Vec3, f32)> = lights
         .iter()
         .enumerate()
@@ -469,14 +482,30 @@ pub(super) fn light_grid(
 }
 
 /// A mesh draw of the main pass.
-pub(super) struct Item {
+pub(super) struct Item<'a> {
     pub rec: usize,
     /// GPU mesh id, or a batch's for instance chunks (sort key).
     pub mesh: u64,
-    pub mat: Arc<Material>,
+    /// The record's material (or the default one), borrowed: no reference count per draw and frame.
+    pub mat: &'a Arc<Material>,
     pub dist: f32,
     /// Custom shader (None: built-in Standard/Unlit).
     pub shader: Option<Arc<ShaderAsset>>,
+    /// Opaque built-in materials: rank of the record's group (queue, material, mesh) among the draw list's, kept
+    /// across frames; [`NO_GROUP`] for the others.
+    pub group: u32,
+}
+
+/// [`Item::group`] of items grouped while sorting.
+pub(super) const NO_GROUP: u32 = u32::MAX;
+
+/// The render queue of a built-in material (Geometry, AlphaTest for cutout, Transparent).
+pub(super) fn builtin_queue(mat: &Material) -> u64 {
+    match mat.blend_mode {
+        2 => 3000,
+        1 => 2450,
+        _ => 2000,
+    }
 }
 
 /// The main pass's order of the draws.
@@ -486,9 +515,7 @@ pub(super) fn sort_items(opaque: &mut Vec<Item>, transparent: &mut Vec<Item>) {
     // moves while sorting. Transparent objects back to front within a queue.
     let queue = |i: &Item| match &i.shader {
         Some(s) => s.queue.clamp(0, 65535) as u64,
-        None if i.mat.blend_mode == 2 => 3000,
-        None if i.mat.blend_mode == 1 => 2450,
-        None => 2000,
+        None => builtin_queue(i.mat),
     };
     let mut keys: Vec<u128> = transparent
         .iter()
@@ -496,35 +523,69 @@ pub(super) fn sort_items(opaque: &mut Vec<Item>, transparent: &mut Vec<Item>) {
         .map(|(k, it)| (queue(it) as u128) << 64 | ((!order_bits(it.dist) as u128) << 32) | k as u128)
         .collect();
     keys.sort_unstable();
-    permute(transparent, &keys);
-    // Opaque objects grouped by shader, material and mesh (fewer state changes; by address and id, through
-    // their ranks), near to far within a group.
-    let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as u64);
-    let queue_ranks = Ranks::new(opaque.iter().map(queue));
-    let shader_ranks = Ranks::new(opaque.iter().map(sp));
-    let mat_ranks = Ranks::new(opaque.iter().map(|i| Arc::as_ptr(&i.mat) as u64));
-    let mesh_ranks = Ranks::new(opaque.iter().map(|i| i.mesh));
-    if queue_ranks.fits(4) && shader_ranks.fits(12) && mat_ranks.fits(24) && mesh_ranks.fits(24) {
-        keys.clear();
-        keys.extend(opaque.iter().enumerate().map(|(k, it)| {
-            let group = queue_ranks.of(queue(it)) << 60
-                | shader_ranks.of(sp(it)) << 48
-                | mat_ranks.of(Arc::as_ptr(&it.mat) as u64) << 24
-                | mesh_ranks.of(it.mesh);
-            (group as u128) << 64 | (order_bits(it.dist) as u128) << 32 | k as u128
-        }));
-        keys.sort_unstable();
-        permute(opaque, &keys);
-    } else {
-        opaque.sort_by(|a, b| {
-            queue(a)
-                .cmp(&queue(b))
-                .then(sp(a).cmp(&sp(b)))
-                .then((Arc::as_ptr(&a.mat) as usize).cmp(&(Arc::as_ptr(&b.mat) as usize)))
-                .then(a.mesh.cmp(&b.mesh))
-                .then(a.dist.total_cmp(&b.dist))
-        });
+    permute(transparent, keys.iter().map(|&k| k as u32 as usize));
+    // Opaque objects grouped by queue, shader, material and mesh (fewer state changes; shaders and materials by
+    // address), near to far within a group. Items of built-in materials bring their group's rank in the draw list
+    // (looked up by rank: built-in groups sort first in their queue, in rank order); the others' groups through a map
+    // (a few groups, often in runs). Then the groups in order, a counting sort by group, and each group by distance
+    // and list position.
+    let sp = |i: &Item| i.shader.as_ref().map_or(0, |s| Arc::as_ptr(s) as usize);
+    let ranks = opaque.iter().map(|it| it.group).filter(|&g| g != NO_GROUP).max().map_or(0, |g| g as usize + 1);
+    let mut of_rank = vec![u32::MAX; ranks];
+    let mut keys: Vec<(u64, usize, usize, u64)> = Vec::new();
+    let mut group_of: FastMap<(u64, usize, usize, u64), u32> = FastMap::default();
+    let mut last = None;
+    let mut groups: Vec<u32> = opaque
+        .iter()
+        .map(|it| {
+            if it.group != NO_GROUP {
+                let g = &mut of_rank[it.group as usize];
+                if *g == u32::MAX {
+                    *g = keys.len() as u32;
+                    keys.push((queue(it), 0, it.group as usize, 0));
+                }
+                return *g;
+            }
+            // After the ranked ones of the queue (a custom shader that did not load has no address).
+            let key = (queue(it), sp(it).max(1), Arc::as_ptr(it.mat) as usize, it.mesh);
+            match last {
+                Some((k, g)) if k == key => g,
+                _ => {
+                    let g = *group_of.entry(key).or_insert_with(|| {
+                        keys.push(key);
+                        keys.len() as u32 - 1
+                    });
+                    last = Some((key, g));
+                    g
+                }
+            }
+        })
+        .collect();
+    let mut sorted: Vec<_> = keys.into_iter().zip(0u32..).collect();
+    sorted.sort_unstable();
+    let mut rank = vec![0; sorted.len()];
+    for (r, &(_, g)) in sorted.iter().enumerate() {
+        rank[g as usize] = r as u32;
     }
+    let mut start = vec![0u32; sorted.len() + 1];
+    for g in &mut groups {
+        *g = rank[*g as usize];
+        start[*g as usize + 1] += 1;
+    }
+    for r in 0..sorted.len() {
+        start[r + 1] += start[r];
+    }
+    let mut fill = start.clone();
+    let mut order = vec![0u64; opaque.len()];
+    for (k, (&g, it)) in groups.iter().zip(opaque.iter()).enumerate() {
+        let at = &mut fill[g as usize];
+        order[*at as usize] = (order_bits(it.dist) as u64) << 32 | k as u64;
+        *at += 1;
+    }
+    for run in start.windows(2) {
+        order[run[0] as usize..run[1] as usize].sort_unstable();
+    }
+    permute(opaque, order.iter().map(|&k| k as u32 as usize));
 }
 
 /// The constants of material `mat` but for those its textures set (which maps it has).
@@ -533,8 +594,8 @@ pub(super) fn material_cb(mat: &Material) -> MaterialCb {
     m.color = cb::color(mat.color);
     m.emission = cb::color(mat.emission);
     m.misc = [mat.specular, mat.shininess, if mat.shader == "Unlit" { 1.0 } else { 0.0 }, 0.0];
-    m.tiling = [mat.tiling.x, mat.tiling.y, 0.0, 0.0];
-    m.misc2 = [mat.blend_mode as f32, mat.cutoff, 0.0, 0.0];
+    m.tiling = [mat.tiling.x, mat.tiling.y, mat.detail_tiling.x, mat.detail_tiling.y];
+    m.misc2 = [mat.blend_mode as f32, mat.cutoff, mat.uv1_maps as f32, 0.0];
     m.misc4 =
         [clamp(mat.metallic, 0.0, 1.0), clamp(mat.roughness, 0.0, 1.0), clamp(mat.occlusion_strength, 0.0, 1.0), 0.0];
     m
@@ -782,4 +843,50 @@ pub(super) fn gi_constants(vp: &ViewParams<'_>, g: &GiFrame, (w, h): (u32, u32),
         spread,
         if vp.auto_lighting { GI_BRIGHTEST } else { 0.0 },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The opaque order is that of a stable sort by queue, shader, material, mesh and distance.
+    #[test]
+    fn sort_items_groups_then_near_to_far() {
+        let mats: Vec<Arc<Material>> =
+            (0..3).map(|i| Arc::new(Material { blend_mode: i % 2, ..Default::default() })).collect();
+        let mut seed = 7u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed >> 8
+        };
+        let mut opaque: Vec<Item> = (0..2000)
+            .map(|rec| {
+                let mat = &mats[next() as usize % 3];
+                Item { rec, mesh: next() as u64 % 5, mat, dist: (next() % 50) as f32, shader: None, group: NO_GROUP }
+            })
+            .collect();
+        let queue = |i: &Item| if i.mat.blend_mode == 1 { 2450 } else { 2000 };
+        let mut expected: Vec<&Item> = opaque.iter().collect();
+        expected.sort_by(|a, b| {
+            queue(a)
+                .cmp(&queue(b))
+                .then((Arc::as_ptr(a.mat) as usize).cmp(&(Arc::as_ptr(b.mat) as usize)))
+                .then(a.mesh.cmp(&b.mesh))
+                .then(a.dist.total_cmp(&b.dist))
+        });
+        let expected: Vec<usize> = expected.iter().map(|i| i.rec).collect();
+        // The same with the groups' ranks of a draw list (dense, in the groups' order).
+        let mut ranked: Vec<Item> = opaque.iter().map(|i| Item { shader: None, ..*i }).collect();
+        let key = |i: &Item| (queue(i), Arc::as_ptr(i.mat) as usize, i.mesh);
+        let mut all: Vec<_> = ranked.iter().map(key).collect();
+        all.sort_unstable();
+        all.dedup();
+        for it in &mut ranked {
+            it.group = all.binary_search(&key(it)).expect("listed") as u32;
+        }
+        sort_items(&mut opaque, &mut Vec::new());
+        assert_eq!(opaque.iter().map(|i| i.rec).collect::<Vec<_>>(), expected);
+        sort_items(&mut ranked, &mut Vec::new());
+        assert_eq!(ranked.iter().map(|i| i.rec).collect::<Vec<_>>(), expected, "with ranks");
+    }
 }

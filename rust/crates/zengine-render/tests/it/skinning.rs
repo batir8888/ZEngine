@@ -3,11 +3,13 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use zengine_assets::{AssetDatabase, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
+use zengine_assets::{AssetDatabase, BlendShape, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
-use zengine_scene::components::{Light, MeshRenderer, SkinnedMeshRenderer, register_builtin_components};
+use zengine_scene::components::{
+    Light, MeshRenderer, SkinnedMeshRenderer, VertexDeformer, register_builtin_components,
+};
 
 const MODEL: &str = "0123456789abcdef0123456789abcdef";
 
@@ -106,6 +108,17 @@ fn skinned_mesh_follows_its_bones() {
     assert!(lit(&mut r, &mut db, &mut scene, &mut rt, 20, 32), "left half follows bone 0");
     assert!(!lit(&mut r, &mut db, &mut scene, &mut rt, 44, 32), "right half moved away with bone 1");
     assert!(lit(&mut r, &mut db, &mut scene, &mut rt, 44, 14), "right half is now above");
+
+    // Change the pose of just one bone after the temporal display history has converged.
+    let temporal = ViewParams { temporal_upscale: Some((0.67, 0.8)), ..vp };
+    for _ in 0..8 {
+        r.render_scene(&mut db, &mut scene, &temporal, &mut rt);
+    }
+    scene.transform_mut(b1).local_position = Vec3::ZERO;
+    r.render_scene(&mut db, &mut scene, &temporal, &mut rt);
+    let moved = r.readback_rgba(&rt).unwrap();
+    assert!(moved[(14 * 64 + 44) * 4] < 30, "the former bone pose leaves no bright trail");
+    assert!(moved[(32 * 64 + 44) * 4] > 150, "the returning bone covers its new pixels");
 }
 
 /// A wall, the two-bone strip 1.5 in front of it turned by `turn`, and a light that moves its shadow by 1.125 to the
@@ -218,4 +231,285 @@ fn a_double_sided_skinned_mesh_casts_from_behind() {
     let mut one = strip_before_a_wall("test:one", behind);
     let Some((lit, px)) = shaded_wall(&mut db, &mut one) else { return };
     assert!(wall_at(&px, 1.6) > lit - 10, "one-sided from behind: {}, {lit} lit", wall_at(&px, 1.6));
+}
+
+/// One renderer over a scene whose shadow casters change kind and material between frames: the orders the draw
+/// list keeps across frames (skinned slots, opaque groups, plain and cutout casters) follow, and a debug build
+/// checks each of them against working it out again.
+#[test]
+fn kept_caster_orders_follow_scene_edits() {
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Stub)));
+    let rgba = [255u8, 255, 0, 0].iter().flat_map(|&a| [255, 255, 255, a]).collect();
+    let t = Texture { width: 4, height: 1, mipmaps: false, rgba, ..Default::default() };
+    db.register_transient_texture("test:half", Some(Arc::new(t)));
+    let m = Material { blend_mode: 1, cutoff: 0.5, albedo_map: "test:half".into(), ..Default::default() };
+    db.register_transient_material("test:cutout", Some(Arc::new(m)));
+    db.register_transient_material("test:glass", Some(Arc::new(Material { blend_mode: 2, ..Default::default() })));
+    let mut scene = strip_before_a_wall("builtin:Default", Quat::IDENTITY);
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -8.0);
+    let mut vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::ortho_lh(12.0, 12.0, 0.1, 30.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let lit = wall_at(&r.readback_rgba(&rt).unwrap(), 1.6);
+    assert!(lit > 80, "the wall without shadows: {lit}");
+    vp.shadows = true;
+    // Whether the wall is shaded at x = 1.6 (by the whole caster; the cutout strip's solid half shades less of it).
+    let mut shade = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| {
+        r.render_scene(db, scene, &vp, &mut rt);
+        wall_at(&r.readback_rgba(&rt).unwrap(), 1.6) < lit - 50
+    };
+    assert!(shade(&mut r, &mut db, &mut scene), "the opaque strip");
+    let (strip, sm) = scene.first_of_each::<SkinnedMeshRenderer>()[0];
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().material = "test:cutout".into();
+    assert!(!shade(&mut r, &mut db, &mut scene), "the strip turned cutout");
+    scene.destroy_immediate(strip);
+    assert!(!shade(&mut r, &mut db, &mut scene), "the strip gone");
+    // A plain quad where the strip was (and one aside: the list grows past the slots it had), then turned glass
+    // (which casts no shadow).
+    let mut quads = [0; 2];
+    for (q, x) in quads.iter_mut().zip([0.0, -4.0]) {
+        let quad = scene.create("Quad", None);
+        *q = scene.add_component(quad, "MeshRenderer").unwrap();
+        scene.get_as_mut::<MeshRenderer>(*q).unwrap().mesh = "builtin:Quad".into();
+        let mut t = scene.transform_mut(quad);
+        t.local_position = Vec3::new(x, 0.0, -1.5);
+        t.local_scale = Vec3::new(2.0, 1.0, 1.0);
+    }
+    let id = quads[0];
+    assert!(shade(&mut r, &mut db, &mut scene), "the opaque quad");
+    scene.get_as_mut::<MeshRenderer>(id).unwrap().material = "test:glass".into();
+    assert!(!shade(&mut r, &mut db, &mut scene), "the quad turned glass");
+}
+
+const MORPHED: &str = "fedcba9876543210fedcba9876543210";
+
+/// The strip of [`Stub`] with a blend shape that lifts its right half by 1.2, a second UV set on the bright texel of a
+/// 2x1 texture (the first UVs on the dark one) and materials reading the albedo from the first (`mat0`) or the second
+/// set (`mat1`).
+struct MorphStub;
+impl SubAssetProvider for MorphStub {
+    fn handles(&self, _: &AssetDatabase, guid: &str) -> bool {
+        guid == MORPHED
+    }
+    fn mesh(&mut self, db: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Mesh>> {
+        let mut m = (*Stub.mesh(db, MODEL, "m0.0")?).clone();
+        for v in &mut m.vertices {
+            v.uv = Vec2::new(0.25, 0.5);
+        }
+        m.uv1 = vec![Vec2::new(0.75, 0.5); m.vertices.len()];
+        m.blend_shapes = vec![BlendShape {
+            name: "Lift".into(),
+            vertices: vec![4, 5, 6, 7],
+            positions: vec![Vec3::new(0.0, 1.2, 0.0); 4],
+            ..Default::default()
+        }];
+        Some(Arc::new(m))
+    }
+    fn texture(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Texture>> {
+        let rgba = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        Some(Arc::new(Texture { width: 2, height: 1, rgba, ..Default::default() }))
+    }
+    fn material(&mut self, _: &mut AssetDatabase, _: &str, sub: &str) -> Option<Arc<Material>> {
+        // mat2, mat3: no albedo map, the texture as the detail colour on the second or the first UVs.
+        let detail = sub == "mat2" || sub == "mat3";
+        let tex = format!("{MORPHED}#tex0");
+        Some(Arc::new(Material {
+            shader: "Unlit".into(),
+            albedo_map: if detail { String::new() } else { tex.clone() },
+            detail_albedo_map: if detail { tex } else { String::new() },
+            uv1_maps: match sub {
+                "mat1" => Material::UV1_ALBEDO,
+                "mat2" => Material::UV1_DETAIL,
+                _ => 0,
+            },
+            ..Default::default()
+        }))
+    }
+    fn invalidate(&mut self, _: &str) {}
+    fn invalidate_all(&mut self) {}
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// Blend shape weights are the renderer's: two strips of one mesh morph apart, a weight back at 0 draws the rest
+/// pose again; a material picks the second UV set of a skinned mesh per map, the detail maps included.
+#[test]
+fn blend_shapes_morph_each_renderer_and_maps_pick_their_uvs() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(MorphStub)));
+    let mut scene = Scene::new();
+    // Strip A around the centre line, strip B 1.2 below it; both read the bright texel through the second UVs.
+    let mut strip = |name: &str, y: f32, material: &str| {
+        let b0 = scene.create(&format!("{name}0"), None);
+        let b1 = scene.create(&format!("{name}1"), None);
+        for b in [b0, b1] {
+            scene.transform_mut(b).local_position = Vec3::new(0.0, y, 0.0);
+        }
+        let go = scene.create(name, None);
+        let sm = scene.add_component(go, "SkinnedMeshRenderer").unwrap();
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
+        s.mesh = format!("{MORPHED}#m0.0");
+        s.material = format!("{MORPHED}#{material}");
+        s.bones = json!([{"$ref": b0}, {"$ref": b1}]);
+        sm
+    };
+    let a = strip("A", 0.0, "mat1");
+    let b = strip("B", -1.2, "mat1");
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    let mut frame = |r: &mut Renderer, scene: &mut Scene| {
+        r.render_scene(&mut db, scene, &vp, &mut rt);
+        let px = r.readback_rgba(&rt).unwrap();
+        move |x: usize, y: usize| px[(y * 64 + x) * 4]
+    };
+    let rest = frame(&mut r, &mut scene);
+    assert!(rest(20, 32) > 150 && rest(44, 32) > 150, "the second UVs read the bright texel");
+    assert!(rest(44, 54) > 150, "strip B below");
+
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().blend_shape_weights = vec![1.0];
+    let lifted = frame(&mut r, &mut scene);
+    assert!(lifted(20, 32) > 150, "A's left half stays");
+    assert!(lifted(44, 32) < 30, "A's right half is lifted away");
+    assert!(lifted(44, 14) > 150, "A's right half is above");
+    assert!(lifted(44, 54) > 150, "B keeps its rest pose");
+
+    // Strip B lifted, A back at rest.
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().blend_shape_weights = vec![0.0];
+    scene.get_as_mut::<SkinnedMeshRenderer>(b).unwrap().blend_shape_weights = vec![1.0];
+    let swapped = frame(&mut r, &mut scene);
+    assert!(swapped(44, 32) > 150, "A's right half is back");
+    assert!(swapped(44, 54) < 30, "B's right half is lifted away");
+    assert!(swapped(20, 54) > 150, "B's left half stays");
+
+    // The first UVs read the dark texel.
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().material = format!("{MORPHED}#mat0");
+    let first = frame(&mut r, &mut scene);
+    assert!(first(20, 32) < 30, "the first UVs read the dark texel");
+
+    // The detail colour (twice its value over the albedo) on its own coordinates.
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().material = format!("{MORPHED}#mat2");
+    let detail = frame(&mut r, &mut scene);
+    assert!(detail(20, 32) > 150, "the detail map on the second UVs reads the bright texel");
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().material = format!("{MORPHED}#mat3");
+    let detail = frame(&mut r, &mut scene);
+    assert!(detail(20, 32) < 30, "the detail map on the first UVs reads the dark texel");
+}
+
+/// A deformer's nodes move the vertices that follow them, on top of the blend shapes and for its renderer only; at
+/// rest, removed or left from another mesh it draws the mesh's own pose. The bounds follow it: vertices moved far past
+/// the bones are not culled.
+#[test]
+fn a_deformer_moves_its_renderers_vertices_and_bounds() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(MorphStub)));
+    let mesh = format!("{MORPHED}#m0.0");
+    let mut scene = Scene::new();
+    let mut strip = |name: &str, y: f32| {
+        let b0 = scene.create(&format!("{name}0"), None);
+        let b1 = scene.create(&format!("{name}1"), None);
+        for b in [b0, b1] {
+            scene.transform_mut(b).local_position = Vec3::new(0.0, y, 0.0);
+        }
+        let go = scene.create(name, None);
+        let sm = scene.add_component(go, "SkinnedMeshRenderer").unwrap();
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
+        s.mesh = mesh.clone();
+        s.material = format!("{MORPHED}#mat1");
+        s.bones = json!([{"$ref": b0}, {"$ref": b1}]);
+        sm
+    };
+    let a = strip("A", 0.0);
+    strip("B", -1.2);
+    // Node 0 moves the right half whole, node 1 nothing.
+    let mut d = VertexDeformer::new(&mesh, 8, 2, &[4, 5, 6, 7], &[0; 4], &[1.0; 4]).unwrap();
+    d.set(0, &[0.0, 1.2, 0.0, 9.0, 9.0, 9.0], &[]);
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().deformer = Some(Box::new(d));
+    let mut rt = r.create_render_target(64, 64);
+    let look = |eye: Vec3| ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(eye.x, eye.y, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    let mut frame = |r: &mut Renderer, scene: &mut Scene, eye: Vec3| {
+        r.render_scene(&mut db, scene, &look(eye), &mut rt);
+        let px = r.readback_rgba(&rt).unwrap();
+        move |x: usize, y: usize| px[(y * 64 + x) * 4]
+    };
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let nodes = |scene: &mut Scene, offset: [f32; 3]| {
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap();
+        s.deformer.as_mut().unwrap().set(0, &offset, &[]).unwrap();
+    };
+
+    let lifted = frame(&mut r, &mut scene, eye);
+    assert!(lifted(20, 32) > 150, "A's left half stays");
+    assert!(lifted(44, 32) < 30, "A's right half is lifted away");
+    assert!(lifted(44, 14) > 150, "A's right half is above");
+    assert!(lifted(44, 54) > 150, "B keeps its rest pose");
+
+    // The blend shape lifts by 1.2 as well: together with the node moved down they cancel out.
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().blend_shape_weights = vec![1.0];
+    nodes(&mut scene, [0.0, -1.2, 0.0]);
+    let both = frame(&mut r, &mut scene, eye);
+    assert!(both(44, 32) > 150 && both(44, 14) < 30, "the shape and the node add up");
+
+    // At rest only the shape remains; without the weight either, the mesh's own pose.
+    nodes(&mut scene, [0.0; 3]);
+    let shaped = frame(&mut r, &mut scene, eye);
+    assert!(shaped(44, 14) > 150 && shaped(44, 32) < 30, "the shape alone");
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().blend_shape_weights = vec![0.0];
+    assert!(frame(&mut r, &mut scene, eye)(44, 32) > 150, "the rest pose");
+
+    // Far to the right, where only the moved vertices are: past the padding around the bones.
+    nodes(&mut scene, [20.0, 0.0, 0.0]);
+    let far = frame(&mut r, &mut scene, Vec3::new(20.5, 0.0, -1.0));
+    assert!(far(32, 32) > 150, "the moved half is drawn where only it is in view");
+
+    // A deformer bound to another mesh does nothing; neither does a removed one.
+    let other = VertexDeformer::new("other", 8, 1, &[4], &[0], &[1.0]).unwrap();
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().deformer = Some(Box::new(other));
+    nodes(&mut scene, [0.0, 1.2, 0.0]);
+    assert!(frame(&mut r, &mut scene, eye)(44, 32) > 150, "another mesh's deformer");
+    scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().deformer = None;
+    assert!(frame(&mut r, &mut scene, eye)(44, 32) > 150, "no deformer");
 }

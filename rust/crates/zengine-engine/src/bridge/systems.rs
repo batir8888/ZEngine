@@ -1,8 +1,9 @@
-//! Audio sources, generic component methods (particle systems, animators) and the UI pointer state.
+//! Audio sources, generic component methods (particle systems, animators), skinned meshes from scripts and the UI
+//! pointer state.
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 
-use zengine_scene::components::{Animator, EmitterTransform, ParticleSystem};
+use zengine_scene::components::{Animator, EmitterTransform, ParticleSystem, SkinnedMeshRenderer, VertexDeformer};
 use zengine_script::NativeApi;
 
 use super::{atoi, bridge, copy_str, text, write};
@@ -110,6 +111,180 @@ unsafe extern "C" fn comp_call(
     })
 }
 
+/// `NativeApi::anim_param`: an Animator parameter without the method name and allocations of [`comp_call`].
+unsafe extern "C" fn anim_param(comp: u32, op: i32, name: *const c_char, value: f32, result: *mut f32) -> i32 {
+    bridge("anim_param", 0, |e| {
+        if name.is_null() {
+            return 0;
+        }
+        // SAFETY: a NUL-terminated name.
+        let Ok(name) = unsafe { std::ffi::CStr::from_ptr(name) }.to_str() else { return 0 };
+        let scene = e.scene().borrow();
+        if !scene.component(comp).is_some_and(|c| c.data.is::<Animator>()) {
+            return 0;
+        }
+        let mut an = e.animation().borrow_mut();
+        let mut db = e.db().borrow_mut();
+        match op {
+            0 => an.set_float(&mut db, &scene, comp, name, value) as i32,
+            1 => match an.get_float(&mut db, &scene, comp, name) {
+                Some(v) => {
+                    // SAFETY: one float.
+                    unsafe { write(result, &[v]) };
+                    1
+                }
+                None => 0,
+            },
+            2 | 3 => an.set_trigger(&mut db, &scene, comp, name, op == 2) as i32,
+            _ => 0,
+        }
+    })
+}
+
+/// `NativeApi::blend_shapes`: the blend shapes of a skinned renderer's mesh and their weights (scripts set them every
+/// frame, so without strings).
+unsafe extern "C" fn blend_shapes(
+    comp: u32,
+    op: i32,
+    index: i32,
+    values: *mut f32,
+    count: i32,
+    name: *mut c_char,
+    cap: i32,
+) -> i32 {
+    bridge("blend_shapes", -1, |e| {
+        let mut scene = e.scene().borrow_mut();
+        let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
+        let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else { return if op == 0 { 0 } else { -1 } };
+        let shapes = &mesh.blend_shapes;
+        let at = usize::try_from(index).ok().filter(|&i| i < shapes.len() || op == 0 || op == 2);
+        let n = usize::try_from(count).unwrap_or(0);
+        match (op, at) {
+            (0, _) => shapes.len() as i32,
+            // SAFETY: `cap` bytes.
+            (1, Some(i)) => unsafe { copy_str(&shapes[i].name, name, cap) },
+            (2, _) if !name.is_null() => {
+                // SAFETY: a NUL-terminated name.
+                let wanted = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+                shapes.iter().position(|s| s.name.as_bytes() == wanted).map_or(-1, |i| i as i32)
+            }
+            (3, Some(i)) => {
+                let n = n.min(shapes.len() - i);
+                let w: Vec<f32> = (i..i + n).map(|k| sm.blend_shape_weights.get(k).copied().unwrap_or(0.0)).collect();
+                // SAFETY: `count` >= n floats.
+                unsafe { write(values, &w) };
+                n as i32
+            }
+            (4, Some(i)) if !values.is_null() => {
+                let n = n.min(shapes.len() - i);
+                if sm.blend_shape_weights.len() < i + n {
+                    sm.blend_shape_weights.resize(i + n, 0.0);
+                }
+                for k in 0..n {
+                    // SAFETY: `count` >= n floats.
+                    sm.blend_shape_weights[i + k] = unsafe { *values.add(k) };
+                }
+                n as i32
+            }
+            _ => -1,
+        }
+    })
+}
+
+/// `NativeApi::mesh_data`: the imported mesh of a skinned renderer, for scripts that bind deformers to it.
+unsafe extern "C" fn mesh_data(comp: u32, what: i32, start: i32, buffer: *mut c_void, count: i32) -> i32 {
+    bridge("mesh_data", -1, |e| {
+        let scene = e.scene().borrow();
+        let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(comp) else { return -1 };
+        let Ok(start) = usize::try_from(start) else { return -1 };
+        let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else { return 0 };
+        let room = usize::try_from(count).unwrap_or(0);
+        let len = match what {
+            0 => return mesh.vertices.len() as i32,
+            1 => return mesh.indices.len() as i32,
+            2 | 3 => mesh.vertices.len(),
+            4 => mesh.indices.len(),
+            _ => return -1,
+        };
+        let n = room.min(len.saturating_sub(start));
+        if n == 0 || buffer.is_null() {
+            return 0;
+        }
+        if what == 4 {
+            // SAFETY: room for `count` >= n ints.
+            unsafe { std::ptr::copy_nonoverlapping(mesh.indices[start..].as_ptr(), buffer.cast::<u32>(), n) };
+        } else {
+            // SAFETY: room for `count` >= n vertices of 3 floats.
+            let out = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<[f32; 3]>(), n) };
+            for (o, v) in out.iter_mut().zip(&mesh.vertices[start..]) {
+                let p = if what == 2 { v.position } else { v.normal };
+                *o = [p.x, p.y, p.z];
+            }
+        }
+        n as i32
+    })
+}
+
+/// `NativeApi::deformer`: the sparse deformer of a skinned renderer (scripts move its nodes every frame).
+unsafe extern "C" fn deformer(
+    comp: u32,
+    op: i32,
+    start: i32,
+    count: i32,
+    vertices: *const i32,
+    nodes: *const i32,
+    weights: *const f32,
+    positions: *const f32,
+    normals: *const f32,
+) -> i32 {
+    /// `len` values at `p`; empty for a null pointer.
+    ///
+    /// # Safety
+    /// `p` is null or points at `len` values that live as long as the call.
+    unsafe fn list<'a, T>(p: *const T, len: usize) -> &'a [T] {
+        // SAFETY: the caller's.
+        if p.is_null() { &[] } else { unsafe { std::slice::from_raw_parts(p, len) } }
+    }
+    bridge("deformer", -1, |e| {
+        let mut scene = e.scene().borrow_mut();
+        let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(comp) else { return -1 };
+        if op == 2 {
+            if sm.deformer.is_some() {
+                scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found").deformer = None;
+            }
+            return 1;
+        }
+        let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else {
+            return if op == 0 { -1 } else { 0 };
+        };
+        let (vertex_count, bound) = (mesh.vertices.len(), sm.deformer_of(mesh.vertices.len()).is_some());
+        let n = usize::try_from(count).unwrap_or(0);
+        match op {
+            0 => {
+                // SAFETY: `count` entries of each list.
+                let (v, node, w) = unsafe { (list(vertices, n), list(nodes, n), list(weights, n)) };
+                let nodes = usize::try_from(start).unwrap_or(0);
+                let Some(d) = VertexDeformer::new(&sm.mesh, vertex_count, nodes, v, node, w) else { return -1 };
+                scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found").deformer = Some(Box::new(d));
+                1
+            }
+            1 => {
+                let Ok(start) = usize::try_from(start) else { return -1 };
+                if !bound {
+                    return 0;
+                }
+                // SAFETY: 3 floats per node of `count`.
+                let (p, q) = unsafe { (list(positions, n * 3), list(normals, n * 3)) };
+                let sm = scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found");
+                let d = sm.deformer.as_mut().expect("bound");
+                d.set(start, p, q).map_or(-1, |set| set as i32)
+            }
+            3 => sm.deformer_of(vertex_count).map_or(0, |d| d.node_count() as i32),
+            _ => -1,
+        }
+    })
+}
+
 /// String-valued component queries ("CurrentState", "CurrentStateInLayer:<n>"); the length, -1 when unknown.
 unsafe extern "C" fn comp_query_string(comp: u32, method: *const c_char, buf: *mut c_char, cap: i32) -> i32 {
     bridge("comp_query_string", -1, |e| {
@@ -152,6 +327,10 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.audio_stop = Some(audio_stop);
     a.audio_is_playing = Some(audio_is_playing);
     a.comp_call = Some(comp_call);
+    a.anim_param = Some(anim_param);
+    a.blend_shapes = Some(blend_shapes);
+    a.mesh_data = Some(mesh_data);
+    a.deformer = Some(deformer);
     a.comp_query_string = Some(comp_query_string);
     a.ui_pointer_over = Some(ui_pointer_over);
 }

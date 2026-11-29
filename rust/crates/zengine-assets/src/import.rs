@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use zengine_core::files;
 use zengine_math::{Vec2, Vec3};
@@ -144,6 +145,26 @@ fn vertex_bytes(v: &Vertex, out: &mut Vec<u8>) {
     }
 }
 
+/// The first `n` bytes of a file (fewer when it is shorter).
+fn read_head(file: &Path, n: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(n);
+    std::fs::File::open(file).ok()?.take(n as u64).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
+/// Whether the mesh cache `file` was made from the source whose [`source_stamp`] is `stamp` (header only).
+pub fn mesh_cache_current(file: &Path, stamp: u64) -> bool {
+    read_head(file, MESH_HEADER).is_some_and(|d| {
+        d.len() == MESH_HEADER
+            && &d[0..4] == b"PMSH"
+            && u32::from_le_bytes(rd(&d, 4)) == MESH_CACHE_VERSION
+            && u64::from_le_bytes(rd(&d, 8)) == stamp
+    })
+}
+
+/// The cached mesh made from the source whose [`source_stamp`] is `stamp`. A `stamp` of 0 (no source file: a
+/// player build ships the cache in its place) takes the cache whatever it was made from.
 pub fn read_mesh_cache(file: &Path, stamp: u64, name: &str) -> Option<Mesh> {
     let d = files::read_binary_file(file).ok()?;
     if d.len() < MESH_HEADER || &d[0..4] != b"PMSH" {
@@ -153,7 +174,10 @@ pub fn read_mesh_cache(file: &Path, stamp: u64, name: &str) -> Option<Mesh> {
     let st = u64::from_le_bytes(rd(&d, 8));
     let nv = u64::from_le_bytes(rd(&d, 16)) as usize;
     let ni = u64::from_le_bytes(rd(&d, 24)) as usize;
-    if version != MESH_CACHE_VERSION || st != stamp || d.len() != MESH_HEADER + nv * VERTEX_BYTES + ni * 4 {
+    if version != MESH_CACHE_VERSION
+        || (stamp != 0 && st != stamp)
+        || d.len() != MESH_HEADER + nv * VERTEX_BYTES + ni * 4
+    {
         return None;
     }
     let f = |off: usize| f32::from_le_bytes(rd(&d, off));
@@ -377,10 +401,122 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
     true
 }
 
+/// Texture-compression families the GPU samples ([`set_gpu_compression`]): Basis textures are transcoded to one of
+/// them at load, and BC textures are decoded to RGBA8 where BC is missing.
+pub const GPU_BC: u8 = 1;
+pub const GPU_ETC2: u8 = 2;
+pub const GPU_ASTC: u8 = 4;
+
+static GPU_COMPRESSION: AtomicU8 = AtomicU8::new(GPU_BC);
+
+/// Tells texture loading which compressed families the GPU samples (a bit set of [`GPU_BC`], [`GPU_ETC2`] and
+/// [`GPU_ASTC`]; desktops have BC, which is the default). Set by the renderer when it makes the device, before any
+/// texture loads: a texture already loaded keeps what it was transcoded to.
+pub fn set_gpu_compression(families: u8) {
+    GPU_COMPRESSION.store(families, Ordering::Relaxed);
+    let names: Vec<&str> = [(GPU_BC, "BC"), (GPU_ETC2, "ETC2"), (GPU_ASTC, "ASTC")]
+        .into_iter()
+        .filter(|&(bit, _)| families & bit != 0)
+        .map(|(_, name)| name)
+        .collect();
+    let target = if names.is_empty() { "RGBA8, none compressed".to_owned() } else { names.join(", ") };
+    zengine_core::log_info!("Compressed textures: {target}");
+}
+
+pub fn gpu_compression() -> u8 {
+    GPU_COMPRESSION.load(Ordering::Relaxed)
+}
+
+/// What a Basis texture becomes on a GPU with the compressed `families`, by whether it has alpha: BC where there
+/// is BC (desktop browsers), else ETC2 (phones, opaque ETC1 blocks read as ETC2 RGB8), else ASTC, else RGBA8.
+fn basis_target(families: u8, alpha: bool) -> (zengine_basisu::Target, TextureFormat) {
+    use zengine_basisu::Target;
+    match (families, alpha) {
+        (f, false) if f & GPU_BC != 0 => (Target::Bc1, TextureFormat::Bc1),
+        (f, true) if f & GPU_BC != 0 => (Target::Bc3, TextureFormat::Bc3),
+        (f, false) if f & GPU_ETC2 != 0 => (Target::Etc1, TextureFormat::Etc2Rgb),
+        (f, true) if f & GPU_ETC2 != 0 => (Target::Etc2Rgba, TextureFormat::Etc2Rgba),
+        (f, _) if f & GPU_ASTC != 0 => (Target::Astc4x4, TextureFormat::Astc4x4),
+        _ => (Target::Rgba8, TextureFormat::Rgba8),
+    }
+}
+
+/// Transcodes a [`TextureFormat::Basis`] texture (its KTX2 file in `mips[0]`) to what a GPU with the compressed
+/// `families` samples: every level of the file in `mips`, or only the largest in `rgba` for RGBA8 (the renderer
+/// makes the mips of those). False when the file is broken or does not match the texture.
+pub fn transcode_basis(tex: &mut Texture, families: u8) -> bool {
+    if tex.format != TextureFormat::Basis || tex.mips.len() != 1 {
+        return false;
+    }
+    let file = std::mem::take(&mut tex.mips).pop().unwrap_or_default();
+    let Some(k) = zengine_basisu::Ktx2::open(&file) else { return false };
+    if (k.width as i32, k.height as i32) != (tex.width, tex.height) || k.levels == 0 {
+        return false;
+    }
+    let (target, format) = basis_target(families, k.alpha);
+    let levels = if format == TextureFormat::Rgba8 { 1 } else { k.levels };
+    let mut out = Vec::with_capacity(levels as usize);
+    for level in 0..levels {
+        let Some(data) = k.transcode(level, target) else { return false };
+        out.push(data);
+    }
+    if format == TextureFormat::Rgba8 {
+        tex.rgba = out.pop().unwrap_or_default();
+    } else {
+        tex.mips = out;
+    }
+    tex.format = format;
+    true
+}
+
+/// BC1/BC3 levels decoded to RGBA8 (the largest only; the renderer makes the mips), for a GPU without BC; false
+/// for other formats and broken levels.
+pub fn decode_bc(tex: &mut Texture) -> bool {
+    let format = match tex.format {
+        TextureFormat::Bc1 => texpresso::Format::Bc1,
+        TextureFormat::Bc3 => texpresso::Format::Bc3,
+        _ => return false,
+    };
+    let (w, h) = (tex.width.max(0) as usize, tex.height.max(0) as usize);
+    let Some(level) = tex.mips.first() else { return false };
+    if level.len() != w.div_ceil(4) * h.div_ceil(4) * format.block_size() {
+        return false;
+    }
+    let mut rgba = vec![0u8; w * h * 4];
+    format.decompress(level, w, h, &mut rgba);
+    tex.rgba = rgba;
+    tex.mips.clear();
+    tex.format = TextureFormat::Rgba8;
+    true
+}
+
 const TEXTURE_CACHE_VERSION: u32 = 1;
 /// The C++ header struct: 68 bytes of fields padded to 72.
 const TEXTURE_HEADER: usize = 72;
 
+/// Whether the texture cache `file` was made from the source whose [`source_stamp`] is `stamp` with the import
+/// settings whose [`settings_hash`] is `settings` (header only).
+pub fn texture_cache_current(file: &Path, stamp: u64, settings: u64) -> bool {
+    read_head(file, TEXTURE_HEADER).is_some_and(|d| {
+        d.len() == TEXTURE_HEADER
+            && &d[0..4] == b"PTEX"
+            && u32::from_le_bytes(rd(&d, 4)) == TEXTURE_CACHE_VERSION
+            && u64::from_le_bytes(rd(&d, 8)) == stamp
+            && u64::from_le_bytes(rd(&d, 16)) == settings
+    })
+}
+
+/// The format of the texture cache `file` (header only); None when it is not one.
+pub fn texture_cache_format(file: &Path) -> Option<TextureFormat> {
+    let d = read_head(file, TEXTURE_HEADER)?;
+    (d.len() == TEXTURE_HEADER && &d[0..4] == b"PTEX" && u32::from_le_bytes(rd(&d, 4)) == TEXTURE_CACHE_VERSION)
+        .then(|| TextureFormat::from_i32(i32::from_le_bytes(rd(&d, 40))))
+}
+
+/// Fills `job.tex` from its cache when that was made from the source whose [`source_stamp`] is `stamp` with the
+/// settings whose [`settings_hash`] is `settings`. A `stamp` of 0 (no source file: a player build ships the cache in
+/// its place) takes the cache whatever it was made from. A Basis texture (web builds) is transcoded to what the GPU
+/// samples ([`set_gpu_compression`]), and a BC texture is decoded where the GPU has no BC.
 pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bool {
     if job.cache.as_os_str().is_empty() {
         return false;
@@ -392,7 +528,7 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
     let u32_at = |o: usize| u32::from_le_bytes(rd(&d, o));
     let i32_at = |o: usize| i32::from_le_bytes(rd(&d, o));
     let u64_at = |o: usize| u64::from_le_bytes(rd(&d, o));
-    if u32_at(4) != TEXTURE_CACHE_VERSION || u64_at(8) != stamp || u64_at(16) != settings {
+    if u32_at(4) != TEXTURE_CACHE_VERSION || (stamp != 0 && (u64_at(8) != stamp || u64_at(16) != settings)) {
         return false;
     }
     let mut tex = Texture {
@@ -432,12 +568,27 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
             tex.mips.push(level);
         }
     }
+    let families = gpu_compression();
+    let usable = match tex.format {
+        TextureFormat::Basis => transcode_basis(&mut tex, families),
+        TextureFormat::Bc1 | TextureFormat::Bc3 if families & GPU_BC == 0 => decode_bc(&mut tex),
+        _ => true,
+    };
+    if !usable {
+        job.error = "the texture cache does not decode".into();
+        return false;
+    }
     job.tex = Some(tex);
     true
 }
 
 pub fn write_texture_cache(job: &TextureJob, stamp: u64, settings: u64) {
     let (false, Some(t)) = (job.cache.as_os_str().is_empty(), job.tex.as_ref()) else { return };
+    let _ = write_binary(&job.cache, &texture_cache_bytes(t, stamp, settings));
+}
+
+/// The texture cache file of `t` (see [`read_texture_cache`] for `stamp` and `settings`).
+fn texture_cache_bytes(t: &Texture, stamp: u64, settings: u64) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"PTEX");
     put(&mut out, TEXTURE_CACHE_VERSION.to_le_bytes());
@@ -464,13 +615,58 @@ pub fn write_texture_cache(job: &TextureJob, stamp: u64, settings: u64) {
         put(&mut out, (l.len() as u64).to_le_bytes());
         out.extend_from_slice(l);
     }
-    let _ = write_binary(&job.cache, &out);
+    out
+}
+
+/// basisu's quality and effort for web builds' ETC1S textures (quality barely changes the size or the look of
+/// ETC1S; effort 2 takes a second or a few per texture). [`BASIS_PARAMS`] names them.
+#[cfg(feature = "basis-encoder")]
+const BASIS_QUALITY: i32 = 75;
+#[cfg(feature = "basis-encoder")]
+const BASIS_EFFORT: i32 = 2;
+/// The encoder settings a Basis texture cache was made with (web builds keep their caches in a folder of this
+/// name: other settings make other files).
+#[cfg(feature = "basis-encoder")]
+pub const BASIS_PARAMS: &str = "etc1s-q75-e2";
+
+/// The texture cache of `job` as web builds ship it: its mip chain in an ETC1S KTX2 file ([`TextureFormat::Basis`],
+/// one level), with the stamp and settings of the source, so that the player takes it as it takes the BC cache.
+/// Only for the textures whose import cache is BC (compressed textures of sizes that are multiples of 4); None for
+/// the others and when the source does not decode.
+#[cfg(feature = "basis-encoder")]
+pub fn basis_texture_cache(job: &TextureJob) -> Option<Vec<u8>> {
+    if !matches!(texture_cache_format(&job.cache), Some(TextureFormat::Bc1 | TextureFormat::Bc3)) {
+        return None;
+    }
+    let (stamp, settings) = (source_stamp(&job.file), settings_hash(&job.settings));
+    let mut plain = TextureJob { cache: PathBuf::new(), tex: None, ..job.clone() };
+    plain.settings.compression = 0;
+    if stamp == 0 || !decode_texture_file(&mut plain) {
+        return None;
+    }
+    let mut t = plain.tex?;
+    let (w, h) = (t.width as usize, t.height as usize);
+    if w % 4 != 0 || h % 4 != 0 {
+        return None;
+    }
+    let mut levels = vec![(std::mem::take(&mut t.rgba), w, h)];
+    while t.mipmaps && levels.last().is_some_and(|l| l.1 > 1 || l.2 > 1) {
+        let (px, w, h) = levels.last()?;
+        levels.push(next_mip(px, *w, *h, t.srgb));
+    }
+    let refs: Vec<(&[u8], u32, u32)> = levels.iter().map(|(px, w, h)| (px.as_slice(), *w as u32, *h as u32)).collect();
+    let file = zengine_basisu::encode_etc1s(&refs, t.srgb, BASIS_QUALITY, BASIS_EFFORT)?;
+    t.format = TextureFormat::Basis;
+    t.mips = vec![file];
+    Some(texture_cache_bytes(&t, stamp, settings))
 }
 
 /// Cache, else decode (and cache the result). Returns whether the file had to be decoded.
 pub fn run_texture_job(job: &mut TextureJob) -> bool {
+    // Without the source file (stamp 0) the cache is all there is: a player build leaves out the images it ships
+    // the cache of.
     let (stamp, settings) = (source_stamp(&job.file), settings_hash(&job.settings));
-    if stamp != 0 && read_texture_cache(job, stamp, settings) {
+    if read_texture_cache(job, stamp, settings) {
         return false;
     }
     if decode_texture_file(job) && stamp != 0 {

@@ -11,11 +11,13 @@
 //! kernels), `Library/ScriptAssemblies/`, `ProjectSettings/ProjectSettings.json`, and `boot.json`
 //! (`{"server": true}`) for a dedicated server build. The player runs the build folder as its project.
 //!
-//! Other platforms: a build for another OS than the editor's takes that OS's prebuilt player, .NET runtime and
-//! shader compiler from `players/<rid>/` next to the editor (`zengine-player[.exe]`, `dotnet/`, `dxc/`; the dist
-//! scripts lay it out, `ZENGINE_PLAYERS_DIR` names another folder), as the C++ editor took them from
-//! `Players/<platform>/`. A Linux build made on Windows is also packed into `<output>.tar.gz`, which keeps the
-//! executable bits that a Windows file system does not store.
+//! Other platforms: a build for another OS than the editor's takes that OS's prebuilt player, managed runtime, .NET
+//! runtime and shader compiler from `players/<rid>/` next to the editor (`zengine-player[.exe]`, `managed/`,
+//! `dotnet/`, `dxc/`; the dist scripts lay it out, `ZENGINE_PLAYERS_DIR` names another folder), as the C++ editor
+//! took them from `Players/<platform>/`. The editor's own `managed/` never goes there: its ZEngine.dll is
+//! ReadyToRun code of the editor's OS, which the .NET runtime of another one refuses to load (0x8007000B). A Linux
+//! build made on Windows is also packed into `<output>.tar.gz`, which keeps the executable bits that a Windows file
+//! system does not store.
 //!
 //! Web (WebGL 2 in the browser): the player compiled to WebAssembly (`zengine-player.js` and
 //! `zengine_player.wasm` from `players/web/`, or the editor's cargo target folder in development), the page
@@ -35,7 +37,7 @@
 //! window of `progress.rs` can draw frames of its own: the steps with their times, the file being copied, and Cancel,
 //! checked between files and steps (it kills a running `dotnet publish`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Instant, SystemTime};
@@ -44,6 +46,7 @@ use serde_json::{Map, json};
 use zengine_assets::AssetType;
 use zengine_core::{Json, log, log_error, log_info, log_warn};
 use zengine_math::Vec2;
+use zengine_render::precompile::Outputs;
 
 use crate::app::{Dialog, EditorApp};
 use crate::platform;
@@ -163,11 +166,12 @@ impl BuildReport {
 pub const BUILD_CANCELLED: &str = "Build cancelled";
 
 /// The steps of a build in order, with their weights in the progress bar (rough shares of a first build's time).
-const BUILD_STEPS: [(&str, f32); 12] = [
+const BUILD_STEPS: [(&str, f32); 13] = [
     ("Validate and compile editor scripts", 10.0),
     ("Pre-process callbacks", 1.0),
     ("Copy engine", 8.0),
     ("Import textures", 10.0),
+    ("Encode web textures", 15.0),
     ("Compile shaders", 20.0),
     ("Copy content", 20.0),
     ("Compile player scripts", 12.0),
@@ -266,6 +270,80 @@ impl Target {
 /// The files of the web player (`players/web/`, or a cargo target folder).
 const WEB_PLAYER_FILES: [&str; 2] = ["zengine-player.js", "zengine_player.wasm"];
 
+/// The name a web player file goes out as: WebAssembly raw-deflated as `<name>.z` (the pages inflate it with
+/// `DecompressionStream("deflate-raw")`; it shrinks to about a third), the rest as it is.
+fn web_name(rel: &str) -> String {
+    if rel.ends_with(".wasm") { format!("{rel}.z") } else { rel.to_owned() }
+}
+
+/// Puts the web player file `src` at `dst` (named by [`web_name`]): a `.wasm` deflated, staged in `staged` and
+/// deflated again only when `src` is newer.
+fn sync_web_file(src: &Path, staged: &Path, dst: &Path, r: &mut BuildReport) -> bool {
+    if !src.to_string_lossy().ends_with(".wasm") {
+        return sync_file(src, dst, r);
+    }
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let current = matches!((modified(src), modified(staged)), (Some(s), Some(t)) if t >= s);
+    if !current {
+        use std::io::Write;
+        let deflated = std::fs::read(src).and_then(|bytes| {
+            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+            z.write_all(&bytes)?;
+            z.finish()
+        });
+        let staged_ok = deflated.and_then(|d| {
+            std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")))?;
+            std::fs::write(staged, d)
+        });
+        if let Err(e) = staged_ok {
+            r.warnings.push(format!("Cannot compress {}: {e}", src.display()));
+            return false;
+        }
+    }
+    sync_file(staged, dst, r)
+}
+
+/// The boot config of the .NET web player, the JSON `dotnet.js` carries between `/*json-start*/` and `/*json-end*/`:
+/// where it starts and ends in `js`, and the config. None for a `dotnet.js` without one.
+fn web_boot_config(js: &str) -> Option<(usize, usize, Json)> {
+    const START: &str = "/*json-start*/";
+    let start = js.find(START)? + START.len();
+    let end = start + js[start..].find("/*json-end*/")?;
+    Some((start, end, serde_json::from_str(&js[start..end]).ok()?))
+}
+
+/// The assemblies the .NET web player starts from: its main assembly and the core assemblies of its boot config.
+fn web_boot_roots(js: &str) -> Option<Vec<String>> {
+    let (_, _, config) = web_boot_config(js)?;
+    let mut roots = vec![config.get("mainAssemblyName")?.as_str()?.to_owned()];
+    let core = config.pointer("/resources/coreAssembly").and_then(Json::as_array).into_iter().flatten();
+    roots.extend(core.filter_map(|a| a.get("name")?.as_str()).map(|n| n.trim_end_matches(".wasm").to_owned()));
+    Some(roots)
+}
+
+/// `dotnet.js` with its boot config no longer listing the assemblies `drop` (file names).
+fn web_boot_without(js: &str, drop: &HashSet<String>) -> Option<String> {
+    let (start, end, mut config) = web_boot_config(js)?;
+    let list = config.pointer_mut("/resources/assembly")?.as_array_mut()?;
+    list.retain(|a| a.get("name").and_then(Json::as_str).is_none_or(|n| !drop.contains(n)));
+    Some(format!("{}{}{}", &js[..start], serde_json::to_string_pretty(&config).ok()?, &js[end..]))
+}
+
+/// The version of a web build the page names its files by (`{{BUILD_VERSION}}`): a hash of the contents of the
+/// files `files` of `web_out`. The page keeps what it downloaded under it (Cache API) and asks for `<file>?v=<it>`,
+/// so a rebuilt game is never mixed with files of the previous one, whatever caching the hosting does.
+fn web_build_version(web_out: &Path, files: &[(String, u64)]) -> String {
+    use std::hash::Hasher;
+    let mut h = std::hash::DefaultHasher::new();
+    let mut names: Vec<&str> = files.iter().map(|f| f.0.as_str()).collect();
+    names.sort_unstable();
+    for name in names {
+        h.write(name.as_bytes());
+        h.write(&std::fs::read(web_out.join(name)).unwrap_or_default());
+    }
+    format!("{:016x}", h.finish())
+}
+
 /// The page of a web build: loads `game.pak` and starts the player (`{{PRODUCT_NAME}}` is the title).
 const WEB_INDEX_HTML: &str = include_str!("../../../zengine-player/web/index.html");
 
@@ -276,34 +354,72 @@ const WEB_DOTNET_INDEX_HTML: &str = include_str!("../../../zengine-player/web/in
 /// managed/ZEngine.Web publishes it.
 const WEB_DOTNET_DIR: &str = "dotnet";
 
-/// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK1`, the length of the index as a
-/// little-endian u32, the index (JSON `[{"path", "size"}]`, paths relative to the game folder), then the files back
-/// to back. The page unpacks it into the player's virtual file system before the game starts. Returns its size.
+/// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK2`, the length of the index as a
+/// little-endian u32, the JSON index `[{path, size, packed}]`, then the files back to back. A file that deflate makes
+/// at least a tenth smaller goes raw-deflated, `packed` bytes long (the page inflates it with
+/// `DecompressionStream("deflate-raw")`); the others go as they are, without `packed`. Returns the package's size.
 fn write_web_pak(dir: &Path, rels: &BTreeSet<String>, pak: &Path) -> Result<u64, String> {
     use std::io::Write;
-    let mut files = Vec::new();
-    for rel in rels {
-        let size = std::fs::metadata(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?.len();
-        files.push((rel, size));
-    }
-    let index: Vec<Json> = files.iter().map(|(rel, size)| json!({"path": rel, "size": size})).collect();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let rels: Vec<&String> = rels.iter().collect();
+    // Each file as it goes in (its bytes, deflated or not) and its size, compressed on all cores.
+    let next = AtomicUsize::new(0);
+    let pack = |rel: &str| -> Result<(Vec<u8>, u64, bool), String> {
+        let bytes = std::fs::read(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+        let size = bytes.len() as u64;
+        let ext = rel.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+        let packed_already = matches!(ext.as_str(), "ogg" | "mp3" | "png" | "jpg" | "jpeg" | "webp" | "lighting");
+        if bytes.len() >= 1024 && !packed_already {
+            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+            if let Ok(d) = z.write_all(&bytes).and_then(|_| z.finish())
+                && d.len() * 10 <= bytes.len() * 9
+            {
+                return Ok((d, size, true));
+            }
+        }
+        Ok((bytes, size, false))
+    };
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(rels.len().max(1));
+    let mut packed: Vec<(usize, Result<(Vec<u8>, u64, bool), String>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(rel) = rels.get(i) else { break done };
+                        done.push((i, pack(rel)));
+                    }
+                })
+            })
+            .collect();
+        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+    });
+    packed.sort_by_key(|(i, _)| *i);
+    let files = packed.into_iter().map(|(_, f)| f).collect::<Result<Vec<_>, String>>()?;
+    let index: Vec<Json> = rels
+        .iter()
+        .zip(&files)
+        .map(|(rel, (data, size, deflated))| {
+            let mut e = json!({"path": rel, "size": size});
+            if *deflated {
+                e["packed"] = data.len().into();
+            }
+            e
+        })
+        .collect();
     let index = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
     let file = std::fs::File::create(pak).map_err(|e| format!("{}: {e}", pak.display()))?;
     let mut out = std::io::BufWriter::new(file);
     let write_err = |e: std::io::Error| format!("{}: {e}", pak.display());
-    out.write_all(b"ZENGPAK1").map_err(write_err)?;
+    out.write_all(b"ZENGPAK2").map_err(write_err)?;
     out.write_all(&(index.len() as u32).to_le_bytes()).map_err(write_err)?;
     out.write_all(&index).map_err(write_err)?;
-    for (rel, size) in &files {
-        let src = std::fs::File::open(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
-        // Exactly the size in the index, even if the file changed meanwhile.
-        let copied = std::io::copy(&mut std::io::Read::take(src, *size), &mut out).map_err(write_err)?;
-        if copied != *size {
-            return Err(format!("{rel} changed while the build was packed"));
-        }
+    for (data, _, _) in &files {
+        out.write_all(data).map_err(write_err)?;
     }
     out.flush().map_err(write_err)?;
-    Ok(12 + index.len() as u64 + files.iter().map(|(_, size)| size).sum::<u64>())
+    Ok(12 + index.len() as u64 + files.iter().map(|(data, _, _)| data.len() as u64).sum::<u64>())
 }
 
 /// `text` with the HTML special characters escaped.
@@ -314,6 +430,8 @@ fn html_escape(text: &str) -> String {
 /// What a player build of one platform takes from the editor's installation.
 struct PlayerSupport {
     exe: PathBuf,
+    /// The folder whose files go to the build's `managed/` (CoreCLR builds).
+    managed: PathBuf,
     /// The `dotnet/` files (source, path below `dotnet/`), or why there are none.
     dotnet: Result<Vec<(PathBuf, String)>, String>,
     /// The shader compiler's installation (`bin/<arch>` of the Windows release, `bin` + `lib` on Linux).
@@ -377,7 +495,7 @@ fn aot_project(rid: &str, zengine: &Path, scripts: &[PathBuf], rd_xml: bool, dev
         r#"<Project Sdk="Microsoft.NET.Sdk">
   <!-- Written by the ZEngine editor for NativeAOT player builds (rewritten by every build). -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <OutputType>Library</OutputType>
     <AssemblyName>GameAssembly</AssemblyName>
     <EnableDefaultItems>false</EnableDefaultItems>
@@ -445,7 +563,7 @@ fn publish_aot(
     tick: &mut dyn FnMut() -> bool,
 ) -> Result<Vec<(PathBuf, String)>, String> {
     let dotnet = dotnet_sdk().ok_or(
-        "NativeAOT needs the .NET 10 SDK (https://dot.net), and the platform linker: Visual Studio's \"Desktop \
+        "NativeAOT needs the .NET 11 SDK (https://dot.net), and the platform linker: Visual Studio's \"Desktop \
          development with C++\" on Windows, clang or gcc on Linux",
     )?;
     let project = dir.join("GameAssembly.csproj");
@@ -576,11 +694,53 @@ fn walk_files(dir: &Path) -> (Vec<PathBuf>, Option<String>) {
 }
 
 /// `p` relative to `base` with '/' separators.
+/// `p` with `.` and `..` resolved lexically (glTF image URIs may climb out of the model's folder).
+fn lexical_normal(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn rel_path(p: &Path, base: &Path) -> String {
     p.strip_prefix(base).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
 /// The extension of a file, or of the asset a .meta file belongs to (lowercase, with the dot).
+/// The baked lighting file `src` (asset path `rel`) in the packed form builds ship (half-float lightmaps, deflated:
+/// [`zengine_gi::LightingData::to_packed`]), staged in `Library/BuildLighting/`; None for other files and for one
+/// that is packed already or unreadable (it goes as it is).
+fn packed_lighting(src: &Path, root: &Path, rel: &str) -> Option<PathBuf> {
+    if !rel.to_ascii_lowercase().ends_with(".lighting") {
+        return None;
+    }
+    let staged = root.join("Library").join("BuildLighting").join(rel);
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(s), Some(t)) = (modified(src), modified(&staged))
+        && t >= s
+    {
+        return Some(staged); // packed by an earlier build
+    }
+    let bytes = std::fs::read(src).ok()?;
+    if bytes.starts_with(zengine_gi::data::PACKED_MAGIC) {
+        return None;
+    }
+    let Some(data) = zengine_gi::LightingData::from_bytes(&bytes) else {
+        log_warn!("Build: {rel} is not lighting data, copied as it is");
+        return None;
+    };
+    std::fs::create_dir_all(staged.parent()?).ok()?;
+    std::fs::write(&staged, data.to_packed()).ok()?;
+    Some(staged)
+}
+
 fn inner_ext(p: &Path) -> String {
     let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
     let e = ext(p);
@@ -618,6 +778,37 @@ impl EditorApp {
             .map(Path::to_path_buf)
     }
 
+    /// The fonts a build ships in `fonts/`, as (source, path in the build): `fonts/` next to the editor (dist
+    /// layout), else the repository's `assets/fonts` laid out as `scripts/dist.ps1` does (an editor run from
+    /// `rust/target`). Web players have no system fonts to fall back to: without `DefaultFont.ttf` they draw no text.
+    fn build_fonts(&self) -> Vec<(PathBuf, String)> {
+        if let Ok(rd) = std::fs::read_dir(self.exe_dir.join("fonts")) {
+            let mut fonts: Vec<(PathBuf, String)> = rd
+                .filter_map(|x| x.ok().map(|x| x.path()))
+                .filter(|p| p.is_file())
+                .map(|f| {
+                    let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    (f, format!("fonts/{n}"))
+                })
+                .collect();
+            fonts.sort();
+            if fonts.iter().any(|(_, rel)| rel == "fonts/DefaultFont.ttf") {
+                return fonts;
+            }
+        }
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../assets/fonts");
+        [
+            ("Roboto-Medium.ttf", "DefaultFont.ttf"),
+            ("Inter-Regular.ttf", "Inter-Regular.ttf"),
+            ("Inter-SemiBold.ttf", "Inter-SemiBold.ttf"),
+            ("Inter-OFL.txt", "Inter-OFL.txt"),
+        ]
+        .into_iter()
+        .map(|(src, dst)| (repo.join(src), format!("fonts/{dst}")))
+        .filter(|(f, _)| f.is_file())
+        .collect()
+    }
+
     /// The prebuilt players of every platform: `players/` next to the editor, else `ZENGINE_PLAYERS_DIR`.
     fn players_dir(&self) -> PathBuf {
         let local = self.exe_dir.join("players");
@@ -625,8 +816,8 @@ impl EditorApp {
         if local.is_dir() || env.is_empty() { local } else { PathBuf::from(env) }
     }
 
-    /// The player, .NET runtime and shader compiler of `target`: this machine's from the editor's folder and the
-    /// installed .NET, another OS's from `players/<rid>/`.
+    /// The player, managed and .NET runtimes and shader compiler of `target`: this machine's from the editor's
+    /// folder (`managed`) and the installed .NET, another OS's from `players/<rid>/`.
     fn player_support(&self, target: Target, managed: &Path) -> Result<PlayerSupport, String> {
         let name = target.player_file_name();
         let dir = self.players_dir().join(target.rid());
@@ -640,7 +831,7 @@ impl EditorApp {
                 ));
             }
             let dotnet = zengine_script::runtime_bundle_files(managed);
-            return Ok(PlayerSupport { exe, dotnet, dxc: self.build_dxc_dir() });
+            return Ok(PlayerSupport { exe, managed: managed.to_path_buf(), dotnet, dxc: self.build_dxc_dir() });
         }
         let exe = dir.join(name);
         if !exe.is_file() {
@@ -655,7 +846,8 @@ impl EditorApp {
         }
         let dotnet =
             zengine_script::target_runtime_bundle_files(&dir.join("dotnet"), managed, target == Target::Windows);
-        Ok(PlayerSupport { exe, dotnet, dxc: Some(dir.join("dxc")).filter(|d| d.is_dir()) })
+        let dxc = Some(dir.join("dxc")).filter(|d| d.is_dir());
+        Ok(PlayerSupport { exe, managed: dir.join("managed"), dotnet, dxc })
     }
 
     /// The folder with the web player: `players/web/` (editor distributions), else, for an editor run from a cargo
@@ -751,6 +943,7 @@ impl EditorApp {
                 .copied()
                 .filter(|(name, _)| match *name {
                     "Import textures" | "Compile shaders" => !server,
+                    "Encode web textures" => target == Target::Web && !server,
                     "NativeAOT compile" => aot && target != Target::Web,
                     "Compile player scripts" => target != Target::Web,
                     "Pack tar.gz" => target == Target::Linux && !cfg!(unix),
@@ -807,20 +1000,26 @@ impl EditorApp {
             None
         };
         let support = if web {
-            PlayerSupport { exe: PathBuf::new(), dotnet: Err("web builds have no .NET runtime".into()), dxc: None }
+            PlayerSupport {
+                exe: PathBuf::new(),
+                managed: PathBuf::new(),
+                dotnet: Err("web builds have no .NET runtime".into()),
+                dxc: None,
+            }
         } else {
             match self.player_support(target, &managed) {
                 Ok(s) => s,
                 Err(err) => return fail(r, err),
             }
         };
-        // Scripting backend: --scripting-backend, else the Build Settings choice.
+        // Scripting backend: --scripting-backend, else the Build Settings choice. The web player's scripts always run
+        // on Mono's interpreter, whatever the choice (with NativeAOT they went to Library/AotBuild, not to game.pak).
         let aot = match self.args.scripting_backend.as_str() {
             "aot" => true,
             "coreclr" => false,
             "" => e.settings().scripting_backend == 1,
             other => return fail(r, format!("Unknown scripting backend '{other}' (coreclr, aot)")),
-        };
+        } && !web;
         r.scripting_backend = if web_scripts {
             "Mono"
         } else if web {
@@ -854,6 +1053,18 @@ impl EditorApp {
                      otherwise build it with `dotnet build managed/ZEngine -c Release -p:ZEngineAot=true \
                      -p:BaseIntermediateOutputPath=obj/aot/ -o <managed>/aot`.",
                     aot_zengine.display()
+                ),
+            );
+        }
+        if !aot && !web && target != Target::host() && !support.managed.join("ZEngine.dll").is_file() {
+            return fail(
+                r,
+                format!(
+                    "The managed runtime of the {} player was not found: {} is missing. Lay out players/{}/ again \
+                     (scripts/players.ps1, scripts/build-linux.sh --players).",
+                    target.name(),
+                    support.managed.join("ZEngine.dll").display(),
+                    target.rid()
                 ),
             );
         }
@@ -985,7 +1196,7 @@ impl EditorApp {
         // .NET runtime to bundle.
         if !aot
             && !web
-            && let Ok(rd) = std::fs::read_dir(&managed)
+            && let Ok(rd) = std::fs::read_dir(&support.managed)
         {
             let mut entries: Vec<PathBuf> = rd.filter_map(|x| x.ok().map(|x| x.path())).collect();
             entries.sort();
@@ -1013,18 +1224,27 @@ impl EditorApp {
                 }
             }
             Err(err) => r.warnings.push(format!(
-                "The .NET runtime was not bundled ({err}); players will need .NET 10 installed for C# scripts"
+                "The .NET runtime was not bundled ({err}); players will need .NET 11 installed for C# scripts"
             )),
         }
-        if !server && let Ok(rd) = std::fs::read_dir(self.exe_dir.join("fonts")) {
-            for f in rd.filter_map(|x| x.ok().map(|x| x.path())).filter(|p| p.is_file()) {
-                let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                put(&mut r, &f, &format!("fonts/{n}"));
+        if !server {
+            let fonts = self.build_fonts();
+            if !fonts.iter().any(|(_, rel)| rel == "fonts/DefaultFont.ttf") {
+                r.warnings.push(format!(
+                    "fonts/DefaultFont.ttf was not found next to the editor ({}); {}",
+                    self.exe_dir.display(),
+                    if web { "UI text will not show in the browser" } else { "players fall back to system fonts" }
+                ));
+            }
+            for (f, rel) in fonts {
+                put(&mut r, &f, &rel);
             }
         }
         step(&mut r, "Copy engine", &mut step_start);
 
         // ---- texture import cache: every texture decoded (and compressed) now, so the player loads ready data ----
+        // (web builds: the files that go in place of the BC ones, by the path of the import cache they replace)
+        let mut web_textures: BTreeMap<String, PathBuf> = BTreeMap::new();
         if !server {
             progress!("Import textures", 0.0, "");
             let mut db = self.db();
@@ -1036,12 +1256,66 @@ impl EditorApp {
                 log_info!("Build: imported {decoded} texture(s) into the cache");
             }
             step(&mut r, "Import textures", &mut step_start);
+
+            // ---- web textures: the BC import cache of each compressed texture goes as an ETC1S KTX2 file, which
+            // the player transcodes to what the GPU samples (BC, ETC2, ASTC, else RGBA8), staged in
+            // Library/BuildTextures and kept for the next build while the source and its settings stay ----
+            if web {
+                progress!("Encode web textures", 0.0, "");
+                let db = self.db();
+                let staging =
+                    self.project_root.join("Library").join("BuildTextures").join(zengine_assets::import::BASIS_PARAMS);
+                let jobs: Vec<(String, zengine_assets::import::TextureJob)> =
+                    textures.iter().filter_map(|g| Some((g.clone(), db.make_texture_job(g)?))).collect();
+                drop(db);
+                let encoded = std::sync::atomic::AtomicUsize::new(0);
+                let staged: Vec<std::sync::Mutex<Option<PathBuf>>> =
+                    jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+                // In batches of a few per worker, so that the progress window moves and can cancel.
+                let batch = zengine_platform::JobSystem::get().worker_count().max(1) * 2;
+                for start in (0..jobs.len()).step_by(batch) {
+                    let end = (start + batch).min(jobs.len());
+                    progress!("Encode web textures", start as f32 / jobs.len() as f32, &jobs[start].1.name);
+                    zengine_platform::JobSystem::get().parallel_for(end - start, |i| {
+                        let (guid, job) = &jobs[start + i];
+                        let file = staging.join(guid).join("texture.ptex");
+                        let settings = zengine_assets::import::settings_hash(&job.settings);
+                        let stamp = zengine_assets::import::source_stamp(&job.file);
+                        let current = zengine_assets::import::texture_cache_current(&file, stamp, settings)
+                            && matches!(
+                                zengine_assets::import::texture_cache_format(&job.cache),
+                                Some(zengine_assets::TextureFormat::Bc1 | zengine_assets::TextureFormat::Bc3)
+                            );
+                        let made = current
+                            || zengine_assets::import::basis_texture_cache(job).is_some_and(|bytes| {
+                                encoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+                                    && std::fs::write(&file, bytes).is_ok()
+                            });
+                        if made {
+                            *staged[start + i].lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+                        }
+                    });
+                }
+                for ((guid, _), file) in jobs.iter().zip(staged) {
+                    if let Some(file) = file.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                        web_textures.insert(format!("Library/Imported/{guid}/texture.ptex"), file);
+                    }
+                }
+                log_info!(
+                    "Build: {} texture(s) go as ETC1S ({} encoded now)",
+                    web_textures.len(),
+                    encoded.into_inner()
+                );
+                step(&mut r, "Encode web textures", &mut step_start);
+            }
             progress!("Compile shaders", 0.0, "Built-in programs, material variants and compute kernels");
 
             // ---- shaders: the built-in programs, the variants of the shaders the materials use and the compute
             // kernels, compiled into Library/ShaderCache so that the player does not run DXC for them (the variants
             // of shader_feature keywords no material enables are stripped)
-            // (web builds: WebGL 2 variants, without compute kernels and visual effects, which need compute)
+            // (web builds: WebGPU's, which are those of the other platforms, and WebGL 2's, without compute kernels
+            // and visual effects, which need compute)
             let staging =
                 self.project_root.join("Library").join(if web { "ShaderVariantsWeb" } else { "ShaderVariants" });
             let mut db = self.db();
@@ -1063,21 +1337,36 @@ impl EditorApp {
                     _ => {}
                 }
             }
-            if web {
-                (compute, effects) = (Vec::new(), Vec::new());
-            }
-            let extra: &[&str] = if web { &zengine_render::program::WEB_DEFINES } else { &[] };
-            let shaders = zengine_render::precompile::precompile_with(
+            // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux and WebGPU in browsers too, which
+            // runs the WGSL translated here.
+            let outputs = if web { Outputs::WEBGPU } else { Outputs::DESKTOP };
+            let mut shaders = zengine_render::precompile::precompile_with(
                 &mut db,
                 &staging,
                 &materials,
                 &shader_refs,
                 &compute,
                 &effects,
-                extra,
-                // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux too.
-                !web,
+                &[],
+                outputs,
             );
+            if web {
+                // WebGL 2, where the browser has no WebGPU: GLSL stages of their own, without compute.
+                let gl = zengine_render::precompile::precompile_with(
+                    &mut db,
+                    &staging,
+                    &materials,
+                    &shader_refs,
+                    &[],
+                    &[],
+                    &[],
+                    Outputs::WEBGL,
+                );
+                shaders.files.extend(gl.files);
+                shaders.files.sort();
+                shaders.files.dedup();
+                shaders.errors.extend(gl.errors);
+            }
             drop(db);
             // Stages of earlier builds that this one does not use leave the staging folder.
             for f in std::fs::read_dir(&staging).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
@@ -1101,7 +1390,46 @@ impl EditorApp {
             step(&mut r, "Compile shaders", &mut step_start);
         }
 
-        // ---- content (everything under Assets but script sources and assembly definitions) ----
+        // ---- OBJ meshes: parsed into their import cache, which goes in place of the OBJ files (below) ----
+        {
+            let mut db = self.db();
+            let objs: Vec<String> = db
+                .all()
+                .iter()
+                .filter(|x| x.asset_type == AssetType::Mesh && x.path.to_ascii_lowercase().ends_with(".obj"))
+                .map(|x| x.guid.to_string())
+                .collect();
+            for g in &objs {
+                db.load_mesh(g);
+            }
+        }
+
+        // ---- sources left out: textures and OBJ meshes go as their import cache alone when it is up to date (the
+        // player reads it without the source; CacheOnlyAssets.json gives its asset database their records), and the
+        // import cache goes only for assets the project still has (it keeps the cache of deleted ones) ----
+        let (cache_only, live) = {
+            let db = self.db();
+            let live: HashSet<String> = db.all().iter().map(|x| x.guid.to_string()).collect();
+            // Images a model loads as plain files (glTF URIs, FBX textures it does not embed) go as they are.
+            let model_images: HashSet<PathBuf> = db
+                .all()
+                .iter()
+                .filter(|x| x.asset_type == AssetType::Model)
+                .flat_map(|x| zengine_anim::model_external_images(&db.absolute_path(&x.path)))
+                .map(|p| lexical_normal(&p))
+                .collect();
+            let cache_only: BTreeMap<String, String> = db
+                .all()
+                .iter()
+                .filter(|x| !(server && x.asset_type == AssetType::Texture)) // servers ship no textures
+                .filter(|x| !model_images.contains(&lexical_normal(&db.absolute_path(&x.path))))
+                .filter(|x| db.current_import_cache(x).is_some())
+                .map(|x| (x.path.clone(), x.guid.to_string()))
+                .collect();
+            (cache_only, live)
+        };
+
+        // ---- content (everything under Assets but script sources, assembly definitions and the sources above) ----
         progress!("Copy content", 0.0, "");
         let root = self.project_root.clone();
         let is_script = |p: &Path| matches!(inner_ext(p).as_str(), ".cs" | ".asmdef" | ".asmref");
@@ -1112,8 +1440,11 @@ impl EditorApp {
                 continue;
             }
             let rel = rel_path(f, &root);
+            if cache_only.contains_key(&rel) {
+                continue;
+            }
             progress!("Copy content", 0.6 * i as f32 / n, &rel);
-            put(&mut r, f, &rel);
+            put(&mut r, &packed_lighting(f, &root, &rel).unwrap_or_else(|| f.clone()), &rel);
         }
         if let Some(err) = err {
             copy_ok = false;
@@ -1131,15 +1462,24 @@ impl EditorApp {
                 if rel.contains("~/") || rel.starts_with('.') {
                     continue; // Samples~, .git, ...
                 }
-                if is_script(&f) || server_skips(&f) {
+                let rel = format!("Packages/{name}/{rel}");
+                if is_script(&f) || server_skips(&f) || cache_only.contains_key(&rel) {
                     continue;
                 }
-                put(&mut r, &f, &format!("Packages/{name}/{rel}"));
+                put(&mut r, &packed_lighting(&f, &root, &rel).unwrap_or(f), &rel);
             }
             if let Some(err) = err {
                 copy_ok = false;
                 r.warnings.push(format!("Package copy aborted: {err}"));
             }
+        }
+        if !cache_only.is_empty() {
+            let index = root.join("Library").join("BuildCacheOnlyAssets.json");
+            let assets: Vec<Json> = cache_only.iter().map(|(path, guid)| json!({"guid": guid, "path": path})).collect();
+            let text = serde_json::to_string_pretty(&json!({"assets": assets})).unwrap_or_default();
+            let _ = zengine_core::files::write_text_file(&index, &text);
+            put(&mut r, &index, zengine_assets::CACHE_ONLY_ASSETS);
+            log_info!("Build: {} source file(s) left out, their import cache goes instead", cache_only.len());
         }
         // Artifacts of imported assets (texture cache, ScriptedImporter output): the player loads them as they are.
         let (files, err) = walk_files(&root.join("Library").join("Imported"));
@@ -1149,8 +1489,11 @@ impl EditorApp {
                 continue; // servers draw nothing
             }
             let rel = rel_path(f, &root);
+            if rel.split('/').nth(2).is_none_or(|guid| !live.contains(guid)) {
+                continue; // the cache of an asset that was deleted or got another GUID
+            }
             progress!("Copy content", 0.8 + 0.2 * i as f32 / n, &rel);
-            put(&mut r, f, &rel);
+            put(&mut r, web_textures.get(&rel).unwrap_or(f), &rel);
         }
         if let Some(err) = err {
             copy_ok = false;
@@ -1322,39 +1665,83 @@ impl EditorApp {
                 Ok(size) => files.push(("game.pak".to_string(), size)),
                 Err(err) => return fail(r, format!("Cannot pack the game: {err}")),
             }
-            // The player of the other kind may be left from an earlier build.
+            // The player of the other kind may be left from an earlier build, and files of earlier versions of this
+            // one (uncompressed before 2026-11-22).
             let framework = web_out.join("_framework");
-            if web_scripts {
-                for name in WEB_PLAYER_FILES {
+            let deflated = self.project_root.join("Library").join("WebPlayer");
+            for name in WEB_PLAYER_FILES {
+                if web_scripts || web_name(name) != name {
                     let _ = std::fs::remove_file(web_out.join(name));
                 }
+                if web_scripts {
+                    let _ = std::fs::remove_file(web_out.join(web_name(name)));
+                }
+            }
+            if web_scripts {
                 let src = player.join("_framework");
                 let (found, err) = walk_files(&src);
                 if let Some(err) = err {
                     return fail(r, format!("Cannot read the web player {}: {err}", src.display()));
                 }
-                let rels: BTreeSet<String> = found.iter().map(|f| rel_path(f, &src)).collect();
-                // Files of an earlier version of the player go.
+                let mut rels: BTreeSet<String> = found.iter().map(|f| rel_path(f, &src)).collect();
+                // The assemblies of the base library the game cannot reach stay out, and the boot config of
+                // dotnet.js no longer lists them (the runtime downloads every assembly it lists).
+                let mut boot = src.join("dotnet.js");
+                let js = std::fs::read_to_string(&boot).unwrap_or_default();
+                if let Some(roots) = web_boot_roots(&js) {
+                    let scripts = out_dir.join("Library").join("ScriptAssemblies");
+                    let cmd = json!({"cmd": "webAssemblies", "framework": src.to_string_lossy(),
+                        "scripts": scripts.to_string_lossy(), "roots": roots});
+                    let reply = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
+                    let drop: HashSet<String> = reply
+                        .get("drop")
+                        .and_then(Json::as_array)
+                        .map(|a| a.iter().filter_map(Json::as_str).map(str::to_owned).collect())
+                        .unwrap_or_default();
+                    let staged = deflated.join("_framework").join("dotnet.js");
+                    match web_boot_without(&js, &drop) {
+                        Some(trimmed) if !drop.is_empty() => {
+                            let current = std::fs::read_to_string(&staged).is_ok_and(|t| t == trimmed);
+                            let _ = std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")));
+                            if current || std::fs::write(&staged, &trimmed).is_ok() {
+                                let total = reply.get("assemblies").and_then(Json::as_u64).unwrap_or(0);
+                                let kept = total.saturating_sub(drop.len() as u64);
+                                log_info!("Build: the web player takes {kept} of its {total} assemblies");
+                                rels.retain(|rel| !drop.contains(rel));
+                                boot = staged;
+                            }
+                        }
+                        _ => {
+                            let why = reply.get("error").and_then(Json::as_str).unwrap_or("none to leave out");
+                            log_warn!("Build: the web player takes all its assemblies ({why})");
+                        }
+                    }
+                }
+                let names: BTreeSet<String> = rels.iter().map(|rel| web_name(rel)).collect();
                 for f in walk_files(&framework).0 {
-                    if !rels.contains(&rel_path(&f, &framework)) {
+                    if !names.contains(&rel_path(&f, &framework)) {
                         let _ = std::fs::remove_file(f);
                     }
                 }
                 for rel in &rels {
-                    let dst = framework.join(rel);
-                    sync_file(&src.join(rel), &dst, &mut r);
-                    files.push((format!("_framework/{rel}"), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+                    let (name, staged) = (web_name(rel), deflated.join("_framework").join(web_name(rel)));
+                    let dst = framework.join(&name);
+                    let from = if rel == "dotnet.js" { boot.clone() } else { src.join(rel) };
+                    sync_web_file(&from, &staged, &dst, &mut r);
+                    files.push((format!("_framework/{name}"), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
                 }
             } else {
                 let _ = std::fs::remove_dir_all(&framework);
-                for name in WEB_PLAYER_FILES {
-                    let dst = web_out.join(name);
-                    sync_file(&player.join(name), &dst, &mut r);
-                    files.push((name.to_string(), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
+                for name in WEB_PLAYER_FILES.map(web_name) {
+                    let dst = web_out.join(&name);
+                    sync_web_file(&player.join(name.trim_end_matches(".z")), &deflated.join(&name), &dst, &mut r);
+                    files.push((name, std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
                 }
             }
             let template = if web_scripts { WEB_DOTNET_INDEX_HTML } else { WEB_INDEX_HTML };
-            let page = template.replace("{{PRODUCT_NAME}}", &html_escape(&e.settings().product_name));
+            let page = template
+                .replace("{{PRODUCT_NAME}}", &html_escape(&e.settings().product_name))
+                .replace("{{BUILD_VERSION}}", &web_build_version(&web_out, &files));
             if let Err(err) = zengine_core::files::write_text_file(web_out.join("index.html"), &page) {
                 return fail(r, format!("Cannot write index.html: {err}"));
             }

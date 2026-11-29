@@ -71,7 +71,7 @@ namespace ZEngine
     // Generic JSON commands from the host: {"cmd":"typeInfo"} | {"cmd":"runtimeInit","loadType":n} | {"cmd":"editorInit"}
     internal static class Lifecycle
     {
-        // Per-frame host work (ManagedApi.FrameUpdate): 0 = input actions and the ECS initialization group (before Update),
+        // Per-frame host work (ManagedApi.FrameUpdate): 0 = GPU read-backs, input actions and the ECS initialization group (before Update),
         // 1 = timelines and playables, 2 = the ECS fixed step group (each fixed step), 3 = the ECS simulation group (after
         // Update), 4 = the ECS presentation group (before LateUpdate).
         // Animation events: the parameter is chosen like the reference engine's, AnimationEvent first, then string,
@@ -99,6 +99,7 @@ namespace ZEngine
             {
                 case 0:
                     Jobs.JobsRuntime.OnFrame();
+                    Rendering.AsyncGPUReadback.Update();
                     InputSystem.InputSystem.Update();
                     Entities.EntitiesRuntime.Update(phase, dt);
                     break;
@@ -137,6 +138,8 @@ namespace ZEngine
 #if !ZENGINE_AOT
                 case "aotDirectives":   // NativeAOT build: rd.xml for the generic instantiations of the player's scripts
                     return AotDirectives.Write(root);
+                case "webAssemblies":   // web build with scripts: the assemblies of _framework/ the game can reach
+                    return WebAssemblies.Find(root);
                 case "codeOptimization":   // editor: the next compilation builds Debug or Release assemblies
                     ScriptCompiler.EditorRelease = root.GetProperty("release").GetBoolean();
                     return "{\"ok\":true}";
@@ -172,6 +175,7 @@ namespace ZEngine
                 case "playablesReset":   // play mode ended, its objects are gone
                     Entities.EntitiesRuntime.OnPlayObjectsDestroyed();
                     Jobs.JobsRuntime.OnPlayObjectsDestroyed();
+                    Rendering.AsyncGPUReadback.Abandon();
                     UIElements.UITK.Reset();
                     Timeline.TimelineRuntime.Reset();
                     Playables.PlayableGraphRegistry.DestroyAll();

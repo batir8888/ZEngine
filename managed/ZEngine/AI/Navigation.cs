@@ -110,29 +110,42 @@ namespace ZEngine.AI
         public bool autoTraverseOffMeshLink { get => Native.GetBool(id, "autoTraverseOffMeshLink", true); set => Native.SetBool(id, "autoTraverseOffMeshLink", value); }
         public bool autoRepath { get => Native.GetBool(id, "autoRepath", true); set => Native.SetBool(id, "autoRepath", value); }
 
-        string[] State() => Native.ServiceString("nav.agent", Id).Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        float S(string[] f, int i) => i < f.Length ? float.Parse(f[i], CultureInfo.InvariantCulture) : 0f;
+        // NavAgentState: has path, remaining distance, is stopped, path status, velocity, on a link, on the navmesh,
+        // destination, next position, steering target (zeros for a component that is not an agent).
+        unsafe struct State
+        {
+            public fixed float f[18];
+            public float At(int i) => f[i];
+            public bool Flag(int i) => f[i] != 0f;
+            public float3 Vec(int i) => new float3(f[i], f[i + 1], f[i + 2]);
+        }
+        unsafe State Read()
+        {
+            State s = default;
+            Native.Api.NavAgentState(id, s.f);
+            return s;
+        }
 
-        public bool hasPath { get { var f = State(); return f.Length > 0 && f[0] == "1"; } }
+        public bool hasPath => Read().Flag(0);
         public bool pathPending => false;   // paths are computed immediately
-        public float remainingDistance { get { var f = State(); float r = S(f, 1); return r >= 1e29f ? float.PositiveInfinity : r; } }
+        public float remainingDistance { get { float r = Read().At(1); return r >= 1e29f ? float.PositiveInfinity : r; } }
         public bool isStopped
         {
-            get { var f = State(); return f.Length > 2 && f[2] == "1"; }
+            get => Read().Flag(2);
             set => Native.ServiceValue("nav.setStopped", Id, value ? "1" : "0");
         }
-        public NavMeshPathStatus pathStatus { get { var f = State(); return (NavMeshPathStatus)(int)S(f, 3); } }
-        public float3 velocity { get { var f = State(); return new float3(S(f, 4), S(f, 5), S(f, 6)); } }
+        public NavMeshPathStatus pathStatus => (NavMeshPathStatus)(int)Read().At(3);
+        public float3 velocity => Read().Vec(4);
         public float3 desiredVelocity => velocity;
-        public bool isOnOffMeshLink { get { var f = State(); return f.Length > 7 && f[7] == "1"; } }
-        public bool isOnNavMesh { get { var f = State(); return f.Length > 8 && f[8] == "1"; } }
+        public bool isOnOffMeshLink => Read().Flag(7);
+        public bool isOnNavMesh => Read().Flag(8);
         public float3 destination
         {
-            get { var f = State(); return new float3(S(f, 9), S(f, 10), S(f, 11)); }
+            get => Read().Vec(9);
             set => SetDestination(value);
         }
-        public float3 nextPosition { get { var f = State(); return new float3(S(f, 12), S(f, 13), S(f, 14)); } }
-        public float3 steeringTarget { get { var f = State(); return new float3(S(f, 15), S(f, 16), S(f, 17)); } }
+        public float3 nextPosition => Read().Vec(12);
+        public float3 steeringTarget => Read().Vec(15);
 
         public NavMeshPath path => NavMeshPath.Parse(Native.ServiceStringLarge("nav.agentPath", Id));
 

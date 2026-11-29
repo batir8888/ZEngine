@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use zengine_engine::{Engine, EngineConfig, camera_passes, create_project_on_disk, display_has_camera};
 use zengine_math::Vec2;
-use zengine_render::ViewParams;
+use zengine_render::{Antialiasing, ViewParams};
 use zengine_scene::components::{Camera, CameraClear, GateFit, focal_length_to_fov, fov_to_focal_length};
 
 fn engine(root: &Path) -> Rc<Engine> {
@@ -102,6 +102,76 @@ fn viewport_rects_and_clear_flags() {
     let c =
         Camera { viewport_position: Vec2::new(-1.0, 0.0), viewport_size: Vec2::new(3.0, 0.5), ..Default::default() };
     assert_eq!(c.pixel_rect(400, 200), [0, 100, 400, 100]);
+}
+
+#[test]
+fn a_disabled_post_process_turns_anti_aliasing_off() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(&tmp.path().join("Cameras"));
+    let id = camera(&e, "Main", |_| {});
+    let smooth = |e: &Engine| {
+        let base = ViewParams { auto_lighting: true, ..Default::default() };
+        camera_passes(e, 64, 32, 0, &base)[0].vp.antialiasing == Antialiasing::Smaa
+    };
+    assert!(smooth(&e), "an automatically lit camera has SMAA");
+    let post = {
+        let mut s = e.scene().borrow_mut();
+        let go = s.component_owner(id).unwrap();
+        s.add_component(go, "PostProcess").unwrap()
+    };
+    assert!(smooth(&e), "its own post-processing keeps it");
+    e.scene().borrow_mut().component_mut(post).unwrap().enabled = false;
+    assert!(!smooth(&e), "switched off: no effects at all");
+    // Whatever the camera or the project ask for.
+    e.settings_mut().antialiasing = 3;
+    e.scene().borrow_mut().get_as_mut::<Camera>(id).unwrap().antialiasing = 4;
+    let base = ViewParams { auto_lighting: true, ..Default::default() };
+    assert_eq!(camera_passes(&e, 64, 32, 0, &base)[0].vp.antialiasing, Antialiasing::Off);
+}
+
+#[test]
+fn anti_aliasing_comes_from_the_camera_or_the_project() {
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(&tmp.path().join("Cameras"));
+    let id = camera(&e, "Main", |_| {});
+    let mode = |e: &Engine, auto_lighting: bool| {
+        let base = ViewParams { auto_lighting, ..Default::default() };
+        camera_passes(e, 64, 32, 0, &base)[0].vp.antialiasing
+    };
+    let set = |e: &Engine, f: &dyn Fn(&mut Camera)| f(e.scene().borrow_mut().get_as_mut::<Camera>(id).unwrap());
+    let sharpness = e.settings().fsr_sharpness;
+    let taa = Antialiasing::Taa { sharpness };
+
+    // Auto: SMAA with the automatic look only (not 2D, not with Automatic lighting off).
+    assert_eq!(mode(&e, true), Antialiasing::Smaa);
+    assert_eq!(mode(&e, false), Antialiasing::Off);
+    set(&e, &|c| c.orthographic = true);
+    assert_eq!(mode(&e, true), Antialiasing::Off);
+    // The project's choice reaches 2D cameras too.
+    for (project, expected) in [(1, Antialiasing::Off), (2, Antialiasing::Fxaa), (3, Antialiasing::Smaa), (4, taa)] {
+        e.settings_mut().antialiasing = project;
+        assert_eq!(mode(&e, true), expected, "project {project}");
+    }
+    // The camera's own choice wins.
+    set(&e, &|c| c.antialiasing = 3);
+    assert_eq!(mode(&e, true), Antialiasing::Smaa);
+    set(&e, &|c| c.antialiasing = 1);
+    assert_eq!(mode(&e, true), Antialiasing::Off);
+
+    // TAA needs a whole image of its own: a part of the screen and a camera drawing over another get SMAA.
+    set(&e, &|c| {
+        c.antialiasing = 4;
+        c.viewport_size = Vec2::new(0.5, 1.0);
+    });
+    assert_eq!(mode(&e, true), Antialiasing::Smaa);
+    set(&e, &|c| {
+        c.viewport_size = Vec2::new(1.0, 1.0);
+        c.clear_flags = CameraClear::Depth as i32;
+    });
+    assert_eq!(mode(&e, true), Antialiasing::Smaa);
+    // A camera over another leaves the project's choice to the one below.
+    set(&e, &|c| c.antialiasing = 0);
+    assert_eq!(mode(&e, true), Antialiasing::Off);
 }
 
 #[test]

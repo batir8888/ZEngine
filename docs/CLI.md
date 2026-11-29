@@ -79,7 +79,7 @@
 | `project upgrade [--dry-run]` | offline | обновление формата проекта до версии редактора |
 | `project clean --library\|--temp\|--logs\|--all [--dry-run]` | offline | удаление генерируемых папок |
 | `project open [--scene S]` | launch | открыть проект в окне редактора (с сервером управления, `--remote`) и сразу вернуться |
-| `build [--out DIR] [--development] [--target windows\|linux] [--backend coreclr\|aot] [--server]` | batch | сборка плеера; `data` — `Library/LastBuildReport.json`. `--target`, `--backend` и `--server` заменяют выбор Build Settings на эту сборку. Другая ОС берёт плеер, рантайм .NET и DXC из `players/<rid>/` редактора (нет их — `BUILD_FAILED` с путём); `--backend aot` — NativeAOT, только под ОС этой машины; `--server` — выделенный сервер (`boot.json`, без текстур, звука и шрифтов) |
+| `build [--out DIR] [--development] [--target windows\|linux] [--backend coreclr\|aot] [--server]` | batch | сборка плеера; `data` — `Library/LastBuildReport.json`. `--target`, `--backend` и `--server` заменяют выбор Build Settings на эту сборку. Другая ОС берёт плеер, ZEngine.dll, рантайм .NET и DXC из `players/<rid>/` редактора (нет их — `BUILD_FAILED` с путём); `--backend aot` — NativeAOT, только под ОС этой машины; `--server` — выделенный сервер (`boot.json`, без текстур, звука и шрифтов) |
 | `build report` | offline | последний отчёт сборки |
 | `build targets` | offline | доступные цели и бэкенды: ОС этой машины (coreclr, aot) и другая, если у редактора есть `players/<rid>/` (coreclr) |
 | `test run [--platform edit\|play\|all] [--filter TEXT] [--results FILE]` | batch | тесты проекта; `data.summary` и `data.failures` с сообщениями и стеком, NUnit XML на диске |

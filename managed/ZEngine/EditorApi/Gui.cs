@@ -119,8 +119,13 @@ namespace ZEngine
         internal static void Options(GUILayoutOption[]? options)
         {
             if (options == null) return;
+            Span<float> width = stackalloc float[1];
             foreach (GUILayoutOption o in options)
-                if (o.width >= 0 || o.expandWidth) Call(GuiOp.NextWidth, "", "", stackalloc float[] { o.expandWidth ? -1 : o.width }, default);
+                if (o.width >= 0 || o.expandWidth)
+                {
+                    width[0] = o.expandWidth ? -1 : o.width;
+                    Call(GuiOp.NextWidth, "", "", width, default);
+                }
         }
 
         internal static bool Changed(int r)

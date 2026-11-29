@@ -1,6 +1,7 @@
 //! Every entry point of the built-in HLSL goes through DXC -> SPIR-V -> naga validation (no GPU needed).
 
 use zengine_render::dxc::{self, Stage};
+use zengine_render::glsl;
 use zengine_render::program::BindKind;
 use zengine_render::rhi::SampleType;
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
@@ -66,56 +67,34 @@ fn builtin_shaders_pass_naga() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Web builds (WebGL 2) take every built-in stage compiled with the web defines: naga must turn each into GLSL ES
-/// 3.00 (no cube map arrays, no textureQueryLevels...) within WebGL 2's 16 texture units per stage, and read the
-/// light arrays at constant indices only (ANGLE on Direct3D 11 fails to link the lit shaders otherwise).
+/// The own WebGL 2 backend runs every built-in stage compiled with its defines (no shadow maps): naga must turn each
+/// into GLSL ES 3.00 ([`glsl::translate`]: no cube map arrays, std140 blocks where DXC put the constants) within
+/// WebGL 2's 16 texture units per stage, and read the light arrays at constant indices only (ANGLE on Direct3D 11
+/// fails to link the lit shaders otherwise).
 #[test]
 fn builtin_shaders_translate_to_webgl2() {
-    use naga::back::glsl;
     let src = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
-    let defines: Vec<String> = zengine_render::program::WEB_DEFINES.map(str::to_owned).into();
+    let defines = zengine_render::program::webgl_defines(&[]);
     let mut failures = Vec::new();
     for (entry, stage) in zengine_render::renderer::BUILTIN_STAGES {
-        let words = match dxc::compile(&src, entry, stage, &defines) {
-            Ok(w) => w,
+        if stage == Stage::Compute {
+            continue;
+        }
+        let code = match zengine_render::vulkan::compile_stage(&src, entry, stage, &defines) {
+            Ok((code, _)) => code,
             Err(e) => {
                 failures.push(format!("{entry}: dxc: {e}"));
                 continue;
             }
         };
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
-        let module = naga::front::spv::parse_u8_slice(&bytes, &options).expect("parsed");
-        let caps = naga::valid::Capabilities::all() - naga::valid::Capabilities::CUBE_ARRAY_TEXTURES;
-        let info = match naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps).validate(&module) {
-            Ok(i) => i,
-            Err(e) => {
-                failures.push(format!("{entry}: naga validate: {}", e.into_inner()));
-                continue;
-            }
-        };
-        let options =
-            glsl::Options { version: glsl::Version::Embedded { version: 300, is_webgl: true }, ..Default::default() };
-        let pipeline = glsl::PipelineOptions {
-            shader_stage: match stage {
-                Stage::Vertex => naga::ShaderStage::Vertex,
-                Stage::Fragment => naga::ShaderStage::Fragment,
-                Stage::Compute => naga::ShaderStage::Compute,
-            },
-            entry_point: entry.into(),
-            multiview: None,
-        };
-        let mut out = String::new();
-        let written = glsl::Writer::new(&mut out, &module, &info, &options, &pipeline, Default::default())
-            .and_then(|mut w| w.write());
-        match written {
-            Ok(r) if r.texture_mapping.len() > 16 => {
-                failures.push(format!("{entry}: {} texture units (WebGL 2 has 16)", r.texture_mapping.len()))
-            }
-            Ok(_) => {
-                if let Some(read) = dynamic_light_index(&out) {
+        match glsl::translate(&code, stage) {
+            Ok(out) => {
+                if let Some(read) = dynamic_light_index(&out.glsl) {
                     failures.push(format!("{entry}: a light array indexed by a variable ({read})"));
                 }
+                let back = glsl::GlslStage::from_bytes(&out.to_bytes()).expect("read back");
+                assert_eq!(back.glsl, out.glsl);
+                assert_eq!(back.samplers.len(), out.samplers.len());
             }
             Err(e) => failures.push(format!("{entry}: GLSL ES 3.00: {e}")),
         }

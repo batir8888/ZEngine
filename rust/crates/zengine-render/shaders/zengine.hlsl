@@ -1,5 +1,30 @@
 #ifndef ZENGINE_LIBRARY_INCLUDED
 #define ZENGINE_LIBRARY_INCLUDED
+// What a target lacks, each on its own (shaders may test them too):
+// - ZENGINE_LIGHT_CONSTANTS: no light grid, and the light rows hold only the view-projections of local shadow
+//   slices; the view's most significant lights are in the frame constants (lightPos and the others), at most 8;
+// - ZENGINE_NO_SHADOW_MAPS: the renderer draws no shadow maps;
+// - ZENGINE_NO_CUBE_ARRAYS: no cube map arrays, so no reflection probes;
+// - ZENGINE_NO_REALTIME_PROBES: no real-time probe grids (they need compute);
+// - ZENGINE_GLES: GLSL ES 3.0 through ANGLE: no textureQueryLevels, light arrays read at constant indices only.
+// ZENGINE_WEBGL (web builds on the wgpu renderer over WebGL 2) is all of them.
+#ifdef ZENGINE_WEBGL
+#ifndef ZENGINE_LIGHT_CONSTANTS
+#define ZENGINE_LIGHT_CONSTANTS 1
+#endif
+#ifndef ZENGINE_NO_SHADOW_MAPS
+#define ZENGINE_NO_SHADOW_MAPS 1
+#endif
+#ifndef ZENGINE_NO_CUBE_ARRAYS
+#define ZENGINE_NO_CUBE_ARRAYS 1
+#endif
+#ifndef ZENGINE_NO_REALTIME_PROBES
+#define ZENGINE_NO_REALTIME_PROBES 1
+#endif
+#ifndef ZENGINE_GLES
+#define ZENGINE_GLES 1
+#endif
+#endif
 cbuffer FrameCB : register(b0) {
     row_major float4x4 viewProj;
     row_major float4x4 invViewProj;
@@ -117,8 +142,13 @@ Texture2D skyTex : register(t3);
 Texture2D metalRoughTex : register(t16);              // G roughness, B metallic
 Texture2D occlusionTex : register(t17);               // R occlusion
 Texture2DArray<float> localShadowMap : register(t18);   // spot and point light shadows
-#ifdef ZENGINE_WEBGL
-// No storage buffers: the view's most significant lights are in the frame constants.
+#ifdef ZENGINE_LIGHT_CONSTANTS
+#ifndef ZENGINE_NO_SHADOW_MAPS
+// Only the view-projections of the local shadow slices, four rows each (cb::LOCAL_SHADOW_SLICES of them): small
+// enough for the uniform blocks of WebGL 2.
+cbuffer LightRowsCB : register(b7) { float4 zengineLightData[256]; };
+#endif
+// The view's most significant lights are in the frame constants.
 #define ZENGINE_LIGHT_POS(k) lightPos[k]
 #define ZENGINE_LIGHT_COLOR(k) lightColor[k]
 #define ZENGINE_LIGHT_DIR(k) lightDir[k]
@@ -145,7 +175,7 @@ StructuredBuffer<uint> zengineLightGrid : register(t33);
 Texture2DArray<float> shadowMapRaw : register(t25);
 Texture2DArray<float> localShadowMapRaw : register(t26);
 SamplerState samRaw : register(s2);   // below the samplers of a shader's texture properties (s4..)
-#ifndef ZENGINE_WEBGL   // WebGL 2 has no cube map arrays: web builds draw no reflection probes
+#ifndef ZENGINE_NO_CUBE_ARRAYS   // WebGL 2 has none: no reflection probes there
 TextureCubeArray probeTex : register(t20);              // reflection probe cubemaps (sRGB)
 #endif
 Texture3D giR : register(t21);                          // light probes per channel: constant, normal x, y, z
@@ -258,7 +288,7 @@ float SampleCascade(int c, float3 wpos, float3 N) {
 // Directional shadow: the cascade covering the view depth, blended into the next one (or faded out at the shadow
 // distance) over the last part of its range.
 float SampleShadow(float3 wpos, float3 N) {
-#ifdef ZENGINE_WEBGL   // the GL renderer draws no shadow maps; the filter taps would only slow shader compiles
+#ifdef ZENGINE_NO_SHADOW_MAPS   // the filter taps would only slow shader compiles
     return 1.0;
 #else
     int count = (int)cascadeParams.x;
@@ -313,7 +343,7 @@ float SoftLocal(int slice, float2 uv, float z, float4 soft, float3 wpos) {
 
 // Shadow of a spot or point light k (1 = lit). L points from the surface to the light.
 float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
-#ifdef ZENGINE_WEBGL   // no shadow maps on GL, as above
+#ifdef ZENGINE_NO_SHADOW_MAPS   // as above
     return 1.0;
 #else
     float4 ls = ZENGINE_LIGHT_SHADOW(k);
@@ -345,14 +375,14 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
 // Calls F(i) for the lights 0..count-1 of the frame. WebGL: once per light slot with a literal index, so that the
 // light arrays are read at constant indices (ANGLE on Direct3D 11, Chrome and Edge on Windows, fails to link the lit
 // shaders when a loop counter indexes them; DXC's [unroll] only hints SPIR-V loops).
-#ifdef ZENGINE_WEBGL
+#ifdef ZENGINE_GLES
 #define ZENGINE_EACH_LIGHT(count, F) {     if (0 < (count)) F(0); if (1 < (count)) F(1); if (2 < (count)) F(2); if (3 < (count)) F(3);     if (4 < (count)) F(4); if (5 < (count)) F(5); if (6 < (count)) F(6); if (7 < (count)) F(7); }
 #else
 #define ZENGINE_EACH_LIGHT(count, F) { for (int zl = 0; zl < (count); ++zl) F(zl); }
 #endif
 
 // Every light that reaches `wpos`: F(k) with the light's index.
-#ifdef ZENGINE_WEBGL
+#ifdef ZENGINE_LIGHT_CONSTANTS
 #define ZENGINE_EACH_LIGHT_AT(wpos, F) ZENGINE_EACH_LIGHT((int)params.x, F)
 #else
 // The light grid's cell of a point: the screen tile and the depth slice it is in.
@@ -449,7 +479,7 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, inout float open, inout float4
     if (w > 0.0) {
         float3 size = max(giMax[k].xyz - giMin[k].xyz, 1e-4);
         float3 q = saturate((wpos + N * giBias[k].xyz - giMin[k].xyz) / size);
-#ifndef ZENGINE_WEBGL
+#ifndef ZENGINE_NO_REALTIME_PROBES
         if (giFirst[k].w > 0.5) {
             // Real-time grids know where walls cross their cells: light comes from this side of them only.
             float3 cells = round(size / giMin[k].w);
@@ -524,7 +554,7 @@ float3 ZEngineEnvironment(float3 dir, float roughness) {
         float u = atan2(dir.x, dir.z) / 6.2831853 + 0.5;
         float v = acos(clamp(dir.y, -1.0, 1.0)) / 3.1415927;
         uint w, h, levels;
-#ifdef ZENGINE_WEBGL   // GLSL ES 3.0 has no textureQueryLevels: a full mip chain (sampling clamps to the last)
+#ifdef ZENGINE_GLES   // GLSL ES 3.0 has no textureQueryLevels: a full mip chain (sampling clamps to the last)
         skyTex.GetDimensions(w, h);
         levels = (uint)floor(log2((float)max(max(w, h), 1u))) + 1;
 #else
@@ -542,7 +572,7 @@ float3 ZEngineEnvironment(float3 dir, float roughness) {
 // Reflected light at wpos: the reflection probes whose boxes contain it (blended in from their faces, the best
 // first, box projected when asked), the rest from the sky.
 float3 ZEngineReflection(float3 dir, float roughness, float3 wpos) {
-#ifdef ZENGINE_WEBGL
+#ifdef ZENGINE_NO_CUBE_ARRAYS
     return ZEngineEnvironment(dir, roughness);
 #else
     float3 acc = 0;
@@ -594,7 +624,7 @@ void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float 
     float3 L;
     float3 radiance = ZEngineLightRadianceTo(i, N, wpos, true, L);
     float NdL = saturate(dot(N, L));
-    if (NdL <= 0.0) return;
+    if (NdL <= 0.0 || !any(radiance > 0.0)) return;   // facing away, or out of the light's reach
     float3 H = normalize(L + V);
     float NdH = saturate(dot(N, H)), VdH = saturate(dot(V, H));
     float d = NdH * NdH * (a2 - 1.0) + 1.0;

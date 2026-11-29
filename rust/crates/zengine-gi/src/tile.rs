@@ -8,7 +8,7 @@ use crate::scene::{Rgb, to_linear};
 /// Texels of a tile per side at most: light from a bounce has no use for more.
 const SIZE: usize = 64;
 
-pub(crate) struct Tile {
+pub struct Tile {
     width: usize,
     height: usize,
     /// Red, green, blue (linear when it is colour data) and alpha.
@@ -17,7 +17,7 @@ pub(crate) struct Tile {
 
 impl Tile {
     /// None: a texture without pixels here (a render texture).
-    pub(crate) fn of(t: &Texture) -> Option<Tile> {
+    pub fn of(t: &Texture) -> Option<Tile> {
         let (width, height) = (t.width.max(0) as usize, t.height.max(0) as usize);
         if width == 0 || height == 0 {
             return None;
@@ -53,7 +53,12 @@ impl Tile {
             let block_bytes = match t.format {
                 TextureFormat::Bc1 => 8,
                 TextureFormat::Bc3 => 16,
-                TextureFormat::Rgba8 => return None,
+                // (ETC2 and ASTC only exist in players, Basis only in their files)
+                TextureFormat::Rgba8
+                | TextureFormat::Basis
+                | TextureFormat::Etc2Rgb
+                | TextureFormat::Etc2Rgba
+                | TextureFormat::Astc4x4 => return None,
             };
             // The first mip that still has as many pixels as the tile has texels: what it shows is averaged already.
             let level = (0..t.mips.len()).rev().find(|&l| (width >> l) >= tw && (height >> l) >= th).unwrap_or(0);
@@ -76,13 +81,23 @@ impl Tile {
     }
 
     /// The nearest texel, with the texture repeating.
-    pub(crate) fn at(&self, u: f32, v: f32) -> [f32; 4] {
+    pub fn at(&self, u: f32, v: f32) -> [f32; 4] {
         let x = (((u - u.floor()) * self.width as f32) as usize).min(self.width - 1);
         let y = (((v - v.floor()) * self.height as f32) as usize).min(self.height - 1);
         self.texels[y * self.width + x]
     }
 
-    pub(crate) fn average(&self) -> Rgb {
+    /// Texels per row and rows.
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    /// Red, green, blue and alpha, rows from the top.
+    pub fn texels(&self) -> &[[f32; 4]] {
+        &self.texels
+    }
+
+    pub fn average(&self) -> Rgb {
         let mut sum = [0.0f32; 3];
         for t in &self.texels {
             for c in 0..3 {

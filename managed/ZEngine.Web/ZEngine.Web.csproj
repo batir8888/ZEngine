@@ -6,8 +6,8 @@
        wasm-tools workload); the published _framework/ folder is players/web/dotnet/. Game builds only add their script
        assemblies (to game.pak): the interpreter runs them, so a game build needs no relink. -->
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
-    <LangVersion>14.0</LangVersion>
+    <TargetFramework>net11.0</TargetFramework>
+    <LangVersion>15.0</LangVersion>
     <OutputType>Exe</OutputType>
     <AssemblyName>ZEngine.Web</AssemblyName>
     <RootNamespace>ZEngine.Web</RootNamespace>
@@ -21,19 +21,17 @@
     <CompressionEnabled>false</CompressionEnabled>
     <WasmFingerprintAssets>false</WasmFingerprintAssets>
     <WasmBuildNative>true</WasmBuildNative>
-    <!-- The engine's objects carry target features newer than Emscripten 3.1.56's Binaryen accepts: no optimizing
-         link or wasm-opt pass (rustc optimized the engine's code already). -->
-    <EmccLinkOptimizationFlag>-O0</EmccLinkOptimizationFlag>
-    <WasmRunWasmOpt>false</WasmRunWasmOpt>
     <!-- No DWARF (it would make the module six times larger); function names stay for stack traces. -->
     <WasmNativeDebugSymbols>false</WasmNativeDebugSymbols>
     <WasmNativeStrip>false</WasmNativeStrip>
     <EmccStackSize>8MB</EmccStackSize>
     <EmccInitialHeapSize>268435456</EmccInitialHeapSize>
-    <!-- As zengine-player's build.rs links the web player without .NET: WebGL 2 through EGL, the wrapped
-         eglGetProcAddress (zengine-render's egl_web), and undefined symbols left to abort if called: wasm-bindgen's
-         intrinsics, which glow links but never calls on Emscripten. -->
-    <EmccExtraLDFlags>-sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -lEGL -lGL -sERROR_ON_UNDEFINED_SYMBOLS=0 -Wl,--wrap=eglGetProcAddress --profiling-funcs</EmccExtraLDFlags>
+    <!-- As zengine-player's build.rs links the web player without .NET: WebGPU through the emdawnwebgpu port,
+         WebGL 2 through EGL, a plain ArrayBuffer
+         heap, the engine's legacy Wasm exception instructions translated to the standardized ones Mono uses, and
+         undefined symbols left to abort if called: wasm-bindgen's intrinsics, which glow links but never calls on
+         Emscripten. -->
+    <EmccExtraLDFlags>-sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGROWABLE_ARRAYBUFFERS=0 -sBINARYEN_EXTRA_PASSES=--translate-to-exnref -lEGL -lGL --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=0 --profiling-funcs</EmccExtraLDFlags>
     <ZEngineSources>$(MSBuildThisFileDirectory)..\ZEngine\</ZEngineSources>
   </PropertyGroup>
 

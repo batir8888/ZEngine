@@ -14,6 +14,7 @@
 //! - `--remote`: the control server for agents ([`remote`]), in the player and the dedicated server.
 
 mod args;
+mod dynamic_resolution;
 mod record;
 pub mod remote;
 mod signals;
@@ -28,7 +29,7 @@ use zengine_engine::{BenchRecorder, Engine, EngineConfig, camera_passes, draw_ca
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
 use zengine_platform::{FrameLimiter, Profiler, Window, crash, input, os, profile, profiler};
-use zengine_render::{GraphicsApi, RenderTarget, Renderer, UiDrawData, ViewParams};
+use zengine_render::{GraphicsApi, PendingReadBack, RenderTarget, Renderer, UiDrawData, ViewParams};
 
 pub use args::{Args, is_server_build};
 pub use signals::{request_stop, reset_stop, stop_requested};
@@ -46,7 +47,17 @@ pub fn player_main() -> i32 {
     } else {
         os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default()
     };
-    let args = Args::parse(std::env::args_os(), &exe_dir);
+    let mut argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Web builds with C# start in Mono's Main, which keeps the page's arguments (`?arg=` in the address) to itself:
+    // the page passes them in ZENGINE_ARGS too, one per line.
+    if cfg!(target_os = "emscripten")
+        && let Ok(extra) = std::env::var("ZENGINE_ARGS")
+        && argv.len() <= 1
+    {
+        argv.resize(1, "zengine-player".into());
+        argv.extend(extra.lines().filter(|a| !a.is_empty()).map(Into::into));
+    }
+    let args = Args::parse(argv, &exe_dir);
     // A game keeps full speed when its window loses focus or is hidden (benchmarks run without one).
     os::disable_power_throttling();
     run(args, &exe_dir)
@@ -78,6 +89,11 @@ pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
         if args.server { "ZEngine Server" } else { "ZEngine Player" },
         None,
     );
+    match zengine_render::set_passes_off(&args.render_off) {
+        Ok(()) if !args.render_off.is_empty() => log_info!("Passes not drawn (--render-off): {}", args.render_off),
+        Ok(()) => {}
+        Err(e) => log_warn!("--render-off: {e}"),
+    }
     #[cfg(target_os = "emscripten")]
     if !args.server {
         return run_player_web(args, exe_dir);
@@ -244,20 +260,41 @@ pub fn fallback_view_params(engine: &Engine, width: u32, height: u32) -> ViewPar
 /// Draws one frame of the game into `rt`: the scene through its cameras (render texture cameras first, then those
 /// of display `display` by depth; the fallback view without one), then the UI on top. `ui` is reused.
 pub fn draw_frame(renderer: &mut Renderer, engine: &Engine, rt: &mut RenderTarget, ui: &mut UiDrawData) {
+    draw_frame_at(renderer, engine, rt, ui, None);
+}
+
+/// [`draw_frame`] with the scenes at `dynamic_scale` of the window when that is below the project's render scale
+/// (dynamic resolution; FSR 1 when the project upscales with neither bilinear nor FSR 1, kept for FSR 3.1).
+fn draw_frame_at(
+    renderer: &mut Renderer,
+    engine: &Engine,
+    rt: &mut RenderTarget,
+    ui: &mut UiDrawData,
+    dynamic_scale: Option<f32>,
+) {
     // Visual effects advance once per frame; the cameras only draw them.
     renderer.update_effects(&mut engine.db().borrow_mut(), &engine.scene().borrow(), engine.time.get() as f32);
     renderer.set_texture_streaming(engine.settings().texture_streaming());
     // Upscaling (Project Settings): the scene at the render scale, then up to the window (AMD FSR 1 or bilinear);
     // the UI at full size.
-    let (upscaling, scale, sharpness) = {
+    let (mut upscaling, mut scale, sharpness) = {
         let s = engine.settings();
         (s.upscaling, s.render_scale, s.fsr_sharpness)
     };
-    let mut low = (upscaling != 0 && scale < 0.999).then(|| renderer.take_low_res(rt.width, rt.height, scale));
+    if let Some(d) = dynamic_scale
+        && upscaling != 3
+        && d < (if upscaling == 0 { 1.0 } else { scale }) - 1e-3
+    {
+        upscaling = if upscaling == 0 { 2 } else { upscaling };
+        scale = d;
+    }
+    let mut low =
+        (matches!(upscaling, 1 | 2) && scale < 0.999).then(|| renderer.take_low_res(rt.width, rt.height, scale));
     let scene_rt = low.as_mut().unwrap_or(rt);
     let passes = camera_passes(engine, scene_rt.width, scene_rt.height, 0, &base_view_params(engine));
     if !draw_camera_passes(renderer, engine, &passes, scene_rt) {
-        let vp = fallback_view_params(engine, scene_rt.width, scene_rt.height);
+        let mut vp = fallback_view_params(engine, scene_rt.width, scene_rt.height);
+        vp.temporal_upscale = engine.settings().temporal_upscale();
         renderer.render_scene(&mut engine.db().borrow_mut(), &mut engine.scene().borrow_mut(), &vp, scene_rt);
     }
     if let Some(low) = low {
@@ -412,9 +449,12 @@ struct Game {
     load_end: Instant,
     gc_before: Json,
     recorder: Option<record::Recorder>,
+    /// ScreenCapture files whose frame is still being read back (a browser cannot wait for the GPU).
+    shots: Vec<(Vec<PathBuf>, PendingReadBack)>,
     last: Instant,
     frame: i32,
     limiter: FrameLimiter,
+    dynamic_resolution: dynamic_resolution::DynamicResolution,
     ui: UiDrawData, // reused every frame
     last_cursor: (i32, i32),
     remote: Option<remote::Remote>,
@@ -482,8 +522,7 @@ impl Game {
         let scene_path = start_scene(&engine, &args);
         let benchmark = !args.bench.as_os_str().is_empty();
         let mut bench = benchmark.then(|| {
-            let name =
-                Path::new(&scene_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = Path::new(&scene_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             BenchRecorder::new(&name, args.warmup, if args.frames > 0 { args.frames } else { 600 })
         });
         let load_start = Instant::now();
@@ -526,9 +565,11 @@ impl Game {
             load_end,
             gc_before: Json::Null,
             recorder,
+            shots: Vec::new(),
             last: Instant::now(),
             frame: 0,
             limiter: FrameLimiter::new(),
+            dynamic_resolution: Default::default(),
             ui: UiDrawData::default(),
             last_cursor: (-1, -1),
             remote,
@@ -579,9 +620,18 @@ impl Game {
         if window.is_some() {
             std::mem::swap(renderer.backbuffer(), target);
         }
-        draw_frame(renderer, engine, target, &mut self.ui);
+        // Benchmarks keep the project's scale, so that their numbers compare.
+        let gpu = renderer.take_gpu_time();
+        let dynamic = {
+            let s = engine.settings();
+            (s.dynamic_resolution && !self.benchmark && s.upscaling != 3).then(|| {
+                let max = if matches!(s.upscaling, 1 | 2) { s.render_scale } else { 1.0 };
+                self.dynamic_resolution.update(gpu, max)
+            })
+        };
+        draw_frame_at(renderer, engine, target, &mut self.ui, dynamic);
         let shots = engine.take_screenshot_requests();
-        if !shots.is_empty() || self.recorder.is_some() {
+        if self.recorder.is_some() {
             match renderer.readback_rgba(target) {
                 Some(px) => {
                     Engine::save_screenshots(&shots, target.width, target.height, &px);
@@ -591,7 +641,19 @@ impl Game {
                 }
                 None => log_error!("Frame readback failed (screenshot / recording)"),
             }
+        } else if !shots.is_empty() {
+            self.shots.push((shots, renderer.readback_rgba_start(target)));
         }
+        self.shots.retain_mut(|(paths, pending)| match renderer.readback_rgba_take(pending) {
+            None => true,
+            Some(px) => {
+                match px {
+                    Some(px) => Engine::save_screenshots(paths, pending.width, pending.height, &px),
+                    None => log_error!("Frame readback failed (screenshot)"),
+                }
+                false
+            }
+        });
         self.frame += 1;
         let frame = self.frame;
         let last_frame = !self.benchmark && args.frames > 0 && frame >= args.frames;
@@ -717,6 +779,9 @@ fn finish_bench(
         let _ = std::fs::create_dir_all(dir);
     }
     let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+    // A browser's files are gone with the page: the result goes to the console as well.
+    #[cfg(target_os = "emscripten")]
+    log_info!("Benchmark result: {result}");
     if let Err(e) = zengine_core::files::write_text_file(&args.bench, &text) {
         log_error!("Could not write {}: {e}", args.bench.display());
     }

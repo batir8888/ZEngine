@@ -2,20 +2,22 @@ cbuffer MaterialCB : register(b2) {
     float4 matColor;
     float4 emission;
     float4 misc;            // x: specular, y: shininess, z: unlit, w: has texture
-    float4 tiling;          // xy
-    float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff
-    float4 misc3;           // x: has normal map, y: normal scale
+    float4 tiling;          // xy, zw: of the detail maps
+    float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff, z: maps on uv1 (MapUv)
+    float4 misc3;           // x: has normal map, y: normal scale, z: has detail normal map, w: its scale
     float4 misc4;           // x: metallic, y: roughness, z: occlusion strength
-    float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map
+    float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map, w: has detail albedo
 };
 Texture2D emissionTex : register(t19);   // colour (sRGB), multiplies the emission colour
+Texture2D detailAlbedoTex : register(t8);   // raw: twice its value multiplies the albedo (0.5 grey neutral)
+Texture2D detailNormalTex : register(t9);   // tangent space, over the normal map
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut {
     float4 pos : SV_POSITION;
     float3 wpos : TEXCOORD0;
     float3 nrm : TEXCOORD1;
     float2 uv : TEXCOORD2;
-    float2 uv2 : TEXCOORD3;   // lightmap (lightmapped draws)
+    float2 uv2 : TEXCOORD3;   // lightmap (lightmapped draws), else the second UV set (uv of meshes without one)
 };
 
 VSOut VSMesh(VSIn i) {
@@ -25,7 +27,7 @@ VSOut VSMesh(VSIn i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)worldInvT);
     o.uv = i.uv;
-    o.uv2 = 0;
+    o.uv2 = i.uv;
     return o;
 }
 
@@ -57,13 +59,13 @@ VSOut VSMeshInst(VSInInst i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, n);
     o.uv = i.uv;
-    o.uv2 = 0;
+    o.uv2 = i.uv;
     return o;
 }
 
 struct VSInSkin {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
-    uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT;
+    uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; float2 uv1 : TEXCOORD1;
 };
 VSOut VSSkinned(VSInSkin i) {
     float4x4 m = bones[i.joints.x] * i.weights.x + bones[i.joints.y] * i.weights.y +
@@ -74,7 +76,7 @@ VSOut VSSkinned(VSInSkin i) {
     o.pos = mul(wp, viewProj);
     o.nrm = mul(i.nrm, (float3x3)m);
     o.uv = i.uv;
-    o.uv2 = 0;
+    o.uv2 = i.uv1;
     return o;
 }
 
@@ -86,6 +88,15 @@ float3 DecodeNormal(float2 f) {
     float t = saturate(-n.z);
     n.xy += select(n.xy >= 0.0, -t, t);
     return normalize(n);
+}
+
+// The texture coordinates of a map (misc2.z bit: 1 albedo, 2 normal, 4 metallic/roughness, 8 occlusion, 16 emission,
+// 32 the detail maps): the second set when the material asks for it, never on lightmapped draws (their uv2 is the
+// lightmap's).
+float2 MapUv(VSOut i, uint bit) {
+    uint maps = lodFade.w > 0.5 ? 0u : (uint)(misc2.z + 0.5);
+    float2 uv = (maps & bit) != 0u ? i.uv2 : i.uv;
+    return uv * (bit == 32u ? tiling.zw : tiling.xy);
 }
 
 // The built-in material. `gbuf` (screen-space reflections): xy octahedral normal, z smoothness, w reflectance at
@@ -105,22 +116,30 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     float3 N = normalize(i.nrm);
     if (!front) N = -N;
     if (misc3.x > 0.5) {
-        float3 tn = normalTex.Sample(samLinear, i.uv * tiling.xy).xyz * 2.0 - 1.0;
+        float2 nuv = MapUv(i, 2u);
+        float3 tn = normalTex.SampleBias(samLinear, nuv, debugParams.w).xyz * 2.0 - 1.0;
         tn.xy *= misc3.y;
-        N = PerturbNormal(N, i.wpos, i.uv * tiling.xy, tn);
+        N = PerturbNormal(N, i.wpos, nuv, tn);
+    }
+    if (misc3.z > 0.5) {   // the detail normal tilts the surface again, in the frame of its own coordinates
+        float2 duv = MapUv(i, 32u);
+        float3 dn = detailNormalTex.SampleBias(samLinear, duv, debugParams.w).xyz * 2.0 - 1.0;
+        dn.xy *= misc3.w;
+        N = PerturbNormal(N, i.wpos, duv, dn);
     }
     float3 V = normalize(cameraPos.xyz - i.wpos);
     float3 albedo = ToLinear(matColor.rgb * tint.rgb);
     float alpha = matColor.a * tint.a;
     if (misc.w > 0.5) {
-        float4 t = albedoTex.Sample(samLinear, i.uv * tiling.xy);
+        float4 t = albedoTex.SampleBias(samLinear, MapUv(i, 1u), debugParams.w);
         albedo *= t.rgb;
         alpha *= t.a;
     }
+    if (misc5.w > 0.5) albedo *= detailAlbedoTex.SampleBias(samLinear, MapUv(i, 32u), debugParams.w).rgb * 2.0;
     if (misc2.x > 0.5 && misc2.x < 1.5) clip(alpha - misc2.y);
     float outAlpha = misc2.x > 1.5 ? saturate(alpha) : 1.0;
     float3 em = ToLinear(emission.rgb);
-    if (misc5.z > 0.5) em *= emissionTex.Sample(samLinear, i.uv * tiling.xy).rgb;
+    if (misc5.z > 0.5) em *= emissionTex.SampleBias(samLinear, MapUv(i, 16u), debugParams.w).rgb;
     // Scene view draw modes.
     int dm = (int)(debugParams.x + 0.5);
     if (dm == 3) return float4(albedo + em, outAlpha);                       // unlit: textures and colors only
@@ -152,13 +171,12 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     if (misc.z > 0.5) return float4(lerp(albedo + em, ToLinear(fogColor.rgb), fog), outAlpha);
 
     float metallic = misc4.x, roughness = misc4.y, ao = 1.0;
-    float2 muv = i.uv * tiling.xy;
     if (misc5.x > 0.5) {
-        float3 mr = metalRoughTex.Sample(samLinear, muv).rgb;   // glTF layout: G roughness, B metallic
+        float3 mr = metalRoughTex.SampleBias(samLinear, MapUv(i, 4u), debugParams.w).rgb;   // glTF layout: G roughness, B metallic
         roughness *= mr.g;
         metallic *= mr.b;
     }
-    if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.Sample(samLinear, muv).r, misc4.z);
+    if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.SampleBias(samLinear, MapUv(i, 8u), debugParams.w).r, misc4.z);
     if (dm == 4) metallic = 0.0;
     // Lightmapped objects take their ambient light from the lightmap, the others from the probes / the scene.
     float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos);
@@ -177,7 +195,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
 // The shadow of a cutout material: light comes through its holes.
 void PSShadowCutout(VSOut i) {
     float alpha = matColor.a * tint.a;
-    if (misc.w > 0.5) alpha *= albedoTex.Sample(samLinear, i.uv * tiling.xy).a;
+    if (misc.w > 0.5) alpha *= albedoTex.SampleBias(samLinear, MapUv(i, 1u), debugParams.w).a;
     clip(alpha - misc2.y);
 }
 
@@ -280,6 +298,45 @@ FsOut VSFull(uint id : SV_VertexID) {
     o.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return o;
 }
+// Motion goes from the current pixel to its previous unjittered UV, including deformation.
+float2 MotionUV(float4 p) { return p.xy / max(p.w, 0.00001) * float2(0.5,-0.5); }
+float4 PSCameraMotion(FsOut i) : SV_Target {
+    float4 clip = float4(i.uv * float2(2,-2) + float2(-1,1), SceneDepth(i.uv), 1);
+    float4 wp = mul(clip, pInvViewProj);
+    return float4(MotionUV(mul(wp,pPrevViewProj)) - MotionUV(mul(wp,pViewProj)),0,1);
+}
+float PSDisplayDepth(FsOut i) : SV_Depth { return SceneDepth(i.uv + p0.xy); }
+
+struct MotionVertex {float4 pos : SV_POSITION; float4 current : TEXCOORD0; float4 previous : TEXCOORD1;};
+MotionVertex ProjectMotion(float4 now,float4 last) {
+    MotionVertex o;
+    o.pos = mul(now,viewProj);
+    o.current = mul(now,pViewProj);
+    o.previous = mul(last,pPrevViewProj);
+    return o;
+}
+struct MotionInstance {
+    float3 pos : POSITION;
+    float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2;
+    float4 p0 : PREVWORLD0; float4 p1 : PREVWORLD1; float4 p2 : PREVWORLD2;
+};
+MotionVertex VSMotion(MotionInstance i) {
+    float4 p = float4(i.pos,1);
+    return ProjectMotion(float4(dot(p,i.w0),dot(p,i.w1),dot(p,i.w2),1),
+                         float4(dot(p,i.p0),dot(p,i.p1),dot(p,i.p2),1));
+}
+cbuffer PreviousSkin : register(b6) { row_major float4x4 oldBones[256]; };
+struct MotionSkin { float3 pos : POSITION; uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; };
+MotionVertex VSSkinMotion(MotionSkin i) {
+    float4x4 now = bones[i.joints.x]*i.weights.x + bones[i.joints.y]*i.weights.y +
+                   bones[i.joints.z]*i.weights.z + bones[i.joints.w]*i.weights.w;
+    float4x4 last = oldBones[i.joints.x]*i.weights.x + oldBones[i.joints.y]*i.weights.y +
+                    oldBones[i.joints.z]*i.weights.z + oldBones[i.joints.w]*i.weights.w;
+    return ProjectMotion(mul(float4(i.pos,1),now),mul(float4(i.pos,1),last));
+}
+float4 PSMotion(MotionVertex i) : SV_Target {
+    return float4(MotionUV(i.previous) - MotionUV(i.current),0,1);
+}
 SamplerState samPostLin : register(s2);
 float4 PSBright(FsOut i) : SV_Target {
     float3 c = hdrTex.Sample(samPostLin, i.uv).rgb;
@@ -309,6 +366,126 @@ float4 PSEncode(FsOut i) : SV_Target { return float4(EncodeSrgb(hdrTex.Sample(sa
 float4 PSDecode(FsOut i) : SV_Target {
     float3 c = saturate(hdrTex.Sample(samPostLin, i.uv).rgb);
     return float4(c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4), 1.0);
+}
+// SMAA 1x (Jimenez, Echevarria, Sousa, Gutierrez, "Enhanced Subpixel Morphological Antialiasing", 2012): the edges
+// of the image, how much of each pixel the line through such an edge covers, and the blend of neighbours by that.
+// The areas are computed here instead of read from SMAA's lookup textures, and diagonal patterns are left out (as in
+// its Medium preset). Every read is a Load: no derivatives. p0.x: the image reads decoded; p2: its size and a texel.
+static const int SMAA_STEPS = 32;
+bool SmaaInside(int2 p) { return p.x >= 0 && p.y >= 0 && p.x < int(p2.x) && p.y < int(p2.y); }
+float SmaaLuma(int2 p) {
+    float3 c = hdrTex.Load(int3(clamp(p, int2(0, 0), int2(p2.xy) - 1), 0)).rgb;
+    if (p0.x > 0.5) c = EncodeSrgb(c);
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+// r: an edge on the pixel's left side, g: on its top side.
+float4 PSSmaaEdges(FsOut i) : SV_Target {
+    int2 p = int2(i.pos.xy);
+    float l = SmaaLuma(p);
+    float2 side = float2(SmaaLuma(p + int2(-1, 0)), SmaaLuma(p + int2(0, -1)));
+    float2 delta = abs(l - side);
+    float2 edges = step(0.1, delta);
+    if (edges.x + edges.y == 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    // A much stronger step next to an edge hides it.
+    float2 opposite = abs(l - float2(SmaaLuma(p + int2(1, 0)), SmaaLuma(p + int2(0, 1))));
+    float2 beyond = abs(side - float2(SmaaLuma(p + int2(-2, 0)), SmaaLuma(p + int2(0, -2))));
+    float2 strongest = max(delta, max(opposite, beyond));
+    edges *= step(max(strongest.x, strongest.y), 2.0 * delta);
+    return float4(edges, 0.0, 0.0);
+}
+// The edges of pixel p (none outside the image).
+float2 SmaaEdge(int2 p) {
+    if (!SmaaInside(p)) return float2(0.0, 0.0);
+    return hdrTex.Load(int3(p, 0)).rg;
+}
+// The edges crossing a line where pixel q begins along it: x on the pixel's side of the line, y across it.
+float2 SmaaCrossing(int2 q, int2 across, float2 crossMask) {
+    return float2(dot(SmaaEdge(q), crossMask), dot(SmaaEdge(q + across), crossMask));
+}
+// What a straight piece of the line from height ya at a to yb at b covers of the pixel from x0 to x0 + 1: x on the
+// pixel's side (positive heights), y across. A piece ends on the edge, so it keeps to one side.
+float2 SmaaPiece(float a, float b, float ya, float yb, float x0) {
+    float from = max(a, x0);
+    float to = min(b, x0 + 1.0);
+    if (to <= from) return float2(0.0, 0.0);
+    float height = lerp(ya, yb, ((from + to) * 0.5 - a) / (b - a));
+    float area = height * (to - from);
+    return float2(max(area, 0.0), max(-area, 0.0));
+}
+// The line through the edge on pixel p's side towards `across`, running `along`; lineMask picks the edge's channel.
+// Returns x: how much of p blends with the pixel across, y: how much that pixel blends with p.
+float2 SmaaArea(int2 p, int2 along, int2 across, float2 lineMask) {
+    float2 crossMask = lineMask.yx;
+    // To both ends: where an edge crosses the line, or the line stops.
+    int before = 0;
+    float2 c1 = SmaaCrossing(p, across, crossMask);
+    [loop] for (int k = 0; k < SMAA_STEPS; k++) {
+        if (c1.x + c1.y > 0.0 || dot(SmaaEdge(p - along * (before + 1)), lineMask) < 0.5) break;
+        before++;
+        c1 = SmaaCrossing(p - along * before, across, crossMask);
+    }
+    int after = 0;
+    float2 c2 = SmaaCrossing(p + along, across, crossMask);
+    [loop] for (int k = 0; k < SMAA_STEPS; k++) {
+        if (c2.x + c2.y > 0.0 || dot(SmaaEdge(p + along * (after + 1)), lineMask) < 0.5) break;
+        after++;
+        c2 = SmaaCrossing(p + along * (after + 1), across, crossMask);
+    }
+    // The line leaves an end half a pixel towards the side its crossing edge is on; edges on both sides take the side
+    // opposite to the other end's.
+    float h1 = 0.5 * (c1.x - c1.y);
+    float h2 = 0.5 * (c2.x - c2.y);
+    if (c1.x > 0.5 && c1.y > 0.5) h1 = -h2;
+    if (c2.x > 0.5 && c2.y > 0.5) h2 = -h1;
+    float span = float(before + after + 1);
+    float2 area = SmaaPiece(0.0, span * 0.5, h1, 0.0, float(before)) +
+                  SmaaPiece(span * 0.5, span, 0.0, h2, float(before));
+    // Corners stay sharp: less blending where a crossing edge goes on past the staircase.
+    float2 nearer = step(float2(before, after), float2(after, before));
+    float2 rounding = 0.75 * nearer / (nearer.x + nearer.y);
+    int2 first = p - along * before;
+    int2 last = p + along * (after + 1);
+    float2 keep = float2(1.0, 1.0);
+    keep.x -= rounding.x * dot(SmaaEdge(first - across), crossMask) +
+              rounding.y * dot(SmaaEdge(last - across), crossMask);
+    keep.y -= rounding.x * dot(SmaaEdge(first + across * 2), crossMask) +
+              rounding.y * dot(SmaaEdge(last + across * 2), crossMask);
+    return area * saturate(keep);
+}
+// rg: across the pixel's top edge (it takes the pixel above, the pixel above takes it); ba: across its left edge.
+float4 PSSmaaWeights(FsOut i) : SV_Target {
+    int2 p = int2(i.pos.xy);
+    float2 e = SmaaEdge(p);
+    float4 w = float4(0.0, 0.0, 0.0, 0.0);
+    if (e.g > 0.5) w.rg = SmaaArea(p, int2(1, 0), int2(0, -1), float2(0.0, 1.0));
+    if (e.r > 0.5) w.ba = SmaaArea(p, int2(0, 1), int2(-1, 0), float2(1.0, 0.0));
+    return w;
+}
+float4 SmaaWeight(int2 p) {
+    if (!SmaaInside(p)) return float4(0.0, 0.0, 0.0, 0.0);
+    return bloomTex.Load(int3(p, 0));
+}
+// The image (t0, linear light) blended with the neighbours the weights (t1) give, along the stronger direction.
+float4 PSSmaaBlend(FsOut i) : SV_Target {
+    int2 p = int2(i.pos.xy);
+    float4 own = SmaaWeight(p);
+    float left = own.b;
+    float top = own.r;
+    float right = SmaaWeight(p + int2(1, 0)).a;
+    float bottom = SmaaWeight(p + int2(0, 1)).g;
+    bool horizontal = max(left, right) > max(top, bottom);
+    float2 w = float2(bottom, top);
+    float2 dir = float2(0.0, p2.w);
+    if (horizontal) {
+        w = float2(right, left);
+        dir = float2(p2.z, 0.0);
+    }
+    float sum = w.x + w.y;
+    if (sum < 1e-5) return float4(hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb, 1.0);
+    // A linear sample off the centre by w is the pixel mixed with its neighbour by w.
+    float3 a = hdrTex.SampleLevel(samPostLin, i.uv + dir * w.x, 0).rgb;
+    float3 b = hdrTex.SampleLevel(samPostLin, i.uv - dir * w.y, 0).rgb;
+    return float4((a * w.x + b * w.y) / sum, 1.0);
 }
 // FXAA (after FXAA 3.11 "quality", Timothy Lottes): edge-directed anti-aliasing of the finished image in gamma
 // space (t0, the target's UNORM view). p2.zw: one texel.
@@ -427,7 +604,9 @@ float GradientNoise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06
 float4 PSSsr(FsOut i) : SV_Target {
     float d = SceneDepth(i.uv);
     if (d >= 0.99999) return 0;
-    float4 g = extraTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * p9.xy, 0));
+    uint2 materialSize;
+    extraTex.GetDimensions(materialSize.x, materialSize.y);
+    float4 g = extraTex.Load(int3(clamp(i.uv + p14.zw, 0.0, 0.9999) * materialSize, 0));
     if (g.z < 0.05) return 0;
     float3 p = WorldFromDepth(i.uv, d);
     float3 n = DecodeNormal(g.xy);
@@ -680,7 +859,7 @@ GiTargets PSGiSpatial(FsOut i) {
                 float3 sn = DecodeNormal(extraTex.Load(GiFullPixel(float2(at) + 0.5)).xy);
                 float nw = max(dot(n, sn), 0.0);
                 nw *= nw; nw *= nw; nw *= nw;
-                float h = (x == 0 ? 1.0 : 0.5) * (y == 0 ? 1.0 : 0.5);
+                float h = (x == 0 ? 1.0f : 0.5f) * (y == 0 ? 1.0f : 0.5f);
                 float w = h * nw * saturate(1.0 - abs(s.z - z) / (0.02 * z + 0.02)) * (s.z > 0.0 ? 1.0 : 0.0);
                 gi += giATex.Load(int3(at, 0)) * w;
                 bent += s.xy * w;

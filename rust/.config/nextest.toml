@@ -1,0 +1,42 @@
+# cargo nextest run --workspace: every test in its own process, all the test binaries at once. `cargo test` runs the
+# binaries one after another (2026-11-23: 144 s against 40-60 s here, 125 s against 94-105 s on a heat-soaked laptop).
+
+experimental = ["setup-scripts"]
+
+[test-groups]
+# auto_lighting draws frames until the probes have their light; side by side they keep the GPU busy for every other
+# test (the same as the mutex in the file, which only holds within one process).
+auto-lighting = { max-threads = 1 }
+# One headless editor at a time (`EDITOR` in zengine-cli/tests/it/live.rs, also per process only).
+live-editor = { max-threads = 1 }
+
+# ZEngine.dll once for the tests that start CoreCLR (or a player that does), instead of a `dotnet build` of
+# managed/ZEngine in each of them at the same time. Not for zengine-editor's `it`: with ZENGINE_MANAGED_DIR it starts
+# CoreCLR too, which these tests do not need.
+[scripts.setup.managed]
+command = 'python ../tools/nextest/managed.py'
+
+[profile.default]
+slow-timeout = { period = "60s" }
+
+[[profile.default.scripts]]
+filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
+setup = 'managed'
+
+[[profile.default.overrides]]
+filter = 'package(zengine-render) & test(/^auto_lighting::/)'
+test-group = 'auto-lighting'
+
+[[profile.default.overrides]]
+filter = 'package(zengine-cli) & test(/^live::/)'
+test-group = 'live-editor'
+
+# The longest tests start first: the run lasts as long as the last of them. CoreCLR starts, Roslyn compiles and the
+# JIT warms up in each of these processes, which slow down most when they share the CPU.
+[[profile.default.overrides]]
+filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools)'
+priority = 100
+
+[[profile.default.overrides]]
+filter = 'package(zengine-render) & (test(/^d3d12::a_window_renders/) | test(/^vulkan::/) | test(/^gpu_bake::/) | test(/^precompile::/) | test(/^shadergraph::/)) | package(zengine-gi) & test(/^realtime::/)'
+priority = 50

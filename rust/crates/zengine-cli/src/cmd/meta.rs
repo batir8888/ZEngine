@@ -93,7 +93,7 @@ pub fn doctor(g: &Global) -> CliResult<Report> {
     }
     match zengine_script::find_hostfxr() {
         Some(p) => c.add("dotnet", "ok", format!("hostfxr: {}", p.display())),
-        None => c.add("dotnet", "fail", "No .NET runtime (hostfxr) found: C# scripts cannot run; install .NET 10"),
+        None => c.add("dotnet", "fail", "No .NET runtime (hostfxr) found: C# scripts cannot run; install .NET 11"),
     }
     match managed_dir(editor.as_ref().ok().map(PathBuf::as_path)) {
         Some(d) => c.add("managed", "ok", d.display().to_string()),

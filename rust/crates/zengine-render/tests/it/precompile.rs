@@ -7,10 +7,12 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::files;
 use zengine_math::{Color, Mat4, Quat, Vec3};
-use zengine_render::precompile::{nearest_variant, pass_variants, precompile};
-use zengine_render::program::{add_shipped_cache, remove_shipped_cache, shipped_misses};
-use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
-use zengine_render::shader::ShaderAsset;
+use zengine_render::dxc::Stage;
+use zengine_render::precompile::{Outputs, nearest_variant, pass_variants, precompile, precompile_with};
+use zengine_render::program::{add_shipped_cache, glsl_file_name, remove_shipped_cache, shipped_misses, webgl_defines};
+use zengine_render::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
+use zengine_render::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY};
+use zengine_render::wgsl::WgslStage;
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
@@ -207,7 +209,7 @@ fn builds_ship_the_variants_their_materials_use() {
 
     // ---- the build: built-in stages, 2 x 3 forward and 2 ShadowCaster variants, 2 of the unused shader and 1 of the
     // lit one (3 stages each, the lit one 2 more fragment stages with the g-buffer targets, and the same 5 again for
-    // lightmapped objects), 1 kernel, the stages of the effect, the manifest and the culling kernels
+    // lightmapped objects), 1 kernel, the stages of the effect, the manifest, the culling and the cascade kernels
     let cache = root.join("Build").join("ShaderCache");
     let mats: Vec<Arc<Material>> = refs.iter().map(|r| db.load_material(r).unwrap()).collect();
     let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
@@ -215,7 +217,11 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!((report.variants, report.stripped), (11, 6));
     let dxil =
         |files: &[std::path::PathBuf]| files.iter().filter(|f| f.extension().is_some_and(|e| e == "dxil")).count();
-    let stages = BUILTIN_STAGES.len() + zengine_render::vfx::VFX_STAGES.len() + culling_kernels().len();
+    let stages = BUILTIN_STAGES.len()
+        + zengine_render::vfx::VFX_STAGES.len()
+        + culling_kernels().len()
+        + cascade_kernels().count()
+        + zengine_render::renderer::fsr3_kernels().len();
     assert_eq!(report.files.len() - dxil(&report.files), stages + 11 * 3 + 2 + 5 + 1 + 1);
     // The same stages as DXIL, but for the vertex stages with semantics (11 variants and the lightmapped one).
     assert_eq!(dxil(&report.files), stages + 11 * 2 + 2 + 4 + 1);
@@ -229,19 +235,42 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(count("Assets/Lit.shader", "0"), 1);
     let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert_eq!(again.files, report.files);
-    // Web builds carry no DXIL.
-    let linux = root.join("Build").join("WebCache");
-    let other = zengine_render::precompile::precompile_with(
-        &mut db,
-        &linux,
-        &mats,
-        &shaders,
-        std::slice::from_ref(&compute),
-        &effects,
-        &[],
-        false,
-    );
-    assert_eq!((other.files.len(), dxil(&other.files)), (report.files.len() - dxil(&report.files), 0));
+    // Web builds: WebGPU runs WGSL reflected by the DXIL listing, WebGL 2 GLSL of the graphics stages (no compute
+    // kernels and no visual effects, which the player without compute does not draw).
+    let kind = |files: &[PathBuf], ext: &str| files.iter().filter(|f| f.extension().is_some_and(|e| e == ext)).count();
+    let kinds = |files: &[PathBuf]| (kind(files, "spv"), kind(files, "dxil"), kind(files, "wgsl"), kind(files, "glsl"));
+    let mut web = |dir: &str, outputs, compute: &[String], effects: &[String]| {
+        let r =
+            precompile_with(&mut db, &root.join("Build").join(dir), &mats, &shaders, compute, effects, &[], outputs);
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        r.files
+    };
+    let webgpu = web("WebGpuCache", Outputs::WEBGPU, std::slice::from_ref(&compute), &effects);
+    let webgl = web("WebGlCache", Outputs::WEBGL, &[], &[]);
+    let spirv = kind(&report.files, "spv");
+    assert_eq!(kinds(&report.files), (spirv, dxil(&report.files), 0, 0));
+    assert_eq!(kinds(&webgpu), (0, dxil(&report.files), dxil(&report.files), 0));
+    let graphics = BUILTIN_STAGES.iter().filter(|s| s.1 != Stage::Compute).count() + 11 * 2 + 2 + 4;
+    assert_eq!(kinds(&webgl), (0, graphics, 0, graphics));
+    // The web player, without compute, looks the built-in stages up by the names the build gave them.
+    let builtin = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+    for (entry, stage) in BUILTIN_STAGES.into_iter().filter(|s| s.1 != Stage::Compute) {
+        let name = glsl_file_name(&builtin, entry, stage, &webgl_defines(&[]));
+        assert!(webgl.iter().any(|f| f.ends_with(&name)), "{entry}: {name}");
+    }
+    // The WGSL of every stage is valid WGSL, with the bindings the player lays out.
+    for f in webgpu.iter().filter(|f| f.extension().is_some_and(|e| e == "wgsl")) {
+        let stage = WgslStage::from_bytes(&std::fs::read(f).unwrap()).unwrap();
+        assert_eq!(WgslStage::from_bytes(&stage.to_bytes()).unwrap(), stage);
+        let module = naga::front::wgsl::parse_str(&stage.wgsl).unwrap_or_else(|e| panic!("{}: {e}", stage.entry));
+        // pack2x16float and the like (the GI kernels' half-float data) are core WGSL; naga asks for a capability.
+        let caps =
+            naga::valid::Capabilities::CUBE_ARRAY_TEXTURES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{}: {e:?}", stage.entry));
+        assert!(module.entry_points.iter().any(|e| e.name == stage.entry), "{}", stage.entry);
+    }
 
     // ---- the player: everything it compiles is in the shipped cache, the built-in programs included
     add_shipped_cache(cache.clone());

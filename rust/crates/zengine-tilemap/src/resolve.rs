@@ -164,6 +164,12 @@ pub fn resolved_cells<'a>(db: &AssetDatabase, tm: &'a mut Tilemap) -> &'a HashMa
     &tm.resolve_cache.as_ref().and_then(|c| c.downcast_ref::<Cache>()).expect("cache").resolved
 }
 
+/// The resolved cells of `tm` as [`resolved_cells`] last left them, without checking them: `None` before its first
+/// call. For readers that only get `&Tilemap` (the renderer's views, after its world update called it).
+pub fn cached_cells(tm: &Tilemap) -> Option<&HashMap<i64, Resolved>> {
+    tm.resolve_cache.as_ref().and_then(|c| c.downcast_ref::<Cache>()).map(|c| &c.resolved)
+}
+
 /// The resolved view of one cell; `None` for empty cells (or tiles that cannot be loaded).
 pub fn resolve(db: &AssetDatabase, tm: &mut Tilemap, x: i32, y: i32) -> Option<Resolved> {
     resolved_cells(db, tm).get(&tile_key(x, y)).cloned()

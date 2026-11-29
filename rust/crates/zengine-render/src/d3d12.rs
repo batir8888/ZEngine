@@ -23,10 +23,11 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_DEBUG, DXGI_CREATE_FACTORY_FLAGS,
-    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
+    DXGI_FEATURE_PRESENT_ALLOW_TEARING, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING,
     DXGI_QUERY_VIDEO_MEMORY_INFO, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIAdapter3, IDXGIFactory6,
-    IDXGIOutput, IDXGISwapChain3,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1,
+    IDXGIAdapter3, IDXGIFactory6, IDXGIOutput, IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_DEBUG_DXGI, DXGI_INFO_QUEUE_MESSAGE, DXGI_INFO_QUEUE_MESSAGE_SEVERITY_WARNING, DXGIGetDebugInterface1,
@@ -256,6 +257,7 @@ fn dxgi(f: Format) -> DXGI_FORMAT {
         Format::Bgra8Unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
         Format::Bgra8UnormSrgb => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
         Format::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        Format::Rgb9e5 => DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
         Format::R32Float => DXGI_FORMAT_R32_FLOAT,
         Format::Rg32Float => DXGI_FORMAT_R32G32_FLOAT,
         Format::R32Uint => DXGI_FORMAT_R32_UINT,
@@ -263,6 +265,13 @@ fn dxgi(f: Format) -> DXGI_FORMAT {
         Format::Bc1Srgb => DXGI_FORMAT_BC1_UNORM_SRGB,
         Format::Bc3 => DXGI_FORMAT_BC3_UNORM,
         Format::Bc3Srgb => DXGI_FORMAT_BC3_UNORM_SRGB,
+        // Not in D3D12: textures only get them on GPUs that have them (web builds on phones).
+        Format::Etc2Rgb
+        | Format::Etc2RgbSrgb
+        | Format::Etc2Rgba
+        | Format::Etc2RgbaSrgb
+        | Format::Astc4x4
+        | Format::Astc4x4Srgb => DXGI_FORMAT_UNKNOWN,
         Format::Depth32Float => DXGI_FORMAT_D32_FLOAT,
         Format::Depth24Stencil8 => DXGI_FORMAT_D24_UNORM_S8_UINT,
     }
@@ -671,7 +680,12 @@ struct Inner {
     ray_queries: bool,
     /// Argument layouts of indirect indexed draws and dispatches.
     draw_indexed_signature: ID3D12CommandSignature,
+    /// The same every second record ([`crate::rhi::DRAW_INDEXED_STRIDES`]).
+    draw_indexed_pairs_signature: ID3D12CommandSignature,
     dispatch_signature: ID3D12CommandSignature,
+    /// Last: the driver objects go with the driver lock held. A D3D12 device goes with the last reference to any of
+    /// its objects, so every object that outlives its call holds the `Inner` (as its last field, too).
+    teardown: crate::driver::Teardown,
 }
 
 /// See [`Inner::recycled`].
@@ -792,6 +806,7 @@ impl Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         let _ = self.wait(self.signalled.load(Ordering::SeqCst));
+        self.teardown.begin();
         // SAFETY: the event was created by `Device::new` and nothing waits on it any more.
         unsafe {
             let _ = CloseHandle(self.event);
@@ -824,7 +839,6 @@ fn descriptor_heap(
 /// A D3D12 device on the high-performance adapter, with one direct queue.
 pub struct Device {
     factory: IDXGIFactory6,
-    inner: Arc<Inner>,
     /// The debug layer's messages (with `debug`).
     info: Option<ID3D12InfoQueue>,
     /// DXGI's (swap chains), with `debug`.
@@ -833,13 +847,17 @@ pub struct Device {
     memory: Option<IDXGIAdapter3>,
     /// The adapter's name.
     pub name: String,
+    /// Last, see [`Inner::teardown`].
+    inner: Arc<Inner>,
 }
 
 impl Device {
     /// The first hardware adapter that makes a feature level 11.0 device of resource binding tier 2 or more, by GPU
-    /// preference. `debug` turns on the D3D12 debug layer for the whole process (from then on every device has it);
-    /// see [`Device::debug_messages`].
+    /// preference: the fastest GPU, or with `ZENGINE_GPU_PREFERENCE=low-power` the most frugal one (the integrated GPU of
+    /// a laptop, to measure what a game costs there). `debug` turns on the D3D12 debug layer for the whole process
+    /// (from then on every device has it); see [`Device::debug_messages`].
     pub fn new(debug: bool) -> Result<Device, String> {
+        let _driver = crate::driver::lock();
         // SAFETY: plain D3D12/DXGI calls; every out pointer is a local that outlives the call.
         unsafe {
             let mut flags = DXGI_CREATE_FACTORY_FLAGS(0);
@@ -852,11 +870,13 @@ impl Device {
                 flags = DXGI_CREATE_FACTORY_DEBUG;
             }
             let factory: IDXGIFactory6 = check("DXGI factory", CreateDXGIFactory2(flags))?;
+            let preference = match std::env::var("ZENGINE_GPU_PREFERENCE").as_deref() {
+                Ok("low-power") => DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+                _ => DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            };
             let mut found = None;
             for i in 0.. {
-                let Ok(adapter) =
-                    factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-                else {
+                let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(i, preference) else {
                     break;
                 };
                 let desc = check("adapter description", adapter.GetDesc1())?;
@@ -988,6 +1008,11 @@ impl Device {
                 D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
                 size_of::<D3D12_DRAW_INDEXED_ARGUMENTS>() as u32,
             )?;
+            let draw_indexed_pairs_signature = command_signature(
+                &device,
+                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+                2 * size_of::<D3D12_DRAW_INDEXED_ARGUMENTS>() as u32,
+            )?;
             let dispatch_signature = command_signature(
                 &device,
                 D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
@@ -1000,6 +1025,7 @@ impl Device {
                 null_srv,
                 null_uav,
                 draw_indexed_signature,
+                draw_indexed_pairs_signature,
                 dispatch_signature,
                 full_tables: options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_3.0,
                 ray_queries,
@@ -1014,6 +1040,7 @@ impl Device {
                 root,
                 ring,
                 samplers,
+                teardown: Default::default(),
             };
             let memory = factory.EnumAdapterByLuid::<IDXGIAdapter3>(inner.device.GetAdapterLuid()).ok();
             Ok(Device { factory, inner: Arc::new(inner), info, dxgi_info, memory, name })
@@ -1087,6 +1114,7 @@ impl Device {
             states: Mutex::new(vec![state; subresources as usize]),
             planes: if desc.format.has_stencil() { 2 } else { 1 },
             desc,
+            _device: self.inner.clone(),
         });
         let d = &shared.desc;
         let full = ViewDesc { dimension: d.view_dimension(), format: None, mips: 0..d.mips, layers: 0..d.layers };
@@ -1316,6 +1344,20 @@ impl Device {
     /// A swap chain showing frames in `window`, at the window's size.
     pub fn create_swapchain(&self, window: &zengine_platform::Window) -> Result<Swapchain, String> {
         let hwnd = hwnd(window)?;
+        // Without tearing a windowed flip-model chain waits for DWM even at sync interval 0: frames stop at the refresh
+        // rate and queue up (input lag). With it, `present` without VSync really is unlimited.
+        let mut tearing = windows::core::BOOL(0);
+        // SAFETY: the BOOL is a local of the size passed.
+        let tearing = unsafe {
+            self.factory.CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                &mut tearing as *mut _ as *mut _,
+                size_of_val(&tearing) as u32,
+            )
+        }
+        .is_ok()
+            && tearing.as_bool();
+        let flags = if tearing { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 } else { 0 };
         let desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: window.width().max(1),
             Height: window.height().max(1),
@@ -1326,6 +1368,7 @@ impl Device {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            Flags: flags,
             ..Default::default()
         };
         // SAFETY: the description is a local; the window outlives the call (and the caller keeps it for the chain).
@@ -1338,7 +1381,7 @@ impl Device {
             check("window association", self.factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER))?;
             check("swap chain", chain.cast::<IDXGISwapChain3>())?
         };
-        let mut s = Swapchain { chain, buffers: Vec::new() };
+        let mut s = Swapchain { chain, buffers: Vec::new(), flags };
         self.take_back_buffers(&mut s)?;
         Ok(s)
     }
@@ -1362,8 +1405,10 @@ impl Device {
     pub fn present(&self, s: &mut Swapchain, mut list: CommandList, vsync: bool) -> Result<u64, String> {
         list.transition(s.back_buffer(), D3D12_RESOURCE_STATE_PRESENT);
         self.submit(list)?;
+        let tearing = !vsync && s.flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32 != 0;
+        let flags = if tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) };
         // SAFETY: the queue has the commands that leave the buffer in the present state.
-        unsafe { check("present", s.chain.Present(vsync as u32, DXGI_PRESENT(0)).ok())? };
+        unsafe { check("present", s.chain.Present(vsync as u32, flags).ok())? };
         // The queue reads the buffer for the presentation: waits (a resize) must cover it.
         self.inner.signal()
     }
@@ -1377,7 +1422,13 @@ impl Device {
         unsafe {
             check(
                 "resizing the swap chain",
-                s.chain.ResizeBuffers(0, width.max(1), height.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)),
+                s.chain.ResizeBuffers(
+                    0,
+                    width.max(1),
+                    height.max(1),
+                    DXGI_FORMAT_UNKNOWN,
+                    DXGI_SWAP_CHAIN_FLAG(s.flags as i32),
+                ),
             )?
         };
         self.take_back_buffers(s)
@@ -1509,7 +1560,13 @@ impl Device {
         // SAFETY: the description points into the shader code, the elements and their names, and the root
         // signature, all alive for the call.
         let state = unsafe { check("graphics pipeline", self.inner.device.CreateGraphicsPipelineState(&desc))? };
-        Ok(Pipeline { state, compute: false, strides: d.vertex.iter().map(|v| v.stride).collect(), topology: ia })
+        Ok(Pipeline {
+            state,
+            compute: false,
+            strides: d.vertex.iter().map(|v| v.stride).collect(),
+            topology: ia,
+            _device: self.inner.clone(),
+        })
     }
 
     /// A compute pipeline of compute shader DXIL.
@@ -1522,7 +1579,7 @@ impl Device {
         // SAFETY: the description points into the code and the root signature, alive for the call.
         let state = unsafe { check("compute pipeline", self.inner.device.CreateComputePipelineState(&desc))? };
         let topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-        Ok(Pipeline { state, compute: true, strides: Vec::new(), topology })
+        Ok(Pipeline { state, compute: true, strides: Vec::new(), topology, _device: self.inner.clone() })
     }
 
     /// Bytes of the adapter's local memory this process uses, as the OS counts them (0: unknown).
@@ -1542,7 +1599,7 @@ impl Device {
         let mut heap: Option<ID3D12QueryHeap> = None;
         // SAFETY: the description lives through the call, which fills `heap`.
         unsafe { check("timestamp queries", self.inner.device.CreateQueryHeap(&desc, &mut heap))? };
-        Ok(TimestampHeap { heap: heap.ok_or("timestamp queries: no heap")? })
+        Ok(TimestampHeap { heap: heap.ok_or("timestamp queries: no heap")?, _device: self.inner.clone() })
     }
 
     /// Ticks per second of the timestamps of the queue.
@@ -1565,7 +1622,7 @@ impl Device {
             };
             buffer_with_flags(&self.inner.device, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON, flags)?
         };
-        Ok(Buffer { resource, size, usage })
+        Ok(Buffer { resource, size, usage, _device: self.inner.clone() })
     }
 
     /// The contents of a [`BufferUsage::MAP_READ`] buffer. Waits for the GPU.
@@ -1683,6 +1740,11 @@ impl Device {
     /// Waits until the GPU has reached fence `value`.
     pub fn wait(&self, value: u64) -> Result<(), String> {
         self.inner.wait(value)
+    }
+
+    /// The GPU's time per frame is not measured on this backend (WebGPU measures it for dynamic resolution).
+    pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
+        None
     }
 
     /// Whether the GPU has reached fence `value` (of [`Device::submit`]), without waiting.
@@ -1809,6 +1871,9 @@ impl Device {
 impl Drop for Device {
     fn drop(&mut self) {
         let _ = self.wait_idle();
+        // Textures of lists in flight hold the `Inner`: let them go even when the wait failed (a removed device
+        // completes everything), or nothing would drop it.
+        self.inner.retire();
     }
 }
 
@@ -1820,6 +1885,7 @@ struct TextureResource {
     states: Mutex<Vec<D3D12_RESOURCE_STATES>>,
     /// Depth and stencil are two planes, moved together.
     planes: u32,
+    _device: Arc<Inner>,
 }
 
 impl TextureResource {
@@ -1831,7 +1897,6 @@ impl TextureResource {
 
 /// Part of a texture as shaders read it ([`CommandList::set_textures`]) and, for one mip, as a target.
 pub struct View {
-    texture: Arc<TextureResource>,
     srv: Option<CpuDescriptor>,
     /// Storage view (one mip).
     uav: Option<CpuDescriptor>,
@@ -1842,6 +1907,8 @@ pub struct View {
     /// Of the first mip.
     pub width: u32,
     pub height: u32,
+    /// Last: after the descriptors, see [`Inner::teardown`].
+    texture: Arc<TextureResource>,
 }
 
 impl View {
@@ -1872,6 +1939,8 @@ pub struct Sampler {
 pub struct Swapchain {
     chain: IDXGISwapChain3,
     buffers: Vec<Texture>,
+    /// The chain's DXGI_SWAP_CHAIN_FLAG bits (ALLOW_TEARING where the system supports it).
+    flags: u32,
 }
 
 impl Swapchain {
@@ -1901,12 +1970,13 @@ pub struct Pipeline {
     /// Of each vertex buffer slot.
     strides: Vec<u32>,
     topology: D3D_PRIMITIVE_TOPOLOGY,
+    _device: Arc<Inner>,
 }
 
 /// A render program's DXIL for [`PipelineCache`]: the stages (see `program::compile_dxil_cached`), the vertex
 /// stage's input semantics (`program::input_semantics`) and the colour targets the pixel stage writes.
 pub struct DxilProgram {
-    /// `Program::id` of the same program on wgpu: the key's `program`.
+    /// The program's id: the key's `program`.
     pub id: u64,
     pub vs: Vec<u8>,
     pub ps: Option<Vec<u8>>,
@@ -1914,8 +1984,8 @@ pub struct DxilProgram {
     pub outputs: u32,
 }
 
-/// Graphics pipelines by `program::PipelineKey`, built on first use, like `program::PipelineCache` on wgpu: the
-/// fixed-function state comes from the same `program::RenderStates`.
+/// Graphics pipelines by `program::PipelineKey`, built on first use: the fixed-function state comes from
+/// `program::RenderStates`.
 #[derive(Default)]
 pub struct PipelineCache {
     pipelines: HashMap<PipelineKey, Pipeline>,
@@ -1963,12 +2033,14 @@ impl PipelineCache {
 /// Timestamp queries ([`Device::create_timestamps`]).
 pub struct TimestampHeap {
     heap: ID3D12QueryHeap,
+    _device: Arc<Inner>,
 }
 
 pub struct Buffer {
     resource: ID3D12Resource,
     pub size: u64,
     usage: BufferUsage,
+    _device: Arc<Inner>,
 }
 
 impl Buffer {
@@ -1997,6 +2069,7 @@ pub enum Bind<'a> {
 pub struct AccelStructure {
     resource: ID3D12Resource,
     _blas: Vec<Arc<AccelStructure>>,
+    _device: Arc<Inner>,
 }
 
 impl AccelStructure {
@@ -2033,7 +2106,6 @@ unsafe impl Send for UploadChunk {}
 /// Commands recorded for [`Device::submit`]. Constants, tables and vertex buffers set apply to the draws (or, after a
 /// compute pipeline is set, the dispatches) that follow.
 pub struct CommandList {
-    inner: Arc<Inner>,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     /// Constants, vertices and texture or buffer data the commands read.
@@ -2060,6 +2132,8 @@ pub struct CommandList {
     storage: [bool; 2],
     /// A draw or dispatch with storage ran since the last UAV barrier.
     uav_written: bool,
+    /// Last, see [`Inner::teardown`].
+    inner: Arc<Inner>,
 }
 
 impl CommandList {
@@ -2748,7 +2822,7 @@ impl CommandList {
         }
         self.keep.push(scratch.into());
         self.keep.push(result.clone().into());
-        Ok(Arc::new(AccelStructure { resource: result, _blas: blas }))
+        Ok(Arc::new(AccelStructure { resource: result, _blas: blas, _device: self.inner.clone() }))
     }
 
     /// Copies `data` into the list's upload memory at an alignment of `align`; the copy's GPU address.
@@ -2815,6 +2889,40 @@ impl CommandList {
         let signature = self.inner.draw_indexed_signature.clone();
         // SAFETY: the arguments lie in a buffer the list keeps.
         unsafe { self.list.ExecuteIndirect(&signature, 1, &args.resource, offset, None::<&ID3D12Resource>, 0) };
+    }
+
+    /// `count` indexed draws with their arguments read from `args` at `offset`, `stride` bytes apart (one of
+    /// [`crate::rhi::DRAW_INDEXED_STRIDES`]): one `ExecuteIndirect`.
+    pub fn draw_indexed_indirect_multi(&mut self, args: &Buffer, offset: u64, count: u32, stride: u32) {
+        debug_assert!(crate::rhi::DRAW_INDEXED_STRIDES.contains(&stride), "indirect stride {stride}");
+        self.transition_buffer(args, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        self.before_draw();
+        let signature = if stride == crate::rhi::DRAW_INDEXED_STRIDES[0] {
+            self.inner.draw_indexed_signature.clone()
+        } else {
+            self.inner.draw_indexed_pairs_signature.clone()
+        };
+        // SAFETY: the arguments lie in a buffer the list keeps.
+        unsafe { self.list.ExecuteIndirect(&signature, count, &args.resource, offset, None::<&ID3D12Resource>, 0) };
+    }
+
+    /// Indexed draws of the bound buffers, each with its own index range, base vertex and instances: one
+    /// `ExecuteIndirect` reading them from the list's upload memory.
+    pub fn draw_indexed_multi(&mut self, draws: &[crate::rhi::DrawIndexed]) -> Result<(), String> {
+        if draws.is_empty() {
+            return Ok(());
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(draws);
+        let (buffer, offset, dst) = self.upload_space(bytes.len() as u64, 4)?;
+        // SAFETY: the space holds `bytes.len()` bytes; the GPU reads it only after the list is submitted.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
+        self.before_draw();
+        let signature = self.inner.draw_indexed_signature.clone();
+        // SAFETY: the arguments lie in upload memory the list keeps (always readable as indirect arguments).
+        unsafe {
+            self.list.ExecuteIndirect(&signature, draws.len() as u32, &buffer, offset, None::<&ID3D12Resource>, 0)
+        };
+        Ok(())
     }
 
     /// Runs the compute pipeline on `x` x `y` x `z` thread groups.
