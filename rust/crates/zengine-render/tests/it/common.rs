@@ -46,7 +46,7 @@ pub fn alone_with(test: &str, env: &[(&str, &std::ffi::OsStr)]) -> bool {
 }
 
 /// The built-in programs of `Renderer::new`: vertex and pixel entry points.
-pub const BUILTIN_PROGRAMS: [(&str, Option<&str>); 41] = [
+pub const BUILTIN_PROGRAMS: [(&str, Option<&str>); 44] = [
     ("VSMesh", Some("PSMesh")),
     ("VSMeshInst", Some("PSMesh")),
     ("VSSkinned", Some("PSMesh")),
@@ -86,6 +86,9 @@ pub const BUILTIN_PROGRAMS: [(&str, Option<&str>); 41] = [
     ("VSFull", Some("PSEasu")),
     ("VSFull", Some("PSRcas")),
     ("VSFull", Some("PSFxaa")),
+    ("VSFull", Some("PSSmaaEdges")),
+    ("VSFull", Some("PSSmaaWeights")),
+    ("VSFull", Some("PSSmaaBlend")),
     ("VSMesh", None),
     ("VSMeshLM", None),
 ];

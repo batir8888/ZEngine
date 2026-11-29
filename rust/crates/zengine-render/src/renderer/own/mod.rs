@@ -91,6 +91,8 @@ pub(crate) struct State {
     viewport_rt: Option<RenderTarget>,
     /// The target of the frame drawn at a lower resolution, kept for the next frame.
     low_res: Option<RenderTarget>,
+    /// The scene's target of temporal frames, apart from `low_res`: such a frame may be drawn into that one.
+    temporal_low: Option<RenderTarget>,
     /// Reflection probes: their cubemaps and slots.
     reflection: reflection_probes::Probes,
     /// Gizmos and debug lines for the next view that draws them.
@@ -139,6 +141,7 @@ impl State {
             swapchain: None,
             viewport_rt: None,
             low_res: None,
+            temporal_low: None,
             reflection: Default::default(),
             lines: Default::default(),
             sprites: Default::default(),
@@ -421,8 +424,14 @@ impl State {
         }
         let _p = zengine_platform::profile!("Render.Scene");
         db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
+        // FSR 3.1: the project's upscaling, else temporal anti-aliasing at the target's size.
+        let taa = match vp.antialiasing {
+            Antialiasing::Taa { sharpness } if !crate::program::no_compute() => Some((1.0, sharpness)),
+            _ => None,
+        };
+        let temporal = vp.temporal_upscale.or(taa);
         let result = if let Some((scale, sharpness)) =
-            vp.temporal_upscale.filter(|_| !vp.keep_color && !vp.keep_depth && !self.capture.on)
+            temporal.filter(|_| !vp.keep_color && !vp.keep_depth && !self.capture.on)
         {
             self.render_temporal(db, scene, vp, rt, scale, sharpness)
         } else {
@@ -447,7 +456,13 @@ impl State {
         scale: f32,
         sharpness: f32,
     ) -> Result<(), String> {
-        let mut low = self.take_low_res(dst.width, dst.height, scale);
+        let mut low = match self.temporal_low.take() {
+            Some(rt) if (rt.width, rt.height) == low_size(dst.width, dst.height, scale) => rt,
+            _ => {
+                let (w, h) = low_size(dst.width, dst.height, scale);
+                self.create_render_target(w, h)
+            }
+        };
         let result = (|| {
             if crate::program::no_compute() {
                 self.try_render_scene(db, scene, vp, &mut low, None)?;
@@ -462,12 +477,13 @@ impl State {
                 Some(h) if h.size == size && h.camera == camera => h,
                 _ => Box::new(temporal::History::new(&self.device, size, camera)?),
             };
+            history.sharpness = sharpness;
             let jittered = history.start(vp);
             self.try_render_scene(db, scene, &jittered, &mut low, Some((&mut history, dst, vp)))?;
             dst.temporal = Some(history);
             Ok(())
         })();
-        self.put_low_res(low);
+        self.temporal_low = Some(low);
         result
     }
 
@@ -496,7 +512,11 @@ impl State {
             list.copy_texture_rect(&whole, [x, y], &part, [0, 0], [w, h]);
             self.device.submit(list)?;
         }
-        let inner = ViewParams { viewport: None, keep_depth: false, ..vp.clone() };
+        let mut inner = ViewParams { viewport: None, keep_depth: false, ..vp.clone() };
+        // The scratch target is shared, so it keeps no frames to blend.
+        if matches!(inner.antialiasing, Antialiasing::Taa { .. }) {
+            inner.antialiasing = Antialiasing::Smaa;
+        }
         sub.has_prev = false; // the scratch target is shared: history only through `vp.history`
         self.render_scene(db, scene, &inner, &mut sub);
         let mut list = self.device.command_list()?;
@@ -515,8 +535,7 @@ impl State {
     }
 
     pub fn take_low_res(&mut self, width: u32, height: u32, scale: f32) -> RenderTarget {
-        let s = scale.clamp(0.25, 1.0);
-        let (w, h) = (((width as f32 * s).round() as u32).max(1), ((height as f32 * s).round() as u32).max(1));
+        let (w, h) = low_size(width, height, scale);
         match self.low_res.take() {
             Some(rt) if (rt.width, rt.height) == (w, h) => rt,
             _ => self.create_render_target(w, h),
@@ -752,6 +771,12 @@ impl State {
 
 /// A target of `width` x `height`: the same formats and views (the colour texture viewed as sRGB to draw
 /// into and as UNORM to read; the depth one sampled and drawn into).
+/// A `width` x `height` image at render scale `scale` (0.25..1).
+fn low_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let s = scale.clamp(0.25, 1.0);
+    (((width as f32 * s).round() as u32).max(1), ((height as f32 * s).round() as u32).max(1))
+}
+
 fn render_target(device: &gpu::Device, width: u32, height: u32) -> Result<RenderTarget, String> {
     use crate::resources::BackendTexture;
     use crate::rhi::ViewDimension;

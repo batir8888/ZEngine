@@ -618,6 +618,11 @@ public class ServiceProbe : MonoBehaviour
         new GameObject("Streaming:" + QualitySettings.streamingMipmapsActive + ":" + QualitySettings.streamingMipmapsMemoryBudget
                        + ":" + QualitySettings.streamingMipmapsMaxLevelReduction + ":" + Texture.currentTextureMemory
                        + ":" + Texture.streamingTextureCount);
+        var smooth = new GameObject("Smooth camera").AddComponent<Camera>();
+        var before = smooth.antiAliasing;
+        smooth.antiAliasing = AntiAliasingMode.SMAA;
+        QualitySettings.antiAliasing = AntiAliasingMode.TAA;
+        new GameObject("AntiAliasing:" + before + ":" + smooth.antiAliasing + ":" + QualitySettings.antiAliasing);
     }
 }
 "#,
@@ -629,7 +634,9 @@ public class ServiceProbe : MonoBehaviour
     tick(e, 3, DT);
     // No renderer lent here: the texture memory counters read 0.
     let streaming = "Streaming:True:128:3:0:0";
-    for n in ["Prefs:42:Ada Lovelace:0.25:False:7", "Required:True", "Product:SmokeProject:True", streaming] {
+    let smoothing = "AntiAliasing:Default:SMAA:TAA";
+    for n in ["Prefs:42:Ada Lovelace:0.25:False:7", "Required:True", "Product:SmokeProject:True", streaming, smoothing]
+    {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     assert!(!e.debug_lines().is_empty());
@@ -640,6 +647,8 @@ public class ServiceProbe : MonoBehaviour
         let ts = s.texture_streaming().expect("streaming on");
         assert_eq!((ts.budget_mb, ts.max_level_reduction), (128.0, 3));
         s.texture_streaming = false;
+        assert_eq!(s.antialiasing, 4);
+        s.antialiasing = 0;
     }
     let prefs_file = e.persistent_data_path().join("prefs.json");
     assert!(prefs_file.exists());

@@ -3,10 +3,10 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::ViewParams;
+use super::{Antialiasing, ViewParams};
 
 /// The names `--render-off` takes, a bit each.
-pub const PASS_NAMES: [&str; 15] = [
+pub const PASS_NAMES: [&str; 17] = [
     "post",
     "bloom",
     "ssr",
@@ -22,6 +22,8 @@ pub const PASS_NAMES: [&str; 15] = [
     "fog",
     "gi",
     "local-lights",
+    "smaa",
+    "taa",
 ];
 
 static OFF: AtomicU32 = AtomicU32::new(0);
@@ -80,7 +82,6 @@ pub(super) fn view<'a>(vp: &ViewParams<'a>) -> Option<ViewParams<'a>> {
         *flag &= !is_off(name);
     }
     for (name, flag) in [
-        ("fxaa", &mut v.fxaa),
         ("shadows", &mut v.shadows),
         ("occlusion", &mut v.occlusion_culling),
         ("particles", &mut v.particles),
@@ -88,6 +89,15 @@ pub(super) fn view<'a>(vp: &ViewParams<'a>) -> Option<ViewParams<'a>> {
         ("gi", &mut v.auto_lighting),
     ] {
         *flag &= !is_off(name);
+    }
+    let mode = match v.antialiasing {
+        Antialiasing::Off => None,
+        Antialiasing::Fxaa => Some("fxaa"),
+        Antialiasing::Smaa => Some("smaa"),
+        Antialiasing::Taa { .. } => Some("taa"),
+    };
+    if mode.is_some_and(is_off) {
+        v.antialiasing = Antialiasing::Off;
     }
     Some(v)
 }

@@ -367,6 +367,126 @@ float4 PSDecode(FsOut i) : SV_Target {
     float3 c = saturate(hdrTex.Sample(samPostLin, i.uv).rgb);
     return float4(c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4), 1.0);
 }
+// SMAA 1x (Jimenez, Echevarria, Sousa, Gutierrez, "Enhanced Subpixel Morphological Antialiasing", 2012): the edges
+// of the image, how much of each pixel the line through such an edge covers, and the blend of neighbours by that.
+// The areas are computed here instead of read from SMAA's lookup textures, and diagonal patterns are left out (as in
+// its Medium preset). Every read is a Load: no derivatives. p0.x: the image reads decoded; p2: its size and a texel.
+static const int SMAA_STEPS = 32;
+bool SmaaInside(int2 p) { return p.x >= 0 && p.y >= 0 && p.x < int(p2.x) && p.y < int(p2.y); }
+float SmaaLuma(int2 p) {
+    float3 c = hdrTex.Load(int3(clamp(p, int2(0, 0), int2(p2.xy) - 1), 0)).rgb;
+    if (p0.x > 0.5) c = EncodeSrgb(c);
+    return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+// r: an edge on the pixel's left side, g: on its top side.
+float4 PSSmaaEdges(FsOut i) : SV_Target {
+    int2 p = int2(i.pos.xy);
+    float l = SmaaLuma(p);
+    float2 side = float2(SmaaLuma(p + int2(-1, 0)), SmaaLuma(p + int2(0, -1)));
+    float2 delta = abs(l - side);
+    float2 edges = step(0.1, delta);
+    if (edges.x + edges.y == 0.0) return float4(0.0, 0.0, 0.0, 0.0);
+    // A much stronger step next to an edge hides it.
+    float2 opposite = abs(l - float2(SmaaLuma(p + int2(1, 0)), SmaaLuma(p + int2(0, 1))));
+    float2 beyond = abs(side - float2(SmaaLuma(p + int2(-2, 0)), SmaaLuma(p + int2(0, -2))));
+    float2 strongest = max(delta, max(opposite, beyond));
+    edges *= step(max(strongest.x, strongest.y), 2.0 * delta);
+    return float4(edges, 0.0, 0.0);
+}
+// The edges of pixel p (none outside the image).
+float2 SmaaEdge(int2 p) {
+    if (!SmaaInside(p)) return float2(0.0, 0.0);
+    return hdrTex.Load(int3(p, 0)).rg;
+}
+// The edges crossing a line where pixel q begins along it: x on the pixel's side of the line, y across it.
+float2 SmaaCrossing(int2 q, int2 across, float2 crossMask) {
+    return float2(dot(SmaaEdge(q), crossMask), dot(SmaaEdge(q + across), crossMask));
+}
+// What a straight piece of the line from height ya at a to yb at b covers of the pixel from x0 to x0 + 1: x on the
+// pixel's side (positive heights), y across. A piece ends on the edge, so it keeps to one side.
+float2 SmaaPiece(float a, float b, float ya, float yb, float x0) {
+    float from = max(a, x0);
+    float to = min(b, x0 + 1.0);
+    if (to <= from) return float2(0.0, 0.0);
+    float height = lerp(ya, yb, ((from + to) * 0.5 - a) / (b - a));
+    float area = height * (to - from);
+    return float2(max(area, 0.0), max(-area, 0.0));
+}
+// The line through the edge on pixel p's side towards `across`, running `along`; lineMask picks the edge's channel.
+// Returns x: how much of p blends with the pixel across, y: how much that pixel blends with p.
+float2 SmaaArea(int2 p, int2 along, int2 across, float2 lineMask) {
+    float2 crossMask = lineMask.yx;
+    // To both ends: where an edge crosses the line, or the line stops.
+    int before = 0;
+    float2 c1 = SmaaCrossing(p, across, crossMask);
+    [loop] for (int k = 0; k < SMAA_STEPS; k++) {
+        if (c1.x + c1.y > 0.0 || dot(SmaaEdge(p - along * (before + 1)), lineMask) < 0.5) break;
+        before++;
+        c1 = SmaaCrossing(p - along * before, across, crossMask);
+    }
+    int after = 0;
+    float2 c2 = SmaaCrossing(p + along, across, crossMask);
+    [loop] for (int k = 0; k < SMAA_STEPS; k++) {
+        if (c2.x + c2.y > 0.0 || dot(SmaaEdge(p + along * (after + 1)), lineMask) < 0.5) break;
+        after++;
+        c2 = SmaaCrossing(p + along * (after + 1), across, crossMask);
+    }
+    // The line leaves an end half a pixel towards the side its crossing edge is on; edges on both sides take the side
+    // opposite to the other end's.
+    float h1 = 0.5 * (c1.x - c1.y);
+    float h2 = 0.5 * (c2.x - c2.y);
+    if (c1.x > 0.5 && c1.y > 0.5) h1 = -h2;
+    if (c2.x > 0.5 && c2.y > 0.5) h2 = -h1;
+    float span = float(before + after + 1);
+    float2 area = SmaaPiece(0.0, span * 0.5, h1, 0.0, float(before)) +
+                  SmaaPiece(span * 0.5, span, 0.0, h2, float(before));
+    // Corners stay sharp: less blending where a crossing edge goes on past the staircase.
+    float2 nearer = step(float2(before, after), float2(after, before));
+    float2 rounding = 0.75 * nearer / (nearer.x + nearer.y);
+    int2 first = p - along * before;
+    int2 last = p + along * (after + 1);
+    float2 keep = float2(1.0, 1.0);
+    keep.x -= rounding.x * dot(SmaaEdge(first - across), crossMask) +
+              rounding.y * dot(SmaaEdge(last - across), crossMask);
+    keep.y -= rounding.x * dot(SmaaEdge(first + across * 2), crossMask) +
+              rounding.y * dot(SmaaEdge(last + across * 2), crossMask);
+    return area * saturate(keep);
+}
+// rg: across the pixel's top edge (it takes the pixel above, the pixel above takes it); ba: across its left edge.
+float4 PSSmaaWeights(FsOut i) : SV_Target {
+    int2 p = int2(i.pos.xy);
+    float2 e = SmaaEdge(p);
+    float4 w = float4(0.0, 0.0, 0.0, 0.0);
+    if (e.g > 0.5) w.rg = SmaaArea(p, int2(1, 0), int2(0, -1), float2(0.0, 1.0));
+    if (e.r > 0.5) w.ba = SmaaArea(p, int2(0, 1), int2(-1, 0), float2(1.0, 0.0));
+    return w;
+}
+float4 SmaaWeight(int2 p) {
+    if (!SmaaInside(p)) return float4(0.0, 0.0, 0.0, 0.0);
+    return bloomTex.Load(int3(p, 0));
+}
+// The image (t0, linear light) blended with the neighbours the weights (t1) give, along the stronger direction.
+float4 PSSmaaBlend(FsOut i) : SV_Target {
+    int2 p = int2(i.pos.xy);
+    float4 own = SmaaWeight(p);
+    float left = own.b;
+    float top = own.r;
+    float right = SmaaWeight(p + int2(1, 0)).a;
+    float bottom = SmaaWeight(p + int2(0, 1)).g;
+    bool horizontal = max(left, right) > max(top, bottom);
+    float2 w = float2(bottom, top);
+    float2 dir = float2(0.0, p2.w);
+    if (horizontal) {
+        w = float2(right, left);
+        dir = float2(p2.z, 0.0);
+    }
+    float sum = w.x + w.y;
+    if (sum < 1e-5) return float4(hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb, 1.0);
+    // A linear sample off the centre by w is the pixel mixed with its neighbour by w.
+    float3 a = hdrTex.SampleLevel(samPostLin, i.uv + dir * w.x, 0).rgb;
+    float3 b = hdrTex.SampleLevel(samPostLin, i.uv - dir * w.y, 0).rgb;
+    return float4((a * w.x + b * w.y) / sum, 1.0);
+}
 // FXAA (after FXAA 3.11 "quality", Timothy Lottes): edge-directed anti-aliasing of the finished image in gamma
 // space (t0, the target's UNORM view). p2.zw: one texel.
 float FxaaLuma(float2 uv) { return dot(hdrTex.SampleLevel(samPostLin, uv, 0).rgb, float3(0.299, 0.587, 0.114)); }

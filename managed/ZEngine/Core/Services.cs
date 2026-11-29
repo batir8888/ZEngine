@@ -276,6 +276,13 @@ namespace ZEngine
             set => Native.Service("app.setVSync", "", "", value);
         }
 
+        // Anti-aliasing of the cameras that leave it to the project (Camera.antiAliasing = Default).
+        public static AntiAliasingMode antiAliasing
+        {
+            get => (AntiAliasingMode)(int)Native.ServiceFloat("quality.getAntiAliasing");
+            set => Native.Service("quality.setAntiAliasing", "", "", (int)value);
+        }
+
         // Mipmap streaming of textures imported with Streaming Mipmaps (Project Settings > Texture Streaming): the GPU
         // holds the mip levels their objects need, within the budget of all texture memory (megabytes), dropping at
         // most streamingMipmapsMaxLevelReduction levels of a texture.

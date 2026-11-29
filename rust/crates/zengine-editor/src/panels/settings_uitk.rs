@@ -1120,6 +1120,19 @@ impl EditorApp {
         );
         f.note("d3d12 (Windows), vulkan (Linux); empty: the platform's order.");
         f.end();
+        begin_group(f, "Anti-aliasing");
+        f.choice(
+            "Anti-aliasing",
+            |_| zengine_engine::ANTIALIASING_NAMES.map(String::from).to_vec(),
+            |a| a.engine.settings().antialiasing,
+            |a, v| a.engine.settings_mut().antialiasing = v.clamp(0, 4),
+        );
+        f.note(
+            "For cameras that leave it to the project (a camera's Anti-aliasing). Auto: FXAA on automatically lit 3D \
+             cameras. TAA is FSR 3.1 at full resolution, sharpened by FSR sharpness; WebGL 2 uses SMAA instead. With \
+             FSR 3.1 upscaling the frames are already smoothed.",
+        );
+        f.end();
         // Upscaling of the game's frames (the scene at a lower resolution, then up to the window).
         begin_group(f, "Upscaling");
         f.choice(
