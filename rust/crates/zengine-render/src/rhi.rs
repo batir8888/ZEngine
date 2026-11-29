@@ -12,6 +12,8 @@ pub enum Format {
     Bgra8Unorm,
     Bgra8UnormSrgb,
     Rgba16Float,
+    /// Three 9-bit mantissas sharing a 5-bit exponent (no sign, no alpha): lightmaps, half of Rgba16Float.
+    Rgb9e5,
     R32Float,
     Rg32Float,
     R32Uint,
@@ -19,6 +21,13 @@ pub enum Format {
     Bc1Srgb,
     Bc3,
     Bc3Srgb,
+    /// ETC2 and ASTC: web builds' textures on phones and tablets (transcoded from Basis at load).
+    Etc2Rgb,
+    Etc2RgbSrgb,
+    Etc2Rgba,
+    Etc2RgbaSrgb,
+    Astc4x4,
+    Astc4x4Srgb,
     Depth32Float,
     Depth24Stencil8,
 }
@@ -32,13 +41,19 @@ impl Format {
             | Format::Rgba8UnormSrgb
             | Format::Bgra8Unorm
             | Format::Bgra8UnormSrgb
+            | Format::Rgb9e5
             | Format::R32Float
             | Format::R32Uint
             | Format::Depth32Float
             | Format::Depth24Stencil8 => (4, 1),
             Format::Rgba16Float | Format::Rg32Float => (8, 1),
-            Format::Bc1 | Format::Bc1Srgb => (8, 4),
-            Format::Bc3 | Format::Bc3Srgb => (16, 4),
+            Format::Bc1 | Format::Bc1Srgb | Format::Etc2Rgb | Format::Etc2RgbSrgb => (8, 4),
+            Format::Bc3
+            | Format::Bc3Srgb
+            | Format::Etc2Rgba
+            | Format::Etc2RgbaSrgb
+            | Format::Astc4x4
+            | Format::Astc4x4Srgb => (16, 4),
         }
     }
 
@@ -57,7 +72,16 @@ impl Format {
     }
 
     pub fn is_srgb(self) -> bool {
-        matches!(self, Format::Rgba8UnormSrgb | Format::Bgra8UnormSrgb | Format::Bc1Srgb | Format::Bc3Srgb)
+        matches!(
+            self,
+            Format::Rgba8UnormSrgb
+                | Format::Bgra8UnormSrgb
+                | Format::Bc1Srgb
+                | Format::Bc3Srgb
+                | Format::Etc2RgbSrgb
+                | Format::Etc2RgbaSrgb
+                | Format::Astc4x4Srgb
+        )
     }
 
     /// The same memory read without sRGB decoding.
@@ -67,6 +91,9 @@ impl Format {
             Format::Bgra8UnormSrgb => Format::Bgra8Unorm,
             Format::Bc1Srgb => Format::Bc1,
             Format::Bc3Srgb => Format::Bc3,
+            Format::Etc2RgbSrgb => Format::Etc2Rgb,
+            Format::Etc2RgbaSrgb => Format::Etc2Rgba,
+            Format::Astc4x4Srgb => Format::Astc4x4,
             f => f,
         }
     }
@@ -78,6 +105,9 @@ impl Format {
             Format::Bgra8Unorm => Format::Bgra8UnormSrgb,
             Format::Bc1 => Format::Bc1Srgb,
             Format::Bc3 => Format::Bc3Srgb,
+            Format::Etc2Rgb => Format::Etc2RgbSrgb,
+            Format::Etc2Rgba => Format::Etc2RgbaSrgb,
+            Format::Astc4x4 => Format::Astc4x4Srgb,
             f => f,
         }
     }
@@ -231,6 +261,23 @@ impl SamplerDesc {
         SamplerDesc { min: filter, mag: filter, mip: filter, address: [address; 3], compare: None, anisotropy: 1 }
     }
 }
+
+/// One indexed draw of a multi-draw (`CommandList::draw_indexed_multi` of the backends), laid out as the indirect
+/// arguments of D3D12 and Vulkan: index count, instance count, first index, base vertex, first instance.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct DrawIndexed {
+    pub indices: u32,
+    pub instances: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
+/// Bytes from one record of a [`DrawIndexed`] multi-draw read from a buffer
+/// (`CommandList::draw_indexed_indirect_multi`) to the next: records side by side, or every second one (the occlusion
+/// culling keeps two per draw, for its two steps).
+pub const DRAW_INDEXED_STRIDES: [u32; 2] = [20, 40];
 
 /// How a buffer may be used (combine with `|`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]

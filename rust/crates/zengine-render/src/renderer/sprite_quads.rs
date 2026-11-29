@@ -76,7 +76,7 @@ impl SpriteQuads {
     pub fn gather(
         &mut self,
         db: &mut AssetDatabase,
-        scene: &mut Scene,
+        scene: &Scene,
         vp: &ViewParams<'_>,
         order: Vec<ObjectId>,
         frustum: &Frustum,

@@ -11,19 +11,15 @@ use zengine_scene::components::{Light, MeshRenderer, register_builtin_components
 use zengine_scene::{InstanceBatch, Scene};
 
 const SIZE: u32 = 64;
-/// As long as the probes may take: their threads have low priority, and with all the other tests running they wait.
+/// As long as the probes may take: a frame traces a share of their rays, and with all the other tests running frames
+/// are slow.
 const PROBE_TIME: Duration = Duration::from_secs(240);
 
-/// One of these tests at a time. Each waits for threads of low priority: drawing away side by side with all the cores
-/// taken, they would keep those threads off the CPU for as long as they wait, and the GPU busy for every other test.
+/// One of these tests at a time. Each draws frames until the probes have their light: side by side they would keep the
+/// GPU busy for every other test.
 fn alone() -> MutexGuard<'static, ()> {
     static ONE: Mutex<()> = Mutex::new(());
     ONE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Between two frames of waiting for the probes: their threads need the CPU, not more frames.
-fn pause() {
-    std::thread::sleep(Duration::from_millis(2));
 }
 
 fn renderer() -> Option<Renderer> {
@@ -113,7 +109,6 @@ fn settled_mean(
             break;
         }
         assert!(start.elapsed() < PROBE_TIME, "the probes keep tracing");
-        pause();
     }
     // The last grids may have been taken in the frame that said so.
     r.render_scene(db, scene, vp, rt);
@@ -153,12 +148,11 @@ fn luma_of(px: &[u8]) -> Vec<f32> {
 }
 
 /// Draws until the probes have nothing left to trace (settled probes may still be refining, and how far they get depends
-/// on the time they are given) and the screen-space pass has accumulated.
+/// on the frames they are given) and the screen-space pass has accumulated.
 fn accumulate(r: &mut Renderer, db: &mut AssetDatabase, s: &mut Scene, vp: &ViewParams, rt: &mut RenderTarget) {
     let start = Instant::now();
     r.render_scene(db, s, vp, rt);
     while !r.lighting_refined() {
-        pause();
         r.render_scene(db, s, vp, rt);
         assert!(start.elapsed() < PROBE_TIME, "the probes keep tracing");
     }

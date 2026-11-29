@@ -1,8 +1,8 @@
-//! Rigid bodies, 3D physics queries and character controllers.
+//! Rigid bodies, 3D physics queries, character controllers, and 2D bodies and queries.
 
 use zengine_core::ObjectId;
-use zengine_math::{Quat, Ray, Vec3};
-use zengine_physics::{ForceMode, Hit, QueryShape};
+use zengine_math::{Quat, Ray, Vec2, Vec3};
+use zengine_physics::{ForceMode, Hit, QueryShape, RaycastHit2D};
 use zengine_script::NativeApi;
 
 use super::{bridge, read_quat, read3, read3_at, write, write3};
@@ -254,6 +254,123 @@ unsafe extern "C" fn cc_get_velocity(go: u32, out: *mut f32) {
     })
 }
 
+// ---- 2D bodies and queries ---------------------------------------------------------------------------------------
+
+/// # Safety
+/// `p` is null or points to 2 floats.
+unsafe fn read2(p: *const f32) -> Vec2 {
+    if p.is_null() {
+        return Vec2::new(0.0, 0.0);
+    }
+    // SAFETY: see above.
+    unsafe { Vec2::new(*p, *p.add(1)) }
+}
+
+unsafe extern "C" fn rb2d_get_velocity(go: u32, out: *mut f32) -> i32 {
+    bridge("rb2d_get_velocity", 0, |e| {
+        let found = e.physics_2d().borrow().velocity(go);
+        let (v, a) = found.unwrap_or((Vec2::new(0.0, 0.0), 0.0));
+        // SAFETY: three floats.
+        unsafe { write(out, &[v.x, v.y, a]) };
+        found.is_some() as i32
+    })
+}
+unsafe extern "C" fn rb2d_set_velocity(go: u32, xy: *const f32) {
+    // SAFETY: two floats.
+    bridge("rb2d_set_velocity", (), |e| e.physics_2d().borrow_mut().set_velocity(go, unsafe { read2(xy) }))
+}
+unsafe extern "C" fn rb2d_set_angular_velocity(go: u32, degrees_per_second: f32) {
+    bridge("rb2d_set_angular_velocity", (), |e| {
+        e.physics_2d().borrow_mut().set_angular_velocity(go, degrees_per_second)
+    })
+}
+unsafe extern "C" fn rb2d_add_force(go: u32, force: *const f32, at: *const f32, mode: i32) {
+    bridge("rb2d_add_force", (), |e| {
+        // SAFETY: two floats each (`at` may be null).
+        let (f, mode) = (unsafe { read2(force) }, ForceMode::from_i32(mode));
+        let mut w = e.physics_2d().borrow_mut();
+        if at.is_null() {
+            w.add_force(go, f, mode);
+        } else {
+            // SAFETY: as above.
+            w.add_force_at_position(go, f, unsafe { read2(at) }, mode);
+        }
+    })
+}
+unsafe extern "C" fn rb2d_add_torque(go: u32, torque: f32, mode: i32) {
+    bridge("rb2d_add_torque", (), |e| e.physics_2d().borrow_mut().add_torque(go, torque, ForceMode::from_i32(mode)))
+}
+unsafe extern "C" fn rb2d_move_position(go: u32, xy: *const f32) {
+    // SAFETY: two floats.
+    bridge("rb2d_move_position", (), |e| e.physics_2d().borrow_mut().move_position(go, unsafe { read2(xy) }))
+}
+unsafe extern "C" fn rb2d_move_rotation(go: u32, degrees: f32) {
+    bridge("rb2d_move_rotation", (), |e| e.physics_2d().borrow_mut().move_rotation(go, degrees))
+}
+
+/// See [`zengine_script::interop::Phys2dQueryFn`].
+unsafe extern "C" fn phys2d_query(
+    kind: i32,
+    args: *const f32,
+    layer_mask: i32,
+    triggers: i32,
+    hits: *mut f32,
+    ids: *mut u32,
+    cap: i32,
+) -> i32 {
+    bridge("phys2d_query", 0, |e| {
+        // The number of floats in `args` per kind.
+        const ARGS: [usize; 7] = [5, 6, 8, 5, 3, 5, 2];
+        let Some(&n) = usize::try_from(kind).ok().and_then(|k| ARGS.get(k)) else { return 0 };
+        if args.is_null() {
+            return 0;
+        }
+        // SAFETY: `n` floats for this kind.
+        let a = unsafe { std::slice::from_raw_parts(args, n) };
+        let v = |i: usize| Vec2::new(a[i], a[i + 1]);
+        let (mask, triggers, cap) = (layer_mask as u32, triggers != 0, cap.max(0) as usize);
+        let hit_list = |list: &[RaycastHit2D]| {
+            for (i, h) in list.iter().enumerate().take(cap) {
+                // SAFETY: room for `cap` hits of 6 floats and 2 ids (or null).
+                unsafe {
+                    if !hits.is_null() {
+                        write(hits.add(i * 6), &[h.point.x, h.point.y, h.normal.x, h.normal.y, h.distance, h.fraction]);
+                    }
+                    if !ids.is_null() {
+                        *ids.add(i * 2) = h.game_object;
+                        *ids.add(i * 2 + 1) = h.collider;
+                    }
+                }
+            }
+            list.len() as i32
+        };
+        let one = |h: RaycastHit2D| if h.hit { hit_list(std::slice::from_ref(&h)) } else { 0 };
+        let objects = |list: Vec<ObjectId>| {
+            if !ids.is_null() {
+                for (i, id) in list.iter().enumerate().take(cap) {
+                    // SAFETY: room for `cap` ids.
+                    unsafe { *ids.add(i) = *id };
+                }
+            }
+            list.len() as i32
+        };
+        let w = e.physics_2d().borrow();
+        match kind {
+            0 => one(w.raycast(v(0), v(2), a[4], mask, triggers)),
+            1 => one(w.circle_cast(v(0), a[2], v(3), a[5], mask, triggers)),
+            2 => one(w.box_cast(v(0), v(2), a[4], v(5), a[7], mask, triggers)),
+            3 => {
+                let mut all = w.raycast_all(v(0), v(2), a[4], mask, triggers);
+                all.retain(|h| h.hit);
+                hit_list(&all)
+            }
+            4 => objects(w.overlap_circle(v(0), a[2], mask, triggers)),
+            5 => objects(w.overlap_box(v(0), v(2), a[4], mask, triggers)),
+            _ => objects(w.overlap_point(v(0), mask, triggers)),
+        }
+    })
+}
+
 pub(super) fn fill(a: &mut NativeApi) {
     a.rb_get_velocity = Some(rb_get_velocity);
     a.rb_set_velocity = Some(rb_set_velocity);
@@ -268,4 +385,12 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.cc_move = Some(cc_move);
     a.cc_is_grounded = Some(cc_is_grounded);
     a.cc_get_velocity = Some(cc_get_velocity);
+    a.rb2d_get_velocity = Some(rb2d_get_velocity);
+    a.rb2d_set_velocity = Some(rb2d_set_velocity);
+    a.rb2d_set_angular_velocity = Some(rb2d_set_angular_velocity);
+    a.rb2d_add_force = Some(rb2d_add_force);
+    a.rb2d_add_torque = Some(rb2d_add_torque);
+    a.rb2d_move_position = Some(rb2d_move_position);
+    a.rb2d_move_rotation = Some(rb2d_move_rotation);
+    a.phys2d_query = Some(phys2d_query);
 }

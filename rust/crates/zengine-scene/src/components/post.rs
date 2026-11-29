@@ -315,6 +315,11 @@ fn effect(on: &mut bool, target: bool, amount: &mut f32, target_amount: f32, t: 
     }
 }
 
+/// Whether the camera has a PostProcess component that is switched off: no effects, anti-aliasing included.
+pub fn post_process_disabled(scene: &Scene, camera: ObjectId) -> bool {
+    scene.find_component::<PostProcess>(camera).and_then(|id| scene.component(id)).is_some_and(|e| !e.enabled)
+}
+
 /// Effects for a camera: its PostProcess component, then the volumes around `camera_pos`. `enabled` is false
 /// when no component or volume applies.
 pub fn resolve_post_settings(scene: &Scene, camera: Option<ObjectId>, camera_pos: Vec3) -> PostSettings {

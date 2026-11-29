@@ -468,14 +468,12 @@ impl UiDocumentSystem {
                 d.panel.wheel(at(d), Vec2::new(0.0, -inp.wheel), mods);
             }
         } else {
-            for b in 0..3 {
-                if inp.pressed[b]
-                    && self.focused != 0
-                    && let Some(d) = self.docs.get(&self.focused)
-                {
-                    d.panel.set_focus(None);
-                    self.focused = 0;
-                }
+            if inp.pressed.contains(&true)
+                && self.focused != 0
+                && let Some(d) = self.docs.get(&self.focused)
+            {
+                d.panel.set_focus(None);
+                self.focused = 0;
             }
             if inp.released[0] {
                 self.pressed = 0;

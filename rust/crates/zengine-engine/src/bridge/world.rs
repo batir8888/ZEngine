@@ -1,21 +1,22 @@
 //! `engine_call` services of the world systems: tilemaps ("tile."), 2D physics ("p2d."), animation playables
-//! ("anim."), shaders and renderers ("shader.", "render.", "vfx."), navigation ("nav.").
+//! ("anim."), shaders and renderers ("shader.", "render.", "vfx."), navigation ("nav."), and the NavMeshAgent state
+//! scripts read as numbers (`NativeApi::nav_agent_state`).
 
 use serde_json::json;
 use zengine_core::{Json, ObjectId, log_info};
 use zengine_math::{Color, Vec2, Vec3};
 use zengine_nav::NavHit;
-use zengine_physics::{ForceMode, RaycastHit2D};
 use zengine_scene::Component;
 use zengine_scene::components::{
     DistanceJoint2D, EdgeCollider2D, FixedJoint2D, Grid, HingeJoint2D, Joint2DBase, Light2D, MeshRenderer,
     NavMeshAgent, NavMeshSurface, NavPathStatus, PolygonCollider2D, ShadowCaster2D, SkinnedMeshRenderer, SliderJoint2D,
     SpringJoint2D, Tilemap, WheelJoint2D, grid_of,
 };
+use zengine_script::NativeApi;
 use zengine_tilemap::TileAsset;
 
 use super::services::{Reply, dump, stem};
-use super::{atof, atoi, gf, id_of, scan_f32, scan_i32};
+use super::{atof, atoi, bridge, gf, id_of, scan_f32, scan_i32, write};
 use crate::{Engine, PlayState};
 
 // ---- tilemaps --------------------------------------------------------------------------------------------------
@@ -164,21 +165,6 @@ pub(super) fn tile(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
 
 // ---- 2D physics ------------------------------------------------------------------------------------------------
 
-fn hit_str(h: &RaycastHit2D) -> String {
-    format!(
-        "{} {} {} {} {} {} {} {} {}",
-        h.hit as i32,
-        h.game_object,
-        h.collider,
-        gf(h.point.x),
-        gf(h.point.y),
-        gf(h.normal.x),
-        gf(h.normal.y),
-        gf(h.distance),
-        gf(h.fraction)
-    )
-}
-
 fn joint_base_mut(c: &mut dyn Component) -> Option<&mut Joint2DBase> {
     if c.is::<HingeJoint2D>() {
         return c.downcast_mut::<HingeJoint2D>().map(|j| &mut j.base);
@@ -213,124 +199,29 @@ fn points_mut(c: &mut dyn Component) -> Option<&mut Json> {
 }
 
 pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
+    // Velocities, forces, moves and queries are direct functions (`NativeApi::rb2d_*`, `phys2d_query`).
     let go = id_of(k);
-    let mut f = [0.0f32; 10];
-    let mut read = |t: &str, n: usize| {
-        f = [0.0; 10];
-        scan_f32(t, &mut f[..n]);
-        f
-    };
-    let id_list = |ids: &[ObjectId]| r.large(&ids.iter().map(|i| format!("{i} ")).collect::<String>());
     match s {
-        "p2d.velocity" => {
-            return match e.physics_2d().borrow().velocity(go) {
-                Some((v, a)) => r.str(&format!("{} {} {}", gf(v.x), gf(v.y), gf(a))),
-                None => r.str("0 0 0"),
-            };
-        }
-        "p2d.setVelocity" => {
-            let f = read(v, 2);
-            e.physics_2d().borrow_mut().set_velocity(go, Vec2::new(f[0], f[1]));
-            return r.num(1.0);
-        }
-        "p2d.setAngular" => {
-            e.physics_2d().borrow_mut().set_angular_velocity(go, atof(v));
-            return r.num(1.0);
-        }
-        "p2d.force" => {
-            let f = read(v, 3);
-            e.physics_2d().borrow_mut().add_force(go, Vec2::new(f[0], f[1]), ForceMode::from_i32(f[2] as i32));
-            return r.num(1.0);
-        }
-        "p2d.forceAt" => {
-            let f = read(v, 5);
-            e.physics_2d().borrow_mut().add_force_at_position(
-                go,
-                Vec2::new(f[0], f[1]),
-                Vec2::new(f[2], f[3]),
-                ForceMode::from_i32(f[4] as i32),
-            );
-            return r.num(1.0);
-        }
-        "p2d.torque" => {
-            let f = read(v, 2);
-            e.physics_2d().borrow_mut().add_torque(go, f[0], ForceMode::from_i32(f[1] as i32));
-            return r.num(1.0);
-        }
-        "p2d.move" => {
-            let f = read(v, 2);
-            e.physics_2d().borrow_mut().move_position(go, Vec2::new(f[0], f[1]));
-            return r.num(1.0);
-        }
-        "p2d.rotate" => {
-            e.physics_2d().borrow_mut().move_rotation(go, atof(v));
-            return r.num(1.0);
-        }
-        "p2d.mass" => return r.num(e.physics_2d().borrow().mass(go)),
-        "p2d.isAwake" => return r.num(if e.physics_2d().borrow().is_awake(go) { 1.0 } else { 0.0 }),
+        "p2d.mass" => r.num(e.physics_2d().borrow().mass(go)),
+        "p2d.isAwake" => r.num(if e.physics_2d().borrow().is_awake(go) { 1.0 } else { 0.0 }),
         "p2d.setAwake" => {
             e.physics_2d().borrow_mut().set_awake(go, v == "1");
-            return r.num(1.0);
+            r.num(1.0)
         }
         "p2d.gravity" => {
             let w = e.physics_2d().borrow();
             let g2 = if w.active() { w.gravity() } else { e.settings().gravity_2d };
-            return r.str(&format!("{} {}", gf(g2.x), gf(g2.y)));
+            r.str(&format!("{} {}", gf(g2.x), gf(g2.y)))
         }
         "p2d.setGravity" => {
-            let f = read(v, 2);
+            let mut f = [0.0f32; 2];
+            scan_f32(v, &mut f);
             let g2 = Vec2::new(f[0], f[1]);
             e.physics_2d().borrow_mut().set_gravity(g2);
             e.settings_mut().gravity_2d = g2;
-            return r.num(1.0);
-        }
-        _ => {}
-    }
-    // Queries: a1 = numbers, a2 = "mask triggers".
-    let mut m = [-1i32, 0];
-    scan_i32(v, &mut m);
-    let (mask, trig) = (m[0] as u32, m[1] != 0);
-    let w = e.physics_2d().borrow();
-    match s {
-        "p2d.raycast" => {
-            let f = read(k, 5);
-            r.str(&hit_str(&w.raycast(Vec2::new(f[0], f[1]), Vec2::new(f[2], f[3]), f[4], mask, trig)))
-        }
-        "p2d.raycastAll" => {
-            let f = read(k, 5);
-            let hits = w.raycast_all(Vec2::new(f[0], f[1]), Vec2::new(f[2], f[3]), f[4], mask, trig);
-            r.large(&hits.iter().map(|h| hit_str(h) + ";").collect::<String>())
-        }
-        "p2d.overlapCircle" => {
-            let f = read(k, 3);
-            id_list(&w.overlap_circle(Vec2::new(f[0], f[1]), f[2], mask, trig))
-        }
-        "p2d.overlapBox" => {
-            let f = read(k, 5);
-            id_list(&w.overlap_box(Vec2::new(f[0], f[1]), Vec2::new(f[2], f[3]), f[4], mask, trig))
-        }
-        "p2d.overlapPoint" => {
-            let f = read(k, 2);
-            id_list(&w.overlap_point(Vec2::new(f[0], f[1]), mask, trig))
-        }
-        "p2d.circleCast" => {
-            let f = read(k, 6);
-            r.str(&hit_str(&w.circle_cast(Vec2::new(f[0], f[1]), f[2], Vec2::new(f[3], f[4]), f[5], mask, trig)))
-        }
-        "p2d.boxCast" => {
-            let f = read(k, 8);
-            r.str(&hit_str(&w.box_cast(
-                Vec2::new(f[0], f[1]),
-                Vec2::new(f[2], f[3]),
-                f[4],
-                Vec2::new(f[5], f[6]),
-                f[7],
-                mask,
-                trig,
-            )))
+            r.num(1.0)
         }
         "p2d.connected" => {
-            drop(w);
             let mut scene = e.scene().borrow_mut();
             let Some(j) = scene.component_mut(go).and_then(|c| joint_base_mut(&mut c.data)) else {
                 return r.num(0.0);
@@ -342,7 +233,6 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
         }
         "p2d.points" => {
             // PolygonCollider2D / EdgeCollider2D points as "x y;x y;..."
-            drop(w);
             let mut scene = e.scene().borrow_mut();
             let Some(pts) = scene.component_mut(go).and_then(|c| points_mut(&mut c.data)) else { return 0 };
             if !v.is_empty() {
@@ -605,6 +495,59 @@ fn corners_str(status: i32, corners: &[Vec3]) -> String {
     out
 }
 
+/// What `NativeApi::nav_agent_state` returns for a NavMeshAgent component.
+fn agent_state(e: &Engine, id: ObjectId) -> Option<[f32; 18]> {
+    let scene = e.scene().borrow();
+    let a = scene.get_as::<NavMeshAgent>(id)?;
+    let owner = scene.component_owner(id).unwrap_or(0);
+    let corner = a.corner.max(0) as usize;
+    let mut remaining = 0.0f32;
+    if a.has_destination && (a.corner as i64) < a.corners.len() as i64 && a.corner >= 0 {
+        let first = (a.corners[corner] - a.next_position).length();
+        remaining = a.corners[corner..].windows(2).fold(first, |r, w| r + (w[1] - w[0]).length());
+    } else if !a.has_destination {
+        remaining = 1e30;
+    }
+    let pos = scene.position(owner) - Vec3::new(0.0, a.base_offset, 0.0);
+    let on_mesh = e.navigation().borrow().sample_position(pos, a.height * 0.5, -1).is_some();
+    let steer = if a.corner >= 0 && corner < a.corners.len() { a.corners[corner] } else { a.next_position };
+    let b = |x: bool| if x { 1.0 } else { 0.0 };
+    let (v, d, n) = (a.velocity, a.destination, a.next_position);
+    Some([
+        b(a.has_destination && !a.corners.is_empty()),
+        remaining,
+        b(a.is_stopped),
+        path_status(a.path_status) as f32,
+        v.x,
+        v.y,
+        v.z,
+        b(a.on_link),
+        b(on_mesh),
+        d.x,
+        d.y,
+        d.z,
+        n.x,
+        n.y,
+        n.z,
+        steer.x,
+        steer.y,
+        steer.z,
+    ])
+}
+
+unsafe extern "C" fn nav_agent_state(comp: u32, out: *mut f32) -> i32 {
+    bridge("nav_agent_state", 0, |e| {
+        let Some(state) = agent_state(e, comp) else { return 0 };
+        // SAFETY: 18 floats.
+        unsafe { write(out, &state) };
+        1
+    })
+}
+
+pub(super) fn fill(a: &mut NativeApi) {
+    a.nav_agent_state = Some(nav_agent_state);
+}
+
 pub(super) fn navigation(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
     let id = id_of(k);
     let is_agent = e.scene().borrow().get_as::<NavMeshAgent>(id).is_some();
@@ -618,48 +561,6 @@ pub(super) fn navigation(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
             let mut scene = e.scene().borrow_mut();
             let ok = e.navigation().borrow_mut().set_destination(&mut scene, id, Vec3::new(p[0], p[1], p[2]), &areas);
             r.num(if ok { 1.0 } else { 0.0 })
-        }
-        "nav.agent" => {
-            if !is_agent {
-                return 0;
-            }
-            let scene = e.scene().borrow();
-            let a = scene.get_as::<NavMeshAgent>(id).expect("agent");
-            let owner = scene.component_owner(id).unwrap_or(0);
-            let corner = a.corner.max(0) as usize;
-            let mut remaining = 0.0f32;
-            if a.has_destination && (a.corner as i64) < a.corners.len() as i64 && a.corner >= 0 {
-                let first = (a.corners[corner] - a.next_position).length();
-                remaining = a.corners[corner..].windows(2).fold(first, |r, w| r + (w[1] - w[0]).length());
-            } else if !a.has_destination {
-                remaining = 1e30;
-            }
-            let pos = scene.position(owner) - Vec3::new(0.0, a.base_offset, 0.0);
-            let on_mesh = e.navigation().borrow().sample_position(pos, a.height * 0.5, -1).is_some();
-            let steer = if a.corner >= 0 && corner < a.corners.len() { a.corners[corner] } else { a.next_position };
-            let b = |x: bool| x as i32;
-            let out = format!(
-                "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
-                b(a.has_destination && !a.corners.is_empty()),
-                gf(remaining),
-                b(a.is_stopped),
-                path_status(a.path_status),
-                gf(a.velocity.x),
-                gf(a.velocity.y),
-                gf(a.velocity.z),
-                b(a.on_link),
-                b(on_mesh),
-                gf(a.destination.x),
-                gf(a.destination.y),
-                gf(a.destination.z),
-                gf(a.next_position.x),
-                gf(a.next_position.y),
-                gf(a.next_position.z),
-                gf(steer.x),
-                gf(steer.y),
-                gf(steer.z)
-            );
-            r.str(&out)
         }
         "nav.agentPath" => {
             let scene = e.scene().borrow();

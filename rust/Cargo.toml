@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.0"
 license = "MIT"
 
 [workspace.dependencies]
@@ -22,14 +22,13 @@ zengine-anim = { path = "crates/zengine-anim" }
 zengine-audio = { path = "crates/zengine-audio" }
 zengine-nav = { path = "crates/zengine-nav" }
 zengine-tilemap = { path = "crates/zengine-tilemap" }
-zengine-editor = { path = "crates/zengine-editor" }
-zengine-player = { path = "crates/zengine-player" }
 zengine-engine = { path = "crates/zengine-engine" }
 zengine-render = { path = "crates/zengine-render" }
 zengine-script = { path = "crates/zengine-script" }
 zengine-ui = { path = "crates/zengine-ui" }
 zengine-remote = { path = "crates/zengine-remote" }
 zengine-gi = { path = "crates/zengine-gi" }
+zengine-basisu = { path = "crates/zengine-basisu" }
 rand = "0.8"
 rustc-hash = "1.1"
 mimalloc = { version = "0.1", default-features = false }
@@ -59,7 +58,7 @@ opus-decoder = "0.1"
 symphonia = { version = "0.6", default-features = false, features = ["wav", "pcm", "ogg", "vorbis", "mp3"] }
 
 # Dev builds: our crates get light optimization (opt-level 1 compiles and links no slower than 0 here, and runs scenes,
-# UI and spawning 5-20x faster); dependencies (wgpu, naga, rapier, symphonia, image...) are fully optimized once and
+# UI and spawning 5-20x faster); dependencies (naga, rapier, symphonia, image...) are fully optimized once and
 # cached. Everything keeps only line tables (backtraces, crash reports): full debug info of our crates doubled the
 # PDBs, each test executable carrying the whole engine, for variables that opt-level 1 mostly optimizes out anyway.
 # Build scripts and proc macros (serde derive) run optimized. To step through a crate in a debugger with every

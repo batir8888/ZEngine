@@ -2,6 +2,7 @@
 
 mod animation;
 mod audio;
+mod deformer;
 mod effects;
 mod light2d;
 mod navigation;
@@ -22,6 +23,7 @@ mod tests;
 
 pub use animation::Animator;
 pub use audio::{AudioListener, AudioReverbZone, AudioSource};
+pub use deformer::{MAX_DEFORMER_NODES, VertexDeformer};
 pub use effects::{EmitterTransform, Particle, ParticleSystem, VisualEffect, WindSource, WindZone};
 pub use light2d::{LIGHT2D_TYPE_NAMES, Light2D, Light2DType, NORMAL_MAP_QUALITY_NAMES, ShadowCaster2D};
 pub use navigation::{
@@ -38,12 +40,12 @@ pub use physics2d::{
     JOINT2D_FAMILY, Joint2DBase, Joint2DRef, PlatformEffector2D, PointEffector2D, PolygonCollider2D, Rigidbody2D,
     SliderJoint2D, SpringJoint2D, SurfaceEffector2D, WheelJoint2D, points2d,
 };
-pub use post::{PostProcess, PostSettings, Volume, resolve_camera_post, resolve_post_settings};
+pub use post::{PostProcess, PostSettings, Volume, post_process_disabled, resolve_camera_post, resolve_post_settings};
 pub use probes::{PROBE_REFRESH_NAMES, ProbeRefresh, ProbeVolume, ReflectionProbe};
 pub use rendering::{
-    CAMERA_CLEAR_NAMES, Camera, CameraClear, GATE_FIT_NAMES, GateFit, LIGHTMAPPING_NAMES, Light, LightType, LodGroup,
-    MeshRenderer, SkinnedMeshRenderer, SortingGroup, SpriteRenderer, camera_view, focal_length_to_fov,
-    fov_to_focal_length,
+    CAMERA_ANTIALIASING_NAMES, CAMERA_CLEAR_NAMES, Camera, CameraClear, GATE_FIT_NAMES, GateFit, LIGHTMAPPING_NAMES,
+    Light, LightType, LodGroup, MeshRenderer, SkinnedMeshRenderer, SortingGroup, SpriteRenderer, camera_view,
+    focal_length_to_fov, fov_to_focal_length,
 };
 pub use script::ScriptComponent;
 pub use terrain::{HeightmapImage, Terrain, TerrainGeometry};

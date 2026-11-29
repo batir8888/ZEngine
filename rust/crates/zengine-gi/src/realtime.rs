@@ -1,7 +1,8 @@
 //! Light probes kept up to date while the game runs, on the CPU: three nested grids around the camera, with the light
 //! as a linear function of the normal per probe, as baked probes have it. No step of it depends on the frame: a thread
-//! traces a few probes at a time and hands whole grids to the renderer (`zengine_render`'s `dynamic_gi`), the shaders
-//! only read them, so a frame pays the same for any scene and for any number of objects.
+//! traces a few probes at a time and hands whole grids to the renderer (once `zengine_render`'s `dynamic_gi`, now the
+//! renderer traces its probes on the GPU and calls none of this), the shaders only read them, so a frame pays the same
+//! for any scene and for any number of objects.
 //!
 //! A ray from a probe that leaves the scene brings the sky. One that meets a surface brings what the surface emits and
 //! reflects: the lights there (with shadow rays) and what the grids hold there already, so that light bounces further

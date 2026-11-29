@@ -95,11 +95,6 @@ pub fn lend_renderer<T>(renderer: &mut Renderer, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Whether scripts have a renderer now (lent or shared).
-pub(crate) fn has_renderer() -> bool {
-    LENT.with(|l| l.get().is_some()) || RENDERER.with(|r| r.borrow().strong_count() > 0)
-}
-
 /// Runs `f` on the renderer scripts may use: the lent one, else the shared one. None without one (or while it is
 /// in use further up the stack).
 pub(crate) fn with_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
@@ -388,6 +383,7 @@ pub fn native_api() -> NativeApi {
     physics::fill(&mut a);
     systems::fill(&mut a);
     services::fill(&mut a);
+    world::fill(&mut a);
     a
 }
 

@@ -432,7 +432,7 @@ impl EditorApp {
         }
         self.draw_script_top_menus();
         if menu::begin_menu("Help", true) {
-            menu::menu_item("ZEngine — Rust core, .NET 10 / C# 14 scripting on CoreCLR", None, false, false);
+            menu::menu_item("ZEngine — Rust core, .NET 11 / C# 15 scripting on CoreCLR", None, false, false);
             menu::end_menu();
         }
     }

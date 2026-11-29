@@ -868,7 +868,7 @@ fn builds_ship_what_its_own_vulkan_compiles() {
 
 /// A wall, a block in front of it and a light with shadows: what the two backends must draw alike.
 #[cfg(windows)]
-fn lit_scene(light_type: i32) -> zengine_scene::Scene {
+pub(crate) fn lit_scene(light_type: i32) -> zengine_scene::Scene {
     use zengine_math::{Color, Quat, Vec3};
     use zengine_scene::components::{Light, MeshRenderer};
     let mut sc = zengine_scene::Scene::new();

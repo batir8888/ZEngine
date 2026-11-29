@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material, Texture};
 use zengine_math::{Color, DEG2RAD, Mat4, Vec3};
-use zengine_render::{RenderTarget, Renderer, ViewParams};
+use zengine_render::{Antialiasing, RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{MeshRenderer, register_builtin_components};
 
@@ -185,10 +185,10 @@ fn fxaa_softens_the_edges_of_the_image() {
         ..view(Color::rgba(0.0, 0.0, 0.0, 1.0), 1.0)
     };
     // Pixels between black and white.
-    let mut soft = |fxaa: bool| {
-        r.render_scene(&mut db, &mut scene, &ViewParams { fxaa, ..rolled.clone() }, &mut rt);
+    let mut soft = |antialiasing: Antialiasing| {
+        r.render_scene(&mut db, &mut scene, &ViewParams { antialiasing, ..rolled.clone() }, &mut rt);
         r.readback_rgba(&rt).unwrap().chunks(4).filter(|p| p[0] > 20 && p[0] < 235).count()
     };
-    let (hard, smooth) = (soft(false), soft(true));
+    let (hard, smooth) = (soft(Antialiasing::Off), soft(Antialiasing::Fxaa));
     assert!(smooth > hard + 20, "edge pixels without FXAA {hard}, with {smooth}");
 }

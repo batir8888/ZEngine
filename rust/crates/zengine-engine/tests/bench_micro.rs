@@ -330,6 +330,18 @@ public class BenchGetComponent : MonoBehaviour
     void Update() { for (int i = 0; i < 1000; i++) GetComponent<MeshRenderer>(); }
 }
 // A Light's properties by name: the third one its describe reports and the last one.
+public class BenchAnimatorEmpty : MonoBehaviour
+{
+    Animator a;
+    void Start() { a = gameObject.AddComponent<Animator>(); }
+    void Update() { }
+}
+public class BenchAnimatorParams : MonoBehaviour
+{
+    Animator a;
+    void Start() { a = gameObject.AddComponent<Animator>(); }
+    void Update() { for (int i = 0; i < 500; i++) a.SetFloat("Speed", a.GetFloat("Speed") + 0.001f); }
+}
 public class BenchLightEmpty : MonoBehaviour
 {
     Light l;
@@ -348,7 +360,7 @@ public class BenchLightLast : MonoBehaviour
     void Start() { l = gameObject.AddComponent<Light>(); }
     void Update() { for (int i = 0; i < 1000; i++) l.shadowAngle += 0.0001f; }
 }
-// A 2D body without gravity through the string service (p2d.*): velocity read back as text, forces sent as text.
+// A 2D body without gravity through the direct functions (Rb2dGetVelocity, Rb2dAddForce).
 public class BenchBody2DEmpty : MonoBehaviour
 {
     Rigidbody2D rb;
@@ -367,6 +379,12 @@ public class BenchBody2DForce : MonoBehaviour
     Rigidbody2D rb;
     void Start() { gameObject.AddComponent<BoxCollider2D>(); rb = gameObject.AddComponent<Rigidbody2D>(); rb.gravityScale = 0f; }
     void Update() { for (int i = 0; i < 1000; i++) rb.AddForce(new float2(0.0001f, 0f)); }
+}
+public class BenchRaycast2D : MonoBehaviour
+{
+    public float sum;
+    void Start() { gameObject.AddComponent<BoxCollider2D>(); gameObject.AddComponent<Rigidbody2D>().gravityScale = 0f; }
+    void Update() { for (int i = 0; i < 1000; i++) sum += Physics2D.Raycast(new float2(0f, 10f), new float2(0f, -1f)).distance; }
 }
 "#;
 
@@ -603,14 +621,18 @@ fn bench_scripts(r: &mut Results, dir: &Path) {
         (tick_with_order("BenchGetComponent", true) - empty) * 1000.0 / 1000.0,
         "us/call",
     );
-    // Properties by name (the access walks the component's describe up to the name) and the 2D body's string service,
-    // each minus the same object with its Light or body and an empty Update.
+    // Properties by name (the access walks the component's describe up to the name) and the 2D body's functions and
+    // raycast, each minus the same object with its Light or body and an empty Update.
     let light = tick_with("BenchLightEmpty");
     r.record("scripts.lightPropEarly", (tick_with("BenchLightFirst") - light) * 1000.0 / 2000.0, "us/call");
     r.record("scripts.lightPropLast", (tick_with("BenchLightLast") - light) * 1000.0 / 2000.0, "us/call");
     let body = tick_with("BenchBody2DEmpty");
     r.record("scripts.body2dVelocity", (tick_with("BenchBody2DVelocity") - body) * 1000.0 / 1000.0, "us/call");
     r.record("scripts.body2dAddForce", (tick_with("BenchBody2DForce") - body) * 1000.0 / 1000.0, "us/call");
+    r.record("scripts.raycast2d", (tick_with("BenchRaycast2D") - body) * 1000.0 / 1000.0, "us/call");
+    // Animator parameters: 500 GetFloat and 500 SetFloat.
+    let animator = tick_with("BenchAnimatorEmpty");
+    r.record("scripts.animatorParam", (tick_with("BenchAnimatorParams") - animator) * 1000.0 / 1000.0, "us/call");
 
     // The ECS, added last so that its systems don't run in the ticks above: moving 100k entities by a parallel
     // IJobEntity and by a main-thread foreach, against 10k GameObjects moved by MonoBehaviour.Update and 10k
@@ -695,7 +717,7 @@ fn micro_benchmarks() {
     bench_scripts(&mut r, tmp.path());
     bench_recorder();
     // Differences between two timings (the cost of one part of a tick) only have to be finite.
-    const DIFFERENCES: [&str; 18] = [
+    const DIFFERENCES: [&str; 20] = [
         "scripts.debugLog",
         "scripts.sendMessage",
         "scripts.transformPosition",
@@ -705,6 +727,8 @@ fn micro_benchmarks() {
         "scripts.lightPropLast",
         "scripts.body2dVelocity",
         "scripts.body2dAddForce",
+        "scripts.raycast2d",
+        "scripts.animatorParam",
         "undo.snapshotMemory10k",
         "scripts.managedAllocPerTick",
         "scripts.gen0PerKTicks",

@@ -27,14 +27,22 @@ namespace ZEngine
         public void SetLayerWeight(int layer, float weight) => Native.Call(id, "SetLayerWeight", layer.ToString(), weight);
         public string GetCurrentStateName(int layer) => Native.CallString(id, "CurrentStateInLayer:" + layer);
 
-        public void SetFloat(string name, float value) => Native.Call(id, "SetFloat", name, value);
-        public float GetFloat(string name) => Native.CallFloat(id, "GetFloat", name);
-        public void SetBool(string name, bool value) => Native.Call(id, "SetFloat", name, value ? 1f : 0f);
-        public bool GetBool(string name) => Native.CallFloat(id, "GetFloat", name) != 0f;
-        public void SetInteger(string name, int value) => Native.Call(id, "SetFloat", name, value);
-        public int GetInteger(string name) => (int)Native.CallFloat(id, "GetFloat", name);
-        public void SetTrigger(string name) => Native.Call(id, "SetTrigger", name);
-        public void ResetTrigger(string name) => Native.Call(id, "ResetTrigger", name);
+        // Parameters go through one direct function (NativeApi.AnimParam): scripts set them every frame.
+        public void SetFloat(string name, float value) => Param(0, name, value);
+        public float GetFloat(string name) => Param(1, name, 0f);
+        public void SetBool(string name, bool value) => Param(0, name, value ? 1f : 0f);
+        public bool GetBool(string name) => Param(1, name, 0f) != 0f;
+        public void SetInteger(string name, int value) => Param(0, name, value);
+        public int GetInteger(string name) => (int)Param(1, name, 0f);
+        public void SetTrigger(string name) => Param(2, name, 0f);
+        public void ResetTrigger(string name) => Param(3, name, 0f);
+
+        unsafe float Param(int op, string name, float value)
+        {
+            float r = 0f;
+            fixed (byte* n = Native.Id(name)) Native.Api.AnimParam(id, op, n, value, &r);
+            return r;
+        }
 
         // Name of the state that is currently playing (empty before the first update).
         public string currentStateName => Native.CallString(id, "CurrentState");

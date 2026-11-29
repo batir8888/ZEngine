@@ -466,6 +466,16 @@ fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
     assert!(lit > 60 && lit < under, "farther from the lamp: {lit}");
     assert!(shadow < lit / 2, "behind the cube: {shadow} vs {lit} on the open side");
     assert!(red_at(&px, 2.0, 0.0) > 100, "the cube's top is lit too");
+
+    // The packed form builds ship: the atlases come from the file one at a time, the same light.
+    let path = dir.path().join("Assets/Main.lighting");
+    let data = zengine_gi::LightingData::from_bytes(&std::fs::read(&path).unwrap()).unwrap();
+    std::fs::write(&path, data.to_packed()).unwrap();
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let packed = r.readback_rgba(&rt).unwrap();
+    let diff = px.iter().zip(&packed).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(diff <= 2, "packed vs JSON: {diff}");
+    assert!(red_at(&packed, -0.5, 0.0) > 150);
 }
 
 /// A white surface lit by ZEnginePBR that reads the lightmap of lightmapped objects.

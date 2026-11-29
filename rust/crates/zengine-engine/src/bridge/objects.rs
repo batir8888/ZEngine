@@ -704,8 +704,41 @@ unsafe extern "C" fn render_instances(refs: *const u8, batches: *const i32, coun
             text = unsafe { text.add(s.to_bytes().len() + 1) };
             s.to_string_lossy().into_owned()
         };
-        // The previous batches' matrix buffers are reused: fresh large allocations each frame cost page faults.
         let mut s = e.scene().borrow_mut();
+        // The same batches with other matrices: only the moved chunks change (the renderer keeps the rest).
+        let mut same = entity_moves() && s.instances().len() == count;
+        let mut probe = refs;
+        for (b, old) in infos.iter().zip(s.instances()) {
+            if !same {
+                break;
+            }
+            // SAFETY: see above.
+            let (mesh, material) = unsafe {
+                let mesh = std::ffi::CStr::from_ptr(probe.cast());
+                probe = probe.add(mesh.to_bytes().len() + 1);
+                let material = std::ffi::CStr::from_ptr(probe.cast());
+                probe = probe.add(material.to_bytes().len() + 1);
+                (mesh, material)
+            };
+            same = old.matrices.len() == b[0].max(0) as usize
+                && old.layer == b[1]
+                && old.cast_shadows == (b[2] & 1 != 0)
+                && old.receive_shadows == (b[2] & 2 != 0)
+                && old.mesh.as_bytes() == mesh.to_bytes()
+                && old.material.as_bytes() == material.to_bytes();
+        }
+        if same {
+            let mut at = 0;
+            for (k, b) in infos.iter().enumerate() {
+                let n = b[0].max(0) as usize;
+                // SAFETY: matrices are plain [[f32; 4]; 4].
+                let matrices = unsafe { std::slice::from_raw_parts(all[at..].as_ptr().cast::<Mat4>(), n) };
+                s.move_instances(k, 0, matrices);
+                at += n;
+            }
+            return;
+        }
+        // The previous batches' matrix buffers are reused: fresh large allocations each frame cost page faults.
         let mut spare: Vec<Vec<Mat4>> = s.set_instances(Vec::new()).into_iter().map(|b| b.matrices).collect();
         let mut out = Vec::with_capacity(count);
         let mut at = 0;
@@ -726,6 +759,45 @@ unsafe extern "C" fn render_instances(refs: *const u8, batches: *const i32, coun
             at += n;
         }
         s.set_instances(out);
+    })
+}
+/// Whether moved ECS instances only update their chunks; ZENGINE_ENTITY_MOVES=0 sets all batches anew instead (for
+/// A/B, backlog A-6).
+fn entity_moves() -> bool {
+    static MOVES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MOVES.get_or_init(|| std::env::var("ZENGINE_ENTITY_MOVES").map_or(true, |v| v != "0"))
+}
+/// ECS rendering: moved instances of the scene's batches (see `NativeApi::move_instances`).
+unsafe extern "C" fn move_instances(ranges: *const i32, count: i32, matrices: *const f32) -> i32 {
+    bridge("move_instances", 0, |e| {
+        if !entity_moves() {
+            return 0;
+        }
+        let count = count.max(0) as usize;
+        // SAFETY: the caller passes `count` ranges of three ints and 16 floats per instance of them.
+        let ranges =
+            if count == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(ranges.cast::<[i32; 3]>(), count) } };
+        let total: usize = ranges.iter().map(|r| r[2].max(0) as usize).sum();
+        let all =
+            if total == 0 { &[][..] } else { unsafe { std::slice::from_raw_parts(matrices.cast::<Mat4>(), total) } };
+        let mut s = e.scene().borrow_mut();
+        let fits = |r: &[i32; 3]| {
+            let (b, first, n) = (r[0], r[1], r[2]);
+            b >= 0
+                && first >= 0
+                && n >= 0
+                && s.instances().get(b as usize).is_some_and(|b| (first + n) as usize <= b.matrices.len())
+        };
+        if !ranges.iter().all(fits) {
+            return 0;
+        }
+        let mut at = 0;
+        for r in ranges {
+            let n = r[2] as usize;
+            s.move_instances(r[0] as usize, r[1] as usize, &all[at..at + n]);
+            at += n;
+        }
+        1
     })
 }
 unsafe extern "C" fn tf_get_parent(go: u32) -> u32 {
@@ -826,6 +898,7 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.tf_read_many = Some(tf_read_many);
     a.tf_write_many = Some(tf_write_many);
     a.render_instances = Some(render_instances);
+    a.move_instances = Some(move_instances);
     a.tf_get_parent = Some(tf_get_parent);
     a.tf_set_parent = Some(tf_set_parent);
     a.tf_child_count = Some(tf_child_count);

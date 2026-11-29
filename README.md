@@ -3,7 +3,7 @@
 # ZEngine
 
 Редактор и рантайм интерактивных 3D- и 2D-приложений с API скриптов в духе Unity. Движок, редактор и плеер написаны
-на Rust, игровой код пишется на C# 14 и .NET 10.
+на Rust, игровой код пишется на C# 15 и .NET 11.
 
 ![Редактор ZEngine: сцена из шаблона проекта, у сферы открыт Inspector со скриптом Bobbing](docs/images/editor.png)
 
@@ -34,7 +34,7 @@
 * Готовый свет без настройки: атмосфера, непрямой свет от зондов в реальном времени, отражения по экрану,
   автоэкспозиция (настройка проекта `autoLighting`).
 * Направленный, точечный и прожекторный свет, каскадные тени, зонды отражений, запекание lightmap на GPU или CPU.
-* Постобработка через объёмы, AMD FSR 1, LOD-группы, стриминг мипов.
+* Постобработка через объёмы, временной апскейл AMD FSR 3.1 и пространственный FSR 1, LOD-группы, стриминг мипов.
 * Шейдеры на HLSL и Shader Graph, GPU-частицы VFX Graph и CPU-система частиц.
 * 2D: спрайты, тайлмапы, слои сортировки, свет `Light2D`.
 
@@ -49,7 +49,7 @@
 
 ### Скрипты на C#
 
-* C# 14 на .NET 10 / CoreCLR, компиляция Roslyn прямо в редакторе, сборки `.asmdef`.
+* C# 15 на .NET 11 / CoreCLR, компиляция Roslyn прямо в редакторе, сборки `.asmdef`.
 * `MonoBehaviour`, корутины, события столкновений, сериализуемые поля в Inspector, `ScriptableObject`.
 * Математика в стиле Unity.Mathematics (`float3`, `quaternion`, `math`), задачи Jobs, Native-коллекции, ECS.
 * Тесты: `[Test]`, `[TestCase]`, `[ZEngineTest]`, запуск из окна или командной строки с отчётом NUnit XML.
@@ -62,12 +62,12 @@
 
 ## Быстрый старт
 
-Нужны Windows 10/11 x64 с GPU Direct3D 12, [Rust](https://rustup.rs) (версию 1.99.1 задаёт `rust/rust-toolchain.toml`),
-.NET 10 SDK и интернет при первой сборке.
+Нужны Windows 10/11 x64 с GPU Direct3D 12, [Rust](https://rustup.rs) (версию 1.100.0 задаёт `rust/rust-toolchain.toml`),
+.NET 11 SDK и интернет при первой сборке.
 
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\fetch-dxc.ps1
-powershell -ExecutionPolicy Bypass -File scripts\dist.ps1
+scripts\build-release.cmd
 dist\zengine-editor.exe
 ```
 
@@ -148,7 +148,7 @@ zengine.exe commands                               rem список всех к�
 | Платформа | Графика | Скрипты в игре | Статус |
 |---|---|---|---|
 | Windows x64 | Direct3D 12 | CoreCLR, NativeAOT | основная: редактор и игры |
-| Linux x86_64 | Vulkan | CoreCLR, NativeAOT | собирается, на реальной машине не проверялся |
+| Linux x86_64 | Vulkan | CoreCLR, NativeAOT | работа Vulkan подтверждена на реальной машине |
 | Браузер | WebGL 2 | интерпретатор Mono | только игры, есть [ограничения](docs/BUILD.md#веб-сборки) |
 
 Как собирать игры под другую ОС с любой из настольных систем, сказано в [docs/BUILD.md](docs/BUILD.md#сборка-игр-под-другую-ос-и-nativeaot).
@@ -158,8 +158,8 @@ zengine.exe commands                               rem список всех к�
 | Слой | Что используется |
 |---|---|
 | Движок и редактор | Rust, cargo-воркспейс `rust/`, собственный UI Toolkit |
-| Рендер | свои Direct3D 12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V); wgpu в вебе (HLSL → DXC → SPIR-V → naga) |
-| Скрипты | C# 14, .NET 10, CoreCLR через hostfxr, Roslyn |
+| Рендер | свои Direct3D 12 и Vulkan на Windows, свой Vulkan на Linux (HLSL → DXC → DXIL и SPIR-V); свои WebGPU и WebGL 2 в вебе (SPIR-V → naga → WGSL и GLSL ES при сборке игры) |
+| Скрипты | C# 15, .NET 11, CoreCLR через hostfxr, Roslyn |
 | Физика и звук | Rapier; cpal и symphonia |
 
 Лицензии сторонних компонентов перечислены в [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md).

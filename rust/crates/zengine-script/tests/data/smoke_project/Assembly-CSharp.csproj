@@ -7,7 +7,7 @@
   </PropertyGroup>
   <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <AssemblyName>Assembly-CSharp</AssemblyName>
     <RootNamespace></RootNamespace>
@@ -19,7 +19,7 @@
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <OutputPath>Library\ide\bin\Assembly-CSharp\</OutputPath>
-    <DefineConstants>$(DefineConstants);NET10_0_OR_GREATER;ZENGINE;ZENGINE_EDITOR;ZENGINE_INCLUDE_TESTS;ZENGINE_STANDALONE;ZENGINE_STANDALONE_WIN</DefineConstants>
+    <DefineConstants>$(DefineConstants);NET10_0_OR_GREATER;NET11_0_OR_GREATER;ZENGINE;ZENGINE_EDITOR;ZENGINE_INCLUDE_TESTS;ZENGINE_STANDALONE;ZENGINE_STANDALONE_WIN</DefineConstants>
     <NoWarn>$(NoWarn);CS1591;CS8981</NoWarn>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>

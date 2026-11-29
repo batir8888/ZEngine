@@ -122,14 +122,21 @@ namespace ZEngine
                     throw new ArgumentException("SetData: the data does not fit the buffer (count x stride)");
         }
 
+        // Waits for the GPU. A browser cannot: in web builds it throws, read with Rendering.AsyncGPUReadback there.
         public void GetData<T>(T[] data) where T : unmanaged => GetData(data, 0, 0, data.Length);
         public void GetData<T>(T[] data, int managedStart, int bufferStart, int count) where T : unmanaged
         {
+            if (managedStart < 0 || count < 0 || bufferStart < 0 || managedStart + count > data.Length)
+                throw new ArgumentOutOfRangeException(nameof(count), "GetData: the range is outside the array");
             int bytes = count * sizeof(T);
+            if ((long)bufferStart * sizeof(T) + bytes > (long)this.count * stride)
+                throw new ArgumentException("GetData: the range is outside the buffer");
+            if (bytes == 0) return;
             int* a = stackalloc int[2] { handle, bufferStart * sizeof(T) };
             fixed (T* p = &data[managedStart])
                 if (Native.Api.ComputeCall(7, null, null, a, 2, null, 0, p, bytes, null) == 0)
-                    throw new ArgumentException("GetData: the range is outside the buffer");
+                    throw new InvalidOperationException("GetData: the GPU could not be read (a web build cannot wait for the GPU: " +
+                        "use Rendering.AsyncGPUReadback.Request)");
         }
 
         public void Release()

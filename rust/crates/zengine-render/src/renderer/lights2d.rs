@@ -7,8 +7,6 @@ use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use bytemuck::Zeroable;
-#[cfg(target_os = "emscripten")]
-use smallvec::smallvec;
 use zengine_assets::{AssetDatabase, Texture};
 use zengine_core::{FastMap, ObjectId};
 use zengine_math::{Frustum, Mat4, Vec2, Vec3};
@@ -17,25 +15,9 @@ use zengine_scene::components::{Light2D, Light2DType, ShadowCaster2D, SpriteRend
 
 use super::ViewParams;
 use super::sprite_quads::SpriteQuads;
-#[cfg(target_os = "emscripten")]
-use super::{Binds, Prepared, WgpuState};
-#[cfg(target_os = "emscripten")]
-use crate::capture::sprite_event;
 use crate::cb;
-#[cfg(target_os = "emscripten")]
-use crate::cb::ObjectCb;
 use crate::cb::{Light2dCb, MAX_FREEFORM_POINTS_2D, MAX_LIGHTS_2D, SpriteLitVertex, SpriteVertex};
-#[cfg(target_os = "emscripten")]
-use crate::program::{Blend, DepthMode, PipelineKey, VertexKind};
-#[cfg(target_os = "emscripten")]
-use crate::resources::View;
-#[cfg(target_os = "emscripten")]
-use crate::rhi;
 use crate::sprites::sorting_layer_index;
-#[cfg(target_os = "emscripten")]
-use crate::target::DEPTH_FORMAT;
-#[cfg(target_os = "emscripten")]
-use crate::uniforms::UniformRef;
 
 /// A shadow caster: its id and world polygon.
 type Caster2d = (f32, Vec<Vec2>);
@@ -56,14 +38,6 @@ pub(super) struct Lights2dFrame<V> {
     pub shadow: Option<V>,
     /// The caster id of each object whose ShadowCaster2D does not shadow itself.
     pub no_self_shadow: FastMap<ObjectId, f32>,
-}
-
-/// The shadow map texture (rows of [`SHADOW_BINS`] RG32Float texels) and its row count.
-#[cfg(target_os = "emscripten")]
-pub(super) struct ShadowMap2d {
-    texture: wgpu::Texture,
-    view: View,
-    rows: u32,
 }
 
 /// Sets bit `layer` of a mask with 8 bits per float.
@@ -351,64 +325,6 @@ fn shadow_casters_2d(
     (out, own)
 }
 
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// The view's 2D lights with their shadow map written; None without any enabled Light2D.
-    pub(super) fn prepare_lights2d(
-        &mut self,
-        db: &mut AssetDatabase,
-        scene: &Scene,
-        vp: &ViewParams<'_>,
-        frustum: &Frustum,
-    ) -> Option<Lights2dFrame<View>> {
-        // The cookies need `self`, the shadow casters the texture cache of the sprites.
-        let mut sprites = std::mem::take(&mut self.sprites);
-        let cookie = |t: &Arc<Texture>| self.gpu_texture(t).map(|g| g.view.clone());
-        let lights = gather_lights2d(db, scene, vp, frustum, &mut sprites, cookie);
-        self.sprites = sprites;
-        let mut lights = lights?;
-        if !lights.rows.is_empty() {
-            lights.shadow = Some(self.upload_shadow_rows(&lights.rows));
-        }
-        Some(lights)
-    }
-
-    /// Writes the shadow map rows into the 2D shadow texture (made larger when needed).
-    #[cfg(target_os = "emscripten")]
-    fn upload_shadow_rows(&mut self, rows: &[Vec<[f32; 2]>]) -> View {
-        let n = rows.len() as u32;
-        if self.shadow_2d.as_ref().is_none_or(|s| s.rows < n) {
-            let rows_cap = n.next_power_of_two().max(4);
-            let texture = self.gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("2D shadow maps"),
-                size: wgpu::Extent3d { width: SHADOW_BINS, height: rows_cap, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg32Float,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = View::new(texture.create_view(&Default::default()));
-            self.shadow_2d = Some(ShadowMap2d { texture, view, rows: rows_cap });
-        }
-        let s = self.shadow_2d.as_ref().expect("created");
-        let data: Vec<f32> = rows.iter().flatten().flat_map(|t| [t[0], t[1]]).collect();
-        self.gpu.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &s.texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            bytemuck::cast_slice(&data),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SHADOW_BINS * 8), rows_per_image: Some(n) },
-            wgpu::Extent3d { width: SHADOW_BINS, height: n, depth_or_array_layers: 1 },
-        );
-        s.view.clone()
-    }
-}
-
 /// The world x axis of a sprite (xy) and its flips (-1 flipped), for its lit vertices.
 pub(super) fn world_axis(world: &Mat4, flip_x: f32, flip_y: f32) -> [f32; 4] {
     let a = world.transform_point(Vec3::RIGHT) - world.transform_point(Vec3::ZERO);
@@ -448,84 +364,4 @@ pub(super) fn push_lit(batches: &mut Vec<LitBatch>, b: LitBatch) {
         return;
     }
     batches.push(b);
-}
-
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// The sprite and tile quads lit by the view's 2D lights: one draw per batch.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg(target_os = "emscripten")]
-    pub(super) fn draw_lit_sprites(
-        &mut self,
-        db: &mut AssetDatabase,
-        out: &mut Vec<Prepared>,
-        frame_ref: UniformRef,
-        format: wgpu::TextureFormat,
-        l2d: &Lights2dFrame<View>,
-        verts: &[SpriteLitVertex],
-        batches: Vec<LitBatch>,
-    ) {
-        let stream = self.push_stream(bytemuck::cast_slice(verts));
-        let program = self.programs.sprite.clone();
-        let mut key = PipelineKey::new(&program, VertexKind::Sprite, Some(format), Some(DEPTH_FORMAT));
-        key.cull = rhi::Cull::None;
-        key.depth_mode = DepthMode::Test;
-        key.blend = Blend::Alpha;
-        let pipeline = self.pipeline(&program, &key);
-        let lights_ref = self.push_cb(&l2d.cb);
-        let mut first = 0;
-        for b in batches {
-            let count = b.count;
-            let name = b.tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
-            if !self.capture.record(|| sprite_event("Sprite (2D lights)", &name, count)) {
-                first += count;
-                continue;
-            }
-            let view = b
-                .tex
-                .as_ref()
-                .and_then(|t| self.gpu_texture(t))
-                .map_or_else(|| self.fallbacks.white.clone(), |g| g.view.clone());
-            let point = b.point || b.tex.as_ref().is_some_and(|t| t.filter_mode == 0);
-            let sampler = if point { self.samplers.point.clone() } else { self.samplers.ui.clone() };
-            // Normal maps hold directions: read without the sRGB curve.
-            let normal = (!b.normal.is_empty())
-                .then(|| db.load_texture(&b.normal))
-                .flatten()
-                .and_then(|t| self.gpu_texture(&t))
-                .map(|g| g.view_linear.clone());
-            let mut o = ObjectCb::zeroed();
-            o.tint = [b.layer, b.caster, if normal.is_some() { 1.0 } else { 0.0 }, 0.0];
-            let obj = self.push_cb(&o);
-            let mut binds =
-                Binds::default().cb(0, frame_ref).cb(1, obj).cb(5, lights_ref).tex(0, &view).sam(2, &sampler);
-            if let Some(n) = &normal {
-                binds = binds.tex(2, n);
-            }
-            if let Some(s) = &l2d.shadow {
-                binds = binds.tex(27, s);
-            }
-            for (i, c) in l2d.cookies.iter().enumerate() {
-                if let Some(c) = c {
-                    binds = binds.tex(28 + i as u32, c);
-                }
-            }
-            let (bind_group, offsets) = self.bind(&program, &binds);
-            out.push(Prepared {
-                stencil: 0,
-                indirect: None,
-                pipeline: pipeline.clone(),
-                bind_group,
-                offsets,
-                vbs: smallvec![stream.clone()],
-                ib: None,
-                count,
-                first,
-                instances: 0..1,
-                scissor: None,
-            });
-            self.stats.draw_calls += 1;
-            first += count;
-        }
-    }
 }

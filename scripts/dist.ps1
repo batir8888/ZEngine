@@ -60,7 +60,7 @@ foreach ($prof in $builds.Keys) {
     }
 }
 
-Write-Host "=== Managed runtime (C# 14 / .NET 10)"
+Write-Host "=== Managed runtime (C# 15 / .NET 11)"
 $managed = Join-Path $Prefix "managed"
 if (Test-Path $managed) { Remove-Item -Recurse -Force $managed }
 $csproj = Join-Path $root "managed/ZEngine/ZEngine.csproj"

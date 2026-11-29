@@ -69,50 +69,70 @@ fn handle(stream: TcpStream, root: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         // Headers up to the empty line (requests here carry no body).
+        let mut if_none_match = String::new();
         loop {
             let mut header = String::new();
             if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
                 break;
+            }
+            if let Some((name, value)) = header.split_once(':')
+                && name.trim().eq_ignore_ascii_case("if-none-match")
+            {
+                if_none_match = value.trim().to_owned();
             }
         }
         let mut parts = line.split_whitespace();
         let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
         let head = method == "HEAD";
         if method != "GET" && !head {
-            respond(&mut out, 405, "Method Not Allowed", "text/plain", b"", false)?;
+            respond(&mut out, 405, "Method Not Allowed", "text/plain", b"", None, false)?;
             continue;
         }
         let path = target.split(['?', '#']).next().unwrap_or("/");
         let rel = Path::new(path.trim_start_matches('/'));
         // Only plain names below the build folder.
         if !rel.components().all(|c| matches!(c, Component::Normal(_))) && !path.trim_start_matches('/').is_empty() {
-            respond(&mut out, 403, "Forbidden", "text/plain", b"", head)?;
+            respond(&mut out, 403, "Forbidden", "text/plain", b"", None, head)?;
             continue;
         }
         let mut file = root.join(rel);
         if file.is_dir() {
             file = file.join("index.html");
         }
+        // The browser asks again each time (no-cache) and gets 304 for a file it has, until a build rewrites it.
+        let tag = etag(&file);
+        if tag.as_ref().is_some_and(|t| if_none_match.split(',').any(|m| m.trim() == t)) {
+            respond(&mut out, 304, "Not Modified", content_type(&file), b"", tag.as_deref(), true)?;
+            continue;
+        }
         match std::fs::read(&file) {
-            Ok(body) => respond(&mut out, 200, "OK", content_type(&file), &body, head)?,
-            Err(_) => respond(&mut out, 404, "Not Found", "text/plain", b"Not found", head)?,
+            Ok(body) => respond(&mut out, 200, "OK", content_type(&file), &body, tag.as_deref(), head)?,
+            Err(_) => respond(&mut out, 404, "Not Found", "text/plain", b"Not found", None, head)?,
         }
     }
 }
 
-/// Writes a response; `head_only` (HEAD) leaves the body out.
+/// The entity tag of a file: its size and the time it was written (a build rewrites only the files that changed).
+fn etag(file: &Path) -> Option<String> {
+    let m = std::fs::metadata(file).ok().filter(|m| m.is_file())?;
+    let written = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("\"{:x}-{:x}\"", m.len(), written.as_nanos()))
+}
+
+/// Writes a response; `head_only` (HEAD, 304) leaves the body out.
 fn respond(
     out: &mut TcpStream,
     status: u16,
     reason: &str,
     ty: &str,
     body: &[u8],
+    tag: Option<&str>,
     head_only: bool,
 ) -> std::io::Result<()> {
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ty}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n\r\n",
-        body.len()
-    );
+    let tag = tag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
+    let length = if status == 304 { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
+    let head =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ty}\r\n{length}Cache-Control: no-cache\r\n{tag}\r\n");
     out.write_all(head.as_bytes())?;
     if !head_only {
         out.write_all(body)?;

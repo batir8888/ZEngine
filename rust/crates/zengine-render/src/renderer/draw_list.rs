@@ -7,6 +7,7 @@
 //! only when the loaded assets change or a log no longer reaches back far enough.
 
 use std::ops::Index;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zengine_core::FastMap;
 use zengine_scene::{GameObject, StructureChange, SubtreeChange, Transform};
@@ -22,47 +23,20 @@ pub(super) trait DrawGpu {
     type Skin: Clone;
     /// A chunked instance batch's instance data.
     type Instances: Clone;
-    /// Culling on the GPU of a big batch.
-    type Cull;
     /// Can the mesh be skinned (it has skin data on the GPU)?
     fn deformable(mesh: &Self::Mesh) -> bool;
     /// The joints the skinned mesh's vertices reference.
     fn skin_joints(mesh: &Self::Mesh) -> u32;
 }
 
-/// The wgpu backend's.
-#[cfg(target_os = "emscripten")]
-pub(super) struct WgpuDraws;
-
-#[cfg(target_os = "emscripten")]
-impl DrawGpu for WgpuDraws {
-    type Mesh = Arc<GpuMesh>;
-    type Skin = UniformRef;
-    type Instances = wgpu::Buffer;
-    type Cull = instance_cull::CullBatch;
-    fn deformable(mesh: &Arc<GpuMesh>) -> bool {
-        mesh.skin_vb.is_some()
-    }
-    fn skin_joints(mesh: &Arc<GpuMesh>) -> u32 {
-        mesh.skin_joints
-    }
-}
-
-#[cfg(target_os = "emscripten")]
-pub(super) type DrawList = List<WgpuDraws>;
-#[cfg(target_os = "emscripten")]
-pub(super) type DrawRec = Rec<WgpuDraws>;
-
 /// Renderable object of a scene, kept across frames ([`List`]) and shared by the shadow passes and the main pass.
 pub(super) struct Rec<G: DrawGpu> {
     pub(super) go: ObjectId,
     pub(super) kind: DrawKind,
-    /// The object's layer (culling masks) and transform slot.
+    /// The object's layer (culling masks), static flags (views of static objects) and transform slot.
     pub(super) layer: i32,
+    pub(super) static_flags: i32,
     pub(super) slot: u32,
-    /// The object's name while the frame is captured (frame debugger events), else empty.
-    #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
-    pub(super) name: String,
     pub(super) mesh: Arc<Mesh>,
     pub(super) gpu: G::Mesh,
     /// None: default material.
@@ -140,15 +114,27 @@ pub(super) struct List<G: DrawGpu> {
     /// them before it grows and makes them again when the batches change.
     tail: usize,
     tail_version: u64,
+    /// The latest move of the batches' instances the tail records follow ([`Scene::instances_moved`]); the batches
+    /// drawn a record per instance, by their first slot; the instance data of chunks moved by the last update on
+    /// their way to the buffers (batch, first instance, range of `moved_data`).
+    tail_moved: u64,
+    tail_plain: Vec<(usize, usize)>,
+    moved: Vec<(usize, u32, std::ops::Range<usize>)>,
+    moved_data: Vec<InstanceData>,
     /// GPU instance data of the chunked batches, by batch (kept across versions, grown when too small); scratch:
     /// a chunk's instance data on its way there, the chunks' bounds.
     instance_buffers: Vec<G::Instances>,
-    /// Culling on the GPU of the big ones, by batch ([`super::instance_cull`]).
-    #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
-    pub(super) culls: Vec<Option<G::Cull>>,
     instance_scratch: Vec<InstanceData>,
     chunk_bounds: Vec<Aabb>,
+    /// Stamp of the records' make-up (see [`List::structure`]).
+    structure: u64,
+    /// Terrain and skinned slots in `order`, listed for structure `deformed_at`.
+    deformed: Vec<u32>,
+    deformed_at: u64,
 }
+
+/// Structure stamps, unique across the lists of every scene.
+static STRUCTURE: AtomicU64 = AtomicU64::new(1);
 
 impl<G: DrawGpu> Default for List<G> {
     fn default() -> Self {
@@ -167,16 +153,23 @@ impl<G: DrawGpu> Default for List<G> {
             last_used: 0,
             tail: 0,
             tail_version: 0,
+            tail_moved: 0,
+            tail_plain: Vec::new(),
+            moved: Vec::new(),
+            moved_data: Vec::new(),
             instance_buffers: Vec::new(),
-            culls: Vec::new(),
             instance_scratch: Vec::new(),
             chunk_bounds: Vec::new(),
+            structure: 0,
+            deformed: Vec::new(),
+            deformed_at: 0,
         }
     }
 }
 
-/// Instances of a batch per chunk record: culled together, drawn from the batch's instance buffer.
-const CHUNK_INSTANCES: usize = 256;
+/// Instances of a batch per chunk record: culled together, drawn from the batch's instance buffer, moved together
+/// (the scene stamps the moves of these chunks).
+const CHUNK_INSTANCES: usize = zengine_scene::INSTANCE_CHUNK;
 
 /// The instances a chunk record draws: `count` from `first` of its batch's buffer.
 #[derive(Clone, Debug)]
@@ -184,10 +177,14 @@ pub(super) struct InstanceRange<B> {
     pub buffer: B,
     /// Chunked batch (instance buffer) index: chunks of one batch draw together.
     pub batch: u32,
+    /// Position in the scene batch list, including batches drawn without an instance buffer.
+    pub source: usize,
     pub first: u32,
     pub count: u32,
     /// Instances of the whole batch.
     pub total: u32,
+    /// The scene's stamp of the chunk's last move ([`Scene::instance_stamps`]; 0: as the batches were set).
+    pub stamp: u64,
 }
 
 impl<G: DrawGpu> List<G> {
@@ -195,14 +192,21 @@ impl<G: DrawGpu> List<G> {
     pub(super) fn tail_version(&self) -> u64 {
         self.tail_version
     }
+    /// The instance data of the chunks the last [`List::update_tail`] moved: into instance buffer, at instance.
+    pub(super) fn moved_instances(&self) -> impl Iterator<Item = (&G::Instances, u32, &[InstanceData])> {
+        (self.moved.iter())
+            .map(|(k, first, range)| (&self.instance_buffers[*k], *first, &self.moved_data[range.clone()]))
+    }
     /// World bounds of every slot, by slot.
     pub(super) fn bounds(&self) -> &AabbSoa {
         &self.bounds
     }
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     pub(super) fn version(&self) -> u64 {
         self.version
     }
     /// The records (renderers and instance batches) with their slots.
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
     pub(super) fn live_records(&self) -> impl Iterator<Item = (usize, &Rec<G>)> {
         self.recs.iter().enumerate().filter_map(|(i, r)| r.as_ref().map(|r| (i, r)))
     }
@@ -220,6 +224,29 @@ impl<G: DrawGpu> List<G> {
     /// Makes the list again on its next update (after a record could not be made for a passing reason).
     pub(super) fn invalidate(&mut self) {
         self.valid = false;
+    }
+    /// Changes (to a stamp no other list had) whenever records appear, go or are made again, or a terrain's mesh
+    /// changes: what only depends on the records' kinds, meshes, materials, tints and shadow settings (orders of
+    /// them kept across frames) holds while it stays. Moves, layers and bone poses leave it.
+    pub(super) fn structure(&self) -> u64 {
+        self.structure
+    }
+    fn restructure(&mut self) {
+        self.structure = STRUCTURE.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The terrain and skinned records (in `order`) with their kinds, listed again only when the structure changes.
+    pub(super) fn deformed(&mut self) -> Vec<(usize, DrawKind)> {
+        let full = |list: &Self| -> Vec<u32> {
+            let recs = &list.recs;
+            let deformed = |i: &&u32| recs[**i as usize].as_ref().is_some_and(|r| r.kind != DrawKind::Mesh);
+            list.order.iter().filter(deformed).copied().collect()
+        };
+        if self.deformed_at != self.structure {
+            self.deformed = full(self);
+            self.deformed_at = self.structure;
+        }
+        debug_assert_eq!(self.deformed, full(self), "terrain and skinned slots");
+        self.deformed.iter().map(|&i| (i as usize, self[i as usize].kind)).collect()
     }
     fn rec_mut(&mut self, i: usize) -> &mut Rec<G> {
         self.recs[i].as_mut().expect("live record")
@@ -433,14 +460,16 @@ impl<G: DrawGpu> List<G> {
                 Some(changes) => {
                     for &(_, go) in changes {
                         if let Some(&i) = list.index.get(&go) {
-                            list.rec_mut(i).layer = scene.get(go).map_or(0, |g| g.layer);
+                            let (layer, flags) = scene.get(go).map_or((0, 0), |g| (g.layer, g.static_flags));
+                            let r = list.rec_mut(i);
+                            (r.layer, r.static_flags) = (layer, flags);
                         }
                     }
                 }
                 None => {
                     for k in 0..list.order.len() {
                         let r = list.rec_mut(list.order[k] as usize);
-                        r.layer = scene.get(r.go).map_or(0, |g| g.layer);
+                        (r.layer, r.static_flags) = scene.get(r.go).map_or((0, 0), |g| (g.layer, g.static_flags));
                     }
                 }
             }
@@ -491,6 +520,7 @@ impl<G: DrawGpu> List<G> {
             return;
         }
         self.version += 1;
+        self.restructure();
         touched.sort_unstable();
         touched.dedup();
         let (mut freed, mut added) = (Vec::new(), Vec::new());
@@ -526,6 +556,7 @@ impl<G: DrawGpu> List<G> {
 
     fn rebuild(&mut self, db: &mut AssetDatabase, scene: &mut Scene, gpu_mesh: &mut GpuMeshOf<G>) {
         self.version += 1;
+        self.restructure();
         let mut objects: Vec<(u64, ObjectId)> = Vec::new();
         let mut add = |pairs: Vec<(ObjectId, ObjectId)>| {
             for (go, _) in pairs {
@@ -575,8 +606,8 @@ impl<G: DrawGpu> List<G> {
             go,
             kind,
             layer,
+            static_flags: scene.get(go).map_or(0, |g| g.static_flags),
             slot,
-            name: String::new(),
             mesh,
             gpu,
             mat,
@@ -633,14 +664,20 @@ impl<G: DrawGpu> List<G> {
         gpu_mesh: &mut GpuMeshOf<G>,
         mut chunks: Option<&mut ChunkUpload<G>>,
     ) {
+        self.moved.clear();
         if self.tail_version == scene.instances_version() {
+            if self.tail_moved != scene.instances_moved() {
+                self.move_tail(scene);
+            }
             return;
         }
         self.version += 1;
+        self.restructure();
         self.drop_tail();
+        self.tail_plain.clear();
         let tail = self.recs.len();
         let mut chunked = 0;
-        for b in scene.instances() {
+        for (source, b) in scene.instances().iter().enumerate() {
             let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
             let Some(gpu) = gpu_mesh(&mesh) else { continue };
             let mat = db.load_material(&b.material);
@@ -660,8 +697,8 @@ impl<G: DrawGpu> List<G> {
                         go: 0,
                         kind: DrawKind::Mesh,
                         layer: b.layer,
+                        static_flags: 0,
                         slot: u32::MAX,
-                        name: String::new(),
                         mesh: mesh.clone(),
                         gpu: gpu.clone(),
                         mat: mat.clone(),
@@ -679,9 +716,11 @@ impl<G: DrawGpu> List<G> {
                         instances: Some(InstanceRange {
                             buffer: buffer.clone(),
                             batch: chunked as u32,
+                            source,
                             first: (k * CHUNK_INSTANCES) as u32,
                             count: ws.len() as u32,
                             total: b.matrices.len() as u32,
+                            stamp: scene.instance_stamps(source).get(k).copied().unwrap_or(0),
                         }),
                     }));
                     list.seqs.push(u64::MAX);
@@ -692,6 +731,7 @@ impl<G: DrawGpu> List<G> {
                 continue;
             }
             self.chunk_bounds = chunk_bounds;
+            self.tail_plain.push((source, self.recs.len()));
             let list = &mut *self;
             for w in &b.matrices {
                 let bounds = mesh_bounds(&mesh, w);
@@ -699,8 +739,8 @@ impl<G: DrawGpu> List<G> {
                     go: 0,
                     kind: DrawKind::Mesh,
                     layer: b.layer,
+                    static_flags: 0,
                     slot: u32::MAX,
-                    name: String::new(),
                     mesh: mesh.clone(),
                     gpu: gpu.clone(),
                     mat: mat.clone(),
@@ -723,88 +763,50 @@ impl<G: DrawGpu> List<G> {
         self.instance_buffers.truncate(chunked);
         self.tail = tail;
         self.tail_version = scene.instances_version();
+        self.tail_moved = scene.instances_moved();
     }
-}
 
-#[cfg(target_os = "emscripten")]
-impl WgpuState {
-    /// Fills `frame_draws` with this view's draws: slots of `draws`, the list of `scene`'s renderers.
-    #[cfg(target_os = "emscripten")]
-    pub(super) fn gather_draws(&mut self, db: &mut AssetDatabase, scene: &mut Scene, vp: &ViewParams<'_>) {
-        select_list(&mut self.draws, &mut self.other_draws, &mut self.gathers, scene.uid());
-        let (meshes, device) = (&mut self.meshes, &self.gpu.device);
-        self.draws.update(db, scene, &mut |m| meshes.get_or(m, || resources::upload_mesh(device, m)));
-
-        self.frame_draws.clear();
-        let hidden = vp.hidden.filter(|h| !h.is_empty());
-        let lod_hidden = std::mem::take(&mut self.lod.hidden);
-        let capturing = self.capture.capturing;
-        for k in 0..self.draws.order.len() {
-            let i = self.draws.order[k] as usize;
-            let r = &self.draws[i];
-            let (go, kind) = (r.go, r.kind);
-            if ((vp.culling_mask >> (r.layer & 31)) & 1) == 0
-                || hidden.is_some_and(|h| h.contains(&go))
-                || (vp.static_flags != 0
-                    && scene.get(go).is_none_or(|g| g.static_flags & vp.static_flags != vp.static_flags))
-                || (!lod_hidden.is_empty() && lod_hidden.contains(&go))
-            {
+    /// The records of the instance chunks moved since the last update, for the batches' new matrices: the bounds
+    /// (and the instance data, see [`List::moved_instances`]) of chunk records, the world of per-instance records.
+    fn move_tail(&mut self, scene: &Scene) {
+        let since = std::mem::replace(&mut self.tail_moved, scene.instances_moved());
+        self.moved_data.clear();
+        let batches = scene.instances();
+        for i in self.tail..self.recs.len() {
+            let Some(r) = self.recs[i].as_mut() else { continue };
+            let Some(c) = r.instances.as_mut() else { continue };
+            let stamp = scene.instance_stamps(c.source).get(c.first as usize / CHUNK_INSTANCES).copied().unwrap_or(0);
+            if stamp <= since {
                 continue;
             }
-            let ok = match kind {
-                DrawKind::Mesh => true,
-                DrawKind::Skinned(sid) => self.pose_skinned(scene, i, sid),
-                DrawKind::Terrain(tid) => {
-                    let (draws, meshes, gpu) = (&mut self.draws, &mut self.meshes, &self.gpu);
-                    let mut gpu_mesh = |m: &Arc<Mesh>| meshes.get_or(m, || resources::upload_mesh(&gpu.device, m));
-                    draws.update_terrain(db, scene, i, tid, &mut gpu_mesh)
+            c.stamp = stamp;
+            let (first, at) = (c.first as usize, self.moved_data.len());
+            let mut bounds = Aabb::default();
+            for w in &batches[c.source].matrices[first..first + c.count as usize] {
+                self.moved_data.push(instance_data(w));
+                if r.mesh.bounds.is_valid() {
+                    bounds.encapsulate(&r.mesh.bounds.transformed(w));
                 }
-            };
-            if !ok {
-                continue;
             }
-            let r = self.draws.rec_mut(i);
-            if capturing {
-                r.name.clone_from(&scene.get(go).map_or_else(String::new, |g| g.name.clone()));
-            } else if !r.name.is_empty() {
-                r.name.clear();
-            }
-            self.frame_draws.push(i);
+            r.bounds = bounds;
+            r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
+            self.bounds.set(i, &bounds);
+            self.moved.push((c.batch as usize, c.first, at..self.moved_data.len()));
         }
-        self.lod.hidden = lod_hidden;
-
-        // Entities: the instance records (none in views of static objects, such as probe bakes).
-        let (meshes, gpu, opengl) = (&mut self.meshes, &self.gpu, self.opengl);
-        self.draws.update_tail(
-            db,
-            scene,
-            &mut |m| meshes.get_or(m, || resources::upload_mesh(&gpu.device, m)),
-            Some(&mut |buffers, data, k, matrices, mesh, bounds| {
-                Some(wgpu_instance_buffer(gpu, opengl, buffers, data, k, matrices, mesh, bounds))
-            }),
-        );
-        if vp.static_flags == 0 {
-            for i in self.draws.tail_slots() {
-                if ((vp.culling_mask >> (self.draws[i].layer & 31)) & 1) != 0 {
-                    self.frame_draws.push(i);
+        for &(source, slot) in &self.tail_plain {
+            let matrices = &batches[source].matrices;
+            for (k, _) in scene.instance_stamps(source).iter().enumerate().filter(|(_, s)| **s > since) {
+                for j in k * CHUNK_INSTANCES..((k + 1) * CHUNK_INSTANCES).min(matrices.len()) {
+                    let Some(r) = self.recs[slot + j].as_mut() else { continue };
+                    let w = &matrices[j];
+                    r.world = *w;
+                    r.normal = w.inverse().transposed();
+                    r.bounds = mesh_bounds(&r.mesh, w);
+                    self.bounds.set(slot + j, &r.bounds);
                 }
             }
         }
-    }
-
-    /// Bone palette (pushed for this frame's passes) and bounds of skinned record `i` from the bone positions;
-    /// false when it has no bones.
-    fn pose_skinned(&mut self, scene: &Scene, i: usize, sid: ObjectId) -> bool {
-        let mut skin = std::mem::take(&mut self.palette);
-        let Some(bounds) = self.draws.pose(scene, i, sid, &mut skin) else {
-            self.palette = skin;
-            return false;
-        };
-        // The shader declares 256 bones; only the ones the mesh uses are uploaded.
-        let palette = self.uniforms.push_bound(&self.gpu.device, bytemuck::cast_slice(&skin), 256 * 64);
-        self.palette = skin;
-        self.draws.posed(i, palette, bounds);
-        true
+        self.version += 1;
     }
 }
 
@@ -812,11 +814,15 @@ impl<G: DrawGpu> List<G> {
     /// The bone palette (bind pose * bone world, then zero matrices up to the joints the vertices reference) of
     /// skinned record `i` into `palette`, and the bounds around its bones; None when it has no bones.
     pub(super) fn pose(&self, scene: &Scene, i: usize, sid: ObjectId, palette: &mut Vec<[f32; 16]>) -> Option<Aabb> {
-        if scene.get_as::<SkinnedMeshRenderer>(sid).is_none() || self[i].bones.is_empty() {
+        let renderer = scene.get_as::<SkinnedMeshRenderer>(sid)?;
+        if self[i].bones.is_empty() {
             return None;
         }
         let r = &self[i];
         let mesh = &r.mesh;
+        // How far the deformer moves vertices in mesh space, and the most the bones stretch it.
+        let reach = renderer.deformer_of(mesh.vertices.len()).map_or(0.0, |d| d.reach());
+        let mut stretch = 0.0f32;
         let joints = mesh.bind_poses.len().min(256);
         palette.clear();
         palette.resize(joints, cb::mat(&Mat4::IDENTITY));
@@ -826,12 +832,17 @@ impl<G: DrawGpu> List<G> {
         for (i, &b) in r.bones.iter().take(joints).enumerate() {
             if b != 0 && scene.is_alive(b) {
                 let w = scene.local_to_world(b);
-                palette[i] = cb::mat(&(mesh.bind_poses[i] * w));
+                let joint = mesh.bind_poses[i] * w;
+                palette[i] = cb::mat(&joint);
                 bounds.encapsulate_point(w.translation());
+                if reach > 0.0 {
+                    let axis = |a: usize| Vec3::new(joint.m[a][0], joint.m[a][1], joint.m[a][2]).length();
+                    stretch = stretch.max(axis(0)).max(axis(1)).max(axis(2));
+                }
             }
         }
         if bounds.is_valid() && mesh.bounds.is_valid() {
-            let pad = (mesh.bounds.extents().length() * 0.35).max(0.05);
+            let pad = (mesh.bounds.extents().length() * 0.35).max(0.05) + reach * stretch;
             let p = Vec3::new(pad, pad, pad);
             let (lo, hi) = (bounds.min - p, bounds.max + p);
             bounds.encapsulate_point(lo);
@@ -860,6 +871,7 @@ impl<G: DrawGpu> List<G> {
         let mesh = db.terrain_mesh(tid, terrain);
         if !Arc::ptr_eq(&mesh, &self[i].mesh) {
             self.version += 1;
+            self.restructure();
             let Some(gpu) = gpu_mesh(&mesh) else { return false };
             let r = self.rec_mut(i);
             r.mesh = mesh;
@@ -872,55 +884,4 @@ impl<G: DrawGpu> List<G> {
         self.set_bounds(i, b);
         true
     }
-}
-
-/// The wgpu upload of a chunked batch ([`ChunkUpload`]): instance buffer `k` of `buffers` holding the instance data
-/// of `matrices` (written for the next submission); `bounds` gets the world bounds of each chunk of instances of a
-/// mesh bounded by `mesh`.
-#[allow(clippy::too_many_arguments)]
-#[cfg(target_os = "emscripten")]
-fn wgpu_instance_buffer(
-    gpu: &Gpu,
-    opengl: bool,
-    buffers: &mut Vec<wgpu::Buffer>,
-    data: &mut Vec<InstanceData>,
-    k: usize,
-    matrices: &[Mat4],
-    mesh: &Aabb,
-    bounds: &mut Vec<Aabb>,
-) -> wgpu::Buffer {
-    let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
-    let storage = if opengl { wgpu::BufferUsages::empty() } else { wgpu::BufferUsages::STORAGE };
-    if buffers.get(k).is_none_or(|b| b.size() < size) {
-        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: size.next_power_of_two(),
-            usage: storage | wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        match buffers.get_mut(k) {
-            Some(b) => *b = buffer,
-            None => buffers.push(buffer),
-        }
-    }
-    // Written chunk by chunk into the upload memory (no copy of the whole batch on the side).
-    let stride = std::mem::size_of::<InstanceData>();
-    let mut view = gpu.queue.write_buffer_with(&buffers[k], 0, size.try_into().expect("size"));
-    bounds.clear();
-    for (i, ws) in matrices.chunks(CHUNK_INSTANCES).enumerate() {
-        let mut b = Aabb::default();
-        data.clear();
-        for w in ws {
-            data.push(instance_data(w));
-            if mesh.is_valid() {
-                b.encapsulate(&mesh.transformed(w));
-            }
-        }
-        bounds.push(b);
-        if let Some(v) = &mut view {
-            let at = i * CHUNK_INSTANCES * stride;
-            v.slice(at..at + ws.len() * stride).copy_from_slice(bytemuck::cast_slice(data));
-        }
-    }
-    buffers[k].clone()
 }

@@ -148,6 +148,28 @@ namespace ZEngine.Interop
         // ECS rendering: the instance batches of the scene (per batch "mesh material ", four ints and 16 floats per
         // instance)
         public delegate* unmanaged[Cdecl]<byte*, int*, int, float*, void> RenderInstances;
+
+        // 2D bodies (addressed by game object) and 2D queries
+        public delegate* unmanaged[Cdecl]<uint, float*, int> Rb2dGetVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> Rb2dSetVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float, void> Rb2dSetAngularVelocity;
+        public delegate* unmanaged[Cdecl]<uint, float*, float*, int, void> Rb2dAddForce;
+        public delegate* unmanaged[Cdecl]<uint, float, int, void> Rb2dAddTorque;
+        public delegate* unmanaged[Cdecl]<uint, float*, void> Rb2dMovePosition;
+        public delegate* unmanaged[Cdecl]<uint, float, void> Rb2dMoveRotation;
+        public delegate* unmanaged[Cdecl]<int, float*, int, int, float*, uint*, int, int> Phys2dQuery;
+
+        // NavMeshAgent state (component id): 18 floats
+        public delegate* unmanaged[Cdecl]<uint, float*, int> NavAgentState;
+        public delegate* unmanaged[Cdecl]<uint, int, byte*, float, float*, int> AnimParam;
+        // SkinnedMeshRenderer blend shapes (component id, op, index, values, count, name, cap)
+        public delegate* unmanaged[Cdecl]<uint, int, int, float*, int, byte*, int, int> BlendShapes;
+        // Moved ECS instances: (batch, first, count) ranges, their matrices; 0 when a range is not in the batches
+        public delegate* unmanaged[Cdecl]<int*, int, float*, int> MoveInstances;
+        // The imported mesh of a SkinnedMeshRenderer (component id, what, start, buffer, count)
+        public delegate* unmanaged[Cdecl]<uint, int, int, void*, int, int> MeshData;
+        // SkinnedMeshRenderer deformer (component id, op, start, count, vertices, nodes, weights, positions, normals)
+        public delegate* unmanaged[Cdecl]<uint, int, int, int, int*, int*, float*, float*, float*, int> Deformer;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

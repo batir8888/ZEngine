@@ -1,5 +1,5 @@
 //! Light probes on the engine's own backends (backlog G-1): the textures of baked and real-time probes
-//! ([`crate::renderer::gi`], [`crate::renderer::dynamic_gi`]), made and written by the scene pass's list.
+//! ([`crate::renderer::gi`], `radiance_cascades`), made and written by the scene pass's list.
 
 use super::*;
 use crate::renderer::gi::ProbeGpu;
@@ -51,11 +51,5 @@ impl ProbeGpu for OwnProbes<'_> {
 
     fn make(&mut self, _label: &str, size: [u32; 3], data: [Vec<u8>; 3]) -> Option<ProbeViews> {
         self.try_make(size, &data).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
-    }
-
-    fn write(&mut self, textures: &ProbeViews, ch: usize, x: u32, size: [u32; 3], bytes: &[u8]) {
-        if let Err(e) = self.list.write_texture_box(&textures[ch], [x, 0, 0], size, bytes) {
-            self.failed.get_or_insert(e);
-        }
     }
 }

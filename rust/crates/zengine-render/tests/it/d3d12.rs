@@ -983,7 +983,14 @@ fn builtin_programs_make_d3d12_pipelines() {
     let mut globals = Vec::new();
     for (entry, b) in &built {
         match b {
-            Ok(b) => failures.extend(binding_problems(entry, &b.listing, &mut globals)),
+            Ok(b) => {
+                failures.extend(binding_problems(entry, &b.listing, &mut globals));
+                // Integrated GPUs (Intel UHD) have no doubles: the pipeline fails with E_INVALIDARG there. DXC computes
+                // in double what only float literals feed, e.g. `(a ? 1.0 : 0.5) * (b ? 1.0 : 0.5)`.
+                if b.listing.contains("Double-precision floating point") {
+                    failures.push(format!("{entry}: double-precision math (write the literals with an f suffix)"));
+                }
+            }
             Err(e) => failures.push(format!("{entry}: {e}")),
         }
     }
@@ -1401,4 +1408,64 @@ fn builds_ship_what_its_own_d3d12_compiles() {
     }
     let own = [("ZENGINE_D3D12_DEBUG", "1".as_ref())];
     alone_with("precompile::builds_ship_the_variants_their_materials_use", &own);
+}
+
+/// The renderer's mode without compute (`ZENGINE_NO_COMPUTE`, the own WebGL 2's, backlog G-1) draws what the usual
+/// mode draws while the view has no more lights than the frame constants hold: directional, point and spot light
+/// with shadows (the local ones through the small light rows), post-processing on, under the D3D12 debug layer.
+#[test]
+fn the_renderer_without_compute_draws_what_it_draws_with_it() {
+    use zengine_math::{Color, Mat4, Vec3};
+    use zengine_render::ViewParams;
+    const TEST: &str = "d3d12::the_renderer_without_compute_draws_what_it_draws_with_it";
+    const FRAMES: &str = "ZENGINE_TEST_FRAMES";
+    const SIZE: u32 = 64;
+    zengine_scene::components::register_builtin_components();
+    let frames = || {
+        let mut r = Renderer::headless_d3d12(std::env::var_os(ALONE).is_some()).unwrap();
+        let cam = Vec3::new(0.0, 0.0, -8.0);
+        let mut out = Vec::new();
+        for light in 0..3 {
+            let mut db = AssetDatabase::new();
+            let mut rt = r.create_render_target(SIZE, SIZE);
+            let vp = ViewParams {
+                view: Mat4::look_at_lh(cam, cam + Vec3::FORWARD, Vec3::UP),
+                proj: Mat4::ortho_lh(12.0, 12.0, 0.1, 30.0),
+                camera_pos: cam,
+                clear_color: Color::rgba(0.0, 0.2, 0.0, 1.0),
+                use_skybox: false,
+                draw_debug_lines: false,
+                shadows: true,
+                ..Default::default()
+            };
+            r.render_scene(&mut db, &mut crate::vulkan::lit_scene(light), &vp, &mut rt);
+            out.push(r.readback_rgba(&rt).unwrap());
+        }
+        let messages = r.debug_messages();
+        assert!(messages.is_empty(), "debug layer: {messages:#?}");
+        out
+    };
+    if std::env::var_os(ALONE).is_some() {
+        // The process of the mode without compute: its frames go to the file the test reads.
+        assert!(program::no_compute(), "ZENGINE_NO_COMPUTE is set here");
+        std::fs::write(std::env::var_os(FRAMES).unwrap(), frames().concat()).unwrap();
+        return;
+    }
+    if program::no_compute() {
+        eprintln!("SKIP: the whole run is without compute");
+        return;
+    }
+    let with = frames();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    alone_with(TEST, &[("ZENGINE_NO_COMPUTE", "1".as_ref()), (FRAMES, file.path().as_os_str())]);
+    let without = std::fs::read(file.path()).unwrap();
+    assert_eq!(without.len(), with.concat().len());
+    for (light, (a, b)) in with.iter().zip(without.chunks(with[0].len())).enumerate() {
+        // Not a flat picture: the wall is lit and shaded, the block is not the wall.
+        let reds: std::collections::HashSet<u8> = a.chunks(4).map(|p| p[0]).collect();
+        assert!(reds.len() > 8, "light {light}: {} shades of red", reds.len());
+        let far = a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 2));
+        let far = far.count();
+        assert!(far <= 4, "light {light}: {far} pixels differ with and without compute");
+    }
 }

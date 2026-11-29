@@ -13,12 +13,13 @@ pub mod primitives;
 mod types;
 
 pub use database::{
-    AssetDatabase, BUILTIN_MATERIALS, BUILTIN_TEXTURES, ChangedFn, ImportFn, ImportHooks, SubAssetProvider,
+    AssetDatabase, BUILTIN_MATERIALS, BUILTIN_TEXTURES, CACHE_ONLY_ASSETS, ChangedFn, ImportFn, ImportHooks,
+    SubAssetProvider,
 };
 pub use import::save_png;
 pub use picking::{RaycastHit, hierarchy_bounds, object_bounds, raycast, screen_ray};
 pub use primitives::{BUILTIN_MESHES, create_builtin_mesh};
 pub use types::{
-    AssetRecord, AssetType, Material, MemoryItem, Mesh, PackageItem, SkinWeight, Texture, TextureFormat,
+    AssetRecord, AssetType, BlendShape, Material, MemoryItem, Mesh, PackageItem, SkinWeight, Texture, TextureFormat,
     TextureImportSettings, Vertex,
 };

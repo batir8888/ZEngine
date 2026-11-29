@@ -12,7 +12,9 @@ use zengine_core::files;
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
-use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer, Terrain, register_builtin_components};
+use zengine_scene::components::{
+    MeshRenderer, SkinnedMeshRenderer, Terrain, VertexDeformer, register_builtin_components,
+};
 
 fn renderer() -> Option<Renderer> {
     match Renderer::headless() {
@@ -27,35 +29,14 @@ fn renderer() -> Option<Renderer> {
 
 /// A renderer on a device with ray queries; None (skipped) when the GPU or graphics API has none.
 fn rt_renderer() -> Option<Renderer> {
-    #[cfg(not(target_os = "emscripten"))]
-    {
-        let r = Renderer::headless().unwrap();
-        assert!(r.is_own_d3d12() || r.is_own_vulkan(), "the own backend");
-        if !r.ray_tracing() {
-            eprintln!("SKIP: no ray queries on the own device ({})", r.description());
-            return None;
-        }
-        println!("ray queries on {}", r.description());
-        Some(r)
+    let r = Renderer::headless().unwrap();
+    assert!(r.is_own_d3d12() || r.is_own_vulkan(), "the own backend");
+    if !r.ray_tracing() {
+        eprintln!("SKIP: no ray queries on the own device ({})", r.description());
+        return None;
     }
-    #[cfg(target_os = "emscripten")]
-    {
-        let gpu = match zengine_render::Gpu::headless_ray_tracing() {
-            Ok(g) => g,
-            Err(e) if std::env::var_os("CI").is_some() => {
-                eprintln!("skipped: {e}");
-                return None;
-            }
-            Err(e) => panic!("{e}"),
-        };
-        let info = gpu.adapter.get_info();
-        if !gpu.ray_tracing() {
-            eprintln!("skipped: no ray queries on {} ({:?})", info.name, info.backend);
-            return None;
-        }
-        println!("ray queries on {} ({:?})", info.name, info.backend);
-        Some(Renderer::new(gpu).unwrap())
-    }
+    println!("ray queries on {}", r.description());
+    Some(r)
 }
 
 fn compute(db: &mut AssetDatabase, root: &Path, name: &str, text: &str) -> String {
@@ -517,6 +498,15 @@ fn skinned_meshes_and_terrains_are_traced() {
     r.rtas_update(&mut db, &mut scene, manual, strip, None, None);
     assert!(r.rtas_build(&mut db, &mut scene, manual));
     assert_eq!(t(&tracer.trace(&mut r, &mut db, manual, 0xFF).unwrap()), [5.0, 6.0, -1.0]);
+    // A deformer moves the vertices before the bones: both halves a unit nearer.
+    let mesh = format!("{MODEL}#m0.0");
+    let n = db.load_mesh(&mesh).expect("strip").vertices.len();
+    let all: Vec<i32> = (0..n as i32).collect();
+    let mut d = VertexDeformer::new(&mesh, n, 1, &all, &vec![0; n], &vec![1.0; n]).expect("deformer");
+    d.set(0, &[0.0, 0.0, -1.0], &[]);
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().deformer = Some(Box::new(d));
+    assert!(r.rtas_build(&mut db, &mut scene, auto));
+    assert_eq!(t(&tracer.trace(&mut r, &mut db, auto, 0xFF).unwrap()), [4.0, 5.0, -1.0]);
 
     // A terrain stood up to face the rays, with a raised corner: hits where the CPU finds its height mesh.
     let mut scene = Scene::new();

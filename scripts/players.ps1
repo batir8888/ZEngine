@@ -2,6 +2,8 @@
 # Lays out <Prefix>/players/<rid>/ (default: dist/players/<rid>/): what the editor needs to build games for that OS
 # from this one (see "Сборка игр под другую ОС" in docs/BUILD.md):
 #   zengine-player(.exe)   the player of that OS
+#   managed/               ZEngine.dll for its games, plain IL: the ReadyToRun one of the editor's own managed/ loads
+#                          on the editor's OS only
 #   dotnet/                its .NET runtime (Microsoft.NETCore.App.Runtime.<rid> from NuGet, laid out like an
 #                          installation: host/fxr/<version>/, shared/Microsoft.NETCore.App/<version>/)
 #   dxc/                   its shader compiler (DirectXShaderCompiler release from GitHub)
@@ -32,7 +34,9 @@ $targetDir = if ($Config -eq "Release") { "dist" } else { "debug" }
 
 if ($Rid -eq "web") {
     $emsdk = Join-Path $root "rust/.emsdk"
-    if (-not (Test-Path (Join-Path $emsdk "upstream/emscripten/emcc.bat"))) {
+    # emcc.exe in Emscripten 6 (emcc.bat in 3.1.x), emcc on Linux.
+    $emcc = @("emcc.exe", "emcc.bat", "emcc") | Where-Object { Test-Path (Join-Path $emsdk "upstream/emscripten/$_") }
+    if (-not $emcc) {
         throw "The Emscripten SDK is not in rust/.emsdk: run scripts/fetch-emsdk.ps1"
     }
     $node = Get-ChildItem (Join-Path $emsdk "node") -Directory | Select-Object -First 1
@@ -40,6 +44,12 @@ if ($Rid -eq "web") {
     $env:EMSDK = $emsdk
     $env:PATH = (@((Join-Path $emsdk "upstream/emscripten"), (Join-Path $node.FullName "bin"), $python.FullName) -join
         [IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $env:PATH
+    # rustc (the linker) and cc-rs (C and C++ code such as ufbx and Basis Universal) call emcc.bat on Windows: give
+    # them the compilers the SDK has.
+    $env:CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_LINKER = $emcc
+    $env:CC_wasm32_unknown_emscripten = $emcc
+    $env:AR_wasm32_unknown_emscripten = $emcc -replace "^emcc", "emar"
+    $env:CXX_wasm32_unknown_emscripten = $emcc -replace "^emcc", "em++"
     $triple = "wasm32-unknown-emscripten"
     Write-Host "=== Web player ($triple)"
     Push-Location (Join-Path $root "rust")
@@ -75,11 +85,36 @@ if ($Rid -eq "web") {
         $env:DOTNET_ROOT = $dotnetRoot
         $env:DOTNET_MULTILEVEL_LOOKUP = "0"
         $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+        # The workload's Emscripten cache is frozen, and the WebGPU port (--use-port=emdawnwebgpu) is not in it: link
+        # with a copy of it next to the SDK, the port the Emscripten SDK already fetched put in (the link builds it).
+        # Without its sanity.txt (the compiler's path on Microsoft's build machine) Emscripten keeps the copy instead of
+        # clearing it.
+        $sdkCache = Get-ChildItem (Join-Path $dotnetRoot "packs") -Directory -Filter "Microsoft.NET.Runtime.Emscripten.*.Cache.*" |
+            ForEach-Object { Get-ChildItem $_.FullName -Directory } | Sort-Object Name | Select-Object -Last 1
+        $emCache = Join-Path $dotnetRoot "emcache"
+        if (-not (Test-Path (Join-Path $emCache "sysroot"))) {
+            Copy-Item -Recurse -Force (Join-Path $sdkCache.FullName "tools/emscripten/cache") $emCache
+            Remove-Item -Force (Join-Path $emCache "sanity.txt")
+        }
+        $sdkPorts = Join-Path $emsdk "upstream/emscripten/cache/ports"
+        if (-not (Test-Path (Join-Path $emCache "ports/emdawnwebgpu")) -and (Test-Path (Join-Path $sdkPorts "emdawnwebgpu"))) {
+            New-Item -ItemType Directory -Force (Join-Path $emCache "ports") | Out-Null
+            Copy-Item -Recurse -Force (Join-Path $sdkPorts "emdawnwebgpu*") (Join-Path $emCache "ports")
+        }
+        # The wasm build compiles runtime.c again only when the source changes, not the table of native call signatures
+        # it includes (wasm_m2n_invoke.g.h, made from NativeApi): with the old object a new signature aborts the game.
+        # Drop the compiled objects, a few seconds to make again.
+        $webObj = Join-Path $root "managed/ZEngine.Web/obj"
+        if (Test-Path $webObj) {
+            Get-ChildItem $webObj -Recurse -Filter *.o | Where-Object { $_.Directory.Parent.Name -eq "wasm" } |
+                Remove-Item -Force
+        }
         try {
             & $dotnet build (Join-Path $root "managed/ZEngine/ZEngine.csproj") -c Release -p:ZEngineWeb=true `
                 -p:BaseIntermediateOutputPath=obj/web/ -o (Join-Path $tmp "zengine")
             if ($LASTEXITCODE -ne 0) { throw "dotnet build of ZEngine (web flavor) failed" }
             & $dotnet publish (Join-Path $root "managed/ZEngine.Web/ZEngine.Web.csproj") -c Release -o (Join-Path $tmp "publish") `
+                "-p:WasmCachePath=$emCache$([IO.Path]::DirectorySeparatorChar)" `
                 "-p:ZEngineWebDll=$(Join-Path $tmp 'zengine/ZEngine.dll')" `
                 "-p:ZEngineNativeLib=$(Join-Path $root "rust/target/$triple/$targetDir/libzengine_player.a")"
             if ($LASTEXITCODE -ne 0) { throw "dotnet publish of managed/ZEngine.Web failed" }
@@ -172,11 +207,19 @@ try {
     } finally { Pop-Location }
     Copy-Item -Force $built (Join-Path $out $exe)
 
-    # ---- the .NET runtime: the version this machine's newest .NET 10 runtime has ----
-    Need "dotnet" "Install the .NET 10 SDK."
-    $version = & dotnet --list-runtimes | ForEach-Object { if ($_ -match "^Microsoft\.NETCore\.App (10\.\d+\.\d+) ") { $Matches[1] } } |
+    # ---- ZEngine.dll, plain IL (Roslyn stays with the editor) ----
+    Need "dotnet" "Install the .NET 11 SDK."
+    Write-Host "=== Managed runtime for $Rid"
+    $managed = Join-Path $out "managed"
+    if (Test-Path $managed) { Remove-Item -Recurse -Force $managed }
+    & dotnet build (Join-Path $root "managed/ZEngine/ZEngine.csproj") -c Release -o $managed --nologo -v:minimal
+    if ($LASTEXITCODE -ne 0) { throw "dotnet build of ZEngine failed" }
+    Get-ChildItem $managed -Recurse -Include "*.pdb", "Microsoft.CodeAnalysis*.dll" | Remove-Item -Force
+
+    # ---- the .NET runtime: the version this machine's newest .NET 11 runtime has ----
+    $version = & dotnet --list-runtimes | ForEach-Object { if ($_ -match "^Microsoft\.NETCore\.App (11\.\d+\.\d+) ") { $Matches[1] } } |
         Sort-Object { [Version]$_ } | Select-Object -Last 1
-    if (-not $version) { throw "no .NET 10 runtime installed (dotnet --list-runtimes)" }
+    if (-not $version) { throw "no .NET 11 runtime installed (dotnet --list-runtimes)" }
     Write-Host "=== .NET runtime $version for $Rid"
     $id = "microsoft.netcore.app.runtime.$Rid"
     $pkgZip = Join-Path $tmp "$id.zip"
@@ -189,7 +232,7 @@ try {
     $fw = Join-Path $dotnet "shared/Microsoft.NETCore.App/$version"
     New-Item -ItemType Directory -Force $fxr, $fw | Out-Null
     $hostfxr = if ($Rid -eq "win-x64") { "hostfxr.dll" } else { "libhostfxr.so" }
-    Copy-Item (Join-Path $pkg "runtimes/$Rid/lib/net10.0/*") $fw
+    Copy-Item (Join-Path $pkg "runtimes/$Rid/lib/net11.0/*") $fw
     Get-ChildItem (Join-Path $pkg "runtimes/$Rid/native") | ForEach-Object {
         Copy-Item $_.FullName $(if ($_.Name -eq $hostfxr) { $fxr } else { $fw })
     }

@@ -20,7 +20,7 @@ use zengine_core::{FastSet, Json, ObjectId};
 use zengine_engine::PlayState;
 use zengine_math::{Aabb, Color, DEG2RAD, Mat4, PI, Quat, RAD2DEG, Ray, Vec2, Vec3, ray_line_closest_param, ray_plane};
 use zengine_physics::{DebugBody, DebugContact};
-use zengine_render::{DrawMode, RenderTarget, Renderer, UiDrawData, ViewParams};
+use zengine_render::{Antialiasing, DrawMode, RenderTarget, Renderer, UiDrawData, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     AudioReverbZone, AudioSource, BoxCollider, BoxCollider2D, Camera, CapsuleCollider, CapsuleCollider2D,
@@ -2872,6 +2872,7 @@ impl EditorApp {
             }
             let mut base = self.view_params_base();
             base.draw_debug_lines = true;
+            base.temporal_upscale = e.settings().temporal_upscale();
             // The scene's cameras: render texture cameras, then those of the shown display by depth.
             let passes = zengine_engine::camera_passes(&e, rt.width, rt.height, self.scene_view.game_display, &base);
             // The Frame Debugger records the Game view (all of its cameras).
@@ -2933,7 +2934,7 @@ impl EditorApp {
                         (self.cam.forward() + Vec3::new(0.0, -0.6, 0.0) + self.cam.right() * 0.3).normalize();
                     vp.fog = self.scene_fx.fog;
                     vp.particles = self.scene_fx.particles;
-                    vp.fxaa = self.scene_fx.antialiasing;
+                    vp.antialiasing = if self.scene_fx.antialiasing { Antialiasing::Fxaa } else { Antialiasing::Off };
                     if self.scene_fx.post && self.draw_mode == DrawMode::Shaded as i32 {
                         let scene = e.scene().borrow();
                         let mut main: Option<(ObjectId, i32, bool)> = None;

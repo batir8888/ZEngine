@@ -420,6 +420,54 @@ fn managed_exe_dir() -> Option<PathBuf> {
     }
 }
 
+/// The webcil image of the IL assembly `dll` in its WebAssembly wrapper, as the .NET SDK makes them for browser-wasm
+/// (dotnet/runtime, docs/design/mono/webcil.md): a module whose second data segment is the "WbIL" image.
+fn webcil(dll: &[u8]) -> Vec<u8> {
+    let u16_at = |at: usize| u16::from_le_bytes([dll[at], dll[at + 1]]) as usize;
+    let u32_at = |at: usize| u32::from_le_bytes(dll[at..at + 4].try_into().unwrap());
+    let pe = u32_at(0x3C) as usize;
+    let (sections, optional) = (u16_at(pe + 6), pe + 24);
+    let cli = optional + if u16_at(optional) == 0x20B { 224 } else { 208 };
+    let table = optional + u16_at(pe + 20);
+    let mut image = b"WbIL".to_vec();
+    for x in [0u16, 0, sections as u16, 0] {
+        image.extend(x.to_le_bytes());
+    }
+    for x in [u32_at(cli), u32_at(cli + 4), 0, 0] {
+        image.extend(x.to_le_bytes());
+    }
+    let mut raw = 28 + 16 * sections as u32;
+    let mut data = Vec::new();
+    for s in 0..sections {
+        let h = table + 40 * s;
+        let size = u32_at(h + 16);
+        for x in [u32_at(h + 8), u32_at(h + 12), size, raw] {
+            image.extend(x.to_le_bytes());
+        }
+        let from = u32_at(h + 20) as usize;
+        data.extend_from_slice(&dll[from..from + size as usize]);
+        raw += size;
+    }
+    image.extend(data);
+    let leb = |mut v: usize, out: &mut Vec<u8>| loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        out.push(if v == 0 { b } else { b | 0x80 });
+        if v == 0 {
+            break;
+        }
+    };
+    let mut section = vec![2u8, 1, 4];
+    section.extend((image.len() as u32).to_le_bytes());
+    section.push(1);
+    leb(image.len(), &mut section);
+    section.extend(image);
+    let mut wasm = b"\0asm\x01\0\0\0\x0B".to_vec();
+    leb(section.len(), &mut wasm);
+    wasm.extend(section);
+    wasm
+}
+
 fn write(path: &Path, text: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, text).unwrap();
@@ -956,21 +1004,45 @@ int offset;
 
     // ---- Web builds with scripts: the .NET player (players/web/dotnet/_framework/) in place of the light one, the
     // page that starts it, and the scripts compiled for the web in game.pak; a newer player's files replace the old.
+    // Assemblies the game cannot reach stay out, and the boot config in dotnet.js no longer lists them: webcil images
+    // stand in for the player's, ZEngine's (the scripts reference it) and the editor scripts' (nothing the player
+    // runs references them).
     let players = exe_dir.join("players");
     let _ = std::fs::remove_dir_all(&players);
     let framework = players.join("web").join("dotnet").join("_framework");
-    write(&framework.join("dotnet.js"), "js");
+    let scripts = root.join("Library/ScriptAssemblies");
+    for (name, dll) in [
+        ("ZEngine.wasm", exe_dir.join("managed/ZEngine.dll")),
+        ("Assembly-CSharp-Editor.wasm", scripts.join("Assembly-CSharp-Editor.dll")),
+    ] {
+        std::fs::create_dir_all(&framework).unwrap();
+        std::fs::write(framework.join(name), webcil(&std::fs::read(&dll).unwrap())).unwrap();
+    }
+    let assembly = |n: &str| format!(r#"{{"virtualPath": "{n}", "name": "{n}"}}"#);
+    let boot = format!(
+        r#"start(/*json-start*/{{"mainAssemblyName": "ZEngine.Web", "resources": {{"coreAssembly": [], "assembly": [{}, {}]}}}}/*json-end*/);"#,
+        assembly("ZEngine.wasm"),
+        assembly("Assembly-CSharp-Editor.wasm")
+    );
+    write(&framework.join("dotnet.js"), &boot);
     write(&framework.join("old.wasm"), "old");
     let web_out = dir.path().join("WebOut");
     write(&web_out.join("zengine_player.wasm"), "light player of an earlier build");
+    // NativeAOT chosen for desktop builds: the web player still runs the scripts on Mono, from game.pak.
     app.engine.settings_mut().build_target = 2;
+    app.engine.settings_mut().scripting_backend = 1;
     let (ok, msg) = app.build_player(&web_out);
     assert!(ok, "{msg}");
     assert_eq!(app.build_pipeline.last_build.scripting_backend, "Mono");
-    assert!(!web_out.join("zengine_player.wasm").exists());
-    assert_eq!(std::fs::read_to_string(web_out.join("_framework/dotnet.js")).unwrap(), "js");
+    assert!(!web_out.join("zengine_player.wasm").exists() && !web_out.join("zengine_player.wasm.z").exists());
+    let js = std::fs::read_to_string(web_out.join("_framework/dotnet.js")).unwrap();
+    assert!(js.starts_with("start(/*json-start*/{") && js.ends_with("}/*json-end*/);"), "{js}");
+    assert!(js.contains(r#""name": "ZEngine.wasm""#) && !js.contains("Assembly-CSharp-Editor"), "{js}");
+    assert!(web_out.join("_framework/ZEngine.wasm.z").is_file());
+    assert!(!web_out.join("_framework/Assembly-CSharp-Editor.wasm.z").exists());
+    assert!(web_out.join("_framework/old.wasm.z").is_file(), "a module that is no assembly goes as it is");
     let page = std::fs::read_to_string(web_out.join("index.html")).unwrap();
-    assert!(page.contains("./_framework/dotnet.js") && page.contains("game.pak"), "{page}");
+    assert!(page.contains("./_framework/${versioned('dotnet.js')}") && page.contains("game.pak"), "{page}");
     let pak = std::fs::read(web_out.join("game.pak")).unwrap();
     let len = u32::from_le_bytes(pak[8..12].try_into().unwrap()) as usize;
     let index: Vec<Json> = serde_json::from_slice(&pak[12..12 + len]).unwrap();
@@ -981,7 +1053,9 @@ int offset;
     write(&framework.join("dotnet.native.wasm"), "new");
     let (ok, msg) = app.build_player(&web_out);
     assert!(ok, "{msg}");
-    assert!(!web_out.join("_framework/old.wasm").exists() && web_out.join("_framework/dotnet.native.wasm").is_file());
+    assert!(
+        !web_out.join("_framework/old.wasm.z").exists() && web_out.join("_framework/dotnet.native.wasm.z").is_file()
+    );
     std::fs::remove_dir_all(&players).unwrap();
     app.shutdown();
 }

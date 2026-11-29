@@ -16,7 +16,7 @@ zengine-tilemap.workspace = true
 zengine-gi.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
-pollster = "1"
+rustc-hash.workspace = true
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }
 
 # One graphics API per platform. Windows renders on the engine's own D3D12 backend (backlog G-1); these are the versions
@@ -36,15 +36,25 @@ windows = { version = "0.62", features = [
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
 ash = "0.38"
 raw-window-handle = "0.6"
+# WGSL and GLSL ES of web builds: the editor translates the SPIR-V of the stages WebGPU and WebGL 2 run when it builds a
+# game (wgsl.rs, glsl.rs, features `wgsl` and `glsl`). Players do not, so naga stays out of them.
+naga = { version = "30", features = ["spv-in", "wgsl-out", "glsl-out"], optional = true }
 
-# Web builds still render through wgpu (WebGL 2); no other platform compiles it.
+# The engine's own WebGL 2 backend of web builds (webgl.rs; WebGPU goes through emdawnwebgpu, webgpu.rs).
 [target.'cfg(target_os = "emscripten")'.dependencies]
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "naga-ir", "gles"] }
-naga = { version = "30", features = ["spv-in"] }
+glow = "0.17"
+
+[features]
+# Translating stages to WGSL for web builds (the editor and the command line build games; players do not).
+wgsl = ["dep:naga"]
+# Translating stages to GLSL ES 3.00 for the WebGL 2 backend of web builds.
+glsl = ["dep:naga"]
 
 [dev-dependencies]
+# The tests build web shader caches too.
+zengine-render = { path = ".", features = ["wgsl", "glsl"] }
 tempfile.workspace = true
-# GLSL ES output: the web shaders are checked as wgpu's GL backend translates them.
-naga = { version = "30", features = ["spv-in", "glsl-out"] }
+# naga's view of the SPIR-V stages: validation and reflection checks, and the WGSL and GLSL ES of web builds.
+naga = { version = "30", features = ["spv-in", "glsl-out", "wgsl-in"] }
 bytemuck = "1"
 image = { workspace = true, features = ["png"] }

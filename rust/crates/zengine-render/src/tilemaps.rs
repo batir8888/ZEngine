@@ -17,7 +17,7 @@ use zengine_scene::components::{
     Grid, GridLayout, TILE_FLIP_X, TILE_FLIP_Y, TILE_ROT_MASK, Tilemap, TilemapRenderer, grid_of, tile_key, tile_key_x,
     tile_key_y,
 };
-use zengine_tilemap::{Resolved, frame_at, library, resolved_cells};
+use zengine_tilemap::{Resolved, cached_cells, frame_at, library, resolved_cells};
 
 use crate::cb::{self, SpriteVertex};
 
@@ -182,12 +182,27 @@ fn rebuild_chunk(m: &MapView<'_>, db: &mut AssetDatabase, resolved: &HashMap<i64
     }
 }
 
-/// Appends the quads of the tilemap drawn by TilemapRenderer `tr` (component id) to the sprite pass.
+/// Brings the resolved cells of every drawn tilemap up to date (and notices changed tile files): the renderer's world
+/// update, before views read them through [`append_tilemap`] with `&Scene`.
+pub(crate) fn resolve_tilemaps(db: &AssetDatabase, scene: &mut Scene) {
+    for i in 0..scene.view::<TilemapRenderer>().len() {
+        let tr = scene.view::<TilemapRenderer>()[i];
+        let Some(map_id) = scene.component_owner(tr).and_then(|go| scene.find_component::<Tilemap>(go)) else {
+            continue;
+        };
+        if let Some(map) = scene.get_as_mut::<Tilemap>(map_id) {
+            resolved_cells(db, map);
+        }
+    }
+}
+
+/// Appends the quads of the tilemap drawn by TilemapRenderer `tr` (component id) to the sprite pass; its cells were
+/// resolved by [`resolve_tilemaps`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_tilemap(
     caches: &mut TilemapCaches,
     db: &mut AssetDatabase,
-    scene: &mut Scene,
+    scene: &Scene,
     tr: ObjectId,
     now: f32,
     frustum: &Frustum,
@@ -199,7 +214,8 @@ pub(crate) fn append_tilemap(
     let Some(map_id) = scene.find_component::<Tilemap>(go) else { return };
     let Some(grid) = grid_of(scene, go).and_then(|g| scene.get_as::<Grid>(g)).cloned() else { return };
     let world = scene.local_to_world(go); // cells live in the tilemap's own space
-    let Some(map) = scene.get_as_mut::<Tilemap>(map_id) else { return };
+    let Some(map) = scene.get_as::<Tilemap>(map_id) else { return };
+    let Some(resolved) = cached_cells(map) else { return };
     let rectangle = grid.cell_layout == GridLayout::Rectangle as i32;
     let m = MapView {
         world,
@@ -220,7 +236,6 @@ pub(crate) fn append_tilemap(
             .collect();
         // Back (top) to front; the key keeps ties in a stable order.
         cells.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
-        let resolved = resolved_cells(db, map);
         for (k, tint, _) in cells {
             if let Some(r) = resolved.get(&k) {
                 emit_cell(&m, db, r, tint, k, verts, batches, None);
@@ -241,7 +256,6 @@ pub(crate) fn append_tilemap(
     key[21] = grid.cell_size.x * 7.0 + grid.cell_size.y;
     key[22] = grid.cell_gap.x * 7.0 + grid.cell_gap.y;
     key[23] = if point { 1.0 } else { 0.0 };
-    resolved_cells(db, map); // may notice changed tile files (a new library generation)
     let (revision, tiles, assets) = (map.revision(), library::generation(), db.version());
     let stale = cache.map != map_id
         || cache.revision != revision
@@ -265,7 +279,6 @@ pub(crate) fn append_tilemap(
             cache.chunks[i].cells.push((k, cell.color));
         }
     }
-    let resolved = resolved_cells(db, map);
     for ch in &mut cache.chunks {
         if stale {
             ch.cells.sort_by_key(|c| c.0); // stable order between rebuilds

@@ -2,7 +2,7 @@
 //! module once per backend, with the backend's module (`d3d12.rs`, `vulkan.rs`: the same interface) as `gpu`. It draws: windows (a swap chain the back buffer is copied to),
 //! render targets, the UI pass, read-back and the scene pass of meshes, shadows and the sky ([`scene`]) with
 //! post-processing ([`post`]), compute shaders of scripts ([`compute`]) and their ray tracing structures
-//! ([`raytracing`]), and visual effects ([`effects`]). It makes no wgpu object.
+//! ([`raytracing`]), and visual effects ([`effects`]).
 
 use std::sync::{Mutex, Weak};
 
@@ -12,18 +12,21 @@ use super::streaming::Store;
 use super::*;
 use crate::rhi;
 use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
-use zengine_gi::realtime::ProbeStats;
+use zengine_gi::realtime::{ProbeStats, RtObject};
 
 mod compute;
 mod custom;
 mod effects;
 mod instance_cull;
 mod light_probes;
+mod mesh_pool;
 pub(super) mod occlusion;
 mod post;
+mod radiance_cascades;
 mod raytracing;
 mod reflection_probes;
 mod scene;
+mod temporal;
 mod timers;
 mod virtual_textures;
 
@@ -52,7 +55,9 @@ pub(crate) struct State {
     virtual_textures: virtual_textures::VirtualTextures,
     textures: Textures,
     meshes: Cache<Mesh, scene::OwnMesh>,
-    /// The mesh renderers of the scene drawn last and of a few others, kept across frames as on wgpu; scratch: what
+    /// The shared vertex and index buffers of `meshes`.
+    mesh_pool: mesh_pool::MeshPool,
+    /// The mesh renderers of the scene drawn last and of a few others, kept across frames; scratch: what
     /// a view's frustum keeps of them, by slot.
     draws: scene::DrawList,
     other_draws: Vec<scene::DrawList>,
@@ -61,6 +66,7 @@ pub(crate) struct State {
     scene: Option<scene::ScenePass>,
     /// Post-processing and FXAA.
     post: Option<post::PostPass>,
+    temporal: Option<temporal::Programs>,
     timers: timers::Timers,
     capture: Capture,
     stats: RendererStats,
@@ -70,6 +76,8 @@ pub(crate) struct State {
     /// Materials with their own shaders.
     custom: custom::Customs,
     compute: compute::OwnCompute,
+    /// Reads of compute buffers that do not wait for the GPU, by id ([`State::compute_read_start`]).
+    compute_reads: compute::Reads,
     /// Ray tracing acceleration structures of scripts, bottom level structures by mesh.
     rtas: raytracing::OwnRtas,
     occlusion: occlusion::Occlusion,
@@ -83,6 +91,8 @@ pub(crate) struct State {
     viewport_rt: Option<RenderTarget>,
     /// The target of the frame drawn at a lower resolution, kept for the next frame.
     low_res: Option<RenderTarget>,
+    /// The scene's target of temporal frames, apart from `low_res`: such a frame may be drawn into that one.
+    temporal_low: Option<RenderTarget>,
     /// Reflection probes: their cubemaps and slots.
     reflection: reflection_probes::Probes,
     /// Gizmos and debug lines for the next view that draws them.
@@ -110,17 +120,20 @@ impl State {
             virtual_textures: Default::default(),
             textures: Textures::default(),
             meshes: Cache::default(),
+            mesh_pool: Default::default(),
             draws: Default::default(),
             other_draws: Vec::new(),
             gathers: 0,
             visible: Vec::new(),
             scene: None,
             post: None,
+            temporal: None,
             stats: RendererStats::default(),
             shaders: ShaderLibrary::default(),
             shader_errors: HashMap::new(),
             custom: Default::default(),
             compute: Default::default(),
+            compute_reads: Default::default(),
             rtas: Default::default(),
             occlusion: Default::default(),
             ui_vertices: Vec::new(),
@@ -128,6 +141,7 @@ impl State {
             swapchain: None,
             viewport_rt: None,
             low_res: None,
+            temporal_low: None,
             reflection: Default::default(),
             lines: Default::default(),
             sprites: Default::default(),
@@ -161,6 +175,10 @@ impl State {
         format!("{} on {}", gpu::NAME, self.device.name)
     }
 
+    pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
+        self.device.take_gpu_time()
+    }
+
     pub fn has_gpu_mesh(&self, mesh: &Arc<Mesh>) -> bool {
         self.meshes.contains(mesh)
     }
@@ -178,13 +196,26 @@ impl State {
     }
 
     pub fn create_render_target(&self, width: u32, height: u32) -> RenderTarget {
-        // Like wgpu, which panics on a texture it cannot make: there is nothing to return.
+        // A texture the device cannot make leaves nothing to return.
         render_target(&self.device, width, height).unwrap_or_else(|e| panic!("{} render target: {e}", gpu::NAME))
     }
 
     pub fn readback_rgba(&self, rt: &RenderTarget) -> Option<Vec<u8>> {
         let view = rt.unorm_view.as_own()?;
         self.device.read_back(view).map_err(|e| self.failed("read-back", &e)).ok()
+    }
+
+    /// Starts copying the pixels of `rt` to memory without waiting for the GPU (browsers cannot).
+    #[cfg(target_os = "emscripten")]
+    pub fn readback_rgba_start(&self, rt: &RenderTarget) -> Option<gpu::PendingReadBack> {
+        let view = rt.unorm_view.as_own()?;
+        self.device.read_back_start(view).map_err(|e| self.failed("read-back", &e)).ok()
+    }
+
+    /// The pixels of a [`State::readback_rgba_start`] once the GPU copied them: `Some(None)` when the copy failed.
+    #[cfg(target_os = "emscripten")]
+    pub fn readback_rgba_take(&self, r: &gpu::PendingReadBack) -> Option<Option<Vec<u8>>> {
+        self.device.read_back_take(r).map(|px| px.map_err(|e| self.failed("read-back", &e)).ok())
     }
 
     pub fn resize_render_target(&self, rt: &mut RenderTarget, width: u32, height: u32) {
@@ -393,14 +424,70 @@ impl State {
         }
         let _p = zengine_platform::profile!("Render.Scene");
         db.new_stamp_epoch(); // shader files are checked for changes once per rendered view
-        if let Err(e) = self.try_render_scene(db, scene, vp, rt) {
+        // FSR 3.1: the project's upscaling, else temporal anti-aliasing at the target's size.
+        let taa = match vp.antialiasing {
+            Antialiasing::Taa { sharpness } if !crate::program::no_compute() => Some((1.0, sharpness)),
+            _ => None,
+        };
+        let temporal = vp.temporal_upscale.or(taa);
+        let result = if let Some((scale, sharpness)) =
+            temporal.filter(|_| !vp.keep_color && !vp.keep_depth && !self.capture.on)
+        {
+            self.render_temporal(db, scene, vp, rt, scale, sharpness)
+        } else {
+            if !vp.keep_color {
+                rt.temporal = None;
+            }
+            self.try_render_scene(db, scene, vp, rt, None)
+        };
+        if let Err(e) = result {
             self.timers.discard();
             self.failed("the scene pass", &e);
         }
         self.capture.publish();
     }
 
-    /// The view `vp` into the `rect` (x, y, width, height) of `rt` only, as on wgpu: drawn into a target of the
+    fn render_temporal(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        dst: &mut RenderTarget,
+        scale: f32,
+        sharpness: f32,
+    ) -> Result<(), String> {
+        let mut low = match self.temporal_low.take() {
+            Some(rt) if (rt.width, rt.height) == low_size(dst.width, dst.height, scale) => rt,
+            _ => {
+                let (w, h) = low_size(dst.width, dst.height, scale);
+                self.create_render_target(w, h)
+            }
+        };
+        let result = (|| {
+            if crate::program::no_compute() {
+                self.try_render_scene(db, scene, vp, &mut low, None)?;
+                return self.try_upscale(&low, dst, true, 2.0 * (1.0 - sharpness));
+            }
+            if self.temporal.is_none() {
+                self.temporal = Some(temporal::Programs::new(&self.device)?);
+            }
+            let size = [low.width, low.height, dst.width, dst.height];
+            let camera = (scene.uid(), vp.history);
+            let mut history = match dst.temporal.take().and_then(|h| h.downcast::<temporal::History>().ok()) {
+                Some(h) if h.size == size && h.camera == camera => h,
+                _ => Box::new(temporal::History::new(&self.device, size, camera)?),
+            };
+            history.sharpness = sharpness;
+            let jittered = history.start(vp);
+            self.try_render_scene(db, scene, &jittered, &mut low, Some((&mut history, dst, vp)))?;
+            dst.temporal = Some(history);
+            Ok(())
+        })();
+        self.temporal_low = Some(low);
+        result
+    }
+
+    /// The view `vp` into the `rect` (x, y, width, height) of `rt` only: drawn into a target of the
     /// rectangle's size (with `keep_color`, what `rt` holds there copied in first) and copied into place.
     fn render_viewport(
         &mut self,
@@ -425,7 +512,11 @@ impl State {
             list.copy_texture_rect(&whole, [x, y], &part, [0, 0], [w, h]);
             self.device.submit(list)?;
         }
-        let inner = ViewParams { viewport: None, keep_depth: false, ..vp.clone() };
+        let mut inner = ViewParams { viewport: None, keep_depth: false, ..vp.clone() };
+        // The scratch target is shared, so it keeps no frames to blend.
+        if matches!(inner.antialiasing, Antialiasing::Taa { .. }) {
+            inner.antialiasing = Antialiasing::Smaa;
+        }
         sub.has_prev = false; // the scratch target is shared: history only through `vp.history`
         self.render_scene(db, scene, &inner, &mut sub);
         let mut list = self.device.command_list()?;
@@ -444,8 +535,7 @@ impl State {
     }
 
     pub fn take_low_res(&mut self, width: u32, height: u32, scale: f32) -> RenderTarget {
-        let s = scale.clamp(0.25, 1.0);
-        let (w, h) = (((width as f32 * s).round() as u32).max(1), ((height as f32 * s).round() as u32).max(1));
+        let (w, h) = low_size(width, height, scale);
         match self.low_res.take() {
             Some(rt) if (rt.width, rt.height) == (w, h) => rt,
             _ => self.create_render_target(w, h),
@@ -457,7 +547,7 @@ impl State {
     }
 
     /// Upscales `src` into `dst`: FidelityFX Super Resolution 1 when `fsr` (sharpened by `sharpness` stops), else
-    /// bilinear, as on wgpu.
+    /// bilinear.
     pub fn upscale(&mut self, src: &RenderTarget, dst: &RenderTarget, fsr: bool, sharpness: f32) {
         if let Err(e) = self.try_upscale(src, dst, fsr, sharpness) {
             self.failed("upscaling", &e);
@@ -474,7 +564,7 @@ impl State {
         self.device.submit(list).map(drop)
     }
 
-    /// The UI pass: the batches merged as on wgpu ([`merge_ui_batches`]), alpha-blended over `rt`.
+    /// The UI pass: the batches merged ([`merge_ui_batches`]), alpha-blended over `rt`.
     pub fn draw_ui(&mut self, data: &UiDrawData, rt: &RenderTarget) {
         if data.vertices.is_empty() {
             return;
@@ -576,7 +666,7 @@ impl State {
     }
 
     /// Draws UI geometry with gamma-space colours into the back buffer (the editor's interface): blended on its linear
-    /// view, as on wgpu outside OpenGL.
+    /// view.
     pub fn draw_ui_gamma(&mut self, data: &UiDrawData) {
         if data.vertices.is_empty() {
             return;
@@ -615,6 +705,17 @@ impl State {
 
     pub fn lighting_refined(&self) -> bool {
         self.scene.as_ref().is_none_or(|p| p.probes.refined(self.draws.version()))
+    }
+
+    pub fn probe_rays(
+        &mut self,
+        objects: Vec<RtObject>,
+        rays: &[[f32; 8]],
+    ) -> Result<(Vec<[f32; 12]>, Vec<u64>), String> {
+        if self.scene.is_none() {
+            self.scene = Some(scene::ScenePass::new(&self.device)?);
+        }
+        self.scene.as_mut().expect("made").probes.trace_rays(&self.device, objects, rays)
     }
 
     pub fn set_occlusion_min_triangles(&mut self, triangles: u64) {
@@ -668,8 +769,14 @@ impl State {
     }
 }
 
-/// A target of `width` x `height`: the same formats and views as on wgpu (the colour texture viewed as sRGB to draw
+/// A target of `width` x `height`: the same formats and views (the colour texture viewed as sRGB to draw
 /// into and as UNORM to read; the depth one sampled and drawn into).
+/// A `width` x `height` image at render scale `scale` (0.25..1).
+fn low_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
+    let s = scale.clamp(0.25, 1.0);
+    (((width as f32 * s).round() as u32).max(1), ((height as f32 * s).round() as u32).max(1))
+}
+
 fn render_target(device: &gpu::Device, width: u32, height: u32) -> Result<RenderTarget, String> {
     use crate::resources::BackendTexture;
     use crate::rhi::ViewDimension;
@@ -794,7 +901,7 @@ fn render_texture(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Textu
     Ok(views)
 }
 
-/// The views of `tex` on the GPU, in its own encoding and linear (as on wgpu), uploaded on first use with its mip chain
+/// The views of `tex` on the GPU, in its own encoding and linear, uploaded on first use with its mip chain
 /// (generated for RGBA8, imported for BC1/BC3; of a streamed texture, the levels its objects need); a render texture's
 /// target (black while a camera draws into it). None for a texture without pixels.
 fn upload(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Texture>) -> Result<Option<(View, View)>, String> {
@@ -838,15 +945,9 @@ fn upload_levels(
     let levels = resources::texture_levels(tex, generated);
     let Some(levels) = levels.get(top as usize..).filter(|l| !l.is_empty()) else { return Ok(None) };
     let (w, h) = (((tex.width as u32) >> top).max(1), ((tex.height as u32) >> top).max(1));
-    let compressed = tex.format != zengine_assets::TextureFormat::Rgba8 && !tex.mips.is_empty();
-    let format = match (compressed, tex.format == zengine_assets::TextureFormat::Bc3, tex.srgb) {
-        (true, false, false) => Format::Bc1,
-        (true, false, true) => Format::Bc1Srgb,
-        (true, true, false) => Format::Bc3,
-        (true, true, true) => Format::Bc3Srgb,
-        (false, _, false) => Format::Rgba8Unorm,
-        (false, _, true) => Format::Rgba8UnormSrgb,
-    };
+    let Some(linear_format) = resources::level_format(tex) else { return Ok(None) };
+    let compressed = linear_format != Format::Rgba8Unorm;
+    let format = if tex.srgb { linear_format.srgb() } else { linear_format };
     if !compressed && levels.first().is_none_or(|l| l.len() < (w * h * 4) as usize) {
         return Ok(None);
     }
@@ -860,13 +961,7 @@ fn upload_levels(
     }
     device.submit(list)?;
     let view = View::own(Arc::new(device.create_view(&texture, &whole(&desc))?));
-    let linear = match format {
-        Format::Rgba8UnormSrgb => Some(Format::Rgba8Unorm),
-        Format::Bc1Srgb => Some(Format::Bc1),
-        Format::Bc3Srgb => Some(Format::Bc3),
-        _ => None,
-    };
-    let linear = match linear {
+    let linear = match (format != linear_format).then_some(linear_format) {
         Some(format) => {
             let desc = ViewDesc { format: Some(format), ..whole(&desc) };
             View::own(Arc::new(device.create_view(&texture, &desc)?))

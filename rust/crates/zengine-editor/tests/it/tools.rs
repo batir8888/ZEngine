@@ -465,7 +465,8 @@ fn player_build_copies_the_game_incrementally() {
     let other_out = dir.path().join("OtherOut");
     let (ok, msg) = app.build_player(&other_out);
     assert!(!ok && msg.contains(&format!("players{}{}", std::path::MAIN_SEPARATOR, other.rid())), "{msg}");
-    // With players/<rid>/ (player, .NET runtime of that OS, DXC) the build takes everything platform-specific there.
+    // With players/<rid>/ (player, managed and .NET runtimes of that OS, DXC) the build takes everything
+    // platform-specific there.
     let players = app.exe_dir.join("players").join(other.rid());
     std::fs::create_dir_all(&players).unwrap();
     std::fs::write(players.join(other.player_file_name()), b"other player").unwrap();
@@ -476,8 +477,15 @@ fn player_build_copies_the_game_incrementally() {
     let fw = dotnet.join("shared/Microsoft.NETCore.App/10.0.7");
     std::fs::create_dir_all(&fw).unwrap();
     std::fs::write(fw.join("System.Private.CoreLib.dll"), b"c").unwrap();
+    // The editor's ZEngine.dll is compiled for its own OS: without the other one's the build fails.
+    let (ok, msg) = app.build_player(&other_out);
+    let missing = players.join("managed").join("ZEngine.dll");
+    assert!(!ok && msg.contains(&missing.display().to_string()), "{msg}");
+    std::fs::create_dir_all(players.join("managed")).unwrap();
+    std::fs::write(&missing, b"other managed").unwrap();
     let (ok, msg) = app.build_player(&other_out);
     assert!(ok, "{msg}");
+    assert_eq!(std::fs::read(other_out.join("managed/ZEngine.dll")).unwrap(), b"other managed");
     let exe = if other == Target::Windows { "Proj.exe" } else { "Proj" };
     assert_eq!(std::fs::read(other_out.join(exe)).unwrap(), b"other player");
     assert!(other_out.join("dotnet/host/fxr/10.0.7").join(other_fxr).is_file());
@@ -513,6 +521,16 @@ fn player_build_copies_the_game_incrementally() {
     // game.pak (the game with shaders precompiled for WebGL 2), and Build And Run opens the page.
     app.engine.settings_mut().build_target = 2;
     app.engine.settings_mut().product_name = "A <Web> Game".into();
+    // A compressed texture: BC in the project's import cache, ETC1S (Basis) in the web build.
+    let px: Vec<u8> = (0..32 * 32).flat_map(|i| [(i % 32 * 8) as u8, (i / 32 * 8) as u8, 70, 255]).collect();
+    assert!(zengine_assets::save_png(&app.project_root.join("Assets/Web.png"), 32, 32, &px));
+    app.db().refresh();
+    let mut s = app.db().texture_import_settings("Assets/Web.png");
+    s.compression = 1;
+    assert!(app.db().set_texture_import_settings("Assets/Web.png", &s));
+    let web_tex = app.db().ref_from_path("Assets/Web.png");
+    let web_ptex = format!("Library/Imported/{web_tex}/texture.ptex");
+    let format_of = |ptex: &[u8]| i32::from_le_bytes(ptex[40..44].try_into().unwrap());
     let web_out = dir.path().join("WebOut");
     let (ok, msg) = app.build_player(&web_out);
     assert!(!ok && msg.contains(&format!("players{}web", std::path::MAIN_SEPARATOR)), "{msg}");
@@ -525,46 +543,186 @@ fn player_build_copies_the_game_incrementally() {
     let mut names: Vec<String> =
         std::fs::read_dir(&web_out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     names.sort();
-    assert_eq!(names, ["game.pak", "index.html", "zengine-player.js", "zengine_player.wasm"]);
-    assert_eq!(std::fs::read(web_out.join("zengine_player.wasm")).unwrap(), b"wasm");
+    assert_eq!(names, ["game.pak", "index.html", "zengine-player.js", "zengine_player.wasm.z"]);
+    let mut wasm = Vec::new();
+    let z = std::fs::read(web_out.join("zengine_player.wasm.z")).unwrap();
+    std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(&z[..]), &mut wasm).unwrap();
+    assert_eq!(wasm, b"wasm", "WebAssembly goes deflated");
     let page = std::fs::read_to_string(web_out.join("index.html")).unwrap();
     assert!(page.contains("<title>A &lt;Web&gt; Game</title>") && page.contains("game.pak"), "{page}");
+    assert!(page.contains("fetchWasm('zengine_player.wasm')") && page.contains("deflate-raw"), "{page}");
     let pak = std::fs::read(web_out.join("game.pak")).unwrap();
-    assert_eq!(&pak[..8], b"ZENGPAK1");
+    assert_eq!(&pak[..8], b"ZENGPAK2");
     let len = u32::from_le_bytes(pak[8..12].try_into().unwrap()) as usize;
     let index: Vec<Json> = serde_json::from_slice(&pak[12..12 + len]).unwrap();
+    // Files deflate shrinks go raw-deflated (`packed` bytes), the others as they are; each unpacks to its source.
+    let mut at = 12 + len;
+    let mut deflated = 0;
+    for f in &index {
+        let (rel, size) = (f["path"].as_str().unwrap(), f["size"].as_u64().unwrap() as usize);
+        let stored = &pak[at..at + f["packed"].as_u64().map_or(size, |n| n as usize)];
+        at += stored.len();
+        let data = if f.get("packed").is_some() {
+            deflated += 1;
+            let mut d = Vec::new();
+            std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(stored), &mut d).unwrap();
+            d
+        } else {
+            stored.to_vec()
+        };
+        assert_eq!(data.len(), size, "{rel}");
+        if rel == "ProjectSettings/ProjectSettings.json" {
+            assert_eq!(data, std::fs::read(app.project_root.join("Library/WebBuild").join(rel)).unwrap());
+        }
+        if rel == web_ptex {
+            assert_eq!(format_of(&data), zengine_assets::TextureFormat::Basis as i32, "the web build's texture");
+        }
+    }
+    assert_eq!(at, pak.len());
+    assert!(deflated > 0, "{index:?}");
     let paths: Vec<&str> = index.iter().map(|f| f["path"].as_str().unwrap()).collect();
     assert!(paths.contains(&start.as_str()), "{paths:?}");
     assert!(paths.contains(&"ProjectSettings/ProjectSettings.json"), "{paths:?}");
+    assert!(paths.contains(&web_ptex.as_str()), "{paths:?}");
+    // The browser has no system fonts: an editor without fonts/ (run from rust/target) ships the repository's.
+    assert!(paths.contains(&"fonts/DefaultFont.ttf"), "{paths:?}");
+    let project_ptex = std::fs::read(app.project_root.join(&web_ptex)).unwrap();
+    assert_eq!(format_of(&project_ptex), zengine_assets::TextureFormat::Bc1 as i32, "the project keeps BC");
     assert!(!paths.iter().any(|p| p.starts_with("managed/") || p.starts_with("dotnet/")), "{paths:?}");
     let shaders = paths.iter().filter(|p| p.starts_with("Library/ShaderCache/")).count();
     assert!(shaders >= zengine_render::renderer::BUILTIN_STAGES.len(), "{shaders} precompiled stages");
-    let sizes: u64 = index.iter().map(|f| f["size"].as_u64().unwrap()).sum();
-    assert_eq!(pak.len() as u64, 12 + len as u64 + sizes);
     let r = &app.build_pipeline.last_build;
     assert_eq!(r.platform, "WebGL");
-    assert!(r.steps.iter().any(|s| s.0 == "Pack web"));
+    assert!(r.steps.iter().any(|s| s.0 == "Pack web") && r.steps.iter().any(|s| s.0 == "Encode web textures"));
     assert_eq!(app.build_pipeline.last_build_exe, web_out.join("index.html"));
-    // Build And Run serves the folder: the page, the module as application/wasm (instantiateStreaming needs it),
-    // nothing outside the folder.
+    // Build And Run serves the folder: the page, the player, nothing outside the folder.
     let url = zengine_editor::panels::web_server::serve(&web_out).unwrap();
     let addr = url.trim_start_matches("http://").trim_end_matches('/').to_owned();
-    let get = |path: &str| {
+    let get_with = |path: &str, headers: &str| {
         use std::io::{Read, Write};
         let mut s = std::net::TcpStream::connect(&addr).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{headers}\r\n").unwrap();
         s.shutdown(std::net::Shutdown::Write).unwrap();
         let mut text = String::new();
         s.read_to_string(&mut text).unwrap();
         text
     };
+    let get = |path: &str| get_with(path, "");
     let page = get("/");
     assert!(page.starts_with("HTTP/1.1 200") && page.contains("A &lt;Web&gt; Game"), "{page}");
-    let wasm = get("/zengine_player.wasm");
-    assert!(wasm.starts_with("HTTP/1.1 200") && wasm.contains("Content-Type: application/wasm"), "{wasm}");
-    assert!(wasm.ends_with("\r\n\r\nwasm"), "{wasm}");
+    let js = get("/zengine-player.js?v=1");
+    assert!(js.starts_with("HTTP/1.1 200") && js.ends_with("\r\n\r\njs"), "{js}");
+    // A file the browser has is answered with 304 and no body, until a build rewrites it.
+    let tag = js.lines().find_map(|l| l.strip_prefix("ETag: ")).expect("an ETag").to_owned();
+    let again = get_with("/zengine-player.js", &format!("If-None-Match: {tag}\r\n"));
+    assert!(again.starts_with("HTTP/1.1 304") && again.ends_with("\r\n\r\n"), "{again}");
+    let other = get_with("/zengine-player.js", "If-None-Match: \"0-0\"\r\n");
+    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
+    // The page names the files by the build's version (a hash of their contents) and keeps them under it.
+    let version = page.split("const BUILD = '").nth(1).and_then(|s| s.split('\'').next()).unwrap_or("");
+    assert!(version.len() == 16 && version.chars().all(|c| c.is_ascii_hexdigit()), "{version:?}");
     assert!(get("/../Cargo.toml").starts_with("HTTP/1.1 403"));
     assert!(get("/nope.js").starts_with("HTTP/1.1 404"));
+    app.shutdown();
+}
+
+/// Textures and OBJ meshes go as their import cache alone (the player reads it without the source); the cache of
+/// assets the project no longer has stays out.
+#[test]
+fn player_build_ships_the_import_cache_instead_of_the_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = open_app(dir.path());
+    frames(&mut app, 1);
+    app.exe_dir = fake_editor_dir(dir.path());
+    let root = app.project_root.clone();
+    let px: Vec<u8> = (0..16 * 16).flat_map(|i| [(i * 3) as u8, 90, 30, 255]).collect();
+    assert!(zengine_assets::save_png(&root.join("Assets/Wall.png"), 16, 16, &px));
+    std::fs::write(root.join("Assets/Bad.png"), b"not an image").unwrap();
+    std::fs::write(root.join("Assets/Tri.obj"), b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    // A glTF model with its image in a file (B-7): the model reads it itself, so it goes as it is.
+    std::fs::create_dir_all(root.join("Assets/Tex")).unwrap();
+    std::fs::create_dir_all(root.join("Assets/Models")).unwrap();
+    assert!(zengine_assets::save_png(&root.join("Assets/Tex/Face Paint.png"), 16, 16, &px));
+    let gltf = serde_json::json!({
+        "asset": {"version": "2.0"},
+        "images": [{"uri": "../Tex/Face%20Paint.png"}],
+        "textures": [{"source": 0}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+    });
+    std::fs::write(root.join("Assets/Models/Hero.gltf"), gltf.to_string()).unwrap();
+    let orphan = root.join("Library/Imported/0123456789abcdef0123456789abcdef");
+    std::fs::create_dir_all(&orphan).unwrap();
+    std::fs::write(orphan.join("texture.ptex"), b"PTEX of a deleted texture").unwrap();
+    // Baked lighting as the bake writes it (JSON); builds ship it packed, the lightmaps as half floats.
+    let lighting = zengine_gi::LightingData {
+        lightmaps: vec![zengine_gi::Lightmap {
+            width: 2,
+            height: 1,
+            texels: vec![[0.25, 1.5, 3.0], [0.1, 0.0, 70000.0]],
+        }],
+        ..Default::default()
+    };
+    std::fs::write(root.join("Assets/Main.lighting"), lighting.to_json().to_string()).unwrap();
+    app.db().refresh();
+    let wall = app.db().ref_from_path("Assets/Wall.png");
+    let tri = app.db().ref_from_path("Assets/Tri.obj");
+    let start = app.engine.settings().start_scene.clone();
+    app.engine.settings_mut().build_scenes = vec![zengine_engine::BuildScene { path: start, enabled: true }];
+
+    let out = dir.path().join("Out");
+    let (ok, msg) = app.build_player(&out);
+    assert!(ok, "{msg}");
+    assert!(!out.join("Assets/Wall.png").exists() && out.join("Assets/Wall.png.meta").is_file());
+    assert!(out.join(format!("Library/Imported/{wall}/texture.ptex")).is_file());
+    assert!(!out.join("Assets/Tri.obj").exists() && out.join("Assets/Tri.obj.meta").is_file());
+    assert!(out.join(format!("Library/Imported/{tri}/mesh.pmesh")).is_file());
+    assert!(out.join("Assets/Bad.png").is_file(), "no cache: the source goes");
+    assert!(out.join("Assets/Tex/Face Paint.png").is_file(), "a glTF image goes as it is");
+    let hero = zengine_anim::load_gltf(&out.join("Assets/Models/Hero.gltf"), "G").expect("model in the build");
+    assert!(hero.textures[0].as_ref().is_some_and(|t| t.width == 16), "the model finds its image in the build");
+    assert!(!out.join("Library/Imported/0123456789abcdef0123456789abcdef").exists());
+    let text = std::fs::read_to_string(out.join(zengine_assets::CACHE_ONLY_ASSETS)).unwrap();
+    let index: Json = serde_json::from_str(&text).unwrap();
+    let listed: Vec<(&str, &str)> = index["assets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["path"].as_str().unwrap(), a["guid"].as_str().unwrap()))
+        .collect();
+    assert!(listed.contains(&("Assets/Wall.png", wall.as_str())), "{listed:?}");
+    assert!(listed.contains(&("Assets/Tri.obj", tri.as_str())), "{listed:?}");
+    assert!(!listed.iter().any(|a| a.0 == "Assets/Bad.png"), "{listed:?}");
+    assert!(!listed.iter().any(|a| a.0 == "Assets/Tex/Face Paint.png"), "{listed:?}");
+
+    // The build folder as the player opens it: the assets have records and load from the cache.
+    let mut player = zengine_assets::AssetDatabase::new();
+    player.set_project_root(&out);
+    player.refresh();
+    let t = player.load_texture(&wall).expect("texture from its cache");
+    assert_eq!((t.width, t.height), (16, 16));
+    assert_eq!(player.load_mesh(&tri).expect("mesh from its cache").vertices.len(), 3);
+    let shipped = std::fs::read(out.join("Assets/Main.lighting")).unwrap();
+    assert!(shipped.starts_with(zengine_gi::data::PACKED_MAGIC));
+    let back = zengine_gi::LightingData::from_bytes(&shipped).unwrap();
+    let halfs: Vec<[f32; 3]> = lighting.lightmaps[0]
+        .texels
+        .iter()
+        .map(|t| t.map(|v| zengine_math::f32_from_f16(zengine_math::f16_bits(v))))
+        .collect();
+    assert_eq!(back.lightmaps[0].texels, halfs);
+    assert_eq!(back.lightmaps[0].texels[1][2], f32::INFINITY, "past the half range, as the GPU gets it");
+
+    // A changed source goes again (its cache is stale until the next import).
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(root.join("Assets/Tri.obj"), b"v 0 0 0\nv 2 0 0\nv 0 2 0\nv 2 2 0\nf 1 2 3\nf 2 4 3\n").unwrap();
+    app.db().invalidate_caches();
+    let (ok, msg) = app.build_player(&out);
+    assert!(ok, "{msg}");
+    assert!(!out.join("Assets/Tri.obj").exists(), "the build imports OBJ meshes first");
+    let mut player = zengine_assets::AssetDatabase::new();
+    player.set_project_root(&out);
+    player.refresh();
+    assert_eq!(player.load_mesh(&tri).unwrap().vertices.len(), 4, "the new mesh: two triangles on four vertices");
     app.shutdown();
 }
 

@@ -956,7 +956,13 @@ impl AnimationSystem {
 
     pub fn set_float(&mut self, db: &mut AssetDatabase, scene: &Scene, animator: ObjectId, name: &str, v: f32) -> bool {
         let Some(rt) = self.ensure(db, scene, animator) else { return false };
-        rt.values.insert(name.to_owned(), v);
+        // Scripts set the same parameters every frame: no new key for those.
+        match rt.values.get_mut(name) {
+            Some(x) => *x = v,
+            None => {
+                rt.values.insert(name.to_owned(), v);
+            }
+        }
         true
     }
 

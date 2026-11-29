@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use zengine_assets::{AssetDatabase, Material, Texture};
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
-use zengine_render::{Renderer, ViewParams};
+use zengine_render::{Antialiasing, Renderer, ViewParams};
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components, resolve_camera_post};
 use zengine_scene::{InstanceBatch, Scene};
 
@@ -309,7 +309,7 @@ fn dynamic(
                 (eye, target): (Vec3, Vec3),
                 name: &str| {
         let mut vp = view(eye, target, width, height);
-        vp.fxaa = true;
+        vp.antialiasing = Antialiasing::Smaa;
         vp.post = resolve_camera_post(scene, None, eye, true);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
@@ -385,7 +385,7 @@ fn dynamic(
     // What a frame costs in a still room, and with the camera on its way through a large scene.
     let (mut yard_scene, eye, target) = yard();
     let mut vp = view(eye, target, width, height);
-    vp.fxaa = true;
+    vp.antialiasing = Antialiasing::Smaa;
     vp.post = resolve_camera_post(&yard_scene, None, eye, true);
     render_until(r, db, &mut yard_scene, &vp, rt, LIMIT, |r, _| r.lighting_refined());
     let still = frame_cost(r, db, &mut yard_scene, &mut vp, rt, MEASURED, |_, _, _| {});
@@ -435,7 +435,7 @@ fn main() {
         };
         vp.auto_lighting = mode == "default" || mode == "probes" || mode == "no-ssr";
         vp.gi_view = 1;
-        vp.fxaa = vp.auto_lighting;
+        vp.antialiasing = if vp.auto_lighting { Antialiasing::Smaa } else { Antialiasing::Off };
         vp.post = resolve_camera_post(&scene, None, eye, vp.auto_lighting);
         match mode.as_str() {
             "off" => vp.post.enabled = false,

@@ -29,6 +29,22 @@ pub type PhysQueryFn = unsafe extern "C" fn(
     cap: i32,
 ) -> i32;
 
+/// `NativeApi::phys2d_query`. `args` by kind: 0 raycast (origin xy, direction xy, distance), 1 circle cast (origin xy,
+/// radius, direction xy, distance), 2 box cast (origin xy, size xy, angle, direction xy, distance), 3 every hit of a
+/// raycast (as 0), 4 overlap circle (centre xy, radius), 5 overlap box (centre xy, size xy, angle), 6 overlap point
+/// (xy). Casts write point xy, normal xy, distance and fraction (6 floats) to `hits` and the game object and collider
+/// (2 ids) to `ids` per hit; overlaps write game objects to `ids`. Returns the number of hits or objects, which may be
+/// more than the `cap` written.
+pub type Phys2dQueryFn = unsafe extern "C" fn(
+    kind: i32,
+    args: *const f32,
+    layer_mask: i32,
+    triggers: i32,
+    hits: *mut f32,
+    ids: *mut u32,
+    cap: i32,
+) -> i32;
+
 /// Functions the engine exposes to managed code. The engine fills the table (its port of `ScriptBridge.cpp`) and
 /// hands it to [`crate::ScriptSystem::initialize`]; the managed side copies it during initialization.
 #[repr(C)]
@@ -237,6 +253,70 @@ pub struct NativeApi {
     /// instance, batch after batch.
     pub render_instances:
         Option<unsafe extern "C" fn(refs: *const u8, batches: *const i32, count: i32, matrices: *const f32)>,
+
+    // 2D bodies (addressed by game object)
+    /// Linear velocity xy and angular velocity (degrees per second); zeros and 0 without a body.
+    pub rb2d_get_velocity: Option<unsafe extern "C" fn(go: u32, out: *mut f32) -> i32>,
+    pub rb2d_set_velocity: Option<unsafe extern "C" fn(go: u32, xy: *const f32)>,
+    pub rb2d_set_angular_velocity: Option<unsafe extern "C" fn(go: u32, degrees_per_second: f32)>,
+    /// Force xy at the centre of mass, or at the world point `at` (xy) when it is not null.
+    pub rb2d_add_force: Option<unsafe extern "C" fn(go: u32, force: *const f32, at: *const f32, mode: i32)>,
+    pub rb2d_add_torque: Option<unsafe extern "C" fn(go: u32, torque: f32, mode: i32)>,
+    pub rb2d_move_position: Option<unsafe extern "C" fn(go: u32, xy: *const f32)>,
+    pub rb2d_move_rotation: Option<unsafe extern "C" fn(go: u32, degrees: f32)>,
+    pub phys2d_query: Option<Phys2dQueryFn>,
+    /// NavMeshAgent state (component id), 18 floats: has path, remaining distance (1e30 without a destination), is
+    /// stopped, path status, velocity(3), on an off-mesh link, on the navmesh, destination(3), next position(3),
+    /// steering target(3). Returns 0 (and writes nothing) for other components.
+    pub nav_agent_state: Option<unsafe extern "C" fn(comp: u32, out: *mut f32) -> i32>,
+    /// An Animator parameter (component id, NUL-terminated name): `op` 0 sets it to `value` (floats, ints and bools
+    /// alike), 1 reads it into `result`, 2 sets a trigger, 3 resets one. Returns 1 when the parameter exists.
+    pub anim_param:
+        Option<unsafe extern "C" fn(comp: u32, op: i32, name: *const c_char, value: f32, result: *mut f32) -> i32>,
+    /// The blend shapes of a SkinnedMeshRenderer (component id). `op` 0: their count; 1: the name of shape `index`
+    /// into `name` (`cap` bytes), its length; 2: the index of the NUL-terminated `name`, -1 without one; 3: the weights
+    /// from `index` into `values` (at most `count`), how many; 4: sets `count` weights from `index`, how many. -1 for
+    /// other components or shapes out of range.
+    pub blend_shapes: Option<
+        unsafe extern "C" fn(
+            comp: u32,
+            op: i32,
+            index: i32,
+            values: *mut f32,
+            count: i32,
+            name: *mut c_char,
+            cap: i32,
+        ) -> i32,
+    >,
+    /// Moves instances of the scene's batches (ECS rendering, the batches as `render_instances` last set them):
+    /// three ints per range in `ranges` (batch, first instance, instance count), 16 floats per instance in
+    /// `matrices`, range after range. 1; 0 (nothing moved) when a range is not in the batches.
+    pub move_instances: Option<unsafe extern "C" fn(ranges: *const i32, count: i32, matrices: *const f32) -> i32>,
+    /// The mesh of a SkinnedMeshRenderer (component id) as imported, without blend shapes and bones. `what` 0: its
+    /// vertex count; 1: its index count; 2, 3: the positions or normals of the vertices from `start` on, 3 floats each,
+    /// into `buffer` (room for `count` vertices); 4: the indices from `start` on, ints (room for `count`). Returns the
+    /// count asked for or written; 0 without a mesh; -1 for other components or a negative start.
+    pub mesh_data:
+        Option<unsafe extern "C" fn(comp: u32, what: i32, start: i32, buffer: *mut c_void, count: i32) -> i32>,
+    /// The sparse deformer of a SkinnedMeshRenderer (component id). `op` 0 binds one of `start` nodes to the
+    /// renderer's mesh from `count` entries (`vertices[i]` follows node `nodes[i]` by `weights[i]`), 1 when bound; 1
+    /// sets the position offsets of `count` nodes from `start` on from `positions` and, unless `normals` is null, their
+    /// normal offsets (3 floats a node), how many nodes (0 without a deformer for the mesh); 2 removes it, 1; 3 its
+    /// node count, 0 without one for the renderer's mesh. -1 for other components, lists out of range or values that
+    /// are not finite.
+    pub deformer: Option<
+        unsafe extern "C" fn(
+            comp: u32,
+            op: i32,
+            start: i32,
+            count: i32,
+            vertices: *const i32,
+            nodes: *const i32,
+            weights: *const f32,
+            positions: *const f32,
+            normals: *const f32,
+        ) -> i32,
+    >,
 }
 
 impl NativeApi {
@@ -365,7 +445,8 @@ impl Default for ManagedApi {
 
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
-const _: () = assert!(size_of::<NativeApi>() == 8 + 110 * P);
+// The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
+const _: () = assert!(size_of::<NativeApi>() == (8 + 124 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -386,6 +467,13 @@ const _: () = assert!(offset_of!(NativeApi, http_begin) == 8 + 101 * P);
 const _: () = assert!(offset_of!(NativeApi, compute_call) == 8 + 106 * P);
 const _: () = assert!(offset_of!(NativeApi, tf_write_many) == 8 + 108 * P);
 const _: () = assert!(offset_of!(NativeApi, render_instances) == 8 + 109 * P);
+const _: () = assert!(offset_of!(NativeApi, rb2d_get_velocity) == 8 + 110 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_agent_state) == 8 + 118 * P);
+const _: () = assert!(offset_of!(NativeApi, anim_param) == 8 + 119 * P);
+const _: () = assert!(offset_of!(NativeApi, blend_shapes) == 8 + 120 * P);
+const _: () = assert!(offset_of!(NativeApi, move_instances) == 8 + 121 * P);
+const _: () = assert!(offset_of!(NativeApi, mesh_data) == 8 + 122 * P);
+const _: () = assert!(offset_of!(NativeApi, deformer) == 8 + 123 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

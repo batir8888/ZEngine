@@ -1,4 +1,4 @@
-# Скриптинг (C# 14 / .NET 10)
+# Скриптинг (C# 15 / .NET 11)
 
 Скрипты — обычные `.cs`‑файлы в `Assets/`. Редактор следит за изменениями и пересобирает их автоматически;
 ошибки компиляции показываются в Console (двойной клик по строке открывает файл), вход в Play блокируется,
@@ -382,9 +382,10 @@ PostProcess или Volume), то фокус на `focusDistance`, а глуби�
 `autoLighting` (Project Settings → Quality → Lighting → Automatic lighting) включена, а она включена по умолчанию.
 Ортографические камеры и камеры, рисующие поверх чужого кадра (`clearFlags` без очистки цвета), этого не получают.
 
-* **Эффекты.** Камера без своего `PostProcess` получает ACES, bloom, SSRTGI Low с окклюзией, отражения по экрану, FXAA и
+* **Эффекты.** Камера без своего `PostProcess` получает ACES, bloom, SSRTGI Low с окклюзией, отражения по экрану, SMAA и
   автоэкспозицию, `Volume` действует поверх этого набора. Свой `PostProcess` заменяет набор целиком, а выключенный означает, что
-  эффектов нет. Автоэкспозицию включает и флаг `autoExposure` у `PostProcess` или `Volume`.
+  эффектов нет, сглаживания тоже (см. «Сглаживание»). SMAA от набора не зависит: её даёт настройка сглаживания.
+  Автоэкспозицию включает и флаг `autoExposure` у `PostProcess` или `Volume`.
 * **Небо.** Над направленным светом сцены считается атмосфера: цвет неба и окружающего света зависит от высоты солнца,
   низкое солнце краснеет, солнце видно на небе. Панорама сцены (`skyTexture`) рисуется вместо атмосферы и даёт окружающий
   свет сама. Параметр сцены `environment` (окно Lighting, Environment): 0 — атмосфера или панорама, 1 — цвета из настроек
@@ -695,6 +696,19 @@ cs.SetBuffer(k, "Result", buffer);
 cs.SetFloat("time", Time.time);
 cs.Dispatch(k, 1024 / 64, 1, 1);
 buffer.GetData(results);
+```
+
+`GetData` ждёт GPU. В браузере ждать нельзя, и там он бросает `InvalidOperationException`; буфер читают
+`AsyncGPUReadback` из `ZEngine.Rendering` — он не останавливает кадр ни на какой платформе. Копия уходит на GPU сразу,
+байты приходят через кадр или позже, обратный вызов — перед `Update`:
+
+```csharp
+AsyncGPUReadback.Request(buffer, r =>
+{
+    if (!r.hasError) Use(r.GetData<float4>());  // NativeArray на этот кадр (Allocator.Temp)
+});
+var req = AsyncGPUReadback.Request(buffer, 64, 0);  // 64 байта с начала буфера
+if (req.done) ...                                   // или req.WaitForCompletion() — в браузере только когда done
 ```
 
 Ядра пишутся только на HLSL. WGSL-ядра (`#pragma language wgsl`) с 2026-11-07 не поддерживаются: такой файл
@@ -1877,6 +1891,56 @@ public class Jumper : MonoBehaviour
   автоматически; двойной клик (или
   «Instantiate», перетаскивание в Scene/Hierarchy) создаёт иерархию объектов с мешами, материалами, костями
   (`SkinnedMeshRenderer`) и `Animator` с первой анимацией. Подресурсы доступны в пикерах (`Модель/Меш`).
+* **Морфы** (blend shapes, цели морфинга glTF): у `SkinnedMeshRenderer` свои веса у каждого экземпляра —
+  `blendShapeCount`, `GetBlendShapeName(i)`, `GetBlendShapeIndex("Икры")` (−1, если такой нет),
+  `GetBlendShapeWeight(i)`, `SetBlendShapeWeight(i, w)` и пачкой `SetBlendShapeWeights(span, start)` /
+  `GetBlendShapeWeights(span, start)`. Вес 1 — цель целиком, допустимы отрицательные и больше 1 (в Unity шкала
+  0..100). Экземпляр модели получает веса файла (`weights` узла или сетки). Веса, заданные в `Update` или
+  `LateUpdate` (после анимации, например корректив по углу колена), видны в том же кадре. Морфы применяются на CPU
+  перед скиннингом, к изображению и теням; у `MeshRenderer` их нет.
+* **Деформер вершин** `SkinnedMeshRenderer` — для деформаций, которых нет в ключах формы (посадка одежды, расчётная
+  сетка ткани): скрипт каждый кадр двигает несколько узлов, а движок разносит их смещения по вершинам.
+  * Сетка рендера, как её импортировал движок (без морфов и костей, в его порядке вершин и осях — не в порядке файла
+    модели): `vertexCount`, `indexCount`, `GetVertices(span, start)`, `GetNormals(span, start)`,
+    `GetTriangles(span, start)` возвращают число записанных элементов.
+  * Привязка, один раз: `SetDeformer(nodeCount, vertices, nodes, weights)` — запись `i` заставляет вершину
+    `vertices[i]` следовать за узлом `nodes[i]` с весом `weights[i]`. Порядок записей любой, записи одной вершины и
+    узла складываются, вершина без записей не движется. Узлов до 65536.
+  * Каждый кадр: `SetDeformerOffsets(positions, normals, start)` — смещения узлов в пространстве сетки. Вершина
+    сдвигается на сумму смещений своих узлов с их весами, после морфов и до костей. Нормали движок сам не
+    пересчитывает: если они меняются, передайте смещения нормалей узлов (складываются так же, затем нормаль
+    нормируется); без массива `normals` прежние смещения нормалей остаются.
+  * `deformerNodeCount` (0 без деформера), `ClearDeformer()`.
+  * Деформер принадлежит рендеру и его нынешней сетке и живёт только во время игры: у копии объекта (`Instantiate`),
+    после загрузки сцены и после смены сетки его нет. Границы объекта движок расширяет по наибольшему смещению.
+  * Цена на сетке в 30 тыс. вершин с четырьмя узлами на вершину и 130 узлами — около 0,35 мс CPU за кадр, в котором
+    смещения изменились (ноутбук, D3D12); без изменений — ничего.
+
+  ```csharp
+  var skin = GetComponent<SkinnedMeshRenderer>();
+  var rest = new float3[skin.vertexCount];
+  skin.GetVertices(rest);
+  // Два узла: верх и низ сетки, веса по высоте.
+  var vertices = new int[rest.Length * 2];
+  var nodes = new int[rest.Length * 2];
+  var weights = new float[rest.Length * 2];
+  for (int v = 0; v < rest.Length; v++)
+  {
+      float t = math.saturate(rest[v].y);
+      (vertices[2 * v], nodes[2 * v], weights[2 * v]) = (v, 0, 1f - t);
+      (vertices[2 * v + 1], nodes[2 * v + 1], weights[2 * v + 1]) = (v, 1, t);
+  }
+  skin.SetDeformer(2, vertices, nodes, weights);
+  skin.SetDeformerOffsets(new[] { float3.zero, new float3(0f, 0f, 0.1f) });
+  ```
+* **Второй UV** (glTF `TEXCOORD_1`): skinned-меши его сохраняют, карта материала с `texCoord: 1` читает его
+  (`"uv1Maps": ["normalMap", ...]` в `.mat`: `albedoMap`, `normalMap`, `metallicRoughnessMap`, `occlusionMap`,
+  `emissionMap`). У MeshRenderer карты всегда читают первый набор.
+* **Карты деталей** стандартного материала — вторая текстура того же назначения поверх основной (строчки, швы,
+  поры): `detailAlbedoMap` (умножает альбедо на удвоенное значение, серый 0,5 (128) ничего не меняет),
+  `detailNormalMap` с `detailNormalScale` и свой тайлинг `detailTiling`. По умолчанию они читают первую
+  развёртку, а с `"detailMaps"` в `uv1Maps` — вторую (в инспекторе материала: Detail Maps → Detail UV). Так
+  основная ткань может лежать на `TEXCOORD_0`, а строчки — на раскрое швов в `TEXCOORD_1`.
 * **Частицы**: GameObject → Particle System; свойства — в Inspector, из скрипта: `Play()`, `Stop()`, `Emit(n)`,
   `emissionRate`, `startColor` и др.
 * **Граф визуальных эффектов** (GPU-частицы, до миллионов): Create → Visual Effects → Visual Effect Graph создаёт
@@ -1906,8 +1970,29 @@ public class Jumper : MonoBehaviour
   Тени: `ShadowCaster2D` на объекте (форма — прямоугольник его спрайта или `shapePath`) и `shadowsEnabled` /
   `shadowIntensity` у точечного или Freeform-источника (`ShadowCaster2D.SetShapePath` задаёт форму из скрипта); `selfShadows` — затенять ли объект собственной формой.
 * **Постобработка**: компонент `PostProcess` на объекте камеры (экспозиция, тонмаппинг, bloom, виньетка, цвет).
+* **Сглаживание**: у камеры — `Camera.antiAliasing` (в инспекторе Antialiasing), по умолчанию `Default`: берётся
+  настройка проекта (Project Settings → Graphics → Anti-aliasing, из скриптов `QualitySettings.antiAliasing`). Значения
+  `AntiAliasingMode`:
+  * `Default` у проекта (Auto) — SMAA у перспективных камер с автоматическим освещением, остальные без сглаживания;
+  * `Off` — без сглаживания;
+  * `FXAA` — самый дешёвый (0,12 мс GPU на 1080p, RTX 4050 Laptop), края объектов сглаживает слабее SMAA;
+  * `SMAA` — своя реализация SMAA 1x уровня Medium (без диагональных шаблонов): чище края объектов и тонкие детали,
+    ровные участки не меняет (0,21 мс), но мелкую контрастную текстуру размывает сильнее FXAA, а на встроенной
+    графике в браузере заметно дороже его; работает везде, годится для 2D;
+  * `TAA` — временное: AMD FSR 3.1.6 при полном разрешении по кадрам со сдвигом, восстанавливает тонкие линии
+    (2,25 мс), резкость — FSR Sharpness. Векторы движения есть у мешей, инстансов, костей и камеры: на поверхностях,
+    которые двигает только вершинный шейдер, возможен шлейф. SMAA вместо него получают камеры с неполным `rect`,
+    камеры в текстуру и поверх чужого кадра, WebGL 2 и кадр под Frame Debugger.
+
+  Настройка проекта, кроме Auto, действует и на 2D-камеры, но не на камеры поверх чужого кадра (им — только своя).
+  Выключенный `PostProcess` на камере отключает сглаживание при любых настройках. Апскейлинг FSR 3.1 — отдельная
+  настройка: камеры экрана, очищающие цвет, он сглаживает сам (кроме WebGL 2), FXAA, SMAA и TAA к ним не добавляются,
+  а `Off` и выключенный `PostProcess` его не отключают.
 * **Апскейлинг** (Project Settings → Upscaling): сцена рисуется в разрешении Render Scale (0.25–1) от окна и
   поднимается билинейно или AMD FidelityFX Super Resolution 1 (FSR Sharpness — резкость); UI — в полном разрешении.
+  Dynamic resolution (`dynamicResolution`, включено по умолчанию): где плеер знает время GPU на кадр (сейчас —
+  WebGPU), он опускает масштаб ниже Render Scale (не ниже 0,5), пока GPU не успевает 60 кадров в секунду, и
+  возвращает, когда запас появляется; без апскейлинга кадр поднимает FSR 1. С FSR 3.1 и в `--bench` масштаб не меняется.
 * **Стриминг мипов** (Project Settings → Texture Streaming, флаг Streaming Mipmaps в настройках импорта текстуры):
   на GPU у текстуры только уровни, нужные объектам по их размеру на экране, в пределах бюджета памяти; из скриптов —
   `QualitySettings.streamingMipmapsActive`, `streamingMipmapsMemoryBudget` (МБ), `streamingMipmapsMaxLevelReduction`

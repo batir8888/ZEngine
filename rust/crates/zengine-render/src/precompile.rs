@@ -21,8 +21,10 @@ use zengine_core::{Json, log_warn};
 use crate::compute::{KERNEL_DEFINES, kernel_source};
 use crate::custom;
 use crate::dxc::Stage;
-use crate::program::{precompile_dxil_stage, precompile_stage};
-use crate::renderer::{BUILTIN_STAGES, culling_kernels};
+use crate::program::{
+    precompile_dxil_stage, precompile_glsl_stage, precompile_stage, precompile_wgsl_stage, webgl_defines,
+};
+use crate::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
 use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
 use crate::shaders::ShaderLibrary;
 use crate::vfx::{VFX_DEFINES, VFX_STAGES, VfxAsset, effect_source};
@@ -91,6 +93,29 @@ pub fn pass_variants(s: &ShaderAsset, pass: usize, materials: &[&Material]) -> (
 /// One stage to compile: source, entry point, stage, defines, SPIR-V with semantics (vertex input mapping).
 type Job = (Arc<String>, String, Stage, Vec<String>, bool);
 
+/// What a build's cache holds of each stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Outputs {
+    /// SPIR-V: Vulkan runs it.
+    pub spirv: bool,
+    /// DXIL with DXC's listing, which the engine's own backends reflect (D3D12 runs the code).
+    pub dxil: bool,
+    /// WGSL for the own WebGPU backend of web builds ([`crate::wgsl`]).
+    pub wgsl: bool,
+    /// GLSL ES 3.00 for the own WebGL 2 backend of web builds ([`crate::glsl`]): the graphics stages only, compiled
+    /// with [`webgl_defines`].
+    pub glsl: bool,
+}
+
+impl Outputs {
+    /// Desktop builds: SPIR-V and DXIL.
+    pub const DESKTOP: Outputs = Outputs { spirv: true, dxil: true, wgsl: false, glsl: false };
+    /// Web builds on WebGPU: WGSL, with the DXIL listing it is reflected by.
+    pub const WEBGPU: Outputs = Outputs { spirv: false, dxil: true, wgsl: true, glsl: false };
+    /// Web builds on WebGL 2: GLSL, with the DXIL listing it is reflected by, of the graphics stages.
+    pub const WEBGL: Outputs = Outputs { spirv: false, dxil: true, wgsl: false, glsl: true };
+}
+
 /// Compiles into `dir` the built-in programs, the variants of the shaders `materials` use (`shaders`: every shader
 /// of the build, references; those no material uses get the variants of a material without keywords), the kernels
 /// of the `.compute` assets `compute` and the stages of the visual effect graphs `effects` (references), and writes
@@ -103,12 +128,11 @@ pub fn precompile(
     compute: &[String],
     effects: &[String],
 ) -> PrecompileReport {
-    precompile_with(db, dir, materials, shaders, compute, effects, &[], true)
+    precompile_with(db, dir, materials, shaders, compute, effects, &[], Outputs::DESKTOP)
 }
 
-/// [`precompile`] with `extra` defines added to every stage, as the player of another platform adds them (web
-/// builds: [`crate::program::WEB_DEFINES`]); `dxil`: also as DXIL with DXC's listing, which the engine's own backends
-/// reflect (D3D12 runs the code, Vulkan the SPIR-V); web builds carry none.
+/// [`precompile`] with `extra` defines added to every stage, as the player of another platform adds them, as `outputs`
+/// says ([`Outputs::WEBGL`]: the defines of the WebGL 2 backend too, and no compute kernels).
 #[allow(clippy::too_many_arguments)]
 pub fn precompile_with(
     db: &mut AssetDatabase,
@@ -118,7 +142,7 @@ pub fn precompile_with(
     compute: &[String],
     effects: &[String],
     extra: &[&str],
-    dxil: bool,
+    outputs: Outputs,
 ) -> PrecompileReport {
     let mut report = PrecompileReport::default();
     let mut jobs: Vec<Job> = Vec::new();
@@ -126,7 +150,8 @@ pub fn precompile_with(
     for (entry, stage) in BUILTIN_STAGES {
         jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
     }
-    for (source, entry) in culling_kernels() {
+    for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()).chain(crate::renderer::fsr3_kernels())
+    {
         jobs.push((Arc::new(source), entry.to_owned(), Stage::Compute, Vec::new(), false));
     }
     let mut library = ShaderLibrary::default();
@@ -281,10 +306,16 @@ pub fn precompile_with(
             Err(e) => report.errors.push(e),
         }
     }
+    if outputs.glsl {
+        jobs.retain(|job| job.2 != Stage::Compute);
+    }
     for job in &mut jobs {
         job.3.extend(extra.iter().map(|d| (*d).to_owned()));
+        if outputs.glsl {
+            job.3 = webgl_defines(&job.3);
+        }
     }
-    for r in compile_all(&jobs, dir, dxil) {
+    for r in compile_all(&jobs, dir, outputs) {
         match r {
             Ok(file) => report.files.push(file),
             Err(e) => report.errors.push(e),
@@ -300,7 +331,7 @@ pub fn precompile_with(
 }
 
 /// The jobs on all cores (DXC runs as one process per stage), results in job order.
-fn compile_all(jobs: &[Job], dir: &Path, dxil: bool) -> Vec<Result<PathBuf, String>> {
+fn compile_all(jobs: &[Job], dir: &Path, outputs: Outputs) -> Vec<Result<PathBuf, String>> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(jobs.len()));
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len()).max(1);
@@ -311,12 +342,19 @@ fn compile_all(jobs: &[Job], dir: &Path, dxil: bool) -> Vec<Result<PathBuf, Stri
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some((source, entry, stage, defines, reflect)) = jobs.get(i) else { break };
                     let tagged = |r: Result<PathBuf, String>| (i, r.map_err(|e| format!("{entry} ({stage:?}): {e}")));
-                    let r = tagged(precompile_stage(dir, source, entry, *stage, defines, *reflect));
-                    results.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                    let push = |r| results.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                    if outputs.spirv {
+                        push(tagged(precompile_stage(dir, source, entry, *stage, defines, *reflect)));
+                    }
                     // DXC's listing tells the semantics of every vertex stage: no second one with them.
-                    if dxil && !*reflect {
-                        let r = tagged(precompile_dxil_stage(dir, source, entry, *stage, defines));
-                        results.lock().unwrap_or_else(|e| e.into_inner()).push(r);
+                    if outputs.dxil && !*reflect {
+                        push(tagged(precompile_dxil_stage(dir, source, entry, *stage, defines)));
+                    }
+                    if outputs.wgsl && !*reflect {
+                        push(tagged(precompile_wgsl_stage(dir, source, entry, *stage, defines)));
+                    }
+                    if outputs.glsl && !*reflect {
+                        push(tagged(precompile_glsl_stage(dir, source, entry, *stage, defines)));
                     }
                 }
             });

@@ -1,6 +1,6 @@
 //! Post-processing on the engine's own backends (backlog G-1): the HDR image of the scene pass through
 //! screen-space reflections, ambient occlusion, depth of field, bloom and automatic exposure into the target, and FXAA
-//! over a finished image, with wgpu's programs, constants and order of passes; screen-space global illumination
+//! or SMAA over a finished image; screen-space global illumination
 //! first, its trace denoised over the frames of the target's history.
 
 use super::*;
@@ -38,6 +38,9 @@ pub(super) struct PostTextures {
     gi_trace: [Option<PostTexture>; 2],
     gi_filter: [Option<PostTexture>; 2],
     gi_resolved: Option<PostTexture>,
+    /// SMAA: the edges found and how neighbours blend across them.
+    smaa_edges: Option<PostTexture>,
+    smaa_weights: Option<PostTexture>,
 }
 
 /// What screen-space global illumination takes from the scene pass: its two targets, the frame's constants and the
@@ -62,6 +65,9 @@ pub(super) struct PostPass {
     rcas: Program,
     ssr: Program,
     fxaa: Program,
+    smaa_edges: Program,
+    smaa_weights: Program,
+    smaa_blend: Program,
     /// Global illumination: the trace's depth, the trace, the temporal and spatial filters (two targets each) and
     /// the resolve.
     gi_depth: Program,
@@ -72,19 +78,30 @@ pub(super) struct PostPass {
     /// s2: linear, clamped.
     sampler: gpu::Sampler,
     pub(super) textures: PostTextures,
-    /// Advances a sixtieth of a second per post-processed frame (film grain), as on wgpu.
+    /// Advances a sixtieth of a second per post-processed frame (film grain).
     time: f32,
-    /// What FXAA reads: a copy of the target.
-    fxaa_src: Option<RenderTarget>,
+    /// What FXAA and SMAA read: a copy of the target.
+    aa_src: Option<RenderTarget>,
     /// The upscaled image FSR sharpens.
     fsr_mid: Option<RenderTarget>,
 }
 
 /// The HDR texture in `slot`, of `w` x `h`.
 fn ensure(device: &gpu::Device, slot: &mut Option<PostTexture>, w: u32, h: u32) -> Result<Arc<gpu::View>, String> {
+    ensure_format(device, slot, w, h, Format::Rgba16Float)
+}
+
+/// The texture in `slot`, of `w` x `h` (a slot keeps one format).
+fn ensure_format(
+    device: &gpu::Device,
+    slot: &mut Option<PostTexture>,
+    w: u32,
+    h: u32,
+    format: Format,
+) -> Result<Arc<gpu::View>, String> {
     let (w, h) = (w.max(1), h.max(1));
     if slot.as_ref().is_none_or(|t| (t.width, t.height) != (w, h)) {
-        let desc = TextureDesc::d2(w, h, Format::Rgba16Float, Usage::RENDER_TARGET | Usage::SAMPLED);
+        let desc = TextureDesc::d2(w, h, format, Usage::RENDER_TARGET | Usage::SAMPLED);
         let texture = device.create_texture(&desc)?;
         let view = Arc::new(device.create_view(&texture, &whole(&desc))?);
         *slot = Some(PostTexture { view, width: w, height: h });
@@ -101,7 +118,7 @@ pub(super) struct Fullscreen<'a> {
 
 impl Fullscreen<'_> {
     /// One fullscreen triangle of `program` into `target` (cleared to black first), sources bound to t0.., the
-    /// constants to b3, as wgpu's `post_pass`.
+    /// constants to b3.
     pub(super) fn pass(
         &mut self,
         list: &mut gpu::CommandList,
@@ -115,7 +132,7 @@ impl Fullscreen<'_> {
     }
 
     /// [`Fullscreen::pass`] into several `targets` of `format`, and the frame's constants to b0 (with the sampler of
-    /// light probes, s3) where the program reads them, as wgpu's `post_pass_with`.
+    /// light probes, s3) where the program reads them.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pass_with(
         &mut self,
@@ -164,6 +181,9 @@ impl PostPass {
             rcas: program("PSRcas")?,
             ssr: program("PSSsr")?,
             fxaa: program("PSFxaa")?,
+            smaa_edges: program("PSSmaaEdges")?,
+            smaa_weights: program("PSSmaaWeights")?,
+            smaa_blend: program("PSSmaaBlend")?,
             gi_depth: program("PSGiDepth")?,
             gi_trace: Program { outputs: 2, ..program("PSGiTrace")? },
             gi_temporal: Program { outputs: 2, ..program("PSGiTemporal")? },
@@ -172,12 +192,12 @@ impl PostPass {
             sampler: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             textures: PostTextures::default(),
             time: 0.0,
-            fxaa_src: None,
+            aa_src: None,
             fsr_mid: None,
         })
     }
 
-    /// Upscales `src` into `dst` as wgpu's `upscale`: FidelityFX Super Resolution 1 (EASU, then RCAS sharpening by
+    /// Upscales `src` into `dst`: FidelityFX Super Resolution 1 (EASU, then RCAS sharpening by
     /// `sharpness` stops, 0 the sharpest) when `fsr`, else bilinear. Both hold encoded (sRGB) colours.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upscale(
@@ -241,10 +261,10 @@ impl PostPass {
         Ok((hdr, g, gi))
     }
 
-    /// Screen-space ray-traced global illumination, as wgpu's `run_global_illumination`: traces at the preset's
+    /// Screen-space ray-traced global illumination: traces at the preset's
     /// size, denoises over the frames of `rt`'s history and returns the image with its indirect light corrected.
     #[allow(clippy::too_many_arguments)]
-    fn global_illumination(
+    pub(super) fn global_illumination(
         &mut self,
         list: &mut gpu::CommandList,
         device: &gpu::Device,
@@ -325,8 +345,7 @@ impl PostPass {
         fs.pass(list, &self.copy, hdr, HDR_FORMAT, &PostCb::zeroed(), &[Some(source)])
     }
 
-    /// Post-processing of `hdr` (and the g-buffer when reflections or global illumination are on) into `rt`, as
-    /// wgpu's `run_post_process`.
+    /// Post-processing of `hdr` (and the g-buffer when reflections or global illumination are on) into `rt`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
@@ -338,6 +357,7 @@ impl PostPass {
         hdr: &gpu::View,
         gbuffer: Option<&gpu::View>,
         gi: Option<&GiInputs<'_>>,
+        material_uv_offset: [f32; 2],
     ) -> Result<(), String> {
         self.time += 1.0 / 60.0;
         let corrected = match gbuffer.zip(gi) {
@@ -399,7 +419,8 @@ impl PostPass {
             Some(g) => {
                 let div = if vp.post.ssr_half { 2 } else { 1 };
                 let a = ensure(device, &mut t.ssr, rt.width / div, rt.height / div)?;
-                let c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
+                let mut c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
+                c.gi[14..16].copy_from_slice(&material_uv_offset);
                 fs.pass(list, &self.ssr, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth), None, None, Some(g)])?;
                 Some(a)
             }
@@ -459,7 +480,7 @@ impl PostPass {
         fs.pass(list, &self.composite, target, COLOR_SRGB, &c, &srcs)
     }
 
-    /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it, as on wgpu.
+    /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it.
     pub(super) fn fxaa(
         &mut self,
         list: &mut gpu::CommandList,
@@ -467,20 +488,69 @@ impl PostPass {
         pipelines: &mut gpu::PipelineCache,
         rt: &RenderTarget,
     ) -> Result<(), String> {
-        let src = match self.fxaa_src.take() {
-            Some(t) if (t.width, t.height) == (rt.width, rt.height) => t,
-            _ => render_target(device, rt.width, rt.height)?,
-        };
-        let mut c = PostCb::zeroed();
-        c.v[10..12].copy_from_slice(&[1.0 / rt.width.max(1) as f32, 1.0 / rt.height.max(1) as f32]);
+        let src = self.copy_for_aa(list, device, pipelines, rt)?;
+        let c = aa_constants(rt);
         let view = |v: &View| v.as_own().cloned().ok_or("a target of another renderer");
         let (from, to) = (view(&src.unorm_view)?, view(&rt.unorm_view)?);
         let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
-        fs.pass(list, &self.copy, &from, src.unorm_format, &c, &[Some(&to)])?;
         fs.pass(list, &self.fxaa, &to, rt.unorm_format, &c, &[Some(&from)])?;
-        self.fxaa_src = Some(src);
+        self.aa_src = Some(src);
         Ok(())
     }
+
+    /// SMAA 1x over the finished image of `rt`: the edges of a copy, the share each neighbour takes across them, and
+    /// the blend of the copy back into `rt`, in linear light.
+    pub(super) fn smaa(
+        &mut self,
+        list: &mut gpu::CommandList,
+        device: &gpu::Device,
+        pipelines: &mut gpu::PipelineCache,
+        rt: &RenderTarget,
+    ) -> Result<(), String> {
+        let src = self.copy_for_aa(list, device, pipelines, rt)?;
+        let (w, h) = (rt.width, rt.height);
+        let edges = ensure_format(device, &mut self.textures.smaa_edges, w, h, Format::Rgba8Unorm)?;
+        let weights = ensure_format(device, &mut self.textures.smaa_weights, w, h, Format::Rgba8Unorm)?;
+        let mut c = aa_constants(rt);
+        // WebGL 2 reads the linear view of an encoded image decoded; edges are found in encoded values.
+        c.v[0] = f32::from(u8::from(src.unorm_view.decoded));
+        let view = |v: &View| v.as_own().cloned().ok_or("a target of another renderer");
+        let (encoded, linear) = (view(&src.unorm_view)?, view(&src.srgb_view)?);
+        let to = view(&rt.srgb_view)?;
+        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        fs.pass(list, &self.smaa_edges, &edges, Format::Rgba8Unorm, &c, &[Some(&encoded)])?;
+        fs.pass(list, &self.smaa_weights, &weights, Format::Rgba8Unorm, &c, &[Some(&edges)])?;
+        fs.pass(list, &self.smaa_blend, &to, COLOR_SRGB, &c, &[Some(&linear), Some(&weights)])?;
+        self.aa_src = Some(src);
+        Ok(())
+    }
+
+    /// A copy of `rt` for a pass that filters it back into itself (returned to `aa_src` by the caller).
+    fn copy_for_aa(
+        &mut self,
+        list: &mut gpu::CommandList,
+        device: &gpu::Device,
+        pipelines: &mut gpu::PipelineCache,
+        rt: &RenderTarget,
+    ) -> Result<RenderTarget, String> {
+        let src = match self.aa_src.take() {
+            Some(t) if (t.width, t.height) == (rt.width, rt.height) => t,
+            _ => render_target(device, rt.width, rt.height)?,
+        };
+        let view = |v: &View| v.as_own().cloned().ok_or("a target of another renderer");
+        let (from, to) = (view(&rt.unorm_view)?, view(&src.unorm_view)?);
+        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        fs.pass(list, &self.copy, &to, src.unorm_format, &aa_constants(rt), &[Some(&from)])?;
+        Ok(src)
+    }
+}
+
+/// The constants of FXAA and SMAA: p2 the size of the image in pixels and one texel of it.
+fn aa_constants(rt: &RenderTarget) -> PostCb {
+    let (w, h) = (rt.width.max(1) as f32, rt.height.max(1) as f32);
+    let mut c = PostCb::zeroed();
+    c.v[8..12].copy_from_slice(&[w, h, 1.0 / w, 1.0 / h]);
+    c
 }
 
 /// A texture of screen-space global illumination's history, of `w` x `h`.

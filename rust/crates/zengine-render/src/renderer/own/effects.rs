@@ -1,6 +1,6 @@
 //! Visual effects on the engine's own backends (backlog G-1): the programs of `.vfx` graphs compiled for the backend, the
 //! particle buffer of each VisualEffect component, the simulation (once per frame, on a list of its own) and what a
-//! view sorts and draws. The spawn state and the constants are those of wgpu ([`crate::renderer::effects`]).
+//! view sorts and draws. The spawn state and the constants are in [`crate::renderer::effects`].
 
 use zengine_scene::components::VisualEffect;
 
@@ -216,6 +216,10 @@ impl State {
     }
 
     fn simulate_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) -> Result<(), String> {
+        // Effects run on compute kernels: none in the mode without compute.
+        if crate::program::no_compute() {
+            return Ok(());
+        }
         let State { device, effects, shader_errors, .. } = self;
         let depth = effects.depth.clone();
         let mut live = FastSet::default();

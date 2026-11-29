@@ -1,5 +1,5 @@
 //! Ray tracing acceleration structures of scripts on the engine's own backends (DXR 1.1, backlog G-1): the
-//! instances are kept as on wgpu ([`RtasSet`]); a build records the bottom level structures of new meshes and the
+//! instances are kept ([`RtasSet`]); a build records the bottom level structures of new meshes and the
 //! top level one in one list. Compute kernels trace them with ray queries ([`super::compute`]).
 
 use std::sync::Arc;
