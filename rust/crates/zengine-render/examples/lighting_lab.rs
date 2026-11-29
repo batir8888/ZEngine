@@ -309,7 +309,7 @@ fn dynamic(
                 (eye, target): (Vec3, Vec3),
                 name: &str| {
         let mut vp = view(eye, target, width, height);
-        vp.antialiasing = Antialiasing::Fxaa;
+        vp.antialiasing = Antialiasing::Smaa;
         vp.post = resolve_camera_post(scene, None, eye, true);
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(3) {
@@ -385,7 +385,7 @@ fn dynamic(
     // What a frame costs in a still room, and with the camera on its way through a large scene.
     let (mut yard_scene, eye, target) = yard();
     let mut vp = view(eye, target, width, height);
-    vp.antialiasing = Antialiasing::Fxaa;
+    vp.antialiasing = Antialiasing::Smaa;
     vp.post = resolve_camera_post(&yard_scene, None, eye, true);
     render_until(r, db, &mut yard_scene, &vp, rt, LIMIT, |r, _| r.lighting_refined());
     let still = frame_cost(r, db, &mut yard_scene, &mut vp, rt, MEASURED, |_, _, _| {});
@@ -435,7 +435,7 @@ fn main() {
         };
         vp.auto_lighting = mode == "default" || mode == "probes" || mode == "no-ssr";
         vp.gi_view = 1;
-        vp.antialiasing = if vp.auto_lighting { Antialiasing::Fxaa } else { Antialiasing::Off };
+        vp.antialiasing = if vp.auto_lighting { Antialiasing::Smaa } else { Antialiasing::Off };
         vp.post = resolve_camera_post(&scene, None, eye, vp.auto_lighting);
         match mode.as_str() {
             "off" => vp.post.enabled = false,

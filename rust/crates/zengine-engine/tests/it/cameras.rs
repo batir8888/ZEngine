@@ -105,23 +105,23 @@ fn viewport_rects_and_clear_flags() {
 }
 
 #[test]
-fn a_disabled_post_process_turns_fxaa_off() {
+fn a_disabled_post_process_turns_anti_aliasing_off() {
     let tmp = tempfile::tempdir().unwrap();
     let e = engine(&tmp.path().join("Cameras"));
     let id = camera(&e, "Main", |_| {});
-    let fxaa = |e: &Engine| {
+    let smooth = |e: &Engine| {
         let base = ViewParams { auto_lighting: true, ..Default::default() };
-        camera_passes(e, 64, 32, 0, &base)[0].vp.antialiasing == Antialiasing::Fxaa
+        camera_passes(e, 64, 32, 0, &base)[0].vp.antialiasing == Antialiasing::Smaa
     };
-    assert!(fxaa(&e), "an automatically lit camera has FXAA");
+    assert!(smooth(&e), "an automatically lit camera has SMAA");
     let post = {
         let mut s = e.scene().borrow_mut();
         let go = s.component_owner(id).unwrap();
         s.add_component(go, "PostProcess").unwrap()
     };
-    assert!(fxaa(&e), "its own post-processing keeps it");
+    assert!(smooth(&e), "its own post-processing keeps it");
     e.scene().borrow_mut().component_mut(post).unwrap().enabled = false;
-    assert!(!fxaa(&e), "switched off: no effects at all");
+    assert!(!smooth(&e), "switched off: no effects at all");
     // Whatever the camera or the project ask for.
     e.settings_mut().antialiasing = 3;
     e.scene().borrow_mut().get_as_mut::<Camera>(id).unwrap().antialiasing = 4;
@@ -142,8 +142,8 @@ fn anti_aliasing_comes_from_the_camera_or_the_project() {
     let sharpness = e.settings().fsr_sharpness;
     let taa = Antialiasing::Taa { sharpness };
 
-    // Auto: FXAA with the automatic look only (not 2D, not with Automatic lighting off).
-    assert_eq!(mode(&e, true), Antialiasing::Fxaa);
+    // Auto: SMAA with the automatic look only (not 2D, not with Automatic lighting off).
+    assert_eq!(mode(&e, true), Antialiasing::Smaa);
     assert_eq!(mode(&e, false), Antialiasing::Off);
     set(&e, &|c| c.orthographic = true);
     assert_eq!(mode(&e, true), Antialiasing::Off);

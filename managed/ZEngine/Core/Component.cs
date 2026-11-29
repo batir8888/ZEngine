@@ -289,7 +289,7 @@ namespace ZEngine
 
     public enum CameraClearFlags { Skybox = 1, Color = 2, SolidColor = 2, Depth = 3, Nothing = 4 }
 
-    // Default: of a camera, the project's setting; of the project, FXAA on automatically lit 3D cameras. TAA is
+    // Default: of a camera, the project's setting; of the project, SMAA on automatically lit 3D cameras. TAA is
     // FSR 3.1 at full resolution (WebGL 2 draws SMAA instead).
     public enum AntiAliasingMode { Default = 0, Off = 1, FXAA = 2, SMAA = 3, TAA = 4 }
 

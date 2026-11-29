@@ -105,7 +105,7 @@ fn antialiasing_mode(scene: &Scene, go: ObjectId, cam: &Camera, project: i32, vp
     }
     match (cam.antialiasing, project) {
         // Auto: what the automatic look includes.
-        (0, 0) if vp.auto_lighting => 2,
+        (0, 0) if vp.auto_lighting => 3,
         // The project's choice is for the image: not again for a camera drawing over another's.
         (0, mode) if mode != 0 && !vp.keep_color => mode,
         (0, _) => 1,
