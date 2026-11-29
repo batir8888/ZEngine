@@ -1128,7 +1128,7 @@ impl EditorApp {
             |a, v| a.engine.settings_mut().antialiasing = v.clamp(0, 4),
         );
         f.note(
-            "For cameras that leave it to the project (a camera's Anti-aliasing). Auto: FXAA on automatically lit 3D \
+            "For cameras that leave it to the project (a camera's Anti-aliasing). Auto: SMAA on automatically lit 3D \
              cameras. TAA is FSR 3.1 at full resolution, sharpened by FSR sharpness; WebGL 2 uses SMAA instead. With \
              FSR 3.1 upscaling the frames are already smoothed.",
         );

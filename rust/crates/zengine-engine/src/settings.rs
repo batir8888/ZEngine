@@ -82,7 +82,7 @@ pub struct ProjectSettings {
     /// The graphics APIs the game tries, in order (keys: d3d12, vulkan, metal, opengl); empty: the platform's
     /// default order.
     pub graphics_apis: Vec<String>,
-    /// Anti-aliasing of cameras that leave it to the project: 0 auto (FXAA on automatically lit cameras), 1 off,
+    /// Anti-aliasing of cameras that leave it to the project: 0 auto (SMAA on automatically lit cameras), 1 off,
     /// 2 FXAA, 3 SMAA, 4 TAA ([`ANTIALIASING_NAMES`]).
     pub antialiasing: i32,
     /// Upscaling of the game's frames: 0 off, 1 bilinear, 2 AMD FSR 1, 3 AMD FSR 3.1; the scenes are drawn at
