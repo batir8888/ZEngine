@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use zengine_assets::{AssetDatabase, BlendShape, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
+use zengine_core::files;
 use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_render::{Renderer, ViewParams};
 use zengine_scene::Scene;
@@ -512,4 +513,147 @@ fn a_deformer_moves_its_renderers_vertices_and_bounds() {
     assert!(frame(&mut r, &mut scene, eye)(44, 32) > 150, "another mesh's deformer");
     scene.get_as_mut::<SkinnedMeshRenderer>(a).unwrap().deformer = None;
     assert!(frame(&mut r, &mut scene, eye)(44, 32) > 150, "no deformer");
+}
+
+/// Green where the second UVs read the bright half of the texture, blue elsewhere; the outline pass draws red around.
+const SKINNING: &str = r#"Shader "Test/Skinning" {
+    SubShader {
+        HLSLINCLUDE
+        #include "ZEngine.hlsl"
+        struct V2F { float4 pos : SV_POSITION; float2 uv1 : TEXCOORD0; };
+        ENDHLSL
+        Pass {
+            Cull Off
+            ZWrite Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            V2F vert(ZEngineAttributes v) {
+                ZENGINE_SETUP_SKIN(v);
+                V2F o;
+                o.pos = ZEngineObjectToClip(v.positionOS * float3(1.0, 1.25, 1.0));
+                o.uv1 = 0;
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target { return float4(1, 0, 0, 1); }
+            ENDHLSL
+        }
+        Pass {
+            Cull Off
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            V2F vert(ZEngineAttributes v) {
+                ZENGINE_SETUP_SKIN(v);
+                V2F o;
+                o.pos = ZEngineObjectToClip(v.positionOS);
+                o.uv1 = ZENGINE_SKIN_UV1(v);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target { return i.uv1.x > 0.5 ? float4(0, 1, 0, 1) : float4(0, 0, 1, 1); }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
+/// A shader that does not skin: the built-in material draws skinned renderers, as before.
+const UNSKINNED: &str = r#"Shader "Test/Unskinned"
+HLSLPROGRAM
+#pragma vertex vert
+#pragma fragment frag
+#include "ZEngine.hlsl"
+float4 vert(ZEngineAttributes v) : SV_POSITION { return ZEngineObjectToClip(v.positionOS); }
+float4 frag() : SV_Target { return float4(0, 0, 1, 1); }
+ENDHLSL
+"#;
+
+/// A shader whose passes skin draws a skinned renderer itself: bones, blend shapes, the second UV set and every pass.
+#[test]
+fn own_shaders_draw_skinned_renderers() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    for (rel, text) in [("Assets/Skinning.shader", SKINNING), ("Assets/Unskinned.shader", UNSKINNED)] {
+        files::write_text_file(dir.path().join(rel), text).unwrap();
+    }
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let mut material = |name: &str| {
+        let shader = db.ref_from_path(&format!("Assets/{name}.shader"));
+        let m = Material { shader, ..Default::default() };
+        let rel = format!("Assets/{name}.mat");
+        files::write_text_file(dir.path().join(&rel), &serde_json::to_string_pretty(&m.to_json()).unwrap()).unwrap();
+        db.refresh();
+        db.ref_from_path(&rel)
+    };
+    let (skinning, unskinned) = (material("Skinning"), material("Unskinned"));
+    db.set_provider(Some(Box::new(MorphStub)));
+    let mut scene = Scene::new();
+    let b0 = scene.create("Bone0", None);
+    let b1 = scene.create("Bone1", None);
+    let go = scene.create("Strip", None);
+    let sm = scene.add_component(go, "SkinnedMeshRenderer").unwrap();
+    {
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
+        s.mesh = format!("{MORPHED}#m0.0");
+        s.material = skinning;
+        s.bones = json!([{"$ref": b0}, {"$ref": b1}]);
+    }
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    let mut frame = |r: &mut Renderer, scene: &mut Scene| {
+        r.render_scene(&mut db, scene, &vp, &mut rt);
+        let px = r.readback_rgba(&rt).unwrap();
+        move |x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [px[i] > 150, px[i + 1] > 150, px[i + 2] > 150]
+        }
+    };
+    const RED: [bool; 3] = [true, false, false];
+    const GREEN: [bool; 3] = [false, true, false];
+    const BLUE: [bool; 3] = [false, false, true];
+    const BLACK: [bool; 3] = [false; 3];
+
+    let rest = frame(&mut r, &mut scene);
+    assert_eq!(r.shader_error("Assets/Skinning.shader"), "");
+    assert_eq!((rest(20, 32), rest(44, 32)), (GREEN, GREEN), "the shader reads the second UVs");
+    // The outline pass is a quarter taller than the strip: rows just past its edges.
+    assert_eq!(rest(20, 21), RED, "the first pass shows around the second");
+    assert_eq!(r.stats().draw_calls, 2);
+
+    // Bone 1 moves up, then the blend shape lifts the right half instead.
+    scene.transform_mut(b1).local_position = Vec3::new(0.0, 1.2, 0.0);
+    let boned = frame(&mut r, &mut scene);
+    assert_eq!((boned(20, 32), boned(44, 32), boned(44, 14)), (GREEN, BLACK, GREEN), "follows its bones");
+    scene.transform_mut(b1).local_position = Vec3::ZERO;
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().blend_shape_weights = vec![1.0];
+    let shaped = frame(&mut r, &mut scene);
+    assert_eq!((shaped(20, 32), shaped(44, 32), shaped(44, 14)), (GREEN, BLACK, GREEN), "morphs its own vertices");
+
+    let variant = format!("{unskinned}?shader=Assets/Skinning.shader");
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().material = unskinned.clone();
+    scene.settings.ambient = Color::WHITE;
+    let built_in = frame(&mut r, &mut scene);
+    assert_ne!(built_in(44, 14), BLUE, "a shader that does not skin is not used");
+    assert_ne!(built_in(44, 14), BLACK, "the built-in material draws it, skinned");
+    assert_eq!(r.stats().draw_calls, 1);
+
+    // The same material with the shader that skins, by its project path: bones, shapes and passes as before.
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().material = variant;
+    let swapped = frame(&mut r, &mut scene);
+    assert_eq!((swapped(20, 32), swapped(44, 14)), (GREEN, GREEN), "drawn with the other shader");
 }

@@ -78,7 +78,7 @@ pub fn input_semantics(words: &[u32]) -> Vec<(String, u32)> {
 pub fn mesh_input_locations(semantics: &[(String, u32)]) -> Result<[u8; 3], String> {
     let mut loc = [255u8; 3];
     for (sem, l) in semantics {
-        if sem.starts_with(INSTANCE_SEMANTIC) || sem.starts_with(LIGHTMAP_SEMANTIC) {
+        if [INSTANCE_SEMANTIC, LIGHTMAP_SEMANTIC, SKIN_SEMANTIC].iter().any(|s| sem.starts_with(s)) {
             continue;
         }
         let slot = match sem.as_str() {
@@ -100,6 +100,21 @@ const LIGHTMAP_SEMANTIC: &str = "ZENGINE_LIGHTMAP_UV";
 /// Location of ZENGINE_LIGHTMAP_INPUT (None: the vertex entry does not read it).
 pub fn lightmap_input_location(semantics: &[(String, u32)]) -> Option<u8> {
     semantics.iter().find(|(sem, _)| sem.starts_with(LIGHTMAP_SEMANTIC)).map(|(_, l)| *l as u8)
+}
+
+/// Semantic of ZENGINE_SKIN_INPUT, followed by the number of the attribute.
+const SKIN_SEMANTIC: &str = "ZENGINE_SKIN";
+
+/// Locations of the joints, weights and second UV set of ZENGINE_SKIN_INPUT (255: not read; None: the vertex entry
+/// does not read the joints and weights).
+pub fn skin_input_locations(semantics: &[(String, u32)]) -> Option<[u8; 3]> {
+    let mut loc = [255; 3];
+    for (sem, l) in semantics {
+        let Some(n) = sem.strip_prefix(SKIN_SEMANTIC) else { continue };
+        let n = if n.is_empty() { 0 } else { n.parse::<usize>().ok()? };
+        *loc.get_mut(n)? = *l as u8;
+    }
+    (loc[0] != 255 && loc[1] != 255).then_some(loc)
 }
 
 /// Locations of the rows of ZENGINE_INSTANCE_INPUT (255: a row the shader does not use, which the compiler removed;
@@ -607,6 +622,8 @@ pub enum VertexKind {
     MeshLightmapped,
     /// [`VertexKind::MeshMapped`] plus the second stream of lightmap UVs, read at the given location.
     MeshMappedLightmapped([u8; 3], u8),
+    /// [`VertexKind::MeshMapped`] plus the skin stream ([`VertexKind::Skinned`]'s), read at the given locations.
+    MeshMappedSkinned([u8; 3], [u8; 3]),
     /// Position, colour.
     Line,
     /// Position, uv, colour (sprites, particles).
@@ -654,6 +671,9 @@ impl VertexKind {
             VertexKind::MeshMappedLightmapped(loc, uv2) => {
                 vec![vertex(32, mapped(loc)), vertex(8, packed(&[(uv2 as u32, Float32x2)]))]
             }
+            VertexKind::MeshMappedSkinned(loc, skin) => {
+                vec![vertex(32, mapped(loc)), vertex(crate::resources::SKIN_STRIDE, mapped_skin_attributes(skin))]
+            }
             VertexKind::Line => vec![vertex(28, packed(&[(0, Float32x3), (1, Float32x4)]))],
             VertexKind::Particle => vec![vertex(36, packed(&[(0, Float32x3), (1, Float32x2), (2, Float32x4)]))],
             VertexKind::ParticleInstance => {
@@ -697,6 +717,16 @@ fn mapped_instance_attributes(loc: [u8; 7]) -> Vec<rhi::VertexAttribute> {
             format: rhi::VertexFormat::Float32x4,
             offset: i as u32 * 16,
         })
+        .collect()
+}
+
+/// Skin stream attributes at the given locations.
+fn mapped_skin_attributes(loc: [u8; 3]) -> Vec<rhi::VertexAttribute> {
+    let all = [(rhi::VertexFormat::Uint8x4, 0), (rhi::VertexFormat::Float32x4, 4), (rhi::VertexFormat::Float32x2, 20)];
+    all.iter()
+        .zip(loc)
+        .filter(|(_, l)| *l != 255)
+        .map(|(&(format, offset), l)| rhi::VertexAttribute { location: l as u32, format, offset })
         .collect()
 }
 

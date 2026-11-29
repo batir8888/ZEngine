@@ -1724,8 +1724,8 @@ impl State {
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
-        // Runs with their own shaders: not the skinned ones, nor in the views of geometry (there the built-in
-        // path draws them, as it does shaders that cannot be used).
+        // Runs with their own shaders: not in the views of geometry (there the built-in path draws them, as it does
+        // shaders that cannot be used and skinned renderers with shaders that do not skin).
         let main_targets = custom::MainTargets {
             color: main_format,
             gbuffer: gbuffer.as_ref().map(|_| GBUFFER_FORMAT),
@@ -1749,7 +1749,7 @@ impl State {
             .zip(&lightmapped)
             .map(|(&(run, _), lightmap)| {
                 let (it, r) = (&run[0], draws[run[0].rec].r);
-                match it.shader.as_ref().filter(|_| r.skin.is_none() && !overdraw && draw_mode != DrawMode::Wireframe) {
+                match it.shader.as_ref().filter(|_| !overdraw && draw_mode != DrawMode::Wireframe) {
                     Some(s) => {
                         let lightmap = lightmap.as_ref().map(|lm| lm.scale_offset);
                         custom_context.textures.streaming.hint = cover.hint(it.mat);
@@ -2026,8 +2026,15 @@ impl State {
                     if let Some(feedback) = &c.material.feedback {
                         super::virtual_textures::bind_feedback(list, feedback)?;
                     }
-                    list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+                    // A skinned renderer's own vertices (blend shapes, deformer), joints and weights, bone palette.
+                    let pose = r.skin.as_ref();
+                    let (vb, offset) = pose.map_or((&*mesh.vb, mesh.vb_offset()), |p| p.vertices(mesh));
+                    list.set_vertex_buffer(0, vb, offset);
                     list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                    if let Some(pose) = pose {
+                        list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+                        list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+                    }
                     let n = run.len() as u32;
                     let mut indirect = None;
                     if let Some(Culling::Indirect(offset, step, stream)) = plan {

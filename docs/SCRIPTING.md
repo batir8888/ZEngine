@@ -667,6 +667,38 @@ V2F vert(ZEngineAttributes v) {
 словами рендерера или цветом `Renderer.color` и скиннинговые рисуются отдельно. Прозрачные объекты тоже рисуются по одному:
 их порядок важнее.
 
+**Материал с другим шейдером.** Ссылка `<материал>?shader=<шейдер>` (шейдер — путь `Assets/...` или GUID) даёт тот же
+материал, нарисованный своим шейдером: `r.material = original + "?shader=Assets/Shaders/Toon.shader";`, а
+`r.material = original;` возвращает прежний. Настройки материала становятся свойствами шейдера: `_MainTex`, `_BumpMap`,
+`_MetallicGlossMap`, `_OcclusionMap`, `_EmissionMap`, `_DetailAlbedoMap`, `_DetailNormalMap` (только заданные карты),
+`_Color`, `_EmissionColor`, `_Cutoff` (0, если материал не Cutout), `_BumpScale`, `_Metallic`, `_Roughness`, `_Specular`,
+`_OcclusionStrength`, `_DetailNormalMapScale`, `_Uv1Maps` (биты карт на втором UV: 1 цвет, 2 нормаль, 4 металл и
+шероховатость, 8 затенение, 16 свечение, 32 детали), `_MainTex_ST`, `_DetailAlbedoMap_ST`; собственные свойства
+материала остаются поверх. Смешивание, отсечение граней и очередь задаёт шейдер. Все `.shader` проекта попадают в
+сборку.
+
+**Скиннинг.** `SkinnedMeshRenderer` рисуется своим шейдером, если каждый forward-проход скиннит вершины сам; иначе его
+рисует встроенный материал. Как у инстансинга, нужны две строки: вход (`ZEngineAttributes` уже содержит его, в своей
+структуре вершины добавьте `ZENGINE_SKIN_INPUT`) и настройка в начале вершинной функции. Они должны стоять в самом файле
+шейдера (в программе прохода или в `HLSLINCLUDE`), а не во включаемом `.hlsl`:
+
+```hlsl
+V2F vert(ZEngineAttributes v) {
+    ZENGINE_SETUP_SKIN(v);
+    V2F o;
+    o.pos = ZEngineObjectToClip(v.positionOS);
+    o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+    o.uv1 = ZENGINE_SKIN_UV1(v);   // второй UV меша; без него и у прочих рендереров — v.uv
+    return o;
+}
+```
+
+В `positionOS` и `normalOS` ключи формы и деформер вершин уже применены. После `ZENGINE_SETUP_SKIN` матрицы `world` и
+`worldInvT` — смесь костей этой вершины, поэтому смещения в пространстве объекта (например обводка вывернутой оболочкой)
+скиннятся вместе с мешем; в пиксельном шейдере этих матриц нет. Позицию экрана считайте `ZEngineObjectToClip`: проход
+векторов движения (TAA, motion blur) сравнивает глубину с встроенным скиннингом. Тени скиннингового меша рисует
+встроенный проход по его материалу — для этого нужен `Fallback` (свой проход `ShadowCaster` на нём не используется).
+
 `UsePass "Custom/Other/OUTLINE"` внутри `SubShader` берёт проход с именем `OUTLINE` (регистр не важен) у шейдера
 `Custom/Other` — с его состояниями и блоками HLSLINCLUDE; программа прохода видит свойства текущего шейдера.
 Правка исходного шейдера пересобирает и тот, что взял его проход.

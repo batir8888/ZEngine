@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::Json;
 
-use crate::program::{instance_input_locations, lightmap_input_location, mesh_input_locations};
+use crate::program::{instance_input_locations, lightmap_input_location, mesh_input_locations, skin_input_locations};
 use crate::shader::{PropertyType, ShaderAsset, ShaderPass, expand_includes, resolve_include, shader_globals};
 
 /// The keyword of the variants drawn as instanced runs (`#pragma multi_compile_instancing`).
@@ -15,6 +15,10 @@ pub const INSTANCING: &str = "ZENGINE_INSTANCING";
 pub const LIGHTMAP: &str = "ZENGINE_LIGHTMAP";
 /// The macro that marks a pass able to draw lightmapped objects: its vertex entry passes the lightmap UVs on.
 const LIGHTMAP_MACRO: &str = "ZENGINE_TRANSFER_LIGHTMAP";
+/// The keyword of the variants that draw a skinned renderer ([`takes_skinning`] shaders).
+pub const SKINNED: &str = "ZENGINE_SKINNED";
+/// The macro that marks a pass able to draw skinned renderers: its vertex entry skins with it.
+const SKIN_MACRO: &str = "ZENGINE_SETUP_SKIN";
 
 /// The keyword of the fragment variants that also write the g-buffer target of the main pass (normal, smoothness and
 /// reflectance of screen-space reflections) for the surface the fragment lit with ZEnginePBR.
@@ -31,9 +35,19 @@ const LIT_FUNCTIONS: [&str; 4] = ["ZEnginePBR", "ZEnginePBRAmbient", "ZEnginePBR
 /// Whether pass `p` of `s` draws lightmapped objects with their lightmap: a forward pass whose own code (its program
 /// or the shader's HLSLINCLUDE blocks, not an included file) has ZENGINE_TRANSFER_LIGHTMAP.
 pub fn takes_lightmap(s: &ShaderAsset, p: &ShaderPass) -> bool {
+    p.is_forward() && own_code_has(s, p, LIGHTMAP_MACRO)
+}
+
+/// Whether `s` draws skinned renderers itself: every forward pass skins its vertices, its own code (as of
+/// [`takes_lightmap`]) having ZENGINE_SETUP_SKIN. Else the built-in material draws them.
+pub fn takes_skinning(s: &ShaderAsset) -> bool {
+    s.forward_passes().next().is_some() && s.forward_passes().all(|(_, p)| own_code_has(s, p, SKIN_MACRO))
+}
+
+/// Whether the program of pass `p` or the HLSLINCLUDE blocks it comes with have `text`.
+fn own_code_has(s: &ShaderAsset, p: &ShaderPass, text: &str) -> bool {
     let includes = p.origin.as_ref().map_or(&s.includes, |(_, includes)| includes);
-    p.is_forward()
-        && (p.program.contains(LIGHTMAP_MACRO) || includes.iter().any(|(_, code)| code.contains(LIGHTMAP_MACRO)))
+    p.program.contains(text) || includes.iter().any(|(_, code)| code.contains(text))
 }
 
 /// What DXC compiles for a variant of pass `pass`: the full source (generated property declarations, HLSLINCLUDE
@@ -257,17 +271,25 @@ pub fn vertex_input(
     variant_input(db, s, pass, &plain)
 }
 
-/// The vertex input's locations from its semantics: POSITION, NORMAL and TEXCOORD0, the instance rows and the lightmap
-/// UVs; an error when a variant among `keywords` lacks the input it needs.
+/// The vertex input's locations from its semantics: POSITION, NORMAL and TEXCOORD0, the instance rows, the lightmap
+/// UVs and the skin stream; an error when a variant among `keywords` lacks the input it needs.
 #[allow(clippy::type_complexity)]
 pub fn reflected_inputs(
     s: &ShaderAsset,
     keywords: &[String],
     semantics: &[(String, u32)],
-) -> Result<([u8; 3], Option<[u8; 7]>, Option<u8>), String> {
+) -> Result<([u8; 3], Option<[u8; 7]>, Option<u8>, Option<[u8; 3]>), String> {
     let inputs = mesh_input_locations(semantics).map_err(|e| format!("Shader '{}': {e}", s.name))?;
     let instance = instance_input_locations(semantics);
     let lightmap = lightmap_input_location(semantics);
+    let skin = skin_input_locations(semantics);
+    if skin.is_none() && keywords.iter().any(|k| k == SKINNED) {
+        return Err(format!(
+            "Shader '{}': a skinned pass needs ZENGINE_SKIN_INPUT in the vertex input (ZEngineAttributes has it) and \
+             ZENGINE_SETUP_SKIN(v) in the vertex entry",
+            s.name
+        ));
+    }
     if lightmap.is_none() && keywords.iter().any(|k| k == LIGHTMAP) {
         return Err(format!(
             "Shader '{}': a lightmapped pass needs ZENGINE_LIGHTMAP_INPUT in the vertex input (ZEngineAttributes has it) \
@@ -282,7 +304,7 @@ pub fn reflected_inputs(
             s.name
         ));
     }
-    Ok((inputs, instance, lightmap))
+    Ok((inputs, instance, lightmap, skin))
 }
 
 /// The program key: shader reference, file stamp, pass and active keywords.

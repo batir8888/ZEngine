@@ -17,6 +17,8 @@ pub(super) struct CustomProgram {
     instance: Option<[u8; 7]>,
     /// Location of the lightmap UVs in a lightmap variant.
     lightmap: Option<u8>,
+    /// Locations of the skin stream in a skinned variant.
+    skin: Option<[u8; 3]>,
 }
 
 /// Compiles the entries of pass `pass` of `s` with `keywords` defined.
@@ -25,13 +27,13 @@ fn build(db: &AssetDatabase, s: &ShaderAsset, pass: usize, keywords: &[String]) 
     let p = &s.passes[pass];
     let (vs, listing) = gpu::compile_stage(&source, &p.vertex_entry, Stage::Vertex, &defines)?;
     let semantics = dxil_reflect::input_semantics(&listing)?;
-    let (inputs, instance, lightmap) = custom::reflected_inputs(s, keywords, &semantics)?;
+    let (inputs, instance, lightmap, skin) = custom::reflected_inputs(s, keywords, &semantics)?;
     let (fs_source, fs_entry, fs_defines) =
         custom::fragment_input(db, s, pass, keywords)?.ok_or_else(|| custom::NO_GBUFFER_VARIANT.to_owned())?;
     let (ps, listing) = gpu::compile_stage(&fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
     let outputs = dxil_reflect::output_targets(&listing)?;
     let program = Program { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs };
-    Ok(CustomProgram { program, inputs, instance, lightmap })
+    Ok(CustomProgram { program, inputs, instance, lightmap, skin })
 }
 
 /// A pass of a material as a view draws it: the program, its pipeline's key and the stencil reference.
@@ -91,6 +93,9 @@ pub(super) struct MainTargets {
     pub grab: GrabSize,
 }
 
+/// What a view keeps a material by: material, shader, into shadow maps, instanced, lightmapped, skinned.
+type ViewKey = (usize, usize, bool, bool, bool, bool);
+
 /// A material's state for one renderer keyword list (None: the shader cannot be used).
 type Variant = (Vec<String>, Option<Arc<CustomMaterial>>);
 
@@ -98,8 +103,7 @@ type Variant = (Vec<String>, Option<Arc<CustomMaterial>>);
 #[derive(Default)]
 pub(super) struct Customs {
     programs: HashMap<String, Option<Arc<CustomProgram>>>,
-    /// By material, shader, into shadow maps, instanced, lightmapped.
-    view: FastMap<(usize, usize, bool, bool, bool), Vec<Variant>>,
+    view: FastMap<ViewKey, Vec<Variant>>,
     /// GrabPass textures by name, with the format and size they were made for.
     grabs: FastMap<String, (Arc<gpu::Texture>, GrabSize)>,
     black: Option<View>,
@@ -153,7 +157,12 @@ impl Context<'_> {
         instanced: bool,
         lightmap: Option<[f32; 4]>,
     ) -> Result<Option<CustomRun>, String> {
-        let material = self.frame_material(s, mat, &r.keywords, Some(targets), instanced, lightmap.is_some())?;
+        let skinned = r.skin.is_some();
+        if skinned && !custom::takes_skinning(s) {
+            return Ok(None);
+        }
+        let material =
+            self.frame_material(s, mat, &r.keywords, Some(targets), instanced, lightmap.is_some(), skinned)?;
         let Some(material) = material else { return Ok(None) };
         // Drawn with the lightmap only when a pass takes it (the lightmap mesh splits vertices at the UV seams).
         let lightmap = lightmap.filter(|_| material.lightmap);
@@ -168,7 +177,9 @@ impl Context<'_> {
         r: &Rec<OwnDraws>,
         instanced: bool,
     ) -> Result<Option<CustomRun>, String> {
-        let Some(material) = self.frame_material(s, mat, &r.keywords, None, instanced, false)? else { return Ok(None) };
+        let Some(material) = self.frame_material(s, mat, &r.keywords, None, instanced, false, false)? else {
+            return Ok(None);
+        };
         self.drawn_with(s, mat, r, instanced, material, None).map(Some)
     }
 
@@ -196,6 +207,7 @@ impl Context<'_> {
     }
 
     /// [`Self::material`], once per material, shader, renderer keywords and kind of pass per view.
+    #[allow(clippy::too_many_arguments)]
     fn frame_material(
         &mut self,
         s: &Arc<ShaderAsset>,
@@ -204,12 +216,14 @@ impl Context<'_> {
         targets: Option<&MainTargets>,
         instanced: bool,
         lightmapped: bool,
+        skinned: bool,
     ) -> Result<Option<Arc<CustomMaterial>>, String> {
-        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, targets.is_none(), instanced, lightmapped);
+        let shadow = targets.is_none();
+        let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, shadow, instanced, lightmapped, skinned);
         if let Some(found) = self.customs.view.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)) {
             return Ok(found.1.clone());
         }
-        let material = self.material(s, mat, keywords, targets, instanced, lightmapped)?;
+        let material = self.material(s, mat, keywords, targets, instanced, lightmapped, skinned)?;
         self.customs.view.entry(key).or_default().push((keywords.to_vec(), material.clone()));
         Ok(material)
     }
@@ -229,6 +243,7 @@ impl Context<'_> {
     }
 
     /// `targets`: of the main pass (None: a shadow map).
+    #[allow(clippy::too_many_arguments)]
     fn material(
         &mut self,
         s: &ShaderAsset,
@@ -237,6 +252,7 @@ impl Context<'_> {
         targets: Option<&MainTargets>,
         instanced: bool,
         lightmapped: bool,
+        skinned: bool,
     ) -> Result<Option<Arc<CustomMaterial>>, String> {
         let main = targets.is_some();
         let indices = custom_material::pass_indices(s, main);
@@ -248,6 +264,7 @@ impl Context<'_> {
             main,
             instanced,
             lightmapped,
+            skinned,
             gbuffer: targets.is_some_and(|t| t.gbuffer.is_some()),
             gi: targets.is_some_and(|t| t.gi),
             virtual_textures: true,
@@ -261,7 +278,8 @@ impl Context<'_> {
                 custom_material::cached_program(programs, errors, key, s, active, || build(db, s, i, active))
             });
             let Some(cp) = picked else { return Ok(None) };
-            let vertex = custom_material::vertex_kind(cp.inputs, cp.instance.filter(|_| instanced), cp.lightmap);
+            let (instance, skin) = (cp.instance.filter(|_| instanced), cp.skin.filter(|_| skinned));
+            let vertex = custom_material::vertex_kind(cp.inputs, instance, cp.lightmap, skin);
             let depth = if main { DEPTH_FORMAT } else { SHADOW_FORMAT };
             let mut key = PipelineKey::with_id(cp.program.id, vertex, targets.map(|t| t.color), Some(depth));
             if let Some(t) = targets {

@@ -82,8 +82,8 @@ cbuffer FrameCB : register(b0) {
     float4 lightGrid;
 };
 cbuffer ObjectCB : register(b1) {
-#ifdef ZENGINE_INSTANCING
-    row_major float4x4 zengineObjectWorld;      // unused: the matrices come with the instance
+#if defined(ZENGINE_INSTANCING) || defined(ZENGINE_SKINNED)
+    row_major float4x4 zengineObjectWorld;      // unused: the matrices come with the instance or the bones
     row_major float4x4 zengineObjectWorldInvT;
 #else
     row_major float4x4 world;
@@ -134,6 +134,27 @@ static float2 zengineLightmapCoord = 0;
 cbuffer BoneCB : register(b4) {
     row_major float4x4 bones[256];
 };
+// Skinned renderers: a shader whose every pass skins in its own code (not an include) draws them with its
+// ZENGINE_SKINNED variant, else the built-in material does. The vertex input declares ZENGINE_SKIN_INPUT
+// (ZEngineAttributes does) and the vertex entry starts with ZENGINE_SETUP_SKIN(v): the object matrices then are the
+// vertex's blend of the bone palette (blend shapes and deformers are in the positions already), in the vertex stage only,
+// so the fragment stage must not read world or worldInvT. ZENGINE_SKIN_UV1(v) is the second UV set (v.uv for other
+// renderers and for meshes without one).
+#ifdef ZENGINE_SKINNED
+static float4x4 world;
+static float4x4 worldInvT;
+#define ZENGINE_SKIN_INPUT \
+    uint4 zengineJoints : ZENGINE_SKIN0; float4 zengineWeights : ZENGINE_SKIN1; float2 zengineUV1 : ZENGINE_SKIN2;
+#define ZENGINE_SETUP_SKIN(v) \
+    world = bones[v.zengineJoints.x] * v.zengineWeights.x + bones[v.zengineJoints.y] * v.zengineWeights.y + \
+            bones[v.zengineJoints.z] * v.zengineWeights.z + bones[v.zengineJoints.w] * v.zengineWeights.w; \
+    worldInvT = world
+#define ZENGINE_SKIN_UV1(v) v.zengineUV1
+#else
+#define ZENGINE_SKIN_INPUT
+#define ZENGINE_SETUP_SKIN(v)
+#define ZENGINE_SKIN_UV1(v) v.uv
+#endif
 
 Texture2D albedoTex : register(t0);
 Texture2DArray<float> shadowMap : register(t1);   // one slice per directional shadow cascade
@@ -193,12 +214,17 @@ SamplerState samProbe : register(s3);
 float3 ToLinear(float3 c) { return pow(max(c, 0.0), 2.2); }
 
 struct ZEngineAttributes {
-    float3 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; ZENGINE_INSTANCE_INPUT ZENGINE_LIGHTMAP_INPUT
+    float3 positionOS : POSITION; float3 normalOS : NORMAL; float2 uv : TEXCOORD0; ZENGINE_INSTANCE_INPUT ZENGINE_LIGHTMAP_INPUT ZENGINE_SKIN_INPUT
 };
 
 float3 ZEngineObjectToWorld(float3 p) { return mul(float4(p, 1.0), world).xyz; }
 float4 ZEngineWorldToClip(float3 p) { return mul(float4(p, 1.0), viewProj); }
+#ifdef ZENGINE_SKINNED
+// The built-in skinning's arithmetic (w is the sum of the weights), whose depth the motion vector pass tests for.
+float4 ZEngineObjectToClip(float3 p) { return mul(mul(float4(p, 1.0), world), viewProj); }
+#else
 float4 ZEngineObjectToClip(float3 p) { return ZEngineWorldToClip(ZEngineObjectToWorld(p)); }
+#endif
 // Texture coordinates (xy / w) of a clip position for sampling a GrabPass texture or the screen, as Unity's
 // ComputeGrabScreenPos / ComputeScreenPos (v grows downwards).
 float4 ComputeGrabScreenPos(float4 pos) { float4 o = pos * 0.5; o.xy = float2(o.x, -o.y) + o.w; o.zw = pos.zw; return o; }

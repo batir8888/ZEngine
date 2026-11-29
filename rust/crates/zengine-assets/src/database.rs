@@ -144,6 +144,10 @@ fn split_sub_ref(r: &str) -> Option<(&str, &str)> {
     r.split_once('#')
 }
 
+/// A material drawn with another shader ([`Material::with_shader`]): "<material>?shader=<.shader asset: GUID or
+/// project path>".
+const SHADER_VARIANT: &str = "?shader=";
+
 /// Fixed GUIDs of the "Packages" root and the package folders (they have no .meta of their own).
 fn folder_guid(key: &str) -> Guid {
     let (mut a, mut b) = (1469598103934665603u64, 0x9E37_79B9_7F4A_7C15u64);
@@ -558,6 +562,7 @@ impl AssetDatabase {
         self.mesh_cache.retain(|k, _| keep(k));
         self.texture_cache.retain(|k, _| keep(k));
         self.material_cache.retain(|k, _| keep(k));
+        self.drop_shader_variants();
         self.prefab_cache.remove(guid);
         if let Some(p) = self.provider.as_mut() {
             p.invalidate(guid);
@@ -598,7 +603,13 @@ impl AssetDatabase {
             Some(m) => self.transient_materials.insert(r.to_owned(), m),
             None => self.transient_materials.remove(r),
         };
+        self.drop_shader_variants();
         self.transient_version += 1;
+    }
+
+    /// Forgets the materials with other shaders: the ones they are made of may have changed.
+    fn drop_shader_variants(&mut self) {
+        self.material_cache.retain(|k, _| !k.contains(SHADER_VARIANT));
     }
 
     /// In-memory textures (render textures made by scripts), looked up before files; `None` removes one.
@@ -931,7 +942,19 @@ impl AssetDatabase {
         if let Some(m) = self.material_cache.get(r) {
             return m.clone();
         }
-        let mat = if let Some((guid, sub)) = split_sub_ref(r) {
+        let mat = if let Some((base, shader)) = r.split_once(SHADER_VARIANT) {
+            let shader = match shader.starts_with("Assets/") || shader.starts_with("Packages/") {
+                true => self.ref_from_path(shader),
+                false => shader.to_owned(),
+            };
+            if !Material::is_custom_shader(&shader) {
+                log_error!("Material '{r}': there is no such shader asset");
+            }
+            self.load_material(base).map(|m| match Material::is_custom_shader(&shader) {
+                true => Arc::new(m.with_shader(&shader)),
+                false => m,
+            })
+        } else if let Some((guid, sub)) = split_sub_ref(r) {
             if self.provider_handles(guid) {
                 self.with_provider(|p, db| p.material(db, guid, sub)).flatten()
             } else {
@@ -961,6 +984,7 @@ impl AssetDatabase {
             return false;
         }
         let ok = files::write_text_file(self.absolute_path(&path), &pretty(&m.to_json())).is_ok();
+        self.drop_shader_variants();
         self.material_cache.remove(r);
         self.cache_generation += 1;
         ok

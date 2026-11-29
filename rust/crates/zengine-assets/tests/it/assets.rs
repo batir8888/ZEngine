@@ -368,6 +368,21 @@ fn materials_and_builtins() {
     assert!(db.save_material(&r, &shiny));
     assert!(db.cache_generation() > generation);
     assert_eq!(db.load_material(&r).unwrap().color, shiny.color);
+
+    // The same material with another shader: its settings as the shader's properties, made again when it changes.
+    let toon = "0123456789abcdef0123456789abcdef";
+    let variant = format!("{r}?shader={toon}");
+    let v = db.load_material(&variant).unwrap();
+    assert_eq!((v.shader.as_str(), v.color), (toon, shiny.color));
+    assert_eq!(v.shader_properties["_Color"], serde_json::json!([1.0, 0.0, 0.0, 1.0]));
+    assert_eq!(v.shader_properties["_Cutoff"], serde_json::json!(0.0));
+    assert!(v.shader_properties.get("_MainTex").is_none(), "only the maps the material has");
+    shiny.color = Color::rgba(0.0, 1.0, 0.0, 1.0);
+    assert!(db.save_material(&r, &shiny));
+    assert_eq!(db.load_material(&variant).unwrap().color, shiny.color);
+    // Own properties stay on top of those of the settings.
+    let own = Material { shader_properties: serde_json::json!({"_Metallic": 0.25}), ..shiny };
+    assert_eq!(own.with_shader(toon).shader_properties["_Metallic"], serde_json::json!(0.25));
 }
 
 #[test]
