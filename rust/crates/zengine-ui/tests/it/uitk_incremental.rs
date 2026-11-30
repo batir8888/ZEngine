@@ -243,3 +243,231 @@ fn shared_variables_survive_restyles() {
     assert!(Rc::ptr_eq(&vars, v.style().variables.as_ref().unwrap()));
     assert_eq!(x.style().color, Color::rgba(0.0, 0.0, 1.0, 1.0));
 }
+
+#[test]
+fn text_that_measures_the_same_keeps_the_layout() {
+    font();
+    let p = panel();
+    let column = p.root().add(VisualElement::new()).el();
+    let stretched = column.add(Label::new("Frame 1")).el();
+    let fitted = column.add(Label::new("1")).el();
+    fitted.set_style("align-self", "flex-start");
+    p.update(0.0);
+    let (passes, width) = (p.layout_passes(), fitted.layout().w);
+    // Another text of the same height in a stretched label: only the picture changes.
+    stretched.set_text("Frame 2");
+    p.update(0.0);
+    assert_eq!(p.layout_passes(), passes);
+    assert!(p.needs_repaint());
+    // A wider text in a label as wide as its text.
+    fitted.set_text("1000000");
+    p.update(0.0);
+    assert_eq!(p.layout_passes(), passes + 1);
+    assert!(fitted.layout().w > width);
+}
+
+#[test]
+fn letter_spacing_is_measured() {
+    font();
+    let p = panel();
+    let plain = p.root().add(Label::new("SPACED")).el();
+    let spaced = p.root().add(Label::new("SPACED")).el();
+    for l in [plain, spaced] {
+        l.set_style("align-self", "flex-start");
+        l.set_style("white-space", "normal");
+    }
+    spaced.set_style("letter-spacing", "4px");
+    p.update(0.0);
+    assert_eq!(spaced.layout().h, plain.layout().h, "one line");
+    assert!((spaced.layout().w - plain.layout().w - 24.0).abs() <= 1.0);
+}
+
+#[test]
+fn only_a_focused_text_field_repaints_by_itself() {
+    font();
+    let p = panel();
+    let field = p.root().add(TextField::new("Name")).el();
+    p.update(0.0);
+    let mut dl = DrawList::default();
+    p.paint(&mut dl);
+    p.update(1.0);
+    assert!(!p.needs_repaint(), "an idle panel stays as painted");
+    let input = field.q("", "unity-text-input", "").unwrap();
+    assert!(input.focus());
+    p.update(0.0);
+    p.paint(&mut dl);
+    p.update(0.3);
+    assert!(p.needs_repaint(), "the caret blinks");
+    input.blur();
+    p.update(0.0);
+    p.paint(&mut dl);
+    p.update(1.0);
+    assert!(!p.needs_repaint());
+}
+
+#[test]
+fn removing_a_subtree_forgets_what_was_inside() {
+    font();
+    for destroy in [false, true] {
+        let p = panel();
+        let section = p.root().add(VisualElement::new()).el();
+        let button = section.add(VisualElement::new()).el().add(Button::new("Deep")).el();
+        let after = p.root().add(Label::new("after")).el();
+        section.set_style("height", "50px");
+        p.update(0.0);
+        let runs = Rc::new(std::cell::Cell::new(0));
+        let r = runs.clone();
+        button.schedule(move || r.set(r.get() + 1), 0, 10);
+        assert!(button.focus());
+        let at = button.world_bound();
+        p.pointer_move(Vec2::new(at.x + 1.0, at.y + 1.0), 0);
+        p.update(0.02);
+        let before = runs.get();
+        assert!(before > 0 && p.focused() == Some(button) && p.hovered() == Some(button));
+        let kept = if destroy {
+            section.remove();
+            None
+        } else {
+            section.remove_from_hierarchy()
+        };
+        assert_eq!((p.focused(), p.hovered()), (None, None));
+        p.update(0.1);
+        assert_eq!(runs.get(), before);
+        assert_eq!(after.layout().y, 0.0, "the siblings move up");
+        drop(kept);
+    }
+}
+
+#[test]
+fn rounded_borders_are_anti_aliased_and_square_ones_are_not() {
+    let colors = [Color::rgba(1.0, 1.0, 1.0, 1.0); 4];
+    let bounds = Rect::new(10.0, 10.0, 40.0, 20.0);
+    let paint = |radius: f32, widths: [f32; 4]| {
+        let mut dl = DrawList::default();
+        Painter::new(&mut dl).border(bounds, &widths, &colors, Some(&[radius; 4]));
+        dl
+    };
+    let square = paint(0.0, [1.0; 4]);
+    assert!(square.vertices.iter().all(|v| v.a == 1.0));
+    let rounded = paint(6.0, [1.0; 4]);
+    // Half a pixel of fade on each side of the line.
+    assert!(rounded.vertices.iter().any(|v| v.a == 0.0));
+    let x0 = rounded.vertices.iter().map(|v| v.x).fold(f32::MAX, f32::min);
+    assert_eq!(x0, 9.5);
+    assert!(rounded.vertices.iter().filter(|v| v.x == 10.5).all(|v| v.a == 1.0));
+    // A side without a border stays invisible.
+    let top = paint(6.0, [0.0, 2.0, 0.0, 0.0]);
+    assert!(top.vertices.iter().filter(|v| v.y > 25.0).all(|v| v.a == 0.0));
+}
+
+/// Layout rects and world bounds of every element of both trees.
+fn geometry(p: &Panel) -> Vec<(Rect, Rect)> {
+    let mut out = Vec::new();
+    p.root().visit(&mut |e| out.push((e.layout(), e.world_bound())));
+    out
+}
+
+/// A tree whose sizes do not divide evenly, so the rounding of a subtree depends on where it starts.
+fn random_tree(parent: Element, next: &mut impl FnMut(usize) -> usize, depth: usize) {
+    for _ in 0..2 + next(3) {
+        match next(if depth < 3 { 6 } else { 3 }) {
+            0 => {
+                let l = parent.add(Label::new("item")).el();
+                if next(2) == 0 {
+                    l.set_style("align-self", "flex-start");
+                }
+            }
+            1 => {
+                parent.add(TextField::new("Name"));
+            }
+            2 => {
+                let b = parent.add(Button::new("B")).el();
+                b.set_style("flex-grow", "1");
+            }
+            _ => {
+                let c = parent.add(VisualElement::new()).el();
+                if next(2) == 0 {
+                    c.set_style("flex-direction", "row");
+                }
+                match next(6) {
+                    0 => c.set_style("padding", "1.3px"),
+                    1 => c.set_style("width", "73.7%"),
+                    2 => c.set_style("flex-grow", "1"),
+                    3 => c.set_style("align-items", "center"),
+                    4 => c.set_style("justify-content", "space-around"),
+                    _ => {}
+                }
+                random_tree(c, next, depth + 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn random_edits_match_a_full_layout() {
+    font();
+    for seed in 0..40u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let p = panel();
+        let sv = p.root().add(ScrollView::new(ScrollMode::Vertical));
+        sv.el().set_style("flex-grow", "1");
+        random_tree(sv.content_container(), &mut next, 0);
+        random_tree(p.root(), &mut next, 1);
+        p.update(0.0);
+        let mut log = Vec::new();
+        for step in 0..60 {
+            let mut all = Vec::new();
+            sv.content_container().visit(&mut |e| all.push(e));
+            let e = all[next(all.len())];
+            let own = e != sv.content_container();
+            let plain = e.type_name() == "VisualElement";
+            let op = next(18);
+            log.push(format!("{op} {} {e:?}", e.type_name()));
+            match op {
+                0 if e.type_name() == "Label" => e.set_text(&"w".repeat(next(60))),
+                1 if e.type_name() == "Label" => e.set_text(&format!("item {}", next(10))),
+                2 if own => e.set_style("display", if next(2) == 0 { "none" } else { "" }),
+                3 if own => e.set_style("height", ["", "7.5px", "20.25px", "33%"][next(4)]),
+                4 if own => e.set_style("margin-top", ["", "0.4px", "3px", "2.5px"][next(4)]),
+                5 if plain => random_tree(e, &mut next, 3),
+                6 if own && next(2) == 0 => e.remove(),
+                7 if own => e.bring_to_front(),
+                8 => p.set_size(250.0 + next(1000) as f32 * 0.1, 300.0 + next(1000) as f32 * 0.1),
+                9 => sv.set_scroll_offset(Vec2::new(0.0, next(400) as f32 * 0.5)),
+                10 if own => e.set_style("translate", ["", "3px 1.5px", "10% 0"][next(3)]),
+                13 if own => {
+                    let v = ["", "absolute"][next(2)];
+                    e.set_style("position", v);
+                    e.set_style("left", ["", "2.5px", "10%"][next(3)]);
+                    e.set_style("right", ["", "1.2px"][next(2)]);
+                    e.set_style("bottom", ["", "0.7px"][next(2)]);
+                }
+                14 if plain => e.set_style("flex-wrap", ["", "wrap", "wrap-reverse"][next(3)]),
+                15 if plain => e.set_style("flex-direction", ["", "row", "row-reverse", "column-reverse"][next(4)]),
+                16 if own => {
+                    e.set_style("min-width", ["", "20.5px", "40%"][next(3)]);
+                    e.set_style("max-height", ["", "13.3px", "50%"][next(3)]);
+                }
+                17 if own => e.set_style("flex-grow", ["", "0", "0.5", "2"][next(4)]),
+                11 if own => e.set_style("align-items", ["", "center", "flex-end"][next(3)]),
+                12 if e.type_name() == "TextInput" => e.set_text(&"m".repeat(next(30))),
+                _ => e.toggle_class("unity-button"),
+            }
+            p.update(0.0);
+            // Two more updates settle what geometry callbacks (scroll bars) asked for.
+            p.update(0.0);
+            let incremental = geometry(&p);
+            p.mark_all_dirty();
+            p.update(0.0);
+            p.update(0.0);
+            let full = geometry(&p);
+            assert_eq!(incremental, full, "seed {seed} step {step}: {:?}", &log[log.len().saturating_sub(5)..]);
+        }
+    }
+}

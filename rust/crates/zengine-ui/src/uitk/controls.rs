@@ -49,7 +49,7 @@ pub(crate) fn split_list(v: &str) -> Vec<String> {
     v.split(',').map(|s| s.trim_matches(' ').to_string()).collect()
 }
 pub(crate) fn triangle(p: &mut Painter, a: Vec2, b: Vec2, c: Vec2, col: Color) {
-    p.triangles(&[a, b, c], &[0, 1, 2], col);
+    p.convex_polygon(&[a, b, c], col);
 }
 /// `e` is `root` or inside it.
 pub(crate) fn is_in(root: Element, e: Option<Element>) -> bool {
@@ -99,7 +99,7 @@ impl TextData {
             return;
         }
         *self.text.borrow_mut() = t.to_string();
-        e.mark_dirty_layout();
+        e.mark_dirty_text();
         e.mark_dirty_repaint();
     }
     pub fn set_attribute(&self, e: Element, attr: &str, value: &str) -> bool {
@@ -125,6 +125,7 @@ impl TextData {
             scale,
             if wm != MeasureMode::Undefined { width } else { 0.0 },
             wrap,
+            s.letter_spacing,
         );
         if text.is_empty() {
             m.x = 0.0;
@@ -960,7 +961,7 @@ impl TextInput {
         let ml = self.multiline.get();
         layout_text(
             &self.display(),
-            &s.font,
+            &face_of(&s).0,
             s.font_size,
             scale_of(e),
             if ml { cr.w } else { 0.0 },
@@ -1002,7 +1003,7 @@ impl TextInput {
         if let Some(p) = e.panel() {
             self.last_edit.set(p.time());
         }
-        e.mark_dirty_layout();
+        e.mark_dirty_text();
         e.mark_dirty_repaint();
         self.ensure_caret_visible(e);
         let f = self.on_text_changed.borrow().clone();
@@ -1102,20 +1103,8 @@ impl Kind for TextInput {
         };
         self.caret.set(fix(self.caret.get()));
         self.anchor.set(fix(self.anchor.get()));
-        e.mark_dirty_layout();
+        e.mark_dirty_text();
         e.mark_dirty_repaint();
-    }
-    fn on_attach(&self, e: Element) {
-        let id = e.schedule(
-            move || {
-                if e.has_focus() {
-                    e.mark_dirty_repaint();
-                }
-            },
-            250,
-            250,
-        );
-        self.blink_task.set(id);
     }
     fn has_measure(&self, _e: Element) -> bool {
         true
@@ -1126,11 +1115,12 @@ impl Kind for TextInput {
         let ml = self.multiline.get();
         let mut m = measure_text(
             if d.is_empty() { " " } else { &d },
-            &s.font,
+            &face_of(&s).0,
             s.font_size,
             scale_of(e),
             if ml && wm != MeasureMode::Undefined { width } else { 0.0 },
             ml && wm != MeasureMode::Undefined,
+            s.letter_spacing,
         );
         match wm {
             MeasureMode::Exactly => m.x = width,
@@ -1199,7 +1189,13 @@ impl Kind for TextInput {
                 }
                 ev.stop_propagation();
             }
+            EventType::FocusIn => {
+                // The caret blinks only while focused: a scheduled item repaints the panel each time it runs.
+                e.unschedule(self.blink_task.get());
+                self.blink_task.set(e.schedule(move || e.mark_dirty_repaint(), 250, 250));
+            }
             EventType::FocusOut => {
+                e.unschedule(self.blink_task.replace(0));
                 self.anchor.set(self.caret.get());
                 self.scroll_x.set(0.0);
                 self.dragging.set(false);
@@ -1378,14 +1374,14 @@ impl Kind for TextInput {
         if self.text.borrow().is_empty() && !placeholder.is_empty() && !focused {
             let ph = layout_text(
                 &placeholder,
-                &s.font,
+                &face_of(&s).0,
                 s.font_size,
                 scale_of(e),
                 0.0,
                 false,
                 TextAnchor::UpperLeft,
                 0.0,
-                0.0,
+                s.letter_spacing,
             );
             let mut c = s.color;
             c.a *= 0.45;
@@ -1411,6 +1407,9 @@ impl Kind for TextInput {
             }
         }
         p.text(&t, Vec2::new(cr.x - scroll_x, top), s.color);
+        if face_of(&s).1 {
+            p.text(&t, Vec2::new(cr.x - scroll_x + 0.6 / scale_of(e), top), s.color);
+        }
         if let Some(panel) = e.panel()
             && focused
             && (panel.time() - self.last_edit.get()).rem_euclid(1.0) < 0.55

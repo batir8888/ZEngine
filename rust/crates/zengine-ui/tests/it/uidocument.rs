@@ -159,12 +159,12 @@ fn asset_fonts_resolve_through_the_database() {
     assert!(!guid.is_empty());
     install_asset_font_resolver();
     // Unknown references fall back to the default font until the database resolved them.
-    let w0 = measure_text("Hello", &guid, 16.0, 1.0, 0.0, false);
+    let w0 = measure_text("Hello", &guid, 16.0, 1.0, 0.0, false, 0.0);
     assert!(w0.x > 0.0);
-    measure_text("Hello", "Assets/Fonts/Body.ttf", 16.0, 1.0, 0.0, false);
-    measure_text("Hello", "Assets/Fonts/Missing.ttf", 16.0, 1.0, 0.0, false);
+    measure_text("Hello", "Assets/Fonts/Body.ttf", 16.0, 1.0, 0.0, false, 0.0);
+    measure_text("Hello", "Assets/Fonts/Missing.ttf", 16.0, 1.0, 0.0, false, 0.0);
     assert!(resolve_asset_fonts(&db));
     assert!(!resolve_asset_fonts(&db), "nothing pending any more");
-    let w1 = measure_text("Hello", &guid, 16.0, 1.0, 0.0, false);
+    let w1 = measure_text("Hello", &guid, 16.0, 1.0, 0.0, false, 0.0);
     assert!((w1.x - w0.x).abs() < 0.5, "same font file: {} vs {}", w0.x, w1.x);
 }

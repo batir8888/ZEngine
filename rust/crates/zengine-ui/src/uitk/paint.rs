@@ -61,6 +61,9 @@ impl DrawList {
     /// otherwise they stay gamma-space (editor UI, `Renderer::draw_ui_gamma`).
     pub fn append_to(&self, out: &mut UiDrawData, linear: bool) {
         let lin = |c: f32| c.max(0.0).powf(2.2);
+        // Runs of vertices share a colour (a quad, a whole line of text): converted once per run.
+        let mut last = ([f32::NAN; 3], [0.0; 3]);
+        out.vertices.reserve(self.commands.iter().map(|c| c.index_count as usize).sum());
         for c in &self.commands {
             if c.index_count == 0 {
                 continue;
@@ -68,7 +71,14 @@ impl DrawList {
             let first = out.vertices.len() as u32;
             for i in c.first_index..c.first_index + c.index_count {
                 let v = &self.vertices[self.indices[i as usize] as usize];
-                let color = if linear { [lin(v.r), lin(v.g), lin(v.b), v.a] } else { [v.r, v.g, v.b, v.a] };
+                let mut color = [v.r, v.g, v.b, v.a];
+                if linear {
+                    let rgb = [v.r, v.g, v.b];
+                    if rgb != last.0 {
+                        last = (rgb, rgb.map(lin));
+                    }
+                    color = [last.1[0], last.1[1], last.1[2], v.a];
+                }
                 out.vertices.push(UiVertex { pos: [v.x, v.y], uv: [v.u, v.v], color });
             }
             out.batches.push(UiBatch {
@@ -361,7 +371,15 @@ pub fn layout_text(
 }
 
 /// The size `layout_text` would give (without placing glyphs).
-pub fn measure_text(text: &str, font: &str, font_size: f32, scale: f32, max_width: f32, wrap: bool) -> Vec2 {
+pub fn measure_text(
+    text: &str,
+    font: &str,
+    font_size: f32,
+    scale: f32,
+    max_width: f32,
+    wrap: bool,
+    letter_spacing: f32,
+) -> Vec2 {
     let s = scale.max(0.01);
     let px = ((font_size * s).round() as i32).max(1);
     let Some(a) = atlas_for(font, px) else {
@@ -370,8 +388,8 @@ pub fn measure_text(text: &str, font: &str, font_size: f32, scale: f32, max_widt
     let k = if font_size * s >= 0.5 { 1.0 / s } else { font_size.max(0.01) / a.pixel_size as f32 };
     let line_height = (a.line_height * k).ceil();
     let mut lines: Vec<(usize, usize)> = Vec::new();
-    break_lines(text, &a, k, max_width, wrap, 0.0, &mut lines);
-    let width = lines.iter().map(|&(b, e)| line_width(&text[b..e], &a, k, 0.0)).fold(0.0f32, f32::max);
+    break_lines(text, &a, k, max_width, wrap, letter_spacing, &mut lines);
+    let width = lines.iter().map(|&(b, e)| line_width(&text[b..e], &a, k, letter_spacing)).fold(0.0f32, f32::max);
     Vec2::new(width.ceil(), lines.len() as f32 * line_height)
 }
 
@@ -508,7 +526,24 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Physical-space convex polygon with a 1 px anti-aliased fringe (like ImGui).
+    /// Half of a device pixel in painted units: how far anti-aliased edges reach to each side.
+    fn half_pixel(&self) -> f32 {
+        0.5 / self.pixel_ratio.max(0.01)
+    }
+
+    /// A filled convex polygon with anti-aliased edges ([`Painter::triangles`] leaves them hard, for meshes whose
+    /// triangles share edges).
+    pub fn convex_polygon(&mut self, pts: &[Vec2], c: Color) {
+        let mut c = c;
+        c.a *= self.opacity;
+        let mut tp = std::mem::take(&mut self.contour);
+        tp.clear();
+        tp.extend(pts.iter().map(|&p| self.transform.apply(p)));
+        self.fill_polygon_aa(&tp, c);
+        self.contour = tp;
+    }
+
+    /// Painted-space convex polygon with a one pixel anti-aliased fringe (like ImGui).
     fn fill_polygon_aa(&mut self, input: &[Vec2], c: Color) {
         if input.len() < 3 || c.a <= 0.0 {
             return;
@@ -538,6 +573,7 @@ impl<'a> Painter<'a> {
         self.emit(None);
         let base = self.dl.vertices.len() as u32;
         let clear = Color::rgba(c.r, c.g, c.b, 0.0);
+        let h = self.half_pixel();
         for i in 0..n {
             let (p0, p1, p2) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
             let mut d0 = Vec2::new(p1.x - p0.x, p1.y - p0.y);
@@ -558,8 +594,8 @@ impl<'a> Painter<'a> {
                 let k = (1.0 / d2).min(100.0);
                 nm = Vec2::new(nm.x * k, nm.y * k);
             }
-            push_vertex(self.dl, Vec2::new(p1.x - nm.x * 0.5, p1.y - nm.y * 0.5), 0.0, 0.0, c);
-            push_vertex(self.dl, Vec2::new(p1.x + nm.x * 0.5, p1.y + nm.y * 0.5), 0.0, 0.0, clear);
+            push_vertex(self.dl, Vec2::new(p1.x - nm.x * h, p1.y - nm.y * h), 0.0, 0.0, c);
+            push_vertex(self.dl, Vec2::new(p1.x + nm.x * h, p1.y + nm.y * h), 0.0, 0.0, clear);
         }
         let n32 = n as u32;
         for i in 2..n32 {
@@ -624,7 +660,8 @@ impl<'a> Painter<'a> {
             return;
         }
         let round = radii.is_some_and(|rd| rd.iter().any(|&x| x > 0.0));
-        if !round {
+        // A square box along the pixel grid stays a hard quad; rounded or rotated ones are anti-aliased.
+        if !round && self.transform.b == 0.0 && self.transform.c == 0.0 {
             self.emit(None);
             let base = self.dl.vertices.len() as u32;
             for p in [
@@ -640,7 +677,7 @@ impl<'a> Painter<'a> {
             self.finish();
             return;
         }
-        let radii = radii.unwrap();
+        let radii = radii.copied().unwrap_or_default();
         let lim = r.w.min(r.h) * 0.5;
         let rr = radii.map(|x| x.clamp(0.0, lim));
         let seg = segments_for(rr.iter().copied().fold(0.0, f32::max) * self.phys_scale());
@@ -699,13 +736,73 @@ impl<'a> Painter<'a> {
         // Side of each contour sample: first half of a corner belongs to the previous side.
         let before = [0, 1, 2, 3];
         let after = [1, 2, 3, 0];
+        let segs = seg as usize;
+        let side = |k: usize| {
+            let (c, i) = (k / (segs + 1), k % (segs + 1));
+            if i * 2 < segs { before[c] } else { after[c] }
+        };
+        let t = self.transform;
+        if ro.iter().any(|&x| x > 0.0) || t.b != 0.0 || t.c != 0.0 {
+            // Anti-aliased: contours transparent outside the outer edge and inside the inner one, around the solid
+            // part (two contours, or one where no side is wider than a pixel and they would coincide).
+            outer.clear();
+            let h = self.half_pixel() / self.phys_scale().max(1e-3);
+            // Solid edges of a side thinner than a pixel meet in its middle, and the side fades instead.
+            let hs = w.map(|w| h.min(w.max(0.0) * 0.5));
+            let cover = w.map(|w| (w / (2.0 * h)).clamp(0.0, 1.0));
+            // `base` moved in by `d` per side (left, top, right, bottom); square corners stay square.
+            let mut ring = |base: Rect, rx: [f32; 4], ry: [f32; 4], d: [f32; 4]| {
+                let moved = Rect::new(
+                    base.x + d[0],
+                    base.y + d[1],
+                    (base.w - d[0] - d[2]).max(0.0),
+                    (base.h - d[1] - d[3]).max(0.0),
+                );
+                let radius = |r: f32, d: f32| if r > 0.0 { (r - d).max(0.0) } else { 0.0 };
+                let rx = std::array::from_fn(|c| radius(rx[c], d[side_x[c]]));
+                let ry = std::array::from_fn(|c| radius(ry[c], d[side_y[c]]));
+                rounded_contour(&moved, &rx, &ry, seg, &mut outer);
+            };
+            ring(r, ro, ro, [-h; 4]);
+            ring(r, ro, ro, hs);
+            let thin = w.iter().all(|&w| w <= 2.0 * h + 1e-4);
+            if !thin {
+                ring(inr, irx, iry, hs.map(|d| -d));
+            }
+            ring(inr, irx, iry, [h; 4]);
+            let rings = if thin { 3 } else { 4 };
+            let n = outer.len() / rings;
+            self.emit(None);
+            let base = self.dl.vertices.len() as u32;
+            for k in 0..n {
+                let s = side(k);
+                let mut solid = col[s];
+                solid.a *= cover[s];
+                let clear = Color::rgba(solid.r, solid.g, solid.b, 0.0);
+                for ring in 0..rings {
+                    let vc = if ring == 0 || ring == rings - 1 { clear } else { solid };
+                    push_vertex(self.dl, t.apply(outer[ring * n + k]), 0.0, 0.0, vc);
+                }
+            }
+            let (n32, rings) = (n as u32, rings as u32);
+            for k in 0..n32 {
+                let j = (k + 1) % n32;
+                for ring in 0..rings - 1 {
+                    let (ka, kb) = (base + k * rings + ring, base + k * rings + ring + 1);
+                    let (ja, jb) = (base + j * rings + ring, base + j * rings + ring + 1);
+                    self.dl.indices.extend_from_slice(&[ka, kb, jb, ka, jb, ja]);
+                }
+            }
+            self.finish();
+            self.contour = outer;
+            self.contour2 = inner;
+            return;
+        }
         self.emit(None);
         let base = self.dl.vertices.len() as u32;
         let n = outer.len();
-        let segs = seg as usize;
         for k in 0..n {
-            let (c, i) = (k / (segs + 1), k % (segs + 1));
-            let vc = col[if i * 2 < segs { before[c] } else { after[c] }];
+            let vc = col[side(k)];
             let (pi, po) = (self.transform.apply(inner[k]), self.transform.apply(outer[k]));
             push_vertex(self.dl, pi, 0.0, 0.0, vc);
             push_vertex(self.dl, po, 0.0, 0.0, vc);
@@ -945,9 +1042,21 @@ impl<'a> Painter<'a> {
         let hw = (width * self.phys_scale()).max(1.0) * 0.5;
         let subpaths = std::mem::take(&mut self.subpaths);
         for (pts, closed) in &subpaths {
-            let tp: Vec<Vec2> = pts.iter().map(|&p| self.transform.apply(p)).collect();
+            let mut tp: Vec<Vec2> = pts.iter().map(|&p| self.transform.apply(p)).collect();
+            let same = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3;
+            tp.dedup_by(|a, b| same(*a, *b));
+            if *closed && tp.len() > 1 && same(tp[0], tp[tp.len() - 1]) {
+                tp.pop();
+            }
             let n = tp.len();
             if n < 2 {
+                continue;
+            }
+            // Horizontal and vertical lines stay hard (crisp grid lines); anything slanted is anti-aliased.
+            let along_grid = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-3 || (a.y - b.y).abs() < 1e-3;
+            let hard = tp.windows(2).all(|s| along_grid(s[0], s[1])) && (!*closed || along_grid(tp[n - 1], tp[0]));
+            if !hard {
+                self.stroke_aa(&tp, *closed, c, hw);
                 continue;
             }
             self.emit(None);
@@ -982,6 +1091,48 @@ impl<'a> Painter<'a> {
             }
             self.finish();
         }
+    }
+
+    /// A painted-space polyline of half width `hw` with anti-aliased sides and mitred joints.
+    fn stroke_aa(&mut self, tp: &[Vec2], closed: bool, c: Color, hw: f32) {
+        let n = tp.len();
+        let h = self.half_pixel();
+        let (core, outer) = ((hw - h).max(0.0), hw + h);
+        let clear = Color::rgba(c.r, c.g, c.b, 0.0);
+        // Unit normal of the segment from `a` to `b` (distinct points).
+        let normal = |a: Vec2, b: Vec2| {
+            let d = Vec2::new(b.x - a.x, b.y - a.y);
+            let l = (d.x * d.x + d.y * d.y).sqrt().max(1e-6);
+            Vec2::new(-d.y / l, d.x / l)
+        };
+        self.emit(None);
+        let base = self.dl.vertices.len() as u32;
+        for i in 0..n {
+            let into = (i > 0 || closed).then(|| normal(tp[(i + n - 1) % n], tp[i]));
+            let out = (i + 1 < n || closed).then(|| normal(tp[i], tp[(i + 1) % n]));
+            let (n0, n1) = (into.or(out).unwrap_or_default(), out.or(into).unwrap_or_default());
+            let mut m = Vec2::new((n0.x + n1.x) * 0.5, (n0.y + n1.y) * 0.5);
+            let d2 = m.x * m.x + m.y * m.y;
+            if d2 < 1e-4 {
+                m = n1; // the line turns back on itself
+            } else {
+                let k = (1.0 / d2).min(4.0); // mitre limit
+                m = Vec2::new(m.x * k, m.y * k);
+            }
+            for (d, vc) in [(outer, clear), (core, c), (-core, c), (-outer, clear)] {
+                push_vertex(self.dl, Vec2::new(tp[i].x + m.x * d, tp[i].y + m.y * d), 0.0, 0.0, vc);
+            }
+        }
+        let segs = if closed { n } else { n - 1 } as u32;
+        for i in 0..segs {
+            let j = (i + 1) % n as u32;
+            for ring in 0..3 {
+                let (a, b) = (base + i * 4 + ring, base + i * 4 + ring + 1);
+                let (cc, d) = (base + j * 4 + ring, base + j * 4 + ring + 1);
+                self.dl.indices.extend_from_slice(&[a, b, d, a, d, cc]);
+            }
+        }
+        self.finish();
     }
 }
 

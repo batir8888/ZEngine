@@ -14,7 +14,7 @@ use zengine_math::Vec2;
 use super::element::{Element, NodeData, VisualElement, geometry_trickle_used, node_of, try_node};
 use super::events::{BindingSource, Event, EventType, Key, PickingMode, modifiers};
 use super::geometry::{Affine, Rect};
-use super::layout::calculate_layout;
+use super::layout::{Placed, calculate_layout};
 use super::paint::{DrawList, Painter, paint_element};
 use super::style::{
     ComputedStyle, Cursor, Prop, StyleSheet, affects_layout, affects_transform, compute_style_ex, ease_value,
@@ -704,32 +704,52 @@ impl PanelInner {
         local
     }
 
-    /// Takes the layout results of `e`'s subtree; returns whether a box in it changed (its painted bounds are
-    /// dropped).
-    fn read_layout(&self, e: Element, parent_world: Affine, results: &[(Rect, [f32; 4])], idx: &mut usize) -> bool {
-        let node = node_of(e);
-        let (r, pb) = results[*idx];
-        *idx += 1;
-        let (changed, pb_changed, world, count) = {
-            let mut d = node.d.borrow_mut();
-            let (changed, pb_changed) = (r != d.layout, pb != d.pb);
-            d.layout = r;
-            d.pb = pb;
-            d.world = parent_world * Self::local_transform(&d);
-            (changed, pb_changed, d.world, d.children.len())
-        };
-        if changed {
-            self.queue_geometry_changed(e);
+    /// Takes the results of a layout pass; elements whose boxes changed (and their ancestors) lose their painted
+    /// bounds.
+    fn read_layout(&self, root: Element, placed: &[Placed]) {
+        let mut worlds: Vec<Affine> = Vec::with_capacity(placed.len());
+        let mut changed_in = vec![false; placed.len()];
+        // Children of each entry seen so far (entries are in pre-order, siblings in child order).
+        let mut seen = vec![0usize; placed.len()];
+        for (i, p) in placed.iter().enumerate() {
+            let (e, parent_world) = match p.parent {
+                usize::MAX => (root, Affine::IDENTITY),
+                k => {
+                    let c = placed[k].node.d.borrow().children[seen[k]];
+                    seen[k] += 1;
+                    (c, worlds[k])
+                }
+            };
+            let (changed, pb_changed, moved, world, count) = {
+                let mut d = p.node.d.borrow_mut();
+                let (changed, pb_changed) = (p.rect != d.layout, p.pb != d.pb);
+                d.layout = p.rect;
+                d.pb = p.pb;
+                let old = d.world;
+                d.world = parent_world * Self::local_transform(&d);
+                (changed, pb_changed, d.world != old, d.world, d.children.len())
+            };
+            if changed {
+                self.queue_geometry_changed(e);
+            }
+            // A kept subtree moves with its root.
+            if p.kept && moved {
+                for k in 0..count {
+                    let c = p.node.d.borrow().children[k];
+                    Self::update_world(c, world);
+                }
+            }
+            changed_in[i] = changed || pb_changed;
+            worlds.push(world);
         }
-        let mut any = changed || pb_changed;
-        for i in 0..count {
-            let c = node.d.borrow().children[i];
-            any |= self.read_layout(c, world, results, idx);
+        for (i, p) in placed.iter().enumerate().rev() {
+            if changed_in[i] {
+                p.node.d.borrow_mut().ink_epoch = 0;
+                if p.parent != usize::MAX {
+                    changed_in[p.parent] = true;
+                }
+            }
         }
-        if any {
-            node.d.borrow_mut().ink_epoch = 0;
-        }
-        any
     }
 
     /// World transforms from the current layout (no layout pass).
@@ -750,14 +770,14 @@ impl PanelInner {
         let size = {
             let mut st = self.st.borrow_mut();
             st.layout_passes += 1;
-            st.transform_dirty = false;
             st.size
         };
         for r in [self.root, self.overlay] {
-            let results = calculate_layout(r, size.x, size.y);
-            let mut idx = 0;
-            let _ = self.read_layout(r, Affine::IDENTITY, &results, &mut idx);
+            let placed = calculate_layout(r, size.x, size.y);
+            self.read_layout(r, &placed);
         }
+        // Transforms changed inside subtrees the pass skipped.
+        self.update_transforms();
         let changed = {
             let mut st = self.st.borrow_mut();
             st.layout_dirty = false;
@@ -882,8 +902,11 @@ impl PanelInner {
                 self.do_layout();
             }
         }
-        if self.st.borrow().transform_dirty {
-            self.st.borrow_mut().transform_dirty = false;
+        self.update_transforms();
+    }
+
+    fn update_transforms(&self) {
+        if std::mem::take(&mut self.st.borrow_mut().transform_dirty) {
             Self::update_world(self.root, Affine::IDENTITY);
             Self::update_world(self.overlay, Affine::IDENTITY);
         }
