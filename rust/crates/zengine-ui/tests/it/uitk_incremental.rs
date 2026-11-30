@@ -360,6 +360,29 @@ fn rounded_borders_are_anti_aliased_and_square_ones_are_not() {
     assert!(top.vertices.iter().filter(|v| v.y > 25.0).all(|v| v.a == 0.0));
 }
 
+/// Every item stops at its limit: the flex factors left are zero, though their float sum may not be.
+#[test]
+fn items_that_all_hit_their_limits_keep_them() {
+    let p = panel();
+    let row = p.root().add(VisualElement::new()).el();
+    let (a, b) = (row.add(VisualElement::new()).el(), row.add(VisualElement::new()).el());
+    for i in 0..400 {
+        let x = i as f32 * 0.037;
+        // Both shrink down to their minimum: the row is narrower than the two together.
+        row.set_inline_style(&format!("flex-direction: row; width: {}px; height: 10px", 45.0 + x));
+        a.set_inline_style("width: 120px; min-width: 40px");
+        b.set_inline_style(&format!("width: {}px; min-width: 20px", 45.0 + x));
+        p.update(0.0);
+        assert_eq!((a.layout().w, b.layout().w), (40.0, 20.0), "shrink, step {i}");
+        // Both grow up to their maximum: the row is wider than the two together.
+        row.set_inline_style("flex-direction: row; width: 280px; height: 10px");
+        a.set_inline_style(&format!("flex-grow: {}; max-width: 30px", 0.6 + x * 0.1));
+        b.set_inline_style(&format!("flex-grow: {}; max-width: 50px", 0.7 + x * 0.03));
+        p.update(0.0);
+        assert_eq!((a.layout().w, b.layout().w), (30.0, 50.0), "grow, step {i}");
+    }
+}
+
 /// Layout rects and world bounds of every element of both trees.
 fn geometry(p: &Panel) -> Vec<(Rect, Rect)> {
     let mut out = Vec::new();
