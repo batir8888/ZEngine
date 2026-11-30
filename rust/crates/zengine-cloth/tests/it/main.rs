@@ -2,6 +2,7 @@
 
 mod bones;
 mod collisions;
+mod mesh;
 mod motion;
 
 use zengine_assets::AssetDatabase;
