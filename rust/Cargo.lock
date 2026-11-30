@@ -4075,6 +4075,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zengine-cloth"
+version = "0.6.0"
+dependencies = [
+ "serde_json",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-scene",
+]
+
+[[package]]
 name = "zengine-core"
 version = "0.6.0"
 dependencies = [
@@ -4102,6 +4113,7 @@ dependencies = [
  "zengine-anim",
  "zengine-assets",
  "zengine-audio",
+ "zengine-cloth",
  "zengine-core",
  "zengine-engine",
  "zengine-gi",
@@ -4127,6 +4139,7 @@ dependencies = [
  "zengine-anim",
  "zengine-assets",
  "zengine-audio",
+ "zengine-cloth",
  "zengine-core",
  "zengine-math",
  "zengine-nav",

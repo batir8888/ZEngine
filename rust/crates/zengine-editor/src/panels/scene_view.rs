@@ -2831,6 +2831,9 @@ impl EditorApp {
                 }
             }
         }
+        if let Some(sel) = self.selected_object() {
+            self.draw_cloth_gizmos(r, sel, cats.colliders);
+        }
         let pd = self.scene_view.phys_debug;
         if pd.colliders || pd.contacts {
             self.draw_physics_debug(r);

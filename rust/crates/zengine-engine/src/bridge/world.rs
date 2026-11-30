@@ -8,7 +8,7 @@ use zengine_math::{Color, Vec2, Vec3};
 use zengine_nav::NavHit;
 use zengine_scene::Component;
 use zengine_scene::components::{
-    DistanceJoint2D, EdgeCollider2D, FixedJoint2D, Grid, HingeJoint2D, Joint2DBase, Light2D, MeshRenderer,
+    Cloth, DistanceJoint2D, EdgeCollider2D, FixedJoint2D, Grid, HingeJoint2D, Joint2DBase, Light2D, MeshRenderer,
     NavMeshAgent, NavMeshSurface, NavPathStatus, PolygonCollider2D, ShadowCaster2D, SkinnedMeshRenderer, SliderJoint2D,
     SpringJoint2D, Tilemap, WheelJoint2D, grid_of,
 };
@@ -470,6 +470,29 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
                     r.num(1.0)
                 }
             }
+        }
+        _ => 0,
+    }
+}
+
+// ---- cloth -------------------------------------------------------------------------------------------------------
+
+/// The object lists of a Cloth: "cloth.getRefs" answers their ids, "cloth.setRefs" takes "list|id id ...".
+pub(super) fn cloth(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
+    let (list, ids) = v.split_once('|').unwrap_or((v, ""));
+    let mut scene = e.scene().borrow_mut();
+    let Some(c) = scene.get_as_mut::<Cloth>(id_of(k)) else { return 0 };
+    let refs = match list {
+        "rootBones" => &mut c.root_bones,
+        "colliders" => &mut c.colliders,
+        "fixedBones" => &mut c.fixed_bones,
+        _ => return 0,
+    };
+    match s {
+        "cloth.getRefs" => r.large(&refs.iter().map(ObjectId::to_string).collect::<Vec<_>>().join(" ")),
+        "cloth.setRefs" => {
+            *refs = ids.split_whitespace().map(|id| id.parse().unwrap_or(0)).collect();
+            r.num(1.0)
         }
         _ => 0,
     }

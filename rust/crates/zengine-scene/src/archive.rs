@@ -100,12 +100,29 @@ pub trait Archive {
         *v = t as ObjectId;
     }
 
+    /// A list of references to scene objects. Archives that do not care keep it as raw JSON `[{"$ref": id}, ...]`.
+    fn object_refs(&mut self, p: &PropInfo, v: &mut Vec<ObjectId>) {
+        let mut j = Json::Array(v.iter().map(|&id| serde_json::json!({"$ref": id})).collect());
+        self.raw(p, &mut j);
+        if self.reading()
+            && let Some(a) = j.as_array()
+        {
+            *v = a.iter().map(object_id_of).collect();
+        }
+    }
+
     /// 2D vectors travel through `vector` with z = 0, so every archive supports them without extra code.
     fn vector2(&mut self, p: &PropInfo, v: &mut Vec2) {
         let mut t = Vec3::new(v.x, v.y, 0.0);
         self.vector(p, &mut t);
         *v = Vec2::new(t.x, t.y);
     }
+}
+
+/// The id of `{"$ref": id}` or of a plain number; 0 (no object) for anything else.
+fn object_id_of(j: &Json) -> ObjectId {
+    let r = j.as_object().and_then(|o| o.get("$ref")).unwrap_or(j);
+    r.as_u64().or_else(|| r.as_i64().map(|i| i as u64)).map_or(0, |id| id as ObjectId)
 }
 
 fn f(v: f32) -> Json {

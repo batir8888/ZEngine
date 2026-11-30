@@ -1,0 +1,16 @@
+[package]
+name = "zengine-cloth"
+description = "ZEngine cloth: a position based particle solver for bone chains, spring bones and skinned meshes."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-scene.workspace = true
+zengine-assets.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

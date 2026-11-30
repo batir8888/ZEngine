@@ -23,6 +23,7 @@ use zengine_ui::uitk::{
 
 use crate::app::EditorApp;
 use crate::form::{Form, ObjectField, ObjectFieldExt};
+use crate::imtk::{self, ui};
 use crate::panels::panels::pretty;
 use crate::{gui, icons};
 
@@ -92,6 +93,30 @@ pub struct State {
     overrides_go: ObjectId,
 }
 
+/// One object field of a list: true when another object was picked or dropped.
+fn object_row(label: &str, id: &mut u64) -> bool {
+    let mut value = if *id != 0 { Json::from(*id) } else { Json::Null };
+    let changed = ui::object_picker(
+        label,
+        &mut value,
+        || imtk::scene_objects_matching("GameObject").into_iter().map(|(id, n)| (n, Json::from(id))).collect(),
+        |v| match v.as_u64().filter(|&id| id != 0) {
+            Some(id) => imtk::scene_object_name(id as ObjectId).unwrap_or_else(|| "Missing".into()),
+            None => String::new(),
+        },
+        |p| {
+            if p.get("type").and_then(Json::as_str) != Some("gameObject") {
+                return Json::Null;
+            }
+            p.get("id").cloned().unwrap_or(Json::Null)
+        },
+    );
+    if changed {
+        *id = value.as_u64().unwrap_or(0);
+    }
+    changed
+}
+
 // ------------------------------------------------------------------ schema of a component
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +132,7 @@ enum Kind {
     Choice,
     Asset,
     Object,
+    ObjectList,
 }
 
 struct SchemaEntry {
@@ -168,6 +194,9 @@ impl Archive for SchemaArchive {
     fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
     fn object_ref(&mut self, p: &PropInfo, _: &mut ObjectId) {
         self.push(Kind::Object, p, Vec::new());
+    }
+    fn object_refs(&mut self, p: &PropInfo, _: &mut Vec<ObjectId>) {
+        self.push(Kind::ObjectList, p, Vec::new());
     }
 }
 
@@ -828,6 +857,11 @@ impl EditorApp {
                     });
                     continue;
                 }
+                Kind::ObjectList => {
+                    let name = en.name.clone();
+                    f.imgui(move |a| a.object_list_field(target, &name));
+                    continue;
+                }
                 Kind::Int => f.add(NumericField::new(true, &label)).el(),
                 Kind::Float => match en.info.range {
                     Some((lo, hi)) => {
@@ -973,6 +1007,41 @@ impl EditorApp {
         }
         f.end();
         f.end();
+    }
+
+    /// A list of scene objects (a Cloth's root bones and colliders): a field per entry with a button that removes
+    /// it, and an empty field that appends the object picked or dropped into it.
+    fn object_list_field(&mut self, target: Target, name: &str) {
+        let engine = self.engine.clone();
+        let Some(props) = target_props(&engine, target) else { return };
+        let Some(list) = props.get(name).and_then(Json::as_array) else { return };
+        let mut ids: Vec<u64> = list.iter().map(|r| r.get("$ref").and_then(Json::as_u64).unwrap_or(0)).collect();
+        ui::text(&format!("{} ({})", pretty(name), ids.len()));
+        let mut changed = false;
+        let mut removed = None;
+        for (i, id) in ids.iter_mut().enumerate() {
+            changed |= object_row(&format!("{i}##{name}{i}"), id);
+            ui::same_line();
+            if ui::small_button(&format!("-##{name}{i}")) {
+                removed = Some(i);
+            }
+        }
+        let mut added = 0;
+        if object_row(&format!("Add##{name}"), &mut added) && added != 0 {
+            ids.push(added);
+            changed = true;
+        }
+        if let Some(i) = removed {
+            ids.remove(i);
+            changed = true;
+        }
+        if changed {
+            let refs: Vec<Json> = ids.iter().map(|&id| serde_json::json!({"$ref": id})).collect();
+            let mut patch = serde_json::Map::new();
+            patch.insert(name.to_string(), Json::Array(refs));
+            set_target_props(&engine, target, &Json::Object(patch));
+            self.mark_changed("Edit Component");
+        }
     }
 
     /// After a rebuild and a few times a second: prefab override highlights; the search filter when it or the

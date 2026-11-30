@@ -18,6 +18,7 @@ zengine-render = { workspace = true, features = ["wgsl", "glsl"] }
 zengine-physics.workspace = true
 zengine-anim.workspace = true
 zengine-audio.workspace = true
+zengine-cloth.workspace = true
 zengine-nav.workspace = true
 zengine-tilemap.workspace = true
 zengine-ui.workspace = true

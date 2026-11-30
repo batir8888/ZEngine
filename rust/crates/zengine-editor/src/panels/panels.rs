@@ -16,8 +16,8 @@ use zengine_assets::{AssetDatabase, AssetRecord, AssetType, Material, TextureFor
 use zengine_core::{Json, ObjectId, files};
 use zengine_math::{Color, Quat, Vec2, Vec3, Vec4};
 use zengine_scene::components::{
-    Animator, AudioSource, EmitterTransform, LodGroup, MeshRenderer, NavMeshSurface, ParticleSystem, ScriptComponent,
-    SpriteRenderer, Terrain, Tilemap,
+    Animator, AudioSource, Cloth, EmitterTransform, LodGroup, MeshRenderer, NavMeshSurface, ParticleSystem,
+    ScriptComponent, SpriteRenderer, Terrain, Tilemap,
 };
 use zengine_scene::{Scene, SceneSerializer};
 use zengine_script::{ScriptFieldInfo, ScriptableClass};
@@ -1052,10 +1052,15 @@ impl EditorApp {
             || d.is::<Tilemap>()
             || d.is::<Terrain>()
             || d.is::<ParticleSystem>()
+            || d.is::<Cloth>()
     }
 
     /// The extras of a component (immediate-mode items).
     pub fn draw_component_extras(&mut self, go: ObjectId, c: ObjectId) {
+        if self.scene().get_as::<Cloth>(c).is_some() {
+            self.draw_cloth_extras(c);
+            return;
+        }
         let (lod, nav, tilemap, terrain, particles) = {
             let scene = self.scene();
             let Some(e) = scene.component(c) else { return };

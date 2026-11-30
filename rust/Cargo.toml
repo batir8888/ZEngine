@@ -31,6 +31,7 @@ zengine-ui = { path = "crates/zengine-ui" }
 zengine-remote = { path = "crates/zengine-remote" }
 zengine-gi = { path = "crates/zengine-gi" }
 zengine-basisu = { path = "crates/zengine-basisu" }
+zengine-cloth = { path = "crates/zengine-cloth" }
 rand = "0.8"
 rustc-hash = "1.1"
 mimalloc = { version = "0.1", default-features = false }

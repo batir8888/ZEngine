@@ -1,0 +1,674 @@
+//! The particle solver: position based dynamics with a fixed step, every particle held to the animated pose it
+//! was built from by its constraints.
+
+use zengine_math::{Quat, Vec3};
+use zengine_scene::components::{CLOTH_COLLIDE_EDGE, CLOTH_COLLIDE_NONE, CLOTH_SPRING, Cloth};
+
+use crate::collide::{Contact, Shape};
+use crate::math::{angle_between, angle_of, finite, from_to, part_of, per_step, spring_step, turn_toward};
+
+/// No particle (a root's parent, a free particle's anchor).
+pub const NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attribute {
+    /// Stays at its animated position.
+    Fixed,
+    /// Simulated.
+    Move,
+    /// Simulated and pulled to its animated position by a spring.
+    Spring,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// Along a chain, or an edge of a mesh: keeps `stiffness`.
+    Structural,
+    /// Between chains and across their quads: keeps `lateral_stiffness`.
+    Lateral,
+}
+
+/// Two particles that keep their animated distance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Link {
+    pub a: u32,
+    pub b: u32,
+    pub kind: LinkKind,
+}
+
+/// Two triangles that share an edge, kept at their animated angle: the corners off the edge, then the edge.
+pub type Bend = [u32; 4];
+
+/// What the particles are and how they are tied, built once from the bones or the mesh. A parent comes before its
+/// children.
+#[derive(Clone, Debug, Default)]
+pub struct Topology {
+    pub attributes: Vec<Attribute>,
+    /// The particle each one bends against ([`NONE`]: none).
+    pub parents: Vec<u32>,
+    /// The ancestor each one is tethered to ([`NONE`]: none).
+    pub anchors: Vec<u32>,
+    /// 0 at the roots, 1 at the farthest tips.
+    pub depths: Vec<f32>,
+    pub links: Vec<Link>,
+    /// Segments that collide in edge mode.
+    pub edges: Vec<[u32; 2]>,
+    pub bends: Vec<Bend>,
+}
+
+impl Topology {
+    pub fn len(&self) -> usize {
+        self.attributes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.attributes.is_empty()
+    }
+
+    /// How easily constraints move a particle: those near the roots are heavier, so tips follow roots; a spring
+    /// particle is heavy against its chain, which hangs from it.
+    fn inverse_mass(&self, i: usize) -> f32 {
+        match self.attributes[i] {
+            Attribute::Fixed => 0.0,
+            Attribute::Spring => 0.25,
+            Attribute::Move => 1.0 / (1.0 + 2.0 * (1.0 - self.depths[i])),
+        }
+    }
+}
+
+/// The animated pose the particles follow at one instant, world space.
+#[derive(Clone, Debug, Default)]
+pub struct Pose {
+    pub positions: Vec<Vec3>,
+    /// Surface normals (mesh cloth; empty for bones).
+    pub normals: Vec<Vec3>,
+    /// The spring axis of spring particles, zero for the others (empty without springs).
+    pub axes: Vec<Vec3>,
+}
+
+impl Pose {
+    /// Sets this pose to the one the share `t` of the way from `from` to `to`.
+    pub(crate) fn between(&mut self, from: &Pose, to: &Pose, t: f32) {
+        let mix = |out: &mut Vec<Vec3>, a: &[Vec3], b: &[Vec3]| {
+            out.clear();
+            out.extend(a.iter().zip(b).map(|(&a, &b)| a.lerp(b, t)));
+        };
+        mix(&mut self.positions, &from.positions, &to.positions);
+        mix(&mut self.normals, &from.normals, &to.normals);
+        mix(&mut self.axes, &from.axes, &to.axes);
+    }
+}
+
+/// Where the cloth's own object is: its motion is what inertia feels.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Frame {
+    pub position: Vec3,
+    pub rotation: Quat,
+}
+
+impl Frame {
+    pub(crate) fn between(&self, to: &Frame, t: f32) -> Frame {
+        Frame { position: self.position.lerp(to.position, t), rotation: Quat::slerp(self.rotation, to.rotation, t) }
+    }
+
+    /// The motion from this frame to `to`: the translation and the rotation.
+    fn motion_to(&self, to: &Frame) -> (Vec3, Quat) {
+        (to.position - self.position, (to.rotation * self.rotation.inverse()).normalized())
+    }
+
+    /// Whether the object jumped on the way to `to`: farther than `distance` or turned more than `angle` degrees
+    /// (a limit of 0 never trips).
+    pub(crate) fn jumped(&self, to: &Frame, distance: f32, angle: f32) -> bool {
+        let (moved, turned) = self.motion_to(to);
+        (distance > 0.0 && moved.length() > distance) || (angle > 0.0 && angle_of(turned).to_degrees() > angle)
+    }
+}
+
+/// What one step reads besides the settings.
+pub(crate) struct Step<'a> {
+    pub dt: f32,
+    /// The animated pose at the end of the step.
+    pub base: &'a Pose,
+    /// The object at the start and at the end of the step.
+    pub from: Frame,
+    pub to: Frame,
+    /// The colliders at the end of the step and at its start (their motion drags particles by friction).
+    pub colliders: &'a [Shape],
+    pub colliders_before: &'a [Shape],
+    pub gravity: Vec3,
+    /// The wind's acceleration at a point.
+    pub wind: &'a dyn Fn(Vec3) -> Vec3,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Touch {
+    normal: Vec3,
+    velocity: Vec3,
+    count: u32,
+}
+
+/// The state of a simulation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Particles {
+    pub positions: Vec<Vec3>,
+    pub velocities: Vec<Vec3>,
+    /// Offsets from the animated pose after the step before the last one and after the last one: what is drawn is
+    /// between them.
+    earlier: Vec<Vec3>,
+    offsets: Vec<Vec3>,
+    // ---- scratch of a step
+    old: Vec<Vec3>,
+    /// Per particle: how far its segment turned from the animated pose.
+    turns: Vec<Quat>,
+    /// Length of the chain from the root, in the pose of the step.
+    lengths: Vec<f32>,
+    touches: Vec<Touch>,
+}
+
+impl Particles {
+    pub(crate) fn new(count: usize) -> Particles {
+        let zero = vec![Vec3::ZERO; count];
+        Particles {
+            positions: zero.clone(),
+            velocities: zero.clone(),
+            earlier: zero.clone(),
+            offsets: zero.clone(),
+            old: zero,
+            turns: vec![Quat::IDENTITY; count],
+            lengths: vec![0.0; count],
+            touches: vec![Touch::default(); count],
+        }
+    }
+
+    /// Puts every particle on the animated pose, at rest.
+    pub(crate) fn reset(&mut self, base: &Pose) {
+        self.positions.copy_from_slice(&base.positions);
+        self.velocities.fill(Vec3::ZERO);
+        self.earlier.fill(Vec3::ZERO);
+        self.offsets.fill(Vec3::ZERO);
+    }
+
+    /// Carries the cloth and its motion along with the object (a teleport that keeps the shape).
+    pub(crate) fn carry(&mut self, from: &Frame, to: &Frame) {
+        let (_, turn) = from.motion_to(to);
+        for p in &mut self.positions {
+            *p = to.position + turn.rotate(*p - from.position);
+        }
+        for list in [&mut self.velocities, &mut self.earlier, &mut self.offsets] {
+            for v in list {
+                *v = turn.rotate(*v);
+            }
+        }
+    }
+
+    /// Applies a script's velocity changes to the moving particles.
+    pub(crate) fn push(&mut self, topology: &Topology, add: Vec3, set: Option<Vec3>) {
+        for (i, v) in self.velocities.iter_mut().enumerate() {
+            if topology.attributes[i] == Attribute::Fixed {
+                continue;
+            }
+            if let Some(set) = set {
+                *v = set;
+            }
+            let share = if topology.attributes[i] == Attribute::Spring { 1.0 } else { topology.depths[i] };
+            *v += add * share;
+        }
+    }
+
+    pub(crate) fn step(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+        let h = step.dt;
+        self.carry_inertia(topology, s, step);
+        self.integrate(topology, s, step);
+        self.chain_lengths(topology, &step.base.positions);
+        self.tether(topology, s, &step.base.positions);
+        self.distances(topology, s, &step.base.positions, h);
+        self.angles(topology, s, &step.base.positions, h);
+        self.bending(topology, s, &step.base.positions, h);
+        self.touches.fill(Touch::default());
+        let collide = s.collision_mode != CLOTH_COLLIDE_NONE && !step.colliders.is_empty();
+        if collide {
+            self.collisions(topology, s, step);
+        }
+        // Lengths once more after what moved the particles, then the hard limits; colliders have the last word.
+        self.distances(topology, s, &step.base.positions, h);
+        self.spring_limit(topology, s, step.base);
+        self.motion_limit(topology, s, step.base);
+        if collide {
+            self.collisions(topology, s, step);
+        }
+        self.finish_velocities(topology, s, h);
+    }
+
+    /// Moves part of the object's own motion into the particles: with full inertia they stay where they were and the
+    /// constraints drag them, with none they ride along.
+    fn carry_inertia(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+        let (moved, turned) = step.from.motion_to(&step.to);
+        let angle = angle_of(turned);
+        if moved.dot(moved) < 1e-14 && angle < 1e-6 {
+            return;
+        }
+        // What is faster than the limits is carried rigidly.
+        let over = |amount: f32, limit: f32| {
+            if limit > 0.0 && amount > limit * step.dt { 1.0 - limit * step.dt / amount } else { 0.0 }
+        };
+        let over_move = over(moved.length(), s.movement_speed_limit);
+        let over_turn = over(angle, s.rotation_speed_limit.to_radians());
+        for i in 0..self.positions.len() {
+            if topology.attributes[i] == Attribute::Fixed {
+                continue;
+            }
+            let near = 1.0 - topology.depths[i];
+            let inertia = (s.inertia * (1.0 - s.depth_inertia * near * near)).clamp(0.0, 1.0);
+            let ride_move = 1.0 - inertia * (1.0 - over_move);
+            let ride_turn = part_of(turned, 1.0 - inertia * (1.0 - over_turn));
+            let p = self.positions[i] - step.from.position;
+            self.positions[i] = step.from.position + ride_turn.rotate(p) + moved * ride_move;
+            self.velocities[i] = ride_turn.rotate(self.velocities[i]);
+        }
+    }
+
+    fn integrate(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+        let h = step.dt;
+        let keep = 1.0 - per_step(0.2 * s.damping.clamp(0.0, 1.0), h);
+        // Spring bones rest on their animated pose: gravity is already part of it.
+        let gravity = if s.cloth_type == CLOTH_SPRING { Vec3::ZERO } else { step.gravity * s.gravity };
+        let spring = spring_step(s.spring_stiffness, h);
+        for i in 0..self.positions.len() {
+            if topology.attributes[i] == Attribute::Fixed {
+                self.positions[i] = step.base.positions[i];
+                self.old[i] = step.base.positions[i];
+                self.velocities[i] = Vec3::ZERO;
+                continue;
+            }
+            let mut v = self.velocities[i] * keep + gravity * h;
+            if s.wind != 0.0 {
+                v += (step.wind)(self.positions[i]) * (s.wind * h);
+            }
+            self.old[i] = self.positions[i];
+            self.positions[i] += v * h;
+            if topology.attributes[i] == Attribute::Spring {
+                self.positions[i] = self.positions[i].lerp(step.base.positions[i], spring);
+            }
+        }
+    }
+
+    fn chain_lengths(&mut self, topology: &Topology, base: &[Vec3]) {
+        for i in 0..self.lengths.len() {
+            let p = topology.parents[i];
+            self.lengths[i] =
+                if p == NONE { 0.0 } else { self.lengths[p as usize] + (base[i] - base[p as usize]).length() };
+        }
+    }
+
+    /// Keeps every particle between the straight distance to its anchor (compressed) and the length of the chain
+    /// between them (stretched): chains neither collapse nor drift apart however fast the roots move.
+    fn tether(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3]) {
+        for i in 0..self.positions.len() {
+            let anchor = topology.anchors[i];
+            if anchor == NONE || topology.attributes[i] == Attribute::Fixed {
+                continue;
+            }
+            let a = anchor as usize;
+            let farthest = (self.lengths[i] - self.lengths[a]) * (1.0 + s.tether_stretch.max(0.0));
+            let nearest = (base[i] - base[a]).length() * (1.0 - s.tether_compression.clamp(0.0, 1.0));
+            let d = self.positions[i] - self.positions[a];
+            let len = d.length();
+            if len > farthest && len > 1e-6 {
+                self.positions[i] = self.positions[a] + d * (farthest / len);
+            } else if len < nearest && len > 1e-6 {
+                self.positions[i] = self.positions[a] + d * (nearest / len);
+            }
+        }
+    }
+
+    fn distances(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3], h: f32) {
+        let structural = per_step(s.stiffness, h);
+        let lateral = per_step(s.lateral_stiffness, h);
+        for link in &topology.links {
+            let (a, b) = (link.a as usize, link.b as usize);
+            let (wa, wb) = (topology.inverse_mass(a), topology.inverse_mass(b));
+            if wa + wb <= 0.0 {
+                continue;
+            }
+            let d = self.positions[b] - self.positions[a];
+            let len = d.length();
+            if len <= 1e-6 {
+                continue;
+            }
+            let k = match link.kind {
+                LinkKind::Structural => structural,
+                LinkKind::Lateral => lateral,
+            };
+            let correction = d * ((len - (base[b] - base[a]).length()) / len * k / (wa + wb));
+            self.positions[a] += correction * wa;
+            self.positions[b] -= correction * wb;
+        }
+    }
+
+    /// From the roots to the tips: each segment is held within the angle limit of its animated direction, as turned
+    /// by the segments before it, and eased back toward it.
+    fn angles(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3], h: f32) {
+        let limit = s.angle_limit.max(0.0).to_radians();
+        let keep_speed = 1.0 - s.restoration_damping.clamp(0.0, 1.0);
+        for i in 0..self.positions.len() {
+            let p = topology.parents[i];
+            if p == NONE || topology.attributes[i] == Attribute::Fixed {
+                self.turns[i] = Quat::IDENTITY;
+                continue;
+            }
+            let p = p as usize;
+            let before = self.turns[p];
+            let target = before.rotate(base[i] - base[p]).normalize();
+            let segment = self.positions[i] - self.positions[p];
+            let len = segment.length();
+            if len <= 1e-6 || target == Vec3::ZERO {
+                self.turns[i] = before;
+                continue;
+            }
+            let mut dir = segment / len;
+            if s.angle_limit < 180.0 {
+                let angle = angle_between(target, dir);
+                if angle > limit {
+                    dir = turn_toward(target, dir, limit / angle);
+                    let held = self.positions[p] + dir * len;
+                    // The limit takes the motion past it away.
+                    self.old[i] += held - self.positions[i];
+                    self.positions[i] = held;
+                }
+            }
+            let tip = 1.0 + (s.restoration_tip - 1.0) * topology.depths[i];
+            let back = spring_step(s.restoration * tip, h);
+            if back > 0.0 {
+                dir = turn_toward(dir, target, back);
+                let eased = self.positions[p] + dir * len;
+                self.old[i] += (eased - self.positions[i]) * (1.0 - keep_speed);
+                self.positions[i] = eased;
+            }
+            self.turns[i] = (from_to(target, dir) * before).normalized();
+        }
+    }
+
+    fn bending(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3], h: f32) {
+        let k = per_step(s.bend_stiffness, h);
+        if k <= 0.0 {
+            return;
+        }
+        for bend in &topology.bends {
+            let [a, b, c, d] = bend.map(|i| i as usize);
+            let Some(rest) = fold_angle(base[a], base[b], base[c], base[d]) else { continue };
+            let mut p = [self.positions[a], self.positions[b], self.positions[c], self.positions[d]];
+            let w = [a, b, c, d].map(|i| topology.inverse_mass(i));
+            unfold(&mut p, w, rest, k);
+            for (i, p) in [a, b, c, d].into_iter().zip(p) {
+                self.positions[i] = p;
+            }
+        }
+    }
+
+    /// Spring particles stay within `spring_limit` of their animated position, less of it along the spring axis.
+    fn spring_limit(&mut self, topology: &Topology, s: &Cloth, base: &Pose) {
+        let limit = s.spring_limit.max(0.0);
+        let ratio = s.spring_normal_ratio.clamp(0.0, 1.0);
+        for i in 0..self.positions.len() {
+            if topology.attributes[i] != Attribute::Spring {
+                continue;
+            }
+            let mut offset = self.positions[i] - base.positions[i];
+            let axis = base.axes.get(i).copied().unwrap_or(Vec3::ZERO);
+            let mut along = offset.dot(axis);
+            offset -= axis * along;
+            // The limit is an ellipsoid: measure with the axis stretched to a sphere.
+            along = if ratio > 1e-4 { along / ratio } else { 0.0 };
+            let size = (offset.dot(offset) + along * along).sqrt();
+            let scale = if size > limit && size > 1e-9 { limit / size } else { 1.0 };
+            let held = base.positions[i] + (offset + axis * (along * ratio)) * scale;
+            self.positions[i] = held;
+        }
+    }
+
+    fn motion_limit(&mut self, topology: &Topology, s: &Cloth, base: &Pose) {
+        let backstop = s.backstop_radius > 0.0 && base.normals.len() == self.positions.len();
+        if s.max_distance <= 0.0 && !backstop {
+            return;
+        }
+        for i in 0..self.positions.len() {
+            if topology.attributes[i] == Attribute::Fixed {
+                continue;
+            }
+            if s.max_distance > 0.0 {
+                let farthest = s.max_distance * topology.depths[i];
+                let d = self.positions[i] - base.positions[i];
+                let len = d.length();
+                if len > farthest {
+                    self.positions[i] = base.positions[i] + d * (farthest / len.max(1e-9));
+                }
+            }
+            if backstop {
+                let center = base.positions[i] - base.normals[i] * (s.backstop_distance + s.backstop_radius);
+                let d = self.positions[i] - center;
+                let len = d.length();
+                if len < s.backstop_radius && len > 1e-6 {
+                    self.positions[i] = center + d * (s.backstop_radius / len);
+                }
+            }
+        }
+    }
+
+    fn touch(&mut self, i: usize, contact: &Contact, velocity: Vec3) {
+        let t = &mut self.touches[i];
+        t.normal += contact.normal;
+        t.velocity += velocity;
+        t.count += 1;
+    }
+
+    fn collisions(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+        let radius = |i: usize| (s.radius * (1.0 + (s.radius_tip - 1.0) * topology.depths[i])).max(0.0);
+        for (k, shape) in step.colliders.iter().enumerate() {
+            let before = step.colliders_before.get(k).unwrap_or(shape);
+            let (low, high) = shape.bounds();
+            // Whether the box from `a` to `b`, grown by `r`, misses the collider's.
+            let apart = |a: Vec3, b: Vec3, r: f32| {
+                let (min, max) = (a.min(b), a.max(b));
+                min.x - r > high.x
+                    || min.y - r > high.y
+                    || min.z - r > high.z
+                    || max.x + r < low.x
+                    || max.y + r < low.y
+                    || max.z + r < low.z
+            };
+            if s.collision_mode == CLOTH_COLLIDE_EDGE {
+                for &[a, b] in &topology.edges {
+                    let (a, b) = (a as usize, b as usize);
+                    let (wa, wb) = (topology.inverse_mass(a), topology.inverse_mass(b));
+                    if wa + wb <= 0.0 {
+                        continue;
+                    }
+                    let (p0, p1) = (self.positions[a], self.positions[b]);
+                    if apart(p0, p1, radius(a).max(radius(b))) {
+                        continue;
+                    }
+                    // A segment held by a pinned end inside the collider cannot get out (hair rooted in a head):
+                    // its other end is left to the point test.
+                    if (wa <= 0.0 && shape.touch_point(p0, radius(a)).is_some())
+                        || (wb <= 0.0 && shape.touch_point(p1, radius(b)).is_some())
+                    {
+                        continue;
+                    }
+                    let Some(hit) = shape.touch_segment(p0, p1, radius(a), radius(b)) else { continue };
+                    let (ta, tb) = (1.0 - hit.along, hit.along);
+                    // Near a pinned end the free one would have to move many times the depth: left alone too.
+                    if (wa <= 0.0 && tb < 0.5) || (wb <= 0.0 && ta < 0.5) {
+                        continue;
+                    }
+                    let weight = ta * ta * wa + tb * tb * wb;
+                    if weight <= 1e-6 {
+                        continue;
+                    }
+                    let push = hit.contact.normal * (hit.contact.depth / weight);
+                    let velocity = shape.velocity_at(before, hit.contact.at, step.dt);
+                    for (i, t, w) in [(a, ta, wa), (b, tb, wb)] {
+                        if t * w > 0.0 {
+                            self.positions[i] += push * (t * w);
+                            self.touch(i, &hit.contact, velocity);
+                        }
+                    }
+                }
+            }
+            for i in 0..self.positions.len() {
+                if topology.attributes[i] == Attribute::Fixed || apart(self.positions[i], self.positions[i], radius(i)) {
+                    continue;
+                }
+                if let Some(contact) = shape.touch_point(self.positions[i], radius(i)) {
+                    self.positions[i] += contact.normal * contact.depth;
+                    let velocity = shape.velocity_at(before, contact.at, step.dt);
+                    self.touch(i, &contact, velocity);
+                }
+            }
+        }
+    }
+
+    fn finish_velocities(&mut self, topology: &Topology, s: &Cloth, h: f32) {
+        let drag = per_step(s.friction, h);
+        for i in 0..self.positions.len() {
+            if topology.attributes[i] == Attribute::Fixed {
+                continue;
+            }
+            let mut v = (self.positions[i] - self.old[i]) / h;
+            let touch = self.touches[i];
+            if touch.count > 0 {
+                let normal = touch.normal.normalize();
+                let surface = touch.velocity / touch.count as f32;
+                let relative = v - surface;
+                let into = relative.dot(normal);
+                let sliding = relative - normal * into;
+                v = surface + sliding * (1.0 - drag) + normal * into.max(0.0);
+            }
+            if s.particle_speed_limit > 0.0 {
+                let speed = v.length();
+                if speed > s.particle_speed_limit {
+                    v *= s.particle_speed_limit / speed;
+                }
+            }
+            self.velocities[i] = v;
+        }
+    }
+
+    /// Remembers where the particles ended up relative to the pose of the step just taken.
+    pub(crate) fn finish_step(&mut self, base: &Pose) {
+        std::mem::swap(&mut self.earlier, &mut self.offsets);
+        for ((o, p), b) in self.offsets.iter_mut().zip(&self.positions).zip(&base.positions) {
+            *o = *p - *b;
+        }
+    }
+
+    /// What to draw over the pose `base`, `t` of a step after the one before the last.
+    pub(crate) fn blended(&self, base: &Pose, t: f32, out: &mut Vec<Vec3>) {
+        out.clear();
+        out.extend(
+            base.positions.iter().zip(self.earlier.iter().zip(&self.offsets)).map(|(&b, (&a, &z))| b + a.lerp(z, t)),
+        );
+    }
+
+    pub(crate) fn is_finite(&self) -> bool {
+        self.positions.iter().chain(&self.velocities).all(|&v| finite(v))
+    }
+}
+
+/// The signed angle between the triangles (`a`, `c`, `d`) and (`b`, `d`, `c`) about their edge `c`-`d`, zero when
+/// they lie flat on opposite sides of it. None for degenerate ones.
+pub(crate) fn fold_angle(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option<f32> {
+    let edge = d - c;
+    let n1 = (c - a).cross(d - a);
+    let n2 = (d - b).cross(c - b);
+    let len = edge.length();
+    if len <= 1e-6 || n1.dot(n1) <= 1e-14 || n2.dot(n2) <= 1e-14 {
+        return None;
+    }
+    Some((n1.cross(n2).dot(edge) / len).atan2(n1.dot(n2)))
+}
+
+/// Moves the four corners the share `k` of the way to the fold angle `rest` (Bridson et al. 2003).
+fn unfold(p: &mut [Vec3; 4], w: [f32; 4], rest: f32, k: f32) {
+    let [a, b, c, d] = *p;
+    let Some(angle) = fold_angle(a, b, c, d) else { return };
+    let mut error = angle - rest;
+    if error > std::f32::consts::PI {
+        error -= std::f32::consts::TAU;
+    } else if error < -std::f32::consts::PI {
+        error += std::f32::consts::TAU;
+    }
+    // A limit on the correction of a step: folds that are far off come back over several.
+    let error = error.clamp(-0.5, 0.5);
+    let edge = d - c;
+    let len = edge.length();
+    let n1 = (c - a).cross(d - a);
+    let n2 = (d - b).cross(c - b);
+    let (n1, n2) = (n1 / n1.dot(n1), n2 / n2.dot(n2));
+    // The angle changes by minus these per unit each corner moves.
+    let grad = [
+        n1 * len,
+        n2 * len,
+        n1 * ((a - d).dot(edge) / len) + n2 * ((b - d).dot(edge) / len),
+        n1 * ((c - a).dot(edge) / len) + n2 * ((c - b).dot(edge) / len),
+    ];
+    let sum: f32 = grad.iter().zip(w).map(|(g, w)| w * g.dot(*g)).sum();
+    if sum <= 1e-12 {
+        return;
+    }
+    let scale = error / sum * k;
+    for i in 0..4 {
+        p[i] += grad[i] * (scale * w[i]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(x: f32, y: f32, z: f32) -> Vec3 {
+        Vec3::new(x, y, z)
+    }
+
+    #[test]
+    fn fold_angle_and_its_correction() {
+        let flat = [v(0.5, 0.0, 1.0), v(0.5, 0.0, -1.0), v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0)];
+        assert!(fold_angle(flat[0], flat[1], flat[2], flat[3]).expect("flat").abs() < 1e-6);
+        let mut p = flat;
+        p[0] = v(0.5, 0.8, 0.6);
+        let folded = fold_angle(p[0], p[1], p[2], p[3]).expect("folded");
+        assert!(folded.abs() > 0.5);
+        // The gradients agree with the angle's change: one step takes a small share of the error, repeats take it all.
+        let mut q = p;
+        unfold(&mut q, [1.0; 4], 0.0, 0.1);
+        let after = fold_angle(q[0], q[1], q[2], q[3]).expect("after");
+        let error = folded.abs().min(0.5);
+        assert!((folded.abs() - after.abs() - error * 0.1).abs() < error * 0.02, "{folded} -> {after}");
+        for _ in 0..200 {
+            unfold(&mut q, [1.0; 4], 0.0, 0.5);
+        }
+        assert!(fold_angle(q[0], q[1], q[2], q[3]).expect("settled").abs() < 1e-3);
+        // Toward a rest angle of the other sign, and with pinned corners, which stay.
+        let mut r = p;
+        for _ in 0..200 {
+            unfold(&mut r, [0.0, 1.0, 1.0, 0.0], -folded * 0.5, 0.5);
+        }
+        assert!((fold_angle(r[0], r[1], r[2], r[3]).expect("rest") + folded * 0.5).abs() < 1e-2);
+        assert_eq!((r[0], r[3]), (p[0], p[3]));
+        assert!(fold_angle(v(0.0, 0.0, 0.0), flat[1], flat[2], flat[3]).is_none());
+    }
+
+    /// The gradient of the fold angle, measured: moving each corner changes the angle as `unfold` assumes.
+    #[test]
+    fn fold_gradient_matches_finite_differences() {
+        let p = [v(0.4, 0.5, 0.9), v(0.7, -0.1, -0.8), v(-0.1, 0.0, 0.1), v(1.1, 0.2, -0.1)];
+        let angle = |p: &[Vec3; 4]| fold_angle(p[0], p[1], p[2], p[3]).expect("angle");
+        for corner in 0..4 {
+            let mut weights = [0.0; 4];
+            weights[corner] = 1.0;
+            let mut q = p;
+            unfold(&mut q, weights, angle(&p) - 0.01, 1.0);
+            // One corner alone removes the whole of a small error.
+            assert!((angle(&q) - (angle(&p) - 0.01)).abs() < 2e-3, "corner {corner}: {} {}", angle(&p), angle(&q));
+        }
+    }
+}

@@ -3,10 +3,13 @@
 
 use std::ffi::{c_char, c_void};
 
-use zengine_scene::components::{Animator, EmitterTransform, ParticleSystem, SkinnedMeshRenderer, VertexDeformer};
+use zengine_math::Vec3;
+use zengine_scene::components::{
+    Animator, Cloth, EmitterTransform, ParticleSystem, SkinnedMeshRenderer, VertexDeformer,
+};
 use zengine_script::NativeApi;
 
-use super::{atoi, bridge, copy_str, text, write};
+use super::{atoi, bridge, copy_str, scan_f32, text, write};
 
 unsafe extern "C" fn audio_play(comp: u32) -> i32 {
     bridge("audio_play", 0, |e| {
@@ -41,11 +44,35 @@ unsafe extern "C" fn comp_call(
             unsafe { write(result, &[v]) };
             1
         };
-        let (is_particles, is_animator, owner) = {
+        let (is_particles, is_animator, is_cloth, owner) = {
             let scene = e.scene().borrow();
             let Some(c) = scene.component(comp) else { return 0 };
-            (c.data.is::<ParticleSystem>(), c.data.is::<Animator>(), c.owner)
+            (c.data.is::<ParticleSystem>(), c.data.is::<Animator>(), c.data.is::<Cloth>(), c.owner)
         };
+        if is_cloth {
+            if m == "ParticleCount" {
+                return ret(e.cloth().borrow().particle_count(comp) as f32);
+            }
+            let mut scene = e.scene().borrow_mut();
+            let Some(cloth) = scene.get_as_mut::<Cloth>(comp) else { return 0 };
+            return match m.as_str() {
+                "Reset" => {
+                    cloth.commands.reset = true;
+                    1
+                }
+                // The velocity as "x y z"; a non-zero number replaces the particles' velocities with it.
+                "AddVelocity" => {
+                    let mut v = [0.0f32; 3];
+                    if scan_f32(&s, &mut v) != 3 || !v.iter().all(|f| f.is_finite()) {
+                        return 0;
+                    }
+                    cloth.add_velocity(Vec3::new(v[0], v[1], v[2]), farg != 0.0);
+                    1
+                }
+                "ApplyPreset" => cloth.apply_preset(&s) as i32,
+                _ => 0,
+            };
+        }
         if is_particles {
             let mut scene = e.scene().borrow_mut();
             let emitter = EmitterTransform::of(&scene, owner);

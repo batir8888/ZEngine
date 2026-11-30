@@ -12,7 +12,7 @@ use zengine_engine::{
 };
 use zengine_math::{Color, Vec2, Vec3};
 use zengine_render::UiDrawData;
-use zengine_scene::components::{BoxCollider2D, ParticleSystem, Rigidbody2D, ScriptComponent, UIDocument};
+use zengine_scene::components::{BoxCollider2D, Cloth, ParticleSystem, Rigidbody2D, ScriptComponent, UIDocument};
 use zengine_scene::{Scene, SceneSerializer};
 use zengine_script::NativeApi;
 
@@ -153,6 +153,52 @@ fn play_mode_physics_and_restore() {
     // Ticks in edit mode do nothing.
     e.tick(1.0 / 60.0);
     assert_eq!(y_of(&e, "Ball 1"), start);
+}
+
+#[test]
+fn cloth_moves_bones_while_playing_and_stop_restores_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = project(tmp.path(), "EngineCloth");
+    let e = engine(&root);
+    e.new_scene("Hair");
+    {
+        let mut s = e.scene().borrow_mut();
+        let mut parent = s.create("Head", None);
+        let head = parent;
+        let mut bones = Vec::new();
+        for i in 0..4 {
+            parent = s.create(&format!("Hair {i}"), Some(parent));
+            s.transform_mut(parent).local_position =
+                if i == 0 { Vec3::new(0.0, 3.0, 0.0) } else { Vec3::new(0.25, 0.0, 0.0) };
+            bones.push(parent);
+        }
+        s.add(head, Cloth { root_bones: vec![bones[0]], restoration: 0.0, damping: 0.3, ..Cloth::default() });
+    }
+    assert!(e.save_scene("Assets/Scenes/Hair.scene"));
+    let saved = SceneSerializer::save(&mut e.scene().borrow_mut());
+
+    assert!(e.enter_play());
+    for _ in 0..180 {
+        e.tick(1.0 / 60.0);
+    }
+    assert!(y_of(&e, "Hair 3") < 2.35, "the hair hangs: {}", y_of(&e, "Hair 3"));
+    // Paused: the simulated pose stays.
+    e.set_paused(true);
+    e.tick(1.0 / 60.0);
+    assert!(y_of(&e, "Hair 3") < 2.35);
+    e.set_paused(false);
+    // Another scene load starts over from its pose.
+    e.request_scene_load("Assets/Scenes/Hair.scene");
+    e.tick(1.0 / 60.0);
+    assert!(y_of(&e, "Hair 3") > 2.95, "{}", y_of(&e, "Hair 3"));
+    for _ in 0..180 {
+        e.tick(1.0 / 60.0);
+    }
+    assert!(y_of(&e, "Hair 3") < 2.35);
+    e.exit_play();
+    assert!(e.cloth().borrow().is_empty());
+    assert_eq!(y_of(&e, "Hair 3"), 3.0);
+    assert_eq!(SceneSerializer::save(&mut e.scene().borrow_mut()), saved);
 }
 
 #[test]

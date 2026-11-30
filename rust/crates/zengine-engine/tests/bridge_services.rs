@@ -1,5 +1,5 @@
 //! C# scripts through the bridge (part of the port of tests/smoke_scripting.cpp, see `bridge_scripting`): the
-//! script API of HTTP, playables, timelines, navigation, touch and pen, runtime services and audio.
+//! script API of HTTP, playables, timelines, navigation, touch and pen, runtime services, cloth and audio.
 
 mod bridge;
 mod common;
@@ -28,6 +28,7 @@ fn scripts_through_the_bridge() {
     navigation(&engine, &root);
     touch_and_pen(&engine, &root);
     services(&engine, &root);
+    cloth(&engine, &root);
     audio(&engine, &root);
 
     engine.shutdown();
@@ -657,6 +658,85 @@ public class ServiceProbe : MonoBehaviour
     assert!(e.debug_lines().is_empty());
     let _ = std::fs::remove_dir_all(e.persistent_data_path());
     e.target_frame_rate.set(-1.0);
+}
+
+/// The Cloth API: a chain made by a script drops onto a plane collider, and scripts see the animated bones.
+fn cloth(e: &Engine, root: &Path) {
+    write(
+        &root.join("Assets/Scripts/ClothProbe.cs"),
+        r#"using ZEngine;
+
+public class ClothProbe : MonoBehaviour
+{
+    Cloth cloth;
+    Transform tip;
+    int frame;
+
+    void Start()
+    {
+        var hair = new GameObject("HairRoot").transform;
+        hair.position = new float3(0, 3, 0);
+        tip = hair;
+        for (int i = 1; i < 4; i++)
+        {
+            var bone = new GameObject("HairBone" + i).transform;
+            bone.SetParent(tip, false);
+            bone.localPosition = new float3(0.2f, 0, 0);
+            tip = bone;
+        }
+        var floor = new GameObject("ClothFloor").AddComponent<ClothPlaneCollider>();
+        floor.transform.position = new float3(0, 2.8f, 0);
+        var ball = new GameObject("ClothBall").AddComponent<ClothSphereCollider>();
+        ball.radius = 0.25f;
+        var leg = new GameObject("ClothLeg").AddComponent<ClothCapsuleCollider>();
+        leg.endRadius = 0.05f;
+        cloth = gameObject.AddComponent<Cloth>();
+        cloth.rootBones = new[] { hair };
+        cloth.colliders = new[] { floor.gameObject };
+        bool applied = cloth.ApplyPreset(ClothPreset.Skirt);
+        cloth.restoration = 0f;
+        cloth.collisionMode = ClothCollisionMode.Point;
+        cloth.radius = 0.01f;
+        cloth.springAxis = new float3(0, 1, 0);
+        cloth.teleportMode = ClothTeleportMode.Keep;
+        new GameObject("Cloth:" + applied + ":" + (cloth.rootBones.Length == 1 && cloth.rootBones[0] == hair) + ":"
+                       + (cloth.colliders.Length == 1 && cloth.colliders[0] == floor.gameObject) + ":" + cloth.clothType + ":"
+                       + cloth.angleLimit + ":" + cloth.collisionMode + ":" + cloth.springAxis.y + ":" + cloth.teleportMode + ":"
+                       + (GetComponent<Cloth>() == cloth) + ":" + cloth.fixedBones.Length + ":" + (cloth.targetRenderer == null));
+        new GameObject("Colliders:" + ball.radius + ":" + leg.endRadius + ":" + leg.height + ":" + leg.direction);
+    }
+
+    void Update()
+    {
+        frame++;
+        // A bone read in Update has its own pose again, not the simulated one.
+        if (frame == 90) new GameObject("Pose:" + (math.abs(tip.position.y - 3f) < 0.001f) + ":" + cloth.particleCount);
+        if (frame == 91) cloth.AddVelocity(new float3(0, 0, 3.5f));
+        if (frame == 130) cloth.ResetCloth();
+    }
+}
+"#,
+    );
+    rebuild(e);
+    host(e, "ClothHost", "ClothProbe");
+    assert!(e.enter_play());
+    tick(e, 89, DT);
+    let tip_at = |e: &Engine| {
+        let s = e.scene().borrow();
+        s.position(find(e, "HairBone3"))
+    };
+    let resting = tip_at(e);
+    assert!(resting.y > 2.8 && resting.y < 2.86, "the chain lies on the plane: {resting:?}");
+    tick(e, 6, DT);
+    let pushed = tip_at(e);
+    assert!(pushed.z > resting.z + 0.02, "pushed: {resting:?} -> {pushed:?}");
+    for n in ["Cloth:True:True:True:BoneCloth:90:Point:1:Keep:True:0:True", "Colliders:0.25:0.05:0.4:1", "Pose:True:5"]
+    {
+        assert!(has(e, n), "{n} missing: {:?}", names(e));
+    }
+    tick(e, 35, DT);
+    assert!((tip_at(e) - Vec3::new(0.6, 3.0, 0.0)).length() < 0.05, "reset: {:?}", tip_at(e));
+    e.exit_play();
 }
 
 fn audio(e: &Engine, root: &Path) {
