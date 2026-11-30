@@ -14,7 +14,7 @@ use zengine_assets::prefab;
 use zengine_core::{Json, ObjectId};
 use zengine_engine::{Engine, PlayState};
 use zengine_math::{Color, Quat, Vec2, Vec3};
-use zengine_scene::components::ScriptComponent;
+use zengine_scene::components::{Cloth, ScriptComponent};
 use zengine_scene::{Archive, JsonReader, JsonWriter, PropInfo};
 use zengine_ui::uitk::{
     BindingSource, Button, ColorField, DropdownField, Element, EventType, Label, NumericField, Painter, Rect, Slider,
@@ -460,6 +460,9 @@ impl EditorApp {
             s += &format!("|{c}");
             if let Some(sc) = scene.get_as::<ScriptComponent>(c) {
                 s += &format!(":{}", sc.script_type);
+            }
+            if let Some(cloth) = scene.get_as::<Cloth>(c) {
+                s += &format!(":{}", cloth.cloth_type); // another type shows other fields
             }
         }
         s

@@ -36,8 +36,13 @@ pub struct Link {
     pub kind: LinkKind,
 }
 
-/// Two triangles that share an edge, kept at their animated angle: the corners off the edge, then the edge.
-pub type Bend = [u32; 4];
+/// Two triangles that share an edge, kept at the angle they have in the mesh: the corners off the edge, the edge,
+/// and that angle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bend {
+    pub corners: [u32; 4],
+    pub rest: f32,
+}
 
 /// What the particles are and how they are tied, built once from the bones or the mesh. A parent comes before its
 /// children.
@@ -223,7 +228,7 @@ impl Particles {
         self.tether(topology, s, &step.base.positions);
         self.distances(topology, s, &step.base.positions, h);
         self.angles(topology, s, &step.base.positions, h);
-        self.bending(topology, s, &step.base.positions, h);
+        self.bending(topology, s, h);
         self.touches.fill(Touch::default());
         let collide = s.collision_mode != CLOTH_COLLIDE_NONE && !step.colliders.is_empty();
         if collide {
@@ -391,18 +396,16 @@ impl Particles {
         }
     }
 
-    fn bending(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3], h: f32) {
+    fn bending(&mut self, topology: &Topology, s: &Cloth, h: f32) {
         let k = per_step(s.bend_stiffness, h);
         if k <= 0.0 {
             return;
         }
         for bend in &topology.bends {
-            let [a, b, c, d] = bend.map(|i| i as usize);
-            let Some(rest) = fold_angle(base[a], base[b], base[c], base[d]) else { continue };
-            let mut p = [self.positions[a], self.positions[b], self.positions[c], self.positions[d]];
-            let w = [a, b, c, d].map(|i| topology.inverse_mass(i));
-            unfold(&mut p, w, rest, k);
-            for (i, p) in [a, b, c, d].into_iter().zip(p) {
+            let corners = bend.corners.map(|i| i as usize);
+            let mut p = corners.map(|i| self.positions[i]);
+            unfold(&mut p, corners.map(|i| topology.inverse_mass(i)), bend.rest, k);
+            for (i, p) in corners.into_iter().zip(p) {
                 self.positions[i] = p;
             }
         }

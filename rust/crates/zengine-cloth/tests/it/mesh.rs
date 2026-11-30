@@ -323,6 +323,50 @@ fn nothing_pinned_or_no_skin_does_not_run_and_removal_releases() {
 }
 
 #[test]
+fn a_kept_preview_follows_the_pose_and_the_setup() {
+    let mut s = Sheet::new(settings());
+    let mut kept = zengine_cloth::Preview::default();
+    let first = kept.show(&mut s.db, &s.scene, s.cloth).expect("preview");
+    s.scene.transform_mut(s.pole).local_position.y = 3.0;
+    let moved = kept.show(&mut s.db, &s.scene, s.cloth).expect("preview");
+    assert_eq!(moved.particles.len(), first.particles.len());
+    let highest = |c: &zengine_cloth::ClothDebug| c.particles.iter().map(|p| p.position.y).fold(f32::MIN, f32::max);
+    assert!((highest(&moved) - highest(&first) - 1.0).abs() < 1e-5, "reads this frame's bones");
+    // A coarser cloth is built again; without anything pinned there is none until that changes.
+    s.scene.get_as_mut::<Cloth>(s.cloth).expect("cloth").reduction = CELL * 1.5;
+    assert!(kept.show(&mut s.db, &s.scene, s.cloth).expect("preview").particles.len() < first.particles.len());
+    s.scene.get_as_mut::<Cloth>(s.cloth).expect("cloth").fixed_bones.clear();
+    assert!(kept.show(&mut s.db, &s.scene, s.cloth).is_none() && kept.show(&mut s.db, &s.scene, s.cloth).is_none());
+    s.scene.get_as_mut::<Cloth>(s.cloth).expect("cloth").fixed_bones = vec![s.pole];
+    assert!(kept.show(&mut s.db, &s.scene, s.cloth).is_some());
+}
+
+#[test]
+fn bending_keeps_a_sheet_flatter() {
+    // As the sheet swings down: the most its middle leaves the straight line from the pinned edge to the free one.
+    let curled = |bend_stiffness: f32| {
+        let mut s = Sheet::new(Cloth { bend_stiffness, ..settings() });
+        let mut most = 0.0f32;
+        for _ in 0..60 {
+            s.run(1.0 / 60.0);
+            let drawn = s.drawn();
+            let mesh = sheet();
+            let at = |x: f32| {
+                let i = mesh.vertices.iter().position(|v| v.position.x == x && v.position.z == 0.25).expect("vertex");
+                drawn[i].0
+            };
+            let (start, middle, end) = (at(0.0), at(0.5), at(1.0));
+            let along = (end - start).normalize();
+            let off = (middle - start) - along * (middle - start).dot(along);
+            most = most.max(off.length());
+        }
+        most
+    };
+    let (loose, stiff) = (curled(0.0), curled(1.0));
+    assert!(loose > 0.03 && stiff < loose * 0.6, "loose {loose}, stiff {stiff}");
+}
+
+#[test]
 fn the_backstop_keeps_the_sheet_off_the_body_side() {
     // Normals face up: the backstop is below, a ball under each particle that it cannot enter.
     let mut s = Sheet::new(Cloth { backstop_radius: 1.0, backstop_distance: 0.05, max_distance: 0.0, ..settings() });

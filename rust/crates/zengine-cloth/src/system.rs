@@ -6,7 +6,7 @@ use zengine_assets::AssetDatabase;
 use zengine_core::{FastMap, ObjectId, log_warn};
 use zengine_math::Vec3;
 use zengine_scene::Scene;
-use zengine_scene::components::{CLOTH_MESH, CLOTH_TELEPORT_RESET, Cloth, WindSource, WindZone};
+use zengine_scene::components::{CLOTH_MESH, CLOTH_TELEPORT_RESET, Cloth, SkinnedMeshRenderer, WindSource, WindZone};
 
 use crate::collide::{self, Shape};
 use crate::solver::{Attribute, Frame, Particles, Pose, Step, Topology};
@@ -19,6 +19,10 @@ const MAX_STEPS: u32 = 4;
 pub(crate) trait Rig {
     /// Whether what it was built from is still there and as it was.
     fn is_valid(&self, scene: &Scene) -> bool;
+    /// Whether the assets it was built from have not been imported again.
+    fn is_current(&self, _db: &mut AssetDatabase) -> bool {
+        true
+    }
     /// The animated pose of this frame. False when it cannot be read.
     fn read(&mut self, scene: &Scene, cloth: &Cloth, pose: &mut Pose) -> bool;
     /// Shows the simulated positions in place of the pose that was read.
@@ -98,23 +102,27 @@ fn debug_of(cloth: &Cloth, topology: &Topology, positions: &[Vec3]) -> ClothDebu
     ClothDebug { particles, links: topology.links.iter().map(|l| [l.a, l.b]).collect() }
 }
 
-/// A number that changes with the settings a rig is built from.
-fn setup_key(owner: ObjectId, c: &Cloth) -> u64 {
+/// A number that changes with the settings a rig is built from, and for mesh cloth with what the renderer draws.
+fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (owner, c.cloth_type, c.connection, c.renderer, &c.paint_map, &c.root_bones, &c.fixed_bones).hash(&mut h);
     for f in [c.tip_length, c.tip_axis.x, c.tip_axis.y, c.tip_axis.z, c.pin_height, c.reduction] {
         f.to_bits().hash(&mut h);
     }
+    if c.cloth_type == CLOTH_MESH {
+        let object = if c.renderer != 0 { c.renderer } else { owner };
+        if scene.is_alive(object)
+            && let Some(r) = scene.get_component::<SkinnedMeshRenderer>(object)
+        {
+            r.mesh.hash(&mut h);
+            r.bone_objects(scene).hash(&mut h);
+        }
+    }
     h.finish()
 }
 
 /// What the cloth simulates. An error says why there is nothing, empty when that needs no saying (no roots yet).
-fn build_rig(
-    db: &mut AssetDatabase,
-    scene: &Scene,
-    owner: ObjectId,
-    cloth: &Cloth,
-) -> Result<(Box<dyn Rig>, Topology), String> {
+fn build_rig(db: &mut AssetDatabase, scene: &Scene, owner: ObjectId, cloth: &Cloth) -> Built {
     if cloth.cloth_type == CLOTH_MESH {
         let (rig, topology) = mesh::build(db, scene, owner, cloth)?;
         Ok((Box::new(rig), topology))
@@ -124,13 +132,41 @@ fn build_rig(
     }
 }
 
-/// What a cloth would simulate, in its current pose (gizmos in edit mode); None when it has nothing to.
+/// A rig and what it is made of, or why there is none.
+type Built = Result<(Box<dyn Rig>, Topology), String>;
+
+/// What a cloth would simulate, in its current pose (gizmos in edit mode). It keeps what it built: for a large mesh
+/// that takes tens of milliseconds, too long for every frame.
+#[derive(Default)]
+pub struct Preview {
+    built: Option<(u64, Built)>,
+    pose: Pose,
+}
+
+impl Preview {
+    /// The particles of cloth `component`; None when it has nothing to simulate.
+    pub fn show(&mut self, db: &mut AssetDatabase, scene: &Scene, component: ObjectId) -> Option<ClothDebug> {
+        let owner = scene.component_owner(component)?;
+        let cloth = scene.get_as::<Cloth>(component)?;
+        let key = setup_key(scene, owner, cloth);
+        let keep = self.built.as_ref().is_some_and(|(k, built)| {
+            // Chains are cheap to build and follow every change of the hierarchy that way.
+            *k == key
+                && cloth.cloth_type == CLOTH_MESH
+                && built.as_ref().map_or(true, |(rig, _)| rig.is_valid(scene) && rig.is_current(db))
+        });
+        if !keep {
+            self.built = Some((key, build_rig(db, scene, owner, cloth)));
+        }
+        let (_, built) = self.built.as_mut()?;
+        let (rig, topology) = built.as_mut().ok()?;
+        rig.read(scene, cloth, &mut self.pose).then(|| debug_of(cloth, topology, &self.pose.positions))
+    }
+}
+
+/// [`Preview::show`] once.
 pub fn preview(db: &mut AssetDatabase, scene: &Scene, component: ObjectId) -> Option<ClothDebug> {
-    let owner = scene.component_owner(component)?;
-    let cloth = scene.get_as::<Cloth>(component)?;
-    let (mut rig, topology) = build_rig(db, scene, owner, cloth).ok()?;
-    let mut pose = Pose::default();
-    rig.read(scene, cloth, &mut pose).then(|| debug_of(cloth, &topology, &pose.positions))
+    Preview::default().show(db, scene, component)
 }
 
 impl Instance {
@@ -257,8 +293,8 @@ fn height_of(scene: &Scene, mut go: ObjectId) -> u32 {
 #[derive(Default)]
 pub struct ClothSystem {
     instances: FastMap<ObjectId, Instance>,
-    /// Why a cloth does not run, as last logged.
-    warned: FastMap<ObjectId, String>,
+    /// Cloths that had nothing to simulate, by the [`setup_key`] they failed with: not tried again until it changes.
+    failed: FastMap<ObjectId, u64>,
     updates: u64,
 }
 
@@ -270,7 +306,7 @@ impl ClothSystem {
     /// Forgets every simulation without touching the scene (the scene is replaced or restored).
     pub fn clear(&mut self) {
         self.instances.clear();
-        self.warned.clear();
+        self.failed.clear();
     }
 
     /// Gives bones back their own pose. Called before a frame's logic, so that scripts and animation work from it
@@ -298,7 +334,7 @@ impl ClothSystem {
         list.sort_by_key(|&(height, ..)| height);
         for (_, id, owner) in list {
             let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
-            let key = setup_key(owner, &cloth);
+            let key = setup_key(scene, owner, &cloth);
             let mut instance = self.instances.remove(&id);
             if let Some(i) = &mut instance
                 && (i.key != key || !i.rig.is_valid(scene))
@@ -306,18 +342,18 @@ impl ClothSystem {
                 i.rig.release(scene);
                 instance = None;
             }
-            if instance.is_none() {
+            if instance.is_none() && self.failed.get(&id) != Some(&key) {
                 match build_rig(db, scene, owner, &cloth) {
                     Ok((rig, topology)) => {
-                        self.warned.remove(&id);
+                        self.failed.remove(&id);
                         instance = Some(Instance::new(key, owner, rig, topology));
                     }
                     Err(why) => {
-                        if !why.is_empty() && self.warned.get(&id) != Some(&why) {
+                        if !why.is_empty() {
                             let name = scene.get(owner).map(|g| g.name.clone()).unwrap_or_default();
                             log_warn!("Cloth on '{name}' does not run: {why}");
-                            self.warned.insert(id, why);
                         }
+                        self.failed.insert(id, key);
                     }
                 }
             }

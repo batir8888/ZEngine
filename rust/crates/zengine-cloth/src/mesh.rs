@@ -13,7 +13,7 @@ use zengine_scene::Scene;
 use zengine_scene::components::{Cloth, MAX_DEFORMER_NODES, SkinnedMeshRenderer, VertexDeformer};
 
 use crate::math::{finite, from_to};
-use crate::solver::{Attribute, Bend, Link, LinkKind, NONE, Pose, Topology};
+use crate::solver::{Attribute, Bend, Link, LinkKind, NONE, Pose, Topology, fold_angle};
 use crate::system::Rig;
 
 /// Vertices closer than this are one particle even without `reduction`: the seams of UVs and hard edges.
@@ -410,9 +410,13 @@ pub(crate) fn build(
             t.links.push(Link { a, b, kind: LinkKind::Structural });
         }
         if let [c, d] = facing[&(a, b)][..] {
-            let bend: Bend = [c, d, a, b];
-            if c != d && bend.iter().any(|&p| moving(p)) {
-                t.bends.push(bend);
+            let corners = [c, d, a, b];
+            let [p, q, r, s] = corners.map(|p| at[order.group[p as usize] as usize]);
+            if c != d
+                && corners.iter().any(|&p| moving(p))
+                && let Some(rest) = fold_angle(p, q, r, s)
+            {
+                t.bends.push(Bend { corners, rest });
             }
         }
     }
@@ -475,6 +479,10 @@ impl Rig for MeshRig {
         scene
             .get_as::<SkinnedMeshRenderer>(self.renderer)
             .is_some_and(|r| r.mesh == self.mesh_ref && r.bones == self.bone_list)
+    }
+
+    fn is_current(&self, db: &mut AssetDatabase) -> bool {
+        db.load_mesh(&self.mesh_ref).is_some_and(|m| Arc::ptr_eq(&m, &self.mesh))
     }
 
     fn read(&mut self, scene: &Scene, _cloth: &Cloth, pose: &mut Pose) -> bool {
