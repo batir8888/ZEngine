@@ -243,7 +243,7 @@ scripts\player-web.cmd                                                 rem ил�
 
 **Номер сборки** выставляется сам: `0.6.0 (build 533, 7ea07e2, 2026-11-30)` — число коммитов, коммит и его дата
 (`rust/build-support/exe_info.rs`, читает git). `7ea07e2+dirty` — `dist.ps1`, `players.ps1` и `build-linux.sh` увидели
-незакоммиченные изменения в `rust/` или `assets/`; обычный `cargo build` этой пометки не ставит. Без git номер —
+незакоммиченные изменения в `rust/`, `assets/`, `managed/` или `packages/`; обычный `cargo build` этой пометки не ставит. Без git номер —
 `unknown`. Где смотреть: `zengine version` (поле `build`), заставка и меню Help редактора, первая строка лога и
 крэш-репорты редактора и плеера, `editor.status` и `player.status`, а на Windows — свойства exe («Подробно»:
 версия файла `0.6.0.533`, версия продукта `0.6.0+533.7ea07e2`).
