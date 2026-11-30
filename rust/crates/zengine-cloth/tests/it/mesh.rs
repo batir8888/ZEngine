@@ -1,0 +1,334 @@
+//! Mesh cloth over a skinned sheet served by a stand-in for the model importer.
+
+use std::sync::Arc;
+
+use serde_json::json;
+use zengine_assets::{AssetDatabase, BlendShape, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
+use zengine_cloth::{ClothSystem, Environment};
+use zengine_core::ObjectId;
+use zengine_math::{Mat4, Quat, Vec2, Vec3};
+use zengine_scene::Scene;
+use zengine_scene::components::{CLOTH_MESH, Cloth, SkinnedMeshRenderer};
+
+use crate::{GRAVITY, assert_near, v};
+
+const MODEL: &str = "0123456789abcdef0123456789abcdef";
+/// Quads along X and along Z of the sheet, and the size of one.
+const COLUMNS: usize = 8;
+const ROWS: usize = 4;
+const CELL: f32 = 0.125;
+
+/// A sheet in the XZ plane from x = 0 to 1, split down the middle like a UV seam: the vertices at x = 0 follow joint
+/// 0, the others joint 1. Its one blend shape raises the pinned edge.
+fn sheet() -> Mesh {
+    let mut m = Mesh { name: "sheet".into(), bind_poses: vec![Mat4::IDENTITY; 2], ..Mesh::default() };
+    for half in [0..=COLUMNS / 2, COLUMNS / 2..=COLUMNS] {
+        let start = m.vertices.len() as u32;
+        let width = half.end() - half.start() + 1;
+        for z in 0..=ROWS {
+            for x in half.clone() {
+                m.vertices.push(Vertex {
+                    position: v(x as f32 * CELL, 0.0, z as f32 * CELL),
+                    normal: Vec3::UP,
+                    uv: Vec2::new((x as f32 + 0.5) / (COLUMNS + 1) as f32, 0.5),
+                });
+                let joint = u8::from(x != 0);
+                m.skin.push(SkinWeight { joints: [joint, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] });
+            }
+        }
+        for z in 0..ROWS {
+            for x in 0..width - 1 {
+                let a = start + (z * width + x) as u32;
+                let (b, c, d) = (a + 1, a + width as u32, a + width as u32 + 1);
+                m.indices.extend([a, c, b, b, c, d]);
+            }
+        }
+    }
+    let pinned: Vec<u32> = (0..m.vertices.len() as u32).filter(|&i| m.vertices[i as usize].position.x == 0.0).collect();
+    m.blend_shapes.push(BlendShape {
+        name: "raise".into(),
+        positions: vec![v(0.0, 0.25, 0.0); pinned.len()],
+        vertices: pinned,
+        ..BlendShape::default()
+    });
+    m.recalculate_bounds();
+    m
+}
+
+struct Stub;
+impl SubAssetProvider for Stub {
+    fn handles(&self, _: &AssetDatabase, guid: &str) -> bool {
+        guid == MODEL
+    }
+    fn mesh(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Mesh>> {
+        Some(Arc::new(sheet()))
+    }
+    fn texture(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Texture>> {
+        None
+    }
+    fn material(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Material>> {
+        None
+    }
+    fn invalidate(&mut self, _: &str) {}
+    fn invalidate_all(&mut self) {}
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+struct Sheet {
+    scene: Scene,
+    db: AssetDatabase,
+    system: ClothSystem,
+    /// The bone of the pinned edge and the bone of the rest.
+    pole: ObjectId,
+    body: ObjectId,
+    renderer: ObjectId,
+    cloth: ObjectId,
+}
+
+impl Sheet {
+    /// The sheet 2 up with `settings`; the pinned bone is listed unless the settings pin another way.
+    fn new(mut settings: Cloth) -> Sheet {
+        let mut db = AssetDatabase::new();
+        db.set_provider(Some(Box::new(Stub)));
+        let mut scene = Scene::new();
+        let go = scene.create("Sheet", None);
+        let pole = scene.create("Pole", Some(go));
+        let body = scene.create("Body", Some(go));
+        for bone in [pole, body] {
+            scene.transform_mut(bone).local_position = v(0.0, 2.0, 0.0);
+        }
+        let renderer = scene
+            .add(
+                go,
+                SkinnedMeshRenderer {
+                    mesh: format!("{MODEL}#m0.0"),
+                    bones: json!([{"$ref": pole}, {"$ref": body}]),
+                    ..SkinnedMeshRenderer::default()
+                },
+            )
+            .expect("renderer");
+        if settings.paint_map.is_empty() && settings.pin_height == 0.0 {
+            settings.fixed_bones = vec![pole];
+        }
+        settings.cloth_type = CLOTH_MESH;
+        let cloth = scene.add(go, settings).expect("cloth");
+        Sheet { scene, db, system: ClothSystem::new(), pole, body, renderer, cloth }
+    }
+
+    fn run(&mut self, seconds: f32) {
+        for _ in 0..(seconds * 60.0) as usize {
+            self.system.restore(&mut self.scene);
+            let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0 };
+            self.system.update(&mut self.db, &mut self.scene, &env, 1.0 / 60.0);
+        }
+    }
+
+    /// The vertices as the renderer draws them: blend shapes and deformer, then the bones.
+    fn drawn(&mut self) -> Vec<(Vec3, Vec3)> {
+        let r = self.scene.get_as::<SkinnedMeshRenderer>(self.renderer).expect("renderer").clone_parts();
+        let mesh = self.db.load_mesh(&r.0).expect("mesh");
+        let mut out = Vec::new();
+        mesh.deformed_vertices(&r.1, r.2.as_ref(), &mut out);
+        let bones = [self.pole, self.body].map(|b| mesh.bind_poses[0] * self.scene.local_to_world(b));
+        out.iter()
+            .zip(&mesh.skin)
+            .map(|(v, s)| {
+                let m = bones[s.joints[0] as usize];
+                (m.transform_point(v.position), m.transform_dir(v.normal).normalize())
+            })
+            .collect()
+    }
+
+    fn particles(&self) -> Option<Vec<Vec3>> {
+        Some(self.system.debug(&self.scene, self.cloth)?.particles.iter().map(|p| p.position).collect())
+    }
+}
+
+trait Parts {
+    fn clone_parts(&self) -> (String, Vec<f32>, Option<zengine_scene::components::VertexDeformer>);
+}
+impl Parts for SkinnedMeshRenderer {
+    fn clone_parts(&self) -> (String, Vec<f32>, Option<zengine_scene::components::VertexDeformer>) {
+        (self.mesh.clone(), self.blend_shape_weights.clone(), self.deformer.as_deref().cloned())
+    }
+}
+
+fn settings() -> Cloth {
+    Cloth { pin_height: 0.0, restoration: 0.0, damping: 0.3, ..Cloth::default() }
+}
+
+#[test]
+fn a_pinned_sheet_falls_and_the_mesh_follows() {
+    let mut s = Sheet::new(settings());
+    s.run(4.0);
+    // 9 x 5 vertices and the seam's 5 doubled ones: one particle each place.
+    let particles = s.particles().expect("running");
+    assert_eq!(particles.len(), (COLUMNS + 1) * (ROWS + 1));
+    let mesh = sheet();
+    let drawn = s.drawn();
+    for (i, (p, normal)) in drawn.iter().enumerate() {
+        let rest = mesh.vertices[i].position;
+        if rest.x == 0.0 {
+            assert_near(*p, rest + v(0.0, 2.0, 0.0), 1e-4, "pinned vertex");
+        }
+        // Every vertex is drawn on a particle.
+        assert!(particles.iter().any(|q| (*q - *p).length() < 2e-3), "vertex {i} at {p:?}");
+        assert!((normal.length() - 1.0).abs() < 1e-3);
+    }
+    // The free edge hangs below the pole, and its normals turned from up toward the side.
+    let end = drawn.iter().zip(&mesh.vertices).filter(|(_, v)| v.position.x == 1.0);
+    for ((p, normal), _) in end {
+        assert!(p.y < 1.2 && p.x < 0.45, "hangs: {p:?}");
+        assert!(normal.y.abs() < 0.6, "normal turned: {normal:?}");
+    }
+    // The two halves of the seam stay together.
+    let seam: Vec<Vec3> = drawn
+        .iter()
+        .zip(&mesh.vertices)
+        .filter(|(_, v)| v.position.x == 0.5 && v.position.z == 0.0)
+        .map(|((p, _), _)| *p)
+        .collect();
+    assert_eq!(seam.len(), 2);
+    assert_near(seam[0], seam[1], 1e-5, "seam");
+    // Edges keep their lengths.
+    let debug = s.system.debug(&s.scene, s.cloth).expect("running");
+    let longest =
+        debug.links.iter().map(|&[a, b]| (particles[a as usize] - particles[b as usize]).length()).fold(0.0, f32::max);
+    assert!(longest < CELL * std::f32::consts::SQRT_2 * 1.08, "stretched to {longest}");
+}
+
+#[test]
+fn offsets_go_through_turned_and_moved_bones() {
+    let mut s = Sheet::new(settings());
+    // Both bones turned: the sheet starts along -Z and its up side faces +X.
+    let turn = Quat::angle_axis(90.0, Vec3::UP) * Quat::angle_axis(-90.0, Vec3::FORWARD);
+    for bone in [s.pole, s.body] {
+        s.scene.transform_mut(bone).local_rotation = turn;
+    }
+    s.run(0.5);
+    let particles = s.particles().expect("running");
+    let drawn = s.drawn();
+    for (p, _) in &drawn {
+        assert!(particles.iter().any(|q| (*q - *p).length() < 2e-3), "{p:?}");
+    }
+    // The free bone moving does not move the cloth's particles by itself: the offsets cancel it.
+    s.scene.transform_mut(s.body).local_position = v(3.0, 2.0, 0.0);
+    s.run(0.5);
+    let particles = s.particles().expect("running");
+    for (p, _) in s.drawn() {
+        assert!(particles.iter().any(|q| (*q - p).length() < 5e-3), "{p:?}");
+    }
+}
+
+#[test]
+fn blend_shapes_move_the_animated_pose() {
+    let mut s = Sheet::new(settings());
+    s.scene.get_as_mut::<SkinnedMeshRenderer>(s.renderer).expect("renderer").blend_shape_weights = vec![1.0];
+    s.run(2.0);
+    let mesh = sheet();
+    for ((p, _), vertex) in s.drawn().iter().zip(&mesh.vertices) {
+        if vertex.position.x == 0.0 {
+            assert_near(*p, vertex.position + v(0.0, 2.25, 0.0), 1e-4, "raised pinned edge");
+        } else if vertex.position.x == 1.0 {
+            assert!(p.y < 1.45, "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn coarser_cloth_moves_every_vertex() {
+    let mut s = Sheet::new(Cloth { reduction: CELL * 1.5, ..settings() });
+    s.run(3.0);
+    let particles = s.particles().expect("running").len();
+    assert!(particles < 25 && particles > 5, "{particles}");
+    let mesh = sheet();
+    let drawn = s.drawn();
+    for ((p, _), vertex) in drawn.iter().zip(&mesh.vertices) {
+        if vertex.position.x == 1.0 {
+            assert!(p.y < 1.5, "the free edge fell: {p:?}");
+        }
+    }
+    // Neighbouring vertices stay near each other.
+    for t in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = t.map(|i| drawn[i as usize].0);
+        assert!((a - b).length() < CELL * 3.0 && (b - c).length() < CELL * 3.0);
+    }
+}
+
+#[test]
+fn a_paint_map_pins_moves_and_leaves_out() {
+    // One texel per column: the first red, the last two black, the others green.
+    let mut rgba = Vec::new();
+    for x in 0..=COLUMNS {
+        rgba.extend_from_slice(match x {
+            0 => &[255, 0, 0, 255],
+            x if x >= COLUMNS - 1 => &[0, 0, 0, 255],
+            _ => &[0, 255, 0, 255],
+        });
+    }
+    let map = Texture { width: COLUMNS as i32 + 1, height: 1, rgba, ..Texture::default() };
+    let mut s = Sheet::new(Cloth { paint_map: "paint".into(), ..settings() });
+    s.db.register_transient_texture("paint", Some(Arc::new(map)));
+    s.run(3.0);
+    assert_eq!(s.particles().expect("running").len(), (COLUMNS - 1) * (ROWS + 1));
+    let mesh = sheet();
+    for ((p, _), vertex) in s.drawn().iter().zip(&mesh.vertices) {
+        let rest = vertex.position + v(0.0, 2.0, 0.0);
+        let column = (vertex.position.x / CELL).round() as usize;
+        if column == 0 || column >= COLUMNS - 1 {
+            assert_near(*p, rest, 1e-4, "pinned or left to the bones");
+        } else if column == COLUMNS - 2 {
+            assert!(p.y < 1.6, "{p:?}");
+        }
+    }
+}
+
+#[test]
+fn the_top_share_is_pinned_without_bones_or_a_map() {
+    let mut s = Sheet::new(Cloth { pin_height: 0.2, ..settings() });
+    // Standing up: rows go down.
+    for bone in [s.pole, s.body] {
+        s.scene.transform_mut(bone).local_rotation = Quat::angle_axis(90.0, Vec3::RIGHT);
+    }
+    s.run(0.2);
+    let debug = s.system.debug(&s.scene, s.cloth).expect("running");
+    let fixed: Vec<Vec3> =
+        debug.particles.iter().filter(|p| p.attribute == zengine_cloth::Attribute::Fixed).map(|p| p.position).collect();
+    assert_eq!(fixed.len(), COLUMNS + 1);
+    assert!(fixed.iter().all(|p| (p.y - 2.0).abs() < 1e-4), "{fixed:?}");
+}
+
+#[test]
+fn nothing_pinned_or_no_skin_does_not_run_and_removal_releases() {
+    let mut s = Sheet::new(Cloth { pin_height: 0.1, ..settings() });
+    s.scene.get_as_mut::<Cloth>(s.cloth).expect("cloth").pin_height = 0.0;
+    s.run(0.1);
+    assert!(s.particles().is_none());
+    s.scene.get_as_mut::<Cloth>(s.cloth).expect("cloth").fixed_bones = vec![s.pole];
+    s.run(1.0);
+    assert!(s.particles().is_some());
+    assert!(s.scene.get_as::<SkinnedMeshRenderer>(s.renderer).expect("renderer").deformer.is_some());
+    // Another mesh on the renderer rebuilds; one without a skin stops the cloth and lets go.
+    s.scene.get_as_mut::<SkinnedMeshRenderer>(s.renderer).expect("renderer").mesh = "builtin:Cube".into();
+    s.run(0.1);
+    assert!(s.particles().is_none());
+    assert!(s.scene.get_as::<SkinnedMeshRenderer>(s.renderer).expect("renderer").deformer.is_none());
+    s.scene.get_as_mut::<SkinnedMeshRenderer>(s.renderer).expect("renderer").mesh = format!("{MODEL}#m0.0");
+    s.run(0.5);
+    s.scene.remove_component(s.cloth);
+    s.run(0.1);
+    assert!(s.scene.get_as::<SkinnedMeshRenderer>(s.renderer).expect("renderer").deformer.is_none());
+}
+
+#[test]
+fn the_backstop_keeps_the_sheet_off_the_body_side() {
+    // Normals face up: the backstop is below, a ball under each particle that it cannot enter.
+    let mut s = Sheet::new(Cloth { backstop_radius: 1.0, backstop_distance: 0.05, max_distance: 0.0, ..settings() });
+    s.run(3.0);
+    let mesh = sheet();
+    for ((p, _), vertex) in s.drawn().iter().zip(&mesh.vertices) {
+        assert!(p.y > 1.9, "held up: {p:?} from {:?}", vertex.position);
+    }
+}

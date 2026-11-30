@@ -11,6 +11,7 @@
 mod bones;
 mod collide;
 mod math;
+mod mesh;
 mod solver;
 mod system;
 

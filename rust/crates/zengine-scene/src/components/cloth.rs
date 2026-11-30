@@ -273,7 +273,7 @@ impl Component for Cloth {
         ar.float(&used(p("gravity"), !spring), &mut self.gravity);
         ar.float(&p_range("damping", 0.0, 1.0), &mut self.damping);
         ar.float(&p_range("stiffness", 0.0, 1.0), &mut self.stiffness);
-        let ties = mesh || self.cloth_type == CLOTH_BONE;
+        let ties = self.cloth_type == CLOTH_BONE;
         ar.float(&used(p_range("lateralStiffness", 0.0, 1.0), ties), &mut self.lateral_stiffness);
         ar.float(&p_range("restoration", 0.0, 1.0), &mut self.restoration);
         ar.float(&p_range("restorationTip", 0.0, 1.0), &mut self.restoration_tip);

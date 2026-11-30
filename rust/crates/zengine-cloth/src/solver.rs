@@ -348,6 +348,9 @@ impl Particles {
     /// From the roots to the tips: each segment is held within the angle limit of its animated direction, as turned
     /// by the segments before it, and eased back toward it.
     fn angles(&mut self, topology: &Topology, s: &Cloth, base: &[Vec3], h: f32) {
+        if s.restoration <= 0.0 && s.angle_limit >= 180.0 {
+            return;
+        }
         let limit = s.angle_limit.max(0.0).to_radians();
         let keep_speed = 1.0 - s.restoration_damping.clamp(0.0, 1.0);
         for i in 0..self.positions.len() {
@@ -515,7 +518,8 @@ impl Particles {
                 }
             }
             for i in 0..self.positions.len() {
-                if topology.attributes[i] == Attribute::Fixed || apart(self.positions[i], self.positions[i], radius(i)) {
+                if topology.attributes[i] == Attribute::Fixed || apart(self.positions[i], self.positions[i], radius(i))
+                {
                     continue;
                 }
                 if let Some(contact) = shape.touch_point(self.positions[i], radius(i)) {
