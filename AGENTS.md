@@ -50,6 +50,7 @@ C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`manag
 | `zengine-scene`, `-assets`, `-project` | GameObject/Component/Transform и JSON сцен; база ассетов, импорт, префабы; формат проекта, блокировка редактора, VCS |
 | `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свои D3D12, Vulkan, WebGPU и WebGL 2); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
 | `zengine-physics`, `-audio`, `-nav`, `-tilemap` | Rapier 3D/2D; звук; навигация; тайлмапы |
+| `zengine-cloth` | ткань, волосы и jiggle-кости (компонент `Cloth`): свой решатель частиц |
 | `zengine-script`, `-engine` | хостинг .NET и система скриптов; рантайм: настройки, сцена, Play, мост C# ↔ движок |
 | `zengine-editor`, `-player`, `-cli`, `-remote` | редактор; плеер; CLI `zengine` для разработчиков и агентов; сервер управления (JSON-RPC) |
 | `zengine-bench` | генератор проекта для бенчмарков (`zengine-bench-gen`) |

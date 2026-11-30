@@ -77,6 +77,10 @@ namespace ZEngine
             if (t == typeof(AudioListener)) return "AudioListener";
             if (t == typeof(Animator)) return "Animator";
             if (t == typeof(ParticleSystem)) return "ParticleSystem";
+            if (t == typeof(Cloth)) return "Cloth";
+            if (t == typeof(ClothSphereCollider)) return "ClothSphereCollider";
+            if (t == typeof(ClothCapsuleCollider)) return "ClothCapsuleCollider";
+            if (t == typeof(ClothPlaneCollider)) return "ClothPlaneCollider";
             if (t == typeof(VFX.VisualEffect)) return "VisualEffect";
             if (t == typeof(MeshCollider)) return "MeshCollider";
             if (t == typeof(CharacterController)) return "CharacterController";
@@ -141,6 +145,10 @@ namespace ZEngine
                 "AudioListener" => new AudioListener(),
                 "Animator" => new Animator(),
                 "ParticleSystem" => new ParticleSystem(),
+                "Cloth" => new Cloth(),
+                "ClothSphereCollider" => new ClothSphereCollider(),
+                "ClothCapsuleCollider" => new ClothCapsuleCollider(),
+                "ClothPlaneCollider" => new ClothPlaneCollider(),
                 "VisualEffect" => new VFX.VisualEffect(),
                 "MeshCollider" => new MeshCollider(),
                 "CharacterController" => new CharacterController(),

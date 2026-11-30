@@ -72,6 +72,10 @@ const ALL: &[&str] = &[
     "Light2D",
     "ShadowCaster2D",
     "VisualEffect",
+    "Cloth",
+    "ClothSphereCollider",
+    "ClothCapsuleCollider",
+    "ClothPlaneCollider",
 ];
 
 fn write(c: &mut dyn Component) -> Json {
@@ -169,6 +173,43 @@ fn json_matches_cpp_layout() {
     assert_eq!(keys.len(), 5 + 10 + 39);
     // PostProcess has no override flags.
     assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 39);
+}
+
+#[test]
+fn cloth_keeps_its_object_lists_and_remaps_them() {
+    let mut c =
+        Cloth { root_bones: vec![3, 4], colliders: vec![5], fixed_bones: vec![6], renderer: 7, ..Cloth::default() };
+    let j = write(&mut c);
+    assert_eq!(j["rootBones"].to_string(), r#"[{"$ref":3},{"$ref":4}]"#);
+    let mut back = Cloth::default();
+    read(&mut back, &j);
+    assert_eq!(back, c);
+    back.remap_object_refs(&|id| id + 100);
+    assert_eq!(
+        (back.root_bones, back.colliders, back.fixed_bones, back.renderer),
+        (vec![103, 104], vec![105], vec![106], 107)
+    );
+    // Plain ids read as references too (scripts and the command line); anything else names no object.
+    read(&mut c, &json!({"rootBones": [9, {"$ref": 8}, "x"]}));
+    assert_eq!(c.root_bones, [9, 8, 0]);
+    // Settings of other cloth types are stored, only not drawn in the Inspector.
+    let mut spring = Cloth { cloth_type: CLOTH_SPRING, pin_height: 0.5, ..Cloth::default() };
+    assert_eq!(write(&mut spring)["pinHeight"], json!(0.5));
+}
+
+#[test]
+fn cloth_presets_set_motion_and_keep_the_setup() {
+    let mut c = Cloth { root_bones: vec![1], cloth_type: CLOTH_SPRING, gravity: 3.0, ..Cloth::default() };
+    for &name in CLOTH_PRESET_NAMES {
+        assert!(c.apply_preset(name), "{name}");
+    }
+    assert!(!c.apply_preset("Nothing"));
+    assert_eq!((c.root_bones.as_slice(), c.cloth_type, c.gravity), (&[1u32][..], CLOTH_SPRING, 1.0));
+    c.add_velocity(Vec3::new(1.0, 0.0, 0.0), false);
+    c.add_velocity(Vec3::new(1.0, 0.0, 0.0), false);
+    assert_eq!(c.commands.add_velocity, Vec3::new(2.0, 0.0, 0.0));
+    c.add_velocity(Vec3::new(0.0, 1.0, 0.0), true);
+    assert_eq!((c.commands.add_velocity, c.commands.set_velocity), (Vec3::ZERO, Some(Vec3::new(0.0, 1.0, 0.0))));
 }
 
 #[test]

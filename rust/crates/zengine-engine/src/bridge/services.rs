@@ -287,6 +287,9 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
     if s.starts_with("nav.") {
         return world::navigation(e, s, k, v, r);
     }
+    if s.starts_with("cloth.") {
+        return world::cloth(e, s, k, v, r);
+    }
     match s {
         "input.touchSupported" => r.num(if input::touch_supported() { 1.0 } else { 0.0 }),
         "app.dataPath" => r.str(&format!("{}/Assets", e.project_root().to_string_lossy())),

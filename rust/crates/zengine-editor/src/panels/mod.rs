@@ -9,6 +9,7 @@ pub mod asset_tools_uitk;
 pub mod audio_editor;
 pub mod build_pipeline;
 pub mod canvas_uitk;
+pub mod cloth_tools;
 pub mod code_preview;
 pub mod console_uitk;
 pub mod dev_tools_uitk;

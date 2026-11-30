@@ -12,6 +12,7 @@ use serde_json::json;
 use zengine_anim::AnimationSystem;
 use zengine_assets::{AssetDatabase, ImportHooks};
 use zengine_audio::AudioSystem;
+use zengine_cloth::ClothSystem;
 use zengine_core::{Json, ObjectId, files, log_error, log_info, log_warn, progress};
 use zengine_math::{Color, Quat, Vec2, Vec3};
 use zengine_nav::NavigationSystem;
@@ -20,7 +21,7 @@ use zengine_platform::{input, os, profile};
 use zengine_project::PackageManager;
 use zengine_render::UiDrawData;
 use zengine_scene::components::{
-    Camera, EmitterTransform, MeshRenderer, ParticleSystem, SkinnedMeshRenderer, SpriteRenderer, WindZone,
+    Camera, Cloth, EmitterTransform, MeshRenderer, ParticleSystem, SkinnedMeshRenderer, SpriteRenderer, WindZone,
     register_builtin_components,
 };
 use zengine_scene::{Scene, SceneSerializer};
@@ -108,6 +109,7 @@ pub struct Engine {
     audio: RefCell<AudioSystem>,
     animation: RefCell<AnimationSystem>,
     navigation: RefCell<NavigationSystem>,
+    cloth: RefCell<ClothSystem>,
     ui: RefCell<UiSystem>,
     packages: RefCell<PackageManager>,
     ui_scratch: RefCell<UiDrawData>,
@@ -281,6 +283,7 @@ impl Engine {
             audio: RefCell::new(AudioSystem::new()),
             animation: RefCell::new(AnimationSystem::new()),
             navigation: RefCell::new(NavigationSystem::new()),
+            cloth: RefCell::new(ClothSystem::new()),
             ui: RefCell::new(UiSystem::new()),
             packages: RefCell::new(PackageManager::new()),
             ui_scratch: RefCell::new(UiDrawData::default()),
@@ -475,6 +478,10 @@ impl Engine {
     /// 3D physics (active only in play mode).
     pub fn physics(&self) -> &RefCell<PhysicsWorld> {
         &self.physics
+    }
+    /// The cloth simulations of the playing scene.
+    pub fn cloth(&self) -> &RefCell<ClothSystem> {
+        &self.cloth
     }
     pub fn physics_2d(&self) -> &RefCell<Physics2DWorld> {
         &self.physics_2d
@@ -1067,6 +1074,7 @@ impl Engine {
             p.initialize(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
         }
         self.animation.borrow_mut().begin_play(); // before scripts: Awake/Start may already drive animators
+        self.cloth.borrow_mut().clear(); // simulations start from the pose of the first frame
         self.ui.borrow_mut().reset();
         self.for_each_particle_system(|ps, emitter| {
             ps.particles.clear();
@@ -1118,6 +1126,7 @@ impl Engine {
         self.audio.borrow_mut().end_play();
         self.animation.borrow_mut().end_play();
         self.physics.borrow_mut().shutdown();
+        self.cloth.borrow_mut().clear();
         self.state.set(PlayState::Edit);
         self.step_requested.set(false);
         self.pending_scene_load.borrow_mut().clear();
@@ -1230,6 +1239,9 @@ impl Engine {
             l.remaining -= real_dt;
             l.remaining > 0.0
         });
+
+        // Cloth gives its bones back their own pose, so that scripts and animation work from it.
+        self.cloth.borrow_mut().restore(&mut self.scene.borrow_mut());
 
         let ready = self.scripts.ready();
         if ready {
@@ -1347,6 +1359,8 @@ impl Engine {
             self.scripts.late_update(&self.scene);
             self.scripts.flush_pending(&self.scene);
         }
+        // After LateUpdate: the cloth follows the pose that animation, IK and scripts settled on.
+        self.update_cloth(dt);
         self.scene.borrow_mut().flush_destroyed();
         if self.config.borrow().audio {
             let _p = profile!("Audio");
@@ -1354,6 +1368,22 @@ impl Engine {
         }
         self.frame_count.set(self.frame_count.get() + 1);
         self.process_pending_scene_load();
+    }
+
+    fn update_cloth(&self, dt: f32) {
+        let mut scene = self.scene.borrow_mut();
+        let mut cloth = self.cloth.borrow_mut();
+        if scene.view::<Cloth>().is_empty() && cloth.is_empty() {
+            return;
+        }
+        let _p = profile!("Cloth");
+        let wind = WindZone::collect(&scene);
+        let env = zengine_cloth::Environment {
+            gravity: self.physics.borrow().gravity,
+            wind: &wind,
+            time: self.time.get() as f32,
+        };
+        cloth.update(&mut self.db.borrow_mut(), &mut scene, &env, dt);
     }
 
     /// One fixed step of 3D and 2D physics, then the contact events to the scripts.
@@ -1407,6 +1437,7 @@ impl Engine {
         self.animation.borrow_mut().end_play();
         self.physics.borrow_mut().shutdown();
         self.physics_2d.borrow_mut().shutdown();
+        self.cloth.borrow_mut().clear();
         self.open_scene(&path); // keeps the original edit snapshot so Stop returns to the edited scene
         let settings = self.settings.borrow().clone();
         self.physics.borrow_mut().initialize(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());

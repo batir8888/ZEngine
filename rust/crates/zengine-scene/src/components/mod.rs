@@ -2,6 +2,7 @@
 
 mod animation;
 mod audio;
+mod cloth;
 mod deformer;
 mod effects;
 mod light2d;
@@ -23,6 +24,12 @@ mod tests;
 
 pub use animation::Animator;
 pub use audio::{AudioListener, AudioReverbZone, AudioSource};
+pub use cloth::{
+    CLOTH_AXIS_NAMES, CLOTH_BONE, CLOTH_COLLIDE_EDGE, CLOTH_COLLIDE_NONE, CLOTH_COLLIDE_POINT, CLOTH_COLLISION_NAMES,
+    CLOTH_CONNECTION_NAMES, CLOTH_LINES, CLOTH_LOOP, CLOTH_MESH, CLOTH_PRESET_NAMES, CLOTH_SEQUENCE, CLOTH_SPRING,
+    CLOTH_TELEPORT_KEEP, CLOTH_TELEPORT_NAMES, CLOTH_TELEPORT_RESET, CLOTH_TYPE_NAMES, Cloth, ClothCapsuleCollider,
+    ClothCommands, ClothPlaneCollider, ClothSphereCollider,
+};
 pub use deformer::{MAX_DEFORMER_NODES, VertexDeformer};
 pub use effects::{EmitterTransform, Particle, ParticleSystem, VisualEffect, WindSource, WindZone};
 pub use light2d::{LIGHT2D_TYPE_NAMES, Light2D, Light2DType, NORMAL_MAP_QUALITY_NAMES, ShadowCaster2D};
@@ -111,5 +118,9 @@ pub fn register_builtin_components() {
     ComponentRegistry::register_type::<AudioReverbZone>("AudioReverbZone", true);
     ComponentRegistry::register_type::<Animator>("Animator", true);
     ui::register_ui_components();
+    ComponentRegistry::register_type::<Cloth>("Cloth", true);
+    ComponentRegistry::register_type::<ClothSphereCollider>("ClothSphereCollider", true);
+    ComponentRegistry::register_type::<ClothCapsuleCollider>("ClothCapsuleCollider", true);
+    ComponentRegistry::register_type::<ClothPlaneCollider>("ClothPlaneCollider", true);
     ComponentRegistry::register_type::<ScriptComponent>("Script", false); // added through the script picker
 }
