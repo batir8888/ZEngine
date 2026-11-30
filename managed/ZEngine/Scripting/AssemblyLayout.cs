@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
 
@@ -22,7 +23,9 @@ namespace ZEngine
         internal const string PlayerPlatform = "WindowsStandalone64";
         internal const string LinuxPlayerPlatform = "LinuxStandalone64";
         internal const string WebPlayerPlatform = "WebGL";
-        internal static readonly Version EngineVersion = new Version(0, 4, 0);
+        // The version of rust/Cargo.toml, put on the assembly by ZEngine.csproj.
+        internal static readonly Version EngineVersion = Version.Parse(typeof(AssemblyLayout).Assembly
+            .GetCustomAttributes<AssemblyMetadataAttribute>().First(a => a.Key == "ZEngineVersion").Value!);
 
         internal sealed class Unit
         {

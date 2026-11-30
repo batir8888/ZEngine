@@ -42,6 +42,8 @@ $builds = if ($Config -eq "Debug") {
 } else {
     @{ "dist" = @("zengine-player"); "dist-thin" = @("zengine-editor", "zengine-cli") }
 }
+# Uncommitted sources mark the build id "+dirty"; the variable is only for the cargo runs started here.
+$env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
 $procs = foreach ($prof in $builds.Keys) {
     $cargoArgs = @("build") + ($builds[$prof] | ForEach-Object { "-p", $_ })
     if ($prof -ne "debug") { $cargoArgs += "--profile", $prof }
@@ -49,6 +51,7 @@ $procs = foreach ($prof in $builds.Keys) {
     $null = $p.Handle # keeps ExitCode readable after the process exits
     $p
 }
+$env:ZENGINE_BUILD_DIRTY = $null
 $procs | ForEach-Object { $_.WaitForExit() }
 if ($procs | Where-Object { $_.ExitCode -ne 0 }) { throw "cargo build failed" }
 
@@ -103,3 +106,4 @@ foreach ($p in ($Players | ForEach-Object { $_ -split "," } | Where-Object { $_ 
 
 Write-Host ""
 Write-Host "dist ready: $Prefix"
+& (Join-Path $Prefix "zengine$exe") version

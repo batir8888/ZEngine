@@ -6,8 +6,8 @@ use serde_json::json;
 use zengine_core::Json;
 use zengine_core::files::{read_text_file, write_text_file};
 
-/// Version written into ProjectSettings/ProjectVersion.json.
-pub const EDITOR_VERSION: &str = "0.5.0";
+/// The engine's version (rust/Cargo.toml), written into ProjectSettings/ProjectVersion.json.
+pub const EDITOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bumped whenever stored data needs an upgrade step.
 pub const PROJECT_FORMAT: i32 = 2;
 

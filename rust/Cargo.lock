@@ -3984,7 +3984,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "zengine-anim"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -3998,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-assets"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "image",
  "serde_json",
@@ -4015,7 +4015,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-audio"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "cpal",
  "opus-decoder",
@@ -4030,7 +4030,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-basisu"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "cc",
  "zengine-basisu",
@@ -4038,7 +4038,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-bench"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4054,7 +4054,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-cli"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-core"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "rand",
  "rustc-hash",
@@ -4087,7 +4087,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-editor"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -4120,7 +4120,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-engine"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -4142,7 +4142,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-gi"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "serde_json",
@@ -4155,14 +4155,14 @@ dependencies = [
 
 [[package]]
 name = "zengine-math"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "zengine-nav"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -4174,7 +4174,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-physics"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "rapier2d",
  "rapier3d",
@@ -4188,7 +4188,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-platform"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "arboard",
  "chrono",
@@ -4208,7 +4208,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-player"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "mimalloc",
  "serde_json",
@@ -4226,7 +4226,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-project"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "flate2",
  "libc",
@@ -4241,7 +4241,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-remote"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -4259,7 +4259,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-render"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "ash",
  "bytemuck",
@@ -4284,7 +4284,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-scene"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "zengine-core",
@@ -4293,7 +4293,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-script"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "libloading",
  "serde_json",
@@ -4307,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-tilemap"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "tempfile",
@@ -4320,7 +4320,7 @@ dependencies = [
 
 [[package]]
 name = "zengine-ui"
-version = "0.1.0"
+version = "0.6.0"
 dependencies = [
  "ab_glyph",
  "serde_json",

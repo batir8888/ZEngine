@@ -11,7 +11,7 @@ use zengine_engine::PlayState;
 use zengine_math::{Quat, Vec2, Vec3};
 use zengine_ui::uitk::{self, Button, Element, EventType, Handle, Key, MenuItem, StyleSheet, VisualElement};
 
-use crate::app::{Dialog, EditorApp};
+use crate::app::{BUILD, Dialog, EDITOR_VERSION, EditorApp};
 use crate::form::{self, Form};
 use crate::gui;
 use crate::host::UiHost;
@@ -432,6 +432,7 @@ impl EditorApp {
         }
         self.draw_script_top_menus();
         if menu::begin_menu("Help", true) {
+            menu::menu_item(&format!("ZEngine {EDITOR_VERSION} (build {BUILD})"), None, false, false);
             menu::menu_item("ZEngine — Rust core, .NET 11 / C# 15 scripting on CoreCLR", None, false, false);
             menu::end_menu();
         }

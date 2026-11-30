@@ -3,7 +3,9 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+# The engine's only version: the editor, the command line, packages' minimum and ZEngine.dll take it from here
+# (docs/BUILD.md, «Версии»). Raised by hand.
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100.0"
 license = "MIT"

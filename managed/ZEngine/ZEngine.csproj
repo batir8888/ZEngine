@@ -21,6 +21,19 @@
     <NoWarn>$(NoWarn);CS1591;CS0649;CS0169;CS8981</NoWarn>
   </PropertyGroup>
 
+  <!-- The engine's version is the one of rust/Cargo.toml (AssemblyLayout.EngineVersion reads it back). The assembly
+       version stays 1.0.0.0: compiled script assemblies refer to it. -->
+  <PropertyGroup>
+    <ZEngineVersion>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)../../rust/Cargo.toml')), '(?m)^version\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)').Groups[1].Value)</ZEngineVersion>
+    <FileVersion>$(ZEngineVersion).0</FileVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <AssemblyMetadata Include="ZEngineVersion" Value="$(ZEngineVersion)" />
+  </ItemGroup>
+  <Target Name="CheckZEngineVersion" BeforeTargets="CoreCompile">
+    <Error Condition="'$(ZEngineVersion)' == ''" Text="No version = &quot;x.y.z&quot; in rust/Cargo.toml" />
+  </Target>
+
   <!-- The web flavor (-p:ZEngineWeb=true): the NativeAOT flavor's assembly (no Roslyn) for the web player's .NET
        runtime (Mono, browser-wasm, managed/ZEngine.Web), which loads the game's script assemblies from files. -->
   <PropertyGroup Condition="'$(ZEngineWeb)' == 'true'">

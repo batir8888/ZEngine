@@ -54,13 +54,14 @@ if ($Rid -eq "web") {
     Write-Host "=== Web player ($triple)"
     Push-Location (Join-Path $root "rust")
     try {
+        $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
         & rustup target add $triple
         if ($LASTEXITCODE -ne 0) { throw "rustup target add $triple failed" }
         $cargoArgs = @("build", "-p", "zengine-player", "--target", $triple)
         if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
-    } finally { Pop-Location }
+    } finally { $env:ZENGINE_BUILD_DIRTY = $null; Pop-Location }
     New-Item -ItemType Directory -Force $out | Out-Null
     foreach ($f in @("zengine-player.js", "zengine_player.wasm")) {
         Copy-Item -Force (Join-Path $root "rust/target/$triple/$targetDir/$f") (Join-Path $out $f)
@@ -77,11 +78,12 @@ if ($Rid -eq "web") {
         $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zengine-web-" + [Guid]::NewGuid())
         Push-Location (Join-Path $root "rust")
         try {
+            $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
             $cargoArgs = @("rustc", "-p", "zengine-player", "--lib", "--crate-type", "staticlib", "--target", $triple)
             if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
             & cargo @cargoArgs
             if ($LASTEXITCODE -ne 0) { throw "cargo rustc (staticlib) failed" }
-        } finally { Pop-Location }
+        } finally { $env:ZENGINE_BUILD_DIRTY = $null; Pop-Location }
         $env:DOTNET_ROOT = $dotnetRoot
         $env:DOTNET_MULTILEVEL_LOOKUP = "0"
         $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
@@ -148,6 +150,7 @@ try {
     if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
     Push-Location (Join-Path $root "rust")
     try {
+        $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
         if ($Rid -eq $hostRid) {
             Write-Host "=== Player for $Rid (this machine)"
             & cargo build @cargoArgs
@@ -204,7 +207,7 @@ try {
             if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
             $built = Join-Path $root "rust/target/$triple/$targetDir/$exe"
         }
-    } finally { Pop-Location }
+    } finally { $env:ZENGINE_BUILD_DIRTY = $null; Pop-Location }
     Copy-Item -Force $built (Join-Path $out $exe)
 
     # ---- ZEngine.dll, plain IL (Roslyn stays with the editor) ----

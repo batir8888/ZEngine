@@ -17,13 +17,15 @@ use crate::spawn::{self, Tool};
 pub fn version() -> CliResult<Report> {
     let data = json!({
         "cli": env!("CARGO_PKG_VERSION"),
+        "build": env!("ZENGINE_BUILD"),
         "editor": EDITOR_VERSION,
         "projectFormat": PROJECT_FORMAT,
         "interopVersion": zengine_script::INTEROP_VERSION,
     });
     let human = format!(
-        "zengine {}\neditor {EDITOR_VERSION}, project format {PROJECT_FORMAT}, script interop {}",
+        "zengine {} (build {})\neditor {EDITOR_VERSION}, project format {PROJECT_FORMAT}, script interop {}",
         env!("CARGO_PKG_VERSION"),
+        env!("ZENGINE_BUILD"),
         zengine_script::INTEROP_VERSION
     );
     Ok(Report::new(data).human(human))
