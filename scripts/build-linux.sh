@@ -113,7 +113,7 @@ else
     fi
 fi
 # Programs built from uncommitted sources are marked "+dirty" (rust/build-support/exe_info.rs).
-if command -v git >/dev/null && [ -n "$(git -C "$root" status --porcelain -- rust assets 2>/dev/null)" ]; then
+if command -v git >/dev/null && [ -n "$(git -C "$root" status --porcelain -- rust assets managed packages 2>/dev/null)" ]; then
     export ZENGINE_BUILD_DIRTY=1
 fi
 cd "$root/rust"
