@@ -17,4 +17,4 @@ mod system;
 
 pub use collide::{Shape, collider_shapes, listed_colliders};
 pub use solver::{Attribute, Bend, Link, LinkKind, NONE, Topology};
-pub use system::{ClothDebug, ClothSystem, DebugParticle, Environment, preview};
+pub use system::{ClothDebug, ClothSystem, DebugParticle, Environment, Preview, preview};

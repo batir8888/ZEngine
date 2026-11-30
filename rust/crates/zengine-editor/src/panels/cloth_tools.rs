@@ -1,7 +1,9 @@
 //! The editor's side of cloth: the Scene view gizmos of cloths and their colliders and the Inspector's tools.
 
-use zengine_cloth::{Attribute, ClothDebug, Shape};
-use zengine_core::ObjectId;
+use std::cell::RefCell;
+
+use zengine_cloth::{Attribute, ClothDebug, Preview, Shape};
+use zengine_core::{FastMap, ObjectId};
 use zengine_engine::PlayState;
 use zengine_math::{Color, Vec3};
 use zengine_render::Renderer;
@@ -16,6 +18,13 @@ const LISTED: Color = Color::rgba(0.35, 0.95, 0.45, 0.5);
 const LINK: Color = Color::rgba(0.55, 0.8, 1.0, 0.75);
 /// Past this many particles each is drawn as a cross rather than a ball.
 const MANY: usize = 300;
+/// Past this many the links between them are left out.
+const TOO_MANY_TO_LINK: usize = 5000;
+
+thread_local! {
+    /// The edit mode previews by component, kept between frames (building a mesh cloth's takes a while).
+    static PREVIEWS: RefCell<FastMap<ObjectId, Preview>> = RefCell::default();
+}
 
 /// Two unit vectors at right angles to `axis` and to each other.
 fn across(axis: Vec3) -> (Vec3, Vec3) {
@@ -62,8 +71,10 @@ fn collider(r: &mut Renderer, shape: &Shape, color: Color) {
 }
 
 fn particles(r: &mut Renderer, cloth: &ClothDebug) {
-    for &[a, b] in &cloth.links {
-        r.draw_line(cloth.particles[a as usize].position, cloth.particles[b as usize].position, LINK, false);
+    if cloth.particles.len() <= TOO_MANY_TO_LINK {
+        for &[a, b] in &cloth.links {
+            r.draw_line(cloth.particles[a as usize].position, cloth.particles[b as usize].position, LINK, false);
+        }
     }
     for p in &cloth.particles {
         let color = match p.attribute {
@@ -90,7 +101,7 @@ impl EditorApp {
             return self.engine.cloth().borrow().debug(&scene, component);
         }
         let mut db = self.engine.db().try_borrow_mut().ok()?;
-        zengine_cloth::preview(&mut db, &scene, component)
+        PREVIEWS.with_borrow_mut(|previews| previews.entry(component).or_default().show(&mut db, &scene, component))
     }
 
     /// Gizmos of the selected object's cloths (particles, links and colliders) and of its own cloth colliders.
