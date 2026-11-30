@@ -631,7 +631,7 @@ impl Canvas {
 
     pub fn calc_text_size_sized(&self, text: &str, font_size: f32) -> Vec2 {
         let fs = if font_size > 0.0 { self.s(font_size) } else { self.font_size };
-        let m = measure_text(text, &self.font, fs, self.text_scale, 0.0, false);
+        let m = measure_text(text, &self.font, fs, self.text_scale, 0.0, false, 0.0);
         Vec2::new(m.x * self.scale, m.y * self.scale)
     }
 

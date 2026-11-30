@@ -93,6 +93,19 @@ fn uitk_bench() {
         panel.update(1.0 / 60.0);
         panel.paint(&mut dl);
     });
+    for l in &labels {
+        l.set_style("align-self", "flex-start");
+    }
+    panel.update(0.0);
+    time(&panel, "set_text (new width) + update + paint", 100, |i| {
+        labels[i as usize % labels.len()].set_text(&"i".repeat(4 + i as usize % 23));
+        panel.update(1.0 / 60.0);
+        panel.paint(&mut dl);
+    });
+    panel.paint(&mut dl);
+    time(&panel, "to UI draw data (linear)", 100, |_| {
+        std::hint::black_box(dl.to_ui_draw_data(420, 900, true));
+    });
     time(&panel, "toggle class on a foldout + update", 100, |i| {
         let f = sv.content_container().child_at(i as usize % 60);
         f.toggle_class("bench-marked");

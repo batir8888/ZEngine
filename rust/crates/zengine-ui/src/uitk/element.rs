@@ -362,6 +362,9 @@ impl Default for NodeData {
     }
 }
 
+/// Measurements an element keeps.
+const MEASURE_CACHE: usize = 16;
+
 pub(crate) struct Node {
     pub kind: Box<dyn Kind>,
     pub d: RefCell<NodeData>,
@@ -409,18 +412,24 @@ fn destroy(id: u32) {
     let e = Element { id, _p: PhantomData };
     let panel = node.d.borrow().panel.upgrade();
     if let Some(p) = panel {
-        p.element_detached(e);
+        p.element_detached(e); // covers the subtree
     }
+    let parent = node.d.borrow_mut().parent.take();
+    if let Some(p) = parent.filter(|p| p.is_alive()) {
+        p.node().d.borrow_mut().children.retain(|c| c.id != id);
+        p.mark_dirty_layout();
+    }
+    destroy_subtree(id, node);
+}
+
+/// Removes an element nothing refers to anymore, and everything under it.
+fn destroy_subtree(id: u32, node: Rc<Node>) {
     let children = std::mem::take(&mut node.d.borrow_mut().children);
     for c in children {
         if let Some(cn) = try_node(c.id) {
             cn.d.borrow_mut().parent = None;
+            destroy_subtree(c.id, cn);
         }
-        destroy(c.id);
-    }
-    let parent = node.d.borrow_mut().parent.take();
-    if let Some(p) = parent.and_then(|p| try_node(p.id)) {
-        p.d.borrow_mut().children.retain(|c| c.id != id);
     }
     let removed = REGISTRY.with(|r| r.borrow_mut().nodes.remove(&id));
     // Dropped outside the registry borrow: the kind may own closures that destroy other elements.
@@ -604,28 +613,43 @@ impl<T: ?Sized> Handle<T> {
         e.id != 0 && (e.id == self.id || self.is_ancestor_of(e))
     }
 
+    /// Moves the element and its subtree to a panel (or out of one).
     pub(crate) fn set_panel(self, p: Option<&Rc<PanelInner>>) {
+        let old = self.panel();
+        if old.as_ref().map(Rc::as_ptr) == p.map(Rc::as_ptr) {
+            return;
+        }
+        self.set_panel_rec(p);
+        // Once for the whole subtree: the panel drops what belongs to the element or anything under it.
+        if let Some(old) = old {
+            old.element_detached(self.el());
+        }
+    }
+
+    fn set_panel_rec(self, p: Option<&Rc<PanelInner>>) {
         let node = self.node();
         let old = node.d.borrow().panel.upgrade();
         if old.as_ref().map(Rc::as_ptr) == p.map(Rc::as_ptr) {
             return;
         }
-        if let Some(old) = old {
+        if old.is_some() {
             let mut ev = Event::new(EventType::DetachFromPanel);
             ev.target = Some(self.el());
             ev.current_target = Some(self.el());
             self.invoke_direct(&mut ev);
-            old.element_detached(self.el());
         }
         node.d.borrow_mut().panel = p.map_or_else(Weak::new, Rc::downgrade);
         for c in self.children() {
-            c.set_panel(p);
+            c.set_panel_rec(p);
         }
         if let Some(p) = p {
             {
                 let mut d = node.d.borrow_mut();
                 d.style_dirty = true;
                 d.child_style_dirty = true;
+                // Sizes and transforms kept from before may not hold here (another text scale, scrolled away).
+                d.measure_cache.clear();
+                d.flex.dirty = true;
             }
             self.flag_ancestors_style_dirty();
             p.request_style();
@@ -986,6 +1010,20 @@ impl<T: ?Sized> Handle<T> {
             p.request_layout();
         }
     }
+    /// The element's text changed. While it measures the same at every size it was asked about, the layout stays.
+    pub(crate) fn mark_dirty_text(self) {
+        let node = self.node();
+        let kept = {
+            let d = node.d.borrow();
+            // A full cache may have dropped a size the kept layout results depend on.
+            let complete = !d.measure_cache.is_empty() && d.measure_cache.len() < MEASURE_CACHE;
+            (complete && !d.flex.dirty).then(|| d.measure_cache.clone())
+        };
+        let same = kept.is_some_and(|c| c.iter().all(|c| node.kind.measure(self.el(), c.0, c.1, c.2, c.3) == c.4));
+        if !same {
+            self.mark_dirty_layout();
+        }
+    }
     /// Drops the kept layout results of the element and its ancestors (their sizes may depend on it), and the
     /// painted bounds.
     pub(crate) fn invalidate_layout(self) {
@@ -1286,7 +1324,7 @@ impl<T: ?Sized> Handle<T> {
         }
         let r = node.kind.measure(self.el(), w, wm, h, hm);
         let mut d = node.d.borrow_mut();
-        if d.measure_cache.len() >= 16 {
+        if d.measure_cache.len() >= MEASURE_CACHE {
             d.measure_cache.remove(0);
         }
         d.measure_cache.push((w, wm, h, hm, r));
