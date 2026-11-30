@@ -31,6 +31,8 @@ fn envelope_and_usage_errors() {
     assert_eq!(env["ok"], true);
     assert_eq!(env["command"], "version");
     assert!(env["data"]["projectFormat"].is_number());
+    assert_eq!(env["data"]["cli"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(env["data"]["build"], env!("ZENGINE_BUILD"));
 
     let (code, env) = zengine(&["project", "--no-such-flag"]);
     assert_eq!(code, 2);

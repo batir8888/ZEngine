@@ -17,7 +17,7 @@ use zengine_platform::Window;
 use zengine_render::Renderer;
 use zengine_ui::uitk::{Button, Element, Handle, Label, Painter, ProgressBar, Rect, StyleSheet, VisualElement};
 
-use crate::app::{EDITOR_VERSION, EditorApp};
+use crate::app::{BUILD, EDITOR_VERSION, EditorApp};
 use crate::gui;
 use crate::host::UiHost;
 
@@ -160,7 +160,7 @@ impl ProgressScreen {
             logo.set_generate_visual_content(paint_logo);
             let names = brand.add(VisualElement::new()).el();
             add_label(names, "ZEngine", "pg-brand");
-            add_label(names, &format!("Editor {EDITOR_VERSION}"), "pg-version");
+            add_label(names, &format!("Editor {EDITOR_VERSION} (build {BUILD})"), "pg-version");
             title_label = add_label(card, title, "pg-name");
             add_label(card, subtitle, "pg-sub");
             step = add_label(card, "", "pg-step");

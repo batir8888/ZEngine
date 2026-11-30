@@ -39,6 +39,9 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_STARTUP_FAILED: i32 = 1;
 pub const EXIT_GAME_FAILED: i32 = 2;
 
+/// The commit the player is built from, as in `533, 7ea07e2, 2026-11-30` (build.rs).
+pub const BUILD: &str = env!("ZENGINE_BUILD");
+
 /// The executable's entry point: parses the process command line and runs.
 pub fn player_main() -> i32 {
     // Web builds: the page unpacks the game into /game of the virtual file system before main runs.
@@ -84,11 +87,10 @@ pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
     if let Err(e) = log::set_file(Some(&log_file)) {
         log_warn!("Cannot write the log file {}: {e}", log_file.display());
     }
-    crash::install_crash_handler(
-        &logs.join("Crashes"),
-        if args.server { "ZEngine Server" } else { "ZEngine Player" },
-        None,
-    );
+    let app = if args.server { "ZEngine Server" } else { "ZEngine Player" };
+    let app = format!("{app} {} (build {BUILD})", env!("CARGO_PKG_VERSION"));
+    log_info!("{app}");
+    crash::install_crash_handler(&logs.join("Crashes"), &app, None);
     match zengine_render::set_passes_off(&args.render_off) {
         Ok(()) if !args.render_off.is_empty() => log_info!("Passes not drawn (--render-off): {}", args.render_off),
         Ok(()) => {}

@@ -61,7 +61,7 @@ fn project_version() {
     // Same file format as the C++ editor.
     assert_eq!(
         read_text_file(root.join("ProjectSettings").join("ProjectVersion.json")).unwrap(),
-        "{\n  \"editorVersion\": \"0.5.0\",\n  \"formatVersion\": 2\n}\n"
+        format!("{{\n  \"editorVersion\": \"{EDITOR_VERSION}\",\n  \"formatVersion\": 2\n}}\n")
     );
 
     // A newer editor's project is reported as such.

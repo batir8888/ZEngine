@@ -1,4 +1,5 @@
-//! Link options of the web player (wasm32-unknown-emscripten): WebGPU through Emscripten's `emdawnwebgpu` port (webgpu.h
+//! The version resource and build id of the player (no FileDescription: games are copies of it under their own
+//! names), and the link options of the web player (wasm32-unknown-emscripten): WebGPU through Emscripten's `emdawnwebgpu` port (webgpu.h
 //! for the engine's own backend; the port is fetched into Emscripten's cache by the first link), WebGL 2 through
 //! Emscripten's GL library for the own WebGL 2 backend (the fallback), a growing heap, a stack for the engine's deep
 //! frames, and the runtime functions the page's loader uses to unpack the game into the virtual file system (`FS`)
@@ -19,7 +20,11 @@
 //! prebuilt std and compiler_builtins emit the legacy instructions, and Binaryen translates them after the link
 //! (`--translate-to-exnref`).
 
+#[path = "../../build-support/exe_info.rs"]
+mod exe_info;
+
 fn main() {
+    exe_info::embed(exe_info::Exe { icon: None, description: "", file_name: "zengine-player.exe" });
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("emscripten") {
         return;
     }

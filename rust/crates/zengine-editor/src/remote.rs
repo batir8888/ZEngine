@@ -25,7 +25,7 @@ use zengine_remote::ops::{self, Params, Workspace};
 use zengine_remote::scripts as script_results;
 use zengine_remote::{CliError, CliResult, Config, Incoming, Kind, Report, Server, err, protocol};
 
-use crate::app::{Dialog, EDITOR_VERSION, EditorApp};
+use crate::app::{BUILD, Dialog, EDITOR_VERSION, EditorApp};
 
 /// Main-thread time spent on queued calls per frame (at least one call runs).
 const FRAME_BUDGET: Duration = Duration::from_millis(8);
@@ -160,6 +160,7 @@ impl EditorApp {
             "kind": "editor",
             "pid": std::process::id(),
             "version": EDITOR_VERSION,
+            "build": BUILD,
             "project": self.project_root.display().to_string(),
             "headless": self.args.headless,
             "ready": self.has_project && compile != "compiling" && self.frame_counter > 0,

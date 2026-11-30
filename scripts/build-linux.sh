@@ -112,6 +112,10 @@ else
         echo "note: an older system-wide .NET exists; run the editor with DOTNET_ROOT=$user_dotnet" >&2
     fi
 fi
+# Programs built from uncommitted sources are marked "+dirty" (rust/build-support/exe_info.rs).
+if command -v git >/dev/null && [ -n "$(git -C "$root" status --porcelain -- rust assets 2>/dev/null)" ]; then
+    export ZENGINE_BUILD_DIRTY=1
+fi
 cd "$root/rust"
 
 if [ -n "$dist" ]; then

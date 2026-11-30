@@ -96,14 +96,17 @@ fn layout(root: &Path) {
         &assets.join("Core/Extra/Bonus.cs"),
         "namespace Game {\n    public static class Bonus { public static int Value => Health.Max + Health.Secret; }\n}\n",
     );
+    // ZEngine.dll has the version of rust/Cargo.toml: the exact one matches.
     write(
         &assets.join("Gameplay/Game.Play.asmdef"),
-        r#"{
+        &r#"{
     "name": "Game.Play",
     "references": ["Game.Core"],
     "versionDefines": [ { "name": "ZEngine", "expression": "[0.1,99.0)", "define": "HAS_ZENGINE" },
+                        { "name": "ZEngine", "expression": "[VERSION]", "define": "THIS_ZENGINE" },
                         { "name": "ZEngine", "expression": "99.0", "define": "FUTURE_ZENGINE" } ]
-}"#,
+}"#
+        .replace("VERSION", env!("CARGO_PKG_VERSION")),
     );
     write(
         &assets.join("Gameplay/PlayerComp.cs"),
@@ -113,7 +116,7 @@ namespace Game {
         public int score;
         void Start() {
             score = Bonus.Value;
-#if HAS_ZENGINE && MY_DEFINE && !FUTURE_ZENGINE && ZENGINE_EDITOR
+#if HAS_ZENGINE && THIS_ZENGINE && MY_DEFINE && !FUTURE_ZENGINE && ZENGINE_EDITOR
             score += 1000;
 #endif
         }
