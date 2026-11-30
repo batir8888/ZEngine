@@ -936,10 +936,6 @@ inflate пакета 157 мс + adler32 64 мс, `read_texture_cache` 75 мс.
     текста (`paint::measure_text` проходит строку дважды: `break_lines` и `line_width`).
   - `UiDocumentSystem::paint` (`zengine-ui/src/uidocument.rs`) рисует и переводит в `UiDrawData` каждую панель игры
     каждый кадр, даже если `needs_repaint` ложно.
-  - Инкрементальная раскладка изредка расходится с полной (найдено 2026-11-30, было и до ускорения):
-    `uitk_incremental::random_edits_match_a_full_layout`, `seed` 987, шаг 58 (диапазон сидов `987..988`) —
-    `TextField` после случайных `min-width: 40%`, `max-height`, `align-items` и `display` получает ширину метки
-    159 413 150 px вместо 40. Из сидов 0..2000 это единственное расхождение; причина в кэшах `layout.rs` не искалась.
   - Без сглаживания остались невыпуклые заливки `Painter::fill`, `Painter::triangles`, повёрнутые картинки и ломаные
     из одних горизонтальных и вертикальных отрезков (последние намеренно, ради чётких сеток).
 - `server::server_reports_batch_mode` (`rust/crates/zengine-player/tests/it/server.rs`) один раз упал в полном

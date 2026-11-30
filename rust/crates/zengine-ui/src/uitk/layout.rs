@@ -1041,6 +1041,8 @@ impl Flex {
         let _ = ow;
         // First pass: freeze the items whose min / max constraints trigger.
         let mut delta = 0.0;
+        // Whether an item can still flex after it.
+        let mut open = false;
         for &c in &line.items {
             let cs = self.nodes[c].s.clone();
             let basis = bound_within_min_max(&cs, main, self.nodes[c].basis, main_owner);
@@ -1052,6 +1054,8 @@ impl Flex {
                     if defined(base) && defined(bound) && base != bound {
                         delta += bound - basis;
                         line.total_shrink -= -self.nodes[c].shrink() * self.nodes[c].basis;
+                    } else {
+                        open = true;
                     }
                 }
             } else if defined(line.remaining) && line.remaining > 0.0 {
@@ -1062,8 +1066,20 @@ impl Flex {
                     if defined(base) && defined(bound) && base != bound {
                         delta += bound - basis;
                         line.total_grow -= grow;
+                    } else {
+                        open = true;
                     }
                 }
+            }
+        }
+        // With every item frozen, no factors are left, but their float sum may keep a residue: dividing the free
+        // space by it would size the items in millions of pixels. (Yoga only tests for an exact zero.) A grow sum
+        // below one was raised to one, so what is left of it can be more than a residue.
+        if !open {
+            if line.remaining < 0.0 {
+                line.total_shrink = 0.0;
+            } else if line.total_grow.abs() < 1e-3 {
+                line.total_grow = 0.0;
             }
         }
         line.remaining -= delta;
