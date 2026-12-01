@@ -716,6 +716,9 @@ public class ClothProbe : MonoBehaviour
         garment.additionalRenderers = new[] { cuff, collar };
         var parts = garment.additionalRenderers;
         new GameObject("Parts:" + before + ":" + parts.Length + ":" + (parts[0] == cuff) + ":" + (parts[1] == collar));
+        bool running = !garment.paused;
+        garment.paused = true;
+        new GameObject("Paused:" + running + ":" + garment.paused);
     }
 
     void Update()
@@ -747,6 +750,7 @@ public class ClothProbe : MonoBehaviour
         "Cloth:True:True:True:BoneCloth:90:Point:1:Keep:True:0:True",
         "Colliders:0.25:0.05:0.4:1",
         "Parts:0:2:True:True",
+        "Paused:True:True",
         "Pose:True:5",
     ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));

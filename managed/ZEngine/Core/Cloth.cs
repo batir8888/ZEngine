@@ -48,6 +48,9 @@ namespace ZEngine
         public float blendWeight { get => Native.GetFloat(id, "blendWeight", 1f); set => Native.SetFloat(id, "blendWeight", value); }
         // Simulation steps per second.
         public float frequency { get => Native.GetFloat(id, "frequency", 90f); set => Native.SetFloat(id, "frequency", value); }
+        // No steps: the cloth keeps its shape over the animated pose and goes along with its object rigidly, however
+        // far that moves. ResetCloth still works; AddVelocity waits for the next step.
+        public bool paused { get => Native.GetBool(id, "paused"); set => Native.SetBool(id, "paused", value); }
 
         // ---- bones
         // The first bone of each chain; its children follow. For a skirt, in order around it.

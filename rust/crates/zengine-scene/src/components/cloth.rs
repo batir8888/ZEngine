@@ -58,6 +58,9 @@ pub struct Cloth {
     pub blend_weight: f32,
     /// Simulation steps per second.
     pub frequency: f32,
+    /// The simulation takes no steps: the cloth keeps its shape over the animated pose and goes along with its
+    /// object rigidly.
+    pub paused: bool,
 
     // ---- bones
     /// The first bone of each chain (their children follow); for a skirt, in order around it.
@@ -161,6 +164,7 @@ impl Default for Cloth {
             cloth_type: CLOTH_BONE,
             blend_weight: 1.0,
             frequency: 90.0,
+            paused: false,
             root_bones: Vec::new(),
             connection: CLOTH_LINES,
             tip_length: 0.0,
@@ -264,6 +268,7 @@ impl Component for Cloth {
         let spring = self.cloth_type == CLOTH_SPRING;
         ar.float(&p_range("blendWeight", 0.0, 1.0), &mut self.blend_weight);
         ar.float(&p_range("frequency", 30.0, 240.0), &mut self.frequency);
+        ar.bool(&p("paused"), &mut self.paused);
 
         ar.object_refs(&used(p("rootBones"), bones), &mut self.root_bones);
         ar.choice(&used(p("connection"), self.cloth_type == CLOTH_BONE), &mut self.connection, CLOTH_CONNECTION_NAMES);
