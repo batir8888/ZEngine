@@ -82,26 +82,14 @@ unsafe extern "C" fn zero_f32() -> f32 {
 unsafe extern "C" fn axis(_axis: i32) -> f32 {
     0.0
 }
+unsafe extern "C" fn time_extra(_op: i32, _value: f32) -> f32 {
+    0.0
+}
+unsafe extern "C" fn app_flags() -> i32 {
+    PLAYING.load(Ordering::SeqCst) as i32
+}
 unsafe extern "C" fn go_exists(id: u32) -> i32 {
     (id != 0) as i32
-}
-unsafe extern "C" fn engine_call(
-    service: *const c_char,
-    _a1: *const c_char,
-    _a2: *const c_char,
-    _f: f32,
-    result: *mut f32,
-    _sbuf: *mut c_char,
-    _scap: i32,
-) -> i32 {
-    // SAFETY: NUL-terminated service name; `result` is valid when non-null.
-    unsafe {
-        if CStr::from_ptr(service).to_bytes() == b"app.isPlaying" && !result.is_null() {
-            *result = if PLAYING.load(Ordering::SeqCst) { 1.0 } else { 0.0 };
-            return 1;
-        }
-    }
-    0
 }
 
 fn stub_api() -> NativeApi {
@@ -115,11 +103,12 @@ fn stub_api() -> NativeApi {
     api.log = Some(log);
     api.go_exists = Some(go_exists);
     api.go_get_active_in_hierarchy = Some(go_exists); // every object exists and is active (messages reach it)
-    api.engine_call = Some(engine_call);
     api.time_time = Some(zero_f32);
     api.time_delta_time = Some(zero_f32);
     api.time_fixed_delta_time = Some(zero_f32);
     api.time_get_scale = Some(zero_f32);
+    api.time_extra = Some(time_extra);
+    api.app_flags = Some(app_flags);
     api.input_mouse_wheel = Some(zero_f32);
     api.gamepad_axis = Some(axis);
     api

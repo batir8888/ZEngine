@@ -1,11 +1,12 @@
 //! `engine_call` services of the world systems: tilemaps ("tile."), 2D physics ("p2d."), animation playables
-//! ("anim."), shaders and renderers ("shader.", "render.", "vfx."), navigation ("nav."), and the NavMeshAgent state
-//! scripts read as numbers (`NativeApi::nav_agent_state`).
+//! ("anim."), shaders and renderers ("shader.", "render.", "vfx."), cloth ("cloth."), plus direct navigation FFI
+//! (`NativeApi::nav_*`).
+
+use std::ffi::{CStr, c_char};
 
 use serde_json::json;
 use zengine_core::{Json, ObjectId, log_info};
 use zengine_math::{Color, Vec2, Vec3};
-use zengine_nav::NavHit;
 use zengine_scene::Component;
 use zengine_scene::components::{
     Cloth, DistanceJoint2D, EdgeCollider2D, FixedJoint2D, Grid, HingeJoint2D, Joint2DBase, Light2D, MeshRenderer,
@@ -16,7 +17,7 @@ use zengine_script::NativeApi;
 use zengine_tilemap::TileAsset;
 
 use super::services::{Reply, dump, stem};
-use super::{atof, atoi, bridge, gf, id_of, scan_f32, scan_i32, write};
+use super::{atof, bridge, gf, id_of, read3, scan_f32, scan_i32, write};
 use crate::{Engine, PlayState};
 
 // ---- tilemaps --------------------------------------------------------------------------------------------------
@@ -501,22 +502,32 @@ pub(super) fn cloth(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
 
 // ---- navigation --------------------------------------------------------------------------------------------------
 
-fn vec_n(t: &str, out: &mut [f32]) -> bool {
-    scan_f32(t, out) == out.len()
-}
-
-fn mask_or_all(v: &str) -> i32 {
-    if v.is_empty() { -1 } else { atoi(v) }
-}
-
 fn path_status(s: NavPathStatus) -> i32 {
     s as i32
 }
 
-fn corners_str(status: i32, corners: &[Vec3]) -> String {
-    let mut out = status.to_string();
-    out.extend(corners.iter().map(|c| format!(";{} {} {}", gf(c.x), gf(c.y), gf(c.z))));
-    out
+/// Copies up to `cap` corner positions into `out` (3 floats each) and writes `st` to `status`. Returns total corners.
+///
+/// # Safety
+/// `out` is null or holds `cap * 3` floats; `status` is null or points to one `i32`.
+unsafe fn write_corners(st: NavPathStatus, corners: &[Vec3], out: *mut f32, cap: i32, status: *mut i32) -> i32 {
+    if !status.is_null() {
+        // SAFETY: caller guarantees `status` points to one writable i32.
+        unsafe { *status = path_status(st) };
+    }
+    if !out.is_null() && cap > 0 {
+        let n = corners.len().min(cap as usize);
+        for (i, c) in corners[..n].iter().enumerate() {
+            // SAFETY: caller guarantees `out` holds `cap * 3` floats.
+            unsafe {
+                let p = out.add(i * 3);
+                *p = c.x;
+                *p.add(1) = c.y;
+                *p.add(2) = c.z;
+            }
+        }
+    }
+    corners.len() as i32
 }
 
 /// What `NativeApi::nav_agent_state` returns for a NavMeshAgent component.
@@ -568,48 +579,116 @@ unsafe extern "C" fn nav_agent_state(comp: u32, out: *mut f32) -> i32 {
     })
 }
 
-pub(super) fn fill(a: &mut NativeApi) {
-    a.nav_agent_state = Some(nav_agent_state);
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn nav_query(
+    kind: i32,
+    p0: *const f32,
+    p1: *const f32,
+    max_distance: f32,
+    area_mask: i32,
+    out: *mut f32,
+    cap: i32,
+    status: *mut i32,
+) -> i32 {
+    bridge("nav_query", 0, |e| match kind {
+        0 | 1 => {
+            // SAFETY: 3 floats each (or null).
+            let src = unsafe { read3(p0) };
+            let nav = e.navigation().borrow();
+            let h = if kind == 0 {
+                nav.sample_position(src, max_distance, area_mask).unwrap_or_default()
+            } else {
+                // SAFETY: 3 floats (or null).
+                let dst = unsafe { read3(p1) };
+                nav.raycast(src, dst, area_mask)
+            };
+            // SAFETY: room for 4 floats (or null).
+            unsafe { write(out, &[h.position.x, h.position.y, h.position.z, h.distance]) };
+            if !status.is_null() {
+                // SAFETY: one i32.
+                unsafe { *status = h.area };
+            }
+            h.hit as i32
+        }
+        2 => {
+            // SAFETY: 3 floats each (or null).
+            let (src, dst) = unsafe { (read3(p0), read3(p1)) };
+            let areas = e.settings().nav_areas.clone();
+            let path = e.navigation().borrow().calculate_path(src, dst, area_mask, &areas);
+            match path {
+                // SAFETY: caller provides `cap * 3` floats in `out` and one i32 in `status`.
+                Some(p) => unsafe { write_corners(p.status, &p.corners, out, cap, status) },
+                None => unsafe { write_corners(NavPathStatus::Invalid, &[], out, cap, status) },
+            }
+        }
+        _ => 0,
+    })
 }
 
-pub(super) fn navigation(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
-    let id = id_of(k);
-    let is_agent = e.scene().borrow().get_as::<NavMeshAgent>(id).is_some();
-    match s {
-        "nav.setDestination" => {
-            let mut p = [0.0f32; 3];
-            if !is_agent || !vec_n(v, &mut p) {
-                return r.num(0.0);
+unsafe extern "C" fn nav_agent_op(
+    comp: u32,
+    op: i32,
+    flag: i32,
+    vec: *const f32,
+    out: *mut f32,
+    cap: i32,
+    status: *mut i32,
+) -> i32 {
+    bridge("nav_agent_op", 0, |e| match op {
+        0 => {
+            if e.scene().borrow().get_as::<NavMeshAgent>(comp).is_none() || vec.is_null() {
+                return 0;
             }
+            // SAFETY: 3 floats.
+            let target = unsafe { read3(vec) };
             let areas = e.settings().nav_areas.clone();
             let mut scene = e.scene().borrow_mut();
-            let ok = e.navigation().borrow_mut().set_destination(&mut scene, id, Vec3::new(p[0], p[1], p[2]), &areas);
-            r.num(if ok { 1.0 } else { 0.0 })
+            e.navigation().borrow_mut().set_destination(&mut scene, comp, target, &areas) as i32
         }
-        "nav.agentPath" => {
-            let scene = e.scene().borrow();
-            let Some(a) = scene.get_as::<NavMeshAgent>(id) else { return 0 };
-            r.large(&corners_str(path_status(a.path_status), &a.corners))
-        }
-        "nav.setStopped" => {
-            if let Some(a) = e.scene().borrow_mut().get_as_mut::<NavMeshAgent>(id) {
-                a.is_stopped = v == "1";
-            }
-            r.num(1.0)
-        }
-        "nav.resetPath" => {
-            if let Some(a) = e.scene().borrow_mut().get_as_mut::<NavMeshAgent>(id) {
+        1 => {
+            if let Some(a) = e.scene().borrow_mut().get_as_mut::<NavMeshAgent>(comp) {
                 a.has_destination = false;
                 a.corners.clear();
                 a.link_at.clear();
                 a.path_status = NavPathStatus::Invalid;
             }
-            r.num(1.0)
+            1
         }
-        "nav.completeLink" => {
+        2 => {
+            if e.scene().borrow().get_as::<NavMeshAgent>(comp).is_none() || vec.is_null() {
+                return 0;
+            }
+            // SAFETY: 3 floats.
+            let pos = unsafe { read3(vec) };
             let mut scene = e.scene().borrow_mut();
-            let owner = scene.component_owner(id).unwrap_or(0);
-            if let Some(a) = scene.get_as_mut::<NavMeshAgent>(id)
+            e.navigation().borrow_mut().warp(&mut scene, comp, pos);
+            1
+        }
+        3 => {
+            if e.scene().borrow().get_as::<NavMeshAgent>(comp).is_none() || vec.is_null() {
+                return 0;
+            }
+            // SAFETY: 3 floats.
+            let delta = unsafe { read3(vec) };
+            let mut scene = e.scene().borrow_mut();
+            let owner = scene.component_owner(comp).unwrap_or(0);
+            let (offset, mask) = {
+                let a = scene.get_as::<NavMeshAgent>(comp).expect("agent");
+                (Vec3::new(0.0, a.base_offset, 0.0), a.area_mask)
+            };
+            let from = scene.position(owner);
+            let mut to = from + delta;
+            let h = e.navigation().borrow().raycast(from - offset, to - offset, mask);
+            if h.hit {
+                to = h.position + offset;
+            }
+            scene.set_position(owner, to);
+            1
+        }
+        4 => {
+            let mut scene = e.scene().borrow_mut();
+            let owner = scene.component_owner(comp).unwrap_or(0);
+            if let Some(a) = scene.get_as_mut::<NavMeshAgent>(comp)
                 && a.on_link
             {
                 a.on_link = false;
@@ -617,120 +696,82 @@ pub(super) fn navigation(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
                 let to = a.link_end + Vec3::new(0.0, a.base_offset, 0.0);
                 scene.set_position(owner, to);
             }
-            r.num(1.0)
+            1
         }
-        "nav.warp" => {
-            let mut p = [0.0f32; 3];
-            if !is_agent || !vec_n(v, &mut p) {
-                return r.num(0.0);
+        5 => {
+            if let Some(a) = e.scene().borrow_mut().get_as_mut::<NavMeshAgent>(comp) {
+                a.is_stopped = flag != 0;
             }
-            let mut scene = e.scene().borrow_mut();
-            e.navigation().borrow_mut().warp(&mut scene, id, Vec3::new(p[0], p[1], p[2]));
-            r.num(1.0)
+            1
         }
-        "nav.move" => {
-            let mut p = [0.0f32; 3];
-            if !is_agent || !vec_n(v, &mut p) {
-                return r.num(0.0);
-            }
-            let mut scene = e.scene().borrow_mut();
-            let owner = scene.component_owner(id).unwrap_or(0);
-            let (offset, mask) = {
-                let a = scene.get_as::<NavMeshAgent>(id).expect("agent");
-                (Vec3::new(0.0, a.base_offset, 0.0), a.area_mask)
-            };
-            let from = scene.position(owner);
-            let mut to = from + Vec3::new(p[0], p[1], p[2]);
-            let h = e.navigation().borrow().raycast(from - offset, to - offset, mask);
-            if h.hit {
-                to = h.position + offset;
-            }
-            scene.set_position(owner, to);
-            r.num(1.0)
+        6 => {
+            let scene = e.scene().borrow();
+            let Some(a) = scene.get_as::<NavMeshAgent>(comp) else { return -1 };
+            // SAFETY: caller provides `cap * 3` floats in `out` and one i32 in `status`.
+            unsafe { write_corners(a.path_status, &a.corners, out, cap, status) }
         }
-        "nav.calculatePath" => {
-            let mut p = [0.0f32; 6];
-            if !vec_n(k, &mut p) {
+        7 | 8 => {
+            if e.scene().borrow().get_as::<NavMeshSurface>(comp).is_none() {
                 return 0;
             }
-            let areas = e.settings().nav_areas.clone();
-            let path = e.navigation().borrow().calculate_path(
-                Vec3::new(p[0], p[1], p[2]),
-                Vec3::new(p[3], p[4], p[5]),
-                mask_or_all(v),
-                &areas,
-            );
-            let out = match path {
-                Some(path) => corners_str(path_status(path.status), &path.corners),
-                None => corners_str(path_status(NavPathStatus::Invalid), &[]),
-            };
-            r.large(&out)
-        }
-        "nav.samplePosition" | "nav.raycast" => {
-            let nav = e.navigation().borrow();
-            let h = if s == "nav.samplePosition" {
-                let mut p = [0.0f32; 4];
-                if !vec_n(k, &mut p) {
-                    return 0;
-                }
-                nav.sample_position(Vec3::new(p[0], p[1], p[2]), p[3], mask_or_all(v)).unwrap_or_default()
+            let mut db = e.db().borrow_mut();
+            let mut scene = e.scene().borrow_mut();
+            if op == 7 {
+                let mut report = String::new();
+                let data = zengine_nav::bake(&mut db, &mut scene, comp, Some(&mut report));
+                let name =
+                    scene.component_owner(comp).and_then(|g| scene.get(g)).map_or(String::new(), |g| g.name.clone());
+                log_info!("NavMeshSurface '{name}': {report}");
+                let surface = scene.get_as_mut::<NavMeshSurface>(comp).expect("surface");
+                zengine_nav::set_surface_data(surface, data);
             } else {
-                let mut p = [0.0f32; 6];
-                if !vec_n(k, &mut p) {
-                    return 0;
-                }
-                nav.raycast(Vec3::new(p[0], p[1], p[2]), Vec3::new(p[3], p[4], p[5]), mask_or_all(v))
-            };
-            r.str(&nav_hit_str(&h))
-        }
-        "nav.getAreaCost" => {
-            let areas = e.settings().nav_areas.clone();
-            r.num(e.navigation().borrow().area_cost(atoi(k), &areas))
-        }
-        "nav.setAreaCost" => {
-            e.navigation().borrow_mut().set_area_cost(atoi(k), atof(v));
-            r.num(1.0)
-        }
-        "nav.areaFromName" => r.num(e.settings().nav_area_from_name(k) as f32),
-        "nav.build" | "nav.removeData" => {
-            if e.scene().borrow().get_as::<NavMeshSurface>(id).is_none() {
-                return r.num(0.0);
+                let surface = scene.get_as_mut::<NavMeshSurface>(comp).expect("surface");
+                zengine_nav::set_surface_data(surface, None);
+                surface.nav_mesh_data.clear();
             }
-            let built = {
-                let mut db = e.db().borrow_mut();
-                let mut scene = e.scene().borrow_mut();
-                if s == "nav.build" {
-                    let mut report = String::new();
-                    let data = zengine_nav::bake(&mut db, &mut scene, id, Some(&mut report));
-                    let name =
-                        scene.component_owner(id).and_then(|g| scene.get(g)).map_or(String::new(), |g| g.name.clone());
-                    log_info!("NavMeshSurface '{name}': {report}");
-                    let surface = scene.get_as_mut::<NavMeshSurface>(id).expect("surface");
-                    zengine_nav::set_surface_data(surface, data);
-                } else {
-                    let surface = scene.get_as_mut::<NavMeshSurface>(id).expect("surface");
-                    zengine_nav::set_surface_data(surface, None);
-                    surface.nav_mesh_data.clear();
-                }
-                if e.state() != PlayState::Edit {
-                    e.navigation().borrow_mut().attach(&mut db, &mut scene);
-                }
-                scene.get_as::<NavMeshSurface>(id).is_some_and(|s| s.data.is_some())
-            };
-            r.num(if built { 1.0 } else { 0.0 })
+            if e.state() != PlayState::Edit {
+                e.navigation().borrow_mut().attach(&mut db, &mut scene);
+            }
+            scene.get_as::<NavMeshSurface>(comp).is_some_and(|s| s.data.is_some()) as i32
         }
         _ => 0,
-    }
+    })
 }
 
-fn nav_hit_str(h: &NavHit) -> String {
-    format!(
-        "{} {} {} {} {} {}",
-        h.hit as i32,
-        gf(h.position.x),
-        gf(h.position.y),
-        gf(h.position.z),
-        gf(h.distance),
-        h.area
-    )
+unsafe extern "C" fn nav_area(op: i32, index: i32, name: *const c_char, value: *mut f32) -> i32 {
+    bridge("nav_area", if op == 0 { -1 } else { 0 }, |e| match op {
+        0 => {
+            let s = if name.is_null() {
+                ""
+            } else {
+                // SAFETY: NUL-terminated UTF-8 from managed code.
+                unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("")
+            };
+            e.settings().nav_area_from_name(s)
+        }
+        1 => {
+            let areas = e.settings().nav_areas.clone();
+            let cost = e.navigation().borrow().area_cost(index, &areas);
+            // SAFETY: one float or null.
+            unsafe { write(value, &[cost]) };
+            1
+        }
+        2 => {
+            if value.is_null() {
+                return 0;
+            }
+            // SAFETY: one float.
+            let cost = unsafe { *value };
+            e.navigation().borrow_mut().set_area_cost(index, cost);
+            1
+        }
+        _ => 0,
+    })
+}
+
+pub(super) fn fill(a: &mut NativeApi) {
+    a.nav_agent_state = Some(nav_agent_state);
+    a.nav_query = Some(nav_query);
+    a.nav_agent_op = Some(nav_agent_op);
+    a.nav_area = Some(nav_area);
 }

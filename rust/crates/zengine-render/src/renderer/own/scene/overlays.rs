@@ -1,0 +1,389 @@
+//! 2D sprites/tilemaps (lit and unlit), particle billboards, visual effects, and debug/gizmo lines.
+
+use super::super::mesh_pool;
+use super::super::*;
+use super::resources::{OwnMesh, upload_mesh};
+use crate::cb::{ObjectCb, SpriteLitVertex, SpriteVertex};
+use crate::renderer::frame;
+use crate::renderer::lights2d::{self, Lights2dFrame, SHADOW_BINS};
+use crate::renderer::sprite_quads::LitQuads;
+use crate::rhi;
+
+/// A run of lit sprite quads: its textures and sampler, vertices, sorting layer and shadow caster id.
+pub(super) struct LitRun<B: OwnBackend> {
+    /// The frame debugger's event, while capturing.
+    pub(super) event: Option<FrameEvent>,
+    pub(super) view: Option<View>,
+    pub(super) normal: Option<View>,
+    pub(super) sampler: B::Sampler,
+    pub(super) count: u32,
+    pub(super) layer: f32,
+    pub(super) caster: f32,
+}
+
+type SpriteRun<B> = (Option<View>, <B as OwnBackend>::Sampler, u32, Option<FrameEvent>);
+type ParticleRun = (Option<View>, bool, u32, u32, Option<FrameEvent>);
+
+/// Prepared 2D sprite, particle billboard, and visual effect batches for the current view.
+pub(super) struct PreparedOverlays<B: OwnBackend> {
+    pub(super) lights_2d: Option<Lights2dFrame<View>>,
+    pub(super) lit_verts: Vec<SpriteLitVertex>,
+    pub(super) lit_runs: Vec<LitRun<B>>,
+    pub(super) sprite_runs: Vec<SpriteRun<B>>,
+    pub(super) particle_runs: Vec<ParticleRun>,
+    pub(super) effect_runs: Vec<super::super::effects::EffectRun<B>>,
+}
+
+/// Gathers sprites/tilemaps (and 2D lights), particle billboards, and visual effects for `vp`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_overlays<B: OwnBackend>(
+    device: &B::Device,
+    list: &mut B::CommandList,
+    db: &mut AssetDatabase,
+    scene: &Scene,
+    vp: &ViewParams<'_>,
+    frustum: &Frustum,
+    hidden: Option<&FastSet<ObjectId>>,
+    lod_hidden: &FastSet<ObjectId>,
+    textures: &mut Textures,
+    meshes: &mut Cache<Mesh, OwnMesh<B>>,
+    mesh_pool: &mesh_pool::MeshPool<B>,
+    sprites: &mut crate::renderer::sprite_quads::SpriteQuads,
+    effects: &mut super::super::effects::Effects<B>,
+    shadow_2d: &mut Option<(View, u32)>,
+    particle_instances: &mut Vec<crate::cb::ParticleInstance>,
+    point_sampler: B::Sampler,
+    clamped_sampler: B::Sampler,
+    capturing: bool,
+) -> Result<PreparedOverlays<B>, String> {
+    // The quads of sprites and tilemaps, and what each run of them draws with.
+    let sprites_start = std::time::Instant::now();
+    let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
+    let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
+    sprites.begin_view(db, order.len());
+    let mut cookie_error = None;
+    let lights_2d = if order.is_empty() {
+        None
+    } else {
+        let cookie = |t: &Arc<Texture>| match upload::<B>(device, textures, t) {
+            Ok(views) => views.map(|(view, _)| view),
+            Err(e) => {
+                cookie_error = Some(e);
+                None
+            }
+        };
+        lights2d::gather_lights2d(db, scene, vp, frustum, sprites, cookie)
+    };
+    if let Some(e) = cookie_error {
+        return Err(e);
+    }
+    let sprite_hidden = |scene: &Scene, go: ObjectId| {
+        let layer = scene.get(go).map_or(0, |g| g.layer);
+        ((vp.culling_mask >> (layer & 31)) & 1) == 0
+            || hidden.is_some_and(|h| h.contains(&go))
+            || (!lod_hidden.is_empty() && lod_hidden.contains(&go))
+    };
+    let mut lit = lights_2d.as_ref().map(|l| LitQuads::new(&l.no_self_shadow));
+    sprites.gather(db, scene, vp, order, frustum, sprite_hidden, lit.as_mut());
+    let (lit_verts, lit_batches) = lit.map_or_else(Default::default, |l| (l.verts, l.batches));
+    let mut lights_2d = lights_2d.filter(|_| !lit_verts.is_empty());
+    let mut sprite_runs = Vec::with_capacity(sprites.batches.len());
+    let mut lit_runs: Vec<LitRun<B>> = Vec::with_capacity(lit_batches.len());
+    if let Some(l) = &mut lights_2d {
+        for b in lit_batches {
+            let view = match &b.tex {
+                Some(t) => upload::<B>(device, textures, t)?.map(|(view, _)| view),
+                None => None,
+            };
+            // Normal maps hold directions: read without the sRGB curve.
+            let normal = match (!b.normal.is_empty()).then(|| db.load_texture(&b.normal)).flatten() {
+                Some(t) => upload::<B>(device, textures, &t)?.map(|(_, view)| view),
+                None => None,
+            };
+            let point = b.point || b.tex.as_ref().is_some_and(|t| t.filter_mode == 0);
+            let sampler = if point { point_sampler } else { clamped_sampler };
+            let event = capturing.then(|| {
+                let name = b.tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
+                crate::capture::sprite_event("Sprite (2D lights)", &name, b.count)
+            });
+            lit_runs.push(LitRun { event, view, normal, sampler, count: b.count, layer: b.layer, caster: b.caster });
+        }
+        if !l.rows.is_empty() {
+            let n = l.rows.len() as u32;
+            if shadow_2d.as_ref().is_none_or(|(_, rows)| *rows < n) {
+                let rows = n.next_power_of_two().max(4);
+                let desc = TextureDesc::d2(SHADOW_BINS, rows, Format::Rg32Float, Usage::SAMPLED);
+                let texture = device.create_texture(&desc)?;
+                *shadow_2d = Some((View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)), rows));
+            }
+            let view = shadow_2d.as_ref().expect("made").0.clone();
+            let target = view.as_own::<B>().expect("made here");
+            list.write_texture_box(target, [0; 3], [SHADOW_BINS, n, 1], bytemuck::cast_slice(&l.rows.concat()))?;
+            l.shadow = Some(view);
+        }
+    } else {
+        for (tex, point, count) in sprites.batches.drain(..) {
+            let view = match &tex {
+                Some(t) => upload::<B>(device, textures, t)?.map(|(view, _)| view),
+                None => None,
+            };
+            let point = point || tex.as_ref().is_some_and(|t| t.filter_mode == 0);
+            let event = capturing.then(|| {
+                let name = tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
+                crate::capture::sprite_event("Particle/Sprite", &name, count)
+            });
+            sprite_runs.push((view, if point { point_sampler } else { clamped_sampler }, count, event));
+        }
+    }
+    cpu_track("CPU.Sprites", sprites_start);
+
+    // The instances of the particle systems (all in one stream) and what each system draws with.
+    let particles_start = std::time::Instant::now();
+    particle_instances.clear();
+    let mut particle_runs = Vec::new();
+    if vp.particles {
+        for &id in scene.view::<ParticleSystem>() {
+            let go = scene.component_owner(id).expect("live");
+            if !scene.component(id).is_some_and(|e| e.enabled)
+                || !scene.active_in_hierarchy(go)
+                || sprite_hidden(scene, go)
+            {
+                continue;
+            }
+            let sys = scene.get_as::<ParticleSystem>(id).expect("found");
+            if sys.particles.is_empty() {
+                continue;
+            }
+            let first = particle_instances.len() as u32;
+            frame::append_particles(sys, &scene.local_to_world(go), particle_instances);
+            let texture = if sys.texture.is_empty() { "builtin:Soft" } else { sys.texture.as_str() };
+            let view = match db.load_texture(texture) {
+                Some(t) => upload::<B>(device, textures, &t)?.map(|(view, _)| view),
+                None => None,
+            };
+            let count = particle_instances.len() as u32 - first;
+            let event = capturing.then(|| {
+                let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
+                let shown = if sys.texture.is_empty() { "Soft (builtin)" } else { sys.texture.as_str() };
+                crate::capture::particles_event(&name, shown, sys.blend == 1, count as i32 * 6)
+            });
+            particle_runs.push((view, sys.blend == 1, first, count, event));
+        }
+    }
+    // Visual effects (simulated by `update_effects`): what each draws with.
+    let effect_runs = if vp.particles {
+        let mesh_of = |m: &Arc<Mesh>| -> Result<Option<Arc<OwnMesh<B>>>, String> {
+            if let Some(g) = meshes.get(m) {
+                return Ok(Some(g));
+            }
+            let Some(g) = upload_mesh::<B>(device, mesh_pool, list, m)? else { return Ok(None) };
+            let g = Arc::new(g);
+            meshes.insert(m, g.clone());
+            Ok(Some(g))
+        };
+        effects.runs(device, db, scene, vp, capturing, textures, mesh_of, sprite_hidden)?
+    } else {
+        Vec::new()
+    };
+    cpu_track("CPU.Particles", particles_start);
+    Ok(PreparedOverlays { lights_2d, lit_verts, lit_runs, sprite_runs, particle_runs, effect_runs })
+}
+
+/// Records sprites/tilemaps, particle billboards, and visual effects into the active main pass.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_overlays<B: OwnBackend>(
+    list: &mut B::CommandList,
+    device: &B::Device,
+    pipelines: &mut B::PipelineCache,
+    lit_sprite: &Program,
+    sprite: &Program,
+    billboard: &Program,
+    clamped_sampler: B::Sampler,
+    white: &Arc<B::View>,
+    vp: &ViewParams<'_>,
+    main_format: Format,
+    g_format: Option<Format>,
+    gi_on: bool,
+    sprites_verts: &[SpriteVertex],
+    particle_instances: &[crate::cb::ParticleInstance],
+    overlays: &PreparedOverlays<B>,
+    capture: &mut Capture,
+    stats: &mut RendererStats,
+) -> Result<(), String> {
+    let record_start = std::time::Instant::now();
+    // Sprites and tilemaps by batches, alpha blended, depth tested but not written: with the sprite program under
+    // 2D lights, as plain quads without.
+    if let Some(l) = &overlays.lights_2d {
+        list.set_vertex_data(0, bytemuck::cast_slice(&overlays.lit_verts))?;
+        let mut key = PipelineKey::with_id(lit_sprite.id, VertexKind::Sprite, Some(main_format), Some(DEPTH_FORMAT));
+        (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+        key.cull = rhi::Cull::None;
+        key.depth_mode = DepthMode::Test;
+        key.blend = Blend::Alpha;
+        list.set_pipeline(pipelines.get(device, lit_sprite, &key)?);
+        list.set_constants(5, bytemuck::bytes_of(&l.cb))?;
+        const ALBEDO: usize = 0;
+        const NORMAL: usize = 2;
+        const SHADOW: usize = 27;
+        const COOKIES: usize = 28;
+        let foreign = "a texture of another renderer";
+        let mut first = 0;
+        for run in &overlays.lit_runs {
+            if let Some(e) = &run.event
+                && !capture.record(|| e.clone())
+            {
+                continue;
+            }
+            let mut o = ObjectCb::zeroed();
+            o.tint = [run.layer, run.caster, if run.normal.is_some() { 1.0 } else { 0.0 }, 0.0];
+            list.set_constants(1, bytemuck::bytes_of(&o))?;
+            let mut binds: [OwnBind<'_, B>; COOKIES + 4] = [Bind::None; COOKIES + 4];
+            binds[ALBEDO] = Bind::Texture(run.view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or(foreign)?);
+            if let Some(n) = &run.normal {
+                binds[NORMAL] = Bind::Texture(n.as_own::<B>().ok_or(foreign)?);
+            }
+            if let Some(s) = &l.shadow {
+                binds[SHADOW] = Bind::Texture(s.as_own::<B>().ok_or(foreign)?);
+            }
+            for (i, c) in l.cookies.iter().enumerate() {
+                if let Some(c) = c {
+                    binds[COOKIES + i] = Bind::Texture(c.as_own::<B>().ok_or(foreign)?);
+                }
+            }
+            list.set_resources(&binds)?;
+            // The shader's sampler is `s2`.
+            list.set_samplers(&[run.sampler; 3])?;
+            list.draw_from(run.count, 1, first, 0);
+            stats.draw_calls += 1;
+            first += run.count;
+        }
+    } else if !sprites_verts.is_empty() {
+        list.set_vertex_data(0, bytemuck::cast_slice(sprites_verts))?;
+        let mut key = PipelineKey::with_id(sprite.id, VertexKind::Particle, Some(main_format), Some(DEPTH_FORMAT));
+        (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+        key.cull = rhi::Cull::None;
+        key.depth_mode = DepthMode::Test;
+        key.blend = Blend::Alpha;
+        list.set_pipeline(pipelines.get(device, sprite, &key)?);
+        let mut first = 0;
+        for (view, sampler, count, event) in &overlays.sprite_runs {
+            if let Some(e) = event
+                && !capture.record(|| e.clone())
+            {
+                continue;
+            }
+            let view = view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
+            list.set_resources(&[Bind::Texture(view)])?;
+            // The shader's sampler is `s2`.
+            list.set_samplers(&[*sampler; 3])?;
+            list.draw_from(*count, 1, first, 0);
+            stats.draw_calls += 1;
+            first += count;
+        }
+    }
+    // Particle systems: a billboard per instance, depth tested but not written.
+    if !overlays.particle_runs.is_empty() {
+        list.set_constants(6, bytemuck::bytes_of(&frame::billboard_cb(vp)))?;
+        list.set_vertex_data(0, bytemuck::cast_slice(particle_instances))?;
+        list.set_samplers(&[clamped_sampler; 3])?;
+        for (view, additive, first, count, event) in &overlays.particle_runs {
+            if let Some(e) = event
+                && !capture.record(|| e.clone())
+            {
+                continue;
+            }
+            let mut key =
+                PipelineKey::with_id(billboard.id, VertexKind::ParticleInstance, Some(main_format), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+            key.cull = rhi::Cull::None;
+            key.depth_mode = DepthMode::Test;
+            key.blend = if *additive { Blend::Additive } else { Blend::Alpha };
+            list.set_pipeline(pipelines.get(device, billboard, &key)?);
+            let view = view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
+            list.set_resources(&[Bind::Texture(view)])?;
+            list.draw_from(6, *count, 0, *first);
+            stats.draw_calls += 1;
+        }
+    }
+    // Visual effects, after the particle systems: quads from the particle buffer, or a mesh per particle.
+    for run in &overlays.effect_runs {
+        if let Some(e) = &run.event
+            && !capture.record(|| e.clone())
+        {
+            continue;
+        }
+        let (program, vertex) = match &run.mesh {
+            Some(_) => (&run.programs.draw_mesh, VertexKind::Mesh),
+            None => (&run.programs.draw, VertexKind::None),
+        };
+        let mut key = PipelineKey::with_id(program.id, vertex, Some(main_format), Some(DEPTH_FORMAT));
+        (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+        key.cull = if run.mesh.is_some() { rhi::Cull::Back } else { rhi::Cull::None };
+        (key.blend, key.depth_mode) = crate::renderer::effects::effect_states(&run.programs.asset);
+        list.set_pipeline(pipelines.get(device, program, &key)?);
+        list.set_constants(6, bytemuck::bytes_of(&run.cb))?;
+        let mut binds: [OwnBind<'_, B>; 8] = [Bind::None; 8];
+        binds[5] = Bind::Buffer(&run.buffer, super::super::effects::particle_range(run.capacity));
+        let view = run.view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
+        binds[6] = Bind::Texture(view);
+        if let Some((sort, entries)) = &run.sort {
+            binds[7] = Bind::Buffer(sort, super::super::effects::sort_range(*entries));
+        }
+        list.set_resources(&binds)?;
+        // The effect's sampler is `s6`.
+        list.set_samplers(&[clamped_sampler; 7])?;
+        match &run.mesh {
+            Some(m) => {
+                list.set_vertex_buffer(0, &m.vb, m.vb_offset());
+                list.set_index_buffer(&m.ib, m.ib_offset(), true);
+                list.draw_indexed(m.indices, run.capacity, 0, 0, 0);
+            }
+            None => list.draw_from(run.capacity * 6, 1, 0, 0),
+        }
+        stats.draw_calls += 1;
+    }
+    cpu_track("CPU.Record", record_start);
+    Ok(())
+}
+
+/// Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_debug_lines<B: OwnBackend>(
+    list: &mut B::CommandList,
+    device: &B::Device,
+    pipelines: &mut B::PipelineCache,
+    line_program: &Program,
+    lines: &mut crate::renderer::debug_lines::DebugLines,
+    enabled: bool,
+    capture: &mut Capture,
+    line_format: Format,
+    g_formats: (Option<Format>, bool),
+) -> Result<(), String> {
+    if enabled
+        && !lines.is_empty()
+        && capture.record(|| crate::capture::lines_event((lines.depth.len() + lines.overlay.len()) as i32))
+    {
+        let depth_count = lines.join();
+        let all = &lines.depth;
+        list.set_vertex_data(0, bytemuck::cast_slice(all))?;
+        let all_count = all.len() as u32;
+        for (first, count, depth) in
+            [(0, depth_count, DepthMode::Test), (depth_count, all_count - depth_count, DepthMode::Off)]
+        {
+            if count == 0 {
+                continue;
+            }
+            let mut key =
+                PipelineKey::with_id(line_program.id, VertexKind::Line, Some(line_format), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = g_formats;
+            key.topology = rhi::Topology::LineList;
+            key.cull = rhi::Cull::None;
+            key.blend = Blend::Alpha;
+            key.depth_mode = depth;
+            list.set_pipeline(pipelines.get(device, line_program, &key)?);
+            list.draw_from(count, 1, first, 0);
+        }
+    }
+    lines.after_view(enabled);
+    Ok(())
+}

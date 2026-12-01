@@ -63,20 +63,9 @@ unsafe extern "C" fn engine_call(
         if service.is_null() {
             return 0;
         }
-        // SAFETY: NUL-terminated service name.
-        let s = unsafe { text(service) };
+        // SAFETY: NUL-terminated service name and arguments (or null).
+        let (s, k, v) = unsafe { (text(service), text(a1), text(a2)) };
         let r = Reply { result, sbuf, scap };
-        // Getters scripts call every frame: answered before the argument copies and the long chain below.
-        match s.as_str() {
-            "app.isPlaying" => return r.num(if e.state() != PlayState::Edit { 1.0 } else { 0.0 }),
-            "app.isEditor" => return r.num(if e.is_editor() { 1.0 } else { 0.0 }),
-            "time.unscaledDelta" => return r.num(e.last_real_delta.get()),
-            "time.unscaledTime" => return r.num(e.unscaled_time.get() as f32),
-            "time.fixedTime" => return r.num(e.fixed_time.get() as f32),
-            _ => {}
-        }
-        // SAFETY: NUL-terminated arguments (or null).
-        let (k, v) = unsafe { (text(a1), text(a2)) };
         call(e, &s, &k, &v, f, &r)
     })
 }
@@ -115,19 +104,6 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         return prefs(e, op, k, v, f, r);
     }
     match s {
-        "audio.setGroupVolume" => {
-            e.audio().borrow_mut().set_group_volume(k, f);
-            return 1;
-        }
-        "audio.getGroupVolume" => return r.num(e.audio().borrow().group_volume(k)),
-        "audio.snapshot" => return e.audio().borrow_mut().transition_to_snapshot(k, f) as i32,
-        "audio.setFloat" => return e.audio().borrow_mut().set_mixer_value(k, f) as i32,
-        "audio.getFloat" => return e.audio().borrow().get_mixer_value(k).map_or(0, |x| r.num(x)),
-        "audio.setMasterVolume" => {
-            e.audio().borrow_mut().set_master_volume(f);
-            return 1;
-        }
-        "audio.getMasterVolume" => return r.num(e.audio().borrow().master_volume()),
         "scene.count" => return r.num(e.settings().scenes_in_build().len() as f32),
         "scene.pathByIndex" => {
             let scenes = e.settings().scenes_in_build();
@@ -150,7 +126,6 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             let file = scene.path.rsplit(['/', '\\']).next().unwrap_or("");
             return r.str(file.rfind('.').map_or(file, |d| &file[..d]));
         }
-        "app.isBatchMode" => return r.num(if e.batch_mode.get() { 1.0 } else { 0.0 }),
         "input.touches" | "input.pen" => return touches(e, s, r),
         "asset.refFromPath" => return r.str(&e.db().borrow().ref_from_path(k)),
         "asset.pathFromRef" => return r.str(&e.db().borrow().path_from_ref(k)),
@@ -229,14 +204,6 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             }
             return r.num(1.0);
         }
-        "time.unscaledDelta" => return r.num(e.last_real_delta.get()),
-        "time.unscaledTime" => return r.num(e.unscaled_time.get() as f32),
-        "time.fixedTime" => return r.num(e.fixed_time.get() as f32),
-        "time.getCaptureDelta" => return r.num(e.capture_delta_time.get()),
-        "time.setCaptureDelta" => {
-            e.capture_delta_time.set(if f.is_finite() { f.max(0.0) } else { 0.0 });
-            return 1;
-        }
         // ScreenCapture.CaptureScreenshot(k, superSize f).
         "screen.capture" => {
             if k.is_empty() {
@@ -283,9 +250,6 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
     }
     if s.starts_with("shader.") || s.starts_with("render.") || s.starts_with("vfx.") {
         return world::rendering(e, s, k, v, r);
-    }
-    if s.starts_with("nav.") {
-        return world::navigation(e, s, k, v, r);
     }
     if s.starts_with("cloth.") {
         return world::cloth(e, s, k, v, r);

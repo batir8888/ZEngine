@@ -155,8 +155,22 @@ fn native_table_without_managed_code() {
     assert_eq!(e.scene().borrow().get_as::<ParticleSystem>(ps).unwrap().particles.len(), 5);
     assert_eq!(unsafe { api.comp_call.unwrap()(ps, c("Nope").as_ptr(), empty.as_ptr(), 0.0, &mut res) }, 0);
 
+    // ---- direct time, app, audio and nav FFI ----
+    assert_eq!(unsafe { api.app_flags.unwrap()() } & 1, 0);
+    unsafe { api.time_extra.unwrap()(4, 0.02) };
+    assert!((unsafe { api.time_extra.unwrap()(3, 0.0) } - 0.02).abs() < 1e-6);
+    let mut vol = 0.0f32;
+    assert_eq!(unsafe { api.audio_mixer.unwrap()(1, std::ptr::null(), 0.5, std::ptr::null_mut()) }, 1);
+    assert_eq!(unsafe { api.audio_mixer.unwrap()(0, std::ptr::null(), 0.0, &mut vol) }, 1);
+    assert!((vol - 0.5).abs() < 1e-6);
+    assert_eq!(unsafe { api.nav_area.unwrap()(0, 0, c("Walkable").as_ptr(), std::ptr::null_mut()) }, 0);
+    let mut cost = 2.5f32;
+    assert_eq!(unsafe { api.nav_area.unwrap()(2, 0, std::ptr::null(), &mut cost) }, 1);
+    cost = 0.0;
+    assert_eq!(unsafe { api.nav_area.unwrap()(1, 0, std::ptr::null(), &mut cost) }, 1);
+    assert!((cost - 2.5).abs() < 1e-6);
+
     // ---- engine services ----
-    assert_eq!(call(&api, "app.isPlaying", "", "", 0.0).1, 0.0);
     assert_eq!(call(&api, "layer.nameToLayer", "Water", "", 0.0).1, 4.0);
     assert_eq!(call(&api, "layer.layerToName", "5", "", 0.0).2, "UI");
     assert_eq!(call(&api, "no.such.service", "", "", 0.0).0, 0);

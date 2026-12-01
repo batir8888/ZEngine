@@ -1,0 +1,539 @@
+//! The runtime facade (C++ `Engine` in Engine.h / Engine.cpp): project, scene, scripting, play mode and time.
+//!
+//! See the crate docs for ownership and borrowing rules.
+
+mod play;
+mod scene_io;
+mod scripts;
+
+pub use scripts::hash_script_sources;
+
+use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+
+use zengine_anim::AnimationSystem;
+use zengine_assets::{AssetDatabase, ImportHooks};
+use zengine_audio::AudioSystem;
+use zengine_cloth::ClothSystem;
+use zengine_core::{Json, ObjectId, files, log_error, progress};
+use zengine_math::{Color, Quat, Vec2, Vec3};
+use zengine_nav::NavigationSystem;
+use zengine_physics::{Physics2DWorld, PhysicsEvent, PhysicsWorld};
+use zengine_platform::os;
+use zengine_project::PackageManager;
+use zengine_render::UiDrawData;
+use zengine_scene::Scene;
+use zengine_scene::components::{Camera, register_builtin_components};
+use zengine_script::{NativeApi, ScriptSystem};
+use zengine_ui::{FontLibrary, UiSystem, install_asset_font_resolver};
+
+use crate::settings::ProjectSettings;
+use scripts::AsyncCompile;
+
+/// How the engine starts (C++ `Engine::Config`).
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub project_root: PathBuf,
+    /// Folder with ZEngine.dll; empty = scripting disabled.
+    pub managed_dir: PathBuf,
+    /// Editor: compile sources; player: load a prebuilt assembly.
+    pub compile_scripts: bool,
+    /// Used when `compile_scripts` is false.
+    pub prebuilt_assembly: PathBuf,
+    /// False: dedicated servers (no audio device, AudioSources stay silent).
+    pub audio: bool,
+    /// False: dedicated servers (nothing is drawn; textures are not prefetched).
+    pub graphics: bool,
+    /// The native function table handed to managed code. None: the C# bridge ([`crate::native_api`]).
+    pub native_api: Option<NativeApi>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            project_root: PathBuf::new(),
+            managed_dir: PathBuf::new(),
+            compile_scripts: true,
+            prebuilt_assembly: PathBuf::new(),
+            audio: true,
+            graphics: true,
+            native_api: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayState {
+    Edit,
+    Playing,
+    Paused,
+}
+
+/// A line drawn by scripts (Debug.DrawLine) or gizmos; shown in the editor views.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugLine {
+    pub a: Vec3,
+    pub b: Vec3,
+    pub color: Color,
+    /// Seconds left (zero = one frame).
+    pub remaining: f32,
+}
+
+/// Called when play mode ends and on shutdown (C++ `UITKBridgeReset`: the C# bridge releases what scripts created).
+pub type ResetHook = Box<dyn Fn(&Engine)>;
+type SharedHook = dyn Fn(&Engine);
+
+thread_local! {
+    static CURRENT: RefCell<Weak<Engine>> = const { RefCell::new(Weak::new()) };
+}
+
+/// The runtime facade. Created with [`Engine::new`] (an `Rc`, so the C# bridge can reach it through
+/// [`Engine::current`]); every method takes `&self`.
+pub struct Engine {
+    me: Weak<Engine>,
+    config: RefCell<EngineConfig>,
+    settings: RefCell<ProjectSettings>,
+    db: RefCell<AssetDatabase>,
+    scene: RefCell<Scene>,
+    scripts: ScriptSystem,
+    physics: RefCell<PhysicsWorld>,
+    physics_2d: RefCell<Physics2DWorld>,
+    audio: RefCell<AudioSystem>,
+    animation: RefCell<AnimationSystem>,
+    navigation: RefCell<NavigationSystem>,
+    cloth: RefCell<ClothSystem>,
+    ui: RefCell<UiSystem>,
+    packages: RefCell<PackageManager>,
+    ui_scratch: RefCell<UiDrawData>,
+    /// `UiSystem::build_count` after the previous tick's layout.
+    ui_builds_at_tick: Cell<u64>,
+    physics_events: RefCell<Vec<PhysicsEvent>>,
+    initialized: Cell<bool>,
+    scene_dirty: Cell<bool>,
+    state: Cell<PlayState>,
+    step_requested: Cell<bool>,
+    play_snapshot: RefCell<Option<Json>>,
+    snapshot_scene_path: RefCell<String>,
+    fixed_accumulator: Cell<f64>,
+    pending_scene_load: RefCell<String>,
+    script_diagnostics: RefCell<String>,
+    /// The full list behind `script_diagnostics` (see [`Engine::script_diagnostic_list`]).
+    script_diagnostic_list: RefCell<Vec<Json>>,
+    scripts_ok: Cell<bool>,
+    script_signature: Cell<u64>,
+    async_compile: RefCell<Option<AsyncCompile>>,
+    prefs: RefCell<Json>,
+    prefs_loaded: Cell<bool>,
+    prefs_dirty: Cell<bool>,
+    debug_lines: RefCell<Vec<DebugLine>>,
+    gizmo_lines: RefCell<Vec<DebugLine>>,
+    reset_hooks: RefCell<Vec<Rc<SharedHook>>>,
+
+    // --- time ------------------------------------------------------------------------------------------------
+    pub time: Cell<f64>,
+    pub delta_time: Cell<f32>,
+    pub fixed_delta_time: Cell<f32>,
+    pub time_scale: Cell<f32>,
+    pub frame_count: Cell<i32>,
+    /// Real seconds played (Time.unscaledTime).
+    pub unscaled_time: Cell<f64>,
+    /// Seconds of simulated fixed steps (Time.fixedTime).
+    pub fixed_time: Cell<f64>,
+    /// Frame time before the time scale (Time.unscaledDeltaTime when paused).
+    pub last_real_delta: Cell<f32>,
+    /// Time.captureDeltaTime: > 0 makes every frame advance by exactly this much, whatever the real frame time
+    /// (recording). Reset when play mode ends.
+    pub capture_delta_time: Cell<f32>,
+    /// ScreenCapture.CaptureScreenshot: files the host writes with the next rendered game frame.
+    pub screenshot_requests: RefCell<Vec<PathBuf>>,
+    /// Camera.Render: camera components the host draws into their targets with the next frame.
+    pub camera_render_requests: RefCell<Vec<ObjectId>>,
+
+    // --- input / screen (set by the host application) -----------------------------------------------------------
+    pub input_enabled: Cell<bool>,
+    /// Top-left of the game view in window client space.
+    pub input_origin: Cell<Vec2>,
+    /// Window pixels per game-screen pixel (Game view scale).
+    pub input_scale: Cell<f32>,
+    pub screen_width: Cell<i32>,
+    pub screen_height: Cell<i32>,
+    pub quit_requested: Cell<bool>,
+    /// Dedicated server / batch run: no window, graphics or audio.
+    pub batch_mode: Cell<bool>,
+
+    // --- runtime services exposed to scripts -----------------------------------------------------------------------
+    /// <= 0: not limited (vertical sync still applies).
+    pub target_frame_rate: Cell<f32>,
+    /// 0 = off, > 0 = on.
+    pub v_sync_count: Cell<i32>,
+    /// Player: -1 nothing, 0 windowed, 1 fullscreen.
+    pub fullscreen_request: Cell<i32>,
+    /// Player: requested client size (0 = none).
+    pub resolution_request: Cell<[i32; 2]>,
+    /// 1 visible, 0 hidden.
+    pub cursor_visible: Cell<i32>,
+    /// 0 free, 1 locked, 2 confined.
+    pub cursor_lock: Cell<i32>,
+}
+
+pub(super) fn dump(j: &Json) -> String {
+    serde_json::to_string_pretty(j).unwrap_or_else(|_| "null".into()) + "\n"
+}
+
+impl Engine {
+    /// A new engine (not initialized yet). It becomes the thread's current engine.
+    pub fn new() -> Rc<Engine> {
+        let e = Rc::new_cyclic(|me| Engine {
+            me: me.clone(),
+            config: RefCell::new(EngineConfig::default()),
+            settings: RefCell::new(ProjectSettings::default()),
+            db: RefCell::new(AssetDatabase::new()),
+            scene: RefCell::new(Scene::new()),
+            scripts: ScriptSystem::new(),
+            physics: RefCell::new(PhysicsWorld::new()),
+            physics_2d: RefCell::new(Physics2DWorld::new()),
+            audio: RefCell::new(AudioSystem::new()),
+            animation: RefCell::new(AnimationSystem::new()),
+            navigation: RefCell::new(NavigationSystem::new()),
+            cloth: RefCell::new(ClothSystem::new()),
+            ui: RefCell::new(UiSystem::new()),
+            packages: RefCell::new(PackageManager::new()),
+            ui_scratch: RefCell::new(UiDrawData::default()),
+            ui_builds_at_tick: Cell::new(u64::MAX),
+            physics_events: RefCell::new(Vec::new()),
+            initialized: Cell::new(false),
+            scene_dirty: Cell::new(false),
+            state: Cell::new(PlayState::Edit),
+            step_requested: Cell::new(false),
+            play_snapshot: RefCell::new(None),
+            snapshot_scene_path: RefCell::new(String::new()),
+            fixed_accumulator: Cell::new(0.0),
+            pending_scene_load: RefCell::new(String::new()),
+            script_diagnostics: RefCell::new(String::new()),
+            script_diagnostic_list: RefCell::new(Vec::new()),
+            scripts_ok: Cell::new(true),
+            script_signature: Cell::new(0),
+            async_compile: RefCell::new(None),
+            prefs: RefCell::new(Json::Object(Default::default())),
+            prefs_loaded: Cell::new(false),
+            prefs_dirty: Cell::new(false),
+            debug_lines: RefCell::new(Vec::new()),
+            gizmo_lines: RefCell::new(Vec::new()),
+            reset_hooks: RefCell::new(Vec::new()),
+            time: Cell::new(0.0),
+            delta_time: Cell::new(0.0),
+            fixed_delta_time: Cell::new(0.02),
+            time_scale: Cell::new(1.0),
+            frame_count: Cell::new(0),
+            unscaled_time: Cell::new(0.0),
+            fixed_time: Cell::new(0.0),
+            last_real_delta: Cell::new(0.0),
+            capture_delta_time: Cell::new(0.0),
+            screenshot_requests: RefCell::new(Vec::new()),
+            camera_render_requests: RefCell::new(Vec::new()),
+            input_enabled: Cell::new(true),
+            input_origin: Cell::new(Vec2::new(0.0, 0.0)),
+            input_scale: Cell::new(1.0),
+            screen_width: Cell::new(1280),
+            screen_height: Cell::new(720),
+            quit_requested: Cell::new(false),
+            batch_mode: Cell::new(false),
+            target_frame_rate: Cell::new(-1.0),
+            v_sync_count: Cell::new(1),
+            fullscreen_request: Cell::new(-1),
+            resolution_request: Cell::new([0, 0]),
+            cursor_visible: Cell::new(1),
+            cursor_lock: Cell::new(0),
+        });
+        e.make_current();
+        e.add_reset_hook(Box::new(|_| crate::bridge::reset())); // UI Toolkit elements scripts created
+        e
+    }
+
+    /// The thread's current engine (C++ `Engine::Get()`): what the C# bridge's `extern "C"` functions use.
+    pub fn current() -> Option<Rc<Engine>> {
+        CURRENT.with(|c| c.borrow().upgrade())
+    }
+
+    /// Makes this engine the thread's current one.
+    pub fn make_current(&self) {
+        CURRENT.with(|c| *c.borrow_mut() = self.me.clone());
+    }
+
+    /// Registers a hook called when play mode ends and at shutdown (the bridge releases script-created objects).
+    pub fn add_reset_hook(&self, hook: ResetHook) {
+        self.reset_hooks.borrow_mut().push(Rc::from(hook));
+    }
+
+    fn run_reset_hooks(&self) {
+        let hooks: Vec<_> = self.reset_hooks.borrow().clone();
+        for h in hooks {
+            h(self);
+        }
+    }
+
+    // ------------------------------------------------------------------ lifetime
+
+    pub fn initialize(&self, cfg: EngineConfig) -> bool {
+        if self.initialized.get() {
+            return true;
+        }
+        self.make_current();
+        register_builtin_components();
+
+        // Bundled UI font (next to the executable, or next to the managed folder).
+        let exe_dir = os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default();
+        let managed_parent = cfg.managed_dir.parent().map(Path::to_path_buf).unwrap_or_default();
+        for base in [&exe_dir, &managed_parent] {
+            let f = base.join("fonts").join("DefaultFont.ttf");
+            if !base.as_os_str().is_empty() && f.exists() {
+                FontLibrary::get().set_default_font(&f);
+                break;
+            }
+        }
+
+        {
+            let mut db = self.db.borrow_mut();
+            db.set_project_root(&cfg.project_root);
+            zengine_anim::install(&mut db);
+            if cfg.compile_scripts && !cfg.project_root.as_os_str().is_empty() {
+                progress::report("Resolving packages", 0.0);
+                // Editor: resolve Packages/manifest.json (the offline package cache ships next to the executable).
+                let mut pm = self.packages.borrow_mut();
+                let builtin = if cfg.managed_dir.as_os_str().is_empty() {
+                    PathBuf::new()
+                } else {
+                    managed_parent.join("packages")
+                };
+                pm.set_project(&cfg.project_root, &builtin);
+                let mut errors = Vec::new();
+                if !pm.resolve(&mut errors) {
+                    for e in errors {
+                        log_error!("Packages: {e}");
+                    }
+                }
+                db.set_package_mounts(pm.mounts());
+            }
+            progress::report("Scanning assets", 0.1);
+            db.refresh();
+        }
+
+        let settings_file = cfg.project_root.join("ProjectSettings").join("ProjectSettings.json");
+        if let Ok(text) = files::read_text_file(&settings_file)
+            && let Ok(j) = serde_json::from_str::<Json>(&text)
+        {
+            *self.settings.borrow_mut() = ProjectSettings::from_json(&j);
+        }
+        install_asset_font_resolver();
+        *self.config.borrow_mut() = cfg.clone();
+
+        if !cfg.managed_dir.as_os_str().is_empty() {
+            let api = cfg.native_api.unwrap_or_else(crate::bridge::native_api);
+            self.scripts.set_editor(cfg.compile_scripts);
+            self.scripts.set_execution_order(&self.settings.borrow().execution_order);
+            progress::report("Starting the .NET runtime", 0.35);
+            if !self.scripts.initialize(&cfg.managed_dir, &api) {
+                log_error!("Scripting is unavailable (managed runtime failed to start)");
+            } else if cfg.compile_scripts {
+                progress::report("Compiling scripts", 0.55);
+                self.rebuild_scripts();
+            } else if !cfg.prebuilt_assembly.as_os_str().is_empty()
+                && (cfg.prebuilt_assembly.exists()
+                    || zengine_script::aot_library(&cfg.managed_dir).is_file()
+                        && cfg.prebuilt_assembly.with_file_name("Assemblies.json").is_file())
+            {
+                // (a NativeAOT game library has the assemblies compiled in: only their manifest is a file)
+                self.scripts_ok.set(self.scripts.load_assembly(&cfg.prebuilt_assembly, true));
+            }
+        }
+        self.initialized.set(true);
+        progress::report("Engine ready", 1.0);
+        true
+    }
+
+    pub fn shutdown(&self) {
+        if !self.initialized.get() {
+            return;
+        }
+        self.wait_script_rebuild();
+        if self.state.get() != PlayState::Edit {
+            self.exit_play();
+        }
+        if self.prefs_loaded.get() && self.prefs_dirty.get() {
+            self.save_prefs();
+        }
+        self.audio.borrow_mut().shutdown();
+        self.ui.borrow_mut().reset(); // UI Toolkit document panels
+        self.run_reset_hooks(); // elements scripts created
+        self.scene.borrow_mut().clear();
+        self.db.borrow_mut().set_import_hooks(ImportHooks::default()); // they call into the runtime
+        self.scripts.shutdown();
+        self.initialized.set(false);
+    }
+
+    pub fn initialized(&self) -> bool {
+        self.initialized.get()
+    }
+
+    // ------------------------------------------------------------------ systems
+
+    /// The open scene. Scripts take it as `&RefCell<Scene>`; never hold a borrow across a call into managed code.
+    pub fn scene(&self) -> &RefCell<Scene> {
+        &self.scene
+    }
+    pub fn db(&self) -> &RefCell<AssetDatabase> {
+        &self.db
+    }
+    pub fn scripts(&self) -> &ScriptSystem {
+        &self.scripts
+    }
+    /// 3D physics (active only in play mode).
+    pub fn physics(&self) -> &RefCell<PhysicsWorld> {
+        &self.physics
+    }
+    /// The cloth simulations of the playing scene.
+    pub fn cloth(&self) -> &RefCell<ClothSystem> {
+        &self.cloth
+    }
+    pub fn physics_2d(&self) -> &RefCell<Physics2DWorld> {
+        &self.physics_2d
+    }
+    pub fn audio(&self) -> &RefCell<AudioSystem> {
+        &self.audio
+    }
+    pub fn animation(&self) -> &RefCell<AnimationSystem> {
+        &self.animation
+    }
+    pub fn navigation(&self) -> &RefCell<NavigationSystem> {
+        &self.navigation
+    }
+    pub fn ui(&self) -> &RefCell<UiSystem> {
+        &self.ui
+    }
+    pub fn packages(&self) -> &RefCell<PackageManager> {
+        &self.packages
+    }
+
+    pub fn config(&self) -> Ref<'_, EngineConfig> {
+        self.config.borrow()
+    }
+    pub fn settings(&self) -> Ref<'_, ProjectSettings> {
+        self.settings.borrow()
+    }
+    pub fn settings_mut(&self) -> RefMut<'_, ProjectSettings> {
+        self.settings.borrow_mut()
+    }
+    pub fn save_project_settings(&self) -> bool {
+        let path = self.project_root().join("ProjectSettings").join("ProjectSettings.json");
+        files::write_text_file(path, &dump(&self.settings.borrow().to_json())).is_ok()
+    }
+    pub fn project_root(&self) -> PathBuf {
+        self.config.borrow().project_root.clone()
+    }
+    pub fn is_editor(&self) -> bool {
+        self.config.borrow().compile_scripts
+    }
+
+    // ------------------------------------------------------------------ prefs
+
+    /// Where PlayerPrefs and Application.persistentDataPath live: per company and product.
+    pub fn persistent_data_path(&self) -> PathBuf {
+        fn clean(s: &str) -> String {
+            let c: String = s.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+            if c.is_empty() { "Default".into() } else { c }
+        }
+        let home = os::home_directory();
+        #[cfg(windows)]
+        let base =
+            if !home.as_os_str().is_empty() { home.join("AppData").join("LocalLow") } else { std::env::temp_dir() };
+        #[cfg(not(windows))]
+        let base = {
+            // XDG_CONFIG_HOME, else ~/.config (where Unity keeps it too, under unity3d).
+            let xdg = os::get_env("XDG_CONFIG_HOME");
+            if !xdg.is_empty() {
+                PathBuf::from(xdg).join("ZEngine")
+            } else if !home.as_os_str().is_empty() {
+                home.join(".config").join("ZEngine")
+            } else {
+                std::env::temp_dir()
+            }
+        };
+        let s = self.settings.borrow();
+        base.join(clean(&s.company_name)).join(clean(&s.product_name))
+    }
+
+    /// PlayerPrefs: key/value store persisted as JSON (prefs.json) in the persistent data folder. Loaded on first
+    /// use; marked dirty (callers may modify it).
+    pub fn prefs(&self) -> RefMut<'_, Json> {
+        if !self.prefs_loaded.get() {
+            self.prefs_loaded.set(true);
+            let mut p = Json::Object(Default::default());
+            if let Ok(text) = files::read_text_file(self.persistent_data_path().join("prefs.json"))
+                && let Ok(j) = serde_json::from_str::<Json>(&text)
+                && j.is_object()
+            {
+                p = j;
+            }
+            *self.prefs.borrow_mut() = p;
+        }
+        self.prefs_dirty.set(true);
+        self.prefs.borrow_mut()
+    }
+
+    pub fn save_prefs(&self) -> bool {
+        if !self.prefs_loaded.get() {
+            return true;
+        }
+        let dir = self.persistent_data_path();
+        let _ = std::fs::create_dir_all(&dir);
+        self.prefs_dirty.set(false);
+        files::write_text_file(dir.join("prefs.json"), &dump(&self.prefs.borrow())).is_ok()
+    }
+
+    // ------------------------------------------------------------------ debug lines
+
+    pub fn add_debug_line(&self, a: Vec3, b: Vec3, color: Color, duration: f32) {
+        self.debug_lines.borrow_mut().push(DebugLine { a, b, color, remaining: duration });
+    }
+    pub fn debug_lines(&self) -> Ref<'_, Vec<DebugLine>> {
+        self.debug_lines.borrow()
+    }
+    /// Script gizmos (OnDrawGizmos...) collected by the editor for the current frame.
+    pub fn gizmo_lines(&self) -> RefMut<'_, Vec<DebugLine>> {
+        self.gizmo_lines.borrow_mut()
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Picks the camera that renders the game: tagged "MainCamera" first, then highest depth. Returns the camera's
+/// game object.
+pub fn find_main_camera(scene: &Scene) -> Option<ObjectId> {
+    let mut best: Option<(ObjectId, bool, i32)> = None;
+    for (go, cid) in scene.first_of_each::<Camera>() {
+        let Some(e) = scene.component(cid) else { continue };
+        let Some(cam) = e.data.downcast_ref::<Camera>() else { continue };
+        if !e.enabled || !scene.active_in_hierarchy(go) {
+            continue;
+        }
+        let tagged = scene.get(go).is_some_and(|g| g.tag == "MainCamera");
+        let better = match best {
+            None => true,
+            Some((_, bt, bd)) => (tagged && !bt) || (tagged == bt && cam.depth > bd),
+        };
+        if better {
+            best = Some((go, tagged, cam.depth));
+        }
+    }
+    best.map(|b| b.0)
+}
+
+/// Euler angles in degrees to a rotation (shorthand for the scaffolding).
+pub(crate) fn euler(x: f32, y: f32, z: f32) -> Quat {
+    Quat::euler(Vec3::new(x, y, z))
+}

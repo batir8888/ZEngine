@@ -24,6 +24,37 @@ unsafe extern "C" fn audio_stop(comp: u32) {
 unsafe extern "C" fn audio_is_playing(comp: u32) -> i32 {
     bridge("audio_is_playing", 0, |e| e.audio().borrow().is_playing(comp) as i32)
 }
+unsafe extern "C" fn audio_mixer(op: i32, name: *const c_char, value: f32, result: *mut f32) -> i32 {
+    bridge("audio_mixer", 0, |e| {
+        let key = if name.is_null() {
+            ""
+        } else {
+            // SAFETY: NUL-terminated UTF-8 from managed code.
+            unsafe { std::ffi::CStr::from_ptr(name) }.to_str().unwrap_or("")
+        };
+        let put = |x: f32| {
+            // SAFETY: one float or null.
+            unsafe { write(result, &[x]) };
+            1
+        };
+        match op {
+            0 => put(e.audio().borrow().master_volume()),
+            1 => {
+                e.audio().borrow_mut().set_master_volume(value);
+                1
+            }
+            2 => put(e.audio().borrow().group_volume(key)),
+            3 => {
+                e.audio().borrow_mut().set_group_volume(key, value);
+                1
+            }
+            4 => e.audio().borrow_mut().transition_to_snapshot(key, value) as i32,
+            5 => e.audio().borrow_mut().set_mixer_value(key, value) as i32,
+            6 => e.audio().borrow().get_mixer_value(key).map_or(0, put),
+            _ => 0,
+        }
+    })
+}
 
 /// Animator.Play, SetFloat, ParticleSystem.Emit, ... Returns 1 when the method was handled; numbers go to `result`.
 unsafe extern "C" fn comp_call(
@@ -374,6 +405,7 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.audio_play = Some(audio_play);
     a.audio_stop = Some(audio_stop);
     a.audio_is_playing = Some(audio_is_playing);
+    a.audio_mixer = Some(audio_mixer);
     a.comp_call = Some(comp_call);
     a.anim_param = Some(anim_param);
     a.blend_shapes = Some(blend_shapes);

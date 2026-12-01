@@ -2,30 +2,51 @@ using ZEngine.Interop;
 
 namespace ZEngine
 {
-    public sealed class AudioListener : Behaviour
+    public sealed unsafe class AudioListener : Behaviour
     {
         // Master volume of the whole game (0..1+).
         public static float volume
         {
-            get => Native.ServiceFloat("audio.getMasterVolume", "", 1f);
-            set => Native.Service("audio.setMasterVolume", "", "", value);
+            get { float v = 1f; return Native.Api.AudioMixer(0, null, 0f, &v) != 0 ? v : 1f; }
+            set => Native.Api.AudioMixer(1, null, value, null);
         }
     }
 
     // The project's mixer (Project Settings > Audio): groups, effects, snapshots and exposed parameters.
-    public static class AudioMixer
+    public static unsafe class AudioMixer
     {
         // Runtime volume multiplier of a group (linear), on top of the mixer's own volume.
-        public static void SetVolume(string group, float volume) => Native.Service("audio.setGroupVolume", group, "", volume);
-        public static float GetVolume(string group) => Native.ServiceFloat("audio.getGroupVolume", group, 1f);
+        public static void SetVolume(string group, float volume)
+        {
+            fixed (byte* g = Native.Utf8(group ?? ""))
+                Native.Api.AudioMixer(3, g, volume, null);
+        }
+        public static float GetVolume(string group)
+        {
+            float v = 1f;
+            fixed (byte* g = Native.Utf8(group ?? ""))
+                return Native.Api.AudioMixer(2, g, 0f, &v) != 0 ? v : 1f;
+        }
         // Blends every value of the mixer to the snapshot over `seconds`.
-        public static bool TransitionToSnapshot(string snapshot, float seconds) => Native.Service("audio.snapshot", snapshot, "", seconds);
+        public static bool TransitionToSnapshot(string snapshot, float seconds)
+        {
+            fixed (byte* s = Native.Utf8(snapshot ?? ""))
+                return Native.Api.AudioMixer(4, s, seconds, null) != 0;
+        }
         // Exposed parameter name, or a raw key: "Group.volume" (dB) / "Group.<effect index>.<param>".
-        public static bool SetFloat(string name, float value) => Native.Service("audio.setFloat", name, "", value);
+        public static bool SetFloat(string name, float value)
+        {
+            fixed (byte* n = Native.Utf8(name ?? ""))
+                return Native.Api.AudioMixer(5, n, value, null) != 0;
+        }
         public static bool GetFloat(string name, out float value)
         {
-            value = Native.ServiceFloat("audio.getFloat", name, float.NaN);
-            return !float.IsNaN(value);
+            float v = 0f;
+            bool ok;
+            fixed (byte* n = Native.Utf8(name ?? ""))
+                ok = Native.Api.AudioMixer(6, n, 0f, &v) != 0;
+            value = ok ? v : float.NaN;
+            return ok;
         }
     }
 

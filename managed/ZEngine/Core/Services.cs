@@ -93,17 +93,17 @@ namespace ZEngine
         public static float fixedDeltaTime => Native.Api.TimeFixedDeltaTime();
         public static int frameCount => Native.Api.TimeFrameCount();
         // Frame time without the time scale.
-        public static float unscaledDeltaTime { get { float s = timeScale; return s > 1e-6f ? deltaTime / s : Native.ServiceFloat("time.unscaledDelta"); } }
+        public static float unscaledDeltaTime => Native.Api.TimeExtra(0, 0f);
         public static float timeScale
         {
             get => Native.Api.TimeGetScale();
             set => Native.Api.TimeSetScale(value);
         }
         // Time of the last fixed step (it advances by fixedDeltaTime per FixedUpdate).
-        public static float fixedTime => Native.ServiceFloat("time.fixedTime");
+        public static float fixedTime => Native.Api.TimeExtra(2, 0f);
         public static float fixedUnscaledDeltaTime => fixedDeltaTime;
         // Real seconds since play started, ignoring the time scale and pauses.
-        public static float unscaledTime => Native.ServiceFloat("time.unscaledTime");
+        public static float unscaledTime => Native.Api.TimeExtra(1, 0f);
         public static float timeSinceLevelLoad => time;
         public static float smoothDeltaTime => deltaTime;
         public static double timeAsDouble => time;
@@ -111,8 +111,8 @@ namespace ZEngine
         // captures at a steady rate). 0 = real time. Reset when play mode ends.
         public static float captureDeltaTime
         {
-            get => Native.ServiceFloat("time.getCaptureDelta");
-            set => Native.Service("time.setCaptureDelta", "", "", value);
+            get => Native.Api.TimeExtra(3, 0f);
+            set => Native.Api.TimeExtra(4, value);
         }
         // captureDeltaTime as frames per second (0 = off).
         public static int captureFramerate
@@ -247,10 +247,10 @@ namespace ZEngine
     // ------------------------------------------------------------------ Application
     public static unsafe class Application
     {
-        public static bool isPlaying => Native.ServiceFloat("app.isPlaying") != 0f;
+        public static bool isPlaying => (Native.Api.AppFlags() & 1) != 0;
         // True in dedicated server builds and batch runs (no window, graphics or audio).
-        public static bool isBatchMode => Native.ServiceFloat("app.isBatchMode") != 0f;
-        public static bool isEditor => Native.ServiceFloat("app.isEditor") != 0f;
+        public static bool isBatchMode => (Native.Api.AppFlags() & 4) != 0;
+        public static bool isEditor => (Native.Api.AppFlags() & 2) != 0;
         public static void Quit() => Native.Api.Quit();
 
         // Frame cap (<= 0 = uncapped; vertical sync may still limit the rate).
