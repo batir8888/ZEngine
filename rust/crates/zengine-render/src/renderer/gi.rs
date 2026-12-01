@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
 use zengine_core::log_warn;
-use zengine_gi::{LightingData, ProbeGrid};
+use zengine_gi_data::{LightingData, ProbeGrid};
 use zengine_math::Vec3;
 use zengine_scene::Scene;
 use zengine_scene::components::ProbeVolume;
@@ -77,7 +77,7 @@ pub(super) fn update_gi<P: ProbeGpu>(
     vp: &ViewParams<'_>,
     f: &mut FrameCb,
 ) -> Option<P::Textures> {
-    let data = zengine_gi::data::load(db, &scene.settings.lighting_data)?;
+    let data = zengine_gi_data::data::load(db, &scene.settings.lighting_data)?;
     if data.probe_grids.is_empty() {
         return None;
     }

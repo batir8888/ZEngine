@@ -64,7 +64,7 @@ fn bake(g: &Global, scene: Option<&str>, settings: BakeSettings, gpu: bool, out:
         if gpu { "GPU" } else { "CPU" }
     ));
     let start = Instant::now();
-    let tracer = gpu.then(zengine_render::gpu_bake::tracer);
+    let tracer = gpu.then(zengine_gi_gpu::tracer);
     let mut job = BakeJob::start_on(bake_scene, &volumes, &lightmapped, settings, tracer);
     let mut shown = -1i32;
     while job.is_running() {

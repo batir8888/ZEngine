@@ -48,13 +48,13 @@ C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`manag
 |---|---|
 | `rust/crates/zengine-core`, `-math`, `-platform` | базовые типы, GUID, JSON, логи; математика (левосторонняя, Y вверх, `v * M`); окно, ввод, задачи, HTTP, крэш-репорты |
 | `zengine-scene`, `-assets`, `-project` | GameObject/Component/Transform и JSON сцен; база ассетов, импорт, префабы; формат проекта, блокировка редактора, VCS |
-| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер (свои D3D12, Vulkan, WebGPU и WebGL 2); запекание глобального освещения (CPU-трассировка, зонды); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
+| `zengine-render`, `-gi-data`, `-gi`, `-gi-gpu`, `-ui`, `-anim` | рендер (свои D3D12, Vulkan, WebGPU и WebGL 2); общие форматы/BVH/небо GI (`-gi-data`), CPU-запекание (`-gi`) и GPU-запекание (`-gi-gpu`, только редактор и CLI); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
 | `zengine-physics`, `-audio`, `-nav`, `-tilemap` | Rapier 3D/2D; звук; навигация; тайлмапы |
 | `zengine-cloth` | ткань, волосы и jiggle-кости (компонент `Cloth`): свой решатель частиц |
 | `zengine-script`, `-engine` | хостинг .NET и система скриптов; рантайм: настройки, сцена, Play, мост C# ↔ движок |
 | `zengine-editor`, `-player`, `-cli`, `-remote` | редактор; плеер; CLI `zengine` для разработчиков и агентов; сервер управления (JSON-RPC) |
 | `zengine-bench` | генератор проекта для бенчмарков (`zengine-bench-gen`) |
-| `managed/ZEngine`, `managed/ZEngine.Web` | ZEngine.dll: API скриптов, загрузчик сборок, Roslyn; хост .NET веб-плеера (Mono browser-wasm + движок) |
+| `managed/ZEngine`, `managed/ZEngine.Web`, `managed/ZEngine.Tests` | ZEngine.dll: API скриптов, загрузчик сборок, Roslyn; хост .NET веб-плеера (Mono browser-wasm + движок); автономные unit-тесты C# (`dotnet test`, без нативного движка) |
 | `packages/`, `assets/` | встроенные пакеты `com.zengine.*`; шрифт по умолчанию, логотип и иконки |
 | `scripts/`, `tools/` | DXC, `dist.ps1` (обёртки `build-fast.cmd`, `build-release.cmd`), `players.ps1` (`player-windows.cmd`, `player-linux.cmd`, `player-web.cmd`), `bench.cmd`, `build-linux.sh`; генератор справки API, сравнение бенчмарков, логотип |
 | `docs/` | ТЗ, архитектура, скрипты, CLI, покрытие, пробелы API, бэклог, заметки о переносе на Rust |
@@ -91,7 +91,7 @@ cargo test -p zengine-render --test it shaders::
   `#[cfg(windows)]`.
 - DXC с SPIR-V кладёт в `rust/.dxc` скрипт `scripts\fetch-dxc.ps1` (или путь в `ZENGINE_DXC`); без него GPU-тесты
   шейдеров падают. Тестам своего Vulkan (`vulkan::`) нужен слой проверки из Vulkan SDK (`winget install
-  KhronosGroup.VulkanSDK`), без него они пишут SKIP (`ZENGINE_STRICT_TESTS=1` / `-Strict` превращает SKIP в падение). Рендерер для D3D12 и Vulkan — один исходник (`renderer/own`, собирается дважды);
+  KhronosGroup.VulkanSDK`), без него они пишут SKIP (`ZENGINE_STRICT_TESTS=1` / `-Strict` превращает SKIP в падение). Рендерер для D3D12, Vulkan, WebGPU и WebGL 2 — один обобщённый модуль (`renderer/own`, параметризованный `OwnBackend`);
   после правок в нём прогонять тесты и на Vulkan: `scripts\check.cmd -Vulkan -SkipTests` (`ZENGINE_OWN_BACKEND=vulkan ZENGINE_VULKAN_DEBUG=1 ZENGINE_VULKAN_STRICT=1` — любая ошибка слоя валидации роняет тест). Тестам скриптинга нужен .NET 11 SDK, `managed` они собирают сами. Редактору и плееру из
   `rust/target` путь к управляемому слою задаёт `ZENGINE_MANAGED_DIR`; без него live-тесты `zengine-cli` пишут SKIP.
 - **Тесты.** Интеграционные тесты крейта — один бинарник `tests/it/main.rs`, файлы `tests/it/*.rs` — его модули.

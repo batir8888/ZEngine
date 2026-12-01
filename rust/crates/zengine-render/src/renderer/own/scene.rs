@@ -29,32 +29,30 @@ use crate::renderer::lightmaps::{LightmapGpu, LightmapState, Lightmapped};
 use crate::renderer::lights2d::{self, SHADOW_BINS};
 use crate::renderer::occlusion::RECORD;
 use crate::renderer::sprite_quads::LitQuads;
-use crate::rhi;
-use crate::rhi::{BufferRange, BufferUsage, Compare};
-use gpu::Bind;
-use zengine_gi::SkyImage;
+use crate::rhi::{self, BufferRange, BufferUsage, Compare};
+use zengine_gi_data::SkyImage;
 
 /// A mesh on the GPU: 32-byte vertices (position, normal, UV) and 32-bit indices; a skinned one with its skin stream
 /// (joints and weights, the second vertex buffer) and the joints its vertices reference.
-pub(in crate::renderer) struct OwnMesh {
+pub(in crate::renderer) struct OwnMesh<B: OwnBackend> {
     id: u64,
     /// The vertices and indices: a page of the mesh pool shared with other meshes ([`mesh_pool`]), or buffers of the
     /// mesh's own ([`NO_PAGE`]: lightmapped copies), from `first_vertex` and `first_index`.
-    vb: Arc<gpu::Buffer>,
-    ib: Arc<gpu::Buffer>,
+    vb: Arc<B::Buffer>,
+    ib: Arc<B::Buffer>,
     page: u32,
     first_vertex: u32,
     first_index: u32,
     indices: u32,
-    skin: Option<gpu::Buffer>,
+    skin: Option<B::Buffer>,
     skin_joints: u32,
-    _slot: Option<mesh_pool::Slot>,
+    _slot: Option<mesh_pool::Slot<B>>,
 }
 
 /// [`OwnMesh::page`] of a mesh in buffers of its own.
 const NO_PAGE: u32 = u32::MAX;
 
-impl OwnMesh {
+impl<B: OwnBackend> OwnMesh<B> {
     /// Where the mesh's vertices and indices start in its buffers, in bytes.
     fn vb_offset(&self) -> u64 {
         self.first_vertex as u64 * mesh_pool::VERTEX_BYTES
@@ -65,13 +63,13 @@ impl OwnMesh {
 }
 
 /// A depth array the shadow passes draw into a layer at a time and the main pass samples whole.
-struct ShadowMap {
-    layers: Vec<gpu::View>,
-    array: gpu::View,
+struct ShadowMap<B: OwnBackend> {
+    layers: Vec<B::View>,
+    array: B::View,
 }
 
-impl ShadowMap {
-    fn new(device: &gpu::Device, size: u32, layers: usize) -> Result<ShadowMap, String> {
+impl<B: OwnBackend> ShadowMap<B> {
+    fn new(device: &B::Device, size: u32, layers: usize) -> Result<ShadowMap<B>, String> {
         let mut desc = TextureDesc::d2(size, size, Format::Depth32Float, Usage::DEPTH | Usage::SAMPLED);
         desc.layers = layers as u32;
         let texture = device.create_texture(&desc)?;
@@ -83,7 +81,7 @@ impl ShadowMap {
 }
 
 /// What the scene pass makes on first use and keeps.
-pub(super) struct ScenePass {
+pub(super) struct ScenePass<B: OwnBackend> {
     mesh: Program,
     /// Meshes writing the g-buffer too.
     mesh_g: Program,
@@ -121,20 +119,20 @@ pub(super) struct ScenePass {
     /// Scratch: the instances of a view's particle systems.
     particle_instances: Vec<crate::cb::ParticleInstance>,
     /// s0 of materials without a texture and of the sky.
-    linear: gpu::Sampler,
+    linear: B::Sampler,
     /// s1: shadow map comparisons, lit outside the map.
-    compare: gpu::Sampler,
+    compare: B::Sampler,
     /// s3 (reflection probes) and the unused s2 and s4: linear, clamped.
-    clamped: gpu::Sampler,
+    clamped: B::Sampler,
     /// s2: shadow maps read as values.
-    point: gpu::Sampler,
-    by_texture: TextureSamplers,
+    point: B::Sampler,
+    by_texture: TextureSamplers<B>,
     white: View,
     grid: LightGrid,
     /// The light grid's cells (t33), grown as needed.
-    cells: Option<gpu::Buffer>,
-    cascades: Option<ShadowMap>,
-    local: Option<ShadowMap>,
+    cells: Option<B::Buffer>,
+    cascades: Option<ShadowMap<B>>,
+    local: Option<ShadowMap<B>>,
     /// The lights that had local shadow slices, per GI view, and the light each slice held.
     holders: FastMap<u64, FastSet<ObjectId>>,
     slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
@@ -143,21 +141,21 @@ pub(super) struct ScenePass {
     /// The sky of automatic lighting.
     auto_sky: Option<AutoSky>,
     /// The probe grids of the scene's baked lighting.
-    baked: Option<GiVolume<ProbeViews>>,
+    baked: Option<GiVolume<ProbeViews<B>>>,
     /// The real-time light probes of automatic lighting.
-    pub(super) probes: super::radiance_cascades::Cascades,
+    pub(super) probes: super::radiance_cascades::Cascades<B>,
     /// The lightmaps of baked lighting.
-    lightmaps: LightmapState<OwnLightmapMesh>,
+    lightmaps: LightmapState<OwnLightmapMesh<B>>,
     /// The last view-projection of each camera (`ViewParams::history`): motion blur.
     history: FastMap<u64, Mat4>,
     /// Big entity batches culled on the GPU.
-    cull: InstanceCull,
+    cull: InstanceCull<B>,
     /// Instance data of entity batches once written, kept for the next uploads (they are large).
     spare_instances: Vec<Vec<InstanceData>>,
     /// Orders of the draw list's records kept across frames.
     orders: ListOrders,
     /// Vertices of skinned renderers with blend shapes or a deformer.
-    morphs: Morphs,
+    morphs: Morphs<B>,
 }
 
 /// What occlusion culling makes of a run of the main pass.
@@ -188,12 +186,17 @@ const CUSTOM_SAMPLERS: usize = 16;
 const MESH_SRVS: usize = 34;
 
 /// Samplers of textures by their import settings: filter, wrap, anisotropy.
-#[derive(Default)]
-pub(super) struct TextureSamplers(FastMap<(i32, i32, i32), gpu::Sampler>);
+pub(super) struct TextureSamplers<B: OwnBackend>(FastMap<(i32, i32, i32), B::Sampler>);
 
-impl TextureSamplers {
+impl<B: OwnBackend> Default for TextureSamplers<B> {
+    fn default() -> Self {
+        Self(FastMap::default())
+    }
+}
+
+impl<B: OwnBackend> TextureSamplers<B> {
     /// The sampler for a texture's import settings.
-    pub(super) fn get(&mut self, device: &gpu::Device, tex: &Texture) -> Result<gpu::Sampler, String> {
+    pub(super) fn get(&mut self, device: &B::Device, tex: &Texture) -> Result<B::Sampler, String> {
         let key = (tex.filter_mode.clamp(0, 2), tex.wrap_mode.clamp(0, 2), tex.aniso_level.clamp(1, 16));
         if let Some(s) = self.0.get(&key) {
             return Ok(*s);
@@ -215,17 +218,17 @@ impl TextureSamplers {
 
 /// What the mesh draws of a view read besides their material: the sky, reflection probes, light probes, shadow maps
 /// and the light grid's cells.
-struct SceneViews<'a> {
-    sky: Option<&'a gpu::View>,
-    reflections: Option<&'a gpu::View>,
-    probes: Option<&'a [gpu::View; 3]>,
-    cascades: Option<&'a gpu::View>,
-    local: Option<&'a gpu::View>,
-    cells: Option<(&'a gpu::Buffer, BufferRange)>,
+struct SceneViews<'a, B: OwnBackend> {
+    sky: Option<&'a B::View>,
+    reflections: Option<&'a B::View>,
+    probes: Option<&'a [B::View; 3]>,
+    cascades: Option<&'a B::View>,
+    local: Option<&'a B::View>,
+    cells: Option<(&'a B::Buffer, BufferRange)>,
 }
 
-impl<'a> SceneViews<'a> {
-    fn bind(&self, binds: &mut [Bind<'a>; MESH_SRVS]) {
+impl<'a, B: OwnBackend> SceneViews<'a, B> {
+    fn bind(&self, binds: &mut [OwnBind<'a, B>; MESH_SRVS]) {
         if let Some(v) = self.sky {
             binds[3] = Bind::Texture(v);
         }
@@ -248,39 +251,39 @@ impl<'a> SceneViews<'a> {
 }
 
 /// A run of lit sprite quads: its textures and sampler, vertices, sorting layer and shadow caster id.
-struct LitRun {
+struct LitRun<B: OwnBackend> {
     /// The frame debugger's event, while capturing.
     event: Option<FrameEvent>,
     view: Option<View>,
     normal: Option<View>,
-    sampler: gpu::Sampler,
+    sampler: B::Sampler,
     count: u32,
     layer: f32,
     caster: f32,
 }
 
 /// A material's constants, textures and sampler, once per view.
-struct MaterialBinds {
+struct MaterialBinds<B: OwnBackend> {
     cb: MaterialCb,
     /// Texture registers and views: albedo, normal map, metallic-roughness, occlusion, emission.
     views: Vec<(usize, View)>,
-    sampler: gpu::Sampler,
+    sampler: B::Sampler,
 }
 
 /// What the backend keeps of a draw list record: the mesh's buffers, a skinned one's pose of this frame and the
 /// instance buffers of entity batches.
-pub(in crate::renderer) struct OwnDraws;
+pub(in crate::renderer) struct OwnDraws<B: OwnBackend>(std::marker::PhantomData<fn() -> B>);
 
 /// The pose of a skinned record this frame: its bone palette and, with its blend shapes or deformer applied, the
 /// vertices it draws instead of the mesh's ([`Morphs`]).
-pub(in crate::renderer) struct OwnPose {
+pub(in crate::renderer) struct OwnPose<B: OwnBackend> {
     palette: Arc<Vec<[f32; 16]>>,
-    vertices: Option<Arc<gpu::Buffer>>,
+    vertices: Option<Arc<B::Buffer>>,
 }
 
-impl OwnPose {
+impl<B: OwnBackend> OwnPose<B> {
     /// The vertex buffer and offset the record draws from.
-    fn vertices<'a>(&'a self, mesh: &'a OwnMesh) -> (&'a gpu::Buffer, u64) {
+    fn vertices<'a>(&'a self, mesh: &'a OwnMesh<B>) -> (&'a B::Buffer, u64) {
         match &self.vertices {
             Some(b) => (b, 0),
             None => (&mesh.vb, mesh.vb_offset()),
@@ -289,9 +292,8 @@ impl OwnPose {
 }
 
 /// The morphed and deformed vertices of a skinned renderer: written again when its weights, deformers or mesh change.
-#[derive(Default)]
-struct Morph {
-    buffer: Option<Arc<gpu::Buffer>>,
+struct Morph<B: OwnBackend> {
+    buffer: Option<Arc<B::Buffer>>,
     /// What the buffer holds: the mesh (its address and vertex count), the weights and the versions of the deformers
     /// that move anything (0 past the last).
     mesh: (usize, usize),
@@ -301,27 +303,38 @@ struct Morph {
     used: u64,
 }
 
-/// The vertices of the skinned renderers that draw their own, by scene and object, the count of updates and the
-/// vertices to write this update.
-#[derive(Default)]
-struct Morphs {
-    of: FastMap<(u64, ObjectId), Morph>,
-    update: u64,
-    vertices: Vec<zengine_assets::Vertex>,
-    writes: Vec<(Arc<gpu::Buffer>, Vec<u8>)>,
+impl<B: OwnBackend> Default for Morph<B> {
+    fn default() -> Self {
+        Self { buffer: None, mesh: (0, 0), weights: Vec::new(), deformers: [0; 2], used: 0 }
+    }
 }
 
-impl Morphs {
+/// The vertices of the skinned renderers that draw their own, by scene and object, the count of updates and the
+/// vertices to write this update.
+struct Morphs<B: OwnBackend> {
+    of: FastMap<(u64, ObjectId), Morph<B>>,
+    update: u64,
+    vertices: Vec<zengine_assets::Vertex>,
+    writes: Vec<(Arc<B::Buffer>, Vec<u8>)>,
+}
+
+impl<B: OwnBackend> Default for Morphs<B> {
+    fn default() -> Self {
+        Self { of: FastMap::default(), update: 0, vertices: Vec::new(), writes: Vec::new() }
+    }
+}
+
+impl<B: OwnBackend> Morphs<B> {
     /// The vertices of skinned renderer `sid` with its blend shape weights and its deformers applied to `mesh` (on
     /// the CPU before the GPU skinning), queued in `writes` when they change; None when neither moves anything or
     /// without memory for them (the mesh's own vertices).
     fn of(
         &mut self,
-        device: &gpu::Device,
+        device: &B::Device,
         scene: &Scene,
         sid: ObjectId,
         mesh: &Arc<zengine_assets::Mesh>,
-    ) -> Option<Arc<gpu::Buffer>> {
+    ) -> Option<Arc<B::Buffer>> {
         let renderer = scene.get_as::<SkinnedMeshRenderer>(sid)?;
         let weights = &renderer.blend_shape_weights;
         let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
@@ -341,7 +354,7 @@ impl Morphs {
             return Some(b.clone());
         }
         let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
-        if m.buffer.as_ref().is_none_or(|b| b.size < size) {
+        if m.buffer.as_ref().is_none_or(|b| b.size() < size) {
             // The lists that drew from the old buffer keep it until they finish.
             m.buffer = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
         }
@@ -353,25 +366,24 @@ impl Morphs {
     }
 }
 
-impl DrawGpu for OwnDraws {
-    type Mesh = Arc<OwnMesh>;
-    type Skin = Arc<OwnPose>;
-    type Instances = Arc<gpu::Buffer>;
-    fn deformable(mesh: &Arc<OwnMesh>) -> bool {
+impl<B: OwnBackend> DrawGpu for OwnDraws<B> {
+    type Mesh = Arc<OwnMesh<B>>;
+    type Skin = Arc<OwnPose<B>>;
+    type Instances = Arc<B::Buffer>;
+    fn deformable(mesh: &Arc<OwnMesh<B>>) -> bool {
         mesh.skin.is_some()
     }
-    fn skin_joints(mesh: &Arc<OwnMesh>) -> u32 {
+    fn skin_joints(mesh: &Arc<OwnMesh<B>>) -> u32 {
         mesh.skin_joints
     }
 }
 
-pub(in crate::renderer) type DrawList = draw_list::List<OwnDraws>;
+pub(in crate::renderer) type DrawList<B> = draw_list::List<OwnDraws<B>>;
 
 /// What the main view draws of a run of the draw list: its draws, the items of those in the frustum (`rec` counted
 /// from the run's first draw) and what the run adds to the view's totals.
-#[derive(Default)]
-struct Picked<'a> {
-    draws: Vec<Draw<'a>>,
+struct Picked<'a, B: OwnBackend> {
+    draws: Vec<Draw<'a, B>>,
     /// Items of opaque built-in materials.
     opaque: Vec<Item<'a>>,
     /// Transparent and custom shader ones (whose shaders are not looked up yet), in order.
@@ -379,6 +391,19 @@ struct Picked<'a> {
     culled: i32,
     bounds: Aabb,
     cover: Cover,
+}
+
+impl<B: OwnBackend> Default for Picked<'_, B> {
+    fn default() -> Self {
+        Self {
+            draws: Vec::new(),
+            opaque: Vec::new(),
+            other: Vec::new(),
+            culled: 0,
+            bounds: Aabb::default(),
+            cover: Cover::default(),
+        }
+    }
 }
 
 /// Adds the CPU time since `at` to profiler track `track` (a stage of a `CPU.*` track) and starts the next stage.
@@ -399,8 +424,8 @@ fn parallel_items() -> usize {
 
 /// One mesh renderer of the view, in the camera's frustum or only casting shadows into it: its record, the record's
 /// slot in the draw list and its material.
-struct Draw<'a> {
-    r: &'a Rec<OwnDraws>,
+struct Draw<'a, B: OwnBackend> {
+    r: &'a Rec<OwnDraws<B>>,
     slot: u32,
     /// The record's material (or the default one), borrowed.
     mat: &'a Arc<Material>,
@@ -446,14 +471,14 @@ const CASTS: u8 = 1;
 const CUTOUT_BLEND: u8 = 2;
 
 impl ListOrders {
-    fn refresh(&mut self, list: &draw_list::List<OwnDraws>, default: &Arc<Material>, epoch: u64) {
+    fn refresh<B: OwnBackend>(&mut self, list: &draw_list::List<OwnDraws<B>>, default: &Arc<Material>, epoch: u64) {
         let key = (list.structure(), epoch, Arc::as_ptr(default) as usize);
         if self.key == key && self.rank.len() == list.len() {
             return;
         }
         self.key = key;
         let slots: Vec<u32> = list.order().iter().copied().chain(list.tail_slots().map(|i| i as u32)).collect();
-        let mat = |r: &Rec<OwnDraws>| -> *const Material { Arc::as_ptr(r.mat.as_ref().unwrap_or(default)) };
+        let mat = |r: &Rec<OwnDraws<B>>| -> *const Material { Arc::as_ptr(r.mat.as_ref().unwrap_or(default)) };
         let mut groups: Vec<(u64, usize, u64, u32)> = (slots.iter())
             .filter_map(|&s| {
                 let r = &list[s as usize];
@@ -473,8 +498,8 @@ impl ListOrders {
             last = Some((queue, m, mesh));
             self.rank[slot as usize] = rank;
         }
-        let skinned = |r: &Rec<OwnDraws>| matches!(r.kind, DrawKind::Skinned(_));
-        let two_sided = |r: &Rec<OwnDraws>| r.mat.as_ref().unwrap_or(default).double_sided;
+        let skinned = |r: &Rec<OwnDraws<B>>| matches!(r.kind, DrawKind::Skinned(_));
+        let two_sided = |r: &Rec<OwnDraws<B>>| r.mat.as_ref().unwrap_or(default).double_sided;
         self.plain.clone_from(&slots);
         self.plain.sort_by_key(|&s| {
             let r = &list[s as usize];
@@ -510,28 +535,28 @@ impl ListOrders {
 }
 
 /// A caster drawn by the ShadowCaster pass of its shader.
-struct OwnCaster {
+struct OwnCaster<B: OwnBackend> {
     caster: Caster,
-    run: custom::CustomRun,
+    run: custom::CustomRun<B>,
     /// Together with the others of its key.
     instanced: bool,
     tint: [u32; 4],
 }
 
-impl OwnCaster {
+impl<B: OwnBackend> OwnCaster<B> {
     fn key(&self) -> (bool, usize, u64, [u32; 4]) {
         (self.instanced, Arc::as_ptr(&self.run.material) as usize, self.caster.mesh, self.tint)
     }
 }
 
 /// The view's shadow casters (see [`Caster`]).
-struct Casters {
+struct Casters<B: OwnBackend> {
     plain: Vec<Caster>,
     cut: Vec<Caster>,
-    own: Vec<OwnCaster>,
+    own: Vec<OwnCaster<B>>,
 }
 
-impl Casters {
+impl<B: OwnBackend> Casters<B> {
     /// The plain, cutout and own casters, for [`seen_casters`] on other threads (`Caster`s hold no GPU objects; the
     /// own ones are copied out of their runs).
     fn lists(&self) -> (&[Caster], &[Caster], Vec<Caster>) {
@@ -542,13 +567,13 @@ impl Casters {
     /// Plain casters by mesh and sidedness, cutout ones by material and alpha: taken in the list's orders of them
     /// (`orders`, for a list of `slots` slots) instead of sorted.
     fn new(
-        draws: &[Draw],
-        cutouts: &FastMap<usize, (MaterialCb, Option<View>, gpu::Sampler)>,
-        mut own: FastMap<u32, (custom::CustomRun, bool)>,
+        draws: &[Draw<'_, B>],
+        cutouts: &FastMap<usize, (MaterialCb, Option<View>, B::Sampler)>,
+        mut own: FastMap<u32, (custom::CustomRun<B>, bool)>,
         none: &FastSet<u32>,
         orders: &ListOrders,
         slots: usize,
-    ) -> Casters {
+    ) -> Casters<B> {
         const NONE: u8 = 0;
         const PLAIN: u8 = 1;
         const CUT: u8 = 2;
@@ -625,16 +650,16 @@ impl Casters {
 /// casters with shaders of their own, and (for the first light those do not reach) the plain and cutout casters'
 /// bounds by coordinate (invalid ones as boxes holding everything) with a hash of how each draws (None: skinned, it
 /// changes by itself).
-struct CasterKeys<'a> {
-    draws: &'a [Draw<'a>],
-    casters: &'a Casters,
+struct CasterKeys<'a, B: OwnBackend> {
+    draws: &'a [Draw<'a, B>],
+    casters: &'a Casters<B>,
     tail_version: u64,
     bounds: std::cell::OnceCell<AabbSoa>,
     keys: std::cell::OnceCell<Vec<Option<u64>>>,
 }
 
-impl<'a> CasterKeys<'a> {
-    fn new(draws: &'a [Draw<'a>], casters: &'a Casters, tail_version: u64) -> Self {
+impl<'a, B: OwnBackend> CasterKeys<'a, B> {
+    fn new(draws: &'a [Draw<'a, B>], casters: &'a Casters<B>, tail_version: u64) -> Self {
         CasterKeys { draws, casters, tail_version, bounds: Default::default(), keys: Default::default() }
     }
 
@@ -714,34 +739,43 @@ impl<'a> CasterKeys<'a> {
 }
 
 /// What a shadow pass draws with: programs, cutout materials, the time of the view.
-struct ShadowContext<'a> {
+struct ShadowContext<'a, B: OwnBackend> {
     shadow: &'a Program,
     shadow_cutout: &'a Program,
     shadow_skinned: &'a Program,
     shadow_cutout_skinned: &'a Program,
-    white: &'a gpu::View,
+    white: &'a B::View,
     /// Constants, albedo and sampler of cutout materials by address.
-    cutouts: &'a FastMap<usize, (MaterialCb, Option<View>, gpu::Sampler)>,
-    custom_samplers: CustomSamplers,
-    black: &'a gpu::View,
+    cutouts: &'a FastMap<usize, (MaterialCb, Option<View>, B::Sampler)>,
+    custom_samplers: CustomSamplers<B>,
+    black: &'a B::View,
     time: f32,
 }
 
 /// The samplers every custom shader can read.
-#[derive(Clone, Copy)]
-struct CustomSamplers {
-    linear: gpu::Sampler,
-    compare: gpu::Sampler,
-    point: gpu::Sampler,
-    clamped: gpu::Sampler,
+struct CustomSamplers<B: OwnBackend> {
+    linear: B::Sampler,
+    compare: B::Sampler,
+    point: B::Sampler,
+    clamped: B::Sampler,
 }
 
+impl<B: OwnBackend> Clone for CustomSamplers<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: OwnBackend> Copy for CustomSamplers<B> {}
+
+type CustomBindSet<'a, B> = ([OwnBind<'a, B>; MESH_SRVS], [<B as OwnBackend>::Sampler; CUSTOM_SAMPLERS]);
+
 /// What a draw with a custom shader reads: black where no property writes, then the properties' `textures`.
-fn custom_binds<'a>(
-    samplers: &CustomSamplers,
-    black: &'a gpu::View,
-    textures: &'a custom::CustomTextures,
-) -> Result<([Bind<'a>; MESH_SRVS], [gpu::Sampler; CUSTOM_SAMPLERS]), String> {
+fn custom_binds<'a, B: OwnBackend>(
+    samplers: &CustomSamplers<B>,
+    black: &'a B::View,
+    textures: &'a custom::CustomTextures<B>,
+) -> Result<CustomBindSet<'a, B>, String> {
     // Shadow comparisons in s1, shadow maps read as values in s2, reflection probes in s3.
     let mut table = [samplers.linear; CUSTOM_SAMPLERS];
     (table[1], table[2], table[3]) = (samplers.compare, samplers.point, samplers.clamped);
@@ -750,49 +784,49 @@ fn custom_binds<'a>(
         binds[reg] = Bind::Texture(black);
     }
     for (reg, view, sampler) in textures {
-        binds[*reg as usize] = Bind::Texture(view.as_own().ok_or("a texture of another renderer")?);
+        binds[*reg as usize] = Bind::Texture(view.as_own::<B>().ok_or("a texture of another renderer")?);
         table[*reg as usize] = *sampler;
     }
     Ok((binds, table))
 }
 
-impl ScenePass {
-    pub(super) fn new(device: &gpu::Device) -> Result<ScenePass, String> {
+impl<B: OwnBackend> ScenePass<B> {
+    pub(super) fn new(device: &B::Device) -> Result<ScenePass<B>, String> {
         let mut linear = SamplerDesc::new(Filter::Linear, Address::Repeat);
         linear.anisotropy = 8;
         let mut compare = SamplerDesc::new(Filter::Linear, Address::BorderWhite);
         compare.mip = Filter::Nearest;
         compare.compare = Some(Compare::LessEqual);
         Ok(ScenePass {
-            mesh: builtin_program("VSMesh", Some("PSMesh"))?,
-            mesh_g: Program { outputs: 2, ..builtin_program("VSMesh", Some("PSMeshG"))? },
-            mesh_inst: builtin_program("VSMeshInst", Some("PSMesh"))?,
-            mesh_inst_g: Program { outputs: 2, ..builtin_program("VSMeshInst", Some("PSMeshG"))? },
-            mesh_lm: builtin_program("VSMeshLM", Some("PSMesh"))?,
-            mesh_lm_g: Program { outputs: 2, ..builtin_program("VSMeshLM", Some("PSMeshG"))? },
-            mesh_gi: Program { outputs: 4, ..builtin_program("VSMesh", Some("PSMeshGI"))? },
-            mesh_inst_gi: Program { outputs: 4, ..builtin_program("VSMeshInst", Some("PSMeshGI"))? },
-            mesh_lm_gi: Program { outputs: 4, ..builtin_program("VSMeshLM", Some("PSMeshGI"))? },
-            skinned: builtin_program("VSSkinned", Some("PSMesh"))?,
-            skinned_g: Program { outputs: 2, ..builtin_program("VSSkinned", Some("PSMeshG"))? },
-            skinned_gi: Program { outputs: 4, ..builtin_program("VSSkinned", Some("PSMeshGI"))? },
-            shadow: builtin_program("VSMeshInst", None)?,
-            shadow_cutout: builtin_program("VSMeshInst", Some("PSShadowCutout"))?,
-            shadow_skinned: builtin_program("VSSkinned", None)?,
-            shadow_cutout_skinned: builtin_program("VSSkinned", Some("PSShadowCutout"))?,
-            sky: builtin_program("VSSky", Some("PSSky"))?,
-            line: builtin_program("VSLine", Some("PSLine"))?,
-            sprite: builtin_program("VSParticle", Some("PSParticle"))?,
-            lit_sprite: builtin_program("VSSprite", Some("PSSprite"))?,
+            mesh: builtin_program::<B>("VSMesh", Some("PSMesh"))?,
+            mesh_g: Program { outputs: 2, ..builtin_program::<B>("VSMesh", Some("PSMeshG"))? },
+            mesh_inst: builtin_program::<B>("VSMeshInst", Some("PSMesh"))?,
+            mesh_inst_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshInst", Some("PSMeshG"))? },
+            mesh_lm: builtin_program::<B>("VSMeshLM", Some("PSMesh"))?,
+            mesh_lm_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshLM", Some("PSMeshG"))? },
+            mesh_gi: Program { outputs: 4, ..builtin_program::<B>("VSMesh", Some("PSMeshGI"))? },
+            mesh_inst_gi: Program { outputs: 4, ..builtin_program::<B>("VSMeshInst", Some("PSMeshGI"))? },
+            mesh_lm_gi: Program { outputs: 4, ..builtin_program::<B>("VSMeshLM", Some("PSMeshGI"))? },
+            skinned: builtin_program::<B>("VSSkinned", Some("PSMesh"))?,
+            skinned_g: Program { outputs: 2, ..builtin_program::<B>("VSSkinned", Some("PSMeshG"))? },
+            skinned_gi: Program { outputs: 4, ..builtin_program::<B>("VSSkinned", Some("PSMeshGI"))? },
+            shadow: builtin_program::<B>("VSMeshInst", None)?,
+            shadow_cutout: builtin_program::<B>("VSMeshInst", Some("PSShadowCutout"))?,
+            shadow_skinned: builtin_program::<B>("VSSkinned", None)?,
+            shadow_cutout_skinned: builtin_program::<B>("VSSkinned", Some("PSShadowCutout"))?,
+            sky: builtin_program::<B>("VSSky", Some("PSSky"))?,
+            line: builtin_program::<B>("VSLine", Some("PSLine"))?,
+            sprite: builtin_program::<B>("VSParticle", Some("PSParticle"))?,
+            lit_sprite: builtin_program::<B>("VSSprite", Some("PSSprite"))?,
             shadow_2d: None,
-            billboard: builtin_program("VSParticleBillboard", Some("PSParticle"))?,
+            billboard: builtin_program::<B>("VSParticleBillboard", Some("PSParticle"))?,
             particle_instances: Vec::new(),
             linear: device.create_sampler(&linear)?,
             compare: device.create_sampler(&compare)?,
             clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             point: device.create_sampler(&SamplerDesc::new(Filter::Nearest, Address::Clamp))?,
             by_texture: TextureSamplers::default(),
-            white: white_texture(device)?,
+            white: white_texture::<B>(device)?,
             grid: LightGrid::default(),
             cells: None,
             cascades: None,
@@ -813,7 +847,7 @@ impl ScenePass {
     }
 }
 
-impl State {
+impl<B: OwnBackend> State<B> {
     /// The scene pass: see the module's documentation.
     pub(super) fn try_render_scene(
         &mut self,
@@ -821,12 +855,13 @@ impl State {
         scene: &mut Scene,
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
-        mut temporal_frame: Option<(&mut super::temporal::History, &mut RenderTarget, &ViewParams<'_>)>,
+        mut temporal_frame: Option<(&mut super::temporal::History<B>, &mut RenderTarget, &ViewParams<'_>)>,
     ) -> Result<(), String> {
-        let (Some(color), Some(depth)) = (rt.srgb_view.as_own().cloned(), rt.depth_target.as_own().cloned()) else {
+        let (Some(color), Some(depth)) = (rt.srgb_view.as_own::<B>().cloned(), rt.depth_target.as_own::<B>().cloned())
+        else {
             return Err("a target of another renderer".into());
         };
-        let depth_sampled = rt.depth_view.as_own().cloned().ok_or("a target of another renderer")?;
+        let depth_sampled = rt.depth_view.as_own::<B>().cloned().ok_or("a target of another renderer")?;
         // Reflection probes first: their cubemaps are drawn with this same pass.
         let mut probe_cb = FrameCb::zeroed();
         self.update_probes(db, scene, vp, &mut probe_cb)?;
@@ -907,7 +942,7 @@ impl State {
             if let Some(g) = meshes.get(m) {
                 return Some(g);
             }
-            match upload_mesh(device, mesh_pool, &mut list, m) {
+            match upload_mesh::<B>(device, mesh_pool, &mut list, m) {
                 Ok(g) => g.map(|g| {
                     let g = Arc::new(g);
                     meshes.insert(m, g.clone());
@@ -951,16 +986,16 @@ impl State {
         lap("CPU.Items.Deformed", &mut stage);
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
         // batch (written below by the list the meshes' uploads hold), the others a record per instance.
-        let mut written: Vec<(Arc<gpu::Buffer>, Vec<InstanceData>)> = Vec::new();
+        let mut written: Vec<(Arc<B::Buffer>, Vec<InstanceData>)> = Vec::new();
         let spare = &mut pass.spare_instances;
-        let mut upload_chunks = |buffers: &mut Vec<Arc<gpu::Buffer>>,
+        let mut upload_chunks = |buffers: &mut Vec<Arc<B::Buffer>>,
                                  data: &mut Vec<InstanceData>,
                                  k: usize,
                                  matrices: &[Mat4],
                                  mesh: &Aabb,
                                  bounds: &mut Vec<Aabb>| {
             let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
-            if buffers.get(k).is_none_or(|b| b.size < size) {
+            if buffers.get(k).is_none_or(|b| b.size() < size) {
                 // Grown to a power of two; the lists that drew from the old buffer keep it until they finish.
                 // Without memory for it the batch's instances become plain records.
                 let usage = BufferUsage::VERTEX | BufferUsage::READ;
@@ -1059,8 +1094,8 @@ impl State {
             true => (jobs.worker_count() + 1).min(count / if forced { 1 } else { 1024 }).max(1),
             false => 1,
         };
-        let picked: Vec<Picked> = if runs > 1 {
-            let out: Vec<std::sync::Mutex<Picked>> = (0..runs).map(|_| Default::default()).collect();
+        let picked: Vec<Picked<'_, B>> = if runs > 1 {
+            let out: Vec<std::sync::Mutex<Picked<'_, B>>> = (0..runs).map(|_| Default::default()).collect();
             jobs.parallel_for(runs, |i| {
                 let run = pick(count * i / runs..count * (i + 1) / runs);
                 *out[i].lock().unwrap_or_else(|e| e.into_inner()) = run;
@@ -1168,7 +1203,7 @@ impl State {
         frame::view_constants(&mut f, vp, st);
         // The sky of automatic lighting, which also colours the sun.
         let mut sky_failed = None;
-        let mut upload_sky = |image: &SkyImage| match sky_texture(device, image) {
+        let mut upload_sky = |image: &SkyImage| match sky_texture::<B>(device, image) {
             Ok(v) => v,
             Err(e) => {
                 sky_failed = Some(e);
@@ -1203,7 +1238,7 @@ impl State {
         }
         let sky_tex = if st.sky_texture.is_empty() { None } else { db.load_texture(&st.sky_texture.clone()) };
         let sky = match &sky_tex {
-            Some(t) => upload(device, textures, t)?.map(|(v, _)| v),
+            Some(t) => upload::<B>(device, textures, t)?.map(|(v, _)| v),
             None => None,
         }
         .or(atmosphere);
@@ -1218,7 +1253,7 @@ impl State {
         (f.probe_params, f.probe_count) = (probe_cb.probe_params, probe_cb.probe_count);
         let reflections = reflection.array.as_ref().filter(|_| probe_cb.probe_count[0] > 0.0).map(|a| &a.view);
         // The ambient light of probes: baked ones, else those of automatic lighting.
-        let mut probe_gpu = OwnProbes { device, list: &mut list, failed: None };
+        let mut probe_gpu = OwnProbes::<B> { device, list: &mut list, failed: None };
         let baked = gi::update_gi(&mut pass.baked, &mut probe_gpu, db, scene, vp, &mut f);
         if let Some(e) = probe_gpu.failed {
             return Err(e);
@@ -1235,7 +1270,7 @@ impl State {
         };
 
         // Material constants and textures, once per material per view.
-        let mut materials: FastMap<usize, MaterialBinds> = FastMap::default();
+        let mut materials: FastMap<usize, MaterialBinds<B>> = FastMap::default();
         for it in opaque.iter().chain(&transparent) {
             let key = Arc::as_ptr(it.mat) as usize;
             if materials.contains_key(&key) {
@@ -1251,7 +1286,7 @@ impl State {
                     return Ok(None);
                 }
                 let Some(t) = db.load_texture(r) else { return Ok(None) };
-                Ok(upload(device, textures, &t)?.map(|(v, linear)| (v, linear, t)))
+                Ok(upload::<B>(device, textures, &t)?.map(|(v, linear)| (v, linear, t)))
             };
             if let Some((v, _, t)) = tex(&mat.albedo_map)? {
                 views.push((0, v));
@@ -1305,7 +1340,7 @@ impl State {
                 let (mut albedo, mut sampler) = (None, pass.linear);
                 if !d.mat.albedo_map.is_empty()
                     && let Some(t) = db.load_texture(&d.mat.albedo_map)
-                    && let Some((v, _)) = upload(device, textures, &t)?
+                    && let Some((v, _)) = upload::<B>(device, textures, &t)?
                 {
                     albedo = Some(v);
                     cb.misc[3] = 1.0;
@@ -1325,7 +1360,7 @@ impl State {
         let lights_2d = if order.is_empty() {
             None
         } else {
-            let cookie = |t: &Arc<Texture>| match upload(device, textures, t) {
+            let cookie = |t: &Arc<Texture>| match upload::<B>(device, textures, t) {
                 Ok(views) => views.map(|(view, _)| view),
                 Err(e) => {
                     cookie_error = Some(e);
@@ -1348,16 +1383,16 @@ impl State {
         let (lit_verts, lit_batches) = lit.map_or_else(Default::default, |l| (l.verts, l.batches));
         let mut lights_2d = lights_2d.filter(|_| !lit_verts.is_empty());
         let mut sprite_runs = Vec::with_capacity(sprites.batches.len());
-        let mut lit_runs = Vec::with_capacity(lit_batches.len());
+        let mut lit_runs: Vec<LitRun<B>> = Vec::with_capacity(lit_batches.len());
         if let Some(l) = &mut lights_2d {
             for b in lit_batches {
                 let view = match &b.tex {
-                    Some(t) => upload(device, textures, t)?.map(|(view, _)| view),
+                    Some(t) => upload::<B>(device, textures, t)?.map(|(view, _)| view),
                     None => None,
                 };
                 // Normal maps hold directions: read without the sRGB curve.
                 let normal = match (!b.normal.is_empty()).then(|| db.load_texture(&b.normal)).flatten() {
-                    Some(t) => upload(device, textures, &t)?.map(|(_, view)| view),
+                    Some(t) => upload::<B>(device, textures, &t)?.map(|(_, view)| view),
                     None => None,
                 };
                 let point = b.point || b.tex.as_ref().is_some_and(|t| t.filter_mode == 0);
@@ -1385,14 +1420,14 @@ impl State {
                     pass.shadow_2d = Some((View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)), rows));
                 }
                 let view = pass.shadow_2d.as_ref().expect("made").0.clone();
-                let target = view.as_own().expect("made here");
+                let target = view.as_own::<B>().expect("made here");
                 list.write_texture_box(target, [0; 3], [SHADOW_BINS, n, 1], bytemuck::cast_slice(&l.rows.concat()))?;
                 l.shadow = Some(view);
             }
         } else {
             for (tex, point, count) in sprites.batches.drain(..) {
                 let view = match &tex {
-                    Some(t) => upload(device, textures, t)?.map(|(view, _)| view),
+                    Some(t) => upload::<B>(device, textures, t)?.map(|(view, _)| view),
                     None => None,
                 };
                 let point = point || tex.as_ref().is_some_and(|t| t.filter_mode == 0);
@@ -1427,7 +1462,7 @@ impl State {
                 frame::append_particles(sys, &scene.local_to_world(go), &mut particle_instances);
                 let texture = if sys.texture.is_empty() { "builtin:Soft" } else { sys.texture.as_str() };
                 let view = match db.load_texture(texture) {
-                    Some(t) => upload(device, textures, &t)?.map(|(view, _)| view),
+                    Some(t) => upload::<B>(device, textures, &t)?.map(|(view, _)| view),
                     None => None,
                 };
                 let count = particle_instances.len() as u32 - first;
@@ -1441,11 +1476,11 @@ impl State {
         }
         // Visual effects (simulated by `update_effects`): what each draws with.
         let effect_runs = if vp.particles {
-            let mesh_of = |m: &Arc<Mesh>| -> Result<Option<Arc<OwnMesh>>, String> {
+            let mesh_of = |m: &Arc<Mesh>| -> Result<Option<Arc<OwnMesh<B>>>, String> {
                 if let Some(g) = meshes.get(m) {
                     return Ok(Some(g));
                 }
-                let Some(g) = upload_mesh(device, mesh_pool, &mut list, m)? else { return Ok(None) };
+                let Some(g) = upload_mesh::<B>(device, mesh_pool, &mut list, m)? else { return Ok(None) };
                 let g = Arc::new(g);
                 meshes.insert(m, g.clone());
                 Ok(Some(g))
@@ -1500,16 +1535,16 @@ impl State {
         }
         let custom_samplers =
             CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
-        let white = pass.white.as_own().expect("white");
-        let shadows = ShadowContext {
+        let white = pass.white.as_own::<B>().expect("white");
+        let shadows = ShadowContext::<B> {
             shadow: &pass.shadow,
             shadow_cutout: &pass.shadow_cutout,
             shadow_skinned: &pass.shadow_skinned,
             shadow_cutout_skinned: &pass.shadow_cutout_skinned,
-            white,
+            white: white.as_ref(),
             cutouts: &cutouts,
             custom_samplers,
-            black: custom_black.as_own().ok_or("a texture of another renderer")?,
+            black: custom_black.as_own::<B>().ok_or("a texture of another renderer")?.as_ref(),
             time: vp.time,
         };
         let casters = (!cascades.is_empty() || slice_count > 0)
@@ -1592,7 +1627,7 @@ impl State {
         cpu_track("CPU.Shadows", shadows_start);
         let cells = if grid {
             let words: &[u8] = bytemuck::cast_slice(&pass.grid.words);
-            if pass.cells.as_ref().is_none_or(|c| c.size < words.len() as u64) {
+            if pass.cells.as_ref().is_none_or(|c| c.size() < words.len() as u64) {
                 let size = (words.len() as u64).next_power_of_two().max(4096);
                 pass.cells = Some(device.create_buffer(size, BufferUsage::READ)?);
             }
@@ -1660,7 +1695,7 @@ impl State {
         };
         // Big entity batches: their instances culled on the GPU for this view (after the shadow maps, which use the same
         // buffers), a batch once; with occlusion culling, by its kernels.
-        let mut culled: SmallVec<[(u32, instance_cull::Culled); 4]> = SmallVec::new();
+        let mut culled: SmallVec<[(u32, instance_cull::Culled<B>); 4]> = SmallVec::new();
         for (i, it) in opaque.iter().enumerate().filter(|_| !overdraw) {
             let r = draws[it.rec].r;
             if let Some(c) = r.instances.as_ref().filter(|_| !capturing && instance_cull::on_gpu(r))
@@ -1715,8 +1750,8 @@ impl State {
             .collect();
         // Objects baked with lightmaps: shaded, one at a time (each has its own lightmap rectangle), with
         // their lightmap meshes.
-        let mut lightmap_gpu = OwnLightmaps { device, list: &mut list, failed: None };
-        let mut lightmapped: Vec<Option<Lightmapped<OwnLightmapMesh>>> = runs
+        let mut lightmap_gpu = OwnLightmaps::<B> { device, list: &mut list, failed: None };
+        let mut lightmapped: Vec<Option<Lightmapped<OwnLightmapMesh<B>>>> = runs
             .iter()
             .map(|&(run, _)| {
                 let r = draws[run[0].rec].r;
@@ -1734,7 +1769,11 @@ impl State {
             color: main_format,
             gbuffer: gbuffer.as_ref().map(|_| GBUFFER_FORMAT),
             gi: gi_on,
-            grab: (if post_on { Format::Rgba16Float } else { Format::Rgba8UnormSrgb }, target.width, target.height),
+            grab: (
+                if post_on { Format::Rgba16Float } else { Format::Rgba8UnormSrgb },
+                target.desc().width,
+                target.desc().height,
+            ),
         };
         let mut custom_context = custom::Context {
             device,
@@ -1748,7 +1787,7 @@ impl State {
             list: &mut list,
             virtual_textures: &mut *virtual_textures,
         };
-        let customs: Vec<Option<custom::CustomRun>> = runs
+        let customs: Vec<Option<custom::CustomRun<B>>> = runs
             .iter()
             .zip(&lightmapped)
             .map(|(&(run, _), lightmap)| {
@@ -1835,7 +1874,7 @@ impl State {
         };
         timers.end(&mut list, span);
         list.bind_for_draws();
-        let set_targets = |list: &mut gpu::CommandList| match (&gbuffer, &gi_targets) {
+        let set_targets = |list: &mut B::CommandList| match (&gbuffer, &gi_targets) {
             (Some(g), Some([indirect, diffuse])) => list.set_targets(&[target, g, indirect, diffuse], Some(&depth)),
             (Some(g), None) => list.set_targets(&[target, g], Some(&depth)),
             _ => list.set_targets(&[target], Some(&depth)),
@@ -1850,7 +1889,7 @@ impl State {
         list.set_constants(7, bytemuck::cast_slice(&light_rows))?;
         let cascade_map = pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array);
         let local_map = pass.local.as_ref().filter(|_| slice_count > 0).map(|m| &m.array);
-        let sky = sky.as_ref().map(|v| v.as_own().ok_or("a texture of another renderer")).transpose()?;
+        let sky = sky.as_ref().map(|v| v.as_own::<B>().ok_or("a texture of another renderer")).transpose()?;
         if vp.use_skybox && !vp.keep_color && capture.record(|| crate::capture::sky_event(sky.is_some())) {
             // A fullscreen triangle at the far plane, under everything.
             let mut key = PipelineKey::with_id(pass.sky.id, VertexKind::None, Some(main_format), Some(DEPTH_FORMAT));
@@ -1858,7 +1897,7 @@ impl State {
             key.depth_mode = DepthMode::Off;
             key.cull = rhi::Cull::None;
             list.set_pipeline(pipelines.get(device, &pass.sky, &key)?);
-            let mut binds = [Bind::None; 4];
+            let mut binds: [OwnBind<'_, B>; 4] = [Bind::None; 4];
             if let Some(v) = sky {
                 binds[3] = Bind::Texture(v);
             }
@@ -1873,7 +1912,7 @@ impl State {
         } else {
             (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm, &pass.skinned)
         };
-        let scene_views = SceneViews {
+        let scene_views = SceneViews::<B> {
             sky: sky.map(|v| &**v),
             reflections,
             probes: probes.as_deref(),
@@ -1886,11 +1925,11 @@ impl State {
         // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
         let opaque_snapshot = temporal_frame.as_ref().map(|(h, _, _)| h.opaque.clone());
         let mut grabbed: Vec<String> = Vec::new();
-        let mut draw_runs = |list: &mut gpu::CommandList,
-                             timers: &mut super::timers::Timers,
+        let mut draw_runs = |list: &mut B::CommandList,
+                             timers: &mut super::timers::Timers<B>,
                              capture: &mut Capture,
                              part: Part,
-                             view: Option<&ViewCulling>,
+                             view: Option<&ViewCulling<B>>,
                              these: &[(&[Item], bool)],
                              overlay: bool| {
             let counted = *stats;
@@ -1898,7 +1937,7 @@ impl State {
             let (mut bound_mat, mut bound_mesh) = (None, None);
             let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
             let mut blending = false;
-            let mut waiting: Option<PooledRuns> = None;
+            let mut waiting: Option<PooledRuns<'_, B>> = None;
             for (k, &(run, transparent_pass)) in these.iter().enumerate() {
                 if (transparent_pass || k >= unculled) && part == Part::Early {
                     break;
@@ -1952,7 +1991,7 @@ impl State {
                 let lightmap = if overlay { None } else { lightmapped[k].as_ref() };
                 let r = d.r;
                 let tris = (r.gpu.indices / 3) as i32;
-                let mesh: &OwnMesh = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
+                let mesh: &OwnMesh<B> = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
                 // A custom shader's passes are draws of their own.
                 let passes = custom.map_or(1, |c| c.material.passes.len() as i32);
                 // The statistics count a run once (opaque ones before the culling decides).
@@ -2013,8 +2052,8 @@ impl State {
                     let props = c.props.as_deref().unwrap_or(&c.material.props);
                     list.set_constants(2, bytemuck::cast_slice(props))?;
                     let textures = c.textures.as_ref().unwrap_or(&c.material.textures);
-                    let black = custom_black.as_own().ok_or("a texture of another renderer")?;
-                    let (mut binds, mut samplers) = custom_binds(&custom_samplers, black, textures)?;
+                    let black = custom_black.as_own::<B>().ok_or("a texture of another renderer")?;
+                    let (mut binds, mut samplers) = custom_binds::<B>(&custom_samplers, black, textures)?;
                     scene_views.bind(&mut binds);
                     for (i, grab) in c.material.grab_views.iter().enumerate() {
                         let reg = crate::shader::GRAB_REGISTER as usize + i;
@@ -2022,13 +2061,13 @@ impl State {
                         samplers[reg] = pass.clamped;
                     }
                     if let Some(lm) = lightmap {
-                        binds[24] = Bind::Texture(lm.atlas.as_own().ok_or("a texture of another renderer")?);
+                        binds[24] = Bind::Texture(lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?);
                         list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
                     }
                     list.set_samplers(&samplers)?;
                     list.set_resources(&binds)?;
                     if let Some(feedback) = &c.material.feedback {
-                        super::virtual_textures::bind_feedback(list, feedback)?;
+                        super::virtual_textures::bind_feedback::<B>(list, feedback)?;
                     }
                     // A skinned renderer's own vertices (blend shapes, deformer), joints and weights, bone palette.
                     let pose = r.skin.as_ref();
@@ -2132,16 +2171,16 @@ impl State {
                     list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
                     let [clamped, compare, point] = [pass.clamped, pass.compare, pass.point];
                     list.set_samplers(&[mb.sampler, compare, point, clamped])?;
-                    let mut binds = [Bind::None; MESH_SRVS];
+                    let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
                     for reg in [0, 16, 17, 19] {
                         binds[reg] = Bind::Texture(white);
                     }
                     for (reg, v) in &mb.views {
-                        binds[*reg] = Bind::Texture(v.as_own().ok_or("a texture of another renderer")?);
+                        binds[*reg] = Bind::Texture(v.as_own::<B>().ok_or("a texture of another renderer")?);
                     }
                     scene_views.bind(&mut binds);
                     if let Some(lm) = lightmap {
-                        binds[24] = Bind::Texture(lm.atlas.as_own().ok_or("a texture of another renderer")?);
+                        binds[24] = Bind::Texture(lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?);
                     }
                     list.set_resources(&binds)?;
                 }
@@ -2319,17 +2358,17 @@ impl State {
                 let mut o = ObjectCb::zeroed();
                 o.tint = [run.layer, run.caster, if run.normal.is_some() { 1.0 } else { 0.0 }, 0.0];
                 list.set_constants(1, bytemuck::bytes_of(&o))?;
-                let mut binds = [Bind::None; COOKIES + 4];
-                binds[ALBEDO] = Bind::Texture(run.view.as_ref().map_or(Some(white), View::as_own).ok_or(foreign)?);
+                let mut binds: [OwnBind<'_, B>; COOKIES + 4] = [Bind::None; COOKIES + 4];
+                binds[ALBEDO] = Bind::Texture(run.view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or(foreign)?);
                 if let Some(n) = &run.normal {
-                    binds[NORMAL] = Bind::Texture(n.as_own().ok_or(foreign)?);
+                    binds[NORMAL] = Bind::Texture(n.as_own::<B>().ok_or(foreign)?);
                 }
                 if let Some(s) = &l.shadow {
-                    binds[SHADOW] = Bind::Texture(s.as_own().ok_or(foreign)?);
+                    binds[SHADOW] = Bind::Texture(s.as_own::<B>().ok_or(foreign)?);
                 }
                 for (i, c) in l.cookies.iter().enumerate() {
                     if let Some(c) = c {
-                        binds[COOKIES + i] = Bind::Texture(c.as_own().ok_or(foreign)?);
+                        binds[COOKIES + i] = Bind::Texture(c.as_own::<B>().ok_or(foreign)?);
                     }
                 }
                 list.set_resources(&binds)?;
@@ -2355,7 +2394,8 @@ impl State {
                 {
                     continue;
                 }
-                let view = view.as_ref().map_or(Some(white), View::as_own).ok_or("a texture of another renderer")?;
+                let view =
+                    view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
                 list.set_resources(&[Bind::Texture(view)])?;
                 // The shader's sampler is `s2`.
                 list.set_samplers(&[*sampler; 3])?;
@@ -2386,7 +2426,8 @@ impl State {
                 key.depth_mode = DepthMode::Test;
                 key.blend = if *additive { Blend::Additive } else { Blend::Alpha };
                 list.set_pipeline(pipelines.get(device, &pass.billboard, &key)?);
-                let view = view.as_ref().map_or(Some(white), View::as_own).ok_or("a texture of another renderer")?;
+                let view =
+                    view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
                 list.set_resources(&[Bind::Texture(view)])?;
                 list.draw_from(6, *count, 0, *first);
                 stats.draw_calls += 1;
@@ -2410,9 +2451,10 @@ impl State {
             (key.blend, key.depth_mode) = crate::renderer::effects::effect_states(&run.programs.asset);
             list.set_pipeline(pipelines.get(device, program, &key)?);
             list.set_constants(6, bytemuck::bytes_of(&run.cb))?;
-            let mut binds = [Bind::None; 8];
+            let mut binds: [OwnBind<'_, B>; 8] = [Bind::None; 8];
             binds[5] = Bind::Buffer(&run.buffer, super::effects::particle_range(run.capacity));
-            let view = run.view.as_ref().map_or(Some(white), View::as_own).ok_or("a texture of another renderer")?;
+            let view =
+                run.view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or("a texture of another renderer")?;
             binds[6] = Bind::Texture(view);
             if let Some((sort, entries)) = &run.sort {
                 binds[7] = Bind::Buffer(sort, super::effects::sort_range(*entries));
@@ -2433,8 +2475,8 @@ impl State {
         cpu_track("CPU.Record", record_start);
         let lines_start = std::time::Instant::now();
         // Gizmos and debug lines, alpha blended: those with depth testing, then those over everything.
-        let mut draw_lines = |list: &mut gpu::CommandList,
-                              pipelines: &mut gpu::PipelineCache,
+        let mut draw_lines = |list: &mut B::CommandList,
+                              pipelines: &mut B::PipelineCache,
                               capture: &mut Capture,
                               line_format: Format,
                               g_formats: (Option<Format>, bool)|
@@ -2492,9 +2534,9 @@ impl State {
             .then(|| timers.begin(&mut list, "GPU.PostProcess"))
             .flatten();
         if keep_post && let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
-            let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs {
-                indirect,
-                diffuse,
+            let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs::<B> {
+                indirect: indirect.as_ref(),
+                diffuse: diffuse.as_ref(),
                 frame: &f,
                 probes: probes.as_deref(),
             });
@@ -2530,8 +2572,8 @@ impl State {
                     &depth_sampled,
                     &original.proj,
                 )?;
-                let full = dst.srgb_view.as_own().cloned().ok_or("invalid temporal target")?;
-                let full_depth = dst.depth_target.as_own().cloned().ok_or("invalid depth target")?;
+                let full = dst.srgb_view.as_own::<B>().cloned().ok_or("invalid temporal target")?;
+                let full_depth = dst.depth_target.as_own::<B>().cloned().ok_or("invalid depth target")?;
                 cb.v[0] = history.jitter[0] / rt.width as f32;
                 cb.v[1] = history.jitter[1] / rt.height as f32;
                 list.set_targets(&[], Some(&full_depth));
@@ -2563,7 +2605,7 @@ impl State {
                         [cb.v[0], cb.v[1]],
                     )?;
                 } else {
-                    let mut fs = super::post::Fullscreen { device, pipelines, sampler: pass.clamped };
+                    let mut fs = super::post::Fullscreen::<B> { device, pipelines, sampler: pass.clamped };
                     fs.pass(&mut list, &programs.copy, &full, COLOR_SRGB, &cb, &[Some(&output)])?;
                 }
                 list.set_targets(&[&full], Some(&full_depth));
@@ -2610,20 +2652,20 @@ impl State {
 /// Depth supplies camera motion. Replay only meshes whose vertices moved against the final opaque depth,
 /// including the original instances of GPU-culled chunks and the previous pose of each skinned mesh.
 #[allow(clippy::too_many_arguments)]
-fn motion(
-    list: &mut gpu::CommandList,
-    device: &gpu::Device,
-    pipelines: &mut gpu::PipelineCache,
-    shaders: &super::temporal::Programs,
-    h: &mut super::temporal::History,
+fn motion<B: OwnBackend>(
+    list: &mut B::CommandList,
+    device: &B::Device,
+    pipelines: &mut B::PipelineCache,
+    shaders: &super::temporal::Programs<B>,
+    h: &mut super::temporal::History<B>,
     scene: &Scene,
-    draws: &[Draw],
+    draws: &[Draw<'_, B>],
     opaque: &[Item],
     frame: &FrameCb,
     vp: Mat4,
-    depth: &gpu::View,
-    sampled: &gpu::View,
-    sampler: gpu::Sampler,
+    depth: &B::View,
+    sampled: &B::View,
+    sampler: B::Sampler,
 ) -> Result<crate::cb::PostCb, String> {
     let mut cb = crate::cb::PostCb::zeroed();
     let jittered = Mat4 { m: bytemuck::cast(frame.view_proj) };
@@ -2631,7 +2673,7 @@ fn motion(
     cb.view_proj = crate::cb::mat(&vp);
     cb.prev_view_proj = crate::cb::mat(&h.prev_vp);
     cb.v[36..38].copy_from_slice(&[h.size[0] as f32, h.size[1] as f32]);
-    let mut fs = super::post::Fullscreen { device, pipelines, sampler };
+    let mut fs = super::post::Fullscreen::<B> { device, pipelines, sampler };
     fs.pass(list, &shaders.camera, &h.motion, HDR_FORMAT, &cb, &[None, None, Some(sampled)])?;
     list.set_targets(&[&h.motion], Some(depth));
     list.set_constants(0, bytemuck::bytes_of(frame))?;
@@ -2724,13 +2766,13 @@ fn motion(
 }
 
 /// A shadow map's view: what it sees and where it draws.
-struct ShadowView<'a> {
+struct ShadowView<'a, B: OwnBackend> {
     view_proj: &'a Mat4,
-    target: &'a gpu::View,
+    target: &'a B::View,
 }
 
 /// The shadow programs and casters of a view, and which of those it sees ([`seen_casters`]).
-type ShadowInputs<'a> = (&'a ShadowContext<'a>, &'a [Draw<'a>], &'a Casters, &'a SeenCasters);
+type ShadowInputs<'a, B> = (&'a ShadowContext<'a, B>, &'a [Draw<'a, B>], &'a Casters<B>, &'a SeenCasters);
 
 thread_local! {
     /// The frustum's answer per draw-list slot, for [`seen_casters`] on each worker.
@@ -2776,25 +2818,30 @@ fn seen_casters(
 /// Neighbouring instanced runs of the main pass with one material and object state whose meshes lie in one page of the
 /// mesh pool (backlog G-3): the page bound once, the runs drawn by one multi-draw, from instances of the list's
 /// own or, with occlusion culling, from the view's arguments (the runs' records follow each other, two per draw).
-struct PooledRuns<'a> {
+struct PooledRuns<'a, B: OwnBackend> {
     /// Material and page.
     key: (usize, usize),
     object: ObjectCb,
-    page: &'a OwnMesh,
+    page: &'a OwnMesh<B>,
     /// The view and the first run's record (the others follow it).
-    args: Option<(&'a ViewCulling, u64)>,
+    args: Option<(&'a ViewCulling<B>, u64)>,
     runs: u32,
     commands: Vec<rhi::DrawIndexed>,
     instances: Vec<InstanceData>,
 }
 
-impl<'a> PooledRuns<'a> {
-    fn new(key: (usize, usize), object: ObjectCb, page: &'a OwnMesh, args: Option<(&'a ViewCulling, u64)>) -> Self {
+impl<'a, B: OwnBackend> PooledRuns<'a, B> {
+    fn new(
+        key: (usize, usize),
+        object: ObjectCb,
+        page: &'a OwnMesh<B>,
+        args: Option<(&'a ViewCulling<B>, u64)>,
+    ) -> Self {
         PooledRuns { key, object, page, args, runs: 0, commands: Vec::new(), instances: Vec::new() }
     }
 
     /// Whether a run of material and page `key`, `object` constants and arguments `args` is drawn with these.
-    fn joins(&self, key: (usize, usize), object: &ObjectCb, args: Option<(&ViewCulling, u64)>) -> bool {
+    fn joins(&self, key: (usize, usize), object: &ObjectCb, args: Option<(&ViewCulling<B>, u64)>) -> bool {
         let next = match (self.args, args) {
             (Some((v, first)), Some((w, at))) => std::ptr::eq(v, w) && at == first + self.runs as u64 * 2 * RECORD,
             (None, None) => true,
@@ -2804,7 +2851,7 @@ impl<'a> PooledRuns<'a> {
     }
 
     /// A run of `mesh` (in the page) and its records: its instances and command, or (`indirect`) only counted.
-    fn add<'r>(&mut self, mesh: &OwnMesh, recs: impl Iterator<Item = &'r Rec<OwnDraws>>, indirect: bool) {
+    fn add<'r>(&mut self, mesh: &OwnMesh<B>, recs: impl Iterator<Item = &'r Rec<OwnDraws<B>>>, indirect: bool) {
         self.runs += 1;
         if indirect {
             return;
@@ -2820,7 +2867,7 @@ impl<'a> PooledRuns<'a> {
         });
     }
 
-    fn draw(self, list: &mut gpu::CommandList) -> Result<(), String> {
+    fn draw(self, list: &mut B::CommandList) -> Result<(), String> {
         list.set_vertex_buffer(0, &self.page.vb, 0);
         list.set_index_buffer(&self.page.ib, 0, true);
         match self.args {
@@ -2846,14 +2893,14 @@ fn multi_draw_casters() -> bool {
 
 /// The depth of the `casters` among `draws` that `view` sees (`seen`): one instanced draw per mesh, cutout casters
 /// per material and alpha. Big entity batches the map sees enough of are culled on the GPU.
-fn shadow_pass(
-    list: &mut gpu::CommandList,
-    device: &gpu::Device,
-    pipelines: &mut gpu::PipelineCache,
-    (cx, draws, casters, seen): ShadowInputs<'_>,
-    draw_list: &DrawList,
-    cull: &mut InstanceCull,
-    view: &ShadowView<'_>,
+fn shadow_pass<B: OwnBackend>(
+    list: &mut B::CommandList,
+    device: &B::Device,
+    pipelines: &mut B::PipelineCache,
+    (cx, draws, casters, seen): ShadowInputs<'_, B>,
+    draw_list: &DrawList<B>,
+    cull: &mut InstanceCull<B>,
+    view: &ShadowView<'_, B>,
 ) -> Result<(), String> {
     list.clear_depth(view.target, 1.0, 0);
     list.set_targets(&[], Some(view.target));
@@ -2876,7 +2923,7 @@ fn shadow_pass(
     // plain runs of meshes in the pool go together: a multi-draw per sidedness and page.
     let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
     let mut commands: Vec<rhi::DrawIndexed> = Vec::new();
-    let mut draw_runs = |list: &mut gpu::CommandList, programs: [&Program; 2], run: &[&Caster], multi: bool| {
+    let mut draw_runs = |list: &mut B::CommandList, programs: [&Program; 2], run: &[&Caster], multi: bool| {
         let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin);
         let mut pooled: Vec<(bool, u32, &[&Caster])> = Vec::new();
         for same in run.chunk_by(|a, b| key(a) == key(b)) {
@@ -2980,25 +3027,25 @@ fn shadow_pass(
         o.tint = cb::color(draws[group[0].draw as usize].r.tint);
         list.set_constants(1, bytemuck::bytes_of(&o))?;
         list.set_constants(2, bytemuck::bytes_of(cb))?;
-        let albedo = albedo.as_ref().and_then(View::as_own).map_or(cx.white, |v| v.as_ref());
+        let albedo = albedo.as_ref().and_then(View::as_own::<B>).map_or(cx.white, |v| v.as_ref());
         list.set_resources(&[Bind::Texture(albedo)])?;
         list.set_samplers(&[*sampler])?;
         draw_runs(list, [cx.shadow_cutout, cx.shadow_cutout_skinned], group, false)?;
     }
     // Casters with a ShadowCaster pass: one draw each with their own program, properties and textures; instanced ones
     // together, of one pass, mesh and tint.
-    let own: Vec<&OwnCaster> = seen.own.iter().map(|&i| &casters.own[i as usize]).collect();
+    let own: Vec<&OwnCaster<B>> = seen.own.iter().map(|&i| &casters.own[i as usize]).collect();
     for same in own.chunk_by(|a, b| a.instanced && a.key() == b.key()) {
         let (first, run) = (same[0], &same[0].run);
         let mesh = &draws[first.caster.draw as usize].r.gpu;
         list.set_constants(1, bytemuck::bytes_of(&run.object))?;
         list.set_constants(2, bytemuck::cast_slice(run.props.as_deref().unwrap_or(&run.material.props)))?;
         let textures = run.textures.as_ref().unwrap_or(&run.material.textures);
-        let (binds, samplers) = custom_binds(&cx.custom_samplers, cx.black, textures)?;
+        let (binds, samplers) = custom_binds::<B>(&cx.custom_samplers, cx.black, textures)?;
         list.set_samplers(&samplers)?;
         list.set_resources(&binds)?;
         if let Some(feedback) = &run.material.feedback {
-            super::virtual_textures::bind_feedback(list, feedback)?;
+            super::virtual_textures::bind_feedback::<B>(list, feedback)?;
         }
         list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
         list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
@@ -3019,7 +3066,7 @@ fn shadow_pass(
 }
 
 /// A sky image as a texture with its mips; None for an empty one.
-fn sky_texture(device: &gpu::Device, image: &SkyImage) -> Result<Option<View>, String> {
+fn sky_texture<B: OwnBackend>(device: &B::Device, image: &SkyImage) -> Result<Option<View>, String> {
     if image.mips.is_empty() {
         return Ok(None);
     }
@@ -3035,19 +3082,19 @@ fn sky_texture(device: &gpu::Device, image: &SkyImage) -> Result<Option<View>, S
 }
 
 /// A lightmapped renderer's mesh on the GPU: the split vertices and the lightmap UVs (the second stream).
-pub(in crate::renderer) struct OwnLightmapMesh {
-    mesh: OwnMesh,
-    uv2: gpu::Buffer,
+pub(in crate::renderer) struct OwnLightmapMesh<B: OwnBackend> {
+    mesh: OwnMesh<B>,
+    uv2: B::Buffer,
 }
 
 /// [`LightmapGpu`] here, through the frame's list; the first failure kept for the pass to return.
-struct OwnLightmaps<'a> {
-    device: &'a gpu::Device,
-    list: &'a mut gpu::CommandList,
+struct OwnLightmaps<'a, B: OwnBackend> {
+    device: &'a B::Device,
+    list: &'a mut B::CommandList,
     failed: Option<String>,
 }
 
-impl OwnLightmaps<'_> {
+impl<B: OwnBackend> OwnLightmaps<'_, B> {
     fn try_atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Result<View, String> {
         let desc = TextureDesc::d2(width, height, Format::Rgb9e5, Usage::SAMPLED);
         let texture = self.device.create_texture(&desc)?;
@@ -3055,7 +3102,7 @@ impl OwnLightmaps<'_> {
         Ok(View::own(Arc::new(self.device.create_view(&texture, &whole(&desc))?)))
     }
 
-    fn try_mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Result<OwnLightmapMesh, String> {
+    fn try_mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Result<OwnLightmapMesh<B>, String> {
         let index_bytes: &[u8] = bytemuck::cast_slice(indices);
         let vb = self.device.create_buffer(vertices.len() as u64, BufferUsage::VERTEX)?;
         let ib = self.device.create_buffer(index_bytes.len() as u64, BufferUsage::INDEX)?;
@@ -3079,25 +3126,25 @@ impl OwnLightmaps<'_> {
     }
 }
 
-impl LightmapGpu for OwnLightmaps<'_> {
-    type Mesh = OwnLightmapMesh;
+impl<B: OwnBackend> LightmapGpu for OwnLightmaps<'_, B> {
+    type Mesh = OwnLightmapMesh<B>;
 
     fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View> {
         self.try_atlas(width, height, texels).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
     }
 
-    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<OwnLightmapMesh> {
+    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<OwnLightmapMesh<B>> {
         self.try_mesh(vertices, indices, uv2).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
     }
 }
 
 /// `mesh` on the GPU, in a page of `pool`, written by `list`; None without vertices or indices.
-fn upload_mesh(
-    device: &gpu::Device,
-    pool: &mesh_pool::MeshPool,
-    list: &mut gpu::CommandList,
+fn upload_mesh<B: OwnBackend>(
+    device: &B::Device,
+    pool: &mesh_pool::MeshPool<B>,
+    list: &mut B::CommandList,
     mesh: &Mesh,
-) -> Result<Option<OwnMesh>, String> {
+) -> Result<Option<OwnMesh<B>>, String> {
     if mesh.vertices.is_empty() || mesh.indices.is_empty() {
         return Ok(None);
     }

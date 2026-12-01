@@ -1,0 +1,15 @@
+[package]
+name = "zengine-gi-data"
+description = "ZEngine global illumination data formats, BVH, sky images and ray-tracing scene descriptors (no baker)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-scene.workspace = true
+zengine-assets.workspace = true
+serde_json.workspace = true
+flate2.workspace = true

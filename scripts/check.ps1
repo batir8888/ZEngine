@@ -53,6 +53,15 @@ try {
     }
 
     if (-not $Fast -and -not $SkipTests) {
+        $csTests = Join-Path $root "managed/ZEngine.Tests/ZEngine.Tests.csproj"
+        if ((Test-Path $csTests) -and (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+            Step "Managed C# unit tests (dotnet test managed/ZEngine.Tests)" {
+                $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
+                $env:DOTNET_NOLOGO = "1"
+                & dotnet test $csTests --nologo -v:minimal
+                if ($LASTEXITCODE -ne 0) { throw "dotnet test failed" }
+            }
+        }
         $hasNextest = $false
         & cargo nextest --version *> $null
         if ($LASTEXITCODE -eq 0) { $hasNextest = $true }

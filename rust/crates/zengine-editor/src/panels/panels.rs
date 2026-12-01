@@ -656,14 +656,7 @@ impl EditorApp {
                 self.set_status(&format!("'{name}' already has a {n} (only one is allowed)"), 0);
                 return;
             }
-            let ui_component = matches!(n, "UIImage" | "UIText" | "UIButton" | "UIToggle" | "UISlider");
-            {
-                let mut scene = self.scene_mut();
-                if ui_component && scene.find_component_by_name(go, "RectTransform").is_none() {
-                    scene.add_component(go, "RectTransform");
-                }
-                scene.add_component(go, n);
-            }
+            self.scene_mut().add_component(go, n);
             self.mark_changed("Add Component");
             return;
         }

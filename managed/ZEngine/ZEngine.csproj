@@ -29,6 +29,7 @@
   </PropertyGroup>
   <ItemGroup>
     <AssemblyMetadata Include="ZEngineVersion" Value="$(ZEngineVersion)" />
+    <InternalsVisibleTo Include="ZEngine.Tests" />
   </ItemGroup>
   <Target Name="CheckZEngineVersion" BeforeTargets="CoreCompile">
     <Error Condition="'$(ZEngineVersion)' == ''" Text="No version = &quot;x.y.z&quot; in rust/Cargo.toml" />

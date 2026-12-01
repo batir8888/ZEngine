@@ -1379,15 +1379,7 @@ pub struct Pipeline {
 
 /// A render program for [`PipelineCache`]: the stages ([`compile_stage`]) and the colour targets the pixel stage
 /// writes.
-pub struct GlslProgram {
-    /// `Program::id`: the key's `program`.
-    pub id: u64,
-    pub vs: Vec<u8>,
-    pub ps: Option<Vec<u8>>,
-    /// The vertex stage's input semantics, as D3D12 needs them: vertex attributes go by location here.
-    pub semantics: Vec<(String, u32)>,
-    pub outputs: u32,
-}
+pub type GlslProgram = crate::rhi::Program;
 
 /// Graphics pipelines by `program::PipelineKey`, built on first use: the fixed-function state comes from the same
 /// `program::RenderStates` as on D3D12.
@@ -1462,14 +1454,7 @@ pub struct Buffer {
 }
 
 /// What a register holds.
-#[derive(Clone, Copy)]
-pub enum Bind<'a> {
-    None,
-    Texture(&'a View),
-    /// WebGL 2 has no buffers in texture registers: bound, but not seen by shaders.
-    Buffer(&'a Buffer, crate::rhi::BufferRange),
-    Accel(&'a AccelStructure),
-}
+pub type Bind<'a> = crate::rhi::Bind<'a, View, Buffer, AccelStructure>;
 
 /// Where constants or vertices of a draw come from: the list's upload (an offset in it) or a buffer.
 #[derive(Clone)]

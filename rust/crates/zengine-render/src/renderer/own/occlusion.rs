@@ -13,42 +13,41 @@ use crate::renderer::occlusion::{
     add_counts,
 };
 use crate::rhi::{BufferRange, BufferUsage};
-use gpu::Bind;
 
 /// The kernels, made on first use.
-struct Kernels {
-    from_depth: gpu::Pipeline,
-    downsample: gpu::Pipeline,
-    items_early: gpu::Pipeline,
-    items_late: gpu::Pipeline,
-    batch_early: gpu::Pipeline,
-    batch_late: gpu::Pipeline,
+struct Kernels<B: OwnBackend> {
+    from_depth: B::Pipeline,
+    downsample: B::Pipeline,
+    items_early: B::Pipeline,
+    items_late: B::Pipeline,
+    batch_early: B::Pipeline,
+    batch_late: B::Pipeline,
 }
 
 /// What the renderer keeps for occlusion culling (the views keep theirs in their targets).
-pub(super) struct Occlusion {
-    kernels: Option<Kernels>,
+pub(super) struct Occlusion<B: OwnBackend> {
+    kernels: Option<Kernels<B>>,
     /// See [`MIN_TRIANGLES`].
     pub(super) min_triangles: u64,
 }
 
-impl Default for Occlusion {
+impl<B: OwnBackend> Default for Occlusion<B> {
     fn default() -> Self {
         Occlusion { kernels: None, min_triangles: MIN_TRIANGLES }
     }
 }
 
 /// The depth pyramid of a view: the farthest depth under each texel, sizes in powers of two.
-struct HiZ {
+struct HiZ<B: OwnBackend> {
     size: (u32, u32),
     /// All levels, as the culling kernels read them.
-    all: gpu::Texture,
+    all: B::Texture,
     /// Each level, written from the depth buffer or from the level below.
-    levels: Vec<gpu::View>,
+    levels: Vec<B::View>,
 }
 
-impl HiZ {
-    fn new(device: &gpu::Device, width: u32, height: u32) -> Result<HiZ, String> {
+impl<B: OwnBackend> HiZ<B> {
+    fn new(device: &B::Device, width: u32, height: u32) -> Result<HiZ<B>, String> {
         let size: (u32, u32) = (1 << width.max(1).ilog2(), 1 << height.max(1).ilog2());
         let mut desc = TextureDesc::d2(size.0, size.1, Format::R32Float, Usage::SAMPLED | Usage::STORAGE);
         desc.mips = size.0.max(size.1).ilog2() + 1;
@@ -70,46 +69,51 @@ enum Readback {
 }
 
 /// What a batch's culling keeps for one view.
-struct BatchCulling {
-    input: Arc<gpu::Buffer>,
+struct BatchCulling<B: OwnBackend> {
+    input: Arc<B::Buffer>,
     /// One bit per instance: seen at the end of the last frame.
-    history: Arc<gpu::Buffer>,
+    history: Arc<B::Buffer>,
 }
 
 /// A batch's dispatches of this view.
-struct QueuedBatch {
+struct QueuedBatch<B: OwnBackend> {
     params: BatchParams,
-    input: Arc<gpu::Buffer>,
-    visible: Arc<gpu::Buffer>,
-    args: Arc<gpu::Buffer>,
-    history: Arc<gpu::Buffer>,
+    input: Arc<B::Buffer>,
+    visible: Arc<B::Buffer>,
+    args: Arc<B::Buffer>,
+    history: Arc<B::Buffer>,
     count: u32,
     indices: u32,
 }
 
 /// What occlusion culling keeps for a camera drawing into a target.
-pub(crate) struct ViewCulling {
+pub(crate) struct ViewCulling<B: OwnBackend> {
     /// `ViewParams::history`.
     pub(super) camera: u64,
-    hi_z: HiZ,
+    hi_z: HiZ<B>,
     /// One bit per slot of the draw list: seen at the end of the last frame.
-    history: gpu::Buffer,
-    readback: Option<(gpu::Buffer, Readback)>,
+    history: B::Buffer,
+    readback: Option<(B::Buffer, Readback)>,
     pub(super) gather: Gather,
     /// As many as the frame's draws need.
-    items: gpu::Buffer,
-    args: gpu::Buffer,
-    input: gpu::Buffer,
-    output: gpu::Buffer,
-    batches: Vec<Option<BatchCulling>>,
-    queued: Vec<QueuedBatch>,
+    items: B::Buffer,
+    args: B::Buffer,
+    input: B::Buffer,
+    output: B::Buffer,
+    batches: Vec<Option<BatchCulling<B>>>,
+    queued: Vec<QueuedBatch<B>>,
     /// Arguments of the batches drawn this frame.
-    batch_args: Vec<Arc<gpu::Buffer>>,
+    batch_args: Vec<Arc<B::Buffer>>,
 }
 
 /// A buffer of at least `size` bytes: `current` when large enough, else a new one (a power of two in bytes).
-fn sized(device: &gpu::Device, current: &mut gpu::Buffer, size: u64, usage: BufferUsage) -> Result<bool, String> {
-    if current.size >= size {
+fn sized<B: OwnBackend>(
+    device: &B::Device,
+    current: &mut B::Buffer,
+    size: u64,
+    usage: BufferUsage,
+) -> Result<bool, String> {
+    if current.size() >= size {
         return Ok(false);
     }
     *current = device.create_buffer(size.next_power_of_two(), usage)?;
@@ -121,21 +125,22 @@ const ARGS: BufferUsage = BufferUsage::INDIRECT.union(BufferUsage::STORAGE);
 const OUTPUT: BufferUsage = BufferUsage::VERTEX.union(BufferUsage::STORAGE);
 
 /// The whole of `b`, as `stride`-byte structures (0: raw).
-fn all(b: &gpu::Buffer, stride: usize) -> BufferRange {
-    let size = if stride == 0 { b.size } else { b.size / stride as u64 * stride as u64 };
+fn all<B: OwnBackend>(b: &B::Buffer, stride: usize) -> BufferRange {
+    let bytes = b.size();
+    let size = if stride == 0 { bytes } else { bytes / stride as u64 * stride as u64 };
     BufferRange { offset: 0, size, stride: stride as u32 }
 }
 
 const ITEM: usize = std::mem::size_of::<CullItem>();
 const INSTANCE: usize = std::mem::size_of::<InstanceData>();
 
-impl Occlusion {
-    fn kernels(&mut self, device: &gpu::Device) -> Result<&Kernels, String> {
+impl<B: OwnBackend> Occlusion<B> {
+    fn kernels(&mut self, device: &B::Device) -> Result<&Kernels<B>, String> {
         if self.kernels.is_none() {
             let kernels = culling_kernels();
-            let make = |entry: &str| -> Result<gpu::Pipeline, String> {
+            let make = |entry: &str| -> Result<B::Pipeline, String> {
                 let (source, entry) = kernels.iter().find(|k| k.1 == entry).expect("a kernel");
-                let (dxil, _) = gpu::compile_stage(source, entry, Stage::Compute, &[])?;
+                let (dxil, _) = B::compile_stage(source, entry, Stage::Compute, &[])?;
                 device.create_compute_pipeline(&dxil)
             };
             self.kernels = Some(Kernels {
@@ -154,19 +159,19 @@ impl Occlusion {
     /// its state, out of the target until [`ViewCulling::end`].
     pub(super) fn begin(
         &mut self,
-        device: &gpu::Device,
-        list: &mut gpu::CommandList,
+        device: &B::Device,
+        list: &mut B::CommandList,
         camera: u64,
         rt: &mut RenderTarget,
         draws: usize,
         slots: usize,
-    ) -> Result<ViewCulling, String> {
+    ) -> Result<ViewCulling<B>, String> {
         self.kernels(device)?;
-        let mut view = match cullings(rt).iter().position(|v| v.camera == camera) {
-            Some(i) => cullings(rt).swap_remove(i),
+        let mut view = match cullings::<B>(rt).iter().position(|v| v.camera == camera) {
+            Some(i) => cullings::<B>(rt).swap_remove(i),
             None => {
-                if cullings(rt).len() >= VIEWS_PER_TARGET {
-                    cullings(rt).remove(0);
+                if cullings::<B>(rt).len() >= VIEWS_PER_TARGET {
+                    cullings::<B>(rt).remove(0);
                 }
                 let buffer = |size, usage| device.create_buffer(size, usage);
                 ViewCulling {
@@ -186,13 +191,13 @@ impl Occlusion {
             }
         };
         let n = draws.max(1) as u64;
-        sized(device, &mut view.items, n * ITEM as u64, STORAGE)?;
-        sized(device, &mut view.args, n * 2 * RECORD, ARGS)?;
-        sized(device, &mut view.input, n * INSTANCE as u64, STORAGE)?;
-        sized(device, &mut view.output, n * INSTANCE as u64, OUTPUT)?;
+        sized::<B>(device, &mut view.items, n * ITEM as u64, STORAGE)?;
+        sized::<B>(device, &mut view.args, n * 2 * RECORD, ARGS)?;
+        sized::<B>(device, &mut view.input, n * INSTANCE as u64, STORAGE)?;
+        sized::<B>(device, &mut view.output, n * INSTANCE as u64, OUTPUT)?;
         let words = (slots.max(1) as u64).div_ceil(32);
-        if sized(device, &mut view.history, words * 4, STORAGE)? {
-            let size = view.history.size;
+        if sized::<B>(device, &mut view.history, words * 4, STORAGE)? {
+            let size = view.history.size();
             list.clear_buffer(&view.history, 0, size)?;
         }
         view.gather.begin();
@@ -214,8 +219,8 @@ impl Occlusion {
     /// was seen last frame is let through. False: nothing to cull, the pass is not split.
     pub(super) fn early(
         &self,
-        view: &mut ViewCulling,
-        list: &mut gpu::CommandList,
+        view: &mut ViewCulling<B>,
+        list: &mut B::CommandList,
         view_proj: &Mat4,
     ) -> Result<bool, String> {
         let g = &view.gather;
@@ -244,10 +249,10 @@ impl Occlusion {
     /// the draws of what it shows, and the history copied for the CPU. The draws that follow bind again.
     pub(super) fn late(
         &self,
-        view: &mut ViewCulling,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        depth: &gpu::View,
+        view: &mut ViewCulling<B>,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        depth: &B::View,
         view_proj: &Mat4,
     ) -> Result<(), String> {
         let k = self.kernels.as_ref().expect("made");
@@ -269,13 +274,13 @@ impl Occlusion {
         }
         view.dispatch_batches(list, &k.batch_late)?;
         // The history for the CPU, unless the last copy is still on its way.
-        let size = view.history.size;
+        let size = view.history.size();
         let readback = match &mut view.readback {
             Some(r) => r,
             None => view.readback.insert((device.create_buffer(size, BufferUsage::MAP_READ)?, Readback::Idle)),
         };
         if matches!(readback.1, Readback::Idle) {
-            if readback.0.size != size {
+            if readback.0.size() != size {
                 readback.0 = device.create_buffer(size, BufferUsage::MAP_READ)?;
             }
             list.copy_buffer(&view.history, 0, &readback.0, 0, size);
@@ -286,14 +291,14 @@ impl Occlusion {
     }
 }
 
-impl ViewCulling {
+impl<B: OwnBackend> ViewCulling<B> {
     /// The buffer that instanced runs culled this frame read their instances from (vertex buffer 1, from instance 0).
-    pub(super) fn output(&self) -> &gpu::Buffer {
+    pub(super) fn output(&self) -> &B::Buffer {
         &self.output
     }
 
     /// The arguments of the draws of the gathered items.
-    pub(super) fn args(&self) -> &gpu::Buffer {
+    pub(super) fn args(&self) -> &B::Buffer {
         &self.args
     }
 
@@ -301,13 +306,13 @@ impl ViewCulling {
     /// indices, instance by instance: the buffers its draw reads, its two records at the start of the arguments.
     pub(super) fn batch(
         &mut self,
-        device: &gpu::Device,
-        list: &mut gpu::CommandList,
-        cull: &mut InstanceCull,
-        r: &Rec<OwnDraws>,
+        device: &B::Device,
+        list: &mut B::CommandList,
+        cull: &mut InstanceCull<B>,
+        r: &Rec<OwnDraws<B>>,
         indices: u32,
         view_proj: &Mat4,
-    ) -> Result<Culled, String> {
+    ) -> Result<Culled<B>, String> {
         let range = r.instances.as_ref().expect("a chunk");
         let (visible, args) = cull.buffers(device, r)?;
         let batch = range.batch as usize;
@@ -316,9 +321,9 @@ impl ViewCulling {
         }
         let words = (range.total as u64).div_ceil(32);
         let slot = &mut self.batches[batch];
-        if slot.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.input, &range.buffer) || b.history.size < words * 4) {
+        if slot.as_ref().is_none_or(|b| !Arc::ptr_eq(&b.input, &range.buffer) || b.history.size() < words * 4) {
             let history = Arc::new(device.create_buffer(words * 4, STORAGE)?);
-            list.clear_buffer(&history, 0, history.size)?;
+            list.clear_buffer(&history, 0, history.size())?;
             *slot = Some(BatchCulling { input: range.buffer.clone(), history });
         }
         let culling = slot.as_ref().expect("just made");
@@ -335,44 +340,39 @@ impl ViewCulling {
         Ok((visible, args))
     }
 
-    fn dispatch_items(
-        &self,
-        list: &mut gpu::CommandList,
-        kernel: &gpu::Pipeline,
-        view_proj: &Mat4,
-    ) -> Result<(), String> {
+    fn dispatch_items(&self, list: &mut B::CommandList, kernel: &B::Pipeline, view_proj: &Mat4) -> Result<(), String> {
         let count = self.gather.items.len();
         list.set_pipeline(kernel);
         list.set_constants(0, bytemuck::bytes_of(&ItemParams::new(view_proj, count)))?;
-        let hi_z: &gpu::View = &self.hi_z.all;
+        let hi_z: &B::View = &self.hi_z.all;
         list.set_resources(&[
-            Bind::Buffer(&self.items, all(&self.items, ITEM)),
-            Bind::Buffer(&self.input, all(&self.input, INSTANCE)),
+            Bind::Buffer(&self.items, all::<B>(&self.items, ITEM)),
+            Bind::Buffer(&self.input, all::<B>(&self.input, INSTANCE)),
             Bind::Texture(hi_z),
         ])?;
         list.set_storage(&[
-            Bind::Buffer(&self.args, all(&self.args, 0)),
-            Bind::Buffer(&self.history, all(&self.history, 0)),
-            Bind::Buffer(&self.output, all(&self.output, INSTANCE)),
+            Bind::Buffer(&self.args, all::<B>(&self.args, 0)),
+            Bind::Buffer(&self.history, all::<B>(&self.history, 0)),
+            Bind::Buffer(&self.output, all::<B>(&self.output, INSTANCE)),
         ])?;
         list.dispatch((count as u32).div_ceil(WORKGROUP), 1, 1);
         Ok(())
     }
 
-    fn dispatch_batches(&self, list: &mut gpu::CommandList, kernel: &gpu::Pipeline) -> Result<(), String> {
+    fn dispatch_batches(&self, list: &mut B::CommandList, kernel: &B::Pipeline) -> Result<(), String> {
         if self.queued.is_empty() {
             return Ok(());
         }
         list.set_pipeline(kernel);
-        let hi_z: &gpu::View = &self.hi_z.all;
+        let hi_z: &B::View = &self.hi_z.all;
         for q in &self.queued {
             list.set_constants(0, bytemuck::bytes_of(&q.params))?;
             let instances = BufferRange { offset: 0, size: q.count as u64 * INSTANCE as u64, stride: INSTANCE as u32 };
             list.set_resources(&[Bind::Buffer(&q.input, instances), Bind::Texture(hi_z)])?;
             list.set_storage(&[
                 Bind::Buffer(&q.visible, instances),
-                Bind::Buffer(&q.args, all(&q.args, 0)),
-                Bind::Buffer(&q.history, all(&q.history, 0)),
+                Bind::Buffer(&q.args, all::<B>(&q.args, 0)),
+                Bind::Buffer(&q.history, all::<B>(&q.history, 0)),
             ])?;
             list.dispatch(q.count.div_ceil(WORKGROUP), 1, 1);
         }
@@ -386,13 +386,13 @@ impl ViewCulling {
         {
             *state = Readback::Submitted(value);
         }
-        cullings(rt).push(self);
+        cullings::<B>(rt).push(self);
     }
 
     /// What the kernels let through in the view's last frame. Waits for the GPU.
-    pub(super) fn counts(&self, device: &gpu::Device) -> Result<OcclusionCounts, String> {
+    pub(super) fn counts(&self, device: &B::Device) -> Result<OcclusionCounts, String> {
         let mut counts = OcclusionCounts { early: self.gather.plain, late: 0 };
-        let mut sources: Vec<(&gpu::Buffer, u64)> = vec![(&self.args, self.gather.args.len() as u64 * RECORD)];
+        let mut sources: Vec<(&B::Buffer, u64)> = vec![(&self.args, self.gather.args.len() as u64 * RECORD)];
         sources.extend(self.batch_args.iter().map(|a| (&**a, 2 * RECORD)));
         sources.retain(|s| s.1 > 0);
         if sources.is_empty() {

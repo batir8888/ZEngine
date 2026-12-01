@@ -63,7 +63,7 @@ impl EditorApp {
             None => (String::new(), scene_path.trim_end_matches(".scene").to_string()),
         };
         self.lighting_window.target = format!("{dir}/{stem}/LightingData.lighting");
-        let tracer = self.lighting_window.on_gpu.then(zengine_render::gpu_bake::tracer);
+        let tracer = self.lighting_window.on_gpu.then(zengine_gi_gpu::tracer);
         self.lighting_window.job =
             Some(BakeJob::start_on(bake_scene, &volumes, &lightmapped, self.lighting_window.settings, tracer));
         zengine_core::log_info!(

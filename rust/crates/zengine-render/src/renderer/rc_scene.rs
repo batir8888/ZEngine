@@ -8,11 +8,11 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{FastMap, log_warn};
-use zengine_gi::bvh::{Bvh, Triangle};
-use zengine_gi::realtime::{RtLight, RtObject};
-use zengine_gi::scene::{Rgb, linear};
-use zengine_gi::tile::Tile;
-use zengine_gi::{SkyImage, Surface};
+use zengine_gi_data::bvh::{Bvh, Triangle};
+use zengine_gi_data::rt::{RtLight, RtObject};
+use zengine_gi_data::scene::{Rgb, linear};
+use zengine_gi_data::tile::Tile;
+use zengine_gi_data::{SkyImage, Surface};
 use zengine_math::{Aabb, Color, Vec3};
 use zengine_scene::Scene;
 

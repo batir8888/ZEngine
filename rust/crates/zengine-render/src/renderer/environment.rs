@@ -5,9 +5,9 @@
 use std::sync::{Arc, Mutex};
 
 use zengine_assets::AssetDatabase;
-use zengine_gi::SkyImage;
-use zengine_gi::scene::Rgb;
-use zengine_gi::sky::sun_transmittance;
+use zengine_gi_data::SkyImage;
+use zengine_gi_data::scene::Rgb;
+use zengine_gi_data::sky::sun_transmittance;
 use zengine_math::{Color, Vec3};
 use zengine_scene::Scene;
 

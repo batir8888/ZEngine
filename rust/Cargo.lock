@@ -4080,6 +4080,7 @@ dependencies = [
  "zengine-core",
  "zengine-engine",
  "zengine-gi",
+ "zengine-gi-gpu",
  "zengine-math",
  "zengine-project",
  "zengine-remote",
@@ -4133,6 +4134,7 @@ dependencies = [
  "zengine-core",
  "zengine-engine",
  "zengine-gi",
+ "zengine-gi-gpu",
  "zengine-math",
  "zengine-nav",
  "zengine-physics",
@@ -4179,7 +4181,34 @@ dependencies = [
  "tempfile",
  "zengine-assets",
  "zengine-core",
+ "zengine-gi-data",
  "zengine-math",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-gi-data"
+version = "0.6.0"
+dependencies = [
+ "flate2",
+ "serde_json",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-scene",
+]
+
+[[package]]
+name = "zengine-gi-gpu"
+version = "0.6.0"
+dependencies = [
+ "bytemuck",
+ "tempfile",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-gi",
+ "zengine-math",
+ "zengine-render",
  "zengine-scene",
 ]
 
@@ -4306,6 +4335,7 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-gi",
+ "zengine-gi-data",
  "zengine-math",
  "zengine-platform",
  "zengine-scene",

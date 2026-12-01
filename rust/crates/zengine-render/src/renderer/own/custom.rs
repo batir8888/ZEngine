@@ -22,15 +22,20 @@ pub(super) struct CustomProgram {
 }
 
 /// Compiles the entries of pass `pass` of `s` with `keywords` defined.
-fn build(db: &AssetDatabase, s: &ShaderAsset, pass: usize, keywords: &[String]) -> Result<CustomProgram, String> {
+fn build<B: OwnBackend>(
+    db: &AssetDatabase,
+    s: &ShaderAsset,
+    pass: usize,
+    keywords: &[String],
+) -> Result<CustomProgram, String> {
     let (source, defines) = custom::vertex_input(db, s, pass, keywords)?;
     let p = &s.passes[pass];
-    let (vs, listing) = gpu::compile_stage(&source, &p.vertex_entry, Stage::Vertex, &defines)?;
+    let (vs, listing) = B::compile_stage(&source, &p.vertex_entry, Stage::Vertex, &defines)?;
     let semantics = dxil_reflect::input_semantics(&listing)?;
     let (inputs, instance, lightmap, skin) = custom::reflected_inputs(s, keywords, &semantics)?;
     let (fs_source, fs_entry, fs_defines) =
         custom::fragment_input(db, s, pass, keywords)?.ok_or_else(|| custom::NO_GBUFFER_VARIANT.to_owned())?;
-    let (ps, listing) = gpu::compile_stage(&fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
+    let (ps, listing) = B::compile_stage(&fs_source, &fs_entry, Stage::Fragment, &fs_defines)?;
     let outputs = dxil_reflect::output_targets(&listing)?;
     let program = Program { id: resources::next_id(), vs, ps: Some(ps), semantics, outputs };
     Ok(CustomProgram { program, inputs, instance, lightmap, skin })
@@ -44,40 +49,40 @@ pub(super) struct PassDraw {
 }
 
 /// Register, view and sampler of each texture property.
-pub(super) type CustomTextures = Vec<(u32, View, gpu::Sampler)>;
+pub(super) type CustomTextures<B> = Vec<(u32, View, <B as OwnBackend>::Sampler)>;
 
 /// What the draws of a material with its own shader share in a view.
-pub(super) struct CustomMaterial {
+pub(super) struct CustomMaterial<B: OwnBackend> {
     pub passes: Vec<PassDraw>,
     /// Property constants without a renderer block.
     pub props: Vec<f32>,
-    pub textures: CustomTextures,
+    pub textures: CustomTextures<B>,
     /// A pass reads the lightmap.
     lightmap: bool,
     /// The textures of the GrabPasses, from t12 in the order of [`ShaderAsset::grab_names`].
-    pub grab_views: Vec<Arc<gpu::Texture>>,
-    pub grabs: Vec<Grab>,
+    pub grab_views: Vec<Arc<B::Texture>>,
+    pub grabs: Vec<Grab<B>>,
     /// The buffer that the shader's virtual textures mark the pages they sample in.
-    pub feedback: Option<Arc<gpu::Buffer>>,
+    pub feedback: Option<Arc<B::Buffer>>,
 }
 
 /// Copies the view so far into `texture` before the pass with index `before`.
-pub(super) struct Grab {
+pub(super) struct Grab<B: OwnBackend> {
     pub before: usize,
     pub name: String,
     /// For every object (else the first of the view that names it).
     pub each: bool,
-    pub texture: Arc<gpu::Texture>,
+    pub texture: Arc<B::Texture>,
 }
 
 /// One run of draws with a material's own shader: what it draws with, and the constants and textures of a renderer
 /// block (None: the material's).
-pub(super) struct CustomRun {
+pub(super) struct CustomRun<B: OwnBackend> {
     pub shader: Arc<ShaderAsset>,
-    pub material: Arc<CustomMaterial>,
+    pub material: Arc<CustomMaterial<B>>,
     pub object: ObjectCb,
     pub props: Option<Vec<f32>>,
-    pub textures: Option<CustomTextures>,
+    pub textures: Option<CustomTextures<B>>,
     /// Drawn with its lightmap.
     pub lightmap: bool,
 }
@@ -97,54 +102,67 @@ pub(super) struct MainTargets {
 type ViewKey = (usize, usize, bool, bool, bool, bool);
 
 /// A material's state for one renderer keyword list (None: the shader cannot be used).
-type Variant = (Vec<String>, Option<Arc<CustomMaterial>>);
+type Variant<B> = (Vec<String>, Option<Arc<CustomMaterial<B>>>);
 
 /// The programs, default textures and this view's materials.
-#[derive(Default)]
-pub(super) struct Customs {
+pub(super) struct Customs<B: OwnBackend> {
     programs: HashMap<String, Option<Arc<CustomProgram>>>,
-    view: FastMap<ViewKey, Vec<Variant>>,
+    view: FastMap<ViewKey, Vec<Variant<B>>>,
     /// GrabPass textures by name, with the format and size they were made for.
-    grabs: FastMap<String, (Arc<gpu::Texture>, GrabSize)>,
+    grabs: FastMap<String, (Arc<B::Texture>, GrabSize)>,
     black: Option<View>,
     gray: Option<View>,
     bump: Option<View>,
     white: Option<View>,
 }
 
-impl Customs {
+impl<B: OwnBackend> Default for Customs<B> {
+    fn default() -> Self {
+        Self {
+            programs: HashMap::new(),
+            view: FastMap::default(),
+            grabs: FastMap::default(),
+            black: None,
+            gray: None,
+            bump: None,
+            white: None,
+        }
+    }
+}
+
+impl<B: OwnBackend> Customs<B> {
     pub fn begin_view(&mut self) {
         self.view.clear();
     }
 
     /// What a texture register no property fills reads.
-    pub fn black(&mut self, device: &gpu::Device) -> Result<View, String> {
-        made(&mut self.black, device, [0, 0, 0, 255])
+    pub fn black(&mut self, device: &B::Device) -> Result<View, String> {
+        made::<B>(&mut self.black, device, [0, 0, 0, 255])
     }
 }
 
-fn made(slot: &mut Option<View>, device: &gpu::Device, rgba: [u8; 4]) -> Result<View, String> {
+fn made<B: OwnBackend>(slot: &mut Option<View>, device: &B::Device, rgba: [u8; 4]) -> Result<View, String> {
     if slot.is_none() {
-        *slot = Some(solid_texture(device, rgba)?);
+        *slot = Some(solid_texture::<B>(device, rgba)?);
     }
     Ok(slot.clone().expect("made"))
 }
 
 /// What building a view's custom materials works with.
-pub(super) struct Context<'a> {
-    pub device: &'a gpu::Device,
+pub(super) struct Context<'a, B: OwnBackend> {
+    pub device: &'a B::Device,
     pub db: &'a mut AssetDatabase,
     pub shaders: &'a mut ShaderLibrary,
     pub errors: &'a mut HashMap<String, String>,
     pub textures: &'a mut Textures,
-    pub customs: &'a mut Customs,
-    pub samplers: &'a mut TextureSamplers,
-    pub linear: gpu::Sampler,
-    pub list: &'a mut gpu::CommandList,
-    pub virtual_textures: &'a mut super::virtual_textures::VirtualTextures,
+    pub customs: &'a mut Customs<B>,
+    pub samplers: &'a mut TextureSamplers<B>,
+    pub linear: B::Sampler,
+    pub list: &'a mut B::CommandList,
+    pub virtual_textures: &'a mut super::virtual_textures::VirtualTextures<B>,
 }
 
-impl Context<'_> {
+impl<B: OwnBackend> Context<'_, B> {
     /// What draw `r` (with others when `instanced`) of material `mat` with shader `s` needs in the main pass, a
     /// lightmapped one with the rectangle `lightmap` of its lightmap. None when the shader cannot be used: the
     /// built-in path draws it.
@@ -153,10 +171,10 @@ impl Context<'_> {
         targets: &MainTargets,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
-        r: &Rec<OwnDraws>,
+        r: &Rec<OwnDraws<B>>,
         instanced: bool,
         lightmap: Option<[f32; 4]>,
-    ) -> Result<Option<CustomRun>, String> {
+    ) -> Result<Option<CustomRun<B>>, String> {
         let skinned = r.skin.is_some();
         if skinned && !custom::takes_skinning(s) {
             return Ok(None);
@@ -174,9 +192,9 @@ impl Context<'_> {
         &mut self,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
-        r: &Rec<OwnDraws>,
+        r: &Rec<OwnDraws<B>>,
         instanced: bool,
-    ) -> Result<Option<CustomRun>, String> {
+    ) -> Result<Option<CustomRun<B>>, String> {
         let Some(material) = self.frame_material(s, mat, &r.keywords, None, instanced, false, false)? else {
             return Ok(None);
         };
@@ -188,11 +206,11 @@ impl Context<'_> {
         &mut self,
         s: &Arc<ShaderAsset>,
         mat: &Arc<Material>,
-        r: &Rec<OwnDraws>,
+        r: &Rec<OwnDraws<B>>,
         instanced: bool,
-        material: Arc<CustomMaterial>,
+        material: Arc<CustomMaterial<B>>,
         lightmap: Option<[f32; 4]>,
-    ) -> Result<CustomRun, String> {
+    ) -> Result<CustomRun<B>, String> {
         let object = match instanced {
             true => custom_material::run_object_constants(r),
             false => custom_material::object_constants(r, lightmap),
@@ -217,7 +235,7 @@ impl Context<'_> {
         instanced: bool,
         lightmapped: bool,
         skinned: bool,
-    ) -> Result<Option<Arc<CustomMaterial>>, String> {
+    ) -> Result<Option<Arc<CustomMaterial<B>>>, String> {
         let shadow = targets.is_none();
         let key = (Arc::as_ptr(mat) as usize, Arc::as_ptr(s) as usize, shadow, instanced, lightmapped, skinned);
         if let Some(found) = self.customs.view.get(&key).and_then(|v| v.iter().find(|(k, _)| k == keywords)) {
@@ -229,7 +247,7 @@ impl Context<'_> {
     }
 
     /// GrabPass texture `name`, made anew when the view's format or size is another.
-    fn grab_texture(&mut self, name: &str, what: GrabSize) -> Result<Arc<gpu::Texture>, String> {
+    fn grab_texture(&mut self, name: &str, what: GrabSize) -> Result<Arc<B::Texture>, String> {
         if let Some((texture, made)) = self.customs.grabs.get(name)
             && *made == what
         {
@@ -253,7 +271,7 @@ impl Context<'_> {
         instanced: bool,
         lightmapped: bool,
         skinned: bool,
-    ) -> Result<Option<Arc<CustomMaterial>>, String> {
+    ) -> Result<Option<Arc<CustomMaterial<B>>>, String> {
         let main = targets.is_some();
         let indices = custom_material::pass_indices(s, main);
         let grab_points = custom_material::grabs_of(s, &indices, main);
@@ -275,7 +293,7 @@ impl Context<'_> {
                 let stamp = self.shaders.stamp(self.db, &mat.shader);
                 let key = custom::variant_key(&mat.shader, stamp, i, active);
                 let (programs, errors, db) = (&mut self.customs.programs, &mut *self.errors, &*self.db);
-                custom_material::cached_program(programs, errors, key, s, active, || build(db, s, i, active))
+                custom_material::cached_program(programs, errors, key, s, active, || build::<B>(db, s, i, active))
             });
             let Some(cp) = picked else { return Ok(None) };
             let (instance, skin) = (cp.instance.filter(|_| instanced), cp.skin.filter(|_| skinned));
@@ -313,7 +331,7 @@ impl Context<'_> {
         s: &ShaderAsset,
         names: &[String],
         values: &mut [f32],
-    ) -> Result<CustomTextures, String> {
+    ) -> Result<CustomTextures<B>, String> {
         let mut out = Vec::with_capacity(names.len() + 2);
         let (virtual_props, vt_base) = vt::virtual_properties(s);
         let mut vt_index = 0;
@@ -338,24 +356,24 @@ impl Context<'_> {
                 Some(d) => {
                     let c = &mut *self.customs;
                     let view = match d {
-                        "black" => made(&mut c.black, device, [0, 0, 0, 255])?,
-                        "gray" | "grey" => made(&mut c.gray, device, [128, 128, 128, 255])?,
-                        "bump" => made(&mut c.bump, device, [128, 128, 255, 255])?,
-                        _ => made(&mut c.white, device, [255; 4])?,
+                        "black" => made::<B>(&mut c.black, device, [0, 0, 0, 255])?,
+                        "gray" | "grey" => made::<B>(&mut c.gray, device, [128, 128, 128, 255])?,
+                        "bump" => made::<B>(&mut c.bump, device, [128, 128, 255, 255])?,
+                        _ => made::<B>(&mut c.white, device, [255; 4])?,
                     };
                     (view, self.linear)
                 }
                 None => {
                     let texture = self.db.load_texture(name);
                     let uploaded = match &texture {
-                        Some(t) => upload(device, self.textures, t)?,
+                        Some(t) => upload::<B>(device, self.textures, t)?,
                         None => None,
                     };
                     match (uploaded, texture) {
                         (Some((srgb, linear)), Some(t)) => {
                             (if t.srgb { srgb } else { linear }, self.samplers.get(device, &t)?)
                         }
-                        _ => (made(&mut self.customs.white, device, [255; 4])?, self.linear),
+                        _ => (made::<B>(&mut self.customs.white, device, [255; 4])?, self.linear),
                     }
                 }
             };

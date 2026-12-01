@@ -27,51 +27,6 @@ use crate::{custom, resources, rhi};
 
 mod backend;
 mod custom_material;
-/// The renderer on the engine's own backends: one source ([`own`](own_d3d12::state)), built once per backend with
-/// the backend's module as `gpu`.
-///
-/// The directory comes from `path` on the inline module: `../own/mod.rs` would go through a `renderer/own_vulkan`
-/// directory that does not exist, which only Windows forgives.
-#[cfg(windows)]
-#[path = "renderer/own"]
-mod own_d3d12 {
-    use super::*;
-    use crate::d3d12 as gpu;
-    // One source built once per backend, on purpose.
-    #[allow(clippy::duplicate_mod)]
-    #[path = "mod.rs"]
-    pub(crate) mod state;
-}
-#[cfg(not(target_os = "emscripten"))]
-#[path = "renderer/own"]
-mod own_vulkan {
-    use super::*;
-    use crate::vulkan as gpu;
-    // One source built once per backend, on purpose.
-    #[allow(clippy::duplicate_mod)]
-    #[path = "mod.rs"]
-    pub(crate) mod state;
-}
-#[cfg(target_os = "emscripten")]
-#[path = "renderer/own"]
-mod own_webgpu {
-    use super::*;
-    use crate::webgpu as gpu;
-    // One source built once per backend, on purpose.
-    #[allow(clippy::duplicate_mod)]
-    #[path = "mod.rs"]
-    pub(crate) mod state;
-}
-#[cfg(target_os = "emscripten")]
-#[path = "renderer/own"]
-mod own_webgl {
-    use super::*;
-    use crate::webgl as gpu;
-    // One source built once per backend, on purpose.
-    #[allow(clippy::duplicate_mod)]
-    #[path = "mod.rs"]
-    pub(crate) mod state;
-}
 mod debug_lines;
 mod draw_list;
 mod effects;
@@ -84,16 +39,16 @@ mod light_clusters;
 mod lightmaps;
 mod lights2d;
 pub(crate) mod occlusion;
+/// The renderer on the engine's own backends: one generic source ([`own`]), specialized per backend via
+/// [`own_backend::OwnBackend`].
+mod own;
+mod own_backend;
 mod passes_off;
 mod probes;
 mod rc_scene;
 mod sprite_quads;
 mod streaming;
 mod vt;
-#[cfg(windows)]
-pub(crate) use backend::d3d12_debug;
-#[cfg(all(not(windows), not(target_os = "emscripten")))]
-pub(crate) use backend::vulkan_debug;
 pub use backend::{PendingReadBack, Renderer};
 use draw_list::DrawKind;
 use frame::Item;

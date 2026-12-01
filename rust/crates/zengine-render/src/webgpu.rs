@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use crate::dxc::MAX_CB_SLOTS;
 use crate::program::{PipelineKey, RenderStates};
 use crate::rhi::{
-    Address, BlendFactor, BlendOp, BufferRange, BufferUsage, ColorTarget, Compare, Cull, Dimension, Filter, Format,
-    PipelineDesc, SamplerDesc, StencilOp, TextureDesc, Topology, Usage, VertexFormat, ViewDesc, ViewDimension,
+    Address, BlendFactor, BlendOp, BufferUsage, ColorTarget, Compare, Cull, Dimension, Filter, Format, PipelineDesc,
+    SamplerDesc, StencilOp, TextureDesc, Topology, Usage, VertexFormat, ViewDesc, ViewDimension,
 };
 
 mod ffi;
@@ -1716,15 +1716,7 @@ pub struct Pipeline {
 
 /// A render program for [`PipelineCache`]: the stages ([`compile_stage`]) and the colour targets the pixel stage
 /// writes.
-pub struct SpirvProgram {
-    /// `Program::id`: the key's `program`.
-    pub id: u64,
-    pub vs: Vec<u8>,
-    pub ps: Option<Vec<u8>>,
-    /// The vertex stage's input semantics, as D3D12 needs them: vertex attributes go by location here.
-    pub semantics: Vec<(String, u32)>,
-    pub outputs: u32,
-}
+pub type SpirvProgram = crate::rhi::Program;
 
 /// Graphics pipelines by `program::PipelineKey`, built on first use: the fixed-function state comes from the same
 /// `program::RenderStates` as on D3D12.
@@ -1807,14 +1799,7 @@ pub struct Buffer {
 }
 
 /// What a register of a table holds.
-#[derive(Clone, Copy)]
-pub enum Bind<'a> {
-    None,
-    Texture(&'a View),
-    Buffer(&'a Buffer, BufferRange),
-    /// A top level acceleration structure (texture registers only; browsers have none).
-    Accel(&'a AccelStructure),
-}
+pub type Bind<'a> = crate::rhi::Bind<'a, View, Buffer, AccelStructure>;
 
 /// A ray tracing acceleration structure: browsers have none ([`CommandList::build_blas`] fails).
 pub struct AccelStructure {

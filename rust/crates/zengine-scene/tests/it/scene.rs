@@ -421,3 +421,24 @@ fn change_logs() {
     // Scenes have distinct ids
     assert_ne!(Scene::new().uid(), s.uid());
 }
+
+#[test]
+fn ui_components_auto_add_rect_transform_once() {
+    zengine_scene::components::register_builtin_components();
+    let mut s = Scene::new();
+    let go = s.create("Label", None);
+    let text = s.add_component(go, "UIText").unwrap();
+    assert!(s.find_component::<zengine_scene::components::RectTransform>(go).is_some());
+    assert!(s.get_as::<zengine_scene::components::UIText>(text).is_some());
+
+    // Adding another UI component reuses the existing RectTransform instead of duplicating it.
+    let _btn = s.add_component(go, "UIButton").unwrap();
+    let rect_count = s
+        .get(go)
+        .unwrap()
+        .components()
+        .iter()
+        .filter(|&&c| s.get_as::<zengine_scene::components::RectTransform>(c).is_some())
+        .count();
+    assert_eq!(rect_count, 1);
+}

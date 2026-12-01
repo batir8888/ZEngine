@@ -78,6 +78,16 @@ pub struct Lightmap {
     pub texels: Vec<[f32; 3]>,
 }
 
+/// Where a renderer's lightmap is: atlas, pixel rectangle and the UV transform (lightmap UV * xy + zw).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LightmapEntry {
+    pub object: zengine_core::ObjectId,
+    pub mesh_ref: String,
+    pub atlas: u32,
+    pub rect: [u32; 4],
+    pub scale_offset: [f32; 4],
+}
+
 /// The lightmap UVs of a mesh: vertices split where the charts meet (`remap`: original vertex of each), triangles
 /// over them, UVs in 0..1.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -94,7 +104,7 @@ pub struct LightingData {
     pub probe_grids: Vec<ProbeGrid>,
     pub lightmaps: Vec<Lightmap>,
     /// Where each lightmapped renderer (by object id) is.
-    pub renderers: Vec<crate::lightmap::LightmapEntry>,
+    pub renderers: Vec<LightmapEntry>,
     pub mesh_uvs: Vec<LightmapUvs>,
 }
 
@@ -524,7 +534,7 @@ impl LightingData {
             if rect.len() != 4 || atlas as usize >= data.lightmaps.len() {
                 continue;
             }
-            data.renderers.push(crate::lightmap::LightmapEntry {
+            data.renderers.push(LightmapEntry {
                 object: e.get("object").and_then(Json::as_u64).unwrap_or(0) as zengine_core::ObjectId,
                 mesh_ref: e.get("mesh").and_then(Json::as_str).unwrap_or("").to_owned(),
                 atlas: atlas as u32,

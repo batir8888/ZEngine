@@ -1,0 +1,19 @@
+[package]
+name = "zengine-gi-gpu"
+description = "GPU global illumination baker (compute shaders over scene BVH on D3D12/Vulkan; editor and CLI only)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-gi.workspace = true
+zengine-math.workspace = true
+zengine-render.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+zengine-assets.workspace = true
+zengine-scene.workspace = true
+tempfile.workspace = true

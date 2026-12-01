@@ -251,7 +251,7 @@ impl Bvh {
 }
 
 /// Ray / box test (slabs) within `max_t`.
-pub(crate) fn slab(b: &Aabb, o: Vec3, inv: Vec3, max_t: f32) -> bool {
+pub fn slab(b: &Aabb, o: Vec3, inv: Vec3, max_t: f32) -> bool {
     let (mut t0, mut t1) = (0.0f32, max_t);
     for a in 0..3 {
         let (near, far) = ((b.min[a] - o[a]) * inv[a], (b.max[a] - o[a]) * inv[a]);

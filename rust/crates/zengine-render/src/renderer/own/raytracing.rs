@@ -7,9 +7,9 @@ use std::sync::Arc;
 use super::*;
 use crate::raytracing::{RtasSet, custom_id, instance_transform, mesh_key};
 
-pub(super) type OwnRtas = RtasSet<gpu::AccelStructure, Arc<gpu::AccelStructure>>;
+pub(super) type OwnRtas<B> = RtasSet<<B as OwnBackend>::AccelStructure, Arc<<B as OwnBackend>::AccelStructure>>;
 
-impl State {
+impl<B: OwnBackend> State<B> {
     /// Whether scripts can trace rays: a GPU with DXR 1.1.
     pub fn ray_tracing(&self) -> bool {
         self.device.ray_queries()
@@ -74,7 +74,7 @@ impl State {
         }
         let Some(instances) = self.rtas.instances(db, scene, rtas) else { return false };
         let (device, set) = (&self.device, &mut self.rtas);
-        let mut build = || -> Result<Arc<gpu::AccelStructure>, String> {
+        let mut build = || -> Result<Arc<B::AccelStructure>, String> {
             let mut list = device.command_list()?;
             for (_, mesh) in set.missing(&instances) {
                 let positions: Vec<[f32; 3]> =

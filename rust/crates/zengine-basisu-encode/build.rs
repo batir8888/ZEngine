@@ -13,7 +13,7 @@ const OFF: &[&str] = &[
     "BASISD_SUPPORT_KTX2_ZSTD",
 ];
 
-const GCC_FLAGS: &[&str] = &[
+const CLANG_FLAGS: &[&str] = &[
     "-Wno-unused-variable",
     "-Wno-unused-but-set-variable",
     "-Wno-unused-function",
@@ -23,21 +23,28 @@ const GCC_FLAGS: &[&str] = &[
     "-Wno-type-limits",
     "-Wno-misleading-indentation",
     "-Wno-array-bounds",
-    "-Wno-stringop-overflow",
-    "-Wno-class-memaccess",
     "-Wno-deprecated-declarations",
+    "-Wno-unknown-warning-option",
     "-fno-strict-aliasing",
 ];
+
+const GCC_ONLY_FLAGS: &[&str] = &["-Wno-stringop-overflow", "-Wno-class-memaccess"];
 
 fn main() {
     let encoder_dir = Path::new("../zengine-basisu/basis_universal/encoder");
     let mut build = cc::Build::new();
     build.cpp(true).std("c++17").warnings(false).opt_level(3);
-    if build.get_compiler().is_like_msvc() {
+    let compiler = build.get_compiler();
+    if compiler.is_like_msvc() {
         build.flag("/EHsc").flag("/bigobj");
     } else {
-        for f in GCC_FLAGS {
-            build.flag_if_supported(f);
+        for f in CLANG_FLAGS {
+            build.flag(f);
+        }
+        if compiler.is_like_gnu() && !compiler.is_like_clang() {
+            for f in GCC_ONLY_FLAGS {
+                build.flag(f);
+            }
         }
     }
     for d in OFF {

@@ -8,15 +8,15 @@
 
 use super::occlusion::OcclusionCounts;
 #[cfg(windows)]
-use super::own_d3d12::state::State as D3d12State;
+type D3d12State = super::own::State<super::own_backend::D3d12>;
 #[cfg(not(target_os = "emscripten"))]
-use super::own_vulkan::state::State as VulkanState;
+type VulkanState = super::own::State<super::own_backend::Vulkan>;
 #[cfg(target_os = "emscripten")]
-use super::own_webgl::state::State as WebGlState;
+type WebGlState = super::own::State<super::own_backend::WebGl>;
 #[cfg(target_os = "emscripten")]
-use super::own_webgpu::state::State as WebGpuState;
+type WebGpuState = super::own::State<super::own_backend::WebGpu>;
 use super::*;
-use zengine_gi::realtime::{ProbeStats, RtObject};
+use zengine_gi_data::rt::{ProbeStats, RtObject};
 
 /// Pixels of a render target on their way to memory ([`Renderer::readback_rgba_start`]), of `width` x `height`.
 pub struct PendingReadBack {

@@ -1,18 +1,19 @@
-//! The renderer on the engine's own backends (backlog G-1), one source for D3D12 and Vulkan: `renderer.rs` builds this
-//! module once per backend, with the backend's module (`d3d12.rs`, `vulkan.rs`: the same interface) as `gpu`. It draws: windows (a swap chain the back buffer is copied to),
+//! The renderer on the engine's own backends (backlog G-1), one generic source specialized per backend through
+//! [`super::own_backend::OwnBackend`]. It draws: windows (a swap chain the back buffer is copied to),
 //! render targets, the UI pass, read-back and the scene pass of meshes, shadows and the sky ([`scene`]) with
 //! post-processing ([`post`]), compute shaders of scripts ([`compute`]) and their ray tracing structures
 //! ([`raytracing`]), and visual effects ([`effects`]).
 
 use std::sync::{Mutex, Weak};
 
-use super::gpu::{self, Program};
 use super::occlusion::OcclusionCounts;
+use super::own_backend::{
+    OwnBackend, OwnBind, OwnBuffer, OwnCommandList, OwnDevice, OwnPipelineCache, OwnSwapchain, OwnViewDesc,
+};
 use super::streaming::Store;
 use super::*;
-use crate::rhi;
-use crate::rhi::{Address, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
-use zengine_gi::realtime::{ProbeStats, RtObject};
+use crate::rhi::{self, Address, Bind, Filter, Format, Program, SamplerDesc, TextureDesc, Usage, ViewDesc};
+use zengine_gi_data::rt::{ProbeStats, RtObject};
 
 mod compute;
 mod custom;
@@ -32,61 +33,61 @@ mod virtual_textures;
 
 /// The backend's view of a view of the renderer (None: one of another backend's renderer).
 trait OwnViews {
-    fn as_own(&self) -> Option<&Arc<gpu::View>>;
+    fn as_own<B: OwnBackend>(&self) -> Option<&Arc<B::View>>;
 }
 
 impl OwnViews for View {
-    fn as_own(&self) -> Option<&Arc<gpu::View>> {
+    fn as_own<B: OwnBackend>(&self) -> Option<&Arc<B::View>> {
         self.backend_view()
     }
 }
 
 /// The UI program, built on first use.
-struct UiProgram {
+struct UiProgram<B: OwnBackend> {
     program: Program,
-    sampler: gpu::Sampler,
+    sampler: B::Sampler,
     white: View,
 }
 
-pub(crate) struct State {
-    device: gpu::Device,
-    pipelines: gpu::PipelineCache,
-    ui: Option<UiProgram>,
-    virtual_textures: virtual_textures::VirtualTextures,
+pub(crate) struct State<B: OwnBackend> {
+    device: B::Device,
+    pipelines: B::PipelineCache,
+    ui: Option<UiProgram<B>>,
+    virtual_textures: virtual_textures::VirtualTextures<B>,
     textures: Textures,
-    meshes: Cache<Mesh, scene::OwnMesh>,
+    meshes: Cache<Mesh, scene::OwnMesh<B>>,
     /// The shared vertex and index buffers of `meshes`.
-    mesh_pool: mesh_pool::MeshPool,
+    mesh_pool: mesh_pool::MeshPool<B>,
     /// The mesh renderers of the scene drawn last and of a few others, kept across frames; scratch: what
     /// a view's frustum keeps of them, by slot.
-    draws: scene::DrawList,
-    other_draws: Vec<scene::DrawList>,
+    draws: scene::DrawList<B>,
+    other_draws: Vec<scene::DrawList<B>>,
     gathers: u64,
     visible: Vec<bool>,
-    scene: Option<scene::ScenePass>,
+    scene: Option<scene::ScenePass<B>>,
     /// Post-processing and FXAA.
-    post: Option<post::PostPass>,
-    temporal: Option<temporal::Programs>,
-    timers: timers::Timers,
+    post: Option<post::PostPass<B>>,
+    temporal: Option<temporal::Programs<B>>,
+    timers: timers::Timers<B>,
     capture: Capture,
     stats: RendererStats,
     shaders: ShaderLibrary,
     /// Errors of shader files by path, for the editor.
     shader_errors: HashMap<String, String>,
     /// Materials with their own shaders.
-    custom: custom::Customs,
-    compute: compute::OwnCompute,
+    custom: custom::Customs<B>,
+    compute: compute::OwnCompute<B>,
     /// Reads of compute buffers that do not wait for the GPU, by id ([`State::compute_read_start`]).
-    compute_reads: compute::Reads,
+    compute_reads: compute::Reads<B>,
     /// Ray tracing acceleration structures of scripts, bottom level structures by mesh.
-    rtas: raytracing::OwnRtas,
-    occlusion: occlusion::Occlusion,
+    rtas: raytracing::OwnRtas<B>,
+    occlusion: occlusion::Occlusion<B>,
     /// Scratch: the batched UI vertex stream.
     ui_vertices: Vec<UiGpuVertex>,
     /// The target a frame is drawn into, copied to the window by [`State::present`].
     backbuffer: RenderTarget,
     /// The window's swap chain (none without a window).
-    swapchain: Option<gpu::Swapchain>,
+    swapchain: Option<B::Swapchain>,
     /// The target of the view drawn into part of another (see [`State::render_viewport`]).
     viewport_rt: Option<RenderTarget>,
     /// The target of the frame drawn at a lower resolution, kept for the next frame.
@@ -94,28 +95,28 @@ pub(crate) struct State {
     /// The scene's target of temporal frames, apart from `low_res`: such a frame may be drawn into that one.
     temporal_low: Option<RenderTarget>,
     /// Reflection probes: their cubemaps and slots.
-    reflection: reflection_probes::Probes,
+    reflection: reflection_probes::Probes<B>,
     /// Gizmos and debug lines for the next view that draws them.
     lines: super::debug_lines::DebugLines,
     /// The quads of the sprite pass, with its caches.
     sprites: super::sprite_quads::SpriteQuads,
     /// Visual effects: their programs by asset version and particle buffers by component.
-    effects: effects::Effects,
+    effects: effects::Effects<B>,
     /// What was reported as not ported, once each.
     warned: Mutex<FastSet<&'static str>>,
 }
 
-impl State {
+impl<B: OwnBackend> State<B> {
     /// A renderer without a window; `debug`: with the backend's debug layer.
-    pub fn headless(debug: bool) -> Result<State, String> {
-        let device = gpu::Device::new(debug)?;
-        let backbuffer = render_target(&device, 1, 1)?;
+    pub fn headless(debug: bool) -> Result<State<B>, String> {
+        let device = B::Device::new(debug)?;
+        let backbuffer = render_target::<B>(&device, 1, 1)?;
         let timers = timers::Timers::new(&device);
         Ok(State {
             timers,
             capture: Capture::default(),
             device,
-            pipelines: gpu::PipelineCache::default(),
+            pipelines: B::PipelineCache::default(),
             ui: None,
             virtual_textures: Default::default(),
             textures: Textures::default(),
@@ -151,8 +152,8 @@ impl State {
     }
 
     /// A renderer presenting to `window`; `debug`: with the backend's debug layer.
-    pub fn for_window(window: &zengine_platform::Window, debug: bool) -> Result<State, String> {
-        let mut s = State::headless(debug)?;
+    pub fn for_window(window: &zengine_platform::Window, debug: bool) -> Result<State<B>, String> {
+        let mut s = State::<B>::headless(debug)?;
         s.swapchain = Some(s.device.create_swapchain(window)?);
         s.resize_backbuffer(window.width(), window.height());
         Ok(s)
@@ -167,12 +168,12 @@ impl State {
     fn failed(&self, what: &'static str, e: &str) {
         let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
         if warned.insert(what) {
-            log_error!("Renderer ({}): {what}: {e}", gpu::NAME);
+            log_error!("Renderer ({}): {what}: {e}", B::NAME);
         }
     }
 
     pub fn description(&self) -> String {
-        format!("{} on {}", gpu::NAME, self.device.name)
+        format!("{} on {}", B::NAME, self.device.name())
     }
 
     pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
@@ -197,24 +198,24 @@ impl State {
 
     pub fn create_render_target(&self, width: u32, height: u32) -> RenderTarget {
         // A texture the device cannot make leaves nothing to return.
-        render_target(&self.device, width, height).unwrap_or_else(|e| panic!("{} render target: {e}", gpu::NAME))
+        render_target::<B>(&self.device, width, height).unwrap_or_else(|e| panic!("{} render target: {e}", B::NAME))
     }
 
     pub fn readback_rgba(&self, rt: &RenderTarget) -> Option<Vec<u8>> {
-        let view = rt.unorm_view.as_own()?;
+        let view = rt.unorm_view.as_own::<B>()?;
         self.device.read_back(view).map_err(|e| self.failed("read-back", &e)).ok()
     }
 
     /// Starts copying the pixels of `rt` to memory without waiting for the GPU (browsers cannot).
     #[cfg(target_os = "emscripten")]
-    pub fn readback_rgba_start(&self, rt: &RenderTarget) -> Option<gpu::PendingReadBack> {
-        let view = rt.unorm_view.as_own()?;
+    pub fn readback_rgba_start(&self, rt: &RenderTarget) -> Option<B::PendingReadBack> {
+        let view = rt.unorm_view.as_own::<B>()?;
         self.device.read_back_start(view).map_err(|e| self.failed("read-back", &e)).ok()
     }
 
     /// The pixels of a [`State::readback_rgba_start`] once the GPU copied them: `Some(None)` when the copy failed.
     #[cfg(target_os = "emscripten")]
-    pub fn readback_rgba_take(&self, r: &gpu::PendingReadBack) -> Option<Option<Vec<u8>>> {
+    pub fn readback_rgba_take(&self, r: &B::PendingReadBack) -> Option<Option<Vec<u8>>> {
         self.device.read_back_take(r).map(|px| px.map_err(|e| self.failed("read-back", &e)).ok())
     }
 
@@ -231,7 +232,7 @@ impl State {
     pub fn resize_backbuffer(&mut self, width: u32, height: u32) {
         let (w, h) = (width.max(1), height.max(1));
         if (w, h) != (self.backbuffer.width, self.backbuffer.height) {
-            match render_target(&self.device, w, h) {
+            match render_target::<B>(&self.device, w, h) {
                 Ok(rt) => self.backbuffer = rt,
                 Err(e) => self.failed("back buffer", &e),
             }
@@ -248,7 +249,7 @@ impl State {
     /// Clears the back buffer (`rgba` in gamma space, as authored).
     pub fn begin_backbuffer(&mut self, rgba: [f32; 4]) {
         let lin = |c: f32| c.max(0.0).powf(2.2);
-        let Some(target) = self.backbuffer.srgb_view.as_own() else { return };
+        let Some(target) = self.backbuffer.srgb_view.as_own::<B>() else { return };
         let result = self.device.command_list().and_then(|mut list| {
             list.clear(target, [lin(rgba[0]), lin(rgba[1]), lin(rgba[2]), rgba[3]]);
             self.device.submit(list)
@@ -263,7 +264,8 @@ impl State {
         let Some(mut chain) = self.swapchain.take() else { return };
         let result = self.device.command_list().and_then(|mut list| {
             let back = chain.back_buffer();
-            let (format, w, h) = (back.desc().format, back.width, back.height);
+            let d = back.desc();
+            let (format, w, h) = (d.format, d.width, d.height);
             self.show_backbuffer_in(&mut list, back, format, w, h)?;
             self.device.present(&mut chain, list, vsync)
         });
@@ -276,7 +278,7 @@ impl State {
     /// Copies the encoded image of the back buffer to `target` (`format`, `cw` x `ch`), as [`State::present`]
     /// does to the window.
     pub fn show_backbuffer(&mut self, target: &View, format: rhi::Format, cw: u32, ch: u32) {
-        let Some(target) = target.as_own() else { return };
+        let Some(target) = target.as_own::<B>() else { return };
         let result = self.device.command_list().and_then(|mut list| {
             self.show_backbuffer_in(&mut list, target, format, cw, ch)?;
             self.device.submit(list)
@@ -289,8 +291,8 @@ impl State {
     /// [`State::show_backbuffer`] recorded into `list`: a full-screen UI quad of the back buffer's linear view.
     fn show_backbuffer_in(
         &mut self,
-        list: &mut gpu::CommandList,
-        target: &gpu::View,
+        list: &mut B::CommandList,
+        target: &B::View,
         format: rhi::Format,
         cw: u32,
         ch: u32,
@@ -338,7 +340,7 @@ impl State {
 
     /// The target of render texture `tex` (created on first use), e.g. to draw UI into it or read it back.
     pub fn render_texture_target(&mut self, tex: &Arc<Texture>) -> Option<&mut RenderTarget> {
-        if let Err(e) = render_texture(&self.device, &mut self.textures, tex) {
+        if let Err(e) = render_texture::<B>(&self.device, &mut self.textures, tex) {
             self.failed("render texture", &e);
             return None;
         }
@@ -346,7 +348,7 @@ impl State {
     }
 
     pub fn texture_view(&mut self, tex: &Arc<Texture>) -> Option<View> {
-        let result = upload(&self.device, &mut self.textures, tex);
+        let result = upload::<B>(&self.device, &mut self.textures, tex);
         result.map_err(|e| self.failed("texture upload", &e)).ok().flatten().map(|(view, _)| view)
     }
 
@@ -473,9 +475,9 @@ impl State {
             }
             let size = [low.width, low.height, dst.width, dst.height];
             let camera = (scene.uid(), vp.history);
-            let mut history = match dst.temporal.take().and_then(|h| h.downcast::<temporal::History>().ok()) {
+            let mut history = match dst.temporal.take().and_then(|h| h.downcast::<temporal::History<B>>().ok()) {
                 Some(h) if h.size == size && h.camera == camera => h,
-                _ => Box::new(temporal::History::new(&self.device, size, camera)?),
+                _ => Box::new(temporal::History::<B>::new(&self.device, size, camera)?),
             };
             history.sharpness = sharpness;
             let jittered = history.start(vp);
@@ -503,9 +505,9 @@ impl State {
         }
         let mut sub = match self.viewport_rt.take() {
             Some(t) if (t.width, t.height) == (w, h) => t,
-            _ => render_target(&self.device, w, h)?,
+            _ => render_target::<B>(&self.device, w, h)?,
         };
-        let view = |rt: &RenderTarget| rt.unorm_view.as_own().cloned().ok_or("a target of another renderer");
+        let view = |rt: &RenderTarget| rt.unorm_view.as_own::<B>().cloned().ok_or("a target of another renderer");
         let (whole, part) = (view(rt)?, view(&sub)?);
         if vp.keep_color {
             let mut list = self.device.command_list()?;
@@ -580,7 +582,7 @@ impl State {
     }
 
     fn try_draw_ui(&mut self, data: &UiDrawData, rt: &RenderTarget) -> Result<(), String> {
-        let Some(target) = rt.srgb_view.as_own() else { return Err("a target of another renderer".into()) };
+        let Some(target) = rt.srgb_view.as_own::<B>() else { return Err("a target of another renderer".into()) };
         let mut list = self.device.command_list()?;
         let span = self.timers.begin(&mut list, "GPU.UI");
         self.draw_ui_in(&mut list, data, target, COLOR_SRGB, (rt.width, rt.height), true)?;
@@ -589,7 +591,7 @@ impl State {
     }
 
     /// Submits `list` with the timers' spans in it.
-    fn submit_timed(&mut self, mut list: gpu::CommandList) -> Result<u64, String> {
+    fn submit_timed(&mut self, mut list: B::CommandList) -> Result<u64, String> {
         self.timers.resolve(&mut list);
         let fence = self.device.submit(list)?;
         self.timers.submitted(fence);
@@ -600,15 +602,15 @@ impl State {
     /// draws count as the frame's.
     fn draw_ui_in(
         &mut self,
-        list: &mut gpu::CommandList,
+        list: &mut B::CommandList,
         data: &UiDrawData,
-        target: &gpu::View,
+        target: &B::View,
         format: rhi::Format,
         size: (u32, u32),
         count_stats: bool,
     ) -> Result<(), String> {
         if self.ui.is_none() {
-            self.ui = Some(ui_program(&self.device)?);
+            self.ui = Some(ui_program::<B>(&self.device)?);
         }
         let ui = self.ui.as_ref().expect("UI program");
         let mut failure = None;
@@ -623,14 +625,14 @@ impl State {
                 let view = match (&b.view, &b.texture) {
                     (Some(v), _) => v.downcast_ref::<View>().cloned(),
                     (None, Some(t)) => {
-                        upload(device, textures, t).map(|v| v.map(|(view, _)| view)).unwrap_or_else(|e| {
+                        upload::<B>(device, textures, t).map(|v| v.map(|(view, _)| view)).unwrap_or_else(|e| {
                             failure = Some(e);
                             None
                         })
                     }
                     _ => None,
                 };
-                let view = view.filter(|v| v.as_own().is_some())?;
+                let view = view.filter(|v| v.as_own::<B>().is_some())?;
                 let (id, decoded) = (view.id, view.decoded);
                 Some((view, id, decoded))
             },
@@ -647,13 +649,13 @@ impl State {
         list.set_constants(3, bytemuck::cast_slice(&screen))?;
         list.set_samplers(&[ui.sampler; 3])?;
         list.set_vertex_data(0, bytemuck::cast_slice(&verts))?;
-        let white = ui.white.as_own().expect("white");
+        let white = ui.white.as_own::<B>().expect("white");
         for d in &merged {
             if count_stats && !self.capture.record(|| ui_event(data, d.batches.clone(), d.count, size.0, size.1)) {
                 continue;
             }
-            let slots: Vec<Option<&gpu::View>> = (0..UI_TEXTURE_SLOTS)
-                .map(|slot| Some(d.views.get(slot).and_then(View::as_own).unwrap_or(white).as_ref()))
+            let slots: Vec<Option<&B::View>> = (0..UI_TEXTURE_SLOTS)
+                .map(|slot| Some(d.views.get(slot).and_then(View::as_own::<B>).unwrap_or(white).as_ref()))
                 .collect();
             list.set_textures(&slots)?;
             list.draw_from(d.count, 1, d.first, 0);
@@ -672,7 +674,7 @@ impl State {
             return;
         }
         let _p = zengine_platform::profile!("Render.UI");
-        let Some(target) = self.backbuffer.unorm_view.as_own().cloned() else { return };
+        let Some(target) = self.backbuffer.unorm_view.as_own::<B>().cloned() else { return };
         let size = (self.backbuffer.width, self.backbuffer.height);
         let result = self.device.command_list().and_then(|mut list| {
             let span = self.timers.begin(&mut list, "GPU.UI");
@@ -723,7 +725,7 @@ impl State {
     }
 
     pub fn occlusion_counts(&self, rt: &RenderTarget, camera: u64) -> Option<OcclusionCounts> {
-        let views = rt.occlusion_own.as_ref()?.downcast_ref::<Vec<occlusion::ViewCulling>>()?;
+        let views = rt.occlusion_own.as_ref()?.downcast_ref::<Vec<occlusion::ViewCulling<B>>>()?;
         let view = views.iter().find(|v| v.camera == camera)?;
         view.counts(&self.device).inspect_err(|e| self.failed("occlusion counts", e)).ok()
     }
@@ -749,7 +751,7 @@ impl State {
         let textures = &mut self.textures;
         textures.views.retain(|_, (weak, ..)| weak.strong_count() > 0);
         let mut streaming = std::mem::take(&mut textures.streaming);
-        let mut store = TextureStore { device: &self.device, textures, failed: None };
+        let mut store = TextureStore::<B> { device: &self.device, textures, failed: None };
         streaming.update(&mut store);
         let failed = store.failed;
         self.textures.streaming = streaming;
@@ -777,7 +779,7 @@ fn low_size(width: u32, height: u32, scale: f32) -> (u32, u32) {
     (((width as f32 * s).round() as u32).max(1), ((height as f32 * s).round() as u32).max(1))
 }
 
-fn render_target(device: &gpu::Device, width: u32, height: u32) -> Result<RenderTarget, String> {
+fn render_target<B: OwnBackend>(device: &B::Device, width: u32, height: u32) -> Result<RenderTarget, String> {
     use crate::resources::BackendTexture;
     use crate::rhi::ViewDimension;
     let (w, h) = (width.max(1), height.max(1));
@@ -795,21 +797,21 @@ fn render_target(device: &gpu::Device, width: u32, height: u32) -> Result<Render
 }
 
 /// The occlusion culling of the cameras drawing into `rt`.
-fn cullings(rt: &mut RenderTarget) -> &mut Vec<occlusion::ViewCulling> {
-    let made = rt.occlusion_own.as_ref().is_some_and(|o| o.is::<Vec<occlusion::ViewCulling>>());
+fn cullings<B: OwnBackend>(rt: &mut RenderTarget) -> &mut Vec<occlusion::ViewCulling<B>> {
+    let made = rt.occlusion_own.as_ref().is_some_and(|o| o.is::<Vec<occlusion::ViewCulling<B>>>());
     if !made {
-        rt.occlusion_own = Some(Box::new(Vec::<occlusion::ViewCulling>::new()));
+        rt.occlusion_own = Some(Box::new(Vec::<occlusion::ViewCulling<B>>::new()));
     }
     rt.occlusion_own.as_mut().and_then(|o| o.downcast_mut()).expect("made")
 }
 
 /// Entry points `vs` and `ps` of the built-in shaders as the backend's program (through the disk cache), one colour target
 /// (none without a fragment stage).
-fn builtin_program(vs: &str, ps: Option<&str>) -> Result<Program, String> {
+fn builtin_program<B: OwnBackend>(vs: &str, ps: Option<&str>) -> Result<Program, String> {
     let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
-    let (vs, listing) = gpu::compile_stage(&source, vs, Stage::Vertex, &[])?;
+    let (vs, listing) = B::compile_stage(&source, vs, Stage::Vertex, &[])?;
     let ps = match ps {
-        Some(ps) => Some(gpu::compile_stage(&source, ps, Stage::Fragment, &[])?.0),
+        Some(ps) => Some(B::compile_stage(&source, ps, Stage::Fragment, &[])?.0),
         None => None,
     };
     let semantics = crate::dxil_reflect::input_semantics(&listing)?;
@@ -818,12 +820,12 @@ fn builtin_program(vs: &str, ps: Option<&str>) -> Result<Program, String> {
 }
 
 /// A 1x1 white texture for empty texture registers.
-fn white_texture(device: &gpu::Device) -> Result<View, String> {
-    solid_texture(device, [255; 4])
+fn white_texture<B: OwnBackend>(device: &B::Device) -> Result<View, String> {
+    solid_texture::<B>(device, [255; 4])
 }
 
 /// A 1x1 texture of `rgba`.
-fn solid_texture(device: &gpu::Device, rgba: [u8; 4]) -> Result<View, String> {
+fn solid_texture<B: OwnBackend>(device: &B::Device, rgba: [u8; 4]) -> Result<View, String> {
     let texture = device.create_texture(&TextureDesc::d2(1, 1, Format::Rgba8Unorm, Usage::SAMPLED))?;
     let mut list = device.command_list()?;
     list.write_texture(&texture, 0, 0, &rgba)?;
@@ -832,12 +834,12 @@ fn solid_texture(device: &gpu::Device, rgba: [u8; 4]) -> Result<View, String> {
 }
 
 /// VSUI and PSUI, with the UI sampler and a white texture for empty slots.
-fn ui_program(device: &gpu::Device) -> Result<UiProgram, String> {
-    let program = builtin_program("VSUI", Some("PSUI"))?;
+fn ui_program<B: OwnBackend>(device: &B::Device) -> Result<UiProgram<B>, String> {
+    let program = builtin_program::<B>("VSUI", Some("PSUI"))?;
     let mut sampler = SamplerDesc::new(Filter::Linear, Address::Clamp);
     sampler.mip = Filter::Linear;
     let sampler = device.create_sampler(&sampler)?;
-    Ok(UiProgram { program, sampler, white: white_texture(device)? })
+    Ok(UiProgram { program, sampler, white: white_texture::<B>(device)? })
 }
 
 /// Textures on the GPU by the address of their asset (the weak pointers tell when one was dropped).
@@ -854,13 +856,13 @@ struct Textures {
 }
 
 /// The textures streaming uploads into.
-struct TextureStore<'a> {
-    device: &'a gpu::Device,
+struct TextureStore<'a, B: OwnBackend> {
+    device: &'a B::Device,
     textures: &'a mut Textures,
     failed: Option<String>,
 }
 
-impl Store for TextureStore<'_> {
+impl<B: OwnBackend> Store for TextureStore<'_, B> {
     fn holds(&self, key: usize) -> bool {
         self.textures.views.contains_key(&key)
     }
@@ -870,7 +872,7 @@ impl Store for TextureStore<'_> {
     }
 
     fn upload(&mut self, tex: &Arc<Texture>, generated: &[Vec<u8>], top: u32) -> bool {
-        match upload_levels(self.device, self.textures, tex, generated, top) {
+        match upload_levels::<B>(self.device, self.textures, tex, generated, top) {
             Ok(views) => views.is_some(),
             Err(e) => {
                 self.failed = Some(e);
@@ -885,7 +887,11 @@ impl Store for TextureStore<'_> {
 }
 
 /// Makes the target of render texture `tex` on first use (at the texture's size), its views those of the texture.
-fn render_texture(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Texture>) -> Result<(View, View), String> {
+fn render_texture<B: OwnBackend>(
+    device: &B::Device,
+    textures: &mut Textures,
+    tex: &Arc<Texture>,
+) -> Result<(View, View), String> {
     let key = Arc::as_ptr(tex) as usize;
     if let Some((weak, view, linear, _)) = textures.views.get(&key)
         && weak.strong_count() > 0
@@ -894,7 +900,7 @@ fn render_texture(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Textu
         return Ok((view.clone(), linear.clone()));
     }
     textures.targets.retain(|_, (weak, _)| weak.strong_count() > 0);
-    let rt = render_target(device, tex.width.max(1) as u32, tex.height.max(1) as u32)?;
+    let rt = render_target::<B>(device, tex.width.max(1) as u32, tex.height.max(1) as u32)?;
     let views = (rt.srgb_view.clone(), rt.unorm_view.clone());
     textures.views.insert(key, (Arc::downgrade(tex), views.0.clone(), views.1.clone(), 0));
     textures.targets.insert(key, (Arc::downgrade(tex), Some(rt)));
@@ -904,17 +910,21 @@ fn render_texture(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Textu
 /// The views of `tex` on the GPU, in its own encoding and linear, uploaded on first use with its mip chain
 /// (generated for RGBA8, imported for BC1/BC3; of a streamed texture, the levels its objects need); a render texture's
 /// target (black while a camera draws into it). None for a texture without pixels.
-fn upload(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Texture>) -> Result<Option<(View, View)>, String> {
+fn upload<B: OwnBackend>(
+    device: &B::Device,
+    textures: &mut Textures,
+    tex: &Arc<Texture>,
+) -> Result<Option<(View, View)>, String> {
     let key = Arc::as_ptr(tex) as usize;
     if tex.render_target {
         if key == textures.drawing_into {
             if textures.black.is_none() {
-                textures.black = Some(solid_texture(device, [0, 0, 0, 255])?);
+                textures.black = Some(solid_texture::<B>(device, [0, 0, 0, 255])?);
             }
             let black = textures.black.clone().expect("made");
             return Ok(Some((black.clone(), black)));
         }
-        return render_texture(device, textures, tex).map(Some);
+        return render_texture::<B>(device, textures, tex).map(Some);
     }
     // Before the lookup: every use of a streamed texture counts for the level it needs.
     let streamed = if tex.streaming_mipmaps { textures.streaming.request(tex) } else { None };
@@ -925,15 +935,15 @@ fn upload(device: &gpu::Device, textures: &mut Textures, tex: &Arc<Texture>) -> 
     }
     textures.views.retain(|_, (weak, ..)| weak.strong_count() > 0);
     match streamed {
-        Some((top, generated)) => upload_levels(device, textures, tex, &generated, top),
-        None => upload_levels(device, textures, tex, &resources::generate_mips(tex), 0),
+        Some((top, generated)) => upload_levels::<B>(device, textures, tex, &generated, top),
+        None => upload_levels::<B>(device, textures, tex, &resources::generate_mips(tex), 0),
     }
 }
 
 /// Uploads the levels `top..` of `tex` (`generated`: its generated mipmaps), a texture the size of level `top`, in place
 /// of the copy on the GPU; None for a texture without pixels.
-fn upload_levels(
-    device: &gpu::Device,
+fn upload_levels<B: OwnBackend>(
+    device: &B::Device,
     textures: &mut Textures,
     tex: &Arc<Texture>,
     generated: &[Vec<u8>],

@@ -6,20 +6,20 @@ use crate::renderer::gi::ProbeGpu;
 use crate::rhi::Dimension;
 
 /// The three probe textures, as the scene pass binds them (t21, t22, t23).
-pub(super) type ProbeViews = Arc<[gpu::View; 3]>;
+pub(super) type ProbeViews<B> = Arc<[<B as OwnBackend>::View; 3]>;
 
 /// The largest side of a 3D texture (`D3D12_REQ_TEXTURE3D_U_V_OR_W_DIMENSION`).
 const LIMIT_3D: u32 = 2048;
 
 /// [`ProbeGpu`] here, through the frame's list; the first failure kept for the pass to return.
-pub(super) struct OwnProbes<'a> {
-    pub(super) device: &'a gpu::Device,
-    pub(super) list: &'a mut gpu::CommandList,
+pub(super) struct OwnProbes<'a, B: OwnBackend> {
+    pub(super) device: &'a B::Device,
+    pub(super) list: &'a mut B::CommandList,
     pub(super) failed: Option<String>,
 }
 
-impl OwnProbes<'_> {
-    fn try_make(&mut self, size: [u32; 3], data: &[Vec<u8>; 3]) -> Result<ProbeViews, String> {
+impl<B: OwnBackend> OwnProbes<'_, B> {
+    fn try_make(&mut self, size: [u32; 3], data: &[Vec<u8>; 3]) -> Result<ProbeViews<B>, String> {
         let [width, height, depth] = size;
         let desc = TextureDesc {
             width,
@@ -37,19 +37,19 @@ impl OwnProbes<'_> {
             self.list.write_texture(&texture, 0, 0, bytes)?;
             views.push(self.device.create_view(&texture, &whole(&desc))?);
         }
-        let views: [gpu::View; 3] = views.try_into().map_err(|_| "three probe textures")?;
+        let views: [B::View; 3] = views.try_into().map_err(|_| "three probe textures")?;
         Ok(Arc::new(views))
     }
 }
 
-impl ProbeGpu for OwnProbes<'_> {
-    type Textures = ProbeViews;
+impl<B: OwnBackend> ProbeGpu for OwnProbes<'_, B> {
+    type Textures = ProbeViews<B>;
 
     fn limit(&self) -> u32 {
         LIMIT_3D
     }
 
-    fn make(&mut self, _label: &str, size: [u32; 3], data: [Vec<u8>; 3]) -> Option<ProbeViews> {
+    fn make(&mut self, _label: &str, size: [u32; 3], data: [Vec<u8>; 3]) -> Option<ProbeViews<B>> {
         self.try_make(size, &data).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
     }
 }
