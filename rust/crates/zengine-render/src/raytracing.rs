@@ -81,7 +81,7 @@ pub(crate) fn instance_transform(world: &Mat4) -> [f32; 12] {
     t
 }
 
-/// `mesh` with `renderer`'s blend shapes and deformer, posed by the joint matrices of `bones` (world space, as the
+/// `mesh` with `renderer`'s blend shapes and deformers, posed by the joint matrices of `bones` (world space, as the
 /// skinning shader does it).
 fn skin_on_cpu(scene: &Scene, mesh: &Mesh, bones: &[ObjectId], renderer: &SkinnedMeshRenderer) -> Mesh {
     let palette: Vec<Mat4> = (0..mesh.bind_poses.len())
@@ -91,9 +91,9 @@ fn skin_on_cpu(scene: &Scene, mesh: &Mesh, bones: &[ObjectId], renderer: &Skinne
         })
         .collect();
     let mut morphed = Vec::new();
-    let deformer = renderer.deformer_of(mesh.vertices.len());
-    // The blend shapes and the deformer before the bones, as drawn.
-    mesh.deformed_vertices(&renderer.blend_shape_weights, deformer, &mut morphed);
+    // The blend shapes and the deformers before the bones, as drawn.
+    let deformers = renderer.deformers_of(mesh.vertices.len());
+    mesh.deformed_vertices(&renderer.blend_shape_weights, deformers, &mut morphed);
     let vertices = morphed
         .iter()
         .zip(&mesh.skin)

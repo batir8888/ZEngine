@@ -95,9 +95,14 @@ impl Mesh {
     }
 
     /// The vertices with the morph targets applied by `weights` (one per blend shape; missing ones count as 0,
-    /// any sign or size) and then `deformer` (one bound to this mesh): positions and normals plus their weighted
+    /// any sign or size) and then `deformers` (bound to this mesh): positions and normals plus their weighted
     /// deltas and node offsets, normals renormalized.
-    pub fn deformed_vertices(&self, weights: &[f32], deformer: Option<&VertexDeformer>, out: &mut Vec<Vertex>) {
+    pub fn deformed_vertices<'a>(
+        &self,
+        weights: &[f32],
+        deformers: impl IntoIterator<Item = &'a VertexDeformer>,
+        out: &mut Vec<Vertex>,
+    ) {
         out.clear();
         out.extend_from_slice(&self.vertices);
         let mut normals_moved = false;
@@ -114,7 +119,7 @@ impl Mesh {
                 }
             }
         }
-        if let Some(d) = deformer {
+        for d in deformers {
             normals_moved |= d.moves_normals();
             d.offsets(|v, position, normal| {
                 if let Some(o) = out.get_mut(v) {

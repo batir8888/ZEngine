@@ -1429,9 +1429,8 @@ fn blend_shapes(e: &Engine, root: &Path) {
     }
     e.exit_play();
     let s = e.scene().borrow();
-    assert!(
-        s.objects().iter().all(|&g| s.get_component::<SkinnedMeshRenderer>(g).is_none_or(|r| r.deformer.is_none()))
-    );
+    let free = |r: &SkinnedMeshRenderer| r.deformer.is_none() && r.cloth_deformer.is_none();
+    assert!(s.objects().iter().all(|&g| s.get_component::<SkinnedMeshRenderer>(g).is_none_or(free)));
 }
 
 fn canvas_ui(e: &Engine, root: &Path) {

@@ -288,15 +288,15 @@ impl OwnPose {
     }
 }
 
-/// The morphed and deformed vertices of a skinned renderer: written again when its weights, deformer or mesh change.
+/// The morphed and deformed vertices of a skinned renderer: written again when its weights, deformers or mesh change.
 #[derive(Default)]
 struct Morph {
     buffer: Option<Arc<gpu::Buffer>>,
-    /// What the buffer holds: the mesh (its address and vertex count), the weights and the deformer's version (0
-    /// without one).
+    /// What the buffer holds: the mesh (its address and vertex count), the weights and the versions of the deformers
+    /// that move anything (0 past the last).
     mesh: (usize, usize),
     weights: Vec<f32>,
-    deformer: u64,
+    deformers: [u64; 2],
     /// The update that last drew it (unused ones are dropped).
     used: u64,
 }
@@ -312,7 +312,7 @@ struct Morphs {
 }
 
 impl Morphs {
-    /// The vertices of skinned renderer `sid` with its blend shape weights and its deformer applied to `mesh` (on
+    /// The vertices of skinned renderer `sid` with its blend shape weights and its deformers applied to `mesh` (on
     /// the CPU before the GPU skinning), queued in `writes` when they change; None when neither moves anything or
     /// without memory for them (the mesh's own vertices).
     fn of(
@@ -325,15 +325,19 @@ impl Morphs {
         let renderer = scene.get_as::<SkinnedMeshRenderer>(sid)?;
         let weights = &renderer.blend_shape_weights;
         let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
-        let deformer = renderer.deformer_of(mesh.vertices.len()).filter(|d| !d.is_rest());
-        if deformer.is_none() && weights.iter().all(|&w| w == 0.0) {
+        let moving = || renderer.deformers_of(mesh.vertices.len()).filter(|d| !d.is_rest());
+        let mut versions = [0u64; 2];
+        for (v, d) in versions.iter_mut().zip(moving()) {
+            *v = d.version();
+        }
+        if versions[0] == 0 && weights.iter().all(|&w| w == 0.0) {
             return None;
         }
-        let version = deformer.map_or(0, |d| d.version());
         let m = self.of.entry((scene.uid(), sid)).or_default();
         m.used = self.update;
         let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
-        if let Some(b) = m.buffer.as_ref().filter(|_| m.mesh == key && m.weights == weights && m.deformer == version) {
+        let same = m.mesh == key && m.weights == weights && m.deformers == versions;
+        if let Some(b) = m.buffer.as_ref().filter(|_| same) {
             return Some(b.clone());
         }
         let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
@@ -341,10 +345,10 @@ impl Morphs {
             // The lists that drew from the old buffer keep it until they finish.
             m.buffer = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
         }
-        mesh.deformed_vertices(weights, deformer, &mut self.vertices);
+        mesh.deformed_vertices(weights, moving(), &mut self.vertices);
         let buffer = m.buffer.clone().expect("made");
         self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
-        (m.mesh, m.weights, m.deformer) = (key, weights.to_vec(), version);
+        (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
         Some(buffer)
     }
 }

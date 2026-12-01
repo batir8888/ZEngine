@@ -173,6 +173,22 @@ impl VertexDeformer {
     pub fn moves_normals(&self) -> bool {
         !self.normals.is_empty()
     }
+
+    /// The position and normal offsets of vertex `v` alone, as [`VertexDeformer::offsets`] gives them (zero for one
+    /// that follows no node).
+    pub fn offset_of(&self, v: usize) -> (Vec3, Vec3) {
+        let Binding { starts, influences, .. } = &*self.binding;
+        let (mut p, mut n) = (Vec3::ZERO, Vec3::ZERO);
+        if let Some(&[from, to]) = starts.get(v..v + 2) {
+            for &(node, weight) in &influences[from as usize..to as usize] {
+                p += self.positions[node as usize] * weight;
+                if !self.normals.is_empty() {
+                    n += self.normals[node as usize] * weight;
+                }
+            }
+        }
+        (p, n)
+    }
 }
 
 /// Writes the first `out.len()` triples of `values` into `out`; whether any differed.
@@ -207,6 +223,8 @@ mod tests {
         };
         let (up, both) = (Vec3::new(0.0, 4.0, 0.0), Vec3::new(1.0, 2.0, 0.0));
         assert_eq!(moved(&d), [(0, up, Vec3::ZERO), (2, both, Vec3::ZERO)]);
+        let one = |v: usize| d.offset_of(v).0;
+        assert_eq!([one(0), one(1), one(2), one(3), one(9)], [up, Vec3::ZERO, both, Vec3::ZERO, Vec3::ZERO]);
 
         // The same values again change nothing; normals come with their own offsets.
         let set = d.version();

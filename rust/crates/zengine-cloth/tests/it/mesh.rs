@@ -8,7 +8,7 @@ use zengine_cloth::{ClothSystem, Environment};
 use zengine_core::ObjectId;
 use zengine_math::{Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
-use zengine_scene::components::{CLOTH_MESH, Cloth, SkinnedMeshRenderer};
+use zengine_scene::components::{CLOTH_MESH, Cloth, SkinnedMeshRenderer, VertexDeformer};
 
 use crate::{GRAVITY, assert_near, v};
 
@@ -146,12 +146,16 @@ impl Sheet {
         }
     }
 
-    /// The vertices as the renderer draws them: blend shapes and deformer, then the bones.
+    fn renderer(&mut self) -> &mut SkinnedMeshRenderer {
+        self.scene.get_as_mut::<SkinnedMeshRenderer>(self.renderer).expect("renderer")
+    }
+
+    /// The vertices as the renderer draws them: blend shapes and deformers, then the bones.
     fn drawn(&mut self) -> Vec<(Vec3, Vec3)> {
-        let r = self.scene.get_as::<SkinnedMeshRenderer>(self.renderer).expect("renderer").clone_parts();
-        let mesh = self.db.load_mesh(&r.0).expect("mesh");
+        let r = self.renderer().clone();
+        let mesh = self.db.load_mesh(&r.mesh).expect("mesh");
         let mut out = Vec::new();
-        mesh.deformed_vertices(&r.1, r.2.as_ref(), &mut out);
+        mesh.deformed_vertices(&r.blend_shape_weights, r.deformers_of(mesh.vertices.len()), &mut out);
         let bones = [self.pole, self.body].map(|b| mesh.bind_poses[0] * self.scene.local_to_world(b));
         out.iter()
             .zip(&mesh.skin)
@@ -164,15 +168,6 @@ impl Sheet {
 
     pub fn particles(&self) -> Option<Vec<Vec3>> {
         Some(self.system.debug(&self.scene, self.cloth)?.particles.iter().map(|p| p.position).collect())
-    }
-}
-
-trait Parts {
-    fn clone_parts(&self) -> (String, Vec<f32>, Option<zengine_scene::components::VertexDeformer>);
-}
-impl Parts for SkinnedMeshRenderer {
-    fn clone_parts(&self) -> (String, Vec<f32>, Option<zengine_scene::components::VertexDeformer>) {
-        (self.mesh.clone(), self.blend_shape_weights.clone(), self.deformer.as_deref().cloned())
     }
 }
 
@@ -330,17 +325,53 @@ fn nothing_pinned_or_no_skin_does_not_run_and_removal_releases() {
     s.scene.get_as_mut::<Cloth>(s.cloth).expect("cloth").fixed_bones = vec![s.pole];
     s.run(1.0);
     assert!(s.particles().is_some());
-    assert!(s.scene.get_as::<SkinnedMeshRenderer>(s.renderer).expect("renderer").deformer.is_some());
+    assert!(s.renderer().cloth_deformer.is_some() && s.renderer().deformer.is_none());
     // Another mesh on the renderer rebuilds; one without a skin stops the cloth and lets go.
-    s.scene.get_as_mut::<SkinnedMeshRenderer>(s.renderer).expect("renderer").mesh = "builtin:Cube".into();
+    s.renderer().mesh = "builtin:Cube".into();
     s.run(0.1);
     assert!(s.particles().is_none());
-    assert!(s.scene.get_as::<SkinnedMeshRenderer>(s.renderer).expect("renderer").deformer.is_none());
-    s.scene.get_as_mut::<SkinnedMeshRenderer>(s.renderer).expect("renderer").mesh = format!("{MODEL}#m0.0");
+    assert!(s.renderer().cloth_deformer.is_none());
+    s.renderer().mesh = format!("{MODEL}#m0.0");
     s.run(0.5);
     s.scene.remove_component(s.cloth);
     s.run(0.1);
-    assert!(s.scene.get_as::<SkinnedMeshRenderer>(s.renderer).expect("renderer").deformer.is_none());
+    assert!(s.renderer().cloth_deformer.is_none());
+}
+
+#[test]
+fn a_script_deformer_is_part_of_the_pose_and_stays() {
+    let mut s = Sheet::new(settings());
+    let mesh = sheet();
+    // Every vertex follows one node, which a script moves 0.3 along Z.
+    let all: Vec<i32> = (0..mesh.vertices.len() as i32).collect();
+    let (node, whole) = (vec![0; all.len()], vec![1.0; all.len()]);
+    let name = s.renderer().mesh.clone();
+    let mut script = VertexDeformer::new(&name, all.len(), 1, &all, &node, &whole).expect("deformer");
+    script.set(0, &[0.0, 0.0, 0.3], &[]).expect("set");
+    let version = script.version();
+    s.renderer().deformer = Some(Box::new(script));
+    s.run(3.0);
+    let check = |s: &mut Sheet, shift: f32| {
+        let particles = s.particles().expect("running");
+        for ((p, _), vertex) in s.drawn().iter().zip(&mesh.vertices) {
+            // Drawn on a particle: the offset counts once, in the pose the cloth simulates, not again on top.
+            assert!(particles.iter().any(|q| (*q - *p).length() < 2e-3), "{p:?} from {:?}", vertex.position);
+            if vertex.position.x == 0.0 {
+                assert_near(*p, vertex.position + v(0.0, 2.0, shift), 1e-4, "pinned vertex");
+            } else if vertex.position.x == 1.0 {
+                assert!((p.z - vertex.position.z - shift).abs() < 0.05 && p.y < 1.5, "{p:?}");
+            }
+        }
+    };
+    check(&mut s, 0.3);
+    assert_eq!(s.renderer().deformer.as_ref().expect("the script's").version(), version);
+    // The cloth follows what the script does next, and leaving it stays the script's.
+    s.renderer().deformer.as_mut().expect("the script's").set(0, &[0.0, 0.0, -0.2], &[]).expect("set");
+    s.run(3.0);
+    check(&mut s, -0.2);
+    s.scene.remove_component(s.cloth);
+    s.run(0.1);
+    assert!(s.renderer().deformer.is_some() && s.renderer().cloth_deformer.is_none());
 }
 
 #[test]
