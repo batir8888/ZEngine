@@ -699,6 +699,10 @@ public class ClothProbe : MonoBehaviour
         cloth.radius = 0.01f;
         cloth.springAxis = new float3(0, 1, 0);
         cloth.teleportMode = ClothTeleportMode.Keep;
+        bool selfBefore = cloth.selfCollision;
+        cloth.selfCollision = true;
+        cloth.thickness = 0.02f;
+        new GameObject("Self:" + selfBefore + ":" + cloth.selfCollision + ":" + cloth.thickness);
         new GameObject("Cloth:" + applied + ":" + (cloth.rootBones.Length == 1 && cloth.rootBones[0] == hair) + ":"
                        + (cloth.colliders.Length == 1 && cloth.colliders[0] == floor.gameObject) + ":" + cloth.clothType + ":"
                        + cloth.angleLimit + ":" + cloth.collisionMode + ":" + cloth.springAxis.y + ":" + cloth.teleportMode + ":"
@@ -730,8 +734,12 @@ public class ClothProbe : MonoBehaviour
     tick(e, 6, DT);
     let pushed = tip_at(e);
     assert!(pushed.z > resting.z + 0.02, "pushed: {resting:?} -> {pushed:?}");
-    for n in ["Cloth:True:True:True:BoneCloth:90:Point:1:Keep:True:0:True", "Colliders:0.25:0.05:0.4:1", "Pose:True:5"]
-    {
+    for n in [
+        "Self:False:True:0.02",
+        "Cloth:True:True:True:BoneCloth:90:Point:1:Keep:True:0:True",
+        "Colliders:0.25:0.05:0.4:1",
+        "Pose:True:5",
+    ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     tick(e, 35, DT);

@@ -99,12 +99,17 @@ namespace ZEngine
         public float radius { get => Native.GetFloat(id, "radius", 0.02f); set => Native.SetFloat(id, "radius", value); }
         public float radiusTip { get => Native.GetFloat(id, "radiusTip", 1f); set => Native.SetFloat(id, "radiusTip", value); }
         public float friction { get => Native.GetFloat(id, "friction", 0.1f); set => Native.SetFloat(id, "friction", value); }
-        // Objects with cloth colliders; one without any stands for all the colliders below it.
+        // Objects with cloth colliders; one without any stands for all the colliders below it. The cloths on a listed
+        // object are collided with too: this one gives way to them.
         public GameObject?[] colliders
         {
             get => Array.ConvertAll(Refs("colliders"), o => ByObject((int)o));
             set => SetRefs("colliders", Array.ConvertAll(value ?? Array.Empty<GameObject?>(), g => g is null ? 0u : g.transform.goId));
         }
+        // Keeps the cloth from passing through itself.
+        public bool selfCollision { get => Native.GetBool(id, "selfCollision"); set => Native.SetBool(id, "selfCollision", value); }
+        // The distance kept between cloth surfaces: its own with selfCollision, and those of listed cloths.
+        public float thickness { get => Native.GetFloat(id, "thickness", 0.01f); set => Native.SetFloat(id, "thickness", value); }
 
         // ---- inertia and wind
         public float inertia { get => Native.GetFloat(id, "inertia", 1f); set => Native.SetFloat(id, "inertia", value); }

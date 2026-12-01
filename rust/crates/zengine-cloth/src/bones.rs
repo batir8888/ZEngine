@@ -229,6 +229,27 @@ fn tie_chains(ring: bool, nodes: &[Node], chains: &[std::ops::Range<usize>], at:
             }
         }
     }
+    span_quads(nodes, &tied, t);
+}
+
+/// The surface between tied chains: two triangles for every pair of ties across them one level apart.
+fn span_quads(nodes: &[Node], tied: &FastSet<(usize, usize)>, t: &mut Topology) {
+    let across = |a: usize, b: usize| nodes[a].level == nodes[b].level;
+    let mut pairs: Vec<(usize, usize)> = tied.iter().copied().filter(|&(a, b)| across(a, b)).collect();
+    pairs.sort_unstable();
+    for (a, b) in pairs {
+        let (pa, pb) = (nodes[a].parent, nodes[b].parent);
+        if pa == NONE || pb == NONE {
+            continue;
+        }
+        let (pa, pb) = (pa as usize, pb as usize);
+        // Roots are not tied to each other, but the surface starts at them.
+        let roots = nodes[pa].parent == NONE && nodes[pb].parent == NONE;
+        if pa != pb && (roots || tied.contains(&(pa.min(pb), pa.max(pb)))) {
+            let [a, b, pa, pb] = [a, b, pa, pb].map(|i| i as u32);
+            t.triangles.extend([[pa, pb, a], [pb, b, a]]);
+        }
+    }
 }
 
 impl Rig for Bones {
