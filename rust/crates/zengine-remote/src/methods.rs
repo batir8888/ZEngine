@@ -179,7 +179,13 @@ pub const METHODS: &[Method] = &[
         [req("path", "string", "Output file (absolute path)")]
     ),
     m!("player.quit", Player, false, "Quit the game (as Application.Quit)", []),
-    m!("player.pause", Player, false, "Pause or resume the game", [opt("paused", "boolean", "Pause (default: toggle)")]),
+    m!(
+        "player.pause",
+        Player,
+        false,
+        "Pause or resume the game",
+        [opt("paused", "boolean", "Pause (default: toggle)")]
+    ),
     m!(
         "player.step",
         Player,
@@ -497,7 +503,11 @@ pub const METHODS: &[Method] = &[
         "Create a C# script (or assembly definition) from a template",
         [
             req("name", "string", "Class name (the file name too)"),
-            opt("template", "string", "monobehaviour (default), empty, interface, edit-mode-test, play-mode-test, scriptableobject, assembly-definition, ... or a project template"),
+            opt(
+                "template",
+                "string",
+                "monobehaviour (default), empty, interface, edit-mode-test, play-mode-test, scriptableobject, assembly-definition, ... or a project template"
+            ),
             opt("dir", "string", "Folder (default Assets/Scripts)"),
             DRY,
         ]

@@ -1264,7 +1264,7 @@ impl EditorApp {
                 progress!("Encode web textures", 0.0, "");
                 let db = self.db();
                 let staging =
-                    self.project_root.join("Library").join("BuildTextures").join(zengine_assets::import::BASIS_PARAMS);
+                    self.project_root.join("Library").join("BuildTextures").join(zengine_basisu_encode::BASIS_PARAMS);
                 let jobs: Vec<(String, zengine_assets::import::TextureJob)> =
                     textures.iter().filter_map(|g| Some((g.clone(), db.make_texture_job(g)?))).collect();
                 drop(db);
@@ -1287,7 +1287,7 @@ impl EditorApp {
                                 Some(zengine_assets::TextureFormat::Bc1 | zengine_assets::TextureFormat::Bc3)
                             );
                         let made = current
-                            || zengine_assets::import::basis_texture_cache(job).is_some_and(|bytes| {
+                            || zengine_basisu_encode::basis_texture_cache(job).is_some_and(|bytes| {
                                 encoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
                                     && std::fs::write(&file, bytes).is_ok()
@@ -1340,7 +1340,7 @@ impl EditorApp {
             // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux and WebGPU in browsers too, which
             // runs the WGSL translated here.
             let outputs = if web { Outputs::WEBGPU } else { Outputs::DESKTOP };
-            let mut shaders = zengine_render::precompile::precompile_with(
+            let mut shaders = zengine_shader_web::precompile_with(
                 &mut db,
                 &staging,
                 &materials,
@@ -1352,7 +1352,7 @@ impl EditorApp {
             );
             if web {
                 // WebGL 2, where the browser has no WebGPU: GLSL stages of their own, without compute.
-                let gl = zengine_render::precompile::precompile_with(
+                let gl = zengine_shader_web::precompile_with(
                     &mut db,
                     &staging,
                     &materials,

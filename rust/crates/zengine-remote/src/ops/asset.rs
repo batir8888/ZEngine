@@ -471,7 +471,13 @@ fn key_of(t: &zengine_script::ScriptTemplate) -> String {
 }
 
 /// `scripts new`: a script (or assembly definition) from a template of Create > Scripting, named `name`.
-fn new_script(ws: &mut Workspace, name: &str, template: Option<&str>, dir: Option<&str>, dry_run: bool) -> CliResult<Report> {
+fn new_script(
+    ws: &mut Workspace,
+    name: &str,
+    template: Option<&str>,
+    dir: Option<&str>,
+    dry_run: bool,
+) -> CliResult<Report> {
     let templates = zengine_script::script_templates(&ws.root);
     let wanted = template.unwrap_or("monobehaviour");
     let squash = |s: &str| s.to_ascii_lowercase().replace(['-', '_', ' '], "");
@@ -486,7 +492,10 @@ fn new_script(ws: &mut Workspace, name: &str, template: Option<&str>, dir: Optio
         && !name.starts_with(|c: char| c.is_ascii_digit())
         && name.chars().all(|c| c.is_alphanumeric() || c == '_' || (t.extension != ".cs" && c == '.'));
     if !valid {
-        return err(Kind::Usage, format!("'{name}' is not a valid {} name", if t.extension == ".cs" { "class" } else { "file" }));
+        return err(
+            Kind::Usage,
+            format!("'{name}' is not a valid {} name", if t.extension == ".cs" { "class" } else { "file" }),
+        );
     }
     // Edit Mode tests live in editor code (an Editor folder): elsewhere they would be Play Mode tests.
     let default_dir = match key_of(t).as_str() {
@@ -821,8 +830,15 @@ fn import_settings_set(
 
 // ------------------------------------------------------------------------------------------------ materials
 
-const MATERIAL_TEXTURES: [&str; 7] =
-    ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap", "emissionMap", "detailAlbedoMap", "detailNormalMap"];
+const MATERIAL_TEXTURES: [&str; 7] = [
+    "albedoMap",
+    "normalMap",
+    "metallicRoughnessMap",
+    "occlusionMap",
+    "emissionMap",
+    "detailAlbedoMap",
+    "detailNormalMap",
+];
 /// Values `Material::to_json` leaves out while they hold their defaults.
 const MATERIAL_OPTIONAL: [&str; 3] = ["detailNormalScale", "detailTiling", "uv1Maps"];
 

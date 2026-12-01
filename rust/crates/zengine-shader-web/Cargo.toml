@@ -1,0 +1,16 @@
+[package]
+name = "zengine-shader-web"
+description = "SPIR-V to WGSL and GLSL ES 3.00 shader translation via naga for ZEngine web builds (editor-only; kept out of players)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-assets.workspace = true
+zengine-render.workspace = true
+naga = { version = "30", features = ["spv-in", "wgsl-out", "glsl-out"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+naga = { version = "30", features = ["spv-in", "wgsl-in", "wgsl-out", "glsl-out"] }

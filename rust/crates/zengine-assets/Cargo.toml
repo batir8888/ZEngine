@@ -17,11 +17,5 @@ image = { workspace = true, features = ["png"] }
 texpresso = "2"
 zengine-basisu.workspace = true
 
-[features]
-# The ETC1S encoder that web builds need (the editor); players only transcode.
-basis-encoder = ["zengine-basisu/encoder"]
-
 [dev-dependencies]
 tempfile.workspace = true
-# The tests make web builds' ETC1S textures.
-zengine-assets = { path = ".", features = ["basis-encoder"] }

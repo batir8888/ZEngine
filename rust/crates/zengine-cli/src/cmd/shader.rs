@@ -11,12 +11,12 @@ use zengine_render::shader::{ComputeShaderAsset, ShaderAsset, expand_includes, r
 use zengine_render::shadergraph::{ShaderGraph, database_loader, generate_shader};
 
 use crate::cli::{Global, ShaderCacheCmd, ShaderCmd, ShaderStage};
-use zengine_remote::ops::project::walk_all;
 use crate::exit::{CliError, CliResult, Diag, Kind};
 use crate::output::{Out, Report};
 use crate::project;
 use crate::spawn;
 use crate::workspace::Workspace;
+use zengine_remote::ops::project::walk_all;
 
 pub fn run(g: &Global, cmd: &ShaderCmd, out: &Out) -> CliResult<Report> {
     match cmd {

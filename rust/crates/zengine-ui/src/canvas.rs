@@ -8,9 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Texture};
+use zengine_assets::{UiBatch, UiDrawData, UiVertex};
 use zengine_core::ObjectId;
 use zengine_math::{Color, DEG2RAD, Vec2, clamp, lerp};
-use zengine_render::{UiBatch, UiDrawData, UiVertex};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     Canvas, CanvasScaleMode, RectTransform, UIButton, UIImage, UISlider, UIText, UIToggle,

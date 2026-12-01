@@ -307,7 +307,7 @@ impl State {
                 first: 0,
                 count: 6,
                 texture: None,
-                view: Some(self.backbuffer.unorm_view.clone()),
+                view: Some(UiView::new(self.backbuffer.unorm_view.clone())),
                 clip: None,
             }],
         };
@@ -621,7 +621,7 @@ impl State {
             format.is_srgb(),
             |b| {
                 let view = match (&b.view, &b.texture) {
-                    (Some(v), _) => Some(v.clone()),
+                    (Some(v), _) => v.downcast_ref::<View>().cloned(),
                     (None, Some(t)) => {
                         upload(device, textures, t).map(|v| v.map(|(view, _)| view)).unwrap_or_else(|e| {
                             failure = Some(e);

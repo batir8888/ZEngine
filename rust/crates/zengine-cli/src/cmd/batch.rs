@@ -93,11 +93,8 @@ pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
         Some(o) => abs(o),
         None if !settings.build_output.is_empty() => root.join(&settings.build_output),
         None => {
-            let product: String = settings
-                .product_name
-                .chars()
-                .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
-                .collect();
+            let product: String =
+                settings.product_name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
             root.join("Build").join(product)
         }
     };
@@ -112,20 +109,24 @@ pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
     }
     if let Some(t) = b.args.target {
         args.push("--build-target".into());
-        args.push(match t {
-            BuildTarget::Windows => "windows",
-            BuildTarget::Linux => "linux",
-            BuildTarget::Web => "web",
-        }
-        .into());
+        args.push(
+            match t {
+                BuildTarget::Windows => "windows",
+                BuildTarget::Linux => "linux",
+                BuildTarget::Web => "web",
+            }
+            .into(),
+        );
     }
     if let Some(backend) = b.args.backend {
         args.push("--scripting-backend".into());
-        args.push(match backend {
-            ScriptingBackend::Coreclr => "coreclr",
-            ScriptingBackend::Aot => "aot",
-        }
-        .into());
+        args.push(
+            match backend {
+                ScriptingBackend::Coreclr => "coreclr",
+                ScriptingBackend::Aot => "aot",
+            }
+            .into(),
+        );
     }
     if b.args.server {
         args.push("--server-build".into());
@@ -189,9 +190,10 @@ fn targets(g: &Global) -> Report {
     let editor_dir =
         spawn::find_tool(Tool::Editor, g.editor.as_deref()).ok().and_then(|e| e.parent().map(Path::to_path_buf));
     let dev_web = editor_dir.as_ref().and_then(|d| d.parent()).map(|t| t.join("wasm32-unknown-emscripten"));
-    let players = editor_dir.map(|d| d.join("players")).filter(|p| p.is_dir()).or_else(|| {
-        std::env::var_os("ZENGINE_PLAYERS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
-    });
+    let players = editor_dir
+        .map(|d| d.join("players"))
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::var_os("ZENGINE_PLAYERS_DIR").filter(|v| !v.is_empty()).map(PathBuf::from));
     let mut list = Vec::new();
     let mut human = Vec::new();
     for (name, platform, rid, exe) in [
@@ -201,7 +203,13 @@ fn targets(g: &Global) -> Report {
         let is_host = name == host;
         let player = players.as_ref().map(|p| p.join(rid).join(exe)).filter(|p| p.is_file());
         let available = is_host || player.is_some();
-        let backends: &[&str] = if is_host { &["coreclr", "aot"] } else if available { &["coreclr"] } else { &[] };
+        let backends: &[&str] = if is_host {
+            &["coreclr", "aot"]
+        } else if available {
+            &["coreclr"]
+        } else {
+            &[]
+        };
         list.push(json!({"name": name, "platform": platform, "available": available, "host": is_host,
                          "backends": backends, "player": player.as_ref().map(|p| p.display().to_string())}));
         human.push(match (is_host, available) {
@@ -341,10 +349,7 @@ fn test_summary(d: &Json) -> String {
             )
         })
         .collect();
-    t += &format!(
-        "{} test(s): {} passed, {} failed, {} skipped",
-        s["total"], s["passed"], s["failed"], s["skipped"]
-    );
+    t += &format!("{} test(s): {} passed, {} failed, {} skipped", s["total"], s["passed"], s["failed"], s["skipped"]);
     t
 }
 
@@ -425,7 +430,9 @@ pub fn scripts_exec(g: &Global, method: &str, out: &Out) -> CliResult<Report> {
             Err(CliError::new(Kind::NotFound, first_error(&run, &format!("{method} not found"))).with_data(data))
         }
         1 => Err(CliError::new(Kind::RunFailed, first_error(&run, &format!("{method} failed"))).with_data(data)),
-        n => Err(CliError::new(Kind::RunFailed, format!("{method} called EditorApplication.Exit({n})")).with_data(data)),
+        n => {
+            Err(CliError::new(Kind::RunFailed, format!("{method} called EditorApplication.Exit({n})")).with_data(data))
+        }
     }
 }
 
@@ -531,9 +538,11 @@ pub fn run_player(g: &Global, r: &RunArgs, out: &Out) -> CliResult<Report> {
     if let Some(f) = r.fps {
         args.extend(["--fps".into(), f.to_string().into()]);
     }
-    let log_file = g.log_file.as_deref().map(abs).unwrap_or_else(|| {
-        root.join("Logs").join(if r.server { "server.log" } else { "player.log" })
-    });
+    let log_file = g
+        .log_file
+        .as_deref()
+        .map(abs)
+        .unwrap_or_else(|| root.join("Logs").join(if r.server { "server.log" } else { "player.log" }));
     args.extend(["--log-file".into(), log_file.as_os_str().into()]);
     let mut envs = Vec::new();
     for e in &r.env {

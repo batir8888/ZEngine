@@ -271,7 +271,12 @@ pub const META: &[Meta] = &[
         writes: false,
         errors: &[P, ProjectInvalid, ProjectLocked, NotFound, ToolMissing, Timeout],
     },
-    Meta { path: "schema api", mode: Batch, writes: false, errors: &[P, ProjectInvalid, ProjectLocked, ToolMissing, Timeout] },
+    Meta {
+        path: "schema api",
+        mode: Batch,
+        writes: false,
+        errors: &[P, ProjectInvalid, ProjectLocked, ToolMissing, Timeout],
+    },
     Meta { path: "package list", mode: Offline, writes: false, errors: &[P] },
     Meta { path: "package add", mode: Offline, writes: true, errors: &[P, ProjectLocked, NotFound, ResolveFailed] },
     Meta { path: "package remove", mode: Offline, writes: true, errors: &[P, ProjectLocked, NotFound, ResolveFailed] },
@@ -279,12 +284,7 @@ pub const META: &[Meta] = &[
     Meta { path: "shader compile", mode: Offline, writes: false, errors: &[CompileErrors, NotFound, ToolMissing] },
     Meta { path: "shader check", mode: Offline, writes: false, errors: &[P, CompileErrors, ToolMissing] },
     Meta { path: "shader cache clear", mode: Offline, writes: false, errors: &[] },
-    Meta {
-        path: "lighting bake",
-        mode: Offline,
-        writes: true,
-        errors: &[P, ProjectInvalid, ProjectLocked, NotFound],
-    },
+    Meta { path: "lighting bake", mode: Offline, writes: true, errors: &[P, ProjectInvalid, ProjectLocked, NotFound] },
     Meta {
         path: "editor start",
         mode: Launch,
@@ -306,8 +306,18 @@ pub const META: &[Meta] = &[
         writes: false,
         errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout],
     },
-    Meta { path: "editor undo", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout] },
-    Meta { path: "editor redo", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout] },
+    Meta {
+        path: "editor undo",
+        mode: Live,
+        writes: false,
+        errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout],
+    },
+    Meta {
+        path: "editor redo",
+        mode: Live,
+        writes: false,
+        errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout],
+    },
     Meta { path: "editor save", mode: Live, writes: true, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
     Meta {
         path: "editor select",
@@ -315,7 +325,12 @@ pub const META: &[Meta] = &[
         writes: false,
         errors: &[P, Unreachable, RemoteDisabled, NotFound, Timeout],
     },
-    Meta { path: "scene open", mode: Live, writes: false, errors: &[P, Unreachable, RemoteDisabled, NotFound, UnsavedChanges, Timeout] },
+    Meta {
+        path: "scene open",
+        mode: Live,
+        writes: false,
+        errors: &[P, Unreachable, RemoteDisabled, NotFound, UnsavedChanges, Timeout],
+    },
     Meta { path: "scene save", mode: Live, writes: true, errors: &[P, Unreachable, RemoteDisabled, Timeout] },
     Meta {
         path: "play start",

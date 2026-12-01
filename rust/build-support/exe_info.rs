@@ -36,7 +36,9 @@ struct Commit {
     dirty: bool,
 }
 
-pub fn embed(exe: Exe) {
+/// Emits `ZENGINE_BUILD` for the `zengine-build` crate (re-runs when `HEAD` or `ZENGINE_BUILD_DIRTY` changes).
+#[allow(dead_code)]
+pub fn emit_build_id() {
     println!("cargo:rerun-if-env-changed=ZENGINE_BUILD_DIRTY");
     let commit = head_commit();
     let id = commit.as_ref().map_or_else(
@@ -44,6 +46,13 @@ pub fn embed(exe: Exe) {
         |c| format!("{}, {}{}, {}", c.count, c.hash, if c.dirty { "+dirty" } else { "" }, c.date),
     );
     println!("cargo:rustc-env=ZENGINE_BUILD={id}");
+}
+
+/// Embeds the Windows icon and version resource. In `debug` builds without `ZENGINE_BUILD_DIRTY`, skips watching git
+/// `HEAD` so commits do not trigger `build.rs` and recompile heavy crates; runtime build ids come from `zengine-build`.
+#[allow(dead_code)]
+pub fn embed(exe: Exe) {
+    println!("cargo:rerun-if-env-changed=ZENGINE_BUILD_DIRTY");
     if let Some(ico) = exe.icon {
         println!("cargo:rerun-if-changed={ico}");
     }
@@ -51,6 +60,9 @@ pub fn embed(exe: Exe) {
     if !windows || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
         return;
     }
+    let stamp_resource = std::env::var("PROFILE").as_deref() != Ok("debug")
+        || std::env::var("ZENGINE_BUILD_DIRTY").as_deref() == Ok("1");
+    let commit = stamp_resource.then(head_commit).flatten();
     let mut res = Vec::new();
     entry(&mut res, 0, 0, 0, &[]); // the empty entry every .res starts with
     if let Some(ico) = exe.icon {

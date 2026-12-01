@@ -5,9 +5,9 @@
 use std::path::{Path, PathBuf};
 
 use zengine_assets::AssetDatabase;
+use zengine_assets::UiDrawData;
 use zengine_math::Vec2;
 use zengine_platform::{InputEvent, input};
-use zengine_render::UiDrawData;
 use zengine_scene::Scene;
 use zengine_scene::components::{UIDocument, register_builtin_components};
 use zengine_ui::font::FontLibrary;

@@ -28,7 +28,6 @@ const GCC_FLAGS: &[&str] = &[
 ];
 
 fn main() {
-    let encoder = std::env::var_os("CARGO_FEATURE_ENCODER").is_some();
     let mut build = cc::Build::new();
     build.cpp(true).std("c++17").warnings(false).opt_level(3);
     if build.get_compiler().is_like_msvc() {
@@ -43,19 +42,7 @@ fn main() {
     }
     build.file("cpp/zengine_basisu.cpp");
     build.file("basis_universal/transcoder/basisu_transcoder.cpp");
-    if encoder {
-        build.define("ZENGINE_BASISU_ENCODER", None);
-        build.file("basis_universal/encoder/3rdparty/android_astc_decomp.cpp");
-        let mut sources: Vec<_> = std::fs::read_dir("basis_universal/encoder")
-            .expect("basis_universal/encoder")
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "cpp"))
-            .collect();
-        sources.sort();
-        build.files(sources);
-    }
     build.compile("zengine_basisu");
     println!("cargo::rerun-if-changed=cpp");
-    println!("cargo::rerun-if-changed={}", Path::new("basis_universal").display());
+    println!("cargo::rerun-if-changed={}", Path::new("basis_universal/transcoder").display());
 }

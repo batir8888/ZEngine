@@ -22,7 +22,7 @@ use crate::compute::{KERNEL_DEFINES, kernel_source};
 use crate::custom;
 use crate::dxc::Stage;
 use crate::program::{
-    precompile_dxil_stage, precompile_glsl_stage, precompile_stage, precompile_wgsl_stage, webgl_defines,
+    precompile_dxil_stage, precompile_glsl_stage_with, precompile_stage, precompile_wgsl_stage_with, webgl_defines,
 };
 use crate::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
 use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
@@ -131,6 +131,18 @@ pub fn precompile(
     precompile_with(db, dir, materials, shaders, compute, effects, &[], Outputs::DESKTOP)
 }
 
+/// Function turning a stage's SPIR-V bytes into a [`crate::wgsl::WgslStage`].
+pub type WgslTranslator = fn(&[u8]) -> Result<crate::wgsl::WgslStage, String>;
+/// Function turning a stage's SPIR-V bytes into a [`crate::glsl::GlslStage`].
+pub type GlslTranslator = fn(&[u8], Stage) -> Result<crate::glsl::GlslStage, String>;
+
+/// Optional SPIR-V translators for web shader caches (`zengine-shader-web`).
+#[derive(Clone, Copy, Default)]
+pub struct WebTranslators {
+    pub wgsl: Option<WgslTranslator>,
+    pub glsl: Option<GlslTranslator>,
+}
+
 /// [`precompile`] with `extra` defines added to every stage, as the player of another platform adds them, as `outputs`
 /// says ([`Outputs::WEBGL`]: the defines of the WebGL 2 backend too, and no compute kernels).
 #[allow(clippy::too_many_arguments)]
@@ -143,6 +155,32 @@ pub fn precompile_with(
     effects: &[String],
     extra: &[&str],
     outputs: Outputs,
+) -> PrecompileReport {
+    precompile_with_translators(
+        db,
+        dir,
+        materials,
+        shaders,
+        compute,
+        effects,
+        extra,
+        outputs,
+        WebTranslators::default(),
+    )
+}
+
+/// [`precompile_with`] with explicit web shader translators (from `zengine-shader-web`).
+#[allow(clippy::too_many_arguments)]
+pub fn precompile_with_translators(
+    db: &mut AssetDatabase,
+    dir: &Path,
+    materials: &[Arc<Material>],
+    shaders: &[String],
+    compute: &[String],
+    effects: &[String],
+    extra: &[&str],
+    outputs: Outputs,
+    translators: WebTranslators,
 ) -> PrecompileReport {
     let mut report = PrecompileReport::default();
     let mut jobs: Vec<Job> = Vec::new();
@@ -324,7 +362,7 @@ pub fn precompile_with(
             job.3 = webgl_defines(&job.3);
         }
     }
-    for r in compile_all(&jobs, dir, outputs) {
+    for r in compile_all(&jobs, dir, outputs, translators) {
         match r {
             Ok(file) => report.files.push(file),
             Err(e) => report.errors.push(e),
@@ -340,7 +378,12 @@ pub fn precompile_with(
 }
 
 /// The jobs on all cores (DXC runs as one process per stage), results in job order.
-fn compile_all(jobs: &[Job], dir: &Path, outputs: Outputs) -> Vec<Result<PathBuf, String>> {
+fn compile_all(
+    jobs: &[Job],
+    dir: &Path,
+    outputs: Outputs,
+    translators: WebTranslators,
+) -> Vec<Result<PathBuf, String>> {
     let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(jobs.len()));
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len()).max(1);
@@ -360,10 +403,18 @@ fn compile_all(jobs: &[Job], dir: &Path, outputs: Outputs) -> Vec<Result<PathBuf
                         push(tagged(precompile_dxil_stage(dir, source, entry, *stage, defines)));
                     }
                     if outputs.wgsl && !*reflect {
-                        push(tagged(precompile_wgsl_stage(dir, source, entry, *stage, defines)));
+                        let res = match translators.wgsl {
+                            Some(t) => precompile_wgsl_stage_with(dir, source, entry, *stage, defines, t),
+                            None => Err("no WGSL translator configured (use zengine-shader-web)".to_owned()),
+                        };
+                        push(tagged(res));
                     }
                     if outputs.glsl && !*reflect {
-                        push(tagged(precompile_glsl_stage(dir, source, entry, *stage, defines)));
+                        let res = match translators.glsl {
+                            Some(t) => precompile_glsl_stage_with(dir, source, entry, *stage, defines, t),
+                            None => Err("no GLSL translator configured (use zengine-shader-web)".to_owned()),
+                        };
+                        push(tagged(res));
                     }
                 }
             });

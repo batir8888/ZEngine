@@ -84,7 +84,10 @@ fn validate(root: &Path) -> CliResult<Report> {
         is.error(
             "version",
             "ProjectSettings/ProjectVersion.json",
-            format!("Saved by editor {} (format {}); this is {EDITOR_VERSION} (format {PROJECT_FORMAT})", v.editor_version, v.format),
+            format!(
+                "Saved by editor {} (format {}); this is {EDITOR_VERSION} (format {PROJECT_FORMAT})",
+                v.editor_version, v.format
+            ),
         );
     }
 
@@ -218,7 +221,8 @@ fn validate(root: &Path) -> CliResult<Report> {
     };
     let mut human: String = data["errors"].as_array().into_iter().flatten().map(|x| line(x, "error")).collect();
     human += &data["warnings"].as_array().into_iter().flatten().map(|x| line(x, "warning")).collect::<String>();
-    human += &format!("{} assets, {checked} scenes/prefabs/materials checked: {ne} error(s), {nw} warning(s)", known.len());
+    human +=
+        &format!("{} assets, {checked} scenes/prefabs/materials checked: {ne} error(s), {nw} warning(s)", known.len());
     if ne > 0 {
         return Err(CliError::new(Kind::ValidationFailed, format!("{ne} error(s), {nw} warning(s)"))
             .with_data(data)
@@ -238,7 +242,10 @@ fn upgrade(root: &Path, dry_run: bool) -> CliResult<Report> {
         VersionCheck::Newer => {
             return err(
                 Kind::ProjectInvalid,
-                format!("The project was saved by a newer editor ({}, format {}); it cannot be downgraded", v.editor_version, v.format),
+                format!(
+                    "The project was saved by a newer editor ({}, format {}); it cannot be downgraded",
+                    v.editor_version, v.format
+                ),
             );
         }
         VersionCheck::Same => {
@@ -289,7 +296,11 @@ fn clean(root: &Path, library: bool, temp: bool, logs: bool, dry_run: bool) -> C
             std::fs::remove_dir_all(&dir)
                 .map_err(|e| CliError::new(Kind::Internal, format!("Cannot delete {}: {e}", dir.display())))?;
         }
-        human += &format!("{}{name}/: {files} files, {:.1} MB\n", if dry_run { "(dry run) " } else { "" }, bytes as f64 / 1048576.0);
+        human += &format!(
+            "{}{name}/: {files} files, {:.1} MB\n",
+            if dry_run { "(dry run) " } else { "" },
+            bytes as f64 / 1048576.0
+        );
         removed.push(json!({"folder": name, "files": files, "bytes": bytes}));
     }
     if removed.is_empty() {
@@ -317,6 +328,9 @@ fn open(g: &Global, root: &Path, scene: Option<&str>) -> CliResult<Report> {
     spawn::detach_std_handles();
     let child =
         cmd.spawn().map_err(|e| CliError::new(Kind::ToolMissing, format!("Cannot start {}: {e}", editor.display())))?;
-    Ok(Report::new(json!({"alreadyOpen": false, "pid": child.id()}))
-        .human(format!("Opening {} in the editor (process {})", root.display(), child.id())))
+    Ok(Report::new(json!({"alreadyOpen": false, "pid": child.id()})).human(format!(
+        "Opening {} in the editor (process {})",
+        root.display(),
+        child.id()
+    )))
 }

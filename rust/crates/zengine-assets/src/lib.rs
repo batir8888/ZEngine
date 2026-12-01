@@ -11,6 +11,7 @@ pub mod picking;
 pub mod prefab;
 pub mod primitives;
 mod types;
+pub mod ui;
 
 pub use database::{
     AssetDatabase, BUILTIN_MATERIALS, BUILTIN_TEXTURES, CACHE_ONLY_ASSETS, ChangedFn, ImportFn, ImportHooks,
@@ -23,3 +24,4 @@ pub use types::{
     AssetRecord, AssetType, BlendShape, Material, MemoryItem, Mesh, PackageItem, SkinWeight, Texture, TextureFormat,
     TextureImportSettings, Vertex,
 };
+pub use ui::{UiBatch, UiDrawData, UiVertex, UiView};

@@ -37,7 +37,6 @@ pub mod script_ide;
 pub mod settings_uitk;
 pub mod shader_editor;
 pub mod shader_graph_window;
-pub mod vfx_graph_window;
 pub mod test_runner_window;
 pub mod tile_palette_window;
 pub mod timeline_uitk;
@@ -47,7 +46,8 @@ pub mod ui_debugger_window;
 pub mod ui_editor;
 pub mod ui_toolkit_windows;
 pub mod version_control;
+pub mod vfx_graph_window;
 pub mod views_uitk;
-pub mod web_server;
 #[cfg(windows)]
 pub mod vs_automation;
+pub mod web_server;

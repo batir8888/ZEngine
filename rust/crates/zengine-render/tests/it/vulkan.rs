@@ -22,7 +22,7 @@ fn device() -> Option<Device> {
     match Device::new(true) {
         Ok(d) => Some(d),
         Err(e) => {
-            eprintln!("SKIP: {e}");
+            crate::common::skip_or_fail(&e);
             None
         }
     }
@@ -859,10 +859,14 @@ fn builds_ship_what_its_own_vulkan_compiles() {
         return;
     }
     if Device::new(true).is_err() {
-        eprintln!("SKIP: no Vulkan device with the validation layer");
+        crate::common::skip_or_fail("no Vulkan device with the validation layer");
         return;
     }
-    let own = [("ZENGINE_OWN_BACKEND", "vulkan".as_ref()), ("ZENGINE_VULKAN_DEBUG", "1".as_ref())];
+    let own = [
+        ("ZENGINE_OWN_BACKEND", "vulkan".as_ref()),
+        ("ZENGINE_VULKAN_DEBUG", "1".as_ref()),
+        ("ZENGINE_VULKAN_STRICT", "1".as_ref()),
+    ];
     crate::common::alone_with("precompile::builds_ship_the_variants_their_materials_use", &own);
 }
 
@@ -915,7 +919,7 @@ fn the_renderer_draws_the_same_on_vulkan_and_d3d12() {
     use zengine_math::{Color, Mat4, Vec3};
     use zengine_render::{Renderer, ViewParams};
     if Device::new(true).is_err() {
-        eprintln!("SKIP: no Vulkan device with the validation layer");
+        crate::common::skip_or_fail("no Vulkan device with the validation layer");
         return;
     }
     zengine_scene::components::register_builtin_components();

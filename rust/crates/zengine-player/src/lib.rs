@@ -39,8 +39,10 @@ pub const EXIT_OK: i32 = 0;
 pub const EXIT_STARTUP_FAILED: i32 = 1;
 pub const EXIT_GAME_FAILED: i32 = 2;
 
-/// The commit the player is built from, as in `533, 7ea07e2, 2026-11-30` (build.rs).
-pub const BUILD: &str = env!("ZENGINE_BUILD");
+/// The commit the player is built from, as in `533, 7ea07e2, 2026-11-30` (`zengine-build`).
+pub fn build_id() -> &'static str {
+    zengine_build::id()
+}
 
 /// The executable's entry point: parses the process command line and runs.
 pub fn player_main() -> i32 {
@@ -88,7 +90,7 @@ pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
         log_warn!("Cannot write the log file {}: {e}", log_file.display());
     }
     let app = if args.server { "ZEngine Server" } else { "ZEngine Player" };
-    let app = format!("{app} {} (build {BUILD})", env!("CARGO_PKG_VERSION"));
+    let app = format!("{app} {} (build {})", env!("CARGO_PKG_VERSION"), build_id());
     log_info!("{app}");
     crash::install_crash_handler(&logs.join("Crashes"), &app, None);
     match zengine_render::set_passes_off(&args.render_off) {

@@ -1,6 +1,5 @@
-//! Basis Universal for ZEngine: web builds store compressed textures as ETC1S KTX2 files ([`encode_etc1s`], the
-//! `encoder` feature, used by the editor), and the player transcodes them at load to whatever the GPU samples
-//! ([`Ktx2::transcode`]).
+//! Basis Universal transcoder for ZEngine: players transcode ETC1S KTX2 files at load to whatever the GPU samples
+//! ([`Ktx2::transcode`]). Encoding lives in `zengine-basisu-encode`.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -18,22 +17,6 @@ unsafe extern "C" {
     fn zb_ktx2_close(t: *mut c_void);
     fn zb_ktx2_level_size(t: *mut c_void, level: u32, format: u32) -> u32;
     fn zb_ktx2_transcode(t: *mut c_void, level: u32, format: u32, out: *mut u8, out_size: u32) -> u32;
-}
-
-#[cfg(feature = "encoder")]
-unsafe extern "C" {
-    fn zb_encoder_init();
-    fn zb_encode_etc1s(
-        levels: *const *const u8,
-        widths: *const u32,
-        heights: *const u32,
-        count: u32,
-        srgb: u32,
-        quality: i32,
-        effort: i32,
-        size: *mut usize,
-    ) -> *mut c_void;
-    fn zb_free(p: *mut c_void);
 }
 
 /// What a Basis texture is transcoded to (basisu's `transcoder_texture_format` values).
@@ -104,39 +87,5 @@ impl Drop for Ktx2<'_> {
     fn drop(&mut self) {
         // SAFETY: opened by zb_ktx2_open and closed once.
         unsafe { zb_ktx2_close(self.handle) }
-    }
-}
-
-/// Encodes a mip chain of RGBA8 levels (`(pixels, width, height)`, the largest first) to an ETC1S KTX2 file.
-/// `quality` is basisu's unified quality (1-100), `effort` its effort (0-10).
-#[cfg(feature = "encoder")]
-pub fn encode_etc1s(levels: &[(&[u8], u32, u32)], srgb: bool, quality: i32, effort: i32) -> Option<Vec<u8>> {
-    if levels.is_empty() || levels.iter().any(|&(px, w, h)| w == 0 || h == 0 || px.len() != w as usize * h as usize * 4)
-    {
-        return None;
-    }
-    let ptrs: Vec<*const u8> = levels.iter().map(|l| l.0.as_ptr()).collect();
-    let widths: Vec<u32> = levels.iter().map(|l| l.1).collect();
-    let heights: Vec<u32> = levels.iter().map(|l| l.2).collect();
-    let mut size = 0usize;
-    // SAFETY: every level holds width * height * 4 bytes (checked above); the result is copied and freed.
-    unsafe {
-        zb_encoder_init();
-        let p = zb_encode_etc1s(
-            ptrs.as_ptr(),
-            widths.as_ptr(),
-            heights.as_ptr(),
-            levels.len() as u32,
-            srgb as u32,
-            quality,
-            effort,
-            &mut size,
-        );
-        if p.is_null() {
-            return None;
-        }
-        let out = std::slice::from_raw_parts(p as *const u8, size).to_vec();
-        zb_free(p);
-        Some(out)
     }
 }

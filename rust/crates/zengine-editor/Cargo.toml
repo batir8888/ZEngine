@@ -9,12 +9,15 @@ license.workspace = true
 [dependencies]
 mimalloc.workspace = true
 zengine-core.workspace = true
+zengine-build.workspace = true
 zengine-math.workspace = true
 zengine-platform.workspace = true
 zengine-scene.workspace = true
 zengine-project.workspace = true
-zengine-assets = { workspace = true, features = ["basis-encoder"] }
-zengine-render = { workspace = true, features = ["wgsl", "glsl"] }
+zengine-assets.workspace = true
+zengine-basisu-encode.workspace = true
+zengine-render.workspace = true
+zengine-shader-web.workspace = true
 zengine-physics.workspace = true
 zengine-anim.workspace = true
 zengine-audio.workspace = true

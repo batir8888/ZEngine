@@ -167,7 +167,9 @@ pub fn lower_thread_priority() {
     #[cfg(windows)]
     // SAFETY: the pseudo handle of the current thread is always valid.
     unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        };
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
     #[cfg(target_os = "linux")]

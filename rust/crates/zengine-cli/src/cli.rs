@@ -254,9 +254,7 @@ impl ProjectCmd {
 #[derive(Subcommand, Debug)]
 pub enum SettingsCmd {
     /// Print all settings, or one by key path (e.g. productName, buildScenes, gravity, layers.8)
-    Get {
-        key: Option<String>,
-    },
+    Get { key: Option<String> },
     /// Set a value by key path; VALUE is JSON (strings may be written without quotes)
     Set {
         key: String,
@@ -416,9 +414,7 @@ pub enum ScriptsCmd {
     /// Write the IDE projects: one .csproj per script assembly, the .sln and .slnx
     Solution,
     /// Run a static method of the project's editor code (Namespace.Class.Method)
-    Exec {
-        method: String,
-    },
+    Exec { method: String },
 }
 
 impl ScriptsCmd {

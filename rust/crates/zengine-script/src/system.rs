@@ -429,7 +429,8 @@ pub fn compile_result_diagnostics(out_dir: &Path, ok: bool, text: &str) -> Vec<J
     let mut list = compile_diagnostics(out_dir).unwrap_or_default();
     let has_error = list.iter().any(|d| d.get("severity").and_then(Json::as_str) == Some("error"));
     if !ok && !has_error {
-        let message = if text.trim().is_empty() { "the compiler reported failure without diagnostics" } else { text.trim() };
+        let message =
+            if text.trim().is_empty() { "the compiler reported failure without diagnostics" } else { text.trim() };
         list.insert(
             0,
             json!({"file": "", "line": 0, "col": 0, "endLine": 0, "endCol": 0, "severity": "error",

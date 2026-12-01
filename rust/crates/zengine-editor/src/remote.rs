@@ -25,7 +25,7 @@ use zengine_remote::ops::{self, Params, Workspace};
 use zengine_remote::scripts as script_results;
 use zengine_remote::{CliError, CliResult, Config, Incoming, Kind, Report, Server, err, protocol};
 
-use crate::app::{BUILD, Dialog, EDITOR_VERSION, EditorApp};
+use crate::app::{Dialog, EDITOR_VERSION, EditorApp, build_id};
 
 /// Main-thread time spent on queued calls per frame (at least one call runs).
 const FRAME_BUDGET: Duration = Duration::from_millis(8);
@@ -160,7 +160,7 @@ impl EditorApp {
             "kind": "editor",
             "pid": std::process::id(),
             "version": EDITOR_VERSION,
-            "build": BUILD,
+            "build": build_id(),
             "project": self.project_root.display().to_string(),
             "headless": self.args.headless,
             "ready": self.has_project && compile != "compiling" && self.frame_counter > 0,
@@ -340,7 +340,10 @@ impl EditorApp {
             _ => match m.scope {
                 Scope::Editor => self.remote_editor_call(name, &params),
                 Scope::Scripts => self.remote_scripts_call(name, &params),
-                Scope::Player => err(Kind::NotFound, format!("{name} is answered by a running game (`zengine run --remote`), not the editor")),
+                Scope::Player => err(
+                    Kind::NotFound,
+                    format!("{name} is answered by a running game (`zengine run --remote`), not the editor"),
+                ),
                 Scope::Scene | Scope::Assets | Scope::Settings => self.remote_data_call(m, &params),
                 Scope::Server => Ok(Report::new(methods::discover())),
             },
@@ -774,10 +777,13 @@ impl EditorApp {
         if !self.engine.scripts_ok() {
             let list = self.engine.script_diagnostic_list();
             let diags = list.iter().map(zengine_remote::Diag::from_json).collect();
-            return Err(CliError::new(Kind::CompileErrors, "The scripts do not compile, so their commands are not loaded")
-                .with_diagnostics(diags)
-                .with_data(json!({"diagnostics": list}))
-                .with_human(""));
+            return Err(CliError::new(
+                Kind::CompileErrors,
+                "The scripts do not compile, so their commands are not loaded",
+            )
+            .with_diagnostics(diags)
+            .with_data(json!({"diagnostics": list}))
+            .with_human(""));
         }
         Ok(())
     }
@@ -834,7 +840,8 @@ impl EditorApp {
             }
             "cmd.run" => {
                 self.require_loaded_scripts()?;
-                let cmd = json!({"cmd": "cliRun", "name": p["name"], "args": p.get("args").cloned().unwrap_or(json!({}))});
+                let cmd =
+                    json!({"cmd": "cliRun", "name": p["name"], "args": p.get("args").cloned().unwrap_or(json!({}))});
                 let (reply, logs) = self.run_script_command(name, &cmd);
                 script_results::cmd_run_report(&reply).map(|r| with_logs(r, logs))
             }
@@ -850,7 +857,9 @@ impl EditorApp {
                     .into_iter()
                     .flatten()
                     .filter(|t| mode == "all" || t["mode"] == mode)
-                    .filter(|t| filter.is_empty() || t["fullName"].as_str().unwrap_or("").to_lowercase().contains(&filter))
+                    .filter(|t| {
+                        filter.is_empty() || t["fullName"].as_str().unwrap_or("").to_lowercase().contains(&filter)
+                    })
                     .cloned()
                     .collect();
                 let mut human: String = tests
@@ -880,9 +889,13 @@ impl EditorApp {
                     return err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running");
                 }
                 let project_code = p["projectCode"].as_bool().unwrap_or(false);
-                let reply = self.script_call(&json!({"cmd": "apiDump", "projectCode": project_code, "filter": p["filter"]}));
+                let reply =
+                    self.script_call(&json!({"cmd": "apiDump", "projectCode": project_code, "filter": p["filter"]}));
                 let Json::Array(types) = reply else {
-                    return err(Kind::Internal, "The script runtime did not answer with the API (ZEngine.dll too old?)");
+                    return err(
+                        Kind::Internal,
+                        "The script runtime did not answer with the API (ZEngine.dll too old?)",
+                    );
                 };
                 let mut human: String = types
                     .iter()
@@ -948,7 +961,8 @@ impl EditorApp {
         let params: Json = if text.trim().is_empty() {
             json!({})
         } else {
-            serde_json::from_str(&text).map_err(|e| CliError::new(Kind::Usage, format!("--rpc-params is not JSON: {e}")))?
+            serde_json::from_str(&text)
+                .map_err(|e| CliError::new(Kind::Usage, format!("--rpc-params is not JSON: {e}")))?
         };
         if !params.is_object() {
             return err(Kind::Usage, "--rpc-params must be a JSON object");
@@ -960,4 +974,3 @@ impl EditorApp {
         self.remote_scripts_call(m.name, &params)
     }
 }
-

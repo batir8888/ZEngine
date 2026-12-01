@@ -476,7 +476,6 @@ pub fn precompile_dxil_stage(
 }
 
 /// The cache file name of a stage's WGSL ([`crate::wgsl`]): a hash of what its SPIR-V and DXIL come from.
-#[cfg(any(feature = "wgsl", target_os = "emscripten"))]
 fn wgsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
     let key = hash_parts(&[
         source,
@@ -490,36 +489,37 @@ fn wgsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) 
 }
 
 /// Puts a stage's WGSL into `dir`, a web build's shader cache: the own WebGPU backend's stage
-/// ([`crate::vulkan::compile_stage`], the SPIR-V bound by DXIL registers) translated by naga ([`crate::wgsl`]).
-#[cfg(all(feature = "wgsl", not(target_os = "emscripten")))]
-pub fn precompile_wgsl_stage(
+/// (`vulkan::compile_stage`, the SPIR-V bound by DXIL registers) translated by `translate` (`zengine-shader-web`).
+#[cfg(not(target_os = "emscripten"))]
+pub fn precompile_wgsl_stage_with(
     dir: &Path,
     source: &str,
     entry: &str,
     stage: Stage,
     defines: &[String],
+    translate: fn(&[u8]) -> Result<crate::wgsl::WgslStage, String>,
 ) -> Result<PathBuf, String> {
     let file = dir.join(wgsl_cache_name(source, entry, stage, defines));
     if file.is_file() {
         return Ok(file);
     }
     let (code, _) = crate::vulkan::compile_stage(source, entry, stage, defines)?;
-    let wgsl = crate::wgsl::translate(&code)?;
+    let wgsl = translate(&code)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     std::fs::write(&file, wgsl.to_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)
 }
 
-/// Players build no games: only the editor and the command line translate stages to WGSL (feature `wgsl`).
-#[cfg(not(all(feature = "wgsl", not(target_os = "emscripten"))))]
-pub fn precompile_wgsl_stage(
+#[cfg(target_os = "emscripten")]
+pub fn precompile_wgsl_stage_with(
     _dir: &Path,
     _source: &str,
     entry: &str,
     stage: Stage,
     _defines: &[String],
+    _translate: fn(&[u8]) -> Result<crate::wgsl::WgslStage, String>,
 ) -> Result<PathBuf, String> {
-    Err(format!("{entry} ({stage:?}): this build does not translate shaders to WGSL (feature wgsl)"))
+    Err(format!("{entry} ({stage:?}): web players do not translate shaders to WGSL"))
 }
 
 /// A stage's WGSL from the build's shader cache ([`precompile_wgsl_stage`]): web players translate nothing.
@@ -547,37 +547,38 @@ fn glsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) 
 }
 
 /// Puts a stage's GLSL ES 3.00 into `dir`, a web build's shader cache: the own WebGL 2 backend's stage
-/// ([`crate::vulkan::compile_stage`], the SPIR-V bound by DXIL registers) translated by naga ([`crate::glsl`]).
+/// (`vulkan::compile_stage`, the SPIR-V bound by DXIL registers) translated by `translate` (`zengine-shader-web`).
 /// `defines` are the backend's already ([`webgl_defines`]).
-#[cfg(all(feature = "glsl", not(target_os = "emscripten")))]
-pub fn precompile_glsl_stage(
+#[cfg(not(target_os = "emscripten"))]
+pub fn precompile_glsl_stage_with(
     dir: &Path,
     source: &str,
     entry: &str,
     stage: Stage,
     defines: &[String],
+    translate: fn(&[u8], Stage) -> Result<crate::glsl::GlslStage, String>,
 ) -> Result<PathBuf, String> {
     let file = dir.join(glsl_file_name(source, entry, stage, defines));
     if file.is_file() {
         return Ok(file);
     }
     let (code, _) = crate::vulkan::compile_stage(source, entry, stage, defines)?;
-    let glsl = crate::glsl::translate(&code, stage)?;
+    let glsl = translate(&code, stage)?;
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     std::fs::write(&file, glsl.to_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)
 }
 
-/// Players build no games: only the editor and the command line translate stages to GLSL (feature `glsl`).
-#[cfg(not(all(feature = "glsl", not(target_os = "emscripten"))))]
-pub fn precompile_glsl_stage(
+#[cfg(target_os = "emscripten")]
+pub fn precompile_glsl_stage_with(
     _dir: &Path,
     _source: &str,
     entry: &str,
     stage: Stage,
     _defines: &[String],
+    _translate: fn(&[u8], Stage) -> Result<crate::glsl::GlslStage, String>,
 ) -> Result<PathBuf, String> {
-    Err(format!("{entry} ({stage:?}): this build does not translate shaders to GLSL (feature glsl)"))
+    Err(format!("{entry} ({stage:?}): web players do not translate shaders to GLSL"))
 }
 
 /// The name a web player on WebGL 2 looks a stage of `defines` ([`webgl_defines`] already) up by in the build's

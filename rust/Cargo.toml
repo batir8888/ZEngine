@@ -26,11 +26,14 @@ zengine-nav = { path = "crates/zengine-nav" }
 zengine-tilemap = { path = "crates/zengine-tilemap" }
 zengine-engine = { path = "crates/zengine-engine" }
 zengine-render = { path = "crates/zengine-render" }
+zengine-shader-web = { path = "crates/zengine-shader-web" }
 zengine-script = { path = "crates/zengine-script" }
 zengine-ui = { path = "crates/zengine-ui" }
 zengine-remote = { path = "crates/zengine-remote" }
 zengine-gi = { path = "crates/zengine-gi" }
 zengine-basisu = { path = "crates/zengine-basisu" }
+zengine-basisu-encode = { path = "crates/zengine-basisu-encode" }
+zengine-build = { path = "crates/zengine-build" }
 zengine-cloth = { path = "crates/zengine-cloth" }
 rand = "0.8"
 rustc-hash = "1.1"
