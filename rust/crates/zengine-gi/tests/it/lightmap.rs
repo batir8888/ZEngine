@@ -6,7 +6,10 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, create_builtin_mesh};
 use zengine_gi::lightmap::layout;
 use zengine_gi::unwrap::unwrap;
-use zengine_gi::{BakeJob, BakeScene, BakeSettings, LightingData, Lightmap, LightmapTarget};
+use zengine_gi::{
+    BakeJob, BakeScene, BakeSettings, LightingData, Lightmap, LightmapTarget, ProbeSum, RayTracer, Texel, TexelSum,
+    TracePass, TracerFactory,
+};
 use zengine_math::{Mat4, Vec3};
 
 /// Twice the signed area of a 2D triangle.
@@ -91,11 +94,29 @@ fn lightmaps_bake_and_round_trip() {
         LightmapTarget { object: 7, mesh_ref: "builtin:Cube".into(), mesh: cube, world: Mat4::IDENTITY, scale: 1.0 };
     let mut scene = BakeScene::from_scene(&mut db, &s);
     scene.ambient = [0.5, 0.5, 0.5];
+    struct ConstantTracer;
+    impl RayTracer for ConstantTracer {
+        fn trace_probes(&mut self, _: &[Vec3], _: &TracePass<'_>, _: &mut [ProbeSum]) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn trace_texels(&mut self, at: &[Texel], pass: &TracePass<'_>, sums: &mut [TexelSum]) -> Result<bool, String> {
+            (pass.advance)(at.len());
+            for s in sums.iter_mut() {
+                for ch in &mut s.sum {
+                    *ch += 0.4 * pass.rays as f64;
+                }
+                s.rays += pass.rays;
+            }
+            Ok(true)
+        }
+    }
+    let tracer: TracerFactory = Box::new(|_| Ok(Box::new(ConstantTracer)));
     let mut job = BakeJob::start(
         scene,
         &[],
         &[target],
         BakeSettings { lightmap_samples: 16, passes: 1, texels_per_unit: 16.0, ..Default::default() },
+        tracer,
     );
     job.wait();
     let data = job.take_result().unwrap();

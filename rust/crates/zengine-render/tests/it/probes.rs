@@ -337,6 +337,7 @@ fn normal_bias_keeps_light_from_leaking_through_a_wall() {
         &[VolumeSpec { object: holder, bounds, spacing: 2.0 }],
         &[],
         BakeSettings { probe_samples: 512, bounces: 2, passes: 1, ..Default::default() },
+        zengine_gi_gpu::tracer(),
     );
     job.wait();
     let data = job.take_result().unwrap();
@@ -425,6 +426,7 @@ fn bake_lightmaps(db: &mut AssetDatabase, scene: &mut Scene, dir: &std::path::Pa
         &[],
         &targets,
         BakeSettings { lightmap_samples: 32, passes: 1, texels_per_unit: 6.0, ..Default::default() },
+        zengine_gi_gpu::tracer(),
     );
     job.wait();
     let data = job.take_result().unwrap();

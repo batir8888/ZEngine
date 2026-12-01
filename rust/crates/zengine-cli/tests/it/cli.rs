@@ -463,6 +463,14 @@ fn assets_keep_guids() {
     assert_eq!(code, 1, "{env}");
     assert_eq!(env["errors"][0]["code"], "ALREADY_EXISTS");
 
+    // Import settings: set merges keys, get reads them back (both with --json before and after).
+    let (code, env) =
+        zengine(&["-p", &r, "asset", "import-settings", "set", "Assets/New/Newtext.txt", r#"{"maxSize":256}"#]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&["-p", &r, "asset", "import-settings", "get", "Assets/New/Newtext.txt"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["importer"]["maxSize"], 256);
+
     // Packages of assets.
     let pkg = tmp.path().join("new.zenginepackage");
     let (code, env) = zengine(&["-p", &r, "asset", "export-package", &p(&pkg), "Assets/New"]);
@@ -717,7 +725,7 @@ fn lighting_bake_writes_next_to_the_scene() {
     let root = new_project(tmp.path());
     let r = p(&root);
     // The template has no probe volume and no lightmapped objects: nothing to bake.
-    let (code, env) = zengine(&["-p", &r, "lighting", "bake", "--cpu"]);
+    let (code, env) = zengine(&["-p", &r, "lighting", "bake"]);
     assert_eq!(code, 11, "{env}");
 
     let (code, env) = zengine(&["-p", &r, "scene", "create", "Probes"]);
@@ -725,7 +733,7 @@ fn lighting_bake_writes_next_to_the_scene() {
     let props = r#"{"size":[6,3,6],"spacing":2}"#;
     let (code, env) = zengine(&["-p", &r, "scene", "component", "add", "Probes", "ProbeVolume", "--props", props]);
     assert_eq!(code, 0, "{env}");
-    let bake = || zengine(&["-p", &r, "lighting", "bake", "Assets/Scenes/Main.scene", "--cpu", "--samples", "64"]);
+    let bake = || zengine(&["-p", &r, "lighting", "bake", "Assets/Scenes/Main.scene", "--samples", "64"]);
     let (code, env) = bake();
     assert_eq!(code, 0, "{env}");
     let data = &env["data"];

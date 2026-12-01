@@ -1183,7 +1183,6 @@ mode: offline · writes the project
 | `--lightmap-samples <N>` |  | Rays per lightmap texel (default 256) |
 | `--bounces <N>` |  | Bounces after the first hit (default 2) |
 | `--max-bounced <LIGHT>` |  | Most light a ray brings back from the surface it hits, in its brightest channel: keeps bright specks (the ceiling right above a lamp) out of the probes, and their light with them (default 0: no limit) |
-| `--cpu` |  | Trace on the CPU instead of the GPU |
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_INVALID`, `PROJECT_LOCKED`, `NOT_FOUND`
 

@@ -48,8 +48,8 @@ pub fn run(g: &Global, cmd: &AssetCmd) -> CliResult<Report> {
         AssetCmd::ImportSettings(ImportSettingsCmd::Get { asset }) => {
             ("asset.importSettings.get", json!({"asset": asset}))
         }
-        AssetCmd::ImportSettings(ImportSettingsCmd::Set { asset, json, replace, w }) => {
-            let Json::Object(settings) = parse_value(json) else {
+        AssetCmd::ImportSettings(ImportSettingsCmd::Set { asset, settings, replace, w }) => {
+            let Json::Object(settings) = parse_value(settings) else {
                 return err(Kind::Usage, "The import settings must be a JSON object");
             };
             (

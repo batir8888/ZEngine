@@ -751,7 +751,13 @@ fn spirv_resources_go_to_the_sets_of_their_kinds() {
         assert!(spirv::place(&dxil).is_err());
     }
     // Two stages that disagree about a register.
-    let a = spirv::Binding { set: spirv::SET_TEXTURES, register: 2, kind: Kind::Texture, count: 1 };
+    let a = spirv::Binding {
+        set: spirv::SET_TEXTURES,
+        register: 2,
+        kind: Kind::Texture,
+        count: 1,
+        view_dim: spirv::ImageDim::D2,
+    };
     let b = spirv::Binding { kind: Kind::Buffer, ..a };
     assert!(spirv::merge(&[&[a], &[b]]).is_err());
     assert_eq!(spirv::merge(&[&[a], &[a]]).unwrap(), [a]);
@@ -958,4 +964,140 @@ fn the_renderer_draws_the_same_on_vulkan_and_d3d12() {
     }
     let messages = vulkan.debug_messages();
     assert!(messages.is_empty(), "validation layer: {messages:#?}");
+}
+
+#[test]
+fn pipeline_cache_builds_keyed_pipelines_and_persists_to_disk() {
+    use zengine_render::program::{Blend, DepthMode, PipelineKey, VertexKind};
+    use zengine_render::vulkan::{PipelineCache, SpirvProgram};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_file = tmp.path().join("vk_test_cache.bin");
+    let device = match Device::new_with_options(true, Some(cache_file.clone()), true) {
+        Ok(d) => d,
+        Err(e) => {
+            crate::common::skip_or_fail(&format!("no Vulkan device with validation layer: {e}"));
+            return;
+        }
+    };
+    let vs = stage(PICK_SHADER, "vs", Stage::Vertex);
+    let ps = stage(PICK_SHADER, "ps", Stage::Fragment);
+    let prog = SpirvProgram { id: 1, vs, ps: Some(ps), outputs: 1, semantics: Vec::new() };
+    let mut cache = PipelineCache::default();
+    let key = PipelineKey {
+        program: 1,
+        vertex: VertexKind::None,
+        color: Some(Format::Rgba8Unorm),
+        depth: None,
+        blend: Blend::Opaque,
+        depth_mode: DepthMode::Off,
+        cull: Cull::None,
+        wireframe: false,
+        topology: Topology::TriangleList,
+        depth_bias: 0,
+        slope_bias_milli: 0,
+        gbuffer: None,
+        gbuffer_gi: false,
+        color_mask: 15,
+        depth_only_fragment: false,
+        stencil: None,
+    };
+    let _p1 = cache.get(&device, &prog, &key).unwrap();
+    assert_eq!(cache.created(), 1);
+    let _p2 = cache.get(&device, &prog, &key).unwrap();
+    assert_eq!(cache.created(), 1, "cache hit should not rebuild pipeline");
+    let key2 = PipelineKey { cull: Cull::Back, ..key };
+    let _p3 = cache.get(&device, &prog, &key2).unwrap();
+    assert_eq!(cache.created(), 2, "distinct key should build a second pipeline");
+
+    let saved = device.save_pipeline_cache(&cache_file).unwrap();
+    assert!(saved > 0, "driver pipeline cache should be non-empty after building pipelines");
+    assert!(cache_file.is_file());
+    assert!(device.debug_messages().is_empty(), "{:?}", device.debug_messages());
+    drop(cache);
+    drop(device);
+
+    // A second device loads the persisted cache and builds the same pipeline cleanly.
+    let device2 = Device::new_with_options(true, Some(cache_file), true).unwrap();
+    let mut cache2 = PipelineCache::default();
+    let _p4 = cache2.get(&device2, &prog, &key).unwrap();
+    assert_eq!(cache2.created(), 1);
+    assert!(device2.debug_messages().is_empty(), "{:?}", device2.debug_messages());
+}
+
+#[test]
+fn device_without_null_descriptors_binds_dummy_fallbacks() {
+    let device = match Device::new_with_options(true, None, false) {
+        Ok(d) => d,
+        Err(e) => {
+            crate::common::skip_or_fail(&format!("no Vulkan device with validation layer: {e}"));
+            return;
+        }
+    };
+    assert!(!device.has_null_descriptors(), "nullDescriptor should be disabled");
+    // A compute shader that declares an unbound Texture2D (t0) and StructuredBuffer (t1) alongside a bound RWStructuredBuffer (u0).
+    let src = r#"
+Texture2D<float4> unusedTex : register(t0);
+StructuredBuffer<uint> unusedBuf : register(t1);
+RWStructuredBuffer<uint> outBuf : register(u0);
+[numthreads(1, 1, 1)]
+void cs(uint3 tid : SV_DispatchThreadID) {
+    outBuf[tid.x] = 42u + (tid.x > 999u ? (uint)unusedTex.Load(int3(0,0,0)).x + unusedBuf[0] : 0u);
+}
+"#;
+    let cs = stage(src, "cs", Stage::Compute);
+    let pipe = device.create_compute_pipeline(&cs).unwrap();
+    let out = device.create_buffer(16, BufferUsage::STORAGE).unwrap();
+    let readback = device.create_buffer(16, BufferUsage::MAP_READ).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.set_pipeline(&pipe);
+    list.set_storage(&[Bind::Buffer(&out, BufferRange { offset: 0, size: 16, stride: 4 })]).unwrap();
+    list.dispatch(1, 1, 1);
+    list.copy_buffer(&out, 0, &readback, 0, 16);
+    device.submit(list).unwrap();
+    let bytes = device.read_buffer_start(&readback, 4).unwrap();
+    assert_eq!(u32::from_le_bytes(bytes[..4].try_into().unwrap()), 42);
+    assert!(device.debug_messages().is_empty(), "{:?}", device.debug_messages());
+}
+
+#[test]
+fn uav_barrier_synchronizes_chained_dispatches() {
+    let Some(device) = device() else { return };
+    const N: usize = 65_536;
+    const STEPS: u32 = 16;
+    let src = r#"
+RWStructuredBuffer<uint> data : register(u0);
+[numthreads(64, 1, 1)]
+void cs(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    if (i < 65536u) {
+        data[i] = data[i] * 3u + 1u;
+    }
+}
+"#;
+    let cs = stage(src, "cs", Stage::Compute);
+    let pipe = device.create_compute_pipeline(&cs).unwrap();
+    let init: Vec<u32> = (0..N as u32).collect();
+    let bytes_len = (N * 4) as u64;
+    let buf = device.create_buffer(bytes_len, BufferUsage::STORAGE).unwrap();
+    let readback = device.create_buffer(bytes_len, BufferUsage::MAP_READ).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.write_buffer(&buf, 0, bytemuck::cast_slice(&init)).unwrap();
+    list.set_pipeline(&pipe);
+    list.set_storage(&[Bind::Buffer(&buf, BufferRange { offset: 0, size: bytes_len, stride: 4 })]).unwrap();
+    for _ in 0..STEPS {
+        list.dispatch((N as u32) / 64, 1, 1);
+    }
+    list.copy_buffer(&buf, 0, &readback, 0, bytes_len);
+    device.submit(list).unwrap();
+    let raw = device.read_buffer_start(&readback, bytes_len).unwrap();
+    let out: &[u32] = bytemuck::cast_slice(&raw);
+    for (i, &got) in out.iter().enumerate() {
+        let mut expected = i as u32;
+        for _ in 0..STEPS {
+            expected = expected.wrapping_mul(3).wrapping_add(1);
+        }
+        assert_eq!(got, expected, "mismatch at element {i}");
+    }
+    assert!(device.debug_messages().is_empty(), "{:?}", device.debug_messages());
 }

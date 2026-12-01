@@ -97,7 +97,7 @@ zengine player stop --json
 ## Baked lighting
 
 `zengine lighting bake Assets/Scenes/Main.scene --samples 2048 --json` bakes the scene's ProbeVolumes and the
-lightmaps of its Contribute GI objects (on the GPU; `--cpu` without one) into `Main/LightingData.lighting` next to the
+lightmaps of its Contribute GI objects on the GPU into `Main/LightingData.lighting` next to the
 scene and points the scene at it, like Lighting > Generate Lighting. Close the editor first (the project is locked).
 
 ## Performance

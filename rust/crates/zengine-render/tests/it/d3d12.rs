@@ -352,6 +352,15 @@ fn globals_take_the_last_constant_slot() {
     let bare = GLOBALS_SHADER.replace("cbuffer Bias : register(b1)", "cbuffer Bias");
     let e = compile_dxil_stage(&bare, "ps", Stage::Fragment, &[]).unwrap_err();
     assert!(e.contains("cbuffer Bias needs register"), "{e}");
+    // A cbuffer on b15 next to $Globals reports a clear reservation conflict, while b15 alone compiles cleanly.
+    let conflict = GLOBALS_SHADER.replace("cbuffer Bias : register(b1)", "cbuffer Bias : register(b15)");
+    let e = compile_dxil_stage(&conflict, "ps", Stage::Fragment, &[]).unwrap_err();
+    assert!(e.contains("register(b15)"), "{e}");
+    let b15_only = r#"
+cbuffer Solo : register(b15) { float4 c; };
+float4 ps() : SV_Target { return c; }
+"#;
+    assert!(compile_dxil_stage(b15_only, "ps", Stage::Fragment, &[]).is_ok());
     let pipeline = device.create_pipeline(&vs, &ps).unwrap();
     let t = device.create_render_texture(8, 4).unwrap();
     let mut list = device.command_list().unwrap();
@@ -1462,4 +1471,50 @@ fn the_renderer_without_compute_draws_what_it_draws_with_it() {
         let far = far.count();
         assert!(far <= 4, "light {light}: {far} pixels differ with and without compute");
     }
+}
+
+#[test]
+fn uav_barrier_synchronizes_chained_dispatches() {
+    if !alone("d3d12::uav_barrier_synchronizes_chained_dispatches") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    const N: usize = 65_536;
+    const STEPS: u32 = 16;
+    let src = r#"
+RWStructuredBuffer<uint> data : register(u0);
+[numthreads(64, 1, 1)]
+void cs(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    if (i < 65536u) {
+        data[i] = data[i] * 3u + 1u;
+    }
+}
+"#;
+    let cs = compile_dxil_stage(src, "cs", Stage::Compute, &[]).unwrap();
+    let pipe = device.create_compute_pipeline(&cs).unwrap();
+    let init: Vec<u32> = (0..N as u32).collect();
+    let bytes_len = (N * 4) as u64;
+    let buf = device.create_buffer(bytes_len, BufferUsage::STORAGE).unwrap();
+    let readback = device.create_buffer(bytes_len, BufferUsage::MAP_READ).unwrap();
+    let mut list = device.command_list().unwrap();
+    list.write_buffer(&buf, 0, bytemuck::cast_slice(&init)).unwrap();
+    list.set_pipeline(&pipe);
+    list.set_storage(&[Bind::Buffer(&buf, BufferRange { offset: 0, size: bytes_len, stride: 4 })]).unwrap();
+    for _ in 0..STEPS {
+        list.dispatch((N as u32) / 64, 1, 1);
+    }
+    list.copy_buffer(&buf, 0, &readback, 0, bytes_len);
+    device.submit(list).unwrap();
+    let raw = device.read_buffer_start(&readback, bytes_len).unwrap();
+    let out: &[u32] = bytemuck::cast_slice(&raw);
+    for (i, &got) in out.iter().enumerate() {
+        let mut expected = i as u32;
+        for _ in 0..STEPS {
+            expected = expected.wrapping_mul(3).wrapping_add(1);
+        }
+        assert_eq!(got, expected, "mismatch at element {i}");
+    }
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }

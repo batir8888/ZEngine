@@ -1261,6 +1261,7 @@ impl EditorApp {
             project_root: root.to_path_buf(),
             managed_dir: managed.clone(),
             compile_scripts: true,
+            audio: !self.batch && !self.args.headless,
             ..Default::default()
         };
         self.engine.scripts().set_release_code(self.prefs.code_optimization == 1);

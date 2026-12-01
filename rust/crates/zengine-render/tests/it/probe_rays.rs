@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use zengine_assets::{Material, Mesh, Texture, Vertex};
-use zengine_gi::realtime::RtObject;
+use zengine_gi_data::rt::RtObject;
 use zengine_math::{Color, Mat4, Quat, Vec2, Vec3};
 use zengine_render::Renderer;
 

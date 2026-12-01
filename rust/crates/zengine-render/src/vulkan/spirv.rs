@@ -38,6 +38,19 @@ pub enum Kind {
     Accel,
 }
 
+/// Image dimensionality of a texture or storage texture binding (used for fallback dummy views when
+/// `VK_EXT_robustness2::nullDescriptor` is unavailable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ImageDim {
+    D1,
+    D2,
+    D3,
+    Cube,
+    D1Array,
+    D2Array,
+    CubeArray,
+}
+
 /// A resource of a stage after [`place`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Binding {
@@ -47,6 +60,8 @@ pub struct Binding {
     pub kind: Kind,
     /// Elements of an array of resources (1 otherwise); they take the registers from `register` on.
     pub count: u32,
+    /// Image view dimensionality for `Kind::Texture` / `Kind::StorageTexture` (`D2` otherwise).
+    pub view_dim: ImageDim,
 }
 
 /// A stage ready for a shader module.
@@ -58,7 +73,7 @@ pub struct Placed {
 
 enum Type {
     Struct,
-    Image { dim: u32, sampled: u32 },
+    Image { dim: u32, arrayed: u32, sampled: u32 },
     Sampler,
     SampledImage,
     Array { element: u32, length: u32 },
@@ -163,7 +178,7 @@ pub fn place(code: &[u8]) -> Result<Placed, String> {
                 _ => {}
             },
             (OP_TYPE_STRUCT, 1..) => drop(types.insert(a[0], Type::Struct)),
-            (OP_TYPE_IMAGE, 8..) => drop(types.insert(a[0], Type::Image { dim: a[2], sampled: a[6] })),
+            (OP_TYPE_IMAGE, 8..) => drop(types.insert(a[0], Type::Image { dim: a[2], arrayed: a[4], sampled: a[6] })),
             (OP_TYPE_SAMPLER, 1..) => drop(types.insert(a[0], Type::Sampler)),
             (OP_TYPE_SAMPLED_IMAGE, 1..) => drop(types.insert(a[0], Type::SampledImage)),
             (OP_TYPE_ARRAY, 3..) => drop(types.insert(a[0], Type::Array { element: a[1], length: a[2] })),
@@ -198,16 +213,29 @@ pub fn place(code: &[u8]) -> Result<Placed, String> {
             count *= constants.get(length).copied().unwrap_or(1).max(1);
             of = *element;
         }
-        let kind = match types.get(&of) {
-            Some(Type::Struct) if class == CLASS_STORAGE_BUFFER || buffer_blocks.contains(&of) => Kind::Buffer,
-            Some(Type::Struct) if class == CLASS_UNIFORM && blocks.contains(&of) => Kind::Constants,
+        let (kind, view_dim) = match types.get(&of) {
+            Some(Type::Struct) if class == CLASS_STORAGE_BUFFER || buffer_blocks.contains(&of) => {
+                (Kind::Buffer, ImageDim::D2)
+            }
+            Some(Type::Struct) if class == CLASS_UNIFORM && blocks.contains(&of) => (Kind::Constants, ImageDim::D2),
             Some(Type::Image { dim: DIM_BUFFER, .. }) => {
                 return Err(format!("{entry}: binding {binding}: Buffer<T> is not supported (use StructuredBuffer)"));
             }
-            Some(Type::Image { sampled: 2, .. }) => Kind::StorageTexture,
-            Some(Type::Image { .. }) => Kind::Texture,
-            Some(Type::Sampler) => Kind::Sampler,
-            Some(Type::Accel) => Kind::Accel,
+            Some(Type::Image { dim, arrayed, sampled }) => {
+                let vd = match (*dim, *arrayed != 0) {
+                    (0, false) => ImageDim::D1,
+                    (0, true) => ImageDim::D1Array,
+                    (2, _) => ImageDim::D3,
+                    (3, false) => ImageDim::Cube,
+                    (3, true) => ImageDim::CubeArray,
+                    (_, true) => ImageDim::D2Array,
+                    _ => ImageDim::D2,
+                };
+                let k = if *sampled == 2 { Kind::StorageTexture } else { Kind::Texture };
+                (k, vd)
+            }
+            Some(Type::Sampler) => (Kind::Sampler, ImageDim::D2),
+            Some(Type::Accel) => (Kind::Accel, ImageDim::D2),
             Some(Type::SampledImage) => {
                 return Err(format!("{entry}: binding {binding}: a combined image and sampler"));
             }
@@ -231,7 +259,7 @@ pub fn place(code: &[u8]) -> Result<Placed, String> {
         }
         words[set_at] = set;
         words[binding_at] = binding - base;
-        placed.push(Binding { set, register: binding - base, kind, count });
+        placed.push(Binding { set, register: binding - base, kind, count, view_dim });
     }
     placed.sort();
     Ok(Placed { words, entry, bindings: placed })

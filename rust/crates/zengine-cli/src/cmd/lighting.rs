@@ -1,5 +1,5 @@
 //! `zengine lighting bake`: Lighting > Generate Lighting without the editor. The scene's probe volumes and the
-//! lightmaps of its static objects are baked ([`zengine_gi::BakeJob`], on the GPU unless `--cpu`) into
+//! lightmaps of its static objects are baked on the GPU ([`zengine_gi::BakeJob`]) into
 //! `<scene folder>/<scene name>/LightingData.lighting`, and the scene is pointed at it, as the editor does.
 
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ use crate::workspace::{Access, Workspace};
 
 pub fn run(g: &Global, cmd: &LightingCmd, out: &Out) -> CliResult<Report> {
     match cmd {
-        LightingCmd::Bake { scene, samples, lightmap_samples, bounces, max_bounced, cpu } => {
+        LightingCmd::Bake { scene, samples, lightmap_samples, bounces, max_bounced } => {
             let mut settings = BakeSettings::default();
             if let Some(n) = samples {
                 settings.probe_samples = (*n).clamp(16, 65536);
@@ -29,12 +29,12 @@ pub fn run(g: &Global, cmd: &LightingCmd, out: &Out) -> CliResult<Report> {
             if let Some(m) = max_bounced {
                 settings.max_bounced = if *m > 0.0 { *m } else { f32::INFINITY };
             }
-            bake(g, scene.as_deref(), settings, !cpu, out)
+            bake(g, scene.as_deref(), settings, out)
         }
     }
 }
 
-fn bake(g: &Global, scene: Option<&str>, settings: BakeSettings, gpu: bool, out: &Out) -> CliResult<Report> {
+fn bake(g: &Global, scene: Option<&str>, settings: BakeSettings, out: &Out) -> CliResult<Report> {
     let root = crate::project::find(g.project.as_deref())?;
     let mut ws = Workspace::open(&root, Access::Write)?;
     let path = ws.scene_path(scene)?;
@@ -57,15 +57,13 @@ fn bake(g: &Global, scene: Option<&str>, settings: BakeSettings, gpu: bool, out:
     };
     let target = format!("{dir}/{stem}/LightingData.lighting");
     out.progress(&format!(
-        "Baking {path}: {} probe volume(s), {} lightmapped renderer(s), {} rays per probe, on the {}",
+        "Baking {path}: {} probe volume(s), {} lightmapped renderer(s), {} rays per probe, on the GPU",
         volumes.len(),
         lightmapped.len(),
         settings.probe_samples,
-        if gpu { "GPU" } else { "CPU" }
     ));
     let start = Instant::now();
-    let tracer = gpu.then(zengine_gi_gpu::tracer);
-    let mut job = BakeJob::start_on(bake_scene, &volumes, &lightmapped, settings, tracer);
+    let mut job = BakeJob::start(bake_scene, &volumes, &lightmapped, settings, zengine_gi_gpu::tracer());
     let mut shown = -1i32;
     while job.is_running() {
         std::thread::sleep(Duration::from_millis(250));
@@ -79,7 +77,11 @@ fn bake(g: &Global, scene: Option<&str>, settings: BakeSettings, gpu: bool, out:
     job.wait();
     let seconds = start.elapsed().as_secs_f64();
     let Some(data) = job.take_result().filter(|_| job.is_done()) else {
-        return err(Kind::Internal, "The bake stopped before its last pass (see the log)");
+        let msg = job
+            .error()
+            .map(|e| format!("GPU lighting bake failed: {e}"))
+            .unwrap_or_else(|| "The bake stopped before its last pass (see the log)".into());
+        return err(Kind::Internal, msg);
     };
     ws.write_text(&target, &(serde_json::to_string_pretty(&data.to_json()).unwrap_or_default() + "\n"))?;
     ws.db.refresh();
@@ -118,7 +120,6 @@ fn bake(g: &Global, scene: Option<&str>, settings: BakeSettings, gpu: bool, out:
             "lightmapSamples": settings.lightmap_samples,
             "bounces": settings.bounces,
             "maxBounced": if settings.max_bounced.is_finite() { json!(settings.max_bounced) } else { json!(0) },
-            "gpu": gpu,
         },
     }))
     .human(human)

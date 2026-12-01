@@ -36,7 +36,7 @@ mod memory;
 pub mod spirv;
 
 use memory::{Allocation, Allocator};
-use spirv::{Binding, Kind, SET_CONSTANTS, SET_SAMPLERS, SET_STORAGE, SET_TEXTURES};
+use spirv::{Binding, ImageDim, Kind, SET_CONSTANTS, SET_SAMPLERS, SET_STORAGE, SET_TEXTURES};
 
 /// Upload memory is taken in chunks of this size (or the size of a larger write).
 const UPLOAD_CHUNK: u64 = 1 << 20;
@@ -468,6 +468,11 @@ struct Inner {
     max_draws: u32,
     /// Nanoseconds per timestamp tick (0: the queue has no timestamps).
     timestamp_period: f32,
+    /// Driver pipeline cache persisted to disk between runs.
+    pipeline_cache: vk::PipelineCache,
+    pipeline_cache_path: Option<std::path::PathBuf>,
+    /// Dummy descriptors used when `VK_EXT_robustness2::nullDescriptor` is not enabled.
+    fallbacks: Option<Fallbacks>,
     /// Last: the device and the instance go with the driver lock held.
     teardown: crate::driver::Teardown,
 }
@@ -736,6 +741,15 @@ impl Drop for Inner {
             self.device.destroy_pipeline_layout(self.base_layout, None);
             self.device.destroy_descriptor_set_layout(self.constants_layout, None);
             self.device.destroy_descriptor_set_layout(self.samplers_layout, None);
+            if self.pipeline_cache != vk::PipelineCache::null() {
+                if let Some(path) = &self.pipeline_cache_path {
+                    let _ = save_vk_pipeline_cache(&self.device, self.pipeline_cache, path);
+                }
+                self.device.destroy_pipeline_cache(self.pipeline_cache, None);
+            }
+            if let Some(fb) = self.fallbacks.take() {
+                fb.destroy(&self.device, &self.allocator);
+            }
             self.device.destroy_semaphore(self.timeline, None);
             self.allocator.destroy(&self.device);
             self.device.destroy_device(None);
@@ -770,22 +784,17 @@ fn adapter(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Ada
         }
         let extensions = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
         let has = |name: &CStr| extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
-        for needed in [ash::khr::swapchain::NAME, ash::khr::push_descriptor::NAME, ash::ext::robustness2::NAME] {
+        for needed in [ash::khr::swapchain::NAME, ash::khr::push_descriptor::NAME] {
             if !has(needed) {
                 return Err(format!("{name} has no {}", needed.to_string_lossy()));
             }
         }
         let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
-        let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
-        let mut features =
-            vk::PhysicalDeviceFeatures2::default().push_next(&mut v12).push_next(&mut v13).push_next(&mut robust);
+        let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut v12).push_next(&mut v13);
         instance.get_physical_device_features2(physical, &mut features);
         if v12.timeline_semaphore == vk::FALSE || v13.dynamic_rendering == vk::FALSE {
             return Err(format!("{name} has no timeline semaphores or dynamic rendering"));
-        }
-        if robust.null_descriptor == vk::FALSE {
-            return Err(format!("{name} has no null descriptors"));
         }
         let mut push = vk::PhysicalDevicePushDescriptorPropertiesKHR::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut push);
@@ -819,10 +828,22 @@ pub struct Device {
 }
 
 impl Device {
-    /// The discrete (else integrated) adapter with Vulkan 1.3, push descriptors and null descriptors, or the one
-    /// [`ADAPTER_VAR`] names. `debug` turns on the validation layer of the Vulkan SDK, with its checks of
-    /// synchronization; see [`Device::debug_messages`].
+    /// The discrete (else integrated) adapter with Vulkan 1.3 and push descriptors, or the one [`ADAPTER_VAR`] names.
+    /// `debug` turns on the validation layer of the Vulkan SDK, with its checks of synchronization; see
+    /// [`Device::debug_messages`].
     pub fn new(debug: bool) -> Result<Device, String> {
+        let allow_null = !std::env::var_os("ZENGINE_VULKAN_NO_NULL_DESC").is_some_and(|v| v == "1");
+        Self::new_with_options(debug, None, allow_null)
+    }
+
+    /// Creates a Vulkan device with an explicit pipeline cache file path (None uses the default per-adapter cache in
+    /// `program::cache_dir()`) and an option to disable `VK_EXT_robustness2::nullDescriptor` (for testing the fallback
+    /// dummy descriptors).
+    pub fn new_with_options(
+        debug: bool,
+        cache_path: Option<std::path::PathBuf>,
+        allow_null_descriptor: bool,
+    ) -> Result<Device, String> {
         // Dozen (Vulkan over D3D12) is the last resort, and listing it loads the D3D12 drivers of every adapter into
         // the process (about 40 MB here): the loader leaves it out unless nothing else works or the user chose.
         #[cfg(windows)]
@@ -832,7 +853,7 @@ impl Device {
                 // SAFETY: the process environment of Windows is locked by its own calls; the variable is the
                 // loader's, read while the instance is made, and no other code of the engine reads it.
                 unsafe { std::env::set_var(DISABLE, "*dzn*") };
-                let opened = Device::open(debug);
+                let opened = Device::open(debug, cache_path.clone(), allow_null_descriptor);
                 // SAFETY: as above.
                 unsafe { std::env::remove_var(DISABLE) };
                 if opened.is_ok() {
@@ -840,10 +861,28 @@ impl Device {
                 }
             }
         }
-        Device::open(debug)
+        Device::open(debug, cache_path, allow_null_descriptor)
     }
 
-    fn open(debug: bool) -> Result<Device, String> {
+    /// Whether the device uses `VK_EXT_robustness2::nullDescriptor` (false: dummy fallback descriptors are bound).
+    pub fn has_null_descriptors(&self) -> bool {
+        self.inner.fallbacks.is_none()
+    }
+
+    /// Saves the Vulkan driver pipeline cache to `path` and returns the number of bytes written.
+    pub fn save_pipeline_cache(&self, path: &std::path::Path) -> Result<usize, String> {
+        if self.inner.pipeline_cache == vk::PipelineCache::null() {
+            return Err("Vulkan: no pipeline cache".into());
+        }
+        // SAFETY: device and pipeline_cache are alive for the lifetime of self.
+        unsafe { save_vk_pipeline_cache(&self.inner.device, self.inner.pipeline_cache, path) }
+    }
+
+    fn open(
+        debug: bool,
+        cache_path: Option<std::path::PathBuf>,
+        allow_null_descriptor: bool,
+    ) -> Result<Device, String> {
         let _driver = crate::driver::lock();
         // SAFETY: plain Vulkan calls; every description points at locals that outlive the call, and what is created
         // before a failure is destroyed.
@@ -921,7 +960,7 @@ impl Device {
             }
             let instance = check("instance", entry.create_instance(&info, None))?;
             let messages: Box<Messages> = Box::default();
-            let made = Device::with_instance(&entry, &instance, debug, &messages);
+            let made = Device::with_instance(&entry, &instance, debug, allow_null_descriptor, &messages);
             let (debug, parts) = match made {
                 Ok(m) => m,
                 Err((debug, e)) => {
@@ -932,18 +971,45 @@ impl Device {
                     return Err(e);
                 }
             };
-            let DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts, rays, multi_draw } = parts;
+            let DeviceParts {
+                adapter,
+                device,
+                limits,
+                vendor_device,
+                depth_stencil,
+                timeline,
+                layouts,
+                rays,
+                multi_draw,
+                null_descriptors,
+            } = parts;
             let (constants_layout, samplers_layout, base_layout) = layouts;
             let memory = instance.get_physical_device_memory_properties(adapter.physical);
             let families = instance.get_physical_device_queue_family_properties(adapter.physical);
             let timestamps = families[adapter.family as usize].timestamp_valid_bits > 0;
+            let pipeline_cache_path = Some(cache_path.unwrap_or_else(|| {
+                crate::program::cache_dir()
+                    .join(format!("vk_pipelines_{:04x}_{:04x}.bin", vendor_device.0, vendor_device.1))
+            }));
+            let initial_cache = pipeline_cache_path.as_ref().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+            let pipeline_cache = {
+                let info = vk::PipelineCacheCreateInfo::default().initial_data(&initial_cache);
+                device
+                    .create_pipeline_cache(&info, None)
+                    .or_else(|_| device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None))
+                    .unwrap_or(vk::PipelineCache::null())
+            };
+            let allocator = Allocator::new(&memory, rays.is_some());
+            let queue = device.get_device_queue(adapter.family, 0);
+            let fallbacks =
+                if null_descriptors { None } else { Some(Fallbacks::new(&device, &allocator, queue, adapter.family)?) };
             let inner = Inner {
                 push: ash::khr::push_descriptor::Device::new(&instance, &device),
                 accel: rays.map(|_| ash::khr::acceleration_structure::Device::new(&instance, &device)),
                 scratch_align: rays.unwrap_or(1),
                 surfaces: ash::khr::surface::Instance::new(&entry, &instance),
                 swapchains: ash::khr::swapchain::Device::new(&instance, &device),
-                queue: Mutex::new(device.get_device_queue(adapter.family, 0)),
+                queue: Mutex::new(queue),
                 entry,
                 instance,
                 debug,
@@ -956,7 +1022,7 @@ impl Device {
                 in_flight: Mutex::new(Vec::new()),
                 recycled: Mutex::new(Recycled::default()),
                 upload_chunks: AtomicU64::new(0),
-                allocator: Allocator::new(&memory, rays.is_some()),
+                allocator,
                 constants_layout,
                 samplers_layout,
                 base_layout,
@@ -970,6 +1036,9 @@ impl Device {
                 storage_align: limits.min_storage_buffer_offset_alignment.max(1),
                 max_draws: if multi_draw { limits.max_draw_indirect_count.max(1) } else { 1 },
                 timestamp_period: if timestamps { limits.timestamp_period } else { 0.0 },
+                pipeline_cache,
+                pipeline_cache_path,
+                fallbacks,
                 teardown: Default::default(),
             };
             Ok(Device { inner: Arc::new(inner), name: adapter.name })
@@ -986,6 +1055,7 @@ impl Device {
         entry: &ash::Entry,
         instance: &ash::Instance,
         debug: bool,
+        allow_null_descriptor: bool,
         messages: &Messages,
     ) -> Result<
         (Option<(ash::ext::debug_utils::Instance, vk::DebugUtilsMessengerEXT)>, DeviceParts),
@@ -1008,7 +1078,7 @@ impl Device {
                     Err(e) => return Err((None, format!("Vulkan debug messenger: {e}"))),
                 }
             }
-            match Device::parts(instance) {
+            match Device::parts(instance, allow_null_descriptor) {
                 Ok(parts) => Ok((messenger, parts)),
                 Err(e) => Err((messenger, e)),
             }
@@ -1017,7 +1087,7 @@ impl Device {
 
     /// # Safety
     /// `instance` must be alive.
-    unsafe fn parts(instance: &ash::Instance) -> Result<DeviceParts, String> {
+    unsafe fn parts(instance: &ash::Instance, allow_null_descriptor: bool) -> Result<DeviceParts, String> {
         // SAFETY: plain Vulkan calls on a live instance; descriptions point at locals alive for each call.
         unsafe {
             let wanted = std::env::var(ADAPTER_VAR).ok().filter(|w| !w.is_empty());
@@ -1053,25 +1123,30 @@ impl Device {
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut structures = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
             let mut queries = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+            let mut robust_have = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
             let mut have = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut v12)
                 .push_next(&mut structures)
-                .push_next(&mut queries);
+                .push_next(&mut queries)
+                .push_next(&mut robust_have);
             instance.get_physical_device_features2(physical, &mut have);
             let mut core = have.features;
             let multi_draw = core.multi_draw_indirect == vk::TRUE && core.draw_indirect_first_instance == vk::TRUE;
             // Ray queries in compute kernels: the structures, the queries and what both need.
             let found = instance.enumerate_device_extension_properties(physical).unwrap_or_default();
+            let has_ext = |name: &CStr| found.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+            let null_descriptors = allow_null_descriptor
+                && has_ext(ash::ext::robustness2::NAME)
+                && robust_have.null_descriptor == vk::TRUE;
             let ray_extensions = [
                 ash::khr::acceleration_structure::NAME,
                 ash::khr::ray_query::NAME,
                 ash::khr::deferred_host_operations::NAME,
             ];
-            let ray_queries =
-                ray_extensions.iter().all(|name| found.iter().any(|e| e.extension_name_as_c_str() == Ok(*name)))
-                    && structures.acceleration_structure == vk::TRUE
-                    && queries.ray_query == vk::TRUE
-                    && v12.buffer_device_address == vk::TRUE;
+            let ray_queries = ray_extensions.iter().all(|name| has_ext(name))
+                && structures.acceleration_structure == vk::TRUE
+                && queries.ray_query == vk::TRUE
+                && v12.buffer_device_address == vk::TRUE;
             core.robust_buffer_access = vk::FALSE;
             core.sparse_binding = vk::FALSE;
             core.sparse_residency_buffer = vk::FALSE;
@@ -1093,22 +1168,21 @@ impl Device {
             let mut on_queries = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
             let mut on13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true);
             let mut robust = vk::PhysicalDeviceRobustness2FeaturesEXT::default().null_descriptor(true);
-            let mut features = vk::PhysicalDeviceFeatures2::default()
-                .features(core)
-                .push_next(&mut on12)
-                .push_next(&mut on13)
-                .push_next(&mut robust);
+            let mut features =
+                vk::PhysicalDeviceFeatures2::default().features(core).push_next(&mut on12).push_next(&mut on13);
+            if null_descriptors {
+                features = features.push_next(&mut robust);
+            }
             if ray_queries {
                 features = features.push_next(&mut on_structures).push_next(&mut on_queries);
             }
             let priorities = [1.0];
             let queues =
                 [vk::DeviceQueueCreateInfo::default().queue_family_index(adapter.family).queue_priorities(&priorities)];
-            let mut extensions = vec![
-                ash::khr::swapchain::NAME.as_ptr(),
-                ash::khr::push_descriptor::NAME.as_ptr(),
-                ash::ext::robustness2::NAME.as_ptr(),
-            ];
+            let mut extensions = vec![ash::khr::swapchain::NAME.as_ptr(), ash::khr::push_descriptor::NAME.as_ptr()];
+            if null_descriptors {
+                extensions.push(ash::ext::robustness2::NAME.as_ptr());
+            }
             if ray_queries {
                 extensions.extend(ray_extensions.iter().map(|name| name.as_ptr()));
             }
@@ -1125,7 +1199,9 @@ impl Device {
                     return Err(e);
                 }
             };
-            let limits = instance.get_physical_device_properties(physical).limits;
+            let props = instance.get_physical_device_properties(physical);
+            let limits = props.limits;
+            let vendor_device = (props.vendor_id, props.device_id);
             let d24 = instance.get_physical_device_format_properties(physical, vk::Format::D24_UNORM_S8_UINT);
             let depth_stencil =
                 if d24.optimal_tiling_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
@@ -1140,7 +1216,18 @@ impl Device {
             }
             let scratch_align = (scratch.min_acceleration_structure_scratch_offset_alignment as u64).max(1);
             let rays = ray_queries.then_some(scratch_align);
-            Ok(DeviceParts { adapter, device, limits, depth_stencil, timeline, layouts, rays, multi_draw })
+            Ok(DeviceParts {
+                adapter,
+                device,
+                limits,
+                vendor_device,
+                depth_stencil,
+                timeline,
+                layouts,
+                rays,
+                multi_draw,
+                null_descriptors,
+            })
         }
     }
 
@@ -1798,7 +1885,7 @@ impl Device {
                 .dynamic_state(&dynamic)
                 .layout(layout)
                 .push_next(&mut rendering);
-            let made = i.device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
+            let made = i.device.create_graphics_pipelines(i.pipeline_cache, &[info], None);
             i.device.destroy_shader_module(vs_module, None);
             if let Some(m) = ps_module {
                 i.device.destroy_shader_module(m, None);
@@ -1834,7 +1921,7 @@ impl Device {
                 .module(module)
                 .name(&name);
             let info = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let made = i.device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None);
+            let made = i.device.create_compute_pipelines(i.pipeline_cache, &[info], None);
             i.device.destroy_shader_module(module, None);
             let pipeline = made.map_err(|(_, e)| format!("Vulkan compute pipeline: {e}"))?[0];
             Ok(Pipeline {
@@ -2121,6 +2208,7 @@ struct DeviceParts {
     adapter: Adapter,
     device: ash::Device,
     limits: vk::PhysicalDeviceLimits,
+    vendor_device: (u32, u32),
     depth_stencil: vk::Format,
     timeline: vk::Semaphore,
     layouts: (vk::DescriptorSetLayout, vk::DescriptorSetLayout, vk::PipelineLayout),
@@ -2128,6 +2216,192 @@ struct DeviceParts {
     rays: Option<u64>,
     /// `multiDrawIndirect` and `drawIndirectFirstInstance` are on.
     multi_draw: bool,
+    /// `VK_EXT_robustness2::nullDescriptor` is enabled.
+    null_descriptors: bool,
+}
+
+/// Atomically writes `cache` to `path` (temp file + rename so concurrent processes cannot corrupt it).
+unsafe fn save_vk_pipeline_cache(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    path: &std::path::Path,
+) -> Result<usize, String> {
+    let data = unsafe { check("pipeline cache data", device.get_pipeline_cache_data(cache))? };
+    if data.is_empty() {
+        return Ok(0);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    std::fs::write(&tmp, &data).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::write(path, &data);
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(data.len())
+}
+
+/// Dummy resources bound to empty shader slots when `VK_EXT_robustness2::nullDescriptor` is unavailable.
+struct Fallbacks {
+    buffer: vk::Buffer,
+    images: [vk::Image; 3],
+    views: [vk::ImageView; 7],
+    allocs: Vec<Allocation>,
+}
+
+impl Fallbacks {
+    unsafe fn new(
+        device: &ash::Device,
+        allocator: &Allocator,
+        queue: vk::Queue,
+        family: u32,
+    ) -> Result<Fallbacks, String> {
+        unsafe {
+            let mut allocs = Vec::new();
+            let buf_info = vk::BufferCreateInfo::default()
+                .size(256)
+                .usage(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER);
+            let buffer = check("fallback buffer", device.create_buffer(&buf_info, None))?;
+            let req = device.get_buffer_memory_requirements(buffer);
+            let alloc = allocator.alloc(device, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, true)?;
+            check("bind fallback buffer", device.bind_buffer_memory(buffer, alloc.memory, alloc.offset))?;
+            allocs.push(alloc);
+
+            let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE;
+            let make_image = |ty, layers, flags| -> Result<(vk::Image, Allocation), String> {
+                let info = vk::ImageCreateInfo::default()
+                    .flags(flags)
+                    .image_type(ty)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(layers)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(usage)
+                    .initial_layout(vk::ImageLayout::UNDEFINED);
+                let img = check("fallback image", device.create_image(&info, None))?;
+                let req = device.get_image_memory_requirements(img);
+                let a = allocator.alloc(device, req, vk::MemoryPropertyFlags::DEVICE_LOCAL, false)?;
+                check("bind fallback image", device.bind_image_memory(img, a.memory, a.offset))?;
+                Ok((img, a))
+            };
+            let (img1d, a1) = make_image(vk::ImageType::TYPE_1D, 1, vk::ImageCreateFlags::empty())?;
+            allocs.push(a1);
+            let (img2d, a2) = make_image(vk::ImageType::TYPE_2D, 6, vk::ImageCreateFlags::CUBE_COMPATIBLE)?;
+            allocs.push(a2);
+            let (img3d, a3) = make_image(vk::ImageType::TYPE_3D, 1, vk::ImageCreateFlags::empty())?;
+            allocs.push(a3);
+            let images = [img1d, img2d, img3d];
+
+            let make_view = |image, view_type, layers| -> Result<vk::ImageView, String> {
+                let info = vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(view_type)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: layers,
+                    });
+                check("fallback image view", device.create_image_view(&info, None))
+            };
+            let views = [
+                make_view(img1d, vk::ImageViewType::TYPE_1D, 1)?,
+                make_view(img2d, vk::ImageViewType::TYPE_2D, 1)?,
+                make_view(img3d, vk::ImageViewType::TYPE_3D, 1)?,
+                make_view(img2d, vk::ImageViewType::CUBE, 6)?,
+                make_view(img1d, vk::ImageViewType::TYPE_1D_ARRAY, 1)?,
+                make_view(img2d, vk::ImageViewType::TYPE_2D_ARRAY, 6)?,
+                make_view(img2d, vk::ImageViewType::CUBE_ARRAY, 6)?,
+            ];
+
+            // Transition all 3 dummy images to GENERAL once at device creation.
+            let pool_info = vk::CommandPoolCreateInfo::default()
+                .queue_family_index(family)
+                .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+            let pool = check("fallback pool", device.create_command_pool(&pool_info, None))?;
+            let alloc_info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = check("fallback cmd", device.allocate_command_buffers(&alloc_info))?[0];
+            check(
+                "fallback begin",
+                device.begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                ),
+            )?;
+            let barriers: Vec<vk::ImageMemoryBarrier> = [(img1d, 1u32), (img2d, 6u32), (img3d, 1u32)]
+                .into_iter()
+                .map(|(image, layer_count)| {
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::UNDEFINED)
+                        .new_layout(vk::ImageLayout::GENERAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count,
+                        })
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                })
+                .collect();
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::ALL_COMMANDS,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &barriers,
+            );
+            check("fallback end", device.end_command_buffer(cmd))?;
+            let cmds = [cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            check("fallback submit", device.queue_submit(queue, &submit, vk::Fence::null()))?;
+            check("fallback wait", device.queue_wait_idle(queue))?;
+            device.destroy_command_pool(pool, None);
+
+            Ok(Fallbacks { buffer, images, views, allocs })
+        }
+    }
+
+    fn view(&self, dim: ImageDim) -> vk::ImageView {
+        let i = match dim {
+            ImageDim::D1 => 0,
+            ImageDim::D2 => 1,
+            ImageDim::D3 => 2,
+            ImageDim::Cube => 3,
+            ImageDim::D1Array => 4,
+            ImageDim::D2Array => 5,
+            ImageDim::CubeArray => 6,
+        };
+        self.views[i]
+    }
+
+    unsafe fn destroy(self, device: &ash::Device, allocator: &Allocator) {
+        unsafe {
+            for v in self.views {
+                device.destroy_image_view(v, None);
+            }
+            for img in self.images {
+                device.destroy_image(img, None);
+            }
+            device.destroy_buffer(self.buffer, None);
+            for a in self.allocs {
+                allocator.free(device, &a);
+            }
+        }
+    }
 }
 
 /// The window's surface.
@@ -3048,9 +3322,20 @@ impl CommandList {
             for element in 0..b.count {
                 let at = bound.get((b.register + element) as usize).copied().unwrap_or(Bound::None);
                 match (b.kind, at) {
-                    (Kind::Texture, Bound::None) | (Kind::StorageTexture, Bound::None) => images.push(
-                        vk::DescriptorImageInfo::default().image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
-                    ),
+                    (Kind::Texture, Bound::None) | (Kind::StorageTexture, Bound::None) => {
+                        if let Some(fb) = &self.inner.fallbacks {
+                            images.push(
+                                vk::DescriptorImageInfo::default()
+                                    .image_view(fb.view(b.view_dim))
+                                    .image_layout(vk::ImageLayout::GENERAL),
+                            );
+                        } else {
+                            images.push(
+                                vk::DescriptorImageInfo::default()
+                                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                            );
+                        }
+                    }
                     (Kind::Texture, Bound::Texture(view, _)) if view != vk::ImageView::null() => images.push(
                         vk::DescriptorImageInfo::default()
                             .image_view(view)
@@ -3060,7 +3345,7 @@ impl CommandList {
                         vk::DescriptorImageInfo::default().image_view(view).image_layout(vk::ImageLayout::GENERAL),
                     ),
                     (Kind::Buffer, Bound::None) => buffers.push(vk::DescriptorBufferInfo {
-                        buffer: vk::Buffer::null(),
+                        buffer: self.inner.fallbacks.as_ref().map_or(vk::Buffer::null(), |fb| fb.buffer),
                         offset: 0,
                         range: vk::WHOLE_SIZE,
                     }),

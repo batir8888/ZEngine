@@ -167,8 +167,16 @@ fn cbuffers(listing: &str) -> impl Iterator<Item = (&str, u32)> {
 fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     let last = CB_BASE + MAX_CB_SLOTS - 1;
     let (code, listing) = dxil(source, entry, stage.profile(), defines, &[])?;
-    if globals_register(&listing).is_none_or(|r| r == last) {
+    let Some(g_reg) = globals_register(&listing) else {
         return Ok((code, listing));
+    };
+    if g_reg == last {
+        return Ok((code, listing));
+    }
+    if let Some((name, _)) = cbuffers(&listing).find(|&(name, reg)| name != "$Globals" && reg == last) {
+        return Err(format!(
+            "{entry}: cbuffer {name} uses register(b{last}), which is reserved for variables outside a cbuffer ($Globals)"
+        ));
     }
     let mut reserved = format!("{source}\n");
     for b in CB_BASE..last {
