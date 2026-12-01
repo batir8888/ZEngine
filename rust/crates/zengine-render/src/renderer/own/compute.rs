@@ -10,42 +10,50 @@ use super::*;
 use crate::compute::{Dispatch, KERNEL_DEFINES, Kernel};
 use crate::dxc::{CB_BASE, MAX_CB_SLOTS, SRV_BASE, Stage, UAV_BASE};
 use crate::rhi::{BufferRange, BufferUsage};
-use gpu::Bind;
-use gpu::{SRV_SLOTS, UAV_SLOTS};
 
 /// A kernel's pipeline, and the buffers it reads or writes as raw bytes (`ByteAddressBuffer`): their views are raw,
 /// those of the others structured with the buffer's stride.
-pub(super) struct OwnKernel {
-    pipeline: gpu::Pipeline,
+pub(super) struct OwnKernel<B: OwnBackend> {
+    pipeline: B::Pipeline,
     raw: BTreeSet<String>,
 }
 
-pub(super) type OwnCompute = crate::compute::Compute<OwnKernel, gpu::Buffer>;
+pub(super) type OwnCompute<B> = crate::compute::Compute<OwnKernel<B>, <B as OwnBackend>::Buffer>;
 
 /// A copy of a compute buffer on its way to memory: the list's fence and the part of the buffer asked for.
-pub(super) struct PendingRead {
-    back: gpu::Buffer,
+pub(super) struct PendingRead<B: OwnBackend> {
+    back: B::Buffer,
     fence: u64,
     offset: usize,
     len: usize,
 }
 
 /// The reads of compute buffers not yet taken, by id (from 1).
-#[derive(Default)]
-pub(super) struct Reads {
-    pending: std::collections::BTreeMap<i32, PendingRead>,
+pub(super) struct Reads<B: OwnBackend> {
+    pending: std::collections::BTreeMap<i32, PendingRead<B>>,
     last: i32,
 }
 
-fn build_kernel(device: &gpu::Device, source: &str, path: &str, name: &str) -> Result<Kernel<OwnKernel>, String> {
+impl<B: OwnBackend> Default for Reads<B> {
+    fn default() -> Self {
+        Self { pending: std::collections::BTreeMap::new(), last: 0 }
+    }
+}
+
+fn build_kernel<B: OwnBackend>(
+    device: &B::Device,
+    source: &str,
+    path: &str,
+    name: &str,
+) -> Result<Kernel<OwnKernel<B>>, String> {
     let defines = KERNEL_DEFINES.map(str::to_owned);
     let compiled = if crate::passthrough::uses_ray_queries(source) {
         if !device.ray_queries() {
             return Err(format!("{path}: kernel {name}: this GPU has no ray queries (DXR 1.1)"));
         }
-        gpu::compile_ray_kernel(source, name, &defines)
+        B::compile_ray_kernel(source, name, &defines)
     } else {
-        gpu::compile_stage(source, name, Stage::Compute, &defines)
+        B::compile_stage(source, name, Stage::Compute, &defines)
     };
     let (dxil, listing) = compiled.map_err(|e| format!("{path}: {e}"))?;
     let reflection = crate::dxil_reflect::reflect(&listing).map_err(|e| format!("{path}: kernel {name}: {e}"))?;
@@ -53,9 +61,9 @@ fn build_kernel(device: &gpu::Device, source: &str, path: &str, name: &str) -> R
     for (binding, rname, kind) in &reflection.resources {
         let (base, slots, class) = match kind {
             BindKind::Uniform { .. } => (CB_BASE, MAX_CB_SLOTS, 'b'),
-            BindKind::Storage { read_only: true } => (SRV_BASE, SRV_SLOTS, 't'),
-            BindKind::Storage { read_only: false } => (UAV_BASE, UAV_SLOTS, 'u'),
-            BindKind::AccelerationStructure => (SRV_BASE, SRV_SLOTS, 't'),
+            BindKind::Storage { read_only: true } => (SRV_BASE, B::SRV_SLOTS, 't'),
+            BindKind::Storage { read_only: false } => (UAV_BASE, B::UAV_SLOTS, 'u'),
+            BindKind::AccelerationStructure => (SRV_BASE, B::SRV_SLOTS, 't'),
             _ => return Err(format!("{path}: kernel {name}: '{rname}' is not a buffer")),
         };
         if !(base..base + slots).contains(binding) {
@@ -68,10 +76,10 @@ fn build_kernel(device: &gpu::Device, source: &str, path: &str, name: &str) -> R
 }
 
 /// Records `d` with `groups` thread groups and submits it; `tlas`: its acceleration structures by binding.
-fn run(
-    device: &gpu::Device,
-    d: &Dispatch<'_, OwnKernel, gpu::Buffer>,
-    tlas: &[(u32, Arc<gpu::AccelStructure>)],
+fn run<B: OwnBackend>(
+    device: &B::Device,
+    d: &Dispatch<'_, OwnKernel<B>, B::Buffer>,
+    tlas: &[(u32, Arc<B::AccelStructure>)],
     groups: [u32; 3],
 ) -> Result<(), String> {
     let mut list = device.command_list()?;
@@ -79,7 +87,7 @@ fn run(
     for (binding, data) in &d.constants {
         list.set_constants(binding - CB_BASE, data)?;
     }
-    let (mut srvs, mut uavs) = (Vec::new(), Vec::new());
+    let (mut srvs, mut uavs): (Vec<OwnBind<'_, B>>, Vec<OwnBind<'_, B>>) = (Vec::new(), Vec::new());
     for &(binding, name, b) in &d.buffers {
         let stride = if d.pipeline.raw.contains(name) { 0 } else { b.stride as u32 };
         let range = BufferRange { offset: 0, size: (b.count * b.stride) as u64, stride };
@@ -109,14 +117,14 @@ fn run(
     device.submit(list).map(|_| ())
 }
 
-impl State {
+impl<B: OwnBackend> State<B> {
     fn compute_state(
         &mut self,
         db: &mut AssetDatabase,
         shader_ref: &str,
-    ) -> Option<&mut crate::compute::ComputeState<OwnKernel>> {
+    ) -> Option<&mut crate::compute::ComputeState<OwnKernel<B>>> {
         let device = &self.device;
-        let mut build = |source: &str, path: &str, name: &str| build_kernel(device, source, path, name);
+        let mut build = |source: &str, path: &str, name: &str| build_kernel::<B>(device, source, path, name);
         self.compute.state(&mut self.shaders, &mut self.shader_errors, db, shader_ref, &mut build)
     }
 
@@ -173,7 +181,7 @@ impl State {
             };
             tlas.push((binding, t));
         }
-        match run(&self.device, &d, &tlas, [x, y, z]) {
+        match run::<B>(&self.device, &d, &tlas, [x, y, z]) {
             Ok(()) => true,
             Err(e) => {
                 log_error!("Compute kernel {}: {e}", d.kernel);
@@ -230,7 +238,7 @@ impl State {
     pub fn compute_read_start(&mut self, buffer: i32, offset: usize, len: usize) -> i32 {
         let Some(b) = self.compute.buffer_to_read(buffer, offset, len) else { return 0 };
         let size = (b.count * b.stride) as u64;
-        let start = || -> Result<PendingRead, String> {
+        let start = || -> Result<PendingRead<B>, String> {
             let back = self.device.create_buffer(size, BufferUsage::MAP_READ)?;
             let mut list = self.device.command_list()?;
             list.copy_buffer(&b.buffer, 0, &back, 0, size);

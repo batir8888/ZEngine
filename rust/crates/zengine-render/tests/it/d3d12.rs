@@ -7,10 +7,8 @@
 use crate::common::{ALONE, BUILTIN_PROGRAMS, alone, alone_with, located, scalar_of};
 use std::time::Instant;
 use zengine_assets::AssetDatabase;
-use zengine_gi::BakeScene;
 use zengine_render::d3d12::{self, Bind, Device};
 use zengine_render::dxc::{self, Stage, compile_dxil_stage};
-use zengine_render::gpu_bake::GpuBaker;
 use zengine_render::program::{self, input_semantics};
 use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
 use zengine_render::rhi::{
@@ -1150,10 +1148,6 @@ fn a_window_renders_on_the_first_api_of_the_list() {
             r.present(false);
         }
     }
-    let mut db = AssetDatabase::new();
-    let room = super::gpu_bake::room(&mut db);
-    let scene = BakeScene::from_scene(&mut db, &room);
-    assert!(GpuBaker::new(&scene).unwrap().is_own_d3d12());
 }
 
 /// Runs without a window too, and the tools and tests that take no list.

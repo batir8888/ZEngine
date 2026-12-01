@@ -14,11 +14,10 @@ use crate::renderer::rc_scene::{
     kernel_source, left_centre, rt_lights,
 };
 use crate::rhi::{BufferRange, BufferUsage, Dimension};
-use gpu::Bind;
 use std::collections::hash_map::Entry;
 use zengine_core::log_warn;
-use zengine_gi::SkyImage;
-use zengine_gi::realtime::{RtLight, RtObject};
+use zengine_gi_data::SkyImage;
+use zengine_gi_data::rt::{RtLight, RtObject};
 use zengine_math::f16_bits;
 
 /// Views with probes of their own at most; others read those of the view used last.
@@ -60,18 +59,18 @@ struct Params {
     box_hi: [[f32; 4]; BOXES],
 }
 
-struct Kernels {
-    trace: gpu::Pipeline,
-    renew: gpu::Pipeline,
-    texels: gpu::Pipeline,
-    rays: gpu::Pipeline,
+struct Kernels<B: OwnBackend> {
+    trace: B::Pipeline,
+    renew: B::Pipeline,
+    texels: B::Pipeline,
+    rays: B::Pipeline,
 }
 
-impl Kernels {
-    fn new(device: &gpu::Device) -> Result<Kernels, String> {
+impl<B: OwnBackend> Kernels<B> {
+    fn new(device: &B::Device) -> Result<Kernels<B>, String> {
         let source = kernel_source();
-        let kernel = |entry: &str| -> Result<gpu::Pipeline, String> {
-            let (code, _) = gpu::compile_stage(&source, entry, Stage::Compute, &[])?;
+        let kernel = |entry: &str| -> Result<B::Pipeline, String> {
+            let (code, _) = B::compile_stage(&source, entry, Stage::Compute, &[])?;
             device.create_compute_pipeline(&code)
         };
         Ok(Kernels {
@@ -84,20 +83,25 @@ impl Kernels {
 }
 
 /// A buffer of the scene that grows: `capacity` items.
-#[derive(Default)]
-struct Grown {
-    buffer: Option<gpu::Buffer>,
+struct Grown<B: OwnBackend> {
+    buffer: Option<B::Buffer>,
     capacity: usize,
     /// Items written.
     written: usize,
 }
 
-impl Grown {
+impl<B: OwnBackend> Default for Grown<B> {
+    fn default() -> Self {
+        Self { buffer: None, capacity: 0, written: 0 }
+    }
+}
+
+impl<B: OwnBackend> Grown<B> {
     /// Writes `items` from `from` on (all of them when the buffer is made anew).
     fn upload<T: bytemuck::Pod>(
         &mut self,
-        device: &gpu::Device,
-        list: &mut gpu::CommandList,
+        device: &B::Device,
+        list: &mut B::CommandList,
         items: &[T],
         mut from: usize,
     ) -> Result<(), String> {
@@ -116,7 +120,7 @@ impl Grown {
         Ok(())
     }
 
-    fn bind<T>(&self) -> Bind<'_> {
+    fn bind<T>(&self) -> OwnBind<'_, B> {
         let stride = std::mem::size_of::<T>();
         match &self.buffer {
             Some(b) => {
@@ -128,17 +132,16 @@ impl Grown {
 }
 
 /// The trees, maps, lights and sky of a scene on the GPU.
-#[derive(Default)]
-struct SceneRays {
+struct SceneRays<B: OwnBackend> {
     data: RcScene,
-    nodes: Grown,
-    tris: Grown,
-    tile_info: Grown,
-    texels: Grown,
-    instances: Grown,
-    top: Grown,
-    lights: Grown,
-    sky: Grown,
+    nodes: Grown<B>,
+    tris: Grown<B>,
+    tile_info: Grown<B>,
+    texels: Grown<B>,
+    instances: Grown<B>,
+    top: Grown<B>,
+    lights: Grown<B>,
+    sky: Grown<B>,
     pools: u64,
     placed: u64,
     light_list: Vec<RtLight>,
@@ -149,7 +152,31 @@ struct SceneRays {
     last_used: u64,
 }
 
-impl SceneRays {
+impl<B: OwnBackend> Default for SceneRays<B> {
+    fn default() -> Self {
+        Self {
+            data: RcScene::default(),
+            nodes: Grown::default(),
+            tris: Grown::default(),
+            tile_info: Grown::default(),
+            texels: Grown::default(),
+            instances: Grown::default(),
+            top: Grown::default(),
+            lights: Grown::default(),
+            sky: Grown::default(),
+            pools: 0,
+            placed: 0,
+            light_list: Vec::new(),
+            sky_image: None,
+            ambient: [[0.0; 4]; 3],
+            objects_version: 0,
+            objects_age: 0,
+            last_used: 0,
+        }
+    }
+}
+
+impl<B: OwnBackend> SceneRays<B> {
     /// Takes the objects; the boxes of what changed.
     fn set_objects(&mut self, objects: Vec<RtObject>) -> Vec<Aabb> {
         self.data.set_objects(objects)
@@ -170,10 +197,10 @@ impl SceneRays {
     }
 
     /// Writes what changed into the buffers.
-    fn upload(&mut self, device: &gpu::Device, list: &mut gpu::CommandList) -> Result<(), String> {
+    fn upload(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
         let d = &self.data;
         let fresh = self.pools != d.pools;
-        let from = |g: &Grown| if fresh { 0 } else { g.written };
+        let from = |g: &Grown<B>| if fresh { 0 } else { g.written };
         let (n, t, ti, tx) = (from(&self.nodes), from(&self.tris), from(&self.tile_info), from(&self.texels));
         self.nodes.upload(device, list, &d.nodes, n)?;
         self.tris.upload(device, list, &d.tris, t)?;
@@ -188,7 +215,7 @@ impl SceneRays {
         Ok(())
     }
 
-    fn upload_light(&mut self, device: &gpu::Device, list: &mut gpu::CommandList) -> Result<(), String> {
+    fn upload_light(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
         self.lights.upload(device, list, &gpu_lights(&self.light_list), 0)?;
         if let Some(sky) = &self.sky_image {
             self.sky.upload(device, list, &gpu_sky(sky), 0)?;
@@ -197,7 +224,7 @@ impl SceneRays {
     }
 
     /// t0..t7 of the kernels.
-    fn binds(&self) -> [Bind<'_>; 8] {
+    fn binds(&self) -> [OwnBind<'_, B>; 8] {
         use crate::renderer::rc_scene::{GpuInstance, GpuLight, GpuNode, GpuTri};
         [
             self.nodes.bind::<GpuNode>(),
@@ -218,13 +245,13 @@ fn far_offset(c: usize) -> u32 {
 }
 
 /// The probes of a view: their buffers and textures, and where the rounds of rays stand.
-struct ViewProbes {
+struct ViewProbes<B: OwnBackend> {
     scene: u64,
-    far: gpu::Buffer,
-    light: gpu::Buffer,
-    stamps: gpu::Buffer,
-    walls: gpu::Buffer,
-    textures: ProbeViews,
+    far: B::Buffer,
+    light: B::Buffer,
+    stamps: B::Buffer,
+    walls: B::Buffer,
+    textures: ProbeViews<B>,
     corners: [[i32; 3]; CASCADES],
     /// The corners the textures hold.
     shown: [[i32; 3]; CASCADES],
@@ -242,19 +269,19 @@ struct ViewProbes {
     last_used: u64,
 }
 
-impl ViewProbes {
+impl<B: OwnBackend> ViewProbes<B> {
     fn new(
-        device: &gpu::Device,
-        list: &mut gpu::CommandList,
+        device: &B::Device,
+        list: &mut B::CommandList,
         scene: u64,
         camera: Vec3,
         ambient: &[[f32; 4]; 3],
-    ) -> Result<ViewProbes, String> {
+    ) -> Result<ViewProbes<B>, String> {
         let storage = BufferUsage::READ | BufferUsage::STORAGE;
         let far = device.create_buffer(far_offset(CASCADES) as u64 * 8, storage)?;
         let light = device.create_buffer((CASCADES * PROBES * 64) as u64, storage)?;
         let stamps = device.create_buffer((CASCADES * PROBES * 16) as u64, storage)?;
-        list.clear_buffer(&stamps, 0, stamps.size)?;
+        list.clear_buffer(&stamps, 0, stamps.size())?;
         let walls = device.create_buffer((CASCADES * PROBES * 16) as u64, storage)?;
         let [nx, ny, nz] = COUNTS.map(|n| n as u32);
         // The grids side by side, then what they know about walls in their cells (in the red texture).
@@ -280,7 +307,7 @@ impl ViewProbes {
             list.write_texture(&texture, 0, 0, &bytes)?;
             views.push(device.create_view(&texture, &whole(&desc))?);
         }
-        let textures: [gpu::View; 3] = views.try_into().map_err(|_| "three probe textures")?;
+        let textures: [B::View; 3] = views.try_into().map_err(|_| "three probe textures")?;
         let corners = std::array::from_fn(|c| corner_around(camera, SPACINGS[c]));
         Ok(ViewProbes {
             scene,
@@ -333,7 +360,7 @@ impl ViewProbes {
         self.since.iter().all(|&s| s >= REFINED_ROUNDS)
     }
 
-    fn params(&self, scene: &SceneRays) -> Params {
+    fn params(&self, scene: &SceneRays<B>) -> Params {
         let corner = std::array::from_fn(|c| {
             let [x, y, z] = self.corners[c];
             [x, y, z, far_offset(c) as i32]
@@ -363,22 +390,22 @@ impl ViewProbes {
     /// Records this frame's work: the boxes of changes, rounds of rays up to the budget, the textures.
     fn record(
         &mut self,
-        list: &mut gpu::CommandList,
-        kernels: &Kernels,
-        scene: &SceneRays,
+        list: &mut B::CommandList,
+        kernels: &Kernels<B>,
+        scene: &SceneRays<B>,
         budget: u32,
     ) -> Result<(), String> {
         let mut p = self.params(scene);
-        let storage = |list: &mut gpu::CommandList, s: &Self| {
+        let storage = |list: &mut B::CommandList, s: &Self| {
             list.set_storage(&[
-                Bind::Buffer(&s.far, BufferRange { offset: 0, size: s.far.size, stride: 8 }),
-                Bind::Buffer(&s.light, BufferRange { offset: 0, size: s.light.size, stride: 16 }),
-                Bind::Buffer(&s.stamps, BufferRange { offset: 0, size: s.stamps.size, stride: 16 }),
+                Bind::Buffer(&s.far, BufferRange { offset: 0, size: s.far.size(), stride: 8 }),
+                Bind::Buffer(&s.light, BufferRange { offset: 0, size: s.light.size(), stride: 16 }),
+                Bind::Buffer(&s.stamps, BufferRange { offset: 0, size: s.stamps.size(), stride: 16 }),
                 Bind::Texture(&s.textures[0]),
                 Bind::Texture(&s.textures[1]),
                 Bind::Texture(&s.textures[2]),
                 Bind::None,
-                Bind::Buffer(&s.walls, BufferRange { offset: 0, size: s.walls.size, stride: 16 }),
+                Bind::Buffer(&s.walls, BufferRange { offset: 0, size: s.walls.size(), stride: 16 }),
             ])
         };
         let all = (CASCADES * PROBES) as u32;
@@ -444,27 +471,39 @@ impl ViewProbes {
 }
 
 /// What the radiance cascades of a renderer keep.
-#[derive(Default)]
-pub(super) struct Cascades {
-    kernels: Option<Kernels>,
+pub(super) struct Cascades<B: OwnBackend> {
+    kernels: Option<Kernels<B>>,
     /// The kernels could not be made on this GPU (a browser's WebGPU with fewer storage buffers per stage than
     /// `CSTrace` binds): there is no automatic lighting, rather than no picture.
     unsupported: bool,
-    scenes: FastMap<u64, SceneRays>,
-    views: FastMap<u64, ViewProbes>,
+    scenes: FastMap<u64, SceneRays<B>>,
+    views: FastMap<u64, ViewProbes<B>>,
     gather: Gather,
     frame: u64,
 }
 
-impl Cascades {
+impl<B: OwnBackend> Default for Cascades<B> {
+    fn default() -> Self {
+        Self {
+            kernels: None,
+            unsupported: false,
+            scenes: FastMap::default(),
+            views: FastMap::default(),
+            gather: Gather::default(),
+            frame: 0,
+        }
+    }
+}
+
+impl<B: OwnBackend> Cascades<B> {
     /// Keeps the probes of this view going and fills the frame constants; the textures, None where there are none
     /// (see [`ViewParams::gi_view`]). `auto_sky` is the backend's sky of `update_environment`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn update<G: DrawGpu>(
         &mut self,
-        device: &gpu::Device,
-        list: &mut gpu::CommandList,
-        timers: &mut Timers,
+        device: &B::Device,
+        list: &mut B::CommandList,
+        timers: &mut Timers<B>,
         draws: &List<G>,
         auto_sky: Option<&AutoSky>,
         db: &mut AssetDatabase,
@@ -472,7 +511,7 @@ impl Cascades {
         vp: &ViewParams<'_>,
         lights: &[LightInfo],
         f: &mut FrameCb,
-    ) -> Result<Option<ProbeViews>, String> {
+    ) -> Result<Option<ProbeViews<B>>, String> {
         if !vp.auto_lighting || !vp.scene_lighting || self.unsupported {
             return Ok(None);
         }
@@ -534,8 +573,8 @@ impl Cascades {
     #[allow(clippy::too_many_arguments)]
     fn step<G: DrawGpu>(
         &mut self,
-        device: &gpu::Device,
-        list: &mut gpu::CommandList,
+        device: &B::Device,
+        list: &mut B::CommandList,
         key: u64,
         draws: &List<G>,
         auto_sky: Option<&AutoSky>,
@@ -623,36 +662,36 @@ impl Cascades {
     /// way at all. Instances are in the order of the tree over them: [`Self::instance_ids`] says which is which.
     pub(super) fn trace_rays(
         &mut self,
-        device: &gpu::Device,
+        device: &B::Device,
         objects: Vec<RtObject>,
         rays: &[[f32; 8]],
     ) -> Result<(Vec<[f32; 12]>, Vec<u64>), String> {
         if self.kernels.is_none() {
             self.kernels = Some(Kernels::new(device)?);
         }
-        let mut scene = SceneRays::default();
+        let mut scene = SceneRays::<B>::default();
         scene.set_objects(objects);
         let mut list = device.command_list()?;
         scene.upload(device, &mut list)?;
         scene.upload_light(device, &mut list)?;
-        let mut input = Grown::default();
+        let mut input = Grown::<B>::default();
         input.upload(device, &mut list, rays, 0)?;
         let bytes = (rays.len().max(1) * 48) as u64;
         let output = device.create_buffer(bytes, BufferUsage::STORAGE | BufferUsage::READ)?;
         let staging = device.create_buffer(bytes, BufferUsage::MAP_READ)?;
         let kernels = self.kernels.as_ref().expect("made");
-        let probes = ViewProbes::new(device, &mut list, 0, Vec3::ZERO, &scene.ambient)?;
+        let probes = ViewProbes::<B>::new(device, &mut list, 0, Vec3::ZERO, &scene.ambient)?;
         let mut p = probes.params(&scene);
         p.count = rays.len() as u32;
         list.set_pipeline(&kernels.rays);
         list.set_constants(0, bytemuck::bytes_of(&p))?;
-        let mut resources: Vec<Bind> = scene.binds().to_vec();
+        let mut resources: Vec<OwnBind<'_, B>> = scene.binds().to_vec();
         resources.push(match &input.buffer {
-            Some(b) => Bind::Buffer(b, BufferRange { offset: 0, size: b.size, stride: 16 }),
+            Some(b) => Bind::Buffer(b, BufferRange { offset: 0, size: b.size(), stride: 16 }),
             None => Bind::None,
         });
         list.set_resources(&resources)?;
-        let mut storage = vec![Bind::None; 6];
+        let mut storage: Vec<OwnBind<'_, B>> = vec![Bind::None; 6];
         storage.push(Bind::Buffer(&output, BufferRange { offset: 0, size: bytes, stride: 16 }));
         list.set_storage(&storage)?;
         list.dispatch((rays.len() as u32).div_ceil(GROUP), 1, 1);

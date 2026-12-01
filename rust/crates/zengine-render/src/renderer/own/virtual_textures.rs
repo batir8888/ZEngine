@@ -6,7 +6,6 @@ use std::sync::Arc;
 use super::*;
 use crate::renderer::vt::{VirtualTexturing, VtGpu};
 use crate::rhi::{BufferRange, BufferUsage, Filter, Format, SamplerDesc, TextureDesc, Usage, ViewDesc};
-use gpu::{self, Bind};
 
 enum Reading {
     /// Copied on a list that is not submitted yet.
@@ -15,35 +14,40 @@ enum Reading {
     Submitted(u64),
 }
 
-#[derive(Default)]
-struct Resources {
+struct Resources<B: OwnBackend> {
     /// The cache: sRGB and linear views.
     cache: Option<(View, View)>,
     /// The feedback buffer and its words.
-    feedback: Option<(Arc<gpu::Buffer>, u32)>,
-    readback: Option<(gpu::Buffer, Reading)>,
-    spare: Option<gpu::Buffer>,
+    feedback: Option<(Arc<B::Buffer>, u32)>,
+    readback: Option<(B::Buffer, Reading)>,
+    spare: Option<B::Buffer>,
     /// s14: filtering between the texels of a tile.
-    sampler: Option<gpu::Sampler>,
+    sampler: Option<B::Sampler>,
 }
 
-struct Gpu<'a> {
-    device: &'a gpu::Device,
-    list: &'a mut gpu::CommandList,
-    resources: &'a mut Resources,
+impl<B: OwnBackend> Default for Resources<B> {
+    fn default() -> Self {
+        Self { cache: None, feedback: None, readback: None, spare: None, sampler: None }
+    }
+}
+
+struct Gpu<'a, B: OwnBackend> {
+    device: &'a B::Device,
+    list: &'a mut B::CommandList,
+    resources: &'a mut Resources<B>,
     failed: Option<String>,
 }
 
-impl Gpu<'_> {
+impl<B: OwnBackend> Gpu<'_, B> {
     fn checked<R>(&mut self, result: Result<R, String>) -> Option<R> {
         result.map_err(|e| self.failed = Some(e)).ok()
     }
 }
 
-impl VtGpu for Gpu<'_> {
-    type Table = gpu::Texture;
+impl<B: OwnBackend> VtGpu for Gpu<'_, B> {
+    type Table = B::Texture;
 
-    fn create_table(&mut self, dims: [u32; 2], levels: u32) -> Option<(gpu::Texture, View)> {
+    fn create_table(&mut self, dims: [u32; 2], levels: u32) -> Option<(B::Texture, View)> {
         let mut desc = TextureDesc::d2(dims[0], dims[1], Format::R32Uint, Usage::SAMPLED);
         desc.mips = levels;
         let table = self.device.create_texture(&desc);
@@ -78,12 +82,14 @@ impl VtGpu for Gpu<'_> {
     }
 
     fn write_tile(&mut self, x: u32, y: u32, size: u32, texels: &[u8]) {
-        let Some(view) = self.resources.cache.as_ref().and_then(|(srgb, _)| srgb.as_own()).cloned() else { return };
+        let Some(view) = self.resources.cache.as_ref().and_then(|(srgb, _)| srgb.as_own::<B>()).cloned() else {
+            return;
+        };
         let written = self.list.write_texture_box(&view, [x, y, 0], [size, size, 1], texels);
         self.checked(written);
     }
 
-    fn write_table(&mut self, table: &gpu::Texture, level: u32, _size: [u32; 2], pages: &[u32]) {
+    fn write_table(&mut self, table: &B::Texture, level: u32, _size: [u32; 2], pages: &[u32]) {
         let written = self.list.write_texture(table, level, 0, bytemuck::cast_slice(pages));
         self.checked(written);
     }
@@ -104,7 +110,7 @@ impl VtGpu for Gpu<'_> {
         let Some((feedback, words)) = self.resources.feedback.clone() else { return };
         if let Some(n) = read {
             let bytes = n as u64 * 4;
-            let spare = self.resources.spare.take().filter(|b| b.size >= bytes);
+            let spare = self.resources.spare.take().filter(|b| b.size() >= bytes);
             let buffer = match spare {
                 Some(b) => b,
                 None => {
@@ -122,15 +128,20 @@ impl VtGpu for Gpu<'_> {
 }
 
 /// Virtual texturing on the GPU.
-#[derive(Default)]
-pub(super) struct VirtualTextures {
-    pub policy: VirtualTexturing<gpu::Texture>,
-    resources: Resources,
+pub(super) struct VirtualTextures<B: OwnBackend> {
+    pub policy: VirtualTexturing<B::Texture>,
+    resources: Resources<B>,
 }
 
-impl VirtualTextures {
+impl<B: OwnBackend> Default for VirtualTextures<B> {
+    fn default() -> Self {
+        Self { policy: VirtualTexturing::default(), resources: Resources::default() }
+    }
+}
+
+impl<B: OwnBackend> VirtualTextures<B> {
     /// Once per view, before the view's list is made.
-    pub fn update(&mut self, device: &gpu::Device) -> Result<(), String> {
+    pub fn update(&mut self, device: &B::Device) -> Result<(), String> {
         if !self.policy.active() {
             return Ok(());
         }
@@ -150,8 +161,8 @@ impl VirtualTextures {
     /// The page table and the constants of the property showing `tex` (white when it cannot be virtual).
     pub fn property(
         &mut self,
-        device: &gpu::Device,
-        list: &mut gpu::CommandList,
+        device: &B::Device,
+        list: &mut B::CommandList,
         tex: Option<Arc<Texture>>,
     ) -> Result<Option<(View, [f32; 4])>, String> {
         let mut gpu = Gpu { device, list, resources: &mut self.resources, failed: None };
@@ -163,7 +174,7 @@ impl VirtualTextures {
     }
 
     /// The views of the cache (sRGB, linear) and its sampler.
-    pub fn cache(&mut self, device: &gpu::Device) -> Result<Option<(View, View, gpu::Sampler)>, String> {
+    pub fn cache(&mut self, device: &B::Device) -> Result<Option<(View, View, B::Sampler)>, String> {
         let Some((srgb, linear)) = self.resources.cache.clone() else { return Ok(None) };
         let sampler = match self.resources.sampler {
             Some(s) => s,
@@ -176,13 +187,13 @@ impl VirtualTextures {
     }
 
     /// The buffer of u1, which shaders mark the pages they sample in.
-    pub fn feedback(&self) -> Option<Arc<gpu::Buffer>> {
+    pub fn feedback(&self) -> Option<Arc<B::Buffer>> {
         self.resources.feedback.as_ref().map(|f| f.0.clone())
     }
 }
 
 /// Lets the next draws mark the pages they sample in `feedback` (u1).
-pub(super) fn bind_feedback(list: &mut gpu::CommandList, feedback: &gpu::Buffer) -> Result<(), String> {
-    let range = BufferRange { offset: 0, size: feedback.size, stride: 4 };
+pub(super) fn bind_feedback<B: OwnBackend>(list: &mut B::CommandList, feedback: &B::Buffer) -> Result<(), String> {
+    let range = BufferRange { offset: 0, size: feedback.size(), stride: 4 };
     list.set_unordered_storage(&[Bind::None, Bind::Buffer(feedback, range)])
 }

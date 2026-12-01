@@ -9,8 +9,8 @@ use zengine_gi::trace::{Rng, sphere};
 use zengine_gi::{
     BakeJob, BakeScene, BakeSettings, LightingData, RayTracer, TracePass, TracerFactory, VolumeSpec, lightmap_targets,
 };
+use zengine_gi_gpu::{self as gpu_bake, GpuBaker};
 use zengine_math::{Aabb, Color, Quat, Vec3};
-use zengine_render::gpu_bake::{self, GpuBaker};
 use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
 use zengine_scene::{Scene, static_flags};
 
@@ -308,4 +308,17 @@ fn a_tracer_that_fails_leaves_the_bake_to_the_cpu() {
     assert!(job.is_done());
     let data = job.take_result().unwrap();
     assert!(data.probe_grids[0].probes.iter().flatten().any(|&c| c != 0.0));
+}
+
+#[cfg(windows)]
+#[test]
+fn gpu_bake_uses_own_d3d12_by_default() {
+    if std::env::var("ZENGINE_OWN_BACKEND").as_deref() == Ok("vulkan") {
+        return;
+    }
+    let mut db = AssetDatabase::new();
+    let s = room(&mut db);
+    let scene = BakeScene::from_scene(&mut db, &s);
+    let Some(gpu) = baker(&scene) else { return };
+    assert!(gpu.is_own_d3d12(), "GPU bake should use the own D3D12 backend on Windows by default");
 }

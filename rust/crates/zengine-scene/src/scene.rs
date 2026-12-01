@@ -655,17 +655,25 @@ impl Scene {
     // ------------------------------------------------------------------ components
 
     /// Adds a component by type name ("Transform" returns the existing Transform id).
+    /// UI components (`UIImage`, `UIText`, `UIButton`, `UIToggle`, `UISlider`) ensure the object has a `RectTransform`
+    /// first so the editor, CLI, remote RPC and scripts create renderable UI elements alike.
     pub fn add_component(&mut self, go: ObjectId, type_name: &str) -> Option<ObjectId> {
         if type_name == Transform::TYPE_NAME {
             return self.objects.get(&go).map(|g| self.tf.id[g.slot as usize]);
         }
-        match ComponentRegistry::create(type_name) {
-            Some(c) => self.add_component_boxed(go, c),
-            None => {
-                log_warn!("Unknown component type '{type_name}'");
-                None
-            }
+        let Some(c) = ComponentRegistry::create(type_name) else {
+            log_warn!("Unknown component type '{type_name}'");
+            return None;
+        };
+        let needs_rect = matches!(type_name, "UIImage" | "UIText" | "UIButton" | "UIToggle" | "UISlider");
+        if needs_rect
+            && self.objects.contains_key(&go)
+            && self.find_component_by_name(go, "RectTransform").is_none()
+            && let Some(rt) = ComponentRegistry::create("RectTransform")
+        {
+            self.add_component_boxed(go, rt);
         }
+        self.add_component_boxed(go, c)
     }
 
     pub fn add<T: Component>(&mut self, go: ObjectId, c: T) -> Option<ObjectId> {

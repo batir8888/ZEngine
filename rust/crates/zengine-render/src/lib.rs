@@ -17,9 +17,6 @@ pub mod dxc;
 pub mod dxil_reflect;
 pub mod glsl;
 pub mod gpu;
-// Lighting bakes run in the editor and the CLI.
-#[cfg(not(target_os = "emscripten"))]
-pub mod gpu_bake;
 pub mod passthrough;
 pub mod precompile;
 pub mod program;

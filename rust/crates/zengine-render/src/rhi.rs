@@ -459,3 +459,31 @@ pub struct BufferRange {
     pub size: u64,
     pub stride: u32,
 }
+
+/// A render program's compiled stages for a backend's `PipelineCache`, the vertex stage's input semantics
+/// (`program::input_semantics`) and the colour targets the pixel stage writes.
+pub struct Program {
+    /// The program's id: the key's `program`.
+    pub id: u64,
+    pub vs: Vec<u8>,
+    pub ps: Option<Vec<u8>>,
+    pub semantics: Vec<(String, u32)>,
+    pub outputs: u32,
+}
+
+/// What a register of a table holds, generic over the backend's view, buffer and acceleration structure types.
+pub enum Bind<'a, V, B, A> {
+    None,
+    Texture(&'a V),
+    Buffer(&'a B, BufferRange),
+    /// A top level acceleration structure (texture registers only).
+    Accel(&'a A),
+}
+
+impl<V, B, A> Clone for Bind<'_, V, B, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<V, B, A> Copy for Bind<'_, V, B, A> {}

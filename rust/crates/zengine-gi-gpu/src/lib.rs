@@ -15,13 +15,13 @@ use zengine_gi::{BakeScene, ProbeSum, RayTracer, TexelSum, TracePass, TracerFact
 use zengine_math::Vec3;
 
 // The baker runs on the platform's own backend: the two have one interface.
-#[cfg(windows)]
-use crate::d3d12 as gpu;
-use crate::dxc::Stage;
-use crate::rhi::{BufferRange, BufferUsage};
-#[cfg(not(windows))]
-use crate::vulkan as gpu;
 use gpu::Bind;
+#[cfg(windows)]
+use zengine_render::d3d12 as gpu;
+use zengine_render::dxc::Stage;
+use zengine_render::rhi::{BufferRange, BufferUsage};
+#[cfg(not(windows))]
+use zengine_render::vulkan as gpu;
 
 /// HLSL, compiled through the shader cache: baking needs DXC (the editor and `zengine` have it), and the engine's own
 /// backends take it as they take the renderer's shaders.
@@ -260,11 +260,11 @@ impl GpuBaker {
     pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
         #[cfg(windows)]
         {
-            Self::new_own(scene, crate::renderer::d3d12_debug())
+            Self::new_own(scene, std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1"))
         }
         #[cfg(not(windows))]
         {
-            Self::new_own(scene, crate::renderer::vulkan_debug())
+            Self::new_own(scene, std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1"))
         }
     }
 

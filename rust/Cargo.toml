@@ -31,6 +31,8 @@ zengine-script = { path = "crates/zengine-script" }
 zengine-ui = { path = "crates/zengine-ui" }
 zengine-remote = { path = "crates/zengine-remote" }
 zengine-gi = { path = "crates/zengine-gi" }
+zengine-gi-data = { path = "crates/zengine-gi-data" }
+zengine-gi-gpu = { path = "crates/zengine-gi-gpu" }
 zengine-basisu = { path = "crates/zengine-basisu" }
 zengine-basisu-encode = { path = "crates/zengine-basisu-encode" }
 zengine-build = { path = "crates/zengine-build" }

@@ -54,15 +54,7 @@ pub fn lightmap_targets(db: &mut AssetDatabase, scene: &Scene) -> Vec<LightmapTa
     out
 }
 
-/// Where a renderer's lightmap is: atlas, pixel rectangle and the UV transform (lightmap UV * xy + zw).
-#[derive(Clone, Debug, PartialEq)]
-pub struct LightmapEntry {
-    pub object: ObjectId,
-    pub mesh_ref: String,
-    pub atlas: u32,
-    pub rect: [u32; 4],
-    pub scale_offset: [f32; 4],
-}
+pub use zengine_gi_data::LightmapEntry;
 
 /// A point of a surface a texel stands for.
 #[derive(Clone, Copy, Debug)]

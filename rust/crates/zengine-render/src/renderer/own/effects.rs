@@ -12,48 +12,52 @@ use crate::renderer::effects::{
 };
 use crate::rhi::{BufferRange, BufferUsage};
 use crate::vfx::{MAX_VFX_CAPACITY, VFX_DEFINES, VFX_PARTICLE_BYTES, VfxAsset};
-use gpu::Bind;
 
 /// The compiled stages of an effect graph.
-pub(super) struct Programs {
+pub(super) struct Programs<B: OwnBackend> {
     pub asset: Arc<VfxAsset>,
-    spawn: gpu::Pipeline,
-    update: gpu::Pipeline,
-    sort_keys: gpu::Pipeline,
-    sort_step: gpu::Pipeline,
+    spawn: B::Pipeline,
+    update: B::Pipeline,
+    sort_keys: B::Pipeline,
+    sort_step: B::Pipeline,
     pub draw: Program,
     /// Output as meshes.
     pub draw_mesh: Program,
 }
 
 /// One VisualEffect component's particles and spawn state.
-struct Effect {
-    programs: Arc<Programs>,
+struct Effect<B: OwnBackend> {
+    programs: Arc<Programs<B>>,
     sim: EffectSim,
-    buffer: Arc<gpu::Buffer>,
+    buffer: Arc<B::Buffer>,
     /// Sorted outputs: the (key, slot) buffer and its entries (a power of two).
-    sort: Option<(Arc<gpu::Buffer>, u32)>,
+    sort: Option<(Arc<B::Buffer>, u32)>,
 }
 
 /// The visual effects of the renderer.
-#[derive(Default)]
-pub(super) struct Effects {
+pub(super) struct Effects<B: OwnBackend> {
     /// By reference and file version; None when the graph cannot be used.
-    programs: HashMap<String, Option<Arc<Programs>>>,
-    states: FastMap<ObjectId, Effect>,
+    programs: HashMap<String, Option<Arc<Programs<B>>>>,
+    states: FastMap<ObjectId, Effect<B>>,
     /// The depth of the last view that drew particles (its depth view, view-projection, size): Collide with Depth
     /// Buffer reads it in the next simulation.
     pub depth: Option<(View, Mat4, u32, u32)>,
 }
 
+impl<B: OwnBackend> Default for Effects<B> {
+    fn default() -> Self {
+        Self { programs: HashMap::new(), states: FastMap::default(), depth: None }
+    }
+}
+
 /// What a view draws of an effect.
-pub(super) struct EffectRun {
-    pub programs: Arc<Programs>,
+pub(super) struct EffectRun<B: OwnBackend> {
+    pub programs: Arc<Programs<B>>,
     pub cb: VfxCb,
-    pub buffer: Arc<gpu::Buffer>,
+    pub buffer: Arc<B::Buffer>,
     pub capacity: u32,
-    pub sort: Option<(Arc<gpu::Buffer>, u32)>,
-    pub mesh: Option<Arc<OwnMesh>>,
+    pub sort: Option<(Arc<B::Buffer>, u32)>,
+    pub mesh: Option<Arc<OwnMesh<B>>>,
     pub view: Option<View>,
     /// The frame debugger's event, while capturing.
     pub event: Option<FrameEvent>,
@@ -68,17 +72,17 @@ pub(super) fn sort_range(entries: u32) -> BufferRange {
 }
 
 /// Generates, expands and compiles an effect graph's stages.
-fn build(device: &gpu::Device, db: &AssetDatabase, path: &str) -> Result<Programs, String> {
+fn build<B: OwnBackend>(device: &B::Device, db: &AssetDatabase, path: &str) -> Result<Programs<B>, String> {
     let (asset, source) = effect_asset(db, path)?;
     let defines: Vec<String> = VFX_DEFINES.map(str::to_owned).to_vec();
-    let kernel = |entry: &str| -> Result<gpu::Pipeline, String> {
+    let kernel = |entry: &str| -> Result<B::Pipeline, String> {
         let (dxil, _) =
-            gpu::compile_stage(&source, entry, Stage::Compute, &defines).map_err(|e| format!("{path}: {e}"))?;
+            B::compile_stage(&source, entry, Stage::Compute, &defines).map_err(|e| format!("{path}: {e}"))?;
         device.create_compute_pipeline(&dxil).map_err(|e| format!("{path}: {entry}: {e}"))
     };
     let draw_program = |vs_entry: &str| -> Result<Program, String> {
         let stage = |entry: &str, stage: Stage| {
-            gpu::compile_stage(&source, entry, stage, &defines).map_err(|e| format!("{path}: {e}"))
+            B::compile_stage(&source, entry, stage, &defines).map_err(|e| format!("{path}: {e}"))
         };
         let (vs, listing) = stage(vs_entry, Stage::Vertex)?;
         let (ps, _) = stage("PSVfx", Stage::Fragment)?;
@@ -96,16 +100,16 @@ fn build(device: &gpu::Device, db: &AssetDatabase, path: &str) -> Result<Program
     })
 }
 
-impl Effects {
+impl<B: OwnBackend> Effects<B> {
     /// The programs of the effect graph `r`, built when its file changes; None when it cannot be used (the error is
     /// logged and kept as the asset's shader error).
     fn programs(
         &mut self,
-        device: &gpu::Device,
+        device: &B::Device,
         db: &mut AssetDatabase,
         r: &str,
         errors: &mut HashMap<String, String>,
-    ) -> Option<Arc<Programs>> {
+    ) -> Option<Arc<Programs<B>>> {
         let stamp = db.cached_file_stamp(r);
         if stamp == 0 {
             return None;
@@ -115,7 +119,7 @@ impl Effects {
             return p.clone();
         }
         let path = db.path_from_ref(r);
-        let built = match build(device, db, &path) {
+        let built = match build::<B>(device, db, &path) {
             Ok(p) => {
                 errors.remove(&path);
                 Some(Arc::new(p))
@@ -135,15 +139,15 @@ impl Effects {
     #[allow(clippy::too_many_arguments)]
     pub fn runs(
         &mut self,
-        device: &gpu::Device,
+        device: &B::Device,
         db: &mut AssetDatabase,
         scene: &Scene,
         vp: &ViewParams<'_>,
         capturing: bool,
         textures: &mut Textures,
-        mut gpu_mesh: impl FnMut(&Arc<Mesh>) -> Result<Option<Arc<OwnMesh>>, String>,
+        mut gpu_mesh: impl FnMut(&Arc<Mesh>) -> Result<Option<Arc<OwnMesh<B>>>, String>,
         hidden: impl Fn(&Scene, ObjectId) -> bool,
-    ) -> Result<Vec<EffectRun>, String> {
+    ) -> Result<Vec<EffectRun<B>>, String> {
         let mut ids: Vec<ObjectId> = self.states.keys().copied().collect();
         ids.sort_unstable();
         let mut runs = Vec::with_capacity(ids.len());
@@ -170,7 +174,7 @@ impl Effects {
                 None => None,
             };
             let view = match db.load_texture(effect_texture(asset, mesh.is_some())) {
-                Some(t) => upload(device, textures, &t)?.map(|(view, _)| view),
+                Some(t) => upload::<B>(device, textures, &t)?.map(|(view, _)| view),
                 None => None,
             };
             let sort = if asset.sort { st.sort.clone() } else { None };
@@ -186,13 +190,14 @@ impl Effects {
 }
 
 /// Sorts the particles of sorted effects by distance to the view's camera, before its main pass.
-pub(super) fn sort_runs(list: &mut gpu::CommandList, runs: &[EffectRun]) -> Result<(), String> {
+pub(super) fn sort_runs<B: OwnBackend>(list: &mut B::CommandList, runs: &[EffectRun<B>]) -> Result<(), String> {
     for run in runs {
         let Some((sort, n)) = &run.sort else { continue };
         let n = *n;
         let mut steps = vec![(&run.programs.sort_keys, 0, 0)];
         sort_steps(n, |j, k| steps.push((&run.programs.sort_step, j, k)));
-        let storage = [Bind::Buffer(&run.buffer, particle_range(run.capacity)), Bind::Buffer(sort, sort_range(n))];
+        let storage: [OwnBind<'_, B>; 2] =
+            [Bind::Buffer(&run.buffer, particle_range(run.capacity)), Bind::Buffer(sort, sort_range(n))];
         let mut cb = run.cb;
         cb.info[3] = 0.0;
         for (kernel, j, k) in steps {
@@ -206,7 +211,7 @@ pub(super) fn sort_runs(list: &mut gpu::CommandList, runs: &[EffectRun]) -> Resu
     Ok(())
 }
 
-impl State {
+impl<B: OwnBackend> State<B> {
     /// Advances every enabled VisualEffect of `scene` to `time` (seconds): events, spawning and the update kernel.
     /// Called once per frame before the views are drawn (each view only draws the particles).
     pub fn update_effects(&mut self, db: &mut AssetDatabase, scene: &Scene, time: f32) {
@@ -250,9 +255,9 @@ impl State {
         if work.is_empty() {
             return Ok(());
         }
-        let mut srvs = [Bind::None; 9];
+        let mut srvs: [OwnBind<'_, B>; 9] = [Bind::None; 9];
         if let Some((view, ..)) = &depth {
-            srvs[8] = Bind::Texture(view.as_own().ok_or("a target of another renderer")?);
+            srvs[8] = Bind::Texture(view.as_own::<B>().ok_or("a target of another renderer")?);
         }
         let mut list = device.command_list()?;
         for (cid, step) in work {
@@ -261,8 +266,8 @@ impl State {
             if step.clear {
                 list.clear_buffer(&st.buffer, 0, capacity as u64 * VFX_PARTICLE_BYTES)?;
             }
-            let storage = [Bind::Buffer(&st.buffer, particle_range(capacity))];
-            let mut run = |kernel: &gpu::Pipeline, x: u32, y: u32| -> Result<(), String> {
+            let storage: [OwnBind<'_, B>; 1] = [Bind::Buffer(&st.buffer, particle_range(capacity))];
+            let mut run = |kernel: &B::Pipeline, x: u32, y: u32| -> Result<(), String> {
                 list.set_pipeline(kernel);
                 list.set_constants(6, bytemuck::bytes_of(&step.cb))?;
                 list.set_resources(&srvs)?;

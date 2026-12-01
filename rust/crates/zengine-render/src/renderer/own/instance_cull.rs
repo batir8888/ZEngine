@@ -9,28 +9,32 @@ use super::*;
 use crate::renderer::draw_list::Rec;
 use crate::renderer::instance_cull::{CullParams, MIN_INSTANCES, WORKGROUP};
 use crate::rhi::{BufferRange, BufferUsage};
-use gpu::Bind;
 
 /// What a batch's draw reads after its culling: the visible instances (vertex buffer 1) and the indirect arguments.
-pub(super) type Culled = (Arc<gpu::Buffer>, Arc<gpu::Buffer>);
+pub(super) type Culled<B> = (Arc<<B as OwnBackend>::Buffer>, Arc<<B as OwnBackend>::Buffer>);
 
 /// The buffers of a batch's culling, made again when its instance buffer changes.
-struct CullBatch {
-    input: Arc<gpu::Buffer>,
-    visible: Arc<gpu::Buffer>,
+struct CullBatch<B: OwnBackend> {
+    input: Arc<B::Buffer>,
+    visible: Arc<B::Buffer>,
     /// Two records: the one used here and the late draw of occlusion culling.
-    args: Arc<gpu::Buffer>,
+    args: Arc<B::Buffer>,
 }
 
 /// The kernel (made on first use) and the buffers of each batch, by batch.
-#[derive(Default)]
-pub(super) struct InstanceCull {
-    pipeline: Option<gpu::Pipeline>,
-    batches: Vec<Option<CullBatch>>,
+pub(super) struct InstanceCull<B: OwnBackend> {
+    pipeline: Option<B::Pipeline>,
+    batches: Vec<Option<CullBatch<B>>>,
+}
+
+impl<B: OwnBackend> Default for InstanceCull<B> {
+    fn default() -> Self {
+        Self { pipeline: None, batches: Vec::new() }
+    }
 }
 
 /// Is `r` a chunk of a batch whose instances the GPU culls (big enough, its mesh with bounds)?
-pub(super) fn on_gpu(r: &Rec<OwnDraws>) -> bool {
+pub(super) fn on_gpu<B: OwnBackend>(r: &Rec<OwnDraws<B>>) -> bool {
     r.instances.as_ref().is_some_and(|c| c.total >= MIN_INSTANCES)
         && r.mesh.bounds.is_valid()
         && !crate::program::no_compute()
@@ -38,7 +42,10 @@ pub(super) fn on_gpu(r: &Rec<OwnDraws>) -> bool {
 
 /// The big batches among the chunks of a shadow map (`slots`) that the map sees enough of to cull them on the GPU: a
 /// chunk of each.
-pub(super) fn big_in_view(draw_list: &DrawList, slots: impl Iterator<Item = usize>) -> SmallVec<[(u32, usize); 4]> {
+pub(super) fn big_in_view<B: OwnBackend>(
+    draw_list: &DrawList<B>,
+    slots: impl Iterator<Item = usize>,
+) -> SmallVec<[(u32, usize); 4]> {
     // Batch, a chunk, instances of its chunks in view.
     let mut big: SmallVec<[(u32, usize, u32); 4]> = SmallVec::new();
     for slot in slots {
@@ -52,10 +59,10 @@ pub(super) fn big_in_view(draw_list: &DrawList, slots: impl Iterator<Item = usiz
     big.into_iter().filter(|b| b.2 >= MIN_INSTANCES).map(|b| (b.0, b.1)).collect()
 }
 
-impl InstanceCull {
+impl<B: OwnBackend> InstanceCull<B> {
     /// The buffers of the batch of chunk `r` (see [`on_gpu`]) that its draw reads, made again when its instance buffer
     /// changes.
-    pub(super) fn buffers(&mut self, device: &gpu::Device, r: &Rec<OwnDraws>) -> Result<Culled, String> {
+    pub(super) fn buffers(&mut self, device: &B::Device, r: &Rec<OwnDraws<B>>) -> Result<Culled<B>, String> {
         let range = r.instances.as_ref().expect("a chunk");
         let batch = range.batch as usize;
         if self.batches.len() <= batch {
@@ -63,7 +70,7 @@ impl InstanceCull {
         }
         let input = &range.buffer;
         if self.batches[batch].as_ref().is_none_or(|c| !Arc::ptr_eq(&c.input, input)) {
-            let visible = device.create_buffer(input.size, BufferUsage::VERTEX | BufferUsage::STORAGE)?;
+            let visible = device.create_buffer(input.size(), BufferUsage::VERTEX | BufferUsage::STORAGE)?;
             let args = device.create_buffer(40, BufferUsage::INDIRECT | BufferUsage::STORAGE)?;
             self.batches[batch] =
                 Some(CullBatch { input: input.clone(), visible: Arc::new(visible), args: Arc::new(args) });
@@ -76,16 +83,16 @@ impl InstanceCull {
     /// `view_proj`: returned, the buffers its draw reads.
     pub(super) fn cull(
         &mut self,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        r: &Rec<OwnDraws>,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        r: &Rec<OwnDraws<B>>,
         indices: u32,
         view_proj: &Mat4,
-    ) -> Result<Culled, String> {
+    ) -> Result<Culled<B>, String> {
         let range = r.instances.as_ref().expect("a chunk");
         if self.pipeline.is_none() {
             let (source, entry) = culling_kernels().into_iter().find(|k| k.1 == "CSInstanceCull").expect("a kernel");
-            let (dxil, _) = gpu::compile_stage(&source, entry, Stage::Compute, &[])?;
+            let (dxil, _) = B::compile_stage(&source, entry, Stage::Compute, &[])?;
             self.pipeline = Some(device.create_compute_pipeline(&dxil)?);
         }
         let (visible, args) = self.buffers(device, r)?;
@@ -101,7 +108,7 @@ impl InstanceCull {
         let stride = std::mem::size_of::<InstanceData>();
         let instances = BufferRange { offset: 0, size: (range.total as usize * stride) as u64, stride: stride as u32 };
         list.set_resources(&[Bind::Buffer(input, instances)])?;
-        let all = BufferRange { offset: 0, size: args.size, stride: 0 };
+        let all = BufferRange { offset: 0, size: args.size(), stride: 0 };
         list.set_storage(&[Bind::Buffer(&visible, instances), Bind::Buffer(&args, all)])?;
         list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);
         Ok((visible, args))

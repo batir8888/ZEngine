@@ -11,7 +11,7 @@ use zengine_render::renderer::{BUILTIN_STAGES, culling_kernels};
 use zengine_render::rhi::{SampleType, ViewDimension};
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 
-const BAKE: &str = include_str!("../../shaders/bake.hlsl");
+const BAKE: &str = include_str!("../../../zengine-gi-gpu/shaders/bake.hlsl");
 const BAKE_KERNELS: [&str; 5] = ["probes", "texels", "probe_direct", "texel_direct", "hits"];
 
 /// Bindings of a naga module: register number, name, kind.

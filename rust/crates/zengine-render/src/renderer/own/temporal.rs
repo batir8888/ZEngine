@@ -1,9 +1,8 @@
 //! AMD FSR 3.1.6: the compute passes, their working textures and one display target's camera history.
 use super::*;
 use crate::renderer::fsr3;
-use gpu::Bind;
 
-type Image = Arc<gpu::View>;
+type Image<B> = Arc<<B as OwnBackend>::View>;
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -21,10 +20,10 @@ enum Kernel {
     Rcas,
 }
 
-pub(super) struct Programs {
-    pipelines: Vec<gpu::Pipeline>,
-    linear: gpu::Sampler,
-    point: gpu::Sampler,
+pub(super) struct Programs<B: OwnBackend> {
+    pipelines: Vec<B::Pipeline>,
+    linear: B::Sampler,
+    point: B::Sampler,
     pub(super) camera: Program,
     pub(super) rigid: Program,
     pub(super) skin: Program,
@@ -32,12 +31,12 @@ pub(super) struct Programs {
     pub(super) depth: Program,
 }
 
-impl Programs {
-    pub(super) fn new(device: &gpu::Device) -> Result<Self, String> {
+impl<B: OwnBackend> Programs<B> {
+    pub(super) fn new(device: &B::Device) -> Result<Self, String> {
         let pipelines = fsr3::KERNELS
             .iter()
             .map(|src| {
-                let (code, _) = gpu::compile_stage(src, "CS", Stage::Compute, &[])?;
+                let (code, _) = B::compile_stage(src, "CS", Stage::Compute, &[])?;
                 device.create_compute_pipeline(&code)
             })
             .collect::<Result<_, String>>()?;
@@ -45,11 +44,11 @@ impl Programs {
             pipelines,
             linear: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
             point: device.create_sampler(&SamplerDesc::new(Filter::Nearest, Address::Clamp))?,
-            camera: builtin_program("VSFull", Some("PSCameraMotion"))?,
-            rigid: builtin_program("VSMotion", Some("PSMotion"))?,
-            skin: builtin_program("VSSkinMotion", Some("PSMotion"))?,
-            depth: builtin_program("VSFull", Some("PSDisplayDepth"))?,
-            copy: builtin_program("VSFull", Some("PSCopy"))?,
+            camera: builtin_program::<B>("VSFull", Some("PSCameraMotion"))?,
+            rigid: builtin_program::<B>("VSMotion", Some("PSMotion"))?,
+            skin: builtin_program::<B>("VSSkinMotion", Some("PSMotion"))?,
+            depth: builtin_program::<B>("VSFull", Some("PSDisplayDepth"))?,
+            copy: builtin_program::<B>("VSFull", Some("PSCopy"))?,
         })
     }
 }
@@ -87,7 +86,7 @@ struct Constants {
     padding: [u32; 2],
 }
 
-pub(super) struct History {
+pub(super) struct History<B: OwnBackend> {
     pub(super) size: [u32; 4],
     pub(super) camera: (u64, u64),
     pub(super) frame: u32,
@@ -102,41 +101,41 @@ pub(super) struct History {
     /// The latest move of the batches' instances `batches` hold ([`Scene::instances_moved`]).
     pub(super) batch_moved: u64,
     pub(super) batches: Vec<Vec<Mat4>>,
-    pub(super) motion: Image,
-    pub(super) opaque: Image,
-    reconstructed: gpu::Buffer,
-    dilated_mv: Image,
-    dilated_depth: Image,
-    far: Image,
-    luma: [Image; 2],
-    luma_mips: Vec<Image>,
-    shading_mips: [Image; 3],
-    shading: Image,
-    masks: Image,
-    composition: Image,
-    dilated_masks: Image,
-    locks: Image,
-    accumulation: [Image; 2],
-    luma_history: [Image; 2],
-    instability: Image,
-    color_history: [Image; 2],
-    output: Image,
-    unit_exposure: Image,
+    pub(super) motion: Image<B>,
+    pub(super) opaque: Image<B>,
+    reconstructed: B::Buffer,
+    dilated_mv: Image<B>,
+    dilated_depth: Image<B>,
+    far: Image<B>,
+    luma: [Image<B>; 2],
+    luma_mips: Vec<Image<B>>,
+    shading_mips: [Image<B>; 3],
+    shading: Image<B>,
+    masks: Image<B>,
+    composition: Image<B>,
+    dilated_masks: Image<B>,
+    locks: Image<B>,
+    accumulation: [Image<B>; 2],
+    luma_history: [Image<B>; 2],
+    instability: Image<B>,
+    color_history: [Image<B>; 2],
+    output: Image<B>,
+    unit_exposure: Image<B>,
 }
 
-fn image(device: &gpu::Device, size: [u32; 2], format: Format) -> Result<Image, String> {
+fn image<B: OwnBackend>(device: &B::Device, size: [u32; 2], format: Format) -> Result<Image<B>, String> {
     let desc = TextureDesc::d2(size[0], size[1], format, Usage::SAMPLED | Usage::STORAGE | Usage::RENDER_TARGET);
     let tex = device.create_texture(&desc)?;
     Ok(Arc::new(device.create_view(&tex, &whole(&desc))?))
 }
 
-impl History {
-    pub(super) fn new(device: &gpu::Device, size: [u32; 4], camera: (u64, u64)) -> Result<Self, String> {
+impl<B: OwnBackend> History<B> {
+    pub(super) fn new(device: &B::Device, size: [u32; 4], camera: (u64, u64)) -> Result<Self, String> {
         let [w, h, dw, dh] = size;
         let low = [w, h];
         let high = [dw, dh];
         let half = [(w / 2).max(1), (h / 2).max(1)];
-        let hdr = |s| image(device, s, HDR_FORMAT);
+        let hdr = |s| image::<B>(device, s, HDR_FORMAT);
         let mut luma_mips = Vec::new();
         let mut level = half;
         loop {
@@ -164,7 +163,7 @@ impl History {
             motion: hdr(low)?,
             opaque: hdr(low)?,
             dilated_mv: hdr(low)?,
-            dilated_depth: image(device, low, Format::R32Float)?,
+            dilated_depth: image::<B>(device, low, Format::R32Float)?,
             far: hdr(low)?,
             luma: [hdr(low)?, hdr(low)?],
             luma_mips,
@@ -173,7 +172,7 @@ impl History {
             masks: hdr(low)?,
             composition: hdr(low)?,
             dilated_masks: hdr(low)?,
-            locks: image(device, high, Format::R32Float)?,
+            locks: image::<B>(device, high, Format::R32Float)?,
             accumulation: [hdr(low)?, hdr(low)?],
             luma_history: [hdr(low)?, hdr(low)?],
             instability: hdr(low)?,
@@ -201,13 +200,13 @@ impl History {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve(
         &mut self,
-        list: &mut gpu::CommandList,
-        shaders: &Programs,
-        hdr: &gpu::View,
-        composited: &gpu::View,
-        depth: &gpu::View,
+        list: &mut B::CommandList,
+        shaders: &Programs<B>,
+        hdr: &B::View,
+        composited: &B::View,
+        depth: &B::View,
         projection: &Mat4,
-    ) -> Result<Image, String> {
+    ) -> Result<Image<B>, String> {
         let [w, h, dw, dh] = self.size;
         let low = [w, h];
         let high = [dw, dh];
@@ -249,20 +248,20 @@ impl History {
             orthographic: u32::from(m[3][3] != 0.0),
             padding: [0; 2],
         };
-        let buffer = || {
+        let buffer = || -> OwnBind<'_, B> {
             Bind::Buffer(
                 &self.reconstructed,
                 rhi::BufferRange { offset: 0, size: u64::from(w) * u64::from(h) * 4, stride: 4 },
             )
         };
-        fn tex(v: &Image) -> Bind<'_> {
+        fn tex<'a, V, Buf, Acc>(v: &'a Arc<V>) -> Bind<'a, V, Buf, Acc> {
             Bind::Texture(v)
         }
         let mut run = |kernel: Kernel,
                        size: [u32; 2],
                        group: u32,
-                       reads: &[Bind],
-                       writes: &[Bind],
+                       reads: &[OwnBind<'_, B>],
+                       writes: &[OwnBind<'_, B>],
                        extra: &[u32]|
          -> Result<(), String> {
             list.set_pipeline(&shaders.pipelines[kernel as usize]);
@@ -387,10 +386,9 @@ mod tests {
     use super::*;
     use zengine_scene::InstanceBatch;
 
-    #[test]
-    fn previous_object_and_batch_transforms_reach_the_velocity_target() {
+    fn check_velocity<B: OwnBackend>() {
         zengine_scene::components::register_builtin_components();
-        let mut renderer = match State::headless(false) {
+        let mut renderer = match State::<B>::headless(false) {
             Ok(state) => state,
             Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
             Err(e) => panic!("{e}"),
@@ -422,7 +420,7 @@ mod tests {
         scene.set_position(go, Vec3::new(-0.5, 0.7, 3.0));
         scene.set_instances(vec![batch(0.5)]);
         renderer.render_scene(&mut db, &mut scene, &vp, &mut target);
-        let history = target.temporal.as_ref().unwrap().downcast_ref::<History>().unwrap();
+        let history = target.temporal.as_ref().unwrap().downcast_ref::<History<B>>().unwrap();
         let velocity = renderer.device.read_back(&history.motion).unwrap();
         let x_at = |x, y| {
             let i: usize = (y * 64 + x) * 8;
@@ -432,5 +430,16 @@ mod tests {
         assert!(x_at(24usize, 21usize).abs_diff(0xb000) <= 1, "rigid motion within one binary16 ULP");
         assert!(x_at(40usize, 43usize).abs_diff(0x3000) <= 1, "instanced motion within one binary16 ULP");
         assert_eq!(x_at(5usize, 5usize) & 0x7fff, 0, "jitter alone produces no velocity");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn previous_object_and_batch_transforms_reach_the_velocity_target_d3d12() {
+        check_velocity::<crate::renderer::own_backend::D3d12>();
+    }
+
+    #[test]
+    fn previous_object_and_batch_transforms_reach_the_velocity_target_vulkan() {
+        check_velocity::<crate::renderer::own_backend::Vulkan>();
     }
 }

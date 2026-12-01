@@ -12,38 +12,43 @@ use zengine_scene::components::ReflectionProbe;
 
 /// The cube array of the probes' cubemaps (RGBA8 viewed as sRGB, `size` x `size` faces with a full mip chain) and
 /// the texture a face's mips are filtered in.
-pub(super) struct ProbeArray {
-    texture: gpu::Texture,
+pub(super) struct ProbeArray<B: OwnBackend> {
+    texture: B::Texture,
     /// All the cubemaps, as the scene pass samples them (t20).
-    pub(super) view: gpu::View,
-    chain: gpu::Texture,
+    pub(super) view: B::View,
+    chain: B::Texture,
     size: u32,
     mips: u32,
 }
 
 /// What the probes keep between frames.
-#[derive(Default)]
-pub(super) struct Probes {
-    pub(super) array: Option<ProbeArray>,
+pub(super) struct Probes<B: OwnBackend> {
+    pub(super) array: Option<ProbeArray<B>>,
     pub(super) slots: ProbeSlots,
     /// The target the faces are drawn into.
     target: Option<RenderTarget>,
     /// The mip filter and its sampler (linear, clamped), made on first use.
-    filter: Option<(Program, gpu::Sampler)>,
+    filter: Option<(Program, B::Sampler)>,
     /// Set while a probe's faces are drawn: they see no probes.
     in_probe: bool,
 }
 
+impl<B: OwnBackend> Default for Probes<B> {
+    fn default() -> Self {
+        Self { array: None, slots: ProbeSlots::default(), target: None, filter: None, in_probe: false }
+    }
+}
+
 /// A view of mip `mip` of layer `layer` of `t`, as sRGB.
-fn level(device: &gpu::Device, t: &gpu::Texture, layer: u32, mip: u32) -> Result<gpu::View, String> {
+fn level<B: OwnBackend>(device: &B::Device, t: &B::Texture, layer: u32, mip: u32) -> Result<B::View, String> {
     let dimension = if t.desc().layers > 1 { ViewDimension::D2Array } else { ViewDimension::D2 };
     let desc =
         ViewDesc { dimension, format: Some(Format::Rgba8UnormSrgb), mips: mip..mip + 1, layers: layer..layer + 1 };
     device.create_view(t, &desc)
 }
 
-impl Probes {
-    fn make_array(device: &gpu::Device, size: u32) -> Result<ProbeArray, String> {
+impl<B: OwnBackend> Probes<B> {
+    fn make_array(device: &B::Device, size: u32) -> Result<ProbeArray<B>, String> {
         let mips = size.ilog2() + 1;
         let mut desc = TextureDesc::d2(size, size, Format::Rgba8Unorm, Usage::SAMPLED);
         (desc.layers, desc.mips, desc.other_format) = (6 * SLOTS as u32, mips, true);
@@ -62,7 +67,7 @@ impl Probes {
     }
 }
 
-impl State {
+impl<B: OwnBackend> State<B> {
     /// Draws the cubemaps of the probes view `vp` needs (see [`ProbeSlots::assign`]), and puts them into
     /// `f`. Views drawn for probes see only the sky.
     pub(super) fn update_probes(
@@ -81,7 +86,7 @@ impl State {
         }
         let size = ProbeSlots::face_size(&found);
         if self.reflection.array.as_ref().is_none_or(|a| a.size != size) {
-            self.reflection.array = Some(Probes::make_array(&self.device, size)?);
+            self.reflection.array = Some(Probes::<B>::make_array(&self.device, size)?);
             self.reflection.slots.clear();
         }
         let mips = self.reflection.array.as_ref().expect("made").mips;
@@ -110,11 +115,11 @@ impl State {
         let size = self.reflection.array.as_ref().expect("made").size;
         let mut rt = match self.reflection.target.take().filter(|t| t.width == size) {
             Some(t) => t,
-            None => render_target(&self.device, size, size)?,
+            None => render_target::<B>(&self.device, size, size)?,
         };
         if self.reflection.filter.is_none() {
             let sampler = self.device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?;
-            self.reflection.filter = Some((builtin_program("VSFull", Some("PSCopy"))?, sampler));
+            self.reflection.filter = Some((builtin_program::<B>("VSFull", Some("PSCopy"))?, sampler));
         }
         self.reflection.in_probe = true;
         let capture_on = std::mem::take(&mut self.capture.on); // probe views are not part of a captured frame
@@ -139,17 +144,17 @@ impl State {
         let State { device, pipelines, reflection: probes, .. } = self;
         let a = probes.array.as_ref().expect("made");
         let (program, sampler) = probes.filter.as_ref().expect("made");
-        let face = rt.unorm_view.as_own().ok_or("a target of another renderer")?;
+        let face = rt.unorm_view.as_own::<B>().ok_or("a target of another renderer")?;
         let mut list = device.command_list()?;
-        list.copy_texture(face, &level(device, &a.texture, layer, 0)?);
-        list.copy_texture(face, &level(device, &a.chain, 0, 0)?);
+        list.copy_texture(face, &level::<B>(device, &a.texture, layer, 0)?);
+        list.copy_texture(face, &level::<B>(device, &a.chain, 0, 0)?);
         list.bind_for_draws();
-        let mut fs = Fullscreen { device, pipelines, sampler: *sampler };
-        let mut above = level(device, &a.chain, 0, 0)?;
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: *sampler };
+        let mut above = level::<B>(device, &a.chain, 0, 0)?;
         for mip in 1..a.mips {
-            let to = level(device, &a.chain, 0, mip)?;
+            let to = level::<B>(device, &a.chain, 0, mip)?;
             fs.pass(&mut list, program, &to, COLOR_SRGB, &PostCb::zeroed(), &[Some(&above)])?;
-            list.copy_texture(&to, &level(device, &a.texture, layer, mip)?);
+            list.copy_texture(&to, &level::<B>(device, &a.texture, layer, mip)?);
             above = to;
         }
         device.submit(list)?;

@@ -8,7 +8,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::gpu;
+use super::{OwnBackend, OwnCommandList, OwnDevice};
 use crate::rhi::BufferUsage;
 
 /// Bytes of a vertex of a mesh's first stream (`resources::mesh_vertex_bytes`).
@@ -60,9 +60,9 @@ impl Free {
     }
 }
 
-struct Page {
-    vb: Arc<gpu::Buffer>,
-    ib: Arc<gpu::Buffer>,
+struct Page<B: OwnBackend> {
+    vb: Arc<B::Buffer>,
+    ib: Arc<B::Buffer>,
     vertices: Free,
     indices: Free,
 }
@@ -75,15 +75,20 @@ struct Ranges {
     indices: (u32, u32),
 }
 
-#[derive(Default)]
-struct Pool {
-    pages: Vec<Page>,
+struct Pool<B: OwnBackend> {
+    pages: Vec<Page<B>>,
     /// Ranges of dropped meshes not tagged yet, and tagged ones with the fence value the GPU must reach first.
     pending: Vec<Ranges>,
     sealed: Vec<(u64, Vec<Ranges>)>,
 }
 
-impl Pool {
+impl<B: OwnBackend> Default for Pool<B> {
+    fn default() -> Self {
+        Self { pages: Vec::new(), pending: Vec::new(), sealed: Vec::new() }
+    }
+}
+
+impl<B: OwnBackend> Pool<B> {
     fn give(&mut self, r: Ranges) {
         let page = &mut self.pages[r.page as usize];
         page.vertices.give(r.vertices.0, r.vertices.1);
@@ -92,41 +97,46 @@ impl Pool {
 }
 
 /// The pool of a renderer's device.
-#[derive(Default)]
-pub(super) struct MeshPool(Arc<Mutex<Pool>>);
+pub(super) struct MeshPool<B: OwnBackend>(Arc<Mutex<Pool<B>>>);
+
+impl<B: OwnBackend> Default for MeshPool<B> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(Pool::default())))
+    }
+}
 
 /// A mesh's place in the pool, given back when dropped.
-pub(super) struct Slot {
-    pool: Arc<Mutex<Pool>>,
+pub(super) struct Slot<B: OwnBackend> {
+    pool: Arc<Mutex<Pool<B>>>,
     ranges: Ranges,
 }
 
-impl Drop for Slot {
+impl<B: OwnBackend> Drop for Slot<B> {
     fn drop(&mut self) {
         self.pool.lock().unwrap().pending.push(self.ranges);
     }
 }
 
 /// A mesh written into the pool: its page's buffers, page number and first vertex and index there.
-pub(super) struct Placed {
-    pub vb: Arc<gpu::Buffer>,
-    pub ib: Arc<gpu::Buffer>,
+pub(super) struct Placed<B: OwnBackend> {
+    pub vb: Arc<B::Buffer>,
+    pub ib: Arc<B::Buffer>,
     pub page: u32,
     pub first_vertex: u32,
     pub first_index: u32,
-    pub slot: Slot,
+    pub slot: Slot<B>,
 }
 
-impl MeshPool {
+impl<B: OwnBackend> MeshPool<B> {
     /// Writes a mesh's vertices ([`VERTEX_BYTES`] each) and 32-bit indices into free ranges of a page (a new page
     /// when none has room), through `list`.
     pub fn place(
         &self,
-        device: &gpu::Device,
-        list: &mut gpu::CommandList,
+        device: &B::Device,
+        list: &mut B::CommandList,
         vertices: &[u8],
         indices: &[u8],
-    ) -> Result<Placed, String> {
+    ) -> Result<Placed<B>, String> {
         let (nv, ni) = ((vertices.len() as u64 / VERTEX_BYTES) as u32, (indices.len() as u64 / INDEX_BYTES) as u32);
         debug_assert!(nv > 0 && ni > 0, "an empty mesh");
         let mut pool = self.0.lock().unwrap();
@@ -183,7 +193,7 @@ impl MeshPool {
 
     /// Tags the ranges of meshes dropped so far with a fence the GPU reaches after every list submitted before (an
     /// empty list's): call it when no list that could draw them is still being recorded.
-    pub fn seal(&self, device: &gpu::Device) -> Result<(), String> {
+    pub fn seal(&self, device: &B::Device) -> Result<(), String> {
         let pending = std::mem::take(&mut self.0.lock().unwrap().pending);
         if pending.is_empty() {
             return Ok(());

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{FastMap, ObjectId};
-use zengine_gi::LightingData;
+use zengine_gi_data::LightingData;
 use zengine_scene::Scene;
 
 use crate::resources::View;
@@ -61,7 +61,7 @@ impl<M> Default for LightmapState<M> {
 impl<M> LightmapState<M> {
     /// Brings the lightmaps up to date with the scene's lighting data.
     pub(super) fn update<G: LightmapGpu<Mesh = M>>(&mut self, gpu: &mut G, db: &AssetDatabase, scene: &Scene) {
-        let data = zengine_gi::data::load(db, &scene.settings.lighting_data).filter(|d| !d.lightmaps.is_empty());
+        let data = zengine_gi_data::data::load(db, &scene.settings.lighting_data).filter(|d| !d.lightmaps.is_empty());
         let key = data.as_ref().map_or(0, |d| Arc::as_ptr(d) as usize);
         if key == self.source {
             return;
@@ -85,7 +85,7 @@ impl<M> LightmapState<M> {
             } else {
                 // The packed form (builds): the atlases come from the file one at a time, never all in memory.
                 let atlases = &mut state.atlases;
-                zengine_gi::data::atlases(db, &scene.settings.lighting_data, |width, height, halfs| {
+                zengine_gi_data::data::atlases(db, &scene.settings.lighting_data, |width, height, halfs| {
                     let same = d.lightmaps.get(atlases.len()).is_some_and(|l| (l.width, l.height) == (width, height));
                     match same.then(|| gpu.atlas(width, height, &halfs.rgb9e5_bytes())).flatten() {
                         Some(v) => {

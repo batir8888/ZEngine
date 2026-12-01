@@ -38,5 +38,5 @@ filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(sc
 priority = 100
 
 [[profile.default.overrides]]
-filter = 'package(zengine-render) & (test(/^d3d12::a_window_renders/) | test(/^vulkan::/) | test(/^gpu_bake::/) | test(/^precompile::/) | test(/^shadergraph::/)) | package(zengine-gi) & test(/^realtime::/)'
+filter = 'package(zengine-render) & (test(/^d3d12::a_window_renders/) | test(/^vulkan::/) | test(/^precompile::/) | test(/^shadergraph::/)) | package(zengine-gi-gpu) | package(zengine-gi) & test(/^realtime::/)'
 priority = 50

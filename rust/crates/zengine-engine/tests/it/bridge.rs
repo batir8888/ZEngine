@@ -222,3 +222,77 @@ fn native_table_without_managed_code() {
         zengine_core::log::snapshot().iter().filter(|l| l.message.contains("Native bridge: go_create")).count();
     assert_eq!(errors, 1);
 }
+
+/// Every literal `Native.Service*("name", ...)` called from `managed/ZEngine` must match a handler in the Rust
+/// bridge (`bridge/*.rs`) or editor scripting bridge (`editor_scripting.rs`), catching service name typos at test time.
+#[test]
+fn managed_service_names_have_rust_handlers() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let managed = manifest.join("../../../managed/ZEngine");
+    if !managed.is_dir() {
+        eprintln!("skipped: {} not found", managed.display());
+        return;
+    }
+
+    fn collect_cs(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if !matches!(p.file_name().and_then(|s| s.to_str()), Some("bin" | "obj")) {
+                    collect_cs(&p, out);
+                }
+            } else if p.extension().is_some_and(|e| e == "cs") {
+                let text = std::fs::read_to_string(&p).unwrap_or_default();
+                let mut rest = text.as_str();
+                while let Some(pos) = rest.find("Native.Service") {
+                    rest = &rest[pos + "Native.Service".len()..];
+                    let Some(open) = rest.find('(') else { break };
+                    let ident = &rest[..open];
+                    if !ident.chars().all(|c| c.is_ascii_alphanumeric()) {
+                        continue;
+                    }
+                    let args = rest[open + 1..].trim_start();
+                    if let Some(after_q) = args.strip_prefix('"')
+                        && let Some(end_q) = after_q.find('"')
+                    {
+                        out.push(after_q[..end_q].to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut services = Vec::new();
+    collect_cs(&managed, &mut services);
+    services.sort();
+    services.dedup();
+    assert!(services.len() >= 100, "expected >= 100 Native.Service* names, found {}", services.len());
+
+    let mut rust_src = String::new();
+    for entry in std::fs::read_dir(manifest.join("src/bridge")).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|e| e == "rs") {
+            rust_src.push_str(&std::fs::read_to_string(entry.path()).unwrap());
+            rust_src.push('\n');
+        }
+    }
+    let ed_script = manifest.join("../zengine-editor/src/panels/editor_scripting.rs");
+    if ed_script.is_file() {
+        rust_src.push_str(&std::fs::read_to_string(ed_script).unwrap());
+    }
+
+    let mut missing = Vec::new();
+    for s in &services {
+        let quoted = format!("\"{s}\"");
+        let found = if let Some((_, op)) = s.split_once('.')
+            && matches!(s.split('.').next(), Some("prefs" | "uitk" | "p2d" | "tile" | "nav" | "editor"))
+        {
+            rust_src.contains(&quoted) || rust_src.contains(&format!("\"{op}\""))
+        } else {
+            rust_src.contains(&quoted)
+        };
+        if !found {
+            missing.push(s.as_str());
+        }
+    }
+    assert!(missing.is_empty(), "C# Native.Service* names without Rust handlers: {missing:#?}");
+}

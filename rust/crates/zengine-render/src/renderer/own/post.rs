@@ -8,52 +8,74 @@ use crate::cb::{FrameCb, PostCb};
 use crate::renderer::frame;
 use crate::rhi;
 use crate::target::ExposureHistory;
-use gpu::Bind;
 
 /// A texture of post-processing: HDR, drawn into and sampled.
-struct PostTexture {
-    view: Arc<gpu::View>,
+struct PostTexture<B: OwnBackend> {
+    view: Arc<B::View>,
     width: u32,
     height: u32,
 }
 
 /// What post-processing draws into, made on first use and remade at another size.
-#[derive(Default)]
-pub(super) struct PostTextures {
+pub(super) struct PostTextures<B: OwnBackend> {
     /// The scene pass's image and g-buffer.
-    hdr: Option<PostTexture>,
-    gbuffer: Option<PostTexture>,
-    ssr: Option<PostTexture>,
-    ao_a: Option<PostTexture>,
-    ao_b: Option<PostTexture>,
-    dof_a: Option<PostTexture>,
-    dof_b: Option<PostTexture>,
-    bloom_a: Option<PostTexture>,
-    bloom_b: Option<PostTexture>,
+    hdr: Option<PostTexture<B>>,
+    gbuffer: Option<PostTexture<B>>,
+    ssr: Option<PostTexture<B>>,
+    ao_a: Option<PostTexture<B>>,
+    ao_b: Option<PostTexture<B>>,
+    dof_a: Option<PostTexture<B>>,
+    dof_b: Option<PostTexture<B>>,
+    bloom_a: Option<PostTexture<B>>,
+    bloom_b: Option<PostTexture<B>>,
     /// Global illumination: the scene pass's indirect light and what bounced light multiplies; at the trace's size
     /// the depth and normals it steps over, its result and a scratch pair of the filter; the corrected image.
-    gi_indirect: Option<PostTexture>,
-    gi_diffuse: Option<PostTexture>,
-    gi_depth: Option<PostTexture>,
-    gi_trace: [Option<PostTexture>; 2],
-    gi_filter: [Option<PostTexture>; 2],
-    gi_resolved: Option<PostTexture>,
+    gi_indirect: Option<PostTexture<B>>,
+    gi_diffuse: Option<PostTexture<B>>,
+    gi_depth: Option<PostTexture<B>>,
+    gi_trace: [Option<PostTexture<B>>; 2],
+    gi_filter: [Option<PostTexture<B>>; 2],
+    gi_resolved: Option<PostTexture<B>>,
     /// SMAA: the edges found and how neighbours blend across them.
-    smaa_edges: Option<PostTexture>,
-    smaa_weights: Option<PostTexture>,
+    smaa_edges: Option<PostTexture<B>>,
+    smaa_weights: Option<PostTexture<B>>,
+}
+
+impl<B: OwnBackend> Default for PostTextures<B> {
+    fn default() -> Self {
+        Self {
+            hdr: None,
+            gbuffer: None,
+            ssr: None,
+            ao_a: None,
+            ao_b: None,
+            dof_a: None,
+            dof_b: None,
+            bloom_a: None,
+            bloom_b: None,
+            gi_indirect: None,
+            gi_diffuse: None,
+            gi_depth: None,
+            gi_trace: [None, None],
+            gi_filter: [None, None],
+            gi_resolved: None,
+            smaa_edges: None,
+            smaa_weights: None,
+        }
+    }
 }
 
 /// What screen-space global illumination takes from the scene pass: its two targets, the frame's constants and the
 /// light probes of the frame (bent normals turn their light).
-pub(super) struct GiInputs<'a> {
-    pub(super) indirect: &'a gpu::View,
-    pub(super) diffuse: &'a gpu::View,
+pub(super) struct GiInputs<'a, B: OwnBackend> {
+    pub(super) indirect: &'a B::View,
+    pub(super) diffuse: &'a B::View,
     pub(super) frame: &'a FrameCb,
-    pub(super) probes: Option<&'a [gpu::View; 3]>,
+    pub(super) probes: Option<&'a [B::View; 3]>,
 }
 
 /// The programs and state of post-processing.
-pub(super) struct PostPass {
+pub(super) struct PostPass<B: OwnBackend> {
     bright: Program,
     blur: Program,
     ssao: Program,
@@ -76,8 +98,8 @@ pub(super) struct PostPass {
     gi_spatial: Program,
     gi_resolve: Program,
     /// s2: linear, clamped.
-    sampler: gpu::Sampler,
-    pub(super) textures: PostTextures,
+    sampler: B::Sampler,
+    pub(super) textures: PostTextures<B>,
     /// Advances a sixtieth of a second per post-processed frame (film grain).
     time: f32,
     /// What FXAA and SMAA read: a copy of the target.
@@ -87,18 +109,23 @@ pub(super) struct PostPass {
 }
 
 /// The HDR texture in `slot`, of `w` x `h`.
-fn ensure(device: &gpu::Device, slot: &mut Option<PostTexture>, w: u32, h: u32) -> Result<Arc<gpu::View>, String> {
-    ensure_format(device, slot, w, h, Format::Rgba16Float)
+fn ensure<B: OwnBackend>(
+    device: &B::Device,
+    slot: &mut Option<PostTexture<B>>,
+    w: u32,
+    h: u32,
+) -> Result<Arc<B::View>, String> {
+    ensure_format::<B>(device, slot, w, h, Format::Rgba16Float)
 }
 
 /// The texture in `slot`, of `w` x `h` (a slot keeps one format).
-fn ensure_format(
-    device: &gpu::Device,
-    slot: &mut Option<PostTexture>,
+fn ensure_format<B: OwnBackend>(
+    device: &B::Device,
+    slot: &mut Option<PostTexture<B>>,
     w: u32,
     h: u32,
     format: Format,
-) -> Result<Arc<gpu::View>, String> {
+) -> Result<Arc<B::View>, String> {
     let (w, h) = (w.max(1), h.max(1));
     if slot.as_ref().is_none_or(|t| (t.width, t.height) != (w, h)) {
         let desc = TextureDesc::d2(w, h, format, Usage::RENDER_TARGET | Usage::SAMPLED);
@@ -110,23 +137,23 @@ fn ensure_format(
 }
 
 /// What a fullscreen pass draws with.
-pub(super) struct Fullscreen<'a> {
-    pub(super) device: &'a gpu::Device,
-    pub(super) pipelines: &'a mut gpu::PipelineCache,
-    pub(super) sampler: gpu::Sampler,
+pub(super) struct Fullscreen<'a, B: OwnBackend> {
+    pub(super) device: &'a B::Device,
+    pub(super) pipelines: &'a mut B::PipelineCache,
+    pub(super) sampler: B::Sampler,
 }
 
-impl Fullscreen<'_> {
+impl<B: OwnBackend> Fullscreen<'_, B> {
     /// One fullscreen triangle of `program` into `target` (cleared to black first), sources bound to t0.., the
     /// constants to b3.
     pub(super) fn pass(
         &mut self,
-        list: &mut gpu::CommandList,
+        list: &mut B::CommandList,
         program: &Program,
-        target: &gpu::View,
+        target: &B::View,
         format: rhi::Format,
         cb: &PostCb,
-        srcs: &[Option<&gpu::View>],
+        srcs: &[Option<&B::View>],
     ) -> Result<(), String> {
         self.pass_with(list, program, &[target], format, cb, srcs, None)
     }
@@ -136,12 +163,12 @@ impl Fullscreen<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn pass_with(
         &mut self,
-        list: &mut gpu::CommandList,
+        list: &mut B::CommandList,
         program: &Program,
-        targets: &[&gpu::View],
+        targets: &[&B::View],
         format: rhi::Format,
         cb: &PostCb,
-        srcs: &[Option<&gpu::View>],
+        srcs: &[Option<&B::View>],
         frame: Option<&FrameCb>,
     ) -> Result<(), String> {
         let mut key = PipelineKey::with_id(program.id, VertexKind::None, Some(format), None);
@@ -159,7 +186,7 @@ impl Fullscreen<'_> {
         if let Some(f) = frame {
             list.set_constants(0, bytemuck::bytes_of(f))?;
         }
-        let binds: Vec<Bind> = srcs.iter().map(|s| s.map_or(Bind::None, Bind::Texture)).collect();
+        let binds: Vec<OwnBind<'_, B>> = srcs.iter().map(|s| s.map_or(Bind::None, Bind::Texture)).collect();
         list.set_resources(&binds)?;
         list.set_samplers(&[self.sampler; 4])?;
         list.draw(3, 1);
@@ -167,9 +194,9 @@ impl Fullscreen<'_> {
     }
 }
 
-impl PostPass {
-    pub(super) fn new(device: &gpu::Device) -> Result<PostPass, String> {
-        let program = |ps: &str| builtin_program("VSFull", Some(ps));
+impl<B: OwnBackend> PostPass<B> {
+    pub(super) fn new(device: &B::Device) -> Result<PostPass<B>, String> {
+        let program = |ps: &str| builtin_program::<B>("VSFull", Some(ps));
         Ok(PostPass {
             bright: program("PSBright")?,
             blur: program("PSBlur")?,
@@ -202,9 +229,9 @@ impl PostPass {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn upscale(
         &mut self,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        pipelines: &mut gpu::PipelineCache,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
         src: &RenderTarget,
         dst: &RenderTarget,
         fsr: bool,
@@ -219,13 +246,13 @@ impl PostPass {
         ]);
         p.v[12] = (-sharpness.max(0.0)).exp2();
         p.v[36..38].copy_from_slice(&[src.width as f32, src.height as f32]);
-        let view = |rt: &RenderTarget| rt.unorm_view.as_own().cloned().ok_or("a target of another renderer");
+        let view = |rt: &RenderTarget| rt.unorm_view.as_own::<B>().cloned().ok_or("a target of another renderer");
         let (from, to) = (view(src)?, view(dst)?);
-        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         if fsr {
             let mid = match self.fsr_mid.take() {
                 Some(rt) if (rt.width, rt.height) == (dst.width, dst.height) => rt,
-                _ => render_target(device, dst.width, dst.height)?,
+                _ => render_target::<B>(device, dst.width, dst.height)?,
             };
             let between = view(&mid)?;
             fs.pass(list, &self.easu, &between, mid.unorm_format, &p, &[Some(&from)])?;
@@ -244,17 +271,17 @@ impl PostPass {
     #[allow(clippy::type_complexity)]
     pub(super) fn targets(
         &mut self,
-        device: &gpu::Device,
+        device: &B::Device,
         rt: &RenderTarget,
         gbuffer: bool,
         gi: bool,
-    ) -> Result<(Arc<gpu::View>, Option<Arc<gpu::View>>, Option<[Arc<gpu::View>; 2]>), String> {
+    ) -> Result<(Arc<B::View>, Option<Arc<B::View>>, Option<[Arc<B::View>; 2]>), String> {
         let t = &mut self.textures;
         let (w, h) = (rt.width, rt.height);
-        let hdr = ensure(device, &mut t.hdr, w, h)?;
-        let g = if gbuffer || gi { Some(ensure(device, &mut t.gbuffer, w, h)?) } else { None };
+        let hdr = ensure::<B>(device, &mut t.hdr, w, h)?;
+        let g = if gbuffer || gi { Some(ensure::<B>(device, &mut t.gbuffer, w, h)?) } else { None };
         let gi = if gi {
-            Some([ensure(device, &mut t.gi_indirect, w, h)?, ensure(device, &mut t.gi_diffuse, w, h)?])
+            Some([ensure::<B>(device, &mut t.gi_indirect, w, h)?, ensure::<B>(device, &mut t.gi_diffuse, w, h)?])
         } else {
             None
         };
@@ -266,20 +293,20 @@ impl PostPass {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn global_illumination(
         &mut self,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        pipelines: &mut gpu::PipelineCache,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
-        hdr: &gpu::View,
-        gbuffer: &gpu::View,
-        gi: &GiInputs<'_>,
-    ) -> Result<Arc<gpu::View>, String> {
+        hdr: &B::View,
+        gbuffer: &B::View,
+        gi: &GiInputs<'_, B>,
+    ) -> Result<Arc<B::View>, String> {
         let post = &vp.post;
         let (divisor, _, _) = post.ssrtgi_quality();
         let (w, h) = ((rt.width / divisor).max(1), (rt.height / divisor).max(1));
-        let g = frame::gi_frame(&mut rt.gi_history, vp, rt.has_prev, (w, h), || gi_texture(device, w, h))?;
-        let depth = rt.depth_view.as_own().ok_or("a target of another renderer")?.clone();
+        let g = frame::gi_frame(&mut rt.gi_history, vp, rt.has_prev, (w, h), || gi_texture::<B>(device, w, h))?;
+        let depth = rt.depth_view.as_own::<B>().ok_or("a target of another renderer")?.clone();
         let (time, ssr) = (self.time, post.ssr && self.textures.ssr.is_some());
         let constants = |spread: f32| {
             let mut p = frame::post_constants(vp, rt, (false, false, false), (0.0, 0.0, 0.0, 0.0), time, ssr);
@@ -288,17 +315,17 @@ impl PostPass {
         };
         let t = &mut self.textures;
         let [trace_a, trace_b] = &mut t.gi_trace;
-        let trace = [ensure(device, trace_a, w, h)?, ensure(device, trace_b, w, h)?];
-        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        let trace = [ensure::<B>(device, trace_a, w, h)?, ensure::<B>(device, trace_b, w, h)?];
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         let c = constants(1.0);
         // The rays step over depth and normals gathered at the trace's size: a quarter of the memory to read.
-        let march = ensure(device, &mut t.gi_depth, w, h)?;
+        let march = ensure::<B>(device, &mut t.gi_depth, w, h)?;
         let srcs = [None, None, Some(&*depth), None, None, Some(gbuffer), Some(gi.diffuse)];
         fs.pass(list, &self.gi_depth, &march, HDR_FORMAT, &c, &srcs)?;
         let srcs = [Some(hdr), Some(&*march), Some(&*depth), None, Some(gi.indirect), Some(gbuffer), Some(gi.diffuse)];
         fs.pass_with(list, &self.gi_trace, &[&trace[0], &trace[1]], HDR_FORMAT, &c, &srcs, None)?;
         if post.ssrtgi_denoise {
-            let view = |v: &View| v.as_own().cloned().ok_or("a texture of another renderer");
+            let view = |v: &View| v.as_own::<B>().cloned().ok_or("a texture of another renderer");
             let new = [view(&g.write[0])?, view(&g.write[1])?];
             let old = [view(&g.read[0])?, view(&g.read[1])?];
             let srcs = [Some(&*trace[0]), Some(&*trace[1]), Some(&*depth), Some(&*old[0]), Some(&*old[1])];
@@ -306,14 +333,14 @@ impl PostPass {
             // Three rounds of the spatial filter, wider each time: the accumulated result stays unfiltered for the next
             // frame.
             let [filter_a, filter_b] = &mut t.gi_filter;
-            let filter = [ensure(device, filter_a, w, h)?, ensure(device, filter_b, w, h)?];
+            let filter = [ensure::<B>(device, filter_a, w, h)?, ensure::<B>(device, filter_b, w, h)?];
             for (from, to, spread) in [(&new, &trace, 1.0), (&trace, &filter, 2.0), (&filter, &trace, 4.0)] {
                 let c = constants(spread);
                 let srcs = [Some(&*from[0]), Some(&*from[1]), None, None, None, Some(gbuffer)];
                 fs.pass_with(list, &self.gi_spatial, &[&to[0], &to[1]], HDR_FORMAT, &c, &srcs, None)?;
             }
         }
-        let resolved = ensure(device, &mut t.gi_resolved, rt.width, rt.height)?;
+        let resolved = ensure::<B>(device, &mut t.gi_resolved, rt.width, rt.height)?;
         let mut srcs = [None; 24];
         srcs[..7].copy_from_slice(&[
             Some(hdr),
@@ -334,14 +361,14 @@ impl PostPass {
     /// The image of the cameras before this one into `hdr` (a camera that keeps the colour).
     pub(super) fn copy_in(
         &mut self,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        pipelines: &mut gpu::PipelineCache,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
         rt: &RenderTarget,
-        hdr: &gpu::View,
+        hdr: &B::View,
     ) -> Result<(), String> {
-        let source = rt.srgb_view.as_own().ok_or("a target of another renderer")?;
-        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        let source = rt.srgb_view.as_own::<B>().ok_or("a target of another renderer")?;
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         fs.pass(list, &self.copy, hdr, HDR_FORMAT, &PostCb::zeroed(), &[Some(source)])
     }
 
@@ -349,14 +376,14 @@ impl PostPass {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run(
         &mut self,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        pipelines: &mut gpu::PipelineCache,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
-        hdr: &gpu::View,
-        gbuffer: Option<&gpu::View>,
-        gi: Option<&GiInputs<'_>>,
+        hdr: &B::View,
+        gbuffer: Option<&B::View>,
+        gi: Option<&GiInputs<'_, B>>,
         material_uv_offset: [f32; 2],
     ) -> Result<(), String> {
         self.time += 1.0 / 60.0;
@@ -365,11 +392,11 @@ impl PostPass {
             None => None,
         };
         let hdr = corrected.as_deref().unwrap_or(hdr);
-        let depth = rt.depth_view.as_own().ok_or("a target of another renderer")?.clone();
-        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        let depth = rt.depth_view.as_own::<B>().ok_or("a target of another renderer")?.clone();
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         let time = self.time;
         let t = &mut self.textures;
-        let params = |t: &PostTextures, rt: &RenderTarget, flags, tx, ty, dx, dy| {
+        let params = |t: &PostTextures<B>, rt: &RenderTarget, flags, tx, ty, dx, dy| {
             let ssr = vp.post.ssr && t.ssr.is_some();
             frame::post_constants(vp, rt, flags, (tx, ty, dx, dy), time, ssr)
         };
@@ -379,7 +406,7 @@ impl PostPass {
             let mut history = match rt.exposure.take() {
                 Some(e) if e.camera == vp.history => e,
                 _ => ExposureHistory {
-                    textures: [exposure_texture(device)?, exposure_texture(device)?],
+                    textures: [exposure_texture::<B>(device)?, exposure_texture::<B>(device)?],
                     current: 0,
                     camera: vp.history,
                     last: None,
@@ -390,17 +417,17 @@ impl PostPass {
                 history.last.map_or(1.0, |t| 1.0 - (-now.duration_since(t).as_secs_f32() * EXPOSURE_SPEED).exp());
             let write = 1 - history.current;
             let c = params(t, rt, none, adapt, 0.0, 0.0, 0.0);
-            let view = |v: &View| v.as_own().cloned().ok_or("a texture of another renderer");
+            let view = |v: &View| v.as_own::<B>().cloned().ok_or("a texture of another renderer");
             let (old, new) = (view(&history.textures[history.current])?, view(&history.textures[write])?);
             fs.pass(list, &self.exposure, &new, HDR_FORMAT, &c, &[Some(hdr), Some(&old)])?;
             history.current = write;
             history.last = Some(now);
             rt.exposure = Some(history);
         }
-        let blur = |fs: &mut Fullscreen<'_>,
-                    list: &mut gpu::CommandList,
-                    t: &PostTextures,
-                    (a, b): (&gpu::View, &gpu::View),
+        let blur = |fs: &mut Fullscreen<'_, B>,
+                    list: &mut B::CommandList,
+                    t: &PostTextures<B>,
+                    (a, b): (&B::View, &B::View),
                     size: (u32, u32),
                     iterations: usize,
                     flags: (bool, bool, bool)|
@@ -418,7 +445,7 @@ impl PostPass {
         let ssr = match gbuffer.filter(|_| vp.post.ssr) {
             Some(g) => {
                 let div = if vp.post.ssr_half { 2 } else { 1 };
-                let a = ensure(device, &mut t.ssr, rt.width / div, rt.height / div)?;
+                let a = ensure::<B>(device, &mut t.ssr, rt.width / div, rt.height / div)?;
                 let mut c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
                 c.gi[14..16].copy_from_slice(&material_uv_offset);
                 fs.pass(list, &self.ssr, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth), None, None, Some(g)])?;
@@ -430,8 +457,8 @@ impl PostPass {
         let texel = (1.0 / rt.width as f32, 1.0 / rt.height as f32);
         // Ambient occlusion (half resolution, blurred); global illumination has its own.
         let ao = if vp.post.ssao && gi.is_none() {
-            let a = ensure(device, &mut t.ao_a, half.0, half.1)?;
-            let b = ensure(device, &mut t.ao_b, half.0, half.1)?;
+            let a = ensure::<B>(device, &mut t.ao_a, half.0, half.1)?;
+            let b = ensure::<B>(device, &mut t.ao_b, half.0, half.1)?;
             let c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
             fs.pass(list, &self.ssao, &a, HDR_FORMAT, &c, &[None, None, Some(&depth)])?;
             blur(&mut fs, list, t, (&a, &b), half, 1, none)?;
@@ -441,8 +468,8 @@ impl PostPass {
         };
         // Depth of field: a blurred half-resolution copy of the image.
         let dof = if vp.post.dof {
-            let a = ensure(device, &mut t.dof_a, half.0, half.1)?;
-            let b = ensure(device, &mut t.dof_b, half.0, half.1)?;
+            let a = ensure::<B>(device, &mut t.dof_a, half.0, half.1)?;
+            let b = ensure::<B>(device, &mut t.dof_b, half.0, half.1)?;
             let flags = (false, ao.is_some(), false);
             let c = params(t, rt, flags, texel.0, texel.1, 0.0, 0.0);
             fs.pass(list, &self.blur, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth)])?; // downsample
@@ -452,8 +479,8 @@ impl PostPass {
             None
         };
         let bloom = if vp.post.bloom {
-            let a = ensure(device, &mut t.bloom_a, half.0, half.1)?;
-            let b = ensure(device, &mut t.bloom_b, half.0, half.1)?;
+            let a = ensure::<B>(device, &mut t.bloom_a, half.0, half.1)?;
+            let b = ensure::<B>(device, &mut t.bloom_b, half.0, half.1)?;
             let flags = (false, ao.is_some(), dof.is_some());
             let c = params(t, rt, flags, texel.0, texel.1, 0.0, 0.0);
             fs.pass(list, &self.bright, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth)])?;
@@ -463,9 +490,9 @@ impl PostPass {
             None
         };
         let c = params(t, rt, (bloom.is_some(), ao.is_some(), dof.is_some()), 0.0, 0.0, 0.0, 0.0);
-        let target = rt.srgb_view.as_own().ok_or("a target of another renderer")?;
+        let target = rt.srgb_view.as_own::<B>().ok_or("a target of another renderer")?;
         let adapted = match rt.exposure.as_ref().filter(|_| vp.post.auto_exposure) {
-            Some(e) => Some(e.textures[e.current].as_own().ok_or("a texture of another renderer")?),
+            Some(e) => Some(e.textures[e.current].as_own::<B>().ok_or("a texture of another renderer")?),
             None => None,
         };
         let srcs = [
@@ -483,16 +510,16 @@ impl PostPass {
     /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it.
     pub(super) fn fxaa(
         &mut self,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        pipelines: &mut gpu::PipelineCache,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
         rt: &RenderTarget,
     ) -> Result<(), String> {
         let src = self.copy_for_aa(list, device, pipelines, rt)?;
         let c = aa_constants(rt);
-        let view = |v: &View| v.as_own().cloned().ok_or("a target of another renderer");
+        let view = |v: &View| v.as_own::<B>().cloned().ok_or("a target of another renderer");
         let (from, to) = (view(&src.unorm_view)?, view(&rt.unorm_view)?);
-        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         fs.pass(list, &self.fxaa, &to, rt.unorm_format, &c, &[Some(&from)])?;
         self.aa_src = Some(src);
         Ok(())
@@ -502,22 +529,22 @@ impl PostPass {
     /// the blend of the copy back into `rt`, in linear light.
     pub(super) fn smaa(
         &mut self,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        pipelines: &mut gpu::PipelineCache,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
         rt: &RenderTarget,
     ) -> Result<(), String> {
         let src = self.copy_for_aa(list, device, pipelines, rt)?;
         let (w, h) = (rt.width, rt.height);
-        let edges = ensure_format(device, &mut self.textures.smaa_edges, w, h, Format::Rgba8Unorm)?;
-        let weights = ensure_format(device, &mut self.textures.smaa_weights, w, h, Format::Rgba8Unorm)?;
+        let edges = ensure_format::<B>(device, &mut self.textures.smaa_edges, w, h, Format::Rgba8Unorm)?;
+        let weights = ensure_format::<B>(device, &mut self.textures.smaa_weights, w, h, Format::Rgba8Unorm)?;
         let mut c = aa_constants(rt);
         // WebGL 2 reads the linear view of an encoded image decoded; edges are found in encoded values.
         c.v[0] = f32::from(u8::from(src.unorm_view.decoded));
-        let view = |v: &View| v.as_own().cloned().ok_or("a target of another renderer");
+        let view = |v: &View| v.as_own::<B>().cloned().ok_or("a target of another renderer");
         let (encoded, linear) = (view(&src.unorm_view)?, view(&src.srgb_view)?);
         let to = view(&rt.srgb_view)?;
-        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         fs.pass(list, &self.smaa_edges, &edges, Format::Rgba8Unorm, &c, &[Some(&encoded)])?;
         fs.pass(list, &self.smaa_weights, &weights, Format::Rgba8Unorm, &c, &[Some(&edges)])?;
         fs.pass(list, &self.smaa_blend, &to, COLOR_SRGB, &c, &[Some(&linear), Some(&weights)])?;
@@ -528,18 +555,18 @@ impl PostPass {
     /// A copy of `rt` for a pass that filters it back into itself (returned to `aa_src` by the caller).
     fn copy_for_aa(
         &mut self,
-        list: &mut gpu::CommandList,
-        device: &gpu::Device,
-        pipelines: &mut gpu::PipelineCache,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
         rt: &RenderTarget,
     ) -> Result<RenderTarget, String> {
         let src = match self.aa_src.take() {
             Some(t) if (t.width, t.height) == (rt.width, rt.height) => t,
-            _ => render_target(device, rt.width, rt.height)?,
+            _ => render_target::<B>(device, rt.width, rt.height)?,
         };
-        let view = |v: &View| v.as_own().cloned().ok_or("a target of another renderer");
+        let view = |v: &View| v.as_own::<B>().cloned().ok_or("a target of another renderer");
         let (from, to) = (view(&rt.unorm_view)?, view(&src.unorm_view)?);
-        let mut fs = Fullscreen { device, pipelines, sampler: self.sampler };
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         fs.pass(list, &self.copy, &to, src.unorm_format, &aa_constants(rt), &[Some(&from)])?;
         Ok(src)
     }
@@ -554,14 +581,14 @@ fn aa_constants(rt: &RenderTarget) -> PostCb {
 }
 
 /// A texture of screen-space global illumination's history, of `w` x `h`.
-fn gi_texture(device: &gpu::Device, w: u32, h: u32) -> Result<View, String> {
+fn gi_texture<B: OwnBackend>(device: &B::Device, w: u32, h: u32) -> Result<View, String> {
     let desc = TextureDesc::d2(w, h, Format::Rgba16Float, Usage::RENDER_TARGET | Usage::SAMPLED);
     let texture = device.create_texture(&desc)?;
     Ok(View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)))
 }
 
 /// A texture of automatic exposure's state: one HDR pixel.
-fn exposure_texture(device: &gpu::Device) -> Result<View, String> {
+fn exposure_texture<B: OwnBackend>(device: &B::Device) -> Result<View, String> {
     let desc = TextureDesc::d2(1, 1, Format::Rgba16Float, Usage::RENDER_TARGET | Usage::SAMPLED);
     let texture = device.create_texture(&desc)?;
     Ok(View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)))

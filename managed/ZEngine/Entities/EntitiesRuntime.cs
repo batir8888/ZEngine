@@ -33,7 +33,7 @@ namespace ZEngine.Entities
         // World.DefaultGameObjectInjectionWorld when there is none yet: made in Play mode only.
         internal static World? CreateDefaultWorld()
         {
-            if (s_creating) return null;
+            if (s_creating || Interop.Native.Api.Size == 0) return null;
             bool playing;
             try { playing = Application.isPlaying; }
             catch (Exception) { playing = false; }

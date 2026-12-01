@@ -1975,14 +1975,7 @@ pub struct Pipeline {
 
 /// A render program's DXIL for [`PipelineCache`]: the stages (see `program::compile_dxil_cached`), the vertex
 /// stage's input semantics (`program::input_semantics`) and the colour targets the pixel stage writes.
-pub struct DxilProgram {
-    /// The program's id: the key's `program`.
-    pub id: u64,
-    pub vs: Vec<u8>,
-    pub ps: Option<Vec<u8>>,
-    pub semantics: Vec<(String, u32)>,
-    pub outputs: u32,
-}
+pub type DxilProgram = crate::rhi::Program;
 
 /// Graphics pipelines by `program::PipelineKey`, built on first use: the fixed-function state comes from
 /// `program::RenderStates`.
@@ -2055,14 +2048,7 @@ impl Buffer {
 }
 
 /// What a register of a table holds.
-#[derive(Clone, Copy)]
-pub enum Bind<'a> {
-    None,
-    Texture(&'a View),
-    Buffer(&'a Buffer, BufferRange),
-    /// A top level acceleration structure (texture registers only).
-    Accel(&'a AccelStructure),
-}
+pub type Bind<'a> = crate::rhi::Bind<'a, View, Buffer, AccelStructure>;
 
 /// A ray tracing acceleration structure: a buffer that stays in the acceleration structure state. A top level one
 /// keeps the bottom level ones its instances point at.
