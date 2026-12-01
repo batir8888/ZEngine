@@ -991,6 +991,20 @@ Mesh Cloth).
   Wayland-композиторах (найдено 2026-11-12, niri 26.04): тест создаёт окно 320×200 и требует этот размер, а niri
   сразу раскладывает его в тайл 1256×1376. К движку отношения не имеет — тесту нужно либо принимать размер от
   композитора, либо пропускаться на тайлинге.
+- `zengine asset import-settings set` не работает: паника clap «Mismatch between definition and access of `json`», код
+  101, и с `--format json`, и без флагов формата (2026-12-01, build 542); с `--json` после аргументов — ошибка `USAGE`.
+  Причина: у `ImportSettingsCmd::Set` (`rust/crates/zengine-cli/src/cli.rs`) позиционный аргумент `json: String`
+  совпадает именем с глобальным флагом `--json`. `get` работает. Обход — дописать объект `importer` в `.meta`
+  (проверено на `spriteBorder`: спрайт рисуется как Sliced).
+- Редактор открывает звуковое устройство и без окна: `EngineConfig` в `rust/crates/zengine-editor/src/app.rs` берёт
+  `audio: true` по умолчанию, а `AudioSystem::set_headless` зовёт только тест `zengine-audio`. Значит, `play start` и
+  Play у `editor script` в скрытом редакторе, а также Play Mode тесты проиграют звуки игры; тихие только
+  `zengine run --headless` и `bench run` (плеер получает `--no-audio`). Найдено 2026-12-01 по коду, на слух не
+  проверялось.
+- UI, созданный через CLI, не получает `RectTransform`: объект после `zengine scene create … --component UIText` (под
+  `Canvas`) не рисуется, а `scene validate` проходит (2026-12-01, build 542). Редактор добавляет `RectTransform` сам
+  (`create_ui_element` в `panels/ui_editor.rs`, добавление компонента в `panels/panels.rs`); обход —
+  `--component RectTransform` вместе с UI-компонентом.
 
 ## Освещение
 
