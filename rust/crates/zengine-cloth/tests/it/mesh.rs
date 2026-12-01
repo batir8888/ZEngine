@@ -486,6 +486,22 @@ fn a_part_over_the_cloth_moves_with_it() {
 }
 
 #[test]
+fn normals_of_any_length_shift_nothing() {
+    // A script's normal offsets lengthen the rest normals; the part over the sheet keeps its height all the same.
+    let mut s = Sheet::new(Cloth { bend_stiffness: 1.0, ..settings() });
+    let (_, over) = s.part("trim", &[s.body]);
+    let mesh = sheet();
+    let all: Vec<i32> = (0..mesh.vertices.len() as i32).collect();
+    let (node, whole) = (vec![0; all.len()], vec![1.0; all.len()]);
+    let name = s.renderer().mesh.clone();
+    let mut script = VertexDeformer::new(&name, all.len(), 1, &all, &node, &whole).expect("deformer");
+    script.set(0, &[0.0; 3], &[0.0, 1.0, 0.0]).expect("set");
+    s.renderer().deformer = Some(Box::new(script));
+    s.run(3.0);
+    assert_trim_on_the_sheet(&mut s, over);
+}
+
+#[test]
 fn a_part_in_another_mesh_space_moves_with_it() {
     let mut s = Sheet::new(Cloth { bend_stiffness: 1.0, ..settings() });
     // Ten times larger in mesh space, bound back by its bind pose: the same place on the same bone.

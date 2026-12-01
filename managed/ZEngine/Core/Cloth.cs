@@ -66,8 +66,9 @@ namespace ZEngine
             get => ByObject(Native.GetInt(id, "renderer"))?.GetComponent<SkinnedMeshRenderer>();
             set => Native.SetInt(id, "renderer", value is null ? 0 : (int)value.goId);
         }
-        // Further renderers of the same garment (collar, cuffs, buttons). Together with targetRenderer they are one
-        // welded surface, so they move as one; targetRenderer, or the first of these without it, is the main cloth.
+        // Further renderers of the same garment (collar, cuffs, buttons). Together with the main one they are one
+        // welded surface, so they move as one. The main one is targetRenderer, without it the renderer on this object,
+        // and without that the first of these.
         public SkinnedMeshRenderer?[] additionalRenderers
         {
             get => Array.ConvertAll(Refs("additionalRenderers"), o => ByObject((int)o)?.GetComponent<SkinnedMeshRenderer>());

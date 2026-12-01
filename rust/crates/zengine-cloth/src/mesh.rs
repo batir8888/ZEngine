@@ -792,10 +792,13 @@ impl Rig for MeshRig {
                     (offset, turned, moved) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
                 }
             }
-            let mut lifted = turned;
-            if let Some((into, _)) = self.parts[self.sources[p].0 as usize].space {
-                let normal = self.rest[p].1;
-                lifted = into.transform_dir(normal + turned).normalize() - into.transform_dir(normal).normalize();
+            // The turn of the unit normal: the rest one with blend shapes or a script's offsets need not be of length
+            // one, and nothing may move while it does not turn.
+            let space = self.parts[self.sources[p].0 as usize].space;
+            let normal = self.rest[p].1;
+            let unit = |v: Vec3| space.map_or(v, |(into, _)| into.transform_dir(v)).normalize();
+            let lifted = unit(normal + turned) - unit(normal);
+            if let Some((into, _)) = space {
                 (offset, turned) = (into.transform_dir(offset), into.transform_dir(turned));
             }
             (self.shared[p], self.moved[p], self.turns[p]) = ((offset, turned), moved, turn);
