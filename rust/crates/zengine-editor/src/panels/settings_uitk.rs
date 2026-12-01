@@ -774,10 +774,14 @@ impl EditorApp {
         );
         f.end();
         begin_group(f, "Automation");
-        f.bool_at_with("Allow local agents", |a| &mut a.prefs.allow_local_agents, |a| {
-            a.save_preferences();
-            a.sync_remote_server();
-        });
+        f.bool_at_with(
+            "Allow local agents",
+            |a| &mut a.prefs.allow_local_agents,
+            |a| {
+                a.save_preferences();
+                a.sync_remote_server();
+            },
+        );
         f.tip(
             "Run the control server the zengine CLI and AI agents on this computer use to drive the editor\n\
              (127.0.0.1 only; the token is in Temp/ZEngineRemote.json). Off: only editors started with --remote.",
@@ -798,8 +802,10 @@ impl EditorApp {
                 a.save_preferences();
             },
         );
-        f.tip("Original: the ZEngine slate. Dark: the classic neutral greys. Light: light surfaces, dark text.\n\
-               Colours and shapes of each theme can be changed on the Customization page.");
+        f.tip(
+            "Original: the ZEngine slate. Dark: the classic neutral greys. Light: light surfaces, dark text.\n\
+               Colours and shapes of each theme can be changed on the Customization page.",
+        );
         f.choice(
             "UI scale",
             |_| UI_SCALES.iter().map(|s| format!("{}%", (s * 100.0).round() as i32)).collect(),
@@ -817,8 +823,10 @@ impl EditorApp {
                 a.save_preferences();
             },
         );
-        f.tip("Scales the whole editor interface (text, panels, menus) on top of the Windows display scale. 3D \
-               views keep their sharpness.");
+        f.tip(
+            "Scales the whole editor interface (text, panels, menus) on top of the Windows display scale. 3D \
+               views keep their sharpness.",
+        );
         f.note("The scale applies at once; 3D views keep their sharpness.");
         f.end();
         f.end();

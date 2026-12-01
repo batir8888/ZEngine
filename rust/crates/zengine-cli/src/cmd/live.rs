@@ -486,11 +486,21 @@ fn logs(
 
 /// `zengine run --remote`: starts the game (`args`: its command line without `--remote`) detached with its control
 /// server and returns once the server answers after the first frame.
-pub fn start_game(g: &Global, root: &Path, exe: &Path, args: &[std::ffi::OsString], port: Option<u16>, log: &Path) -> CliResult<Report> {
+pub fn start_game(
+    g: &Global,
+    root: &Path,
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    port: Option<u16>,
+    log: &Path,
+) -> CliResult<Report> {
     if let Some(d) = discovery::find_kind(root, "player") {
         return err(
             Kind::AlreadyExists,
-            format!("A game with a control server already runs for this project (process {}); `zengine player stop` first", d.pid),
+            format!(
+                "A game with a control server already runs for this project (process {}); `zengine player stop` first",
+                d.pid
+            ),
         );
     }
     let mut cmd = Command::new(exe);
@@ -530,7 +540,10 @@ pub fn start_game(g: &Global, root: &Path, exe: &Path, args: &[std::ffi::OsStrin
             }
         }
         if Instant::now() > deadline {
-            return err(Kind::Timeout, format!("The game did not answer in time ({last}); it keeps running (process {pid})"));
+            return err(
+                Kind::Timeout,
+                format!("The game did not answer in time ({last}); it keeps running (process {pid})"),
+            );
         }
         std::thread::sleep(Duration::from_millis(200));
     }

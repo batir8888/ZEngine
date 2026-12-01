@@ -83,20 +83,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p zengine-render --test it shaders::
 ```
 
-- Clippy сейчас без предупреждений — так и держать.
+- Clippy и `cargo fmt --all -- --check` сейчас чистые — так и держать. Единый скрипт проверок:
+  `scripts\check.cmd` (`-Fast`, `-Vulkan`, `-Wasm`, `-Linux`, `-All`, `-Strict`).
 - Веб-бэкенды `zengine-render` (`webgpu.rs`, `webgl.rs`) под `#[cfg(target_os = "emscripten")]` собираются только для веба. После правок
-  рендера проверять её: `cargo check -p zengine-player --target wasm32-unknown-emscripten` (`EMSDK` — `rust/.emsdk`,
-  `rust/.emsdk/upstream/emscripten` в `PATH`, `CC_wasm32_unknown_emscripten=emcc.exe`, а для Basis Universal ещё
-  `CXX_wasm32_unknown_emscripten=em++.exe` и `AR_wasm32_unknown_emscripten=emar.exe`: cc-rs зовёт `emcc.bat`,
-  `em++.bat` и `emar.bat`, которых в Emscripten 6 нет). Linux собирает свой Vulkan без D3D12: кросс-проверка
-  `cargo-zigbuild check --workspace --all-targets --target x86_64-unknown-linux-gnu.2.28` (zig из pip-пакета
-  `ziglang` в `PATH`, `--config` с заглушками link для libudev и alsa). `Gpu` есть только в вебе; D3D12 — под
+  рендера проверять их через `scripts\check.cmd -Wasm -SkipTests` (или `cargo check -p zengine-player --target wasm32-unknown-emscripten` с `EMSDK` из `rust/.emsdk`). Linux собирает свой Vulkan без D3D12: кросс-проверка
+  `scripts\check.cmd -Linux -SkipTests` (`cargo-zigbuild` + zig + заглушки link для libudev и alsa). `Gpu` есть только в вебе; D3D12 — под
   `#[cfg(windows)]`.
 - DXC с SPIR-V кладёт в `rust/.dxc` скрипт `scripts\fetch-dxc.ps1` (или путь в `ZENGINE_DXC`); без него GPU-тесты
   шейдеров падают. Тестам своего Vulkan (`vulkan::`) нужен слой проверки из Vulkan SDK (`winget install
-  KhronosGroup.VulkanSDK`), без него они пишут SKIP. Рендерер для D3D12 и Vulkan — один исходник (`renderer/own`, собирается дважды);
-  после правок в нём прогонять тесты и на Vulkan: `ZENGINE_OWN_BACKEND=vulkan ZENGINE_VULKAN_DEBUG=1 cargo test -p
-  zengine-render --test it -- --skip d3d12:: --nocapture` и искать в выводе `Vulkan validation`. Тестам скриптинга нужен .NET 11 SDK, `managed` они собирают сами. Редактору и плееру из
+  KhronosGroup.VulkanSDK`), без него они пишут SKIP (`ZENGINE_STRICT_TESTS=1` / `-Strict` превращает SKIP в падение). Рендерер для D3D12 и Vulkan — один исходник (`renderer/own`, собирается дважды);
+  после правок в нём прогонять тесты и на Vulkan: `scripts\check.cmd -Vulkan -SkipTests` (`ZENGINE_OWN_BACKEND=vulkan ZENGINE_VULKAN_DEBUG=1 ZENGINE_VULKAN_STRICT=1` — любая ошибка слоя валидации роняет тест). Тестам скриптинга нужен .NET 11 SDK, `managed` они собирают сами. Редактору и плееру из
   `rust/target` путь к управляемому слою задаёт `ZENGINE_MANAGED_DIR`; без него live-тесты `zengine-cli` пишут SKIP.
 - **Тесты.** Интеграционные тесты крейта — один бинарник `tests/it/main.rs`, файлы `tests/it/*.rs` — его модули.
   Новый файл класть в `tests/it/` и добавлять `mod` в `main.rs`: без `mod` его тесты молча не запускаются.
@@ -116,17 +112,17 @@ cargo test -p zengine-render --test it shaders::
 - **Профили.** `dev`: свои крейты `opt-level = 1`, зависимости `3`, отладочная информация — только номера строк.
   `release` — для бенчмарков и тестов в release. `scripts\dist.ps1` параллельно собирает плеер в `dist` (fat LTO,
   он уходит в игры) и редактор с `zengine` в `dist-thin` (thin LTO); `-Fast` — всё в `dist-thin`.
-- **Форматирование.** `rust/rustfmt.toml`, ширина 120. `cargo fmt` не запускать: `zengine-cli` и
-  `zengine-remote/src/ops/asset.rs` не отформатированы, а чужие незакоммиченные файлы он тоже переформатирует.
-  Форматировать `rustfmt --edition 2024` только свои файлы, которые были чистыми в HEAD.
+- **Форматирование.** `rust/rustfmt.toml`, ширина 120. `cargo fmt --all -- --check` чистый; при наличии чужих
+  незакоммиченных файлов форматировать `rustfmt --edition 2024` только свои файлы.
 - **Бенчмарки.** `scripts\bench.cmd <метка>` (headless), сравнение — `python tools\bench\compare.py`. Один прогон
   плавает на 30 %: сравнивать чередующимися прогонами A/B и медианами. Другой профиль — `ZENGINE_BENCH_PROFILE=dist`. Замеры идут на своём D3D12 (с 2026-11-09, старые метки были на wgpu и с ними не сравниваются); `WGPU_BACKEND` на Windows не действует.
 - **Версии** (`docs/BUILD.md`, «Версии»). Версия движка — только `version` в `rust/Cargo.toml`, других номеров не
   заводить; поднимает её пользователь на вехах, а не сессия по своей инициативе. Номер сборки берётся из git сам.
   Изменили содержимое пакета в `packages/` — выпустите его новую версию.
 - **Место на диске.** Cargo target не чистит; изредка нужен `cargo clean` (предупредив сессии), после упаковки —
-  `cargo clean --profile dist` и `--profile dist-thin`. Сборка подмножества (`-p ...`) пересобирает зависимости с другими фичами и
-  добавляет артефакты.
+  `cargo clean --profile dist` и `--profile dist-thin`. `zengine-shader-web`, `zengine-basisu-encode` и `zengine-build`
+  вынесены в отдельные крейты, поэтому `-p ...` и `--workspace` делят общие зависимости, а коммит не пересобирает
+  `zengine-editor` целиком.
 - `zengine-editor.exe --help` и `zengine-player.exe --help` не печатают справку, а запускают GUI; флаги смотреть в
   `args.rs` крейтов. У `zengine` справка есть: `zengine commands`.
 

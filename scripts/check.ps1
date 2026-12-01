@@ -1,0 +1,170 @@
+# Usage: scripts/check.ps1 [-Fast] [-Vulkan] [-Wasm] [-Linux] [-All] [-Strict] [-SkipTests]
+# Unified verification script for ZEngine:
+#   default      cargo fmt --check + clippy --workspace --all-targets + nextest (or cargo test)
+#   -Fast        fmt + clippy only (no test execution)
+#   -Vulkan      also runs zengine-render integration tests on Vulkan with validation layer (fails on any validation message)
+#   -Wasm        also runs `cargo check -p zengine-player --target wasm32-unknown-emscripten` using rust/.emsdk
+#   -Linux       also runs `cargo zigbuild check --workspace --all-targets --target x86_64-unknown-linux-gnu.2.28`
+#   -All         enables -Vulkan, -Wasm and -Linux
+#   -Strict      sets ZENGINE_STRICT_TESTS=1 (turns silent test SKIPs into failures)
+#   -SkipTests   skips workspace tests (useful with -Wasm / -Linux)
+param(
+    [switch]$Fast,
+    [switch]$Vulkan,
+    [switch]$Wasm,
+    [switch]$Linux,
+    [switch]$All,
+    [switch]$Strict,
+    [switch]$SkipTests
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$rust = Join-Path $root "rust"
+
+if ($All) {
+    $Vulkan = $true
+    $Wasm = $true
+    $Linux = $true
+}
+
+function Step($title, [scriptblock]$body) {
+    Write-Host ""
+    Write-Host "=== $title" -ForegroundColor Cyan
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    & $body
+    $sw.Stop()
+    Write-Host ("--- OK ({0:N1}s): {1}" -f $sw.Elapsed.TotalSeconds, $title) -ForegroundColor Green
+}
+
+$prevStrict = $env:ZENGINE_STRICT_TESTS
+if ($Strict) { $env:ZENGINE_STRICT_TESTS = "1" }
+
+Push-Location $rust
+try {
+    Step "Formatting (cargo fmt --all -- --check)" {
+        & cargo fmt --all -- --check
+        if ($LASTEXITCODE -ne 0) { throw "cargo fmt check failed" }
+    }
+
+    Step "Clippy (cargo clippy --workspace --all-targets -- -D warnings)" {
+        & cargo clippy --workspace --all-targets -- -D warnings
+        if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed" }
+    }
+
+    if (-not $Fast -and -not $SkipTests) {
+        $hasNextest = $false
+        & cargo nextest --version *> $null
+        if ($LASTEXITCODE -eq 0) { $hasNextest = $true }
+        if ($Strict) {
+            Step "Build editor & player binaries for strict live CLI tests" {
+                & cargo build -p zengine-editor -p zengine-player
+                if ($LASTEXITCODE -ne 0) { throw "cargo build -p zengine-editor -p zengine-player failed" }
+            }
+        }
+        if ($hasNextest) {
+            Step "Workspace tests (cargo nextest run --workspace)" {
+                & cargo nextest run --workspace
+                if ($LASTEXITCODE -ne 0) { throw "cargo nextest failed" }
+            }
+        } else {
+            Step "Workspace tests (cargo test --workspace)" {
+                & cargo test --workspace
+                if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+            }
+        }
+    }
+
+    if ($Vulkan) {
+        Step "Render tests on Vulkan (validation strict)" {
+            $prevBackend = $env:ZENGINE_OWN_BACKEND
+            $prevDebug = $env:ZENGINE_VULKAN_DEBUG
+            $prevVkStrict = $env:ZENGINE_VULKAN_STRICT
+            try {
+                $env:ZENGINE_OWN_BACKEND = "vulkan"
+                $env:ZENGINE_VULKAN_DEBUG = "1"
+                $env:ZENGINE_VULKAN_STRICT = "1"
+                & cargo test -p zengine-render --test it -- --skip d3d12::
+                if ($LASTEXITCODE -ne 0) { throw "Vulkan render tests failed" }
+            } finally {
+                $env:ZENGINE_OWN_BACKEND = $prevBackend
+                $env:ZENGINE_VULKAN_DEBUG = $prevDebug
+                $env:ZENGINE_VULKAN_STRICT = $prevVkStrict
+            }
+        }
+    }
+
+    if ($Wasm) {
+        Step "Web player check (wasm32-unknown-emscripten)" {
+            $emsdk = Join-Path $rust ".emsdk"
+            $emcc = @("emcc.exe", "emcc.bat", "emcc") | Where-Object { Test-Path (Join-Path $emsdk "upstream/emscripten/$_") } | Select-Object -First 1
+            if (-not $emcc) {
+                throw "Emscripten SDK not found in rust/.emsdk (run scripts/fetch-emsdk.ps1)"
+            }
+            $prevEmsdk = $env:EMSDK
+            $prevPath = $env:PATH
+            $prevCc = $env:CC_wasm32_unknown_emscripten
+            $prevCxx = $env:CXX_wasm32_unknown_emscripten
+            $prevAr = $env:AR_wasm32_unknown_emscripten
+            try {
+                $node = Get-ChildItem (Join-Path $emsdk "node") -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+                $python = Get-ChildItem (Join-Path $emsdk "python") -Directory -ErrorAction SilentlyContinue | Select-Object -First 1
+                $parts = @((Join-Path $emsdk "upstream/emscripten"))
+                if ($node) { $parts += (Join-Path $node.FullName "bin") }
+                if ($python) { $parts += $python.FullName }
+                $env:EMSDK = $emsdk
+                $env:PATH = ($parts -join [IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $env:PATH
+                $env:CC_wasm32_unknown_emscripten = $emcc
+                $env:CXX_wasm32_unknown_emscripten = $emcc -replace "^emcc", "em++"
+                $env:AR_wasm32_unknown_emscripten = $emcc -replace "^emcc", "emar"
+                & cargo check -p zengine-player --target wasm32-unknown-emscripten
+                if ($LASTEXITCODE -ne 0) { throw "wasm32-unknown-emscripten check failed" }
+            } finally {
+                $env:EMSDK = $prevEmsdk
+                $env:PATH = $prevPath
+                $env:CC_wasm32_unknown_emscripten = $prevCc
+                $env:CXX_wasm32_unknown_emscripten = $prevCxx
+                $env:AR_wasm32_unknown_emscripten = $prevAr
+            }
+        }
+    }
+
+    if ($Linux) {
+        Step "Linux cross-check (x86_64-unknown-linux-gnu.2.28)" {
+            $triple = "x86_64-unknown-linux-gnu"
+            $prevPath = $env:PATH
+            try {
+                if (-not (Get-Command zig -ErrorAction SilentlyContinue)) {
+                    $zigDir = & python -c "import ziglang, os; print(os.path.dirname(ziglang.__file__))" 2>$null
+                    if ($LASTEXITCODE -ne 0 -or -not $zigDir) { throw "zig not found: put zig on PATH or run 'pip install ziglang'" }
+                    $env:PATH = $zigDir + [IO.Path]::PathSeparator + $env:PATH
+                }
+                if (-not (Get-Command cargo-zigbuild -ErrorAction SilentlyContinue)) {
+                    throw "cargo-zigbuild not found: cargo install cargo-zigbuild"
+                }
+                $stubs = Join-Path $rust "target/zigbuild-stubs"
+                New-Item -ItemType Directory -Force $stubs | Out-Null
+                $stubPath = $stubs.Replace("\", "/")
+                $overrides = @(
+                    "target.$triple.alsa.rustc-link-lib=['asound']",
+                    "target.$triple.alsa.rustc-link-search=['$stubPath']",
+                    "target.$triple.libudev.rustc-link-lib=['udev']",
+                    "target.$triple.libudev.rustc-link-search=['$stubPath']",
+                    "target.$triple.libudev.rustc-cfg=['hwdb']"
+                )
+                $configArgs = @()
+                foreach ($o in $overrides) { $configArgs += "--config", $o }
+                & cargo-zigbuild check --workspace --all-targets --target "$triple.2.28" @configArgs
+                if ($LASTEXITCODE -ne 0) { throw "Linux cross-check failed" }
+            } finally {
+                $env:PATH = $prevPath
+            }
+        }
+    }
+} finally {
+    $env:ZENGINE_STRICT_TESTS = $prevStrict
+    Pop-Location
+}
+
+Write-Host ""
+Write-Host "All requested checks passed." -ForegroundColor Green

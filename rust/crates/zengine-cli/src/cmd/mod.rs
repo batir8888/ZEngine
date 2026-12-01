@@ -15,7 +15,6 @@ mod scripts;
 mod shader;
 mod skill;
 
-
 use crate::cli::{Cli, Cmd};
 use crate::exit::{CliResult, Kind};
 use crate::output::{Out, Report};
@@ -25,7 +24,9 @@ pub fn run(cli: &Cli, out: &Out) -> CliResult<Report> {
     if cli.global.live && crate::registry::rpc(&path).is_none() {
         return Err(crate::exit::CliError::new(
             Kind::Usage,
-            format!("`{path}` does not run through the editor; --live is for scene, prefab, asset and project commands"),
+            format!(
+                "`{path}` does not run through the editor; --live is for scene, prefab, asset and project commands"
+            ),
         ));
     }
     if cli.global.game

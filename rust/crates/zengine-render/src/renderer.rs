@@ -273,33 +273,7 @@ impl std::ops::AddAssign for RendererStats {
     }
 }
 
-/// UI geometry in pixel coordinates (gamma-space colours for the editor interface, linear for game UI).
-#[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
-#[repr(C)]
-pub struct UiVertex {
-    pub pos: [f32; 2],
-    pub uv: [f32; 2],
-    pub color: [f32; 4],
-}
-
-#[derive(Clone)]
-pub struct UiBatch {
-    pub first: u32,
-    pub count: u32,
-    pub texture: Option<Arc<Texture>>,
-    /// A ready view (render targets shown in the editor); wins over `texture`.
-    pub view: Option<View>,
-    /// Clip rectangle in UI pixels (x0, y0, x1, y1).
-    pub clip: Option<[f32; 4]>,
-}
-
-#[derive(Clone, Default)]
-pub struct UiDrawData {
-    pub width: u32,
-    pub height: u32,
-    pub vertices: Vec<UiVertex>,
-    pub batches: Vec<UiBatch>,
-}
+pub use zengine_assets::{UiBatch, UiDrawData, UiVertex, UiView};
 
 /// Textures one UI draw can sample (`uiTex0..7` of the UI shader).
 const UI_TEXTURE_SLOTS: usize = 8;

@@ -588,7 +588,7 @@ pub fn write_texture_cache(job: &TextureJob, stamp: u64, settings: u64) {
 }
 
 /// The texture cache file of `t` (see [`read_texture_cache`] for `stamp` and `settings`).
-fn texture_cache_bytes(t: &Texture, stamp: u64, settings: u64) -> Vec<u8> {
+pub fn texture_cache_bytes(t: &Texture, stamp: u64, settings: u64) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"PTEX");
     put(&mut out, TEXTURE_CACHE_VERSION.to_le_bytes());
@@ -616,49 +616,6 @@ fn texture_cache_bytes(t: &Texture, stamp: u64, settings: u64) -> Vec<u8> {
         out.extend_from_slice(l);
     }
     out
-}
-
-/// basisu's quality and effort for web builds' ETC1S textures (quality barely changes the size or the look of
-/// ETC1S; effort 2 takes a second or a few per texture). [`BASIS_PARAMS`] names them.
-#[cfg(feature = "basis-encoder")]
-const BASIS_QUALITY: i32 = 75;
-#[cfg(feature = "basis-encoder")]
-const BASIS_EFFORT: i32 = 2;
-/// The encoder settings a Basis texture cache was made with (web builds keep their caches in a folder of this
-/// name: other settings make other files).
-#[cfg(feature = "basis-encoder")]
-pub const BASIS_PARAMS: &str = "etc1s-q75-e2";
-
-/// The texture cache of `job` as web builds ship it: its mip chain in an ETC1S KTX2 file ([`TextureFormat::Basis`],
-/// one level), with the stamp and settings of the source, so that the player takes it as it takes the BC cache.
-/// Only for the textures whose import cache is BC (compressed textures of sizes that are multiples of 4); None for
-/// the others and when the source does not decode.
-#[cfg(feature = "basis-encoder")]
-pub fn basis_texture_cache(job: &TextureJob) -> Option<Vec<u8>> {
-    if !matches!(texture_cache_format(&job.cache), Some(TextureFormat::Bc1 | TextureFormat::Bc3)) {
-        return None;
-    }
-    let (stamp, settings) = (source_stamp(&job.file), settings_hash(&job.settings));
-    let mut plain = TextureJob { cache: PathBuf::new(), tex: None, ..job.clone() };
-    plain.settings.compression = 0;
-    if stamp == 0 || !decode_texture_file(&mut plain) {
-        return None;
-    }
-    let mut t = plain.tex?;
-    let (w, h) = (t.width as usize, t.height as usize);
-    if w % 4 != 0 || h % 4 != 0 {
-        return None;
-    }
-    let mut levels = vec![(std::mem::take(&mut t.rgba), w, h)];
-    while t.mipmaps && levels.last().is_some_and(|l| l.1 > 1 || l.2 > 1) {
-        let (px, w, h) = levels.last()?;
-        levels.push(next_mip(px, *w, *h, t.srgb));
-    }
-    let refs: Vec<(&[u8], u32, u32)> = levels.iter().map(|(px, w, h)| (px.as_slice(), *w as u32, *h as u32)).collect();
-    let file = zengine_basisu::encode_etc1s(&refs, t.srgb, BASIS_QUALITY, BASIS_EFFORT)?;
-    t.format = TextureFormat::Basis;
-    t.mips = vec![file];
-    Some(texture_cache_bytes(&t, stamp, settings))
 }
 
 /// Cache, else decode (and cache the result). Returns whether the file had to be decoded.

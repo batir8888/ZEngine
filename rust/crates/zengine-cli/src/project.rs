@@ -3,9 +3,7 @@
 use std::path::Path;
 
 use zengine_engine::is_project_directory;
-pub use zengine_remote::ops::project::{
-    editor_pid, ensure_closed, rel, settings,
-};
+pub use zengine_remote::ops::project::{editor_pid, ensure_closed, rel, settings};
 
 use crate::exit::{CliError, CliResult, Kind, err};
 
@@ -19,7 +17,10 @@ pub fn find(explicit: Option<&Path>) -> CliResult<std::path::PathBuf> {
         if !is_project_directory(&abs) {
             return err(
                 Kind::ProjectNotFound,
-                format!("'{}' is not a ZEngine project (no ProjectSettings/ProjectSettings.json and Assets/)", abs.display()),
+                format!(
+                    "'{}' is not a ZEngine project (no ProjectSettings/ProjectSettings.json and Assets/)",
+                    abs.display()
+                ),
             );
         }
         return Ok(abs);
@@ -37,4 +38,3 @@ pub fn find(explicit: Option<&Path>) -> CliResult<std::path::PathBuf> {
         format!("No project in '{}' or its parents; pass --project <dir> or set ZENGINE_PROJECT", cwd.display()),
     )
 }
-

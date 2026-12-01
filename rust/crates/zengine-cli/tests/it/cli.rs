@@ -32,7 +32,7 @@ fn envelope_and_usage_errors() {
     assert_eq!(env["command"], "version");
     assert!(env["data"]["projectFormat"].is_number());
     assert_eq!(env["data"]["cli"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(env["data"]["build"], env!("ZENGINE_BUILD"));
+    assert_eq!(env["data"]["build"], zengine_build::id());
 
     let (code, env) = zengine(&["project", "--no-such-flag"]);
     assert_eq!(code, 2);
@@ -49,7 +49,10 @@ fn manifest_lists_commands_and_exit_codes() {
         let name = c["name"].as_str().unwrap();
         let group = name.split(' ').next().unwrap();
         // Live commands (scene save) act on the running editor: nothing to dry-run.
-        if c["writes"] == true && c["mode"] != "live" && ["scene", "prefab", "asset", "package", "shader"].contains(&group) {
+        if c["writes"] == true
+            && c["mode"] != "live"
+            && ["scene", "prefab", "asset", "package", "shader"].contains(&group)
+        {
             let dry = c["args"].as_array().unwrap().iter().any(|a| a["long"] == "--dry-run");
             assert!(dry, "`{name}` writes but has no --dry-run");
         }
@@ -109,7 +112,8 @@ fn project_lifecycle() {
     let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "shadowCascades"]);
     assert_eq!(code, 0, "{env}");
     assert_eq!(env["data"]["value"], 4);
-    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "buildScenes.0", "Assets/Scenes/Main.scene"]);
+    let (code, env) =
+        zengine(&["-p", &p(&root), "project", "settings", "set", "buildScenes.0", "Assets/Scenes/Main.scene"]);
     assert_eq!(code, 10, "a bare path is not a build scene the engine reads: {env}");
     let scene = r#"{"path":"Assets/Scenes/Main.scene","enabled":true}"#;
     let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "buildScenes.0", scene]);
@@ -477,17 +481,36 @@ fn scriptable_object_assets() {
     let read = |rel: &str| -> Json { serde_json::from_str(&std::fs::read_to_string(root.join(rel)).unwrap()).unwrap() };
 
     let (code, env) = zengine(&[
-        "-p", &r, "asset", "create", "scriptable-object", "Assets/Configs/Goblin", "--class", "EnemyDef", "--props",
+        "-p",
+        &r,
+        "asset",
+        "create",
+        "scriptable-object",
+        "Assets/Configs/Goblin",
+        "--class",
+        "EnemyDef",
+        "--props",
         r#"{"hp":12}"#,
     ]);
     assert_eq!(code, 0, "{env}");
     let goblin = env["data"]["guid"].as_str().unwrap().to_owned();
-    assert_eq!(read("Assets/Configs/Goblin.asset"), serde_json::json!({"scriptType": "EnemyDef", "fields": {"hp": 12}}));
+    assert_eq!(
+        read("Assets/Configs/Goblin.asset"),
+        serde_json::json!({"scriptType": "EnemyDef", "fields": {"hp": 12}})
+    );
     assert!(env["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("not checked offline")));
 
     // Asset paths in the fields become {"$asset": guid}; "config" is an alias of the kind.
     let (code, env) = zengine(&[
-        "-p", &r, "asset", "create", "config", "Assets/Configs/Balance", "--class", "Balance", "--props",
+        "-p",
+        &r,
+        "asset",
+        "create",
+        "config",
+        "Assets/Configs/Balance",
+        "--class",
+        "Balance",
+        "--props",
         r#"{"enemy":"Assets/Configs/Goblin.asset","coins":3}"#,
     ]);
     assert_eq!(code, 0, "{env}");
@@ -514,7 +537,14 @@ fn scriptable_object_assets() {
     let (code, env) = zengine(&["-p", &r, "scene", "create", "Game"]);
     assert_eq!(code, 0, "{env}");
     let (code, env) = zengine(&[
-        "-p", &r, "scene", "component", "add", "Game", "ConfigUser", "--props",
+        "-p",
+        &r,
+        "scene",
+        "component",
+        "add",
+        "Game",
+        "ConfigUser",
+        "--props",
         r#"{"config":"Assets/Configs/Balance.asset"}"#,
     ]);
     assert_eq!(code, 0, "{env}");

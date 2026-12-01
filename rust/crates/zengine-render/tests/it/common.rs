@@ -6,6 +6,15 @@ use std::time::{Duration, Instant};
 /// Set in the process `alone` starts.
 pub const ALONE: &str = "ZENGINE_TEST_ALONE";
 
+/// Prints `SKIP: {reason}` or panics when `ZENGINE_STRICT_TESTS=1` (prevents silent skips in strict checks).
+pub fn skip_or_fail(reason: &str) {
+    assert!(
+        !std::env::var_os("ZENGINE_STRICT_TESTS").is_some_and(|v| v == "1"),
+        "SKIP forbidden (ZENGINE_STRICT_TESTS=1): {reason}"
+    );
+    eprintln!("SKIP: {reason}");
+}
+
 /// True in the process of its own; elsewhere runs `test` (the full name) there and checks it passed.
 pub fn alone(test: &str) -> bool {
     alone_with(test, &[])

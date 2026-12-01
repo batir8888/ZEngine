@@ -134,9 +134,8 @@ pub fn run(
     for (k, v) in envs {
         cmd.env(k, v);
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CliError::new(Kind::ToolMissing, format!("Cannot start {}: {e}", exe.display())))?;
+    let mut child =
+        cmd.spawn().map_err(|e| CliError::new(Kind::ToolMissing, format!("Cannot start {}: {e}", exe.display())))?;
     let (tx, rx) = mpsc::channel::<String>();
     let readers: Vec<_> = [
         child.stdout.take().map(|s| Box::new(s) as Box<dyn Read + Send>),

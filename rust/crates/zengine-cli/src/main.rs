@@ -30,8 +30,7 @@ fn real_main() -> i32 {
     // stdout carries only the result: engine messages are collected into `warnings` instead.
     zengine_core::log::set_stdout(false);
     // "zengine" in usage texts, whatever the executable is called (zengine.exe).
-    let argv: Vec<std::ffi::OsString> =
-        std::iter::once("zengine".into()).chain(std::env::args_os().skip(1)).collect();
+    let argv: Vec<std::ffi::OsString> = std::iter::once("zengine".into()).chain(std::env::args_os().skip(1)).collect();
     let cli = match Cli::try_parse_from(&argv) {
         Ok(c) => c,
         Err(e) => return usage_error(&argv, e),
@@ -73,9 +72,10 @@ fn sniff_format(argv: &[std::ffi::OsString]) -> Format {
         if a == "--json" {
             return Format::Json;
         }
-        let v = a.strip_prefix("--format=").map(str::to_owned).or_else(|| {
-            (a == "--format").then(|| args.get(i + 1).cloned().unwrap_or_default())
-        });
+        let v = a
+            .strip_prefix("--format=")
+            .map(str::to_owned)
+            .or_else(|| (a == "--format").then(|| args.get(i + 1).cloned().unwrap_or_default()));
         match v.as_deref() {
             Some("json") => return Format::Json,
             Some("ndjson") => return Format::Ndjson,

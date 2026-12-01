@@ -354,8 +354,12 @@ fn descriptor_type(kind: Kind) -> vk::DescriptorType {
     }
 }
 
-/// What the validation layer said, for [`Device::debug_messages`].
-type Messages = Mutex<Vec<String>>;
+/// What the validation layer said, for [`Device::debug_messages`] and `ZENGINE_VULKAN_STRICT`.
+#[derive(Default)]
+struct Messages {
+    all: Mutex<Vec<String>>,
+    errors: Mutex<Vec<String>>,
+}
 
 /// Collects the validation layer's warnings and errors, and prints the errors as they happen.
 unsafe extern "system" fn debug_message(
@@ -368,10 +372,12 @@ unsafe extern "system" fn debug_message(
     // the messenger.
     unsafe {
         let text = (*data).message_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let messages = &*(user as *const Messages);
         if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
             eprintln!("Vulkan validation: {text}");
+            messages.errors.lock().unwrap_or_else(|e| e.into_inner()).push(text.clone());
         }
-        (*(user as *const Messages)).lock().unwrap_or_else(|e| e.into_inner()).push(text);
+        messages.all.lock().unwrap_or_else(|e| e.into_inner()).push(text);
     }
     vk::FALSE
 }
@@ -737,6 +743,10 @@ impl Drop for Inner {
                 debug.destroy_debug_utils_messenger(messenger, None);
             }
             self.instance.destroy_instance(None);
+        }
+        if std::env::var_os("ZENGINE_VULKAN_STRICT").is_some_and(|v| v == "1") && !std::thread::panicking() {
+            let errors = self.messages.errors.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(errors.is_empty(), "Vulkan validation errors (ZENGINE_VULKAN_STRICT=1):\n{}", errors.join("\n"));
         }
     }
 }
@@ -2096,7 +2106,7 @@ impl Device {
 
     /// The validation layer's warnings and errors since the last call (empty without the layer).
     pub fn debug_messages(&self) -> Vec<String> {
-        std::mem::take(&mut *self.inner.messages.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut *self.inner.messages.all.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 

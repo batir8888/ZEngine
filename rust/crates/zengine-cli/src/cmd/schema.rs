@@ -19,7 +19,9 @@ pub fn run(g: &Global, cmd: &SchemaCmd, out: &Out) -> CliResult<Report> {
         SchemaCmd::Scene => {
             Ok(Report::new(scene_schema()).human(serde_json::to_string_pretty(&scene_schema()).unwrap_or_default()))
         }
-        SchemaCmd::Script { class } => super::live::run_scripts_method(g, "schema.script", json!({"class": class}), out),
+        SchemaCmd::Script { class } => {
+            super::live::run_scripts_method(g, "schema.script", json!({"class": class}), out)
+        }
         SchemaCmd::Api { out: file, project_code, filter } => {
             let r = super::live::run_scripts_method(
                 g,

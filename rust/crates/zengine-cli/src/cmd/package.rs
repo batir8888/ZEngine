@@ -8,11 +8,11 @@ use zengine_project::packages::{PackageManager, ResolvedPackage};
 
 use crate::cli::{Global, PackageCmd};
 use crate::cmd::meta::managed_dir;
-use zengine_remote::ops::project::read_json;
 use crate::exit::{CliError, CliResult, Kind, err};
 use crate::output::Report;
 use crate::project;
 use crate::spawn::{self, Tool};
+use zengine_remote::ops::project::read_json;
 
 pub fn run(g: &Global, cmd: &PackageCmd) -> CliResult<Report> {
     let root = project::find(g.project.as_deref())?;

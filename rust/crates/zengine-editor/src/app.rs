@@ -45,8 +45,10 @@ const FULL_ASSET_CHECK: f64 = 10.0;
 
 /// The editor's version (shown in crash reports, written into projects).
 pub const EDITOR_VERSION: &str = zengine_project::EDITOR_VERSION;
-/// The commit the editor is built from, as in `533, 7ea07e2, 2026-11-30` (build.rs).
-pub const BUILD: &str = env!("ZENGINE_BUILD");
+/// The commit the editor is built from, as in `533, 7ea07e2, 2026-11-30` (`zengine-build`).
+pub fn build_id() -> &'static str {
+    zengine_build::id()
+}
 
 // ------------------------------------------------------------------ shared types
 
@@ -977,7 +979,7 @@ impl EditorApp {
             } else {
                 std::env::temp_dir().join("ZEngine").join("Crashes")
             },
-            &format!("ZEngine Editor {EDITOR_VERSION} (build {BUILD})"),
+            &format!("ZEngine Editor {EDITOR_VERSION} (build {})", build_id()),
             None,
         );
         let log_file = if self.args.log_file.as_os_str().is_empty() {
@@ -986,7 +988,7 @@ impl EditorApp {
             self.args.log_file.clone()
         };
         let _ = log::set_file(Some(&log_file));
-        log_info!("ZEngine Editor {EDITOR_VERSION} (build {BUILD})");
+        log_info!("ZEngine Editor {EDITOR_VERSION} (build {})", build_id());
 
         // Batch modes (no window, for CI):
         //   zengine-editor --create-project <dir>

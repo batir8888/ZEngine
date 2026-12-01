@@ -65,7 +65,7 @@ impl Remote {
             "kind": "player",
             "pid": std::process::id(),
             "version": env!("CARGO_PKG_VERSION"),
-            "build": crate::BUILD,
+            "build": crate::build_id(),
             "project": engine.project_root().display().to_string(),
             "ready": frame > 0,
             "server": self.server_mode,

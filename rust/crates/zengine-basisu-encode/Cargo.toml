@@ -1,0 +1,19 @@
+[package]
+name = "zengine-basisu-encode"
+description = "Basis Universal ETC1S KTX2 texture encoder for web builds (used by the editor, kept out of players)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+zengine-assets.workspace = true
+zengine-basisu.workspace = true
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+texpresso = "2"

@@ -21,16 +21,28 @@ fn editor_exe() -> PathBuf {
     cli.with_file_name(format!("zengine-editor{}", std::env::consts::EXE_SUFFIX))
 }
 
-/// Whether the live tests can run here (else they print why and pass).
+/// Whether the live tests can run here (else they print why and pass, or fail when `ZENGINE_STRICT_TESTS=1`).
+fn skip_or_fail(msg: &str) -> bool {
+    assert!(
+        !std::env::var_os("ZENGINE_STRICT_TESTS").is_some_and(|v| v == "1"),
+        "SKIP forbidden (ZENGINE_STRICT_TESTS=1): {msg}"
+    );
+    eprintln!("SKIP {msg}");
+    false
+}
+
 fn available(test: &str) -> bool {
     if !editor_exe().is_file() {
-        eprintln!("SKIP {test}: {} is not built (cargo build -p zengine-editor)", editor_exe().display());
-        return false;
+        return skip_or_fail(&format!(
+            "{test}: {} is not built (cargo build -p zengine-editor)",
+            editor_exe().display()
+        ));
     }
     let managed = std::env::var_os("ZENGINE_MANAGED_DIR").map(PathBuf::from);
     if !managed.is_some_and(|m| m.join("ZEngine.dll").is_file()) {
-        eprintln!("SKIP {test}: ZENGINE_MANAGED_DIR does not hold ZEngine.dll (dotnet publish managed/ZEngine)");
-        return false;
+        return skip_or_fail(&format!(
+            "{test}: ZENGINE_MANAGED_DIR does not hold ZEngine.dll (dotnet publish managed/ZEngine)"
+        ));
     }
     true
 }
@@ -348,7 +360,8 @@ fn script_commands_in_a_hidden_editor() {
     // [CliCommand] methods.
     let (code, env) = zengine(&root, &["cmd", "list"]);
     assert_eq!(code, 0, "{env}");
-    let spawn = env["data"]["commands"].as_array().unwrap().iter().find(|c| c["name"] == "level.spawn").unwrap().clone();
+    let spawn =
+        env["data"]["commands"].as_array().unwrap().iter().find(|c| c["name"] == "level.spawn").unwrap().clone();
     assert_eq!(spawn["args"][0]["name"], "count");
     assert_eq!(spawn["args"][0]["required"], true);
     assert_eq!(spawn["args"][0]["schema"]["type"], "integer");
@@ -419,7 +432,8 @@ fn script_commands_in_a_running_editor() {
     let (code, env) = zengine(&root, &["editor", "undo"]);
     assert_eq!(code, 0, "{env}");
     assert_eq!(env["data"]["step"], "Agent: cmd.run");
-    let (_, env) = zengine(&root, &["scripts", "eval", "Object.FindObjectsByType<Spinner>(FindObjectsSortMode.None).Length"]);
+    let (_, env) =
+        zengine(&root, &["scripts", "eval", "Object.FindObjectsByType<Spinner>(FindObjectsSortMode.None).Length"]);
     assert_eq!(env["data"]["result"], 0, "undone: {env}");
 
     // A script that stops compiling: the compile answers with the error, the commands are not loaded.
@@ -451,7 +465,10 @@ fn game_control_server() {
     }
     let player = editor_exe().with_file_name(format!("zengine-player{}", std::env::consts::EXE_SUFFIX));
     if !player.is_file() {
-        eprintln!("SKIP game_control_server: {} is not built (cargo build -p zengine-player)", player.display());
+        skip_or_fail(&format!(
+            "game_control_server: {} is not built (cargo build -p zengine-player)",
+            player.display()
+        ));
         return;
     }
     let _one = EDITOR.lock().unwrap_or_else(|e| e.into_inner());
@@ -476,7 +493,8 @@ fn game_control_server() {
     let (code, env) = zengine(&root, &["scene", "tree", "--game"]);
     assert_eq!(code, 0, "{env}");
     assert_eq!(env["data"]["game"], true);
-    let (code, env) = zengine(&root, &["scene", "component", "set", "Main Camera", "Camera", "fieldOfView", "42", "--game"]);
+    let (code, env) =
+        zengine(&root, &["scene", "component", "set", "Main Camera", "Camera", "fieldOfView", "42", "--game"]);
     assert_eq!(code, 0, "{env}");
     let (_, env) = zengine(&root, &["scene", "get", "Main Camera", "--component", "Camera", "--game"]);
     assert_eq!(env["data"]["component"]["props"]["fieldOfView"], 42.0, "{env}");

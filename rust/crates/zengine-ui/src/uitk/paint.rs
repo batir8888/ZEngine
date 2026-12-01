@@ -8,9 +8,9 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use zengine_assets::Texture;
+use zengine_assets::{UiBatch, UiDrawData, UiVertex};
 use zengine_core::FastMap;
 use zengine_math::{Color, DEG2RAD, Vec2};
-use zengine_render::{UiBatch, UiDrawData, UiVertex};
 
 use crate::font::{FontAtlas, FontLibrary};
 

@@ -27,7 +27,7 @@ fn device() -> Option<Device> {
     match Device::new(true) {
         Ok(d) => Some(d),
         Err(e) => {
-            eprintln!("SKIP: {e}");
+            crate::common::skip_or_fail(&e);
             None
         }
     }
@@ -1095,7 +1095,7 @@ fn the_renderer_presents_to_a_window_on_its_own_d3d12() {
     let mut r = match Renderer::for_window(&[], &window) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("SKIP: no renderer: {e}");
+            crate::common::skip_or_fail(&format!("no renderer: {e}"));
             return;
         }
     };

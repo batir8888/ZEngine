@@ -16,11 +16,11 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::Instant;
 
+use zengine_assets::UiDrawData;
 use zengine_assets::{AssetDatabase, Texture};
 use zengine_core::ObjectId;
 use zengine_math::Vec2;
 use zengine_platform::{input, keys, window};
-use zengine_render::UiDrawData;
 use zengine_scene::Scene;
 use zengine_scene::components::UIDocument;
 

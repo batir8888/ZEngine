@@ -16,7 +16,7 @@ use std::sync::Arc;
 use zengine_assets::Texture;
 use zengine_math::{Color, Vec2};
 use zengine_render::resources::View;
-use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex};
+use zengine_render::{Renderer, UiBatch, UiDrawData, UiVertex, UiView};
 
 /// 32-bit colours (RGBA, R in the low byte).
 pub type Col32 = u32;
@@ -1409,7 +1409,7 @@ pub fn draw_data() -> UiDrawData {
                 first: b.first + base,
                 count: b.count,
                 texture: b.texture.clone(),
-                view: b.view.clone(),
+                view: b.view.clone().map(UiView::new),
                 clip: Some(b.clip),
             }));
         }

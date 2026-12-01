@@ -15,17 +15,17 @@ use crate::registry;
 use crate::spawn::{self, Tool};
 
 pub fn version() -> CliResult<Report> {
+    let build = zengine_build::id();
     let data = json!({
         "cli": env!("CARGO_PKG_VERSION"),
-        "build": env!("ZENGINE_BUILD"),
+        "build": build,
         "editor": EDITOR_VERSION,
         "projectFormat": PROJECT_FORMAT,
         "interopVersion": zengine_script::INTEROP_VERSION,
     });
     let human = format!(
-        "zengine {} (build {})\neditor {EDITOR_VERSION}, project format {PROJECT_FORMAT}, script interop {}",
+        "zengine {} (build {build})\neditor {EDITOR_VERSION}, project format {PROJECT_FORMAT}, script interop {}",
         env!("CARGO_PKG_VERSION"),
-        env!("ZENGINE_BUILD"),
         zengine_script::INTEROP_VERSION
     );
     Ok(Report::new(data).human(human))
@@ -117,12 +117,18 @@ pub fn doctor(g: &Global) -> CliResult<Report> {
         let v = read_project_version(&root);
         match check_project_version(&v) {
             VersionCheck::Same => c.add("project version", "ok", format!("{} (format {})", v.editor_version, v.format)),
-            VersionCheck::Older => c.add("project version", "warn", "Saved by an older editor: zengine project upgrade"),
+            VersionCheck::Older => {
+                c.add("project version", "warn", "Saved by an older editor: zengine project upgrade")
+            }
             VersionCheck::Newer => c.add("project version", "fail", "Saved by a newer editor"),
         }
         match project::editor_pid(&root) {
             None => c.add("project lock", "ok", "No editor has the project open"),
-            Some(pid) => c.add("project lock", "warn", format!("Open in an editor (process {pid}): batch commands will refuse to run")),
+            Some(pid) => c.add(
+                "project lock",
+                "warn",
+                format!("Open in an editor (process {pid}): batch commands will refuse to run"),
+            ),
         }
         let dll = root.join("Library").join("ScriptAssemblies").join("Assembly-CSharp.dll");
         if dll.is_file() {
@@ -133,21 +139,22 @@ pub fn doctor(g: &Global) -> CliResult<Report> {
         project_json = json!(root.display().to_string());
     }
     let failed = c.0.iter().filter(|x| x["status"] == "fail").count();
-    let human: String = c
-        .0
-        .iter()
-        .map(|x| {
-            let mark = match x["status"].as_str() {
-                Some("ok") => "ok  ",
-                Some("warn") => "warn",
-                _ => "FAIL",
-            };
-            format!("[{mark}] {:<16} {}\n", x["name"].as_str().unwrap_or(""), x["detail"].as_str().unwrap_or(""))
-        })
-        .collect();
+    let human: String =
+        c.0.iter()
+            .map(|x| {
+                let mark = match x["status"].as_str() {
+                    Some("ok") => "ok  ",
+                    Some("warn") => "warn",
+                    _ => "FAIL",
+                };
+                format!("[{mark}] {:<16} {}\n", x["name"].as_str().unwrap_or(""), x["detail"].as_str().unwrap_or(""))
+            })
+            .collect();
     let data = json!({"project": project_json, "checks": c.0});
     if failed > 0 {
-        return Err(CliError::new(Kind::ChecksFailed, format!("{failed} check(s) failed")).with_data(data).with_human(human));
+        return Err(CliError::new(Kind::ChecksFailed, format!("{failed} check(s) failed"))
+            .with_data(data)
+            .with_human(human));
     }
     Ok(Report::new(data).human(human))
 }

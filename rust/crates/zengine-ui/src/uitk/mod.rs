@@ -5,7 +5,7 @@
 //! .class, #name and :pseudo-state, variables, transitions), laid out with flexbox (a port of the Yoga algorithm
 //! the C++ engine used) and built in code or from UXML documents. Events (pointer, keyboard, focus, change)
 //! trickle down and bubble up the tree. A panel paints into a backend-neutral [`DrawList`], which converts to the
-//! renderer's [`zengine_render::UiDrawData`].
+//! renderer's [`zengine_assets::UiDrawData`].
 //!
 //! Elements are addressed by copyable handles ([`Element`], [`Handle<T>`]); see `element` for the ownership
 //! rules. Typed handles carry the control API (`Handle<Toggle>::set_value`, `Handle<ListView>::set_bind_item`,
