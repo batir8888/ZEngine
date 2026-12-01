@@ -108,7 +108,7 @@ impl Pose {
 }
 
 /// Where the cloth's own object is: its motion is what inertia feels.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Frame {
     pub position: Vec3,
     pub rotation: Quat,

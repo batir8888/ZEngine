@@ -226,6 +226,60 @@ fn wind_blows_the_chain() {
 }
 
 #[test]
+fn a_paused_cloth_keeps_its_shape_and_goes_with_its_object() {
+    let mut rig = Rig::chain(4, Cloth { inertia: 1.0, ..limp() });
+    rig.run(0.2, 60.0);
+    // Paused in the middle of the fall.
+    rig.settings().paused = true;
+    rig.frame(1.0 / 60.0);
+    let (bones, particles) = (rig.bones(0), rig.particles());
+    assert!(bones[3].y < 1.9 && bones[3].x > 0.1, "swinging: {:?}", bones[3]);
+    rig.settings().add_velocity(v(0.0, 0.0, 3.0), false);
+    rig.run(1.0, 60.0);
+    // Nothing moves, to the last bit, and the push waits.
+    assert_eq!((rig.bones(0), rig.particles()), (bones.clone(), particles));
+    assert!(rig.settings().commands.add_velocity.z > 0.0);
+    rig.settings().commands = Default::default();
+    // Turned and moved farther than a teleport, in the default Reset mode: the shape rides along.
+    let character = rig.character;
+    let turn = Quat::angle_axis(120.0, Vec3::UP);
+    rig.frame_with(1.0 / 60.0, |s| {
+        s.transform_mut(character).local_rotation = turn;
+        s.transform_mut(character).local_position = v(10.0, 0.0, 0.0);
+    });
+    let carried: Vec<Vec3> = bones.iter().map(|&p| v(10.0, 0.0, 0.0) + turn.rotate(p)).collect();
+    for (now, expected) in rig.bones(0).into_iter().zip(&carried) {
+        assert_near(now, *expected, 1e-4, "carried");
+    }
+    // Running again it goes on from there, without a jump.
+    rig.settings().paused = false;
+    rig.frame(1.0 / 60.0);
+    for (now, before) in rig.bones(0).into_iter().zip(&carried) {
+        assert_near(now, *before, 0.05, "goes on");
+    }
+    rig.run(3.0, 60.0);
+    assert!(rig.bones(0)[3].y < 2.0 - SEGMENT * 2.5, "hangs again: {:?}", rig.bones(0)[3]);
+    // A reset shows the pose at once, paused or not.
+    rig.settings().paused = true;
+    rig.settings().commands.reset = true;
+    rig.frame(1.0 / 60.0);
+    let pose = v(10.0, 0.0, 0.0) + turn.rotate(v(SEGMENT * 3.0, 2.0, 0.0));
+    assert_near(rig.bones(0)[3], pose, 1e-4, "reset");
+    rig.run(0.5, 60.0);
+    assert_near(rig.bones(0)[3], pose, 1e-4, "stays");
+}
+
+#[test]
+fn a_cloth_paused_from_the_start_shows_the_pose() {
+    let mut rig = Rig::chain(4, Cloth { paused: true, ..limp() });
+    rig.run(1.0, 60.0);
+    assert_near(rig.bones(0)[3], v(SEGMENT * 3.0, 2.0, 0.0), 1e-5, "pose");
+    rig.settings().paused = false;
+    rig.run(3.0, 60.0);
+    assert!(rig.bones(0)[3].y < 2.0 - SEGMENT * 2.5, "falls: {:?}", rig.bones(0)[3]);
+}
+
+#[test]
 fn scripts_push_and_reset_the_cloth() {
     let mut rig = Rig::chain(4, limp());
     rig.run(3.0, 60.0);

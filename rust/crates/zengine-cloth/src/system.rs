@@ -283,18 +283,25 @@ impl Instance {
         collide::gather(scene, &cloth.colliders, &mut self.next_colliders);
         let frequency = if cloth.frequency > 0.0 { cloth.frequency.clamp(30.0, 240.0) } else { 90.0 };
         let h = 1.0 / frequency;
-        let jumped = self.started && self.frame.jumped(&frame, cloth.teleport_distance, cloth.teleport_angle);
-        if !self.started || cloth.commands.reset || (jumped && cloth.teleport_mode == CLOTH_TELEPORT_RESET) {
+        let leapt = self.started && self.frame.jumped(&frame, cloth.teleport_distance, cloth.teleport_angle);
+        // A paused cloth goes along with its object however far: nothing of its shape is up to the teleport mode.
+        let teleported = leapt && !cloth.paused;
+        if !self.started || cloth.commands.reset || (teleported && cloth.teleport_mode == CLOTH_TELEPORT_RESET) {
             self.particles.reset(&self.next_pose);
             self.jump_to(frame);
             self.remainder = 0.0;
             self.started = true;
             self.jumped = update;
-        } else if jumped {
-            let from = self.frame;
-            self.particles.carry(&from, &frame);
+        } else if teleported || cloth.paused {
+            // An object that did not move leaves the shape untouched to the last bit.
+            if self.frame != frame {
+                let from = self.frame;
+                self.particles.carry(&from, &frame);
+            }
             self.jump_to(frame);
-            self.jumped = update;
+            if leapt {
+                self.jumped = update;
+            }
         }
         self.others.retain(|o| listed.iter().any(|&(id, _)| id == o.id));
         let mut seen: Vec<(Motion, &Topology)> = Vec::with_capacity(listed.len());
@@ -314,10 +321,10 @@ impl Instance {
         let ids: Vec<ObjectId> =
             listed.iter().filter(|(_, other)| other.motion(update).is_some()).map(|&(id, _)| id).collect();
         self.others.sort_by_key(|o| ids.iter().position(|&id| id == o.id).unwrap_or(usize::MAX));
-        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        let dt = if dt.is_finite() && !cloth.paused { dt.max(0.0) } else { 0.0 };
         let total = self.remainder + dt;
         let wanted = (total / h + 1e-3).floor() as u32;
-        let steps = wanted.min(MAX_STEPS);
+        let steps = if cloth.paused { 0 } else { wanted.min(MAX_STEPS) };
         let wind = |p: Vec3| {
             if env.wind.is_empty() { Vec3::ZERO } else { WindZone::wind_at(env.wind, p, env.time) }
         };
