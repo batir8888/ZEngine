@@ -63,6 +63,13 @@ namespace ZEngine
             get => ByObject(Native.GetInt(id, "renderer"))?.GetComponent<SkinnedMeshRenderer>();
             set => Native.SetInt(id, "renderer", value is null ? 0 : (int)value.goId);
         }
+        // Further renderers of the same garment (collar, cuffs, buttons). Together with targetRenderer they are one
+        // welded surface, so they move as one; targetRenderer, or the first of these without it, is the main cloth.
+        public SkinnedMeshRenderer?[] additionalRenderers
+        {
+            get => Array.ConvertAll(Refs("additionalRenderers"), o => ByObject((int)o)?.GetComponent<SkinnedMeshRenderer>());
+            set => SetRefs("additionalRenderers", Array.ConvertAll(value ?? Array.Empty<SkinnedMeshRenderer?>(), r => r is null ? 0u : r.goId));
+        }
         // Asset reference of a texture: red pins a vertex, green simulates it, other colours leave it to the bones.
         public string paintMap { get => Native.GetString(id, "paintMap"); set => Native.SetString(id, "paintMap", value); }
         public Transform?[] fixedBones { get => Transforms("fixedBones"); set => SetTransforms("fixedBones", value); }

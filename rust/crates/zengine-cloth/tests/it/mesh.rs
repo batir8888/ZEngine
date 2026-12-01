@@ -55,13 +55,60 @@ fn sheet() -> Mesh {
     m
 }
 
+/// How far the trim lies over the sheet.
+const GAP: f32 = 0.002;
+/// Where the button sits: a corner of four quads of the free half.
+const BUTTON: Vec3 = Vec3::new(0.75, 0.0, 0.25);
+
+/// A mesh of `quads` flat squares given by their corners (x, z) at height `GAP`, every vertex on joint 0 of
+/// `joints`, in a mesh space `scale` times the sheet's.
+fn flat(quads: &[[(f32, f32); 4]], joints: usize, scale: f32) -> Mesh {
+    let unscale = Mat4::from_scale(v(1.0 / scale, 1.0 / scale, 1.0 / scale));
+    let mut m = Mesh { name: "flat".into(), bind_poses: vec![unscale; joints], ..Mesh::default() };
+    for quad in quads {
+        let a = m.vertices.len() as u32;
+        for &(x, z) in quad {
+            let position = v(x, GAP, z) * scale;
+            m.vertices.push(Vertex { position, normal: Vec3::UP, uv: Vec2::new(x, z) });
+            m.skin.push(SkinWeight { joints: [0; 4], weights: [1.0, 0.0, 0.0, 0.0] });
+        }
+        m.indices.extend([a, a + 2, a + 1, a + 1, a + 2, a + 3]);
+    }
+    m.recalculate_bounds();
+    m
+}
+
+/// A strip over the free half of the sheet, its vertices over the sheet's.
+fn trim(scale: f32) -> Mesh {
+    let mut quads = Vec::new();
+    for x in 4..COLUMNS {
+        let (left, right) = (x as f32 * CELL, (x + 1) as f32 * CELL);
+        quads.push([(left, CELL), (right, CELL), (left, 2.0 * CELL), (right, 2.0 * CELL)]);
+    }
+    flat(&quads, 1, scale)
+}
+
+/// A small square at [`BUTTON`], on joint 0 of two.
+fn button() -> Mesh {
+    let (x, z, r) = (BUTTON.x, BUTTON.z, 0.01);
+    let mut m = flat(&[[(x - r, z - r), (x + r, z - r), (x - r, z + r), (x + r, z + r)]], 2, 1.0);
+    // Joint 0 turns about the button.
+    m.bind_poses[0] = Mat4::from_translation(-BUTTON);
+    m
+}
+
 struct Stub;
 impl SubAssetProvider for Stub {
     fn handles(&self, _: &AssetDatabase, guid: &str) -> bool {
         guid == MODEL
     }
-    fn mesh(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Mesh>> {
-        Some(Arc::new(sheet()))
+    fn mesh(&mut self, _: &mut AssetDatabase, _: &str, sub: &str) -> Option<Arc<Mesh>> {
+        Some(Arc::new(match sub {
+            "trim" => trim(1.0),
+            "scaled" => trim(10.0),
+            "button" => button(),
+            _ => sheet(),
+        }))
     }
     fn texture(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Texture>> {
         None
@@ -152,11 +199,24 @@ impl Sheet {
 
     /// The vertices as the renderer draws them: blend shapes and deformers, then the bones.
     fn drawn(&mut self) -> Vec<(Vec3, Vec3)> {
-        let r = self.renderer().clone();
+        self.vertices_of(self.renderer, true)
+    }
+
+    /// The vertices of the renderer component `of`, with the cloth's offsets or in the animated pose.
+    fn vertices_of(&mut self, of: ObjectId, cloth: bool) -> Vec<(Vec3, Vec3)> {
+        let mut r = self.scene.get_as::<SkinnedMeshRenderer>(of).expect("renderer").clone();
+        if !cloth {
+            r.cloth_deformer = None;
+        }
         let mesh = self.db.load_mesh(&r.mesh).expect("mesh");
         let mut out = Vec::new();
         mesh.deformed_vertices(&r.blend_shape_weights, r.deformers_of(mesh.vertices.len()), &mut out);
-        let bones = [self.pole, self.body].map(|b| mesh.bind_poses[0] * self.scene.local_to_world(b));
+        let bones: Vec<Mat4> = r
+            .bone_objects(&self.scene)
+            .iter()
+            .zip(&mesh.bind_poses)
+            .map(|(b, &bind)| bind * self.scene.local_to_world(b.expect("bone")))
+            .collect();
         out.iter()
             .zip(&mesh.skin)
             .map(|(v, s)| {
@@ -164,6 +224,21 @@ impl Sheet {
                 (m.transform_point(v.position), m.transform_dir(v.normal).normalize())
             })
             .collect()
+    }
+
+    /// Another renderer on a child object, drawing sub mesh `sub` with `bones`, added to the cloth's parts. The
+    /// object and the component.
+    fn part(&mut self, sub: &str, bones: &[ObjectId]) -> (ObjectId, ObjectId) {
+        let owner = self.scene.component_owner(self.renderer).expect("owner");
+        let object = self.scene.create(sub, Some(owner));
+        let bones = bones.iter().map(|b| json!({"$ref": b})).collect();
+        let mesh = format!("{MODEL}#{sub}");
+        let component = self
+            .scene
+            .add(object, SkinnedMeshRenderer { mesh, bones, ..SkinnedMeshRenderer::default() })
+            .expect("renderer");
+        self.settings().additional_renderers.push(object);
+        (object, component)
     }
 
     pub fn particles(&self) -> Option<Vec<Vec3>> {
@@ -372,6 +447,114 @@ fn a_script_deformer_is_part_of_the_pose_and_stays() {
     s.scene.remove_component(s.cloth);
     s.run(0.1);
     assert!(s.renderer().deformer.is_some() && s.renderer().cloth_deformer.is_none());
+}
+
+/// The trim's vertices stay `GAP` over the sheet's vertices they lie on, along the sheet's normal.
+fn assert_trim_on_the_sheet(s: &mut Sheet, trim_renderer: ObjectId) {
+    let (under, over) = (s.drawn(), s.vertices_of(trim_renderer, true));
+    let rest = sheet();
+    let places = trim(1.0);
+    let mut turned = 0.0f32;
+    for ((p, _), vertex) in over.iter().zip(&places.vertices) {
+        let below = rest
+            .vertices
+            .iter()
+            .position(|v| v.position.x == vertex.position.x && v.position.z == vertex.position.z)
+            .expect("a sheet vertex under it");
+        let (q, normal) = under[below];
+        let gap = *p - q;
+        let along = gap.dot(normal);
+        assert!((along - GAP).abs() < 0.4 * GAP, "{along} over the sheet at {:?}", vertex.position);
+        assert!((gap - normal * along).length() < 0.6 * GAP, "slid {gap:?} at {:?}", vertex.position);
+        turned = turned.max(1.0 - normal.y.abs());
+    }
+    // The sheet swung far enough that an offset alone would have lost the gap.
+    assert!(turned > 0.5, "{turned}");
+}
+
+#[test]
+fn a_part_over_the_cloth_moves_with_it() {
+    // Apart by more than a seam: the strip joins no pinned vertex and rides on the particles under it. With a
+    // reduction wider than the gap it welds into them.
+    for reduction in [0.0, 0.01] {
+        let mut s = Sheet::new(Cloth { reduction, bend_stiffness: 1.0, ..settings() });
+        let (_, over) = s.part("trim", &[s.body]);
+        s.run(3.0);
+        assert_eq!(s.particles().expect("running").len(), (COLUMNS + 1) * (ROWS + 1), "one proxy");
+        assert_trim_on_the_sheet(&mut s, over);
+    }
+}
+
+#[test]
+fn a_part_in_another_mesh_space_moves_with_it() {
+    let mut s = Sheet::new(Cloth { bend_stiffness: 1.0, ..settings() });
+    // Ten times larger in mesh space, bound back by its bind pose: the same place on the same bone.
+    let (_, over) = s.part("scaled", &[s.body]);
+    s.run(3.0);
+    assert_trim_on_the_sheet(&mut s, over);
+}
+
+#[test]
+fn a_part_skinned_unlike_the_cloth_moves_with_it() {
+    let mut s = Sheet::new(settings());
+    // The button's own bone, turned a quarter about the button: its mesh space moves it sideways, not as the
+    // sheet's does.
+    let owner = s.scene.component_owner(s.renderer).expect("owner");
+    let twist = s.scene.create("Twist", Some(owner));
+    s.scene.transform_mut(twist).local_position = BUTTON + v(0.0, 2.0, 0.0);
+    s.scene.transform_mut(twist).local_rotation = Quat::angle_axis(90.0, Vec3::UP);
+    let (_, button_renderer) = s.part("button", &[twist, s.body]);
+    s.run(3.0);
+    let middle = sheet().vertices.iter().position(|v| v.position == BUTTON).expect("a vertex");
+    let moved = s.drawn()[middle].0 - s.vertices_of(s.renderer, false)[middle].0;
+    assert!(moved.length() > 0.3, "the sheet swung: {moved:?}");
+    let (drawn, posed) = (s.vertices_of(button_renderer, true), s.vertices_of(button_renderer, false));
+    for ((p, _), (q, _)) in drawn.iter().zip(&posed) {
+        assert_near(*p - *q, moved, 0.01, "the button moves as the cloth under it");
+    }
+}
+
+#[test]
+fn parts_are_checked_released_and_may_replace_the_main_renderer() {
+    let mut s = Sheet::new(settings());
+    let (strip, over) = s.part("trim", &[s.body]);
+    // A listed object without a renderer stops the cloth; one that is gone is skipped.
+    let empty = s.scene.create("Empty", None);
+    s.settings().additional_renderers.push(empty);
+    s.run(0.1);
+    assert!(s.particles().is_none());
+    s.scene.destroy_immediate(empty);
+    s.run(0.5);
+    assert!(s.particles().is_some());
+    let cloth_on =
+        |s: &Sheet, r: ObjectId| s.scene.get_as::<SkinnedMeshRenderer>(r).expect("r").cloth_deformer.is_some();
+    assert!(cloth_on(&s, s.renderer) && cloth_on(&s, over));
+    // A part that follows none of the first one's bones cannot be placed on it.
+    let stray = s.scene.create("Stray", None);
+    s.scene.get_as_mut::<SkinnedMeshRenderer>(over).expect("r").bones = json!([{"$ref": stray}]);
+    s.run(0.1);
+    assert!(s.particles().is_none());
+    assert!(!cloth_on(&s, s.renderer) && !cloth_on(&s, over));
+    let body = s.body;
+    s.scene.get_as_mut::<SkinnedMeshRenderer>(over).expect("r").bones = json!([{"$ref": body}]);
+    s.run(0.5);
+    assert!(cloth_on(&s, over));
+    // Removing a part lets it go and rebuilds the cloth without it.
+    s.settings().additional_renderers.clear();
+    s.run(0.1);
+    assert!(cloth_on(&s, s.renderer) && !cloth_on(&s, over));
+    // A cloth on an object of its own simulates the listed ones alone.
+    let main = s.scene.component_owner(s.renderer).expect("owner");
+    let holder = s.scene.create("Holder", None);
+    let settings = Cloth { additional_renderers: vec![main, strip], ..s.settings().clone() };
+    s.scene.remove_component(s.cloth);
+    s.cloth = s.scene.add(holder, settings).expect("cloth");
+    s.run(0.5);
+    assert_eq!(s.particles().expect("running").len(), (COLUMNS + 1) * (ROWS + 1));
+    assert!(cloth_on(&s, s.renderer) && cloth_on(&s, over));
+    s.scene.remove_component(s.cloth);
+    s.run(0.1);
+    assert!(!cloth_on(&s, s.renderer) && !cloth_on(&s, over));
 }
 
 #[test]

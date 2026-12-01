@@ -71,6 +71,8 @@ pub struct Cloth {
     // ---- mesh
     /// The object with the SkinnedMeshRenderer (0: this object).
     pub renderer: ObjectId,
+    /// Objects whose SkinnedMeshRenderers are further parts of the same garment: one cloth with that of `renderer`.
+    pub additional_renderers: Vec<ObjectId>,
     /// Red pins a vertex, green simulates it, other colours leave it to the bones.
     pub paint_map: String,
     /// Vertices skinned mostly to these bones are pinned.
@@ -164,6 +166,7 @@ impl Default for Cloth {
             tip_length: 0.0,
             tip_axis: Vec3::ZERO,
             renderer: 0,
+            additional_renderers: Vec::new(),
             paint_map: String::new(),
             fixed_bones: Vec::new(),
             pin_height: 0.1,
@@ -268,6 +271,7 @@ impl Component for Cloth {
         ar.vector(&used(p("tipAxis"), bones), &mut self.tip_axis);
 
         ar.object_ref(&used(p("renderer"), mesh), &mut self.renderer);
+        ar.object_refs(&used(p("additionalRenderers"), mesh), &mut self.additional_renderers);
         ar.asset_ref(&used(p_asset("paintMap", "Texture"), mesh), &mut self.paint_map);
         ar.object_refs(&used(p("fixedBones"), mesh), &mut self.fixed_bones);
         ar.float(&used(p_range("pinHeight", 0.0, 1.0), mesh), &mut self.pin_height);
@@ -314,7 +318,8 @@ impl Component for Cloth {
     }
 
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
-        for id in self.root_bones.iter_mut().chain(&mut self.fixed_bones).chain(&mut self.colliders) {
+        let lists = self.root_bones.iter_mut().chain(&mut self.fixed_bones).chain(&mut self.colliders);
+        for id in lists.chain(&mut self.additional_renderers) {
             *id = map(*id);
         }
         self.renderer = map(self.renderer);

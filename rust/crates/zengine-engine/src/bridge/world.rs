@@ -486,6 +486,7 @@ pub(super) fn cloth(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
         "rootBones" => &mut c.root_bones,
         "colliders" => &mut c.colliders,
         "fixedBones" => &mut c.fixed_bones,
+        "additionalRenderers" => &mut c.additional_renderers,
         _ => return 0,
     };
     match s {

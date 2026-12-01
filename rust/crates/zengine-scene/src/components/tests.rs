@@ -177,8 +177,14 @@ fn json_matches_cpp_layout() {
 
 #[test]
 fn cloth_keeps_its_object_lists_and_remaps_them() {
-    let mut c =
-        Cloth { root_bones: vec![3, 4], colliders: vec![5], fixed_bones: vec![6], renderer: 7, ..Cloth::default() };
+    let mut c = Cloth {
+        root_bones: vec![3, 4],
+        colliders: vec![5],
+        fixed_bones: vec![6],
+        renderer: 7,
+        additional_renderers: vec![8, 9],
+        ..Cloth::default()
+    };
     let j = write(&mut c);
     assert_eq!(j["rootBones"].to_string(), r#"[{"$ref":3},{"$ref":4}]"#);
     let mut back = Cloth::default();
@@ -186,8 +192,8 @@ fn cloth_keeps_its_object_lists_and_remaps_them() {
     assert_eq!(back, c);
     back.remap_object_refs(&|id| id + 100);
     assert_eq!(
-        (back.root_bones, back.colliders, back.fixed_bones, back.renderer),
-        (vec![103, 104], vec![105], vec![106], 107)
+        (back.root_bones, back.colliders, back.fixed_bones, back.renderer, back.additional_renderers),
+        (vec![103, 104], vec![105], vec![106], 107, vec![108, 109])
     );
     // Plain ids read as references too (scripts and the command line); anything else names no object.
     read(&mut c, &json!({"rootBones": [9, {"$ref": 8}, "x"]}));
