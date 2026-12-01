@@ -164,12 +164,14 @@ fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth) -> u64 {
         f.to_bits().hash(&mut h);
     }
     if c.cloth_type == CLOTH_MESH {
-        let object = if c.renderer != 0 { c.renderer } else { owner };
-        if scene.is_alive(object)
-            && let Some(r) = scene.get_component::<SkinnedMeshRenderer>(object)
-        {
-            r.mesh.hash(&mut h);
-            r.bone_objects(scene).hash(&mut h);
+        let first = if c.renderer != 0 { c.renderer } else { owner };
+        for object in std::iter::once(first).chain(c.additional_renderers.iter().copied()) {
+            let alive = scene.is_alive(object);
+            (object, alive).hash(&mut h);
+            if alive && let Some(r) = scene.get_component::<SkinnedMeshRenderer>(object) {
+                r.mesh.hash(&mut h);
+                r.bone_objects(scene).hash(&mut h);
+            }
         }
     }
     h.finish()

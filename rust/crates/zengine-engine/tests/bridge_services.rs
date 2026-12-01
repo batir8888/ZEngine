@@ -708,6 +708,14 @@ public class ClothProbe : MonoBehaviour
                        + cloth.angleLimit + ":" + cloth.collisionMode + ":" + cloth.springAxis.y + ":" + cloth.teleportMode + ":"
                        + (GetComponent<Cloth>() == cloth) + ":" + cloth.fixedBones.Length + ":" + (cloth.targetRenderer == null));
         new GameObject("Colliders:" + ball.radius + ":" + leg.endRadius + ":" + leg.height + ":" + leg.direction);
+        var collar = new GameObject("Collar").AddComponent<SkinnedMeshRenderer>();
+        var cuff = new GameObject("Cuff").AddComponent<SkinnedMeshRenderer>();
+        var garment = new GameObject("Garment").AddComponent<Cloth>();
+        garment.enabled = false;
+        int before = garment.additionalRenderers.Length;
+        garment.additionalRenderers = new[] { cuff, collar };
+        var parts = garment.additionalRenderers;
+        new GameObject("Parts:" + before + ":" + parts.Length + ":" + (parts[0] == cuff) + ":" + (parts[1] == collar));
     }
 
     void Update()
@@ -738,6 +746,7 @@ public class ClothProbe : MonoBehaviour
         "Self:False:True:0.02",
         "Cloth:True:True:True:BoneCloth:90:Point:1:Keep:True:0:True",
         "Colliders:0.25:0.05:0.4:1",
+        "Parts:0:2:True:True",
         "Pose:True:5",
     ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));

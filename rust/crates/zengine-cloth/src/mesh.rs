@@ -1,7 +1,9 @@
-//! Mesh cloth: particles on a welded (and optionally coarser) copy of a skinned mesh. The animated pose is the
-//! skinned mesh with its blend shapes and the script's deformer; the simulated one goes back to the renderer as its
-//! cloth deformer, which adds to them before the bones move the vertices, so each particle's offset is taken back
-//! through the particle's own skin matrix.
+//! Mesh cloth: particles on one welded (and optionally coarser) proxy of one or more skinned meshes, the parts of a
+//! garment. The animated pose is the skinned meshes with their blend shapes and scripts' deformers; the simulated one
+//! goes back to each renderer as its cloth deformer, which adds to them before the bones move the vertices. So the
+//! offsets are taken back through skin matrices: a particle's own for the vertices skinned like it, a vertex's own
+//! for those of another part that are not. A vertex lying over the surface (a placket, a button) also turns with it:
+//! the deformer has a node per particle for the turn of its normal, followed by the vertex's height.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -9,7 +11,7 @@ use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Mesh, Texture, TextureFormat};
 use zengine_core::{FastMap, FastSet, Json, ObjectId};
-use zengine_math::{Mat4, Vec2, Vec3};
+use zengine_math::{Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{Cloth, MAX_DEFORMER_NODES, SkinnedMeshRenderer, VertexDeformer};
 
@@ -21,6 +23,11 @@ use crate::system::Rig;
 const SEAM: f32 = 1e-5;
 /// Joints a skinned draw reads.
 const MAX_JOINTS: usize = 256;
+/// Particles a vertex follows at most.
+const NEAR: usize = 4;
+/// A vertex of another part whose weights differ from those of the particles it follows by more than this (summed
+/// over the bones) takes its offset back through its own skin matrix: theirs would turn it.
+const OWN_SKIN: f32 = 0.25;
 
 /// What a vertex is to the cloth, in rising priority when vertices share a particle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,31 +46,72 @@ struct Morph {
     normal: Vec3,
 }
 
+/// A SkinnedMeshRenderer, and what it drew when the rig was built.
 #[derive(Debug)]
-pub(crate) struct MeshRig {
-    /// The SkinnedMeshRenderer, and what it drew when the rig was built.
+struct Skinned {
     renderer: ObjectId,
     mesh_ref: String,
     bone_list: Json,
     mesh: Arc<Mesh>,
     bones: Vec<Option<ObjectId>>,
-    /// Per particle: the mesh vertex it stands for, and that vertex's blend shapes.
-    vertices: Vec<u32>,
+}
+
+/// A particle a vertex follows: with what weight, and how far over it the vertex lies along its normal (0 where the
+/// vertex just follows its offset).
+#[derive(Clone, Copy, Debug)]
+struct Follow {
+    particle: u32,
+    weight: f32,
+    height: f32,
+}
+
+/// A vertex that takes its offset back through its own skin matrix.
+#[derive(Debug)]
+struct Own {
+    vertex: u32,
+    /// What it follows, the nearest first.
+    follows: Vec<Follow>,
+}
+
+/// A renderer the cloth drives.
+#[derive(Debug)]
+struct Part {
+    skinned: Skinned,
+    /// Directions of this mesh's space into that of the first part and out of it; None where they are one space.
+    space: Option<(Mat4, Mat4)>,
+    /// Bound to the mesh: its nodes are the particles' offsets, then (`lifts` of them, none or one per particle)
+    /// the turns of their normals, then the vertices of `own`. Every frame a copy with this frame's offsets goes to
+    /// the renderer.
+    deformer: VertexDeformer,
+    lifts: usize,
+    own: Vec<Own>,
+    // ---- this frame
+    palette: Vec<Mat4>,
+    offsets: Vec<f32>,
+    normal_offsets: Vec<f32>,
+}
+
+#[derive(Debug)]
+pub(crate) struct MeshRig {
+    parts: Vec<Part>,
+    /// Per particle: the part and the vertex it stands for, and that vertex's blend shapes.
+    sources: Vec<(u32, u32)>,
     morphs: Vec<Vec<Morph>>,
     fixed: Vec<bool>,
     triangles: Vec<[u32; 3]>,
-    /// Bound to the mesh; every frame a copy with this frame's offsets goes to the renderer.
-    deformer: VertexDeformer,
     // ---- this frame
-    palette: Vec<Mat4>,
     skins: Vec<Mat4>,
-    /// Position and normal in mesh space after the blend shapes and the script's deformer; the normal as the renderer
-    /// sums it up, not normalized.
+    /// Position and normal in the part's mesh space after the blend shapes and the script's deformer; the normal as
+    /// the renderer sums it up, not normalized.
     rest: Vec<(Vec3, Vec3)>,
     animated_normals: Vec<Vec3>,
     simulated_normals: Vec<Vec3>,
-    offsets: Vec<f32>,
-    normal_offsets: Vec<f32>,
+    /// Per particle: the offsets of its position and normal and the turn of its unit normal in the first part's mesh
+    /// space, how far it is drawn from its pose in the world, and how the surface around it turned.
+    shared: Vec<(Vec3, Vec3)>,
+    lifted: Vec<Vec3>,
+    moved: Vec<Vec3>,
+    turns: Vec<Quat>,
 }
 
 /// `Σ weight · palette[joint]` of a vertex, as the skinning shader blends it.
@@ -96,14 +144,28 @@ fn bone_palette(scene: &Scene, mesh: &Mesh, bones: &[Option<ObjectId>], out: &mu
     }));
 }
 
-/// Groups vertices closer than `distance`: the group of each vertex and the first vertex of each group.
-fn weld(mesh: &Mesh, distance: f32) -> (Vec<u32>, Vec<u32>) {
+/// The weights of a vertex by bone object.
+fn bone_weights(part: &Skinned, vertex: usize) -> [(Option<ObjectId>, f32); 4] {
+    let s = &part.mesh.skin[vertex];
+    std::array::from_fn(|i| (part.bones.get(s.joints[i] as usize).copied().flatten(), s.weights[i]))
+}
+
+/// How differently two vertices are skinned: the differences of their weights per bone, summed (0: alike, 2: no bone
+/// in common).
+fn skin_difference(a: [(Option<ObjectId>, f32); 4], b: [(Option<ObjectId>, f32); 4]) -> f32 {
+    let of = |list: &[(Option<ObjectId>, f32)], bone| list.iter().filter(|w| w.0 == bone).map(|w| w.1).sum::<f32>();
+    let bones: [Option<ObjectId>; 8] = std::array::from_fn(|i| if i < 4 { a[i].0 } else { b[i - 4].0 });
+    let first = |i: &usize| !bones[..*i].contains(&bones[*i]);
+    (0..8).filter(first).map(|i| (of(&a, bones[i]) - of(&b, bones[i])).abs()).sum()
+}
+
+/// Groups points closer than `distance`: the group of each point and the first point of each group.
+fn weld(points: &[Vec3], distance: f32) -> (Vec<u32>, Vec<u32>) {
     let cell = distance.max(SEAM);
     let key = |p: Vec3| ((p.x / cell).floor() as i64, (p.y / cell).floor() as i64, (p.z / cell).floor() as i64);
     let mut grid: FastMap<(i64, i64, i64), Vec<u32>> = FastMap::default();
-    let (mut group, mut first) = (Vec::with_capacity(mesh.vertices.len()), Vec::<u32>::new());
-    for (i, v) in mesh.vertices.iter().enumerate() {
-        let p = v.position;
+    let (mut group, mut first) = (Vec::with_capacity(points.len()), Vec::<u32>::new());
+    for (i, &p) in points.iter().enumerate() {
         let (x, y, z) = key(p);
         let mut best: Option<(f32, u32)> = None;
         for dx in -1..=1 {
@@ -111,7 +173,7 @@ fn weld(mesh: &Mesh, distance: f32) -> (Vec<u32>, Vec<u32>) {
                 for dz in -1..=1 {
                     let near = (x.saturating_add(dx), y.saturating_add(dy), z.saturating_add(dz));
                     for &g in grid.get(&near).into_iter().flatten() {
-                        let d = (mesh.vertices[first[g as usize] as usize].position - p).length();
+                        let d = (points[first[g as usize] as usize] - p).length();
                         if d <= cell && best.is_none_or(|(b, _)| d < b) {
                             best = Some((d, g));
                         }
@@ -160,25 +222,20 @@ fn painted(texture: &Texture, uv: Vec2) -> Paint {
     }
 }
 
-/// What each vertex is: from the paint map, else the fixed bones, else the pinned top of the mesh.
-fn paint(
-    db: &mut AssetDatabase,
-    scene: &Scene,
-    cloth: &Cloth,
-    mesh: &Mesh,
-    bones: &[Option<ObjectId>],
-) -> Result<Vec<Paint>, String> {
-    let count = mesh.vertices.len();
+/// What each vertex of every part is, part after part: from the paint map, else the fixed bones, else the pinned top
+/// of all of them.
+fn paint(db: &mut AssetDatabase, scene: &Scene, cloth: &Cloth, parts: &[Skinned]) -> Result<Vec<Paint>, String> {
     if !cloth.paint_map.is_empty() {
         let texture = paint_texels(db, &cloth.paint_map)?;
-        return Ok(mesh.vertices.iter().map(|v| painted(&texture, v.uv)).collect());
+        return Ok(parts.iter().flat_map(|p| &p.mesh.vertices).map(|v| painted(&texture, v.uv)).collect());
     }
     let pinned: FastSet<ObjectId> = cloth.fixed_bones.iter().copied().filter(|&b| b != 0).collect();
     if !pinned.is_empty() {
-        let joints: Vec<bool> = bones.iter().map(|b| b.is_some_and(|b| pinned.contains(&b))).collect();
-        return Ok((0..count)
-            .map(|v| {
-                let s = &mesh.skin[v];
+        let mut out = Vec::new();
+        for part in parts {
+            let joints: Vec<bool> = part.bones.iter().map(|b| b.is_some_and(|b| pinned.contains(&b))).collect();
+            out.extend((0..part.mesh.vertices.len()).map(|v| {
+                let s = &part.mesh.skin[v];
                 let share: f32 = s
                     .joints
                     .iter()
@@ -187,14 +244,21 @@ fn paint(
                     .map(|(_, &w)| w)
                     .sum();
                 if share >= 0.5 { Paint::Fixed } else { Paint::Move }
-            })
-            .collect());
+            }));
+        }
+        return Ok(out);
     }
-    // The top of the mesh as it stands now.
+    // The top of the meshes as they stand now.
     let mut palette = Vec::new();
-    bone_palette(scene, mesh, bones, &mut palette);
-    let heights: Vec<f32> =
-        (0..count).map(|v| skin_matrix(mesh, &palette, v).transform_point(mesh.vertices[v].position).y).collect();
+    let mut heights = Vec::new();
+    for part in parts {
+        let mesh = &part.mesh;
+        bone_palette(scene, mesh, &part.bones, &mut palette);
+        heights.extend(
+            (0..mesh.vertices.len())
+                .map(|v| skin_matrix(mesh, &palette, v).transform_point(mesh.vertices[v].position).y),
+        );
+    }
     let (low, high) = heights.iter().fold((f32::MAX, f32::MIN), |(l, h), &y| (l.min(y), h.max(y)));
     let share = cloth.pin_height.clamp(0.0, 1.0);
     let line = high - (high - low) * share - (high - low) * 1e-4;
@@ -267,87 +331,164 @@ fn order(paint: &[Paint], at: &[Vec3], neighbours: &[Vec<u32>]) -> Order {
     out
 }
 
-/// The vertex deformer that moves each vertex by its particle, or with a coarser cloth by the particles around it.
-fn bind(
-    mesh_ref: &str,
-    mesh: &Mesh,
-    reduction: f32,
-    particle_of: &[u32],
-    vertices: &[u32],
-    links: &[Vec<u32>],
-) -> Option<VertexDeformer> {
-    let (mut of, mut node, mut weight) = (Vec::new(), Vec::new(), Vec::new());
-    let mut near: Vec<(f32, u32)> = Vec::new();
-    for (v, &p) in particle_of.iter().enumerate() {
-        if p == NONE {
-            continue;
+/// The particles nearest to `at`, at most [`NEAR`] with their distances, walking both ways from it through
+/// `sorted`: all particles by their X.
+fn nearest(sorted: &[(Vec3, u32)], at: Vec3, out: &mut Vec<(f32, u32)>) {
+    out.clear();
+    let middle = sorted.partition_point(|(p, _)| p.x < at.x);
+    let (mut down, mut up) = (middle, middle);
+    loop {
+        // The side whose next one is closer along X.
+        let below = down.checked_sub(1).map(|i| (at.x - sorted[i].0.x, i));
+        let above = sorted.get(up).map(|(p, _)| (p.x - at.x, up));
+        let Some((gap, i)) = below.into_iter().chain(above).min_by(|a, b| a.0.total_cmp(&b.0)) else { return };
+        if out.len() == NEAR && gap > out[NEAR - 1].0 {
+            return;
         }
-        near.clear();
-        near.push((0.0, p));
-        if reduction > SEAM {
-            near.clear();
-            let at = mesh.vertices[v].position;
-            for &q in std::iter::once(&p).chain(&links[p as usize]) {
-                let d = (mesh.vertices[vertices[q as usize] as usize].position - at).length();
-                near.push((d, q));
-            }
-            near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            near.truncate(4);
+        if i < middle {
+            down = i;
+        } else {
+            up = i + 1;
         }
-        // Closer particles count far more: a vertex on a particle follows it alone.
-        let share = |d: f32| 1.0 / (d * d + SEAM * SEAM);
-        let total: f32 = near.iter().map(|&(d, _)| share(d)).sum();
-        for &(d, q) in &near {
-            of.push(v as i32);
-            node.push(q as i32);
-            weight.push(share(d) / total);
-        }
+        let distance = (sorted[i].0 - at).length();
+        let place = out.partition_point(|&(d, _)| d <= distance);
+        out.insert(place, (distance, sorted[i].1));
+        out.truncate(NEAR);
     }
-    VertexDeformer::new(mesh_ref, mesh.vertices.len(), vertices.len(), &of, &node, &weight)
 }
 
-/// The particles of the renderer's mesh; an error says what is missing.
+/// Weights by distance that sum to one: closer particles count far more, a vertex on a particle follows it alone.
+fn weighted(near: &[(f32, u32)]) -> impl Iterator<Item = (u32, f32)> {
+    let share = |d: f32| 1.0 / (d * d + SEAM * SEAM);
+    let total: f32 = near.iter().map(|&(d, _)| share(d)).sum();
+    near.iter().map(move |&(d, q)| (q, share(d) / total))
+}
+
+/// The name of the object a component is on.
+fn name_of(scene: &Scene, object: ObjectId) -> &str {
+    scene.get(object).map_or("", |g| g.name.as_str())
+}
+
+/// The SkinnedMeshRenderer components the cloth drives: that of `renderer` (or of the cloth's own object) and those
+/// of the additional ones, each once. An object that is gone is skipped, one without a renderer is an error.
+fn renderers(scene: &Scene, owner: ObjectId, cloth: &Cloth) -> Result<Vec<ObjectId>, String> {
+    let find = |object: ObjectId| scene.find_component::<SkinnedMeshRenderer>(object);
+    let alive = |&object: &ObjectId| object != 0 && scene.is_alive(object);
+    let missing = "no SkinnedMeshRenderer to simulate (set the renderer)";
+    let first = if cloth.renderer != 0 { cloth.renderer } else { owner };
+    let mut out: Vec<ObjectId> = Some(first).filter(alive).and_then(find).into_iter().collect();
+    // The cloth's own object may hold only the cloth of a garment whose parts are all listed.
+    if out.is_empty() && (cloth.renderer != 0 || cloth.additional_renderers.is_empty()) {
+        return Err(missing.into());
+    }
+    for &object in cloth.additional_renderers.iter().filter(|o| alive(o)) {
+        let component =
+            find(object).ok_or_else(|| format!("'{}' has no SkinnedMeshRenderer", name_of(scene, object)))?;
+        if !out.contains(&component) {
+            out.push(component);
+        }
+    }
+    if out.is_empty() { Err(missing.into()) } else { Ok(out) }
+}
+
+/// What the renderer `component` draws.
+fn skinned(db: &mut AssetDatabase, scene: &Scene, component: ObjectId) -> Result<Skinned, String> {
+    let renderer = scene.get_as::<SkinnedMeshRenderer>(component).ok_or("no SkinnedMeshRenderer")?;
+    let name = || name_of(scene, scene.component_owner(component).unwrap_or(0));
+    let mesh = db.load_mesh(&renderer.mesh).ok_or_else(|| format!("the mesh of '{}' cannot be loaded", name()))?;
+    if mesh.skin.len() != mesh.vertices.len() || mesh.bind_poses.is_empty() || mesh.vertices.is_empty() {
+        return Err(format!("the mesh of '{}' has no skin", name()));
+    }
+    Ok(Skinned {
+        renderer: component,
+        mesh_ref: renderer.mesh.clone(),
+        bone_list: renderer.bones.clone(),
+        bones: renderer.bone_objects(scene),
+        mesh,
+    })
+}
+
+/// How the mesh space of `part` maps into that of `first`, from the bind poses of a bone both follow: None inside
+/// where they are one space (the parts of one model). None: they have no bone in common.
+fn space_of(first: &Skinned, part: &Skinned) -> Option<Option<(Mat4, Mat4)>> {
+    let into = part.bones.iter().zip(&part.mesh.bind_poses).find_map(|(&bone, &bind)| {
+        let other = first.bones.iter().zip(&first.mesh.bind_poses).find(|&(&o, _)| bone.is_some() && o == bone)?;
+        Some(bind * other.1.inverse())
+    })?;
+    let identity = Mat4::IDENTITY;
+    let same = into.m.iter().flatten().zip(identity.m.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4);
+    Some((!same).then(|| (into, into.inverse())))
+}
+
+/// The particles of the renderers' meshes; an error says what is missing.
 pub(crate) fn build(
     db: &mut AssetDatabase,
     scene: &Scene,
     owner: ObjectId,
     cloth: &Cloth,
 ) -> Result<(MeshRig, Topology), String> {
-    let object = if cloth.renderer != 0 { cloth.renderer } else { owner };
-    let component = scene
-        .is_alive(object)
-        .then(|| scene.find_component::<SkinnedMeshRenderer>(object))
-        .flatten()
-        .ok_or("no SkinnedMeshRenderer to simulate (set the renderer)")?;
-    let renderer = scene.get_as::<SkinnedMeshRenderer>(component).ok_or("no SkinnedMeshRenderer")?;
-    let mesh = db.load_mesh(&renderer.mesh).ok_or("the renderer's mesh cannot be loaded")?;
-    if mesh.skin.len() != mesh.vertices.len() || mesh.bind_poses.is_empty() || mesh.vertices.is_empty() {
-        return Err("the renderer's mesh has no skin".into());
+    let parts = renderers(scene, owner, cloth)?
+        .into_iter()
+        .map(|component| skinned(db, scene, component))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut spaces = vec![None];
+    for part in &parts[1..] {
+        let space = space_of(&parts[0], part).ok_or_else(|| {
+            let object = scene.component_owner(part.renderer).unwrap_or(0);
+            format!("'{}' has no bone in common with the first renderer", name_of(scene, object))
+        })?;
+        spaces.push(space);
     }
-    let bones = renderer.bone_objects(scene);
-    let vertex_paint = paint(db, scene, cloth, &mesh, &bones)?;
+    let vertex_paint = paint(db, scene, cloth, &parts)?;
 
-    // Groups of vertices that share a particle, their paint and the mesh's edges between them.
-    let (group_of, first) = weld(&mesh, cloth.reduction.max(0.0));
+    // The vertices of all parts one after another: where each part's begin, and where each vertex is in the first
+    // part's mesh space.
+    let mut starts = Vec::with_capacity(parts.len());
+    let mut points = Vec::with_capacity(vertex_paint.len());
+    for (part, space) in parts.iter().zip(&spaces) {
+        starts.push(points.len());
+        points.extend(part.mesh.vertices.iter().map(|v| match space {
+            Some((into, _)) => into.transform_point(v.position),
+            None => v.position,
+        }));
+    }
+    // Which part a vertex of that list is of, and its index there.
+    let source = |v: u32| {
+        let k = starts.partition_point(|&s| s <= v as usize) - 1;
+        (k as u32, v - starts[k] as u32)
+    };
+
+    // Groups of vertices that share a particle, their paint and the meshes' edges between them.
+    let (group_of, first) = weld(&points, cloth.reduction.max(0.0));
     let mut group_paint = vec![Paint::Out; first.len()];
     for (v, &g) in group_of.iter().enumerate() {
         group_paint[g as usize] = group_paint[g as usize].max(vertex_paint[v]);
     }
-    let at: Vec<Vec3> = first.iter().map(|&v| mesh.vertices[v as usize].position).collect();
+    let at: Vec<Vec3> = first.iter().map(|&v| points[v as usize]).collect();
     let mut seen = FastSet::default();
-    let faces: Vec<[u32; 3]> = mesh
-        .indices
-        .as_chunks::<3>()
-        .0
-        .iter()
-        .filter(|t| t.iter().all(|&i| (i as usize) < group_of.len()))
-        .map(|t| t.map(|i| group_of[i as usize]))
-        .filter(|&[a, b, c]| {
-            let mut key = [a, b, c];
-            key.sort_unstable();
-            a != b && b != c && a != c && seen.insert(key)
-        })
-        .collect();
+    let mut faces: Vec<[u32; 3]> = Vec::new();
+    // The faces the first part brought, which come first.
+    let mut main_faces = 0;
+    for (k, (part, &start)) in parts.iter().zip(&starts).enumerate() {
+        let own = &group_of[start..start + part.mesh.vertices.len()];
+        faces.extend(
+            part.mesh
+                .indices
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .filter(|t| t.iter().all(|&i| (i as usize) < own.len()))
+                .map(|t| t.map(|i| own[i as usize]))
+                .filter(|&[a, b, c]| {
+                    let mut key = [a, b, c];
+                    key.sort_unstable();
+                    a != b && b != c && a != c && seen.insert(key)
+                }),
+        );
+        if k == 0 {
+            main_faces = faces.len();
+        }
+    }
     let mut neighbours = vec![Vec::new(); first.len()];
     let mut edges = FastSet::default();
     for t in &faces {
@@ -387,21 +528,30 @@ pub(crate) fn build(
     t.anchors.clone_from(&order.anchor);
     let moving = |p: u32| t.attributes[p as usize] == Attribute::Move;
     // Triangles with all corners simulated, and for each edge the corners facing it.
-    let triangles: Vec<[u32; 3]> = faces
-        .iter()
-        .map(|f| f.map(|g| particle_of_group[g as usize]))
-        .filter(|f| f.iter().all(|&p| p != NONE))
-        .collect();
+    let simulated = |faces: &[[u32; 3]]| -> Vec<[u32; 3]> {
+        faces
+            .iter()
+            .map(|f| f.map(|g| particle_of_group[g as usize]))
+            .filter(|f| f.iter().all(|&p| p != NONE))
+            .collect()
+    };
+    let mut triangles = simulated(&faces[..main_faces]);
+    let main_triangles = triangles.len();
+    triangles.extend(simulated(&faces[main_faces..]));
     let mut facing: FastMap<(u32, u32), Vec<u32>> = FastMap::default();
     let mut edge_order = Vec::new();
-    for f in &triangles {
+    for (i, f) in triangles.iter().enumerate() {
         for (a, b, c) in [(f[0], f[1], f[2]), (f[1], f[2], f[0]), (f[2], f[0], f[1])] {
             let key = (a.min(b), a.max(b));
             let list = facing.entry(key).or_default();
             if list.is_empty() {
                 edge_order.push(key);
             }
-            list.push(c);
+            // An edge bends between two triangles: another part lying on the first one's surface adds none to an
+            // edge that has them.
+            if i < main_triangles || list.len() < 2 {
+                list.push(c);
+            }
         }
     }
     let mut particle_links = vec![Vec::new(); count];
@@ -425,41 +575,126 @@ pub(crate) fn build(
     t.edges = t.links.iter().map(|l| [l.a, l.b]).collect();
     t.triangles.clone_from(&triangles);
 
+    // Each particle's vertex and where it is.
     let vertices: Vec<u32> = order.group.iter().map(|&g| first[g as usize]).collect();
-    let particle_of_vertex: Vec<u32> = group_of.iter().map(|&g| particle_of_group[g as usize]).collect();
-    let deformer = bind(&renderer.mesh, &mesh, cloth.reduction, &particle_of_vertex, &vertices, &particle_links)
-        .ok_or("the mesh cannot be bound")?;
-    let mut node_of: FastMap<u32, usize> = FastMap::default();
-    for (p, &v) in vertices.iter().enumerate() {
-        node_of.insert(v, p);
+    let sources: Vec<(u32, u32)> = vertices.iter().map(|&v| source(v)).collect();
+    let mut sorted: Vec<(Vec3, u32)> =
+        vertices.iter().enumerate().map(|(p, &v)| (points[v as usize], p as u32)).collect();
+    sorted.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
+
+    // Binds each part. A vertex follows its particle, with a coarser cloth also the particles linked to it. Where a
+    // garment is several meshes, a piece that no pinned vertex reaches (a button, a thread) rides on the particles
+    // nearest to it, so it does not stay behind on the bones.
+    let mut near: Vec<(f32, u32)> = Vec::new();
+    let mut rig_parts = Vec::with_capacity(parts.len());
+    let several = parts.len() > 1;
+    let particle_weights: Vec<_> = sources.iter().map(|&(k, v)| bone_weights(&parts[k as usize], v as usize)).collect();
+    // The particles' normals in the first part's mesh space, for the heights over them.
+    let particle_normals: Vec<Vec3> = sources
+        .iter()
+        .map(|&(k, v)| {
+            let normal = parts[k as usize].mesh.vertices[v as usize].normal;
+            spaces[k as usize].map_or(normal, |(into, _)| into.transform_dir(normal)).normalize()
+        })
+        .collect();
+    let lifts = if several && count * 2 <= MAX_DEFORMER_NODES { count } else { 0 };
+    for (k, (part, space)) in parts.into_iter().zip(spaces).enumerate() {
+        let (mut of, mut node, mut weight) = (Vec::new(), Vec::new(), Vec::new());
+        let mut own: Vec<Own> = Vec::new();
+        for local in 0..part.mesh.vertices.len() {
+            let v = starts[k] + local;
+            let p = particle_of_group[group_of[v] as usize];
+            near.clear();
+            if p != NONE {
+                if cloth.reduction > SEAM {
+                    for &q in std::iter::once(&p).chain(&particle_links[p as usize]) {
+                        near.push(((points[vertices[q as usize] as usize] - points[v]).length(), q));
+                    }
+                    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                    near.truncate(NEAR);
+                } else {
+                    near.push((0.0, p));
+                }
+            } else if several && vertex_paint[v] == Paint::Move {
+                nearest(&sorted, points[v], &mut near);
+            }
+            if near.is_empty() {
+                continue;
+            }
+            // The first part's own particles are taken as its mesh moves them. Another part's vertex, and a piece
+            // riding from afar, may lie over the surface and may be skinned unlike what it follows.
+            let layered = k > 0 || p == NONE;
+            let follows = weighted(&near).map(|(q, weight)| {
+                let over = points[v] - points[vertices[q as usize] as usize];
+                let height = if layered { over.dot(particle_normals[q as usize]) } else { 0.0 };
+                Follow { particle: q, weight, height }
+            });
+            let unlike =
+                layered && near.iter().any(|&(_, q)| moving(q)) && count + lifts + own.len() < MAX_DEFORMER_NODES && {
+                    let mine = bone_weights(&part, local);
+                    let apart = weighted(&near).map(|(q, w)| w * skin_difference(mine, particle_weights[q as usize]));
+                    apart.sum::<f32>() > OWN_SKIN
+                };
+            if unlike {
+                of.push(local as i32);
+                node.push((count + lifts + own.len()) as i32);
+                weight.push(1.0);
+                own.push(Own { vertex: local as u32, follows: follows.collect() });
+                continue;
+            }
+            for follow in follows {
+                of.push(local as i32);
+                node.push(follow.particle as i32);
+                weight.push(follow.weight);
+                if lifts > 0 && follow.height.abs() > SEAM {
+                    of.push(local as i32);
+                    node.push((count + follow.particle as usize) as i32);
+                    weight.push(follow.weight * follow.height);
+                }
+            }
+        }
+        let nodes = count + lifts + own.len();
+        let deformer = VertexDeformer::new(&part.mesh_ref, part.mesh.vertices.len(), nodes, &of, &node, &weight)
+            .ok_or("the mesh cannot be bound")?;
+        rig_parts.push(Part {
+            skinned: part,
+            space,
+            deformer,
+            lifts,
+            own,
+            palette: Vec::new(),
+            offsets: vec![0.0; nodes * 3],
+            normal_offsets: vec![0.0; nodes * 3],
+        });
     }
+
     let mut morphs: Vec<Vec<Morph>> = (0..count).map(|_| Vec::new()).collect();
-    for (s, shape) in mesh.blend_shapes.iter().enumerate() {
-        for (k, v) in shape.vertices.iter().enumerate() {
-            if let Some(&p) = node_of.get(v) {
-                let normal = shape.normals.get(k).copied().unwrap_or(Vec3::ZERO);
-                morphs[p].push(Morph { shape: s as u32, position: shape.positions[k], normal });
+    for (k, part) in rig_parts.iter().enumerate() {
+        let node_of: FastMap<u32, usize> =
+            sources.iter().enumerate().filter(|&(_, &(of, _))| of as usize == k).map(|(p, &(_, v))| (v, p)).collect();
+        for (s, shape) in part.skinned.mesh.blend_shapes.iter().enumerate() {
+            for (i, v) in shape.vertices.iter().enumerate() {
+                if let Some(&p) = node_of.get(v) {
+                    let normal = shape.normals.get(i).copied().unwrap_or(Vec3::ZERO);
+                    morphs[p].push(Morph { shape: s as u32, position: shape.positions[i], normal });
+                }
             }
         }
     }
     let rig = MeshRig {
-        renderer: component,
-        mesh_ref: renderer.mesh.clone(),
-        bone_list: renderer.bones.clone(),
-        bones,
-        fixed: t.attributes.iter().map(|&a| a == Attribute::Fixed).collect(),
-        vertices,
+        parts: rig_parts,
+        sources,
         morphs,
+        fixed: t.attributes.iter().map(|&a| a == Attribute::Fixed).collect(),
         triangles,
-        deformer,
-        mesh,
-        palette: Vec::new(),
         skins: vec![Mat4::IDENTITY; count],
         rest: vec![(Vec3::ZERO, Vec3::ZERO); count],
         animated_normals: Vec::new(),
         simulated_normals: Vec::new(),
-        offsets: vec![0.0; count * 3],
-        normal_offsets: vec![0.0; count * 3],
+        shared: vec![(Vec3::ZERO, Vec3::ZERO); count],
+        lifted: vec![Vec3::ZERO; count],
+        moved: vec![Vec3::ZERO; count],
+        turns: vec![Quat::IDENTITY; count],
     };
     Ok((rig, t))
 }
@@ -477,29 +712,47 @@ fn surface_normals(triangles: &[[u32; 3]], at: &[Vec3], out: &mut Vec<Vec3>) {
     }
 }
 
+/// Writes the offsets of node `i` into the flat lists a deformer takes.
+fn set_node(offsets: &mut [f32], normals: &mut [f32], i: usize, offset: Vec3, turned: Vec3) {
+    offsets[i * 3..i * 3 + 3].copy_from_slice(&[offset.x, offset.y, offset.z]);
+    normals[i * 3..i * 3 + 3].copy_from_slice(&[turned.x, turned.y, turned.z]);
+}
+
 impl Rig for MeshRig {
     fn is_valid(&self, scene: &Scene) -> bool {
-        scene
-            .get_as::<SkinnedMeshRenderer>(self.renderer)
-            .is_some_and(|r| r.mesh == self.mesh_ref && r.bones == self.bone_list)
+        self.parts.iter().all(|part| {
+            let part = &part.skinned;
+            scene
+                .get_as::<SkinnedMeshRenderer>(part.renderer)
+                .is_some_and(|r| r.mesh == part.mesh_ref && r.bones == part.bone_list)
+        })
     }
 
     fn is_current(&self, db: &mut AssetDatabase) -> bool {
-        db.load_mesh(&self.mesh_ref).is_some_and(|m| Arc::ptr_eq(&m, &self.mesh))
+        self.parts
+            .iter()
+            .all(|part| db.load_mesh(&part.skinned.mesh_ref).is_some_and(|m| Arc::ptr_eq(&m, &part.skinned.mesh)))
     }
 
     fn read(&mut self, scene: &Scene, _cloth: &Cloth, pose: &mut Pose) -> bool {
-        let Some(renderer) = scene.get_as::<SkinnedMeshRenderer>(self.renderer) else { return false };
-        bone_palette(scene, &self.mesh, &self.bones, &mut self.palette);
-        let script = renderer.deformer_of(self.mesh.vertices.len());
+        // Per part: its renderer's blend shape weights and the script's deformer.
+        let mut renderers = Vec::with_capacity(self.parts.len());
+        for part in &mut self.parts {
+            let Some(renderer) = scene.get_as::<SkinnedMeshRenderer>(part.skinned.renderer) else { return false };
+            bone_palette(scene, &part.skinned.mesh, &part.skinned.bones, &mut part.palette);
+            let script = renderer.deformer_of(part.skinned.mesh.vertices.len());
+            renderers.push((&renderer.blend_shape_weights, script));
+        }
         pose.positions.clear();
         pose.normals.clear();
         pose.axes.clear();
-        for (p, &v) in self.vertices.iter().enumerate() {
-            let vertex = &self.mesh.vertices[v as usize];
+        for (p, &(k, v)) in self.sources.iter().enumerate() {
+            let (part, (weights, script)) = (&self.parts[k as usize], renderers[k as usize]);
+            let mesh = &part.skinned.mesh;
+            let vertex = &mesh.vertices[v as usize];
             let (mut position, mut normal) = (vertex.position, vertex.normal);
             for m in &self.morphs[p] {
-                let w = renderer.blend_shape_weights.get(m.shape as usize).copied().unwrap_or(0.0);
+                let w = weights.get(m.shape as usize).copied().unwrap_or(0.0);
                 position += m.position * w;
                 normal += m.normal * w;
             }
@@ -508,7 +761,7 @@ impl Rig for MeshRig {
                 position += moved;
                 normal += turned;
             }
-            let skin = skin_matrix(&self.mesh, &self.palette, v as usize);
+            let skin = skin_matrix(mesh, &part.palette, v as usize);
             self.rest[p] = (position, normal);
             self.skins[p] = skin;
             pose.positions.push(skin.transform_point(position));
@@ -521,39 +774,90 @@ impl Rig for MeshRig {
         let blend = cloth.blend_weight.clamp(0.0, 1.0);
         surface_normals(&self.triangles, &pose.positions, &mut self.animated_normals);
         surface_normals(&self.triangles, positions, &mut self.simulated_normals);
-        for p in 0..self.vertices.len() {
-            let (mut offset, mut turned) = (Vec3::ZERO, Vec3::ZERO);
+        for p in 0..self.sources.len() {
+            let (mut offset, mut turned, mut moved) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
+            let mut turn = Quat::IDENTITY;
             if !self.fixed[p] {
                 let (rest, rest_normal) = self.rest[p];
                 let back = self.skins[p].inverse();
                 offset = (back.transform_point(positions[p]) - rest) * blend;
+                moved = (positions[p] - pose.positions[p]) * blend;
                 // The shading normal turns as the surface around the particle did.
-                let turn = from_to(self.animated_normals[p], self.simulated_normals[p]);
+                turn = from_to(self.animated_normals[p], self.simulated_normals[p]);
                 let normal = back.transform_dir(turn.rotate(pose.normals[p])).normalize();
                 if normal != Vec3::ZERO {
                     turned = (normal - rest_normal) * blend;
                 }
-                if !finite(offset) || !finite(turned) {
-                    (offset, turned) = (Vec3::ZERO, Vec3::ZERO);
+                if !finite(offset) || !finite(turned) || !finite(moved) {
+                    (offset, turned, moved) = (Vec3::ZERO, Vec3::ZERO, Vec3::ZERO);
                 }
             }
-            self.offsets[p * 3..p * 3 + 3].copy_from_slice(&[offset.x, offset.y, offset.z]);
-            self.normal_offsets[p * 3..p * 3 + 3].copy_from_slice(&[turned.x, turned.y, turned.z]);
+            let mut lifted = turned;
+            if let Some((into, _)) = self.parts[self.sources[p].0 as usize].space {
+                let normal = self.rest[p].1;
+                lifted = into.transform_dir(normal + turned).normalize() - into.transform_dir(normal).normalize();
+                (offset, turned) = (into.transform_dir(offset), into.transform_dir(turned));
+            }
+            (self.shared[p], self.moved[p], self.turns[p]) = ((offset, turned), moved, turn);
+            self.lifted[p] = lifted;
         }
-        self.deformer.set(0, &self.offsets, &self.normal_offsets);
-        if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(self.renderer) {
-            renderer.cloth_deformer = Some(Box::new(self.deformer.clone()));
+        for part in &mut self.parts {
+            for (p, &(mut offset, mut turned)) in self.shared.iter().enumerate() {
+                if let Some((_, out)) = part.space {
+                    (offset, turned) = (out.transform_dir(offset), out.transform_dir(turned));
+                }
+                set_node(&mut part.offsets, &mut part.normal_offsets, p, offset, turned);
+            }
+            let count = self.shared.len();
+            let into_part = |v: Vec3| part.space.map_or(v, |(_, out)| out.transform_dir(v));
+            for (p, &lifted) in self.lifted.iter().enumerate().take(part.lifts) {
+                let node = count + p;
+                set_node(&mut part.offsets, &mut part.normal_offsets, node, into_part(lifted), Vec3::ZERO);
+            }
+            let mesh = &part.skinned.mesh;
+            for (i, own) in part.own.iter().enumerate() {
+                let (mut moved, mut lifted) = (Vec3::ZERO, Vec3::ZERO);
+                for follow in &own.follows {
+                    let q = follow.particle as usize;
+                    moved += self.moved[q] * follow.weight;
+                    lifted += self.lifted[q] * (follow.weight * follow.height);
+                }
+                let (mut offset, mut turned) = (Vec3::ZERO, Vec3::ZERO);
+                if moved != Vec3::ZERO || lifted != Vec3::ZERO {
+                    let skin = skin_matrix(mesh, &part.palette, own.vertex as usize);
+                    let back = skin.inverse();
+                    offset = back.transform_dir(moved) + into_part(lifted);
+                    // The normal turns with the surface around the nearest particle.
+                    let normal = mesh.vertices[own.vertex as usize].normal.normalize();
+                    let turn = self.turns[own.follows[0].particle as usize];
+                    let new = back.transform_dir(turn.rotate(skin.transform_dir(normal))).normalize();
+                    if new != Vec3::ZERO {
+                        turned = (new - normal) * blend;
+                    }
+                    if !finite(offset) || !finite(turned) {
+                        (offset, turned) = (Vec3::ZERO, Vec3::ZERO);
+                    }
+                }
+                let node = count + part.lifts + i;
+                set_node(&mut part.offsets, &mut part.normal_offsets, node, offset, turned);
+            }
+            part.deformer.set(0, &part.offsets, &part.normal_offsets);
+            if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(part.skinned.renderer) {
+                renderer.cloth_deformer = Some(Box::new(part.deformer.clone()));
+            }
         }
     }
 
-    /// The renderer keeps the last result between frames: the bones are read, never replaced.
+    /// The renderers keep the last result between frames: the bones are read, never replaced.
     fn restore(&mut self, _scene: &mut Scene) {}
 
     fn release(&mut self, scene: &mut Scene) {
-        if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(self.renderer)
-            && renderer.cloth_deformer.as_ref().is_some_and(|d| d.version() == self.deformer.version())
-        {
-            renderer.cloth_deformer = None;
+        for part in &self.parts {
+            if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(part.skinned.renderer)
+                && renderer.cloth_deformer.as_ref().is_some_and(|d| d.version() == part.deformer.version())
+            {
+                renderer.cloth_deformer = None;
+            }
         }
     }
 }
