@@ -1814,6 +1814,21 @@ Magica Cloth 2. Режим задаёт `clothType`:
 бит. `ResetCloth` на паузе сразу показывает анимированную позу, `AddVelocity` применится первым шагом после паузы.
 После паузы движение продолжается с прежними скоростями.
 
+**Частицы из скрипта.** `GetParticlePositions(span, start)` записывает положения частиц в мире так, как их показало
+последнее обновление ткани (с учётом `blendWeight`), `GetPosePositions(span, start)` — где те же частицы ставила
+анимированная поза в том же обновлении; обе возвращают число записанных (0, пока симуляция не идёт). Разница — то,
+что сделала ткань; у закреплённых частиц она нулевая. Ткань считается после `LateUpdate`, поэтому `Update` и
+`LateUpdate` читают прошлый кадр. Порядок частиц не меняется, пока симуляция не построена заново.
+
+```csharp
+var shown = new float3[cloth.particleCount];
+var posed = new float3[cloth.particleCount];
+cloth.GetParticlePositions(shown);
+cloth.GetPosePositions(posed);
+float travel = 0;
+for (int i = 0; i < shown.Length; i++) travel = math.max(travel, math.distance(shown[i], posed[i]));
+```
+
 **Параметры.** Силы — от 0 до 1 (для шага 90 Гц; другие частоты пересчитываются), расстояния — в единицах мира.
 
 | Параметр | Смысл |

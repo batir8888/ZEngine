@@ -572,6 +572,14 @@ impl ClothSystem {
         self.instances.get(&component).map_or(0, |i| i.topology.len())
     }
 
+    /// The particles of a running cloth in its last update, in world space: where the animated pose had them and
+    /// where the simulation drew them (before `blend_weight`). None until it has run.
+    pub fn positions(&self, component: ObjectId) -> Option<(&[Vec3], &[Vec3])> {
+        let instance = self.instances.get(&component)?;
+        let (posed, drawn) = (&instance.pose.positions, &instance.drawn);
+        (posed.len() == drawn.len()).then_some((posed.as_slice(), drawn.as_slice()))
+    }
+
     /// The particles of a running cloth as it was drawn last (gizmos).
     pub fn debug(&self, scene: &Scene, component: ObjectId) -> Option<ClothDebug> {
         let instance = self.instances.get(&component)?;
