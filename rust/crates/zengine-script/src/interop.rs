@@ -317,6 +317,47 @@ pub struct NativeApi {
             normals: *const f32,
         ) -> i32,
     >,
+    /// Extended time getters/setters: `op` 0 unscaledDeltaTime, 1 unscaledTime, 2 fixedTime, 3 getCaptureDeltaTime,
+    /// 4 setCaptureDeltaTime(`value`).
+    pub time_extra: Option<unsafe extern "C" fn(op: i32, value: f32) -> f32>,
+    /// Runtime flags: bit 0 = isPlaying, bit 1 = isEditor, bit 2 = isBatchMode.
+    pub app_flags: Option<unsafe extern "C" fn() -> i32>,
+    /// Audio listener and mixer operations: `op` 0 getMasterVolume, 1 setMasterVolume, 2 getGroupVolume,
+    /// 3 setGroupVolume, 4 transitionToSnapshot, 5 setFloat, 6 getFloat. Returns 1 on success, 0 otherwise.
+    pub audio_mixer: Option<unsafe extern "C" fn(op: i32, name: Str, value: f32, result: *mut f32) -> i32>,
+    /// Navigation spatial queries: `kind` 0 samplePosition (`p0` pos, `max_distance`, `area_mask`), 1 raycast
+    /// (`p0` src, `p1` dst, `area_mask`) -> writes `[x, y, z, distance]` to `out` and area to `status`, returns 1 on
+    /// hit; 2 calculatePath (`p0` src, `p1` dst, `area_mask`) -> writes status to `status` and up to `cap` corners
+    /// (3 floats each) to `out`, returns total corner count.
+    pub nav_query: Option<
+        unsafe extern "C" fn(
+            kind: i32,
+            p0: *const f32,
+            p1: *const f32,
+            max_distance: f32,
+            area_mask: i32,
+            out: *mut f32,
+            cap: i32,
+            status: *mut i32,
+        ) -> i32,
+    >,
+    /// Navigation component operations (`comp`: NavMeshAgent or NavMeshSurface): `op` 0 setDestination, 1 resetPath,
+    /// 2 warp, 3 move, 4 completeOffMeshLink, 5 setStopped (`flag` != 0), 6 agentPath (writes status to `status` and
+    /// up to `cap` corners to `out`, returns total corner count or -1), 7 surface BuildNavMesh, 8 surface RemoveData.
+    pub nav_agent_op: Option<
+        unsafe extern "C" fn(
+            comp: u32,
+            op: i32,
+            flag: i32,
+            vec: *const f32,
+            out: *mut f32,
+            cap: i32,
+            status: *mut i32,
+        ) -> i32,
+    >,
+    /// Navigation area table: `op` 0 areaFromName (`name`) -> index or -1; 1 getAreaCost (`index`) -> writes `value`,
+    /// returns 1; 2 setAreaCost (`index`, `*value`) -> 1.
+    pub nav_area: Option<unsafe extern "C" fn(op: i32, index: i32, name: Str, value: *mut f32) -> i32>,
 }
 
 impl NativeApi {
@@ -446,7 +487,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 124 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 130 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -474,6 +515,12 @@ const _: () = assert!(offset_of!(NativeApi, blend_shapes) == 8 + 120 * P);
 const _: () = assert!(offset_of!(NativeApi, move_instances) == 8 + 121 * P);
 const _: () = assert!(offset_of!(NativeApi, mesh_data) == 8 + 122 * P);
 const _: () = assert!(offset_of!(NativeApi, deformer) == 8 + 123 * P);
+const _: () = assert!(offset_of!(NativeApi, time_extra) == 8 + 124 * P);
+const _: () = assert!(offset_of!(NativeApi, app_flags) == 8 + 125 * P);
+const _: () = assert!(offset_of!(NativeApi, audio_mixer) == 8 + 126 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_query) == 8 + 127 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_agent_op) == 8 + 128 * P);
+const _: () = assert!(offset_of!(NativeApi, nav_area) == 8 + 129 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

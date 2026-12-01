@@ -1,0 +1,459 @@
+//! Play mode lifecycle, fixed/variable simulation tick loop, UI layout/input, physics, cloth, and screenshots.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+use zengine_core::{ObjectId, log_error, log_warn};
+use zengine_math::Vec2;
+use zengine_physics::{PhysicsEvent, PhysicsEventKind};
+use zengine_platform::{input, profile};
+use zengine_render::UiDrawData;
+use zengine_scene::SceneSerializer;
+use zengine_scene::components::{Cloth, EmitterTransform, ParticleSystem, WindZone};
+use zengine_script::{AnimationEventArgs, CollisionEvent, PhysicsMessage};
+
+use super::{Engine, PlayState};
+
+fn collision_event(e: &PhysicsEvent) -> CollisionEvent {
+    let kind = match e.kind {
+        PhysicsEventKind::CollisionEnter => PhysicsMessage::CollisionEnter,
+        PhysicsEventKind::CollisionExit => PhysicsMessage::CollisionExit,
+        PhysicsEventKind::TriggerEnter => PhysicsMessage::TriggerEnter,
+        PhysicsEventKind::TriggerExit => PhysicsMessage::TriggerExit,
+    };
+    CollisionEvent {
+        kind,
+        is_2d: e.is_2d,
+        a: e.a,
+        b: e.b,
+        normal: e.normal,
+        point: e.point,
+        relative_velocity: e.relative_velocity,
+    }
+}
+
+impl Engine {
+    pub fn state(&self) -> PlayState {
+        self.state.get()
+    }
+
+    /// Edit mode frame: runs \[ExecuteAlways\] scripts. Called by the editor every frame while not playing.
+    pub fn editor_update(&self, real_dt: f32) {
+        if self.state.get() != PlayState::Edit || !self.scripts.ready() {
+            return;
+        }
+        self.delta_time.set(real_dt.min(0.1));
+        self.time.set(self.time.get() + self.delta_time.get() as f64);
+        self.scripts.set_execution_order(&self.settings.borrow().execution_order);
+        self.scripts.edit_update(&self.scene);
+        self.scene.borrow_mut().flush_destroyed();
+    }
+
+    fn for_each_particle_system(&self, mut f: impl FnMut(&mut ParticleSystem, &EmitterTransform)) {
+        let mut scene = self.scene.borrow_mut();
+        let ids: Vec<ObjectId> = scene.view::<ParticleSystem>().to_vec();
+        for id in ids {
+            let Some(e) = scene.component(id) else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(e.owner) {
+                continue;
+            }
+            let emitter = EmitterTransform::of(&scene, e.owner);
+            if let Some(ps) = scene.get_as_mut::<ParticleSystem>(id) {
+                f(ps, &emitter);
+            }
+        }
+    }
+
+    pub fn enter_play(&self) -> bool {
+        if self.state.get() != PlayState::Edit {
+            return false;
+        }
+        self.wait_script_rebuild();
+        let ready = self.scripts.ready();
+        if self.is_editor() && self.scripts_ok.get() {
+            self.scripts.lifecycle("exitingEditMode");
+        }
+        if ready {
+            self.scripts.stop_edit_mode(&self.scene); // [ExecuteAlways] edit instances end before the snapshot
+            self.scripts.call(&json!({"cmd": "scriptableReset"})); // ScriptableObject assets load afresh for play
+        }
+        self.scripts.set_execution_order(&self.settings.borrow().execution_order);
+        if ready && self.script_sources_changed() {
+            self.rebuild_scripts();
+        } else if ready
+            && self.scripts_ok.get()
+            && self.settings.borrow().reload_scripts_on_play
+            && self.script_assembly_path().exists()
+        {
+            self.scripts.load_assembly(&self.script_assembly_path(), true); // fresh static state every session
+        }
+        if !self.scripts_ok.get() {
+            log_error!("All compiler errors have to be fixed before you can enter Play Mode.");
+            return false;
+        }
+        {
+            let mut s = self.scene.borrow_mut();
+            *self.play_snapshot.borrow_mut() = Some(SceneSerializer::save(&mut s));
+            *self.snapshot_scene_path.borrow_mut() = s.path.clone();
+        }
+        self.time.set(0.0);
+        self.unscaled_time.set(0.0);
+        self.fixed_time.set(0.0);
+        self.delta_time.set(0.0);
+        self.frame_count.set(0);
+        self.fixed_accumulator.set(0.0);
+        self.state.set(PlayState::Playing);
+        let settings = self.settings.borrow().clone();
+        self.fixed_delta_time.set(settings.fixed_timestep);
+        {
+            let mut p = self.physics.borrow_mut();
+            p.gravity = settings.gravity;
+            p.set_collision_matrix(&settings.collision_matrix);
+            p.initialize(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
+        }
+        self.animation.borrow_mut().begin_play(); // before scripts: Awake/Start may already drive animators
+        self.cloth.borrow_mut().clear(); // simulations start from the pose of the first frame
+        self.ui.borrow_mut().reset();
+        self.for_each_particle_system(|ps, emitter| {
+            ps.particles.clear();
+            ps.playing = false;
+            if ps.play_on_awake {
+                ps.play(Some(emitter));
+            }
+        });
+        if self.scripts.ready() {
+            if self.is_editor() {
+                self.scripts.lifecycle("enteringPlayMode");
+            }
+            self.scripts.begin_play(&self.scene);
+        }
+        self.navigation.borrow_mut().attach(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
+        self.physics_2d.borrow_mut().begin_play(&self.scene.borrow(), settings.gravity_2d, &settings.collision_matrix);
+        if self.config.borrow().audio {
+            let db = self.db.borrow();
+            let mut audio = self.audio.borrow_mut();
+            audio.set_max_real_voices(settings.max_real_voices.max(1) as usize);
+            audio.set_mixer(&zengine_audio::load_mixer(&db, &settings.audio_mixer));
+            audio.begin_play(&self.scene.borrow(), &db);
+        }
+        true
+    }
+
+    pub fn exit_play(&self) {
+        if self.state.get() == PlayState::Edit {
+            return;
+        }
+        self.navigation.borrow_mut().clear();
+        self.physics_2d.borrow_mut().shutdown();
+        self.capture_delta_time.set(0.0);
+        self.screenshot_requests.borrow_mut().clear();
+        self.camera_render_requests.borrow_mut().clear();
+        self.db.borrow_mut().clear_transient_textures(); // render textures scripts made
+        zengine_tilemap::library::clear_transient(); // tiles created by scripts during play
+        self.run_reset_hooks(); // UI Toolkit elements scripts created and never attached
+        let ready = self.scripts.ready();
+        if ready && self.is_editor() {
+            self.scripts.lifecycle("exitingPlayMode");
+        }
+        if ready {
+            self.scripts.end_play(&self.scene);
+            self.scripts.call(&json!({"cmd": "scriptableReset"})); // values changed while playing are dropped
+            self.scripts.call(&json!({"cmd": "inputReset"}));
+            self.scripts.call(&json!({"cmd": "playablesReset"}));
+        }
+        self.audio.borrow_mut().end_play();
+        self.animation.borrow_mut().end_play();
+        self.physics.borrow_mut().shutdown();
+        self.cloth.borrow_mut().clear();
+        self.state.set(PlayState::Edit);
+        self.step_requested.set(false);
+        self.pending_scene_load.borrow_mut().clear();
+        self.scene.borrow_mut().set_instances(Vec::new()); // entities drawn during play
+        if let Some(snapshot) = self.play_snapshot.borrow_mut().take() {
+            let mut s = self.scene.borrow_mut();
+            SceneSerializer::load(&mut s, &snapshot);
+            s.path = self.snapshot_scene_path.borrow().clone();
+        }
+        self.time_scale.set(1.0);
+        self.debug_lines.borrow_mut().clear();
+        if self.prefs_loaded.get() && self.prefs_dirty.get() {
+            self.save_prefs();
+        }
+        self.cursor_visible.set(1);
+        self.cursor_lock.set(0);
+        if ready && self.is_editor() {
+            self.scripts.lifecycle("enteringEditMode");
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        if self.state.get() == PlayState::Edit {
+            return;
+        }
+        self.state.set(if paused { PlayState::Paused } else { PlayState::Playing });
+    }
+
+    /// While paused: the next [`Self::tick`] advances one fixed step.
+    pub fn request_step(&self) {
+        self.step_requested.set(true);
+    }
+
+    /// Lays out the canvases and the UI Toolkit documents of the scene for a `width` x `height` target into `out`
+    /// (what the player and the editor's game view draw). Document callbacks run without engine borrows held.
+    pub fn build_ui(&self, width: i32, height: i32, out: &mut UiDrawData) {
+        let mut docs = {
+            let mut ui = self.ui.borrow_mut();
+            if !ui.build_canvases(&self.scene.borrow(), &mut self.db.borrow_mut(), width, height, out) {
+                return;
+            }
+            std::mem::take(ui.documents_mut())
+        };
+        docs.sync(&self.scene.borrow(), &self.db.borrow(), width, height);
+        docs.update_panels();
+        docs.paint(&mut self.db.borrow_mut(), out);
+        *self.ui.borrow_mut().documents_mut() = docs;
+    }
+
+    /// Writes the queued screenshots from a rendered game frame (`rgba`: `width` x `height`, top row first).
+    pub fn save_screenshots(paths: &[PathBuf], width: u32, height: u32, rgba: &[u8]) {
+        for p in paths {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if !zengine_assets::save_png(p, width, height, rgba) {
+                log_error!("ScreenCapture: could not write {}", p.display());
+            }
+        }
+    }
+
+    /// Queues a ScreenCapture.CaptureScreenshot of the next game frame. A relative path is taken from the project
+    /// folder in the editor and from the working directory in a player, as in Unity.
+    pub fn request_screenshot(&self, path: &str, super_size: i32) {
+        if super_size > 1 {
+            log_warn!("ScreenCapture.CaptureScreenshot: superSize {super_size} is not supported; capturing at 1x");
+        }
+        let p = Path::new(path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else if self.is_editor() {
+            self.project_root().join(p)
+        } else {
+            std::env::current_dir().map_or_else(|_| p.to_path_buf(), |d| d.join(p))
+        };
+        self.screenshot_requests.borrow_mut().push(full);
+    }
+
+    /// The screenshot files queued since the last call (the host renders the game frame, then writes them).
+    pub fn take_screenshot_requests(&self) -> Vec<PathBuf> {
+        std::mem::take(&mut *self.screenshot_requests.borrow_mut())
+    }
+
+    /// Advances the simulation (no-op unless playing). `real_dt` in seconds.
+    pub fn tick(&self, real_dt: f32) {
+        let capture = self.capture_delta_time.get();
+        let mut real_dt = if capture > 0.0 { capture } else { real_dt };
+        self.last_real_delta.set(real_dt);
+        let mut run = self.state.get() == PlayState::Playing;
+        if self.state.get() == PlayState::Paused && self.step_requested.get() {
+            run = true;
+            real_dt = self.fixed_delta_time.get();
+            self.step_requested.set(false);
+        }
+        if !run {
+            return;
+        }
+        self.unscaled_time.set(self.unscaled_time.get() + real_dt as f64);
+        let dt = real_dt.min(0.1) * self.time_scale.get();
+        self.delta_time.set(dt);
+        self.time.set(self.time.get() + dt as f64);
+
+        // Debug lines live for their requested duration (zero = one frame).
+        self.debug_lines.borrow_mut().retain_mut(|l| {
+            l.remaining -= real_dt;
+            l.remaining > 0.0
+        });
+
+        // Cloth gives its bones back their own pose, so that scripts and animation work from it.
+        self.cloth.borrow_mut().restore(&mut self.scene.borrow_mut());
+
+        let ready = self.scripts.ready();
+        if ready {
+            self.scripts.flush_pending(&self.scene);
+            self.scripts.prepare(&self.scene);
+        }
+        self.update_ui_input(ready);
+        self.run_fixed_steps(dt, ready);
+        if ready {
+            let _p = profile!("Scripts.Update");
+            self.scripts.frame_update(0, dt); // input actions: events fire before Update
+            self.scripts.update(&self.scene);
+        }
+        if ready {
+            let _p = profile!("Entities");
+            self.scripts.frame_update(3, dt); // ECS SimulationSystemGroup
+        }
+        if ready {
+            let _p = profile!("Playables");
+            self.scripts.frame_update(1, dt);
+        }
+        self.update_world_systems(dt, ready);
+        if ready {
+            let _p = profile!("Scripts.LateUpdate");
+            self.scripts.frame_update(4, dt); // ECS PresentationSystemGroup
+            self.scripts.late_update(&self.scene);
+            self.scripts.flush_pending(&self.scene);
+        }
+        // After LateUpdate: the cloth follows the pose that animation, IK and scripts settled on.
+        self.update_cloth(dt);
+        self.scene.borrow_mut().flush_destroyed();
+        if self.config.borrow().audio {
+            let _p = profile!("Audio");
+            self.audio.borrow_mut().update(&self.scene.borrow());
+        }
+        self.frame_count.set(self.frame_count.get() + 1);
+        self.process_pending_scene_load();
+    }
+
+    /// UI input: layout for the current screen size, then pointer interaction and event dispatch.
+    fn update_ui_input(&self, ready: bool) {
+        let _p = profile!("UI.Input");
+        let (w, h) = (self.screen_width.get(), self.screen_height.get());
+        // The views drawn since the last tick already laid the UI out at this size (and nothing ran in
+        // between): input uses that layout instead of building it again.
+        let rebuild = {
+            let ui = self.ui.borrow();
+            ui.build_count() == self.ui_builds_at_tick.get() || !ui.last_build_matches(&self.scene.borrow(), w, h)
+        };
+        if rebuild {
+            let mut scratch = std::mem::take(&mut *self.ui_scratch.borrow_mut());
+            self.build_ui(w, h, &mut scratch);
+            *self.ui_scratch.borrow_mut() = scratch;
+        }
+        self.ui_builds_at_tick.set(self.ui.borrow().build_count());
+        let (m, down) = {
+            let i = input::input();
+            (i.mouse_position(), i.mouse_down(0))
+        };
+        let origin = self.input_origin.get();
+        let is = self.input_scale.get().max(1e-3);
+        let mouse = Vec2::new((m.x - origin.x) / is, (m.y - origin.y) / is);
+        let enabled = self.input_enabled.get();
+        // Document callbacks (C# UI Toolkit handlers) run with no engine borrow held.
+        let mut docs = std::mem::take(self.ui.borrow_mut().documents_mut());
+        let over = docs.update(mouse, enabled);
+        *self.ui.borrow_mut().documents_mut() = docs;
+        let events = {
+            let mut ui = self.ui.borrow_mut();
+            ui.update_canvases(&mut self.scene.borrow_mut(), mouse, down, enabled, over);
+            ui.take_events()
+        };
+        if !events.is_empty() && ready {
+            let ev: Vec<zengine_script::UiEvent> = events
+                .iter()
+                .map(|e| zengine_script::UiEvent { component: e.component, kind: e.kind as i32, value: e.value })
+                .collect();
+            self.scripts.dispatch_ui_events(&ev);
+        }
+    }
+
+    fn run_fixed_steps(&self, dt: f32, ready: bool) {
+        let fixed = self.fixed_delta_time.get();
+        self.fixed_accumulator.set(self.fixed_accumulator.get() + dt as f64);
+        let mut steps = 0;
+        while self.fixed_accumulator.get() >= fixed as f64 && steps < 8 {
+            if ready {
+                let _p = profile!("Scripts.FixedUpdate");
+                self.scripts.fixed_update(&self.scene);
+                self.scripts.frame_update(2, fixed); // ECS FixedStepSimulationSystemGroup
+            }
+            self.physics_step(fixed);
+            self.fixed_accumulator.set(self.fixed_accumulator.get() - fixed as f64);
+            self.fixed_time.set(self.fixed_time.get() + fixed as f64);
+            steps += 1;
+        }
+        if steps == 8 {
+            self.fixed_accumulator.set(0.0);
+        }
+    }
+
+    /// Navigation, animation (plus animation events) and CPU particles for the current frame.
+    fn update_world_systems(&self, dt: f32, ready: bool) {
+        {
+            let _p = profile!("Navigation");
+            let settings = self.settings.borrow();
+            self.navigation.borrow_mut().update(&mut self.scene.borrow_mut(), dt, &settings.nav_areas);
+        }
+        {
+            let _p = profile!("Animation");
+            let events = {
+                let mut a = self.animation.borrow_mut();
+                a.update(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut(), dt);
+                a.take_events()
+            };
+            if ready {
+                for f in &events {
+                    let e = &f.event;
+                    self.scripts.send_animation_event(
+                        f.game_object,
+                        &AnimationEventArgs {
+                            time: e.time,
+                            function: &e.function,
+                            string_parameter: &e.string_parameter,
+                            float_parameter: e.float_parameter,
+                            int_parameter: e.int_parameter,
+                        },
+                    );
+                }
+            }
+        }
+        {
+            let _p = profile!("Particles");
+            let wind = WindZone::collect(&self.scene.borrow());
+            let gravity = self.physics.borrow().gravity;
+            self.for_each_particle_system(|ps, emitter| ps.simulate(dt, gravity, Some(&wind), Some(emitter)));
+        }
+    }
+
+    fn update_cloth(&self, dt: f32) {
+        let mut scene = self.scene.borrow_mut();
+        let mut cloth = self.cloth.borrow_mut();
+        if scene.view::<Cloth>().is_empty() && cloth.is_empty() {
+            return;
+        }
+        let _p = profile!("Cloth");
+        let wind = WindZone::collect(&scene);
+        let env = zengine_cloth::Environment {
+            gravity: self.physics.borrow().gravity,
+            wind: &wind,
+            time: self.time.get() as f32,
+        };
+        cloth.update(&mut self.db.borrow_mut(), &mut scene, &env, dt);
+    }
+
+    /// One fixed step of 3D and 2D physics, then the contact events to the scripts.
+    fn physics_step(&self, fixed: f32) {
+        let (a3, a2) = (self.physics.borrow().active(), self.physics_2d.borrow().active());
+        if !a3 && !a2 {
+            return;
+        }
+        let _p = profile!("Physics");
+        let mut events = std::mem::take(&mut *self.physics_events.borrow_mut());
+        events.clear();
+        {
+            let mut db = self.db.borrow_mut();
+            let mut scene = self.scene.borrow_mut();
+            if a3 {
+                self.physics.borrow_mut().step(&mut db, &mut scene, fixed, &mut events);
+            }
+            if a2 {
+                zengine_tilemap::update_tilemap_colliders(&db, &mut scene);
+                self.physics_2d.borrow_mut().step(&mut scene, fixed, &mut events);
+            }
+        }
+        if self.scripts.ready() && !events.is_empty() {
+            let ev: Vec<CollisionEvent> = events.iter().map(collision_event).collect();
+            self.scripts.dispatch_physics_events(&self.scene, &ev);
+        }
+        *self.physics_events.borrow_mut() = events;
+    }
+}

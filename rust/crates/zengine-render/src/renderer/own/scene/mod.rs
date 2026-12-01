@@ -1,0 +1,885 @@
+//! The scene pass on the engine's own backends (backlog G-1, meshes, shadows and the sky): the mesh renderers lit
+//! by the scene's lights (the directional ones and, through the light grid, point and spot lights) with the directional
+//! light's cascades and the local lights' shadow slices, over the sky (a gradient, the scene's panorama or the
+//! atmosphere of automatic lighting), cleared and depth-tested into the target or, with post-processing, into an HDR
+//! image (and the g-buffer of reflections) that [`super::post`] finishes; with the ambient light of baked or
+//! real-time light probes ([`super::light_probes`]), or of lightmaps for the objects baked with them, and the cubemaps
+//! of reflection probes ([`super::reflection_probes`]); with screen-space global illumination, the indirect light and
+//! what bounced light multiplies as targets of their own; terrains as meshes that follow their height edits, skinned
+//! meshes with this frame's bone palettes (b4) and their skin stream, one draw each; sprites and tilemaps after the
+//! meshes (lit by the view's 2D lights), then the billboards of particle systems and the visual effects; gizmos and
+//! debug lines last: those with depth testing, then those over everything. The debug views:
+//! wireframe, dark edges over the shaded image, overdraw (every object alone, added up without depth). Materials with
+//! their own shaders draw their forward passes in the place of the built-in draw ([`super::custom`]).
+
+mod forward;
+mod items;
+mod motion;
+mod overlays;
+mod resources;
+mod shadows;
+
+pub(super) use resources::TextureSamplers;
+pub(in crate::renderer) use resources::{DrawList, OwnDraws, OwnMesh};
+
+use super::instance_cull::InstanceCull;
+use super::light_probes::{OwnProbes, ProbeViews};
+use super::*;
+use crate::cb::InstanceData;
+use crate::renderer::draw_list::{self, DrawKind};
+use crate::renderer::environment::{self, AutoSky};
+use crate::renderer::frame;
+use crate::renderer::gi::{self, GiVolume};
+use crate::renderer::light_clusters::{self, LightGrid};
+use crate::renderer::lightmaps::LightmapState;
+use crate::rhi::{self, BufferRange, BufferUsage, Compare};
+use zengine_gi_data::SkyImage;
+
+use items::{ListOrders, ViewItems, lap};
+use resources::{CustomSamplers, Morphs, OwnLightmapMesh, OwnLightmaps, OwnPose, SceneViews, sky_texture, upload_mesh};
+use shadows::{ShadowContext, ShadowMap};
+
+/// What the scene pass makes on first use and keeps.
+pub(super) struct ScenePass<B: OwnBackend> {
+    mesh: Program,
+    /// Meshes writing the g-buffer too.
+    mesh_g: Program,
+    /// Runs of one mesh drawn instanced, without and with the g-buffer.
+    mesh_inst: Program,
+    mesh_inst_g: Program,
+    /// Lightmapped meshes (the lightmap UVs as a second stream), without and with the g-buffer.
+    mesh_lm: Program,
+    mesh_lm_g: Program,
+    /// The three with the targets of screen-space global illumination as well.
+    mesh_gi: Program,
+    mesh_inst_gi: Program,
+    mesh_lm_gi: Program,
+    /// Skinned meshes (the bone palette in b4, joints and weights as a second stream), plain, with the g-buffer and
+    /// with the GI targets.
+    skinned: Program,
+    skinned_g: Program,
+    skinned_gi: Program,
+    /// Shadow casters: depth only, and with clip() for cutout materials; the same of skinned ones.
+    shadow: Program,
+    shadow_cutout: Program,
+    shadow_skinned: Program,
+    shadow_cutout_skinned: Program,
+    sky: Program,
+    /// Gizmos and debug lines.
+    line: Program,
+    /// Sprites and tilemaps without 2D lights.
+    sprite: Program,
+    /// Sprites and tilemaps under 2D lights.
+    lit_sprite: Program,
+    /// The rows of the 2D shadow maps (grown as needed) and how many fit.
+    shadow_2d: Option<(View, u32)>,
+    /// Particle systems: a quad per instance, turned to the camera.
+    billboard: Program,
+    /// Scratch: the instances of a view's particle systems.
+    particle_instances: Vec<crate::cb::ParticleInstance>,
+    /// s0 of materials without a texture and of the sky.
+    linear: B::Sampler,
+    /// s1: shadow map comparisons, lit outside the map.
+    compare: B::Sampler,
+    /// s3 (reflection probes) and the unused s2 and s4: linear, clamped.
+    clamped: B::Sampler,
+    /// s2: shadow maps read as values.
+    point: B::Sampler,
+    by_texture: TextureSamplers<B>,
+    white: View,
+    grid: LightGrid,
+    /// The light grid's cells (t33), grown as needed.
+    cells: Option<B::Buffer>,
+    cascades: Option<ShadowMap<B>>,
+    local: Option<ShadowMap<B>>,
+    /// The lights that had local shadow slices, per GI view, and the light each slice held.
+    holders: FastMap<u64, FastSet<ObjectId>>,
+    slices: [Option<ObjectId>; LOCAL_SHADOW_SLICES],
+    /// What each slice was last drawn from.
+    drawn_slices: [crate::renderer::LocalSlice; LOCAL_SHADOW_SLICES],
+    /// The sky of automatic lighting.
+    auto_sky: Option<AutoSky>,
+    /// The probe grids of the scene's baked lighting.
+    baked: Option<GiVolume<ProbeViews<B>>>,
+    /// The real-time light probes of automatic lighting.
+    pub(super) probes: super::radiance_cascades::Cascades<B>,
+    /// The lightmaps of baked lighting.
+    lightmaps: LightmapState<OwnLightmapMesh<B>>,
+    /// The last view-projection of each camera (`ViewParams::history`): motion blur.
+    history: FastMap<u64, Mat4>,
+    /// Big entity batches culled on the GPU.
+    cull: InstanceCull<B>,
+    /// Instance data of entity batches once written, kept for the next uploads (they are large).
+    spare_instances: Vec<Vec<InstanceData>>,
+    /// Orders of the draw list's records kept across frames.
+    orders: ListOrders,
+    /// Vertices of skinned renderers with blend shapes or a deformer.
+    morphs: Morphs<B>,
+}
+
+impl<B: OwnBackend> ScenePass<B> {
+    pub(super) fn new(device: &B::Device) -> Result<ScenePass<B>, String> {
+        let mut linear = SamplerDesc::new(Filter::Linear, Address::Repeat);
+        linear.anisotropy = 8;
+        let mut compare = SamplerDesc::new(Filter::Linear, Address::BorderWhite);
+        compare.mip = Filter::Nearest;
+        compare.compare = Some(Compare::LessEqual);
+        Ok(ScenePass {
+            mesh: builtin_program::<B>("VSMesh", Some("PSMesh"))?,
+            mesh_g: Program { outputs: 2, ..builtin_program::<B>("VSMesh", Some("PSMeshG"))? },
+            mesh_inst: builtin_program::<B>("VSMeshInst", Some("PSMesh"))?,
+            mesh_inst_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshInst", Some("PSMeshG"))? },
+            mesh_lm: builtin_program::<B>("VSMeshLM", Some("PSMesh"))?,
+            mesh_lm_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshLM", Some("PSMeshG"))? },
+            mesh_gi: Program { outputs: 4, ..builtin_program::<B>("VSMesh", Some("PSMeshGI"))? },
+            mesh_inst_gi: Program { outputs: 4, ..builtin_program::<B>("VSMeshInst", Some("PSMeshGI"))? },
+            mesh_lm_gi: Program { outputs: 4, ..builtin_program::<B>("VSMeshLM", Some("PSMeshGI"))? },
+            skinned: builtin_program::<B>("VSSkinned", Some("PSMesh"))?,
+            skinned_g: Program { outputs: 2, ..builtin_program::<B>("VSSkinned", Some("PSMeshG"))? },
+            skinned_gi: Program { outputs: 4, ..builtin_program::<B>("VSSkinned", Some("PSMeshGI"))? },
+            shadow: builtin_program::<B>("VSMeshInst", None)?,
+            shadow_cutout: builtin_program::<B>("VSMeshInst", Some("PSShadowCutout"))?,
+            shadow_skinned: builtin_program::<B>("VSSkinned", None)?,
+            shadow_cutout_skinned: builtin_program::<B>("VSSkinned", Some("PSShadowCutout"))?,
+            sky: builtin_program::<B>("VSSky", Some("PSSky"))?,
+            line: builtin_program::<B>("VSLine", Some("PSLine"))?,
+            sprite: builtin_program::<B>("VSParticle", Some("PSParticle"))?,
+            lit_sprite: builtin_program::<B>("VSSprite", Some("PSSprite"))?,
+            shadow_2d: None,
+            billboard: builtin_program::<B>("VSParticleBillboard", Some("PSParticle"))?,
+            particle_instances: Vec::new(),
+            linear: device.create_sampler(&linear)?,
+            compare: device.create_sampler(&compare)?,
+            clamped: device.create_sampler(&SamplerDesc::new(Filter::Linear, Address::Clamp))?,
+            point: device.create_sampler(&SamplerDesc::new(Filter::Nearest, Address::Clamp))?,
+            by_texture: TextureSamplers::default(),
+            white: white_texture::<B>(device)?,
+            grid: LightGrid::default(),
+            cells: None,
+            cascades: None,
+            local: None,
+            holders: FastMap::default(),
+            slices: [None; LOCAL_SHADOW_SLICES],
+            drawn_slices: [Default::default(); LOCAL_SHADOW_SLICES],
+            auto_sky: None,
+            baked: None,
+            probes: Default::default(),
+            lightmaps: LightmapState::default(),
+            history: FastMap::default(),
+            cull: InstanceCull::default(),
+            spare_instances: Vec::new(),
+            orders: ListOrders::default(),
+            morphs: Morphs::default(),
+        })
+    }
+}
+
+impl<B: OwnBackend> State<B> {
+    /// The scene pass: see the module's documentation.
+    pub(super) fn try_render_scene(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+        mut temporal_frame: Option<(&mut super::temporal::History<B>, &mut RenderTarget, &ViewParams<'_>)>,
+    ) -> Result<(), String> {
+        let (Some(color), Some(depth)) = (rt.srgb_view.as_own::<B>().cloned(), rt.depth_target.as_own::<B>().cloned())
+        else {
+            return Err("a target of another renderer".into());
+        };
+        let depth_sampled = rt.depth_view.as_own::<B>().cloned().ok_or("a target of another renderer")?;
+        // Reflection probes first: their cubemaps are drawn with this same pass.
+        let mut probe_cb = FrameCb::zeroed();
+        self.update_probes(db, scene, vp, &mut probe_cb)?;
+        if self.scene.is_none() {
+            self.scene = Some(ScenePass::new(&self.device)?);
+        }
+        let temporal = temporal_frame.is_some();
+        let spatial_aa = vp.antialiasing != Antialiasing::Off;
+        if (vp.post.enabled || spatial_aa || temporal) && self.post.is_none() {
+            self.post = Some(super::post::PostPass::new(&self.device)?);
+        }
+        self.stats = RendererStats::default();
+        self.capture.capturing = self.capture.on;
+        let capture_view = self.capture.begin_view();
+        self.meshes.prune();
+        self.mesh_pool.seal(&self.device)?;
+        self.update_streaming()?;
+        self.virtual_textures.update(&self.device)?;
+
+        let view_proj = vp.view * vp.proj;
+        let frustum = Frustum::from_view_proj(&view_proj);
+        let mut all_lights = frame::gather_lights(scene, vp, true);
+        // Without compute the lights are those of the frame constants, as on WebGL 2.
+        let no_compute = crate::program::no_compute();
+        let most = if no_compute { cb::MAX_LIGHTS } else { light_clusters::BUFFER_LIGHTS };
+        let mut lights = light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(most));
+        if crate::renderer::passes_off::is_off("local-lights") {
+            lights.retain(|l| l.light_type == 0);
+        }
+        self.stats.lights = lights.len() as i32;
+        // LOD levels for this view (kept on the LodGroups, and terrain bounds are made on the way: before the view).
+        let lod = crate::sprites::compute_lods(db, scene, vp);
+        let State {
+            device,
+            pipelines,
+            textures,
+            scene: pass,
+            post,
+            meshes,
+            mesh_pool,
+            stats,
+            occlusion,
+            draws: draw_list,
+            other_draws,
+            gathers,
+            visible,
+            reflection,
+            lines,
+            sprites,
+            effects,
+            shaders,
+            shader_errors,
+            custom: customs_state,
+            timers,
+            capture,
+            virtual_textures,
+            temporal: temporal_programs,
+            ..
+        } = self;
+        let pass = pass.as_mut().expect("made");
+        timers.harvest(device, false);
+        if vp.history != 0 {
+            match pass.history.get(&vp.history) {
+                Some(m) => (rt.prev_view_proj, rt.has_prev) = (*m, true),
+                None => rt.has_prev = false,
+            }
+        }
+
+        // ---- the view's mesh renderers, from the scene's draw list (kept across frames, and in its
+        // order); those outside the frustum cast shadows
+        let items_start = std::time::Instant::now();
+        let mut stage = items_start;
+        let mut list = device.command_list()?;
+        let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
+        draw_list::select_list(draw_list, other_draws, gathers, scene.uid());
+        let mut upload_failed = None;
+        let mut gpu_mesh = |m: &Arc<Mesh>| {
+            if let Some(g) = meshes.get(m) {
+                return Some(g);
+            }
+            match upload_mesh::<B>(device, mesh_pool, &mut list, m) {
+                Ok(g) => g.map(|g| {
+                    let g = Arc::new(g);
+                    meshes.insert(m, g.clone());
+                    g
+                }),
+                Err(e) => {
+                    upload_failed = Some(e);
+                    None
+                }
+            }
+        };
+        draw_list.update(db, scene, &mut gpu_mesh);
+        lap("CPU.Items.Update", &mut stage);
+        // Terrains: their meshes follow height edits. Skinned meshes: this frame's bone palettes, and bounds around
+        // their bones. A terrain whose mesh is not on the GPU and a skinned mesh without bones are left out.
+        let deformed = draw_list.deformed();
+        let mut left_out = Vec::new();
+        let mut palette = Vec::new();
+        pass.morphs.update += 1;
+        for (i, kind) in deformed {
+            let drawn = match kind {
+                DrawKind::Terrain(tid) => draw_list.update_terrain(db, scene, i, tid, &mut gpu_mesh),
+                DrawKind::Skinned(sid) => match draw_list.pose(scene, i, sid, &mut palette) {
+                    Some(bounds) => {
+                        // Blend shapes move the vertices within the padding of the bounds around the bones; the
+                        // padding grows by as far as the deformer reaches.
+                        let vertices = pass.morphs.of(device, scene, sid, &draw_list[i].mesh);
+                        draw_list.posed(i, Arc::new(OwnPose { palette: Arc::new(palette.clone()), vertices }), bounds);
+                        true
+                    }
+                    None => false,
+                },
+                DrawKind::Mesh => true,
+            };
+            if !drawn {
+                left_out.push(draw_list[i].go);
+            }
+        }
+        let update = pass.morphs.update;
+        pass.morphs.of.retain(|_, m| m.used == update);
+        lap("CPU.Items.Deformed", &mut stage);
+        // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
+        // batch (written below by the list the meshes' uploads hold), the others a record per instance.
+        let mut written: Vec<(Arc<B::Buffer>, Vec<InstanceData>)> = Vec::new();
+        let spare = &mut pass.spare_instances;
+        let mut upload_chunks = |buffers: &mut Vec<Arc<B::Buffer>>,
+                                 data: &mut Vec<InstanceData>,
+                                 k: usize,
+                                 matrices: &[Mat4],
+                                 mesh: &Aabb,
+                                 bounds: &mut Vec<Aabb>| {
+            let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
+            if buffers.get(k).is_none_or(|b| b.size() < size) {
+                // Grown to a power of two; the lists that drew from the old buffer keep it until they finish.
+                // Without memory for it the batch's instances become plain records.
+                let usage = BufferUsage::VERTEX | BufferUsage::READ;
+                let buffer = Arc::new(device.create_buffer(size.next_power_of_two(), usage).ok()?);
+                match buffers.get_mut(k) {
+                    Some(b) => *b = buffer,
+                    None => buffers.push(buffer),
+                }
+            }
+            draw_list::chunk_instances(matrices, mesh, data, bounds);
+            written.push((buffers[k].clone(), std::mem::replace(data, spare.pop().unwrap_or_default())));
+            Some(buffers[k].clone())
+        };
+        draw_list.update_tail(db, scene, &mut gpu_mesh, Some(&mut upload_chunks));
+        for (buffer, mut data) in written {
+            list.write_buffer(&buffer, 0, bytemuck::cast_slice(&data))?;
+            data.clear();
+            pass.spare_instances.push(data);
+        }
+        for (buffer, first, data) in draw_list.moved_instances() {
+            let at = first as u64 * std::mem::size_of::<InstanceData>() as u64;
+            list.write_buffer(buffer, at, bytemuck::cast_slice(data))?;
+        }
+        for (buffer, bytes) in pass.morphs.writes.drain(..) {
+            list.write_buffer(&buffer, 0, &bytes)?;
+        }
+        if let Some(e) = upload_failed {
+            draw_list.invalidate(); // its records without a mesh are made again
+            return Err(e);
+        }
+        pass.orders.refresh(draw_list, &default_mat, db.resolve_epoch());
+        let mut lightmap_gpu = OwnLightmaps { device, list: &mut list, failed: None };
+        pass.lightmaps.update(&mut lightmap_gpu, db, scene);
+        if let Some(e) = lightmap_gpu.failed {
+            return Err(e);
+        }
+        crate::tilemaps::resolve_tilemaps(db, scene);
+        // That was the update of the render world (the draw list, terrains, poses, entities, lightmaps, tilemap
+        // cells): the view reads the scene from here on, it does not change it (backlog A-7).
+        let scene: &Scene = scene;
+        lap("CPU.Items.Tail", &mut stage);
+        frustum.cull(draw_list.bounds(), visible);
+        lap("CPU.Items.Cull", &mut stage);
+        let hidden = vp.hidden.filter(|h| !h.is_empty());
+        let (streaming, height) = (textures.streaming.settings.is_some(), rt.height);
+        let ViewItems { draws, opaque, transparent, scene_bounds, cover, mut shader_of } = items::pick_and_sort_items(
+            draw_list,
+            &default_mat,
+            &pass.orders,
+            visible,
+            vp,
+            &lod.hidden,
+            &left_out,
+            streaming,
+            height,
+            db,
+            shaders,
+            stats,
+            &mut stage,
+        );
+        cpu_track("CPU.Items", items_start);
+
+        // ---- shadows: the directional light's cascades, then the local lights' slices
+        let mut f = FrameCb::zeroed();
+        let shadows = vp.shadows && !crate::program::no_shadow_maps();
+        let do_shadow =
+            shadows && lights.first().is_some_and(|l| l.light_type == 0 && l.shadows) && scene_bounds.is_valid();
+        let cascades =
+            if do_shadow { frame::cascades(vp, lights[0].dir.normalize(), &scene_bounds, &mut f) } else { Vec::new() };
+        let mut local_vp = Vec::new();
+        let mut slice_count = 0;
+        if shadows && scene_bounds.is_valid() {
+            let holders = pass.holders.entry(vp.gi_view).or_default();
+            let chosen = frame::local_shadow_lights(&lights, &frustum, vp.camera_pos, holders);
+            slice_count = frame::place_local_shadows(&pass.slices, &mut lights, &chosen);
+            local_vp = vec![(Mat4::IDENTITY, None); slice_count];
+            for (i, l) in lights.iter_mut().enumerate().filter(|(_, l)| l.slice >= 0) {
+                let s = l.slice as usize;
+                for (face, m) in frame::local_faces(l).into_iter().enumerate() {
+                    local_vp[s + face] = (m, Some(i));
+                    pass.slices[s + face] = l.id;
+                }
+            }
+        }
+        if !cascades.is_empty() && pass.cascades.is_none() {
+            pass.cascades = Some(ShadowMap::new(device, SHADOW_SIZE, SHADOW_CASCADES)?);
+        }
+        if slice_count > 0 && pass.local.as_ref().is_none_or(|s| s.layers.len() < slice_count) {
+            // The map grows with what views ask for: 16 slices are 64 MB.
+            let layers = slice_count.next_power_of_two().clamp(16, LOCAL_SHADOW_SLICES);
+            pass.local = Some(ShadowMap::new(device, LOCAL_SHADOW_SIZE, layers)?);
+            pass.slices = [None; LOCAL_SHADOW_SLICES];
+            pass.drawn_slices = [Default::default(); LOCAL_SHADOW_SLICES];
+            for l in lights.iter().filter(|l| l.slice >= 0) {
+                let s = l.slice as usize;
+                pass.slices[s..s + frame::local_slices_of(l)].fill(l.id);
+            }
+        }
+
+        // ---- lights and frame constants
+        let st = &scene.settings;
+        frame::view_constants(&mut f, vp, st);
+        // The sky of automatic lighting, which also colours the sun.
+        let mut sky_failed = None;
+        let mut upload_sky = |image: &SkyImage| match sky_texture::<B>(device, image) {
+            Ok(v) => v,
+            Err(e) => {
+                sky_failed = Some(e);
+                None
+            }
+        };
+        let atmosphere =
+            environment::update_environment(&mut pass.auto_sky, &mut upload_sky, db, scene, vp, &mut lights, &mut f);
+        if let Some(e) = sky_failed {
+            return Err(e);
+        }
+        // Real-time probes see the sun as the view does. Both lists start with the directional lights.
+        for (a, l) in all_lights.iter_mut().zip(&lights).take_while(|(_, l)| l.light_type == 0) {
+            *a = l.clone();
+        }
+        // The own backends have the light buffer and grid (WebGPU too: its stages are not WebGL's); without compute
+        // the light rows hold only the view-projections of the local shadow slices.
+        let mut light_rows = frame::light_rows(&lights, do_shadow, !no_compute, slice_count * 4, &mut f);
+        let directional = lights.iter().filter(|l| l.light_type == 0).count();
+        let grid = !lights.is_empty() && !no_compute;
+        let slices: Vec<Mat4> = local_vp.iter().map(|(m, _)| *m).collect();
+        if grid {
+            frame::light_grid(&lights, directional, &slices, &mut light_rows, &mut pass.grid, vp, &mut f);
+        } else if no_compute {
+            light_rows.clear();
+            frame::shadow_rows(&slices, &mut light_rows, &mut f);
+        }
+        f.fog_color = cb::color(st.fog_color);
+        f.fog_params = [if vp.fog { st.fog_mode as f32 } else { 0.0 }, st.fog_density, st.fog_start, st.fog_end];
+        for a in &mut f.ambient[..3] {
+            *a *= st.ambient_intensity;
+        }
+        let sky_tex = if st.sky_texture.is_empty() { None } else { db.load_texture(&st.sky_texture.clone()) };
+        let sky = match &sky_tex {
+            Some(t) => upload::<B>(device, textures, t)?.map(|(v, _)| v),
+            None => None,
+        }
+        .or(atmosphere);
+        f.sky_params = [if sky.is_some() { 1.0 } else { 0.0 }, st.sky_exposure, st.ambient_intensity, f.sky_params[3]];
+        let draw_mode = if vp.wireframe { DrawMode::Wireframe } else { vp.draw_mode };
+        f.debug_params[0] = draw_mode as i32 as f32;
+        if let Some((history, _, _)) = &temporal_frame {
+            f.debug_params[3] = (rt.width as f32 / history.size[2] as f32).log2();
+        }
+        f.time_params = time_params(vp.time);
+        (f.probe_min, f.probe_max, f.probe_pos) = (probe_cb.probe_min, probe_cb.probe_max, probe_cb.probe_pos);
+        (f.probe_params, f.probe_count) = (probe_cb.probe_params, probe_cb.probe_count);
+        let reflections = reflection.array.as_ref().filter(|_| probe_cb.probe_count[0] > 0.0).map(|a| &a.view);
+        // The ambient light of probes: baked ones, else those of automatic lighting.
+        let mut probe_gpu = OwnProbes::<B> { device, list: &mut list, failed: None };
+        let baked = gi::update_gi(&mut pass.baked, &mut probe_gpu, db, scene, vp, &mut f);
+        if let Some(e) = probe_gpu.failed {
+            return Err(e);
+        }
+        let probes = match baked {
+            Some(baked) => Some(baked),
+            // The cascades are compute kernels.
+            None if no_compute => None,
+            None => {
+                let auto_sky = pass.auto_sky.as_ref();
+                let (cascades, all) = (&mut pass.probes, &all_lights);
+                cascades.update(device, &mut list, timers, draw_list, auto_sky, db, scene, vp, all, &mut f)?
+            }
+        };
+
+        // ---- materials, sprites, particles, visual effects
+        let (materials, cutouts) = resources::prepare_materials(
+            device,
+            db,
+            textures,
+            shaders,
+            &mut shader_of,
+            &mut pass.by_texture,
+            pass.linear,
+            &cover,
+            &opaque,
+            &transparent,
+            &draws,
+            !cascades.is_empty() || slice_count > 0,
+        )?;
+        let mut particle_instances = std::mem::take(&mut pass.particle_instances);
+        let prepared_overlays = overlays::prepare_overlays(
+            device,
+            &mut list,
+            db,
+            scene,
+            vp,
+            &frustum,
+            hidden,
+            &lod.hidden,
+            textures,
+            meshes,
+            mesh_pool,
+            sprites,
+            effects,
+            &mut pass.shadow_2d,
+            &mut particle_instances,
+            pass.point,
+            pass.clamped,
+            capture.capturing,
+        )?;
+
+        // ---- record shadows
+        super::effects::sort_runs(&mut list, &prepared_overlays.effect_runs)?;
+        customs_state.begin_view();
+        let custom_black = customs_state.black(device)?;
+        let custom_samplers =
+            CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
+        let white = pass.white.as_own::<B>().expect("white");
+        let shadows_cx = ShadowContext::<B> {
+            shadow: &pass.shadow,
+            shadow_cutout: &pass.shadow_cutout,
+            shadow_skinned: &pass.shadow_skinned,
+            shadow_cutout_skinned: &pass.shadow_cutout_skinned,
+            white: white.as_ref(),
+            cutouts: &cutouts,
+            custom_samplers,
+            black: custom_black.as_own::<B>().ok_or("a texture of another renderer")?.as_ref(),
+            time: vp.time,
+        };
+        shadows::record_shadow_passes(
+            device,
+            pipelines,
+            &mut list,
+            db,
+            scene,
+            shaders,
+            shader_errors,
+            textures,
+            customs_state,
+            virtual_textures,
+            &mut pass.by_texture,
+            &mut shader_of,
+            &draws,
+            draw_list,
+            &pass.orders,
+            &cutouts,
+            &shadows_cx,
+            &cascades,
+            &local_vp,
+            &lights,
+            slice_count,
+            pass.cascades.as_ref(),
+            pass.local.as_ref(),
+            &mut pass.drawn_slices,
+            &mut pass.cull,
+            visible,
+            timers,
+            capture,
+            stats,
+        )?;
+
+        // ---- main pass targets, occlusion culling, runs
+        let cells = if grid {
+            let words: &[u8] = bytemuck::cast_slice(&pass.grid.words);
+            if pass.cells.as_ref().is_none_or(|c| c.size() < words.len() as u64) {
+                let size = (words.len() as u64).next_power_of_two().max(4096);
+                pass.cells = Some(device.create_buffer(size, BufferUsage::READ)?);
+            }
+            let cells = pass.cells.as_ref().expect("made");
+            list.write_buffer(cells, 0, words)?;
+            Some((cells, BufferRange { offset: 0, size: words.len() as u64, stride: 4 }))
+        } else {
+            None
+        };
+        // With post-processing the scene is drawn into an HDR image (and the g-buffer of reflections and global
+        // illumination, which also needs the indirect light apart and what bounced light multiplies).
+        let post_on = (vp.post.enabled || temporal) && !capture.stop_before_post(capture_view);
+        let shaded = draw_mode == DrawMode::Shaded;
+        let gi_on = post_on && shaded && vp.post.ssrtgi;
+        let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
+            Some(p) => {
+                let (hdr, g, gi) = p.targets(device, rt, shaded && vp.post.ssr, gi_on)?;
+                if vp.keep_color {
+                    p.copy_in(&mut list, device, pipelines, rt, &hdr)?;
+                }
+                (Some(hdr), g, gi)
+            }
+            None => (None, None, None),
+        };
+        let main_format = if post_on { HDR_FORMAT } else { COLOR_SRGB };
+        let g_format = gbuffer.as_ref().map(|_| GBUFFER_FORMAT);
+        let target = hdr.as_ref().unwrap_or(&color);
+        // The target is sRGB, so the clear colour is linear: convert from authored sRGB.
+        let lin = |c: f32| c.max(0.0).powf(2.2);
+        let cc = vp.clear_color;
+        if !vp.keep_color {
+            list.clear(target, [lin(cc.r), lin(cc.g), lin(cc.b), 1.0]);
+        }
+        for g in gbuffer.iter().chain(gi_targets.iter().flatten()) {
+            list.clear(g, [0.0; 4]);
+        }
+        if !vp.keep_depth {
+            list.clear_depth(&depth, 1.0, 0);
+        }
+        let cascade_map = pass.cascades.as_ref().filter(|_| do_shadow).map(|m| &m.array);
+        let local_map = pass.local.as_ref().filter(|_| slice_count > 0).map(|m| &m.array);
+        let sky = sky.as_ref().map(|v| v.as_own::<B>().ok_or("a texture of another renderer")).transpose()?;
+        let (single, inst, lit, skinned) = if gi_on {
+            (&pass.mesh_gi, &pass.mesh_inst_gi, &pass.mesh_lm_gi, &pass.skinned_gi)
+        } else if gbuffer.is_some() {
+            (&pass.mesh_g, &pass.mesh_inst_g, &pass.mesh_lm_g, &pass.skinned_g)
+        } else {
+            (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm, &pass.skinned)
+        };
+        let scene_views = SceneViews::<B> {
+            sky: sky.map(|v| &**v),
+            reflections,
+            probes: probes.as_deref(),
+            cascades: cascade_map,
+            local: local_map,
+            cells: cells.as_ref().map(|(buffer, range)| (*buffer, *range)),
+        };
+        let opaque_snapshot = temporal_frame.as_ref().map(|(h, _, _)| h.opaque.clone());
+        let forward_targets = forward::ForwardTargets::<B> {
+            target,
+            depth: &depth,
+            depth_sampled: &depth_sampled,
+            gbuffer: gbuffer.as_deref(),
+            gi_targets: gi_targets.as_ref(),
+            opaque_snapshot: opaque_snapshot.as_deref(),
+            main_format,
+            g_format,
+            post_on,
+            gi_on,
+            draw_mode,
+        };
+        let forward_programs = forward::ForwardPrograms::<B> {
+            single,
+            inst,
+            lit,
+            skinned,
+            sky: &pass.sky,
+            samplers: custom_samplers,
+            white: white.as_ref(),
+            custom_black: &custom_black,
+        };
+        let (occluding, main_span) = forward::record_main_pass(
+            device,
+            pipelines,
+            &mut list,
+            db,
+            scene,
+            vp,
+            rt,
+            &view_proj,
+            &f,
+            &mut light_rows,
+            &draws,
+            draw_list,
+            &opaque,
+            &transparent,
+            &lod.fade,
+            &cover,
+            &materials,
+            &scene_views,
+            &forward_targets,
+            &forward_programs,
+            &mut pass.lightmaps,
+            &mut pass.cull,
+            occlusion,
+            shaders,
+            shader_errors,
+            textures,
+            customs_state,
+            &mut pass.by_texture,
+            virtual_textures,
+            timers,
+            capture,
+            stats,
+        )?;
+
+        // ---- sprites, particles, visual effects, debug lines
+        overlays::draw_overlays(
+            &mut list,
+            device,
+            pipelines,
+            &pass.lit_sprite,
+            &pass.sprite,
+            &pass.billboard,
+            pass.clamped,
+            white,
+            vp,
+            main_format,
+            g_format,
+            gi_on,
+            &sprites.verts,
+            &particle_instances,
+            &prepared_overlays,
+            capture,
+            stats,
+        )?;
+        pass.particle_instances = particle_instances;
+        let lines_start = std::time::Instant::now();
+        if temporal_frame.is_none() {
+            overlays::draw_debug_lines::<B>(
+                &mut list,
+                device,
+                pipelines,
+                &pass.line,
+                lines,
+                vp.draw_debug_lines,
+                capture,
+                main_format,
+                (g_format, gi_on),
+            )?;
+        }
+        if vp.particles {
+            // Depth collisions of visual effects use what this view saw.
+            effects.depth = Some((rt.depth_view.clone(), view_proj, rt.width, rt.height));
+        }
+        timers.end(&mut list, main_span);
+        cpu_track("CPU.Lines", lines_start);
+
+        // ---- post-processing, temporal resolve, anti-aliasing and submit
+        let mut keep_post = true;
+        if vp.post.enabled {
+            // What the view asks for, not what this frame ran: a frame debugger stop before this event turns them off.
+            let lit = draw_mode == DrawMode::Shaded;
+            let names = || frame::post_effect_names(&vp.post, lit, lit && vp.post.ssrtgi, vp.post.ssr);
+            let index = capture.next_index();
+            keep_post = capture.record(|| crate::capture::post_event(&names()));
+            if capture.capturing {
+                capture.posts[capture_view] = index;
+            }
+        }
+        let post_start = std::time::Instant::now();
+        let span = (hdr.is_some() || vp.antialiasing != Antialiasing::Off)
+            .then(|| timers.begin(&mut list, "GPU.PostProcess"))
+            .flatten();
+        if keep_post && let (Some(p), Some(hdr)) = (post.as_mut(), &hdr) {
+            let gi = gi_targets.as_ref().map(|[indirect, diffuse]| super::post::GiInputs::<B> {
+                indirect: indirect.as_ref(),
+                diffuse: diffuse.as_ref(),
+                frame: &f,
+                probes: probes.as_deref(),
+            });
+            if let Some((history, dst, original)) = temporal_frame.take() {
+                let programs = temporal_programs.as_ref().expect("temporal pipelines");
+                let original_vp = original.view * original.proj;
+                let mut cb = motion::motion(
+                    &mut list,
+                    device,
+                    pipelines,
+                    programs,
+                    history,
+                    scene,
+                    &draws,
+                    &opaque,
+                    &f,
+                    original_vp,
+                    &depth,
+                    &depth_sampled,
+                    pass.clamped,
+                )?;
+                let corrected = match gbuffer.as_deref().zip(gi.as_ref()) {
+                    Some((g, inputs)) => {
+                        Some(p.global_illumination(&mut list, device, pipelines, vp, rt, hdr, g, inputs)?)
+                    }
+                    None => None,
+                };
+                let output = history.resolve(
+                    &mut list,
+                    programs,
+                    corrected.as_deref().unwrap_or(hdr),
+                    hdr,
+                    &depth_sampled,
+                    &original.proj,
+                )?;
+                let full = dst.srgb_view.as_own::<B>().cloned().ok_or("invalid temporal target")?;
+                let full_depth = dst.depth_target.as_own::<B>().cloned().ok_or("invalid depth target")?;
+                cb.v[0] = history.jitter[0] / rt.width as f32;
+                cb.v[1] = history.jitter[1] / rt.height as f32;
+                list.set_targets(&[], Some(&full_depth));
+                let mut key = PipelineKey::with_id(programs.depth.id, VertexKind::None, None, Some(DEPTH_FORMAT));
+                key.depth_mode = DepthMode::AlwaysWrite;
+                key.depth_only_fragment = true;
+                key.cull = rhi::Cull::None;
+                list.set_pipeline(pipelines.get(device, &programs.depth, &key)?);
+                list.set_resources(&[Bind::None, Bind::None, Bind::Texture(&depth_sampled)])?;
+                list.set_constants(3, bytemuck::bytes_of(&cb))?;
+                list.draw(3, 1);
+                dst.prev_view_proj = history.prev_vp;
+                dst.has_prev = history.frame > 1;
+                history.prev_vp = original_vp;
+                if original.post.enabled {
+                    let mut post_view = original.clone();
+                    if gi.is_some() {
+                        post_view.post.ssao = false;
+                    }
+                    p.run(
+                        &mut list,
+                        device,
+                        pipelines,
+                        &post_view,
+                        dst,
+                        &output,
+                        gbuffer.as_deref(),
+                        None,
+                        [cb.v[0], cb.v[1]],
+                    )?;
+                } else {
+                    let mut fs = super::post::Fullscreen::<B> { device, pipelines, sampler: pass.clamped };
+                    fs.pass(&mut list, &programs.copy, &full, COLOR_SRGB, &cb, &[Some(&output)])?;
+                }
+                list.set_targets(&[&full], Some(&full_depth));
+                let mut stable = f;
+                stable.view_proj = crate::cb::mat(&original_vp);
+                list.set_constants(0, bytemuck::bytes_of(&stable))?;
+                overlays::draw_debug_lines::<B>(
+                    &mut list,
+                    device,
+                    pipelines,
+                    &pass.line,
+                    lines,
+                    vp.draw_debug_lines,
+                    capture,
+                    COLOR_SRGB,
+                    (None, false),
+                )?;
+            } else {
+                p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref(), gi.as_ref(), [0.0; 2])?;
+            }
+        }
+        // A temporal frame is already smooth; temporal anti-aliasing that could not run falls back to SMAA.
+        if !temporal {
+            match vp.antialiasing {
+                Antialiasing::Off => {}
+                Antialiasing::Fxaa => post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?,
+                Antialiasing::Smaa | Antialiasing::Taa { .. } => {
+                    post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt)?
+                }
+            }
+        }
+        timers.end(&mut list, span);
+        cpu_track("CPU.PostProcess", post_start);
+        let submit_start = std::time::Instant::now();
+        timers.resolve(&mut list);
+        let fence = device.submit(list)?;
+        timers.submitted(fence);
+        cpu_track("CPU.Submit", submit_start);
+        if let Some(v) = occluding {
+            v.end(rt, fence);
+        }
+        rt.prev_view_proj = view_proj;
+        rt.has_prev = true;
+        if vp.history != 0 {
+            if pass.history.len() > 256 {
+                pass.history.clear(); // ids of cameras that are gone
+            }
+            pass.history.insert(vp.history, view_proj);
+        }
+        Ok(())
+    }
+}

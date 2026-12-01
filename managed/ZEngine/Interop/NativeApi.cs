@@ -170,6 +170,18 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<uint, int, int, void*, int, int> MeshData;
         // SkinnedMeshRenderer deformer (component id, op, start, count, vertices, nodes, weights, positions, normals)
         public delegate* unmanaged[Cdecl]<uint, int, int, int, int*, int*, float*, float*, float*, int> Deformer;
+        // Extended time getters/setters (op, value)
+        public delegate* unmanaged[Cdecl]<int, float, float> TimeExtra;
+        // Engine runtime flags (bit 0 = isPlaying, bit 1 = isEditor, bit 2 = isBatchMode)
+        public delegate* unmanaged[Cdecl]<int> AppFlags;
+        // Audio listener and mixer operations (op, name, value, result)
+        public delegate* unmanaged[Cdecl]<int, byte*, float, float*, int> AudioMixer;
+        // Navigation spatial queries (kind, p0, p1, maxDistance, areaMask, out, cap, status)
+        public delegate* unmanaged[Cdecl]<int, float*, float*, float, int, float*, int, int*, int> NavQuery;
+        // Navigation component operations (comp, op, flag, vec, out, cap, status)
+        public delegate* unmanaged[Cdecl]<uint, int, int, float*, float*, int, int*, int> NavAgentOp;
+        // Navigation area table (op, index, name, value)
+        public delegate* unmanaged[Cdecl]<int, int, byte*, float*, int> NavArea;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

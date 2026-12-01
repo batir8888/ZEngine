@@ -1,6 +1,4 @@
 using System;
-using System.Collections.Generic;
-using System.Globalization;
 using ZEngine.Interop;
 
 // Navigation (FR-WLD-04): NavMeshSurface bakes walkable space, NavMeshAgent walks it, NavMesh answers path queries.
@@ -20,16 +18,18 @@ namespace ZEngine.AI
             return n;
         }
 
-        internal static NavMeshPath Parse(string reply)
+        internal static unsafe void Fill(NavMeshPath path, int status, float* buf, int count)
         {
-            var p = new NavMeshPath();
-            string[] parts = reply.Split(';');
-            if (parts.Length == 0 || !int.TryParse(parts[0], out int st)) return p;
-            p.status = (NavMeshPathStatus)st;
-            var list = new List<float3>();
-            for (int i = 1; i < parts.Length; i++) list.Add(NavMesh.ParseVec(parts[i], 0));
-            p.corners = list.ToArray();
-            return p;
+            path.status = (NavMeshPathStatus)status;
+            if (count <= 0)
+            {
+                path.corners = Array.Empty<float3>();
+                return;
+            }
+            var corners = new float3[count];
+            for (int i = 0; i < count; i++)
+                corners[i] = new float3(buf[i * 3], buf[i * 3 + 1], buf[i * 3 + 2]);
+            path.corners = corners;
         }
     }
 
@@ -41,60 +41,78 @@ namespace ZEngine.AI
         public bool hit;
     }
 
-    public static class NavMesh
+    public static unsafe class NavMesh
     {
         public const int AllAreas = -1;
-
-        internal static string F(float v) => v.ToString("R", CultureInfo.InvariantCulture);
-        internal static string V(float3 v) => F(v.x) + " " + F(v.y) + " " + F(v.z);
-        internal static float3 ParseVec(string s, int at)
-        {
-            string[] f = s.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            float P(int i) => i < f.Length ? float.Parse(f[i], CultureInfo.InvariantCulture) : 0f;
-            return new float3(P(at), P(at + 1), P(at + 2));
-        }
+        internal const int StackCorners = 128;
 
         public static bool CalculatePath(float3 sourcePosition, float3 targetPosition, int areaMask, NavMeshPath path)
         {
-            NavMeshPath r = NavMeshPath.Parse(Native.ServiceStringLarge("nav.calculatePath", V(sourcePosition) + " " + V(targetPosition),
-                                                                       areaMask.ToString(CultureInfo.InvariantCulture)));
-            path.corners = r.corners;
-            path.status = r.status;
-            return r.status != NavMeshPathStatus.PathInvalid && r.corners.Length > 0;
+            float* p0 = stackalloc float[3] { sourcePosition.x, sourcePosition.y, sourcePosition.z };
+            float* p1 = stackalloc float[3] { targetPosition.x, targetPosition.y, targetPosition.z };
+            float* buf = stackalloc float[StackCorners * 3];
+            int status = (int)NavMeshPathStatus.PathInvalid;
+            int n = Native.Api.NavQuery(2, p0, p1, 0f, areaMask, buf, StackCorners, &status);
+            if (n <= StackCorners)
+            {
+                NavMeshPath.Fill(path, status, buf, n);
+            }
+            else
+            {
+                float[] raw = new float[n * 3];
+                fixed (float* dst = raw)
+                {
+                    int actual = Native.Api.NavQuery(2, p0, p1, 0f, areaMask, dst, n, &status);
+                    NavMeshPath.Fill(path, status, dst, Math.Min(actual, n));
+                }
+            }
+            return path.status != NavMeshPathStatus.PathInvalid && path.corners.Length > 0;
         }
 
-        static bool Hit(string reply, out NavMeshHit hit)
+        static bool QueryHit(int kind, float3 p0, float3 p1, float maxDistance, int areaMask, out NavMeshHit hit)
         {
-            string[] f = reply.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            hit = default;
-            if (f.Length < 6) return false;
-            float P(int i) => float.Parse(f[i], CultureInfo.InvariantCulture);
-            hit.hit = f[0] == "1";
-            hit.position = new float3(P(1), P(2), P(3));
-            hit.distance = P(4);
-            hit.mask = 1 << int.Parse(f[5], CultureInfo.InvariantCulture);
-            hit.normal = math.up();
-            return hit.hit;
+            float* a = stackalloc float[3] { p0.x, p0.y, p0.z };
+            float* b = stackalloc float[3] { p1.x, p1.y, p1.z };
+            float* o = stackalloc float[4];
+            int area = 0;
+            bool ok = Native.Api.NavQuery(kind, a, b, maxDistance, areaMask, o, 0, &area) != 0;
+            hit = new NavMeshHit
+            {
+                hit = ok,
+                position = new float3(o[0], o[1], o[2]),
+                distance = o[3],
+                mask = 1 << area,
+                normal = math.up(),
+            };
+            return ok;
         }
 
         // Nearest point on the navmesh within maxDistance.
         public static bool SamplePosition(float3 sourcePosition, out NavMeshHit hit, float maxDistance, int areaMask)
-            => Hit(Native.ServiceString("nav.samplePosition", V(sourcePosition) + " " + F(maxDistance), areaMask.ToString(CultureInfo.InvariantCulture)), out hit);
+            => QueryHit(0, sourcePosition, default, maxDistance, areaMask, out hit);
 
         // True when the straight line along the navmesh is blocked; hit.position is where it stops.
         public static bool Raycast(float3 sourcePosition, float3 targetPosition, out NavMeshHit hit, int areaMask)
-            => Hit(Native.ServiceString("nav.raycast", V(sourcePosition) + " " + V(targetPosition), areaMask.ToString(CultureInfo.InvariantCulture)), out hit);
+            => QueryHit(1, sourcePosition, targetPosition, 0f, areaMask, out hit);
 
-        public static int GetAreaFromName(string areaName) => (int)Native.ServiceValue("nav.areaFromName", areaName ?? "", "", -1f);
-        public static float GetAreaCost(int areaIndex) => Native.ServiceValue("nav.getAreaCost", areaIndex.ToString(CultureInfo.InvariantCulture), "", 1f);
+        public static int GetAreaFromName(string areaName)
+        {
+            fixed (byte* n = Native.Utf8(areaName ?? ""))
+                return Native.Api.NavArea(0, 0, n, null);
+        }
+
+        public static float GetAreaCost(int areaIndex)
+        {
+            float cost = 1f;
+            return Native.Api.NavArea(1, areaIndex, null, &cost) != 0 ? cost : 1f;
+        }
+
         public static void SetAreaCost(int areaIndex, float cost)
-            => Native.ServiceValue("nav.setAreaCost", areaIndex.ToString(CultureInfo.InvariantCulture), F(cost));
+            => Native.Api.NavArea(2, areaIndex, null, &cost);
     }
 
     public sealed unsafe class NavMeshAgent : Component
     {
-        string Id => id.ToString(CultureInfo.InvariantCulture);
-
         public float speed { get => Native.GetFloat(id, "speed", 3.5f); set => Native.SetFloat(id, "speed", value); }
         public float angularSpeed { get => Native.GetFloat(id, "angularSpeed", 120f); set => Native.SetFloat(id, "angularSpeed", value); }
         public float acceleration { get => Native.GetFloat(id, "acceleration", 8f); set => Native.SetFloat(id, "acceleration", value); }
@@ -132,7 +150,7 @@ namespace ZEngine.AI
         public bool isStopped
         {
             get => Read().Flag(2);
-            set => Native.ServiceValue("nav.setStopped", Id, value ? "1" : "0");
+            set => Native.Api.NavAgentOp(id, 5, value ? 1 : 0, null, null, 0, null);
         }
         public NavMeshPathStatus pathStatus => (NavMeshPathStatus)(int)Read().At(3);
         public float3 velocity => Read().Vec(4);
@@ -147,14 +165,54 @@ namespace ZEngine.AI
         public float3 nextPosition => Read().Vec(12);
         public float3 steeringTarget => Read().Vec(15);
 
-        public NavMeshPath path => NavMeshPath.Parse(Native.ServiceStringLarge("nav.agentPath", Id));
+        public NavMeshPath path
+        {
+            get
+            {
+                var p = new NavMeshPath();
+                float* buf = stackalloc float[NavMesh.StackCorners * 3];
+                int status = (int)NavMeshPathStatus.PathInvalid;
+                int n = Native.Api.NavAgentOp(id, 6, 0, null, buf, NavMesh.StackCorners, &status);
+                if (n <= 0)
+                {
+                    if (n == 0) p.status = (NavMeshPathStatus)status;
+                    return p;
+                }
+                if (n <= NavMesh.StackCorners)
+                {
+                    NavMeshPath.Fill(p, status, buf, n);
+                }
+                else
+                {
+                    float[] raw = new float[n * 3];
+                    fixed (float* dst = raw)
+                    {
+                        int actual = Native.Api.NavAgentOp(id, 6, 0, null, dst, n, &status);
+                        NavMeshPath.Fill(p, status, dst, Math.Min(actual, n));
+                    }
+                }
+                return p;
+            }
+        }
 
-        public bool SetDestination(float3 target) => Native.ServiceValue("nav.setDestination", Id, NavMesh.V(target)) != 0f;
+        public bool SetDestination(float3 target)
+        {
+            float* v = stackalloc float[3] { target.x, target.y, target.z };
+            return Native.Api.NavAgentOp(id, 0, 0, v, null, 0, null) != 0;
+        }
         public bool CalculatePath(float3 targetPosition, NavMeshPath p) => NavMesh.CalculatePath(transform.position - new float3(0, baseOffset, 0), targetPosition, areaMask, p);
-        public void ResetPath() => Native.ServiceValue("nav.resetPath", Id, "");
-        public bool Warp(float3 newPosition) => Native.ServiceValue("nav.warp", Id, NavMesh.V(newPosition)) != 0f;
-        public void Move(float3 offset) => Native.ServiceValue("nav.move", Id, NavMesh.V(offset));
-        public void CompleteOffMeshLink() => Native.ServiceValue("nav.completeLink", Id, "");
+        public void ResetPath() => Native.Api.NavAgentOp(id, 1, 0, null, null, 0, null);
+        public bool Warp(float3 newPosition)
+        {
+            float* v = stackalloc float[3] { newPosition.x, newPosition.y, newPosition.z };
+            return Native.Api.NavAgentOp(id, 2, 0, v, null, 0, null) != 0;
+        }
+        public void Move(float3 offset)
+        {
+            float* v = stackalloc float[3] { offset.x, offset.y, offset.z };
+            Native.Api.NavAgentOp(id, 3, 0, v, null, 0, null);
+        }
+        public void CompleteOffMeshLink() => Native.Api.NavAgentOp(id, 4, 0, null, null, 0, null);
         public void SetAreaCost(int areaIndex, float cost) => NavMesh.SetAreaCost(areaIndex, cost);
     }
 
@@ -169,7 +227,7 @@ namespace ZEngine.AI
         public float carvingMoveThreshold { get => Native.GetFloat(id, "moveThreshold", 0.1f); set => Native.SetFloat(id, "moveThreshold", value); }
     }
 
-    public sealed class NavMeshSurface : Component
+    public sealed unsafe class NavMeshSurface : Component
     {
         public float agentRadius { get => Native.GetFloat(id, "agentRadius", 0.5f); set => Native.SetFloat(id, "agentRadius", value); }
         public float agentHeight { get => Native.GetFloat(id, "agentHeight", 2f); set => Native.SetFloat(id, "agentHeight", value); }
@@ -179,9 +237,9 @@ namespace ZEngine.AI
         public int layerMask { get => Native.GetInt(id, "layerMask", -1); set => Native.SetInt(id, "layerMask", value); }
 
         // Bakes the surface now (also while playing: dynamic rebuilds). Agents use the new data immediately.
-        public bool BuildNavMesh() => Native.ServiceValue("nav.build", id.ToString(CultureInfo.InvariantCulture), "") != 0f;
+        public bool BuildNavMesh() => Native.Api.NavAgentOp(id, 7, 0, null, null, 0, null) != 0;
         public void UpdateNavMesh() => BuildNavMesh();
-        public void RemoveData() => Native.ServiceValue("nav.removeData", id.ToString(CultureInfo.InvariantCulture), "");
+        public void RemoveData() => Native.Api.NavAgentOp(id, 8, 0, null, null, 0, null);
     }
 
     public sealed class OffMeshLink : Component

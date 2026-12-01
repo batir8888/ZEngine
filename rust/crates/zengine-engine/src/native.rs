@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_char};
 use zengine_core::LogLevel;
 use zengine_script::NativeApi;
 
-use crate::Engine;
+use crate::{Engine, PlayState};
 
 /// Ignores its arguments and returns 0. With the C convention on x64 the caller owns the argument registers and
 /// the stack, so it stands in for every function that returns an integer, a pointer-sized value or nothing.
@@ -63,6 +63,34 @@ unsafe extern "C" fn time_set_scale(scale: f32) {
         e.time_scale.set(scale.max(0.0));
     }
 }
+unsafe extern "C" fn time_extra(op: i32, value: f32) -> f32 {
+    Engine::current().map_or(0.0, |e| match op {
+        0 => e.last_real_delta.get(),
+        1 => e.unscaled_time.get() as f32,
+        2 => e.fixed_time.get() as f32,
+        3 => e.capture_delta_time.get(),
+        4 => {
+            e.capture_delta_time.set(if value.is_finite() { value.max(0.0) } else { 0.0 });
+            0.0
+        }
+        _ => 0.0,
+    })
+}
+unsafe extern "C" fn app_flags() -> i32 {
+    Engine::current().map_or(0, |e| {
+        let mut f = 0;
+        if e.state() != PlayState::Edit {
+            f |= 1;
+        }
+        if e.is_editor() {
+            f |= 2;
+        }
+        if e.batch_mode.get() {
+            f |= 4;
+        }
+        f
+    })
+}
 unsafe extern "C" fn screen_size(wh: *mut i32) {
     if wh.is_null() {
         return;
@@ -106,6 +134,8 @@ pub fn minimal_native_api() -> NativeApi {
     api.time_frame_count = Some(time_frame_count);
     api.time_get_scale = Some(time_get_scale);
     api.time_set_scale = Some(time_set_scale);
+    api.time_extra = Some(time_extra);
+    api.app_flags = Some(app_flags);
     api.input_mouse_wheel = Some(zero_f32);
     api.gamepad_axis = Some(axis_zero);
     api.screen_size = Some(screen_size);

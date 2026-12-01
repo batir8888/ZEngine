@@ -10,7 +10,7 @@ use zengine_platform::input;
 use zengine_script::NativeApi;
 
 use super::{bridge, copy_str, editor_hooks, guard, read_color, read3, read3_at, text, with_renderer, write};
-use crate::DebugLine;
+use crate::{DebugLine, PlayState};
 
 // ---- application ---------------------------------------------------------------------------------------------------
 
@@ -50,6 +50,34 @@ unsafe extern "C" fn time_get_scale() -> f32 {
 }
 unsafe extern "C" fn time_set_scale(scale: f32) {
     bridge("time_set_scale", (), |e| e.time_scale.set(scale.max(0.0)))
+}
+unsafe extern "C" fn time_extra(op: i32, value: f32) -> f32 {
+    bridge("time_extra", 0.0, |e| match op {
+        0 => e.last_real_delta.get(),
+        1 => e.unscaled_time.get() as f32,
+        2 => e.fixed_time.get() as f32,
+        3 => e.capture_delta_time.get(),
+        4 => {
+            e.capture_delta_time.set(if value.is_finite() { value.max(0.0) } else { 0.0 });
+            0.0
+        }
+        _ => 0.0,
+    })
+}
+unsafe extern "C" fn app_flags() -> i32 {
+    bridge("app_flags", 0, |e| {
+        let mut f = 0;
+        if e.state() != PlayState::Edit {
+            f |= 1;
+        }
+        if e.is_editor() {
+            f |= 2;
+        }
+        if e.batch_mode.get() {
+            f |= 4;
+        }
+        f
+    })
 }
 
 // ---- input ---------------------------------------------------------------------------------------------------------
@@ -395,6 +423,8 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.time_frame_count = Some(time_frame_count);
     a.time_get_scale = Some(time_get_scale);
     a.time_set_scale = Some(time_set_scale);
+    a.time_extra = Some(time_extra);
+    a.app_flags = Some(app_flags);
     a.input_key_down = Some(input_key_down);
     a.input_key_pressed = Some(input_key_pressed);
     a.input_key_released = Some(input_key_released);

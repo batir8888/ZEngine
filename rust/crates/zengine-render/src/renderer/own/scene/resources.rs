@@ -1,0 +1,478 @@
+//! GPU mesh, pose, morph, lightmap, sampler and material binding resources for [`super::ScenePass`].
+
+use super::super::custom;
+use super::super::mesh_pool;
+use super::super::*;
+use crate::renderer::draw_list::{self, DrawGpu};
+use crate::renderer::frame::{self, Item};
+use crate::renderer::lightmaps::LightmapGpu;
+use crate::rhi::{BufferRange, BufferUsage};
+use zengine_gi_data::SkyImage;
+
+use super::items::Draw;
+
+/// A mesh on the GPU: 32-byte vertices (position, normal, UV) and 32-bit indices; a skinned one with its skin stream
+/// (joints and weights, the second vertex buffer) and the joints its vertices reference.
+pub(in crate::renderer) struct OwnMesh<B: OwnBackend> {
+    pub(super) id: u64,
+    /// The vertices and indices: a page of the mesh pool shared with other meshes ([`mesh_pool`]), or buffers of the
+    /// mesh's own ([`NO_PAGE`]: lightmapped copies), from `first_vertex` and `first_index`.
+    pub(super) vb: Arc<B::Buffer>,
+    pub(super) ib: Arc<B::Buffer>,
+    pub(super) page: u32,
+    pub(super) first_vertex: u32,
+    pub(super) first_index: u32,
+    pub(super) indices: u32,
+    pub(super) skin: Option<B::Buffer>,
+    pub(super) skin_joints: u32,
+    pub(super) _slot: Option<mesh_pool::Slot<B>>,
+}
+
+/// [`OwnMesh::page`] of a mesh in buffers of its own.
+pub(super) const NO_PAGE: u32 = u32::MAX;
+
+impl<B: OwnBackend> OwnMesh<B> {
+    /// Where the mesh's vertices and indices start in its buffers, in bytes.
+    pub(super) fn vb_offset(&self) -> u64 {
+        self.first_vertex as u64 * mesh_pool::VERTEX_BYTES
+    }
+    pub(super) fn ib_offset(&self) -> u64 {
+        self.first_index as u64 * mesh_pool::INDEX_BYTES
+    }
+}
+
+/// Samplers of a draw with a material's own shader: s0..s15.
+pub(super) const CUSTOM_SAMPLERS: usize = 16;
+/// Registers of a mesh draw: t0..t33.
+pub(super) const MESH_SRVS: usize = 34;
+
+/// Samplers of textures by their import settings: filter, wrap, anisotropy.
+pub(in super::super) struct TextureSamplers<B: OwnBackend>(FastMap<(i32, i32, i32), B::Sampler>);
+
+impl<B: OwnBackend> Default for TextureSamplers<B> {
+    fn default() -> Self {
+        Self(FastMap::default())
+    }
+}
+
+impl<B: OwnBackend> TextureSamplers<B> {
+    /// The sampler for a texture's import settings.
+    pub(in super::super) fn get(&mut self, device: &B::Device, tex: &Texture) -> Result<B::Sampler, String> {
+        let key = (tex.filter_mode.clamp(0, 2), tex.wrap_mode.clamp(0, 2), tex.aniso_level.clamp(1, 16));
+        if let Some(s) = self.0.get(&key) {
+            return Ok(*s);
+        }
+        let (filter, wrap, aniso) = key;
+        let address = match wrap {
+            1 => Address::Clamp,
+            2 => Address::Mirror,
+            _ => Address::Repeat,
+        };
+        let mut desc = SamplerDesc::new(if filter > 0 { Filter::Linear } else { Filter::Nearest }, address);
+        desc.mip = if filter == 2 { Filter::Linear } else { Filter::Nearest };
+        desc.anisotropy = if filter == 2 { aniso as u8 } else { 1 };
+        let s = device.create_sampler(&desc)?;
+        self.0.insert(key, s);
+        Ok(s)
+    }
+}
+
+/// What the mesh draws of a view read besides their material: the sky, reflection probes, light probes, shadow maps
+/// and the light grid's cells.
+pub(super) struct SceneViews<'a, B: OwnBackend> {
+    pub(super) sky: Option<&'a B::View>,
+    pub(super) reflections: Option<&'a B::View>,
+    pub(super) probes: Option<&'a [B::View; 3]>,
+    pub(super) cascades: Option<&'a B::View>,
+    pub(super) local: Option<&'a B::View>,
+    pub(super) cells: Option<(&'a B::Buffer, BufferRange)>,
+}
+
+impl<'a, B: OwnBackend> SceneViews<'a, B> {
+    pub(super) fn bind(&self, binds: &mut [OwnBind<'a, B>; MESH_SRVS]) {
+        if let Some(v) = self.sky {
+            binds[3] = Bind::Texture(v);
+        }
+        if let Some(v) = self.reflections {
+            binds[20] = Bind::Texture(v);
+        }
+        if let Some(g) = self.probes {
+            (binds[21], binds[22], binds[23]) = (Bind::Texture(&g[0]), Bind::Texture(&g[1]), Bind::Texture(&g[2]));
+        }
+        if let Some(m) = self.cascades {
+            (binds[1], binds[25]) = (Bind::Texture(m), Bind::Texture(m));
+        }
+        if let Some(m) = self.local {
+            (binds[18], binds[26]) = (Bind::Texture(m), Bind::Texture(m));
+        }
+        if let Some((buffer, range)) = self.cells {
+            binds[33] = Bind::Buffer(buffer, range);
+        }
+    }
+}
+
+/// A material's constants, textures and sampler, once per view.
+pub(super) struct MaterialBinds<B: OwnBackend> {
+    pub(super) cb: MaterialCb,
+    /// Texture registers and views: albedo, normal map, metallic-roughness, occlusion, emission.
+    pub(super) views: Vec<(usize, View)>,
+    pub(super) sampler: B::Sampler,
+}
+
+/// What the backend keeps of a draw list record: the mesh's buffers, a skinned one's pose of this frame and the
+/// instance buffers of entity batches.
+pub(in crate::renderer) struct OwnDraws<B: OwnBackend>(std::marker::PhantomData<fn() -> B>);
+
+/// The pose of a skinned record this frame: its bone palette and, with its blend shapes or deformer applied, the
+/// vertices it draws instead of the mesh's ([`Morphs`]).
+pub(in crate::renderer) struct OwnPose<B: OwnBackend> {
+    pub(super) palette: Arc<Vec<[f32; 16]>>,
+    pub(super) vertices: Option<Arc<B::Buffer>>,
+}
+
+impl<B: OwnBackend> OwnPose<B> {
+    /// The vertex buffer and offset the record draws from.
+    pub(super) fn vertices<'a>(&'a self, mesh: &'a OwnMesh<B>) -> (&'a B::Buffer, u64) {
+        match &self.vertices {
+            Some(b) => (b, 0),
+            None => (&mesh.vb, mesh.vb_offset()),
+        }
+    }
+}
+
+/// The morphed and deformed vertices of a skinned renderer: written again when its weights, deformers or mesh change.
+pub(super) struct Morph<B: OwnBackend> {
+    buffer: Option<Arc<B::Buffer>>,
+    /// What the buffer holds: the mesh (its address and vertex count), the weights and the versions of the deformers
+    /// that move anything (0 past the last).
+    mesh: (usize, usize),
+    weights: Vec<f32>,
+    deformers: [u64; 2],
+    /// The update that last drew it (unused ones are dropped).
+    pub(super) used: u64,
+}
+
+impl<B: OwnBackend> Default for Morph<B> {
+    fn default() -> Self {
+        Self { buffer: None, mesh: (0, 0), weights: Vec::new(), deformers: [0; 2], used: 0 }
+    }
+}
+
+/// The vertices of the skinned renderers that draw their own, by scene and object, the count of updates and the
+/// vertices to write this update.
+pub(super) struct Morphs<B: OwnBackend> {
+    pub(super) of: FastMap<(u64, ObjectId), Morph<B>>,
+    pub(super) update: u64,
+    vertices: Vec<zengine_assets::Vertex>,
+    pub(super) writes: Vec<(Arc<B::Buffer>, Vec<u8>)>,
+}
+
+impl<B: OwnBackend> Default for Morphs<B> {
+    fn default() -> Self {
+        Self { of: FastMap::default(), update: 0, vertices: Vec::new(), writes: Vec::new() }
+    }
+}
+
+impl<B: OwnBackend> Morphs<B> {
+    /// The vertices of skinned renderer `sid` with its blend shape weights and its deformers applied to `mesh` (on
+    /// the CPU before the GPU skinning), queued in `writes` when they change; None when neither moves anything or
+    /// without memory for them (the mesh's own vertices).
+    pub(super) fn of(
+        &mut self,
+        device: &B::Device,
+        scene: &Scene,
+        sid: ObjectId,
+        mesh: &Arc<zengine_assets::Mesh>,
+    ) -> Option<Arc<B::Buffer>> {
+        let renderer = scene.get_as::<SkinnedMeshRenderer>(sid)?;
+        let weights = &renderer.blend_shape_weights;
+        let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
+        let moving = || renderer.deformers_of(mesh.vertices.len()).filter(|d| !d.is_rest());
+        let mut versions = [0u64; 2];
+        for (v, d) in versions.iter_mut().zip(moving()) {
+            *v = d.version();
+        }
+        if versions[0] == 0 && weights.iter().all(|&w| w == 0.0) {
+            return None;
+        }
+        let m = self.of.entry((scene.uid(), sid)).or_default();
+        m.used = self.update;
+        let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
+        let same = m.mesh == key && m.weights == weights && m.deformers == versions;
+        if let Some(b) = m.buffer.as_ref().filter(|_| same) {
+            return Some(b.clone());
+        }
+        let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
+        if m.buffer.as_ref().is_none_or(|b| b.size() < size) {
+            // The lists that drew from the old buffer keep it until they finish.
+            m.buffer = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
+        }
+        mesh.deformed_vertices(weights, moving(), &mut self.vertices);
+        let buffer = m.buffer.clone().expect("made");
+        self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
+        (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
+        Some(buffer)
+    }
+}
+
+impl<B: OwnBackend> DrawGpu for OwnDraws<B> {
+    type Mesh = Arc<OwnMesh<B>>;
+    type Skin = Arc<OwnPose<B>>;
+    type Instances = Arc<B::Buffer>;
+    fn deformable(mesh: &Arc<OwnMesh<B>>) -> bool {
+        mesh.skin.is_some()
+    }
+    fn skin_joints(mesh: &Arc<OwnMesh<B>>) -> u32 {
+        mesh.skin_joints
+    }
+}
+
+pub(in crate::renderer) type DrawList<B> = draw_list::List<OwnDraws<B>>;
+
+/// The samplers every custom shader can read.
+pub(super) struct CustomSamplers<B: OwnBackend> {
+    pub(super) linear: B::Sampler,
+    pub(super) compare: B::Sampler,
+    pub(super) point: B::Sampler,
+    pub(super) clamped: B::Sampler,
+}
+
+impl<B: OwnBackend> Clone for CustomSamplers<B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: OwnBackend> Copy for CustomSamplers<B> {}
+
+pub(super) type CustomBindSet<'a, B> = ([OwnBind<'a, B>; MESH_SRVS], [<B as OwnBackend>::Sampler; CUSTOM_SAMPLERS]);
+
+/// What a draw with a custom shader reads: black where no property writes, then the properties' `textures`.
+pub(super) fn custom_binds<'a, B: OwnBackend>(
+    samplers: &CustomSamplers<B>,
+    black: &'a B::View,
+    textures: &'a custom::CustomTextures<B>,
+) -> Result<CustomBindSet<'a, B>, String> {
+    // Shadow comparisons in s1, shadow maps read as values in s2, reflection probes in s3.
+    let mut table = [samplers.linear; CUSTOM_SAMPLERS];
+    (table[1], table[2], table[3]) = (samplers.compare, samplers.point, samplers.clamped);
+    let mut binds = [Bind::None; MESH_SRVS];
+    for reg in [0, 2, 16, 17, 19].into_iter().chain(4..16) {
+        binds[reg] = Bind::Texture(black);
+    }
+    for (reg, view, sampler) in textures {
+        binds[*reg as usize] = Bind::Texture(view.as_own::<B>().ok_or("a texture of another renderer")?);
+        table[*reg as usize] = *sampler;
+    }
+    Ok((binds, table))
+}
+
+/// A sky image as a texture with its mips; None for an empty one.
+pub(super) fn sky_texture<B: OwnBackend>(device: &B::Device, image: &SkyImage) -> Result<Option<View>, String> {
+    if image.mips.is_empty() {
+        return Ok(None);
+    }
+    let mut desc = TextureDesc::d2(image.width, image.height, Format::Rgba16Float, Usage::SAMPLED);
+    desc.mips = image.mips.len() as u32;
+    let texture = device.create_texture(&desc)?;
+    let mut list = device.command_list()?;
+    for (level, bytes) in image.mips.iter().enumerate() {
+        list.write_texture(&texture, level as u32, 0, bytes)?;
+    }
+    device.submit(list)?;
+    Ok(Some(View::own(Arc::new(device.create_view(&texture, &whole(&desc))?))))
+}
+
+/// A lightmapped renderer's mesh on the GPU: the split vertices and the lightmap UVs (the second stream).
+pub(in crate::renderer) struct OwnLightmapMesh<B: OwnBackend> {
+    pub(super) mesh: OwnMesh<B>,
+    pub(super) uv2: B::Buffer,
+}
+
+/// [`LightmapGpu`] here, through the frame's list; the first failure kept for the pass to return.
+pub(super) struct OwnLightmaps<'a, B: OwnBackend> {
+    pub(super) device: &'a B::Device,
+    pub(super) list: &'a mut B::CommandList,
+    pub(super) failed: Option<String>,
+}
+
+impl<B: OwnBackend> OwnLightmaps<'_, B> {
+    fn try_atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Result<View, String> {
+        let desc = TextureDesc::d2(width, height, Format::Rgb9e5, Usage::SAMPLED);
+        let texture = self.device.create_texture(&desc)?;
+        self.list.write_texture(&texture, 0, 0, texels)?;
+        Ok(View::own(Arc::new(self.device.create_view(&texture, &whole(&desc))?)))
+    }
+
+    fn try_mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Result<OwnLightmapMesh<B>, String> {
+        let index_bytes: &[u8] = bytemuck::cast_slice(indices);
+        let vb = self.device.create_buffer(vertices.len() as u64, BufferUsage::VERTEX)?;
+        let ib = self.device.create_buffer(index_bytes.len() as u64, BufferUsage::INDEX)?;
+        let uv = self.device.create_buffer(uv2.len() as u64, BufferUsage::VERTEX)?;
+        self.list.write_buffer(&vb, 0, vertices)?;
+        self.list.write_buffer(&ib, 0, index_bytes)?;
+        self.list.write_buffer(&uv, 0, uv2)?;
+        let mesh = OwnMesh {
+            id: resources::next_id(),
+            vb: Arc::new(vb),
+            ib: Arc::new(ib),
+            page: NO_PAGE,
+            first_vertex: 0,
+            first_index: 0,
+            indices: indices.len() as u32,
+            skin: None,
+            skin_joints: 0,
+            _slot: None,
+        };
+        Ok(OwnLightmapMesh { mesh, uv2: uv })
+    }
+}
+
+impl<B: OwnBackend> LightmapGpu for OwnLightmaps<'_, B> {
+    type Mesh = OwnLightmapMesh<B>;
+
+    fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View> {
+        self.try_atlas(width, height, texels).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
+    }
+
+    fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<OwnLightmapMesh<B>> {
+        self.try_mesh(vertices, indices, uv2).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
+    }
+}
+
+/// `mesh` on the GPU, in a page of `pool`, written by `list`; None without vertices or indices.
+pub(super) fn upload_mesh<B: OwnBackend>(
+    device: &B::Device,
+    pool: &mesh_pool::MeshPool<B>,
+    list: &mut B::CommandList,
+    mesh: &Mesh,
+) -> Result<Option<OwnMesh<B>>, String> {
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return Ok(None);
+    }
+    let vertices = resources::mesh_vertex_bytes(mesh);
+    let placed = pool.place(device, list, &vertices, bytemuck::cast_slice(&mesh.indices))?;
+    let (skin, skin_joints) = match resources::mesh_skin_bytes(mesh) {
+        Some((bytes, joints)) => {
+            let skin = device.create_buffer(bytes.len() as u64, BufferUsage::VERTEX)?;
+            list.write_buffer(&skin, 0, &bytes)?;
+            (Some(skin), joints)
+        }
+        None => (None, 0),
+    };
+    Ok(Some(OwnMesh {
+        id: resources::next_id(),
+        vb: placed.vb,
+        ib: placed.ib,
+        page: placed.page,
+        first_vertex: placed.first_vertex,
+        first_index: placed.first_index,
+        indices: mesh.indices.len() as u32,
+        skin,
+        skin_joints,
+        _slot: Some(placed.slot),
+    }))
+}
+
+/// Material constants and textures (once per material per view) plus cutout caster albedos.
+pub(super) type CutoutBinds<B> = FastMap<usize, (MaterialCb, Option<View>, <B as OwnBackend>::Sampler)>;
+pub(super) type MaterialMaps<B> = (FastMap<usize, MaterialBinds<B>>, CutoutBinds<B>);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_materials<B: OwnBackend>(
+    device: &B::Device,
+    db: &mut AssetDatabase,
+    textures: &mut Textures,
+    shaders: &mut ShaderLibrary,
+    shader_of: &mut FastMap<usize, Option<Arc<ShaderAsset>>>,
+    by_texture: &mut TextureSamplers<B>,
+    linear: B::Sampler,
+    cover: &Cover,
+    opaque: &[Item<'_>],
+    transparent: &[Item<'_>],
+    draws: &[Draw<'_, B>],
+    need_cutouts: bool,
+) -> Result<MaterialMaps<B>, String> {
+    // Material constants and textures, once per material per view.
+    let mut materials: FastMap<usize, MaterialBinds<B>> = FastMap::default();
+    for it in opaque.iter().chain(transparent) {
+        let key = Arc::as_ptr(it.mat) as usize;
+        if materials.contains_key(&key) {
+            continue;
+        }
+        let mat = &it.mat;
+        textures.streaming.hint = cover.hint(mat);
+        let mut cb = frame::material_cb(mat);
+        let mut views = Vec::new();
+        let mut sampler = linear;
+        let mut tex = |r: &str| -> Result<Option<(View, View, Arc<Texture>)>, String> {
+            if r.is_empty() {
+                return Ok(None);
+            }
+            let Some(t) = db.load_texture(r) else { return Ok(None) };
+            Ok(upload::<B>(device, textures, &t)?.map(|(v, linear)| (v, linear, t)))
+        };
+        if let Some((v, _, t)) = tex(&mat.albedo_map)? {
+            views.push((0, v));
+            cb.misc[3] = 1.0;
+            sampler = by_texture.get(device, &t)?;
+        }
+        if let Some((_, v, _)) = tex(&mat.metallic_roughness_map)? {
+            views.push((16, v));
+            cb.misc5[0] = 1.0;
+        }
+        if let Some((_, v, _)) = tex(&mat.occlusion_map)? {
+            views.push((17, v));
+            cb.misc5[1] = 1.0;
+        }
+        if let Some((v, _, _)) = tex(&mat.emission_map)? {
+            views.push((19, v));
+            cb.misc5[2] = 1.0;
+        }
+        if let Some((_, v, _)) = tex(&mat.normal_map)? {
+            views.push((2, v));
+            cb.misc3[..2].copy_from_slice(&[1.0, mat.normal_scale]);
+        }
+        // Detail maps, read raw: the colour's 0.5 grey is neutral.
+        if let Some((_, v, _)) = tex(&mat.detail_albedo_map)? {
+            views.push((8, v));
+            cb.misc5[3] = 1.0;
+        }
+        if let Some((_, v, _)) = tex(&mat.detail_normal_map)? {
+            views.push((9, v));
+            cb.misc3[2..].copy_from_slice(&[1.0, mat.detail_normal_scale]);
+        }
+        materials.insert(key, MaterialBinds { cb, views, sampler });
+    }
+    // Cutout casters drop the pixels their albedo's alpha drops, with the levels the visible objects ask for.
+    textures.streaming.hint = StreamHint::Ignore;
+    let mut cutouts = FastMap::default();
+    if need_cutouts {
+        for d in draws.iter().filter(|d| d.r.cast_shadows && d.mat.blend_mode == 1) {
+            let key = Arc::as_ptr(d.mat) as usize;
+            if cutouts.contains_key(&key) {
+                continue;
+            }
+            // A shader that can be used has its own caster or the built-in one for solid objects.
+            if Material::is_custom_shader(&d.mat.shader)
+                && let Some(s) = shader_of.entry(key).or_insert_with(|| shaders.load(db, &d.mat.shader))
+                && s.errors.is_empty()
+            {
+                continue;
+            }
+            let mut cb = frame::material_cb(d.mat);
+            let (mut albedo, mut sampler) = (None, linear);
+            if !d.mat.albedo_map.is_empty()
+                && let Some(t) = db.load_texture(&d.mat.albedo_map)
+                && let Some((v, _)) = upload::<B>(device, textures, &t)?
+            {
+                albedo = Some(v);
+                cb.misc[3] = 1.0;
+                sampler = by_texture.get(device, &t)?;
+            }
+            cutouts.insert(key, (cb, albedo, sampler));
+        }
+    }
+    textures.streaming.hint = StreamHint::Full;
+    Ok((materials, cutouts))
+}

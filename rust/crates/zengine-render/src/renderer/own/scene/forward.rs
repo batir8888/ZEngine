@@ -1,0 +1,720 @@
+//! Main forward pass: occlusion culling setup, instanced run grouping, lightmaps, custom shaders, skybox, and opaque
+//! / transparent mesh draw recording.
+
+use super::super::custom;
+use super::super::instance_cull::{self, InstanceCull};
+use super::super::occlusion::{Occlusion, ViewCulling};
+use super::super::timers::{Span, Timers};
+use super::super::*;
+use super::items::{Culling, Draw, Part, PooledRuns};
+use super::resources::{
+    CustomSamplers, DrawList, MESH_SRVS, MaterialBinds, NO_PAGE, OwnLightmapMesh, OwnLightmaps, OwnMesh, SceneViews,
+    TextureSamplers, custom_binds,
+};
+use super::shadows::multi_draw_casters;
+use crate::cb::InstanceData;
+use crate::renderer::custom_material;
+use crate::renderer::frame::{self, Item};
+use crate::renderer::light_clusters;
+use crate::renderer::lightmaps::{LightmapState, Lightmapped};
+use crate::renderer::occlusion::RECORD;
+use crate::rhi;
+
+/// Target views and formats of the main forward pass.
+pub(super) struct ForwardTargets<'a, B: OwnBackend> {
+    pub(super) target: &'a B::View,
+    pub(super) depth: &'a B::View,
+    pub(super) depth_sampled: &'a B::View,
+    pub(super) gbuffer: Option<&'a B::View>,
+    pub(super) gi_targets: Option<&'a [Arc<B::View>; 2]>,
+    pub(super) opaque_snapshot: Option<&'a B::View>,
+    pub(super) main_format: Format,
+    pub(super) g_format: Option<Format>,
+    pub(super) post_on: bool,
+    pub(super) gi_on: bool,
+    pub(super) draw_mode: DrawMode,
+}
+
+/// Built-in mesh & sky programs and shared samplers for the main forward pass.
+pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
+    pub(super) single: &'a Program,
+    pub(super) inst: &'a Program,
+    pub(super) lit: &'a Program,
+    pub(super) skinned: &'a Program,
+    pub(super) sky: &'a Program,
+    pub(super) samplers: CustomSamplers<B>,
+    pub(super) white: &'a B::View,
+    pub(super) custom_black: &'a View,
+}
+
+/// Plans occlusion culling and instanced runs, binds the main targets, draws the skybox, and records opaque,
+/// transparent and shaded-wireframe mesh passes. Returns the active occlusion view handle and open `"GPU.Main"` span.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn record_main_pass<B: OwnBackend>(
+    device: &B::Device,
+    pipelines: &mut B::PipelineCache,
+    list: &mut B::CommandList,
+    db: &mut AssetDatabase,
+    scene: &Scene,
+    vp: &ViewParams<'_>,
+    rt: &mut RenderTarget,
+    view_proj: &Mat4,
+    f: &FrameCb,
+    light_rows: &mut Vec<[f32; 4]>,
+    draws: &[Draw<'_, B>],
+    draw_list: &DrawList<B>,
+    opaque: &[Item<'_>],
+    transparent: &[Item<'_>],
+    lod_fade: &FastMap<ObjectId, (f32, bool)>,
+    cover: &Cover,
+    materials: &FastMap<usize, MaterialBinds<B>>,
+    scene_views: &SceneViews<'_, B>,
+    targets: &ForwardTargets<'_, B>,
+    programs: &ForwardPrograms<'_, B>,
+    lightmaps: &mut LightmapState<OwnLightmapMesh<B>>,
+    cull: &mut InstanceCull<B>,
+    occlusion: &mut Occlusion<B>,
+    shaders: &mut ShaderLibrary,
+    shader_errors: &mut HashMap<String, String>,
+    textures: &mut Textures,
+    customs_state: &mut custom::Customs<B>,
+    by_texture: &mut TextureSamplers<B>,
+    virtual_textures: &mut super::super::virtual_textures::VirtualTextures<B>,
+    timers: &mut Timers<B>,
+    capture: &mut Capture,
+    stats: &mut RendererStats,
+) -> Result<(Option<ViewCulling<B>>, Span), String> {
+    let overdraw = targets.draw_mode == DrawMode::Overdraw;
+    // Occlusion culling of this camera's main pass: when the frustum leaves enough triangles.
+    let triangles: u64 = opaque
+        .iter()
+        .chain(transparent)
+        .map(|it| {
+            let r = draws[it.rec].r;
+            (r.gpu.indices / 3) as u64 * r.instances.as_ref().map_or(1, |c| c.count as u64)
+        })
+        .sum();
+    let capturing = capture.capturing;
+    let mut occluding = if vp.occlusion_culling
+        && targets.draw_mode == DrawMode::Shaded
+        && !capturing
+        && triangles >= occlusion.min_triangles
+    {
+        let draws = opaque.len() + transparent.len();
+        Some(occlusion.begin(device, list, vp.history, rt, draws, draw_list.len())?)
+    } else {
+        None
+    };
+    // The opaque objects from this one on are drawn after the culling, in their order and without it.
+    let unculled_item = match occluding {
+        Some(_) => crate::renderer::occlusion::unculled_from(opaque.iter().map(|i| i.shader.as_deref())),
+        None => usize::MAX,
+    };
+    // Big entity batches: their instances culled on the GPU for this view (after the shadow maps, which use the same
+    // buffers), a batch once; with occlusion culling, by its kernels.
+    let mut culled: SmallVec<[(u32, instance_cull::Culled<B>); 4]> = SmallVec::new();
+    for (i, it) in opaque.iter().enumerate().filter(|_| !overdraw) {
+        let r = draws[it.rec].r;
+        if let Some(c) = r.instances.as_ref().filter(|_| !capturing && instance_cull::on_gpu(r))
+            && !culled.iter().any(|x| x.0 == c.batch)
+        {
+            let buffers = match occluding.as_mut().filter(|_| i < unculled_item) {
+                Some(v) => v.batch(device, list, cull, r, r.gpu.indices, view_proj)?,
+                None => cull.cull(list, device, r, r.gpu.indices, view_proj)?,
+            };
+            culled.push((c.batch, buffers));
+        }
+    }
+    // Instanced runs: consecutive opaque items with the same mesh, material, tint and shadow
+    // receiving, none skinned, fading between LOD levels or lightmapped. Transparent ones one at a time, back to
+    // front.
+    let same = |a: &Item, b: &Item| {
+        let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
+        match (&ra.instances, &rb.instances) {
+            (Some(x), Some(y)) => return !capturing && x.batch == y.batch, // chunks of one batch: its runs
+            (None, None) => {}
+            _ => return false,
+        }
+        !capturing
+            && custom_material::share_run(a, b, ra, rb)
+            && ra.gpu.id == rb.gpu.id
+            && ra.skin.is_none()
+            && rb.skin.is_none()
+            && Arc::ptr_eq(a.mat, b.mat)
+            && ra.receive_shadows == rb.receive_shadows
+            && ra.tint == rb.tint
+            && !lod_fade.contains_key(&ra.go)
+            && !lod_fade.contains_key(&rb.go)
+            && !lightmaps.is_lightmapped(ra.go)
+            && !lightmaps.is_lightmapped(rb.go)
+    };
+    let opaque_runs: Vec<&[Item]> = if overdraw { opaque.chunks(1).collect() } else { opaque.chunk_by(same).collect() };
+    // The run that starts at `unculled_item` (shaders that end the culling are never in the middle of one).
+    let unculled = opaque_runs
+        .iter()
+        .scan(0, |start, run| {
+            *start += run.len();
+            Some(*start - run.len())
+        })
+        .position(|start| start == unculled_item)
+        .unwrap_or(usize::MAX);
+    let runs: Vec<(&[Item], bool)> =
+        opaque_runs.into_iter().map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true))).collect();
+    // Objects baked with lightmaps: shaded, one at a time (each has its own lightmap rectangle), with
+    // their lightmap meshes.
+    let mut lightmap_gpu = OwnLightmaps::<B> { device, list, failed: None };
+    let mut lightmapped: Vec<Option<Lightmapped<OwnLightmapMesh<B>>>> = runs
+        .iter()
+        .map(|&(run, _)| {
+            let r = draws[run[0].rec].r;
+            let single =
+                run.len() == 1 && r.instances.is_none() && r.skin.is_none() && targets.draw_mode == DrawMode::Shaded;
+            single.then(|| lightmaps.lightmap_of(&mut lightmap_gpu, db, r.go, &r.mesh)).flatten()
+        })
+        .collect();
+    if let Some(e) = lightmap_gpu.failed {
+        return Err(e);
+    }
+    // Runs with their own shaders: not in the views of geometry (there the built-in path draws them, as it does
+    // shaders that cannot be used and skinned renderers with shaders that do not skin).
+    let main_targets = custom::MainTargets {
+        color: targets.main_format,
+        gbuffer: targets.gbuffer.map(|_| GBUFFER_FORMAT),
+        gi: targets.gi_on,
+        grab: (
+            if targets.post_on { Format::Rgba16Float } else { Format::Rgba8UnormSrgb },
+            targets.target.desc().width,
+            targets.target.desc().height,
+        ),
+    };
+    let mut custom_context = custom::Context {
+        device,
+        db,
+        shaders,
+        errors: shader_errors,
+        textures,
+        customs: customs_state,
+        samplers: by_texture,
+        linear: programs.samplers.linear,
+        list,
+        virtual_textures,
+    };
+    let customs: Vec<Option<custom::CustomRun<B>>> = runs
+        .iter()
+        .zip(&lightmapped)
+        .map(|(&(run, _), lightmap)| {
+            let (it, r) = (&run[0], draws[run[0].rec].r);
+            match it.shader.as_ref().filter(|_| !overdraw && targets.draw_mode != DrawMode::Wireframe) {
+                Some(s) => {
+                    let lightmap = lightmap.as_ref().map(|lm| lm.scale_offset);
+                    custom_context.textures.streaming.hint = cover.hint(it.mat);
+                    custom_context.run(&main_targets, s, it.mat, r, run.len() > 1, lightmap)
+                }
+                None => Ok(None),
+            }
+        })
+        .collect::<Result<_, String>>()?;
+    custom_context.textures.streaming.hint = StreamHint::Full;
+    for (lightmap, custom) in lightmapped.iter_mut().zip(&customs) {
+        if custom.as_ref().is_some_and(|c| !c.lightmap) {
+            *lightmap = None;
+        }
+    }
+    // Instanced runs of built-in materials whose meshes lie in the pool: drawn from its page, so that neighbouring
+    // runs of a material go by one multi-draw ([`PooledRuns`], backlog G-3).
+    let multi = multi_draw_casters() && !capturing && !overdraw;
+    let pooled: Vec<bool> = (runs.iter().zip(&lightmapped).zip(&customs))
+        .map(|((&(run, transparent), lightmap), custom)| {
+            let r = draws[run[0].rec].r;
+            multi
+                && !transparent
+                && run.len() > 1
+                && r.instances.is_none()
+                && r.skin.is_none()
+                && lightmap.is_none()
+                && custom.is_none()
+                && r.gpu.page != NO_PAGE
+        })
+        .collect();
+    let batch_of = |run: &[Item]| {
+        let batch = draws[run[0].rec].r.instances.as_ref().map(|c| c.batch);
+        culled.iter().find(|c| Some(c.0) == batch).map(|c| &c.1)
+    };
+    // What culling makes of each run (none without it), and its kernels before the first part of the pass.
+    let plans: Vec<Culling> = match occluding.as_mut() {
+        Some(v) => runs
+            .iter()
+            .zip(&lightmapped)
+            .zip(&customs)
+            .enumerate()
+            .map(|(k, ((&(run, transparent), lightmap), custom))| {
+                let r = draws[run[0].rec].r;
+                if batch_of(run).is_some() {
+                    return Culling::Plain; // drawn from the batch's buffers
+                }
+                // Not culled: what comes after a shader that ends the culling, and shaders whose order or depth
+                // states matter.
+                if (!transparent && k >= unculled) || custom.as_ref().is_some_and(|c| !c.shader.occludable(transparent))
+                {
+                    return Culling::Plain;
+                }
+                let gather = &mut v.gather;
+                if r.instances.is_some() {
+                    let chunks = run.iter().map(|it| {
+                        let d = &draws[it.rec];
+                        let count = d.r.instances.as_ref().expect("a chunk").count;
+                        gather.add_object(d.slot as usize, d.r, count, r.gpu.indices, false).map(|i| i.0)
+                    });
+                    return Culling::Chunks(chunks.collect());
+                }
+                let recs = run.iter().map(|it| (draws[it.rec].slot as usize, draws[it.rec].r));
+                let indices = lightmap.as_ref().map_or(r.gpu.indices, |lm| lm.mesh.mesh.indices);
+                let geometry = if pooled[k] { (r.gpu.first_index, r.gpu.first_vertex as i32) } else { (0, 0) };
+                match gather.add_run(recs, indices, geometry, transparent) {
+                    Some((offset, step, stream)) => Culling::Indirect(offset, step, stream),
+                    None => Culling::Plain,
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let span = timers.begin(list, "GPU.Occlusion");
+    let split = match occluding.as_mut() {
+        Some(v) => occlusion.early(v, list, view_proj)?,
+        None => false,
+    };
+    timers.end(list, span);
+    list.bind_for_draws();
+    let set_targets = |list: &mut B::CommandList| match (targets.gbuffer, targets.gi_targets) {
+        (Some(g), Some([indirect, diffuse])) => {
+            list.set_targets(&[targets.target, g, indirect, diffuse], Some(targets.depth))
+        }
+        (Some(g), None) => list.set_targets(&[targets.target, g], Some(targets.depth)),
+        _ => list.set_targets(&[targets.target], Some(targets.depth)),
+    };
+    set_targets(list);
+    let main_span = timers.begin(list, "GPU.Main");
+    list.set_constants(0, bytemuck::bytes_of(f))?;
+    debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
+    light_rows.resize(light_clusters::LIGHT_ROWS_MAX, [0.0; 4]);
+    list.set_constants(7, bytemuck::cast_slice(light_rows))?;
+    if vp.use_skybox && !vp.keep_color && capture.record(|| crate::capture::sky_event(scene_views.sky.is_some())) {
+        // A fullscreen triangle at the far plane, under everything.
+        let mut key =
+            PipelineKey::with_id(programs.sky.id, VertexKind::None, Some(targets.main_format), Some(DEPTH_FORMAT));
+        (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+        key.depth_mode = DepthMode::Off;
+        key.cull = rhi::Cull::None;
+        list.set_pipeline(pipelines.get(device, programs.sky, &key)?);
+        let mut binds: [OwnBind<'_, B>; 4] = [Bind::None; 4];
+        if let Some(v) = scene_views.sky {
+            binds[3] = Bind::Texture(v);
+        }
+        list.set_resources(&binds)?;
+        list.set_samplers(&[programs.samplers.linear])?;
+        list.draw(3, 1);
+    }
+    let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
+    // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
+    // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
+    let mut grabbed: Vec<String> = Vec::new();
+    let mut draw_runs = |list: &mut B::CommandList,
+                         timers: &mut Timers<B>,
+                         capture: &mut Capture,
+                         part: Part,
+                         view: Option<&ViewCulling<B>>,
+                         these: &[(&[Item], bool)],
+                         overlay: bool| {
+        let counted = *stats;
+        // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
+        let (mut bound_mat, mut bound_mesh) = (None, None);
+        let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
+        let mut blending = false;
+        let mut waiting: Option<PooledRuns<'_, B>> = None;
+        for (k, &(run, transparent_pass)) in these.iter().enumerate() {
+            if (transparent_pass || k >= unculled) && part == Part::Early {
+                break;
+            }
+            if transparent_pass && let Some(w) = waiting.take() {
+                w.draw(list)?;
+            }
+            if transparent_pass && !blending {
+                if let Some(snapshot) = targets.opaque_snapshot {
+                    list.copy_texture(targets.target, snapshot);
+                    set_targets(list);
+                }
+                blending = true;
+                timers.end(list, section);
+                section = timers.begin(list, "GPU.Transparent");
+                cpu_track("CPU.Opaque", started);
+                started = std::time::Instant::now();
+            }
+            if capture.capturing {
+                // Frame debugger only: every object is a run of its own while capturing.
+                let r = draws[run[0].rec].r;
+                let name = scene.get(r.go).map_or_else(String::new, |g| g.name.clone());
+                let fading = lod_fade.get(&r.go).is_some_and(|f| f.0 < 0.999);
+                let shader = run[0].shader.as_deref();
+                let skinned = r.skin.is_some();
+                let ev = frame::object_event(
+                    &name,
+                    &r.mesh,
+                    run[0].mat,
+                    shader,
+                    skinned,
+                    fading,
+                    transparent_pass,
+                    overlay,
+                    overdraw,
+                    targets.draw_mode,
+                );
+                if !capture.record(|| ev) {
+                    continue;
+                }
+            }
+            // The second part of a split pass: what the culling lets through, then what it does not touch.
+            let late = part == Part::Late && !transparent_pass && k < unculled;
+            let chunked = draws[run[0].rec].r.instances.is_some();
+            let batch = batch_of(run).filter(|_| !overlay);
+            // Chunks after a shader that ends the culling are drawn as without it.
+            let plan = plans.get(k).filter(|_| !overlay && (!chunked || batch.is_some() || k < unculled));
+            let custom = customs.get(k).and_then(Option::as_ref).filter(|_| !overlay);
+            let (it, instanced) = (&run[0], run.len() > 1 || chunked);
+            let d = &draws[it.rec];
+            let lightmap = if overlay { None } else { lightmapped[k].as_ref() };
+            let r = d.r;
+            let tris = (r.gpu.indices / 3) as i32;
+            let mesh: &OwnMesh<B> = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
+            // A custom shader's passes are draws of their own.
+            let passes = custom.map_or(1, |c| c.material.passes.len() as i32);
+            // The statistics count a run once (opaque ones before the culling decides).
+            if !late && plan.is_some() {
+                let counts = run.iter().map(|it| draws[it.rec].r.instances.as_ref().map_or(1, |c| c.count as i32));
+                let (calls, objects) = if batch.is_some() {
+                    (1, counts.sum())
+                } else if chunked {
+                    (run.len() as i32, counts.sum())
+                } else {
+                    (1, run.len() as i32)
+                };
+                stats.draw_calls += calls * passes;
+                stats.objects += objects;
+                stats.triangles += tris * objects * passes;
+            }
+            let drawn = match (plan, batch) {
+                (_, Some(_)) | (None, _) => true,
+                (Some(Culling::Plain), _) => !late,
+                (Some(Culling::Indirect(_, step, _)), _) => late || *step != Step::Late,
+                (Some(Culling::Chunks(c)), _) => c.iter().any(|i| i.is_some() == late),
+            };
+            if !drawn {
+                continue;
+            }
+            // A pooled run joins the ones waiting when it shares their state; else they are drawn first.
+            let pool = !overlay
+                && pooled.get(k).copied().unwrap_or(false)
+                && matches!(plan, None | Some(Culling::Plain | Culling::Indirect(_, Step::Both, true)));
+            let pool_object =
+                frame::object_cb(true, &r.world, &r.normal, r.tint, (1.0, false), r.receive_shadows, None);
+            let pool_args = match plan {
+                Some(Culling::Indirect(offset, Step::Both, true)) => {
+                    Some((view.expect("culling on"), if late { offset + RECORD } else { *offset }))
+                }
+                _ => None,
+            };
+            let pool_key = (Arc::as_ptr(it.mat) as usize, Arc::as_ptr(&mesh.vb) as usize);
+            if let Some(w) = waiting.take() {
+                if pool && w.joins(pool_key, &pool_object, pool_args) {
+                    waiting = Some(w);
+                } else {
+                    w.draw(list)?;
+                    bound_mesh = None;
+                }
+            }
+            if let Some(w) = waiting.as_mut() {
+                w.add(mesh, run.iter().map(|it| draws[it.rec].r), pool_args.is_some());
+                if plan.is_none() {
+                    stats.draw_calls += 1;
+                    stats.objects += run.len() as i32;
+                    stats.triangles += tris * run.len() as i32;
+                }
+                continue;
+            }
+            if let Some(c) = custom {
+                list.set_constants(1, bytemuck::bytes_of(&c.object))?;
+                let props = c.props.as_deref().unwrap_or(&c.material.props);
+                list.set_constants(2, bytemuck::cast_slice(props))?;
+                let textures = c.textures.as_ref().unwrap_or(&c.material.textures);
+                let black = programs.custom_black.as_own::<B>().ok_or("a texture of another renderer")?;
+                let (mut binds, mut samplers) = custom_binds::<B>(&programs.samplers, black, textures)?;
+                scene_views.bind(&mut binds);
+                for (i, grab) in c.material.grab_views.iter().enumerate() {
+                    let reg = crate::shader::GRAB_REGISTER as usize + i;
+                    binds[reg] = Bind::Texture(grab);
+                    samplers[reg] = programs.samplers.clamped;
+                }
+                if let Some(lm) = lightmap {
+                    binds[24] = Bind::Texture(lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?);
+                    list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
+                }
+                list.set_samplers(&samplers)?;
+                list.set_resources(&binds)?;
+                if let Some(feedback) = &c.material.feedback {
+                    super::super::virtual_textures::bind_feedback::<B>(list, feedback)?;
+                }
+                // A skinned renderer's own vertices (blend shapes, deformer), joints and weights, bone palette.
+                let pose = r.skin.as_ref();
+                let (vb, offset) = pose.map_or((&*mesh.vb, mesh.vb_offset()), |p| p.vertices(mesh));
+                list.set_vertex_buffer(0, vb, offset);
+                list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                if let Some(pose) = pose {
+                    list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+                    list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+                }
+                let n = run.len() as u32;
+                let mut indirect = None;
+                if let Some(Culling::Indirect(offset, step, stream)) = plan {
+                    let view = view.expect("culling on");
+                    indirect = Some((view, if late && *step == Step::Both { offset + RECORD } else { *offset }));
+                    if *stream {
+                        list.set_vertex_buffer(1, view.output(), 0);
+                    }
+                }
+                if instanced && !matches!(plan, Some(Culling::Indirect(_, _, true))) {
+                    instances.clear();
+                    instances.extend(run.iter().map(|it| {
+                        let r = draws[it.rec].r;
+                        InstanceData::new(&r.world, Some(&r.normal))
+                    }));
+                    list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                }
+                for (k, p) in c.material.passes.iter().enumerate() {
+                    // The view so far is copied before this pass (named grabs: for the first object only).
+                    let mut copied = false;
+                    for grab in c.material.grabs.iter().filter(|g| g.before == k) {
+                        if grab.each || !grabbed.contains(&grab.name) {
+                            grabbed.push(grab.name.clone());
+                            list.copy_texture(targets.target, &grab.texture);
+                            copied = true;
+                        }
+                    }
+                    if copied {
+                        set_targets(list);
+                        list.set_resources(&binds)?;
+                    }
+                    list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
+                    list.set_stencil_reference(p.stencil);
+                    match indirect {
+                        Some((view, offset)) => list.draw_indexed_indirect(view.args(), offset),
+                        None => list.draw_indexed(mesh.indices, n, 0, 0, 0),
+                    }
+                }
+                if plan.is_none() {
+                    stats.draw_calls += passes;
+                    stats.objects += n as i32;
+                    stats.triangles += tris * n as i32 * passes;
+                }
+                (bound_mat, bound_mesh) = (None, None);
+                continue;
+            }
+            let mat_key = Arc::as_ptr(it.mat) as usize;
+            // Between single and instanced draws of one material only the pipeline changes; a lightmapped draw
+            // binds its lightmap too.
+            let rebind = lightmap.is_some() || bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
+            let pose = r.skin.as_ref().filter(|_| lightmap.is_none());
+            let kind = if lightmap.is_some() {
+                2
+            } else if pose.is_some() {
+                3
+            } else {
+                instanced as u8
+            };
+            if bound_mat != Some((mat_key, transparent_pass, kind)) {
+                bound_mat = Some((mat_key, transparent_pass, kind));
+                let (program, vertex) = match kind {
+                    3 => (programs.skinned, VertexKind::Skinned),
+                    2 => (programs.lit, VertexKind::MeshLightmapped),
+                    1 => (programs.inst, VertexKind::MeshInstanced),
+                    _ => (programs.single, VertexKind::Mesh),
+                };
+                let mut key = PipelineKey::with_id(program.id, vertex, Some(targets.main_format), Some(DEPTH_FORMAT));
+                (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                if overdraw {
+                    key.blend = Blend::Additive;
+                    key.depth_mode = DepthMode::Off;
+                    key.cull = rhi::Cull::None;
+                } else if overlay {
+                    key.wireframe = true;
+                    key.depth_mode = DepthMode::Test;
+                    key.depth_bias = -200;
+                    key.slope_bias_milli = -1000;
+                } else {
+                    if transparent_pass {
+                        key.blend = Blend::Alpha;
+                        key.depth_mode = DepthMode::Test; // depth test, no depth write
+                    }
+                    key.wireframe = targets.draw_mode == DrawMode::Wireframe;
+                }
+                list.set_pipeline(pipelines.get(device, program, &key)?);
+            }
+            if rebind {
+                let mb = &materials[&mat_key];
+                list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
+                let [clamped, compare, point] =
+                    [programs.samplers.clamped, programs.samplers.compare, programs.samplers.point];
+                list.set_samplers(&[mb.sampler, compare, point, clamped])?;
+                let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+                for reg in [0, 16, 17, 19] {
+                    binds[reg] = Bind::Texture(programs.white);
+                }
+                for (reg, v) in &mb.views {
+                    binds[*reg] = Bind::Texture(v.as_own::<B>().ok_or("a texture of another renderer")?);
+                }
+                scene_views.bind(&mut binds);
+                if let Some(lm) = lightmap {
+                    binds[24] = Bind::Texture(lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?);
+                }
+                list.set_resources(&binds)?;
+            }
+            let (fade, invert) =
+                if instanced { (1.0, false) } else { lod_fade.get(&r.go).copied().unwrap_or((1.0, false)) };
+            let st = lightmap.map(|lm| lm.scale_offset);
+            let o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, st);
+            list.set_constants(1, bytemuck::bytes_of(&o))?;
+            if pool {
+                // The first of pooled runs: its state is bound, its draw waits for the next runs.
+                let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
+                w.add(mesh, run.iter().map(|it| draws[it.rec].r), pool_args.is_some());
+                waiting = Some(w);
+                bound_mesh = None;
+                if plan.is_none() {
+                    stats.draw_calls += 1;
+                    stats.objects += run.len() as i32;
+                    stats.triangles += tris * run.len() as i32;
+                }
+                continue;
+            }
+            // Morphed vertices are the renderer's own: the next draw binds the mesh's again.
+            let morphed = pose.is_some_and(|p| p.vertices.is_some());
+            if bound_mesh != Some(mesh.id) || morphed {
+                bound_mesh = if morphed { None } else { Some(mesh.id) };
+                let (vb, offset) = pose.map_or((&*mesh.vb, mesh.vb_offset()), |p| p.vertices(mesh));
+                list.set_vertex_buffer(0, vb, offset);
+                list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+            }
+            if let Some(lm) = lightmap {
+                list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
+            }
+            if let Some(pose) = pose {
+                // Vertices skinned into world space: the bone palette and the joints and weights.
+                list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+                list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+            }
+            if let Some((visible, args)) = batch {
+                // A big batch: all its instances, culled on the GPU (with occlusion culling, a record per part).
+                list.set_vertex_buffer(1, visible, 0);
+                list.draw_indexed_indirect(args, if late { RECORD } else { 0 });
+                if plan.is_none() {
+                    let count: i32 =
+                        run.iter().filter_map(|it| draws[it.rec].r.instances.as_ref()).map(|c| c.count as i32).sum();
+                    stats.draw_calls += 1;
+                    stats.objects += count;
+                    stats.triangles += tris * count;
+                }
+                continue;
+            }
+            match plan {
+                None if chunked => {
+                    // Instance chunks: the runs of their batch's buffer.
+                    draw_list.chunk_runs(run.iter().map(|it| draws[it.rec].slot as usize), &mut chunk_runs);
+                    for &(rec, first, count) in &chunk_runs {
+                        let buffer = &draw_list[rec].instances.as_ref().expect("chunk").buffer;
+                        list.set_vertex_buffer(1, buffer, first as u64 * std::mem::size_of::<InstanceData>() as u64);
+                        list.draw_indexed(mesh.indices, count, 0, 0, 0);
+                        stats.draw_calls += 1;
+                        stats.objects += count as i32;
+                        stats.triangles += tris * count as i32;
+                    }
+                }
+                Some(Culling::Chunks(chunks)) => {
+                    // Each chunk on its own: plainly when seen lately, else as the culling decides.
+                    for (it, indirect) in run.iter().zip(chunks).filter(|c| c.1.is_some() == late) {
+                        let c = draws[it.rec].r.instances.as_ref().expect("a chunk");
+                        list.set_vertex_buffer(
+                            1,
+                            &c.buffer,
+                            c.first as u64 * std::mem::size_of::<InstanceData>() as u64,
+                        );
+                        match (indirect, view) {
+                            (Some(offset), Some(view)) => list.draw_indexed_indirect(view.args(), *offset),
+                            _ => list.draw_indexed(mesh.indices, c.count, 0, 0, 0),
+                        }
+                    }
+                }
+                Some(Culling::Indirect(offset, step, stream)) => {
+                    let view = view.expect("culling on");
+                    if *stream {
+                        list.set_vertex_buffer(1, view.output(), 0);
+                    }
+                    let offset = if late && *step == Step::Both { offset + RECORD } else { *offset };
+                    list.draw_indexed_indirect(view.args(), offset);
+                }
+                _ => {
+                    if instanced {
+                        instances.clear();
+                        instances.extend(run.iter().map(|it| {
+                            let r = draws[it.rec].r;
+                            InstanceData::new(&r.world, Some(&r.normal))
+                        }));
+                        list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+                    }
+                    let n = run.len() as i32;
+                    list.draw_indexed(mesh.indices, n as u32, 0, 0, 0);
+                    if plan.is_none() {
+                        stats.draw_calls += 1;
+                        stats.objects += n;
+                        stats.triangles += tris * n;
+                    }
+                }
+            }
+        }
+        if let Some(w) = waiting.take() {
+            w.draw(list)?;
+        }
+        timers.end(list, section);
+        cpu_track(if blending { "CPU.Transparent" } else { "CPU.Opaque" }, started);
+        if overlay {
+            *stats = counted;
+        }
+        Ok::<_, String>(())
+    };
+    if split {
+        // Occlusion culling: first what was seen last frame, then what its depth does not hide.
+        draw_runs(list, timers, capture, Part::Early, occluding.as_ref(), &runs, false)?;
+        let v = occluding.as_mut().expect("culling on");
+        let span = timers.begin(list, "GPU.Occlusion");
+        occlusion.late(v, list, device, targets.depth_sampled, view_proj)?;
+        timers.end(list, span);
+        set_targets(list);
+        draw_runs(list, timers, capture, Part::Late, occluding.as_ref(), &runs, false)?;
+    } else {
+        draw_runs(list, timers, capture, Part::All, occluding.as_ref(), &runs, false)?;
+    }
+    if targets.draw_mode == DrawMode::ShadedWireframe {
+        // Dark edges over the shaded result: the opaque objects one at a time, with the overlay's frame block.
+        let mut edges = *f;
+        edges.debug_params[0] = 9.0;
+        list.set_constants(0, bytemuck::bytes_of(&edges))?;
+        let each: Vec<(&[Item], bool)> = opaque.chunks(1).map(|run| (run, false)).collect();
+        draw_runs(list, timers, capture, Part::All, None, &each, true)?;
+        list.set_constants(0, bytemuck::bytes_of(f))?;
+    }
+    if transparent.is_empty()
+        && let Some(snapshot) = targets.opaque_snapshot
+    {
+        list.copy_texture(targets.target, snapshot);
+        set_targets(list);
+    }
+    Ok((occluding, main_span))
+}
