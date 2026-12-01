@@ -10,6 +10,8 @@
 
 mod bones;
 mod collide;
+mod contact;
+mod grid;
 mod math;
 mod mesh;
 mod solver;

@@ -5,6 +5,7 @@ use zengine_math::{Quat, Vec3};
 use zengine_scene::components::{CLOTH_COLLIDE_EDGE, CLOTH_COLLIDE_NONE, CLOTH_SPRING, Cloth};
 
 use crate::collide::{Contact, Shape};
+use crate::contact::{Contacts, Pass, Surface};
 use crate::math::{angle_between, angle_of, finite, from_to, part_of, per_step, spring_step, turn_toward};
 
 /// No particle (a root's parent, a free particle's anchor).
@@ -59,6 +60,8 @@ pub struct Topology {
     /// Segments that collide in edge mode.
     pub edges: Vec<[u32; 2]>,
     pub bends: Vec<Bend>,
+    /// The surface the particles span: a mesh's triangles or the quads between tied chains (loose chains have none).
+    pub triangles: Vec<[u32; 3]>,
 }
 
 impl Topology {
@@ -72,7 +75,7 @@ impl Topology {
 
     /// How easily constraints move a particle: those near the roots are heavier, so tips follow roots; a spring
     /// particle is heavy against its chain, which hangs from it.
-    fn inverse_mass(&self, i: usize) -> f32 {
+    pub(crate) fn inverse_mass(&self, i: usize) -> f32 {
         match self.attributes[i] {
             Attribute::Fixed => 0.0,
             Attribute::Spring => 0.25,
@@ -143,6 +146,8 @@ pub(crate) struct Step<'a> {
     pub gravity: Vec3,
     /// The wind's acceleration at a point.
     pub wind: &'a dyn Fn(Vec3) -> Vec3,
+    /// The cloths listed as colliders.
+    pub surfaces: &'a [Surface<'a>],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -162,7 +167,12 @@ pub(crate) struct Particles {
     earlier: Vec<Vec3>,
     offsets: Vec<Vec3>,
     // ---- scratch of a step
-    old: Vec<Vec3>,
+    /// Where the particles were when the step began: contacts keep them on the side they were then.
+    pub start: Vec<Vec3>,
+    /// How far the object's own motion carried each particle in this step.
+    pub carried: Vec<Vec3>,
+    /// Where each particle would be had it not moved: velocities come from the difference.
+    pub old: Vec<Vec3>,
     /// Per particle: how far its segment turned from the animated pose.
     turns: Vec<Quat>,
     /// Length of the chain from the root, in the pose of the step.
@@ -178,6 +188,8 @@ impl Particles {
             velocities: zero.clone(),
             earlier: zero.clone(),
             offsets: zero.clone(),
+            start: zero.clone(),
+            carried: zero.clone(),
             old: zero,
             turns: vec![Quat::IDENTITY; count],
             lengths: vec![0.0; count],
@@ -220,8 +232,10 @@ impl Particles {
         }
     }
 
-    pub(crate) fn step(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+    pub(crate) fn step(&mut self, topology: &Topology, s: &Cloth, step: &Step, contacts: &mut Contacts) {
         let h = step.dt;
+        self.start.copy_from_slice(&self.positions);
+        self.carried.fill(Vec3::ZERO);
         self.carry_inertia(topology, s, step);
         self.integrate(topology, s, step);
         self.chain_lengths(topology, &step.base.positions);
@@ -233,6 +247,17 @@ impl Particles {
         let collide = s.collision_mode != CLOTH_COLLIDE_NONE && !step.colliders.is_empty();
         if collide {
             self.collisions(topology, s, step);
+        }
+        if s.thickness > 0.0 && (s.self_collision || !step.surfaces.is_empty()) {
+            let pass = Pass {
+                topology,
+                base: &step.base.positions,
+                surfaces: step.surfaces,
+                itself: s.self_collision,
+                thickness: s.thickness,
+                dt: h,
+            };
+            contacts.solve(self, &pass);
         }
         // Lengths once more after what moved the particles, then the hard limits; colliders have the last word.
         self.distances(topology, s, &step.base.positions, h);
@@ -267,7 +292,9 @@ impl Particles {
             let ride_move = 1.0 - inertia * (1.0 - over_move);
             let ride_turn = part_of(turned, 1.0 - inertia * (1.0 - over_turn));
             let p = self.positions[i] - step.from.position;
+            let before = self.positions[i];
             self.positions[i] = step.from.position + ride_turn.rotate(p) + moved * ride_move;
+            self.carried[i] = self.positions[i] - before;
             self.velocities[i] = ride_turn.rotate(self.velocities[i]);
         }
     }
@@ -460,7 +487,7 @@ impl Particles {
         }
     }
 
-    fn touch(&mut self, i: usize, contact: &Contact, velocity: Vec3) {
+    pub(crate) fn touch(&mut self, i: usize, contact: &Contact, velocity: Vec3) {
         let t = &mut self.touches[i];
         t.normal += contact.normal;
         t.velocity += velocity;

@@ -124,8 +124,12 @@ pub struct Cloth {
     /// Times `radius` at the tips.
     pub radius_tip: f32,
     pub friction: f32,
-    /// Objects with cloth colliders.
+    /// Objects with cloth colliders; the cloths on a listed object collide too (this one yields to them).
     pub colliders: Vec<ObjectId>,
+    /// Keeps the cloth's own surface (or, for loose chains, its strands) from passing through itself.
+    pub self_collision: bool,
+    /// The distance kept between cloth surfaces: its own with `self_collision`, and those of listed cloths.
+    pub thickness: f32,
 
     // ---- inertia and wind
     /// Share of the object's own motion that the cloth feels (0: it moves along rigidly).
@@ -187,6 +191,8 @@ impl Default for Cloth {
             radius_tip: 1.0,
             friction: 0.1,
             colliders: Vec::new(),
+            self_collision: false,
+            thickness: 0.01,
             inertia: 1.0,
             depth_inertia: 0.0,
             movement_speed_limit: 5.0,
@@ -293,6 +299,8 @@ impl Component for Cloth {
         ar.float(&p("radiusTip").speed(0.01), &mut self.radius_tip);
         ar.float(&p_range("friction", 0.0, 1.0), &mut self.friction);
         ar.object_refs(&p("colliders"), &mut self.colliders);
+        ar.bool(&p("selfCollision"), &mut self.self_collision);
+        ar.float(&p("thickness").speed(0.001), &mut self.thickness);
 
         ar.float(&p_range("inertia", 0.0, 1.0), &mut self.inertia);
         ar.float(&p_range("depthInertia", 0.0, 1.0), &mut self.depth_inertia);

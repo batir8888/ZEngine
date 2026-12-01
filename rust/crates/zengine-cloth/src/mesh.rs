@@ -421,6 +421,7 @@ pub(crate) fn build(
         }
     }
     t.edges = t.links.iter().map(|l| [l.a, l.b]).collect();
+    t.triangles.clone_from(&triangles);
 
     let vertices: Vec<u32> = order.group.iter().map(|&g| first[g as usize]).collect();
     let particle_of_vertex: Vec<u32> = group_of.iter().map(|&g| particle_of_group[g as usize]).collect();

@@ -2,6 +2,7 @@
 
 mod bones;
 mod collisions;
+mod contacts;
 mod mesh;
 mod motion;
 

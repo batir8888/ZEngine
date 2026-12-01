@@ -76,8 +76,8 @@ impl SubAssetProvider for Stub {
     }
 }
 
-struct Sheet {
-    scene: Scene,
+pub struct Sheet {
+    pub scene: Scene,
     db: AssetDatabase,
     system: ClothSystem,
     /// The bone of the pinned edge and the bone of the rest.
@@ -89,7 +89,7 @@ struct Sheet {
 
 impl Sheet {
     /// The sheet 2 up with `settings`; the pinned bone is listed unless the settings pin another way.
-    fn new(mut settings: Cloth) -> Sheet {
+    pub fn new(mut settings: Cloth) -> Sheet {
         let mut db = AssetDatabase::new();
         db.set_provider(Some(Box::new(Stub)));
         let mut scene = Scene::new();
@@ -117,8 +117,29 @@ impl Sheet {
         Sheet { scene, db, system: ClothSystem::new(), pole, body, renderer, cloth }
     }
 
-    fn run(&mut self, seconds: f32) {
-        for _ in 0..(seconds * 60.0) as usize {
+    pub fn settings(&mut self) -> &mut Cloth {
+        self.scene.get_as_mut::<Cloth>(self.cloth).expect("cloth")
+    }
+
+    /// The particles' triangles (the mesh's, by the particle each corner is drawn on) and links.
+    pub fn surface(&mut self) -> (Vec<[u32; 3]>, Vec<[u32; 2]>) {
+        let particles = self.particles().expect("running");
+        let links = self.system.debug(&self.scene, self.cloth).expect("running").links;
+        let drawn = self.drawn();
+        let of: Vec<u32> = drawn
+            .iter()
+            .map(|(p, _)| {
+                let near = (0..particles.len())
+                    .min_by(|&a, &b| (particles[a] - *p).length().total_cmp(&(particles[b] - *p).length()));
+                near.expect("particles") as u32
+            })
+            .collect();
+        let triangles = sheet().indices.as_chunks::<3>().0.iter().map(|t| t.map(|i| of[i as usize])).collect();
+        (triangles, links)
+    }
+
+    pub fn run(&mut self, seconds: f32) {
+        for _ in 0..(seconds * 60.0).round() as usize {
             self.system.restore(&mut self.scene);
             let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0 };
             self.system.update(&mut self.db, &mut self.scene, &env, 1.0 / 60.0);
@@ -141,7 +162,7 @@ impl Sheet {
             .collect()
     }
 
-    fn particles(&self) -> Option<Vec<Vec3>> {
+    pub fn particles(&self) -> Option<Vec<Vec3>> {
         Some(self.system.debug(&self.scene, self.cloth)?.particles.iter().map(|p| p.position).collect())
     }
 }
@@ -155,7 +176,7 @@ impl Parts for SkinnedMeshRenderer {
     }
 }
 
-fn settings() -> Cloth {
+pub fn settings() -> Cloth {
     Cloth { pin_height: 0.0, restoration: 0.0, damping: 0.3, ..Cloth::default() }
 }
 

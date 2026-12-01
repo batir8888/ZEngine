@@ -3,12 +3,15 @@
 use std::hash::{Hash, Hasher};
 
 use zengine_assets::AssetDatabase;
-use zengine_core::{FastMap, ObjectId, log_warn};
+use zengine_core::{FastMap, FastSet, ObjectId, log_warn};
 use zengine_math::Vec3;
 use zengine_scene::Scene;
-use zengine_scene::components::{CLOTH_MESH, CLOTH_TELEPORT_RESET, Cloth, SkinnedMeshRenderer, WindSource, WindZone};
+use zengine_scene::components::{
+    CLOTH_COLLIDE_NONE, CLOTH_MESH, CLOTH_TELEPORT_RESET, Cloth, SkinnedMeshRenderer, WindSource, WindZone,
+};
 
 use crate::collide::{self, Shape};
+use crate::contact::{Contacts, Surface};
 use crate::solver::{Attribute, Frame, Particles, Pose, Step, Topology};
 use crate::{bones, mesh};
 
@@ -66,10 +69,61 @@ struct Instance {
     step_pose: Pose,
     next_colliders: Vec<Shape>,
     mid_colliders: Vec<Shape>,
-    /// What the last update drew.
+    /// What the last update drew, and the one before.
     drawn: Vec<Vec3>,
+    drawn_before: Vec<Vec3>,
+    contacts: Contacts,
+    /// The cloths this one lists as colliders, as it sees them.
+    others: Vec<Other>,
     /// The update that last ran it.
     seen: u64,
+    /// The update in which it last jumped to the pose (start, reset, teleport).
+    jumped: u64,
+}
+
+/// Another cloth as the one that collides with it follows it through a frame's steps.
+#[derive(Default)]
+struct Other {
+    id: ObjectId,
+    /// Its particles at the end of the step being taken and at the end of the one before.
+    now: Vec<Vec3>,
+    before: Vec<Vec3>,
+    /// Its animated pose at the end of the step being taken.
+    base: Vec<Vec3>,
+    /// Whether `before` holds a step.
+    followed: bool,
+}
+
+/// Where a cloth's particles are at the start and the end of this frame, drawn and animated.
+struct Motion<'a> {
+    from: &'a [Vec3],
+    to: &'a [Vec3],
+    base_from: &'a [Vec3],
+    base_to: &'a [Vec3],
+}
+
+impl Instance {
+    /// This cloth's motion over frame `update` as another cloth sees it; None before it has drawn anything. A cloth
+    /// that has not run yet this frame (two listing each other) or has just jumped is seen standing still.
+    fn motion(&self, update: u64) -> Option<Motion<'_>> {
+        let count = self.topology.len();
+        if self.drawn.len() != count || self.pose.positions.len() != count {
+            return None;
+        }
+        let moving = self.seen == update && self.jumped != update;
+        let earlier = |list: &'_ [Vec3]| moving && list.len() == count;
+        Some(Motion {
+            from: if earlier(&self.drawn_before) { &self.drawn_before } else { &self.drawn },
+            to: &self.drawn,
+            // After a frame's end the buffer of the next pose holds the frame before.
+            base_from: if earlier(&self.next_pose.positions) {
+                &self.next_pose.positions
+            } else {
+                &self.pose.positions
+            },
+            base_to: &self.pose.positions,
+        })
+    }
 }
 
 /// A particle of a cloth, for gizmos and tools.
@@ -189,7 +243,11 @@ impl Instance {
             next_colliders: Vec::new(),
             mid_colliders: Vec::new(),
             drawn: Vec::new(),
+            drawn_before: Vec::new(),
+            contacts: Contacts::default(),
+            others: Vec::new(),
             seen: 0,
+            jumped: 0,
         }
     }
 
@@ -200,10 +258,22 @@ impl Instance {
         self.colliders.clone_from(&self.next_colliders);
         self.step_frame = frame;
         self.step_colliders.clone_from(&self.next_colliders);
+        for other in &mut self.others {
+            other.followed = false;
+        }
     }
 
-    /// Advances by `dt` and writes the result. True when it took a step, which applies velocity commands.
-    fn advance(&mut self, scene: &mut Scene, cloth: &Cloth, env: &Environment, dt: f32) -> bool {
+    /// Advances by `dt` and writes the result, colliding with the cloths `listed`. True when it took a step, which
+    /// applies velocity commands.
+    fn advance(
+        &mut self,
+        scene: &mut Scene,
+        cloth: &Cloth,
+        env: &Environment,
+        dt: f32,
+        listed: &[(ObjectId, &Instance)],
+        update: u64,
+    ) -> bool {
         if !self.rig.read(scene, cloth, &mut self.next_pose) {
             return false;
         }
@@ -217,11 +287,31 @@ impl Instance {
             self.jump_to(frame);
             self.remainder = 0.0;
             self.started = true;
+            self.jumped = update;
         } else if jumped {
             let from = self.frame;
             self.particles.carry(&from, &frame);
             self.jump_to(frame);
+            self.jumped = update;
         }
+        self.others.retain(|o| listed.iter().any(|&(id, _)| id == o.id));
+        let mut seen: Vec<(Motion, &Topology)> = Vec::with_capacity(listed.len());
+        for &(id, other) in listed {
+            let Some(motion) = other.motion(update) else { continue };
+            if !self.others.iter().any(|o| o.id == id) {
+                self.others.push(Other { id, ..Other::default() });
+            }
+            if other.jumped == update
+                && let Some(o) = self.others.iter_mut().find(|o| o.id == id)
+            {
+                o.followed = false;
+            }
+            seen.push((motion, &other.topology));
+        }
+        // In the order of what was seen.
+        let ids: Vec<ObjectId> =
+            listed.iter().filter(|(_, other)| other.motion(update).is_some()).map(|&(id, _)| id).collect();
+        self.others.sort_by_key(|o| ids.iter().position(|&id| id == o.id).unwrap_or(usize::MAX));
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let total = self.remainder + dt;
         let wanted = (total / h + 1e-3).floor() as u32;
@@ -248,6 +338,24 @@ impl Instance {
             if k == 1 {
                 self.particles.push(&self.topology, cloth.commands.add_velocity, cloth.commands.set_velocity);
             }
+            for (other, (motion, _)) in self.others.iter_mut().zip(&seen) {
+                let mix = |out: &mut Vec<Vec3>, from: &[Vec3], to: &[Vec3]| {
+                    out.clear();
+                    out.extend(from.iter().zip(to).map(|(&a, &b)| a.lerp(b, at)));
+                };
+                mix(&mut other.now, motion.from, motion.to);
+                mix(&mut other.base, motion.base_from, motion.base_to);
+                if !other.followed || other.before.len() != other.now.len() {
+                    other.before.clone_from(&other.now);
+                    other.followed = true;
+                }
+            }
+            let surfaces: Vec<Surface> = self
+                .others
+                .iter()
+                .zip(&seen)
+                .map(|(o, (_, topology))| Surface { now: &o.now, before: &o.before, base: &o.base, topology })
+                .collect();
             self.particles.step(
                 &self.topology,
                 cloth,
@@ -260,8 +368,14 @@ impl Instance {
                     colliders_before: &self.step_colliders,
                     gravity: env.gravity,
                     wind: &wind,
+                    surfaces: &surfaces,
                 },
+                &mut self.contacts,
             );
+            drop(surfaces);
+            for other in &mut self.others {
+                std::mem::swap(&mut other.before, &mut other.now);
+            }
             self.particles.finish_step(&self.step_pose);
             self.step_frame = to;
             std::mem::swap(&mut self.step_colliders, &mut self.mid_colliders);
@@ -271,6 +385,7 @@ impl Instance {
         if !self.particles.is_finite() {
             self.particles.reset(&self.next_pose);
         }
+        std::mem::swap(&mut self.drawn, &mut self.drawn_before);
         self.particles.blended(&self.next_pose, (self.remainder / h).clamp(0.0, 1.0), &mut self.drawn);
         self.rig.write(scene, cloth, &self.next_pose, &self.drawn);
         std::mem::swap(&mut self.pose, &mut self.next_pose);
@@ -278,6 +393,56 @@ impl Instance {
         self.frame = frame;
         steps > 0
     }
+}
+
+/// The cloths on the objects `component`'s cloth lists as colliders (it collides with their surfaces).
+fn listed_cloths(scene: &Scene, component: ObjectId) -> Vec<ObjectId> {
+    let Some(cloth) = scene.get_as::<Cloth>(component) else { return Vec::new() };
+    let mut out = Vec::new();
+    if cloth.collision_mode == CLOTH_COLLIDE_NONE {
+        return out;
+    }
+    for &go in &cloth.colliders {
+        if go == 0 || !scene.is_alive(go) {
+            continue;
+        }
+        for &c in scene.get(go).map_or(&[][..], |g| g.components()) {
+            if c != component && scene.get_as::<Cloth>(c).is_some() && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// `list` (height, component, owner) reordered so that every cloth comes after those it lists, keeping the order
+/// otherwise; cloths that list each other keep it too, and one of them sees the other a frame late.
+fn after_what_they_list(
+    list: &[(u32, ObjectId, ObjectId)],
+    listed: &FastMap<ObjectId, Vec<ObjectId>>,
+) -> Vec<(ObjectId, ObjectId)> {
+    fn visit(
+        id: ObjectId,
+        owners: &FastMap<ObjectId, ObjectId>,
+        listed: &FastMap<ObjectId, Vec<ObjectId>>,
+        seen: &mut FastSet<ObjectId>,
+        out: &mut Vec<(ObjectId, ObjectId)>,
+    ) {
+        let Some(&owner) = owners.get(&id) else { return };
+        if !seen.insert(id) {
+            return;
+        }
+        for &other in listed.get(&id).into_iter().flatten() {
+            visit(other, owners, listed, seen, out);
+        }
+        out.push((id, owner));
+    }
+    let owners = list.iter().map(|&(_, id, owner)| (id, owner)).collect();
+    let (mut seen, mut out) = (FastSet::default(), Vec::with_capacity(list.len()));
+    for &(_, id, _) in list {
+        visit(id, &owners, listed, &mut seen, &mut out);
+    }
+    out
 }
 
 /// Levels of the hierarchy above an object.
@@ -332,7 +497,11 @@ impl ClothSystem {
             list.push((height_of(scene, first.unwrap_or(entry.owner)), id, entry.owner));
         }
         list.sort_by_key(|&(height, ..)| height);
-        for (_, id, owner) in list {
+        let listed: FastMap<ObjectId, Vec<ObjectId>> =
+            list.iter().map(|&(_, id, _)| (id, listed_cloths(scene, id))).collect();
+        let list = after_what_they_list(&list, &listed);
+        let running: FastSet<ObjectId> = list.iter().map(|&(id, _)| id).collect();
+        for (id, owner) in list {
             let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
             let key = setup_key(scene, owner, &cloth);
             let mut instance = self.instances.remove(&id);
@@ -358,7 +527,12 @@ impl ClothSystem {
                 }
             }
             let Some(mut instance) = instance else { continue };
-            let stepped = instance.advance(scene, &cloth, env, dt);
+            let others: Vec<(ObjectId, &Instance)> = listed[&id]
+                .iter()
+                .filter(|&other| running.contains(other))
+                .filter_map(|&other| Some((other, self.instances.get(&other)?)))
+                .collect();
+            let stepped = instance.advance(scene, &cloth, env, dt, &others, self.updates);
             instance.seen = self.updates;
             if let Some(c) = scene.get_as_mut::<Cloth>(id) {
                 c.commands.reset = false;

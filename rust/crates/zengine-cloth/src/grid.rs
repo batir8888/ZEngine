@@ -1,0 +1,171 @@
+//! A hash grid over boxes, rebuilt whenever its contents move: which of them lie near a box.
+
+use zengine_math::Vec3;
+
+/// A box: its least and greatest corner.
+pub(crate) type Bounds = (Vec3, Vec3);
+
+/// Boxes spanning more cells than this are kept aside and tested against every query.
+const MOST_CELLS: i64 = 64;
+
+pub(crate) fn overlap(a: &Bounds, b: &Bounds) -> bool {
+    a.0.x <= b.1.x && a.1.x >= b.0.x && a.0.y <= b.1.y && a.1.y >= b.0.y && a.0.z <= b.1.z && a.1.z >= b.0.z
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Grid {
+    boxes: Vec<Bounds>,
+    /// The first cell of each box.
+    firsts: Vec<[i32; 3]>,
+    cell: f32,
+    mask: u32,
+    /// Where each bucket's entries start in `entries` (one more than there are buckets).
+    starts: Vec<u32>,
+    /// A box in a cell.
+    entries: Vec<([i32; 3], u32)>,
+    big: Vec<u32>,
+}
+
+/// The first and last cell of a box, and how many cells that is.
+fn cells(b: &Bounds, cell: f32) -> ([i32; 3], [i32; 3], i64) {
+    let at = |v: f32| (v / cell).floor().clamp(-1.0e9, 1.0e9) as i32;
+    let low = [at(b.0.x), at(b.0.y), at(b.0.z)];
+    let high = [at(b.1.x), at(b.1.y), at(b.1.z)];
+    let count = (0..3).map(|i| i64::from(high[i]) - i64::from(low[i]) + 1).fold(1i64, i64::saturating_mul);
+    (low, high, count)
+}
+
+fn each_cell(low: [i32; 3], high: [i32; 3], mut f: impl FnMut([i32; 3])) {
+    for x in low[0]..=high[0] {
+        for y in low[1]..=high[1] {
+            for z in low[2]..=high[2] {
+                f([x, y, z]);
+            }
+        }
+    }
+}
+
+fn hash(c: [i32; 3]) -> u32 {
+    (c[0] as u32).wrapping_mul(73_856_093)
+        ^ (c[1] as u32).wrapping_mul(19_349_663)
+        ^ (c[2] as u32).wrapping_mul(83_492_791)
+}
+
+impl Grid {
+    /// Takes `boxes` (numbered from zero) into cells of size `cell`.
+    pub(crate) fn build(&mut self, cell: f32, boxes: impl Iterator<Item = Bounds>) {
+        self.cell = cell.max(1e-4);
+        self.boxes.clear();
+        self.boxes.extend(boxes);
+        self.big.clear();
+        self.firsts.clear();
+        let mut wanted = 0;
+        for b in &self.boxes {
+            let (low, _, count) = cells(b, self.cell);
+            self.firsts.push(low);
+            if count <= MOST_CELLS {
+                wanted += count;
+            }
+        }
+        let buckets = (wanted.max(1) as usize).next_power_of_two().max(64);
+        self.mask = buckets as u32 - 1;
+        self.starts.clear();
+        self.starts.resize(buckets + 1, 0);
+        // Count each bucket, turn the counts into ends, then fill backwards so the ends become starts.
+        for (i, b) in self.boxes.iter().enumerate() {
+            let (low, high, count) = cells(b, self.cell);
+            if count > MOST_CELLS {
+                self.big.push(i as u32);
+                continue;
+            }
+            each_cell(low, high, |c| self.starts[(hash(c) & self.mask) as usize] += 1);
+        }
+        let mut sum = 0;
+        for s in &mut self.starts {
+            sum += *s;
+            *s = sum;
+        }
+        self.entries.clear();
+        self.entries.resize(sum as usize, ([0; 3], 0));
+        for (i, b) in self.boxes.iter().enumerate() {
+            let (low, high, count) = cells(b, self.cell);
+            if count > MOST_CELLS {
+                continue;
+            }
+            each_cell(low, high, |c| {
+                let slot = &mut self.starts[(hash(c) & self.mask) as usize];
+                *slot -= 1;
+                self.entries[*slot as usize] = (c, i as u32);
+            });
+        }
+    }
+
+    /// Calls `found` once with the number of every box that overlaps `query`.
+    pub(crate) fn query(&self, query: &Bounds, mut found: impl FnMut(u32)) {
+        if self.boxes.is_empty() {
+            return;
+        }
+        let (low, high, count) = cells(query, self.cell);
+        if count > MOST_CELLS {
+            (0..self.boxes.len() as u32).filter(|&i| overlap(query, &self.boxes[i as usize])).for_each(found);
+            return;
+        }
+        each_cell(low, high, |c| {
+            let bucket = (hash(c) & self.mask) as usize;
+            for &(cell, i) in &self.entries[self.starts[bucket] as usize..self.starts[bucket + 1] as usize] {
+                let b = &self.boxes[i as usize];
+                // A pair shares several cells: it is reported in the first of them.
+                if cell == c && overlap(query, b) {
+                    let first = self.firsts[i as usize];
+                    if (0..3).all(|k| c[k] == first[k].max(low[k])) {
+                        found(i);
+                    }
+                }
+            }
+        });
+        for &i in &self.big {
+            if overlap(query, &self.boxes[i as usize]) {
+                found(i);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Boxes of all sizes scattered by a fixed generator.
+    fn scattered(count: usize, mut seed: u32) -> Vec<Bounds> {
+        let mut next = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) as f32 / (1u32 << 24) as f32
+        };
+        (0..count)
+            .map(|i| {
+                let at = Vec3::new(next() * 4.0 - 2.0, next() * 4.0 - 2.0, next() * 4.0 - 2.0);
+                let size = if i % 17 == 0 { 3.0 } else { 0.3 };
+                (at, at + Vec3::new(next() * size, next() * size, next() * size))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn queries_find_exactly_the_overlapping_boxes_once() {
+        let boxes = scattered(300, 7);
+        let mut grid = Grid::default();
+        for cell in [0.05, 0.25, 2.0] {
+            grid.build(cell, boxes.iter().copied());
+            for query in scattered(60, 99).iter().chain([&(Vec3::new(-9.0, -9.0, -9.0), Vec3::new(9.0, 9.0, 9.0))]) {
+                let mut found = Vec::new();
+                grid.query(query, |i| found.push(i));
+                found.sort_unstable();
+                let expected: Vec<u32> =
+                    (0..boxes.len() as u32).filter(|&i| overlap(query, &boxes[i as usize])).collect();
+                assert_eq!(found, expected, "cell {cell}");
+            }
+        }
+        grid.build(1.0, std::iter::empty());
+        grid.query(&boxes[0], |_| panic!("empty"));
+    }
+}
