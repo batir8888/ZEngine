@@ -218,14 +218,35 @@ unsafe extern "C" fn blend_shapes(
     })
 }
 
-/// `NativeApi::mesh_data`: the imported mesh of a skinned renderer, for scripts that bind deformers to it.
+/// `NativeApi::mesh_data`: the geometry of a component read in bulk: the imported mesh of a skinned renderer (for
+/// scripts that bind deformers to it) or the particles of a running cloth.
 unsafe extern "C" fn mesh_data(comp: u32, what: i32, start: i32, buffer: *mut c_void, count: i32) -> i32 {
     bridge("mesh_data", -1, |e| {
         let scene = e.scene().borrow();
-        let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(comp) else { return -1 };
         let Ok(start) = usize::try_from(start) else { return -1 };
-        let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else { return 0 };
         let room = usize::try_from(count).unwrap_or(0);
+        // Cloth particles: 5 where they are shown, 6 where the animated pose had them in the same update.
+        if let Some(cloth) = scene.get_as::<Cloth>(comp) {
+            if !matches!(what, 5 | 6) {
+                return -1;
+            }
+            let system = e.cloth().borrow();
+            let Some((posed, drawn)) = system.positions(comp) else { return 0 };
+            let n = room.min(posed.len().saturating_sub(start));
+            if n == 0 || buffer.is_null() {
+                return 0;
+            }
+            let blend = cloth.blend_weight.clamp(0.0, 1.0);
+            // SAFETY: room for `count` >= n positions of 3 floats.
+            let out = unsafe { std::slice::from_raw_parts_mut(buffer.cast::<[f32; 3]>(), n) };
+            for (o, (&pose, &sim)) in out.iter_mut().zip(posed[start..].iter().zip(&drawn[start..])) {
+                let p = if what == 5 { pose.lerp(sim, blend) } else { pose };
+                *o = [p.x, p.y, p.z];
+            }
+            return n as i32;
+        }
+        let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(comp) else { return -1 };
+        let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else { return 0 };
         let len = match what {
             0 => return mesh.vertices.len() as i32,
             1 => return mesh.indices.len() as i32,

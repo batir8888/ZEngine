@@ -134,6 +134,18 @@ namespace ZEngine
 
         // Particles of the running simulation (0 until it runs).
         public int particleCount => (int)Native.CallFloat(id, "ParticleCount");
+        // World positions of the particles from `start` on into `into`, as the last cloth update showed them
+        // (blendWeight applied); how many were written (0 until it runs). The cloth runs after LateUpdate, so Update
+        // and LateUpdate read the frame before. The order holds until the simulation is built again.
+        public int GetParticlePositions(Span<float3> into, int start = 0) => Particles(5, into, start);
+        // Where the animated pose had the same particles in that update: how far they are from those positions is
+        // what the cloth did to them (pinned particles: nothing).
+        public int GetPosePositions(Span<float3> into, int start = 0) => Particles(6, into, start);
+
+        unsafe int Particles(int what, Span<float3> into, int start)
+        {
+            fixed (float3* p = into) return Math.Max(0, Native.Api.MeshData(id, what, start, p, into.Length));
+        }
 
         // Restarts from the animated pose.
         public void ResetCloth() => Native.Call(id, "Reset");

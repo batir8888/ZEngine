@@ -708,6 +708,7 @@ public class ClothProbe : MonoBehaviour
                        + cloth.angleLimit + ":" + cloth.collisionMode + ":" + cloth.springAxis.y + ":" + cloth.teleportMode + ":"
                        + (GetComponent<Cloth>() == cloth) + ":" + cloth.fixedBones.Length + ":" + (cloth.targetRenderer == null));
         new GameObject("Colliders:" + ball.radius + ":" + leg.endRadius + ":" + leg.height + ":" + leg.direction);
+        new GameObject("Early:" + cloth.GetParticlePositions(new float3[8]));
         var collar = new GameObject("Collar").AddComponent<SkinnedMeshRenderer>();
         var cuff = new GameObject("Cuff").AddComponent<SkinnedMeshRenderer>();
         var garment = new GameObject("Garment").AddComponent<Cloth>();
@@ -726,6 +727,21 @@ public class ClothProbe : MonoBehaviour
         frame++;
         // A bone read in Update has its own pose again, not the simulated one.
         if (frame == 90) new GameObject("Pose:" + (math.abs(tip.position.y - 3f) < 0.001f) + ":" + cloth.particleCount);
+        if (frame == 90)
+        {
+            var shown = new float3[8];
+            var posed = new float3[8];
+            int n = cloth.GetParticlePositions(shown), m = cloth.GetPosePositions(posed);
+            // The root is pinned to the pose; the tip lies on the plane while the pose holds it level.
+            bool root = math.distance(shown[0], new float3(0, 3, 0)) < 1e-4f && math.distance(posed[0], shown[0]) < 1e-5f;
+            bool tips = shown[4].y < 2.86f && math.distance(posed[4], new float3(0.8f, 3, 0)) < 1e-4f;
+            cloth.blendWeight = 0.5f;
+            var half = new float3[2];
+            int rest = cloth.GetParticlePositions(half, 4), past = cloth.GetParticlePositions(half, 5);
+            bool between = math.distance(half[0], (shown[4] + posed[4]) * 0.5f) < 1e-4f;
+            cloth.blendWeight = 1f;
+            new GameObject("Particles:" + n + ":" + m + ":" + root + ":" + tips + ":" + rest + ":" + past + ":" + between);
+        }
         if (frame == 91) cloth.AddVelocity(new float3(0, 0, 3.5f));
         if (frame == 130) cloth.ResetCloth();
     }
@@ -752,6 +768,8 @@ public class ClothProbe : MonoBehaviour
         "Parts:0:2:True:True",
         "Paused:True:True",
         "Pose:True:5",
+        "Early:0",
+        "Particles:5:5:True:True:1:0:True",
     ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
