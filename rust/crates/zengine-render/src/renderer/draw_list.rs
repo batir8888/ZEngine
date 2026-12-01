@@ -820,8 +820,8 @@ impl<G: DrawGpu> List<G> {
         }
         let r = &self[i];
         let mesh = &r.mesh;
-        // How far the deformer moves vertices in mesh space, and the most the bones stretch it.
-        let reach = renderer.deformer_of(mesh.vertices.len()).map_or(0.0, |d| d.reach());
+        // How far the deformers move vertices in mesh space, and the most the bones stretch it.
+        let reach: f32 = renderer.deformers_of(mesh.vertices.len()).map(|d| d.reach()).sum();
         let mut stretch = 0.0f32;
         let joints = mesh.bind_poses.len().min(256);
         palette.clear();

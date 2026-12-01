@@ -1,6 +1,7 @@
 //! Mesh cloth: particles on a welded (and optionally coarser) copy of a skinned mesh. The animated pose is the
-//! skinned mesh; the simulated one goes back to the renderer as its vertex deformer, which moves vertices before
-//! the bones do, so each particle's offset is taken back through the particle's own skin matrix.
+//! skinned mesh with its blend shapes and the script's deformer; the simulated one goes back to the renderer as its
+//! cloth deformer, which adds to them before the bones move the vertices, so each particle's offset is taken back
+//! through the particle's own skin matrix.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -56,7 +57,8 @@ pub(crate) struct MeshRig {
     // ---- this frame
     palette: Vec<Mat4>,
     skins: Vec<Mat4>,
-    /// Position and normal in mesh space after the blend shapes.
+    /// Position and normal in mesh space after the blend shapes and the script's deformer; the normal as the renderer
+    /// sums it up, not normalized.
     rest: Vec<(Vec3, Vec3)>,
     animated_normals: Vec<Vec3>,
     simulated_normals: Vec<Vec3>,
@@ -489,6 +491,7 @@ impl Rig for MeshRig {
     fn read(&mut self, scene: &Scene, _cloth: &Cloth, pose: &mut Pose) -> bool {
         let Some(renderer) = scene.get_as::<SkinnedMeshRenderer>(self.renderer) else { return false };
         bone_palette(scene, &self.mesh, &self.bones, &mut self.palette);
+        let script = renderer.deformer_of(self.mesh.vertices.len());
         pose.positions.clear();
         pose.normals.clear();
         pose.axes.clear();
@@ -500,8 +503,13 @@ impl Rig for MeshRig {
                 position += m.position * w;
                 normal += m.normal * w;
             }
+            if let Some(script) = script {
+                let (moved, turned) = script.offset_of(v as usize);
+                position += moved;
+                normal += turned;
+            }
             let skin = skin_matrix(&self.mesh, &self.palette, v as usize);
-            self.rest[p] = (position, normal.normalize());
+            self.rest[p] = (position, normal);
             self.skins[p] = skin;
             pose.positions.push(skin.transform_point(position));
             pose.normals.push(skin.transform_dir(normal).normalize());
@@ -534,7 +542,7 @@ impl Rig for MeshRig {
         }
         self.deformer.set(0, &self.offsets, &self.normal_offsets);
         if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(self.renderer) {
-            renderer.deformer = Some(Box::new(self.deformer.clone()));
+            renderer.cloth_deformer = Some(Box::new(self.deformer.clone()));
         }
     }
 
@@ -543,9 +551,9 @@ impl Rig for MeshRig {
 
     fn release(&mut self, scene: &mut Scene) {
         if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(self.renderer)
-            && renderer.deformer.as_ref().is_some_and(|d| d.version() == self.deformer.version())
+            && renderer.cloth_deformer.as_ref().is_some_and(|d| d.version() == self.deformer.version())
         {
-            renderer.deformer = None;
+            renderer.cloth_deformer = None;
         }
     }
 }

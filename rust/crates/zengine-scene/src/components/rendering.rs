@@ -394,6 +394,8 @@ pub struct SkinnedMeshRenderer {
     pub blend_shape_weights: Vec<f32>,
     /// The deformer a script bound, applied after the blend shapes and before the bones; not stored in scenes.
     pub deformer: Option<Box<VertexDeformer>>,
+    /// What a running mesh `Cloth` adds on top of the script's deformer; not stored in scenes.
+    pub cloth_deformer: Option<Box<VertexDeformer>>,
     // The renderer keeps the resolved bone-transform cache (C++ `boneTransforms_` / `boneVersion_`).
 }
 
@@ -408,14 +410,22 @@ impl Default for SkinnedMeshRenderer {
             bones: Json::Array(Vec::new()),
             blend_shape_weights: Vec::new(),
             deformer: None,
+            cloth_deformer: None,
         }
     }
 }
 
 impl SkinnedMeshRenderer {
-    /// The deformer if it applies to the renderer's mesh, one of `vertex_count` vertices.
+    /// The script's deformer if it applies to the renderer's mesh, one of `vertex_count` vertices.
     pub fn deformer_of(&self, vertex_count: usize) -> Option<&VertexDeformer> {
         self.deformer.as_deref().filter(|d| d.applies_to(&self.mesh, vertex_count))
+    }
+
+    /// Everything that deforms a mesh of `vertex_count` vertices this renderer draws, the script's deformer and then
+    /// the cloth's: their offsets add up.
+    pub fn deformers_of(&self, vertex_count: usize) -> impl Iterator<Item = &VertexDeformer> {
+        let both = [self.deformer.as_deref(), self.cloth_deformer.as_deref()];
+        both.into_iter().flatten().filter(move |d| d.applies_to(&self.mesh, vertex_count))
     }
 
     /// The GameObjects of `bones` (`None` where the reference is missing or the object does not exist), one per
