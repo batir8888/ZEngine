@@ -48,7 +48,7 @@ C# 15 / .NET 11: CoreCLR через hostfxr, компиляция Roslyn (`manag
 |---|---|
 | `rust/crates/zengine-core`, `-math`, `-platform` | базовые типы, GUID, JSON, логи; математика (левосторонняя, Y вверх, `v * M`); окно, ввод, задачи, HTTP, крэш-репорты |
 | `zengine-scene`, `-assets`, `-project` | GameObject/Component/Transform и JSON сцен; база ассетов, импорт, префабы; формат проекта, блокировка редактора, VCS |
-| `zengine-render`, `-gi-data`, `-gi`, `-gi-gpu`, `-ui`, `-anim` | рендер (свои D3D12, Vulkan, WebGPU и WebGL 2); общие форматы/BVH/небо GI (`-gi-data`), CPU-запекание (`-gi`) и GPU-запекание (`-gi-gpu`, только редактор и CLI); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
+| `zengine-render`, `-gi-data`, `-gi`, `-gi-gpu`, `-ui`, `-anim` | рендер (свои D3D12, Vulkan, WebGPU и WebGL 2); общие форматы/BVH/небо GI (`-gi-data`), оркестрация/развёртка лайтмап (`-gi`) и GPU-запекание (`-gi-gpu`, только редактор и CLI); Canvas UI и UI Toolkit (UXML/USS); клипы, Animator, glTF/FBX |
 | `zengine-physics`, `-audio`, `-nav`, `-tilemap` | Rapier 3D/2D; звук; навигация; тайлмапы |
 | `zengine-cloth` | ткань, волосы и jiggle-кости (компонент `Cloth`): свой решатель частиц |
 | `zengine-script`, `-engine` | хостинг .NET и система скриптов; рантайм: настройки, сцена, Play, мост C# ↔ движок |

@@ -307,7 +307,13 @@ fn builds_ship_the_variants_their_materials_use() {
     let targets = zengine_gi::lightmap_targets(&mut db, &sc);
     assert_eq!(targets.len(), 1);
     let settings = zengine_gi::BakeSettings { lightmap_samples: 8, passes: 1, ..Default::default() };
-    let mut job = zengine_gi::BakeJob::start(zengine_gi::BakeScene::from_scene(&mut db, &sc), &[], &targets, settings);
+    let mut job = zengine_gi::BakeJob::start(
+        zengine_gi::BakeScene::from_scene(&mut db, &sc),
+        &[],
+        &targets,
+        settings,
+        zengine_gi_gpu::tracer(),
+    );
     job.wait();
     write(root, "Assets/Main.lighting", &job.take_result().unwrap().to_json().to_string());
     db.refresh();

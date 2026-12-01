@@ -4336,6 +4336,7 @@ dependencies = [
  "zengine-core",
  "zengine-gi",
  "zengine-gi-data",
+ "zengine-gi-gpu",
  "zengine-math",
  "zengine-platform",
  "zengine-scene",

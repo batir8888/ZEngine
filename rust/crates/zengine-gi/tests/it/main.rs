@@ -4,5 +4,4 @@
 mod bake;
 mod bvh;
 mod lightmap;
-mod realtime;
 mod sky;

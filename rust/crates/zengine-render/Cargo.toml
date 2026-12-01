@@ -44,6 +44,7 @@ glow = "0.17"
 [dev-dependencies]
 tempfile.workspace = true
 zengine-gi.workspace = true
+zengine-gi-gpu.workspace = true
 # naga's view of the SPIR-V stages: validation and reflection checks.
 naga = { version = "30", features = ["spv-in", "glsl-out", "wgsl-in"] }
 bytemuck = "1"

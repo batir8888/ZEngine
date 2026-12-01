@@ -1,5 +1,6 @@
-//! Baking on the GPU: the traversal finds what the CPU's does, and whole bakes come out as the CPU's do (both are
-//! random, so within what two CPU bakes differ by).
+//! Baking on the GPU: BVH traversal matches the CPU BVH, GPU bakes are consistent across runs and backends
+//! (D3D12 vs Vulkan on Windows), physical lighting properties hold (ambient, occlusion, emission, bounces, baked
+//! direct, area/soft lights, small-light filtering), and cancellation/errors behave properly.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -134,22 +135,13 @@ fn the_traversal_finds_what_the_cpu_finds() {
     assert!(found > 5000, "a good part of the rays hit something: {found}");
 }
 
-/// A whole bake of `s`.
-fn bake(db: &mut AssetDatabase, s: &Scene, gpu: bool) -> Arc<LightingData> {
-    bake_with(db, s, 2, f32::INFINITY, gpu)
-}
-
-fn bake_with(db: &mut AssetDatabase, s: &Scene, bounces: u32, max_bounced: f32, gpu: bool) -> Arc<LightingData> {
-    bake_on(db, s, bounces, max_bounced, gpu.then(|| gpu_bake::tracer()))
-}
-
-/// A whole bake of `s` with `tracer` (None: on the CPU).
+/// A whole GPU bake of `s` with `tracer`.
 pub(super) fn bake_on(
     db: &mut AssetDatabase,
     s: &Scene,
     bounces: u32,
     max_bounced: f32,
-    tracer: Option<TracerFactory>,
+    tracer: TracerFactory,
 ) -> Arc<LightingData> {
     let settings = BakeSettings {
         probe_samples: 4096,
@@ -164,9 +156,9 @@ pub(super) fn bake_on(
     let volumes = [VolumeSpec { object: 0, bounds, spacing: 1.5 }];
     let scene = BakeScene::from_scene(db, s);
     let targets = lightmap_targets(db, s);
-    let mut job = BakeJob::start_on(scene, &volumes, &targets, settings, tracer);
+    let mut job = BakeJob::start(scene, &volumes, &targets, settings, tracer);
     job.wait();
-    assert!(job.is_done());
+    assert!(job.is_done(), "bake failed: {:?}", job.error());
     job.take_result().expect("result")
 }
 
@@ -203,15 +195,14 @@ pub(super) fn difference(a: &LightingData, b: &LightingData) -> (f32, f32, f64) 
 }
 
 #[test]
-fn a_bake_on_the_gpu_comes_out_as_on_the_cpu() {
+fn gpu_bake_is_consistent_and_respects_bounces_and_max_bounced() {
     let mut db = AssetDatabase::new();
     let s = room(&mut db);
     if baker(&BakeScene::from_scene(&mut db, &s)).is_none() {
         return;
     }
-    let cpu = bake(&mut db, &s, false);
-    let gpu = bake(&mut db, &s, true);
-    // The CPU's own noise: the same bake with other random numbers (another sample count).
+    let base = bake_on(&mut db, &s, 2, f32::INFINITY, gpu_bake::tracer());
+    // Independent sample count / pass split gives the same lighting within Monte Carlo noise.
     let scene = BakeScene::from_scene(&mut db, &s);
     let targets = lightmap_targets(&mut db, &s);
     let volumes = [VolumeSpec {
@@ -228,31 +219,25 @@ fn a_bake_on_the_gpu_comes_out_as_on_the_cpu() {
         max_lightmap_size: 512,
         max_bounced: f32::INFINITY,
     };
-    let mut job = BakeJob::start(scene, &volumes, &targets, settings);
+    let mut job = BakeJob::start(scene, &volumes, &targets, settings, gpu_bake::tracer());
     job.wait();
     let other = job.take_result().expect("result");
 
-    let (noise_probe, noise_texel, noise_total) = difference(&cpu, &other);
-    let (probe, texel, total) = difference(&cpu, &gpu);
-    println!("cpu vs cpu: probes {noise_probe}, texels {noise_texel}, totals {noise_total}");
-    println!("cpu vs gpu: probes {probe}, texels {texel}, totals {total}");
-    // The second CPU bake shares random numbers with the first in its first rays, so it understates the noise: the
-    // limits are above what independent bakes differ by, and below what a bounce less does.
-    assert!(probe < 0.05, "probes: {probe}, noise {noise_probe}");
-    assert!(texel < 0.005, "texels: {texel}, noise {noise_texel}");
-    assert!(total < 0.005, "the light in all: {total}, noise {noise_total}");
-    let (.., fewer) = difference(&cpu, &bake_with(&mut db, &s, 1, f32::INFINITY, false));
-    println!("a bounce less: totals {fewer}");
-    assert!(fewer > 0.005, "these limits would see a difference in the transport: {fewer}");
+    let (probe, texel, total) = difference(&base, &other);
+    println!("gpu vs gpu: probes {probe}, texels {texel}, totals {total}");
+    assert!(probe < 0.05, "probes: {probe}");
+    assert!(texel < 0.005, "texels: {texel}");
+    assert!(total < 0.005, "totals: {total}");
 
-    // The light reflected at the first hit, limited low enough to cut much of it, is cut alike.
+    let (.., fewer) = difference(&base, &bake_on(&mut db, &s, 1, f32::INFINITY, gpu_bake::tracer()));
+    println!("a bounce less: totals {fewer}");
+    assert!(fewer > 0.005, "fewer bounces should reduce bounced light: {fewer}");
+
     let low = 0.05;
-    let cpu_low = bake_with(&mut db, &s, 2, low, false);
-    let (probe, texel, total) = difference(&cpu_low, &bake_with(&mut db, &s, 2, low, true));
-    let (.., cut) = difference(&cpu, &cpu_low);
-    println!("limited to {low}: cpu vs gpu probes {probe}, texels {texel}, totals {total}; cut {cut}");
-    assert!(cut > 0.05, "the limit takes light away here: {cut}");
-    assert!(probe < 0.05 && texel < 0.005 && total < 0.005, "{probe} {texel} {total}");
+    let limited = bake_on(&mut db, &s, 2, low, gpu_bake::tracer());
+    let (.., cut) = difference(&base, &limited);
+    println!("limited to {low}: cut {cut}");
+    assert!(cut > 0.05, "max_bounced should cut bright bounced light: {cut}");
 }
 
 #[test]
@@ -279,13 +264,8 @@ fn a_cancelled_pass_changes_nothing_and_leaves_the_rest_to_a_resume() {
     // A job resumes on the GPU where it stopped.
     let bounds = Aabb { min: Vec3::new(-1.0, -1.0, -1.0), max: Vec3::new(1.0, 1.0, 1.0) };
     let settings = BakeSettings { probe_samples: 400, passes: 4, ..Default::default() };
-    let mut job = BakeJob::start_on(
-        scene,
-        &[VolumeSpec { object: 0, bounds, spacing: 0.5 }],
-        &[],
-        settings,
-        Some(gpu_bake::tracer()),
-    );
+    let mut job =
+        BakeJob::start(scene, &[VolumeSpec { object: 0, bounds, spacing: 0.5 }], &[], settings, gpu_bake::tracer());
     job.cancel();
     job.wait();
     assert!(job.passes().0 < 4, "cancelled before the last pass: {:?}", job.passes());
@@ -296,18 +276,18 @@ fn a_cancelled_pass_changes_nothing_and_leaves_the_rest_to_a_resume() {
 }
 
 #[test]
-fn a_tracer_that_fails_leaves_the_bake_to_the_cpu() {
+fn a_tracer_that_fails_stops_the_job_with_error() {
     let mut db = AssetDatabase::new();
     let s = room(&mut db);
     let bounds = Aabb { min: Vec3::new(-1.0, -1.0, -1.0), max: Vec3::new(1.0, 1.0, 1.0) };
     let volumes = [VolumeSpec { object: 0, bounds, spacing: 1.0 }];
     let settings = BakeSettings { probe_samples: 64, passes: 1, ..Default::default() };
     let scene = BakeScene::from_scene(&mut db, &s);
-    let mut job = BakeJob::start_on(scene, &volumes, &[], settings, Some(Box::new(|_| Err("no GPU here".into()))));
+    let mut job = BakeJob::start(scene, &volumes, &[], settings, Box::new(|_| Err("no GPU here".into())));
     job.wait();
-    assert!(job.is_done());
-    let data = job.take_result().unwrap();
-    assert!(data.probe_grids[0].probes.iter().flatten().any(|&c| c != 0.0));
+    assert!(!job.is_done());
+    assert!(job.take_result().is_none());
+    assert_eq!(job.error().as_deref(), Some("no GPU here"));
 }
 
 #[cfg(windows)]
@@ -321,4 +301,242 @@ fn gpu_bake_uses_own_d3d12_by_default() {
     let scene = BakeScene::from_scene(&mut db, &s);
     let Some(gpu) = baker(&scene) else { return };
     assert!(gpu.is_own_d3d12(), "GPU bake should use the own D3D12 backend on Windows by default");
+}
+
+#[cfg(windows)]
+#[test]
+fn vulkan_bake_matches_d3d12_on_windows() {
+    let mut db = AssetDatabase::new();
+    let s = room(&mut db);
+    let scene = BakeScene::from_scene(&mut db, &s);
+    if GpuBaker::new_d3d12(&scene, false).is_err() {
+        return;
+    }
+    let vk_debug = std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1");
+    let vk_ok = match GpuBaker::new_vulkan(&scene, vk_debug) {
+        Ok(b) => {
+            assert!(b.is_own_vulkan());
+            true
+        }
+        Err(e) => {
+            eprintln!("skipped Vulkan bake on Windows: {e}");
+            false
+        }
+    };
+    if !vk_ok {
+        return;
+    }
+    let d3d = bake_on(&mut db, &s, 2, f32::INFINITY, Box::new(|sc| Ok(Box::new(GpuBaker::new_d3d12(sc, false)?))));
+    let vk =
+        bake_on(&mut db, &s, 2, f32::INFINITY, Box::new(move |sc| Ok(Box::new(GpuBaker::new_vulkan(sc, vk_debug)?))));
+    let (probe, texel, total) = difference(&d3d, &vk);
+    println!("d3d12 vs vulkan: probes {probe}, texels {texel}, totals {total}");
+    assert!(probe < 0.05, "probes: {probe}");
+    assert!(texel < 0.005, "texels: {texel}");
+    assert!(total < 0.005, "totals: {total}");
+}
+
+// ------------------------------------------------------------------ physical lighting transport tests (on GPU)
+
+fn plain_scene() -> Scene {
+    register_builtin_components();
+    let mut s = Scene::new();
+    s.settings.ambient = Color::rgba(0.5, 0.5, 0.5, 1.0);
+    s.settings.ambient_intensity = 1.0;
+    s.settings.light_falloff = 0;
+    s
+}
+
+fn bake_at(db: &mut AssetDatabase, s: &Scene, p: Vec3, n: Vec3) -> [f32; 3] {
+    let bounds = Aabb { min: p - Vec3::new(0.5, 0.5, 0.5), max: p + Vec3::new(0.5, 0.5, 0.5) };
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(db, s),
+        &[VolumeSpec { object: 0, bounds, spacing: 1.0 }],
+        &[],
+        BakeSettings { probe_samples: 1024, bounces: 2, passes: 2, ..Default::default() },
+        gpu_bake::tracer(),
+    );
+    job.wait();
+    assert!(job.is_done(), "bake failed: {:?}", job.error());
+    job.take_result().expect("result").probe_grids[0].sample(p, n)
+}
+
+const AMBIENT: f32 = 0.217_637_64; // 0.5^2.2
+
+#[test]
+fn an_open_probe_gets_the_realtime_ambient_light() {
+    let mut db = AssetDatabase::new();
+    let s = plain_scene();
+    if baker(&BakeScene::from_scene(&mut db, &s)).is_none() {
+        return;
+    }
+    let up = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    let down = bake_at(&mut db, &s, Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0));
+    assert!((up[0] - AMBIENT).abs() < 0.01 * AMBIENT * 10.0, "{up:?}");
+    assert!((down[0] - AMBIENT * 0.6).abs() < 0.03, "{down:?}");
+}
+
+#[test]
+fn geometry_occludes_bounces_and_emits() {
+    let mut db = AssetDatabase::new();
+    if baker(&BakeScene::from_scene(&mut db, &plain_scene())).is_none() {
+        return;
+    }
+    let grey = Material { color: Color::rgba(0.8, 0.8, 0.8, 1.0), ..Default::default() };
+    let glow = Material { shader: "Unlit".into(), color: Color::rgba(1.0, 0.0, 0.0, 1.0), ..Default::default() };
+    db.register_transient_material("test:grey", Some(Arc::new(grey)));
+    db.register_transient_material("test:glow", Some(Arc::new(glow)));
+
+    let mut s = plain_scene();
+    object(
+        &mut s,
+        "builtin:Plane",
+        "test:grey",
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(180.0, 0.0, 0.0),
+        Vec3::new(4.0, 1.0, 4.0),
+    );
+    let covered = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    assert!(covered[0] < AMBIENT * 0.6, "under a roof: {covered:?}");
+
+    let mut s = plain_scene();
+    s.settings.ambient = Color::BLACK;
+    object(
+        &mut s,
+        "builtin:Quad",
+        "test:glow",
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 90.0, 0.0),
+        Vec3::new(3.0, 3.0, 1.0),
+    );
+    let toward = bake_at(&mut db, &s, Vec3::ZERO, Vec3::RIGHT);
+    let away = bake_at(&mut db, &s, Vec3::ZERO, Vec3::new(-1.0, 0.0, 0.0));
+    assert!(toward[0] > 0.2 && toward[1] < 0.01, "facing the red wall: {toward:?}");
+    assert!(away[0] < toward[0] * 0.2, "facing away: {away:?}");
+}
+
+#[test]
+fn lights_bounce_and_baked_lights_add_direct_light() {
+    let mut db = AssetDatabase::new();
+    if baker(&BakeScene::from_scene(&mut db, &plain_scene())).is_none() {
+        return;
+    }
+    let white = Material { color: Color::WHITE, ..Default::default() };
+    db.register_transient_material("test:white", Some(Arc::new(white)));
+    let mut s = plain_scene();
+    s.settings.ambient = Color::BLACK;
+    object(&mut s, "builtin:Plane", "test:white", Vec3::new(0.0, -1.0, 0.0), Vec3::ZERO, Vec3::new(4.0, 1.0, 4.0));
+    let sun = s.create("Sun", None);
+    s.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(90.0, 0.0, 0.0));
+    let lid = s.add_component(sun, "Light").unwrap();
+    s.get_as_mut::<Light>(lid).unwrap().lightmapping = 1;
+    let mixed = bake_at(&mut db, &s, Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0));
+    let mixed_up = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    assert!(mixed[0] > 0.3, "bounced sunlight from the floor: {mixed:?}");
+    assert!(mixed_up[0] < 0.05, "Mixed lights add no direct light: {mixed_up:?}");
+
+    s.get_as_mut::<Light>(lid).unwrap().lightmapping = 2;
+    let baked_up = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    assert!(baked_up[0] > 0.8, "a Baked light lights the probe directly: {baked_up:?}");
+
+    s.get_as_mut::<Light>(lid).unwrap().lightmapping = 0;
+    let realtime = bake_at(&mut db, &s, Vec3::ZERO, Vec3::new(0.0, -1.0, 0.0));
+    assert!(realtime[0] < 0.01, "{realtime:?}");
+}
+
+#[test]
+fn area_lights_light_one_side_and_soften_baked_shadows() {
+    let mut db = AssetDatabase::new();
+    if baker(&BakeScene::from_scene(&mut db, &plain_scene())).is_none() {
+        return;
+    }
+    let mut s = plain_scene();
+    s.settings.ambient = Color::BLACK;
+    light(&mut s, 3, 0, Vec3::new(0.0, 2.0, 0.0), Vec3::new(90.0, 0.0, 0.0), |l| {
+        l.area_size = zengine_math::Vec2::new(2.0, 2.0);
+        l.range = 10.0;
+    });
+    let below = bake_at(&mut db, &s, Vec3::ZERO, Vec3::UP);
+    let above = bake_at(&mut db, &s, Vec3::new(0.0, 4.0, 0.0), Vec3::new(0.0, -1.0, 0.0));
+    assert!(below[0] > 0.2, "under the panel: {below:?}");
+    assert!(above[0] < 0.01, "behind it: {above:?}");
+
+    let scene_with = |radius: f32| {
+        let mut s = plain_scene();
+        s.settings.ambient = Color::BLACK;
+        light(&mut s, 1, 2, Vec3::new(0.0, 4.0, 0.0), Vec3::ZERO, |l| {
+            l.range = 10.0;
+            l.shadow_radius = radius;
+        });
+        object(
+            &mut s,
+            "builtin:Cube",
+            "builtin:Default",
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::ZERO,
+            Vec3::new(0.5, 0.5, 0.5),
+        );
+        s
+    };
+    let hard = bake_at(&mut db, &scene_with(0.0), Vec3::ZERO, Vec3::UP);
+    let soft = bake_at(&mut db, &scene_with(2.0), Vec3::ZERO, Vec3::UP);
+    assert!(hard[0] < 0.05, "umbra of a point light: {hard:?}");
+    assert!(soft[0] > hard[0] + 0.05, "a large light reaches around the blocker: {soft:?}");
+}
+
+#[test]
+fn a_tiny_bright_lamp_at_a_sign_leaves_no_specks_in_the_probes() {
+    let mut db = AssetDatabase::new();
+    if baker(&BakeScene::from_scene(&mut db, &plain_scene())).is_none() {
+        return;
+    }
+    let white = Material { color: Color::WHITE, ..Default::default() };
+    let green = Material { color: Color::rgba(0.0, 1.0, 0.0, 1.0), ..Default::default() };
+    db.register_transient_material("test:white", Some(Arc::new(white)));
+    db.register_transient_material("test:green", Some(Arc::new(green)));
+    let mut s = plain_scene();
+    s.settings.ambient = Color::BLACK;
+    s.settings.light_falloff = 1;
+    object(&mut s, "builtin:Plane", "test:white", Vec3::ZERO, Vec3::ZERO, Vec3::new(0.6, 1.0, 0.6));
+    light(&mut s, 0, 1, Vec3::ZERO, Vec3::new(90.0, 0.0, 0.0), |_| {});
+    object(
+        &mut s,
+        "builtin:Quad",
+        "test:green",
+        Vec3::new(0.0, 1.5, 0.0),
+        Vec3::new(0.0, 90.0, 0.0),
+        Vec3::new(0.3, 0.15, 1.0),
+    );
+    light(&mut s, 1, 1, Vec3::new(-0.165, 1.5, 0.0), Vec3::ZERO, |l| {
+        l.intensity = 29.3;
+        l.range = 0.252;
+        l.shadows = false;
+        l.color = Color::rgba(0.45, 1.0, 0.38, 1.0);
+    });
+    let bake = |db: &mut AssetDatabase, spacing: f32, max_bounced: f32| {
+        let bounds = Aabb { min: Vec3::new(-3.0, 0.25, -3.0), max: Vec3::new(3.0, 2.75, 3.0) };
+        let settings = BakeSettings { probe_samples: 512, bounces: 2, passes: 1, max_bounced, ..Default::default() };
+        let mut job = BakeJob::start(
+            BakeScene::from_scene(db, &s),
+            &[VolumeSpec { object: 0, bounds, spacing }],
+            &[],
+            settings,
+            gpu_bake::tracer(),
+        );
+        job.wait();
+        let data = job.take_result().expect("result");
+        let probes = &data.probe_grids[0].probes;
+        let green = probes.iter().map(|p| p[4] - p[0]).fold(0.0f32, f32::max);
+        let red = probes.iter().map(|p| p[0]).sum::<f32>() / probes.len() as f32;
+        (green, red)
+    };
+    let (green, _) = bake(&mut db, 0.5, f32::INFINITY);
+    let (green_all, red_all) = bake(&mut db, 0.25, f32::INFINITY);
+    let (green_limited, red_limited) = bake(&mut db, 0.25, 10.0);
+    println!("most green over red: {green}, at a finer spacing {green_all}, limited {green_limited}");
+    assert!(green < 0.02, "no green specks: {green}");
+    assert!(green_all > 1.0, "the sign bounces specks of the lamp's light at a finer spacing: {green_all}");
+    assert!(green_limited < 0.1 * green_all, "a limit keeps the specks out: {green_limited}");
+    let red = (red_all, red_limited);
+    assert!((red.0 - red.1).abs() < 0.01 * red.0, "the limit leaves the sunlight off the floor: {red:?}");
 }

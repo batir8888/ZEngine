@@ -34,9 +34,9 @@ test-group = 'live-editor'
 # The longest tests start first: the run lasts as long as the last of them. CoreCLR starts, Roslyn compiles and the
 # JIT warms up in each of these processes, which slow down most when they share the CPU.
 [[profile.default.overrides]]
-filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools)'
+filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
 priority = 100
 
 [[profile.default.overrides]]
-filter = 'package(zengine-render) & (test(/^d3d12::a_window_renders/) | test(/^vulkan::/) | test(/^precompile::/) | test(/^shadergraph::/)) | package(zengine-gi-gpu) | package(zengine-gi) & test(/^realtime::/)'
+filter = 'package(zengine-render) & (test(/^d3d12::a_window_renders/) | test(/^vulkan::/) | test(/^precompile::/) | test(/^shadergraph::/)) | package(zengine-gi-gpu)'
 priority = 50

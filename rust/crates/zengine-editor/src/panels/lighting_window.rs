@@ -2,29 +2,22 @@
 //! (`Scene::settings`), reflection probes, and baked global illumination (FR-GFX-09). Its content is
 //! `build_lighting_ui` in `settings_uitk`.
 //!
-//! Generate Lighting traces the scene's probe volumes and the lightmaps of its static objects on the GPU or on
-//! background threads ([`zengine_gi::BakeJob`]); every pass
-//! writes `<scene folder>/<scene name>/LightingData.lighting` and points the scene at it, so the views show the
-//! lighting getting better while it bakes. A cancelled bake resumes where it stopped.
+//! Generate Lighting traces the scene's probe volumes and the lightmaps of its static objects on the GPU
+//! ([`zengine_gi::BakeJob`]); every pass writes `<scene folder>/<scene name>/LightingData.lighting` and points the
+//! scene at it, so the views show the lighting getting better while it bakes. A cancelled bake resumes where it
+//! stopped.
 
 use zengine_gi::{BakeJob, BakeScene, BakeSettings, VolumeSpec};
 use zengine_math::Vec2;
 
 use crate::app::EditorApp;
 
+#[derive(Default)]
 pub struct State {
     pub job: Option<BakeJob>,
     pub settings: BakeSettings,
-    /// Lightmapper: trace on the GPU (the CPU when that cannot be done).
-    pub on_gpu: bool,
     /// The `.lighting` file the running job writes (project path).
     pub target: String,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        State { job: None, settings: BakeSettings::default(), on_gpu: true, target: String::new() }
-    }
 }
 
 impl EditorApp {
@@ -63,9 +56,13 @@ impl EditorApp {
             None => (String::new(), scene_path.trim_end_matches(".scene").to_string()),
         };
         self.lighting_window.target = format!("{dir}/{stem}/LightingData.lighting");
-        let tracer = self.lighting_window.on_gpu.then(zengine_gi_gpu::tracer);
-        self.lighting_window.job =
-            Some(BakeJob::start_on(bake_scene, &volumes, &lightmapped, self.lighting_window.settings, tracer));
+        self.lighting_window.job = Some(BakeJob::start(
+            bake_scene,
+            &volumes,
+            &lightmapped,
+            self.lighting_window.settings,
+            zengine_gi_gpu::tracer(),
+        ));
         zengine_core::log_info!(
             "Generating lighting: {} probe volume(s), {} lightmapped renderer(s)",
             volumes.len(),
@@ -122,6 +119,8 @@ impl EditorApp {
             format!("Baking {:.0}% (pass {} of {passes})", job.progress() * 100.0, (pass + 1).min(passes))
         } else if job.is_done() {
             "Done".into()
+        } else if let Some(err) = job.error() {
+            format!("Failed: {err}")
         } else {
             format!("Cancelled after pass {pass} of {passes}")
         }

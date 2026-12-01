@@ -3,9 +3,8 @@
 //! (no ray tracing hardware needed), on the engine's own D3D12 or Vulkan backend (backlog G-1).
 //!
 //! The baker has a device of its own, not the one the editor draws with: it can ask for the buffer sizes a large scene
-//! needs, it works while the editor runs on OpenGL, and a device lost to it costs a bake, not the editor (the job goes
-//! on on the CPU). Dispatches are kept short by measuring them, since drivers reset a GPU that does not answer for
-//! about two seconds and the rest of the machine waits for it meanwhile.
+//! needs, and a device lost to it costs a bake, not the editor. Dispatches are kept short by measuring them, since
+//! drivers reset a GPU that does not answer for about two seconds and the rest of the machine waits for it meanwhile.
 
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -13,15 +12,8 @@ use std::time::Instant;
 use bytemuck::{Pod, Zeroable};
 use zengine_gi::{BakeScene, ProbeSum, RayTracer, TexelSum, TracePass, TracerFactory};
 use zengine_math::Vec3;
-
-// The baker runs on the platform's own backend: the two have one interface.
-use gpu::Bind;
-#[cfg(windows)]
-use zengine_render::d3d12 as gpu;
 use zengine_render::dxc::Stage;
 use zengine_render::rhi::{BufferRange, BufferUsage};
-#[cfg(not(windows))]
-use zengine_render::vulkan as gpu;
 
 /// HLSL, compiled through the shader cache: baking needs DXC (the editor and `zengine` have it), and the engine's own
 /// backends take it as they take the renderer's shaders.
@@ -236,14 +228,18 @@ impl GpuScene {
     }
 }
 
-/// Where a baker traces: a device of the platform's own backend (backlog G-1).
+/// Where a baker traces: a device of the engine's own D3D12 (Windows) or Vulkan backend.
 enum Backend {
-    D3d12(D3d12Baker),
+    #[cfg(windows)]
+    D3d12(d3d12_baker::Baker),
+    Vulkan(vulkan_baker::Baker),
 }
 
 /// The buffers of one [`Run`]: its units, its output and the copy the output is read back from.
 enum RunBuffers {
-    D3d12(D3d12Run),
+    #[cfg(windows)]
+    D3d12(d3d12_baker::RunBufs),
+    Vulkan(vulkan_baker::RunBufs),
 }
 
 /// A scene on the GPU, ready to trace.
@@ -255,30 +251,47 @@ pub struct GpuBaker {
 }
 
 impl GpuBaker {
-    /// Uploads `scene`; an error when there is no GPU that can do it (a software one would be slower than the CPU). On
-    /// the engine's own D3D12 backend on Windows (`ZENGINE_D3D12_DEBUG=1` adds the debug layer), else on Vulkan.
+    /// Uploads `scene`; an error when there is no GPU that can do it. On Windows uses the engine's own D3D12 backend
+    /// by default (`ZENGINE_D3D12_DEBUG=1` adds the debug layer), or Vulkan when `ZENGINE_OWN_BACKEND=vulkan`
+    /// (`ZENGINE_VULKAN_DEBUG=1`). Elsewhere uses Vulkan.
     pub fn new(scene: &BakeScene) -> Result<GpuBaker, String> {
         #[cfg(windows)]
         {
-            Self::new_own(scene, std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1"))
+            if std::env::var("ZENGINE_OWN_BACKEND").as_deref() == Ok("vulkan") {
+                return Self::new_vulkan(scene, std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1"));
+            }
+            Self::new_d3d12(scene, std::env::var_os("ZENGINE_D3D12_DEBUG").is_some_and(|v| v == "1"))
         }
         #[cfg(not(windows))]
         {
-            Self::new_own(scene, std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1"))
+            Self::new_vulkan(scene, std::env::var_os("ZENGINE_VULKAN_DEBUG").is_some_and(|v| v == "1"))
         }
     }
 
     /// [`GpuBaker::new`] on a device of the engine's own D3D12 backend, with its debug layer if `debug`.
     #[cfg(windows)]
     pub fn new_d3d12(scene: &BakeScene, debug: bool) -> Result<GpuBaker, String> {
-        Self::new_own(scene, debug)
+        let g = GpuScene::new(scene);
+        Ok(Self::with(Backend::D3d12(d3d12_baker::Baker::new(&g, debug)?), scene, &g))
     }
 
-    /// [`GpuBaker::new`] on a device of the platform's own backend (D3D12 on Windows, Vulkan elsewhere), with its
-    /// debug layer if `debug`.
-    pub fn new_own(scene: &BakeScene, debug: bool) -> Result<GpuBaker, String> {
+    /// [`GpuBaker::new`] on a device of the engine's own Vulkan backend, with its validation layer if `debug`.
+    pub fn new_vulkan(scene: &BakeScene, debug: bool) -> Result<GpuBaker, String> {
         let g = GpuScene::new(scene);
-        Ok(Self::with(Backend::D3d12(D3d12Baker::new(&g, debug)?), scene, &g))
+        Ok(Self::with(Backend::Vulkan(vulkan_baker::Baker::new(&g, debug)?), scene, &g))
+    }
+
+    /// [`GpuBaker::new`] on a device of the platform's default own backend (D3D12 on Windows, Vulkan elsewhere),
+    /// with its debug layer if `debug`.
+    pub fn new_own(scene: &BakeScene, debug: bool) -> Result<GpuBaker, String> {
+        #[cfg(windows)]
+        {
+            Self::new_d3d12(scene, debug)
+        }
+        #[cfg(not(windows))]
+        {
+            Self::new_vulkan(scene, debug)
+        }
     }
 
     fn with(backend: Backend, scene: &BakeScene, g: &GpuScene) -> GpuBaker {
@@ -303,13 +316,28 @@ impl GpuBaker {
 
     /// Whether the baker runs on the engine's own D3D12 backend.
     pub fn is_own_d3d12(&self) -> bool {
-        cfg!(windows)
+        #[cfg(windows)]
+        {
+            matches!(self.backend, Backend::D3d12(_))
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Whether the baker runs on the engine's own Vulkan backend.
+    pub fn is_own_vulkan(&self) -> bool {
+        matches!(self.backend, Backend::Vulkan(_))
     }
 
     /// What the debug layer reported (nothing without the layer).
     pub fn debug_messages(&self) -> Vec<String> {
-        let Backend::D3d12(b) = &self.backend;
-        b.device.debug_messages()
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(b) => b.device.debug_messages(),
+            Backend::Vulkan(b) => b.device.debug_messages(),
+        }
     }
 
     /// The nearest hit of each ray (origin, direction): distance and triangle index of the scene. The traversal alone
@@ -348,7 +376,9 @@ impl GpuBaker {
         let n = run.units.len();
         let size = (n.min(MOST_UNITS) * run.stride * size_of::<[f32; 4]>()) as u64;
         let buffers = match &mut self.backend {
+            #[cfg(windows)]
             Backend::D3d12(b) => RunBuffers::D3d12(b.buffers(run.units, size)?),
+            Backend::Vulkan(b) => RunBuffers::Vulkan(b.buffers(run.units, size)?),
         };
         let budget = matches!(run.kernel, Kernel::ProbeDirect | Kernel::TexelDirect) as usize;
         let (mut traced, mut reported, mut ray) = (0u64, 0usize, 0u32);
@@ -379,9 +409,15 @@ impl GpuBaker {
                 let bytes = (count * run.stride * size_of::<[f32; 4]>()) as u64;
                 let mut read = |data: &[[f32; 4]]| out(first, data);
                 match (&mut self.backend, &buffers) {
+                    #[cfg(windows)]
                     (Backend::D3d12(b), RunBuffers::D3d12(r)) => {
                         b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
                     }
+                    (Backend::Vulkan(b), RunBuffers::Vulkan(r)) => {
+                        b.dispatch(r, run.kernel, &params, count, bytes, &mut read)?
+                    }
+                    #[cfg(windows)]
+                    _ => unreachable!(),
                 }
                 // Towards the target, but never much more at once: scenes get slower where the rays go next.
                 let seconds = start.elapsed().as_secs_f64().max(1e-4);
@@ -402,109 +438,125 @@ impl GpuBaker {
     }
 }
 
-/// The baker on a device of the engine's own D3D12 backend: also a device of its own, for the same reasons. The
-/// kernels are bake.hlsl compiled to DXIL in the registers of the root signature.
-struct D3d12Baker {
-    device: gpu::Device,
-    pipelines: Vec<gpu::Pipeline>,
-    nodes: Structured,
-    tris: Structured,
-    surfaces: Structured,
-    lights: Structured,
+/// Generates a compute baker module for one of the engine's own backends (`d3d12` or `vulkan`).
+macro_rules! own_baker {
+    ($mod_name:ident, $gpu:path) => {
+        mod $mod_name {
+            use super::{
+                BufferRange, BufferUsage, GpuLight, GpuNode, GpuScene, GpuSurface, GpuTri, KERNELS, Kernel, Params,
+                SOURCE, Stage, Unit,
+            };
+            use gpu::Bind;
+            use $gpu as gpu;
+
+            pub(super) struct Baker {
+                pub(super) device: gpu::Device,
+                pipelines: Vec<gpu::Pipeline>,
+                nodes: Structured,
+                tris: Structured,
+                surfaces: Structured,
+                lights: Structured,
+            }
+
+            struct Structured {
+                buffer: gpu::Buffer,
+                range: BufferRange,
+            }
+
+            impl Structured {
+                fn bind(&self) -> Bind<'_> {
+                    Bind::Buffer(&self.buffer, self.range)
+                }
+            }
+
+            pub(super) struct RunBufs {
+                units: Structured,
+                output: Structured,
+                staging: gpu::Buffer,
+            }
+
+            fn structured(
+                device: &gpu::Device,
+                list: &mut gpu::CommandList,
+                data: &[u8],
+                stride: usize,
+            ) -> Result<Structured, String> {
+                let zero = vec![0u8; stride];
+                let data = if data.is_empty() { &zero[..] } else { data };
+                let buffer = device.create_buffer(data.len() as u64, BufferUsage::READ)?;
+                list.write_buffer(&buffer, 0, data)?;
+                Ok(Structured {
+                    buffer,
+                    range: BufferRange { offset: 0, size: data.len() as u64, stride: stride as u32 },
+                })
+            }
+
+            impl Baker {
+                pub(super) fn new(g: &GpuScene, debug: bool) -> Result<Baker, String> {
+                    let device = gpu::Device::new(debug).map_err(|e| format!("cannot bake on {}: {e}", gpu::NAME))?;
+                    let pipelines = KERNELS
+                        .iter()
+                        .map(|&entry| {
+                            let (code, _) = gpu::compile_stage(SOURCE, entry, Stage::Compute, &[])?;
+                            device.create_compute_pipeline(&code)
+                        })
+                        .collect::<Result<Vec<_>, String>>()
+                        .map_err(|e| format!("bake.hlsl: {e}"))?;
+                    let mut list = device.command_list()?;
+                    let nodes = structured(&device, &mut list, bytemuck::cast_slice(&g.nodes), size_of::<GpuNode>())?;
+                    let tris = structured(&device, &mut list, bytemuck::cast_slice(&g.tris), size_of::<GpuTri>())?;
+                    let surfaces =
+                        structured(&device, &mut list, bytemuck::cast_slice(&g.surfaces), size_of::<GpuSurface>())?;
+                    let lights =
+                        structured(&device, &mut list, bytemuck::cast_slice(&g.lights), size_of::<GpuLight>())?;
+                    device.submit(list)?;
+                    zengine_core::log_info!("Baking on {} (the engine's own {})", device.name, gpu::NAME);
+                    Ok(Baker { device, pipelines, nodes, tris, surfaces, lights })
+                }
+
+                pub(super) fn buffers(&self, units: &[Unit], size: u64) -> Result<RunBufs, String> {
+                    let mut list = self.device.command_list()?;
+                    let units = structured(&self.device, &mut list, bytemuck::cast_slice(units), size_of::<Unit>())?;
+                    self.device.submit(list)?;
+                    let output = self.device.create_buffer(size, BufferUsage::STORAGE)?;
+                    let stride = size_of::<[f32; 4]>() as u32;
+                    let output = Structured { buffer: output, range: BufferRange { offset: 0, size, stride } };
+                    let staging = self.device.create_buffer(size, BufferUsage::MAP_READ)?;
+                    Ok(RunBufs { units, output, staging })
+                }
+
+                pub(super) fn dispatch(
+                    &mut self,
+                    r: &RunBufs,
+                    kernel: Kernel,
+                    params: &Params,
+                    count: usize,
+                    bytes: u64,
+                    read: &mut dyn FnMut(&[[f32; 4]]),
+                ) -> Result<(), String> {
+                    let mut list = self.device.command_list()?;
+                    list.set_pipeline(&self.pipelines[kernel as usize]);
+                    list.set_constants(0, bytemuck::bytes_of(params))?;
+                    let srvs =
+                        [self.nodes.bind(), self.tris.bind(), self.surfaces.bind(), self.lights.bind(), r.units.bind()];
+                    list.set_resources(&srvs)?;
+                    list.set_storage(&[r.output.bind()])?;
+                    list.dispatch((count as u32).div_ceil(32), 1, 1);
+                    list.copy_buffer(&r.output.buffer, 0, &r.staging, 0, bytes);
+                    self.device.submit(list)?;
+                    let data = self.device.read_buffer_start(&r.staging, bytes)?;
+                    let out: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(&data);
+                    read(&out);
+                    Ok(())
+                }
+            }
+        }
+    };
 }
 
-/// A structured buffer and the range its view takes.
-struct Structured {
-    buffer: gpu::Buffer,
-    range: BufferRange,
-}
-
-impl Structured {
-    fn bind(&self) -> Bind<'_> {
-        Bind::Buffer(&self.buffer, self.range)
-    }
-}
-
-struct D3d12Run {
-    units: Structured,
-    output: Structured,
-    staging: gpu::Buffer,
-}
-
-/// A buffer of `data` (one zeroed element of `stride` bytes when empty: a view cannot be) recorded into `list`.
-fn structured(
-    device: &gpu::Device,
-    list: &mut gpu::CommandList,
-    data: &[u8],
-    stride: usize,
-) -> Result<Structured, String> {
-    let zero = vec![0u8; stride];
-    let data = if data.is_empty() { &zero[..] } else { data };
-    let buffer = device.create_buffer(data.len() as u64, BufferUsage::READ)?;
-    list.write_buffer(&buffer, 0, data)?;
-    Ok(Structured { buffer, range: BufferRange { offset: 0, size: data.len() as u64, stride: stride as u32 } })
-}
-
-impl D3d12Baker {
-    fn new(g: &GpuScene, debug: bool) -> Result<D3d12Baker, String> {
-        let device = gpu::Device::new(debug).map_err(|e| format!("cannot bake on {}: {e}", gpu::NAME))?;
-        let pipelines = KERNELS
-            .iter()
-            .map(|&entry| {
-                let (code, _) = gpu::compile_stage(SOURCE, entry, Stage::Compute, &[])?;
-                device.create_compute_pipeline(&code)
-            })
-            .collect::<Result<Vec<_>, String>>()
-            .map_err(|e| format!("bake.hlsl: {e}"))?;
-        let mut list = device.command_list()?;
-        let nodes = structured(&device, &mut list, bytemuck::cast_slice(&g.nodes), size_of::<GpuNode>())?;
-        let tris = structured(&device, &mut list, bytemuck::cast_slice(&g.tris), size_of::<GpuTri>())?;
-        let surfaces = structured(&device, &mut list, bytemuck::cast_slice(&g.surfaces), size_of::<GpuSurface>())?;
-        let lights = structured(&device, &mut list, bytemuck::cast_slice(&g.lights), size_of::<GpuLight>())?;
-        device.submit(list)?;
-        zengine_core::log_info!("Baking on {} (the engine's own {})", device.name, gpu::NAME);
-        Ok(D3d12Baker { device, pipelines, nodes, tris, surfaces, lights })
-    }
-
-    /// The buffers of a run of `units` with `size` bytes of output.
-    fn buffers(&self, units: &[Unit], size: u64) -> Result<D3d12Run, String> {
-        let mut list = self.device.command_list()?;
-        let units = structured(&self.device, &mut list, bytemuck::cast_slice(units), size_of::<Unit>())?;
-        self.device.submit(list)?;
-        let output = self.device.create_buffer(size, BufferUsage::STORAGE)?;
-        let stride = size_of::<[f32; 4]>() as u32;
-        let output = Structured { buffer: output, range: BufferRange { offset: 0, size, stride } };
-        let staging = self.device.create_buffer(size, BufferUsage::MAP_READ)?;
-        Ok(D3d12Run { units, output, staging })
-    }
-
-    /// One dispatch of `kernel` over `count` units, its first `bytes` of output to `read`.
-    fn dispatch(
-        &mut self,
-        r: &D3d12Run,
-        kernel: Kernel,
-        params: &Params,
-        count: usize,
-        bytes: u64,
-        read: &mut dyn FnMut(&[[f32; 4]]),
-    ) -> Result<(), String> {
-        let mut list = self.device.command_list()?;
-        list.set_pipeline(&self.pipelines[kernel as usize]);
-        list.set_constants(0, bytemuck::bytes_of(params))?;
-        let srvs = [self.nodes.bind(), self.tris.bind(), self.surfaces.bind(), self.lights.bind(), r.units.bind()];
-        list.set_resources(&srvs)?;
-        list.set_storage(&[r.output.bind()])?;
-        list.dispatch((count as u32).div_ceil(32), 1, 1);
-        list.copy_buffer(&r.output.buffer, 0, &r.staging, 0, bytes);
-        self.device.submit(list)?;
-        // Only what the dispatch wrote: the staging buffer has room for the largest.
-        let data = self.device.read_buffer_start(&r.staging, bytes)?;
-        // Read back as bytes: copied out into floats, whatever the alignment.
-        let out: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(&data);
-        read(&out);
-        Ok(())
-    }
-}
+#[cfg(windows)]
+own_baker!(d3d12_baker, zengine_render::d3d12);
+own_baker!(vulkan_baker, zengine_render::vulkan);
 
 impl RayTracer for GpuBaker {
     fn trace_probes(&mut self, at: &[Vec3], pass: &TracePass<'_>, sums: &mut [ProbeSum]) -> Result<bool, String> {

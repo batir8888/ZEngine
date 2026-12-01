@@ -133,15 +133,9 @@
 - **Сглаживание (Auto = SMAA 1x, FXAA, TAA = FSR 3.1 scale 1):** SMAA уровня Medium (без диагоналей и таблиц AreaTex/SearchTex, размывает мелкую контрастную текстуру); своего дешёвого TAA нет; камеры с неполным viewport делят одну `State::viewport_rt` (нет раздельной истории на камеру для split-screen); сглаживание идёт после каждой камеры; MSAA нет.
 - **Сцена:** `Scene::remove_component` и добавление компонента старому объекту — O(n) по колонке типа (`zengine-scene/src/storage.rs`).
 - **Хвосты своих бэкендов (D3D12 / Vulkan / WebGPU / WebGL 2):**
-  - Vulkan: `GpuBaker` на Windows всегда на D3D12; нет дискового кэша `PipelineCache` и его теста; без `nullDescriptor` устройство не создаётся; ~110–130 МБ лишнего RSS драйвера NVIDIA; барьеры после сборки AS и UAV-барьеры в D3D12 не доказываются слоями проверки.
-  - Шейдеры: cbuffer без `register()` рядом с `$Globals` или на `b15` не покрыты.
-  - WebGPU / WebGL 2: нет автотестов в браузере (только `cargo check` и ручные прогоны в headless Edge); WebGL 2 без compute/теней/зондов, линковка освещённой программы 5–7 с.
+  - Vulkan: ~110–130 МБ лишнего RSS драйвера NVIDIA; барьеры после сборки AS не доказываются слоем syncval.
+  - WebGL 2: без compute/теней/зондов, линковка освещённой программы 5–7 с.
 - **UI Toolkit:** пересборка 3000-элементного дерева ~28 мс, ресайз ~2,5 мс (`measure_text` проходит строку дважды); `UiDocumentSystem::paint` перерисовывает панели каждый кадр даже при `needs_repaint == false`; нет сглаживания для невыпуклых заливок и повёрнутых картинок.
-- **Тесты и CLI:**
-  - `server::server_reports_batch_mode` (`zengine-player/tests/it/server.rs`) один раз флакнул под нагрузкой nextest (23 с вместо 3 с).
-  - `hidden_window_pumps_messages` (`zengine-platform/tests/it/window.rs`) падает на тайлинговых Wayland-композиторах (niri).
-  - `zengine asset import-settings set` паникует в clap: позиционный аргумент `json: String` (`zengine-cli/src/cli.rs`) конфликтует с глобальным флагом `--json`.
-  - Редактор открывает аудиоустройство и в headless-режиме (`EngineConfig.audio: true` по умолчанию в `zengine-editor/src/app.rs`).
 
 ## Освещение
 
@@ -158,7 +152,7 @@
 Статус: открыто (`renderer/own/radiance_cascades.rs`, `shaders/radiance_cascades.hlsl`, `renderer/rc_scene.rs`).
 
 - Фиксированный бюджет `RAYS_PER_FRAME = 2¹⁸` (~1 мс на RTX 4050) — не подстраивается под слабые GPU; нет эталонной сцены для подбора направлений; двухуровневый BVH строится синхронно на CPU; нет пространственного сглаживания между зондами.
-- `CSTrace` связывает 12 storage-буферов — не работает на WebGPU с лимитом 8 буферов; одиночные яркие пиксели на стыках стен с полом; `RealtimeGi` в `zengine-gi/src/realtime.rs` остался только ради тестов.
+- `CSTrace` связывает 12 storage-буферов — не работает на WebGPU с лимитом 8 буферов; одиночные яркие пиксели на стыках стен с полом.
 
 ### Не подтверждено
 

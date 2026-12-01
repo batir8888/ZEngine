@@ -1245,7 +1245,8 @@ pub enum ImportSettingsCmd {
     /// Merge keys into the "importer" object (JSON object); the asset is reimported when next used
     Set {
         asset: String,
-        json: String,
+        #[arg(value_name = "JSON")]
+        settings: String,
         /// Replace the whole object instead of merging keys
         #[arg(long)]
         replace: bool,
@@ -1427,9 +1428,6 @@ pub enum LightingCmd {
         /// (the ceiling right above a lamp) out of the probes, and their light with them (default 0: no limit)
         #[arg(long, value_name = "LIGHT")]
         max_bounced: Option<f32>,
-        /// Trace on the CPU instead of the GPU
-        #[arg(long)]
-        cpu: bool,
     },
 }
 
@@ -1533,4 +1531,26 @@ pub enum ShaderStage {
     Vs,
     Ps,
     Cs,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::Cli;
+
+    #[test]
+    fn clap_grammar_is_valid() {
+        Cli::command().debug_assert();
+        let parsed = Cli::try_parse_from([
+            "zengine",
+            "--json",
+            "asset",
+            "import-settings",
+            "set",
+            "Assets/a.png",
+            r#"{"maxSize":256}"#,
+        ]);
+        assert!(parsed.is_ok(), "{parsed:?}");
+    }
 }
