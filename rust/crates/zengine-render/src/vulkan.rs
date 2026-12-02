@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
@@ -36,7 +36,7 @@ mod memory;
 pub mod spirv;
 
 use memory::{Allocation, Allocator};
-use spirv::{Binding, ImageDim, Kind, SET_CONSTANTS, SET_SAMPLERS, SET_STORAGE, SET_TEXTURES};
+use spirv::{Binding, ImageDim, Kind, SET_BINDLESS, SET_CONSTANTS, SET_SAMPLERS, SET_STORAGE, SET_TEXTURES};
 
 /// Upload memory is taken in chunks of this size (or the size of a larger write).
 const UPLOAD_CHUNK: u64 = 1 << 20;
@@ -62,7 +62,10 @@ pub const UAV_SLOTS: u32 = 16;
 /// Sets of one descriptor pool of a list.
 const POOL_SETS: u32 = 512;
 /// Sets of sampler combinations per pool.
+/// Samplers sets cached on the device.
 const SAMPLER_SETS: u32 = 256;
+/// Maximum persistent bindless texture slots (clamped to device descriptor-indexing limits).
+const BINDLESS_SLOTS: u32 = 16384;
 /// The validation layer of the Vulkan SDK.
 const VALIDATION: &CStr = c"VK_LAYER_KHRONOS_validation";
 /// Picks the adapter whose name contains the value.
@@ -418,6 +421,64 @@ struct Recycled {
     upload_bytes: u64,
 }
 
+/// Persistent update-after-bind descriptor set (set 4, binding 0) for bindless 2D textures.
+struct BindlessState {
+    layout: vk::DescriptorSetLayout,
+    pool: vk::DescriptorPool,
+    set: vk::DescriptorSet,
+    limit: u32,
+    slots: Mutex<BindlessSlots>,
+}
+
+#[derive(Default)]
+struct BindlessSlots {
+    next: u32,
+    free: Vec<u32>,
+}
+
+impl BindlessState {
+    fn new(device: &ash::Device, limit: u32) -> Result<Self, String> {
+        let bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .descriptor_count(limit)
+            .stage_flags(ALL_STAGES)];
+        let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND];
+        let mut binding_flags = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+        let layout_info = vk::DescriptorSetLayoutCreateInfo::default()
+            .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+            .bindings(&bindings)
+            .push_next(&mut binding_flags);
+        // SAFETY: descriptions point at locals alive for the calls.
+        let layout = unsafe { check("bindless set layout", device.create_descriptor_set_layout(&layout_info, None))? };
+        let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::SAMPLED_IMAGE, descriptor_count: limit }];
+        let pool_info = vk::DescriptorPoolCreateInfo::default()
+            .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
+            .max_sets(1)
+            .pool_sizes(&sizes);
+        let pool = match unsafe { check("bindless pool", device.create_descriptor_pool(&pool_info, None)) } {
+            Ok(p) => p,
+            Err(e) => {
+                unsafe { device.destroy_descriptor_set_layout(layout, None) };
+                return Err(e);
+            }
+        };
+        let layouts = [layout];
+        let alloc_info = vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts);
+        let set = match unsafe { check("bindless descriptor set", device.allocate_descriptor_sets(&alloc_info)) } {
+            Ok(sets) => sets[0],
+            Err(e) => {
+                unsafe {
+                    device.destroy_descriptor_pool(pool, None);
+                    device.destroy_descriptor_set_layout(layout, None);
+                }
+                return Err(e);
+            }
+        };
+        Ok(Self { layout, pool, set, limit, slots: Mutex::default() })
+    }
+}
+
 /// The device's state shared with its lists and resources.
 struct Inner {
     entry: ash::Entry,
@@ -452,7 +513,8 @@ struct Inner {
     /// The two sets every pipeline starts with: what constants and samplers are bound through.
     base_layout: vk::PipelineLayout,
     set_layouts: Mutex<HashMap<Vec<Binding>, Arc<SetLayout>>>,
-    pipeline_layouts: Mutex<HashMap<(u64, u64), vk::PipelineLayout>>,
+    pipeline_layouts: Mutex<HashMap<(u64, u64, bool), vk::PipelineLayout>>,
+    bindless: Option<BindlessState>,
     samplers: Mutex<SamplerState>,
     /// Ids of views, buffers and layouts: unlike handles they are never reused.
     next_id: AtomicU64,
@@ -631,17 +693,29 @@ impl Inner {
         Ok(made)
     }
 
-    /// The pipeline layout of constants, samplers and the two layouts given (made once per pair).
-    fn pipeline_layout(&self, textures: &SetLayout, storage: &SetLayout) -> Result<vk::PipelineLayout, String> {
+    /// The pipeline layout of constants, samplers and the two layouts given (plus bindless set 4 when `bindless`).
+    fn pipeline_layout(
+        &self,
+        textures: &SetLayout,
+        storage: &SetLayout,
+        bindless: bool,
+    ) -> Result<vk::PipelineLayout, String> {
         let mut layouts = self.pipeline_layouts.lock().unwrap();
-        if let Some(&l) = layouts.get(&(textures.id, storage.id)) {
+        if let Some(&l) = layouts.get(&(textures.id, storage.id, bindless)) {
             return Ok(l);
         }
-        let sets = [self.constants_layout, self.samplers_layout, textures.layout, storage.layout];
+        let mut sets = vec![self.constants_layout, self.samplers_layout, textures.layout, storage.layout];
+        if bindless {
+            let b = self
+                .bindless
+                .as_ref()
+                .ok_or("Vulkan: shader uses bindless textures but device lacks descriptorIndexing")?;
+            sets.push(b.layout);
+        }
         let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
         // SAFETY: the description points at a local alive for the call.
         let layout = unsafe { check("pipeline layout", self.device.create_pipeline_layout(&info, None))? };
-        layouts.insert((textures.id, storage.id), layout);
+        layouts.insert((textures.id, storage.id, bindless), layout);
         Ok(layout)
     }
 
@@ -737,6 +811,10 @@ impl Drop for Inner {
             }
             for (_, layout) in self.set_layouts.lock().unwrap().drain() {
                 self.device.destroy_descriptor_set_layout(layout.layout, None);
+            }
+            if let Some(b) = self.bindless.take() {
+                self.device.destroy_descriptor_pool(b.pool, None);
+                self.device.destroy_descriptor_set_layout(b.layout, None);
             }
             self.device.destroy_pipeline_layout(self.base_layout, None);
             self.device.destroy_descriptor_set_layout(self.constants_layout, None);
@@ -982,7 +1060,9 @@ impl Device {
                 rays,
                 multi_draw,
                 null_descriptors,
+                bindless_limit,
             } = parts;
+            let bindless = if bindless_limit > 0 { Some(BindlessState::new(&device, bindless_limit)?) } else { None };
             let (constants_layout, samplers_layout, base_layout) = layouts;
             let memory = instance.get_physical_device_memory_properties(adapter.physical);
             let families = instance.get_physical_device_queue_family_properties(adapter.physical);
@@ -1028,6 +1108,7 @@ impl Device {
                 base_layout,
                 set_layouts: Mutex::default(),
                 pipeline_layouts: Mutex::default(),
+                bindless,
                 samplers: Mutex::default(),
                 next_id: AtomicU64::new(1),
                 depth_stencil,
@@ -1157,12 +1238,42 @@ impl Device {
             core.sparse_residency8_samples = vk::FALSE;
             core.sparse_residency16_samples = vk::FALSE;
             core.sparse_residency_aliased = vk::FALSE;
+            let props = instance.get_physical_device_properties(physical);
+            let limits = props.limits;
+            let vendor_device = (props.vendor_id, props.device_id);
+            let mut v12_props = vk::PhysicalDeviceVulkan12Properties::default();
+            let mut scratch = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
+            let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut v12_props);
+            if ray_queries {
+                properties = properties.push_next(&mut scratch);
+            }
+            instance.get_physical_device_properties2(physical, &mut properties);
+            let bindless = v12.descriptor_indexing == vk::TRUE
+                && v12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE
+                && v12.descriptor_binding_sampled_image_update_after_bind == vk::TRUE
+                && v12.descriptor_binding_partially_bound == vk::TRUE
+                && v12.runtime_descriptor_array == vk::TRUE
+                && limits.max_bound_descriptor_sets >= 5
+                && v12_props.max_descriptor_set_update_after_bind_sampled_images >= 1024
+                && v12_props.max_per_stage_descriptor_update_after_bind_sampled_images >= 1024;
+            let bindless_limit = if bindless {
+                BINDLESS_SLOTS
+                    .min(v12_props.max_descriptor_set_update_after_bind_sampled_images)
+                    .min(v12_props.max_per_stage_descriptor_update_after_bind_sampled_images)
+            } else {
+                0
+            };
             // DXC lays cbuffers out as D3D does (`-fvk-use-dx-layout`), which the scalar rules allow.
             let scalar = v12.scalar_block_layout == vk::TRUE;
             let mut on12 = vk::PhysicalDeviceVulkan12Features::default()
                 .timeline_semaphore(true)
                 .scalar_block_layout(scalar)
-                .buffer_device_address(ray_queries);
+                .buffer_device_address(ray_queries)
+                .descriptor_indexing(bindless)
+                .shader_sampled_image_array_non_uniform_indexing(bindless)
+                .descriptor_binding_sampled_image_update_after_bind(bindless)
+                .descriptor_binding_partially_bound(bindless)
+                .runtime_descriptor_array(bindless);
             let mut on_structures =
                 vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(true);
             let mut on_queries = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
@@ -1199,9 +1310,6 @@ impl Device {
                     return Err(e);
                 }
             };
-            let props = instance.get_physical_device_properties(physical);
-            let limits = props.limits;
-            let vendor_device = (props.vendor_id, props.device_id);
             let d24 = instance.get_physical_device_format_properties(physical, vk::Format::D24_UNORM_S8_UINT);
             let depth_stencil =
                 if d24.optimal_tiling_features.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
@@ -1209,11 +1317,6 @@ impl Device {
                 } else {
                     vk::Format::D32_SFLOAT_S8_UINT
                 };
-            let mut scratch = vk::PhysicalDeviceAccelerationStructurePropertiesKHR::default();
-            if ray_queries {
-                let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut scratch);
-                instance.get_physical_device_properties2(physical, &mut properties);
-            }
             let scratch_align = (scratch.min_acceleration_structure_scratch_offset_alignment as u64).max(1);
             let rays = ray_queries.then_some(scratch_align);
             Ok(DeviceParts {
@@ -1227,6 +1330,7 @@ impl Device {
                 rays,
                 multi_draw,
                 null_descriptors,
+                bindless_limit,
             })
         }
     }
@@ -1490,6 +1594,7 @@ impl Device {
                 sampled,
                 target,
                 storage,
+                bindless_slot: AtomicU32::new(u32::MAX),
                 owned,
                 mips,
                 layers,
@@ -1744,12 +1849,16 @@ impl Device {
         })
     }
 
-    /// The layouts of a pipeline whose stages use `bindings`.
-    fn layouts(&self, bindings: Vec<Binding>) -> Result<(vk::PipelineLayout, Arc<SetLayout>, Arc<SetLayout>), String> {
+    /// The layouts of a pipeline whose stages use `bindings` (and bindless set 4 if `bindless`).
+    fn layouts(
+        &self,
+        bindings: Vec<Binding>,
+        bindless: bool,
+    ) -> Result<(vk::PipelineLayout, Arc<SetLayout>, Arc<SetLayout>), String> {
         let of = |set| bindings.iter().filter(|b| b.set == set).copied().collect::<Vec<_>>();
         let textures = self.inner.set_layout(of(SET_TEXTURES))?;
         let storage = self.inner.set_layout(of(SET_STORAGE))?;
-        Ok((self.inner.pipeline_layout(&textures, &storage)?, textures, storage))
+        Ok((self.inner.pipeline_layout(&textures, &storage, bindless)?, textures, storage))
     }
 
     /// A graphics pipeline of `d` (shaders in SPIR-V; vertex attributes by their locations, the semantics are not
@@ -1758,8 +1867,9 @@ impl Device {
         let i = &self.inner;
         let vs = spirv::place(d.vs)?;
         let ps = d.ps.map(spirv::place).transpose()?;
+        let bindless = vs.bindless || ps.as_ref().is_some_and(|p| p.bindless);
         let stages: Vec<&[Binding]> = std::iter::once(&vs).chain(&ps).map(|s| s.bindings.as_slice()).collect();
-        let (layout, textures, storage) = self.layouts(spirv::merge(&stages)?)?;
+        let (layout, textures, storage) = self.layouts(spirv::merge(&stages)?, bindless)?;
         assert!(d.targets.len() <= 8, "{} colour targets", d.targets.len());
 
         let bindings: Vec<_> = d
@@ -1899,6 +2009,7 @@ impl Device {
                     layout,
                     textures,
                     storage,
+                    bindless,
                     compute: false,
                 }),
             })
@@ -1909,7 +2020,7 @@ impl Device {
     pub fn create_compute_pipeline(&self, cs: &[u8]) -> Result<Pipeline, String> {
         let i = &self.inner;
         let cs = spirv::place(cs)?;
-        let (layout, textures, storage) = self.layouts(cs.bindings.clone())?;
+        let (layout, textures, storage) = self.layouts(cs.bindings.clone(), cs.bindless)?;
         // SAFETY: the descriptions point at locals alive for the calls; the module is destroyed after the pipeline is
         // made.
         unsafe {
@@ -1932,6 +2043,7 @@ impl Device {
                     layout,
                     textures,
                     storage,
+                    bindless: cs.bindless,
                     compute: true,
                 }),
             })
@@ -2154,6 +2266,49 @@ impl Device {
         self.inner.accel.is_some()
     }
 
+    pub fn bindless(&self) -> bool {
+        self.inner.bindless.is_some()
+    }
+
+    pub fn bindless_index(&self, v: &View) -> Option<u32> {
+        let bindless = self.inner.bindless.as_ref()?;
+        if v.inner.sampled == vk::ImageView::null() || v.desc().dimension != Dimension::D2 || v.inner.layers.len() != 1
+        {
+            return None;
+        }
+        let cached = v.inner.bindless_slot.load(Ordering::Acquire);
+        if cached != u32::MAX {
+            return Some(cached);
+        }
+        let mut slots = bindless.slots.lock().unwrap();
+        let cached = v.inner.bindless_slot.load(Ordering::Acquire);
+        if cached != u32::MAX {
+            return Some(cached);
+        }
+        let index = if let Some(i) = slots.free.pop() {
+            i
+        } else if slots.next < bindless.limit {
+            let i = slots.next;
+            slots.next += 1;
+            i
+        } else {
+            return None;
+        };
+        let info = [vk::DescriptorImageInfo::default()
+            .image_view(v.inner.sampled)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let write = [vk::WriteDescriptorSet::default()
+            .dst_set(bindless.set)
+            .dst_binding(0)
+            .dst_array_element(index)
+            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+            .image_info(&info)];
+        // SAFETY: `v.inner.sampled` stays alive until `ViewInner::drop`, which runs after GPU completion.
+        unsafe { self.inner.device.update_descriptor_sets(&write, &[]) };
+        v.inner.bindless_slot.store(index, Ordering::Release);
+        Some(index)
+    }
+
     /// The pixels of the view's first mip and layer as tightly packed rows (blocks for compressed formats), top row
     /// first; of a depth-stencil texture, the depth. Waits for the GPU.
     pub fn read_back(&self, v: &View) -> Result<Vec<u8>, String> {
@@ -2218,6 +2373,8 @@ struct DeviceParts {
     multi_draw: bool,
     /// `VK_EXT_robustness2::nullDescriptor` is enabled.
     null_descriptors: bool,
+    /// Persistent bindless sampled-image limit (0 when unsupported).
+    bindless_limit: u32,
 }
 
 /// Atomically writes `cache` to `path` (temp file + rename so concurrent processes cannot corrupt it).
@@ -2509,6 +2666,8 @@ struct ViewInner {
     target: vk::ImageView,
     /// As storage (null: more than one mip, or not storage).
     storage: vk::ImageView,
+    /// Persistent slot in set 4 (`u32::MAX` when unassigned).
+    bindless_slot: AtomicU32,
     owned: Vec<vk::ImageView>,
     mips: Range<u32>,
     layers: Range<u32>,
@@ -2518,6 +2677,12 @@ struct ViewInner {
 
 impl Drop for ViewInner {
     fn drop(&mut self) {
+        let slot = self.bindless_slot.load(Ordering::Acquire);
+        if slot != u32::MAX
+            && let Some(bindless) = &self.texture.inner.bindless
+        {
+            bindless.slots.lock().unwrap().free.push(slot);
+        }
         for &view in &self.owned {
             // SAFETY: lists keep the views they use until the GPU is done.
             unsafe { self.texture.inner.device.destroy_image_view(view, None) };
@@ -2625,6 +2790,7 @@ struct PipelineInner {
     /// What the code reads through `t` and `u` registers.
     textures: Arc<SetLayout>,
     storage: Arc<SetLayout>,
+    bindless: bool,
     compute: bool,
 }
 
@@ -2806,6 +2972,7 @@ struct Binds {
     storage_set: Option<(u64, vk::DescriptorSet)>,
     /// The pipeline layout the sets were bound through: another one unbinds them.
     layout: vk::PipelineLayout,
+    bindless_bound: bool,
 }
 
 /// The targets of the draws of a list.
@@ -3134,6 +3301,11 @@ impl CommandList {
         self.compute = false;
     }
 
+    /// Transitions `v` to shader-read state and keeps its view alive until GPU completion.
+    pub fn use_texture(&mut self, v: &View) {
+        self.transition(v, State::ShaderRead);
+    }
+
     fn bind_point(&self) -> vk::PipelineBindPoint {
         if self.compute { vk::PipelineBindPoint::COMPUTE } else { vk::PipelineBindPoint::GRAPHICS }
     }
@@ -3415,7 +3587,11 @@ impl CommandList {
             let made = |set: Option<(u64, vk::DescriptorSet)>, layout: &SetLayout| {
                 layout.bindings.is_empty() || set.is_some_and(|(id, _)| id == layout.id)
             };
-            if state.layout == p.layout && made(state.texture_set, &p.textures) && made(state.storage_set, &p.storage) {
+            if state.layout == p.layout
+                && made(state.texture_set, &p.textures)
+                && made(state.storage_set, &p.storage)
+                && (!p.bindless || state.bindless_bound)
+            {
                 return;
             }
         }
@@ -3425,6 +3601,9 @@ impl CommandList {
         };
         let rebind = self.binds[slot].layout != p.layout;
         self.binds[slot].layout = p.layout;
+        if rebind {
+            self.binds[slot].bindless_bound = false;
+        }
         let point = if compute { vk::PipelineBindPoint::COMPUTE } else { vk::PipelineBindPoint::GRAPHICS };
         for (index, layout, storage) in [(SET_TEXTURES, &p.textures, false), (SET_STORAGE, &p.storage, true)] {
             if layout.bindings.is_empty() {
@@ -3456,6 +3635,24 @@ impl CommandList {
             unsafe {
                 self.inner.device.cmd_bind_descriptor_sets(self.buffer, point, p.layout, index, &[set], &[]);
             }
+        }
+        if p.bindless && !self.binds[slot].bindless_bound {
+            let Some(bindless) = &self.inner.bindless else {
+                self.error.get_or_insert_with(|| "Vulkan: bindless pipeline without device support".into());
+                return;
+            };
+            // SAFETY: `bindless.set` lives as long as the device and matches set 4 of `p.layout`.
+            unsafe {
+                self.inner.device.cmd_bind_descriptor_sets(
+                    self.buffer,
+                    point,
+                    p.layout,
+                    SET_BINDLESS,
+                    &[bindless.set],
+                    &[],
+                );
+            }
+            self.binds[slot].bindless_bound = true;
         }
     }
 

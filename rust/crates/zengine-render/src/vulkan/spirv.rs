@@ -18,6 +18,8 @@ pub const SET_SAMPLERS: u32 = 1;
 pub const SET_TEXTURES: u32 = 2;
 /// Storage `u0..`: a layout per set of registers and kinds.
 pub const SET_STORAGE: u32 = 3;
+/// Unbounded array of sampled 2D textures for bindless materials (`[[vk::binding(0, 4)]]`).
+pub const SET_BINDLESS: u32 = 4;
 
 /// Registers past the last storage one.
 const UAV_END: u32 = UAV_BASE + 16;
@@ -69,6 +71,7 @@ pub struct Placed {
     pub words: Vec<u32>,
     pub entry: String,
     pub bindings: Vec<Binding>,
+    pub bindless: bool,
 }
 
 enum Type {
@@ -77,7 +80,7 @@ enum Type {
     Sampler,
     SampledImage,
     Array { element: u32, length: u32 },
-    RuntimeArray,
+    RuntimeArray { element: u32 },
     Accel,
     Pointer { to: u32 },
 }
@@ -182,7 +185,7 @@ pub fn place(code: &[u8]) -> Result<Placed, String> {
             (OP_TYPE_SAMPLER, 1..) => drop(types.insert(a[0], Type::Sampler)),
             (OP_TYPE_SAMPLED_IMAGE, 1..) => drop(types.insert(a[0], Type::SampledImage)),
             (OP_TYPE_ARRAY, 3..) => drop(types.insert(a[0], Type::Array { element: a[1], length: a[2] })),
-            (OP_TYPE_RUNTIME_ARRAY, 1..) => drop(types.insert(a[0], Type::RuntimeArray)),
+            (OP_TYPE_RUNTIME_ARRAY, 2..) => drop(types.insert(a[0], Type::RuntimeArray { element: a[1] })),
             (OP_TYPE_ACCELERATION_STRUCTURE, 1..) => drop(types.insert(a[0], Type::Accel)),
             (OP_TYPE_POINTER, 3..) => drop(types.insert(a[0], Type::Pointer { to: a[2] })),
             (OP_CONSTANT, 3..) => drop(constants.insert(a[1], a[2])),
@@ -194,6 +197,7 @@ pub fn place(code: &[u8]) -> Result<Placed, String> {
     let entry = entry.ok_or("SPIR-V: no entry point")?;
 
     let mut placed = Vec::new();
+    let mut bindless = false;
     for (id, pointer, class) in variables {
         if !matches!(class, CLASS_UNIFORM_CONSTANT | CLASS_UNIFORM | CLASS_STORAGE_BUFFER) {
             continue;
@@ -202,6 +206,21 @@ pub fn place(code: &[u8]) -> Result<Placed, String> {
             return Err(format!("{entry}: a resource without a binding"));
         };
         let binding = words[binding_at];
+        if words[set_at] == SET_BINDLESS {
+            let Some(Type::Pointer { to }) = types.get(&pointer) else {
+                return Err(format!("{entry}: bindless binding {binding} has no type"));
+            };
+            let ok = binding == 0
+                && matches!(types.get(to), Some(Type::RuntimeArray { element })
+                    if matches!(types.get(element), Some(Type::Image { sampled, .. }) if *sampled != 2));
+            if !ok {
+                return Err(format!(
+                    "{entry}: binding {binding} in set {SET_BINDLESS} must be a sampled texture array"
+                ));
+            }
+            bindless = true;
+            continue;
+        }
         if words[set_at] != 0 {
             return Err(format!("{entry}: binding {binding} is in set {}, not 0", words[set_at]));
         }
@@ -239,7 +258,7 @@ pub fn place(code: &[u8]) -> Result<Placed, String> {
             Some(Type::SampledImage) => {
                 return Err(format!("{entry}: binding {binding}: a combined image and sampler"));
             }
-            Some(Type::RuntimeArray) => {
+            Some(Type::RuntimeArray { .. }) => {
                 return Err(format!("{entry}: binding {binding}: an array of resources without a size"));
             }
             _ => return Err(format!("{entry}: binding {binding}: not a resource the engine binds")),
@@ -262,7 +281,7 @@ pub fn place(code: &[u8]) -> Result<Placed, String> {
         placed.push(Binding { set, register: binding - base, kind, count, view_dim });
     }
     placed.sort();
-    Ok(Placed { words, entry, bindings: placed })
+    Ok(Placed { words, entry, bindings: placed, bindless })
 }
 
 /// The resources of a pipeline's stages together; a register two stages use must hold the same in both.

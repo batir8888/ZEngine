@@ -71,9 +71,9 @@
 
 ### G-3. Multi-draw indirect и подготовка батчей на GPU
 
-Статус: направление. Сделаны общий пул мешей (`renderer/own/mesh_pool.rs`), MDI в `shadow_pass`, SIMD-подписи кастеров (`CasterKeys`), MDI в основном проходе (`PooledRuns` для одного материала). Count buffer на GPU и WebGL `WEBGL_multi_draw` проверены и отклонены; bindless (вторая половина шага 2) отложен после замера потолка (выигрыш <0,1 мс при 8–20 материалах, нужен только при сотнях материалов).
+Статус: направление. Сделаны общий пул мешей (`renderer/own/mesh_pool.rs`), MDI в `shadow_pass`, SIMD-подписи кастеров (`CasterKeys`), MDI в основном проходе (`PooledRuns`), а также bindless-текстуры и таблица материалов в GPU (вторая половина шага 2: `d3d12.rs` SM 6.6 `ResourceDescriptorHeap`, `vulkan.rs`/`vulkan/spirv.rs` Vulkan 1.2 `descriptorIndexing`, `shaders/builtin.hlsl`, `renderer/own/scene/{mod,resources,items,forward}.rs`) с сохранением запасного пути для старых GPU, WebGPU и WebGL 2 (`ZENGINE_BINDLESS=0` отключает для A/B). На `Mats300` (3000 объектов, 300 текстурированных материалов) `CPU.Opaque` ускоряется 0,68 → 0,14 мс на D3D12 и 0,83 → 0,11 мс на Vulkan, `GPU.Opaque` 0,32 → 0,26 и 0,30 → 0,15 мс; подробности в [bench-log/2026-12.md](bench-log/2026-12.md). Count buffer на GPU и WebGL `WEBGL_multi_draw` проверены и отклонены.
 
-- Дальше (по согласованию): bindless-текстуры + таблица материалов (вариант «где поддерживается + запасной путь»), render bundles в WebGPU (требует постоянных буферов констант), исследование meshlets / mesh shaders / DGC / Work Graphs.
+- Дальше (по согласованию): render bundles в WebGPU (требует постоянных буферов констант), исследование meshlets / mesh shaders / DGC / Work Graphs.
 
 ## Сборки
 

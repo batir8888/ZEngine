@@ -34,6 +34,18 @@ impl Stage {
             Stage::Compute => "cs_6_0",
         }
     }
+
+    fn profile_6_6(self) -> &'static str {
+        match self {
+            Stage::Vertex => "vs_6_6",
+            Stage::Fragment => "ps_6_6",
+            Stage::Compute => "cs_6_6",
+        }
+    }
+}
+
+fn is_bindless(defines: &[String]) -> bool {
+    defines.iter().any(|d| d == "ZENGINE_BINDLESS" || d.starts_with("ZENGINE_BINDLESS="))
 }
 
 static DXC: LazyLock<PathBuf> = LazyLock::new(find_dxc);
@@ -107,13 +119,15 @@ pub fn found() -> bool {
 /// Compiles `source` (with `#include`s already resolved) to SPIR-V words. `defines` are `NAME` or `NAME=VALUE`.
 /// Errors carry DXC's diagnostics.
 pub fn compile(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
-    compile_args(source, entry, stage, defines, &[], "vulkan1.1")
+    let env = if is_bindless(defines) { "vulkan1.2" } else { "vulkan1.1" };
+    compile_args(source, entry, stage, defines, &[], env)
 }
 
 /// Like [`compile`], with `-fspv-reflect`: the SPIR-V carries the HLSL semantics of the stage inputs
 /// (UserSemantic decorations). Used only to map vertex inputs; naga does not read this flavour.
 pub fn compile_reflect(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u32>, String> {
-    compile_args(source, entry, stage, defines, &["-fspv-reflect"], "vulkan1.1")
+    let env = if is_bindless(defines) { "vulkan1.2" } else { "vulkan1.1" };
+    compile_args(source, entry, stage, defines, &["-fspv-reflect"], env)
 }
 
 /// A compute kernel with ray queries to SPIR-V (Vulkan 1.2, SPV_KHR_ray_query).
@@ -166,7 +180,8 @@ fn cbuffers(listing: &str) -> impl Iterator<Item = (&str, u32)> {
 /// allowed while it is unused). A cbuffer without `register()` then has no slot left in the root signature.
 fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     let last = CB_BASE + MAX_CB_SLOTS - 1;
-    let (code, listing) = dxil(source, entry, stage.profile(), defines, &[])?;
+    let profile = if is_bindless(defines) { stage.profile_6_6() } else { stage.profile() };
+    let (code, listing) = dxil(source, entry, profile, defines, &[])?;
     let Some(g_reg) = globals_register(&listing) else {
         return Ok((code, listing));
     };
@@ -182,7 +197,7 @@ fn dxil_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Re
     for b in CB_BASE..last {
         reserved += &format!("cbuffer ZEngineReserved{b} : register(b{b}) {{ float4 zengineReserved{b}; }};\n");
     }
-    let (code, listing) = dxil(&reserved, entry, stage.profile(), defines, &["-flegacy-resource-reservation"])?;
+    let (code, listing) = dxil(&reserved, entry, profile, defines, &["-flegacy-resource-reservation"])?;
     if let Some((name, _)) = cbuffers(&listing).find(|&(_, register)| register > last) {
         return Err(format!("{entry}: cbuffer {name} needs register(b<n>) next to variables outside a cbuffer"));
     }

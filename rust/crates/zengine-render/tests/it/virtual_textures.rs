@@ -165,6 +165,7 @@ fn builds_precompile_virtual_texture_shaders_both_ways() {
     // One variant, its three stages with virtual textures and again as ordinary textures (OpenGL).
     assert_eq!(report.variants, 1);
     let builtin = zengine_render::renderer::BUILTIN_STAGES.len()
+        + zengine_render::renderer::BUILTIN_BINDLESS_STAGES.len()
         + zengine_render::renderer::culling_kernels().len()
         + zengine_render::renderer::cascade_kernels().count()
         + zengine_render::renderer::fsr3_kernels().len();

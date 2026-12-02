@@ -24,7 +24,7 @@ use crate::dxc::Stage;
 use crate::program::{
     precompile_dxil_stage, precompile_glsl_stage_with, precompile_stage, precompile_wgsl_stage_with, webgl_defines,
 };
-use crate::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
+use crate::renderer::{BUILTIN_BINDLESS_STAGES, BUILTIN_STAGES, cascade_kernels, culling_kernels};
 use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
 use crate::shaders::ShaderLibrary;
 use crate::vfx::{VFX_DEFINES, VFX_STAGES, VfxAsset, effect_source};
@@ -187,6 +187,12 @@ pub fn precompile_with_translators(
     let builtin = Arc::new(format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}"));
     for (entry, stage) in BUILTIN_STAGES {
         jobs.push((builtin.clone(), entry.to_owned(), stage, Vec::new(), false));
+    }
+    if !outputs.wgsl && !outputs.glsl {
+        let bindless = vec!["ZENGINE_BINDLESS=1".to_owned()];
+        for (entry, stage) in BUILTIN_BINDLESS_STAGES {
+            jobs.push((builtin.clone(), entry.to_owned(), stage, bindless.clone(), false));
+        }
     }
     for (source, entry) in culling_kernels().into_iter().chain(cascade_kernels()).chain(crate::renderer::fsr3_kernels())
     {

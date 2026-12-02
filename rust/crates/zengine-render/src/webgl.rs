@@ -1181,6 +1181,14 @@ impl Device {
         false
     }
 
+    pub fn bindless(&self) -> bool {
+        false
+    }
+
+    pub fn bindless_index(&self, _v: &View) -> Option<u32> {
+        None
+    }
+
     pub fn read_back(&self, _v: &View) -> Result<Vec<u8>, String> {
         Err(NO_WAIT.into())
     }
@@ -1582,6 +1590,8 @@ impl CommandList {
 
     /// The bindings set from here on are for draws (WebGL 2 has nothing else).
     pub fn bind_for_draws(&mut self) {}
+
+    pub fn use_texture(&mut self, _v: &View) {}
 
     /// Constant buffer `b<slot>` of the next draws reads a copy of `data`; other draws keep theirs.
     pub fn set_constants(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {

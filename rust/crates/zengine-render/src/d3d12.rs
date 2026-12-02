@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
@@ -68,6 +68,8 @@ const ROOT_SAMPLER: u32 = MAX_CB_SLOTS + 1;
 const ROOT_UAV: u32 = MAX_CB_SLOTS + 2;
 /// Descriptors of the shader-visible ring the draws' tables are copied into.
 const RING_DESCRIPTORS: u32 = 1 << 18;
+/// Persistent bindless SRV slots at the start of the shader-visible heap (`ResourceDescriptorHeap[0..BINDLESS_SLOTS]`).
+const BINDLESS_SLOTS: u32 = 16384;
 /// The most samplers a shader-visible heap holds.
 const GPU_SAMPLERS: u32 = 2048;
 /// Descriptors per non-shader-visible heap block.
@@ -176,7 +178,7 @@ fn table(range: &D3D12_DESCRIPTOR_RANGE) -> D3D12_ROOT_PARAMETER {
 
 /// The root signature of every draw: constant buffers `b0..b15` as root descriptors (wgpu allowed 8 buffers with
 /// offsets per draw), then tables of textures, samplers and storage.
-fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+fn root_signature(device: &ID3D12Device, bindless: bool) -> Result<ID3D12RootSignature, String> {
     let range = |kind, count| D3D12_DESCRIPTOR_RANGE {
         RangeType: kind,
         NumDescriptors: count,
@@ -197,10 +199,14 @@ fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> 
         })
         .collect();
     params.extend([table(&srvs), table(&samplers), table(&uavs)]);
+    let mut flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    if bindless {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED;
+    }
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: params.len() as u32,
         pParameters: params.as_ptr(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        Flags: flags,
         ..Default::default()
     };
     // SAFETY: the description points into `params` and the ranges, alive for the call; the blob is read while it is
@@ -640,6 +646,50 @@ struct SamplerState {
     next_table: u32,
 }
 
+/// Persistent SRV slots at the start of the shader-visible CBV/SRV/UAV heap for bindless textures.
+struct BindlessHeap {
+    cpu: usize,
+    increment: usize,
+    limit: u32,
+    state: Arc<Mutex<BindlessState>>,
+}
+
+#[derive(Default)]
+struct BindlessState {
+    next: u32,
+    free: Vec<u32>,
+}
+
+impl BindlessHeap {
+    fn alloc(&self) -> Option<u32> {
+        let mut s = self.state.lock().unwrap();
+        if let Some(i) = s.free.pop() {
+            return Some(i);
+        }
+        if s.next >= self.limit {
+            return None;
+        }
+        let i = s.next;
+        s.next += 1;
+        Some(i)
+    }
+
+    fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + index as usize * self.increment }
+    }
+}
+
+struct BindlessSlot {
+    index: u32,
+    state: Arc<Mutex<BindlessState>>,
+}
+
+impl Drop for BindlessSlot {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().free.push(self.index);
+    }
+}
+
 /// What a submitted list's commands still use: alive until the fence passes.
 struct Submitted {
     allocator: ID3D12CommandAllocator,
@@ -647,6 +697,7 @@ struct Submitted {
     uploads: Vec<UploadChunk>,
     _keep: Vec<IUnknown>,
     _textures: Vec<Arc<TextureResource>>,
+    _bindless: Vec<Arc<BindlessSlot>>,
     /// The ring's head after the list's last table.
     ring_end: u64,
 }
@@ -666,6 +717,7 @@ struct Inner {
     upload_chunks: AtomicU64,
     root: ID3D12RootSignature,
     ring: Ring,
+    bindless: BindlessHeap,
     samplers: Samplers,
     srv_heap: Arc<CpuHeap>,
     rtv_heap: Arc<CpuHeap>,
@@ -906,8 +958,8 @@ impl Device {
             if options.ResourceBindingTier.0 < D3D12_RESOURCE_BINDING_TIER_2.0 {
                 return Err(format!("D3D12: {name} has resource binding tier 1"));
             }
-            // All shaders are DXIL of shader model 6.0 at least.
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_0 };
+            // All shaders are DXIL of shader model 6.0 at least; SM 6.6 + Tier 3 enables bindless.
+            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
             let has_model = device.CheckFeatureSupport(
                 D3D12_FEATURE_SHADER_MODEL,
                 &mut model as *mut _ as *mut std::ffi::c_void,
@@ -916,6 +968,8 @@ impl Device {
             if has_model.is_err() || model.HighestShaderModel.0 < D3D_SHADER_MODEL_6_0.0 {
                 return Err(format!("D3D12: {name} has no shader model 6"));
             }
+            let mut bindless_on = model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+                && options.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0;
             let mut options5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
             let ray_queries = device
                 .CheckFeatureSupport(
@@ -964,16 +1018,36 @@ impl Device {
                 }
             }
             let dxgi_info = if debug { DXGIGetDebugInterface1::<IDXGIInfoQueue>(0).ok() } else { None };
-            let root = root_signature(&device)?;
+            let root = if bindless_on {
+                match root_signature(&device, true) {
+                    Ok(r) => r,
+                    Err(_) => {
+                        bindless_on = false;
+                        root_signature(&device, false)?
+                    }
+                }
+            } else {
+                root_signature(&device, false)?
+            };
 
-            let ring_heap = descriptor_heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, RING_DESCRIPTORS, true)?;
+            let bindless_limit = if bindless_on { BINDLESS_SLOTS } else { 0 };
+            let increment = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let ring_heap = descriptor_heap(
+                &device,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                bindless_limit + RING_DESCRIPTORS,
+                true,
+            )?;
+            let heap_cpu = ring_heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let heap_gpu = ring_heap.GetGPUDescriptorHandleForHeapStart().ptr;
             let ring = Ring {
-                cpu: ring_heap.GetCPUDescriptorHandleForHeapStart().ptr,
-                gpu: ring_heap.GetGPUDescriptorHandleForHeapStart().ptr,
-                increment: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize,
+                cpu: heap_cpu + bindless_limit as usize * increment,
+                gpu: heap_gpu + bindless_limit as u64 * increment as u64,
+                increment,
                 heap: ring_heap,
                 pos: Mutex::new((0, 0)),
             };
+            let bindless = BindlessHeap { cpu: heap_cpu, increment, limit: bindless_limit, state: Arc::default() };
             let samplers = Samplers {
                 cpu: descriptor_heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, GPU_SAMPLERS, false)?,
                 gpu: descriptor_heap(&device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, GPU_SAMPLERS, true)?,
@@ -1039,6 +1113,7 @@ impl Device {
                 upload_chunks: AtomicU64::new(0),
                 root,
                 ring,
+                bindless,
                 samplers,
                 teardown: Default::default(),
             };
@@ -1311,6 +1386,8 @@ impl Device {
                 layers: if depth3 { 0..1 } else { layers },
                 width,
                 height,
+                bindless_slot: AtomicU32::new(u32::MAX),
+                bindless_guard: Mutex::new(None),
             })
         }
     }
@@ -1691,6 +1768,7 @@ impl Device {
                 uploads: Vec::new(),
                 keep: Vec::new(),
                 textures: Vec::new(),
+                bindless_slots: Vec::new(),
                 pipeline: None,
                 compute: false,
                 topology: D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
@@ -1723,6 +1801,7 @@ impl Device {
             uploads: list.uploads,
             _keep: list.keep,
             _textures: list.textures,
+            _bindless: list.bindless_slots,
             ring_end: list.ring_end,
         };
         let ahead = {
@@ -1767,6 +1846,35 @@ impl Device {
     /// [`CommandList::build_tlas`] need.
     pub fn ray_queries(&self) -> bool {
         self.inner.ray_queries
+    }
+
+    pub fn bindless(&self) -> bool {
+        self.inner.bindless.limit > 0
+    }
+
+    pub fn bindless_index(&self, v: &View) -> Option<u32> {
+        if !self.bindless() || v.desc().dimension != Dimension::D2 || v.layers.len() != 1 {
+            return None;
+        }
+        let srv = v.srv.as_ref()?;
+        let cached = v.bindless_slot.load(Ordering::Acquire);
+        if cached != u32::MAX {
+            return Some(cached);
+        }
+        let mut guard = v.bindless_guard.lock().unwrap();
+        let cached = v.bindless_slot.load(Ordering::Acquire);
+        if cached != u32::MAX {
+            return Some(cached);
+        }
+        let index = self.inner.bindless.alloc()?;
+        let dst = self.inner.bindless.cpu(index);
+        // SAFETY: both handles point to valid SRV descriptors; `dst` belongs exclusively to `index`.
+        unsafe {
+            self.inner.device.CopyDescriptorsSimple(1, dst, srv.handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        *guard = Some(Arc::new(BindlessSlot { index, state: self.inner.bindless.state.clone() }));
+        v.bindless_slot.store(index, Ordering::Release);
+        Some(index)
     }
 
     /// The pixels of the view's first mip and layer as tightly packed rows (blocks for compressed formats), top row
@@ -1907,6 +2015,8 @@ pub struct View {
     /// Of the first mip.
     pub width: u32,
     pub height: u32,
+    bindless_slot: AtomicU32,
+    bindless_guard: Mutex<Option<Arc<BindlessSlot>>>,
     /// Last: after the descriptors, see [`Inner::teardown`].
     texture: Arc<TextureResource>,
 }
@@ -2099,6 +2209,7 @@ pub struct CommandList {
     /// What the recorded commands use, alive until the GPU is done with the list.
     keep: Vec<IUnknown>,
     textures: Vec<Arc<TextureResource>>,
+    bindless_slots: Vec<Arc<BindlessSlot>>,
     pipeline: Option<ID3D12PipelineState>,
     /// The pipeline set is a compute pipeline: bindings go to dispatches.
     compute: bool,
@@ -2165,12 +2276,23 @@ impl CommandList {
             unsafe { self.list.ResourceBarrier(&barriers) };
         }
         drop(states);
-        self.use_texture(tex);
+        self.retain_texture(tex);
     }
 
-    fn use_texture(&mut self, tex: &Arc<TextureResource>) {
+    fn retain_texture(&mut self, tex: &Arc<TextureResource>) {
         if !self.textures.last().is_some_and(|t| Arc::ptr_eq(t, tex)) {
             self.textures.push(tex.clone());
+        }
+    }
+
+    /// Transitions `v` to shader-read state and keeps its texture and bindless slot alive until GPU completion.
+    pub fn use_texture(&mut self, v: &View) {
+        self.transition(v, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if v.bindless_slot.load(Ordering::Acquire) != u32::MAX
+            && let Some(slot) = v.bindless_guard.lock().unwrap().as_ref().cloned()
+            && !self.bindless_slots.last().is_some_and(|s| Arc::ptr_eq(s, &slot))
+        {
+            self.bindless_slots.push(slot);
         }
     }
 

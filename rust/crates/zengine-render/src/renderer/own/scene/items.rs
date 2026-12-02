@@ -121,23 +121,23 @@ impl ListOrders {
         self.key = key;
         let slots: Vec<u32> = list.order().iter().copied().chain(list.tail_slots().map(|i| i as u32)).collect();
         let mat = |r: &Rec<OwnDraws<B>>| -> *const Material { Arc::as_ptr(r.mat.as_ref().unwrap_or(default)) };
-        let mut groups: Vec<(u64, usize, u64, u32)> = (slots.iter())
+        let mut groups: Vec<(u64, bool, usize, u64, u32)> = (slots.iter())
             .filter_map(|&s| {
                 let r = &list[s as usize];
                 let m = r.mat.as_ref().unwrap_or(default);
                 let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
-                builtin.then(|| (frame::builtin_queue(m), mat(r) as usize, r.gpu.id, s))
+                builtin.then(|| (frame::builtin_queue(m), m.double_sided, mat(r) as usize, r.gpu.id, s))
             })
             .collect();
         groups.sort_unstable();
         self.rank.clear();
         self.rank.resize(list.len(), NO_GROUP);
         let (mut rank, mut last) = (0, None);
-        for (queue, m, mesh, slot) in groups {
-            if last.is_some_and(|l| l != (queue, m, mesh)) {
+        for (queue, two_sided, m, mesh, slot) in groups {
+            if last.is_some_and(|l| l != (queue, two_sided, m, mesh)) {
                 rank += 1;
             }
-            last = Some((queue, m, mesh));
+            last = Some((queue, two_sided, m, mesh));
             self.rank[slot as usize] = rank;
         }
         let skinned = |r: &Rec<OwnDraws<B>>| matches!(r.kind, DrawKind::Skinned(_));
@@ -326,12 +326,20 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
     ViewItems { draws, opaque, transparent, scene_bounds, cover, shader_of }
 }
 
-/// Neighbouring instanced runs of the main pass with one material and object state whose meshes lie in one page of the
-/// mesh pool (backlog G-3): the page bound once, the runs drawn by one multi-draw, from instances of the list's
-/// own or, with occlusion culling, from the view's arguments (the runs' records follow each other, two per draw).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PoolKey<S: Copy + Eq> {
+    /// Non-bindless fallback: one material pointer and mesh-pool page.
+    Material(usize, usize),
+    /// Bindless: double-sidedness, sampler, and mesh-pool page across materials.
+    Bindless(bool, S, usize),
+}
+
+/// Neighbouring instanced runs of the main pass with compatible pipeline, sampler and object state whose meshes lie in
+/// one page of the mesh pool (backlog G-3): the page bound once, the runs drawn by one multi-draw, from instances of
+/// the list's own or, with occlusion culling, from the view's arguments (the runs' records follow each other, two per
+/// draw).
 pub(super) struct PooledRuns<'a, B: OwnBackend> {
-    /// Material and page.
-    key: (usize, usize),
+    key: PoolKey<B::Sampler>,
     object: ObjectCb,
     page: &'a OwnMesh<B>,
     /// The view and the first run's record (the others follow it).
@@ -343,7 +351,7 @@ pub(super) struct PooledRuns<'a, B: OwnBackend> {
 
 impl<'a, B: OwnBackend> PooledRuns<'a, B> {
     pub(super) fn new(
-        key: (usize, usize),
+        key: PoolKey<B::Sampler>,
         object: ObjectCb,
         page: &'a OwnMesh<B>,
         args: Option<(&'a ViewCulling<B>, u64)>,
@@ -351,8 +359,13 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
         PooledRuns { key, object, page, args, runs: 0, commands: Vec::new(), instances: Vec::new() }
     }
 
-    /// Whether a run of material and page `key`, `object` constants and arguments `args` is drawn with these.
-    pub(super) fn joins(&self, key: (usize, usize), object: &ObjectCb, args: Option<(&ViewCulling<B>, u64)>) -> bool {
+    /// Whether a run of `key`, `object` constants and arguments `args` is drawn with these.
+    pub(super) fn joins(
+        &self,
+        key: PoolKey<B::Sampler>,
+        object: &ObjectCb,
+        args: Option<(&ViewCulling<B>, u64)>,
+    ) -> bool {
         let next = match (self.args, args) {
             (Some((v, first)), Some((w, at))) => std::ptr::eq(v, w) && at == first + self.runs as u64 * 2 * RECORD,
             (None, None) => true,
@@ -366,6 +379,7 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
         &mut self,
         mesh: &OwnMesh<B>,
         recs: impl Iterator<Item = &'r Rec<OwnDraws<B>>>,
+        mat_id: Option<u32>,
         indirect: bool,
     ) {
         self.runs += 1;
@@ -373,14 +387,27 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
             return;
         }
         let first_instance = self.instances.len() as u32;
-        self.instances.extend(recs.map(|r| InstanceData::new(&r.world, Some(&r.normal))));
-        self.commands.push(rhi::DrawIndexed {
-            indices: mesh.indices,
-            instances: self.instances.len() as u32 - first_instance,
-            first_index: mesh.first_index,
-            base_vertex: mesh.first_vertex as i32,
-            first_instance,
-        });
+        match mat_id {
+            Some(id) => self.instances.extend(recs.map(|r| InstanceData::with_material(&r.world, Some(&r.normal), id))),
+            None => self.instances.extend(recs.map(|r| InstanceData::new(&r.world, Some(&r.normal)))),
+        }
+        let count = self.instances.len() as u32 - first_instance;
+        if mat_id.is_some()
+            && let Some(last) = self.commands.last_mut()
+            && last.indices == mesh.indices
+            && last.first_index == mesh.first_index
+            && last.base_vertex == mesh.first_vertex as i32
+        {
+            last.instances += count;
+        } else {
+            self.commands.push(rhi::DrawIndexed {
+                indices: mesh.indices,
+                instances: count,
+                first_index: mesh.first_index,
+                base_vertex: mesh.first_vertex as i32,
+                first_instance,
+            });
+        }
     }
 
     pub(super) fn draw(self, list: &mut B::CommandList) -> Result<(), String> {
