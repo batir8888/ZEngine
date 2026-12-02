@@ -43,8 +43,8 @@ impl<B: OwnBackend> OwnMesh<B> {
 
 /// Samplers of a draw with a material's own shader: s0..s15.
 pub(super) const CUSTOM_SAMPLERS: usize = 16;
-/// Registers of a mesh draw: t0..t33.
-pub(super) const MESH_SRVS: usize = 34;
+/// Registers of a mesh draw: t0..t34 (`t34` holds the bindless material table).
+pub(super) const MESH_SRVS: usize = 35;
 
 /// Samplers of textures by their import settings: filter, wrap, anisotropy.
 pub(in super::super) struct TextureSamplers<B: OwnBackend>(FastMap<(i32, i32, i32), B::Sampler>);
@@ -86,6 +86,7 @@ pub(super) struct SceneViews<'a, B: OwnBackend> {
     pub(super) cascades: Option<&'a B::View>,
     pub(super) local: Option<&'a B::View>,
     pub(super) cells: Option<(&'a B::Buffer, BufferRange)>,
+    pub(super) materials: Option<(&'a B::Buffer, BufferRange)>,
 }
 
 impl<'a, B: OwnBackend> SceneViews<'a, B> {
@@ -107,6 +108,9 @@ impl<'a, B: OwnBackend> SceneViews<'a, B> {
         }
         if let Some((buffer, range)) = self.cells {
             binds[33] = Bind::Buffer(buffer, range);
+        }
+        if let Some((buffer, range)) = self.materials {
+            binds[34] = Bind::Buffer(buffer, range);
         }
     }
 }
@@ -475,4 +479,65 @@ pub(super) fn prepare_materials<B: OwnBackend>(
     }
     textures.streaming.hint = StreamHint::Full;
     Ok((materials, cutouts))
+}
+
+/// Map from material pointer key to table index, and byte range of the uploaded material table (`t34`).
+pub(super) type BindlessTable = (FastMap<usize, u32>, BufferRange);
+
+/// Builds and uploads the GPU material table (`t34`) for bindless built-in draws, transitioning and retaining all
+/// referenced texture views on `list` before the main render pass begins.
+pub(super) fn build_bindless_table<B: OwnBackend>(
+    device: &B::Device,
+    list: &mut B::CommandList,
+    white: &B::View,
+    materials: &FastMap<usize, MaterialBinds<B>>,
+    table_buf: &mut Option<B::Buffer>,
+) -> Result<Option<BindlessTable>, String> {
+    let Some(white_idx) = device.bindless_index(white) else {
+        return Ok(None);
+    };
+    list.use_texture(white);
+    let mut entries: Vec<crate::cb::BindlessMaterial> = Vec::with_capacity(materials.len());
+    let mut ids: FastMap<usize, u32> = FastMap::default();
+    for (&mat_key, mb) in materials {
+        let mut tex0 = [white_idx; 4];
+        let mut tex1 = [white_idx; 4];
+        let mut ok = true;
+        for (reg, v) in &mb.views {
+            let own_v = v.as_own::<B>().ok_or("a texture of another renderer")?;
+            let Some(idx) = device.bindless_index(own_v) else {
+                ok = false;
+                break;
+            };
+            list.use_texture(own_v);
+            match *reg {
+                0 => tex0[0] = idx,
+                2 => tex0[1] = idx,
+                16 => tex0[2] = idx,
+                17 => tex0[3] = idx,
+                19 => tex1[0] = idx,
+                8 => tex1[1] = idx,
+                9 => tex1[2] = idx,
+                _ => {}
+            }
+        }
+        if !ok {
+            continue;
+        }
+        ids.insert(mat_key, entries.len() as u32);
+        entries.push(crate::cb::BindlessMaterial { cb: mb.cb, tex0, tex1 });
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let bytes: &[u8] = bytemuck::cast_slice(&entries);
+    if table_buf.as_ref().is_none_or(|b| b.size() < bytes.len() as u64) {
+        let size = (bytes.len() as u64).next_power_of_two().max(4096);
+        *table_buf = Some(device.create_buffer(size, BufferUsage::READ)?);
+    }
+    let buf = table_buf.as_ref().expect("made");
+    list.write_buffer(buf, 0, bytes)?;
+    let range =
+        BufferRange { offset: 0, size: bytes.len() as u64, stride: size_of::<crate::cb::BindlessMaterial>() as u32 };
+    Ok(Some((ids, range)))
 }

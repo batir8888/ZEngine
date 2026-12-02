@@ -6,7 +6,7 @@ use super::super::instance_cull::{self, InstanceCull};
 use super::super::occlusion::{Occlusion, ViewCulling};
 use super::super::timers::{Span, Timers};
 use super::super::*;
-use super::items::{Culling, Draw, Part, PooledRuns};
+use super::items::{Culling, Draw, Part, PoolKey, PooledRuns};
 use super::resources::{
     CustomSamplers, DrawList, MESH_SRVS, MaterialBinds, NO_PAGE, OwnLightmapMesh, OwnLightmaps, OwnMesh, SceneViews,
     TextureSamplers, custom_binds,
@@ -39,6 +39,7 @@ pub(super) struct ForwardTargets<'a, B: OwnBackend> {
 pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
     pub(super) single: &'a Program,
     pub(super) inst: &'a Program,
+    pub(super) inst_bindless: Option<&'a Program>,
     pub(super) lit: &'a Program,
     pub(super) skinned: &'a Program,
     pub(super) sky: &'a Program,
@@ -68,6 +69,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     lod_fade: &FastMap<ObjectId, (f32, bool)>,
     cover: &Cover,
     materials: &FastMap<usize, MaterialBinds<B>>,
+    material_ids: Option<&FastMap<usize, u32>>,
     scene_views: &SceneViews<'_, B>,
     targets: &ForwardTargets<'_, B>,
     programs: &ForwardPrograms<'_, B>,
@@ -221,14 +223,18 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         }
     }
     // Instanced runs of built-in materials whose meshes lie in the pool: drawn from its page, so that neighbouring
-    // runs of a material go by one multi-draw ([`PooledRuns`], backlog G-3).
+    // runs of a material (or across materials when bindless is on) go by one multi-draw ([`PooledRuns`], backlog G-3).
     let multi = multi_draw_casters() && !capturing && !overdraw;
+    let mat_id_of = |run: &[Item]| -> Option<u32> {
+        programs.inst_bindless.and(material_ids).and_then(|ids| ids.get(&(Arc::as_ptr(run[0].mat) as usize)).copied())
+    };
     let pooled: Vec<bool> = (runs.iter().zip(&lightmapped).zip(&customs))
         .map(|((&(run, transparent), lightmap), custom)| {
             let r = draws[run[0].rec].r;
+            let bindless = mat_id_of(run).is_some() && !lod_fade.contains_key(&r.go);
             multi
                 && !transparent
-                && run.len() > 1
+                && (bindless || run.len() > 1)
                 && r.instances.is_none()
                 && r.skin.is_none()
                 && lightmap.is_none()
@@ -270,7 +276,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 let recs = run.iter().map(|it| (draws[it.rec].slot as usize, draws[it.rec].r));
                 let indices = lightmap.as_ref().map_or(r.gpu.indices, |lm| lm.mesh.mesh.indices);
                 let geometry = if pooled[k] { (r.gpu.first_index, r.gpu.first_vertex as i32) } else { (0, 0) };
-                match gather.add_run(recs, indices, geometry, transparent) {
+                let mat_id = if pooled[k] { mat_id_of(run) } else { None };
+                match gather.add_run(recs, indices, geometry, transparent, mat_id) {
                     Some((offset, step, stream)) => Culling::Indirect(offset, step, stream),
                     None => Culling::Plain,
                 }
@@ -422,7 +429,14 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 _ => None,
             };
-            let pool_key = (Arc::as_ptr(it.mat) as usize, Arc::as_ptr(&mesh.vb) as usize);
+            let mat_key = Arc::as_ptr(it.mat) as usize;
+            let bindless_id = if pool { mat_id_of(run) } else { None };
+            let pool_key = match bindless_id {
+                Some(_) => {
+                    PoolKey::Bindless(it.mat.double_sided, materials[&mat_key].sampler, Arc::as_ptr(&mesh.vb) as usize)
+                }
+                None => PoolKey::Material(mat_key, Arc::as_ptr(&mesh.vb) as usize),
+            };
             if let Some(w) = waiting.take() {
                 if pool && w.joins(pool_key, &pool_object, pool_args) {
                     waiting = Some(w);
@@ -432,7 +446,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
             }
             if let Some(w) = waiting.as_mut() {
-                w.add(mesh, run.iter().map(|it| draws[it.rec].r), pool_args.is_some());
+                w.add(mesh, run.iter().map(|it| draws[it.rec].r), bindless_id, pool_args.is_some());
                 if plan.is_none() {
                     stats.draw_calls += 1;
                     stats.objects += run.len() as i32;
@@ -517,7 +531,38 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 (bound_mat, bound_mesh) = (None, None);
                 continue;
             }
-            let mat_key = Arc::as_ptr(it.mat) as usize;
+            if let Some(mid) = bindless_id {
+                let program = programs.inst_bindless.expect("bindless program");
+                let mut key = PipelineKey::with_id(
+                    program.id,
+                    VertexKind::MeshInstanced,
+                    Some(targets.main_format),
+                    Some(DEPTH_FORMAT),
+                );
+                (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                key.wireframe = targets.draw_mode == DrawMode::Wireframe;
+                list.set_pipeline(pipelines.get(device, program, &key)?);
+                let mb = &materials[&mat_key];
+                let [clamped, compare, point] =
+                    [programs.samplers.clamped, programs.samplers.compare, programs.samplers.point];
+                list.set_samplers(&[mb.sampler, compare, point, clamped])?;
+                let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+                scene_views.bind(&mut binds);
+                list.set_resources(&binds)?;
+                list.set_constants(1, bytemuck::bytes_of(&pool_object))?;
+                bound_mat = None;
+                let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
+                w.add(mesh, run.iter().map(|it| draws[it.rec].r), Some(mid), pool_args.is_some());
+                waiting = Some(w);
+                bound_mesh = None;
+                if plan.is_none() {
+                    stats.draw_calls += 1;
+                    stats.objects += run.len() as i32;
+                    stats.triangles += tris * run.len() as i32;
+                }
+                continue;
+            }
             // Between single and instanced draws of one material only the pipeline changes; a lightmapped draw
             // binds its lightmap too.
             let rebind = lightmap.is_some() || bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
@@ -585,7 +630,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             if pool {
                 // The first of pooled runs: its state is bound, its draw waits for the next runs.
                 let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
-                w.add(mesh, run.iter().map(|it| draws[it.rec].r), pool_args.is_some());
+                w.add(mesh, run.iter().map(|it| draws[it.rec].r), None, pool_args.is_some());
                 waiting = Some(w);
                 bound_mesh = None;
                 if plan.is_none() {

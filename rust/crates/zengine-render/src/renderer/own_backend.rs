@@ -82,6 +82,8 @@ pub(crate) trait OwnDevice<B: OwnBackend + ?Sized>: 'static {
     fn memory_used(&self) -> u64;
     fn present(&self, s: &mut B::Swapchain, list: B::CommandList, vsync: bool) -> Result<u64, String>;
     fn ray_queries(&self) -> bool;
+    fn bindless(&self) -> bool;
+    fn bindless_index(&self, v: &B::View) -> Option<u32>;
     fn reached(&self, value: u64) -> bool;
     fn read_back(&self, v: &B::View) -> Result<Vec<u8>, String>;
     #[cfg(target_os = "emscripten")]
@@ -130,6 +132,7 @@ pub(crate) trait OwnCommandList<B: OwnBackend + ?Sized>: 'static {
     fn set_targets(&mut self, colors: &[&B::View], depth: Option<&B::View>);
     fn set_textures(&mut self, views: &[Option<&B::View>]) -> Result<(), String>;
     fn set_unordered_storage(&mut self, binds: &[OwnBind<'_, B>]) -> Result<(), String>;
+    fn use_texture(&mut self, v: &B::View);
     fn set_vertex_buffer(&mut self, slot: u32, b: &B::Buffer, offset: u64);
     fn set_vertex_data(&mut self, slot: u32, data: &[u8]) -> Result<(), String>;
     fn write_buffer(&mut self, b: &B::Buffer, offset: u64, data: &[u8]) -> Result<(), String>;
@@ -279,6 +282,14 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn ray_queries(&self) -> bool {
                 Self::ray_queries(self)
+            }
+            #[inline(always)]
+            fn bindless(&self) -> bool {
+                Self::bindless(self)
+            }
+            #[inline(always)]
+            fn bindless_index(&self, v: &crate::$m::View) -> Option<u32> {
+                Self::bindless_index(self, v)
             }
             #[inline(always)]
             fn reached(&self, value: u64) -> bool {
@@ -472,6 +483,10 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn set_unordered_storage(&mut self, binds: &[OwnBind<'_, $tag>]) -> Result<(), String> {
                 Self::set_unordered_storage(self, binds)
+            }
+            #[inline(always)]
+            fn use_texture(&mut self, v: &crate::$m::View) {
+                Self::use_texture(self, v);
             }
             #[inline(always)]
             fn set_vertex_buffer(&mut self, slot: u32, b: &crate::$m::Buffer, offset: u64) {

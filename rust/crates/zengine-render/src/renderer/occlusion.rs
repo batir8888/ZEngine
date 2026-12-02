@@ -177,12 +177,13 @@ impl Gather {
         index_count: u32,
         geometry: (u32, i32),
         transparent: bool,
+        material: Option<u32>,
     ) -> Option<(u64, Step, bool)> {
         if recs.clone().any(|(_, r)| !r.bounds.is_valid()) {
             return None;
         }
         let n = recs.clone().count() as u32;
-        if n < 2 {
+        if n < 2 && material.is_none() {
             let (rec, r) = recs.clone().next().expect("a run");
             return self.add_object(rec, r, 1, index_count, transparent).map(|(offset, step)| (offset, step, false));
         }
@@ -192,7 +193,11 @@ impl Gather {
             let (center, half) = center_half(&r.bounds);
             let (bit, source) = (rec as u32, self.input.len() as u32);
             self.items.push(CullItem { center, draw, half, bit, source, count: 1, first, flags: 0 });
-            self.input.push(InstanceData::new(&r.world, Some(&r.normal)));
+            let data = match material {
+                Some(id) => InstanceData::with_material(&r.world, Some(&r.normal), id),
+                None => InstanceData::new(&r.world, Some(&r.normal)),
+            };
+            self.input.push(data);
         }
         self.output_used += n;
         Some((records, Step::Both, true))

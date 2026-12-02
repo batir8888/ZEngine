@@ -105,6 +105,19 @@ pub struct MaterialCb {
     pub misc5: [f32; 4],
 }
 
+/// Entry of the GPU material table (`t34`) for bindless built-in draws (`ZENGINE_BINDLESS`).
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct BindlessMaterial {
+    pub cb: MaterialCb,
+    /// Bindless SRV indices: albedo, normal, metallic-roughness, occlusion.
+    pub tex0: [u32; 4],
+    /// Bindless SRV indices: emission, detail albedo, detail normal, unused.
+    pub tex1: [u32; 4],
+}
+
+const _: () = assert!(size_of::<BindlessMaterial>() == 160);
+
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct PostCb {
@@ -135,6 +148,12 @@ impl InstanceData {
                 d.normal[r * 4..r * 4 + 4].copy_from_slice(&n.m[r]);
             }
         }
+        d
+    }
+
+    pub fn with_material(world: &Mat4, normals: Option<&Mat4>, material: u32) -> Self {
+        let mut d = Self::new(world, normals);
+        d.normal[3] = f32::from_bits(material);
         d
     }
 }

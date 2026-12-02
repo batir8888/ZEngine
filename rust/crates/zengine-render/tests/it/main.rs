@@ -3,6 +3,7 @@
 
 mod antialiasing;
 mod auto_lighting;
+mod bindless;
 mod builtin_shaders;
 mod cameras;
 mod common;

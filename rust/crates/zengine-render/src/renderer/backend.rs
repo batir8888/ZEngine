@@ -1255,6 +1255,32 @@ impl Renderer {
         }
     }
 
+    pub fn bindless_supported(&self) -> bool {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.bindless_supported(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.bindless_supported(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.bindless_supported(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.bindless_supported(),
+        }
+    }
+
+    pub fn set_bindless(&mut self, on: bool) {
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.set_bindless(on),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.set_bindless(on),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.set_bindless(on),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.set_bindless(on),
+        }
+    }
+
     pub fn occlusion_counts(&self, rt: &RenderTarget, camera: u64) -> Option<OcclusionCounts> {
         match &self.backend {
             #[cfg(windows)]

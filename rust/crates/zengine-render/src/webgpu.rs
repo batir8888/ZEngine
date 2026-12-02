@@ -1460,6 +1460,15 @@ impl Device {
         false
     }
 
+    /// WebGPU uses per-material bindings rather than bindless descriptor arrays.
+    pub fn bindless(&self) -> bool {
+        false
+    }
+
+    pub fn bindless_index(&self, _v: &View) -> Option<u32> {
+        None
+    }
+
     /// Fails: a browser cannot wait for the GPU ([`Device::read_back_start`] does not).
     pub fn read_back(&self, _v: &View) -> Result<Vec<u8>, String> {
         Err(NO_WAIT.into())
@@ -2066,6 +2075,8 @@ impl CommandList {
     pub fn bind_for_draws(&mut self) {
         self.compute = false;
     }
+
+    pub fn use_texture(&mut self, _v: &View) {}
 
     /// Constant buffer `b<slot>` of the next draws reads a copy of `data`; other draws keep theirs.
     pub fn set_constants(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {

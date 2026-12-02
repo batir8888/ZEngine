@@ -11,6 +11,39 @@ cbuffer MaterialCB : register(b2) {
 Texture2D emissionTex : register(t19);   // colour (sRGB), multiplies the emission colour
 Texture2D detailAlbedoTex : register(t8);   // raw: twice its value multiplies the albedo (0.5 grey neutral)
 Texture2D detailNormalTex : register(t9);   // tangent space, over the normal map
+#ifdef ZENGINE_BINDLESS
+struct ZEngineBindlessMaterial {
+    float4 matColor;
+    float4 emission;
+    float4 misc;
+    float4 tiling;
+    float4 misc2;
+    float4 misc3;
+    float4 misc4;
+    float4 misc5;
+    uint4 tex0;   // x: albedo, y: normal, z: metalRough, w: occlusion
+    uint4 tex1;   // x: emission, y: detailAlbedo, z: detailNormal, w: unused
+};
+StructuredBuffer<ZEngineBindlessMaterial> zengineMaterials : register(t34);
+#ifdef __spirv__
+[[vk::binding(0, 4)]] Texture2D zengineBindlessTex[];
+float4 ZEngineSampleBindless(uint idx, float2 uv, float bias) {
+    return zengineBindlessTex[NonUniformResourceIndex(idx)].SampleBias(samLinear, uv, bias);
+}
+void ZEngineBindlessDims(uint idx, out uint w, out uint h, out uint levels) {
+    zengineBindlessTex[NonUniformResourceIndex(idx)].GetDimensions(0, w, h, levels);
+}
+#else
+float4 ZEngineSampleBindless(uint idx, float2 uv, float bias) {
+    Texture2D tex = ResourceDescriptorHeap[NonUniformResourceIndex(idx)];
+    return tex.SampleBias(samLinear, uv, bias);
+}
+void ZEngineBindlessDims(uint idx, out uint w, out uint h, out uint levels) {
+    Texture2D tex = ResourceDescriptorHeap[NonUniformResourceIndex(idx)];
+    tex.GetDimensions(0, w, h, levels);
+}
+#endif
+#endif
 struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -18,6 +51,9 @@ struct VSOut {
     float3 nrm : TEXCOORD1;
     float2 uv : TEXCOORD2;
     float2 uv2 : TEXCOORD3;   // lightmap (lightmapped draws), else the second UV set (uv of meshes without one)
+#ifdef ZENGINE_BINDLESS
+    nointerpolation uint matId : TEXCOORD4;
+#endif
 };
 
 VSOut VSMesh(VSIn i) {
@@ -28,6 +64,9 @@ VSOut VSMesh(VSIn i) {
     o.nrm = mul(i.nrm, (float3x3)worldInvT);
     o.uv = i.uv;
     o.uv2 = i.uv;
+#ifdef ZENGINE_BINDLESS
+    o.matId = 0u;
+#endif
     return o;
 }
 
@@ -41,6 +80,9 @@ VSOut VSMeshLM(VSInLM i) {
     o.nrm = mul(i.nrm, (float3x3)worldInvT);
     o.uv = i.uv;
     o.uv2 = i.uv2 * lightmapST.xy + lightmapST.zw;
+#ifdef ZENGINE_BINDLESS
+    o.matId = 0u;
+#endif
     return o;
 }
 
@@ -60,6 +102,9 @@ VSOut VSMeshInst(VSInInst i) {
     o.nrm = mul(i.nrm, n);
     o.uv = i.uv;
     o.uv2 = i.uv;
+#ifdef ZENGINE_BINDLESS
+    o.matId = asuint(i.n0.w);
+#endif
     return o;
 }
 
@@ -77,6 +122,9 @@ VSOut VSSkinned(VSInSkin i) {
     o.nrm = mul(i.nrm, (float3x3)m);
     o.uv = i.uv;
     o.uv2 = i.uv1;
+#ifdef ZENGINE_BINDLESS
+    o.matId = 0u;
+#endif
     return o;
 }
 
@@ -93,10 +141,14 @@ float3 DecodeNormal(float2 f) {
 // The texture coordinates of a map (misc2.z bit: 1 albedo, 2 normal, 4 metallic/roughness, 8 occlusion, 16 emission,
 // 32 the detail maps): the second set when the material asks for it, never on lightmapped draws (their uv2 is the
 // lightmap's).
-float2 MapUv(VSOut i, uint bit) {
-    uint maps = lodFade.w > 0.5 ? 0u : (uint)(misc2.z + 0.5);
+float2 MapUvWith(VSOut i, uint bit, float mapUvBits, float4 matTiling) {
+    uint maps = lodFade.w > 0.5 ? 0u : (uint)(mapUvBits + 0.5);
     float2 uv = (maps & bit) != 0u ? i.uv2 : i.uv;
-    return uv * (bit == 32u ? tiling.zw : tiling.xy);
+    return uv * (bit == 32u ? matTiling.zw : matTiling.xy);
+}
+
+float2 MapUv(VSOut i, uint bit) {
+    return MapUvWith(i, bit, misc2.z, tiling);
 }
 
 // The built-in material. `gbuf` (screen-space reflections): xy octahedral normal, z smoothness, w reflectance at
@@ -113,39 +165,65 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
         float d = (bayer[q.y * 4 + q.x] + 0.5) / 16.0;
         if (lodFade.y > 0.5 ? d < 1.0 - lodFade.x : d >= lodFade.x) discard;
     }
+#ifdef ZENGINE_BINDLESS
+    ZEngineBindlessMaterial bm = zengineMaterials[i.matId];
+    float4 mColor = bm.matColor;
+    float4 mEmission = bm.emission;
+    float4 mMisc = bm.misc;
+    float4 mTiling = bm.tiling;
+    float4 mMisc2 = bm.misc2;
+    float4 mMisc3 = bm.misc3;
+    float4 mMisc4 = bm.misc4;
+    float4 mMisc5 = bm.misc5;
+    #define ZE_UV(bit) MapUvWith(i, bit, mMisc2.z, mTiling)
+    #define ZE_SAMPLE(regTex, idx, uv) ZEngineSampleBindless(idx, uv, debugParams.w)
+    #define ZE_DIMS(regTex, idx, w, h, levels) ZEngineBindlessDims(idx, w, h, levels)
+#else
+    float4 mColor = matColor;
+    float4 mEmission = emission;
+    float4 mMisc = misc;
+    float4 mTiling = tiling;
+    float4 mMisc2 = misc2;
+    float4 mMisc3 = misc3;
+    float4 mMisc4 = misc4;
+    float4 mMisc5 = misc5;
+    #define ZE_UV(bit) MapUv(i, bit)
+    #define ZE_SAMPLE(regTex, idx, uv) regTex.SampleBias(samLinear, uv, debugParams.w)
+    #define ZE_DIMS(regTex, idx, w, h, levels) regTex.GetDimensions(0, w, h, levels)
+#endif
     float3 N = normalize(i.nrm);
     if (!front) N = -N;
-    if (misc3.x > 0.5) {
-        float2 nuv = MapUv(i, 2u);
-        float3 tn = normalTex.SampleBias(samLinear, nuv, debugParams.w).xyz * 2.0 - 1.0;
-        tn.xy *= misc3.y;
+    if (mMisc3.x > 0.5) {
+        float2 nuv = ZE_UV(2u);
+        float3 tn = ZE_SAMPLE(normalTex, bm.tex0.y, nuv).xyz * 2.0 - 1.0;
+        tn.xy *= mMisc3.y;
         N = PerturbNormal(N, i.wpos, nuv, tn);
     }
-    if (misc3.z > 0.5) {   // the detail normal tilts the surface again, in the frame of its own coordinates
-        float2 duv = MapUv(i, 32u);
-        float3 dn = detailNormalTex.SampleBias(samLinear, duv, debugParams.w).xyz * 2.0 - 1.0;
-        dn.xy *= misc3.w;
+    if (mMisc3.z > 0.5) {   // the detail normal tilts the surface again, in the frame of its own coordinates
+        float2 duv = ZE_UV(32u);
+        float3 dn = ZE_SAMPLE(detailNormalTex, bm.tex1.z, duv).xyz * 2.0 - 1.0;
+        dn.xy *= mMisc3.w;
         N = PerturbNormal(N, i.wpos, duv, dn);
     }
     float3 V = normalize(cameraPos.xyz - i.wpos);
-    float3 albedo = ToLinear(matColor.rgb * tint.rgb);
-    float alpha = matColor.a * tint.a;
-    if (misc.w > 0.5) {
-        float4 t = albedoTex.SampleBias(samLinear, MapUv(i, 1u), debugParams.w);
+    float3 albedo = ToLinear(mColor.rgb * tint.rgb);
+    float alpha = mColor.a * tint.a;
+    if (mMisc.w > 0.5) {
+        float4 t = ZE_SAMPLE(albedoTex, bm.tex0.x, ZE_UV(1u));
         albedo *= t.rgb;
         alpha *= t.a;
     }
-    if (misc5.w > 0.5) albedo *= detailAlbedoTex.SampleBias(samLinear, MapUv(i, 32u), debugParams.w).rgb * 2.0;
-    if (misc2.x > 0.5 && misc2.x < 1.5) clip(alpha - misc2.y);
-    float outAlpha = misc2.x > 1.5 ? saturate(alpha) : 1.0;
-    float3 em = ToLinear(emission.rgb);
-    if (misc5.z > 0.5) em *= emissionTex.SampleBias(samLinear, MapUv(i, 16u), debugParams.w).rgb;
+    if (mMisc5.w > 0.5) albedo *= ZE_SAMPLE(detailAlbedoTex, bm.tex1.y, ZE_UV(32u)).rgb * 2.0;
+    if (mMisc2.x > 0.5 && mMisc2.x < 1.5) clip(alpha - mMisc2.y);
+    float outAlpha = mMisc2.x > 1.5 ? saturate(alpha) : 1.0;
+    float3 em = ToLinear(mEmission.rgb);
+    if (mMisc5.z > 0.5) em *= ZE_SAMPLE(emissionTex, bm.tex1.x, ZE_UV(16u)).rgb;
     // Scene view draw modes.
     int dm = (int)(debugParams.x + 0.5);
     if (dm == 3) return float4(albedo + em, outAlpha);                       // unlit: textures and colors only
     if (dm == 5) return float4(ToLinear(N * 0.5 + 0.5), 1.0);                // world normals
     if (dm == 6) {                                                           // UV checker
-        float2 c = floor(i.uv * tiling.xy * 8.0);
+        float2 c = floor(i.uv * mTiling.xy * 8.0);
         float ch = fmod(abs(c.x + c.y), 2.0);
         float3 base = lerp(float3(0.22, 0.22, 0.25), float3(0.9, 0.9, 0.92), ch);
         return float4(ToLinear(base * float3(0.55 + 0.45 * frac(i.uv.x), 0.55 + 0.45 * frac(i.uv.y), 1.0)), 1.0);
@@ -153,11 +231,11 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     if (dm == 7) return float4(0.07, 0.035, 0.015, 1.0);                     // overdraw (additive)
     if (dm == 8) {                                                           // mip level of the albedo texture
         float3 tintMip = float3(0.5, 0.5, 0.5);
-        if (misc.w > 0.5) {
+        if (mMisc.w > 0.5) {
             // CalculateLevelOfDetail has no SPIR-V -> WGSL path (naga): the same estimate from derivatives.
             uint mw, mh, mlevels;
-            albedoTex.GetDimensions(0, mw, mh, mlevels);
-            float2 texel = i.uv * tiling.xy * float2(mw, mh);
+            ZE_DIMS(albedoTex, bm.tex0.x, mw, mh, mlevels);
+            float2 texel = i.uv * mTiling.xy * float2(mw, mh);
             float lod = 0.5 * log2(max(max(dot(ddx(texel), ddx(texel)), dot(ddy(texel), ddy(texel))), 1e-8));
             float3 ramp[5] = {float3(1, 0.2, 0.15), float3(1, 0.75, 0.1), float3(0.2, 0.9, 0.25), float3(0.15, 0.8, 0.95), float3(0.2, 0.3, 1)};
             int l0 = (int)clamp(floor(lod), 0, 4), l1 = min(l0 + 1, 4);
@@ -168,27 +246,30 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     if (dm == 9) return float4(0.02, 0.02, 0.025, 1.0);                      // wireframe overlay lines
     if (dm == 4) { albedo = float3(0.75, 0.75, 0.75); em = 0; }              // lighting only
     float fog = FogFactor(length(cameraPos.xyz - i.wpos));
-    if (misc.z > 0.5) return float4(lerp(albedo + em, ToLinear(fogColor.rgb), fog), outAlpha);
+    if (mMisc.z > 0.5) return float4(lerp(albedo + em, ToLinear(fogColor.rgb), fog), outAlpha);
 
-    float metallic = misc4.x, roughness = misc4.y, ao = 1.0;
-    if (misc5.x > 0.5) {
-        float3 mr = metalRoughTex.SampleBias(samLinear, MapUv(i, 4u), debugParams.w).rgb;   // glTF layout: G roughness, B metallic
+    float metallic = mMisc4.x, roughness = mMisc4.y, ao = 1.0;
+    if (mMisc5.x > 0.5) {
+        float3 mr = ZE_SAMPLE(metalRoughTex, bm.tex0.z, ZE_UV(4u)).rgb;   // glTF layout: G roughness, B metallic
         roughness *= mr.g;
         metallic *= mr.b;
     }
-    if (misc5.y > 0.5) ao = lerp(1.0, occlusionTex.SampleBias(samLinear, MapUv(i, 8u), debugParams.w).r, misc4.z);
+    if (mMisc5.y > 0.5) ao = lerp(1.0, ZE_SAMPLE(occlusionTex, bm.tex0.w, ZE_UV(8u)).r, mMisc4.z);
     if (dm == 4) metallic = 0.0;
     // Lightmapped objects take their ambient light from the lightmap, the others from the probes / the scene.
     float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos);
     float3 indirectLight;
     float specShare;
-    float3 lit = ZEnginePBRParts(albedo, saturate(metallic), roughness, ao, misc.x, N, i.wpos, ambientLight,
+    float3 lit = ZEnginePBRParts(albedo, saturate(metallic), roughness, ao, mMisc.x, N, i.wpos, ambientLight,
                                  indirectLight, specShare) + em;
-    float3 F0 = lerp((0.16 * misc.x).xxx, albedo, saturate(metallic));
+    float3 F0 = lerp((0.16 * mMisc.x).xxx, albedo, saturate(metallic));
     gbuf = float4(EncodeNormal(N), (1.0 - saturate(roughness)) * (1.0 - fog), dot(F0, 1.0 / 3.0));
     indirect = float4(indirectLight * (1.0 - fog), specShare);
     float viewZ = dot(i.wpos - cameraPos.xyz, cameraFwd.xyz);
     diffuse = float4(albedo * (1.0 - saturate(metallic)) * (1.0 - fog), lodFade.w > 0.5 ? -viewZ : viewZ);
+    #undef ZE_UV
+    #undef ZE_SAMPLE
+    #undef ZE_DIMS
     return float4(lerp(lit, ToLinear(fogColor.rgb), fog), outAlpha);
 }
 

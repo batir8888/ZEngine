@@ -47,6 +47,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// Runs of one mesh drawn instanced, without and with the g-buffer.
     mesh_inst: Program,
     mesh_inst_g: Program,
+    /// Bindless instanced variants (`ZENGINE_BINDLESS=1`): plain, g-buffer, GI.
+    mesh_inst_bindless: Option<(Program, Program, Program)>,
     /// Lightmapped meshes (the lightmap UVs as a second stream), without and with the g-buffer.
     mesh_lm: Program,
     mesh_lm_g: Program,
@@ -90,6 +92,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     grid: LightGrid,
     /// The light grid's cells (t33), grown as needed.
     cells: Option<B::Buffer>,
+    /// Bindless material table (`t34`), grown as needed.
+    material_table: Option<B::Buffer>,
     cascades: Option<ShadowMap<B>>,
     local: Option<ShadowMap<B>>,
     /// The lights that had local shadow slices, per GI view, and the light each slice held.
@@ -124,11 +128,22 @@ impl<B: OwnBackend> ScenePass<B> {
         let mut compare = SamplerDesc::new(Filter::Linear, Address::BorderWhite);
         compare.mip = Filter::Nearest;
         compare.compare = Some(Compare::LessEqual);
+        let mesh_inst_bindless = if device.bindless() {
+            let defs = vec!["ZENGINE_BINDLESS=1".to_owned()];
+            Some((
+                builtin_program_defines::<B>("VSMeshInst", Some("PSMesh"), &defs)?,
+                Program { outputs: 2, ..builtin_program_defines::<B>("VSMeshInst", Some("PSMeshG"), &defs)? },
+                Program { outputs: 4, ..builtin_program_defines::<B>("VSMeshInst", Some("PSMeshGI"), &defs)? },
+            ))
+        } else {
+            None
+        };
         Ok(ScenePass {
             mesh: builtin_program::<B>("VSMesh", Some("PSMesh"))?,
             mesh_g: Program { outputs: 2, ..builtin_program::<B>("VSMesh", Some("PSMeshG"))? },
             mesh_inst: builtin_program::<B>("VSMeshInst", Some("PSMesh"))?,
             mesh_inst_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshInst", Some("PSMeshG"))? },
+            mesh_inst_bindless,
             mesh_lm: builtin_program::<B>("VSMeshLM", Some("PSMesh"))?,
             mesh_lm_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshLM", Some("PSMeshG"))? },
             mesh_gi: Program { outputs: 4, ..builtin_program::<B>("VSMesh", Some("PSMeshGI"))? },
@@ -156,6 +171,7 @@ impl<B: OwnBackend> ScenePass<B> {
             white: white_texture::<B>(device)?,
             grid: LightGrid::default(),
             cells: None,
+            material_table: None,
             cascades: None,
             local: None,
             holders: FastMap::default(),
@@ -246,8 +262,10 @@ impl<B: OwnBackend> State<B> {
             capture,
             virtual_textures,
             temporal: temporal_programs,
+            bindless_on,
             ..
         } = self;
+        let bindless_on = *bindless_on;
         let pass = pass.as_mut().expect("made");
         timers.harvest(device, false);
         if vp.history != 0 {
@@ -633,6 +651,28 @@ impl<B: OwnBackend> State<B> {
         } else {
             (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm, &pass.skinned)
         };
+        let inst_bindless = if bindless_on {
+            pass.mesh_inst_bindless.as_ref().map(|(plain, g, gi)| {
+                if gi_on {
+                    gi
+                } else if gbuffer.is_some() {
+                    g
+                } else {
+                    plain
+                }
+            })
+        } else {
+            None
+        };
+        let bindless_table = if inst_bindless.is_some() {
+            resources::build_bindless_table(device, &mut list, white.as_ref(), &materials, &mut pass.material_table)?
+        } else {
+            None
+        };
+        let (material_ids, material_range) = match bindless_table {
+            Some((ids, range)) => (Some(ids), Some(range)),
+            None => (None, None),
+        };
         let scene_views = SceneViews::<B> {
             sky: sky.map(|v| &**v),
             reflections,
@@ -640,6 +680,7 @@ impl<B: OwnBackend> State<B> {
             cascades: cascade_map,
             local: local_map,
             cells: cells.as_ref().map(|(buffer, range)| (*buffer, *range)),
+            materials: pass.material_table.as_ref().zip(material_range),
         };
         let opaque_snapshot = temporal_frame.as_ref().map(|(h, _, _)| h.opaque.clone());
         let forward_targets = forward::ForwardTargets::<B> {
@@ -658,6 +699,7 @@ impl<B: OwnBackend> State<B> {
         let forward_programs = forward::ForwardPrograms::<B> {
             single,
             inst,
+            inst_bindless: inst_bindless.filter(|_| material_ids.is_some()),
             lit,
             skinned,
             sky: &pass.sky,
@@ -683,6 +725,7 @@ impl<B: OwnBackend> State<B> {
             &lod.fade,
             &cover,
             &materials,
+            material_ids.as_ref(),
             &scene_views,
             &forward_targets,
             &forward_programs,

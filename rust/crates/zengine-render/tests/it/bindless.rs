@@ -1,0 +1,315 @@
+//! Bindless textures and GPU material table (backlog G-3): image equivalence with the fallback path across
+//! forward, occlusion culling, and SSR/SSRTGI modes, plus safe slot reclamation when textures are dropped.
+
+use std::sync::Arc;
+
+use zengine_assets::{AssetDatabase, Material, Texture};
+use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
+use zengine_render::{Renderer, ViewParams};
+use zengine_scene::Scene;
+use zengine_scene::components::{Light, MeshRenderer, register_builtin_components};
+
+use crate::common::skip_or_fail;
+
+const W: u32 = 320;
+const H: u32 = 180;
+
+fn renderer() -> Option<Renderer> {
+    register_builtin_components();
+    match Renderer::headless() {
+        Ok(r) => Some(r),
+        Err(e) if std::env::var_os("CI").is_some() => {
+            eprintln!("skipped: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+fn tex_2x2(srgb: bool, pixels: [[u8; 4]; 4]) -> Arc<Texture> {
+    Arc::new(Texture {
+        width: 2,
+        height: 2,
+        srgb,
+        mipmaps: false,
+        rgba: pixels.into_iter().flatten().collect(),
+        ..Default::default()
+    })
+}
+
+fn tex_1x1(srgb: bool, rgba: [u8; 4]) -> Arc<Texture> {
+    Arc::new(Texture { width: 1, height: 1, srgb, mipmaps: false, rgba: rgba.to_vec(), ..Default::default() })
+}
+
+fn add_mesh(scene: &mut Scene, name: &str, pos: Vec3, scale: Vec3, mesh: &str, material: &str) {
+    let go = scene.create(name, None);
+    let mut t = scene.transform_mut(go);
+    t.local_position = pos;
+    t.local_scale = scale;
+    drop(t);
+    let id = scene.add_component(go, "MeshRenderer").unwrap();
+    let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.mesh = mesh.into();
+    mr.material = material.into();
+}
+
+fn assert_images_close(a: &[u8], b: &[u8], label: &str) {
+    assert_eq!(a.len(), b.len());
+    let mut max_diff = 0u8;
+    let mut diffs = 0usize;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let d = x.abs_diff(y);
+        if d > 1 {
+            diffs += 1;
+            max_diff = max_diff.max(d);
+        }
+    }
+    assert_eq!(diffs, 0, "{label}: {diffs} channels differ by more than 1 (max diff {max_diff})");
+}
+
+#[test]
+fn bindless_matches_fallback() {
+    let Some(mut r) = renderer() else { return };
+    if !r.bindless_supported() {
+        skip_or_fail("device does not support bindless textures");
+        return;
+    }
+
+    let mut db = AssetDatabase::new();
+    // Register distinct textures covering all 7 built-in material slots.
+    db.register_transient_texture(
+        "bl:albedo_a",
+        Some(tex_2x2(true, [[220, 60, 40, 255], [40, 200, 70, 255], [60, 80, 230, 255], [230, 220, 50, 255]])),
+    );
+    db.register_transient_texture(
+        "bl:albedo_b",
+        Some(tex_2x2(true, [[50, 180, 220, 255], [220, 50, 190, 255], [190, 220, 60, 255], [240, 240, 240, 255]])),
+    );
+    db.register_transient_texture(
+        "bl:cutout_tex",
+        Some(tex_2x2(true, [[255, 220, 40, 255], [255, 220, 40, 0], [40, 220, 255, 0], [40, 220, 255, 255]])),
+    );
+    db.register_transient_texture(
+        "bl:normal",
+        Some(tex_2x2(false, [[180, 128, 240, 255], [90, 170, 240, 255], [128, 90, 240, 255], [160, 160, 240, 255]])),
+    );
+    db.register_transient_texture("bl:mr", Some(tex_1x1(false, [0, 80, 200, 255])));
+    db.register_transient_texture("bl:ao", Some(tex_1x1(false, [140, 140, 140, 255])));
+    db.register_transient_texture("bl:emission", Some(tex_1x1(true, [40, 210, 255, 255])));
+    db.register_transient_texture("bl:detail_albedo", Some(tex_1x1(false, [192, 160, 96, 255])));
+    db.register_transient_texture("bl:detail_normal", Some(tex_1x1(false, [140, 110, 250, 255])));
+
+    let meshes = ["builtin:Cube", "builtin:Sphere", "builtin:Cylinder", "builtin:Capsule"];
+    let mut mats = Vec::new();
+    for i in 0..18 {
+        let mut m = Material {
+            color: Color::rgba(
+                0.25 + ((i * 37) % 100) as f32 * 0.007,
+                0.25 + ((i * 53) % 100) as f32 * 0.007,
+                0.25 + ((i * 71) % 100) as f32 * 0.007,
+                1.0,
+            ),
+            roughness: 0.2 + (i % 5) as f32 * 0.15,
+            metallic: if i % 3 == 0 { 0.85 } else { 0.1 },
+            tiling: Vec2::new(1.0 + (i % 3) as f32 * 0.5, 1.0),
+            ..Default::default()
+        };
+        match i % 6 {
+            0 => {
+                m.albedo_map = "bl:albedo_a".into();
+                m.normal_map = "bl:normal".into();
+                m.normal_scale = 0.8;
+            }
+            1 => {
+                m.albedo_map = "bl:albedo_b".into();
+                m.metallic_roughness_map = "bl:mr".into();
+                m.occlusion_map = "bl:ao".into();
+                m.occlusion_strength = 0.7;
+            }
+            2 => {
+                m.albedo_map = "bl:cutout_tex".into();
+                m.blend_mode = 1;
+                m.cutoff = 0.5;
+                m.double_sided = true;
+            }
+            3 => {
+                m.emission = Color::rgba(0.6, 0.4, 0.2, 1.0);
+                m.emission_map = "bl:emission".into();
+                m.detail_albedo_map = "bl:detail_albedo".into();
+                m.detail_normal_map = "bl:detail_normal".into();
+                m.detail_tiling = Vec2::new(2.0, 2.0);
+                m.detail_normal_scale = 0.6;
+            }
+            4 => {
+                m.shader = "Unlit".into();
+                m.albedo_map = "bl:albedo_a".into();
+            }
+            _ => {
+                m.double_sided = i % 2 == 1;
+            }
+        }
+        let name = format!("bl:mat{i}");
+        db.register_transient_material(&name, Some(Arc::new(m)));
+        mats.push(name);
+    }
+
+    let mut scene = Scene::new();
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(45.0, -35.0, 0.0));
+    scene.add(sun, Light { intensity: 1.5, shadows: false, ..Default::default() });
+
+    // Mix single-instance and multi-instance objects across different materials and pooled meshes.
+    for (i, mat) in mats.iter().enumerate() {
+        let x = ((i % 6) as f32 - 2.5) * 1.8;
+        let z = (i / 6) as f32 * 2.2 - 1.5;
+        let mesh = meshes[i % meshes.len()];
+        add_mesh(&mut scene, &format!("Single{i}"), Vec3::new(x, 0.6, z), Vec3::ONE, mesh, mat);
+        if i % 3 == 0 {
+            add_mesh(
+                &mut scene,
+                &format!("Pair{i}"),
+                Vec3::new(x + 0.5, 1.8, z),
+                Vec3::new(0.65, 0.65, 0.65),
+                mesh,
+                mat,
+            );
+        }
+    }
+    add_mesh(&mut scene, "Ground", Vec3::new(0.0, 0.0, 1.5), Vec3::new(2.0, 1.0, 2.0), "builtin:Plane", &mats[5]);
+
+    let eye = Vec3::new(0.0, 4.2, -7.5);
+    let base_vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.5, 1.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(55.0 * DEG2RAD, W as f32 / H as f32, 0.1, 100.0),
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+
+    // 1. Plain forward pass.
+    let (mut rt_on, mut rt_off) = (r.create_render_target(W, H), r.create_render_target(W, H));
+    r.set_bindless(true);
+    r.render_scene(&mut db, &mut scene, &base_vp, &mut rt_on);
+    let img_on = r.readback_rgba(&rt_on).unwrap();
+    r.set_bindless(false);
+    r.render_scene(&mut db, &mut scene, &base_vp, &mut rt_off);
+    let img_off = r.readback_rgba(&rt_off).unwrap();
+    assert_images_close(&img_on, &img_off, "forward");
+
+    // 2. Occlusion culling (early + late indirect multi-draw).
+    r.set_occlusion_min_triangles(0);
+    let occ_vp = ViewParams { occlusion_culling: true, history: 42, ..base_vp.clone() };
+    let (mut rt_occ_on, mut rt_occ_off) = (r.create_render_target(W, H), r.create_render_target(W, H));
+    r.set_bindless(true);
+    for _ in 0..3 {
+        r.render_scene(&mut db, &mut scene, &occ_vp, &mut rt_occ_on);
+    }
+    let occ_on = r.readback_rgba(&rt_occ_on).unwrap();
+    r.set_bindless(false);
+    for _ in 0..3 {
+        r.render_scene(&mut db, &mut scene, &occ_vp, &mut rt_occ_off);
+    }
+    let occ_off = r.readback_rgba(&rt_occ_off).unwrap();
+    assert_images_close(&occ_on, &occ_off, "occlusion");
+
+    // 3. Post-processing + SSR (exercises PSMeshG bindless) and SSR + SSRTGI (exercises PSMeshGI bindless).
+    // Use fresh Renderer instances so PostPass::time starts at 0.0 identically for both runs.
+    let mut ssr_vp = base_vp.clone();
+    ssr_vp.post.enabled = true;
+    ssr_vp.post.ssr = true;
+    ssr_vp.post.ssrtgi = false;
+    ssr_vp.post.bloom = false;
+    ssr_vp.post.tonemap = 0;
+
+    let mut gi_vp = ssr_vp.clone();
+    gi_vp.post.ssrtgi = true;
+
+    for (label, vp, frames) in [("ssr", &ssr_vp, 1), ("ssr+ssrtgi", &gi_vp, 2)] {
+        let mut r_on = renderer().unwrap();
+        let mut r_off = renderer().unwrap();
+        r_on.set_bindless(true);
+        r_off.set_bindless(false);
+        let (mut rt_on, mut rt_off) = (r_on.create_render_target(W, H), r_off.create_render_target(W, H));
+        for _ in 0..frames {
+            r_on.render_scene(&mut db, &mut scene, vp, &mut rt_on);
+            r_off.render_scene(&mut db, &mut scene, vp, &mut rt_off);
+        }
+        let img_on = r_on.readback_rgba(&rt_on).unwrap();
+        let img_off = r_off.readback_rgba(&rt_off).unwrap();
+        assert_images_close(&img_on, &img_off, label);
+        let m1 = r_on.debug_messages();
+        let m2 = r_off.debug_messages();
+        assert!(m1.is_empty(), "{label} (on) debug messages:\n{}", m1.join("\n"));
+        assert!(m2.is_empty(), "{label} (off) debug messages:\n{}", m2.join("\n"));
+    }
+
+    let msgs = r.debug_messages();
+    assert!(msgs.is_empty(), "backend debug messages:\n{}", msgs.join("\n"));
+}
+
+#[test]
+fn bindless_texture_drop_and_reuse() {
+    let Some(mut r) = renderer() else { return };
+    if !r.bindless_supported() {
+        skip_or_fail("device does not support bindless textures");
+        return;
+    }
+    r.set_bindless(true);
+
+    let mut db = AssetDatabase::new();
+    db.register_transient_texture("bl:drop_tex", Some(tex_1x1(true, [240, 20, 20, 255])));
+    db.register_transient_material(
+        "bl:drop_mat",
+        Some(Arc::new(Material {
+            shader: "Unlit".into(),
+            color: Color::WHITE,
+            albedo_map: "bl:drop_tex".into(),
+            ..Default::default()
+        })),
+    );
+    let mut scene = Scene::new();
+    add_mesh(&mut scene, "Quad", Vec3::ZERO, Vec3::new(6.0, 6.0, 6.0), "builtin:Cube", "bl:drop_mat");
+
+    let eye = Vec3::new(0.0, 0.0, -4.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 20.0),
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(64, 64);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px1 = r.readback_rgba(&rt).unwrap();
+    let center1 = &px1[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+    assert!(center1[0] > 180 && center1[1] < 40 && center1[2] < 40, "expected red, got {center1:?}");
+
+    // Drop the old texture and material, render an empty frame so GPU retires old references, then upload green.
+    db.register_transient_texture("bl:drop_tex", None);
+    db.register_transient_material("bl:drop_mat", None);
+    let mut empty = Scene::new();
+    r.render_scene(&mut db, &mut empty, &vp, &mut rt);
+    r.render_scene(&mut db, &mut empty, &vp, &mut rt);
+
+    db.register_transient_texture("bl:new_tex", Some(tex_1x1(true, [20, 240, 30, 255])));
+    db.register_transient_material(
+        "bl:new_mat",
+        Some(Arc::new(Material {
+            shader: "Unlit".into(),
+            color: Color::WHITE,
+            albedo_map: "bl:new_tex".into(),
+            ..Default::default()
+        })),
+    );
+    let mut scene2 = Scene::new();
+    add_mesh(&mut scene2, "Quad2", Vec3::ZERO, Vec3::new(6.0, 6.0, 6.0), "builtin:Cube", "bl:new_mat");
+    r.render_scene(&mut db, &mut scene2, &vp, &mut rt);
+    let px2 = r.readback_rgba(&rt).unwrap();
+    let center2 = &px2[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
+    assert!(center2[1] > 180 && center2[0] < 40 && center2[2] < 40, "expected green, got {center2:?}");
+
+    let msgs = r.debug_messages();
+    assert!(msgs.is_empty(), "backend debug messages:\n{}", msgs.join("\n"));
+}

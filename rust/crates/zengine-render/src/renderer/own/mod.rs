@@ -102,6 +102,8 @@ pub(crate) struct State<B: OwnBackend> {
     sprites: super::sprite_quads::SpriteQuads,
     /// Visual effects: their programs by asset version and particle buffers by component.
     effects: effects::Effects<B>,
+    /// Use bindless material tables + descriptor indexing when the device supports it.
+    bindless_on: bool,
     /// What was reported as not ported, once each.
     warned: Mutex<FastSet<&'static str>>,
 }
@@ -112,6 +114,7 @@ impl<B: OwnBackend> State<B> {
         let device = B::Device::new(debug)?;
         let backbuffer = render_target::<B>(&device, 1, 1)?;
         let timers = timers::Timers::new(&device);
+        let bindless_on = device.bindless() && std::env::var_os("ZENGINE_BINDLESS").is_none_or(|v| v != "0");
         Ok(State {
             timers,
             capture: Capture::default(),
@@ -147,6 +150,7 @@ impl<B: OwnBackend> State<B> {
             lines: Default::default(),
             sprites: Default::default(),
             effects: Default::default(),
+            bindless_on,
             warned: Mutex::new(FastSet::default()),
         })
     }
@@ -724,6 +728,14 @@ impl<B: OwnBackend> State<B> {
         self.occlusion.min_triangles = triangles;
     }
 
+    pub fn bindless_supported(&self) -> bool {
+        self.device.bindless()
+    }
+
+    pub fn set_bindless(&mut self, on: bool) {
+        self.bindless_on = on && self.device.bindless();
+    }
+
     pub fn occlusion_counts(&self, rt: &RenderTarget, camera: u64) -> Option<OcclusionCounts> {
         let views = rt.occlusion_own.as_ref()?.downcast_ref::<Vec<occlusion::ViewCulling<B>>>()?;
         let view = views.iter().find(|v| v.camera == camera)?;
@@ -808,10 +820,14 @@ fn cullings<B: OwnBackend>(rt: &mut RenderTarget) -> &mut Vec<occlusion::ViewCul
 /// Entry points `vs` and `ps` of the built-in shaders as the backend's program (through the disk cache), one colour target
 /// (none without a fragment stage).
 fn builtin_program<B: OwnBackend>(vs: &str, ps: Option<&str>) -> Result<Program, String> {
+    builtin_program_defines::<B>(vs, ps, &[])
+}
+
+fn builtin_program_defines<B: OwnBackend>(vs: &str, ps: Option<&str>, defines: &[String]) -> Result<Program, String> {
     let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
-    let (vs, listing) = B::compile_stage(&source, vs, Stage::Vertex, &[])?;
+    let (vs, listing) = B::compile_stage(&source, vs, Stage::Vertex, defines)?;
     let ps = match ps {
-        Some(ps) => Some(B::compile_stage(&source, ps, Stage::Fragment, &[])?.0),
+        Some(ps) => Some(B::compile_stage(&source, ps, Stage::Fragment, defines)?.0),
         None => None,
     };
     let semantics = crate::dxil_reflect::input_semantics(&listing)?;

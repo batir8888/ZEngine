@@ -959,6 +959,57 @@ fn scene_kinds(g: &mut Gen, a: &Assets) {
     g.save_scene(&mut s, "Kinds300");
 }
 
+/// 3000 renderers sharing 10 rock meshes across 300 distinct textured built-in materials (backlog G-3: bindless
+/// material table + multi-draw across materials).
+fn scene_mats(g: &mut Gen) {
+    let _ = std::fs::create_dir_all(g.root.join("Assets/Textures/Mats"));
+    let _ = std::fs::create_dir_all(g.root.join("Assets/Materials/Mats"));
+    for i in 0..KINDS {
+        g.write_noise_texture(&format!("Assets/Textures/Mats/Mat{i}.png"), i + 1000, 32);
+    }
+    g.db.refresh();
+    for i in 0..KINDS {
+        let h = i as f32 / KINDS as f32;
+        let m = Material {
+            color: Color::rgba(0.3 + 0.7 * h, 0.8 - 0.5 * h, 0.4 + 0.3 * (h * 12.0).sin(), 1.0),
+            roughness: 0.2 + 0.6 * ((i * 7) % 11) as f32 / 10.0,
+            metallic: if i % 5 == 0 { 0.8 } else { 0.1 },
+            albedo_map: g.reference(&format!("Assets/Textures/Mats/Mat{i}.png")),
+            ..Default::default()
+        };
+        g.write(&format!("Assets/Materials/Mats/Mat{i}.mat"), &dump(&m.to_json(), 2));
+    }
+    g.db.refresh();
+    let rocks: Vec<String> = (0..10).map(|k| g.reference(&format!("Assets/Models/Rocks/Rock{k}.obj"))).collect();
+    let mats: Vec<String> = (0..KINDS).map(|i| g.reference(&format!("Assets/Materials/Mats/Mat{i}.mat"))).collect();
+    if rocks.iter().any(String::is_empty) || mats.iter().any(String::is_empty) {
+        println!("  Mats300 asset import failed");
+        return;
+    }
+    let mut s = Scene::new();
+    add_camera(&mut s, Vec3::new(0.0, 30.0, -70.0), Vec3::new(0.0, 0.0, 20.0), perspective());
+    add_sun(&mut s, true);
+    for i in 0..KINDS * 10 {
+        let (x, z) = (i % 60, i / 60);
+        let h = i.wrapping_mul(2654435761);
+        let go = s.create(&format!("MatRock{i}"), None);
+        let mut t = s.transform_mut(go);
+        t.local_position = Vec3::new((x as f32 - 30.0) * 3.0, 0.0, z as f32 * 2.0);
+        t.local_rotation = Quat::euler(Vec3::new(0.0, (h % 360) as f32, 0.0));
+        let size = 1.0 + ((h >> 12) & 3) as f32 * 0.4;
+        t.local_scale = Vec3::new(size, size, size);
+        drop(t);
+        mesh_renderer(&mut s, go, &rocks[(i % 10) as usize], &mats[((i * 7) % KINDS) as usize]);
+    }
+    let ground = s.create("Ground", None);
+    let mut t = s.transform_mut(ground);
+    t.local_position = Vec3::new(0.0, 0.0, 50.0);
+    t.local_scale = Vec3::new(20.0, 1.0, 12.0);
+    drop(t);
+    mesh_renderer(&mut s, ground, "builtin:Plane", "");
+    g.save_scene(&mut s, "Mats300");
+}
+
 fn scene_entities(g: &Gen) {
     for (name, spawner) in [
         ("Entities100k", "BenchEntities"),
@@ -1062,6 +1113,7 @@ fn generate(root: &Path) -> Result<(), String> {
     scene_ui(&g);
     scene_big_world(&g, &a);
     scene_kinds(&mut g, &a);
+    scene_mats(&mut g);
     scene_textures(&g, &a);
     scene_anim(&g, &a);
     scene_physics_2d(&g, &a);
@@ -1084,6 +1136,7 @@ fn generate(root: &Path) -> Result<(), String> {
         "UIHeavy",
         "BigWorld",
         "Kinds300",
+        "Mats300",
         "Textures100",
         "Anim200",
         "Physics2D500",
