@@ -27,6 +27,7 @@ fn main() {
 }
 
 fn real_main() -> i32 {
+    zengine_basisu_encode::register_encoders();
     // stdout carries only the result: engine messages are collected into `warnings` instead.
     zengine_core::log::set_stdout(false);
     // "zengine" in usage texts, whatever the executable is called (zengine.exe).

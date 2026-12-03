@@ -199,7 +199,7 @@ fn weld(points: &[Vec3], distance: f32) -> (Vec<u32>, Vec<u32>) {
 fn paint_texels(db: &mut AssetDatabase, map: &str) -> Result<Texture, String> {
     let texture = db.load_texture(map).ok_or("the paint map cannot be loaded")?;
     let mut texture = (*texture).clone();
-    if matches!(texture.format, TextureFormat::Bc1 | TextureFormat::Bc3) {
+    if texture.format.is_bc() {
         zengine_assets::import::decode_bc(&mut texture);
     }
     let needed = (texture.width.max(0) as usize) * (texture.height.max(0) as usize) * 4;

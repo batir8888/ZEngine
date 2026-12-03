@@ -7,15 +7,17 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{FastMap, ObjectId};
 use zengine_gi_data::LightingData;
+use zengine_gi_data::data::Atlas;
 
 use crate::resources::View;
+use crate::rhi::Format;
 
 /// What a backend makes lightmaps of.
 pub(super) trait LightmapGpu {
     /// A lightmapped renderer's mesh.
     type Mesh;
-    /// An atlas of `width` x `height` RGB9E5 texels.
-    fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View>;
+    /// An atlas of `width` x `height` texels in `format` (`Format::Rgb9e5` or `Format::Bc6h`).
+    fn atlas(&mut self, width: u32, height: u32, format: Format, texels: &[u8]) -> Option<View>;
     /// A mesh of `vertices` (mesh layout), `indices` and lightmap UVs (location 3, two floats per vertex).
     fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<Self::Mesh>;
 }
@@ -76,7 +78,7 @@ impl<M> LightmapState<M> {
                     for (o, t) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&lm.texels) {
                         *o = zengine_math::rgb9e5(*t).to_le_bytes();
                     }
-                    match gpu.atlas(lm.width, lm.height, &bytes) {
+                    match gpu.atlas(lm.width, lm.height, Format::Rgb9e5, &bytes) {
                         Some(v) => state.atlases.push(v),
                         None => break,
                     }
@@ -84,9 +86,15 @@ impl<M> LightmapState<M> {
             } else {
                 // The packed form (builds): the atlases come from the file one at a time, never all in memory.
                 let atlases = &mut state.atlases;
-                zengine_gi_data::data::atlases(db, lighting_data, |width, height, halfs| {
+                zengine_gi_data::data::atlases_any(db, lighting_data, |width, height, atlas| {
                     let same = d.lightmaps.get(atlases.len()).is_some_and(|l| (l.width, l.height) == (width, height));
-                    match same.then(|| gpu.atlas(width, height, &halfs.rgb9e5_bytes())).flatten() {
+                    let made = same
+                        .then(|| match atlas {
+                            Atlas::Halfs(halfs) => gpu.atlas(width, height, Format::Rgb9e5, &halfs.rgb9e5_bytes()),
+                            Atlas::Bc6h(blocks) => gpu.atlas(width, height, Format::Bc6h, blocks),
+                        })
+                        .flatten();
+                    match made {
                         Some(v) => {
                             atlases.push(v);
                             true

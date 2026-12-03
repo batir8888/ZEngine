@@ -5,8 +5,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{LazyLock, OnceLock};
 
 use zengine_core::files;
 use zengine_math::{Vec2, Vec3};
@@ -258,22 +258,13 @@ pub fn settings_hash(s: &TextureImportSettings) -> u64 {
 
 /// Halves an RGBA8 image (2x2 box filter; odd edges reuse the last row/column).
 pub fn halve_image(px: &mut Vec<u8>, w: &mut i32, h: &mut i32) {
+    halve_image_with(px, w, h, false, false);
+}
+
+/// Halves an RGBA8 image (2x2 box filter; sRGB color averaged in linear space, normal maps renormalized).
+pub fn halve_image_with(px: &mut Vec<u8>, w: &mut i32, h: &mut i32, srgb: bool, normal_map: bool) {
     let (ow, oh) = (*w as usize, *h as usize);
-    let (nw, nh) = ((ow / 2).max(1), (oh / 2).max(1));
-    let mut out = vec![0u8; nw * nh * 4];
-    for y in 0..nh {
-        for x in 0..nw {
-            let (x0, x1) = ((x * 2).min(ow - 1), (x * 2 + 1).min(ow - 1));
-            let (y0, y1) = ((y * 2).min(oh - 1), (y * 2 + 1).min(oh - 1));
-            for c in 0..4 {
-                let sum = px[(y0 * ow + x0) * 4 + c] as u32
-                    + px[(y0 * ow + x1) * 4 + c] as u32
-                    + px[(y1 * ow + x0) * 4 + c] as u32
-                    + px[(y1 * ow + x1) * 4 + c] as u32;
-                out[(y * nw + x) * 4 + c] = ((sum + 2) / 4) as u8;
-            }
-        }
-    }
+    let (out, nw, nh) = if normal_map { next_mip_normal(px, ow, oh) } else { next_mip(px, ow, oh, srgb) };
     *px = out;
     *w = nw as i32;
     *h = nh as i32;
@@ -310,50 +301,224 @@ pub fn next_mip(src: &[u8], w: usize, h: usize, srgb: bool) -> (Vec<u8>, usize, 
     (dst, nw, nh)
 }
 
-/// BC1 (8 bytes per 4x4 block) or BC3 (16 bytes, with alpha) blocks of one level; edges are clamped.
-pub fn compress_level(rgba: &[u8], w: usize, h: usize, alpha: bool) -> Vec<u8> {
+/// Next mip level of a tangent-space normal map: averages the four unit vectors and renormalizes so mip levels
+/// keep their slope instead of flattening toward (0, 0, 1).
+pub fn next_mip_normal(src: &[u8], w: usize, h: usize) -> (Vec<u8>, usize, usize) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut dst = vec![0u8; nw * nh * 4];
+    let unpack = |v: u8| v as f32 * (2.0 / 255.0) - 1.0;
+    let pack = |v: f32| ((v * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+    for y in 0..nh {
+        for x in 0..nw {
+            let (x0, x1, y0, y1) =
+                ((x * 2).min(w - 1), (x * 2 + 1).min(w - 1), (y * 2).min(h - 1), (y * 2 + 1).min(h - 1));
+            let p = [(y0 * w + x0) * 4, (y0 * w + x1) * 4, (y1 * w + x0) * 4, (y1 * w + x1) * 4];
+            let (mut nx, mut ny, mut nz) = (0.0f32, 0.0f32, 0.0f32);
+            for i in p {
+                let x = unpack(src[i]);
+                let y = unpack(src[i + 1]);
+                let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+                nx += x;
+                ny += y;
+                nz += z;
+            }
+            let len = (nx * nx + ny * ny + nz * nz).sqrt();
+            if len > 1e-6 {
+                nx /= len;
+                ny /= len;
+                nz /= len;
+            } else {
+                (nx, ny, nz) = (0.0, 0.0, 1.0);
+            }
+            let o = (y * nw + x) * 4;
+            dst[o] = pack(nx);
+            dst[o + 1] = pack(ny);
+            dst[o + 2] = pack(nz);
+            dst[o + 3] = 255;
+        }
+    }
+    (dst, nw, nh)
+}
+
+/// External desktop BC block encoder hook: `zengine-basisu-encode` registers its BC1/BC3/BC4/BC5 (SPMD) and BC7
+/// (`bc7e_scalar`) encoders here in the editor and CLI, keeping players free of the encoder crate.
+pub type BlockEncoder =
+    fn(format: TextureFormat, rgba: &[u8], w: usize, h: usize, srgb: bool, high_quality: bool) -> Option<Vec<u8>>;
+
+static BLOCK_ENCODER: OnceLock<BlockEncoder> = OnceLock::new();
+
+/// Registers the external desktop BC block encoder (idempotent; first registration wins).
+pub fn set_block_encoder(encoder: BlockEncoder) {
+    let _ = BLOCK_ENCODER.set(encoder);
+}
+
+/// Whether an external high-quality block encoder (BC7/BC5/BC4/BC1/BC3) has been registered.
+pub fn has_block_encoder() -> bool {
+    BLOCK_ENCODER.get().is_some()
+}
+
+/// Encodes one 4x4 single-channel BC4 block (8 bytes, 8-value interpolation mode).
+fn encode_bc4_block(vals: [u8; 16]) -> [u8; 8] {
+    let (mut lo, mut hi) = (255u8, 0u8);
+    for v in vals {
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    let mut out = [0u8; 8];
+    out[0] = hi;
+    out[1] = lo;
+    if hi == lo {
+        return out;
+    }
+    let (a, b) = (hi as i32, lo as i32);
+    let pal = [
+        a,
+        b,
+        (6 * a + b + 3) / 7,
+        (5 * a + 2 * b + 3) / 7,
+        (4 * a + 3 * b + 3) / 7,
+        (3 * a + 4 * b + 3) / 7,
+        (2 * a + 5 * b + 3) / 7,
+        (a + 6 * b + 3) / 7,
+    ];
+    let mut bits = 0u64;
+    for (i, v) in vals.into_iter().enumerate() {
+        let v = v as i32;
+        let (mut best_k, mut best_d) = (0u64, i32::MAX);
+        for (k, &p) in pal.iter().enumerate() {
+            let d = (v - p).abs();
+            if d < best_d {
+                best_d = d;
+                best_k = k as u64;
+            }
+        }
+        bits |= best_k << (i * 3);
+    }
+    out[2..8].copy_from_slice(&bits.to_le_bytes()[..6]);
+    out
+}
+
+/// Fallback BC4/BC5 encoder when no external encoder is registered.
+fn compress_rgtc_fallback(rgba: &[u8], w: usize, h: usize, two_channels: bool) -> Vec<u8> {
     let (bx, by) = (w.div_ceil(4), h.div_ceil(4));
-    let format = if alpha { texpresso::Format::Bc3 } else { texpresso::Format::Bc1 };
-    let bytes = format.block_size();
-    let params = texpresso::Params { algorithm: texpresso::Algorithm::IterativeClusterFit, ..Default::default() };
-    let mut out = vec![0u8; bx * by * bytes];
+    let stride = if two_channels { 16 } else { 8 };
+    let mut out = vec![0u8; bx * by * stride];
     for y in 0..by {
         for x in 0..bx {
-            let mut block = [[0u8; 4]; 16];
+            let mut r = [0u8; 16];
+            let mut g = [0u8; 16];
             for j in 0..4 {
                 for i in 0..4 {
                     let (sx, sy) = ((x * 4 + i).min(w - 1), (y * 4 + j).min(h - 1));
                     let s = (sy * w + sx) * 4;
-                    block[j * 4 + i].copy_from_slice(&rgba[s..s + 4]);
+                    r[j * 4 + i] = rgba[s];
+                    g[j * 4 + i] = rgba[s + 1];
                 }
             }
-            let o = (y * bx + x) * bytes;
-            format.compress_block_masked(block, 0xFFFF, params, &mut out[o..o + bytes]);
+            let o = (y * bx + x) * stride;
+            out[o..o + 8].copy_from_slice(&encode_bc4_block(r));
+            if two_channels {
+                out[o + 8..o + 16].copy_from_slice(&encode_bc4_block(g));
+            }
         }
     }
     out
 }
 
-/// RGBA8 -> BC1/BC3 mip chain (only for sizes that are multiples of 4, which block formats need).
+/// BC1 (8 bytes per 4x4 block) or BC3 (16 bytes, with alpha) blocks of one level; edges are clamped.
+pub fn compress_level(rgba: &[u8], w: usize, h: usize, alpha: bool) -> Vec<u8> {
+    let target = if alpha { TextureFormat::Bc3 } else { TextureFormat::Bc1 };
+    compress_level_format(target, rgba, w, h, true, false)
+}
+
+/// Compresses one RGBA8 mip level to a desktop BC format (`Bc1`, `Bc3`, `Bc4`, `Bc5`, `Bc7`); edges are clamped.
+pub fn compress_level_format(
+    format: TextureFormat,
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    srgb: bool,
+    high_quality: bool,
+) -> Vec<u8> {
+    if let Some(enc) = BLOCK_ENCODER.get()
+        && let Some(blocks) = enc(format, rgba, w, h, srgb, high_quality)
+    {
+        return blocks;
+    }
+    match format {
+        TextureFormat::Bc4 => compress_rgtc_fallback(rgba, w, h, false),
+        TextureFormat::Bc5 => compress_rgtc_fallback(rgba, w, h, true),
+        _ => {
+            let (bx, by) = (w.div_ceil(4), h.div_ceil(4));
+            let fmt = if format == TextureFormat::Bc1 { texpresso::Format::Bc1 } else { texpresso::Format::Bc3 };
+            let bytes = fmt.block_size();
+            let params =
+                texpresso::Params { algorithm: texpresso::Algorithm::IterativeClusterFit, ..Default::default() };
+            let mut out = vec![0u8; bx * by * bytes];
+            for y in 0..by {
+                for x in 0..bx {
+                    let mut block = [[0u8; 4]; 16];
+                    for j in 0..4 {
+                        for i in 0..4 {
+                            let (sx, sy) = ((x * 4 + i).min(w - 1), (y * 4 + j).min(h - 1));
+                            let s = (sy * w + sx) * 4;
+                            block[j * 4 + i].copy_from_slice(&rgba[s..s + 4]);
+                        }
+                    }
+                    let o = (y * bx + x) * bytes;
+                    fmt.compress_block_masked(block, 0xFFFF, params, &mut out[o..o + bytes]);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// RGBA8 -> desktop BC mip chain (default color texture, Normal compression).
 pub fn compress_texture(t: &mut Texture) {
-    if t.width % 4 != 0 || t.height % 4 != 0 {
+    compress_texture_with(t, 0, TextureImportSettings::COMPRESSION_NORMAL);
+}
+
+/// RGBA8 -> desktop BC mip chain chosen by `texture_type` and `compression` (only for sizes that are multiples of 4):
+/// - `NormalMap` -> BC5 (independent RG channels, mip normals renormalized)
+/// - `SingleChannel` -> BC4 (single R channel)
+/// - `Low` compression -> BC1 (opaque) / BC3 (alpha)
+/// - `Normal` / `High` compression -> BC7 when the BC7 encoder is registered, else BC1/BC3.
+pub fn compress_texture_with(t: &mut Texture, texture_type: i32, compression: i32) {
+    if t.width % 4 != 0 || t.height % 4 != 0 || compression == TextureImportSettings::COMPRESSION_NONE {
         return;
     }
-    let alpha = t.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
+    let normal_map = texture_type == TextureImportSettings::NORMAL_MAP;
+    let single_channel = texture_type == TextureImportSettings::SINGLE_CHANNEL;
+    let high_quality = compression == TextureImportSettings::COMPRESSION_HIGH;
+    let alpha = !normal_map && !single_channel && t.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
+    let format = if normal_map {
+        TextureFormat::Bc5
+    } else if single_channel {
+        TextureFormat::Bc4
+    } else if compression == TextureImportSettings::COMPRESSION_LOW {
+        if alpha { TextureFormat::Bc3 } else { TextureFormat::Bc1 }
+    } else if has_block_encoder() {
+        TextureFormat::Bc7
+    } else if alpha {
+        TextureFormat::Bc3
+    } else {
+        TextureFormat::Bc1
+    };
     let mut level = std::mem::take(&mut t.rgba);
     let (mut w, mut h) = (t.width as usize, t.height as usize);
     t.mips.clear();
     loop {
-        t.mips.push(compress_level(&level, w, h, alpha));
+        t.mips.push(compress_level_format(format, &level, w, h, t.srgb, high_quality));
         if !t.mipmaps || (w == 1 && h == 1) {
             break;
         }
-        let (next, nw, nh) = next_mip(&level, w, h, t.srgb);
+        let (next, nw, nh) = if normal_map { next_mip_normal(&level, w, h) } else { next_mip(&level, w, h, t.srgb) };
         level = next;
         w = nw;
         h = nh;
     }
-    t.format = if alpha { TextureFormat::Bc3 } else { TextureFormat::Bc1 };
+    t.format = format;
 }
 
 /// Decodes the job's file and applies its import settings.
@@ -373,6 +538,9 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
         }
     };
     let s = job.settings;
+    let normal_map = s.texture_type == TextureImportSettings::NORMAL_MAP;
+    let single_channel = s.texture_type == TextureImportSettings::SINGLE_CHANNEL;
+    let srgb = !normal_map && !single_channel && s.srgb;
     let (mut w, mut h) = (img.width() as i32, img.height() as i32);
     let mut tex = Texture {
         name: job.name.clone(),
@@ -382,11 +550,11 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
         ..Default::default()
     };
     while w > s.max_size || h > s.max_size {
-        halve_image(&mut tex.rgba, &mut w, &mut h);
+        halve_image_with(&mut tex.rgba, &mut w, &mut h, srgb, normal_map);
     }
     tex.width = w;
     tex.height = h;
-    tex.srgb = s.texture_type != TextureImportSettings::NORMAL_MAP && s.srgb;
+    tex.srgb = srgb;
     tex.mipmaps = s.mipmaps;
     tex.wrap_mode = s.wrap;
     tex.filter_mode = s.filter;
@@ -394,31 +562,40 @@ pub fn decode_texture_file(job: &mut TextureJob) -> bool {
     tex.sprite_border = s.sprite_border;
     tex.streaming_mipmaps = s.streaming_mipmaps;
     tex.streaming_priority = s.streaming_priority;
-    if s.compression == 1 {
-        compress_texture(&mut tex);
+    if s.compression != TextureImportSettings::COMPRESSION_NONE {
+        compress_texture_with(&mut tex, s.texture_type, s.compression);
     }
     job.tex = Some(tex);
     true
 }
 
 /// Texture-compression families the GPU samples ([`set_gpu_compression`]): Basis textures are transcoded to one of
-/// them at load, and BC textures are decoded to RGBA8 where BC is missing.
+/// them at load, and BC textures are decoded to RGBA8 where the matching family is missing.
 pub const GPU_BC: u8 = 1;
 pub const GPU_ETC2: u8 = 2;
 pub const GPU_ASTC: u8 = 4;
+/// BC7 and BC6H (BPTC): always available on desktop D3D12/Vulkan and WebGPU with `texture-compression-bc`;
+/// `EXT_texture_compression_bptc` on WebGL 2.
+pub const GPU_BPTC: u8 = 8;
+/// BC4 and BC5 (RGTC): always available on desktop D3D12/Vulkan and WebGPU with `texture-compression-bc`;
+/// `EXT_texture_compression_rgtc` on WebGL 2.
+pub const GPU_RGTC: u8 = 16;
+/// All desktop BC families (BC1-BC7).
+pub const GPU_BC_ALL: u8 = GPU_BC | GPU_BPTC | GPU_RGTC;
 
-static GPU_COMPRESSION: AtomicU8 = AtomicU8::new(GPU_BC);
+static GPU_COMPRESSION: AtomicU8 = AtomicU8::new(GPU_BC_ALL);
 
-/// Tells texture loading which compressed families the GPU samples (a bit set of [`GPU_BC`], [`GPU_ETC2`] and
-/// [`GPU_ASTC`]; desktops have BC, which is the default). Set by the renderer when it makes the device, before any
-/// texture loads: a texture already loaded keeps what it was transcoded to.
+/// Tells texture loading which compressed families the GPU samples (a bit set of [`GPU_BC`], [`GPU_ETC2`],
+/// [`GPU_ASTC`], [`GPU_BPTC`] and [`GPU_RGTC`]; desktops default to [`GPU_BC_ALL`]). Set by the renderer when it
+/// makes the device, before any texture loads: a texture already loaded keeps what it was transcoded to.
 pub fn set_gpu_compression(families: u8) {
     GPU_COMPRESSION.store(families, Ordering::Relaxed);
-    let names: Vec<&str> = [(GPU_BC, "BC"), (GPU_ETC2, "ETC2"), (GPU_ASTC, "ASTC")]
-        .into_iter()
-        .filter(|&(bit, _)| families & bit != 0)
-        .map(|(_, name)| name)
-        .collect();
+    let names: Vec<&str> =
+        [(GPU_BC, "BC"), (GPU_BPTC, "BPTC"), (GPU_RGTC, "RGTC"), (GPU_ETC2, "ETC2"), (GPU_ASTC, "ASTC")]
+            .into_iter()
+            .filter(|&(bit, _)| families & bit != 0)
+            .map(|(_, name)| name)
+            .collect();
     let target = if names.is_empty() { "RGBA8, none compressed".to_owned() } else { names.join(", ") };
     zengine_core::log_info!("Compressed textures: {target}");
 }
@@ -427,33 +604,91 @@ pub fn gpu_compression() -> u8 {
     GPU_COMPRESSION.load(Ordering::Relaxed)
 }
 
-/// What a Basis texture becomes on a GPU with the compressed `families`, by whether it has alpha: BC where there
-/// is BC (desktop browsers), else ETC2 (phones, opaque ETC1 blocks read as ETC2 RGB8), else ASTC, else RGBA8.
-fn basis_target(families: u8, alpha: bool) -> (zengine_basisu::Target, TextureFormat) {
+/// What a Basis texture becomes on a GPU with the compressed `families`:
+/// - `BasisNormal` (RRRG swizzled): BC5 -> EAC RG11 -> RGBA8 (unswizzled)
+/// - `BasisSingle`: BC4 -> EAC R11 -> RGBA8
+/// - `Basis` (UASTC): BC7 -> ASTC 4x4 (lossless) -> BC1/BC3 -> ETC2 -> RGBA8
+/// - `Basis` (ETC1S): BC1 (opaque) / BC7 or BC3 (alpha) -> ETC2 -> ASTC 4x4 -> RGBA8.
+fn basis_target(
+    families: u8,
+    alpha: bool,
+    is_uastc: bool,
+    basis_format: TextureFormat,
+) -> (zengine_basisu::Target, TextureFormat) {
     use zengine_basisu::Target;
-    match (families, alpha) {
-        (f, false) if f & GPU_BC != 0 => (Target::Bc1, TextureFormat::Bc1),
-        (f, true) if f & GPU_BC != 0 => (Target::Bc3, TextureFormat::Bc3),
-        (f, false) if f & GPU_ETC2 != 0 => (Target::Etc1, TextureFormat::Etc2Rgb),
-        (f, true) if f & GPU_ETC2 != 0 => (Target::Etc2Rgba, TextureFormat::Etc2Rgba),
-        (f, _) if f & GPU_ASTC != 0 => (Target::Astc4x4, TextureFormat::Astc4x4),
-        _ => (Target::Rgba8, TextureFormat::Rgba8),
+    match basis_format {
+        TextureFormat::BasisNormal => {
+            if families & GPU_RGTC != 0 {
+                (Target::Bc5, TextureFormat::Bc5)
+            } else if families & GPU_ETC2 != 0 {
+                (Target::EacRg, TextureFormat::EacRg)
+            } else {
+                (Target::Rgba8, TextureFormat::Rgba8)
+            }
+        }
+        TextureFormat::BasisSingle => {
+            if families & GPU_RGTC != 0 {
+                (Target::Bc4, TextureFormat::Bc4)
+            } else if families & GPU_ETC2 != 0 {
+                (Target::EacR, TextureFormat::EacR)
+            } else {
+                (Target::Rgba8, TextureFormat::Rgba8)
+            }
+        }
+        _ if is_uastc => {
+            if families & GPU_BPTC != 0 {
+                (Target::Bc7, TextureFormat::Bc7)
+            } else if families & GPU_ASTC != 0 {
+                (Target::Astc4x4, TextureFormat::Astc4x4)
+            } else if families & GPU_BC != 0 {
+                if alpha { (Target::Bc3, TextureFormat::Bc3) } else { (Target::Bc1, TextureFormat::Bc1) }
+            } else if families & GPU_ETC2 != 0 {
+                if alpha { (Target::Etc2Rgba, TextureFormat::Etc2Rgba) } else { (Target::Etc1, TextureFormat::Etc2Rgb) }
+            } else {
+                (Target::Rgba8, TextureFormat::Rgba8)
+            }
+        }
+        _ => match (families, alpha) {
+            (f, false) if f & GPU_BC != 0 => (Target::Bc1, TextureFormat::Bc1),
+            (f, true) if f & GPU_BPTC != 0 => (Target::Bc7, TextureFormat::Bc7),
+            (f, true) if f & GPU_BC != 0 => (Target::Bc3, TextureFormat::Bc3),
+            (f, false) if f & GPU_ETC2 != 0 => (Target::Etc1, TextureFormat::Etc2Rgb),
+            (f, true) if f & GPU_ETC2 != 0 => (Target::Etc2Rgba, TextureFormat::Etc2Rgba),
+            (f, _) if f & GPU_ASTC != 0 => (Target::Astc4x4, TextureFormat::Astc4x4),
+            _ => (Target::Rgba8, TextureFormat::Rgba8),
+        },
     }
 }
 
-/// Transcodes a [`TextureFormat::Basis`] texture (its KTX2 file in `mips[0]`) to what a GPU with the compressed
-/// `families` samples: every level of the file in `mips`, or only the largest in `rgba` for RGBA8 (the renderer
-/// makes the mips of those). False when the file is broken or does not match the texture.
+/// Unswizzles RRRG normal-map RGBA8 pixels (X in R, Y in A) back to RGB normal map with reconstructed Z.
+fn unswizzle_rrrg_normal(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let rx = px[0];
+        let gy = px[3];
+        let x = rx as f32 * (2.0 / 255.0) - 1.0;
+        let y = gy as f32 * (2.0 / 255.0) - 1.0;
+        let z = (1.0 - x * x - y * y).max(0.0).sqrt();
+        px[0] = rx;
+        px[1] = gy;
+        px[2] = ((z * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+        px[3] = 255;
+    }
+}
+
+/// Transcodes a Basis texture (`Basis`, `BasisNormal`, `BasisSingle`, its KTX2 file in `mips[0]`) to what a GPU with
+/// the compressed `families` samples: every level of the file in `mips`, or only the largest in `rgba` for RGBA8
+/// (the renderer makes the mips of those). False when the file is broken or does not match the texture.
 pub fn transcode_basis(tex: &mut Texture, families: u8) -> bool {
-    if tex.format != TextureFormat::Basis || tex.mips.len() != 1 {
+    if !tex.format.is_basis() || tex.mips.len() != 1 {
         return false;
     }
+    let basis_format = tex.format;
     let file = std::mem::take(&mut tex.mips).pop().unwrap_or_default();
     let Some(k) = zengine_basisu::Ktx2::open(&file) else { return false };
     if (k.width as i32, k.height as i32) != (tex.width, tex.height) || k.levels == 0 {
         return false;
     }
-    let (target, format) = basis_target(families, k.alpha);
+    let (target, format) = basis_target(families, k.alpha, k.is_uastc, basis_format);
     let levels = if format == TextureFormat::Rgba8 { 1 } else { k.levels };
     let mut out = Vec::with_capacity(levels as usize);
     for level in 0..levels {
@@ -461,7 +696,11 @@ pub fn transcode_basis(tex: &mut Texture, families: u8) -> bool {
         out.push(data);
     }
     if format == TextureFormat::Rgba8 {
-        tex.rgba = out.pop().unwrap_or_default();
+        let mut rgba = out.pop().unwrap_or_default();
+        if basis_format == TextureFormat::BasisNormal {
+            unswizzle_rrrg_normal(&mut rgba);
+        }
+        tex.rgba = rgba;
     } else {
         tex.mips = out;
     }
@@ -469,28 +708,30 @@ pub fn transcode_basis(tex: &mut Texture, families: u8) -> bool {
     true
 }
 
-/// BC1/BC3 levels decoded to RGBA8 (the largest only; the renderer makes the mips), for a GPU without BC; false
-/// for other formats and broken levels.
+/// BC1/BC3/BC4/BC5/BC7 levels decoded to RGBA8 (the largest only; the renderer makes the mips), for a GPU without
+/// the matching BC family or CPU pixel readers (e.g. cloth paint maps); false for other formats and broken levels.
 pub fn decode_bc(tex: &mut Texture) -> bool {
     let format = match tex.format {
-        TextureFormat::Bc1 => texpresso::Format::Bc1,
-        TextureFormat::Bc3 => texpresso::Format::Bc3,
+        TextureFormat::Bc1 => zengine_basisu::BcFormat::Bc1,
+        TextureFormat::Bc3 => zengine_basisu::BcFormat::Bc3,
+        TextureFormat::Bc4 => zengine_basisu::BcFormat::Bc4,
+        TextureFormat::Bc5 => zengine_basisu::BcFormat::Bc5,
+        TextureFormat::Bc7 => zengine_basisu::BcFormat::Bc7,
         _ => return false,
     };
     let (w, h) = (tex.width.max(0) as usize, tex.height.max(0) as usize);
     let Some(level) = tex.mips.first() else { return false };
-    if level.len() != w.div_ceil(4) * h.div_ceil(4) * format.block_size() {
+    if level.len() != w.div_ceil(4) * h.div_ceil(4) * format.block_bytes() {
         return false;
     }
-    let mut rgba = vec![0u8; w * h * 4];
-    format.decompress(level, w, h, &mut rgba);
+    let Some(rgba) = zengine_basisu::decode_bc_image(format, level, w, h) else { return false };
     tex.rgba = rgba;
     tex.mips.clear();
     tex.format = TextureFormat::Rgba8;
     true
 }
 
-const TEXTURE_CACHE_VERSION: u32 = 1;
+const TEXTURE_CACHE_VERSION: u32 = 2;
 /// The C++ header struct: 68 bytes of fields padded to 72.
 const TEXTURE_HEADER: usize = 72;
 
@@ -570,8 +811,10 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
     }
     let families = gpu_compression();
     let usable = match tex.format {
-        TextureFormat::Basis => transcode_basis(&mut tex, families),
+        f if f.is_basis() => transcode_basis(&mut tex, families),
         TextureFormat::Bc1 | TextureFormat::Bc3 if families & GPU_BC == 0 => decode_bc(&mut tex),
+        TextureFormat::Bc4 | TextureFormat::Bc5 if families & GPU_RGTC == 0 => decode_bc(&mut tex),
+        TextureFormat::Bc7 if families & GPU_BPTC == 0 => decode_bc(&mut tex),
         _ => true,
     };
     if !usable {

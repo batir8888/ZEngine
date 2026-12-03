@@ -116,10 +116,17 @@ fn format(f: Format) -> WGPUTextureFormat {
         Format::Bc1Srgb => WGPUTextureFormat_BC1RGBAUnormSrgb,
         Format::Bc3 => WGPUTextureFormat_BC3RGBAUnorm,
         Format::Bc3Srgb => WGPUTextureFormat_BC3RGBAUnormSrgb,
+        Format::Bc4 => WGPUTextureFormat_BC4RUnorm,
+        Format::Bc5 => WGPUTextureFormat_BC5RGUnorm,
+        Format::Bc6h => WGPUTextureFormat_BC6HRGBUfloat,
+        Format::Bc7 => WGPUTextureFormat_BC7RGBAUnorm,
+        Format::Bc7Srgb => WGPUTextureFormat_BC7RGBAUnormSrgb,
         Format::Etc2Rgb => WGPUTextureFormat_ETC2RGB8Unorm,
         Format::Etc2RgbSrgb => WGPUTextureFormat_ETC2RGB8UnormSrgb,
         Format::Etc2Rgba => WGPUTextureFormat_ETC2RGBA8Unorm,
         Format::Etc2RgbaSrgb => WGPUTextureFormat_ETC2RGBA8UnormSrgb,
+        Format::EacR => WGPUTextureFormat_EACR11Unorm,
+        Format::EacRg => WGPUTextureFormat_EACRG11Unorm,
         Format::Astc4x4 => WGPUTextureFormat_ASTC4x4Unorm,
         Format::Astc4x4Srgb => WGPUTextureFormat_ASTC4x4UnormSrgb,
         Format::Depth32Float => WGPUTextureFormat_Depth32Float,
@@ -691,7 +698,7 @@ impl Device {
             let has = |f| wgpuDeviceHasFeature(device, f) != 0;
             zengine_assets::import::set_gpu_compression(
                 [
-                    (WGPUFeatureName_TextureCompressionBC, zengine_assets::import::GPU_BC),
+                    (WGPUFeatureName_TextureCompressionBC, zengine_assets::import::GPU_BC_ALL),
                     (WGPUFeatureName_TextureCompressionETC2, zengine_assets::import::GPU_ETC2),
                     (WGPUFeatureName_TextureCompressionASTC, zengine_assets::import::GPU_ASTC),
                 ]

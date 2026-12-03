@@ -1,5 +1,6 @@
-//! Basis Universal transcoder for ZEngine: players transcode ETC1S KTX2 files at load to whatever the GPU samples
-//! ([`Ktx2::transcode`]). Encoding lives in `zengine-basisu-encode`.
+//! Basis Universal transcoder and BC block decoder for ZEngine: players transcode ETC1S and UASTC KTX2 files at load
+//! to whatever the GPU samples ([`Ktx2::transcode`]), and unpack BC1/BC3/BC4/BC5/BC7 blocks on the CPU when needed
+//! ([`decode_bc_block`], [`decode_bc_image`]). Encoding lives in `zengine-basisu-encode`.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -13,10 +14,12 @@ unsafe extern "C" {
         height: *mut u32,
         levels: *mut u32,
         alpha: *mut u32,
+        is_uastc: *mut u32,
     ) -> *mut c_void;
     fn zb_ktx2_close(t: *mut c_void);
     fn zb_ktx2_level_size(t: *mut c_void, level: u32, format: u32) -> u32;
     fn zb_ktx2_transcode(t: *mut c_void, level: u32, format: u32, out: *mut u8, out_size: u32) -> u32;
+    fn zb_unpack_bc_block(format: u32, block: *const u8, out_rgba: *mut u8) -> u32;
 }
 
 /// What a Basis texture is transcoded to (basisu's `transcoder_texture_format` values).
@@ -29,20 +32,99 @@ pub enum Target {
     Etc2Rgba = 1,
     Bc1 = 2,
     Bc3 = 3,
+    /// Single-channel BC4 (R).
+    Bc4 = 4,
+    /// Two-channel BC5 (RG, from color R and alpha).
+    Bc5 = 5,
+    /// High-quality BC7 (RGB or RGBA).
+    Bc7 = 6,
     Astc4x4 = 10,
     /// Uncompressed RGBA8, for devices without any of the compressed families.
     Rgba8 = 13,
+    /// Single-channel ETC2 EAC R11 unsigned.
+    EacR = 20,
+    /// Two-channel ETC2 EAC RG11 unsigned (R from color R, G from alpha; tangent-space normal maps).
+    EacRg = 21,
+    /// Unsigned HDR BC6H.
+    Bc6h = 22,
 }
 
 impl Target {
     /// Bytes per 4x4 block, or per pixel for [`Target::Rgba8`].
     pub fn block_bytes(self) -> usize {
         match self {
-            Target::Etc1 | Target::Bc1 => 8,
-            Target::Etc2Rgba | Target::Bc3 | Target::Astc4x4 => 16,
+            Target::Etc1 | Target::Bc1 | Target::Bc4 | Target::EacR => 8,
+            Target::Etc2Rgba
+            | Target::Bc3
+            | Target::Bc5
+            | Target::Bc7
+            | Target::Astc4x4
+            | Target::EacRg
+            | Target::Bc6h => 16,
             Target::Rgba8 => 4,
         }
     }
+}
+
+/// A desktop BC block format that [`decode_bc_block`] / [`decode_bc_image`] unpack on the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum BcFormat {
+    Bc1 = 1,
+    Bc3 = 3,
+    Bc4 = 4,
+    Bc5 = 5,
+    Bc7 = 7,
+}
+
+impl BcFormat {
+    /// Bytes per 4x4 block.
+    pub fn block_bytes(self) -> usize {
+        match self {
+            BcFormat::Bc1 | BcFormat::Bc4 => 8,
+            BcFormat::Bc3 | BcFormat::Bc5 | BcFormat::Bc7 => 16,
+        }
+    }
+}
+
+/// Unpacks one 4x4 block of `format` into 16 RGBA8 pixels (row-major, 64 bytes).
+/// None when `block` is shorter than `format.block_bytes()` or the block is invalid.
+pub fn decode_bc_block(format: BcFormat, block: &[u8]) -> Option<[u8; 64]> {
+    if block.len() < format.block_bytes() {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    // SAFETY: `block` has at least `format.block_bytes()` bytes; `out` holds 64 bytes.
+    let ok = unsafe { zb_unpack_bc_block(format as u32, block.as_ptr(), out.as_mut_ptr()) };
+    (ok != 0).then_some(out)
+}
+
+/// Unpacks a `width` x `height` image of `format` blocks into tightly packed RGBA8 pixels.
+/// None when `blocks` is smaller than the block grid or a block fails to decode.
+pub fn decode_bc_image(format: BcFormat, blocks: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (bx, by) = (width.div_ceil(4), height.div_ceil(4));
+    let stride = format.block_bytes();
+    if blocks.len() < bx.checked_mul(by)?.checked_mul(stride)? {
+        return None;
+    }
+    let mut rgba = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
+    for y in 0..by {
+        for x in 0..bx {
+            let off = (y * bx + x) * stride;
+            let px = decode_bc_block(format, &blocks[off..off + stride])?;
+            let rows = (height - y * 4).min(4);
+            let cols = (width - x * 4).min(4);
+            for j in 0..rows {
+                let dst = ((y * 4 + j) * width + x * 4) * 4;
+                let src = j * 16;
+                rgba[dst..dst + cols * 4].copy_from_slice(&px[src..src + cols * 4]);
+            }
+        }
+    }
+    Some(rgba)
 }
 
 /// An opened KTX2 file, borrowing its bytes.
@@ -53,6 +135,8 @@ pub struct Ktx2<'a> {
     pub levels: u32,
     /// Whether the file has an alpha slice.
     pub alpha: bool,
+    /// True for UASTC LDR 4x4, false for ETC1S (or other formats).
+    pub is_uastc: bool,
     _data: PhantomData<&'a [u8]>,
 }
 
@@ -60,13 +144,21 @@ impl<'a> Ktx2<'a> {
     /// Opens `data` as a Basis KTX2 file; None when it is not one.
     pub fn open(data: &'a [u8]) -> Option<Self> {
         let len = u32::try_from(data.len()).ok()?;
-        let (mut width, mut height, mut levels, mut alpha) = (0, 0, 0, 0);
+        let (mut width, mut height, mut levels, mut alpha, mut is_uastc) = (0, 0, 0, 0, 0);
         // SAFETY: the shim only reads `len` bytes of `data`, which outlives the handle (`'a`).
         let handle = unsafe {
             zb_transcoder_init();
-            zb_ktx2_open(data.as_ptr(), len, &mut width, &mut height, &mut levels, &mut alpha)
+            zb_ktx2_open(data.as_ptr(), len, &mut width, &mut height, &mut levels, &mut alpha, &mut is_uastc)
         };
-        (!handle.is_null()).then_some(Ktx2 { handle, width, height, levels, alpha: alpha != 0, _data: PhantomData })
+        (!handle.is_null()).then_some(Ktx2 {
+            handle,
+            width,
+            height,
+            levels,
+            alpha: alpha != 0,
+            is_uastc: is_uastc != 0,
+            _data: PhantomData,
+        })
     }
 
     /// Mip level `level` transcoded to `target`.

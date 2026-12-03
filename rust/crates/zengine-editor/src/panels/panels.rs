@@ -1741,19 +1741,23 @@ impl EditorApp {
         ui::separator_text("Import Settings");
         ui::begin_field("Texture Type");
         let mut t = s.texture_type;
-        if ui::combo("##ttype", &mut t, &["Default", "Normal Map", "Sprite (2D and UI)"]) && t != s.texture_type {
+        if ui::combo("##ttype", &mut t, &["Default", "Normal Map", "Sprite (2D and UI)", "Single Channel"])
+            && t != s.texture_type
+        {
             s.texture_type = t;
-            if t == 2 {
+            if t == TextureImportSettings::SPRITE {
                 // Usual sprite defaults.
                 s.mipmaps = false;
                 s.wrap = 1;
                 s.filter = 1;
             }
-            if t == 1 {
+            if t == TextureImportSettings::NORMAL_MAP || t == TextureImportSettings::SINGLE_CHANNEL {
                 s.srgb = false;
             }
         }
-        if s.texture_type != 1 {
+        if s.texture_type != TextureImportSettings::NORMAL_MAP
+            && s.texture_type != TextureImportSettings::SINGLE_CHANNEL
+        {
             ui::begin_field("sRGB (Color)");
             ui::checkbox("##srgb", &mut s.srgb);
         }
@@ -1800,8 +1804,25 @@ impl EditorApp {
             ui::end_combo();
         }
         ui::begin_field("Compression");
-        // Block compression (BC1, BC3 with alpha): a quarter to an eighth of the memory, faster to load.
-        ui::combo("##compression", &mut s.compression, &["None", "Normal Quality (BC1 / BC3)"]);
+        // Map stored compression enum (0 None, 1 Normal, 2 High, 3 Low) to ordered combo indices.
+        const COMP_VALUES: [i32; 4] = [
+            TextureImportSettings::COMPRESSION_NONE,
+            TextureImportSettings::COMPRESSION_LOW,
+            TextureImportSettings::COMPRESSION_NORMAL,
+            TextureImportSettings::COMPRESSION_HIGH,
+        ];
+        let mut comp_idx = COMP_VALUES.iter().position(|&v| v == s.compression).unwrap_or(0) as i32;
+        ui::combo(
+            "##compression",
+            &mut comp_idx,
+            &[
+                "None",
+                "Low Quality (BC1 / BC3, ETC1S)",
+                "Normal Quality (BC7 / BC5, ETC1S)",
+                "High Quality (BC7 / BC5, UASTC)",
+            ],
+        );
+        s.compression = COMP_VALUES[comp_idx.clamp(0, 3) as usize];
         let s = *s;
         if s.texture_type == TextureImportSettings::SPRITE {
             // Secondary textures: the normal map 2D lights read (written to the .meta right away).
@@ -1840,16 +1861,25 @@ impl EditorApp {
             }
             if tex.format != TextureFormat::Rgba8 {
                 let f = match tex.format {
+                    TextureFormat::Bc7 => "BC7",
+                    TextureFormat::Bc5 => "BC5",
+                    TextureFormat::Bc4 => "BC4",
                     TextureFormat::Bc3 => "BC3",
                     TextureFormat::Bc1 => "BC1",
                     TextureFormat::Etc2Rgb => "ETC2 RGB",
                     TextureFormat::Etc2Rgba => "ETC2 RGBA",
+                    TextureFormat::EacR => "EAC R11",
+                    TextureFormat::EacRg => "EAC RG11",
                     TextureFormat::Astc4x4 => "ASTC 4x4",
-                    TextureFormat::Basis => "Basis ETC1S",
+                    TextureFormat::Basis => "Basis KTX2",
+                    TextureFormat::BasisNormal => "Basis Normal",
+                    TextureFormat::BasisSingle => "Basis Single",
                     TextureFormat::Rgba8 => "RGBA8",
                 };
                 ui::text_disabled(&format!("{f}, {} mip levels", tex.mips.len()));
-            } else if s.compression == 1 && (tex.width % 4 != 0 || tex.height % 4 != 0) {
+            } else if s.compression != TextureImportSettings::COMPRESSION_NONE
+                && (tex.width % 4 != 0 || tex.height % 4 != 0)
+            {
                 ui::text_disabled("Not compressed: the size is not a multiple of 4");
             } else {
                 ui::text(&format!("{} x {}", tex.width, tex.height));

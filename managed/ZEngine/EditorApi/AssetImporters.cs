@@ -120,15 +120,22 @@ namespace ZEngineEditor.AssetImporters
         protected void Set<T>(string key, T value) { settings[key] = JsonValue.Create(value); dirty = true; }
     }
 
-    public enum TextureImporterType { Default = 0, NormalMap = 1, Sprite = 2 }
+    public enum TextureImporterType { Default = 0, NormalMap = 1, Sprite = 2, SingleChannel = 3 }
+    public enum TextureImporterCompression { Uncompressed = 0, Compressed = 1, CompressedHQ = 2, CompressedLQ = 3 }
 
     public sealed class TextureImporter : AssetImporter
     {
-        static readonly string[] Types = { "Default", "NormalMap", "Sprite" };
+        static readonly string[] Types = { "Default", "NormalMap", "Sprite", "SingleChannel" };
+        static readonly string[] Compressions = { "None", "Normal", "High", "Low" };
         public TextureImporterType textureType
         {
             get => (TextureImporterType)Math.Max(0, Array.IndexOf(Types, Get("textureType", "Default")));
             set => Set("textureType", Types[(int)value]);
+        }
+        public TextureImporterCompression textureCompression
+        {
+            get => (TextureImporterCompression)Math.Max(0, Array.IndexOf(Compressions, Get("compression", "None")));
+            set => Set("compression", Compressions[(int)value]);
         }
         public bool sRGBTexture { get => Get("sRGB", true); set => Set("sRGB", value); }
         public bool mipmapEnabled { get => Get("generateMipMaps", true); set => Set("generateMipMaps", value); }

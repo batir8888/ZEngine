@@ -298,10 +298,15 @@ pub fn level_format(tex: &Texture) -> Option<rhi::Format> {
         TextureFormat::Rgba8 => Some(rhi::Format::Rgba8Unorm),
         TextureFormat::Bc1 => Some(rhi::Format::Bc1),
         TextureFormat::Bc3 => Some(rhi::Format::Bc3),
+        TextureFormat::Bc4 => Some(rhi::Format::Bc4),
+        TextureFormat::Bc5 => Some(rhi::Format::Bc5),
+        TextureFormat::Bc7 => Some(rhi::Format::Bc7),
         TextureFormat::Etc2Rgb => Some(rhi::Format::Etc2Rgb),
         TextureFormat::Etc2Rgba => Some(rhi::Format::Etc2Rgba),
+        TextureFormat::EacR => Some(rhi::Format::EacR),
+        TextureFormat::EacRg => Some(rhi::Format::EacRg),
         TextureFormat::Astc4x4 => Some(rhi::Format::Astc4x4),
-        TextureFormat::Basis => None,
+        TextureFormat::Basis | TextureFormat::BasisNormal | TextureFormat::BasisSingle => None,
     }
 }
 

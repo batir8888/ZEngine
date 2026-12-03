@@ -310,8 +310,8 @@ pub(super) struct OwnLightmaps<'a, B: OwnBackend> {
 }
 
 impl<B: OwnBackend> OwnLightmaps<'_, B> {
-    fn try_atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Result<View, String> {
-        let desc = TextureDesc::d2(width, height, Format::Rgb9e5, Usage::SAMPLED);
+    fn try_atlas(&mut self, width: u32, height: u32, format: Format, texels: &[u8]) -> Result<View, String> {
+        let desc = TextureDesc::d2(width, height, format, Usage::SAMPLED);
         let texture = self.device.create_texture(&desc)?;
         self.list.write_texture(&texture, 0, 0, texels)?;
         Ok(View::own(Arc::new(self.device.create_view(&texture, &whole(&desc))?)))
@@ -340,8 +340,10 @@ impl<B: OwnBackend> OwnLightmaps<'_, B> {
 impl<B: OwnBackend> LightmapGpu for OwnLightmaps<'_, B> {
     type Mesh = OwnLightmapMesh<B>;
 
-    fn atlas(&mut self, width: u32, height: u32, texels: &[u8]) -> Option<View> {
-        self.try_atlas(width, height, texels).inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone())).ok()
+    fn atlas(&mut self, width: u32, height: u32, format: Format, texels: &[u8]) -> Option<View> {
+        self.try_atlas(width, height, format, texels)
+            .inspect_err(|e| _ = self.failed.get_or_insert_with(|| e.clone()))
+            .ok()
     }
 
     fn mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Option<OwnLightmapMesh<B>> {

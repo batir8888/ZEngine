@@ -231,6 +231,13 @@ float4 ComputeGrabScreenPos(float4 pos) { float4 o = pos * 0.5; o.xy = float2(o.
 float4 ComputeScreenPos(float4 pos) { return ComputeGrabScreenPos(pos); }
 float3 ZEngineObjectToWorldNormal(float3 n) { return normalize(mul(n, (float3x3)worldInvT)); }
 
+// Unpacks a tangent-space normal from two-channel (BC5 / EAC RG11) or three-channel (RGBA8 / BC7 / ASTC) normal maps:
+// xy in [0, 1] -> [-1, 1], z reconstructed on the positive hemisphere.
+float3 ZEngineUnpackNormal(float4 s) {
+    float2 xy = s.xy * 2.0 - 1.0;
+    return float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
+}
+
 // Cotangent frame from screen-space derivatives (no tangents in the vertex format).
 float3 PerturbNormal(float3 N, float3 p, float2 uv, float3 tn) {
     float3 dp1 = ddx(p), dp2 = ddy(p);

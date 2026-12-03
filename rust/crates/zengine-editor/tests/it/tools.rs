@@ -587,7 +587,7 @@ fn player_build_copies_the_game_incrementally() {
     // The browser has no system fonts: an editor without fonts/ (run from rust/target) ships the repository's.
     assert!(paths.contains(&"fonts/DefaultFont.ttf"), "{paths:?}");
     let project_ptex = std::fs::read(app.project_root.join(&web_ptex)).unwrap();
-    assert_eq!(format_of(&project_ptex), zengine_assets::TextureFormat::Bc1 as i32, "the project keeps BC");
+    assert_eq!(format_of(&project_ptex), zengine_assets::TextureFormat::Bc7 as i32, "the project keeps BC7");
     assert!(!paths.iter().any(|p| p.starts_with("managed/") || p.starts_with("dotnet/")), "{paths:?}");
     let shaders = paths.iter().filter(|p| p.starts_with("Library/ShaderCache/")).count();
     assert!(shaders >= zengine_render::renderer::BUILTIN_STAGES.len(), "{shaders} precompiled stages");

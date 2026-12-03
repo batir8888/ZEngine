@@ -758,6 +758,7 @@ impl EditorApp {
     /// An editor without a window or renderer (no project open). [`EditorApp::run`] adds them; tests and batch
     /// modes use it as is.
     pub fn new(args: Args) -> EditorApp {
+        zengine_basisu_encode::register_encoders();
         let exe_dir = zengine_platform::os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default();
         let engine = Engine::new();
         EditorApp {
