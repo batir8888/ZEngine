@@ -16,6 +16,7 @@ clap_complete = "4.6"
 serde_json.workspace = true
 zengine-anim.workspace = true
 zengine-assets.workspace = true
+zengine-basisu-encode.workspace = true
 zengine-core.workspace = true
 zengine-build.workspace = true
 zengine-engine.workspace = true

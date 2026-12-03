@@ -235,7 +235,14 @@ enum Texels<'f> {
     /// Leaves them in the file: the lightmaps keep only their sizes.
     Skip,
     /// Hands them to the function, one atlas at a time (it returns false to stop), and reads nothing after them.
-    Each(&'f mut dyn FnMut(u32, u32, Halfs) -> bool),
+    Each(&'f mut dyn FnMut(u32, u32, Atlas) -> bool),
+}
+
+/// One lightmap atlas as a packed `.lighting` file holds it: planar half floats (web builds) or BC6H UF16 blocks
+/// (desktop builds, 16 bytes per 4x4 block).
+pub enum Atlas<'a> {
+    Halfs(Halfs<'a>),
+    Bc6h(&'a [u8]),
 }
 
 /// The texels of one lightmap atlas as half floats, as the packed form holds them.
@@ -310,19 +317,33 @@ fn read_vec3(j: Option<&Json>) -> Option<Vec3> {
     Some(Vec3::new(f(0)?, f(1)?, f(2)?))
 }
 
+/// Callback that encodes one lightmap atlas's HDR RGB texels to BC6H UF16 blocks.
+type Bc6hEncoder<'a> = &'a mut dyn FnMut(&[[f32; 3]], u32, u32) -> Option<Vec<u8>>;
+
 impl LightingData {
     /// The JSON form (binary fields as base64, lightmaps as 32-bit floats), what the bake writes.
     pub fn to_json(&self) -> Json {
-        self.to_json_with(&mut Blobs::Base64)
+        self.to_json_with(&mut Blobs::Base64, None)
     }
 
     /// The packed form, what builds ship: [`PACKED_MAGIC`], then zlib of a little-endian u32 length, the JSON of
     /// [`to_json`](Self::to_json) with the binary fields in the bytes after it and the lightmaps as half floats
     /// (`halfs`), and those bytes.
     pub fn to_packed(&self) -> Vec<u8> {
+        self.pack_with(None)
+    }
+
+    /// Like [`to_packed`](Self::to_packed), but desktop builds encode each lightmap whose dimensions are multiples of
+    /// 4 as BC6H UF16 blocks (`bc6h`, 16 bytes per 4x4 block — a quarter of RGB9E5's VRAM) via `encode`; atlases the
+    /// encoder declines fall back to `halfs`.
+    pub fn to_packed_bc6h(&self, mut encode: impl FnMut(&[[f32; 3]], u32, u32) -> Option<Vec<u8>>) -> Vec<u8> {
+        self.pack_with(Some(&mut encode))
+    }
+
+    fn pack_with(&self, bc6h: Option<Bc6hEncoder<'_>>) -> Vec<u8> {
         use std::io::Write;
         let mut area = Vec::new();
-        let header = self.to_json_with(&mut Blobs::Area(&mut area)).to_string();
+        let header = self.to_json_with(&mut Blobs::Area(&mut area), bc6h).to_string();
         let mut z = flate2::write::ZlibEncoder::new(PACKED_MAGIC.to_vec(), flate2::Compression::default());
         let written = z
             .write_all(&(header.len() as u32).to_le_bytes())
@@ -359,10 +380,19 @@ impl LightingData {
         Self::from_packed_stream(&mut flate2::read::ZlibDecoder::new(r), Texels::Skip)
     }
 
-    /// The lightmap atlases of a `.lighting` file in either form one at a time, to `f` (width, height, texels; it
-    /// returns false to stop). False when the file has no lightmaps or they cannot all be read: an atlas
-    /// renderers point into by index may be missing after those `f` got.
-    pub fn read_atlases(mut r: impl Read, mut f: impl FnMut(u32, u32, Halfs) -> bool) -> bool {
+    /// The lightmap atlases of a `.lighting` file in either form one at a time, to `f` (width, height, halfs; returns
+    /// false to stop). Fails if an atlas is stored as BC6H — use [`read_atlases_any`](Self::read_atlases_any) for
+    /// both formats.
+    pub fn read_atlases(r: impl Read, mut f: impl FnMut(u32, u32, Halfs) -> bool) -> bool {
+        Self::read_atlases_any(r, |w, h, atlas| match atlas {
+            Atlas::Halfs(halfs) => f(w, h, halfs),
+            Atlas::Bc6h(_) => false,
+        })
+    }
+
+    /// The lightmap atlases of a `.lighting` file in either form (half floats or BC6H blocks) one at a time, to `f`
+    /// (width, height, atlas; returns false to stop). False when the file has no lightmaps or they cannot all be read.
+    pub fn read_atlases_any(mut r: impl Read, mut f: impl FnMut(u32, u32, Atlas) -> bool) -> bool {
         let mut magic = [0u8; 8];
         if r.read_exact(&mut magic).is_err() {
             return false;
@@ -391,7 +421,7 @@ impl LightingData {
         Self::from_json_with(&header, &mut Area::Stream { r, pos: 0, end: 0, failed: false }, texels)
     }
 
-    fn to_json_with(&self, blobs: &mut Blobs) -> Json {
+    fn to_json_with(&self, blobs: &mut Blobs, mut bc6h: Option<Bc6hEncoder<'_>>) -> Json {
         let packed = matches!(blobs, Blobs::Area(_));
         let grids: Vec<Json> = self
             .probe_grids
@@ -410,8 +440,21 @@ impl LightingData {
             .lightmaps
             .iter()
             .map(|l| {
-                let texels = l.texels.iter().flatten().copied();
-                let (key, bytes) = if packed { ("halfs", planar_halfs(texels)) } else { ("texels", f32_bytes(texels)) };
+                let (key, bytes) = if packed {
+                    let expected = l.width.div_ceil(4) as usize * l.height.div_ceil(4) as usize * 16;
+                    if l.width % 4 == 0
+                        && l.height % 4 == 0
+                        && let Some(enc) = bc6h.as_deref_mut()
+                        && let Some(blocks) = enc(&l.texels, l.width, l.height)
+                        && blocks.len() == expected
+                    {
+                        ("bc6h", blocks)
+                    } else {
+                        ("halfs", planar_halfs(l.texels.iter().flatten().copied()))
+                    }
+                } else {
+                    ("texels", f32_bytes(l.texels.iter().flatten().copied()))
+                };
                 json!({"width": l.width, "height": l.height, key: blobs.put(bytes)})
             })
             .collect();
@@ -487,29 +530,75 @@ impl LightingData {
             if n == 0 {
                 return None;
             }
-            let (halfs, field) = match l.get("halfs") {
-                Some(h) => (true, Some(h)),
-                None => (false, l.get("texels")),
+            let bc6h_bytes = width.div_ceil(4) as u64 * height.div_ceil(4) as u64 * 16;
+            enum Kind<'j> {
+                Bc6h(&'j Json),
+                Halfs(&'j Json),
+                Floats(Option<&'j Json>),
+            }
+            let kind = if let Some(b) = l.get("bc6h") {
+                Kind::Bc6h(b)
+            } else if let Some(h) = l.get("halfs") {
+                Kind::Halfs(h)
+            } else {
+                Kind::Floats(l.get("texels"))
             };
-            let texels = match &mut texels {
-                Texels::Keep => {
-                    let bytes = area.bytes(field);
-                    let floats = if halfs { from_planar_halfs(&bytes) } else { floats(&bytes) };
+            let texels = match (&mut texels, kind) {
+                (Texels::Keep, Kind::Bc6h(b)) => {
+                    if area.len(Some(b)) != bc6h_bytes {
+                        return None;
+                    }
+                    Vec::new()
+                }
+                (Texels::Keep, Kind::Halfs(h)) => {
+                    let floats = from_planar_halfs(&area.bytes(Some(h)));
                     if floats.len() as u64 != n {
                         return None;
                     }
                     floats.as_chunks::<3>().0.to_vec()
                 }
-                Texels::Skip => {
-                    if area.len(field) != n * if halfs { 2 } else { 4 } {
+                (Texels::Keep, Kind::Floats(field)) => {
+                    let floats = floats(&area.bytes(field));
+                    if floats.len() as u64 != n {
+                        return None;
+                    }
+                    floats.as_chunks::<3>().0.to_vec()
+                }
+                (Texels::Skip, Kind::Bc6h(b)) => {
+                    if area.len(Some(b)) != bc6h_bytes {
                         return None;
                     }
                     Vec::new()
                 }
-                Texels::Each(f) => {
-                    let bytes = area.bytes(field);
-                    let bytes = if halfs { bytes } else { Cow::Owned(planar_halfs(floats(&bytes).into_iter())) };
-                    if bytes.len() as u64 != n * 2 || !f(width, height, Halfs(&bytes)) {
+                (Texels::Skip, Kind::Halfs(h)) => {
+                    if area.len(Some(h)) != n * 2 {
+                        return None;
+                    }
+                    Vec::new()
+                }
+                (Texels::Skip, Kind::Floats(field)) => {
+                    if area.len(field) != n * 4 {
+                        return None;
+                    }
+                    Vec::new()
+                }
+                (Texels::Each(f), Kind::Bc6h(b)) => {
+                    let bytes = area.bytes(Some(b));
+                    if bytes.len() as u64 != bc6h_bytes || !f(width, height, Atlas::Bc6h(&bytes)) {
+                        return None;
+                    }
+                    Vec::new()
+                }
+                (Texels::Each(f), Kind::Halfs(h)) => {
+                    let bytes = area.bytes(Some(h));
+                    if bytes.len() as u64 != n * 2 || !f(width, height, Atlas::Halfs(Halfs(&bytes))) {
+                        return None;
+                    }
+                    Vec::new()
+                }
+                (Texels::Each(f), Kind::Floats(field)) => {
+                    let bytes = planar_halfs(floats(&area.bytes(field)).into_iter());
+                    if bytes.len() as u64 != n * 2 || !f(width, height, Atlas::Halfs(Halfs(&bytes))) {
                         return None;
                     }
                     Vec::new()
@@ -596,4 +685,10 @@ pub fn load(db: &zengine_assets::AssetDatabase, r: &str) -> Option<std::sync::Ar
 pub fn atlases(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u32, Halfs) -> bool) -> bool {
     let path = db.absolute_path(&db.path_from_ref(r));
     std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlases(std::io::BufReader::new(file), f))
+}
+
+/// The lightmap atlases of asset `r` (half floats or BC6H blocks) one at a time ([`LightingData::read_atlases_any`]).
+pub fn atlases_any(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u32, Atlas) -> bool) -> bool {
+    let path = db.absolute_path(&db.path_from_ref(r));
+    std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlases_any(std::io::BufReader::new(file), f))
 }

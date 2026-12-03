@@ -714,14 +714,18 @@ fn rel_path(p: &Path, base: &Path) -> String {
 }
 
 /// The extension of a file, or of the asset a .meta file belongs to (lowercase, with the dot).
-/// The baked lighting file `src` (asset path `rel`) in the packed form builds ship (half-float lightmaps, deflated:
-/// [`zengine_gi::LightingData::to_packed`]), staged in `Library/BuildLighting/`; None for other files and for one
-/// that is packed already or unreadable (it goes as it is).
-fn packed_lighting(src: &Path, root: &Path, rel: &str) -> Option<PathBuf> {
+/// The baked lighting file `src` (asset path `rel`) in the packed form builds ship: BC6H UF16 lightmaps on desktop
+/// (`Library/BuildLighting/bc6h/`) or planar half floats for web (`Library/BuildLighting/`), deflated; None for
+/// other files and for one that is packed already or unreadable (it goes as it is).
+fn packed_lighting(src: &Path, root: &Path, rel: &str, bc6h: bool) -> Option<PathBuf> {
     if !rel.to_ascii_lowercase().ends_with(".lighting") {
         return None;
     }
-    let staged = root.join("Library").join("BuildLighting").join(rel);
+    let staged = if bc6h {
+        root.join("Library").join("BuildLighting").join("bc6h").join(rel)
+    } else {
+        root.join("Library").join("BuildLighting").join(rel)
+    };
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     if let (Some(s), Some(t)) = (modified(src), modified(&staged))
         && t >= s
@@ -736,8 +740,13 @@ fn packed_lighting(src: &Path, root: &Path, rel: &str) -> Option<PathBuf> {
         log_warn!("Build: {rel} is not lighting data, copied as it is");
         return None;
     };
+    let packed = if bc6h {
+        data.to_packed_bc6h(|texels, w, h| zengine_basisu_encode::encode_bc6h(texels, w, h, 1))
+    } else {
+        data.to_packed()
+    };
     std::fs::create_dir_all(staged.parent()?).ok()?;
-    std::fs::write(&staged, data.to_packed()).ok()?;
+    std::fs::write(&staged, packed).ok()?;
     Some(staged)
 }
 
@@ -1282,10 +1291,8 @@ impl EditorApp {
                         let settings = zengine_assets::import::settings_hash(&job.settings);
                         let stamp = zengine_assets::import::source_stamp(&job.file);
                         let current = zengine_assets::import::texture_cache_current(&file, stamp, settings)
-                            && matches!(
-                                zengine_assets::import::texture_cache_format(&job.cache),
-                                Some(zengine_assets::TextureFormat::Bc1 | zengine_assets::TextureFormat::Bc3)
-                            );
+                            && zengine_assets::import::texture_cache_format(&job.cache)
+                                .is_some_and(zengine_assets::TextureFormat::is_bc);
                         let made = current
                             || zengine_basisu_encode::basis_texture_cache(job).is_some_and(|bytes| {
                                 encoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1444,7 +1451,7 @@ impl EditorApp {
                 continue;
             }
             progress!("Copy content", 0.6 * i as f32 / n, &rel);
-            put(&mut r, &packed_lighting(f, &root, &rel).unwrap_or_else(|| f.clone()), &rel);
+            put(&mut r, &packed_lighting(f, &root, &rel, !web).unwrap_or_else(|| f.clone()), &rel);
         }
         if let Some(err) = err {
             copy_ok = false;
@@ -1466,7 +1473,7 @@ impl EditorApp {
                 if is_script(&f) || server_skips(&f) || cache_only.contains_key(&rel) {
                     continue;
                 }
-                put(&mut r, &packed_lighting(&f, &root, &rel).unwrap_or(f), &rel);
+                put(&mut r, &packed_lighting(&f, &root, &rel, !web).unwrap_or(f), &rel);
             }
             if let Some(err) = err {
                 copy_ok = false;

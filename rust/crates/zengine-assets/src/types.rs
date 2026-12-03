@@ -166,9 +166,9 @@ impl Mesh {
 /// Import settings of a texture file, stored in its .meta under "importer" (FR-AST-04).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TextureImportSettings {
-    /// 0 Default, 1 NormalMap, 2 Sprite.
+    /// 0 Default, 1 NormalMap, 2 Sprite, 3 SingleChannel.
     pub texture_type: i32,
-    /// Color data; normal maps are always linear.
+    /// Color data; normal maps and single-channel masks are always linear.
     pub srgb: bool,
     pub mipmaps: bool,
     /// 0 repeat, 1 clamp, 2 mirror.
@@ -179,7 +179,8 @@ pub struct TextureImportSettings {
     pub aniso: i32,
     /// Larger images are downscaled by halving on import.
     pub max_size: i32,
-    /// 0 none (RGBA8), 1 normal (BC1, or BC3 when the image has alpha; sizes multiple of 4).
+    /// 0 none (RGBA8), 1 normal (BC7 color / BC5 normal / BC4 mask; web ETC1S / UASTC normal),
+    /// 2 high (BC7/BC5/BC4 high; web UASTC + RDO), 3 low (BC1/BC3 color / BC5 normal / BC4 mask; web ETC1S).
     pub compression: i32,
     /// Sprites: the 9-slice border in source pixels, left, bottom, right, top (Unity's `spriteBorder`).
     pub sprite_border: [i32; 4],
@@ -207,17 +208,24 @@ impl Default for TextureImportSettings {
     }
 }
 
-const TEXTURE_TYPES: [&str; 3] = ["Default", "NormalMap", "Sprite"];
+const TEXTURE_TYPES: [&str; 4] = ["Default", "NormalMap", "Sprite", "SingleChannel"];
 const WRAPS: [&str; 3] = ["Repeat", "Clamp", "Mirror"];
 const FILTERS: [&str; 3] = ["Point", "Bilinear", "Trilinear"];
+const COMPRESSIONS: [&str; 4] = ["None", "Normal", "High", "Low"];
 
 impl TextureImportSettings {
     pub const NORMAL_MAP: i32 = 1;
     pub const SPRITE: i32 = 2;
+    pub const SINGLE_CHANNEL: i32 = 3;
+
+    pub const COMPRESSION_NONE: i32 = 0;
+    pub const COMPRESSION_NORMAL: i32 = 1;
+    pub const COMPRESSION_HIGH: i32 = 2;
+    pub const COMPRESSION_LOW: i32 = 3;
 
     pub fn to_json(&self) -> Json {
-        fn pick(names: &[&'static str; 3], v: i32) -> &'static str {
-            names[v.clamp(0, 2) as usize]
+        fn pick(names: &[&'static str], v: i32) -> &'static str {
+            names[v.clamp(0, names.len() as i32 - 1) as usize]
         }
         let mut j = Map::new();
         j.insert("textureType".into(), pick(&TEXTURE_TYPES, self.texture_type).into());
@@ -227,7 +235,7 @@ impl TextureImportSettings {
         j.insert("filterMode".into(), pick(&FILTERS, self.filter).into());
         j.insert("anisoLevel".into(), self.aniso.into());
         j.insert("maxSize".into(), self.max_size.into());
-        j.insert("compression".into(), if self.compression == 1 { "Normal" } else { "None" }.into());
+        j.insert("compression".into(), pick(&COMPRESSIONS, self.compression).into());
         // Only when set: the settings hash keys the import cache, and textures without a border keep theirs.
         if self.sprite_border != [0; 4] {
             j.insert("spriteBorder".into(), self.sprite_border.to_vec().into());
@@ -255,7 +263,7 @@ impl TextureImportSettings {
         s.filter = pick("filterMode", &FILTERS, s.filter);
         s.aniso = int("anisoLevel", s.aniso).clamp(1, 16);
         s.max_size = int("maxSize", s.max_size).clamp(32, 16384);
-        s.compression = pick("compression", &["None", "Normal"], s.compression);
+        s.compression = pick("compression", &COMPRESSIONS, s.compression);
         if let Some(b) = o.get("spriteBorder").and_then(Json::as_array) {
             for (i, v) in b.iter().take(4).enumerate() {
                 s.sprite_border[i] = v.as_i64().map_or(0, |v| v.clamp(0, 1 << 16) as i32);
@@ -274,14 +282,30 @@ pub enum TextureFormat {
     Rgba8 = 0,
     Bc1 = 1,
     Bc3 = 2,
-    /// An ETC1S KTX2 file in `mips[0]` (web builds' cache files only: loading transcodes it to one of the others).
+    /// A Basis Universal KTX2 file (ETC1S or UASTC) in `mips[0]` (web builds' cache files only: loading transcodes
+    /// it to what the GPU samples).
     Basis = 3,
     /// ETC2 RGB8 (ETC1 blocks transcoded from Basis, phones and tablets), sampled with alpha 1.
     Etc2Rgb = 4,
     /// ETC2 RGBA8 (EAC alpha).
     Etc2Rgba = 5,
-    /// ASTC 4x4 (LDR), where a GPU has ASTC and no ETC2.
+    /// ASTC 4x4 (LDR).
     Astc4x4 = 6,
+    /// High-quality BC7 (LDR RGB or RGBA, 16 bytes per 4x4 block).
+    Bc7 = 7,
+    /// Two-channel BC5 (linear RG, 16 bytes per 4x4 block; tangent-space normal maps).
+    Bc5 = 8,
+    /// Single-channel BC4 (linear R, 8 bytes per 4x4 block; single-channel masks).
+    Bc4 = 9,
+    /// Single-channel ETC2 EAC R11 unsigned (8 bytes per 4x4 block).
+    EacR = 10,
+    /// Two-channel ETC2 EAC RG11 unsigned (16 bytes per 4x4 block; mobile normal maps).
+    EacRg = 11,
+    /// A Basis Universal KTX2 normal map in `mips[0]`, encoded with RRRG swizzle (X in RGB, Y in A); transcodes to
+    /// BC5, EAC RG11, or unswizzled RGBA8.
+    BasisNormal = 12,
+    /// A Basis Universal KTX2 single-channel mask in `mips[0]`; transcodes to BC4, EAC R11, or RGBA8.
+    BasisSingle = 13,
 }
 
 impl TextureFormat {
@@ -293,8 +317,26 @@ impl TextureFormat {
             4 => TextureFormat::Etc2Rgb,
             5 => TextureFormat::Etc2Rgba,
             6 => TextureFormat::Astc4x4,
+            7 => TextureFormat::Bc7,
+            8 => TextureFormat::Bc5,
+            9 => TextureFormat::Bc4,
+            10 => TextureFormat::EacR,
+            11 => TextureFormat::EacRg,
+            12 => TextureFormat::BasisNormal,
+            13 => TextureFormat::BasisSingle,
             _ => TextureFormat::Rgba8,
         }
+    }
+
+    pub fn is_basis(self) -> bool {
+        matches!(self, TextureFormat::Basis | TextureFormat::BasisNormal | TextureFormat::BasisSingle)
+    }
+
+    pub fn is_bc(self) -> bool {
+        matches!(
+            self,
+            TextureFormat::Bc1 | TextureFormat::Bc3 | TextureFormat::Bc4 | TextureFormat::Bc5 | TextureFormat::Bc7
+        )
     }
 }
 

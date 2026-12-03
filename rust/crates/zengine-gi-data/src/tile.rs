@@ -50,16 +50,24 @@ impl Tile {
                 }
             }
         } else {
-            let block_bytes = match t.format {
-                TextureFormat::Bc1 => 8,
-                TextureFormat::Bc3 => 16,
-                // (ETC2 and ASTC only exist in players, Basis only in their files)
+            let bc = match t.format {
+                TextureFormat::Bc1 => zengine_basisu::BcFormat::Bc1,
+                TextureFormat::Bc3 => zengine_basisu::BcFormat::Bc3,
+                TextureFormat::Bc4 => zengine_basisu::BcFormat::Bc4,
+                TextureFormat::Bc5 => zengine_basisu::BcFormat::Bc5,
+                TextureFormat::Bc7 => zengine_basisu::BcFormat::Bc7,
+                // (ETC2/EAC and ASTC only exist in players, Basis only in their files)
                 TextureFormat::Rgba8
                 | TextureFormat::Basis
+                | TextureFormat::BasisNormal
+                | TextureFormat::BasisSingle
                 | TextureFormat::Etc2Rgb
                 | TextureFormat::Etc2Rgba
+                | TextureFormat::EacR
+                | TextureFormat::EacRg
                 | TextureFormat::Astc4x4 => return None,
             };
+            let block_bytes = bc.block_bytes();
             // The first mip that still has as many pixels as the tile has texels: what it shows is averaged already.
             let level = (0..t.mips.len()).rev().find(|&l| (width >> l) >= tw && (height >> l) >= th).unwrap_or(0);
             let mip = t.mips.get(level)?;
@@ -72,7 +80,9 @@ impl Tile {
                 for x in 0..tw {
                     let (px, py) = ((x * 2 + 1) * mw / (tw * 2), (y * 2 + 1) * mh / (th * 2));
                     let block = &mip[(py / 4 * bw + px / 4) * block_bytes..][..block_bytes];
-                    let [r, g, b, a] = decode(block, t.format, px % 4, py % 4);
+                    let decoded = zengine_basisu::decode_bc_block(bc, block)?;
+                    let k = ((py % 4) * 4 + (px % 4)) * 4;
+                    let [r, g, b, a] = [decoded[k], decoded[k + 1], decoded[k + 2], decoded[k + 3]];
                     texels.push([colour(r), colour(g), colour(b), a as f32 / 255.0]);
                 }
             }
@@ -106,43 +116,4 @@ impl Tile {
         }
         sum.map(|v| v / self.texels.len().max(1) as f32)
     }
-}
-
-/// Pixel (`x`, `y`) of a block of a compressed texture.
-fn decode(block: &[u8], format: TextureFormat, x: usize, y: usize) -> [u8; 4] {
-    let bc3 = format == TextureFormat::Bc3;
-    let colour = if bc3 { &block[8..16] } else { block };
-    let c0 = u16::from_le_bytes([colour[0], colour[1]]);
-    let c1 = u16::from_le_bytes([colour[2], colour[3]]);
-    let wide = |c: u16| {
-        let (r, g, b) = ((c >> 11) as u32 & 31, (c >> 5) as u32 & 63, c as u32 & 31);
-        [r * 255 / 31, g * 255 / 63, b * 255 / 31]
-    };
-    let (a, b) = (wide(c0), wide(c1));
-    let mix = |p: u32, q: u32, parts: u32| [0, 1, 2].map(|k| (a[k] * p + b[k] * q) / parts);
-    let code = (u32::from_le_bytes([colour[4], colour[5], colour[6], colour[7]]) >> ((y * 4 + x) * 2)) & 3;
-    // BC3's colours always have four steps; BC1's have three and a hole when the first is not the larger.
-    let four = bc3 || c0 > c1;
-    let (rgb, mut alpha) = match (code, four) {
-        (0, _) => (a, 255),
-        (1, _) => (b, 255),
-        (2, true) => (mix(2, 1, 3), 255),
-        (3, true) => (mix(1, 2, 3), 255),
-        (2, false) => (mix(1, 1, 2), 255),
-        _ => ([0, 0, 0], 0),
-    };
-    if bc3 {
-        let (a0, a1) = (block[0] as u32, block[1] as u32);
-        let bits = u64::from_le_bytes([block[2], block[3], block[4], block[5], block[6], block[7], 0, 0]);
-        let step = ((bits >> ((y * 4 + x) * 3)) & 7) as u32;
-        alpha = match step {
-            0 => a0,
-            1 => a1,
-            s if a0 > a1 => ((8 - s) * a0 + (s - 1) * a1) / 7,
-            6 => 0,
-            7 => 255,
-            s => ((6 - s) * a0 + (s - 1) * a1) / 5,
-        };
-    }
-    [rgb[0] as u8, rgb[1] as u8, rgb[2] as u8, alpha as u8]
 }

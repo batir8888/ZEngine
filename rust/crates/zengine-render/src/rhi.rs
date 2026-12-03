@@ -21,11 +21,18 @@ pub enum Format {
     Bc1Srgb,
     Bc3,
     Bc3Srgb,
-    /// ETC2 and ASTC: web builds' textures on phones and tablets (transcoded from Basis at load).
+    Bc4,
+    Bc5,
+    Bc6h,
+    Bc7,
+    Bc7Srgb,
+    /// ETC2 / EAC and ASTC: web builds' textures on phones and tablets (transcoded from Basis at load).
     Etc2Rgb,
     Etc2RgbSrgb,
     Etc2Rgba,
     Etc2RgbaSrgb,
+    EacR,
+    EacRg,
     Astc4x4,
     Astc4x4Srgb,
     Depth32Float,
@@ -47,11 +54,18 @@ impl Format {
             | Format::Depth32Float
             | Format::Depth24Stencil8 => (4, 1),
             Format::Rgba16Float | Format::Rg32Float => (8, 1),
-            Format::Bc1 | Format::Bc1Srgb | Format::Etc2Rgb | Format::Etc2RgbSrgb => (8, 4),
+            Format::Bc1 | Format::Bc1Srgb | Format::Bc4 | Format::Etc2Rgb | Format::Etc2RgbSrgb | Format::EacR => {
+                (8, 4)
+            }
             Format::Bc3
             | Format::Bc3Srgb
+            | Format::Bc5
+            | Format::Bc6h
+            | Format::Bc7
+            | Format::Bc7Srgb
             | Format::Etc2Rgba
             | Format::Etc2RgbaSrgb
+            | Format::EacRg
             | Format::Astc4x4
             | Format::Astc4x4Srgb => (16, 4),
         }
@@ -78,6 +92,7 @@ impl Format {
                 | Format::Bgra8UnormSrgb
                 | Format::Bc1Srgb
                 | Format::Bc3Srgb
+                | Format::Bc7Srgb
                 | Format::Etc2RgbSrgb
                 | Format::Etc2RgbaSrgb
                 | Format::Astc4x4Srgb
@@ -91,6 +106,7 @@ impl Format {
             Format::Bgra8UnormSrgb => Format::Bgra8Unorm,
             Format::Bc1Srgb => Format::Bc1,
             Format::Bc3Srgb => Format::Bc3,
+            Format::Bc7Srgb => Format::Bc7,
             Format::Etc2RgbSrgb => Format::Etc2Rgb,
             Format::Etc2RgbaSrgb => Format::Etc2Rgba,
             Format::Astc4x4Srgb => Format::Astc4x4,
@@ -105,6 +121,7 @@ impl Format {
             Format::Bgra8Unorm => Format::Bgra8UnormSrgb,
             Format::Bc1 => Format::Bc1Srgb,
             Format::Bc3 => Format::Bc3Srgb,
+            Format::Bc7 => Format::Bc7Srgb,
             Format::Etc2Rgb => Format::Etc2RgbSrgb,
             Format::Etc2Rgba => Format::Etc2RgbaSrgb,
             Format::Astc4x4 => Format::Astc4x4Srgb,

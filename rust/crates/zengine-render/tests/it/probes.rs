@@ -478,6 +478,18 @@ fn lightmaps_light_static_objects_with_baked_lights_and_shadows() {
     let diff = px.iter().zip(&packed).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
     assert!(diff <= 2, "packed vs JSON: {diff}");
     assert!(red_at(&packed, -0.5, 0.0) > 150);
+
+    // Desktop builds pack lightmaps as BC6H UF16 (4x less VRAM than RGB9E5): same lighting on D3D12 and Vulkan.
+    let bc6h_path = dir.path().join("Assets/MainBc6h.lighting");
+    let bc6h_bytes = data.to_packed_bc6h(|texels, w, h| zengine_basisu_encode::encode_bc6h(texels, w, h, 0));
+    std::fs::write(&bc6h_path, &bc6h_bytes).unwrap();
+    db.refresh();
+    scene.settings.lighting_data = db.ref_from_path("Assets/MainBc6h.lighting");
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let bc6h = r.readback_rgba(&rt).unwrap();
+    assert!(red_at(&bc6h, -0.5, 0.0) > 140, "BC6H under lamp: {}", red_at(&bc6h, -0.5, 0.0));
+    assert!(red_at(&bc6h, -3.2, 0.0) > 50, "BC6H lit: {}", red_at(&bc6h, -3.2, 0.0));
+    assert!(red_at(&bc6h, 3.2, 0.0) < red_at(&bc6h, -3.2, 0.0) / 2, "BC6H shadow");
 }
 
 /// A white surface lit by ZEnginePBR that reads the lightmap of lightmapped objects.

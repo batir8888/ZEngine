@@ -232,13 +232,13 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     if (!front) N = -N;
     if (mMisc3.x > 0.5) {
         float2 nuv = ZE_UV(2u);
-        float3 tn = ZE_SAMPLE(normalTex, bm.tex0.y, nuv).xyz * 2.0 - 1.0;
+        float3 tn = ZEngineUnpackNormal(ZE_SAMPLE(normalTex, bm.tex0.y, nuv));
         tn.xy *= mMisc3.y;
         N = PerturbNormal(N, i.wpos, nuv, tn);
     }
     if (mMisc3.z > 0.5) {   // the detail normal tilts the surface again, in the frame of its own coordinates
         float2 duv = ZE_UV(32u);
-        float3 dn = ZE_SAMPLE(detailNormalTex, bm.tex1.z, duv).xyz * 2.0 - 1.0;
+        float3 dn = ZEngineUnpackNormal(ZE_SAMPLE(detailNormalTex, bm.tex1.z, duv));
         dn.xy *= mMisc3.w;
         N = PerturbNormal(N, i.wpos, duv, dn);
     }
@@ -1430,7 +1430,7 @@ float4 PSSprite(SpriteOut i) : SV_Target {
         float3 N = float3(0.0, 0.0, 1.0);
         if (normalMapped) {
             // The normal map is in the sprite's space (x right, y up, flips mirror it): into the 2D world frame.
-            float3 n = normalTex.Sample(samUI, i.uv).xyz * 2.0 - 1.0;
+            float3 n = ZEngineUnpackNormal(normalTex.Sample(samUI, i.uv));
             float2 right = normalize(i.axis.xy);
             float2 up = float2(-right.y, right.x);
             N = normalize(float3(right * (n.x * i.axis.z) + up * (n.y * i.axis.w), max(n.z, 0.0)));

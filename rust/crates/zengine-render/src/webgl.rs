@@ -98,11 +98,19 @@ unsafe extern "C" {
 
 /// `EXT_texture_filter_anisotropic`.
 const TEXTURE_MAX_ANISOTROPY: u32 = 0x84FE;
-/// `WEBGL_compressed_texture_s3tc` (+ `_srgb`), `WEBGL_compressed_texture_etc`, `WEBGL_compressed_texture_astc`.
+/// `WEBGL_compressed_texture_s3tc` (+ `_srgb`), `EXT_texture_compression_rgtc`, `EXT_texture_compression_bptc`,
+/// `WEBGL_compressed_texture_etc`, `WEBGL_compressed_texture_astc`.
 const RGBA_S3TC_DXT1: u32 = 0x83F1;
 const RGBA_S3TC_DXT5: u32 = 0x83F3;
 const SRGB_ALPHA_S3TC_DXT1: u32 = 0x8C4D;
 const SRGB_ALPHA_S3TC_DXT5: u32 = 0x8C4F;
+const RED_RGTC1: u32 = 0x8DBB;
+const RG_RGTC2: u32 = 0x8DBD;
+const RGBA_BPTC_UNORM: u32 = 0x8E8C;
+const SRGB_ALPHA_BPTC_UNORM: u32 = 0x8E8D;
+const RGB_BPTC_UNSIGNED_FLOAT: u32 = 0x8E8F;
+const R11_EAC: u32 = 0x9270;
+const RG11_EAC: u32 = 0x9272;
 const RGB8_ETC2: u32 = 0x9274;
 const SRGB8_ETC2: u32 = 0x9275;
 const RGBA8_ETC2_EAC: u32 = 0x9278;
@@ -147,10 +155,17 @@ fn gl_format(f: Format) -> (u32, Option<(u32, u32)>) {
         Format::Bc1Srgb => (SRGB_ALPHA_S3TC_DXT1, None),
         Format::Bc3 => (RGBA_S3TC_DXT5, None),
         Format::Bc3Srgb => (SRGB_ALPHA_S3TC_DXT5, None),
+        Format::Bc4 => (RED_RGTC1, None),
+        Format::Bc5 => (RG_RGTC2, None),
+        Format::Bc6h => (RGB_BPTC_UNSIGNED_FLOAT, None),
+        Format::Bc7 => (RGBA_BPTC_UNORM, None),
+        Format::Bc7Srgb => (SRGB_ALPHA_BPTC_UNORM, None),
         Format::Etc2Rgb => (RGB8_ETC2, None),
         Format::Etc2RgbSrgb => (SRGB8_ETC2, None),
         Format::Etc2Rgba => (RGBA8_ETC2_EAC, None),
         Format::Etc2RgbaSrgb => (SRGB8_ALPHA8_ETC2_EAC, None),
+        Format::EacR => (R11_EAC, None),
+        Format::EacRg => (RG11_EAC, None),
         Format::Astc4x4 => (RGBA_ASTC_4X4, None),
         Format::Astc4x4Srgb => (SRGB8_ALPHA8_ASTC_4X4, None),
     }
@@ -374,7 +389,7 @@ struct Inner {
     float_linear: bool,
     anisotropy: bool,
     bias_clamp: bool,
-    compressed: [bool; 3],
+    compressed: [bool; 5],
     uniform_align: usize,
     /// `?glcheck` in the page's address: `getError` after every command a list plays, logged.
     check: bool,
@@ -702,13 +717,21 @@ impl Device {
                 has(c"WEBGL_compressed_texture_s3tc") && has(c"WEBGL_compressed_texture_s3tc_srgb"),
                 has(c"WEBGL_compressed_texture_etc"),
                 has(c"WEBGL_compressed_texture_astc"),
+                has(c"EXT_texture_compression_bptc"),
+                has(c"EXT_texture_compression_rgtc"),
             ];
             zengine_assets::import::set_gpu_compression(
-                [zengine_assets::import::GPU_BC, zengine_assets::import::GPU_ETC2, zengine_assets::import::GPU_ASTC]
-                    .into_iter()
-                    .zip(compressed)
-                    .filter(|&(_, on)| on)
-                    .fold(0, |families, (bit, _)| families | bit),
+                [
+                    zengine_assets::import::GPU_BC,
+                    zengine_assets::import::GPU_ETC2,
+                    zengine_assets::import::GPU_ASTC,
+                    zengine_assets::import::GPU_BPTC,
+                    zengine_assets::import::GPU_RGTC,
+                ]
+                .into_iter()
+                .zip(compressed)
+                .filter(|&(_, on)| on)
+                .fold(0, |families, (bit, _)| families | bit),
             );
             let gl = glow::Context::from_loader_function_cstr(|name| {
                 let p = emscripten_webgl_get_proc_address(name.as_ptr()) as *const c_void;
@@ -792,8 +815,15 @@ impl Device {
         let (internal, _) = gl_format(stored);
         let family = match f {
             Format::Bc1 | Format::Bc1Srgb | Format::Bc3 | Format::Bc3Srgb => Some(0),
-            Format::Etc2Rgb | Format::Etc2RgbSrgb | Format::Etc2Rgba | Format::Etc2RgbaSrgb => Some(1),
+            Format::Etc2Rgb
+            | Format::Etc2RgbSrgb
+            | Format::Etc2Rgba
+            | Format::Etc2RgbaSrgb
+            | Format::EacR
+            | Format::EacRg => Some(1),
             Format::Astc4x4 | Format::Astc4x4Srgb => Some(2),
+            Format::Bc6h | Format::Bc7 | Format::Bc7Srgb => Some(3),
+            Format::Bc4 | Format::Bc5 => Some(4),
             _ => None,
         };
         if family.is_some_and(|i| !self.inner.compressed[i]) {

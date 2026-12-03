@@ -49,3 +49,6 @@ zengine-gi-gpu.workspace = true
 naga = { version = "30", features = ["spv-in", "glsl-out", "wgsl-in"] }
 bytemuck = "1"
 image = { workspace = true, features = ["png"] }
+
+[target.'cfg(not(target_os = "emscripten"))'.dev-dependencies]
+zengine-basisu-encode.workspace = true

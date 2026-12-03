@@ -271,11 +271,18 @@ fn dxgi(f: Format) -> DXGI_FORMAT {
         Format::Bc1Srgb => DXGI_FORMAT_BC1_UNORM_SRGB,
         Format::Bc3 => DXGI_FORMAT_BC3_UNORM,
         Format::Bc3Srgb => DXGI_FORMAT_BC3_UNORM_SRGB,
+        Format::Bc4 => DXGI_FORMAT_BC4_UNORM,
+        Format::Bc5 => DXGI_FORMAT_BC5_UNORM,
+        Format::Bc6h => DXGI_FORMAT_BC6H_UF16,
+        Format::Bc7 => DXGI_FORMAT_BC7_UNORM,
+        Format::Bc7Srgb => DXGI_FORMAT_BC7_UNORM_SRGB,
         // Not in D3D12: textures only get them on GPUs that have them (web builds on phones).
         Format::Etc2Rgb
         | Format::Etc2RgbSrgb
         | Format::Etc2Rgba
         | Format::Etc2RgbaSrgb
+        | Format::EacR
+        | Format::EacRg
         | Format::Astc4x4
         | Format::Astc4x4Srgb => DXGI_FORMAT_UNKNOWN,
         Format::Depth32Float => DXGI_FORMAT_D32_FLOAT,
@@ -292,6 +299,7 @@ fn resource_format(desc: &TextureDesc) -> DXGI_FORMAT {
             Format::Bgra8Unorm | Format::Bgra8UnormSrgb => return DXGI_FORMAT_B8G8R8A8_TYPELESS,
             Format::Bc1 | Format::Bc1Srgb => return DXGI_FORMAT_BC1_TYPELESS,
             Format::Bc3 | Format::Bc3Srgb => return DXGI_FORMAT_BC3_TYPELESS,
+            Format::Bc7 | Format::Bc7Srgb => return DXGI_FORMAT_BC7_TYPELESS,
             Format::Depth32Float => return DXGI_FORMAT_R32_TYPELESS,
             Format::Depth24Stencil8 => return DXGI_FORMAT_R24G8_TYPELESS,
             _ => {}
