@@ -544,6 +544,7 @@ pub fn editor_service(s: &str, a1: &str, a2: &str, f: f32, r: &mut f32, out: &mu
             }
         }
         s if s.starts_with("editor.assets.") => return asset_service(&e, s, a1, a2, r, out),
+        s if s.starts_with("editor.model.") => return model_service(&e, s, a1, a2, r, out),
         _ => return false,
     }
     true
@@ -645,6 +646,236 @@ fn asset_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut
                     out.push('\n');
                 }
             }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Thread-local in-memory modeling sessions for high-speed C# procedural scripts (`ZEngine.Modeling.ModelSession`).
+struct ModelSessions {
+    next_id: u32,
+    docs: std::collections::HashMap<u32, zengine_model::ModelDocument>,
+}
+
+impl Default for ModelSessions {
+    fn default() -> Self {
+        Self { next_id: 1, docs: std::collections::HashMap::new() }
+    }
+}
+
+thread_local! {
+    static MODEL_SESSIONS: RefCell<ModelSessions> = RefCell::new(ModelSessions::default());
+}
+
+/// `"editor.model.*"` services powering `ZEngine.Modeling` in C# (`scripts eval`, `[CliCommand]`, editor scripts).
+fn model_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut String) -> bool {
+    let ok_json = |data: serde_json::Value| -> String { serde_json::json!({ "ok": true, "data": data }).to_string() };
+    let err_json = |msg: &str| -> String { serde_json::json!({ "ok": false, "error": msg }).to_string() };
+
+    if s == "editor.model.call" {
+        let params: zengine_core::Json = match serde_json::from_str(if a2.is_empty() { "{}" } else { a2 }) {
+            Ok(v) => v,
+            Err(err) => {
+                *out = err_json(&format!("invalid params JSON: {err}"));
+                return true;
+            }
+        };
+        let Ok(mut db) = e.db().try_borrow_mut() else {
+            *out = err_json("asset database busy");
+            return true;
+        };
+        let root = db.project_root().to_path_buf();
+        let mut ws = zengine_remote::ops::workspace::Workspace::attach(&root, &mut db);
+        let p = zengine_remote::ops::Params::new(&params);
+        match zengine_remote::ops::model::run(&mut ws, a1, &p) {
+            Ok(rep) => {
+                *r = 1.0;
+                *out = serde_json::json!({ "ok": true, "data": rep.data, "human": rep.human }).to_string();
+            }
+            Err(err) => {
+                *r = 0.0;
+                *out = err_json(&err.message);
+            }
+        }
+        return true;
+    }
+
+    match s {
+        "editor.model.session.new" => {
+            let name = if a1.is_empty() { "Model" } else { a1 };
+            let mut doc = zengine_model::ModelDocument::new(name);
+            if !a2.trim().is_empty() {
+                match serde_json::from_str::<zengine_model::primitives::PrimitiveSpec>(a2)
+                    .map_err(|e| e.to_string())
+                    .and_then(|spec| zengine_model::primitives::build_primitive(&spec).map_err(|e| e.to_string()))
+                {
+                    Ok(mesh) => doc.parts.push(zengine_model::ModelPart::new("Body", mesh)),
+                    Err(msg) => {
+                        *r = 0.0;
+                        *out = err_json(&msg);
+                        return true;
+                    }
+                }
+            }
+            let id = MODEL_SESSIONS.with(|st| {
+                let mut st = st.borrow_mut();
+                let id = st.next_id;
+                st.next_id += 1;
+                st.docs.insert(id, doc);
+                id
+            });
+            *r = id as f32;
+            *out = ok_json(serde_json::json!({ "id": id }));
+        }
+        "editor.model.session.open" => {
+            let abs = {
+                let db = e.db().borrow();
+                let p = Path::new(a1);
+                if p.is_absolute() { p.to_path_buf() } else { db.absolute_path(a1) }
+            };
+            match zengine_model::ModelDocument::load_file(&abs) {
+                Ok(doc) => {
+                    let id = MODEL_SESSIONS.with(|st| {
+                        let mut st = st.borrow_mut();
+                        let id = st.next_id;
+                        st.next_id += 1;
+                        st.docs.insert(id, doc);
+                        id
+                    });
+                    *r = id as f32;
+                    *out = ok_json(serde_json::json!({ "id": id }));
+                }
+                Err(err) => {
+                    *r = 0.0;
+                    *out = err_json(&err.message);
+                }
+            }
+        }
+        "editor.model.session.step" => {
+            let id: u32 = a1.parse().unwrap_or(0);
+            let step: zengine_model::recipe::RecipeStep = match serde_json::from_str(a2) {
+                Ok(v) => v,
+                Err(err) => {
+                    *out = err_json(&format!("invalid step JSON: {err}"));
+                    return true;
+                }
+            };
+            MODEL_SESSIONS.with(|st| {
+                let mut st = st.borrow_mut();
+                let Some(doc) = st.docs.get_mut(&id) else {
+                    *out = err_json("invalid model session id");
+                    return;
+                };
+                match zengine_model::recipe::execute_step(doc, 0, &step) {
+                    Ok(rep) => {
+                        *r = 1.0;
+                        *out = ok_json(serde_json::to_value(&rep).unwrap_or_default());
+                    }
+                    Err(err) => *out = err_json(&err.message),
+                }
+            });
+        }
+        "editor.model.session.check" => {
+            let id: u32 = a1.parse().unwrap_or(0);
+            let opts: zengine_model::check::CheckOpts =
+                if a2.trim().is_empty() { Default::default() } else { serde_json::from_str(a2).unwrap_or_default() };
+            MODEL_SESSIONS.with(|st| {
+                let st = st.borrow();
+                let Some(doc) = st.docs.get(&id) else {
+                    *out = err_json("invalid model session id");
+                    return;
+                };
+                let rep = zengine_model::check::check_assembly(doc, &opts);
+                *r = if rep.passed { 1.0 } else { 0.0 };
+                *out = ok_json(serde_json::to_value(&rep).unwrap_or_default());
+            });
+        }
+        "editor.model.session.describe" => {
+            let id: u32 = a1.parse().unwrap_or(0);
+            MODEL_SESSIONS.with(|st| {
+                let st = st.borrow();
+                let Some(doc) = st.docs.get(&id) else {
+                    *out = err_json("invalid model session id");
+                    return;
+                };
+                let parts: Vec<_> = doc
+                    .parts
+                    .iter()
+                    .map(|p| serde_json::json!({ "name": p.name, "summary": doc.evaluate_part_mesh(p).describe() }))
+                    .collect();
+                *r = 1.0;
+                *out =
+                    ok_json(serde_json::json!({ "name": doc.name, "parts": parts, "bones": doc.skeleton.bones.len() }));
+            });
+        }
+        "editor.model.session.sheet" => {
+            let id: u32 = a1.parse().unwrap_or(0);
+            let args: zengine_core::Json = serde_json::from_str(a2).unwrap_or_default();
+            let out_raw = args["out"].as_str().unwrap_or("");
+            let opts: zengine_model::render_sheet::SheetOpts =
+                serde_json::from_value(args["opts"].clone()).unwrap_or_default();
+            let out_abs = {
+                let db = e.db().borrow();
+                let p = Path::new(out_raw);
+                if p.is_absolute() { p.to_path_buf() } else { db.absolute_path(out_raw) }
+            };
+            MODEL_SESSIONS.with(|st| {
+                let st = st.borrow();
+                let Some(doc) = st.docs.get(&id) else {
+                    *out = err_json("invalid model session id");
+                    return;
+                };
+                match zengine_model::render_sheet::render_document_sheet(doc, &opts, &out_abs) {
+                    Ok(rep) => {
+                        *r = 1.0;
+                        *out = ok_json(serde_json::to_value(&rep).unwrap_or_default());
+                    }
+                    Err(err) => *out = err_json(&err.message),
+                }
+            });
+        }
+        "editor.model.session.save" | "editor.model.session.export" => {
+            let id: u32 = a1.parse().unwrap_or(0);
+            let is_export = s.ends_with("export");
+            let rel_norm = a2.replace('\\', "/");
+            let abs = {
+                let db = e.db().borrow();
+                let p = Path::new(&rel_norm);
+                if p.is_absolute() { p.to_path_buf() } else { db.absolute_path(&rel_norm) }
+            };
+            let res = MODEL_SESSIONS.with(|st| {
+                let st = st.borrow();
+                let Some(doc) = st.docs.get(&id) else {
+                    return Err("invalid model session id".to_owned());
+                };
+                if is_export {
+                    zengine_model::glb::export_glb_file(doc, &abs).map_err(|e| e.message)
+                } else {
+                    doc.save_file(&abs).map_err(|e| e.message)
+                }
+            });
+            match res {
+                Ok(()) => {
+                    if let Ok(mut db) = e.db().try_borrow_mut() {
+                        db.refresh();
+                        if let Some(rec) = db.find_by_path(&rel_norm).cloned() {
+                            db.invalidate_asset(&rec.guid.to_string());
+                        }
+                    }
+                    *r = 1.0;
+                    *out = ok_json(serde_json::json!({ "path": rel_norm }));
+                }
+                Err(msg) => *out = err_json(&msg),
+            }
+        }
+        "editor.model.session.close" => {
+            let id: u32 = a1.parse().unwrap_or(0);
+            MODEL_SESSIONS.with(|st| {
+                st.borrow_mut().docs.remove(&id);
+            });
+            *r = 1.0;
+            *out = ok_json(serde_json::json!({ "closed": id }));
         }
         _ => return false,
     }

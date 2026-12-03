@@ -6,6 +6,8 @@
 //! same data, warnings and errors as the offline one.
 
 pub mod asset;
+#[cfg(feature = "modeling")]
+pub mod model;
 pub mod prefab;
 pub mod project;
 pub mod props;
@@ -112,6 +114,17 @@ pub fn run_offline(root: &Path, method: &str, params: &Json) -> CliResult<Report
 
 /// Methods of [`Scope::Assets`]: the asset database and files (also creating and checking scene files).
 pub fn run_assets(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
+    if method.starts_with("model.") {
+        #[cfg(feature = "modeling")]
+        {
+            return model::run(ws, method, p);
+        }
+        #[cfg(not(feature = "modeling"))]
+        {
+            let _ = (ws, p);
+            return err(Kind::Usage, format!("{method} is not available in this build"));
+        }
+    }
     match method {
         "scene.list" | "scene.new" | "scene.validate" => scene::run_project(ws, method, p),
         "prefab.variant" => prefab::variant(ws, p),

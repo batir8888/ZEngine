@@ -750,6 +750,38 @@ fn packed_lighting(src: &Path, root: &Path, rel: &str, bc6h: bool) -> Option<Pat
     Some(staged)
 }
 
+/// Compiles an editable `.zmodel` source file into a compact GLB binary cached in `Library/BuildModels/`
+/// so shipped desktop and web players load it with `zengine-anim`'s GLB reader without linking `zengine-model`.
+fn packed_zmodel(src: &Path, root: &Path, rel: &str) -> Option<PathBuf> {
+    if !rel.to_ascii_lowercase().ends_with(".zmodel") {
+        return None;
+    }
+    let staged = root.join("Library").join("BuildModels").join(rel);
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(s), Some(t)) = (modified(src), modified(&staged))
+        && t >= s
+    {
+        return Some(staged);
+    }
+    let doc = match zengine_model::ModelDocument::load_file(src) {
+        Ok(d) => d,
+        Err(e) => {
+            log_warn!("Build: failed to load .zmodel {rel}: {e}");
+            return None;
+        }
+    };
+    let glb = match zengine_model::glb::export_glb_bytes(&doc) {
+        Ok(b) => b,
+        Err(e) => {
+            log_warn!("Build: failed to compile .zmodel {rel} to GLB: {e}");
+            return None;
+        }
+    };
+    std::fs::create_dir_all(staged.parent()?).ok()?;
+    std::fs::write(&staged, glb).ok()?;
+    Some(staged)
+}
+
 fn inner_ext(p: &Path) -> String {
     let ext = |p: &Path| p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
     let e = ext(p);
@@ -1451,7 +1483,10 @@ impl EditorApp {
                 continue;
             }
             progress!("Copy content", 0.6 * i as f32 / n, &rel);
-            put(&mut r, &packed_lighting(f, &root, &rel, !web).unwrap_or_else(|| f.clone()), &rel);
+            let packed = packed_lighting(f, &root, &rel, !web)
+                .or_else(|| packed_zmodel(f, &root, &rel))
+                .unwrap_or_else(|| f.clone());
+            put(&mut r, &packed, &rel);
         }
         if let Some(err) = err {
             copy_ok = false;

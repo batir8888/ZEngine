@@ -2522,6 +2522,8 @@ impl EditorApp {
 
 /// `cargo run -p zengine-editor -- [project] [options]`.
 pub fn main_with_args(args: Vec<String>) -> i32 {
+    // Register editable `.zmodel` asset loader for the editor and its build pipeline.
+    zengine_remote::ops::model::register_zmodel_loader();
     // Play mode keeps full speed while another window has the focus.
     zengine_platform::os::disable_power_throttling();
     let mut app = EditorApp::new(Args::parse(&args));

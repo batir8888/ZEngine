@@ -1,0 +1,787 @@
+//! Declarative JSON recipe format and executor for reproducible, parametric AI-agent modeling.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use zengine_math::Vec3;
+
+use crate::bmesh::{EdgeId, FaceId, VertId};
+use crate::bmesh_bvh::TriBvh;
+use crate::boolean::{self, BoolOp};
+use crate::document::{ModelDocument, ModelMaterial, ModelPart, Modifier, PartRole};
+use crate::lod;
+use crate::modifiers;
+use crate::ops::{self, Axis, ExtrudeAlongOpts, ExtrudeOpts, TransformOpts};
+use crate::primitives::{CapMode, PrimitiveSpec, build_primitive};
+use crate::remesh::{self, VoxelRemeshOpts};
+use crate::rig::{self, AutoSkinOpts, RigTemplate};
+use crate::sculpt::{self, SculptOp, ShrinkwrapOpts};
+use crate::select::{self, EdgeQuery, FaceQuery, VertQuery};
+use crate::uv::{self, UnwrapMethod};
+use crate::{ModelError, Result};
+
+/// A reproducible multi-step modeling recipe.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Recipe {
+    #[serde(default = "default_model_name")]
+    pub name: String,
+    #[serde(default = "default_auto_smooth")]
+    pub auto_smooth_deg: f32,
+    #[serde(default)]
+    pub materials: Vec<ModelMaterial>,
+    pub steps: Vec<RecipeStep>,
+}
+
+fn default_model_name() -> String {
+    "Model".to_owned()
+}
+fn default_auto_smooth() -> f32 {
+    60.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum RecipeStep {
+    NewPart {
+        name: String,
+        primitive: PrimitiveSpec,
+        #[serde(default)]
+        role: PartRole,
+        #[serde(default)]
+        parent: Option<String>,
+        #[serde(default)]
+        position: [f32; 3],
+        #[serde(default)]
+        rotation_deg: [f32; 3],
+        #[serde(default = "default_one3")]
+        scale: [f32; 3],
+    },
+    TagFaces {
+        #[serde(default)]
+        part: Option<String>,
+        tag: String,
+        query: FaceQuery,
+    },
+    TagEdges {
+        #[serde(default)]
+        part: Option<String>,
+        tag: String,
+        query: EdgeQuery,
+    },
+    TagVerts {
+        #[serde(default)]
+        part: Option<String>,
+        tag: String,
+        query: VertQuery,
+    },
+    Extrude {
+        #[serde(default)]
+        part: Option<String>,
+        faces: FaceQuery,
+        #[serde(flatten)]
+        opts: ExtrudeOpts,
+        #[serde(default)]
+        tag_top: Option<String>,
+        #[serde(default)]
+        tag_sides: Option<String>,
+    },
+    ExtrudeAlong {
+        #[serde(default)]
+        part: Option<String>,
+        faces: FaceQuery,
+        points: Vec<[f32; 3]>,
+        #[serde(flatten)]
+        opts: ExtrudeAlongOpts,
+        #[serde(default)]
+        tag_top: Option<String>,
+        #[serde(default)]
+        tag_sides: Option<String>,
+    },
+    Inset {
+        #[serde(default)]
+        part: Option<String>,
+        faces: FaceQuery,
+        thickness: f32,
+        #[serde(default)]
+        depth: f32,
+        #[serde(default)]
+        individual: bool,
+        #[serde(default)]
+        tag_inner: Option<String>,
+        #[serde(default)]
+        tag_rim: Option<String>,
+    },
+    Bevel {
+        #[serde(default)]
+        part: Option<String>,
+        edges: EdgeQuery,
+        width: f32,
+        #[serde(default = "default_two_u32")]
+        segments: u32,
+        #[serde(default = "default_half")]
+        profile: f32,
+        #[serde(default)]
+        tag_faces: Option<String>,
+    },
+    LoopCut {
+        #[serde(default)]
+        part: Option<String>,
+        edge: EdgeQuery,
+        #[serde(default = "default_one_u32")]
+        cuts: u32,
+        #[serde(default = "default_half")]
+        factor: f32,
+        #[serde(default)]
+        tag_edges: Option<String>,
+    },
+    Slice {
+        #[serde(default)]
+        part: Option<String>,
+        origin: [f32; 3],
+        normal: [f32; 3],
+        #[serde(default)]
+        fill: bool,
+        #[serde(default)]
+        clear_inner: bool,
+        #[serde(default)]
+        clear_outer: bool,
+    },
+    BridgeFaces {
+        #[serde(default)]
+        part: Option<String>,
+        faces_a: FaceQuery,
+        faces_b: FaceQuery,
+        #[serde(default = "default_one_u32")]
+        segments: u32,
+        #[serde(default)]
+        tag_faces: Option<String>,
+    },
+    CapHole {
+        #[serde(default)]
+        part: Option<String>,
+        near: [f32; 3],
+        #[serde(default)]
+        mode: CapMode,
+    },
+    Spin {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(default = "default_axis_y")]
+        axis: Axis,
+        #[serde(default)]
+        pivot: [f32; 3],
+        #[serde(default = "default_360")]
+        angle_deg: f32,
+        #[serde(default = "default_16")]
+        steps: u32,
+    },
+    Move {
+        #[serde(default)]
+        part: Option<String>,
+        verts: VertQuery,
+        offset: [f32; 3],
+        #[serde(flatten)]
+        opts: TransformOpts,
+    },
+    Scale {
+        #[serde(default)]
+        part: Option<String>,
+        verts: VertQuery,
+        factor: [f32; 3],
+        #[serde(flatten)]
+        opts: TransformOpts,
+    },
+    Rotate {
+        #[serde(default)]
+        part: Option<String>,
+        verts: VertQuery,
+        axis: [f32; 3],
+        angle_deg: f32,
+        #[serde(flatten)]
+        opts: TransformOpts,
+    },
+    Align {
+        #[serde(default)]
+        part: Option<String>,
+        verts: VertQuery,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+        #[serde(default)]
+        z: Option<f32>,
+    },
+    CircleHole {
+        #[serde(default)]
+        part: Option<String>,
+        near: [f32; 3],
+        #[serde(default)]
+        radius: Option<f32>,
+        #[serde(default = "default_true")]
+        flatten: bool,
+    },
+    Subdivide {
+        #[serde(default)]
+        part: Option<String>,
+        faces: FaceQuery,
+        #[serde(default = "default_one_u32")]
+        cuts: u32,
+    },
+    DeleteFaces {
+        #[serde(default)]
+        part: Option<String>,
+        faces: FaceQuery,
+    },
+    DissolveEdges {
+        #[serde(default)]
+        part: Option<String>,
+        edges: EdgeQuery,
+    },
+    MergeByDistance {
+        #[serde(default)]
+        part: Option<String>,
+        dist: f32,
+    },
+    Halve {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(default = "default_axis_x")]
+        axis: Axis,
+        #[serde(default = "default_true")]
+        keep_positive: bool,
+    },
+    SetCrease {
+        #[serde(default)]
+        part: Option<String>,
+        edges: EdgeQuery,
+        crease: f32,
+    },
+    SetSharp {
+        #[serde(default)]
+        part: Option<String>,
+        edges: EdgeQuery,
+        sharp: bool,
+    },
+    SetSeam {
+        #[serde(default)]
+        part: Option<String>,
+        edges: EdgeQuery,
+        seam: bool,
+    },
+    SetMaterial {
+        #[serde(default)]
+        part: Option<String>,
+        faces: FaceQuery,
+        material: u16,
+    },
+    SetSmooth {
+        #[serde(default)]
+        part: Option<String>,
+        faces: FaceQuery,
+        smooth: bool,
+    },
+    RecalcNormals {
+        #[serde(default)]
+        part: Option<String>,
+    },
+    AddModifier {
+        #[serde(default)]
+        part: Option<String>,
+        modifier: Modifier,
+    },
+    ApplyModifiers {
+        #[serde(default)]
+        part: Option<String>,
+    },
+    Sculpt {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(flatten)]
+        sculpt: SculptOp,
+    },
+    Shrinkwrap {
+        #[serde(default)]
+        part: Option<String>,
+        target_part: String,
+        #[serde(flatten)]
+        opts: ShrinkwrapOpts,
+    },
+    UvUnwrap {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(default)]
+        method: UnwrapMethod,
+        #[serde(default = "default_margin_px")]
+        margin_px: u32,
+        #[serde(default = "default_atlas_size")]
+        atlas_size: u32,
+    },
+    GenerateLods {
+        #[serde(default)]
+        part: Option<String>,
+        ratios: Vec<f32>,
+    },
+    VoxelRemesh {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(default)]
+        merge_parts: Vec<String>,
+        #[serde(flatten)]
+        opts: VoxelRemeshOpts,
+    },
+    Boolean {
+        #[serde(default)]
+        part: Option<String>,
+        cutter_part: String,
+        mode: BoolOp,
+        #[serde(default = "default_true")]
+        quadrangulate: bool,
+        #[serde(default)]
+        remove_cutter: bool,
+    },
+    RigFromTemplate {
+        #[serde(flatten)]
+        template: RigTemplate,
+    },
+    AutoSkin {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(flatten)]
+        opts: AutoSkinOpts,
+    },
+}
+
+fn default_margin_px() -> u32 {
+    4
+}
+fn default_atlas_size() -> u32 {
+    1024
+}
+
+fn default_one3() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+fn default_one_u32() -> u32 {
+    1
+}
+fn default_two_u32() -> u32 {
+    2
+}
+fn default_16() -> u32 {
+    16
+}
+fn default_half() -> f32 {
+    0.5
+}
+fn default_360() -> f32 {
+    360.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_axis_x() -> Axis {
+    Axis::X
+}
+fn default_axis_y() -> Axis {
+    Axis::Y
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StepReport {
+    pub index: usize,
+    pub op: String,
+    pub details: BTreeMap<String, usize>,
+}
+
+/// Executes a full `Recipe` from scratch into a `ModelDocument`.
+pub fn execute_recipe(recipe: &Recipe) -> Result<(ModelDocument, Vec<StepReport>)> {
+    let mut doc = ModelDocument::new(&recipe.name);
+    doc.auto_smooth_deg = recipe.auto_smooth_deg;
+    if !recipe.materials.is_empty() {
+        doc.materials = recipe.materials.clone();
+    }
+    doc.recipe = Some(recipe.clone());
+    let mut reports = Vec::with_capacity(recipe.steps.len());
+    for (idx, step) in recipe.steps.iter().enumerate() {
+        let rep = execute_step(&mut doc, idx, step)
+            .map_err(|e| ModelError::new(e.code, format!("recipe step {idx}: {}", e.message)))?;
+        reports.push(rep);
+    }
+    Ok((doc, reports))
+}
+
+pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) -> Result<StepReport> {
+    let mut details = BTreeMap::new();
+    let op_name = match step {
+        RecipeStep::NewPart { name, primitive, role, parent, position, rotation_deg, scale } => {
+            let mesh = build_primitive(primitive)?;
+            details.insert("verts".into(), mesh.vert_count());
+            details.insert("faces".into(), mesh.face_count());
+            let mut part = ModelPart::new(name.clone(), mesh);
+            part.role = *role;
+            part.parent = parent.clone();
+            part.position = Vec3::new(position[0], position[1], position[2]);
+            part.rotation_deg = Vec3::new(rotation_deg[0], rotation_deg[1], rotation_deg[2]);
+            part.scale = Vec3::new(scale[0], scale[1], scale[2]);
+            doc.parts.push(part);
+            "new_part"
+        }
+        RecipeStep::TagFaces { part, tag, query } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fs = select::select_faces(&p.mesh, query)?;
+            p.mesh.tag_faces(tag, &fs);
+            details.insert("tagged".into(), fs.len());
+            "tag_faces"
+        }
+        RecipeStep::TagEdges { part, tag, query } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let es = select::select_edges(&p.mesh, query)?;
+            p.mesh.tag_edges(tag, &es);
+            details.insert("tagged".into(), es.len());
+            "tag_edges"
+        }
+        RecipeStep::TagVerts { part, tag, query } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let vs = select::select_verts(&p.mesh, query)?;
+            p.mesh.tag_verts(tag, &vs);
+            details.insert("tagged".into(), vs.len());
+            "tag_verts"
+        }
+        RecipeStep::Extrude { part, faces, opts, tag_top, tag_sides } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fs = select::select_faces(&p.mesh, faces)?;
+            let res = ops::extrude_faces(&mut p.mesh, &fs, opts)?;
+            if let Some(t) = tag_top {
+                p.mesh.tag_faces(t, &res.top);
+            }
+            if let Some(t) = tag_sides {
+                p.mesh.tag_faces(t, &res.sides);
+            }
+            details.insert("top".into(), res.top.len());
+            details.insert("sides".into(), res.sides.len());
+            "extrude"
+        }
+        RecipeStep::ExtrudeAlong { part, faces, points, opts, tag_top, tag_sides } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fs = select::select_faces(&p.mesh, faces)?;
+            let pts: Vec<Vec3> = points.iter().map(|q| Vec3::new(q[0], q[1], q[2])).collect();
+            let res = ops::extrude_along(&mut p.mesh, &fs, &pts, opts)?;
+            if let Some(t) = tag_top {
+                p.mesh.tag_faces(t, &res.top);
+            }
+            if let Some(t) = tag_sides {
+                p.mesh.tag_faces(t, &res.sides);
+            }
+            details.insert("top".into(), res.top.len());
+            details.insert("sides".into(), res.sides.len());
+            "extrude_along"
+        }
+        RecipeStep::Inset { part, faces, thickness, depth, individual, tag_inner, tag_rim } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fs = select::select_faces(&p.mesh, faces)?;
+            let res = ops::inset_faces(&mut p.mesh, &fs, *thickness, *depth, *individual)?;
+            if let Some(t) = tag_inner {
+                p.mesh.tag_faces(t, &res.inner);
+            }
+            if let Some(t) = tag_rim {
+                p.mesh.tag_faces(t, &res.rim);
+            }
+            details.insert("inner".into(), res.inner.len());
+            details.insert("rim".into(), res.rim.len());
+            "inset"
+        }
+        RecipeStep::Bevel { part, edges, width, segments, profile, tag_faces } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let es = select::select_edges(&p.mesh, edges)?;
+            let res = ops::bevel_edges(&mut p.mesh, &es, *width, *segments, *profile)?;
+            if let Some(t) = tag_faces {
+                p.mesh.tag_faces(t, &res.bevel_faces);
+            }
+            details.insert("bevel_faces".into(), res.bevel_faces.len());
+            "bevel"
+        }
+        RecipeStep::LoopCut { part, edge, cuts, factor, tag_edges } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let es = select::select_edges(&p.mesh, edge)?;
+            let Some(&first) = es.first() else {
+                return Err(ModelError::selection("loop_cut edge query matched 0 edges"));
+            };
+            let loops = ops::loop_cut(&mut p.mesh, first, *cuts, *factor)?;
+            let flat: Vec<EdgeId> = loops.iter().flatten().copied().collect();
+            if let Some(t) = tag_edges {
+                p.mesh.tag_edges(t, &flat);
+            }
+            details.insert("loops".into(), loops.len());
+            details.insert("edges".into(), flat.len());
+            "loop_cut"
+        }
+        RecipeStep::Slice { part, origin, normal, fill, clear_inner, clear_outer } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let res = ops::slice_plane(
+                &mut p.mesh,
+                Vec3::new(origin[0], origin[1], origin[2]),
+                Vec3::new(normal[0], normal[1], normal[2]),
+                *fill,
+                *clear_inner,
+                *clear_outer,
+            )?;
+            details.insert("cut_verts".into(), res.cut_verts.len());
+            details.insert("cut_edges".into(), res.cut_edges.len());
+            "slice"
+        }
+        RecipeStep::BridgeFaces { part, faces_a, faces_b, segments, tag_faces } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fa = select::select_faces(&p.mesh, faces_a)?;
+            let fb = select::select_faces(&p.mesh, faces_b)?;
+            let created = ops::bridge_faces(&mut p.mesh, &fa, &fb, *segments)?;
+            if let Some(t) = tag_faces {
+                p.mesh.tag_faces(t, &created);
+            }
+            details.insert("faces".into(), created.len());
+            "bridge_faces"
+        }
+        RecipeStep::CapHole { part, near, mode } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let lp = select::hole_near(&p.mesh, Vec3::new(near[0], near[1], near[2]))?;
+            let created = ops::cap_loop(&mut p.mesh, &lp, *mode)?;
+            details.insert("faces".into(), created.len());
+            "cap_hole"
+        }
+        RecipeStep::Spin { part, axis, pivot, angle_deg, steps } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let created =
+                ops::spin(&mut p.mesh, *axis, Vec3::new(pivot[0], pivot[1], pivot[2]), *angle_deg, *steps, 1e-4)?;
+            details.insert("faces".into(), created.len());
+            "spin"
+        }
+        RecipeStep::Move { part, verts, offset, opts } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let vs: Vec<VertId> = select::select_verts(&p.mesh, verts)?;
+            ops::move_verts(&mut p.mesh, &vs, Vec3::new(offset[0], offset[1], offset[2]), opts);
+            details.insert("verts".into(), vs.len());
+            "move"
+        }
+        RecipeStep::Scale { part, verts, factor, opts } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let vs = select::select_verts(&p.mesh, verts)?;
+            ops::scale_verts(&mut p.mesh, &vs, Vec3::new(factor[0], factor[1], factor[2]), opts);
+            details.insert("verts".into(), vs.len());
+            "scale"
+        }
+        RecipeStep::Rotate { part, verts, axis, angle_deg, opts } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let vs = select::select_verts(&p.mesh, verts)?;
+            ops::rotate_verts(&mut p.mesh, &vs, Vec3::new(axis[0], axis[1], axis[2]), *angle_deg, opts);
+            details.insert("verts".into(), vs.len());
+            "rotate"
+        }
+        RecipeStep::Align { part, verts, x, y, z } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let vs = select::select_verts(&p.mesh, verts)?;
+            ops::align_verts(&mut p.mesh, &vs, *x, *y, *z);
+            details.insert("verts".into(), vs.len());
+            "align"
+        }
+        RecipeStep::CircleHole { part, near, radius, flatten } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let lp = select::hole_near(&p.mesh, Vec3::new(near[0], near[1], near[2]))?;
+            ops::circle_loop(&mut p.mesh, &lp, *radius, *flatten)?;
+            details.insert("verts".into(), lp.len());
+            "circle_hole"
+        }
+        RecipeStep::Subdivide { part, faces, cuts } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fs = select::select_faces(&p.mesh, faces)?;
+            let nf = ops::subdivide_faces(&mut p.mesh, &fs, *cuts)?;
+            details.insert("faces".into(), nf.len());
+            "subdivide"
+        }
+        RecipeStep::DeleteFaces { part, faces } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fs: Vec<FaceId> = select::select_faces(&p.mesh, faces)?;
+            for &f in &fs {
+                p.mesh.remove_face(f);
+            }
+            p.mesh.cleanup_loose();
+            details.insert("deleted".into(), fs.len());
+            "delete_faces"
+        }
+        RecipeStep::DissolveEdges { part, edges } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let es = select::select_edges(&p.mesh, edges)?;
+            let n = ops::dissolve_edges(&mut p.mesh, &es);
+            details.insert("dissolved".into(), n);
+            "dissolve_edges"
+        }
+        RecipeStep::MergeByDistance { part, dist } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let n = ops::merge_by_distance(&mut p.mesh, *dist);
+            details.insert("merged".into(), n);
+            "merge_by_distance"
+        }
+        RecipeStep::Halve { part, axis, keep_positive } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let res = ops::halve(&mut p.mesh, *axis, *keep_positive)?;
+            details.insert("seam_verts".into(), res.cut_verts.len());
+            "halve"
+        }
+        RecipeStep::SetCrease { part, edges, crease } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let es = select::select_edges(&p.mesh, edges)?;
+            for &e in &es {
+                if let Some(ed) = p.mesh.edge_mut(e) {
+                    ed.crease = crease.clamp(0.0, 1.0);
+                }
+            }
+            details.insert("edges".into(), es.len());
+            "set_crease"
+        }
+        RecipeStep::SetSharp { part, edges, sharp } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let es = select::select_edges(&p.mesh, edges)?;
+            for &e in &es {
+                if let Some(ed) = p.mesh.edge_mut(e) {
+                    ed.sharp = *sharp;
+                }
+            }
+            details.insert("edges".into(), es.len());
+            "set_sharp"
+        }
+        RecipeStep::SetSeam { part, edges, seam } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let es = select::select_edges(&p.mesh, edges)?;
+            for &e in &es {
+                if let Some(ed) = p.mesh.edge_mut(e) {
+                    ed.seam = *seam;
+                }
+            }
+            details.insert("edges".into(), es.len());
+            "set_seam"
+        }
+        RecipeStep::SetMaterial { part, faces, material } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fs = select::select_faces(&p.mesh, faces)?;
+            for &f in &fs {
+                if let Some(fc) = p.mesh.face_mut(f) {
+                    fc.material = *material;
+                }
+            }
+            details.insert("faces".into(), fs.len());
+            "set_material"
+        }
+        RecipeStep::SetSmooth { part, faces, smooth } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let fs = select::select_faces(&p.mesh, faces)?;
+            for &f in &fs {
+                if let Some(fc) = p.mesh.face_mut(f) {
+                    fc.smooth = *smooth;
+                }
+            }
+            details.insert("faces".into(), fs.len());
+            "set_smooth"
+        }
+        RecipeStep::RecalcNormals { part } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            ops::recalc_normals(&mut p.mesh);
+            "recalc_normals"
+        }
+        RecipeStep::AddModifier { part, modifier } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            p.modifiers.push(modifier.clone());
+            details.insert("modifiers".into(), p.modifiers.len());
+            "add_modifier"
+        }
+        RecipeStep::ApplyModifiers { part } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let eval = modifiers::evaluate_modifiers(&p.mesh, &p.modifiers)?;
+            details.insert("verts".into(), eval.vert_count());
+            details.insert("faces".into(), eval.face_count());
+            p.mesh = eval;
+            p.modifiers.clear();
+            "apply_modifiers"
+        }
+        RecipeStep::Sculpt { part, sculpt } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let moved = sculpt::apply_sculpt(&mut p.mesh, sculpt)?;
+            details.insert("moved".into(), moved);
+            "sculpt"
+        }
+        RecipeStep::Shrinkwrap { part, target_part, opts } => {
+            let target = doc
+                .part(target_part)
+                .ok_or_else(|| ModelError::not_found(format!("shrinkwrap target part '{target_part}' not found")))?;
+            let target_eval = doc.evaluate_part_mesh(target);
+            let bvh = TriBvh::build(&target_eval);
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let moved = sculpt::shrinkwrap(&mut p.mesh, &bvh, opts);
+            details.insert("moved".into(), moved);
+            "shrinkwrap"
+        }
+        RecipeStep::UvUnwrap { part, method, margin_px, atlas_size } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let rep = uv::unwrap(&mut p.mesh, *method, *margin_px, *atlas_size)?;
+            details.insert("islands".into(), rep.islands);
+            details.insert("overlaps".into(), rep.overlapping_pairs);
+            "uv_unwrap"
+        }
+        RecipeStep::GenerateLods { part, ratios } => {
+            let lods = lod::generate_lods(doc, part.as_deref(), ratios)?;
+            details.insert("lods".into(), lods.len());
+            "generate_lods"
+        }
+        RecipeStep::VoxelRemesh { part, merge_parts, opts } => {
+            let remeshed = if merge_parts.is_empty() {
+                let p = doc.part_or_default(part.as_deref())?;
+                let eval = doc.evaluate_part_mesh(p);
+                remesh::voxel_remesh(&eval, opts)?
+            } else {
+                let mut evals = Vec::with_capacity(merge_parts.len());
+                for name in merge_parts {
+                    let mp = doc.part(name).ok_or_else(|| ModelError::not_found(format!("part '{name}' not found")))?;
+                    evals.push(doc.evaluate_part_mesh(mp));
+                }
+                let refs: Vec<&crate::BMesh> = evals.iter().collect();
+                remesh::voxel_remesh_many(&refs, opts)?
+            };
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            details.insert("verts".into(), remeshed.vert_count());
+            details.insert("faces".into(), remeshed.face_count());
+            p.mesh = remeshed;
+            p.modifiers.clear();
+            "voxel_remesh"
+        }
+        RecipeStep::Boolean { part, cutter_part, mode, quadrangulate, remove_cutter } => {
+            let cutter = doc
+                .part(cutter_part)
+                .ok_or_else(|| ModelError::not_found(format!("boolean cutter part '{cutter_part}' not found")))?;
+            let cutter_eval = doc.evaluate_part_mesh(cutter);
+            let target_eval = {
+                let p = doc.part_or_default(part.as_deref())?;
+                doc.evaluate_part_mesh(p)
+            };
+            let res = boolean::boolean(&target_eval, &cutter_eval, *mode, *quadrangulate)?;
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            details.insert("verts".into(), res.vert_count());
+            details.insert("faces".into(), res.face_count());
+            p.mesh = res;
+            p.modifiers.clear();
+            if *remove_cutter {
+                doc.parts.retain(|x| x.name != *cutter_part);
+            }
+            "boolean"
+        }
+        RecipeStep::RigFromTemplate { template } => {
+            doc.skeleton = rig::build_skeleton_template(template);
+            details.insert("bones".into(), doc.skeleton.bones.len());
+            "rig_from_template"
+        }
+        RecipeStep::AutoSkin { part, opts } => {
+            let skel = doc.skeleton.clone();
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let skinned = rig::auto_skin(&mut p.mesh, &skel, opts)?;
+            details.insert("skinned_verts".into(), skinned);
+            "auto_skin"
+        }
+    };
+    Ok(StepReport { index, op: op_name.to_owned(), details })
+}

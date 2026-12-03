@@ -764,7 +764,7 @@ impl AssetType {
             ".anim" => Animation,
             ".controller" => Controller,
             ".ttf" | ".otf" => Font,
-            ".gltf" | ".glb" | ".fbx" => Model,
+            ".gltf" | ".glb" | ".fbx" | ".zmodel" => Model,
             ".cs" => Script,
             ".hlsl" | ".shader" | ".shadergraph" | ".shadersubgraph" => Shader,
             // .raytrace: ray tracing shaders, run as compute kernels with ray queries.

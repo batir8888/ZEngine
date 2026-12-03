@@ -4137,6 +4137,7 @@ dependencies = [
  "zengine-gi",
  "zengine-gi-gpu",
  "zengine-math",
+ "zengine-model",
  "zengine-nav",
  "zengine-physics",
  "zengine-platform",
@@ -4219,6 +4220,23 @@ name = "zengine-math"
 version = "0.6.0"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "zengine-model"
+version = "0.6.0"
+dependencies = [
+ "flate2",
+ "image",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "tempfile",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
 ]
 
 [[package]]
@@ -4305,6 +4323,7 @@ dependencies = [
 name = "zengine-remote"
 version = "0.6.0"
 dependencies = [
+ "serde",
  "serde_json",
  "tempfile",
  "windows-sys 0.61.2",
@@ -4313,6 +4332,7 @@ dependencies = [
  "zengine-core",
  "zengine-engine",
  "zengine-math",
+ "zengine-model",
  "zengine-project",
  "zengine-render",
  "zengine-scene",

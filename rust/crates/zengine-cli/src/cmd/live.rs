@@ -76,6 +76,12 @@ fn live_call(c: &Client, method: &str, params: Json) -> CliResult<Report> {
     Ok(r)
 }
 
+/// Calls the running editor directly (for live-only commands such as `model pbr-sheet`).
+pub fn run_live(g: &Global, method: &str, params: Json) -> CliResult<Report> {
+    let root = project::find(g.project.as_deref())?;
+    live_call(&client(g, &root)?, method, params)
+}
+
 /// Runs a scene, prefab, asset or project method on the files, or through the running editor (see the module docs).
 pub fn run_method(g: &Global, method: &str, mut params: Json) -> CliResult<Report> {
     let m = methods::find(method).expect("a method of the registry");

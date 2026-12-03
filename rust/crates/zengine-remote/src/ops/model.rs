@@ -1,0 +1,776 @@
+//! 3D modeling operations (`model.*`) backed by `zengine-model`: work both offline (CLI) and live
+//! inside a running `zengine-editor` with immediate asset database invalidation and viewport reload.
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, json};
+use zengine_core::Json;
+use zengine_math::Vec3;
+use zengine_model::bake::{self, BakeMapKind, BakeOpts};
+use zengine_model::boolean::{self, BoolOp};
+use zengine_model::check::{self, CheckOpts};
+use zengine_model::document::{
+    EmbeddedTexture, ModelDocument, ModelPart, Modifier, Skeleton, SkeletonBone, TextureSlot,
+};
+use zengine_model::glb;
+use zengine_model::lod;
+use zengine_model::modifiers;
+use zengine_model::ops::{Axis, Falloff};
+use zengine_model::primitives::{PrimitiveSpec, build_primitive};
+use zengine_model::recipe::{self, Recipe, RecipeStep};
+use zengine_model::remesh::{self, VoxelRemeshOpts};
+use zengine_model::render_sheet::{self, SheetOpts};
+use zengine_model::rig::{self, AutoSkinOpts, RigTemplate};
+use zengine_model::sculpt::{self, SculptOp};
+use zengine_model::uv::{self, UnwrapMethod};
+
+use super::Params;
+use super::workspace::Workspace;
+use crate::error::{CliError, CliResult, Kind, err};
+use crate::report::Report;
+
+fn report(data: Json, human: impl Into<String>) -> Report {
+    Report::new(data).human(human)
+}
+
+fn opt_i64(p: &Params, k: &str) -> Option<i64> {
+    p.get(k).and_then(Json::as_i64)
+}
+
+/// Registers the `.zmodel` source loader with `zengine-anim` (idempotent).
+pub fn register_zmodel_loader() {
+    zengine_anim::register_zmodel_loader(load_zmodel_into_anim);
+}
+
+fn load_zmodel_into_anim(path: &Path, guid: &str) -> Result<zengine_anim::ModelData, String> {
+    let doc = ModelDocument::load_file(path).map_err(|e| e.to_string())?;
+    let bytes = glb::export_glb_bytes(&doc).map_err(|e| e.to_string())?;
+    let base_dir = path.parent().unwrap_or_else(|| Path::new(""));
+    zengine_anim::load_gltf_bytes(&bytes, &doc.name, base_dir, guid)
+}
+
+fn map_err(e: zengine_model::ModelError) -> CliError {
+    let kind = match e.code {
+        "NOT_FOUND" => Kind::NotFound,
+        "SELECTION_MISMATCH" | "TOPOLOGY_ERROR" => Kind::ValidationFailed,
+        "INVALID_ARGUMENT" => Kind::Usage,
+        _ => Kind::Internal,
+    };
+    CliError::new(kind, e.message)
+}
+
+/// Resolves either a project-relative path (`Assets/...`), GUID, or absolute path to `(abs_path, opt_project_rel)`.
+fn resolve_model_path(ws: &Workspace, raw: &str, ensure_ext: Option<&str>) -> (PathBuf, Option<String>) {
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        let mut abs = p.to_path_buf();
+        if let Some(ext) = ensure_ext
+            && abs.extension().is_none()
+        {
+            abs.set_extension(ext);
+        }
+        let rel = abs.strip_prefix(&ws.root).ok().map(|r| r.to_string_lossy().replace('\\', "/"));
+        return (abs, rel);
+    }
+    // Check if `raw` is an existing asset GUID or project asset path.
+    if let Ok(rec) = ws.asset(raw)
+        && !rec.is_folder
+    {
+        let abs = ws.absolute(&rec.path);
+        return (abs, Some(rec.path));
+    }
+    let mut rel = ws.project_path(raw);
+    if let Some(ext) = ensure_ext
+        && !rel.to_ascii_lowercase().ends_with(&format!(".{ext}"))
+    {
+        rel = format!("{rel}.{ext}");
+    }
+    let abs = ws.absolute(&rel);
+    (abs, Some(rel))
+}
+
+/// Refreshes the asset database and invalidates any cached `ModelData`/meshes for a modified asset path so
+/// a live `zengine-editor` viewport reloads it immediately on the next frame.
+fn notify_asset_changed(ws: &mut Workspace, rel: Option<&str>) -> Option<String> {
+    let rel = rel?;
+    ws.db.refresh();
+    if let Some(rec) = ws.db.find_by_path(rel).cloned() {
+        let guid = rec.guid.to_string();
+        ws.db.invalidate_asset(&guid);
+        return Some(guid);
+    }
+    None
+}
+
+fn save_and_notify(
+    ws: &mut Workspace,
+    doc: &ModelDocument,
+    abs: &Path,
+    rel: Option<&str>,
+    dry: bool,
+) -> CliResult<Option<String>> {
+    if dry {
+        return Ok(None);
+    }
+    doc.save_file(abs).map_err(map_err)?;
+    Ok(notify_asset_changed(ws, rel))
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(v: &Json, label: &str) -> CliResult<T> {
+    serde_json::from_value(v.clone()).map_err(|e| CliError::new(Kind::Usage, format!("invalid {label}: {e}")))
+}
+
+/// Dispatches all `model.*` methods (`Scope::Assets`).
+pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
+    let dry = p.bool("dryRun");
+    match method {
+        "model.new" => op_new(ws, p, dry),
+        "model.from_asset" => op_from_asset(ws, p, dry),
+        "model.build" => op_build(ws, p, dry),
+        "model.op" => op_step(ws, p, dry),
+        "model.batch" => op_batch(ws, p, dry),
+        "model.modifier" => op_modifier(ws, p, dry),
+        "model.sculpt" => op_sculpt(ws, p, dry),
+        "model.remesh" => op_remesh(ws, p, dry),
+        "model.boolean" => op_boolean(ws, p, dry),
+        "model.uv" => op_uv(ws, p, dry),
+        "model.bake" => op_bake(ws, p, dry),
+        "model.lod" => op_lod(ws, p, dry),
+        "model.rig" => op_rig(ws, p, dry),
+        "model.describe" => op_describe(ws, p),
+        "model.check" => op_check(ws, p),
+        "model.sheet" => op_sheet(ws, p),
+        "model.export" => op_export(ws, p, dry),
+        _ => err(Kind::NotFound, format!("Unknown model method '{method}'")),
+    }
+}
+
+fn op_new(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("path")?, Some("zmodel"));
+    let name = p
+        .opt_str("name")
+        .map(str::to_owned)
+        .unwrap_or_else(|| abs.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Model".into()));
+    let prim: PrimitiveSpec = match p.get("primitive") {
+        Some(v) if !v.is_null() => from_json(v, "primitive")?,
+        _ => PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0], center: [0.0, 0.0, 0.0], subdivisions: 1 },
+    };
+    let part_name = p.opt_str("part").unwrap_or("Body");
+    let mesh = build_primitive(&prim).map_err(map_err)?;
+    let sum = mesh.describe();
+    let mut doc = ModelDocument::new(&name);
+    doc.parts.push(ModelPart::new(part_name, mesh));
+    let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    let path_str = rel.unwrap_or_else(|| abs.to_string_lossy().into_owned());
+    Ok(report(
+        json!({ "path": path_str, "guid": guid, "name": name, "verts": sum.verts, "faces": sum.faces, "dryRun": dry }),
+        format!("Created model '{path_str}' ({} verts, {} faces)", sum.verts, sum.faces),
+    ))
+}
+
+fn op_from_asset(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let src_raw = p.str("src")?;
+    let (src_abs, _) = resolve_model_path(ws, src_raw, None);
+    let ext = src_abs.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let model_data = if ext == "fbx" {
+        zengine_anim::load_fbx(&src_abs, "import")
+    } else {
+        zengine_anim::load_gltf(&src_abs, "import")
+    }
+    .map_err(|e| CliError::new(Kind::ValidationFailed, format!("failed to import '{src_raw}': {e}")))?;
+
+    let recover_quads = p.get("quadrangulate").and_then(Json::as_bool).unwrap_or(true);
+
+    // Reconstruct skeleton from skin joints if present.
+    let mut skeleton = Skeleton::default();
+    if let Some(skin) = model_data.skins.first() {
+        let mut node_to_bone: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for (bi, &ni) in skin.joints.iter().enumerate() {
+            node_to_bone.insert(ni, bi);
+        }
+        // Compute world rest positions of nodes for bone heads.
+        let world_pos = compute_model_node_world_positions(&model_data);
+        for (bi, &ni) in skin.joints.iter().enumerate() {
+            let (bname, head, parent) = if let Some(node) = model_data.nodes.get(ni) {
+                let hp = world_pos[ni];
+                let par = node.parent.and_then(|pn| node_to_bone.get(&pn).copied());
+                (node.name.clone(), [hp.x, hp.y, hp.z], par)
+            } else {
+                (format!("Bone_{bi}"), [0.0; 3], None)
+            };
+            skeleton.bones.push(SkeletonBone {
+                name: bname,
+                parent,
+                head,
+                tail: [head[0], head[1] + 0.1, head[2]],
+                roll_deg: 0.0,
+                inverse_bind_matrix: None,
+            });
+        }
+    }
+
+    let mut parts = Vec::new();
+    for (mi, mm) in model_data.meshes.iter().enumerate() {
+        let prims: Vec<(u16, &zengine_assets::Mesh)> = mm
+            .primitives
+            .iter()
+            .filter_map(|pr| pr.mesh.as_deref().map(|m| (pr.material.unwrap_or(0) as u16, m)))
+            .collect();
+        if !prims.is_empty() {
+            let pname = if mm.name.is_empty() { format!("Part_{mi}") } else { mm.name.clone() };
+            parts.push((pname, prims));
+        }
+    }
+    let doc = rig::document_from_render_meshes(&model_data.name, parts, skeleton, recover_quads);
+    let (dst_abs, dst_rel) = resolve_model_path(ws, p.str("dst")?, Some("zmodel"));
+    let guid = save_and_notify(ws, &doc, &dst_abs, dst_rel.as_deref(), dry)?;
+    let path_str = dst_rel.unwrap_or_else(|| dst_abs.to_string_lossy().into_owned());
+    Ok(report(
+        json!({
+            "path": path_str,
+            "guid": guid,
+            "parts": doc.parts.len(),
+            "bones": doc.skeleton.bones.len(),
+            "dryRun": dry,
+        }),
+        format!(
+            "Imported '{src_raw}' into '{path_str}' ({} parts, {} bones)",
+            doc.parts.len(),
+            doc.skeleton.bones.len()
+        ),
+    ))
+}
+
+fn compute_model_node_world_positions(m: &zengine_anim::ModelData) -> Vec<Vec3> {
+    let n = m.nodes.len();
+    let mut out = vec![Vec3::ZERO; n];
+    let mut computed = vec![false; n];
+    fn solve(i: usize, m: &zengine_anim::ModelData, out: &mut [Vec3], done: &mut [bool]) -> Vec3 {
+        if done[i] {
+            return out[i];
+        }
+        let node = &m.nodes[i];
+        let p = if let Some(pi) = node.parent
+            && pi < m.nodes.len()
+        {
+            solve(pi, m, out, done) + node.translation
+        } else {
+            node.translation
+        };
+        out[i] = p;
+        done[i] = true;
+        p
+    }
+    for i in 0..n {
+        solve(i, m, &mut out, &mut computed);
+    }
+    out
+}
+
+fn op_build(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let recipe: Recipe = match p.get("recipe") {
+        Some(Json::String(file_str)) => {
+            let (abs, _) = resolve_model_path(ws, file_str, None);
+            let txt = std::fs::read_to_string(&abs)
+                .map_err(|e| CliError::new(Kind::NotFound, format!("cannot read recipe '{file_str}': {e}")))?;
+            serde_json::from_str(&txt).map_err(|e| CliError::new(Kind::Usage, format!("invalid recipe JSON: {e}")))?
+        }
+        Some(v) if v.is_object() => from_json(v, "recipe")?,
+        _ => return err(Kind::Usage, "model.build requires 'recipe' (file path or JSON object)"),
+    };
+
+    let (doc, steps) = recipe::execute_recipe(&recipe).map_err(map_err)?;
+    let (out_abs, out_rel) = resolve_model_path(ws, p.str("out")?, Some("zmodel"));
+    let guid = save_and_notify(ws, &doc, &out_abs, out_rel.as_deref(), dry)?;
+
+    let mut data = Map::new();
+    let path_str = out_rel.unwrap_or_else(|| out_abs.to_string_lossy().into_owned());
+    data.insert("path".into(), json!(path_str));
+    data.insert("guid".into(), json!(guid));
+    data.insert("steps".into(), json!(steps));
+    data.insert("parts".into(), json!(doc.parts.len()));
+
+    if let Some(glb_raw) = p.opt_str("exportGlb")
+        && !dry
+    {
+        let (glb_abs, glb_rel) = resolve_model_path(ws, glb_raw, Some("glb"));
+        glb::export_glb_file(&doc, &glb_abs).map_err(map_err)?;
+        notify_asset_changed(ws, glb_rel.as_deref());
+        data.insert("exportedGlb".into(), json!(glb_rel.unwrap_or_else(|| glb_abs.to_string_lossy().into_owned())));
+    }
+    if p.bool("check") {
+        let rep = check::check_assembly(&doc, &CheckOpts::default());
+        data.insert("check".into(), serde_json::to_value(&rep).unwrap_or(Json::Null));
+    }
+    if let Some(sheet_raw) = p.opt_str("sheet")
+        && !dry
+    {
+        let (sheet_abs, _) = resolve_model_path(ws, sheet_raw, Some("png"));
+        let srep = render_sheet::render_document_sheet(&doc, &SheetOpts::default(), &sheet_abs).map_err(map_err)?;
+        data.insert("sheet".into(), serde_json::to_value(&srep).unwrap_or(Json::Null));
+    }
+
+    Ok(report(Json::Object(data), format!("Built '{}' ({} steps, {} parts)", path_str, steps.len(), doc.parts.len())))
+}
+
+fn op_step(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let step_val = p.get("step").ok_or_else(|| CliError::new(Kind::Usage, "model.op requires 'step'"))?;
+    let step: RecipeStep = from_json(step_val, "step")?;
+    let rep = recipe::execute_step(&mut doc, 0, &step).map_err(map_err)?;
+    if let Some(rec) = &mut doc.recipe {
+        rec.steps.push(step);
+    }
+    let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    Ok(report(
+        json!({ "op": rep.op, "details": rep.details, "guid": guid, "dryRun": dry }),
+        format!("Applied '{}' to '{}'", rep.op, rel.unwrap_or_else(|| abs.to_string_lossy().into_owned())),
+    ))
+}
+
+fn op_batch(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let steps_val = p.get("steps").ok_or_else(|| CliError::new(Kind::Usage, "model.batch requires 'steps'"))?;
+    let steps: Vec<RecipeStep> = match steps_val {
+        Json::String(file_str) => {
+            let (sabs, _) = resolve_model_path(ws, file_str, None);
+            let txt = std::fs::read_to_string(&sabs)
+                .map_err(|e| CliError::new(Kind::NotFound, format!("cannot read steps '{file_str}': {e}")))?;
+            serde_json::from_str(&txt).map_err(|e| CliError::new(Kind::Usage, format!("invalid steps JSON: {e}")))?
+        }
+        v => from_json(v, "steps")?,
+    };
+    let mut reports = Vec::with_capacity(steps.len());
+    for (i, step) in steps.iter().enumerate() {
+        let rep = recipe::execute_step(&mut doc, i, step).map_err(map_err)?;
+        reports.push(rep);
+    }
+    if let Some(rec) = &mut doc.recipe {
+        rec.steps.extend(steps);
+    }
+    let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    Ok(report(json!({ "steps": reports, "guid": guid, "dryRun": dry }), format!("Applied {} steps", reports.len())))
+}
+
+fn op_modifier(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+    let action = p.str("action")?;
+    match action {
+        "add" => {
+            let mval =
+                p.get("modifier").ok_or_else(|| CliError::new(Kind::Usage, "modifier add requires 'modifier'"))?;
+            let m: Modifier = from_json(mval, "modifier")?;
+            part.modifiers.push(m);
+        }
+        "remove" => {
+            let idx = opt_i64(p, "index").unwrap_or(-1);
+            if idx < 0 || (idx as usize) >= part.modifiers.len() {
+                return err(Kind::Usage, format!("invalid modifier index {idx}"));
+            }
+            part.modifiers.remove(idx as usize);
+        }
+        "clear" => part.modifiers.clear(),
+        "apply" => {
+            let eval = modifiers::evaluate_modifiers(&part.mesh, &part.modifiers).map_err(map_err)?;
+            part.mesh = eval;
+            part.modifiers.clear();
+        }
+        _ => return err(Kind::Usage, format!("unknown modifier action '{action}' (add, remove, clear, apply)")),
+    }
+    let count = part.modifiers.len();
+    let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    Ok(report(
+        json!({ "action": action, "modifiers": count, "guid": guid, "dryRun": dry }),
+        format!("Modifier {action}: {count} active"),
+    ))
+}
+
+fn op_sculpt(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let sval = p.get("sculpt").ok_or_else(|| CliError::new(Kind::Usage, "model.sculpt requires 'sculpt'"))?;
+    let op: SculptOp = from_json(sval, "sculpt")?;
+    let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+    let moved = sculpt::apply_sculpt(&mut part.mesh, &op).map_err(map_err)?;
+    let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    Ok(report(json!({ "moved": moved, "guid": guid, "dryRun": dry }), format!("Sculpt moved {moved} vertices")))
+}
+
+fn op_remesh(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let opts = VoxelRemeshOpts {
+        voxel_size: p.get("voxelSize").and_then(Json::as_f64).unwrap_or(0.05) as f32,
+        smooth_union_k: p.get("smoothUnionK").and_then(Json::as_f64).unwrap_or(0.0) as f32,
+        smooth_iterations: opt_i64(p, "smoothIterations").unwrap_or(2).max(0) as u32,
+        project_to_source: p.get("projectToSource").and_then(Json::as_bool).unwrap_or(true),
+        max_grid_res: opt_i64(p, "maxGridRes").unwrap_or(128).clamp(8, 256) as usize,
+    };
+    let merge_parts: Vec<String> = p
+        .get("mergeParts")
+        .and_then(Json::as_array)
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+
+    let remeshed = if merge_parts.is_empty() {
+        let part = doc.part_or_default(p.opt_str("part")).map_err(map_err)?;
+        let eval = doc.evaluate_part_mesh(part);
+        remesh::voxel_remesh(&eval, &opts).map_err(map_err)?
+    } else {
+        let mut evals = Vec::with_capacity(merge_parts.len());
+        for name in &merge_parts {
+            let part =
+                doc.part(name).ok_or_else(|| CliError::new(Kind::NotFound, format!("part '{name}' not found")))?;
+            evals.push(doc.evaluate_part_mesh(part));
+        }
+        let refs: Vec<&zengine_model::BMesh> = evals.iter().collect();
+        remesh::voxel_remesh_many(&refs, &opts).map_err(map_err)?
+    };
+    let sum = remeshed.describe();
+    let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+    part.mesh = remeshed;
+    part.modifiers.clear();
+    let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    Ok(report(
+        json!({ "verts": sum.verts, "faces": sum.faces, "quads": sum.quads, "guid": guid, "dryRun": dry }),
+        format!("Voxel remesh: {} verts, {} quads", sum.verts, sum.quads),
+    ))
+}
+
+fn op_boolean(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let cutter_name = p.str("cutterPart")?;
+    let mode_str = p.str("mode")?;
+    let mode = match mode_str {
+        "union" => BoolOp::Union,
+        "difference" => BoolOp::Difference,
+        "intersection" => BoolOp::Intersection,
+        _ => return err(Kind::Usage, format!("unknown boolean mode '{mode_str}' (union, difference, intersection)")),
+    };
+    let quad = p.get("quadrangulate").and_then(Json::as_bool).unwrap_or(true);
+    let remove_cutter = p.bool("removeCutter");
+
+    let cutter = doc
+        .part(cutter_name)
+        .ok_or_else(|| CliError::new(Kind::NotFound, format!("cutter part '{cutter_name}' not found")))?;
+    let cutter_eval = doc.evaluate_part_mesh(cutter);
+    let target_eval = doc.evaluate_part_mesh(doc.part_or_default(p.opt_str("part")).map_err(map_err)?);
+    let res = boolean::boolean(&target_eval, &cutter_eval, mode, quad).map_err(map_err)?;
+    let sum = res.describe();
+    let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+    part.mesh = res;
+    part.modifiers.clear();
+    if remove_cutter {
+        doc.parts.retain(|x| x.name != cutter_name);
+    }
+    let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    Ok(report(
+        json!({ "verts": sum.verts, "faces": sum.faces, "guid": guid, "dryRun": dry }),
+        format!("Boolean {mode_str}: {} verts, {} faces", sum.verts, sum.faces),
+    ))
+}
+
+fn op_uv(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let action = p.str("action")?;
+    let margin_px = opt_i64(p, "marginPx").unwrap_or(4).max(0) as u32;
+    let atlas_size = opt_i64(p, "atlasSize").unwrap_or(1024).max(64) as u32;
+    let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+
+    let (data, human, mutated) = match action {
+        "auto_seams" => {
+            let ang = p.get("angleDeg").and_then(Json::as_f64).unwrap_or(60.0) as f32;
+            let n = uv::auto_seams(&mut part.mesh, ang);
+            (json!({ "seamsMarked": n }), format!("Marked {n} UV seams (>= {ang} deg)"), true)
+        }
+        "unwrap" => {
+            let method: UnwrapMethod = match p.opt_str("method") {
+                Some(m) => from_json(&Json::String(m.to_owned()), "method")?,
+                None => UnwrapMethod::Lscm,
+            };
+            let rep = uv::unwrap(&mut part.mesh, method, margin_px, atlas_size).map_err(map_err)?;
+            let human = format!(
+                "Unwrapped UV ({} islands, coverage {:.1}%, overlaps {})",
+                rep.islands,
+                rep.coverage * 100.0,
+                rep.overlapping_pairs
+            );
+            (serde_json::to_value(&rep).unwrap_or(Json::Null), human, true)
+        }
+        "pack" => {
+            uv::pack_uvs(&mut part.mesh, margin_px, atlas_size, true);
+            let rep = uv::check_uvs(&part.mesh);
+            (
+                serde_json::to_value(&rep).unwrap_or(Json::Null),
+                format!("Packed {} UV islands (coverage {:.1}%)", rep.islands, rep.coverage * 100.0),
+                true,
+            )
+        }
+        "check" => {
+            let rep = uv::check_uvs(&part.mesh);
+            (
+                serde_json::to_value(&rep).unwrap_or(Json::Null),
+                format!(
+                    "UV check: {} islands, overlaps {}, oob {}",
+                    rep.islands, rep.overlapping_pairs, rep.out_of_bounds_faces
+                ),
+                false,
+            )
+        }
+        _ => return err(Kind::Usage, format!("unknown uv action '{action}' (auto_seams, unwrap, pack, check)")),
+    };
+    if mutated {
+        save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    }
+    Ok(report(data, human))
+}
+
+fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let low_part = doc.part(p.str("lowPart")?).ok_or_else(|| CliError::new(Kind::NotFound, "lowPart not found"))?;
+    let high_part = doc.part(p.str("highPart")?).ok_or_else(|| CliError::new(Kind::NotFound, "highPart not found"))?;
+    let low_eval = doc.evaluate_part_mesh(low_part);
+    let high_eval = doc.evaluate_part_mesh(high_part);
+
+    let maps: Vec<BakeMapKind> = match p.get("maps") {
+        Some(v) => from_json(v, "maps")?,
+        None => vec![BakeMapKind::Normal, BakeMapKind::AmbientOcclusion],
+    };
+    let opts = BakeOpts {
+        width: opt_i64(p, "width").unwrap_or(512).clamp(32, 4096) as u32,
+        height: opt_i64(p, "height").unwrap_or(512).clamp(32, 4096) as u32,
+        cage_offset: p.get("cageOffset").and_then(Json::as_f64).unwrap_or(0.05) as f32,
+        max_ray_dist: p.get("maxRayDist").and_then(Json::as_f64).unwrap_or(0.25) as f32,
+        padding_px: opt_i64(p, "paddingPx").unwrap_or(8).max(0) as u32,
+        ao_samples: opt_i64(p, "aoSamples").unwrap_or(32).clamp(4, 256) as u32,
+        ao_radius: p.get("aoRadius").and_then(Json::as_f64).unwrap_or(0.5) as f32,
+    };
+
+    let (images, bake_rep) = bake::bake_maps(&low_eval, &high_eval, &maps, &opts).map_err(map_err)?;
+    let mut written = Vec::new();
+    if !dry {
+        if let Some(out_dir_raw) = p.opt_str("outDir") {
+            let (out_dir_abs, _) = resolve_model_path(ws, out_dir_raw, None);
+            let stem = p.opt_str("stem").unwrap_or(&doc.name);
+            let write_meta = p.get("writeMeta").and_then(Json::as_bool).unwrap_or(true);
+            written = bake::save_baked_maps(&images, &out_dir_abs, stem, write_meta).map_err(map_err)?;
+        }
+        if p.bool("embed") {
+            for (kind, img) in &images {
+                let png_bytes = bake::encode_png(img).map_err(map_err)?;
+                let idx = doc.textures.len();
+                let name = format!("{}_{:?}", doc.name, kind).to_lowercase();
+                doc.textures.push(EmbeddedTexture { name, mime: "image/png".into(), png_bytes });
+                if let Some(mat) = doc.materials.first_mut() {
+                    match kind {
+                        BakeMapKind::Normal => mat.normal_texture = Some(TextureSlot::Embedded(idx)),
+                        BakeMapKind::AmbientOcclusion => mat.occlusion_texture = Some(TextureSlot::Embedded(idx)),
+                        _ => {}
+                    }
+                }
+            }
+            save_and_notify(ws, &doc, &abs, rel.as_deref(), false)?;
+        } else {
+            ws.db.refresh();
+        }
+    }
+
+    Ok(report(
+        json!({ "report": bake_rep, "files": written, "dryRun": dry }),
+        format!("Baked {} map(s) ({}x{}, {} texels)", images.len(), opts.width, opts.height, bake_rep.texels_baked),
+    ))
+}
+
+fn op_lod(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let ratios: Vec<f32> = match p.get("ratios") {
+        Some(v) => from_json(v, "ratios")?,
+        None => vec![0.5, 0.25, 0.1],
+    };
+    let lods = lod::generate_lods(&mut doc, p.opt_str("part"), &ratios).map_err(map_err)?;
+    let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    Ok(report(json!({ "lods": lods, "guid": guid, "dryRun": dry }), format!("Generated {} LOD level(s)", lods.len())))
+}
+
+fn op_rig(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let action = p.str("action")?;
+    let args = p.get("args").cloned().unwrap_or_else(|| json!({}));
+
+    let (data, human) = match action {
+        "template" => {
+            let tmpl: RigTemplate = from_json(&args, "rig template")?;
+            doc.skeleton = rig::build_skeleton_template(&tmpl);
+            let n = doc.skeleton.bones.len();
+            (json!({ "bones": n }), format!("Created skeleton from template ({n} bones)"))
+        }
+        "add_bone" => {
+            let bone: SkeletonBone = from_json(&args, "bone")?;
+            let name = bone.name.clone();
+            doc.skeleton.bones.push(bone);
+            (json!({ "bones": doc.skeleton.bones.len() }), format!("Added bone '{name}'"))
+        }
+        "mirror_bones" => {
+            let added = rig::mirror_bones(&mut doc.skeleton, Axis::X);
+            (json!({ "added": added, "bones": doc.skeleton.bones.len() }), format!("Mirrored {added} bones"))
+        }
+        "auto_skin" => {
+            let opts: AutoSkinOpts =
+                if args.is_object() { from_json(&args, "auto_skin opts")? } else { AutoSkinOpts::default() };
+            let skel = doc.skeleton.clone();
+            let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+            let n = rig::auto_skin(&mut part.mesh, &skel, &opts).map_err(map_err)?;
+            (json!({ "skinnedVerts": n }), format!("Auto-skinned {n} vertices across {} bones", skel.bones.len()))
+        }
+        "paint_weight" => {
+            let bone_name = args
+                .get("bone")
+                .and_then(Json::as_str)
+                .ok_or_else(|| CliError::new(Kind::Usage, "paint_weight requires 'bone'"))?;
+            let bi = doc
+                .skeleton
+                .find_bone(bone_name)
+                .ok_or_else(|| CliError::new(Kind::NotFound, format!("bone '{bone_name}' not found")))?
+                as u16;
+            let center: [f32; 3] = from_json(args.get("center").unwrap_or(&json!([0.0, 0.0, 0.0])), "center")?;
+            let radius = args.get("radius").and_then(Json::as_f64).unwrap_or(0.2) as f32;
+            let weight = args.get("weight").and_then(Json::as_f64).unwrap_or(1.0) as f32;
+            let strength = args.get("strength").and_then(Json::as_f64).unwrap_or(1.0) as f32;
+            let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+            let n = rig::paint_bone_weight(
+                &mut part.mesh,
+                bi,
+                Vec3::new(center[0], center[1], center[2]),
+                radius,
+                weight,
+                strength,
+                Falloff::Smooth,
+            );
+            (json!({ "painted": n }), format!("Painted weight for '{bone_name}' on {n} vertices"))
+        }
+        "mirror_weights" => {
+            let skel = doc.skeleton.clone();
+            let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+            let n = rig::mirror_weights(&mut part.mesh, &skel, Axis::X);
+            (json!({ "mirrored": n }), format!("Mirrored skin weights onto {n} vertices"))
+        }
+        "split_morph_lr" => {
+            let name = args
+                .get("name")
+                .and_then(Json::as_str)
+                .ok_or_else(|| CliError::new(Kind::Usage, "split_morph_lr requires 'name'"))?;
+            let width = args.get("transitionWidth").and_then(Json::as_f64).unwrap_or(0.04) as f32;
+            let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
+            rig::split_morph_lr(&mut part.mesh, name, width).map_err(map_err)?;
+            (json!({ "morphs": part.mesh.morphs.len() }), format!("Split morph '{name}' into _L / _R"))
+        }
+        _ => {
+            return err(
+                Kind::Usage,
+                format!(
+                    "unknown rig action '{action}' (template, add_bone, mirror_bones, auto_skin, paint_weight, mirror_weights, split_morph_lr)"
+                ),
+            );
+        }
+    };
+    save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+    Ok(report(data, human))
+}
+
+fn op_describe(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let evaluated = p.get("evaluated").and_then(Json::as_bool).unwrap_or(true);
+    let mut parts_json = Vec::with_capacity(doc.parts.len());
+    for part in &doc.parts {
+        let m = if evaluated { doc.evaluate_part_mesh(part) } else { part.mesh.clone() };
+        parts_json.push(json!({
+            "name": part.name,
+            "role": part.role,
+            "visible": part.visible,
+            "modifiers": part.modifiers.len(),
+            "summary": m.describe(),
+        }));
+    }
+    let bone_names: Vec<&str> = doc.skeleton.bones.iter().map(|b| b.name.as_str()).collect();
+    Ok(report(
+        json!({
+            "name": doc.name,
+            "parts": parts_json,
+            "materials": doc.materials.len(),
+            "textures": doc.textures.len(),
+            "bones": bone_names,
+            "hasRecipe": doc.recipe.is_some(),
+        }),
+        format!("Model '{}' ({} parts, {} bones)", doc.name, doc.parts.len(), doc.skeleton.bones.len()),
+    ))
+}
+
+fn op_check(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let opts: CheckOpts = match p.get("opts") {
+        Some(v) if !v.is_null() => from_json(v, "check opts")?,
+        _ => CheckOpts::default(),
+    };
+    let chk_rep = if let Some(pname) = p.opt_str("part") {
+        let part = doc.part_or_default(Some(pname)).map_err(map_err)?;
+        let eval = if opts.evaluated { doc.evaluate_part_mesh(part) } else { part.mesh.clone() };
+        check::check_mesh(&eval, &opts)
+    } else {
+        check::check_assembly(&doc, &opts)
+    };
+    let status = if chk_rep.passed { "PASS" } else { "FAIL" };
+    let human = format!(
+        "RESULT: {status} ({} verts, {} faces, {} est. tris, {} issue(s))",
+        chk_rep.summary.verts,
+        chk_rep.summary.faces,
+        chk_rep.summary.estimated_tris,
+        chk_rep.issues.len()
+    );
+    Ok(report(serde_json::to_value(&chk_rep).unwrap_or(Json::Null), human))
+}
+
+fn op_sheet(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let (out_abs, _) = resolve_model_path(ws, p.str("out")?, Some("png"));
+    let opts: SheetOpts = match p.get("opts") {
+        Some(v) if !v.is_null() => from_json(v, "sheet opts")?,
+        _ => SheetOpts::default(),
+    };
+    let rep = render_sheet::render_document_sheet(&doc, &opts, &out_abs).map_err(map_err)?;
+    Ok(report(
+        json!({ "path": out_abs.to_string_lossy(), "report": rep }),
+        format!(
+            "Rendered contact sheet '{}' ({}x{}, {} views)",
+            out_abs.display(),
+            rep.width,
+            rep.height,
+            rep.views.len()
+        ),
+    ))
+}
+
+fn op_export(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let (out_abs, out_rel) = resolve_model_path(ws, p.str("out")?, Some("glb"));
+    let guid = if !dry {
+        glb::export_glb_file(&doc, &out_abs).map_err(map_err)?;
+        notify_asset_changed(ws, out_rel.as_deref())
+    } else {
+        None
+    };
+    let path_str = out_rel.unwrap_or_else(|| out_abs.to_string_lossy().into_owned());
+    Ok(report(json!({ "path": path_str, "guid": guid, "dryRun": dry }), format!("Exported GLB to '{path_str}'")))
+}

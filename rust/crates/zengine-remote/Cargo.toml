@@ -6,6 +6,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["modeling"]
+modeling = ["dep:zengine-model"]
+
 [dependencies]
 serde_json.workspace = true
 zengine-anim.workspace = true
@@ -13,6 +17,8 @@ zengine-assets.workspace = true
 zengine-core.workspace = true
 zengine-engine.workspace = true
 zengine-math.workspace = true
+zengine-model = { workspace = true, optional = true }
+serde.workspace = true
 zengine-project.workspace = true
 zengine-render.workspace = true
 zengine-scene.workspace = true

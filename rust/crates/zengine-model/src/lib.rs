@@ -1,0 +1,74 @@
+//! ZEngine 3D modeling engine: polygonal BMesh topology, semantic selection, Edit Mode operations,
+//! non-destructive modifiers, sculpt brushes, UV unwrapping, texture baking, LOD generation,
+//! voxel remeshing, CSG booleans, rigging/skinning, quality inspection, and multi-view sheet rendering.
+//!
+//! Coordinate convention matches ZEngine everywhere: left-handed, Y-up, front faces wound clockwise
+//! when viewed from outside (`(v1 - v0).cross(v2 - v0)` points outward).
+
+pub mod bake;
+pub mod bmesh;
+pub mod bmesh_bvh;
+pub mod boolean;
+pub mod check;
+pub mod document;
+pub mod glb;
+pub mod lod;
+pub mod modifiers;
+pub mod ops;
+pub mod primitives;
+pub mod recipe;
+pub mod remesh;
+pub mod render_sheet;
+pub mod rig;
+pub mod sculpt;
+pub mod select;
+pub mod uv;
+
+use std::fmt;
+
+pub use bmesh::{BMesh, EdgeId, FaceId, LoopData, MorphTarget, Snapshot, VertId};
+pub use document::{
+    EmbeddedTexture, ModelDocument, ModelMaterial, ModelPart, Modifier, PartRole, Skeleton, SkeletonBone,
+};
+
+#[derive(Clone, Debug)]
+pub struct ModelError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ModelError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new("INVALID_ARGUMENT", message)
+    }
+
+    pub fn selection(message: impl Into<String>) -> Self {
+        Self::new("SELECTION_MISMATCH", message)
+    }
+
+    pub fn topology(message: impl Into<String>) -> Self {
+        Self::new("TOPOLOGY_ERROR", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("NOT_FOUND", message)
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::new("IO_ERROR", message)
+    }
+}
+
+impl fmt::Display for ModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ModelError {}
+
+pub type Result<T> = std::result::Result<T, ModelError>;

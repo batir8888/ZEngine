@@ -514,22 +514,28 @@ pub fn model_external_images(file: &Path) -> Vec<PathBuf> {
 /// used to build the sub-asset references stored in materials and clips.
 pub fn load_gltf(file: &Path, model_ref: &str) -> Result<ModelData, String> {
     let bytes = files::read_binary_file(file).ok().filter(|b| b.len() >= 12).ok_or("cannot read file")?;
+    let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let base_dir = file.parent().map(Path::to_owned).unwrap_or_default();
+    load_gltf_bytes(&bytes, &name, &base_dir, model_ref)
+}
+
+/// Parses glTF JSON or binary GLB bytes directly from memory.
+pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &str) -> Result<ModelData, String> {
+    if bytes.len() < 12 {
+        return Err("glTF/GLB buffer too short".into());
+    }
     let (doc, glb_bin) = if bytes.starts_with(b"glTF") {
-        let (json, bin) = read_glb(&bytes);
+        let (json, bin) = read_glb(bytes);
         (serde_json::from_slice::<Json>(&json).ok(), bin)
     } else {
-        (serde_json::from_slice::<Json>(&bytes).ok(), None)
+        (serde_json::from_slice::<Json>(bytes).ok(), None)
     };
     let doc = doc.filter(Json::is_object).ok_or("not a valid glTF document")?;
-    let mut r =
-        GltfReader { doc, buffers: Vec::new(), base_dir: file.parent().map(Path::to_owned).unwrap_or_default() };
+    let mut r = GltfReader { doc, buffers: Vec::new(), base_dir: base_dir.to_owned() };
     r.load_buffers(glb_bin.as_deref())?;
     let doc = &r.doc;
 
-    let mut model = ModelData {
-        name: file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-        ..Default::default()
-    };
+    let mut model = ModelData { name: name.to_owned(), ..Default::default() };
 
     // ---- textures
     let images: Vec<Option<Arc<Texture>>> = array(doc, "images").iter().map(|im| load_texture_slot(&r, im)).collect();

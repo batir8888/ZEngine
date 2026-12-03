@@ -16,7 +16,7 @@ zengine-assets.workspace = true
 zengine-render.workspace = true
 zengine-engine.workspace = true
 zengine-script.workspace = true
-zengine-remote.workspace = true
+zengine-remote = { workspace = true, default-features = false }
 serde_json.workspace = true
 
 [target.'cfg(not(target_os = "emscripten"))'.dependencies]
