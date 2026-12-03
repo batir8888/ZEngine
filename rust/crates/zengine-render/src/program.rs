@@ -621,6 +621,8 @@ pub enum VertexKind {
     Skinned,
     /// Mesh vertices plus a second stream of lightmap UVs (location 3).
     MeshLightmapped,
+    /// Mesh vertices, lightmap UVs (location 3), plus a per-instance stream (locations 4..12: world, normal, lm_st).
+    MeshLightmappedInstanced,
     /// [`VertexKind::MeshMapped`] plus the second stream of lightmap UVs, read at the given location.
     MeshMappedLightmapped([u8; 3], u8),
     /// [`VertexKind::MeshMapped`] plus the skin stream ([`VertexKind::Skinned`]'s), read at the given locations.
@@ -669,6 +671,10 @@ impl VertexKind {
                 vec![vertex(32, mesh()), vertex(crate::resources::SKIN_STRIDE, skin)]
             }
             VertexKind::MeshLightmapped => vec![vertex(32, mesh()), vertex(8, packed(&[(3, Float32x2)]))],
+            VertexKind::MeshLightmappedInstanced => {
+                let rows: Vec<_> = (4..12).map(|location| (location, Float32x4)).collect();
+                vec![vertex(32, mesh()), vertex(8, packed(&[(3, Float32x2)])), stream(128, true, packed(&rows))]
+            }
             VertexKind::MeshMappedLightmapped(loc, uv2) => {
                 vec![vertex(32, mapped(loc)), vertex(8, packed(&[(uv2 as u32, Float32x2)]))]
             }

@@ -49,6 +49,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     mesh_inst_g: Program,
     /// Bindless instanced variants (`ZENGINE_BINDLESS=1`): plain, g-buffer, GI.
     mesh_inst_bindless: Option<(Program, Program, Program)>,
+    /// Bindless instanced lightmapped variants (`VSMeshLMInst` + `ZENGINE_BINDLESS=1`): plain, g-buffer, GI.
+    mesh_lm_bindless: Option<(Program, Program, Program)>,
     /// Lightmapped meshes (the lightmap UVs as a second stream), without and with the g-buffer.
     mesh_lm: Program,
     mesh_lm_g: Program,
@@ -64,6 +66,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// Shadow casters: depth only, and with clip() for cutout materials; the same of skinned ones.
     shadow: Program,
     shadow_cutout: Program,
+    shadow_cutout_bindless: Option<Program>,
     shadow_skinned: Program,
     shadow_cutout_skinned: Program,
     sky: Program,
@@ -128,15 +131,23 @@ impl<B: OwnBackend> ScenePass<B> {
         let mut compare = SamplerDesc::new(Filter::Linear, Address::BorderWhite);
         compare.mip = Filter::Nearest;
         compare.compare = Some(Compare::LessEqual);
-        let mesh_inst_bindless = if device.bindless() {
+        let (mesh_inst_bindless, mesh_lm_bindless, shadow_cutout_bindless) = if device.bindless() {
             let defs = vec!["ZENGINE_BINDLESS=1".to_owned()];
-            Some((
-                builtin_program_defines::<B>("VSMeshInst", Some("PSMesh"), &defs)?,
-                Program { outputs: 2, ..builtin_program_defines::<B>("VSMeshInst", Some("PSMeshG"), &defs)? },
-                Program { outputs: 4, ..builtin_program_defines::<B>("VSMeshInst", Some("PSMeshGI"), &defs)? },
-            ))
+            (
+                Some((
+                    builtin_program_defines::<B>("VSMeshInst", Some("PSMesh"), &defs)?,
+                    Program { outputs: 2, ..builtin_program_defines::<B>("VSMeshInst", Some("PSMeshG"), &defs)? },
+                    Program { outputs: 4, ..builtin_program_defines::<B>("VSMeshInst", Some("PSMeshGI"), &defs)? },
+                )),
+                Some((
+                    builtin_program_defines::<B>("VSMeshLMInst", Some("PSMesh"), &defs)?,
+                    Program { outputs: 2, ..builtin_program_defines::<B>("VSMeshLMInst", Some("PSMeshG"), &defs)? },
+                    Program { outputs: 4, ..builtin_program_defines::<B>("VSMeshLMInst", Some("PSMeshGI"), &defs)? },
+                )),
+                Some(builtin_program_defines::<B>("VSMeshInst", Some("PSShadowCutout"), &defs)?),
+            )
         } else {
-            None
+            (None, None, None)
         };
         Ok(ScenePass {
             mesh: builtin_program::<B>("VSMesh", Some("PSMesh"))?,
@@ -144,6 +155,7 @@ impl<B: OwnBackend> ScenePass<B> {
             mesh_inst: builtin_program::<B>("VSMeshInst", Some("PSMesh"))?,
             mesh_inst_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshInst", Some("PSMeshG"))? },
             mesh_inst_bindless,
+            mesh_lm_bindless,
             mesh_lm: builtin_program::<B>("VSMeshLM", Some("PSMesh"))?,
             mesh_lm_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshLM", Some("PSMeshG"))? },
             mesh_gi: Program { outputs: 4, ..builtin_program::<B>("VSMesh", Some("PSMeshGI"))? },
@@ -154,6 +166,7 @@ impl<B: OwnBackend> ScenePass<B> {
             skinned_gi: Program { outputs: 4, ..builtin_program::<B>("VSSkinned", Some("PSMeshGI"))? },
             shadow: builtin_program::<B>("VSMeshInst", None)?,
             shadow_cutout: builtin_program::<B>("VSMeshInst", Some("PSShadowCutout"))?,
+            shadow_cutout_bindless,
             shadow_skinned: builtin_program::<B>("VSSkinned", None)?,
             shadow_cutout_skinned: builtin_program::<B>("VSSkinned", Some("PSShadowCutout"))?,
             sky: builtin_program::<B>("VSSky", Some("PSSky"))?,
@@ -221,6 +234,7 @@ impl<B: OwnBackend> State<B> {
         let capture_view = self.capture.begin_view();
         self.meshes.prune();
         self.mesh_pool.seal(&self.device)?;
+        self.lm_mesh_pool.seal(&self.device)?;
         self.update_streaming()?;
         self.virtual_textures.update(&self.device)?;
 
@@ -245,6 +259,7 @@ impl<B: OwnBackend> State<B> {
             post,
             meshes,
             mesh_pool,
+            lm_mesh_pool,
             stats,
             occlusion,
             draws: draw_list,
@@ -371,12 +386,20 @@ impl<B: OwnBackend> State<B> {
             draw_list.invalidate(); // its records without a mesh are made again
             return Err(e);
         }
-        pass.orders.refresh(draw_list, &default_mat, db.resolve_epoch());
-        let mut lightmap_gpu = OwnLightmaps { device, list: &mut list, failed: None };
+        let mut lightmap_gpu = OwnLightmaps { device, pool: lm_mesh_pool, list: &mut list, failed: None };
         pass.lightmaps.update(&mut lightmap_gpu, db, scene);
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
+        pass.orders.refresh(
+            draw_list,
+            &default_mat,
+            db,
+            db.resolve_epoch(),
+            pass.lightmaps.source_key(),
+            |go| pass.lightmaps.is_lightmapped(go),
+            bindless_on,
+        );
         crate::tilemaps::resolve_tilemaps(db, scene);
         // That was the update of the render world (the draw list, terrains, poses, entities, lightmaps, tilemap
         // cells): the view reads the scene from here on, it does not change it (backlog A-7).
@@ -555,13 +578,36 @@ impl<B: OwnBackend> State<B> {
         let custom_samplers =
             CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
         let white = pass.white.as_own::<B>().expect("white");
+        let bindless_table = if bindless_on && pass.mesh_inst_bindless.is_some() {
+            resources::build_bindless_table(
+                device,
+                &mut list,
+                white.as_ref(),
+                &materials,
+                &cutouts,
+                pass.lightmaps.atlases(),
+                &mut pass.material_table,
+            )?
+        } else {
+            None
+        };
+        let (material_ids, material_range) = match bindless_table {
+            Some((ids, range)) => (Some(ids), Some(range)),
+            None => (None, None),
+        };
         let shadows_cx = ShadowContext::<B> {
             shadow: &pass.shadow,
             shadow_cutout: &pass.shadow_cutout,
+            shadow_cutout_bindless: pass
+                .shadow_cutout_bindless
+                .as_ref()
+                .filter(|_| bindless_on && material_ids.is_some()),
             shadow_skinned: &pass.shadow_skinned,
             shadow_cutout_skinned: &pass.shadow_cutout_skinned,
             white: white.as_ref(),
             cutouts: &cutouts,
+            material_table: pass.material_table.as_ref().zip(material_range),
+            material_ids: material_ids.as_ref(),
             custom_samplers,
             black: custom_black.as_own::<B>().ok_or("a texture of another renderer")?.as_ref(),
             time: vp.time,
@@ -651,28 +697,23 @@ impl<B: OwnBackend> State<B> {
         } else {
             (&pass.mesh, &pass.mesh_inst, &pass.mesh_lm, &pass.skinned)
         };
-        let inst_bindless = if bindless_on {
-            pass.mesh_inst_bindless.as_ref().map(|(plain, g, gi)| {
-                if gi_on {
-                    gi
-                } else if gbuffer.is_some() {
-                    g
-                } else {
-                    plain
-                }
+        fn select_bindless(
+            tri: Option<&(Program, Program, Program)>,
+            on: bool,
+            gbuf: bool,
+            gi_on: bool,
+        ) -> Option<&Program> {
+            let (plain, g, gi) = on.then_some(tri).flatten()?;
+            Some(if gi_on {
+                gi
+            } else if gbuf {
+                g
+            } else {
+                plain
             })
-        } else {
-            None
-        };
-        let bindless_table = if inst_bindless.is_some() {
-            resources::build_bindless_table(device, &mut list, white.as_ref(), &materials, &mut pass.material_table)?
-        } else {
-            None
-        };
-        let (material_ids, material_range) = match bindless_table {
-            Some((ids, range)) => (Some(ids), Some(range)),
-            None => (None, None),
-        };
+        }
+        let inst_bindless = select_bindless(pass.mesh_inst_bindless.as_ref(), bindless_on, gbuffer.is_some(), gi_on);
+        let lm_bindless = select_bindless(pass.mesh_lm_bindless.as_ref(), bindless_on, gbuffer.is_some(), gi_on);
         let scene_views = SceneViews::<B> {
             sky: sky.map(|v| &**v),
             reflections,
@@ -700,6 +741,7 @@ impl<B: OwnBackend> State<B> {
             single,
             inst,
             inst_bindless: inst_bindless.filter(|_| material_ids.is_some()),
+            lm_bindless: lm_bindless.filter(|_| material_ids.is_some()),
             lit,
             skinned,
             sky: &pass.sky,
@@ -730,6 +772,7 @@ impl<B: OwnBackend> State<B> {
             &forward_targets,
             &forward_programs,
             &mut pass.lightmaps,
+            lm_mesh_pool,
             &mut pass.cull,
             occlusion,
             shaders,

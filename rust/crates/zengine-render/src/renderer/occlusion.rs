@@ -173,23 +173,23 @@ impl Gather {
     /// mesh).
     pub(super) fn add_run<'a, G: DrawGpu + 'a>(
         &mut self,
-        recs: impl Iterator<Item = (usize, &'a Rec<G>)> + Clone,
+        recs: impl Iterator<Item = (usize, &'a Rec<G>, Option<u32>)> + Clone,
         index_count: u32,
         geometry: (u32, i32),
         transparent: bool,
-        material: Option<u32>,
+        has_material: bool,
     ) -> Option<(u64, Step, bool)> {
-        if recs.clone().any(|(_, r)| !r.bounds.is_valid()) {
+        if recs.clone().any(|(_, r, _)| !r.bounds.is_valid()) {
             return None;
         }
         let n = recs.clone().count() as u32;
-        if n < 2 && material.is_none() {
-            let (rec, r) = recs.clone().next().expect("a run");
+        if n < 2 && !has_material {
+            let (rec, r, _) = recs.clone().next().expect("a run");
             return self.add_object(rec, r, 1, index_count, transparent).map(|(offset, step)| (offset, step, false));
         }
         let first = self.output_used;
         let (draw, records) = self.add_draw(index_count, geometry, first);
-        for (rec, r) in recs {
+        for (rec, r, material) in recs {
             let (center, half) = center_half(&r.bounds);
             let (bit, source) = (rec as u32, self.input.len() as u32);
             self.items.push(CullItem { center, draw, half, bit, source, count: 1, first, flags: 0 });

@@ -149,4 +149,14 @@ impl<M> LightmapState<M> {
     pub(super) fn is_lightmapped(&self, go: ObjectId) -> bool {
         self.by_object.contains_key(&go)
     }
+
+    /// Identity of the currently loaded lighting data (0 when none).
+    pub(super) fn source_key(&self) -> usize {
+        self.source
+    }
+
+    /// All loaded lightmap atlas views.
+    pub(super) fn atlases(&self) -> &[View] {
+        &self.atlases
+    }
 }
