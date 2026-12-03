@@ -204,105 +204,88 @@ impl<B: OwnBackend> ScenePass<B> {
 }
 
 impl<B: OwnBackend> State<B> {
-    /// The scene pass: see the module's documentation.
+    /// The scene pass: extracts the `Send + Sync` [`crate::renderer::world::RenderWorld`] once from `scene`, draws any
+    /// needed reflection probes from it, renders the view without touching `Scene`, and writes LOD feedback back.
     pub(super) fn try_render_scene(
         &mut self,
         db: &mut AssetDatabase,
         scene: &mut Scene,
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
-        mut temporal_frame: Option<(&mut super::temporal::History<B>, &mut RenderTarget, &ViewParams<'_>)>,
+        temporal_frame: Option<(&mut super::temporal::History<B>, &mut RenderTarget, &ViewParams<'_>)>,
     ) -> Result<(), String> {
-        let (Some(color), Some(depth)) = (rt.srgb_view.as_own::<B>().cloned(), rt.depth_target.as_own::<B>().cloned())
-        else {
-            return Err("a target of another renderer".into());
-        };
-        let depth_sampled = rt.depth_view.as_own::<B>().cloned().ok_or("a target of another renderer")?;
-        // Reflection probes first: their cubemaps are drawn with this same pass.
-        let mut probe_cb = FrameCb::zeroed();
-        self.update_probes(db, scene, vp, &mut probe_cb)?;
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
         }
-        let temporal = temporal_frame.is_some();
-        let spatial_aa = vp.antialiasing != Antialiasing::Off;
-        if (vp.post.enabled || spatial_aa || temporal) && self.post.is_none() {
-            self.post = Some(super::post::PostPass::new(&self.device)?);
-        }
-        self.stats = RendererStats::default();
-        self.capture.capturing = self.capture.on;
-        let capture_view = self.capture.begin_view();
         self.meshes.prune();
         self.mesh_pool.seal(&self.device)?;
         self.lm_mesh_pool.seal(&self.device)?;
         self.update_streaming()?;
         self.virtual_textures.update(&self.device)?;
 
-        let view_proj = vp.view * vp.proj;
-        let frustum = Frustum::from_view_proj(&view_proj);
-        let mut all_lights = frame::gather_lights(scene, vp, true);
-        // Without compute the lights are those of the frame constants, as on WebGL 2.
-        let no_compute = crate::program::no_compute();
-        let most = if no_compute { cb::MAX_LIGHTS } else { light_clusters::BUFFER_LIGHTS };
-        let mut lights = light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(most));
-        if crate::renderer::passes_off::is_off("local-lights") {
-            lights.retain(|l| l.light_type == 0);
-        }
-        self.stats.lights = lights.len() as i32;
-        // LOD levels for this view (kept on the LodGroups, and terrain bounds are made on the way: before the view).
-        let lod = crate::sprites::compute_lods(db, scene, vp);
+        let mut upload_list = Some(self.device.command_list()?);
+        let rc_active = vp.auto_lighting
+            && vp.scene_lighting
+            && !crate::program::no_compute()
+            && scene.settings.lighting_data.is_empty();
+        self.extract_world(
+            db,
+            scene,
+            upload_list.as_mut().expect("list"),
+            temporal_frame.is_some(),
+            rc_active,
+            vp.gi_view,
+        )?;
+
+        // Reflection probes draw their cubemap faces against the already-extracted RenderWorld (no re-extraction).
+        let mut probe_cb = FrameCb::zeroed();
+        self.update_probes(db, vp, &mut probe_cb, &mut upload_list)?;
+
+        let lod_feedback = self.render_view(db, vp, rt, temporal_frame, upload_list, &probe_cb)?;
+        crate::renderer::world::RenderWorld::apply_lod_feedback(scene, &lod_feedback);
+        Ok(())
+    }
+
+    /// World-update phase (the only part of scene rendering that touches `&mut Scene`): extracts `self.world` and
+    /// brings GPU draw-list records, terrains, poses, morphs, entity chunks, lightmaps and persistent orders up to
+    /// date onto `list`.
+    fn extract_world(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        list: &mut B::CommandList,
+        temporal: bool,
+        rc_active: bool,
+        gi_view: u64,
+    ) -> Result<(), String> {
+        let items_start = std::time::Instant::now();
+        let mut stage = items_start;
+        let capturing = self.capture.on;
+        let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
+
         let State {
             device,
-            pipelines,
-            textures,
             scene: pass,
-            post,
             meshes,
             mesh_pool,
             lm_mesh_pool,
-            stats,
-            occlusion,
             draws: draw_list,
             other_draws,
             gathers,
-            visible,
-            reflection,
-            lines,
-            sprites,
-            effects,
-            shaders,
-            shader_errors,
-            custom: customs_state,
-            timers,
-            capture,
-            virtual_textures,
-            temporal: temporal_programs,
+            world,
             bindless_on,
             ..
         } = self;
         let bindless_on = *bindless_on;
         let pass = pass.as_mut().expect("made");
-        timers.harvest(device, false);
-        if vp.history != 0 {
-            match pass.history.get(&vp.history) {
-                Some(m) => (rt.prev_view_proj, rt.has_prev) = (*m, true),
-                None => rt.has_prev = false,
-            }
-        }
 
-        // ---- the view's mesh renderers, from the scene's draw list (kept across frames, and in its
-        // order); those outside the frustum cast shadows
-        let items_start = std::time::Instant::now();
-        let mut stage = items_start;
-        let mut list = device.command_list()?;
-        let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
         draw_list::select_list(draw_list, other_draws, gathers, scene.uid());
         let mut upload_failed = None;
         let mut gpu_mesh = |m: &Arc<Mesh>| {
             if let Some(g) = meshes.get(m) {
                 return Some(g);
             }
-            match upload_mesh::<B>(device, mesh_pool, &mut list, m) {
+            match upload_mesh::<B>(device, mesh_pool, list, m) {
                 Ok(g) => g.map(|g| {
                     let g = Arc::new(g);
                     meshes.insert(m, g.clone());
@@ -316,6 +299,7 @@ impl<B: OwnBackend> State<B> {
         };
         draw_list.update(db, scene, &mut gpu_mesh);
         lap("CPU.Items.Update", &mut stage);
+
         // Terrains: their meshes follow height edits. Skinned meshes: this frame's bone palettes, and bounds around
         // their bones. A terrain whose mesh is not on the GPU and a skinned mesh without bones are left out.
         let deformed = draw_list.deformed();
@@ -327,8 +311,6 @@ impl<B: OwnBackend> State<B> {
                 DrawKind::Terrain(tid) => draw_list.update_terrain(db, scene, i, tid, &mut gpu_mesh),
                 DrawKind::Skinned(sid) => match draw_list.pose(scene, i, sid, &mut palette) {
                     Some(bounds) => {
-                        // Blend shapes move the vertices within the padding of the bounds around the bones; the
-                        // padding grows by as far as the deformer reaches.
                         let vertices = pass.morphs.of(device, scene, sid, &draw_list[i].mesh);
                         draw_list.posed(i, Arc::new(OwnPose { palette: Arc::new(palette.clone()), vertices }), bounds);
                         true
@@ -344,8 +326,9 @@ impl<B: OwnBackend> State<B> {
         let update = pass.morphs.update;
         pass.morphs.of.retain(|_, m| m.used == update);
         lap("CPU.Items.Deformed", &mut stage);
+
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
-        // batch (written below by the list the meshes' uploads hold), the others a record per instance.
+        // batch (written below by `list`), the others a record per instance.
         let mut written: Vec<(Arc<B::Buffer>, Vec<InstanceData>)> = Vec::new();
         let spare = &mut pass.spare_instances;
         let mut upload_chunks = |buffers: &mut Vec<Arc<B::Buffer>>,
@@ -356,8 +339,6 @@ impl<B: OwnBackend> State<B> {
                                  bounds: &mut Vec<Aabb>| {
             let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
             if buffers.get(k).is_none_or(|b| b.size() < size) {
-                // Grown to a power of two; the lists that drew from the old buffer keep it until they finish.
-                // Without memory for it the batch's instances become plain records.
                 let usage = BufferUsage::VERTEX | BufferUsage::READ;
                 let buffer = Arc::new(device.create_buffer(size.next_power_of_two(), usage).ok()?);
                 match buffers.get_mut(k) {
@@ -383,11 +364,20 @@ impl<B: OwnBackend> State<B> {
             list.write_buffer(&buffer, 0, &bytes)?;
         }
         if let Some(e) = upload_failed {
-            draw_list.invalidate(); // its records without a mesh are made again
+            draw_list.invalidate();
             return Err(e);
         }
-        let mut lightmap_gpu = OwnLightmaps { device, pool: lm_mesh_pool, list: &mut list, failed: None };
-        pass.lightmaps.update(&mut lightmap_gpu, db, scene);
+
+        // Extract the Send + Sync RenderWorld snapshot (settings, lights, probes, LOD groups, 2D items, particles,
+        // visual effects, entity batches when needed, and names while capturing).
+        let copy_instances = temporal
+            || (rc_active
+                && pass.probes.needs_scene_objects(scene.uid(), gi_view, draw_list.version(), draw_list.len()));
+        world.extract(db, scene, capturing, copy_instances);
+        world.left_out = left_out;
+
+        let mut lightmap_gpu = OwnLightmaps { device, pool: lm_mesh_pool, list, failed: None };
+        pass.lightmaps.update(&mut lightmap_gpu, db, &world.settings.lighting_data);
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
@@ -400,11 +390,99 @@ impl<B: OwnBackend> State<B> {
             |go| pass.lightmaps.is_lightmapped(go),
             bindless_on,
         );
-        crate::tilemaps::resolve_tilemaps(db, scene);
-        // That was the update of the render world (the draw list, terrains, poses, entities, lightmaps, tilemap
-        // cells): the view reads the scene from here on, it does not change it (backlog A-7).
-        let scene: &Scene = scene;
         lap("CPU.Items.Tail", &mut stage);
+        cpu_track("CPU.Items", items_start);
+        Ok(())
+    }
+
+    /// Renders view `vp` into `rt` purely from the extracted [`crate::renderer::world::RenderWorld`] and GPU draw list
+    /// without borrowing `Scene` (backlog A-7). Returns LOD inspector feedback `(cid, relative_height, level)`.
+    pub(super) fn render_view(
+        &mut self,
+        db: &mut AssetDatabase,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+        mut temporal_frame: Option<(&mut super::temporal::History<B>, &mut RenderTarget, &ViewParams<'_>)>,
+        upload_list: Option<B::CommandList>,
+        probe_cb: &FrameCb,
+    ) -> Result<Vec<(ObjectId, f32, i32)>, String> {
+        let (Some(color), Some(depth)) = (rt.srgb_view.as_own::<B>().cloned(), rt.depth_target.as_own::<B>().cloned())
+        else {
+            return Err("a target of another renderer".into());
+        };
+        let depth_sampled = rt.depth_view.as_own::<B>().cloned().ok_or("a target of another renderer")?;
+        if self.scene.is_none() {
+            self.scene = Some(ScenePass::new(&self.device)?);
+        }
+        let temporal = temporal_frame.is_some();
+        let spatial_aa = vp.antialiasing != Antialiasing::Off;
+        if (vp.post.enabled || spatial_aa || temporal) && self.post.is_none() {
+            self.post = Some(super::post::PostPass::new(&self.device)?);
+        }
+        self.stats = RendererStats::default();
+        self.capture.capturing = self.capture.on;
+        let capture_view = self.capture.begin_view();
+
+        let view_proj = vp.view * vp.proj;
+        let frustum = Frustum::from_view_proj(&view_proj);
+        let mut all_lights = self.world.gather_lights(vp, true);
+        // Without compute the lights are those of the frame constants, as on WebGL 2.
+        let no_compute = crate::program::no_compute();
+        let most = if no_compute { cb::MAX_LIGHTS } else { light_clusters::BUFFER_LIGHTS };
+        let mut lights = light_clusters::view_lights(&all_lights, &frustum, vp.camera_pos, Some(most));
+        if crate::renderer::passes_off::is_off("local-lights") {
+            lights.retain(|l| l.light_type == 0);
+        }
+        self.stats.lights = lights.len() as i32;
+        let (lod, lod_feedback) = self.world.compute_lods(vp);
+
+        let State {
+            device,
+            pipelines,
+            textures,
+            scene: pass,
+            post,
+            meshes,
+            mesh_pool,
+            lm_mesh_pool,
+            stats,
+            occlusion,
+            draws: draw_list,
+            visible,
+            reflection,
+            lines,
+            sprites,
+            effects,
+            world,
+            shaders,
+            shader_errors,
+            custom: customs_state,
+            timers,
+            capture,
+            virtual_textures,
+            temporal: temporal_programs,
+            bindless_on,
+            ..
+        } = self;
+        let world: &crate::renderer::world::RenderWorld = world;
+        let bindless_on = *bindless_on;
+        let pass = pass.as_mut().expect("made");
+        timers.harvest(device, false);
+        if vp.history != 0 {
+            match pass.history.get(&vp.history) {
+                Some(m) => (rt.prev_view_proj, rt.has_prev) = (*m, true),
+                None => rt.has_prev = false,
+            }
+        }
+
+        let view_items_start = std::time::Instant::now();
+        let mut stage = view_items_start;
+        let mut list = match upload_list {
+            Some(l) => l,
+            None => device.command_list()?,
+        };
+        let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
+
         frustum.cull(draw_list.bounds(), visible);
         lap("CPU.Items.Cull", &mut stage);
         let hidden = vp.hidden.filter(|h| !h.is_empty());
@@ -416,7 +494,7 @@ impl<B: OwnBackend> State<B> {
             visible,
             vp,
             &lod.hidden,
-            &left_out,
+            &world.left_out,
             streaming,
             height,
             db,
@@ -424,7 +502,7 @@ impl<B: OwnBackend> State<B> {
             stats,
             &mut stage,
         );
-        cpu_track("CPU.Items", items_start);
+        cpu_track("CPU.Items", view_items_start);
 
         // ---- shadows: the directional light's cascades, then the local lights' slices
         let mut f = FrameCb::zeroed();
@@ -464,7 +542,7 @@ impl<B: OwnBackend> State<B> {
         }
 
         // ---- lights and frame constants
-        let st = &scene.settings;
+        let st = &world.settings;
         frame::view_constants(&mut f, vp, st);
         // The sky of automatic lighting, which also colours the sun.
         let mut sky_failed = None;
@@ -476,7 +554,7 @@ impl<B: OwnBackend> State<B> {
             }
         };
         let atmosphere =
-            environment::update_environment(&mut pass.auto_sky, &mut upload_sky, db, scene, vp, &mut lights, &mut f);
+            environment::update_environment(&mut pass.auto_sky, &mut upload_sky, db, st, vp, &mut lights, &mut f);
         if let Some(e) = sky_failed {
             return Err(e);
         }
@@ -519,7 +597,15 @@ impl<B: OwnBackend> State<B> {
         let reflections = reflection.array.as_ref().filter(|_| probe_cb.probe_count[0] > 0.0).map(|a| &a.view);
         // The ambient light of probes: baked ones, else those of automatic lighting.
         let mut probe_gpu = OwnProbes::<B> { device, list: &mut list, failed: None };
-        let baked = gi::update_gi(&mut pass.baked, &mut probe_gpu, db, scene, vp, &mut f);
+        let baked = gi::update_gi(
+            &mut pass.baked,
+            &mut probe_gpu,
+            db,
+            &world.settings.lighting_data,
+            &world.probe_biases,
+            vp,
+            &mut f,
+        );
         if let Some(e) = probe_gpu.failed {
             return Err(e);
         }
@@ -530,7 +616,7 @@ impl<B: OwnBackend> State<B> {
             None => {
                 let auto_sky = pass.auto_sky.as_ref();
                 let (cascades, all) = (&mut pass.probes, &all_lights);
-                cascades.update(device, &mut list, timers, draw_list, auto_sky, db, scene, vp, all, &mut f)?
+                cascades.update(device, &mut list, timers, draw_list, auto_sky, db, world, vp, all, &mut f)?
             }
         };
 
@@ -554,7 +640,7 @@ impl<B: OwnBackend> State<B> {
             device,
             &mut list,
             db,
-            scene,
+            world,
             vp,
             &frustum,
             hidden,
@@ -617,7 +703,7 @@ impl<B: OwnBackend> State<B> {
             pipelines,
             &mut list,
             db,
-            scene,
+            world,
             shaders,
             shader_errors,
             textures,
@@ -754,7 +840,7 @@ impl<B: OwnBackend> State<B> {
             pipelines,
             &mut list,
             db,
-            scene,
+            world,
             vp,
             rt,
             &view_proj,
@@ -860,7 +946,7 @@ impl<B: OwnBackend> State<B> {
                     pipelines,
                     programs,
                     history,
-                    scene,
+                    world,
                     &draws,
                     &opaque,
                     &f,
@@ -966,6 +1052,6 @@ impl<B: OwnBackend> State<B> {
             }
             pass.history.insert(vp.history, view_proj);
         }
-        Ok(())
+        Ok(lod_feedback)
     }
 }

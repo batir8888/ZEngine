@@ -1,0 +1,683 @@
+//! Extracted render world (`RenderWorld`, backlog A-7): a `Send + Sync` snapshot of everything views and GPU passes
+//! read from `Scene` (settings, lights, reflection probes, GI probe biases, LOD groups, entity instance batches, 2D
+//! sprites/tilemaps/lights/shadow casters, particle systems, visual effects, and object names while capturing).
+//!
+//! Populated once in the world-update phase (`RenderWorld::extract`) so that view preparation and command recording
+//! never borrow `&Scene`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use zengine_assets::AssetDatabase;
+use zengine_core::{FastMap, FastSet, Json, ObjectId};
+use zengine_math::{Aabb, Color, DEG2RAD, Mat4, Vec3, clamp};
+use zengine_scene::components::{
+    Grid, Light, Light2D, LodGroup, ParticleSystem, ProbeVolume, ReflectionProbe, ShadowCaster2D, SortingGroup,
+    SpriteRenderer, Tilemap, TilemapRenderer, VisualEffect, grid_of,
+};
+use zengine_scene::{INSTANCE_CHUNK, Scene, SceneSettings};
+use zengine_tilemap::{Resolved, cached_cells, library};
+
+use super::{LightInfo, ViewParams};
+use crate::sprites::{LodState, sorting_layer_index};
+
+/// Snapshot of one entity instance batch (for motion vectors and real-time GI raytracing).
+pub(crate) struct WorldInstanceBatch {
+    pub mesh: String,
+    pub material: String,
+    pub matrices: Arc<Vec<Mat4>>,
+    pub stamps: Vec<u64>,
+}
+
+/// Extracted enabled reflection probe with its world capture position and influence box.
+pub(crate) struct WorldReflectionProbe {
+    pub cid: ObjectId,
+    pub go: ObjectId,
+    pub probe: ReflectionProbe,
+    pub pos: Vec3,
+    pub bounds: Aabb,
+}
+
+/// Extracted enabled LOD group with its world center, reference size, levels and thresholds.
+pub(crate) struct WorldLodGroup {
+    pub cid: ObjectId,
+    pub center: Vec3,
+    pub size: f32,
+    pub cross_fade: bool,
+    pub fade_width: f32,
+    pub levels: Vec<Vec<ObjectId>>,
+    pub heights: Vec<f32>,
+}
+
+/// Cached resolved cells and cell tints of a tilemap (rebuilt only when revision or tile library changes).
+pub(crate) struct WorldTilemapCells {
+    pub cells: HashMap<i64, Color>,
+    pub resolved: HashMap<i64, Resolved>,
+}
+
+/// Extracted tilemap renderer data for a 2D view.
+pub(crate) struct WorldTilemap {
+    pub map_id: ObjectId,
+    pub revision: u64,
+    pub grid: Grid,
+    pub color: Color,
+    pub anchor: Vec3,
+    pub animation_frame_rate: f32,
+    pub point_filter: bool,
+    pub data: Arc<WorldTilemapCells>,
+}
+
+/// Payload of a 2D item (sprite or tilemap).
+pub(crate) enum World2dKind {
+    Sprite(SpriteRenderer),
+    Tilemap(WorldTilemap),
+}
+
+/// One enabled, active 2D drawable (SpriteRenderer or TilemapRenderer) in scene creation order.
+pub(crate) struct World2dItem {
+    pub go: ObjectId,
+    pub cid: ObjectId,
+    pub layer: i32,
+    pub world: Mat4,
+    pub pos: Vec3,
+    pub sorting_group: Option<(String, i32)>,
+    pub sorting_layer: String,
+    pub sorting_order: i32,
+    pub kind: World2dKind,
+}
+
+/// Extracted enabled 2D light.
+pub(crate) struct WorldLight2d {
+    pub world: Mat4,
+    pub pos: Vec3,
+    pub light: Light2D,
+}
+
+/// Extracted enabled 2D shadow caster (with optional fallback sprite when the caster has no explicit polygon).
+pub(crate) struct WorldShadowCaster2d {
+    pub go: ObjectId,
+    pub world: Mat4,
+    pub caster: ShadowCaster2D,
+    pub fallback_sprite: Option<(ObjectId, SpriteRenderer)>,
+}
+
+/// Extracted enabled, non-empty particle system.
+pub(crate) struct WorldParticleSystem {
+    pub go: ObjectId,
+    pub layer: i32,
+    pub world: Mat4,
+    pub system: ParticleSystem,
+}
+
+/// Extracted enabled visual effect.
+pub(crate) struct WorldVisualEffect {
+    pub cid: ObjectId,
+    pub go: ObjectId,
+    pub layer: i32,
+    pub world: Mat4,
+    pub effect: VisualEffect,
+}
+
+/// Full `Send + Sync` render world extracted from a `Scene` before preparing views or recording GPU commands.
+#[derive(Default)]
+pub(crate) struct RenderWorld {
+    pub scene_uid: u64,
+    pub settings: SceneSettings,
+    /// Unready terrains / skinned renderers skipped during this update.
+    pub left_out: Vec<ObjectId>,
+    /// Object names by id, populated only while Frame Debugger capture is active.
+    pub names: FastMap<ObjectId, String>,
+    /// Entity instance batches (incrementally synced on `move_instances`).
+    pub instances: Vec<WorldInstanceBatch>,
+    pub instances_version: u64,
+    pub instances_moved: u64,
+    /// Enabled, active real-time 3D lights (directional / point / spot).
+    pub(super) lights: Vec<LightInfo>,
+    /// `ProbeVolume::normal_bias` by owner GameObject id.
+    pub probe_biases: FastMap<ObjectId, f32>,
+    /// Enabled, active reflection probes.
+    pub reflection_probes: Vec<WorldReflectionProbe>,
+    /// Enabled, active LOD groups.
+    pub lod_groups: Vec<WorldLodGroup>,
+    /// Enabled, active 2D sprites and tilemaps in scene creation order.
+    pub items_2d: Vec<World2dItem>,
+    /// Enabled, active 2D lights.
+    pub lights_2d: Vec<WorldLight2d>,
+    /// Enabled, active 2D shadow casters.
+    pub shadow_casters_2d: Vec<WorldShadowCaster2d>,
+    /// Enabled, active, non-empty particle systems.
+    pub particles: Vec<WorldParticleSystem>,
+    /// Enabled, active visual effects.
+    pub effects: Vec<WorldVisualEffect>,
+    /// Cache of tilemap cells/resolved entries keyed by TilemapRenderer id: (map_id, revision, tile_gen, data).
+    tilemap_cache: FastMap<ObjectId, (ObjectId, u64, u64, Arc<WorldTilemapCells>)>,
+}
+
+// Compile-time guarantee: RenderWorld can move to and be shared across worker / render threads (A-1 / A-7).
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<RenderWorld>;
+};
+
+fn subtree(scene: &Scene, go: ObjectId, out: &mut Vec<ObjectId>) {
+    let mut stack = vec![go];
+    while let Some(g) = stack.pop() {
+        out.push(g);
+        stack.extend(scene.transform(g).children().iter().copied());
+    }
+}
+
+impl RenderWorld {
+    /// Name of object `go` (non-empty only when extracted with `capturing == true`).
+    pub fn name_of(&self, go: ObjectId) -> &str {
+        self.names.get(&go).map_or("", String::as_str)
+    }
+
+    /// Extracts all scene data needed by view preparation and command recording into `self`.
+    /// `need_instances`: copy entity batch matrices only when motion vectors (TAA/FSR) or real-time GI probes need them.
+    pub fn extract(&mut self, db: &mut AssetDatabase, scene: &mut Scene, capturing: bool, need_instances: bool) {
+        let uid = scene.uid();
+        if self.scene_uid != uid {
+            self.scene_uid = uid;
+            self.instances.clear();
+            self.instances_version = u64::MAX;
+            self.instances_moved = u64::MAX;
+            self.tilemap_cache.clear();
+        }
+        // Keep tilemap caches resolved before snapshotting cells.
+        crate::tilemaps::resolve_tilemaps(db, scene);
+        // Ensure world transforms are fresh before reading positions/matrices.
+        scene.update_world_matrices();
+
+        self.settings = scene.settings.clone();
+        self.left_out.clear();
+
+        // 1. Object names (only while capturing for Frame Debugger).
+        self.names.clear();
+        if capturing {
+            for &go in scene.objects() {
+                if let Some(obj) = scene.get(go) {
+                    self.names.insert(go, obj.name.clone());
+                }
+            }
+        }
+
+        // 2. Entity instance batches (only when TAA/FSR motion vectors or real-time RC probes read them).
+        if need_instances {
+            self.extract_instances(scene);
+        }
+
+        // 3. Real-time 3D lights.
+        self.extract_lights(scene);
+
+        // 4. ProbeVolume normal biases for baked GI.
+        self.probe_biases.clear();
+        for &cid in scene.view::<ProbeVolume>() {
+            if let (Some(go), Some(v)) = (scene.component_owner(cid), scene.get_as::<ProbeVolume>(cid)) {
+                self.probe_biases.insert(go, v.normal_bias);
+            }
+        }
+
+        // 5. Reflection probes.
+        self.reflection_probes.clear();
+        for &cid in scene.view::<ReflectionProbe>() {
+            let Some(go) = scene.component_owner(cid) else { continue };
+            let Some(e) = scene.component(cid) else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            let Some(p) = e.data.downcast_ref::<ReflectionProbe>() else { continue };
+            let pos = scene.position(go);
+            let half = Vec3::new(p.size.x.abs(), p.size.y.abs(), p.size.z.abs()) * 0.5;
+            let c = pos + p.center;
+            let bounds = Aabb { min: c - half, max: c + half };
+            self.reflection_probes.push(WorldReflectionProbe { cid, go, probe: p.clone(), pos, bounds });
+        }
+
+        // 6. LOD groups (computes world bounds once here, avoiding &mut Scene during views).
+        self.extract_lod_groups(db, scene);
+
+        // 7. 2D sprites, tilemaps, 2D lights, 2D shadow casters.
+        self.extract_2d(scene);
+
+        // 8. Particle systems.
+        self.particles.clear();
+        for &cid in scene.view::<ParticleSystem>() {
+            let Some(go) = scene.component_owner(cid) else { continue };
+            if !scene.component(cid).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            let sys = scene.get_as::<ParticleSystem>(cid).expect("found");
+            if sys.particles.is_empty() {
+                continue;
+            }
+            let layer = scene.get(go).map_or(0, |g| g.layer);
+            self.particles.push(WorldParticleSystem {
+                go,
+                layer,
+                world: scene.local_to_world(go),
+                system: sys.clone(),
+            });
+        }
+
+        // 9. Visual effects.
+        self.effects.clear();
+        for &cid in scene.view::<VisualEffect>() {
+            let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            let Some(ve) = e.data.downcast_ref::<VisualEffect>() else { continue };
+            let layer = scene.get(go).map_or(0, |g| g.layer);
+            self.effects.push(WorldVisualEffect {
+                cid,
+                go,
+                layer,
+                world: scene.local_to_world(go),
+                effect: ve.clone(),
+            });
+        }
+    }
+
+    fn extract_instances(&mut self, scene: &Scene) {
+        let ver = scene.instances_version();
+        let moved = scene.instances_moved();
+        if self.instances_version != ver {
+            self.instances = scene
+                .instances()
+                .iter()
+                .enumerate()
+                .map(|(k, b)| WorldInstanceBatch {
+                    mesh: b.mesh.clone(),
+                    material: b.material.clone(),
+                    matrices: Arc::new(b.matrices.clone()),
+                    stamps: scene.instance_stamps(k).to_vec(),
+                })
+                .collect();
+            self.instances_version = ver;
+            self.instances_moved = moved;
+        } else if self.instances_moved != moved {
+            for (k, (src, dst)) in scene.instances().iter().zip(&mut self.instances).enumerate() {
+                let stamps = scene.instance_stamps(k);
+                if dst.matrices.len() == src.matrices.len() {
+                    let mats = Arc::make_mut(&mut dst.matrices);
+                    for (c, &s) in stamps.iter().enumerate() {
+                        if s > self.instances_moved {
+                            let range = c * INSTANCE_CHUNK..((c + 1) * INSTANCE_CHUNK).min(mats.len());
+                            mats[range.clone()].copy_from_slice(&src.matrices[range]);
+                        }
+                    }
+                } else {
+                    dst.matrices = Arc::new(src.matrices.clone());
+                }
+                dst.stamps.clear();
+                dst.stamps.extend_from_slice(stamps);
+            }
+            self.instances_moved = moved;
+        }
+    }
+
+    fn extract_lights(&mut self, scene: &Scene) {
+        self.lights.clear();
+        let inv_sq = scene.settings.light_falloff == 1;
+        for (id, l) in scene.iter::<Light>() {
+            let go = scene.component_owner(id).expect("live component");
+            if !scene.component(id).is_some_and(|e| e.enabled)
+                || !scene.active_in_hierarchy(go)
+                || l.lightmapping == 2
+                || l.light_type >= 3
+            {
+                continue;
+            }
+            let (cos_half, cos_inner) = l.spot_cosines();
+            self.lights.push(LightInfo {
+                id: Some(id),
+                light_type: l.light_type,
+                pos: scene.position(go),
+                dir: scene.forward(go),
+                color: Color::rgba(l.color.r * l.intensity, l.color.g * l.intensity, l.color.b * l.intensity, 1.0),
+                range: l.range,
+                cos_half,
+                cos_inner,
+                inverse_square: inv_sq,
+                shadows: l.shadows,
+                strength: l.shadow_strength,
+                bias: l.shadow_bias,
+                spot_half: clamp(l.spot_angle * 0.5, 0.5, 85.0) * DEG2RAD,
+                slice: -1,
+                texel_per_dist: 0.0,
+                soft: if l.light_type == 0 {
+                    (l.shadow_angle.clamp(0.0, 90.0) * 0.5 * DEG2RAD).tan()
+                } else {
+                    l.shadow_radius.max(0.0)
+                },
+            });
+        }
+    }
+
+    fn extract_lod_groups(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
+        self.lod_groups.clear();
+        let groups: Vec<ObjectId> = scene.view::<LodGroup>().to_vec();
+        for id in groups {
+            let go = scene.component_owner(id).expect("live");
+            if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            let lg = scene.get_as::<LodGroup>(id).expect("found");
+            let Some(lods) = lg.lods.as_array().filter(|a| !a.is_empty()).cloned() else { continue };
+            let (size_setting, cross_fade, fade_width) = (lg.size, lg.cross_fade, lg.fade_width);
+            let mut levels: Vec<Vec<ObjectId>> = Vec::new();
+            let mut heights = Vec::new();
+            for l in &lods {
+                let mut objs = Vec::new();
+                for r in l.get("renderers").and_then(Json::as_array).into_iter().flatten() {
+                    let rid = r.get("$ref").and_then(Json::as_u64).unwrap_or(0) as ObjectId;
+                    if rid != 0 && scene.is_alive(rid) {
+                        subtree(scene, rid, &mut objs);
+                    }
+                }
+                levels.push(objs);
+                heights.push(clamp(l.get("height").and_then(Json::as_f64).unwrap_or(0.0) as f32, 0.0, 1.0));
+            }
+            let mut bounds = Aabb::default();
+            for lv in &levels {
+                for &o in lv {
+                    if let Some(b) = zengine_assets::object_bounds(db, scene, o) {
+                        bounds.encapsulate(&b);
+                    }
+                }
+                if bounds.is_valid() {
+                    break;
+                }
+            }
+            let center = if bounds.is_valid() { bounds.center() } else { scene.position(go) };
+            let size = if size_setting > 0.0 {
+                size_setting
+            } else if bounds.is_valid() {
+                let e = bounds.extents();
+                e.x.max(e.y).max(e.z) * 2.0
+            } else {
+                1.0
+            };
+            self.lod_groups.push(WorldLodGroup { cid: id, center, size, cross_fade, fade_width, levels, heights });
+        }
+    }
+
+    fn extract_2d(&mut self, scene: &Scene) {
+        self.items_2d.clear();
+        self.lights_2d.clear();
+        self.shadow_casters_2d.clear();
+
+        let sprites = scene.entries::<SpriteRenderer>();
+        let tilemaps = scene.entries::<TilemapRenderer>();
+        if !sprites.is_empty() || !tilemaps.is_empty() {
+            let mut picked: Vec<(ObjectId, ObjectId, bool)> = Vec::with_capacity(sprites.len() + tilemaps.len());
+            let mut prev = None;
+            for e in sprites {
+                if prev.replace(e.owner) != Some(e.owner) && e.enabled {
+                    picked.push((e.owner, e.id, true));
+                }
+            }
+            let with_sprite: FastSet<ObjectId> = picked.iter().map(|p| p.0).collect();
+            let mut prev = None;
+            for e in tilemaps {
+                if prev.replace(e.owner) != Some(e.owner)
+                    && e.enabled
+                    && !with_sprite.contains(&e.owner)
+                    && scene.find_component::<Tilemap>(e.owner).is_some()
+                {
+                    picked.push((e.owner, e.id, false));
+                }
+            }
+            if !with_sprite.is_empty() && picked.len() > with_sprite.len() {
+                picked.sort_by_cached_key(|p| scene.get(p.0).map_or(0, |g| g.creation_index()));
+            }
+            let has_groups = !scene.view::<SortingGroup>().is_empty();
+            let tile_gen = library::generation();
+            let mut live_tilemaps = FastSet::default();
+            for (go, cid, is_sprite) in picked {
+                if !scene.active_in_hierarchy(go) {
+                    continue;
+                }
+                let layer = scene.get(go).map_or(0, |g| g.layer);
+                let world = scene.local_to_world(go);
+                let pos = scene.position(go);
+                let sorting_group = if has_groups {
+                    let mut t = Some(go);
+                    let mut found = None;
+                    while let Some(g) = t {
+                        if let Some(gid) = scene.find_component::<SortingGroup>(g)
+                            && scene.component(gid).is_some_and(|e| e.enabled)
+                        {
+                            let sg = scene.get_as::<SortingGroup>(gid).expect("found");
+                            found = Some((sg.sorting_layer.clone(), sg.sorting_order));
+                            break;
+                        }
+                        t = scene.transform(g).parent();
+                    }
+                    found
+                } else {
+                    None
+                };
+                if is_sprite {
+                    let sp = scene.get_as::<SpriteRenderer>(cid).expect("found").clone();
+                    let sorting_layer = sp.sorting_layer.clone();
+                    let sorting_order = sp.sorting_order;
+                    self.items_2d.push(World2dItem {
+                        go,
+                        cid,
+                        layer,
+                        world,
+                        pos,
+                        sorting_group,
+                        sorting_layer,
+                        sorting_order,
+                        kind: World2dKind::Sprite(sp),
+                    });
+                } else {
+                    let tr = scene.get_as::<TilemapRenderer>(cid).expect("found");
+                    let Some(map_id) = scene.find_component::<Tilemap>(go) else { continue };
+                    let Some(grid) = grid_of(scene, go).and_then(|g| scene.get_as::<Grid>(g)).cloned() else {
+                        continue;
+                    };
+                    let Some(map) = scene.get_as::<Tilemap>(map_id) else { continue };
+                    let Some(resolved) = cached_cells(map) else { continue };
+                    live_tilemaps.insert(cid);
+                    let rev = map.revision();
+                    let data = match self.tilemap_cache.get(&cid) {
+                        Some((m, r, g, cached)) if *m == map_id && *r == rev && *g == tile_gen => cached.clone(),
+                        _ => {
+                            let cells = map.cells().iter().map(|(&k, c)| (k, c.color)).collect();
+                            let built = Arc::new(WorldTilemapCells { cells, resolved: resolved.clone() });
+                            self.tilemap_cache.insert(cid, (map_id, rev, tile_gen, built.clone()));
+                            built
+                        }
+                    };
+                    let sorting_layer = tr.sorting_layer.clone();
+                    let sorting_order = tr.sorting_order;
+                    self.items_2d.push(World2dItem {
+                        go,
+                        cid,
+                        layer,
+                        world,
+                        pos,
+                        sorting_group,
+                        sorting_layer,
+                        sorting_order,
+                        kind: World2dKind::Tilemap(WorldTilemap {
+                            map_id,
+                            revision: rev,
+                            grid,
+                            color: map.color,
+                            anchor: map.tile_anchor,
+                            animation_frame_rate: map.animation_frame_rate,
+                            point_filter: tr.point_filter,
+                            data,
+                        }),
+                    });
+                }
+            }
+            if self.tilemap_cache.len() > live_tilemaps.len() {
+                self.tilemap_cache.retain(|k, _| live_tilemaps.contains(k));
+            }
+        } else {
+            self.tilemap_cache.clear();
+        }
+
+        // 2D lights & shadow casters (only if any 2D items exist or any Light2D exists).
+        for &cid in scene.view::<Light2D>() {
+            let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
+            let Some(l) = e.data.downcast_ref::<Light2D>() else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(go) {
+                continue;
+            }
+            self.lights_2d.push(WorldLight2d {
+                world: scene.local_to_world(go),
+                pos: scene.position(go),
+                light: l.clone(),
+            });
+        }
+        if !self.lights_2d.is_empty() {
+            for &cid in scene.view::<ShadowCaster2D>() {
+                let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
+                let Some(sc) = e.data.downcast_ref::<ShadowCaster2D>() else { continue };
+                if !e.enabled || !sc.casts_shadows || !scene.active_in_hierarchy(go) {
+                    continue;
+                }
+                let fallback_sprite = if sc.points().len() < 2 {
+                    scene
+                        .find_component::<SpriteRenderer>(go)
+                        .and_then(|sid| scene.get_as::<SpriteRenderer>(sid).map(|sp| (sid, sp.clone())))
+                } else {
+                    None
+                };
+                self.shadow_casters_2d.push(WorldShadowCaster2d {
+                    go,
+                    world: scene.local_to_world(go),
+                    caster: sc.clone(),
+                    fallback_sprite,
+                });
+            }
+        }
+    }
+
+    /// Lights for view `vp` (directional first, shadow-casting directional first).
+    pub(super) fn gather_lights(&self, vp: &ViewParams<'_>, shadows: bool) -> Vec<LightInfo> {
+        let mut lights: Vec<LightInfo> = if vp.scene_lighting {
+            self.lights
+                .iter()
+                .cloned()
+                .map(|mut l| {
+                    l.shadows = l.shadows && shadows;
+                    l
+                })
+                .collect()
+        } else {
+            vec![LightInfo {
+                id: None,
+                light_type: 0,
+                pos: Vec3::ZERO,
+                dir: vp.default_light_dir.normalize(),
+                color: Color::WHITE,
+                range: 0.0,
+                cos_half: 0.0,
+                cos_inner: 1.0,
+                inverse_square: false,
+                shadows: false,
+                strength: 1.0,
+                bias: 1.0,
+                spot_half: 0.0,
+                slice: -1,
+                texel_per_dist: 0.0,
+                soft: 0.0,
+            }]
+        };
+        lights.sort_by_key(|l| (l.light_type != 0, !(l.light_type == 0 && l.shadows)));
+        lights
+    }
+
+    /// Evaluates LOD levels and cross-fade amounts for view `vp` purely from `RenderWorld`, returning `(LodState,
+    /// feedback)` where `feedback` holds `(cid, relative_height, level)` for editor Inspector sync.
+    pub fn compute_lods(&self, vp: &ViewParams<'_>) -> (LodState, Vec<(ObjectId, f32, i32)>) {
+        let mut st = LodState::default();
+        if self.lod_groups.is_empty() {
+            return (st, Vec::new());
+        }
+        let ortho = vp.proj.m[2][3].abs() < 1e-6;
+        let proj_y = vp.proj.m[1][1].abs();
+        let mut feedback = Vec::with_capacity(self.lod_groups.len());
+        for lg in &self.lod_groups {
+            let dist = (lg.center - vp.camera_pos).length().max(1e-3);
+            let rel = if ortho { lg.size * proj_y * 0.5 } else { lg.size * proj_y * 0.5 / dist };
+            let level = lg.heights.iter().position(|&h| rel >= h).map_or(-1, |i| i as i32);
+            feedback.push((lg.cid, rel, level));
+            for lv in &lg.levels {
+                st.hidden.extend(lv.iter().copied());
+            }
+            if level < 0 {
+                continue;
+            }
+            let level = level as usize;
+            for o in &lg.levels[level] {
+                st.hidden.remove(o);
+            }
+            if !lg.cross_fade || lg.fade_width <= 0.0 {
+                continue;
+            }
+            let upper = if level == 0 { 1.0 } else { lg.heights[level - 1] };
+            let zone = lg.fade_width * (upper - lg.heights[level]);
+            if zone <= 1e-5 || rel >= lg.heights[level] + zone {
+                continue;
+            }
+            let t = clamp((rel - lg.heights[level]) / zone, 0.0, 1.0);
+            for &o in &lg.levels[level] {
+                st.fade.insert(o, (0.5 + 0.5 * t, false));
+            }
+            if let Some(next) = lg.levels.get(level + 1) {
+                for &o in next {
+                    st.hidden.remove(&o);
+                    st.fade.insert(o, (0.5 - 0.5 * t, true));
+                }
+            }
+        }
+        (st, feedback)
+    }
+
+    /// Writes computed LOD inspector feedback back into `scene` after rendering.
+    pub fn apply_lod_feedback(scene: &mut Scene, feedback: &[(ObjectId, f32, i32)]) {
+        for &(cid, rel, level) in feedback {
+            if let Some(lg) = scene.get_as_mut::<LodGroup>(cid) {
+                lg.last_relative_height = rel;
+                lg.last_level = level;
+            }
+        }
+    }
+
+    /// Indices into [`RenderWorld::items_2d`] sorted back to front for view `vp` (matching [`crate::sprites::draw_2d_order`]).
+    pub fn draw_2d_order(&self, cam_pos: Vec3, cam_fwd: Vec3, vp: &ViewParams<'_>) -> Vec<usize> {
+        if self.items_2d.is_empty() {
+            return Vec::new();
+        }
+        type Sort2dKey = (i32, i32, i32, i32, u32, u32);
+        let mut items: Vec<(usize, Sort2dKey)> = Vec::with_capacity(self.items_2d.len());
+        for (idx, it) in self.items_2d.iter().enumerate() {
+            let dist = match vp.transparency_sort_mode {
+                1 => (it.pos - cam_pos).length(),
+                3 => it.pos.dot(vp.transparency_sort_axis),
+                _ => (it.pos - cam_pos).dot(cam_fwd),
+            };
+            let layer = sorting_layer_index(&vp.sorting_layers, &it.sorting_layer);
+            let (gl, go) = match &it.sorting_group {
+                Some((sg_layer, sg_order)) => (sorting_layer_index(&vp.sorting_layers, sg_layer), *sg_order),
+                None => (layer, it.sorting_order),
+            };
+            let back_to_front = {
+                let b = dist.to_bits();
+                !(if b >> 31 == 1 { !b } else { b | 0x8000_0000 })
+            };
+            items.push((idx, (gl, go, layer, it.sorting_order, back_to_front, idx as u32)));
+        }
+        items.sort_unstable_by_key(|i| i.1);
+        items.into_iter().map(|i| i.0).collect()
+    }
+}

@@ -14,11 +14,11 @@ use zengine_gi_data::scene::{Rgb, linear};
 use zengine_gi_data::tile::Tile;
 use zengine_gi_data::{SkyImage, Surface};
 use zengine_math::{Aabb, Color, Vec3};
-use zengine_scene::Scene;
 
 use super::LightInfo;
 use super::draw_list::{DrawGpu, DrawKind, List};
 use super::environment::AutoSky;
+use super::world::RenderWorld;
 use crate::cb::FrameCb;
 
 /// Grids of probes around the camera, each with twice the spacing of the one before.
@@ -481,12 +481,12 @@ impl Gather {
         (a.clone(), e.clone())
     }
 
-    /// The rigid opaque objects of the draw list, and the scene's instance batches drawn in chunks.
+    /// The rigid opaque objects of the draw list, and the world's instance batches drawn in chunks.
     pub(crate) fn rt_objects<G: DrawGpu>(
         &mut self,
         draws: &List<G>,
         db: &mut AssetDatabase,
-        scene: &Scene,
+        world: &RenderWorld,
     ) -> Vec<RtObject> {
         if self.assets != db.resolve_epoch() {
             self.assets = db.resolve_epoch();
@@ -512,16 +512,16 @@ impl Gather {
                 world: r.world,
             });
         }
-        self.add_instances(db, scene, &mut out);
+        self.add_instances(db, world, &mut out);
         out
     }
 
     /// Those of the batches that have no record of their own per instance.
-    fn add_instances(&mut self, db: &mut AssetDatabase, scene: &Scene, out: &mut Vec<RtObject>) {
+    fn add_instances(&mut self, db: &mut AssetDatabase, world: &RenderWorld, out: &mut Vec<RtObject>) {
         let mut batches = Vec::new();
         // Size, batch and instance.
         let mut all: Vec<(f32, u32, u32)> = Vec::new();
-        for (at, b) in scene.instances().iter().enumerate() {
+        for (at, b) in world.instances.iter().enumerate() {
             let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
             let mat = db.load_material(&b.material);
             if mesh.is_skinned()
@@ -558,19 +558,19 @@ impl Gather {
                 albedo_map: albedo.clone(),
                 emission_map: emission.clone(),
                 tint: Color::WHITE,
-                world: scene.instances()[at as usize].matrices[i as usize],
+                world: world.instances[at as usize].matrices[i as usize],
             });
         }
     }
 
-    /// The sky rays of `scene` end in: the one of `update_environment`, else the scene's colours.
-    pub(crate) fn probe_sky(&mut self, auto_sky: Option<&AutoSky>, scene: &Scene, f: &FrameCb) -> Arc<SkyImage> {
+    /// The sky rays of `world` end in: the one of `update_environment`, else the scene's colours.
+    pub(crate) fn probe_sky(&mut self, auto_sky: Option<&AutoSky>, world: &RenderWorld, f: &FrameCb) -> Arc<SkyImage> {
         if f.sky_params[3] > 0.0
             && let Some(sky) = auto_sky
         {
             return sky.image.clone();
         }
-        let st = &scene.settings;
+        let st = &world.settings;
         let c = linear(st.ambient).map(|v| v * st.ambient_intensity);
         match &self.colours {
             Some((key, sky)) if *key == c => sky.clone(),

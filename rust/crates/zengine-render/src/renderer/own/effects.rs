@@ -141,26 +141,31 @@ impl<B: OwnBackend> Effects<B> {
         &mut self,
         device: &B::Device,
         db: &mut AssetDatabase,
-        scene: &Scene,
+        world: &crate::renderer::world::RenderWorld,
         vp: &ViewParams<'_>,
         capturing: bool,
         textures: &mut Textures,
         mut gpu_mesh: impl FnMut(&Arc<Mesh>) -> Result<Option<Arc<OwnMesh<B>>>, String>,
-        hidden: impl Fn(&Scene, ObjectId) -> bool,
+        hidden: impl Fn(ObjectId, i32) -> bool,
     ) -> Result<Vec<EffectRun<B>>, String> {
+        let mut by_cid: FastMap<ObjectId, usize> = FastMap::default();
+        for (i, e) in world.effects.iter().enumerate() {
+            by_cid.insert(e.cid, i);
+        }
         let mut ids: Vec<ObjectId> = self.states.keys().copied().collect();
         ids.sort_unstable();
         let mut runs = Vec::with_capacity(ids.len());
         for cid in ids {
-            let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
-            let Some(ve) = e.data.downcast_ref::<VisualEffect>() else { continue };
-            if !e.enabled || !scene.active_in_hierarchy(go) || hidden(scene, go) {
+            let Some(&idx) = by_cid.get(&cid) else { continue };
+            let entry = &world.effects[idx];
+            if hidden(entry.go, entry.layer) {
                 continue;
             }
+            let ve = &entry.effect;
             let st = self.states.get_mut(&cid).expect("listed");
             let (programs, capacity) = (st.programs.clone(), st.sim.capacity);
             let asset = &programs.asset;
-            let mut cb = draw_cb(vp, &scene.local_to_world(go), capacity, asset, ve);
+            let mut cb = draw_cb(vp, &entry.world, capacity, asset, ve);
             if asset.sort {
                 let n = capacity.next_power_of_two().max(2);
                 if st.sort.as_ref().is_none_or(|s| s.1 != n) {
@@ -179,8 +184,8 @@ impl<B: OwnBackend> Effects<B> {
             };
             let sort = if asset.sort { st.sort.clone() } else { None };
             let event = capturing.then(|| {
-                let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
-                crate::capture::effect_event(&name, &asset.texture, asset.blend == 1, (capacity * 6) as i32)
+                let name = world.name_of(entry.go);
+                crate::capture::effect_event(name, &asset.texture, asset.blend == 1, (capacity * 6) as i32)
             });
             let buffer = st.buffer.clone();
             runs.push(EffectRun { programs: programs.clone(), cb, buffer, capacity, sort, mesh, view, event });

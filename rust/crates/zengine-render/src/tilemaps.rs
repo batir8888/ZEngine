@@ -14,12 +14,13 @@ use zengine_core::ObjectId;
 use zengine_math::{Aabb, Color, Frustum, Mat4, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{
-    Grid, GridLayout, TILE_FLIP_X, TILE_FLIP_Y, TILE_ROT_MASK, Tilemap, TilemapRenderer, grid_of, tile_key, tile_key_x,
+    Grid, GridLayout, TILE_FLIP_X, TILE_FLIP_Y, TILE_ROT_MASK, Tilemap, TilemapRenderer, tile_key, tile_key_x,
     tile_key_y,
 };
-use zengine_tilemap::{Resolved, cached_cells, frame_at, library, resolved_cells};
+use zengine_tilemap::{Resolved, frame_at, library, resolved_cells};
 
 use crate::cb::{self, SpriteVertex};
+use crate::renderer::world::WorldTilemap;
 
 /// A run of sprite-pass vertices: (texture, point filter, vertex count).
 pub(crate) type SpriteBatch = (Option<Arc<Texture>>, bool, u32);
@@ -196,43 +197,41 @@ pub(crate) fn resolve_tilemaps(db: &AssetDatabase, scene: &mut Scene) {
     }
 }
 
-/// Appends the quads of the tilemap drawn by TilemapRenderer `tr` (component id) to the sprite pass; its cells were
-/// resolved by [`resolve_tilemaps`].
+/// Appends the quads of a tilemap extracted into [`WorldTilemap`] (by TilemapRenderer component `tr`) to the sprite
+/// pass, without reading `Scene`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_tilemap(
     caches: &mut TilemapCaches,
     db: &mut AssetDatabase,
-    scene: &Scene,
     tr: ObjectId,
+    world: Mat4,
+    tm: &WorldTilemap,
     now: f32,
     frustum: &Frustum,
     verts: &mut Vec<SpriteVertex>,
     batches: &mut Vec<SpriteBatch>,
 ) {
-    let Some(go) = scene.component_owner(tr) else { return };
-    let Some(point) = scene.get_as::<TilemapRenderer>(tr).map(|t| t.point_filter) else { return };
-    let Some(map_id) = scene.find_component::<Tilemap>(go) else { return };
-    let Some(grid) = grid_of(scene, go).and_then(|g| scene.get_as::<Grid>(g)).cloned() else { return };
-    let world = scene.local_to_world(go); // cells live in the tilemap's own space
-    let Some(map) = scene.get_as::<Tilemap>(map_id) else { return };
-    let Some(resolved) = cached_cells(map) else { return };
+    let grid = &tm.grid;
+    let point = tm.point_filter;
+    let resolved = &tm.data.resolved;
     let rectangle = grid.cell_layout == GridLayout::Rectangle as i32;
     let m = MapView {
         world,
-        grid: &grid,
-        color: map.color,
-        anchor: map.tile_anchor,
-        rate: map.animation_frame_rate,
+        grid,
+        color: tm.color,
+        anchor: tm.anchor,
+        rate: tm.animation_frame_rate,
         point,
         iso: grid.cell_layout == GridLayout::Isometric as i32,
         now,
     };
 
     if !rectangle {
-        let mut cells: Vec<(i64, Color, f32)> = map
-            .cells()
+        let mut cells: Vec<(i64, Color, f32)> = tm
+            .data
+            .cells
             .iter()
-            .map(|(&k, c)| (k, c.color, grid.cell_center_local(tile_key_x(k), tile_key_y(k)).y))
+            .map(|(&k, &color)| (k, color, grid.cell_center_local(tile_key_x(k), tile_key_y(k)).y))
             .collect();
         // Back (top) to front; the key keeps ties in a stable order.
         cells.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
@@ -250,13 +249,13 @@ pub(crate) fn append_tilemap(
     for (i, row) in world.m.iter().enumerate() {
         key[i * 4..i * 4 + 4].copy_from_slice(row);
     }
-    let (c, a) = (map.color, map.tile_anchor);
+    let (c, a) = (tm.color, tm.anchor);
     key[16..20].copy_from_slice(&[c.r, c.g, c.b, c.a]);
     key[20] = a.x * 7.0 + a.y;
     key[21] = grid.cell_size.x * 7.0 + grid.cell_size.y;
     key[22] = grid.cell_gap.x * 7.0 + grid.cell_gap.y;
     key[23] = if point { 1.0 } else { 0.0 };
-    let (revision, tiles, assets) = (map.revision(), library::generation(), db.version());
+    let (map_id, revision, tiles, assets) = (tm.map_id, tm.revision, library::generation(), db.version());
     let stale = cache.map != map_id
         || cache.revision != revision
         || cache.tiles != tiles
@@ -270,13 +269,13 @@ pub(crate) fn append_tilemap(
         cache.key = key;
         cache.chunks.clear();
         let mut index: HashMap<i64, usize> = HashMap::new();
-        for (&k, cell) in map.cells() {
+        for (&k, &color) in &tm.data.cells {
             let ck = tile_key(tile_key_x(k).div_euclid(CHUNK), tile_key_y(k).div_euclid(CHUNK));
             let i = *index.entry(ck).or_insert_with(|| {
                 cache.chunks.push(TileChunk::default());
                 cache.chunks.len() - 1
             });
-            cache.chunks[i].cells.push((k, cell.color));
+            cache.chunks[i].cells.push((k, color));
         }
     }
     for ch in &mut cache.chunks {

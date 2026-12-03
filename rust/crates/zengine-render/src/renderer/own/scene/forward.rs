@@ -19,6 +19,7 @@ use crate::renderer::frame::{self, Item};
 use crate::renderer::light_clusters;
 use crate::renderer::lightmaps::{LightmapState, Lightmapped};
 use crate::renderer::occlusion::RECORD;
+use crate::renderer::world::RenderWorld;
 use crate::rhi;
 
 /// Target views and formats of the main forward pass.
@@ -58,7 +59,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     pipelines: &mut B::PipelineCache,
     list: &mut B::CommandList,
     db: &mut AssetDatabase,
-    scene: &Scene,
+    world: &RenderWorld,
     vp: &ViewParams<'_>,
     rt: &mut RenderTarget,
     view_proj: &Mat4,
@@ -381,12 +382,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             if capture.capturing {
                 // Frame debugger only: every object is a run of its own while capturing.
                 let r = draws[run[0].rec].r;
-                let name = scene.get(r.go).map_or_else(String::new, |g| g.name.clone());
+                let name = world.name_of(r.go);
                 let fading = lod_fade.get(&r.go).is_some_and(|f| f.0 < 0.999);
                 let shader = run[0].shader.as_deref();
                 let skinned = r.skin.is_some();
                 let ev = frame::object_event(
-                    &name,
+                    name,
                     &r.mesh,
                     run[0].mat,
                     shader,

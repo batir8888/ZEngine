@@ -7,11 +7,10 @@ use std::sync::Arc;
 use zengine_assets::{AssetDatabase, Texture};
 use zengine_core::{FastMap, ObjectId};
 use zengine_math::{Aabb, Frustum, Vec3};
-use zengine_scene::Scene;
-use zengine_scene::components::{SpriteRenderer, TilemapRenderer};
 
 use super::ViewParams;
 use super::lights2d::{self, LitBatch, lit_vertex, push_lit, world_axis};
+use super::world::{RenderWorld, World2dKind};
 use crate::cb::{self, SpriteLitVertex, SpriteVertex};
 use crate::tilemaps::{self, SpriteBatch, TilemapCaches};
 
@@ -70,51 +69,53 @@ impl SpriteQuads {
         t
     }
 
-    /// The quads of the view's sprites and tilemaps: `order` (see [`crate::sprites::draw_2d_order`]) without the
+    /// The quads of the view's sprites and tilemaps: `order` (indices into [`RenderWorld::items_2d`]) without the
     /// objects `hidden` tells and what is off screen. [`SpriteQuads::begin_view`] came first.
     #[allow(clippy::too_many_arguments)]
     pub fn gather(
         &mut self,
         db: &mut AssetDatabase,
-        scene: &Scene,
+        world: &RenderWorld,
         vp: &ViewParams<'_>,
-        order: Vec<ObjectId>,
+        order: &[usize],
         frustum: &Frustum,
-        hidden: impl Fn(&Scene, ObjectId) -> bool,
+        hidden: impl Fn(ObjectId, i32) -> bool,
         mut lit: Option<&mut LitQuads<'_>>,
     ) {
         self.verts.clear();
         self.batches.clear();
         let now = tilemaps::now();
-        for id in order {
-            let go = scene.component_owner(id).expect("live");
-            if hidden(scene, go) {
+        for &idx in order {
+            let item = &world.items_2d[idx];
+            let (go, id, world_mat) = (item.go, item.cid, item.world);
+            if hidden(go, item.layer) {
                 continue;
             }
-            if let Some(tr) = scene.get_as::<TilemapRenderer>(id) {
-                // Tilemap: one quad per cell, batched by texture.
-                let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &tr.sorting_layer) as f32;
-                let (v0, b0) = (self.verts.len(), self.batches.len());
-                let (verts, batches) = (&mut self.verts, &mut self.batches);
-                tilemaps::append_tilemap(&mut self.tilemaps, db, scene, id, now, frustum, verts, batches);
-                if let Some(l) = lit.as_deref_mut().filter(|_| verts.len() > v0) {
-                    let axis = world_axis(&scene.local_to_world(go), 1.0, 1.0);
-                    // The new vertices by batch (the first may continue the batch before).
-                    let mut start: usize = batches[..b0.saturating_sub(1)].iter().map(|b| b.2 as usize).sum();
-                    for (tex, point, count) in batches[b0.saturating_sub(1)..].iter().cloned() {
-                        let (a, b) = (start.max(v0), start + count as usize);
-                        start = b;
-                        if a >= b {
-                            continue;
+            let sp = match &item.kind {
+                World2dKind::Tilemap(tm) => {
+                    // Tilemap: one quad per cell, batched by texture.
+                    let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &item.sorting_layer) as f32;
+                    let (v0, b0) = (self.verts.len(), self.batches.len());
+                    let (verts, batches) = (&mut self.verts, &mut self.batches);
+                    tilemaps::append_tilemap(&mut self.tilemaps, db, id, world_mat, tm, now, frustum, verts, batches);
+                    if let Some(l) = lit.as_deref_mut().filter(|_| verts.len() > v0) {
+                        let axis = world_axis(&world_mat, 1.0, 1.0);
+                        // The new vertices by batch (the first may continue the batch before).
+                        let mut start: usize = batches[..b0.saturating_sub(1)].iter().map(|b| b.2 as usize).sum();
+                        for (tex, point, count) in batches[b0.saturating_sub(1)..].iter().cloned() {
+                            let (a, b) = (start.max(v0), start + count as usize);
+                            start = b;
+                            if a >= b {
+                                continue;
+                            }
+                            l.verts.extend(verts[a..b].iter().map(|v| lit_vertex(v, axis)));
+                            push_lit(&mut l.batches, LitBatch::new(tex, point, (b - a) as u32, layer, 0.0));
                         }
-                        l.verts.extend(verts[a..b].iter().map(|v| lit_vertex(v, axis)));
-                        push_lit(&mut l.batches, LitBatch::new(tex, point, (b - a) as u32, layer, 0.0));
                     }
+                    continue;
                 }
-                continue;
-            }
-            let world = scene.local_to_world(go);
-            let sp = scene.get_as::<SpriteRenderer>(id).expect("found");
+                World2dKind::Sprite(sp) => sp,
+            };
             let tex = self.sprite_texture(db, id, &sp.sprite);
             let (cols, rows) = (sp.columns.max(1), sp.rows.max(1));
             let (w, h) = lights2d::sprite_size(tex.as_ref(), sp);
@@ -138,10 +139,10 @@ impl SpriteQuads {
                 std::mem::swap(&mut v0, &mut v1);
             }
             let q = [
-                world.transform_point(Vec3::new(-w * 0.5, h * 0.5, 0.0)),
-                world.transform_point(Vec3::new(w * 0.5, h * 0.5, 0.0)),
-                world.transform_point(Vec3::new(w * 0.5, -h * 0.5, 0.0)),
-                world.transform_point(Vec3::new(-w * 0.5, -h * 0.5, 0.0)),
+                world_mat.transform_point(Vec3::new(-w * 0.5, h * 0.5, 0.0)),
+                world_mat.transform_point(Vec3::new(w * 0.5, h * 0.5, 0.0)),
+                world_mat.transform_point(Vec3::new(w * 0.5, -h * 0.5, 0.0)),
+                world_mat.transform_point(Vec3::new(-w * 0.5, -h * 0.5, 0.0)),
             ];
             if !frustum.intersects_aabb(&Aabb::from_points(q)) {
                 continue; // off screen
@@ -160,7 +161,7 @@ impl SpriteQuads {
             let point = sp.point_filter;
             if let Some(l) = lit.as_deref_mut() {
                 let flip = |f: bool| if f { -1.0 } else { 1.0 };
-                let axis = world_axis(&world, flip(sp.flip_x), flip(sp.flip_y));
+                let axis = world_axis(&world_mat, flip(sp.flip_x), flip(sp.flip_y));
                 l.verts.extend(verts[verts.len() - 6..].iter().map(|v| lit_vertex(v, axis)));
                 let layer = crate::sprites::sorting_layer_index(&vp.sorting_layers, &sp.sorting_layer) as f32;
                 let caster = l.no_self_shadow.get(&go).copied().unwrap_or(0.0);

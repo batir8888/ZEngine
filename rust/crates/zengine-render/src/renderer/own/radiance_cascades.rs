@@ -496,6 +496,20 @@ impl<B: OwnBackend> Default for Cascades<B> {
 }
 
 impl<B: OwnBackend> Cascades<B> {
+    /// Whether the next [`Cascades::update`] for `(uid, gi_view)` will rebuild its scene raytracing objects from
+    /// `RenderWorld::instances` (so `extract_world` can skip copying large instance batches on other frames).
+    pub(super) fn needs_scene_objects(&self, uid: u64, gi_view: u64, version: u64, draws_len: usize) -> bool {
+        if self.unsupported || gi_view == 0 {
+            return false;
+        }
+        match self.scenes.get(&uid) {
+            None => true,
+            Some(rays) => {
+                rays.objects_version != version && rays.objects_age + 1 >= OBJECTS_EVERY.max(draws_len as u32 / 1000)
+            }
+        }
+    }
+
     /// Keeps the probes of this view going and fills the frame constants; the textures, None where there are none
     /// (see [`ViewParams::gi_view`]). `auto_sky` is the backend's sky of `update_environment`.
     #[allow(clippy::too_many_arguments)]
@@ -507,7 +521,7 @@ impl<B: OwnBackend> Cascades<B> {
         draws: &List<G>,
         auto_sky: Option<&AutoSky>,
         db: &mut AssetDatabase,
-        scene: &Scene,
+        world: &crate::renderer::world::RenderWorld,
         vp: &ViewParams<'_>,
         lights: &[LightInfo],
         f: &mut FrameCb,
@@ -517,7 +531,7 @@ impl<B: OwnBackend> Cascades<B> {
         }
         self.frame += 1;
         let frame = self.frame;
-        let uid = scene.uid();
+        let uid = world.scene_uid;
         self.views.retain(|k, p| *k == vp.gi_view || frame - p.last_used < UNUSED_FRAMES);
         let views = &self.views;
         self.scenes
@@ -543,7 +557,7 @@ impl<B: OwnBackend> Cascades<B> {
                 }
             }
             let span = timers.begin(list, "GPU.Probes");
-            let done = self.step(device, list, key, draws, auto_sky, db, scene, vp, lights, f);
+            let done = self.step(device, list, key, draws, auto_sky, db, world, vp, lights, f);
             timers.end(list, span);
             list.bind_for_draws();
             done?;
@@ -579,13 +593,13 @@ impl<B: OwnBackend> Cascades<B> {
         draws: &List<G>,
         auto_sky: Option<&AutoSky>,
         db: &mut AssetDatabase,
-        scene: &Scene,
+        world: &crate::renderer::world::RenderWorld,
         vp: &ViewParams<'_>,
         lights: &[LightInfo],
         f: &FrameCb,
     ) -> Result<(), String> {
-        let (frame, uid) = (self.frame, scene.uid());
-        let sky = self.gather.probe_sky(auto_sky, scene, f);
+        let (frame, uid) = (self.frame, world.scene_uid);
+        let sky = self.gather.probe_sky(auto_sky, world, f);
         let fresh_scene = !self.scenes.contains_key(&uid);
         let rays = self.scenes.entry(uid).or_default();
         rays.last_used = frame;
@@ -596,7 +610,7 @@ impl<B: OwnBackend> Cascades<B> {
         {
             rays.objects_version = version;
             rays.objects_age = 0;
-            let boxes = rays.set_objects(self.gather.rt_objects(draws, db, scene));
+            let boxes = rays.set_objects(self.gather.rt_objects(draws, db, world));
             Some(boxes)
         } else {
             None

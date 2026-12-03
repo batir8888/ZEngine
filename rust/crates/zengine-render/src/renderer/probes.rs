@@ -5,8 +5,9 @@
 use zengine_core::{FastMap, ObjectId};
 use zengine_math::{Aabb, DEG2RAD, Frustum, Mat4, Vec3};
 use zengine_scene::components::{ProbeRefresh, ReflectionProbe};
-use zengine_scene::{Scene, static_flags};
+use zengine_scene::static_flags;
 
+use super::world::RenderWorld;
 use super::{DrawMode, ViewParams};
 use crate::cb::{FrameCb, VIEW_PROBES};
 
@@ -78,22 +79,15 @@ fn probe_key(p: &ReflectionProbe, pos: Vec3) -> [f32; 16] {
 impl ProbeSlots {
     /// The probes view `vp` sees (`hidden`: objects it leaves out), best first (importance, then the smaller box), as
     /// many as a frame takes.
-    pub(super) fn find(scene: &Scene, vp: &ViewParams<'_>, hidden: impl Fn(ObjectId) -> bool) -> Vec<FoundProbe> {
+    pub(super) fn find(world: &RenderWorld, vp: &ViewParams<'_>, hidden: impl Fn(ObjectId) -> bool) -> Vec<FoundProbe> {
         let frustum = Frustum::from_view_proj(&(vp.view * vp.proj));
         let mut found: Vec<FoundProbe> = Vec::new();
-        for &cid in scene.view::<ReflectionProbe>().iter() {
-            let Some(go) = scene.component_owner(cid) else { continue };
-            let Some(e) = scene.component(cid) else { continue };
-            if !e.enabled || !scene.active_in_hierarchy(go) || hidden(go) {
+        for p in &world.reflection_probes {
+            if hidden(p.go) {
                 continue;
             }
-            let Some(p) = e.data.downcast_ref::<ReflectionProbe>() else { continue };
-            let pos = scene.position(go);
-            let half = Vec3::new(p.size.x.abs(), p.size.y.abs(), p.size.z.abs()) * 0.5;
-            let c = pos + p.center;
-            let bounds = Aabb { min: c - half, max: c + half };
-            if frustum.intersects_aabb(&bounds) {
-                found.push(FoundProbe { cid, probe: p.clone(), pos, bounds });
+            if frustum.intersects_aabb(&p.bounds) {
+                found.push(FoundProbe { cid: p.cid, probe: p.probe.clone(), pos: p.pos, bounds: p.bounds });
             }
         }
         let volume = |b: &Aabb| {

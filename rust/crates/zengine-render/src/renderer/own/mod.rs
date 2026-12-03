@@ -104,6 +104,8 @@ pub(crate) struct State<B: OwnBackend> {
     sprites: super::sprite_quads::SpriteQuads,
     /// Visual effects: their programs by asset version and particle buffers by component.
     effects: effects::Effects<B>,
+    /// Extracted `Send + Sync` render world (backlog A-7): views read this instead of `&Scene`.
+    world: super::world::RenderWorld,
     /// Use bindless material tables + descriptor indexing when the device supports it.
     bindless_on: bool,
     /// What was reported as not ported, once each.
@@ -153,6 +155,7 @@ impl<B: OwnBackend> State<B> {
             lines: Default::default(),
             sprites: Default::default(),
             effects: Default::default(),
+            world: Default::default(),
             bindless_on,
             warned: Mutex::new(FastSet::default()),
         })
