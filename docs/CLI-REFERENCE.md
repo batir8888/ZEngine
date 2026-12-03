@@ -1034,6 +1034,305 @@ mode: offline · writes the project · control-server method `asset.importPackag
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
 
+### `zengine model new`
+
+Create a new editable .zmodel asset from a base primitive
+
+mode: offline · writes the project · control-server method `model.new`
+
+| Argument | | Description |
+|---|---|---|
+| `<PATH>` | required | Output .zmodel path (Assets/Models/...) |
+| `--name <NAME>` |  | Model name |
+| `--part <PART>` |  | Initial part name (default: Body) |
+| `--primitive <PRIMITIVE>` |  | PrimitiveSpec JSON (or @file.json) |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model from-asset`
+
+Import an existing .glb/.gltf/.fbx asset into an editable .zmodel without losing rig, weights, UVs or morphs
+
+mode: offline · writes the project · control-server method `model.from_asset`
+
+| Argument | | Description |
+|---|---|---|
+| `<SRC>` | required | Source model asset path or GUID |
+| `<DST>` | required | Output .zmodel path |
+| `--no-quadrangulate` |  | Keep triangulated topology instead of recovering coplanar quads |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model build`
+
+Execute a declarative JSON modeling recipe into a .zmodel (with optional GLB export, check and sheet)
+
+mode: offline · writes the project · control-server method `model.build`
+
+| Argument | | Description |
+|---|---|---|
+| `<RECIPE>` | required | Recipe JSON file path or inline JSON object |
+| `<OUT>` | required | Output .zmodel path |
+| `--export-glb <EXPORT_GLB>` |  | Also export evaluated model to .glb |
+| `--sheet <SHEET>` |  | Also render a 4-view contact sheet PNG |
+| `--check` |  | Run topology & spatial contact check |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model op`
+
+Apply a single modeling operation step (JSON or @file.json) to a .zmodel
+
+mode: offline · writes the project · control-server method `model.op`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<STEP>` | required | RecipeStep JSON (or @file.json) |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model batch`
+
+Apply a batch of modeling steps (JSON array or file path) to a .zmodel
+
+mode: offline · writes the project · control-server method `model.batch`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<STEPS>` | required | JSON array of RecipeStep or path to JSON file |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model modifier`
+
+Manage non-destructive modifiers on a part: add, remove, clear, apply
+
+mode: offline · writes the project · control-server method `model.modifier`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<ACTION>` | required | add \| remove \| clear \| apply |
+| `--part <PART>` |  |  |
+| `--modifier <MODIFIER>` |  | Modifier JSON (for add) |
+| `--index <INDEX>` |  | Modifier index (for remove) |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model sculpt`
+
+Apply a parametric sculpt brush or 3D stroke to a part
+
+mode: offline · writes the project · control-server method `model.sculpt`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<SCULPT>` | required | SculptOp JSON (or @file.json) |
+| `--part <PART>` |  |  |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model remesh`
+
+Voxel remesh (SDF + Surface Nets) one or more parts into a clean all-quad watertight base
+
+mode: offline · writes the project · control-server method `model.remesh`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--part <PART>` |  |  |
+| `--merge-part <MERGE_PARTS> …` |  | Fuse multiple parts via SDF union (repeatable) |
+| `--voxel-size <VOXEL_SIZE>` | default 0.05 |  |
+| `--smooth-union <SMOOTH_UNION>` | default 0 |  |
+| `--smooth-iters <SMOOTH_ITERS>` | default 2 |  |
+| `--no-project` |  |  |
+| `--max-res <MAX_RES>` | default 128 |  |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model boolean`
+
+Apply CSG boolean (union, difference, intersection) using another part as cutter
+
+mode: offline · writes the project · control-server method `model.boolean`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<CUTTER_PART>` | required |  |
+| `<MODE>` | required | union \| difference \| intersection |
+| `--part <PART>` |  |  |
+| `--no-quadrangulate` |  |  |
+| `--remove-cutter` |  |  |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model uv`
+
+UV tools: auto_seams, unwrap (lscm/box/planar/cylindrical/spherical), pack, check
+
+mode: offline · writes the project · control-server method `model.uv`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<ACTION>` | required | auto_seams \| unwrap \| pack \| check |
+| `--part <PART>` |  |  |
+| `--method <METHOD>` |  |  |
+| `--angle <ANGLE>` |  |  |
+| `--margin <MARGIN>` |  |  |
+| `--atlas-size <ATLAS_SIZE>` |  |  |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model bake`
+
+Bake highpoly -> lowpoly texture maps (normal, ao, curvature, height, thickness, material_id)
+
+mode: offline · writes the project · control-server method `model.bake`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--low <LOW>` | required |  |
+| `--high <HIGH>` | required |  |
+| `--map <MAPS> …` |  | Map kinds to bake (repeatable) |
+| `--out-dir <OUT_DIR>` |  |  |
+| `--stem <STEM>` |  |  |
+| `--size <SIZE>` | default 512 |  |
+| `--cage <CAGE>` | default 0.05 |  |
+| `--ray-dist <RAY_DIST>` | default 0.25 |  |
+| `--padding <PADDING>` | default 8 |  |
+| `--ao-samples <AO_SAMPLES>` | default 32 |  |
+| `--ao-radius <AO_RADIUS>` | default 0.5 |  |
+| `--embed` |  | Embed baked normal/AO maps inside the .zmodel / GLB material |
+| `--no-meta` |  |  |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model lod`
+
+Generate QEM-decimated LOD levels for a part
+
+mode: offline · writes the project · control-server method `model.lod`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--part <PART>` |  |  |
+| `--ratio <RATIOS> …` |  | Target triangle ratios per LOD (repeatable, e.g. --ratio 0.5 --ratio 0.25) |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model rig`
+
+Rigging, auto-skinning, weight painting/mirroring and morph target tools
+
+mode: offline · writes the project · control-server method `model.rig`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<ACTION>` | required | template \| add_bone \| mirror_bones \| auto_skin \| paint_weight \| mirror_weights \| split_morph_lr |
+| `--part <PART>` |  |  |
+| `--args <ARGS>` |  | Action-specific JSON arguments (or @file.json) |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model describe`
+
+Numeric summary of a .zmodel (parts, verts, faces, quads, dimensions, tags, morphs, skeleton)
+
+mode: offline · control-server method `model.describe`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--raw` |  | Describe raw base cage before modifiers |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model check`
+
+Run topology, contact (self-intersect, z-fighting, floating) and triangle budget validation
+
+mode: offline · control-server method `model.check`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--part <PART>` |  |  |
+| `--opts <OPTS>` |  | CheckOpts JSON (or @file.json) |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model sheet`
+
+Render a multi-view contact sheet PNG (fast CPU clay/wireframe/normals/uv/weights, or GPU --mode pbr)
+
+mode: offline · control-server method `model.sheet`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<OUT>` | required |  |
+| `--mode <MODE>` |  | clay \| wireframe \| normals \| uv_checker \| weights \| pbr |
+| `--tile-size <TILE_SIZE>` |  |  |
+| `--view <VIEWS> …` |  | View names (repeatable: front, side, top, persp, back, left, bottom, persp_back) |
+| `--highlight <HIGHLIGHT> …` |  | Highlight face/edge tags in red (repeatable) |
+| `--ref <REFS> …` |  | Tile external reference PNG/JPG alongside views (repeatable) |
+| `--focus <FOCUS>` |  | Close-up world bbox: x0,y0,z0,x1,y1,z1 |
+| `--no-wireframe` |  |  |
+| `--raw` |  |  |
+| `--opts <OPTS>` |  | Full SheetOpts JSON (or @file.json) |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model pbr-sheet`
+
+Render a 4-view GPU PBR contact sheet PNG in the running editor
+
+mode: live · control-server method `model.pbr_sheet`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<OUT>` | required |  |
+| `--tile-size <TILE_SIZE>` | default 512 |  |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `NOT_FOUND`, `TIMEOUT`
+
+### `zengine model export`
+
+Export an evaluated .zmodel to standard glTF 2.0 binary (.glb)
+
+mode: offline · writes the project · control-server method `model.export`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<OUT>` | required |  |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
 ### `zengine schema components`
 
 Component types that can be added (and the Transform / Script specials)

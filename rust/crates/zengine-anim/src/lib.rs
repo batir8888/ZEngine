@@ -13,7 +13,8 @@ pub use animated::{
     AnimatableProperty, animation_path_of, collect_animatable, read_animated, resolve_animation_path, write_animated,
 };
 pub use assets::{
-    AnimAssets, create_controller_asset, install, load_clip, load_controller, load_model, save_clip, save_controller,
+    AnimAssets, ZModelLoader, create_controller_asset, install, load_clip, load_controller, load_model,
+    register_zmodel_loader, save_clip, save_controller,
 };
 pub use clip::{AnimationBinding, AnimationClip, AnimationCurve, AnimationEvent, KeyMode, Keyframe};
 pub use controller::{

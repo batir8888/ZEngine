@@ -3,3 +3,4 @@
 
 mod cli;
 mod live;
+mod model;

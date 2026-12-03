@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use zengine_assets::{AssetDatabase, AssetType, Material, Mesh, SubAssetProvider, Texture};
 use zengine_core::{Guid, Json, files, log_error};
@@ -16,6 +16,17 @@ use crate::clip::AnimationClip;
 use crate::controller::AnimatorController;
 use crate::fbx::load_fbx;
 use crate::model::{ModelData, apply_model_import_settings, load_gltf, model_import_settings};
+
+/// Loader hook for source `.zmodel` files (registered by editor/CLI via `zengine-model`;
+/// shipped game builds pack `.zmodel` as GLB bytes so players do not need `zengine-model`).
+pub type ZModelLoader = fn(&Path, &str) -> Result<ModelData, String>;
+
+static ZMODEL_LOADER: OnceLock<ZModelLoader> = OnceLock::new();
+
+/// Registers the `.zmodel` source loader once for the process (idempotent).
+pub fn register_zmodel_loader(loader: ZModelLoader) {
+    let _ = ZMODEL_LOADER.set(loader);
+}
 
 /// Caches of models, clips and controllers; serves model meshes, textures and materials to the asset database.
 #[derive(Default)]
@@ -53,8 +64,23 @@ fn import_model(db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
         return None;
     }
     let file = db.absolute_path(&path);
-    let fbx = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("fbx"));
-    match if fbx { load_fbx(&file, guid) } else { load_gltf(&file, guid) } {
+    let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let loaded = if ext == "fbx" {
+        load_fbx(&file, guid)
+    } else if ext == "zmodel" {
+        // Packed game builds ship compiled GLB bytes under the `.zmodel` path so players stay lean.
+        let is_packed_glb = files::read_binary_file(&file).is_ok_and(|b| b.starts_with(b"glTF"));
+        if is_packed_glb {
+            load_gltf(&file, guid)
+        } else if let Some(loader) = ZMODEL_LOADER.get() {
+            loader(&file, guid)
+        } else {
+            Err("no .zmodel loader registered in this binary".into())
+        }
+    } else {
+        load_gltf(&file, guid)
+    };
+    match loaded {
         Ok(mut m) => {
             apply_model_import_settings(&mut m, &model_import_settings(db, &path));
             Some(Arc::new(m))

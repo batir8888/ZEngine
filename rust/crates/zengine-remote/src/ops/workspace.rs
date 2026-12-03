@@ -126,6 +126,8 @@ impl Workspace<'static> {
         }
         let mut db = AssetDatabase::new();
         db.set_project_root(root);
+        #[cfg(feature = "modeling")]
+        super::model::register_zmodel_loader();
         zengine_anim::install(&mut db);
         db.refresh();
         let mut ws = Workspace {

@@ -166,6 +166,7 @@
 | `shader check` | все `.shader`, `.shadergraph`, `.compute` проекта (файлы `.hlsl` проверяются через шейдеры, которые их включают) |
 | `shader cache clear [--dry-run]` | удаление кэша скомпилированных шейдеров (`%LOCALAPPDATA%\ZEngine\ShaderCache`) |
 | `lighting bake [SCENE] [--samples N] [--lightmap-samples N] [--bounces N] [--max-bounced L]` | Lighting > Generate Lighting без редактора: зонды ProbeVolume и лайтмапы статичных объектов сцены запекаются на GPU в `<папка сцены>/<имя сцены>/LightingData.lighting`, сцене ставится ссылка на файл. `--samples` — лучей на зонд (по умолчанию 2048), `--max-bounced` — предел отражённого света в луче зонда (0 — без предела). Нечего запекать — код 11 `NOT_FOUND`; открытый в редакторе проект — `PROJECT_LOCKED` |
+| `model new\|from-asset\|build\|op\|batch\|modifier\|sculpt\|remesh\|boolean\|uv\|bake\|lod\|rig\|describe\|check\|sheet\|pbr-sheet\|export` | 3D-моделирование `.zmodel` (offline и `--live` с мгновенным обновлением редактора, подробности в [MODELING.md](MODELING.md)): полигональные операции Edit Mode, модификаторы, скульпт, Voxel Remesh, CSG Boolean, LSCM UV, запекание карт highpoly → lowpoly, QEM LOD, риг/автоскиннинг/морфы, проверка топологии/контактов, CPU- и GPU PBR-листы видов, экспорт в `.glb` |
 
 Без DXC (`ZENGINE_DXC`, `dxc/` рядом с `zengine`, `rust/.dxc` в рабочей копии, `PATH`) шейдерные команды
 завершаются с `TOOL_MISSING`, а не с ошибкой компиляции.

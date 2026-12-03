@@ -502,6 +502,7 @@ impl EditorApp {
             }
             "scene.open" => self.remote_open_scene(p),
             "scene.save" => self.remote_save_scene(p),
+            "model.pbr_sheet" => self.remote_model_pbr_sheet(p),
             _ => err(Kind::NotFound, format!("Unknown method '{name}'")),
         }
     }
@@ -569,6 +570,154 @@ impl EditorApp {
         }
         self.clear_scene_backup();
         Ok(Report::new(json!({"scene": path})).human(format!("Saved as {path}")))
+    }
+
+    /// Renders a 2x2 GPU PBR contact sheet (`front`, `side`, `top`, `persp`) of a `.zmodel`/`.glb`/`.fbx`
+    /// asset using ZEngine's real PBR renderer into an offscreen render target.
+    fn remote_model_pbr_sheet(&mut self, p: &Json) -> CliResult<Report> {
+        let model_raw = p["model"].as_str().unwrap_or("");
+        let out_raw = p["out"].as_str().unwrap_or("");
+        if model_raw.is_empty() || out_raw.is_empty() {
+            return err(Kind::Usage, "model.pbr_sheet requires 'model' and 'out'");
+        }
+        if self.renderer.is_none() {
+            return err(Kind::Internal, "The editor has no GPU renderer");
+        }
+        let tile = (p["tileSize"].as_i64().unwrap_or(512) as u32).clamp(128, 1024);
+
+        // Resolve model GUID and invalidate cache so the latest file is rendered.
+        let guid = {
+            let mut db = self.engine.db().borrow_mut();
+            db.refresh();
+            let rec = {
+                let ws = zengine_remote::ops::workspace::Workspace::attach(&self.project_root, &mut db);
+                ws.asset(model_raw)?
+            };
+            if rec.is_folder {
+                return err(Kind::NotFound, format!("'{model_raw}' is a folder, not a model asset"));
+            }
+            db.invalidate_asset(&rec.guid);
+            rec.guid
+        };
+
+        // Build clean studio scene with key + fill directional lights and instantiated model.
+        let mut studio = zengine_scene::Scene::new();
+        let key_go = studio.create("KeyLight", None);
+        studio.transform_mut(key_go).local_rotation =
+            zengine_math::Quat::euler(zengine_math::Vec3::new(42.0, -35.0, 0.0));
+        if let Some(c) = studio.add_component(key_go, "Light")
+            && let Some(l) = studio.get_as_mut::<zengine_scene::components::Light>(c)
+        {
+            l.light_type = zengine_scene::components::LightType::Directional as i32;
+            l.intensity = 2.6;
+            l.color = zengine_math::Color::rgba(1.0, 0.97, 0.92, 1.0);
+        }
+        let fill_go = studio.create("FillLight", None);
+        studio.transform_mut(fill_go).local_rotation =
+            zengine_math::Quat::euler(zengine_math::Vec3::new(20.0, 145.0, 0.0));
+        if let Some(c) = studio.add_component(fill_go, "Light")
+            && let Some(l) = studio.get_as_mut::<zengine_scene::components::Light>(c)
+        {
+            l.light_type = zengine_scene::components::LightType::Directional as i32;
+            l.intensity = 1.1;
+            l.color = zengine_math::Color::rgba(0.75, 0.85, 1.0, 1.0);
+        }
+
+        let (center, radius) = {
+            let mut db = self.engine.db().borrow_mut();
+            zengine_anim::instantiate_model(&mut db, &mut studio, &guid, None);
+            let mut bb: Option<zengine_math::Aabb> = None;
+            let ids: Vec<zengine_core::ObjectId> = studio.objects().to_vec();
+            for id in ids {
+                if let Some(ob) = zengine_assets::object_bounds(&mut db, &mut studio, id) {
+                    bb = Some(match bb {
+                        Some(mut acc) => {
+                            acc.encapsulate(&ob);
+                            acc
+                        }
+                        None => ob,
+                    });
+                }
+            }
+            (bb.map_or(zengine_math::Vec3::ZERO, |b| b.center()), bb.map_or(1.0, |b| b.extents().length().max(0.05)))
+        };
+
+        let renderer = self.renderer.as_mut().expect("renderer");
+        let keep_stats = *renderer.stats();
+        let mut rt = renderer.create_render_target(tile, tile);
+
+        let fov_deg = 40.0f32;
+        let dist = radius / ((fov_deg * 0.5) * zengine_math::DEG2RAD).tan() * 1.2;
+        let views: [(&str, zengine_math::Vec3, zengine_math::Vec3); 4] = [
+            ("front", zengine_math::Vec3::new(0.0, 0.0, -1.0), zengine_math::Vec3::UP),
+            ("side", zengine_math::Vec3::new(1.0, 0.0, 0.0), zengine_math::Vec3::UP),
+            ("top", zengine_math::Vec3::new(0.0, 1.0, -0.01).normalize(), zengine_math::Vec3::FORWARD),
+            ("persp", zengine_math::Vec3::new(0.62, 0.44, -0.65).normalize(), zengine_math::Vec3::UP),
+        ];
+
+        let sheet_w = tile * 2;
+        let sheet_h = tile * 2;
+        let mut sheet = vec![38u8; (sheet_w * sheet_h * 4) as usize];
+        for px in sheet.as_chunks_mut::<4>().0 {
+            px[0] = 38;
+            px[1] = 42;
+            px[2] = 50;
+            px[3] = 255;
+        }
+        for (idx, (_lbl, dir, up)) in views.iter().enumerate() {
+            let cam = center + *dir * dist;
+            let vp = zengine_render::ViewParams {
+                camera_pos: cam,
+                view: zengine_math::Mat4::look_at_lh(cam, center, *up),
+                proj: zengine_math::Mat4::perspective_fov_lh(
+                    fov_deg * zengine_math::DEG2RAD,
+                    1.0,
+                    (dist - radius * 2.5).max(0.01),
+                    dist + radius * 2.5,
+                ),
+                clear_color: zengine_math::Color::rgba(0.16, 0.18, 0.21, 1.0),
+                use_skybox: false,
+                draw_debug_lines: false,
+                ..Default::default()
+            };
+            {
+                let mut db = self.engine.db().borrow_mut();
+                renderer.render_scene(&mut db, &mut studio, &vp, &mut rt);
+            }
+            if let Some(rgba) = renderer.readback_rgba(&rt)
+                && rgba.len() == (tile * tile * 4) as usize
+            {
+                let ox = (idx as u32 % 2) * tile;
+                let oy = (idx as u32 / 2) * tile;
+                for y in 0..tile {
+                    let src_row = (y * tile * 4) as usize;
+                    let dst_row = (((oy + y) * sheet_w + ox) * 4) as usize;
+                    let row_bytes = (tile * 4) as usize;
+                    sheet[dst_row..dst_row + row_bytes].copy_from_slice(&rgba[src_row..src_row + row_bytes]);
+                }
+            }
+        }
+        renderer.restore_stats(keep_stats);
+
+        let out_path = {
+            let p = Path::new(out_raw);
+            if p.is_absolute() { p.to_path_buf() } else { self.project_root.join(p) }
+        };
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        zengine_engine::Engine::save_screenshots(std::slice::from_ref(&out_path), sheet_w, sheet_h, &sheet);
+
+        Ok(Report::new(json!({
+            "path": out_path.to_string_lossy(),
+            "width": tile * 2,
+            "height": tile * 2,
+            "views": ["front", "side", "top", "persp"],
+            "mode": "pbr",
+        }))
+        .human(format!("Rendered GPU PBR sheet '{}' ({}x{})", out_path.display(), tile * 2, tile * 2)))
     }
 
     /// Scene, asset and project-settings methods: the operations the offline commands run, on the open scene and

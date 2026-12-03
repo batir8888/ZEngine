@@ -584,6 +584,245 @@ pub const METHODS: &[Method] = &[
             DRY,
         ]
     ),
+    // ------------------------------------------------------------------ 3D modeling (`model.*`)
+    m!(
+        "model.new",
+        Assets,
+        true,
+        "Create a new editable .zmodel asset from a base primitive",
+        [
+            req("path", "string", "Output .zmodel path (Assets/Models/...)"),
+            opt("name", "string", "Model name"),
+            opt("part", "string", "Initial part name (default: Body)"),
+            opt("primitive", "object", "PrimitiveSpec JSON (default: unit cube)"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.from_asset",
+        Assets,
+        true,
+        "Import an existing .glb/.gltf/.fbx asset into an editable .zmodel without losing rig, weights, UVs or morphs",
+        [
+            req("src", "string", "Source model asset path or GUID"),
+            req("dst", "string", "Output .zmodel path"),
+            opt("quadrangulate", "boolean", "Recover quads from coplanar triangles (default: true)"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.build",
+        Assets,
+        true,
+        "Execute a declarative JSON modeling recipe into a .zmodel (plus optional GLB export, check and contact sheet)",
+        [
+            req("recipe", "any", "Recipe JSON object or path to a recipe .json file"),
+            req("out", "string", "Output .zmodel path"),
+            opt("exportGlb", "string", "Optional .glb export path"),
+            opt("sheet", "string", "Optional contact sheet PNG path"),
+            opt("check", "boolean", "Run topology/contact check and include report"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.op",
+        Assets,
+        true,
+        "Apply a single Edit Mode / modeling operation step to a .zmodel",
+        [req("model", "string", "Target .zmodel path or GUID"), req("step", "object", "RecipeStep JSON"), DRY,]
+    ),
+    m!(
+        "model.batch",
+        Assets,
+        true,
+        "Apply a batch of modeling steps atomically to a .zmodel",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("steps", "any", "JSON array of RecipeStep or path to JSON file"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.modifier",
+        Assets,
+        true,
+        "Manage a part's non-destructive modifier stack (add, remove, clear, apply)",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("action", "string", "add | remove | clear | apply"),
+            opt("part", "string", "Part name (default: first)"),
+            opt("modifier", "object", "Modifier JSON (for add)"),
+            opt("index", "integer", "Modifier index (for remove)"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.sculpt",
+        Assets,
+        true,
+        "Apply a parametric sculpt brush or 3D stroke to a .zmodel part",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("sculpt", "object", "SculptOp JSON"),
+            opt("part", "string", "Part name"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.remesh",
+        Assets,
+        true,
+        "Voxel remesh (SDF + Surface Nets) one or more parts into a clean all-quad watertight base",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            opt("part", "string", "Target part name"),
+            opt("mergeParts", "array", "Optional list of part names to fuse via SDF union"),
+            opt("voxelSize", "any", "Voxel cell size in meters (default: 0.05)"),
+            opt("smoothUnionK", "any", "Smooth union blend radius in meters (default: 0)"),
+            opt("smoothIterations", "integer", "Post-remesh Taubin smoothing iterations (default: 2)"),
+            opt("projectToSource", "boolean", "Snap result back onto source surface (default: true)"),
+            opt("maxGridRes", "integer", "Max voxel resolution per axis (default: 128)"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.boolean",
+        Assets,
+        true,
+        "Apply CSG boolean (union, difference, intersection) using another part as cutter",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("cutterPart", "string", "Cutter part name"),
+            req("mode", "string", "union | difference | intersection"),
+            opt("part", "string", "Target part name"),
+            opt("quadrangulate", "boolean", "Merge coplanar triangles into quads (default: true)"),
+            opt("removeCutter", "boolean", "Remove cutter part after operation"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.uv",
+        Assets,
+        true,
+        "UV workflow: auto_seams, unwrap (lscm/box/planar/cylindrical/spherical), pack, or check",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("action", "string", "auto_seams | unwrap | pack | check"),
+            opt("part", "string", "Part name"),
+            opt("method", "string", "Unwrap method: lscm, box, planar_x/y/z, cylindrical_y, spherical"),
+            opt("angleDeg", "any", "Auto-seam dihedral angle threshold (default: 60)"),
+            opt("marginPx", "integer", "Island margin in pixels (default: 4)"),
+            opt("atlasSize", "integer", "Reference atlas resolution (default: 1024)"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.bake",
+        Assets,
+        true,
+        "Bake highpoly -> lowpoly texture maps (normal, ao, curvature, height, thickness, material_id)",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("lowPart", "string", "Lowpoly target part name (must have UVs)"),
+            req("highPart", "string", "Highpoly source part name"),
+            opt(
+                "maps",
+                "array",
+                "Map kinds: normal, object_normal, ambient_occlusion, curvature, height, thickness, material_id"
+            ),
+            opt("outDir", "string", "Directory to save baked PNGs + .meta files"),
+            opt("stem", "string", "Output filename prefix"),
+            opt("width", "integer", "Texture width (default: 512)"),
+            opt("height", "integer", "Texture height (default: 512)"),
+            opt("cageOffset", "any", "Outward cage offset in meters (default: 0.05)"),
+            opt("maxRayDist", "any", "Max inward ray distance (default: 0.25)"),
+            opt("paddingPx", "integer", "Edge dilation passes (default: 8)"),
+            opt("aoSamples", "integer", "AO/Thickness hemisphere rays per texel (default: 32)"),
+            opt("aoRadius", "any", "AO ray radius in meters (default: 0.5)"),
+            opt("embed", "boolean", "Embed baked maps inside the .zmodel / GLB material"),
+            opt("writeMeta", "boolean", "Write ZEngine .meta importer files (default: true)"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.lod",
+        Assets,
+        true,
+        "Generate QEM-decimated LOD parts (Lod(1..N)) for a model part",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            opt("part", "string", "Source part name"),
+            opt("ratios", "array", "Triangle ratios per LOD level (default: [0.5, 0.25, 0.1])"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.rig",
+        Assets,
+        true,
+        "Skeleton, auto-skinning, weight painting/mirroring and morph target tools",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req(
+                "action",
+                "string",
+                "template | add_bone | mirror_bones | auto_skin | paint_weight | mirror_weights | split_morph_lr"
+            ),
+            opt("part", "string", "Target part name"),
+            opt("args", "object", "Action-specific arguments"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.describe",
+        Assets,
+        false,
+        "Numeric summary of a .zmodel: parts, counts, dimensions, tags, morphs, skeleton",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            opt("evaluated", "boolean", "Describe after evaluating modifiers (default: true)"),
+        ]
+    ),
+    m!(
+        "model.check",
+        Assets,
+        false,
+        "Run topology, contact (self-intersect, z-fighting, floating) and budget validation on a .zmodel",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            opt("part", "string", "Check a single part instead of the whole assembly"),
+            opt("opts", "object", "CheckOpts JSON"),
+        ]
+    ),
+    m!(
+        "model.sheet",
+        Assets,
+        false,
+        "Render a fast CPU multi-view contact sheet PNG (clay/wireframe/normals/uv/weights + refs + focus + highlight)",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("out", "string", "Output PNG path"),
+            opt("opts", "object", "SheetOpts JSON"),
+        ]
+    ),
+    m!(
+        "model.export",
+        Assets,
+        true,
+        "Export an evaluated .zmodel into a standard glTF 2.0 binary (.glb)",
+        [req("model", "string", "Source .zmodel path or GUID"), req("out", "string", "Output .glb path"), DRY,]
+    ),
+    m!(
+        "model.pbr_sheet",
+        Editor,
+        false,
+        "Render a 4-view GPU PBR contact sheet PNG using ZEngine's live renderer",
+        [
+            req("model", "string", "Target .zmodel/.glb/.fbx path or GUID"),
+            req("out", "string", "Output PNG path"),
+            opt("tileSize", "integer", "Tile resolution in pixels (default: 512)"),
+        ]
+    ),
 ];
 
 pub fn find(name: &str) -> Option<&'static Method> {

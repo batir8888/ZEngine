@@ -127,6 +127,9 @@ pub enum Cmd {
     /// Assets: list, inspect, create, move, delete, references, import settings, materials, packages
     #[command(subcommand)]
     Asset(AssetCmd),
+    /// 3D modeling for AI agents: BMesh edit ops, modifiers, sculpt, remesh, boolean, UV, bake, LOD, rig, sheets, GLB
+    #[command(subcommand)]
+    Model(ModelCmd),
     /// JSON Schemas of components and scene files
     #[command(subcommand)]
     Schema(SchemaCmd),
@@ -168,6 +171,7 @@ impl Cmd {
             Cmd::Scene(c) => ("scene", Some(c.name())),
             Cmd::Prefab(c) => ("prefab", Some(c.name())),
             Cmd::Asset(c) => ("asset", Some(c.name())),
+            Cmd::Model(c) => ("model", Some(c.name())),
             Cmd::Schema(c) => ("schema", Some(c.name())),
             Cmd::Package(c) => ("package", Some(c.name())),
             Cmd::Shader(c) => ("shader", Some(c.name())),
@@ -1531,6 +1535,296 @@ pub enum ShaderStage {
     Vs,
     Ps,
     Cs,
+}
+
+// ------------------------------------------------------------------------------------------------ model
+
+#[derive(Subcommand, Debug)]
+pub enum ModelCmd {
+    /// Create a new editable .zmodel asset from a base primitive
+    New {
+        /// Output .zmodel path (Assets/Models/...)
+        path: String,
+        /// Model name
+        #[arg(long)]
+        name: Option<String>,
+        /// Initial part name (default: Body)
+        #[arg(long)]
+        part: Option<String>,
+        /// PrimitiveSpec JSON (or @file.json)
+        #[arg(long)]
+        primitive: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Import an existing .glb/.gltf/.fbx asset into an editable .zmodel without losing rig, weights, UVs or morphs
+    FromAsset {
+        /// Source model asset path or GUID
+        src: String,
+        /// Output .zmodel path
+        dst: String,
+        /// Keep triangulated topology instead of recovering coplanar quads
+        #[arg(long)]
+        no_quadrangulate: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Execute a declarative JSON modeling recipe into a .zmodel (with optional GLB export, check and sheet)
+    Build {
+        /// Recipe JSON file path or inline JSON object
+        recipe: String,
+        /// Output .zmodel path
+        out: String,
+        /// Also export evaluated model to .glb
+        #[arg(long)]
+        export_glb: Option<String>,
+        /// Also render a 4-view contact sheet PNG
+        #[arg(long)]
+        sheet: Option<String>,
+        /// Run topology & spatial contact check
+        #[arg(long)]
+        check: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Apply a single modeling operation step (JSON or @file.json) to a .zmodel
+    Op {
+        model: String,
+        /// RecipeStep JSON (or @file.json)
+        step: String,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Apply a batch of modeling steps (JSON array or file path) to a .zmodel
+    Batch {
+        model: String,
+        /// JSON array of RecipeStep or path to JSON file
+        steps: String,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Manage non-destructive modifiers on a part: add, remove, clear, apply
+    Modifier {
+        model: String,
+        /// add | remove | clear | apply
+        action: String,
+        #[arg(long)]
+        part: Option<String>,
+        /// Modifier JSON (for add)
+        #[arg(long)]
+        modifier: Option<String>,
+        /// Modifier index (for remove)
+        #[arg(long)]
+        index: Option<i64>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Apply a parametric sculpt brush or 3D stroke to a part
+    Sculpt {
+        model: String,
+        /// SculptOp JSON (or @file.json)
+        sculpt: String,
+        #[arg(long)]
+        part: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Voxel remesh (SDF + Surface Nets) one or more parts into a clean all-quad watertight base
+    Remesh {
+        model: String,
+        #[arg(long)]
+        part: Option<String>,
+        /// Fuse multiple parts via SDF union (repeatable)
+        #[arg(long = "merge-part")]
+        merge_parts: Vec<String>,
+        #[arg(long, default_value_t = 0.05)]
+        voxel_size: f32,
+        #[arg(long, default_value_t = 0.0)]
+        smooth_union: f32,
+        #[arg(long, default_value_t = 2)]
+        smooth_iters: i64,
+        #[arg(long)]
+        no_project: bool,
+        #[arg(long, default_value_t = 128)]
+        max_res: i64,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Apply CSG boolean (union, difference, intersection) using another part as cutter
+    Boolean {
+        model: String,
+        cutter_part: String,
+        /// union | difference | intersection
+        mode: String,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
+        no_quadrangulate: bool,
+        #[arg(long)]
+        remove_cutter: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// UV tools: auto_seams, unwrap (lscm/box/planar/cylindrical/spherical), pack, check
+    Uv {
+        model: String,
+        /// auto_seams | unwrap | pack | check
+        action: String,
+        #[arg(long)]
+        part: Option<String>,
+        #[arg(long)]
+        method: Option<String>,
+        #[arg(long)]
+        angle: Option<f32>,
+        #[arg(long)]
+        margin: Option<i64>,
+        #[arg(long)]
+        atlas_size: Option<i64>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Bake highpoly -> lowpoly texture maps (normal, ao, curvature, height, thickness, material_id)
+    Bake {
+        model: String,
+        #[arg(long)]
+        low: String,
+        #[arg(long)]
+        high: String,
+        /// Map kinds to bake (repeatable)
+        #[arg(long = "map")]
+        maps: Vec<String>,
+        #[arg(long)]
+        out_dir: Option<String>,
+        #[arg(long)]
+        stem: Option<String>,
+        #[arg(long, default_value_t = 512)]
+        size: i64,
+        #[arg(long, default_value_t = 0.05)]
+        cage: f32,
+        #[arg(long, default_value_t = 0.25)]
+        ray_dist: f32,
+        #[arg(long, default_value_t = 8)]
+        padding: i64,
+        #[arg(long, default_value_t = 32)]
+        ao_samples: i64,
+        #[arg(long, default_value_t = 0.5)]
+        ao_radius: f32,
+        /// Embed baked normal/AO maps inside the .zmodel / GLB material
+        #[arg(long)]
+        embed: bool,
+        #[arg(long)]
+        no_meta: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Generate QEM-decimated LOD levels for a part
+    Lod {
+        model: String,
+        #[arg(long)]
+        part: Option<String>,
+        /// Target triangle ratios per LOD (repeatable, e.g. --ratio 0.5 --ratio 0.25)
+        #[arg(long = "ratio")]
+        ratios: Vec<f32>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Rigging, auto-skinning, weight painting/mirroring and morph target tools
+    Rig {
+        model: String,
+        /// template | add_bone | mirror_bones | auto_skin | paint_weight | mirror_weights | split_morph_lr
+        action: String,
+        #[arg(long)]
+        part: Option<String>,
+        /// Action-specific JSON arguments (or @file.json)
+        #[arg(long)]
+        args: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// Numeric summary of a .zmodel (parts, verts, faces, quads, dimensions, tags, morphs, skeleton)
+    Describe {
+        model: String,
+        /// Describe raw base cage before modifiers
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Run topology, contact (self-intersect, z-fighting, floating) and triangle budget validation
+    Check {
+        model: String,
+        #[arg(long)]
+        part: Option<String>,
+        /// CheckOpts JSON (or @file.json)
+        #[arg(long)]
+        opts: Option<String>,
+    },
+    /// Render a multi-view contact sheet PNG (fast CPU clay/wireframe/normals/uv/weights, or GPU --mode pbr)
+    Sheet {
+        model: String,
+        out: PathBuf,
+        /// clay | wireframe | normals | uv_checker | weights | pbr
+        #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
+        tile_size: Option<u32>,
+        /// View names (repeatable: front, side, top, persp, back, left, bottom, persp_back)
+        #[arg(long = "view")]
+        views: Vec<String>,
+        /// Highlight face/edge tags in red (repeatable)
+        #[arg(long = "highlight")]
+        highlight: Vec<String>,
+        /// Tile external reference PNG/JPG alongside views (repeatable)
+        #[arg(long = "ref")]
+        refs: Vec<PathBuf>,
+        /// Close-up world bbox: x0,y0,z0,x1,y1,z1
+        #[arg(long)]
+        focus: Option<String>,
+        #[arg(long)]
+        no_wireframe: bool,
+        #[arg(long)]
+        raw: bool,
+        /// Full SheetOpts JSON (or @file.json)
+        #[arg(long)]
+        opts: Option<String>,
+    },
+    /// Render a 4-view GPU PBR contact sheet PNG in the running editor
+    PbrSheet {
+        model: String,
+        out: PathBuf,
+        #[arg(long, default_value_t = 512)]
+        tile_size: u32,
+    },
+    /// Export an evaluated .zmodel to standard glTF 2.0 binary (.glb)
+    Export {
+        model: String,
+        out: PathBuf,
+        #[command(flatten)]
+        w: DryRun,
+    },
+}
+
+impl ModelCmd {
+    fn name(&self) -> &'static str {
+        match self {
+            ModelCmd::New { .. } => "new",
+            ModelCmd::FromAsset { .. } => "from-asset",
+            ModelCmd::Build { .. } => "build",
+            ModelCmd::Op { .. } => "op",
+            ModelCmd::Batch { .. } => "batch",
+            ModelCmd::Modifier { .. } => "modifier",
+            ModelCmd::Sculpt { .. } => "sculpt",
+            ModelCmd::Remesh { .. } => "remesh",
+            ModelCmd::Boolean { .. } => "boolean",
+            ModelCmd::Uv { .. } => "uv",
+            ModelCmd::Bake { .. } => "bake",
+            ModelCmd::Lod { .. } => "lod",
+            ModelCmd::Rig { .. } => "rig",
+            ModelCmd::Describe { .. } => "describe",
+            ModelCmd::Check { .. } => "check",
+            ModelCmd::Sheet { .. } => "sheet",
+            ModelCmd::PbrSheet { .. } => "pbr-sheet",
+            ModelCmd::Export { .. } => "export",
+        }
+    }
 }
 
 #[cfg(test)]

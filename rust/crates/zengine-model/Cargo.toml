@@ -1,0 +1,22 @@
+[package]
+name = "zengine-model"
+description = "Procedural and polygonal 3D modeling engine for ZEngine: BMesh, modifiers, sculpt, UV, baking, LOD, rigging, quality checks, and multi-view sheets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-assets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rustc-hash.workspace = true
+smallvec.workspace = true
+image.workspace = true
+flate2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+zengine-anim.workspace = true

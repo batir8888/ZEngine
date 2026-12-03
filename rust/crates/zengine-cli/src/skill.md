@@ -100,6 +100,29 @@ zengine player stop --json
 lightmaps of its Contribute GI objects on the GPU into `Main/LightingData.lighting` next to the
 scene and points the scene at it, like Lighting > Generate Lighting. Close the editor first (the project is locked).
 
+## 3D modeling (`zengine model`)
+
+Build props, hard-surface assets, highpoly sculpts, game-ready lowpoly models and rigged characters natively as
+`.zmodel` assets (imported directly by the engine and packed as `.glb` during builds).
+
+Artist workflow:
+1. Plan silhouettes, proportions in meters, symmetry (`halve` + `mirror`) and quad density before running commands.
+2. Start from one clean base primitive (`quadsphere`, `cube`, `cylinder`, `profile` + `spin`) or run a parametric
+   JSON recipe (`zengine model build recipe.json Assets/Models/Hero.zmodel --check --sheet hero_v1.png --json`).
+3. Prefer connected single-mesh modeling (`extrude`, `extrude_along`, `inset`, `bevel`, `loop_cut`, `slice`,
+   `bridge_faces`) with semantic selectors (`facing`, `outer: true` for cavities, coordinate ranges, `tag`, and
+   `expect: N` so mis-selections fail loudly). Use `remesh` / `boolean` for organic sculpt bases and hard-surface
+   blockouts.
+4. Inspect every milestone visually with `zengine model sheet Assets/Models/Hero.zmodel sheet.png --ref ref.png --json`
+   (modes: `clay`, `wireframe`, `normals`, `uv_checker`, `weights`, or `--mode pbr` in a live editor) and validate
+   topology & spatial contacts (`self_intersect`, `zfight`, `floating`, holes, normals, triangle budget) via
+   `zengine model check Assets/Models/Hero.zmodel --json`.
+5. Game-ready finish: `model uv unwrap --method lscm`, `model bake --low Low --high High --map normal --map ambient_occlusion`,
+   `model lod --ratio 0.5 --ratio 0.25`, `model rig template` + `auto_skin`, `model export Hero.zmodel Hero.glb`.
+   To edit an existing `.glb`/`.fbx` without losing rig, weights, UVs or blend shapes, import it with
+   `zengine model from-asset Assets/Models/Char.glb Assets/Models/Char.zmodel --json`.
+6. From C# editor scripts or `zengine scripts eval`, use `ZEngine.Modeling.ModelSession` and `ModelTools`.
+
 ## Performance
 
 `zengine bench run --scene Assets/Scenes/Main.scene --json` records frame times (avg, p95, p99, fps), load times,
