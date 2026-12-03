@@ -7,6 +7,7 @@ use crate::cb::{ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::renderer::frame;
 use crate::renderer::lights2d::{self, Lights2dFrame, SHADOW_BINS};
 use crate::renderer::sprite_quads::LitQuads;
+use crate::renderer::world::RenderWorld;
 use crate::rhi;
 
 /// A run of lit sprite quads: its textures and sampler, vertices, sorting layer and shadow caster id.
@@ -34,13 +35,13 @@ pub(super) struct PreparedOverlays<B: OwnBackend> {
     pub(super) effect_runs: Vec<super::super::effects::EffectRun<B>>,
 }
 
-/// Gathers sprites/tilemaps (and 2D lights), particle billboards, and visual effects for `vp`.
+/// Gathers sprites/tilemaps (and 2D lights), particle billboards, and visual effects for `vp` from `world`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_overlays<B: OwnBackend>(
     device: &B::Device,
     list: &mut B::CommandList,
     db: &mut AssetDatabase,
-    scene: &Scene,
+    world: &RenderWorld,
     vp: &ViewParams<'_>,
     frustum: &Frustum,
     hidden: Option<&FastSet<ObjectId>>,
@@ -59,7 +60,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     // The quads of sprites and tilemaps, and what each run of them draws with.
     let sprites_start = std::time::Instant::now();
     let cam_fwd = Vec3::new(vp.view.m[0][2], vp.view.m[1][2], vp.view.m[2][2]);
-    let order = crate::sprites::draw_2d_order(scene, vp.camera_pos, cam_fwd, vp);
+    let order = world.draw_2d_order(vp.camera_pos, cam_fwd, vp);
     sprites.begin_view(db, order.len());
     let mut cookie_error = None;
     let lights_2d = if order.is_empty() {
@@ -72,19 +73,18 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
                 None
             }
         };
-        lights2d::gather_lights2d(db, scene, vp, frustum, sprites, cookie)
+        lights2d::gather_lights2d(db, world, vp, frustum, sprites, cookie)
     };
     if let Some(e) = cookie_error {
         return Err(e);
     }
-    let sprite_hidden = |scene: &Scene, go: ObjectId| {
-        let layer = scene.get(go).map_or(0, |g| g.layer);
+    let sprite_hidden = |go: ObjectId, layer: i32| {
         ((vp.culling_mask >> (layer & 31)) & 1) == 0
             || hidden.is_some_and(|h| h.contains(&go))
             || (!lod_hidden.is_empty() && lod_hidden.contains(&go))
     };
     let mut lit = lights_2d.as_ref().map(|l| LitQuads::new(&l.no_self_shadow));
-    sprites.gather(db, scene, vp, order, frustum, sprite_hidden, lit.as_mut());
+    sprites.gather(db, world, vp, &order, frustum, sprite_hidden, lit.as_mut());
     let (lit_verts, lit_batches) = lit.map_or_else(Default::default, |l| (l.verts, l.batches));
     let mut lights_2d = lights_2d.filter(|_| !lit_verts.is_empty());
     let mut sprite_runs = Vec::with_capacity(sprites.batches.len());
@@ -142,20 +142,13 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     particle_instances.clear();
     let mut particle_runs = Vec::new();
     if vp.particles {
-        for &id in scene.view::<ParticleSystem>() {
-            let go = scene.component_owner(id).expect("live");
-            if !scene.component(id).is_some_and(|e| e.enabled)
-                || !scene.active_in_hierarchy(go)
-                || sprite_hidden(scene, go)
-            {
+        for entry in &world.particles {
+            if sprite_hidden(entry.go, entry.layer) {
                 continue;
             }
-            let sys = scene.get_as::<ParticleSystem>(id).expect("found");
-            if sys.particles.is_empty() {
-                continue;
-            }
+            let sys = &entry.system;
             let first = particle_instances.len() as u32;
-            frame::append_particles(sys, &scene.local_to_world(go), particle_instances);
+            frame::append_particles(sys, &entry.world, particle_instances);
             let texture = if sys.texture.is_empty() { "builtin:Soft" } else { sys.texture.as_str() };
             let view = match db.load_texture(texture) {
                 Some(t) => upload::<B>(device, textures, &t)?.map(|(view, _)| view),
@@ -163,9 +156,9 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             };
             let count = particle_instances.len() as u32 - first;
             let event = capturing.then(|| {
-                let name = scene.get(go).map_or_else(String::new, |g| g.name.clone());
+                let name = world.name_of(entry.go);
                 let shown = if sys.texture.is_empty() { "Soft (builtin)" } else { sys.texture.as_str() };
-                crate::capture::particles_event(&name, shown, sys.blend == 1, count as i32 * 6)
+                crate::capture::particles_event(name, shown, sys.blend == 1, count as i32 * 6)
             });
             particle_runs.push((view, sys.blend == 1, first, count, event));
         }
@@ -181,7 +174,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
             meshes.insert(m, g.clone());
             Ok(Some(g))
         };
-        effects.runs(device, db, scene, vp, capturing, textures, mesh_of, sprite_hidden)?
+        effects.runs(device, db, world, vp, capturing, textures, mesh_of, sprite_hidden)?
     } else {
         Vec::new()
     };

@@ -3,6 +3,7 @@
 use super::super::*;
 use super::items::Draw;
 use crate::renderer::frame::Item;
+use crate::renderer::world::RenderWorld;
 use crate::rhi::Compare;
 
 /// Depth supplies camera motion. Replay only meshes whose vertices moved against the final opaque depth,
@@ -14,7 +15,7 @@ pub(super) fn motion<B: OwnBackend>(
     pipelines: &mut B::PipelineCache,
     shaders: &super::super::temporal::Programs<B>,
     h: &mut super::super::temporal::History<B>,
-    scene: &Scene,
+    world: &RenderWorld,
     draws: &[Draw<'_, B>],
     opaque: &[Item],
     frame: &FrameCb,
@@ -48,14 +49,14 @@ pub(super) fn motion<B: OwnBackend>(
         let old = h.objects.get(&id).filter(|entry| entry.0 == mesh.id);
         data.clear();
         let skin = if let Some(chunk) = &r.instances {
-            let batch = &scene.instances()[chunk.source].matrices;
+            let batch = &world.instances[chunk.source];
             // New batches, or the same with this chunk moved since the last frame.
-            let moved = h.batch_version != scene.instances_version()
-                || (scene.instance_stamps(chunk.source).get(chunk.first as usize / zengine_scene::INSTANCE_CHUNK))
+            let moved = h.batch_version != world.instances_version
+                || (batch.stamps.get(chunk.first as usize / zengine_scene::INSTANCE_CHUNK))
                     .is_some_and(|&s| s > h.batch_moved);
-            if moved && let Some(last) = h.batches.get(chunk.source).filter(|b| b.len() == batch.len()) {
+            if moved && let Some(last) = h.batches.get(chunk.source).filter(|b| b.len() == batch.matrices.len()) {
                 let range = chunk.first as usize..(chunk.first + chunk.count) as usize;
-                for (a, b) in batch[range.clone()].iter().zip(&last[range]) {
+                for (a, b) in batch.matrices[range.clone()].iter().zip(&last[range]) {
                     if a != b {
                         data.push(instance(a, b));
                     }
@@ -102,21 +103,21 @@ pub(super) fn motion<B: OwnBackend>(
         list.draw_indexed(mesh.indices, count, 0, 0, 0);
     }
     h.objects = current;
-    if h.batch_version != scene.instances_version() {
-        h.batches = scene.instances().iter().map(|b| b.matrices.clone()).collect();
-        h.batch_version = scene.instances_version();
-    } else if h.batch_moved != scene.instances_moved() {
+    if h.batch_version != world.instances_version {
+        h.batches = world.instances.iter().map(|b| (*b.matrices).clone()).collect();
+        h.batch_version = world.instances_version;
+    } else if h.batch_moved != world.instances_moved {
         // Only the moved chunks.
         const CHUNK: usize = zengine_scene::INSTANCE_CHUNK;
-        for (k, (b, last)) in scene.instances().iter().zip(&mut h.batches).enumerate() {
+        for (b, last) in world.instances.iter().zip(&mut h.batches) {
             if last.len() == b.matrices.len() {
-                for (c, _) in scene.instance_stamps(k).iter().enumerate().filter(|(_, s)| **s > h.batch_moved) {
+                for (c, _) in b.stamps.iter().enumerate().filter(|(_, s)| **s > h.batch_moved) {
                     let range = c * CHUNK..((c + 1) * CHUNK).min(last.len());
                     last[range.clone()].copy_from_slice(&b.matrices[range]);
                 }
             }
         }
     }
-    h.batch_moved = scene.instances_moved();
+    h.batch_moved = world.instances_moved;
     Ok(cb)
 }

@@ -4,10 +4,9 @@
 use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
-use zengine_core::log_warn;
+use zengine_core::{FastMap, ObjectId, log_warn};
 use zengine_gi_data::{LightingData, ProbeGrid};
 use zengine_math::Vec3;
-use zengine_scene::Scene;
 use zengine_scene::components::ProbeVolume;
 
 use super::ViewParams;
@@ -48,12 +47,9 @@ fn view_grids(data: &LightingData, columns: &[Option<u32>], pos: Vec3) -> Vec<us
 
 /// How far from a surface a grid is sampled per axis, in world units: from its volume, while the scene still has it.
 /// Per axis because large volumes have their probes further apart across than upwards.
-fn normal_bias(scene: &Scene, g: &ProbeGrid) -> [f32; 4] {
+fn normal_bias(probe_biases: &FastMap<ObjectId, f32>, g: &ProbeGrid) -> [f32; 4] {
     let s = g.spacing();
-    let volume = scene.view::<ProbeVolume>().iter().find(|&&cid| scene.component_owner(cid) == Some(g.object));
-    let share = volume
-        .and_then(|&cid| scene.get_as::<ProbeVolume>(cid))
-        .map_or_else(|| ProbeVolume::default().normal_bias, |v| v.normal_bias);
+    let share = probe_biases.get(&g.object).copied().unwrap_or_else(|| ProbeVolume::default().normal_bias);
     [share * s.x, share * s.y, share * s.z, 0.0]
 }
 
@@ -69,15 +65,17 @@ pub(super) trait ProbeGpu {
 
 /// Uploads the probe grids of the scene's lighting data (once per lighting data) and fills the frame constants of the
 /// view; the textures, None without baked probes.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_gi<P: ProbeGpu>(
     gi: &mut Option<GiVolume<P::Textures>>,
     gpu: &mut P,
     db: &AssetDatabase,
-    scene: &Scene,
+    lighting_data: &str,
+    probe_biases: &FastMap<ObjectId, f32>,
     vp: &ViewParams<'_>,
     f: &mut FrameCb,
 ) -> Option<P::Textures> {
-    let data = zengine_gi_data::data::load(db, &scene.settings.lighting_data)?;
+    let data = zengine_gi_data::data::load(db, lighting_data)?;
     if data.probe_grids.is_empty() {
         return None;
     }
@@ -93,7 +91,7 @@ pub(super) fn update_gi<P: ProbeGpu>(
         let [w, h, d] = gi.size.map(|v| v as f32);
         f.gi_min[at] = [g.bounds.min.x, g.bounds.min.y, g.bounds.min.z, s.x.min(s.y).min(s.z)];
         f.gi_max[at] = [g.bounds.max.x, g.bounds.max.y, g.bounds.max.z, 0.0];
-        f.gi_bias[at] = normal_bias(scene, g);
+        f.gi_bias[at] = normal_bias(probe_biases, g);
         f.gi_first[at] = [(column as f32 + 0.5) / w, 0.5 / h, 0.5 / d, 0.0];
         f.gi_extent[at] =
             [(g.counts[0] - 1) as f32 / w, (g.counts[1] - 1) as f32 / h, (g.counts[2] - 1) as f32 / d, 0.0];

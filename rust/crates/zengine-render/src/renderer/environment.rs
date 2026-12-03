@@ -9,7 +9,7 @@ use zengine_gi_data::SkyImage;
 use zengine_gi_data::scene::Rgb;
 use zengine_gi_data::sky::sun_transmittance;
 use zengine_math::{Color, Vec3};
-use zengine_scene::Scene;
+use zengine_scene::SceneSettings;
 
 use super::{LightInfo, ViewParams};
 use crate::cb::FrameCb;
@@ -45,12 +45,11 @@ pub(super) fn update_environment(
     auto_sky: &mut Option<AutoSky>,
     upload: &mut dyn FnMut(&SkyImage) -> Option<View>,
     db: &mut AssetDatabase,
-    scene: &Scene,
+    st: &SceneSettings,
     vp: &ViewParams<'_>,
     lights: &mut [LightInfo],
     f: &mut FrameCb,
 ) -> Option<View> {
-    let st = &scene.settings;
     if !vp.auto_lighting || !vp.scene_lighting || st.environment != 0 {
         return None;
     }

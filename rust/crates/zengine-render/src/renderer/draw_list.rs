@@ -357,10 +357,57 @@ pub(super) fn mesh_bounds(mesh: &Mesh, world: &Mat4) -> Aabb {
 
 /// The instance data of `matrices` into `data` and the world bounds of each chunk of them into `bounds`, for a mesh
 /// bounded by `mesh` (see [`ChunkUpload`]).
+/// Minimum number of 256-instance chunks to fan out across worker threads (4096 instances).
+const PARALLEL_CHUNKS: usize = 16;
+
 pub(super) fn chunk_instances(matrices: &[Mat4], mesh: &Aabb, data: &mut Vec<InstanceData>, bounds: &mut Vec<Aabb>) {
     data.clear();
     data.reserve(matrices.len());
     bounds.clear();
+    let n_chunks = matrices.len().div_ceil(CHUNK_INSTANCES);
+    bounds.reserve(n_chunks);
+    let jobs = zengine_platform::JobSystem::get();
+    let runs = if n_chunks >= PARALLEL_CHUNKS { (jobs.worker_count() + 1).min(n_chunks / 4).max(1) } else { 1 };
+    if runs > 1 {
+        data.resize(matrices.len(), bytemuck::Zeroable::zeroed());
+        bounds.resize(n_chunks, Aabb::default());
+        let mut data_slices: Vec<std::sync::Mutex<&mut [InstanceData]>> = Vec::with_capacity(runs);
+        let mut bound_slices: Vec<std::sync::Mutex<&mut [Aabb]>> = Vec::with_capacity(runs);
+        let (mut d_rest, mut b_rest) = (data.as_mut_slice(), bounds.as_mut_slice());
+        let mut prev_c = 0usize;
+        for r in 0..runs {
+            let c1 = n_chunks * (r + 1) / runs;
+            let dc = c1 - prev_c;
+            let dn = ((c1 * CHUNK_INSTANCES).min(matrices.len())) - prev_c * CHUNK_INSTANCES;
+            let (d_head, d_tail) = d_rest.split_at_mut(dn);
+            let (b_head, b_tail) = b_rest.split_at_mut(dc);
+            data_slices.push(std::sync::Mutex::new(d_head));
+            bound_slices.push(std::sync::Mutex::new(b_head));
+            d_rest = d_tail;
+            b_rest = b_tail;
+            prev_c = c1;
+        }
+        jobs.parallel_for(runs, |r| {
+            let c0 = n_chunks * r / runs;
+            let c1 = n_chunks * (r + 1) / runs;
+            let first = c0 * CHUNK_INSTANCES;
+            let last = (c1 * CHUNK_INSTANCES).min(matrices.len());
+            let mut d_out = data_slices[r].lock().unwrap_or_else(|e| e.into_inner());
+            let mut b_out = bound_slices[r].lock().unwrap_or_else(|e| e.into_inner());
+            for (ci, ws) in matrices[first..last].chunks(CHUNK_INSTANCES).enumerate() {
+                let mut b = Aabb::default();
+                let dst = &mut d_out[ci * CHUNK_INSTANCES..ci * CHUNK_INSTANCES + ws.len()];
+                for (slot, w) in dst.iter_mut().zip(ws) {
+                    *slot = instance_data(w);
+                    if mesh.is_valid() {
+                        b.encapsulate(&mesh.transformed(w));
+                    }
+                }
+                b_out[ci] = b;
+            }
+        });
+        return;
+    }
     for ws in matrices.chunks(CHUNK_INSTANCES) {
         let mut b = Aabb::default();
         for w in ws {
@@ -772,26 +819,88 @@ impl<G: DrawGpu> List<G> {
         let since = std::mem::replace(&mut self.tail_moved, scene.instances_moved());
         self.moved_data.clear();
         let batches = scene.instances();
-        for i in self.tail..self.recs.len() {
-            let Some(r) = self.recs[i].as_mut() else { continue };
-            let Some(c) = r.instances.as_mut() else { continue };
+        // Collect moved chunk descriptors first so large moves (e.g. Entities100kAll) can run on worker threads.
+        let mut dirty: Vec<(usize, usize, u32, u32, u32, u64, Aabb)> = Vec::new();
+        for (i, slot) in self.recs.iter().enumerate().skip(self.tail) {
+            let Some(r) = slot.as_ref() else { continue };
+            let Some(c) = r.instances.as_ref() else { continue };
             let stamp = scene.instance_stamps(c.source).get(c.first as usize / CHUNK_INSTANCES).copied().unwrap_or(0);
             if stamp <= since {
                 continue;
             }
-            c.stamp = stamp;
-            let (first, at) = (c.first as usize, self.moved_data.len());
-            let mut bounds = Aabb::default();
-            for w in &batches[c.source].matrices[first..first + c.count as usize] {
-                self.moved_data.push(instance_data(w));
-                if r.mesh.bounds.is_valid() {
-                    bounds.encapsulate(&r.mesh.bounds.transformed(w));
-                }
+            dirty.push((i, c.source, c.batch, c.first, c.count, stamp, r.mesh.bounds));
+        }
+        let jobs = zengine_platform::JobSystem::get();
+        let runs =
+            if dirty.len() >= PARALLEL_CHUNKS { (jobs.worker_count() + 1).min(dirty.len() / 4).max(1) } else { 1 };
+        if runs > 1 {
+            let total: usize = dirty.iter().map(|d| d.4 as usize).sum();
+            self.moved_data.resize(total, bytemuck::Zeroable::zeroed());
+            let mut out_bounds = vec![Aabb::default(); dirty.len()];
+            let mut data_slices: Vec<std::sync::Mutex<&mut [InstanceData]>> = Vec::with_capacity(runs);
+            let mut bound_slices: Vec<std::sync::Mutex<&mut [Aabb]>> = Vec::with_capacity(runs);
+            let (mut d_rest, mut b_rest) = (self.moved_data.as_mut_slice(), out_bounds.as_mut_slice());
+            for r in 0..runs {
+                let d0 = dirty.len() * r / runs;
+                let d1 = dirty.len() * (r + 1) / runs;
+                let dn: usize = dirty[d0..d1].iter().map(|d| d.4 as usize).sum();
+                let (d_head, d_tail) = d_rest.split_at_mut(dn);
+                let (b_head, b_tail) = b_rest.split_at_mut(d1 - d0);
+                data_slices.push(std::sync::Mutex::new(d_head));
+                bound_slices.push(std::sync::Mutex::new(b_head));
+                d_rest = d_tail;
+                b_rest = b_tail;
             }
-            r.bounds = bounds;
-            r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
-            self.bounds.set(i, &bounds);
-            self.moved.push((c.batch as usize, c.first, at..self.moved_data.len()));
+            jobs.parallel_for(runs, |r| {
+                let d0 = dirty.len() * r / runs;
+                let d1 = dirty.len() * (r + 1) / runs;
+                let mut d_out = data_slices[r].lock().unwrap_or_else(|e| e.into_inner());
+                let mut b_out = bound_slices[r].lock().unwrap_or_else(|e| e.into_inner());
+                let mut pos = 0usize;
+                for (ci, &(_, source, _, first, count, _, mesh_b)) in dirty[d0..d1].iter().enumerate() {
+                    let first = first as usize;
+                    let count = count as usize;
+                    let mut bounds = Aabb::default();
+                    for (slot, w) in
+                        d_out[pos..pos + count].iter_mut().zip(&batches[source].matrices[first..first + count])
+                    {
+                        *slot = instance_data(w);
+                        if mesh_b.is_valid() {
+                            bounds.encapsulate(&mesh_b.transformed(w));
+                        }
+                    }
+                    b_out[ci] = bounds;
+                    pos += count;
+                }
+            });
+            let mut offset = 0usize;
+            for (&(i, _, batch, first, count, stamp, _), bounds) in dirty.iter().zip(out_bounds) {
+                let r = self.recs[i].as_mut().expect("live");
+                r.instances.as_mut().expect("chunk").stamp = stamp;
+                r.bounds = bounds;
+                r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
+                self.bounds.set(i, &bounds);
+                let end = offset + count as usize;
+                self.moved.push((batch as usize, first, offset..end));
+                offset = end;
+            }
+        } else {
+            for &(i, source, batch, first, count, stamp, mesh_b) in &dirty {
+                let (first_u, at) = (first as usize, self.moved_data.len());
+                let mut bounds = Aabb::default();
+                for w in &batches[source].matrices[first_u..first_u + count as usize] {
+                    self.moved_data.push(instance_data(w));
+                    if mesh_b.is_valid() {
+                        bounds.encapsulate(&mesh_b.transformed(w));
+                    }
+                }
+                let r = self.recs[i].as_mut().expect("live");
+                r.instances.as_mut().expect("chunk").stamp = stamp;
+                r.bounds = bounds;
+                r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
+                self.bounds.set(i, &bounds);
+                self.moved.push((batch as usize, first, at..self.moved_data.len()));
+            }
         }
         for &(source, slot) in &self.tail_plain {
             let matrices = &batches[source].matrices;

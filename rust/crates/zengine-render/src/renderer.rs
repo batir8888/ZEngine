@@ -12,7 +12,7 @@ use zengine_assets::{AssetDatabase, Material, Mesh, Texture};
 use zengine_core::{FastMap, FastSet, Json, ObjectId, log_error, log_info, log_warn};
 use zengine_math::{Aabb, AabbSoa, Color, DEG2RAD, Frustum, Mat4, Vec3, clamp, lerp};
 use zengine_scene::Scene;
-use zengine_scene::components::{Light, MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, Terrain};
+use zengine_scene::components::{MeshRenderer, ParticleSystem, PostSettings, SkinnedMeshRenderer, Terrain};
 
 use crate::capture::{Capture, FrameEvent, cpu_track};
 use crate::cb::{self, FrameCb, InstanceData, MaterialCb, ObjectCb};
@@ -49,6 +49,7 @@ mod rc_scene;
 mod sprite_quads;
 mod streaming;
 mod vt;
+pub(crate) mod world;
 pub use backend::{PendingReadBack, Renderer};
 use draw_list::DrawKind;
 use frame::Item;

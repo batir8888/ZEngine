@@ -73,14 +73,14 @@ impl<B: OwnBackend> State<B> {
     pub(super) fn update_probes(
         &mut self,
         db: &mut AssetDatabase,
-        scene: &mut Scene,
         vp: &ViewParams<'_>,
         f: &mut FrameCb,
+        upload_list: &mut Option<B::CommandList>,
     ) -> Result<(), String> {
         if self.reflection.in_probe || vp.draw_mode != DrawMode::Shaded {
             return Ok(());
         }
-        let found = ProbeSlots::find(scene, vp, |go| vp.hidden.is_some_and(|h| h.contains(&go)));
+        let found = ProbeSlots::find(&self.world, vp, |go| vp.hidden.is_some_and(|h| h.contains(&go)));
         if found.is_empty() {
             return Ok(());
         }
@@ -91,9 +91,15 @@ impl<B: OwnBackend> State<B> {
         }
         let mips = self.reflection.array.as_ref().expect("made").mips;
         let slots = self.reflection.slots.assign(&found);
+        if slots.iter().any(|&(_, redraw)| redraw)
+            && let Some(list) = upload_list.take()
+        {
+            // Submit world uploads before probe faces sample newly uploaded meshes / lightmaps.
+            self.device.submit(list)?;
+        }
         for (p, &(slot, redraw)) in found.iter().zip(&slots) {
             if redraw {
-                self.draw_probe(db, scene, vp, &p.probe, p.pos, slot)?;
+                self.draw_probe(db, vp, &p.probe, p.pos, slot)?;
             }
         }
         ProbeSlots::fill(&found, &slots, mips, f);
@@ -105,7 +111,6 @@ impl<B: OwnBackend> State<B> {
     fn draw_probe(
         &mut self,
         db: &mut AssetDatabase,
-        scene: &mut Scene,
         vp: &ViewParams<'_>,
         p: &ReflectionProbe,
         pos: Vec3,
@@ -124,8 +129,11 @@ impl<B: OwnBackend> State<B> {
         self.reflection.in_probe = true;
         let capture_on = std::mem::take(&mut self.capture.on); // probe views are not part of a captured frame
         let mut drawn = Ok(());
+        let empty_probe_cb = FrameCb::zeroed();
         for face in 0..6 {
-            drawn = self.try_render_scene(db, scene, &probes::face_view(vp, p, pos, face), &mut rt, None);
+            drawn = self
+                .render_view(db, &probes::face_view(vp, p, pos, face), &mut rt, None, None, &empty_probe_cb)
+                .map(|_| ());
             if drawn.is_ok() {
                 drawn = self.copy_face(&rt, (slot * 6 + face) as u32);
             }

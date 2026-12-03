@@ -10,11 +10,11 @@ use bytemuck::Zeroable;
 use zengine_assets::{AssetDatabase, Texture};
 use zengine_core::{FastMap, ObjectId};
 use zengine_math::{Frustum, Mat4, Vec2, Vec3};
-use zengine_scene::Scene;
-use zengine_scene::components::{Light2D, Light2DType, ShadowCaster2D, SpriteRenderer};
+use zengine_scene::components::{Light2DType, SpriteRenderer};
 
 use super::ViewParams;
 use super::sprite_quads::SpriteQuads;
+use super::world::{RenderWorld, WorldLight2d};
 use crate::cb;
 use crate::cb::{Light2dCb, MAX_FREEFORM_POINTS_2D, MAX_LIGHTS_2D, SpriteLitVertex, SpriteVertex};
 use crate::sprites::sorting_layer_index;
@@ -138,20 +138,16 @@ pub fn shadow_row(light: Vec2, outer: f32, casters: &[Caster2d]) -> Vec<[f32; 2]
 /// `cookie` gives a texture's view.
 pub(super) fn gather_lights2d<V>(
     db: &mut AssetDatabase,
-    scene: &Scene,
+    world: &RenderWorld,
     vp: &ViewParams<'_>,
     frustum: &Frustum,
     sprites: &mut SpriteQuads,
     mut cookie: impl FnMut(&Arc<Texture>) -> Option<V>,
 ) -> Option<Lights2dFrame<V>> {
-    let mut lights: Vec<(f32, ObjectId, Light2D)> = Vec::new();
-    for &cid in scene.view::<Light2D>().iter() {
-        let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
-        let Some(l) = e.data.downcast_ref::<Light2D>() else { continue };
-        if !e.enabled || !scene.active_in_hierarchy(go) {
-            continue;
-        }
-        let pos = scene.position(go);
+    let mut lights: Vec<(f32, &WorldLight2d)> = Vec::new();
+    for entry in &world.lights_2d {
+        let l = &entry.light;
+        let pos = entry.pos;
         let reach = match l.light_type {
             t if t == Light2DType::Global as i32 => -1.0,
             t if t == Light2DType::Point as i32 => l.outer_radius.max(0.0),
@@ -161,7 +157,7 @@ pub(super) fn gather_lights2d<V>(
             continue;
         }
         let rank = if reach < 0.0 { -1.0 } else { (pos - vp.camera_pos).length() };
-        lights.push((rank, go, l.clone()));
+        lights.push((rank, entry));
     }
     if lights.is_empty() {
         return None;
@@ -172,14 +168,14 @@ pub(super) fn gather_lights2d<V>(
     let mut f = Light2dCb::zeroed();
     let mut cookies: [Option<V>; COOKIE_SLOTS] = [const { None }; COOKIE_SLOTS];
     let mut slots = 0;
-    let (casters, no_self_shadow) = shadow_casters_2d(db, scene, sprites);
+    let (casters, no_self_shadow) = shadow_casters_2d(db, world, sprites);
     let mut rows: Vec<Vec<[f32; 2]>> = Vec::new();
     let mut poly_points = 0usize;
-    for (k, (_, go, l)) in lights.iter().enumerate() {
-        let world = scene.local_to_world(*go);
-        let origin = world.transform_point(Vec3::ZERO);
+    for (k, (_, entry)) in lights.iter().enumerate() {
+        let (world_mat, l) = (entry.world, &entry.light);
+        let origin = world_mat.transform_point(Vec3::ZERO);
         let axis = |v: Vec3| {
-            let a = world.transform_point(v) - origin;
+            let a = world_mat.transform_point(v) - origin;
             (Vec2::new(a.x, a.y), Vec3::new(a.x, a.y, 0.0).length())
         };
         let (right, right_len) = axis(Vec3::RIGHT);
@@ -232,7 +228,7 @@ pub(super) fn gather_lights2d<V>(
                     .points()
                     .iter()
                     .map(|p| {
-                        let w = world.transform_point(Vec3::new(p[0], p[1], 0.0));
+                        let w = world_mat.transform_point(Vec3::new(p[0], p[1], 0.0));
                         Vec2::new(w.x, w.y)
                     })
                     .collect();
@@ -289,36 +285,30 @@ pub(super) fn gather_lights2d<V>(
 /// not shadow themselves by object.
 fn shadow_casters_2d(
     db: &mut AssetDatabase,
-    scene: &Scene,
+    world: &RenderWorld,
     sprites: &mut SpriteQuads,
 ) -> (Vec<Caster2d>, FastMap<ObjectId, f32>) {
     let (mut out, mut own) = (Vec::new(), FastMap::default());
-    for &cid in scene.view::<ShadowCaster2D>().iter() {
-        let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
-        let Some(sc) = e.data.downcast_ref::<ShadowCaster2D>() else { continue };
-        if !e.enabled || !sc.casts_shadows || !scene.active_in_hierarchy(go) {
-            continue;
-        }
+    for entry in &world.shadow_casters_2d {
+        let sc = &entry.caster;
         let mut local: Vec<[f32; 2]> = sc.points();
         if local.len() < 2 {
             // The rectangle of the object's sprite.
-            let Some(sid) = scene.find_component::<SpriteRenderer>(go) else { continue };
-            let sp = scene.get_as::<SpriteRenderer>(sid).expect("found").clone();
-            let tex = sprites.sprite_texture(db, sid, &sp.sprite);
-            let (w, h) = sprite_size(tex.as_ref(), &sp);
+            let Some((sid, sp)) = &entry.fallback_sprite else { continue };
+            let tex = sprites.sprite_texture(db, *sid, &sp.sprite);
+            let (w, h) = sprite_size(tex.as_ref(), sp);
             local = vec![[-w * 0.5, -h * 0.5], [w * 0.5, -h * 0.5], [w * 0.5, h * 0.5], [-w * 0.5, h * 0.5]];
         }
-        let world = scene.local_to_world(go);
         let poly: Vec<Vec2> = local
             .iter()
             .map(|p| {
-                let w = world.transform_point(Vec3::new(p[0], p[1], 0.0));
+                let w = entry.world.transform_point(Vec3::new(p[0], p[1], 0.0));
                 Vec2::new(w.x, w.y)
             })
             .collect();
         let id = out.len() as f32 + 1.0;
         if !sc.self_shadows {
-            own.insert(go, id);
+            own.insert(entry.go, id);
         }
         out.push((id, poly));
     }

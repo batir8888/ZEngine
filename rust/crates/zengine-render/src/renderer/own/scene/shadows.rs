@@ -7,6 +7,7 @@ use super::items::{CASTS, CUTOUT_BLEND, Draw, ListOrders, lap};
 use super::resources::{CustomSamplers, CutoutBinds, DrawList, MESH_SRVS, NO_PAGE, TextureSamplers, custom_binds};
 use crate::cb::{InstanceData, ObjectCb};
 use crate::renderer::frame;
+use crate::renderer::world::RenderWorld;
 use crate::rhi::{self, BufferRange};
 
 /// A depth array the shadow passes draw into a layer at a time and the main pass samples whole.
@@ -566,7 +567,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     pipelines: &mut B::PipelineCache,
     list: &mut B::CommandList,
     db: &mut AssetDatabase,
-    scene: &Scene,
+    world: &RenderWorld,
     shaders: &mut ShaderLibrary,
     shader_errors: &mut HashMap<String, String>,
     textures: &mut Textures,
@@ -668,9 +669,9 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             let mut recorded = |c: &Caster| {
                 capture.record(|| {
                     let r = draws[c.draw as usize].r;
-                    let name = scene.get(r.go).map_or_else(String::new, |g| g.name.clone());
+                    let name = world.name_of(r.go);
                     let (triangles, vertices) = ((r.mesh.indices.len() / 3) as i32, r.mesh.vertices.len() as i32);
-                    crate::capture::shadow_event(&name, &r.mesh.name, triangles, vertices)
+                    crate::capture::shadow_event(name, &r.mesh.name, triangles, vertices)
                 })
             };
             for &(m, _, reach) in &views {
