@@ -115,6 +115,7 @@ thread_local! {
 pub fn set_font_resolver(f: Option<FontResolver>) {
     FONT_RESOLVER.with(|r| *r.borrow_mut() = f);
     ATLASES.with(|a| a.borrow_mut().1.clear());
+    LAST_ATLAS.with(|c| c.borrow_mut().0 = u64::MAX);
 }
 
 type AtlasCache = (u64, FastMap<String, FastMap<i32, Option<Arc<FontAtlas>>>>);
@@ -123,6 +124,9 @@ thread_local! {
     /// Atlases of fonts that need no resolver, by reference and pixel size, for the current
     /// `FontLibrary::generation` (the library sits behind a process-wide lock and keys atlases by formatted strings).
     static ATLASES: RefCell<AtlasCache> = RefCell::new((u64::MAX, FastMap::default()));
+    /// Last-hit fast path for `with_atlas` (avoids map hashing and Arc ref-count traffic during layout/measure).
+    static LAST_ATLAS: RefCell<(u64, String, i32, Option<Arc<FontAtlas>>)> =
+        const { RefCell::new((u64::MAX, String::new(), 0, None)) };
 }
 
 fn atlas_for(font: &str, px: i32) -> Option<Arc<FontAtlas>> {
@@ -131,6 +135,12 @@ fn atlas_for(font: &str, px: i32) -> Option<Arc<FontAtlas>> {
         return FontLibrary::get().atlas(None, &resolve_font(font), px);
     }
     let generation = FontLibrary::generation();
+    if let Some(hit) = LAST_ATLAS.with(|c| {
+        let c = c.borrow();
+        (c.0 == generation && c.2 == px && c.1 == font).then(|| c.3.clone())
+    }) {
+        return hit;
+    }
     let hit = ATLASES.with(|a| {
         let mut a = a.borrow_mut();
         if a.0 != generation {
@@ -139,11 +149,22 @@ fn atlas_for(font: &str, px: i32) -> Option<Arc<FontAtlas>> {
         }
         a.1.get(font).and_then(|m| m.get(&px)).cloned()
     });
-    if let Some(hit) = hit {
-        return hit;
-    }
-    let atlas = FontLibrary::get().atlas(None, font, px);
-    ATLASES.with(|a| a.borrow_mut().1.entry(font.to_string()).or_default().insert(px, atlas.clone()));
+    let atlas = match hit {
+        Some(a) => a,
+        None => {
+            let atlas = FontLibrary::get().atlas(None, font, px);
+            ATLASES.with(|a| a.borrow_mut().1.entry(font.to_string()).or_default().insert(px, atlas.clone()));
+            atlas
+        }
+    };
+    LAST_ATLAS.with(|c| {
+        let mut c = c.borrow_mut();
+        c.0 = generation;
+        c.1.clear();
+        c.1.push_str(font);
+        c.2 = px;
+        c.3 = atlas.clone();
+    });
     atlas
 }
 
@@ -267,20 +288,6 @@ fn break_lines(
     lines.push((line_start, text.len()));
 }
 
-/// Width of a line as laid out (kerning inside the line, letter spacing after every code point).
-fn line_width(text: &str, a: &FontAtlas, k: f32, letter_spacing: f32) -> f32 {
-    let (mut lx, mut pv, mut j) = (0.0f32, 0u32, 0usize);
-    while j < text.len() {
-        let cp = next_cp(text, &mut j);
-        if pv != 0 {
-            lx += a.kerning(pv, cp) * k;
-        }
-        lx += a.glyph(cp).map_or(0.0, |g| g.advance * k) + letter_spacing;
-        pv = cp;
-    }
-    lx
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn layout_text(
     text: &str,
@@ -370,7 +377,7 @@ pub fn layout_text(
     out
 }
 
-/// The size `layout_text` would give (without placing glyphs).
+/// The size `layout_text` would give (without placing glyphs), computed in a single pass without allocations.
 pub fn measure_text(
     text: &str,
     font: &str,
@@ -387,10 +394,87 @@ pub fn measure_text(
     };
     let k = if font_size * s >= 0.5 { 1.0 / s } else { font_size.max(0.01) / a.pixel_size as f32 };
     let line_height = (a.line_height * k).ceil();
-    let mut lines: Vec<(usize, usize)> = Vec::new();
-    break_lines(text, &a, k, max_width, wrap, letter_spacing, &mut lines);
-    let width = lines.iter().map(|&(b, e)| line_width(&text[b..e], &a, k, letter_spacing)).fold(0.0f32, f32::max);
-    Vec2::new(width.ceil(), lines.len() as f32 * line_height)
+    let bytes = text.as_bytes();
+    let do_wrap = wrap && max_width > 0.0;
+    let mut line_start = 0usize;
+    let mut i = 0usize;
+    let mut last_space: Option<usize> = None;
+    let mut x = 0.0f32;
+    let mut x_before_space = 0.0f32;
+    let mut x_at_space = 0.0f32;
+    let mut kern_after_space = 0.0f32;
+    let mut max_w = 0.0f32;
+    let mut line_count = 1usize;
+    let mut prev = 0u32;
+
+    while i < bytes.len() {
+        let at = i;
+        let cp = if bytes[i] < 0x80 {
+            let b = bytes[i] as u32;
+            i += 1;
+            b
+        } else {
+            next_cp(text, &mut i)
+        };
+        if cp == '\n' as u32 {
+            max_w = max_w.max(x);
+            line_count += 1;
+            line_start = i;
+            x = 0.0;
+            prev = 0;
+            last_space = None;
+            continue;
+        }
+        let glyph_adv = a.glyph(cp).map_or(0.0, |g| g.advance * k) + letter_spacing;
+        let mut kern = if prev != 0 { a.kerning(prev, cp) * k } else { 0.0 };
+        let mut adv = glyph_adv + kern;
+        if do_wrap && x + adv > max_width + 0.01 && at > line_start {
+            if cp == ' ' as u32 {
+                max_w = max_w.max(x);
+                line_count += 1;
+                line_start = i;
+                x = 0.0;
+                prev = 0;
+                last_space = None;
+                continue;
+            }
+            match last_space {
+                Some(sp) if sp > line_start => {
+                    max_w = max_w.max(x_before_space);
+                    line_count += 1;
+                    line_start = sp + 1;
+                    x = (x - x_at_space - kern_after_space).max(0.0);
+                    last_space = None;
+                    kern_after_space = 0.0;
+                    if at == line_start {
+                        kern = 0.0;
+                        adv = glyph_adv;
+                    }
+                }
+                _ => {
+                    max_w = max_w.max(x);
+                    line_count += 1;
+                    line_start = at;
+                    x = 0.0;
+                    kern = 0.0;
+                    adv = glyph_adv;
+                }
+            }
+        }
+        if last_space.is_some_and(|sp| at == sp + 1) {
+            kern_after_space = kern;
+        }
+        if cp == ' ' as u32 {
+            last_space = Some(at);
+            x_before_space = x;
+            x_at_space = x + adv;
+            kern_after_space = 0.0;
+        }
+        x += adv;
+        prev = cp;
+    }
+    max_w = max_w.max(x);
+    Vec2::new(max_w.ceil(), line_count as f32 * line_height)
 }
 
 // ------------------------------------------------------------------ painter
@@ -445,6 +529,30 @@ fn quarter_arc(seg: i32) -> &'static [(f32, f32)] {
 
 fn push_vertex(dl: &mut DrawList, p: Vec2, u: f32, v: f32, c: Color) {
     dl.vertices.push(DrawVertex { x: p.x, y: p.y, u, v, r: c.r, g: c.g, b: c.b, a: c.a });
+}
+
+/// Outward miter vector at vertex `p1` of a positively wound (CCW in y-down screen space) polygon, clamped by
+/// `max_k` so sharp corners do not shoot off.
+fn miter_outward(p0: Vec2, p1: Vec2, p2: Vec2, max_k: f32) -> Vec2 {
+    let mut d0 = Vec2::new(p1.x - p0.x, p1.y - p0.y);
+    let mut d1 = Vec2::new(p2.x - p1.x, p2.y - p1.y);
+    let l0 = (d0.x * d0.x + d0.y * d0.y).sqrt();
+    let l1 = (d1.x * d1.x + d1.y * d1.y).sqrt();
+    if l0 > 1e-6 {
+        d0 = Vec2::new(d0.x / l0, d0.y / l0);
+    }
+    if l1 > 1e-6 {
+        d1 = Vec2::new(d1.x / l1, d1.y / l1);
+    }
+    let (n0, n1) = (Vec2::new(d0.y, -d0.x), Vec2::new(d1.y, -d1.x));
+    let nm = Vec2::new((n0.x + n1.x) * 0.5, (n0.y + n1.y) * 0.5);
+    let d2 = nm.x * nm.x + nm.y * nm.y;
+    if d2 > 1e-6 {
+        let k = (1.0 / d2).min(max_k);
+        Vec2::new(nm.x * k, nm.y * k)
+    } else {
+        n1
+    }
 }
 
 /// Paints into a [`DrawList`] with a transform, clip rectangle and opacity. Also the vector API used by
@@ -818,21 +926,74 @@ impl<'a> Painter<'a> {
         self.contour2 = inner;
     }
 
-    /// A textured quad (`tex` None: solid colour) with the uv rectangle `uv`.
+    /// A textured quad (`tex` None: solid colour) with the uv rectangle `uv`. Axis-aligned quads stay crisp on
+    /// the pixel grid; rotated or sheared quads get a one-pixel anti-aliased fringe.
     pub fn image(&mut self, r: Rect, tex: Option<&Arc<Texture>>, uv: Rect, tint: Color) {
         let mut tint = tint;
         tint.a *= self.opacity;
         if tint.a <= 0.0 || r.w <= 0.0 || r.h <= 0.0 || self.culled(r) {
             return;
         }
+        let t = self.transform;
+        if t.b == 0.0 && t.c == 0.0 {
+            self.emit(tex);
+            let base = self.dl.vertices.len() as u32;
+            push_vertex(self.dl, t.apply(Vec2::new(r.x, r.y)), uv.x, uv.y, tint);
+            push_vertex(self.dl, t.apply(Vec2::new(r.right(), r.y)), uv.x + uv.w, uv.y, tint);
+            push_vertex(self.dl, t.apply(Vec2::new(r.right(), r.bottom())), uv.x + uv.w, uv.y + uv.h, tint);
+            push_vertex(self.dl, t.apply(Vec2::new(r.x, r.bottom())), uv.x, uv.y + uv.h, tint);
+            self.dl.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            self.finish();
+            return;
+        }
+        let mut pts = [
+            t.apply(Vec2::new(r.x, r.y)),
+            t.apply(Vec2::new(r.right(), r.y)),
+            t.apply(Vec2::new(r.right(), r.bottom())),
+            t.apply(Vec2::new(r.x, r.bottom())),
+        ];
+        let mut uvs = [
+            Vec2::new(uv.x, uv.y),
+            Vec2::new(uv.x + uv.w, uv.y),
+            Vec2::new(uv.x + uv.w, uv.y + uv.h),
+            Vec2::new(uv.x, uv.y + uv.h),
+        ];
+        let area: f32 = (0..4).map(|i| pts[i].x * pts[(i + 1) % 4].y - pts[(i + 1) % 4].x * pts[i].y).sum();
+        if area.abs() < 1e-6 {
+            return;
+        }
+        if area < 0.0 {
+            pts.reverse();
+            uvs.reverse();
+        }
+        let mut min_edge = f32::MAX;
+        for i in 0..4 {
+            let d = Vec2::new(pts[(i + 1) % 4].x - pts[i].x, pts[(i + 1) % 4].y - pts[i].y);
+            min_edge = min_edge.min((d.x * d.x + d.y * d.y).sqrt());
+        }
+        let h = self.half_pixel();
+        let h_in = h.min(min_edge * 0.45);
+        let inv = t.inverse();
+        let clear = Color::rgba(tint.r, tint.g, tint.b, 0.0);
         self.emit(tex);
         let base = self.dl.vertices.len() as u32;
-        let t = self.transform;
-        push_vertex(self.dl, t.apply(Vec2::new(r.x, r.y)), uv.x, uv.y, tint);
-        push_vertex(self.dl, t.apply(Vec2::new(r.right(), r.y)), uv.x + uv.w, uv.y, tint);
-        push_vertex(self.dl, t.apply(Vec2::new(r.right(), r.bottom())), uv.x + uv.w, uv.y + uv.h, tint);
-        push_vertex(self.dl, t.apply(Vec2::new(r.x, r.bottom())), uv.x, uv.y + uv.h, tint);
-        self.dl.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        for i in 0..4 {
+            let (p0, p1, p2) = (pts[(i + 3) % 4], pts[i], pts[(i + 1) % 4]);
+            let nm = miter_outward(p0, p1, p2, 4.0);
+            let inner = Vec2::new(p1.x - nm.x * h_in, p1.y - nm.y * h_in);
+            let outer = Vec2::new(p1.x + nm.x * h, p1.y + nm.y * h);
+            let lp = inv.apply(inner);
+            let iu = uv.x + ((lp.x - r.x) / r.w).clamp(0.0, 1.0) * uv.w;
+            let iv = uv.y + ((lp.y - r.y) / r.h).clamp(0.0, 1.0) * uv.h;
+            push_vertex(self.dl, inner, iu, iv, tint);
+            push_vertex(self.dl, outer, uvs[i].x, uvs[i].y, clear);
+        }
+        self.dl.indices.extend_from_slice(&[base, base + 2, base + 4, base, base + 4, base + 6]);
+        for i in 0..4u32 {
+            let j = (i + 1) % 4;
+            let (ii, io, ji, jo) = (base + i * 2, base + i * 2 + 1, base + j * 2, base + j * 2 + 1);
+            self.dl.indices.extend_from_slice(&[ii, io, jo, ii, jo, ji]);
+        }
         self.finish();
     }
 
@@ -942,20 +1103,45 @@ impl<'a> Painter<'a> {
         self.path.clear();
     }
 
-    /// Fills the path: convex polygons get anti-aliasing, others are ear-clipped.
+    /// Fills the path with anti-aliased edges (convex polygons use a fan; non-convex polygons are ear-clipped
+    /// and fringed along their boundary).
     pub fn fill(&mut self, c: Color) {
         if self.path.len() > 2 {
             self.subpaths.push((std::mem::take(&mut self.path), true));
         }
         let mut c = c;
         c.a *= self.opacity;
+        if c.a <= 0.0 {
+            self.subpaths.clear();
+            return;
+        }
         let subpaths = std::mem::take(&mut self.subpaths);
+        let same = |a: Vec2, b: Vec2| (a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3;
         for (pts, _) in &subpaths {
             if pts.len() < 3 {
                 continue;
             }
-            let tp: Vec<Vec2> = pts.iter().map(|&p| self.transform.apply(p)).collect();
+            let mut tp: Vec<Vec2> = Vec::with_capacity(pts.len());
+            for &p in pts {
+                let q = self.transform.apply(p);
+                if !tp.last().is_some_and(|&prev| same(q, prev)) {
+                    tp.push(q);
+                }
+            }
+            while tp.len() > 1 && same(tp[0], tp[tp.len() - 1]) {
+                tp.pop();
+            }
             let n = tp.len();
+            if n < 3 {
+                continue;
+            }
+            let area: f32 = tp.iter().zip(tp.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum();
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            if area < 0.0 {
+                tp.reverse();
+            }
             let mut convex = true;
             let mut sign = 0;
             for i in 0..n {
@@ -984,7 +1170,6 @@ impl<'a> Painter<'a> {
             }
             let mut idx: Vec<u32> = Vec::new();
             let mut poly: Vec<u32> = (0..n as u32).collect();
-            let area: f32 = tp.iter().zip(tp.iter().cycle().skip(1)).map(|(a, b)| a.x * b.y - b.x * a.y).sum();
             let cross = |a: u32, b: u32, d: u32| {
                 let (a, b, d) = (tp[a as usize], tp[b as usize], tp[d as usize]);
                 (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
@@ -996,17 +1181,16 @@ impl<'a> Painter<'a> {
                 for i in 0..poly.len() {
                     let pl = poly.len();
                     let (a, b, d) = (poly[(i + pl - 1) % pl], poly[i], poly[(i + 1) % pl]);
-                    let cr = cross(a, b, d);
-                    if (area > 0.0) != (cr > 0.0) {
+                    if cross(a, b, d) <= 0.0 {
                         continue;
                     }
                     let inside = poly.iter().any(|&q| {
                         q != a
                             && q != b
                             && q != d
-                            && (cross(a, b, q) > 0.0) == (area > 0.0)
-                            && (cross(b, d, q) > 0.0) == (area > 0.0)
-                            && (cross(d, a, q) > 0.0) == (area > 0.0)
+                            && cross(a, b, q) > 0.0
+                            && cross(b, d, q) > 0.0
+                            && cross(d, a, q) > 0.0
                     });
                     if inside {
                         continue;
@@ -1023,12 +1207,38 @@ impl<'a> Painter<'a> {
             if poly.len() == 3 {
                 idx.extend_from_slice(&[poly[0], poly[1], poly[2]]);
             }
+            if idx.is_empty() {
+                continue;
+            }
+            let h = self.half_pixel();
+            let normals: Vec<Vec2> =
+                (0..n).map(|i| miter_outward(tp[(i + n - 1) % n], tp[i], tp[(i + 1) % n], 4.0)).collect();
+            // Inset by half a pixel when every ear-clipped triangle keeps its winding (matches convex AA);
+            // otherwise keep the exact interior and feather outward so thin spikes never invert.
+            let inset_ok = idx.as_chunks::<3>().0.iter().all(|tri| {
+                let p = |k: u32| {
+                    let i = k as usize;
+                    Vec2::new(tp[i].x - normals[i].x * h, tp[i].y - normals[i].y * h)
+                };
+                let (a, b, d) = (p(tri[0]), p(tri[1]), p(tri[2]));
+                (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x) > 0.0
+            });
+            let h_in = if inset_ok { h } else { 0.0 };
+            let clear = Color::rgba(c.r, c.g, c.b, 0.0);
             self.emit(None);
             let base = self.dl.vertices.len() as u32;
-            for &p in &tp {
-                push_vertex(self.dl, p, 0.0, 0.0, c);
+            for i in 0..n {
+                let (p, nm) = (tp[i], normals[i]);
+                push_vertex(self.dl, Vec2::new(p.x - nm.x * h_in, p.y - nm.y * h_in), 0.0, 0.0, c);
+                push_vertex(self.dl, Vec2::new(p.x + nm.x * h, p.y + nm.y * h), 0.0, 0.0, clear);
             }
-            self.dl.indices.extend(idx.iter().map(|i| base + i));
+            self.dl.indices.extend(idx.iter().map(|&i| base + i * 2));
+            let n32 = n as u32;
+            for i in 0..n32 {
+                let j = (i + 1) % n32;
+                let (ii, io, ji, jo) = (base + i * 2, base + i * 2 + 1, base + j * 2, base + j * 2 + 1);
+                self.dl.indices.extend_from_slice(&[ii, io, jo, ii, jo, ji]);
+            }
             self.finish();
         }
     }

@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use zengine_core::{FastMap, FastSet, NULL_ID, ObjectId, log_warn};
 use zengine_math::{Color, Mat4, Quat, Vec3};
 
+use crate::delta::{ChangeRecorder, SceneDelta, apply_records, capture_object, resolve_wanted_id};
 use crate::storage::{Column, ComponentEntry, TypedColumn};
 use crate::transform::{NO_SLOT, TransformRef, Transforms};
-use crate::{Component, ComponentRegistry, Transform};
+use crate::{Component, ComponentRegistry, JsonWriter, Transform};
 
 /// Static editor flags of a GameObject (FR-SCN-02).
 pub mod static_flags {
@@ -239,6 +240,8 @@ pub struct Scene {
     /// were set), and the latest of them.
     instance_stamps: Vec<Vec<u64>>,
     instances_moved: u64,
+    /// Copy-on-write change recorders (Undo in edit mode, Play-mode restore on top while playing).
+    recorders: Vec<ChangeRecorder>,
 }
 
 impl Default for Scene {
@@ -302,6 +305,7 @@ impl Scene {
             instances_version: 0,
             instance_stamps: Vec::new(),
             instances_moved: 0,
+            recorders: Vec::new(),
         }
     }
 
@@ -448,6 +452,262 @@ impl Scene {
         }
     }
 
+    // ------------------------------------------------------------------ incremental change recording
+
+    /// Pushes a copy-on-write change recorder onto the scene (used by Play mode and Undo). Only the top recorder
+    /// records mutations until popped or reset.
+    pub fn begin_recording(&mut self) {
+        let rec = ChangeRecorder::new(self);
+        self.recorders.push(rec);
+    }
+
+    /// Resets the top change recorder to the current scene state (or pushes one if none is active).
+    pub fn reset_recording(&mut self) {
+        if self.recorders.is_empty() {
+            self.begin_recording();
+        } else {
+            let rec = ChangeRecorder::new(self);
+            *self.recorders.last_mut().expect("non-empty") = rec;
+        }
+    }
+
+    /// Pops the top change recorder without restoring the scene.
+    pub fn discard_recording(&mut self) {
+        self.recorders.pop();
+    }
+
+    /// Pops the top change recorder and merges its pre-mutation entries into the recorder beneath it (if any), so
+    /// a nested transaction (such as a remote command rollback guard) preserves the parent's earliest `before`
+    /// snapshot for every touched object.
+    pub fn merge_recording(&mut self) {
+        let Some(top) = self.recorders.pop() else { return };
+        let Some(parent) = self.recorders.last_mut() else { return };
+        if parent.base_roots.is_none() {
+            parent.base_roots = top.base_roots;
+        }
+        for (id, before) in top.before {
+            parent.before.entry(id).or_insert(before);
+        }
+    }
+
+    /// Drops every active recorder (e.g. before replacing the whole scene when opening another scene in Edit mode).
+    pub fn clear_recordings(&mut self) {
+        self.recorders.clear();
+    }
+
+    /// True when any object touched since the top recorder started belongs to a prefab instance.
+    pub fn has_recorded_prefab_changes(&self) -> bool {
+        let Some(rec) = self.recorders.last() else { return false };
+        rec.before.iter().any(|(&id, before)| {
+            before.as_ref().is_some_and(|r| !r.prefab_asset.is_empty())
+                || self.objects.get(&id).is_some_and(|g| !g.prefab_asset.is_empty())
+        })
+    }
+
+    /// Collects all changes recorded by the top recorder into a [`SceneDelta`] and resets the top recorder to the
+    /// current scene state.
+    pub fn take_delta(&mut self) -> SceneDelta {
+        let Some(mut rec) = self.recorders.pop() else {
+            return SceneDelta::default();
+        };
+        let mut delta = SceneDelta::default();
+        if self.name != rec.base_name {
+            delta.name = Some((rec.base_name.clone(), self.name.clone()));
+        }
+        if self.settings != rec.base_settings {
+            delta.settings = Some((rec.base_settings.clone(), self.settings.clone()));
+        }
+        if let Some(base_roots) = rec.base_roots.take()
+            && base_roots != self.roots
+        {
+            delta.roots = Some((base_roots, self.roots.clone()));
+        }
+        // Sort by object id for deterministic deltas.
+        let mut touched: Vec<(ObjectId, Option<crate::delta::ObjectRecord>)> = rec.before.drain().collect();
+        touched.sort_by_key(|(id, _)| *id);
+        for (id, before) in touched {
+            let after = capture_object(self, id);
+            if before != after {
+                delta.objects.push((id, before, after));
+            }
+        }
+        rec.reset(self);
+        self.recorders.push(rec);
+        delta
+    }
+
+    /// Applies `delta` in-place (`forward`: redo; `!forward`: undo) without recording the restoration itself,
+    /// then resets the top recorder (if any) to the restored state.
+    pub fn apply_delta(&mut self, delta: &SceneDelta, forward: bool) {
+        let saved = std::mem::take(&mut self.recorders);
+        let name = delta.name.as_ref().map(|(b, a)| if forward { a.as_str() } else { b.as_str() });
+        let settings = delta.settings.as_ref().map(|(b, a)| if forward { a } else { b });
+        let roots = delta.roots.as_ref().map(|(b, a)| if forward { a.as_slice() } else { b.as_slice() });
+        let entries = delta
+            .objects
+            .iter()
+            .map(|(id, b, a)| if forward { (*id, b.as_ref(), a.as_ref()) } else { (*id, a.as_ref(), b.as_ref()) });
+        apply_records(self, name, settings, roots, entries, false);
+        self.recorders = saved;
+        if !self.recorders.is_empty() {
+            let fresh = ChangeRecorder::new(self);
+            *self.recorders.last_mut().expect("non-empty") = fresh;
+        }
+    }
+
+    /// Pops the top recorder and restores the scene in-place to the state when recording began. With
+    /// `recreate_components`, modified components are freshly constructed so unserialized runtime state is reset
+    /// (used when exiting Play mode).
+    pub fn end_recording_and_restore(&mut self, recreate_components: bool) -> bool {
+        let Some(rec) = self.recorders.pop() else {
+            return false;
+        };
+        let saved = std::mem::take(&mut self.recorders);
+        let name = (self.name != rec.base_name).then_some(rec.base_name.as_str());
+        let settings = (self.settings != rec.base_settings).then_some(&rec.base_settings);
+        let roots = rec.base_roots.as_deref();
+        let entries = rec.before.iter().map(|(&id, before)| (id, None, before.as_ref()));
+        apply_records(self, name, settings, roots, entries, recreate_components);
+        self.recorders = saved;
+        true
+    }
+
+    /// Reads a component's type name, enabled flag, and serialized properties without marking it dirty or
+    /// triggering change recorders.
+    pub(crate) fn describe_component_untracked(
+        &mut self,
+        cid: ObjectId,
+    ) -> Option<(&'static str, bool, serde_json::Map<String, zengine_core::Json>)> {
+        let s = *self.components.get(&cid)?;
+        let e = self.columns[s.col as usize].entry_mut(s.row as usize);
+        let mut props = serde_json::Map::new();
+        e.data.describe(&mut JsonWriter::new(&mut props));
+        Some((e.data.type_name(), e.enabled, props))
+    }
+
+    /// Replaces a component's data in-place with `data` of the exact same concrete type (O(1), no column shift).
+    pub(crate) fn replace_component_in_place(&mut self, id: ObjectId, data: Box<dyn Component>) -> bool {
+        let Some(&slot) = self.components.get(&id) else { return false };
+        let tid = data.as_ref().type_id_dyn();
+        if self.column_of.get(&tid).copied() != Some(slot.col) {
+            return false;
+        }
+        let col = self.columns[slot.col as usize].as_mut();
+        data.replace_at(col, slot.row as usize);
+        self.note_change(tid, id);
+        true
+    }
+
+    /// Reads a component's serialized properties as JSON without marking it dirty or triggering change recorders.
+    pub fn describe_component_json(&mut self, cid: ObjectId) -> Option<serde_json::Map<String, zengine_core::Json>> {
+        self.describe_component_untracked(cid).map(|(_, _, props)| props)
+    }
+
+    #[inline]
+    fn record_before(&mut self, id: ObjectId) {
+        if self.recorders.is_empty() {
+            return;
+        }
+        if self.recorders.last().is_some_and(|r| r.before.contains_key(&id)) {
+            return;
+        }
+        let snap = capture_object(self, id);
+        if let Some(rec) = self.recorders.last_mut() {
+            rec.before.insert(id, snap);
+        }
+    }
+
+    #[inline]
+    fn record_created(&mut self, id: ObjectId) {
+        if let Some(rec) = self.recorders.last_mut() {
+            rec.before.entry(id).or_insert(None);
+        }
+    }
+
+    #[inline]
+    fn record_roots_before(&mut self) {
+        if self.recorders.is_empty() {
+            return;
+        }
+        if self.recorders.last().is_some_and(|r| r.base_roots.is_none()) {
+            let roots = self.roots.clone();
+            if let Some(rec) = self.recorders.last_mut() {
+                rec.base_roots = Some(roots);
+            }
+        }
+    }
+
+    fn record_subtree_before(&mut self, id: ObjectId) {
+        if self.recorders.is_empty() || !self.objects.contains_key(&id) {
+            return;
+        }
+        match self.parent_of(id) {
+            Some(p) => self.record_before(p),
+            None => self.record_roots_before(),
+        }
+        let mut stack = vec![id];
+        while let Some(o) = stack.pop() {
+            self.record_before(o);
+            if let Some(g) = self.objects.get(&o) {
+                stack.extend(g.children.iter().copied());
+            }
+        }
+    }
+
+    fn record_all_before(&mut self) {
+        if self.recorders.is_empty() {
+            return;
+        }
+        self.record_roots_before();
+        let all: Vec<ObjectId> = self.order.clone();
+        for id in all {
+            self.record_before(id);
+        }
+    }
+
+    fn record_all_of_type_before<T: Component>(&mut self) {
+        if self.recorders.is_empty() {
+            return;
+        }
+        let owners: Vec<ObjectId> =
+            self.column::<T>().map_or_else(Vec::new, |c| c.entries.iter().map(|e| e.owner).collect());
+        for owner in owners {
+            self.record_before(owner);
+        }
+    }
+
+    pub(crate) fn cancel_pending_destroys(&mut self) {
+        let ids = std::mem::take(&mut self.pending_destroy);
+        for id in ids {
+            if let Some(g) = self.objects.get_mut(&id) {
+                g.pending_destroy = false;
+            }
+        }
+    }
+
+    pub(crate) fn set_children_order(&mut self, parent: Option<ObjectId>, desired: &[ObjectId]) {
+        let list = match parent {
+            Some(p) => match self.objects.get_mut(&p) {
+                Some(g) => &mut g.children,
+                None => return,
+            },
+            None => &mut self.roots,
+        };
+        let mut ordered = Vec::with_capacity(list.len());
+        for &id in desired {
+            if list.contains(&id) && !ordered.contains(&id) {
+                ordered.push(id);
+            }
+        }
+        for &id in list.iter() {
+            if !ordered.contains(&id) {
+                ordered.push(id);
+            }
+        }
+        *list = ordered;
+        self.bump();
+    }
+
     pub fn set_listener(&mut self, l: Option<Box<dyn SceneListener>>) -> Option<Box<dyn SceneListener>> {
         std::mem::replace(&mut self.listener, l)
     }
@@ -474,27 +734,34 @@ impl Scene {
     /// Creates an object with a specific id (restoring a scene keeps ids stable). Falls back to a fresh id if
     /// `wanted` is zero or already in use.
     pub fn create_with_id(&mut self, name: &str, wanted: ObjectId) -> ObjectId {
-        let id = if wanted != NULL_ID && !self.is_id_used(wanted) {
-            self.reserve_ids(wanted);
-            wanted
-        } else {
-            self.allocate_id()
-        };
+        self.create_with_ids(name, wanted, NULL_ID)
+    }
+
+    /// Creates an object with specific object and transform ids (delta restore).
+    pub(crate) fn create_with_ids(&mut self, name: &str, wanted: ObjectId, wanted_tid: ObjectId) -> ObjectId {
+        self.record_roots_before();
+        let id = resolve_wanted_id(self, wanted);
         let seq = self.next_seq;
         self.next_seq += 1;
         let mut go = GameObject::new(id, name, seq);
-        let tid = self.allocate_id();
+        let tid = if wanted_tid != NULL_ID && wanted_tid != id && !self.is_id_used(wanted_tid) {
+            self.reserve_ids(wanted_tid);
+            wanted_tid
+        } else {
+            self.allocate_id()
+        };
         go.slot = self.tf.alloc(id, tid);
         self.transforms.insert(tid, id);
         self.objects.insert(id, go);
         self.order.push(id);
         self.roots.push(id);
+        self.record_created(id);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), id);
         id
     }
 
-    fn is_id_used(&self, id: ObjectId) -> bool {
+    pub(crate) fn is_id_used(&self, id: ObjectId) -> bool {
         self.objects.contains_key(&id) || self.components.contains_key(&id) || self.transforms.contains_key(&id)
     }
 
@@ -502,6 +769,7 @@ impl Scene {
         self.objects.get(&id)
     }
     pub fn get_mut(&mut self, id: ObjectId) -> Option<&mut GameObject> {
+        self.record_before(id);
         self.note_change(TypeId::of::<GameObject>(), id);
         self.objects.get_mut(&id)
     }
@@ -521,10 +789,11 @@ impl Scene {
     }
 
     pub fn set_active(&mut self, id: ObjectId, active: bool) {
-        if let Some(go) = self.objects.get_mut(&id)
-            && go.active_self != active
-        {
-            go.active_self = active;
+        if self.objects.get(&id).is_some_and(|go| go.active_self != active) {
+            self.record_before(id);
+            if let Some(go) = self.objects.get_mut(&id) {
+                go.active_self = active;
+            }
             self.active_version += 1;
             self.note_change(TypeId::of::<SubtreeChange>(), id);
         }
@@ -558,6 +827,7 @@ impl Scene {
 
     pub fn destroy_immediate(&mut self, id: ObjectId) {
         if self.objects.contains_key(&id) {
+            self.record_subtree_before(id);
             let mut removed = Vec::new();
             self.unlink(id, &mut removed, false);
             self.free_unlinked(&removed);
@@ -566,6 +836,11 @@ impl Scene {
 
     pub fn flush_destroyed(&mut self) {
         let ids = std::mem::take(&mut self.pending_destroy);
+        for &id in &ids {
+            if self.objects.contains_key(&id) {
+                self.record_subtree_before(id);
+            }
+        }
         let mut removed = Vec::new();
         for id in ids {
             if self.objects.contains_key(&id) && !removed.contains(&id) {
@@ -641,6 +916,7 @@ impl Scene {
     }
 
     pub fn clear(&mut self) {
+        self.record_all_before();
         let roots = std::mem::take(&mut self.roots);
         let mut removed = Vec::with_capacity(self.order.len());
         for r in roots {
@@ -681,8 +957,19 @@ impl Scene {
     }
 
     pub fn add_component_boxed(&mut self, go: ObjectId, data: Box<dyn Component>) -> Option<ObjectId> {
+        self.add_component_with_id(go, NULL_ID, data)
+    }
+
+    /// Adds a component with a specific id (delta restore); falls back to a fresh id if zero or in use.
+    pub fn add_component_with_id(
+        &mut self,
+        go: ObjectId,
+        wanted: ObjectId,
+        data: Box<dyn Component>,
+    ) -> Option<ObjectId> {
         let seq = self.objects.get(&go)?.seq;
-        let id = self.allocate_id();
+        self.record_before(go);
+        let id = resolve_wanted_id(self, wanted);
         let tid = data.as_ref().type_id_dyn();
         let col = match self.column_of.get(&tid) {
             Some(&c) => c,
@@ -708,9 +995,11 @@ impl Scene {
 
     /// Immediate (the Transform cannot be removed).
     pub fn remove_component(&mut self, id: ObjectId) {
-        if !self.components.contains_key(&id) {
+        let Some(slot) = self.components.get(&id).copied() else {
             return;
-        }
+        };
+        let owner = self.columns[slot.col as usize].entry(slot.row as usize).owner;
+        self.record_before(owner);
         self.notify(|l, s| l.on_component_removing(s, id));
         let Some(slot) = self.components.remove(&id) else { return };
         let owner = self.columns[slot.col as usize].entry(slot.row as usize).owner;
@@ -725,13 +1014,17 @@ impl Scene {
     pub fn move_component(&mut self, id: ObjectId, delta: i32) -> bool {
         let Some(slot) = self.components.get(&id).copied() else { return false };
         let owner = self.columns[slot.col as usize].entry(slot.row as usize).owner;
-        let list = &mut self.objects.get_mut(&owner).expect("owner alive").components;
-        let Some(i) = list.iter().position(|&c| c == id) else { return false };
-        let j = i as i64 + delta as i64;
-        if j < 0 || j >= list.len() as i64 {
-            return false;
-        }
-        list.swap(i, j as usize);
+        let (i, j) = {
+            let list = &self.objects[&owner].components;
+            let Some(i) = list.iter().position(|&c| c == id) else { return false };
+            let j = i as i64 + delta as i64;
+            if j < 0 || j >= list.len() as i64 {
+                return false;
+            }
+            (i, j as usize)
+        };
+        self.record_before(owner);
+        self.objects.get_mut(&owner).expect("owner alive").components.swap(i, j);
         // The order of same-typed components of this object may have changed.
         self.sort_column(slot.col);
         self.bump();
@@ -744,13 +1037,15 @@ impl Scene {
         Some(self.columns[s.col as usize].entry(s.row as usize))
     }
     pub fn component_mut(&mut self, id: ObjectId) -> Option<&mut ComponentEntry> {
-        if !self.change_logs.is_empty()
-            && let Some(e) = self.component(id)
-        {
-            let ty = e.data.type_id_dyn();
+        let s = *self.components.get(&id)?;
+        if !self.recorders.is_empty() {
+            let owner = self.columns[s.col as usize].entry(s.row as usize).owner;
+            self.record_before(owner);
+        }
+        if !self.change_logs.is_empty() {
+            let ty = self.columns[s.col as usize].entry(s.row as usize).data.type_id_dyn();
             self.note_change(ty, id);
         }
-        let s = self.components.get(&id)?;
         Some(self.columns[s.col as usize].entry_mut(s.row as usize))
     }
     /// The owner of a component or Transform id.
@@ -763,8 +1058,12 @@ impl Scene {
         Some(&col.entries[s.row as usize].data)
     }
     pub fn get_as_mut<T: Component>(&mut self, id: ObjectId) -> Option<&mut T> {
+        let s = *self.components.get(&id)?;
+        if !self.recorders.is_empty() {
+            let owner = self.columns[s.col as usize].entry(s.row as usize).owner;
+            self.record_before(owner);
+        }
         self.note_change(TypeId::of::<T>(), id);
-        let s = self.components.get(&id)?;
         let col = self.columns[s.col as usize].as_any_mut().downcast_mut::<TypedColumn<T>>()?;
         Some(&mut col.entries[s.row as usize].data)
     }
@@ -837,6 +1136,7 @@ impl Scene {
     }
     /// Mutable [`Scene::entries`]; the set and order of components cannot change through it.
     pub fn entries_mut<T: Component>(&mut self) -> &mut [ComponentEntry<T>] {
+        self.record_all_of_type_before::<T>();
         self.note_all_changed(TypeId::of::<T>());
         self.column_mut::<T>().map_or(&mut [], |c| &mut c.entries)
     }
@@ -903,6 +1203,7 @@ impl Scene {
 
     /// Mutable local values; written back and the subtree marked dirty when the guard drops.
     pub fn transform_mut(&mut self, go: ObjectId) -> TransformMut<'_> {
+        self.record_before(go);
         let slot = self.objects.get(&go).expect("transform_mut on a dead object").slot;
         let values = self.tf.values(slot);
         TransformMut { scene: self, go, slot, values }
@@ -1070,8 +1371,18 @@ impl Scene {
         {
             return; // cycle
         }
+        let old_parent = self.parent_of(go);
+        self.record_before(go);
+        match old_parent {
+            Some(p) => self.record_before(p),
+            None => self.record_roots_before(),
+        }
+        match new_parent {
+            Some(p) => self.record_before(p),
+            None => self.record_roots_before(),
+        }
         let world = self.local_to_world(go);
-        match self.parent_of(go) {
+        match old_parent {
             Some(p) => self.objects.get_mut(&p).expect("parent alive").children.retain(|&c| c != go),
             None => self.roots.retain(|&r| r != go),
         }

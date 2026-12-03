@@ -8,6 +8,7 @@
 pub mod archive;
 mod component;
 pub mod components;
+pub mod delta;
 mod scene;
 pub mod serializer;
 mod storage;
@@ -15,6 +16,7 @@ mod transform;
 
 pub use archive::{Archive, JsonReader, JsonWriter, PropInfo, p, p_asset, p_range};
 pub use component::{Component, ComponentRegistry};
+pub use delta::{ComponentRecord, ObjectRecord, SceneDelta};
 pub use scene::{
     GameObject, INSTANCE_CHUNK, InstanceBatch, Scene, SceneListener, SceneSettings, StructureChange, SubtreeChange,
     static_flags,

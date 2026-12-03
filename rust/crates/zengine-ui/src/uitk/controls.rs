@@ -2058,7 +2058,6 @@ impl Handle<Slider> {
         if et.x != x {
             et.x = x;
             dragger.set_extra_translate(et);
-            dragger.mark_dirty_layout();
         }
         fill.set_style("width", &px(x + dw * 0.5));
         self.mark_dirty_repaint();

@@ -58,6 +58,10 @@ pub trait Kind: AsAny + 'static {
     }
     /// Default action, called for each element on the bubble path.
     fn handle_event(&self, e: Element, ev: &mut Event) {}
+    /// Whether `handle_event` acts on `EventType::GeometryChanged` (false avoids building an event per layout box).
+    fn handles_geometry_changed(&self) -> bool {
+        false
+    }
     fn paint_content(&self, e: Element, p: &mut Painter) {}
     fn on_attach(&self, e: Element) {}
     fn on_style_resolved(&self, e: Element) {}
@@ -332,7 +336,7 @@ impl Default for NodeData {
             classes: Vec::new(),
             inline: Vec::new(),
             sheets: Vec::new(),
-            style: Rc::new(ComputedStyle::default()),
+            style: DEFAULT_STYLE.with(Rc::clone),
             style_dirty: true,
             child_style_dirty: false,
             style_uses_parent: false,
@@ -381,6 +385,8 @@ thread_local! {
     static NEXT_CALLBACK: Cell<i32> = const { Cell::new(1) };
     /// A trickle-down GeometryChanged callback was registered (ancestors then hear about layout changes below).
     static GEOMETRY_TRICKLE: Cell<bool> = const { Cell::new(false) };
+    /// Shared initial style for newly created elements before their first restyle.
+    static DEFAULT_STYLE: Rc<ComputedStyle> = Rc::new(ComputedStyle::default());
 }
 
 pub(crate) fn geometry_trickle_used() -> bool {
@@ -522,10 +528,11 @@ impl<T: ?Sized> Handle<T> {
             d.panel.upgrade()
         };
         cn.d.borrow_mut().parent = Some(self.el());
-        raw.mark_dirty_style();
         if let Some(p) = &panel {
             raw.set_panel(Some(p));
             p.bump_structure();
+        } else {
+            raw.mark_dirty_style();
         }
         self.mark_dirty_layout();
         raw
@@ -620,6 +627,10 @@ impl<T: ?Sized> Handle<T> {
             return;
         }
         self.set_panel_rec(p);
+        if let Some(p) = p {
+            self.flag_ancestors_style_dirty();
+            p.request_style();
+        }
         // Once for the whole subtree: the panel drops what belongs to the element or anything under it.
         if let Some(old) = old {
             old.element_detached(self.el());
@@ -633,16 +644,17 @@ impl<T: ?Sized> Handle<T> {
             return;
         }
         if old.is_some() {
-            let mut ev = Event::new(EventType::DetachFromPanel);
-            ev.target = Some(self.el());
-            ev.current_target = Some(self.el());
-            self.invoke_direct(&mut ev);
+            self.invoke_direct(&node, EventType::DetachFromPanel);
         }
         node.d.borrow_mut().panel = p.map_or_else(Weak::new, Rc::downgrade);
-        for c in self.children() {
+        let mut i = 0;
+        loop {
+            let c = node.d.borrow().children.get(i).copied();
+            let Some(c) = c else { break };
             c.set_panel_rec(p);
+            i += 1;
         }
-        if let Some(p) = p {
+        if p.is_some() {
             {
                 let mut d = node.d.borrow_mut();
                 d.style_dirty = true;
@@ -651,21 +663,23 @@ impl<T: ?Sized> Handle<T> {
                 d.measure_cache.clear();
                 d.flex.dirty = true;
             }
-            self.flag_ancestors_style_dirty();
-            p.request_style();
             node.kind.on_attach(self.el());
-            let mut ev = Event::new(EventType::AttachToPanel);
-            ev.target = Some(self.el());
-            ev.current_target = Some(self.el());
-            self.invoke_direct(&mut ev);
+            self.invoke_direct(&node, EventType::AttachToPanel);
         }
     }
 
-    /// Calls the callbacks registered for `ev.ty` directly (attach / detach notifications).
-    fn invoke_direct(self, ev: &mut Event) {
-        let cbs: Vec<Callback> = self.node().d.borrow().callbacks.iter().filter(|c| c.ty == ev.ty).cloned().collect();
+    /// Calls the callbacks registered for `ty` directly (attach / detach notifications).
+    fn invoke_direct(self, node: &Node, ty: EventType) {
+        let has = node.d.borrow().callbacks.iter().any(|c| c.ty == ty);
+        if !has {
+            return;
+        }
+        let cbs: Vec<Callback> = node.d.borrow().callbacks.iter().filter(|c| c.ty == ty).cloned().collect();
+        let mut ev = Event::new(ty);
+        ev.target = Some(self.el());
+        ev.current_target = Some(self.el());
         for cb in cbs {
-            (cb.f)(ev);
+            (cb.f)(&mut ev);
         }
     }
 
@@ -705,11 +719,21 @@ impl<T: ?Sized> Handle<T> {
     }
 
     pub fn add_class(self, c: &str) {
-        if c.is_empty() || self.has_class(c) {
+        if c.is_empty() {
             return;
         }
-        self.node().d.borrow_mut().classes.push(c.to_string());
-        self.mark_dirty_class(c);
+        let node = self.node();
+        let skip_dirty = {
+            let mut d = node.d.borrow_mut();
+            if d.classes.iter().any(|x| x == c) {
+                return;
+            }
+            d.classes.push(c.to_string());
+            d.panel.strong_count() == 0 && d.style_dirty && d.children.is_empty()
+        };
+        if !skip_dirty {
+            self.mark_dirty_class(c);
+        }
     }
     pub fn remove_class(self, c: &str) {
         let node = self.node();
@@ -1028,12 +1052,17 @@ impl<T: ?Sized> Handle<T> {
     /// painted bounds.
     pub(crate) fn invalidate_layout(self) {
         let mut a = Some(self.el());
+        let mut first = true;
         while let Some(x) = a {
             let node = x.node();
             let mut d = node.d.borrow_mut();
+            if !first && d.flex.dirty && d.ink_epoch == 0 {
+                break;
+            }
             d.flex.dirty = true;
             d.ink_epoch = 0;
             a = d.parent;
+            first = false;
         }
     }
     /// The element's picture changed: the painted bounds of it and its ancestors are measured again on the next

@@ -168,3 +168,59 @@ fn asset_fonts_resolve_through_the_database() {
     let w1 = measure_text("Hello", &guid, 16.0, 1.0, 0.0, false, 0.0);
     assert!((w1.x - w0.x).abs() < 0.5, "same font file: {} vs {}", w0.x, w1.x);
 }
+
+#[test]
+fn idle_document_skips_repaint_and_reuses_cached_geometry() {
+    register_builtin_components();
+    FontLibrary::get().set_default_font(font());
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "Assets/UI/Idle.uxml", UXML);
+    let mut db = AssetDatabase::new();
+    db.set_project_root(tmp.path());
+    db.refresh();
+    let menu = db.ref_from_path("Assets/UI/Idle.uxml");
+
+    let mut scene = Scene::new();
+    let go = scene.create("HUD", None);
+    let doc = scene.add(go, UIDocument { source_asset: menu, ..Default::default() }).unwrap();
+
+    let mut ui = UiSystem::new();
+    let mut first = UiDrawData::default();
+    ui.build(&scene, &mut db, 1920, 1080, &mut first);
+    let passes0 = ui.documents().panel_for(doc).unwrap().paint_passes();
+    assert!(passes0 >= 1);
+
+    // Second frame with nothing changed: must not call Panel::paint again, yet outputs identical geometry.
+    let mut second = UiDrawData::default();
+    ui.build(&scene, &mut db, 1920, 1080, &mut second);
+    assert_eq!(ui.documents().panel_for(doc).unwrap().paint_passes(), passes0);
+    assert_eq!(second.vertices.len(), first.vertices.len());
+    assert_eq!(second.batches.len(), first.batches.len());
+    for (a, b) in first.vertices.iter().zip(&second.vertices) {
+        assert_eq!(a.pos, b.pos);
+        assert_eq!(a.uv, b.uv);
+        assert_eq!(a.color, b.color);
+    }
+
+    // Mutating an element marks the panel dirty and repaints exactly once.
+    let root = document_root(doc).unwrap();
+    let label = root.q("", "", "Label").unwrap();
+    label.set_text("Updated label");
+    let mut third = UiDrawData::default();
+    ui.build(&scene, &mut db, 1920, 1080, &mut third);
+    assert_eq!(ui.documents().panel_for(doc).unwrap().paint_passes(), passes0 + 1);
+    let mut fourth = UiDrawData::default();
+    ui.build(&scene, &mut db, 1920, 1080, &mut fourth);
+    assert_eq!(ui.documents().panel_for(doc).unwrap().paint_passes(), passes0 + 1);
+
+    // Live-content elements keep repainting every frame.
+    let box_el = root.q_name("box").unwrap();
+    box_el.set_live_content(true);
+    box_el.set_generate_visual_content(|_, _| {});
+    let mut live1 = UiDrawData::default();
+    ui.build(&scene, &mut db, 1920, 1080, &mut live1);
+    let live_passes = ui.documents().panel_for(doc).unwrap().paint_passes();
+    let mut live2 = UiDrawData::default();
+    ui.build(&scene, &mut db, 1920, 1080, &mut live2);
+    assert_eq!(ui.documents().panel_for(doc).unwrap().paint_passes(), live_passes + 1);
+}

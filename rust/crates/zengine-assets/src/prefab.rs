@@ -14,7 +14,7 @@ use std::path::Path;
 use serde_json::Map;
 use zengine_core::{Json, NULL_ID, ObjectId, files};
 use zengine_scene::components::ScriptComponent;
-use zengine_scene::{JsonReader, JsonWriter, Scene, SceneSerializer, Transform};
+use zengine_scene::{JsonReader, Scene, SceneSerializer, Transform};
 
 use crate::AssetDatabase;
 
@@ -106,16 +106,10 @@ fn nth_component(scene: &Scene, go: ObjectId, type_name: &str, n: usize) -> Opti
 }
 
 fn describe_json(scene: &mut Scene, go: ObjectId, c: Comp) -> Map<String, Json> {
-    let mut props = Map::new();
     match c {
-        Comp::Transform => props = scene.transform(go).props_json(),
-        Comp::Id(id) => {
-            if let Some(e) = scene.component_mut(id) {
-                e.data.describe(&mut JsonWriter::new(&mut props));
-            }
-        }
+        Comp::Transform => scene.transform(go).props_json(),
+        Comp::Id(id) => scene.describe_component_json(id).unwrap_or_default(),
     }
-    props
 }
 
 fn enabled_of(scene: &Scene, c: Comp) -> bool {
