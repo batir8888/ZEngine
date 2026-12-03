@@ -3,10 +3,11 @@
 
 use super::super::custom;
 use super::super::instance_cull::{self, InstanceCull};
+use super::super::mesh_pool;
 use super::super::occlusion::{Occlusion, ViewCulling};
 use super::super::timers::{Span, Timers};
 use super::super::*;
-use super::items::{Culling, Draw, Part, PoolKey, PooledRuns};
+use super::items::{Culling, Draw, Part, PoolKey, PooledLmRuns, PooledRuns};
 use super::resources::{
     CustomSamplers, DrawList, MESH_SRVS, MaterialBinds, NO_PAGE, OwnLightmapMesh, OwnLightmaps, OwnMesh, SceneViews,
     TextureSamplers, custom_binds,
@@ -40,6 +41,7 @@ pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
     pub(super) single: &'a Program,
     pub(super) inst: &'a Program,
     pub(super) inst_bindless: Option<&'a Program>,
+    pub(super) lm_bindless: Option<&'a Program>,
     pub(super) lit: &'a Program,
     pub(super) skinned: &'a Program,
     pub(super) sky: &'a Program,
@@ -74,6 +76,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     targets: &ForwardTargets<'_, B>,
     programs: &ForwardPrograms<'_, B>,
     lightmaps: &mut LightmapState<OwnLightmapMesh<B>>,
+    lm_mesh_pool: &mesh_pool::MeshPool<B>,
     cull: &mut InstanceCull<B>,
     occlusion: &mut Occlusion<B>,
     shaders: &mut ShaderLibrary,
@@ -127,9 +130,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             culled.push((c.batch, buffers));
         }
     }
-    // Instanced runs: consecutive opaque items with the same mesh, material, tint and shadow
-    // receiving, none skinned, fading between LOD levels or lightmapped. Transparent ones one at a time, back to
-    // front.
+    // Instanced runs: consecutive opaque items with the same mesh, material (or compatible bindless materials), tint
+    // and shadow receiving, none skinned, fading between LOD levels or lightmapped. Transparent ones one at a time,
+    // back to front.
+    let multi = multi_draw_casters() && !capturing && !overdraw;
+    let item_mat_id = |it: &Item| -> Option<u32> {
+        programs.inst_bindless.and(material_ids).and_then(|ids| ids.get(&(Arc::as_ptr(it.mat) as usize)).copied())
+    };
     let same = |a: &Item, b: &Item| {
         let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
         match (&ra.instances, &rb.instances) {
@@ -137,12 +144,22 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             (None, None) => {}
             _ => return false,
         }
+        let mat_same = Arc::ptr_eq(a.mat, b.mat)
+            || (multi
+                && a.shader.is_none()
+                && b.shader.is_none()
+                && ra.gpu.page != NO_PAGE
+                && a.mat.double_sided == b.mat.double_sided
+                && item_mat_id(a).is_some()
+                && item_mat_id(b).is_some()
+                && materials[&(Arc::as_ptr(a.mat) as usize)].sampler
+                    == materials[&(Arc::as_ptr(b.mat) as usize)].sampler);
         !capturing
             && custom_material::share_run(a, b, ra, rb)
             && ra.gpu.id == rb.gpu.id
             && ra.skin.is_none()
             && rb.skin.is_none()
-            && Arc::ptr_eq(a.mat, b.mat)
+            && mat_same
             && ra.receive_shadows == rb.receive_shadows
             && ra.tint == rb.tint
             && !lod_fade.contains_key(&ra.go)
@@ -164,7 +181,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         opaque_runs.into_iter().map(|run| (run, false)).chain(transparent.chunks(1).map(|run| (run, true))).collect();
     // Objects baked with lightmaps: shaded, one at a time (each has its own lightmap rectangle), with
     // their lightmap meshes.
-    let mut lightmap_gpu = OwnLightmaps::<B> { device, list, failed: None };
+    let mut lightmap_gpu = OwnLightmaps::<B> { device, pool: lm_mesh_pool, list, failed: None };
     let mut lightmapped: Vec<Option<Lightmapped<OwnLightmapMesh<B>>>> = runs
         .iter()
         .map(|&(run, _)| {
@@ -224,10 +241,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     }
     // Instanced runs of built-in materials whose meshes lie in the pool: drawn from its page, so that neighbouring
     // runs of a material (or across materials when bindless is on) go by one multi-draw ([`PooledRuns`], backlog G-3).
-    let multi = multi_draw_casters() && !capturing && !overdraw;
-    let mat_id_of = |run: &[Item]| -> Option<u32> {
-        programs.inst_bindless.and(material_ids).and_then(|ids| ids.get(&(Arc::as_ptr(run[0].mat) as usize)).copied())
-    };
+    let mat_id_of = |run: &[Item]| -> Option<u32> { item_mat_id(&run[0]) };
     let pooled: Vec<bool> = (runs.iter().zip(&lightmapped).zip(&customs))
         .map(|((&(run, transparent), lightmap), custom)| {
             let r = draws[run[0].rec].r;
@@ -273,11 +287,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     });
                     return Culling::Chunks(chunks.collect());
                 }
-                let recs = run.iter().map(|it| (draws[it.rec].slot as usize, draws[it.rec].r));
+                let bindless = pooled[k] && mat_id_of(run).is_some();
+                let recs = run.iter().map(|it| {
+                    (draws[it.rec].slot as usize, draws[it.rec].r, if bindless { item_mat_id(it) } else { None })
+                });
                 let indices = lightmap.as_ref().map_or(r.gpu.indices, |lm| lm.mesh.mesh.indices);
                 let geometry = if pooled[k] { (r.gpu.first_index, r.gpu.first_vertex as i32) } else { (0, 0) };
-                let mat_id = if pooled[k] { mat_id_of(run) } else { None };
-                match gather.add_run(recs, indices, geometry, transparent, mat_id) {
+                match gather.add_run(recs, indices, geometry, transparent, bindless) {
                     Some((offset, step, stream)) => Culling::Indirect(offset, step, stream),
                     None => Culling::Plain,
                 }
@@ -338,12 +354,18 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
         let mut blending = false;
         let mut waiting: Option<PooledRuns<'_, B>> = None;
+        let mut waiting_lm: Option<PooledLmRuns<'_, B>> = None;
         for (k, &(run, transparent_pass)) in these.iter().enumerate() {
             if (transparent_pass || k >= unculled) && part == Part::Early {
                 break;
             }
-            if transparent_pass && let Some(w) = waiting.take() {
-                w.draw(list)?;
+            if transparent_pass {
+                if let Some(w) = waiting.take() {
+                    w.draw(list)?;
+                }
+                if let Some(w) = waiting_lm.take() {
+                    w.draw(list)?;
+                }
             }
             if transparent_pass && !blending {
                 if let Some(snapshot) = targets.opaque_snapshot {
@@ -437,6 +459,90 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 None => PoolKey::Material(mat_key, Arc::as_ptr(&mesh.vb) as usize),
             };
+            // Lightmapped bindless MDI: neighbouring lightmapped opaque built-in draws on the same lightmap pool page
+            // share one `VSMeshLMInst` multi-draw.
+            let lm_bindless = lightmap
+                .filter(|lm| {
+                    multi
+                        && !overlay
+                        && !transparent_pass
+                        && custom.is_none()
+                        && !lod_fade.contains_key(&r.go)
+                        && matches!(plan, None | Some(Culling::Plain))
+                        && lm.mesh.mesh.page != NO_PAGE
+                        && programs.lm_bindless.is_some()
+                })
+                .and_then(|lm| {
+                    let mid = item_mat_id(it)?;
+                    let aid = lm.atlas.as_own::<B>().and_then(|v| device.bindless_index(v))?;
+                    Some((lm, mid, aid))
+                });
+            if let Some((lm, mid, aid)) = lm_bindless {
+                if let Some(w) = waiting.take() {
+                    w.draw(list)?;
+                    bound_mesh = None;
+                }
+                let lm_object = frame::object_cb(
+                    true,
+                    &r.world,
+                    &r.normal,
+                    r.tint,
+                    (1.0, false),
+                    r.receive_shadows,
+                    Some([1.0, 1.0, 0.0, 0.0]),
+                );
+                let lm_key = PoolKey::Bindless(
+                    it.mat.double_sided,
+                    materials[&mat_key].sampler,
+                    Arc::as_ptr(&lm.mesh.mesh.vb) as usize,
+                );
+                if let Some(w) = waiting_lm.take() {
+                    if w.joins(lm_key, &lm_object) {
+                        waiting_lm = Some(w);
+                    } else {
+                        w.draw(list)?;
+                        bound_mesh = None;
+                    }
+                }
+                if let Some(w) = waiting_lm.as_mut() {
+                    w.add(&lm.mesh, r, mid, aid, lm.scale_offset);
+                } else {
+                    let program = programs.lm_bindless.expect("bindless lightmap program");
+                    let mut key = PipelineKey::with_id(
+                        program.id,
+                        VertexKind::MeshLightmappedInstanced,
+                        Some(targets.main_format),
+                        Some(DEPTH_FORMAT),
+                    );
+                    (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
+                    key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                    key.wireframe = targets.draw_mode == DrawMode::Wireframe;
+                    list.set_pipeline(pipelines.get(device, program, &key)?);
+                    let mb = &materials[&mat_key];
+                    let [clamped, compare, point] =
+                        [programs.samplers.clamped, programs.samplers.compare, programs.samplers.point];
+                    list.set_samplers(&[mb.sampler, compare, point, clamped])?;
+                    let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+                    scene_views.bind(&mut binds);
+                    list.set_resources(&binds)?;
+                    list.set_constants(1, bytemuck::bytes_of(&lm_object))?;
+                    bound_mat = None;
+                    let mut w = PooledLmRuns::new(lm_key, lm_object, &lm.mesh);
+                    w.add(&lm.mesh, r, mid, aid, lm.scale_offset);
+                    waiting_lm = Some(w);
+                    bound_mesh = None;
+                }
+                if plan.is_none() {
+                    stats.draw_calls += 1;
+                    stats.objects += 1;
+                    stats.triangles += tris;
+                }
+                continue;
+            }
+            if let Some(w) = waiting_lm.take() {
+                w.draw(list)?;
+                bound_mesh = None;
+            }
             if let Some(w) = waiting.take() {
                 if pool && w.joins(pool_key, &pool_object, pool_args) {
                     waiting = Some(w);
@@ -446,7 +552,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
             }
             if let Some(w) = waiting.as_mut() {
-                w.add(mesh, run.iter().map(|it| draws[it.rec].r), bindless_id, pool_args.is_some());
+                let is_bindless = bindless_id.is_some();
+                w.add(
+                    mesh,
+                    run.iter().map(|it| (draws[it.rec].r, if is_bindless { item_mat_id(it) } else { None })),
+                    is_bindless,
+                    pool_args.is_some(),
+                );
                 if plan.is_none() {
                     stats.draw_calls += 1;
                     stats.objects += run.len() as i32;
@@ -469,7 +581,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 if let Some(lm) = lightmap {
                     binds[24] = Bind::Texture(lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?);
-                    list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
+                    list.set_vertex_buffer(1, &lm.mesh.uv2, lm.mesh.uv2_offset());
                 }
                 list.set_samplers(&samplers)?;
                 list.set_resources(&binds)?;
@@ -531,7 +643,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 (bound_mat, bound_mesh) = (None, None);
                 continue;
             }
-            if let Some(mid) = bindless_id {
+            if bindless_id.is_some() {
                 let program = programs.inst_bindless.expect("bindless program");
                 let mut key = PipelineKey::with_id(
                     program.id,
@@ -553,7 +665,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_constants(1, bytemuck::bytes_of(&pool_object))?;
                 bound_mat = None;
                 let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
-                w.add(mesh, run.iter().map(|it| draws[it.rec].r), Some(mid), pool_args.is_some());
+                w.add(mesh, run.iter().map(|it| (draws[it.rec].r, item_mat_id(it))), true, pool_args.is_some());
                 waiting = Some(w);
                 bound_mesh = None;
                 if plan.is_none() {
@@ -630,7 +742,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             if pool {
                 // The first of pooled runs: its state is bound, its draw waits for the next runs.
                 let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
-                w.add(mesh, run.iter().map(|it| draws[it.rec].r), None, pool_args.is_some());
+                w.add(mesh, run.iter().map(|it| (draws[it.rec].r, None)), false, pool_args.is_some());
                 waiting = Some(w);
                 bound_mesh = None;
                 if plan.is_none() {
@@ -649,7 +761,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
             }
             if let Some(lm) = lightmap {
-                list.set_vertex_buffer(1, &lm.mesh.uv2, 0);
+                list.set_vertex_buffer(1, &lm.mesh.uv2, lm.mesh.uv2_offset());
             }
             if let Some(pose) = pose {
                 // Vertices skinned into world space: the bone palette and the joints and weights.
@@ -725,6 +837,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             }
         }
         if let Some(w) = waiting.take() {
+            w.draw(list)?;
+        }
+        if let Some(w) = waiting_lm.take() {
             w.draw(list)?;
         }
         timers.end(list, section);

@@ -83,7 +83,12 @@ fn bindless_matches_fallback() {
     );
     db.register_transient_texture(
         "bl:albedo_b",
-        Some(tex_2x2(true, [[50, 180, 220, 255], [220, 50, 190, 255], [190, 220, 60, 255], [240, 240, 240, 255]])),
+        Some(Arc::new(Texture {
+            filter_mode: 0,
+            wrap_mode: 1,
+            ..(*tex_2x2(true, [[50, 180, 220, 255], [220, 50, 190, 255], [190, 220, 60, 255], [240, 240, 240, 255]]))
+                .clone()
+        })),
     );
     db.register_transient_texture(
         "bl:cutout_tex",
@@ -310,6 +315,199 @@ fn bindless_texture_drop_and_reuse() {
     let center2 = &px2[(32 * 64 + 32) * 4..(32 * 64 + 32) * 4 + 4];
     assert!(center2[1] > 180 && center2[0] < 40 && center2[2] < 40, "expected green, got {center2:?}");
 
+    let msgs = r.debug_messages();
+    assert!(msgs.is_empty(), "backend debug messages:\n{}", msgs.join("\n"));
+}
+
+#[test]
+fn bindless_cutout_shadows_match_fallback() {
+    let Some(mut r) = renderer() else { return };
+    if !r.bindless_supported() {
+        skip_or_fail("device does not support bindless textures");
+        return;
+    }
+
+    let mut db = AssetDatabase::new();
+    db.register_transient_texture(
+        "bl:cut_a",
+        Some(tex_2x2(true, [[255, 80, 40, 255], [255, 80, 40, 0], [40, 80, 255, 0], [40, 80, 255, 255]])),
+    );
+    db.register_transient_texture(
+        "bl:cut_b",
+        Some(Arc::new(Texture {
+            filter_mode: 0,
+            wrap_mode: 1,
+            ..(*tex_2x2(true, [[80, 240, 80, 0], [80, 240, 80, 255], [240, 240, 80, 255], [240, 240, 80, 0]])).clone()
+        })),
+    );
+    db.register_transient_material(
+        "bl:ground",
+        Some(Arc::new(Material { color: Color::WHITE, roughness: 0.9, ..Default::default() })),
+    );
+    for (i, (tex, ds, cutoff)) in
+        [("bl:cut_a", false, 0.5), ("bl:cut_b", false, 0.4), ("bl:cut_a", true, 0.6), ("bl:cut_b", true, 0.5)]
+            .into_iter()
+            .enumerate()
+    {
+        db.register_transient_material(
+            &format!("bl:cut_mat{i}"),
+            Some(Arc::new(Material {
+                color: Color::WHITE,
+                albedo_map: tex.into(),
+                blend_mode: 1,
+                cutoff,
+                double_sided: ds,
+                ..Default::default()
+            })),
+        );
+    }
+
+    let mut scene = Scene::new();
+    let sun = scene.create("Sun", None);
+    scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(55.0, -30.0, 0.0));
+    scene.add(sun, Light { intensity: 2.0, shadows: true, ..Default::default() });
+    add_mesh(&mut scene, "Floor", Vec3::ZERO, Vec3::new(2.0, 1.0, 2.0), "builtin:Plane", "bl:ground");
+    add_mesh(&mut scene, "C0", Vec3::new(-3.0, 1.2, 0.0), Vec3::ONE, "builtin:Cube", "bl:cut_mat0");
+    add_mesh(&mut scene, "C1", Vec3::new(-1.0, 1.2, 0.0), Vec3::ONE, "builtin:Sphere", "bl:cut_mat1");
+    add_mesh(&mut scene, "C2", Vec3::new(1.0, 1.2, 0.0), Vec3::ONE, "builtin:Cylinder", "bl:cut_mat2");
+    add_mesh(&mut scene, "C3", Vec3::new(3.0, 1.2, 0.0), Vec3::ONE, "builtin:Cube", "bl:cut_mat3");
+
+    let eye = Vec3::new(0.0, 5.5, -7.5);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.5, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(50.0 * DEG2RAD, W as f32 / H as f32, 0.1, 100.0),
+        draw_debug_lines: false,
+        shadows: true,
+        ..Default::default()
+    };
+    let (mut rt_on, mut rt_off) = (r.create_render_target(W, H), r.create_render_target(W, H));
+    r.set_bindless(true);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt_on);
+    let img_on = r.readback_rgba(&rt_on).unwrap();
+    r.set_bindless(false);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt_off);
+    let img_off = r.readback_rgba(&rt_off).unwrap();
+    assert_images_close(&img_on, &img_off, "cutout shadows");
+    let msgs = r.debug_messages();
+    assert!(msgs.is_empty(), "backend debug messages:\n{}", msgs.join("\n"));
+}
+
+#[test]
+fn bindless_lightmaps_match_fallback() {
+    use zengine_gi::{BakeJob, BakeScene, BakeSettings, lightmap_targets};
+    use zengine_scene::static_flags;
+
+    let Some(mut r) = renderer() else { return };
+    if !r.bindless_supported() {
+        skip_or_fail("device does not support bindless textures");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+
+    db.register_transient_texture(
+        "bl:lm_tex_a",
+        Some(tex_2x2(true, [[220, 160, 120, 255], [180, 210, 140, 255], [140, 170, 220, 255], [230, 230, 200, 255]])),
+    );
+    db.register_transient_texture(
+        "bl:lm_tex_b",
+        Some(Arc::new(Texture { filter_mode: 0, wrap_mode: 1, ..(*tex_1x1(true, [160, 200, 240, 255])).clone() })),
+    );
+    db.register_transient_material(
+        "bl:lm_floor",
+        Some(Arc::new(Material { color: Color::WHITE, albedo_map: "bl:lm_tex_a".into(), ..Default::default() })),
+    );
+    db.register_transient_material(
+        "bl:lm_box_a",
+        Some(Arc::new(Material {
+            color: Color::rgba(0.9, 0.7, 0.6, 1.0),
+            albedo_map: "bl:lm_tex_b".into(),
+            ..Default::default()
+        })),
+    );
+    db.register_transient_material(
+        "bl:lm_box_b",
+        Some(Arc::new(Material { color: Color::rgba(0.6, 0.9, 0.7, 1.0), double_sided: true, ..Default::default() })),
+    );
+
+    let mut scene = Scene::new();
+    scene.settings.ambient = Color::BLACK;
+    scene.settings.sky_top = Color::BLACK;
+    scene.settings.sky_horizon = Color::BLACK;
+    scene.settings.sky_ground = Color::BLACK;
+
+    for (name, pos, scale, mesh, mat) in [
+        ("Floor", Vec3::ZERO, Vec3::new(1.2, 1.0, 1.2), "builtin:Plane", "bl:lm_floor"),
+        ("CubeA", Vec3::new(-2.0, 0.5, 0.0), Vec3::ONE, "builtin:Cube", "bl:lm_box_a"),
+        ("CubeB", Vec3::new(2.0, 0.5, 0.5), Vec3::new(1.2, 1.0, 1.2), "builtin:Cube", "bl:lm_box_b"),
+        ("SphereC", Vec3::new(0.0, 0.6, 2.0), Vec3::ONE, "builtin:Sphere", "bl:lm_box_a"),
+    ] {
+        let go = scene.create(name, None);
+        {
+            let mut t = scene.transform_mut(go);
+            t.local_position = pos;
+            t.local_scale = scale;
+        }
+        scene.get_mut(go).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+        let id = scene.add_component(go, "MeshRenderer").unwrap();
+        let mr = scene.get_as_mut::<MeshRenderer>(id).unwrap();
+        mr.mesh = mesh.into();
+        mr.material = mat.into();
+    }
+    let lamp = scene.create("Lamp", None);
+    scene.transform_mut(lamp).local_position = Vec3::new(0.0, 3.5, -1.0);
+    let lid = scene.add_component(lamp, "Light").unwrap();
+    {
+        let l = scene.get_as_mut::<Light>(lid).unwrap();
+        l.light_type = 1;
+        l.range = 14.0;
+        l.intensity = 5.0;
+        l.color = Color::WHITE;
+        l.lightmapping = 2;
+    }
+
+    let targets = lightmap_targets(&mut db, &scene);
+    assert_eq!(targets.len(), 4);
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(&mut db, &scene),
+        &[],
+        &targets,
+        BakeSettings { lightmap_samples: 24, passes: 1, texels_per_unit: 4.0, ..Default::default() },
+        zengine_gi_gpu::tracer(),
+    );
+    job.wait();
+    let data = job.take_result().unwrap();
+    std::fs::write(dir.path().join("Assets/Main.lighting"), data.to_json().to_string()).unwrap();
+    db.refresh();
+    scene.settings.lighting_data = db.ref_from_path("Assets/Main.lighting");
+
+    let eye = Vec3::new(0.0, 4.5, -6.5);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(0.0, 0.4, 0.5), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(50.0 * DEG2RAD, W as f32 / H as f32, 0.1, 100.0),
+        clear_color: Color::BLACK,
+        use_skybox: false,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+
+    let (mut rt_on, mut rt_off) = (r.create_render_target(W, H), r.create_render_target(W, H));
+    r.set_bindless(true);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt_on);
+    let img_on = r.readback_rgba(&rt_on).unwrap();
+    r.set_bindless(false);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt_off);
+    let img_off = r.readback_rgba(&rt_off).unwrap();
+    assert_images_close(&img_on, &img_off, "lightmaps");
+    let lit_pixels = img_on.as_chunks::<4>().0.iter().filter(|p| p[0] > 40 || p[1] > 40 || p[2] > 40).count();
+    assert!(lit_pixels > 500, "expected lit lightmapped pixels, got {lit_pixels}");
     let msgs = r.debug_messages();
     assert!(msgs.is_empty(), "backend debug messages:\n{}", msgs.join("\n"));
 }

@@ -4,10 +4,10 @@ use super::super::custom;
 use super::super::instance_cull::{self, InstanceCull};
 use super::super::*;
 use super::items::{CASTS, CUTOUT_BLEND, Draw, ListOrders, lap};
-use super::resources::{CustomSamplers, CutoutBinds, DrawList, NO_PAGE, TextureSamplers, custom_binds};
+use super::resources::{CustomSamplers, CutoutBinds, DrawList, MESH_SRVS, NO_PAGE, TextureSamplers, custom_binds};
 use crate::cb::{InstanceData, ObjectCb};
 use crate::renderer::frame;
-use crate::rhi;
+use crate::rhi::{self, BufferRange};
 
 /// A depth array the shadow passes draw into a layer at a time and the main pass samples whole.
 pub(super) struct ShadowMap<B: OwnBackend> {
@@ -250,11 +250,15 @@ impl<'a, B: OwnBackend> CasterKeys<'a, B> {
 pub(super) struct ShadowContext<'a, B: OwnBackend> {
     pub(super) shadow: &'a Program,
     pub(super) shadow_cutout: &'a Program,
+    pub(super) shadow_cutout_bindless: Option<&'a Program>,
     pub(super) shadow_skinned: &'a Program,
     pub(super) shadow_cutout_skinned: &'a Program,
     pub(super) white: &'a B::View,
     /// Constants, albedo and sampler of cutout materials by address.
     pub(super) cutouts: &'a CutoutBinds<B>,
+    /// Bindless material table (`t34`) and material pointer → table index map.
+    pub(super) material_table: Option<(&'a B::Buffer, BufferRange)>,
+    pub(super) material_ids: Option<&'a FastMap<usize, u32>>,
     pub(super) custom_samplers: CustomSamplers<B>,
     pub(super) black: &'a B::View,
     pub(super) time: f32,
@@ -444,9 +448,36 @@ fn shadow_pass<B: OwnBackend>(
     };
     let plain: Vec<&Caster> = seen.plain.iter().map(|&i| &casters.plain[i as usize]).collect();
     draw_runs(list, [cx.shadow, cx.shadow_skinned], &plain, multi_draw_casters())?;
-    // Cutout casters per material and alpha of the tint (what the pixels are dropped by), by mesh within.
+    // Cutout casters: with bindless + MDI, pooled static casters sharing (two_sided, sampler, page, tint.a) go in one
+    // multi-draw reading from the GPU material table (`t34`); skinned, chunked or fallback casters go per material.
     let cut: Vec<&Caster> = seen.cut.iter().map(|&i| &casters.cut[i as usize]).collect();
-    for group in cut.chunk_by(|a, b| a.group == b.group) {
+    type CutBucket<'c, S> = (bool, S, u32, u32, Vec<(u64, &'c Caster, u32)>);
+    let mut cut_buckets: Vec<CutBucket<'_, B::Sampler>> = Vec::new();
+    let mut cut_fallback: Vec<&Caster> = Vec::new();
+    if multi_draw_casters()
+        && let (Some(_), Some(_), Some(mat_ids)) = (cx.shadow_cutout_bindless, cx.material_table, cx.material_ids)
+    {
+        for &c in &cut {
+            let mesh = &draws[c.draw as usize].r.gpu;
+            if !c.skin
+                && !c.chunk
+                && mesh.page != NO_PAGE
+                && let Some(&mat_id) = mat_ids.get(&c.group.0)
+            {
+                let sampler = cx.cutouts[&c.group.0].2;
+                let key = (c.two_sided, sampler, mesh.page, c.group.1);
+                match cut_buckets.iter_mut().find(|b| (b.0, b.1, b.2, b.3) == key) {
+                    Some(b) => b.4.push((c.mesh, c, mat_id)),
+                    None => cut_buckets.push((key.0, key.1, key.2, key.3, vec![(c.mesh, c, mat_id)])),
+                }
+            } else {
+                cut_fallback.push(c);
+            }
+        }
+    } else {
+        cut_fallback = cut;
+    }
+    for group in cut_fallback.chunk_by(|a, b| a.group == b.group) {
         let (cb, albedo, sampler) = &cx.cutouts[&group[0].group.0];
         let mut o = ObjectCb::zeroed();
         o.world = cb::mat(&Mat4::IDENTITY);
@@ -457,6 +488,42 @@ fn shadow_pass<B: OwnBackend>(
         list.set_resources(&[Bind::Texture(albedo)])?;
         list.set_samplers(&[*sampler])?;
         draw_runs(list, [cx.shadow_cutout, cx.shadow_cutout_skinned], group, false)?;
+    }
+    if let (Some(prog), Some((mat_buf, mat_range))) = (cx.shadow_cutout_bindless, cx.material_table) {
+        for (two_sided, sampler, _, tint_a_bits, mut bucket) in cut_buckets {
+            bucket.sort_unstable_by_key(|&(mesh_id, _, _)| mesh_id);
+            let page = &draws[bucket[0].1.draw as usize].r.gpu;
+            let mut o = ObjectCb::zeroed();
+            o.world = cb::mat(&Mat4::IDENTITY);
+            o.tint = [1.0, 1.0, 1.0, f32::from_bits(tint_a_bits)];
+            list.set_constants(1, bytemuck::bytes_of(&o))?;
+            let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+            binds[34] = Bind::Buffer(mat_buf, mat_range);
+            list.set_resources(&binds)?;
+            list.set_samplers(&[sampler])?;
+            list.set_pipeline(pipelines.get(device, prog, &key_of(prog, VertexKind::MeshInstanced, two_sided))?);
+            list.set_vertex_buffer(0, &page.vb, 0);
+            list.set_index_buffer(&page.ib, 0, true);
+            instances.clear();
+            commands.clear();
+            for same in bucket.chunk_by(|a, b| a.0 == b.0) {
+                let mesh = &draws[same[0].1.draw as usize].r.gpu;
+                commands.push(rhi::DrawIndexed {
+                    indices: mesh.indices,
+                    instances: same.len() as u32,
+                    first_index: mesh.first_index,
+                    base_vertex: mesh.first_vertex as i32,
+                    first_instance: instances.len() as u32,
+                });
+                instances.extend(
+                    same.iter().map(|&(_, c, mat_id)| {
+                        InstanceData::with_material(&draws[c.draw as usize].r.world, None, mat_id)
+                    }),
+                );
+            }
+            list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
+            list.draw_indexed_multi(&commands)?;
+        }
     }
     // Casters with a ShadowCaster pass: one draw each with their own program, properties and textures; instanced ones
     // together, of one pass, mesh and tint.

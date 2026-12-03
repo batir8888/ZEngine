@@ -287,15 +287,24 @@ pub(super) fn sky_texture<B: OwnBackend>(device: &B::Device, image: &SkyImage) -
     Ok(Some(View::own(Arc::new(device.create_view(&texture, &whole(&desc))?))))
 }
 
-/// A lightmapped renderer's mesh on the GPU: the split vertices and the lightmap UVs (the second stream).
+/// A lightmapped renderer's mesh on the GPU: the split vertices and the lightmap UVs (the second stream), placed in a
+/// shared page of the lightmap mesh pool.
 pub(in crate::renderer) struct OwnLightmapMesh<B: OwnBackend> {
     pub(super) mesh: OwnMesh<B>,
-    pub(super) uv2: B::Buffer,
+    pub(super) uv2: Arc<B::Buffer>,
+}
+
+impl<B: OwnBackend> OwnLightmapMesh<B> {
+    /// Byte offset of this mesh's lightmap UVs in its pool page.
+    pub(super) fn uv2_offset(&self) -> u64 {
+        self.mesh.first_vertex as u64 * mesh_pool::UV2_BYTES
+    }
 }
 
 /// [`LightmapGpu`] here, through the frame's list; the first failure kept for the pass to return.
 pub(super) struct OwnLightmaps<'a, B: OwnBackend> {
     pub(super) device: &'a B::Device,
+    pub(super) pool: &'a mesh_pool::MeshPool<B>,
     pub(super) list: &'a mut B::CommandList,
     pub(super) failed: Option<String>,
 }
@@ -310,25 +319,21 @@ impl<B: OwnBackend> OwnLightmaps<'_, B> {
 
     fn try_mesh(&mut self, vertices: &[u8], indices: &[u32], uv2: &[u8]) -> Result<OwnLightmapMesh<B>, String> {
         let index_bytes: &[u8] = bytemuck::cast_slice(indices);
-        let vb = self.device.create_buffer(vertices.len() as u64, BufferUsage::VERTEX)?;
-        let ib = self.device.create_buffer(index_bytes.len() as u64, BufferUsage::INDEX)?;
-        let uv = self.device.create_buffer(uv2.len() as u64, BufferUsage::VERTEX)?;
-        self.list.write_buffer(&vb, 0, vertices)?;
-        self.list.write_buffer(&ib, 0, index_bytes)?;
-        self.list.write_buffer(&uv, 0, uv2)?;
+        let placed = self.pool.place_uv2(self.device, self.list, vertices, index_bytes, uv2)?;
+        let uv2_buf = placed.uv2.expect("lightmap pool has uv2");
         let mesh = OwnMesh {
             id: resources::next_id(),
-            vb: Arc::new(vb),
-            ib: Arc::new(ib),
-            page: NO_PAGE,
-            first_vertex: 0,
-            first_index: 0,
+            vb: placed.vb,
+            ib: placed.ib,
+            page: placed.page,
+            first_vertex: placed.first_vertex,
+            first_index: placed.first_index,
             indices: indices.len() as u32,
             skin: None,
             skin_joints: 0,
-            _slot: None,
+            _slot: Some(placed.slot),
         };
-        Ok(OwnLightmapMesh { mesh, uv2: uv })
+        Ok(OwnLightmapMesh { mesh, uv2: uv2_buf })
     }
 }
 
@@ -484,20 +489,29 @@ pub(super) fn prepare_materials<B: OwnBackend>(
 /// Map from material pointer key to table index, and byte range of the uploaded material table (`t34`).
 pub(super) type BindlessTable = (FastMap<usize, u32>, BufferRange);
 
-/// Builds and uploads the GPU material table (`t34`) for bindless built-in draws, transitioning and retaining all
-/// referenced texture views on `list` before the main render pass begins.
+/// Builds and uploads the GPU material table (`t34`) for bindless built-in draws (main pass, lightmapped pass, and
+/// cutout shadow casters), transitioning and retaining all referenced texture and lightmap-atlas views on `list` before
+/// any render pass begins.
 pub(super) fn build_bindless_table<B: OwnBackend>(
     device: &B::Device,
     list: &mut B::CommandList,
     white: &B::View,
     materials: &FastMap<usize, MaterialBinds<B>>,
+    cutouts: &CutoutBinds<B>,
+    lm_atlases: &[View],
     table_buf: &mut Option<B::Buffer>,
 ) -> Result<Option<BindlessTable>, String> {
     let Some(white_idx) = device.bindless_index(white) else {
         return Ok(None);
     };
     list.use_texture(white);
-    let mut entries: Vec<crate::cb::BindlessMaterial> = Vec::with_capacity(materials.len());
+    for atlas in lm_atlases {
+        let own_v = atlas.as_own::<B>().ok_or("a texture of another renderer")?;
+        if device.bindless_index(own_v).is_some() {
+            list.use_texture(own_v);
+        }
+    }
+    let mut entries: Vec<crate::cb::BindlessMaterial> = Vec::with_capacity(materials.len() + cutouts.len());
     let mut ids: FastMap<usize, u32> = FastMap::default();
     for (&mat_key, mb) in materials {
         let mut tex0 = [white_idx; 4];
@@ -526,6 +540,22 @@ pub(super) fn build_bindless_table<B: OwnBackend>(
         }
         ids.insert(mat_key, entries.len() as u32);
         entries.push(crate::cb::BindlessMaterial { cb: mb.cb, tex0, tex1 });
+    }
+    for (&mat_key, (cb, albedo, _)) in cutouts {
+        if ids.contains_key(&mat_key) {
+            continue;
+        }
+        let mut tex0 = [white_idx; 4];
+        if let Some(v) = albedo {
+            let own_v = v.as_own::<B>().ok_or("a texture of another renderer")?;
+            let Some(idx) = device.bindless_index(own_v) else {
+                continue;
+            };
+            list.use_texture(own_v);
+            tex0[0] = idx;
+        }
+        ids.insert(mat_key, entries.len() as u32);
+        entries.push(crate::cb::BindlessMaterial { cb: *cb, tex0, tex1: [white_idx; 4] });
     }
     if entries.is_empty() {
         return Ok(None);

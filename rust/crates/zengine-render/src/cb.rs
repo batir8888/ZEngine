@@ -158,6 +158,30 @@ impl InstanceData {
     }
 }
 
+/// One instance of a bindless lightmapped instanced draw (`VSMeshLMInst`): world rows, inverse-transpose rows
+/// (packing material id in `normal[3]` and lightmap atlas bindless index in `normal[7]`), and lightmap UV transform.
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub struct LmInstanceData {
+    pub world: [f32; 16],
+    pub normal: [f32; 12],
+    pub lightmap_st: [f32; 4],
+}
+
+const _: () = assert!(size_of::<LmInstanceData>() == 128);
+
+impl LmInstanceData {
+    pub fn new(world: &Mat4, normals: &Mat4, material: u32, lm_atlas: u32, lightmap_st: [f32; 4]) -> Self {
+        let mut normal = [0.0; 12];
+        for r in 0..3 {
+            normal[r * 4..r * 4 + 4].copy_from_slice(&normals.m[r]);
+        }
+        normal[3] = f32::from_bits(material);
+        normal[7] = f32::from_bits(lm_atlas);
+        LmInstanceData { world: mat(world), normal, lightmap_st }
+    }
+}
+
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct LineVertex {

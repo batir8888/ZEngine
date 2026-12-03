@@ -75,13 +75,9 @@
 
 ### G-3. Multi-draw indirect и подготовка батчей на GPU
 
-Статус: решено (2026-12-03 — ветка 1: дожим bindless + MDI на реальных сценах). Сделаны общий пул мешей (`renderer/own/mesh_pool.rs`), MDI в `shadow_pass`, SIMD-подписи кастеров (`CasterKeys`), MDI в основном проходе (`PooledRuns`), а также bindless-текстуры и таблица материалов в GPU (вторая половина шага 2: `d3d12.rs` SM 6.6 `ResourceDescriptorHeap`, `vulkan.rs`/`vulkan/spirv.rs` Vulkan 1.2 `descriptorIndexing`, `shaders/builtin.hlsl`, `renderer/own/scene/{mod,resources,items,forward}.rs`) с сохранением запасного пути для старых GPU, WebGPU и WebGL 2 (`ZENGINE_BINDLESS=0` отключает для A/B). На `Mats300` (3000 объектов, 300 текстурированных материалов) `CPU.Opaque` ускоряется 0,68 → 0,14 мс на D3D12 и 0,83 → 0,11 мс на Vulkan, `GPU.Opaque` 0,32 → 0,26 и 0,30 → 0,15 мс; подробности в [bench-log/2026-12.md](bench-log/2026-12.md). Count buffer на GPU и WebGL `WEBGL_multi_draw` проверены и отклонены.
+Статус: отложено (десктопный MDI + bindless завершён 2026-12-03). Сделаны: общий пул мешей и пул лайтмап-мешей (`mesh_pool.rs`), MDI для простых и bindless cutout-кастеров теней (`shadow_pass`), SIMD-подписи кастеров (`CasterKeys`), bindless-текстуры и таблица материалов (`t34`) для обычных (`PooledRuns`) и лайтмап-объектов (`PooledLmRuns`, `VSMeshLMInst`) на D3D12 и Vulkan с выровненной сортировкой `ListOrders` и запасным путём для старых GPU, WebGPU и WebGL 2 (`ZENGINE_BINDLESS=0` для A/B). На `Mats300` `CPU.Opaque` 0,594 → 0,091 мс (−84,8 %), `GPU.Opaque` 0,321 → 0,145 мс (−52,8 %); на `SnowLevel` (200 лайтмап-объектов) `CPU.Opaque` −45,9 % (D3D12) / −54,6 % (Vulkan); подробности в [bench-log/2026-12.md](bench-log/2026-12.md). Count buffer на GPU и WebGL `WEBGL_multi_draw` проверены и отклонены.
 
-- Согласованный план (ветка 1 — дожим bindless + MDI):
-  1. Диагностика покрытия на реальной сцене (Norilsk Night Shift / SnowLevel) и бенч-сценах (`Mats300`, `Kinds300`, `Meshes5k`): какая доля объектов и вызовов API выпадает из bindless `PooledRuns` и почему (`lightmap`, `tint`, `receive_shadows`, `lod_fade`, cutout-тени, разрывы по сэмплеру/странице пула).
-  2. Согласовать сортировку `ListOrders` с bindless-ключом (`double_sided`, страница пула, сэмплер, меш), чтобы разные материалы не рвали MDI-батчи и меньше плодили отдельные команды внутри вызова.
-  3. По результатам замера шага 1: bindless MDI для cutout-кастеров теней (`shadow_cutout`) и/или расширение `PooledRuns` на `tint` / `receive_shadows` / лайтмапы, если они дают заметную долю вызовов.
-- Отложено (не в текущем плане): render bundles в WebGPU, исследование meshlets / mesh shaders / DGC / Work Graphs.
+- Отложено: render bundles в WebGPU (требует постоянных буферов констант), исследование meshlets / mesh shaders / DGC / Work Graphs.
 
 ## Сборки
 

@@ -2,9 +2,9 @@
 
 use super::super::occlusion::ViewCulling;
 use super::super::*;
-use super::resources::{DrawList, OwnDraws, OwnMesh};
+use super::resources::{DrawList, OwnDraws, OwnLightmapMesh, OwnMesh};
 use super::shadows::Caster;
-use crate::cb::{InstanceData, ObjectCb};
+use crate::cb::{InstanceData, LmInstanceData, ObjectCb};
 use crate::renderer::draw_list::{self, DrawKind, Rec};
 use crate::renderer::frame::{self, Item, NO_GROUP};
 use crate::renderer::occlusion::RECORD;
@@ -87,8 +87,8 @@ pub(super) struct Draw<'a, B: OwnBackend> {
 /// grouped and sorted again for every view.
 #[derive(Default)]
 pub(super) struct ListOrders {
-    /// Structure of the list, asset epoch and default material they are for.
-    key: (u64, u64, usize),
+    /// Structure of the list, asset epoch, default material, lightmap source, and bindless flag they are for.
+    key: (u64, u64, usize, usize, bool),
     /// By slot: the rank of the record's group of opaque built-in materials ([`Item::group`]), or [`NO_GROUP`].
     pub(super) rank: Vec<u32>,
     /// The slots (renderers in order, then instance batches) in the order of plain and of cutout shadow casters
@@ -108,37 +108,92 @@ pub(super) const CASTS: u8 = 1;
 pub(super) const CUTOUT_BLEND: u8 = 2;
 
 impl ListOrders {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn refresh<B: OwnBackend>(
         &mut self,
         list: &draw_list::List<OwnDraws<B>>,
         default: &Arc<Material>,
+        db: &mut AssetDatabase,
         epoch: u64,
+        lightmaps_key: usize,
+        is_lightmapped: impl Fn(ObjectId) -> bool,
+        bindless: bool,
     ) {
-        let key = (list.structure(), epoch, Arc::as_ptr(default) as usize);
+        let key = (list.structure(), epoch, Arc::as_ptr(default) as usize, lightmaps_key, bindless);
         if self.key == key && self.rank.len() == list.len() {
             return;
         }
         self.key = key;
         let slots: Vec<u32> = list.order().iter().copied().chain(list.tail_slots().map(|i| i as u32)).collect();
         let mat = |r: &Rec<OwnDraws<B>>| -> *const Material { Arc::as_ptr(r.mat.as_ref().unwrap_or(default)) };
-        let mut groups: Vec<(u64, bool, usize, u64, u32)> = (slots.iter())
-            .filter_map(|&s| {
-                let r = &list[s as usize];
-                let m = r.mat.as_ref().unwrap_or(default);
-                let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
-                builtin.then(|| (frame::builtin_queue(m), m.double_sided, mat(r) as usize, r.gpu.id, s))
-            })
-            .collect();
-        groups.sort_unstable();
         self.rank.clear();
         self.rank.resize(list.len(), NO_GROUP);
-        let (mut rank, mut last) = (0, None);
-        for (queue, two_sided, m, mesh, slot) in groups {
-            if last.is_some_and(|l| l != (queue, two_sided, m, mesh)) {
-                rank += 1;
+        if bindless {
+            // Group by bindless batch state (kind tag, double-sidedness, pool page, sampler) then mesh, so multi-draw
+            // batches do not split across materials and instances of one mesh merge across materials.
+            type BindlessGroupKey = (u64, u8, bool, u32, (i32, i32, i32), u64, usize);
+            let mut samplers: FastMap<usize, (i32, i32, i32)> = FastMap::default();
+            let mut groups: Vec<(BindlessGroupKey, usize, u32)> = (slots.iter())
+                .filter_map(|&s| {
+                    let r = &list[s as usize];
+                    let m = r.mat.as_ref().unwrap_or(default);
+                    let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
+                    if !builtin {
+                        return None;
+                    }
+                    let mp = mat(r) as usize;
+                    let sk = *samplers.entry(mp).or_insert_with(|| {
+                        if m.albedo_map.is_empty() {
+                            return (-1, -1, -1);
+                        }
+                        db.load_texture(&m.albedo_map).map_or((-1, -1, -1), |t| {
+                            (t.filter_mode.clamp(0, 2), t.wrap_mode.clamp(0, 2), t.aniso_level.clamp(1, 16))
+                        })
+                    });
+                    let skinned = matches!(r.kind, DrawKind::Skinned(_));
+                    let tag = if r.instances.is_some() {
+                        3
+                    } else if skinned {
+                        2
+                    } else if is_lightmapped(r.go) {
+                        1
+                    } else {
+                        0
+                    };
+                    let page = if tag == 0 { r.gpu.page } else { 0 };
+                    // Pooled static (0) and lightmapped (1) merge across materials; skinned/chunks keep per-material
+                    // groups to avoid rebinding materials unnecessarily.
+                    let mat_group = if tag <= 1 { 0 } else { mp };
+                    Some(((frame::builtin_queue(m), tag, m.double_sided, page, sk, r.gpu.id, mat_group), mp, s))
+                })
+                .collect();
+            groups.sort_unstable();
+            let (mut rank, mut last) = (0, None);
+            for (gkey, _, slot) in groups {
+                if last.is_some_and(|l| l != gkey) {
+                    rank += 1;
+                }
+                last = Some(gkey);
+                self.rank[slot as usize] = rank;
             }
-            last = Some((queue, two_sided, m, mesh));
-            self.rank[slot as usize] = rank;
+        } else {
+            let mut groups: Vec<(u64, bool, usize, u64, u32)> = (slots.iter())
+                .filter_map(|&s| {
+                    let r = &list[s as usize];
+                    let m = r.mat.as_ref().unwrap_or(default);
+                    let builtin = m.blend_mode != 2 && !Material::is_custom_shader(&m.shader);
+                    builtin.then(|| (frame::builtin_queue(m), m.double_sided, mat(r) as usize, r.gpu.id, s))
+                })
+                .collect();
+            groups.sort_unstable();
+            let (mut rank, mut last) = (0, None);
+            for (queue, two_sided, m, mesh, slot) in groups {
+                if last.is_some_and(|l| l != (queue, two_sided, m, mesh)) {
+                    rank += 1;
+                }
+                last = Some((queue, two_sided, m, mesh));
+                self.rank[slot as usize] = rank;
+            }
         }
         let skinned = |r: &Rec<OwnDraws<B>>| matches!(r.kind, DrawKind::Skinned(_));
         let two_sided = |r: &Rec<OwnDraws<B>>| r.mat.as_ref().unwrap_or(default).double_sided;
@@ -374,12 +429,13 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
         next && key == self.key && bytemuck::bytes_of(object) == bytemuck::bytes_of(&self.object)
     }
 
-    /// A run of `mesh` (in the page) and its records: its instances and command, or (`indirect`) only counted.
+    /// A run of `mesh` (in the page) and its records (with optional per-instance bindless material id): its instances
+    /// and command, or (`indirect`) only counted.
     pub(super) fn add<'r>(
         &mut self,
         mesh: &OwnMesh<B>,
-        recs: impl Iterator<Item = &'r Rec<OwnDraws<B>>>,
-        mat_id: Option<u32>,
+        recs: impl Iterator<Item = (&'r Rec<OwnDraws<B>>, Option<u32>)>,
+        bindless: bool,
         indirect: bool,
     ) {
         self.runs += 1;
@@ -387,12 +443,12 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
             return;
         }
         let first_instance = self.instances.len() as u32;
-        match mat_id {
-            Some(id) => self.instances.extend(recs.map(|r| InstanceData::with_material(&r.world, Some(&r.normal), id))),
-            None => self.instances.extend(recs.map(|r| InstanceData::new(&r.world, Some(&r.normal)))),
-        }
+        self.instances.extend(recs.map(|(r, mat_id)| match mat_id {
+            Some(id) => InstanceData::with_material(&r.world, Some(&r.normal), id),
+            None => InstanceData::new(&r.world, Some(&r.normal)),
+        }));
         let count = self.instances.len() as u32 - first_instance;
-        if mat_id.is_some()
+        if bindless
             && let Some(last) = self.commands.last_mut()
             && last.indices == mesh.indices
             && last.first_index == mesh.first_index
@@ -424,5 +480,61 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
             }
         }
         Ok(())
+    }
+}
+
+/// Neighbouring lightmapped built-in opaque draws whose lightmap meshes lie in one page of the lightmap mesh pool
+/// (backlog G-3): bound once with `VSMeshLMInst` + `ZENGINE_BINDLESS` and drawn by one multi-draw.
+pub(super) struct PooledLmRuns<'a, B: OwnBackend> {
+    key: PoolKey<B::Sampler>,
+    object: ObjectCb,
+    page: &'a OwnLightmapMesh<B>,
+    commands: Vec<rhi::DrawIndexed>,
+    instances: Vec<LmInstanceData>,
+}
+
+impl<'a, B: OwnBackend> PooledLmRuns<'a, B> {
+    pub(super) fn new(key: PoolKey<B::Sampler>, object: ObjectCb, page: &'a OwnLightmapMesh<B>) -> Self {
+        PooledLmRuns { key, object, page, commands: Vec::new(), instances: Vec::new() }
+    }
+
+    pub(super) fn joins(&self, key: PoolKey<B::Sampler>, object: &ObjectCb) -> bool {
+        key == self.key && bytemuck::bytes_of(object) == bytemuck::bytes_of(&self.object)
+    }
+
+    pub(super) fn add(
+        &mut self,
+        lm_mesh: &OwnLightmapMesh<B>,
+        r: &Rec<OwnDraws<B>>,
+        mat_id: u32,
+        atlas_id: u32,
+        lm_st: [f32; 4],
+    ) {
+        let first_instance = self.instances.len() as u32;
+        self.instances.push(LmInstanceData::new(&r.world, &r.normal, mat_id, atlas_id, lm_st));
+        let mesh = &lm_mesh.mesh;
+        if let Some(last) = self.commands.last_mut()
+            && last.indices == mesh.indices
+            && last.first_index == mesh.first_index
+            && last.base_vertex == mesh.first_vertex as i32
+        {
+            last.instances += 1;
+        } else {
+            self.commands.push(rhi::DrawIndexed {
+                indices: mesh.indices,
+                instances: 1,
+                first_index: mesh.first_index,
+                base_vertex: mesh.first_vertex as i32,
+                first_instance,
+            });
+        }
+    }
+
+    pub(super) fn draw(self, list: &mut B::CommandList) -> Result<(), String> {
+        list.set_vertex_buffer(0, &self.page.mesh.vb, 0);
+        list.set_vertex_buffer(1, &self.page.uv2, 0);
+        list.set_vertex_data(2, bytemuck::cast_slice(&self.instances))?;
+        list.set_index_buffer(&self.page.mesh.ib, 0, true);
+        list.draw_indexed_multi(&self.commands)
     }
 }

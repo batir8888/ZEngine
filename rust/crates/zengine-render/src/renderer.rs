@@ -480,11 +480,13 @@ pub const BUILTIN_STAGES: [(&str, Stage); 45] = [
 ];
 
 /// Entry points of the built-in instanced programs compiled with `ZENGINE_BINDLESS=1` (SM 6.6 / Vulkan 1.2).
-pub const BUILTIN_BINDLESS_STAGES: [(&str, Stage); 4] = [
+pub const BUILTIN_BINDLESS_STAGES: [(&str, Stage); 6] = [
     ("VSMeshInst", Stage::Vertex),
+    ("VSMeshLMInst", Stage::Vertex),
     ("PSMesh", Stage::Fragment),
     ("PSMeshG", Stage::Fragment),
     ("PSMeshGI", Stage::Fragment),
+    ("PSShadowCutout", Stage::Fragment),
 ];
 
 /// The compute kernels of GPU culling ([`occlusion`], [`instance_cull`]): HLSL sources and their entry points,

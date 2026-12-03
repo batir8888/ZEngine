@@ -58,6 +58,8 @@ pub(crate) struct State<B: OwnBackend> {
     meshes: Cache<Mesh, scene::OwnMesh<B>>,
     /// The shared vertex and index buffers of `meshes`.
     mesh_pool: mesh_pool::MeshPool<B>,
+    /// Shared vertex, lightmap-UV and index buffers for baked lightmapped meshes.
+    lm_mesh_pool: mesh_pool::MeshPool<B>,
     /// The mesh renderers of the scene drawn last and of a few others, kept across frames; scratch: what
     /// a view's frustum keeps of them, by slot.
     draws: scene::DrawList<B>,
@@ -125,6 +127,7 @@ impl<B: OwnBackend> State<B> {
             textures: Textures::default(),
             meshes: Cache::default(),
             mesh_pool: Default::default(),
+            lm_mesh_pool: mesh_pool::MeshPool::with_uv2(),
             draws: Default::default(),
             other_draws: Vec::new(),
             gathers: 0,

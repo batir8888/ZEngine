@@ -13,6 +13,8 @@ use crate::rhi::BufferUsage;
 
 /// Bytes of a vertex of a mesh's first stream (`resources::mesh_vertex_bytes`).
 pub(super) const VERTEX_BYTES: u64 = 32;
+/// Bytes of a lightmap UV per vertex (two `f32` coordinates).
+pub(super) const UV2_BYTES: u64 = 8;
 /// Bytes of an index (32-bit indices).
 pub(super) const INDEX_BYTES: u64 = 4;
 /// Vertices of the first page; each new page doubles it up to [`MAX_PAGE_VERTICES`], and a mesh bigger than that
@@ -62,6 +64,7 @@ impl Free {
 
 struct Page<B: OwnBackend> {
     vb: Arc<B::Buffer>,
+    uv2: Option<Arc<B::Buffer>>,
     ib: Arc<B::Buffer>,
     vertices: Free,
     indices: Free,
@@ -76,6 +79,7 @@ struct Ranges {
 }
 
 struct Pool<B: OwnBackend> {
+    has_uv2: bool,
     pages: Vec<Page<B>>,
     /// Ranges of dropped meshes not tagged yet, and tagged ones with the fence value the GPU must reach first.
     pending: Vec<Ranges>,
@@ -84,7 +88,7 @@ struct Pool<B: OwnBackend> {
 
 impl<B: OwnBackend> Default for Pool<B> {
     fn default() -> Self {
-        Self { pages: Vec::new(), pending: Vec::new(), sealed: Vec::new() }
+        Self { has_uv2: false, pages: Vec::new(), pending: Vec::new(), sealed: Vec::new() }
     }
 }
 
@@ -105,6 +109,13 @@ impl<B: OwnBackend> Default for MeshPool<B> {
     }
 }
 
+impl<B: OwnBackend> MeshPool<B> {
+    /// A pool whose pages also carry a parallel per-vertex lightmap UV buffer (`UV2_BYTES` per vertex).
+    pub(super) fn with_uv2() -> Self {
+        Self(Arc::new(Mutex::new(Pool { has_uv2: true, ..Pool::default() })))
+    }
+}
+
 /// A mesh's place in the pool, given back when dropped.
 pub(super) struct Slot<B: OwnBackend> {
     pool: Arc<Mutex<Pool<B>>>,
@@ -120,6 +131,7 @@ impl<B: OwnBackend> Drop for Slot<B> {
 /// A mesh written into the pool: its page's buffers, page number and first vertex and index there.
 pub(super) struct Placed<B: OwnBackend> {
     pub vb: Arc<B::Buffer>,
+    pub uv2: Option<Arc<B::Buffer>>,
     pub ib: Arc<B::Buffer>,
     pub page: u32,
     pub first_vertex: u32,
@@ -137,9 +149,33 @@ impl<B: OwnBackend> MeshPool<B> {
         vertices: &[u8],
         indices: &[u8],
     ) -> Result<Placed<B>, String> {
+        self.place_inner(device, list, vertices, indices, None)
+    }
+
+    /// Like [`MeshPool::place`], also writing a parallel lightmap UV stream ([`UV2_BYTES`] per vertex) into the page.
+    pub fn place_uv2(
+        &self,
+        device: &B::Device,
+        list: &mut B::CommandList,
+        vertices: &[u8],
+        indices: &[u8],
+        uv2: &[u8],
+    ) -> Result<Placed<B>, String> {
+        self.place_inner(device, list, vertices, indices, Some(uv2))
+    }
+
+    fn place_inner(
+        &self,
+        device: &B::Device,
+        list: &mut B::CommandList,
+        vertices: &[u8],
+        indices: &[u8],
+        uv2: Option<&[u8]>,
+    ) -> Result<Placed<B>, String> {
         let (nv, ni) = ((vertices.len() as u64 / VERTEX_BYTES) as u32, (indices.len() as u64 / INDEX_BYTES) as u32);
         debug_assert!(nv > 0 && ni > 0, "an empty mesh");
         let mut pool = self.0.lock().unwrap();
+        debug_assert_eq!(pool.has_uv2, uv2.is_some(), "uv2 stream mismatch with pool kind");
         let reached: Vec<Ranges> = {
             let (done, waiting): (Vec<_>, Vec<_>) =
                 std::mem::take(&mut pool.sealed).into_iter().partition(|(fence, _)| device.reached(*fence));
@@ -167,9 +203,15 @@ impl<B: OwnBackend> MeshPool<B> {
                 let room_v = grown.max(nv);
                 let room_i = (grown * INDICES_PER_VERTEX).max(ni);
                 let vb = device.create_buffer(room_v as u64 * VERTEX_BYTES, BufferUsage::VERTEX)?;
+                let uv2_buf = if pool.has_uv2 {
+                    Some(Arc::new(device.create_buffer(room_v as u64 * UV2_BYTES, BufferUsage::VERTEX)?))
+                } else {
+                    None
+                };
                 let ib = device.create_buffer(room_i as u64 * INDEX_BYTES, BufferUsage::INDEX)?;
                 pool.pages.push(Page {
                     vb: Arc::new(vb),
+                    uv2: uv2_buf,
                     ib: Arc::new(ib),
                     vertices: Free(vec![(nv, room_v - nv)]),
                     indices: Free(vec![(ni, room_i - ni)]),
@@ -179,10 +221,14 @@ impl<B: OwnBackend> MeshPool<B> {
         };
         let page = &pool.pages[n];
         list.write_buffer(&page.vb, v as u64 * VERTEX_BYTES, vertices)?;
+        if let (Some(buf), Some(bytes)) = (&page.uv2, uv2) {
+            list.write_buffer(buf, v as u64 * UV2_BYTES, bytes)?;
+        }
         list.write_buffer(&page.ib, i as u64 * INDEX_BYTES, indices)?;
         let ranges = Ranges { page: n as u32, vertices: (v, nv), indices: (i, ni) };
         Ok(Placed {
             vb: page.vb.clone(),
+            uv2: page.uv2.clone(),
             ib: page.ib.clone(),
             page: n as u32,
             first_vertex: v,

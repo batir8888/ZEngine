@@ -30,6 +30,9 @@ StructuredBuffer<ZEngineBindlessMaterial> zengineMaterials : register(t34);
 float4 ZEngineSampleBindless(uint idx, float2 uv, float bias) {
     return zengineBindlessTex[NonUniformResourceIndex(idx)].SampleBias(samLinear, uv, bias);
 }
+float3 ZEngineSampleBindlessProbe(uint idx, float2 uv) {
+    return zengineBindlessTex[NonUniformResourceIndex(idx)].Sample(samProbe, uv).rgb;
+}
 void ZEngineBindlessDims(uint idx, out uint w, out uint h, out uint levels) {
     zengineBindlessTex[NonUniformResourceIndex(idx)].GetDimensions(0, w, h, levels);
 }
@@ -37,6 +40,10 @@ void ZEngineBindlessDims(uint idx, out uint w, out uint h, out uint levels) {
 float4 ZEngineSampleBindless(uint idx, float2 uv, float bias) {
     Texture2D tex = ResourceDescriptorHeap[NonUniformResourceIndex(idx)];
     return tex.SampleBias(samLinear, uv, bias);
+}
+float3 ZEngineSampleBindlessProbe(uint idx, float2 uv) {
+    Texture2D tex = ResourceDescriptorHeap[NonUniformResourceIndex(idx)];
+    return tex.Sample(samProbe, uv).rgb;
 }
 void ZEngineBindlessDims(uint idx, out uint w, out uint h, out uint levels) {
     Texture2D tex = ResourceDescriptorHeap[NonUniformResourceIndex(idx)];
@@ -53,6 +60,7 @@ struct VSOut {
     float2 uv2 : TEXCOORD3;   // lightmap (lightmapped draws), else the second UV set (uv of meshes without one)
 #ifdef ZENGINE_BINDLESS
     nointerpolation uint matId : TEXCOORD4;
+    nointerpolation uint lmTex : TEXCOORD5;
 #endif
 };
 
@@ -66,6 +74,7 @@ VSOut VSMesh(VSIn i) {
     o.uv2 = i.uv;
 #ifdef ZENGINE_BINDLESS
     o.matId = 0u;
+    o.lmTex = 0xffffffffu;
 #endif
     return o;
 }
@@ -82,6 +91,7 @@ VSOut VSMeshLM(VSInLM i) {
     o.uv2 = i.uv2 * lightmapST.xy + lightmapST.zw;
 #ifdef ZENGINE_BINDLESS
     o.matId = 0u;
+    o.lmTex = 0xffffffffu;
 #endif
     return o;
 }
@@ -104,9 +114,35 @@ VSOut VSMeshInst(VSInInst i) {
     o.uv2 = i.uv;
 #ifdef ZENGINE_BINDLESS
     o.matId = asuint(i.n0.w);
+    o.lmTex = 0xffffffffu;
 #endif
     return o;
 }
+
+#ifdef ZENGINE_BINDLESS
+// Bindless instanced lightmapped meshes: per-vertex uv2 stream + per-instance transform, material, atlas and ST.
+struct VSInLMInst {
+    float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
+    float2 uv2 : TEXCOORD1;
+    float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2; float4 w3 : INSTWORLD3;
+    float4 n0 : INSTNORMAL0; float4 n1 : INSTNORMAL1; float4 n2 : INSTNORMAL2;
+    float4 lmSt : INSTLMST0;
+};
+VSOut VSMeshLMInst(VSInLMInst i) {
+    VSOut o;
+    float4x4 w = float4x4(i.w0, i.w1, i.w2, i.w3);
+    float3x3 n = float3x3(i.n0.xyz, i.n1.xyz, i.n2.xyz);
+    float4 wp = mul(float4(i.pos, 1.0), w);
+    o.wpos = wp.xyz;
+    o.pos = mul(wp, viewProj);
+    o.nrm = mul(i.nrm, n);
+    o.uv = i.uv;
+    o.uv2 = i.uv2 * i.lmSt.xy + i.lmSt.zw;
+    o.matId = asuint(i.n0.w);
+    o.lmTex = asuint(i.n1.w);
+    return o;
+}
+#endif
 
 struct VSInSkin {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
@@ -124,6 +160,7 @@ VSOut VSSkinned(VSInSkin i) {
     o.uv2 = i.uv1;
 #ifdef ZENGINE_BINDLESS
     o.matId = 0u;
+    o.lmTex = 0xffffffffu;
 #endif
     return o;
 }
@@ -257,7 +294,13 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     if (mMisc5.y > 0.5) ao = lerp(1.0, ZE_SAMPLE(occlusionTex, bm.tex0.w, ZE_UV(8u)).r, mMisc4.z);
     if (dm == 4) metallic = 0.0;
     // Lightmapped objects take their ambient light from the lightmap, the others from the probes / the scene.
+#ifdef ZENGINE_BINDLESS
+    float3 ambientLight = i.lmTex != 0xffffffffu
+        ? ZEngineSampleBindlessProbe(i.lmTex, i.uv2)
+        : (lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos));
+#else
     float3 ambientLight = lodFade.w > 0.5 ? lightmapTex.Sample(samProbe, i.uv2).rgb : ZEngineAmbientAt(N, i.wpos);
+#endif
     float3 indirectLight;
     float specShare;
     float3 lit = ZEnginePBRParts(albedo, saturate(metallic), roughness, ao, mMisc.x, N, i.wpos, ambientLight,
@@ -275,9 +318,16 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
 
 // The shadow of a cutout material: light comes through its holes.
 void PSShadowCutout(VSOut i) {
+#ifdef ZENGINE_BINDLESS
+    ZEngineBindlessMaterial bm = zengineMaterials[i.matId];
+    float alpha = bm.matColor.a * tint.a;
+    if (bm.misc.w > 0.5) alpha *= ZEngineSampleBindless(bm.tex0.x, MapUvWith(i, 1u, bm.misc2.z, bm.tiling), debugParams.w).a;
+    clip(alpha - bm.misc2.y);
+#else
     float alpha = matColor.a * tint.a;
     if (misc.w > 0.5) alpha *= albedoTex.SampleBias(samLinear, MapUv(i, 1u), debugParams.w).a;
     clip(alpha - misc2.y);
+#endif
 }
 
 float4 PSMesh(VSOut i, bool front : SV_IsFrontFace) : SV_Target {
