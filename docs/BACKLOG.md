@@ -63,17 +63,25 @@
 
 ### A-7. ECS внутри рендерера
 
-Статус: направление. Шаги 0–4 выполнены (`ListOrders`, постоянные группы, готовые `Caster` в `ListOrders`, `tilemaps::resolve_tilemaps` до `&Scene`), шаг 5 (параллельная подготовка видов) замерен и отложен (нечего перекрывать, `Scene` не `Sync`, подробности в [bench-log/2026-11.md](bench-log/2026-11.md)).
+Статус: решено (2026-12-03 — полный `RenderWorld`). Шаги 0–4 выполнены (`ListOrders`, постоянные группы, готовые `Caster` в `ListOrders`, `tilemaps::resolve_tilemaps` до `&Scene`), шаг 5 (параллельная подготовка видов) замерен и отложен (нечего перекрывать, `Scene` не `Sync`, подробности в [bench-log/2026-11.md](bench-log/2026-11.md)).
 
-- Ограничения: виды всё ещё читают `&Scene` (спрайты, частицы, 2D-свет, эффекты, имена объектов), `compute_lods` остаётся в обновлении мира.
+- Согласованный план (полное отделение видов и записи команд от `Scene` как фундамент под A-1 и A-5):
+  1. Убрать чтение `&Scene` из проходов рендера: имена объектов (для Frame Debugger) хранить в `Rec` / `RenderWorld`, версии и матрицы чанков сущностей для `motion.rs` читать из снимка в `RenderWorld`.
+  2. Вынести в фазу извлечения `RenderWorld` свет, настройки окружения (`SceneSettings`), данные запечённого/авто-GI (зонды, объёмы) и `LodGroup` (чтобы `compute_lods` работал по `RenderWorld`, а `last_level` для инспектора возвращался отдельно).
+  3. Вынести в фазу извлечения `RenderWorld` 2D-данные и эффекты: спрайты, тайлмапы, 2D-свет, частицы, VFX и слои.
+  4. Зафиксировать границу: подготовка видов и запись GPU-команд не принимают `&Scene`; `RenderWorld` реализует `Send + Sync`. По замерам — переиспользование scratch-буферов в `Casters::new` / `pick_and_sort_items` и параллельный `chunk_instances` (стык с A-6).
 
 ## Графика
 
 ### G-3. Multi-draw indirect и подготовка батчей на GPU
 
-Статус: направление. Сделаны общий пул мешей (`renderer/own/mesh_pool.rs`), MDI в `shadow_pass`, SIMD-подписи кастеров (`CasterKeys`), MDI в основном проходе (`PooledRuns`), а также bindless-текстуры и таблица материалов в GPU (вторая половина шага 2: `d3d12.rs` SM 6.6 `ResourceDescriptorHeap`, `vulkan.rs`/`vulkan/spirv.rs` Vulkan 1.2 `descriptorIndexing`, `shaders/builtin.hlsl`, `renderer/own/scene/{mod,resources,items,forward}.rs`) с сохранением запасного пути для старых GPU, WebGPU и WebGL 2 (`ZENGINE_BINDLESS=0` отключает для A/B). На `Mats300` (3000 объектов, 300 текстурированных материалов) `CPU.Opaque` ускоряется 0,68 → 0,14 мс на D3D12 и 0,83 → 0,11 мс на Vulkan, `GPU.Opaque` 0,32 → 0,26 и 0,30 → 0,15 мс; подробности в [bench-log/2026-12.md](bench-log/2026-12.md). Count buffer на GPU и WebGL `WEBGL_multi_draw` проверены и отклонены.
+Статус: решено (2026-12-03 — ветка 1: дожим bindless + MDI на реальных сценах). Сделаны общий пул мешей (`renderer/own/mesh_pool.rs`), MDI в `shadow_pass`, SIMD-подписи кастеров (`CasterKeys`), MDI в основном проходе (`PooledRuns`), а также bindless-текстуры и таблица материалов в GPU (вторая половина шага 2: `d3d12.rs` SM 6.6 `ResourceDescriptorHeap`, `vulkan.rs`/`vulkan/spirv.rs` Vulkan 1.2 `descriptorIndexing`, `shaders/builtin.hlsl`, `renderer/own/scene/{mod,resources,items,forward}.rs`) с сохранением запасного пути для старых GPU, WebGPU и WebGL 2 (`ZENGINE_BINDLESS=0` отключает для A/B). На `Mats300` (3000 объектов, 300 текстурированных материалов) `CPU.Opaque` ускоряется 0,68 → 0,14 мс на D3D12 и 0,83 → 0,11 мс на Vulkan, `GPU.Opaque` 0,32 → 0,26 и 0,30 → 0,15 мс; подробности в [bench-log/2026-12.md](bench-log/2026-12.md). Count buffer на GPU и WebGL `WEBGL_multi_draw` проверены и отклонены.
 
-- Дальше (по согласованию): render bundles в WebGPU (требует постоянных буферов констант), исследование meshlets / mesh shaders / DGC / Work Graphs.
+- Согласованный план (ветка 1 — дожим bindless + MDI):
+  1. Диагностика покрытия на реальной сцене (Norilsk Night Shift / SnowLevel) и бенч-сценах (`Mats300`, `Kinds300`, `Meshes5k`): какая доля объектов и вызовов API выпадает из bindless `PooledRuns` и почему (`lightmap`, `tint`, `receive_shadows`, `lod_fade`, cutout-тени, разрывы по сэмплеру/странице пула).
+  2. Согласовать сортировку `ListOrders` с bindless-ключом (`double_sided`, страница пула, сэмплер, меш), чтобы разные материалы не рвали MDI-батчи и меньше плодили отдельные команды внутри вызова.
+  3. По результатам замера шага 1: bindless MDI для cutout-кастеров теней (`shadow_cutout`) и/или расширение `PooledRuns` на `tint` / `receive_shadows` / лайтмапы, если они дают заметную долю вызовов.
+- Отложено (не в текущем плане): render bundles в WebGPU, исследование meshlets / mesh shaders / DGC / Work Graphs.
 
 ## Сборки
 
