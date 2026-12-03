@@ -13,6 +13,9 @@ use super::{Engine, PlayState, dump};
 impl Engine {
     pub fn new_scene(&self, name: &str) {
         let mut s = self.scene.borrow_mut();
+        if self.state.get() == PlayState::Edit {
+            s.clear_recordings();
+        }
         s.clear();
         s.name = name.to_owned();
         s.path.clear();
@@ -35,6 +38,9 @@ impl Engine {
         let strip_editor_only = !self.is_editor();
         {
             let mut s = self.scene.borrow_mut();
+            if self.state.get() == PlayState::Edit {
+                s.clear_recordings();
+            }
             if !SceneSerializer::load(&mut s, &doc) {
                 log_error!("Scene '{rel}' has an unsupported format");
                 return false;

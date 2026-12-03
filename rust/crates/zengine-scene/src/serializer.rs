@@ -99,13 +99,13 @@ impl SceneSerializer {
             comps.push(Json::Object(cj));
         }
         for cid in component_ids {
-            let e = scene.component_mut(cid).expect("component of a live object");
+            let (ty, enabled, props) = scene.describe_component_untracked(cid).expect("component of a live object");
             let mut cj = Map::new();
-            cj.insert("type".into(), e.data.type_name().into());
-            if !e.enabled {
+            cj.insert("type".into(), ty.into());
+            if !enabled {
                 cj.insert("enabled".into(), false.into());
             }
-            cj.insert("props".into(), Json::Object(describe_to_json(&mut e.data)));
+            cj.insert("props".into(), Json::Object(props));
             comps.push(Json::Object(cj));
         }
         o.insert("components".into(), Json::Array(comps));

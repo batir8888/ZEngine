@@ -158,13 +158,14 @@ impl EditorApp {
     pub fn restore_scene(&self, doc: &Json) -> bool {
         let mut db = self.engine.db().borrow_mut();
         let mut scene = self.engine.scene().borrow_mut();
+        scene.clear_recordings();
         zengine_assets::prefab::load_scene(&mut db, &mut scene, doc)
     }
 
     /// Forgets the undo history; the current scene is the base state.
     pub fn reset_undo(&mut self) {
-        let s = self.scene_snapshot();
-        self.undo.reset(s);
+        let mut scene = self.engine.scene().borrow_mut();
+        self.undo.reset(&mut scene);
     }
 
     /// Something changed the scene this frame: an undo step `label` is recorded once the edit is finished.
@@ -177,6 +178,16 @@ impl EditorApp {
         self.hierarchy_dirty = true;
     }
 
+    /// Immediately records any pending scene changes as an undo step `label`. Returns whether anything changed.
+    pub(crate) fn commit_undo_now(&mut self, label: &str) -> bool {
+        let mut scene = self.engine.scene().borrow_mut();
+        if scene.has_recorded_prefab_changes() {
+            let mut db = self.engine.db().borrow_mut();
+            zengine_assets::prefab::refresh_overrides(&mut db, &mut scene);
+        }
+        self.undo.commit(&mut scene, label)
+    }
+
     /// Records the undo step of this frame's changes once no mouse button or item is held.
     pub fn commit_undo_if_needed(&mut self) {
         if self.changed_this_frame {
@@ -184,9 +195,8 @@ impl EditorApp {
             self.changed_this_frame = false;
         }
         if self.pending_commit && self.editing() && !gui::is_mouse_down(0) && !gui::is_any_item_active() {
-            let s = self.scene_snapshot();
             let label = self.change_label.clone();
-            self.undo.commit(s, &label);
+            self.commit_undo_now(&label);
             self.pending_commit = false;
             if self.stage.active && self.stage.auto_save && self.engine.scene_dirty() {
                 self.save_prefab_stage();
@@ -200,11 +210,19 @@ impl EditorApp {
         if !self.editing() {
             return;
         }
-        if let Some(s) = self.undo.undo() {
-            self.restore_scene(&s);
-            if !self.scene().is_alive(self.selected) {
-                self.selected = 0;
+        let undone = {
+            let mut scene = self.engine.scene().borrow_mut();
+            self.undo.undo(&mut scene)
+        };
+        if undone {
+            {
+                let s = self.engine.scene().borrow();
+                if !s.is_alive(self.selected) {
+                    self.selected = 0;
+                }
+                self.extra_selection.retain(|&id| s.is_alive(id));
             }
+            self.hierarchy_dirty = true;
             self.engine.mark_scene_dirty();
         }
     }
@@ -213,11 +231,19 @@ impl EditorApp {
         if !self.editing() {
             return;
         }
-        if let Some(s) = self.undo.redo() {
-            self.restore_scene(&s);
-            if !self.scene().is_alive(self.selected) {
-                self.selected = 0;
+        let redone = {
+            let mut scene = self.engine.scene().borrow_mut();
+            self.undo.redo(&mut scene)
+        };
+        if redone {
+            {
+                let s = self.engine.scene().borrow();
+                if !s.is_alive(self.selected) {
+                    self.selected = 0;
+                }
+                self.extra_selection.retain(|&id| s.is_alive(id));
             }
+            self.hierarchy_dirty = true;
             self.engine.mark_scene_dirty();
         }
     }

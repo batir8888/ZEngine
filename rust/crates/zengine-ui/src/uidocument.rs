@@ -112,6 +112,9 @@ struct Doc {
     /// Texture paths the panel asked for that are not in `textures` yet.
     wanted: Rc<RefCell<Vec<String>>>,
     hovered: bool,
+    /// Linear UI draw data from the last paint of this document (reused while `!panel.needs_repaint()`).
+    cached: UiDrawData,
+    painted: bool,
 }
 
 impl Doc {
@@ -149,6 +152,8 @@ impl Doc {
             textures,
             wanted,
             hovered: false,
+            cached: UiDrawData::default(),
+            painted: false,
         }
     }
 
@@ -191,6 +196,24 @@ fn same_rc<T>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
         (None, None) => true,
         (Some(a), Some(b)) => Rc::ptr_eq(a, b),
         _ => false,
+    }
+}
+
+fn append_ui_draw_data(src: &UiDrawData, dst: &mut UiDrawData) {
+    if src.batches.is_empty() {
+        return;
+    }
+    let base = dst.vertices.len() as u32;
+    dst.vertices.extend_from_slice(&src.vertices);
+    dst.batches.reserve(src.batches.len());
+    for b in &src.batches {
+        dst.batches.push(zengine_assets::UiBatch {
+            first: base + b.first,
+            count: b.count,
+            texture: b.texture.clone(),
+            view: b.view.clone(),
+            clip: b.clip,
+        });
     }
 }
 
@@ -287,6 +310,7 @@ impl UiDocumentSystem {
             doc.theme = d.theme;
             doc.panel.clear_theme_sheets();
             doc.panel.add_theme_sheet(default_theme(if d.theme == 1 { "dark" } else { "runtime" }));
+            doc.painted = false;
         }
         // (Re)load the document when the reference or the file changes.
         let tree_path = db.path_from_ref(&d.source_asset);
@@ -302,6 +326,7 @@ impl UiDocumentSystem {
             doc.sheet = sheet.clone();
             doc.tree_ref = d.source_asset.clone();
             doc.sheet_ref = d.style_sheet.clone();
+            doc.painted = false;
             let root = doc.panel.root();
             root.clear();
             for s in root.style_sheets() {
@@ -358,7 +383,11 @@ impl UiDocumentSystem {
                 scale = 2f32.powf(lw + (lh - lw) * d.match_.clamp(0.0, 1.0));
             }
             let Some(doc) = self.ensure(scene, db, cid) else { continue };
-            doc.scale = scale;
+            if doc.scale != scale {
+                doc.scale = scale;
+                doc.painted = false;
+                doc.panel.request_repaint();
+            }
             let p = &doc.panel;
             p.scale.set(scale);
             let logical = Vec2::new(width as f32 / scale, height as f32 / scale);
@@ -383,28 +412,57 @@ impl UiDocumentSystem {
     }
 
     /// Paints the panels of the last [`Self::sync`] in draw order and appends their geometry to `out` (linear
-    /// colour). Fonts and textures a panel met for the first time are loaded and the panel is painted again.
+    /// colour). Panels whose picture did not change reuse their cached draw data instead of repainting; fonts
+    /// and textures a panel met for the first time are loaded and the panel is painted again.
     pub fn paint(&mut self, db: &mut AssetDatabase, out: &mut UiDrawData) {
         if out.width == 0 {
             out.width = self.size.0.max(0) as u32;
             out.height = self.size.1.max(0) as u32;
         }
+        // Fonts missed during `update_panels` (e.g. text measurement) are resolved before reusing cached frames.
+        let mut fonts_resolved = resolve_asset_fonts(db);
+        if fonts_resolved {
+            for id in &self.draw_order {
+                if let Some(doc) = self.docs.get_mut(id) {
+                    mark_layout_dirty(doc.panel.root());
+                    mark_layout_dirty(doc.panel.overlay());
+                    doc.panel.update(0.0);
+                    doc.painted = false;
+                }
+            }
+            fonts_resolved = false;
+        }
         let mut dl = std::mem::take(&mut self.list);
-        for id in &self.draw_order {
-            let Some(doc) = self.docs.get(id) else { continue };
-            let p = &doc.panel;
-            p.paint(&mut dl);
-            let fonts = resolve_asset_fonts(db);
-            let textures = doc.load_wanted(db);
-            if fonts {
-                mark_layout_dirty(p.root());
-                mark_layout_dirty(p.overlay());
-                p.update(0.0);
+        for idx in 0..self.draw_order.len() {
+            let id = self.draw_order[idx];
+            let Some(doc) = self.docs.get_mut(&id) else { continue };
+            if fonts_resolved {
+                mark_layout_dirty(doc.panel.root());
+                mark_layout_dirty(doc.panel.overlay());
+                doc.panel.update(0.0);
+                doc.painted = false;
             }
-            if fonts || textures {
+            let repaint = !doc.painted || doc.panel.needs_repaint() || doc.panel.has_live_content();
+            if repaint {
+                let p = &doc.panel;
                 p.paint(&mut dl);
+                let fonts = resolve_asset_fonts(db);
+                let textures = doc.load_wanted(db);
+                if fonts {
+                    fonts_resolved = true;
+                    mark_layout_dirty(p.root());
+                    mark_layout_dirty(p.overlay());
+                    p.update(0.0);
+                }
+                if fonts || textures {
+                    p.paint(&mut dl);
+                }
+                doc.cached.vertices.clear();
+                doc.cached.batches.clear();
+                dl.append_to(&mut doc.cached, true);
+                doc.painted = true;
             }
-            dl.append_to(out, true);
+            append_ui_draw_data(&doc.cached, out);
         }
         self.list = dl;
     }

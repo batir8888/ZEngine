@@ -8,7 +8,6 @@ use zengine_math::Vec2;
 use zengine_physics::{PhysicsEvent, PhysicsEventKind};
 use zengine_platform::{input, profile};
 use zengine_render::UiDrawData;
-use zengine_scene::SceneSerializer;
 use zengine_scene::components::{Cloth, EmitterTransform, ParticleSystem, WindZone};
 use zengine_script::{AnimationEventArgs, CollisionEvent, PhysicsMessage};
 
@@ -93,9 +92,10 @@ impl Engine {
         }
         {
             let mut s = self.scene.borrow_mut();
-            *self.play_snapshot.borrow_mut() = Some(SceneSerializer::save(&mut s));
+            s.begin_recording();
             *self.snapshot_scene_path.borrow_mut() = s.path.clone();
         }
+        self.play_recording.set(true);
         self.time.set(0.0);
         self.unscaled_time.set(0.0);
         self.fixed_time.set(0.0);
@@ -169,9 +169,9 @@ impl Engine {
         self.step_requested.set(false);
         self.pending_scene_load.borrow_mut().clear();
         self.scene.borrow_mut().set_instances(Vec::new()); // entities drawn during play
-        if let Some(snapshot) = self.play_snapshot.borrow_mut().take() {
+        if self.play_recording.replace(false) {
             let mut s = self.scene.borrow_mut();
-            SceneSerializer::load(&mut s, &snapshot);
+            s.end_recording_and_restore(true);
             s.path = self.snapshot_scene_path.borrow().clone();
         }
         self.time_scale.set(1.0);

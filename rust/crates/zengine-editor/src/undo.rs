@@ -1,24 +1,17 @@
-//! Snapshot-based undo/redo of the whole scene (C++ `UndoStack` in EditorApp.h / .cpp). The states are kept as
-//! compact JSON text: a scene as a `serde_json::Value` takes about 13 times the memory of its text (10k objects:
-//! 44 MB against 3.4 MB per step, docs/BACKLOG.md A-3).
+//! Incremental delta-based undo / redo stack (C++ `UndoStack` in EditorApp.h).
+//!
+//! Each step stores only the [`SceneDelta`] of objects, hierarchy order, and scene settings that actually changed
+//! between commits, recorded copy-on-write by [`Scene`]. Untouched objects in large scenes are never serialized or
+//! copied.
 
-use zengine_core::Json;
+use zengine_scene::{Scene, SceneDelta};
 
 #[derive(Default)]
 pub struct UndoStack {
-    undo: Vec<Box<str>>,
-    redo: Vec<Box<str>>,
+    undo: Vec<SceneDelta>,
+    redo: Vec<SceneDelta>,
     undo_labels: Vec<String>,
     redo_labels: Vec<String>,
-    current: Box<str>,
-}
-
-fn text(state: &Json) -> Box<str> {
-    state.to_string().into_boxed_str()
-}
-
-fn parse(text: &str) -> Json {
-    serde_json::from_str(text).expect("an undo state is JSON text")
 }
 
 impl UndoStack {
@@ -28,22 +21,22 @@ impl UndoStack {
         Self::default()
     }
 
-    /// Forgets the history; `state` is the new current state.
-    pub fn reset(&mut self, state: Json) {
+    /// Forgets history and arms the scene's change recorder at the current state.
+    pub fn reset(&mut self, scene: &mut Scene) {
         self.undo.clear();
         self.redo.clear();
         self.undo_labels.clear();
         self.redo_labels.clear();
-        self.current = text(&state);
+        scene.reset_recording();
     }
 
-    /// Records `state` as a new undo step if it differs from the last recorded state.
-    pub fn commit(&mut self, state: Json, label: &str) -> bool {
-        let state = text(&state);
-        if state == self.current {
+    /// Records the delta of changes since the last reset/commit/undo/redo if anything actually changed.
+    pub fn commit(&mut self, scene: &mut Scene, label: &str) -> bool {
+        let delta = scene.take_delta();
+        if delta.is_empty() {
             return false;
         }
-        self.undo.push(std::mem::replace(&mut self.current, state));
+        self.undo.push(delta);
         self.undo_labels.push(label.to_string());
         if self.undo.len() > Self::MAX_STEPS {
             self.undo.remove(0);
@@ -60,36 +53,48 @@ impl UndoStack {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+
     /// The label of the step [`UndoStack::undo`] would revert.
     pub fn undo_label(&self) -> &str {
         self.undo_labels.last().map_or("", |s| s.as_str())
     }
-    /// Oldest first.
+    /// All recorded undo labels, oldest first.
     pub fn undo_labels(&self) -> &[String] {
         &self.undo_labels
     }
-    /// The next redo last.
+    /// The label of the step [`UndoStack::redo`] would reapply.
+    pub fn redo_label(&self) -> &str {
+        self.redo_labels.last().map_or("", |s| s.as_str())
+    }
+    /// All redo labels, oldest redo step first (next to redo is last).
     pub fn redo_labels(&self) -> &[String] {
         &self.redo_labels
     }
-    /// The last recorded state as JSON text.
-    pub fn current(&self) -> &str {
-        &self.current
+
+    /// Approximate heap bytes currently held by all undo and redo deltas.
+    pub fn approx_bytes(&self) -> usize {
+        self.undo.iter().chain(&self.redo).map(SceneDelta::approx_bytes).sum()
     }
 
-    /// Steps back; returns the state to restore.
-    pub fn undo(&mut self) -> Option<Json> {
-        let prev = self.undo.pop()?;
-        self.redo.push(std::mem::replace(&mut self.current, prev));
+    /// Reverts the latest step in-place on `scene`. Returns whether a step was undone.
+    pub fn undo(&mut self, scene: &mut Scene) -> bool {
+        let Some(delta) = self.undo.pop() else {
+            return false;
+        };
+        scene.apply_delta(&delta, false);
+        self.redo.push(delta);
         self.redo_labels.push(self.undo_labels.pop().unwrap_or_default());
-        Some(parse(&self.current))
+        true
     }
 
-    /// Steps forward; returns the state to restore.
-    pub fn redo(&mut self) -> Option<Json> {
-        let next = self.redo.pop()?;
-        self.undo.push(std::mem::replace(&mut self.current, next));
+    /// Reapplies the latest undone step in-place on `scene`. Returns whether a step was redone.
+    pub fn redo(&mut self, scene: &mut Scene) -> bool {
+        let Some(delta) = self.redo.pop() else {
+            return false;
+        };
+        scene.apply_delta(&delta, true);
+        self.undo.push(delta);
         self.undo_labels.push(self.redo_labels.pop().unwrap_or_default());
-        Some(parse(&self.current))
+        true
     }
 }

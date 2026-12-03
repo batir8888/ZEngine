@@ -117,6 +117,47 @@ fn bench_undo(r: &mut Results) {
     let mut text = String::new();
     r.time("undo.toText10k", 1, 5, || text = serde_json::to_string(&doc).unwrap(), "ms/iter");
     r.time("undo.parse10k", 1, 5, || _ = serde_json::from_str::<Json>(&text).unwrap(), "ms/iter");
+
+    // Incremental copy-on-write delta undo & Play restore on the same 10k-object scene.
+    let ids = scene.objects().to_vec();
+    scene.reset_recording();
+    let mut deltas = Vec::with_capacity(100);
+    let t_commit = Instant::now();
+    for step in 0..100 {
+        let id = ids[(step * 97) % ids.len()];
+        scene.transform_mut(id).local_position.y += 1.0;
+        deltas.push(scene.take_delta());
+    }
+    r.record("undo.deltaCommit10k", t_commit.elapsed().as_secs_f64() * 1000.0 / 100.0, "ms/step");
+    let total_kb = deltas.iter().map(|d| d.approx_bytes()).sum::<usize>() as f64 / 1024.0;
+    r.record("undo.delta100Steps10k", total_kb, "KB");
+    let t_undo = Instant::now();
+    for d in deltas.iter().rev() {
+        scene.apply_delta(d, false);
+    }
+    r.record("undo.deltaUndo10k", t_undo.elapsed().as_secs_f64() * 1000.0 / 100.0, "ms/step");
+    let t_redo = Instant::now();
+    for d in &deltas {
+        scene.apply_delta(d, true);
+    }
+    r.record("undo.deltaRedo10k", t_redo.elapsed().as_secs_f64() * 1000.0 / 100.0, "ms/step");
+
+    // Play-mode enter/exit when 100 of 10k objects move during Play.
+    r.time(
+        "play.deltaEnterExit100of10k",
+        1,
+        5,
+        || {
+            scene.begin_recording();
+            for step in 0..100 {
+                let id = ids[(step * 83) % ids.len()];
+                scene.transform_mut(id).local_position.x += 2.0;
+            }
+            assert!(scene.end_recording_and_restore(true));
+        },
+        "ms/iter",
+    );
+    scene.clear_recordings();
 }
 
 fn bench_assets(r: &mut Results, dir: &Path) {

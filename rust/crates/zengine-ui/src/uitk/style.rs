@@ -1313,15 +1313,19 @@ fn substitute_vars(input: &[Token], vars: Option<&Variables>, out: &mut Vec<Toke
 }
 
 /// Expands 1-4 values to (top, right, bottom, left) and returns them as (left, top, right, bottom).
-fn box4<T: Copy>(v: &[Token], conv: impl Fn(&Token) -> Option<T>) -> Option<[T; 4]> {
-    let vals: Vec<T> = v.iter().map(conv).collect::<Option<_>>()?;
-    if vals.is_empty() || vals.len() > 4 {
+fn box4<T: Copy + Default>(v: &[Token], conv: impl Fn(&Token) -> Option<T>) -> Option<[T; 4]> {
+    let n = v.len();
+    if n == 0 || n > 4 {
         return None;
     }
+    let mut vals = [T::default(); 4];
+    for (slot, tok) in vals.iter_mut().zip(v.iter()) {
+        *slot = conv(tok)?;
+    }
     let top = vals[0];
-    let right = *vals.get(1).unwrap_or(&top);
-    let bottom = *vals.get(2).unwrap_or(&top);
-    let left = *vals.get(3).unwrap_or(&right);
+    let right = if n > 1 { vals[1] } else { top };
+    let bottom = if n > 2 { vals[2] } else { top };
+    let left = if n > 3 { vals[3] } else { right };
     Some([left, top, right, bottom])
 }
 
@@ -1383,12 +1387,19 @@ pub fn apply_property(
             }
             "border-radius" => {
                 // (top-left, top-right, bottom-right, bottom-left) from 1-4 values
-                let vals: Vec<Length> = v.iter().filter_map(token_to_length).collect();
-                if !vals.is_empty() {
+                let mut vals = [Length::default(); 4];
+                let mut n = 0;
+                for l in v.iter().filter_map(token_to_length) {
+                    if n < 4 {
+                        vals[n] = l;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
                     let b0 = vals[0];
-                    let b1 = *vals.get(1).unwrap_or(&b0);
-                    let b2 = *vals.get(2).unwrap_or(&b0);
-                    let b3 = *vals.get(3).unwrap_or(&b1);
+                    let b1 = if n > 1 { vals[1] } else { b0 };
+                    let b2 = if n > 2 { vals[2] } else { b0 };
+                    let b3 = if n > 3 { vals[3] } else { b1 };
                     s.radius = [b0, b1, b2, b3];
                 }
             }
@@ -1944,6 +1955,36 @@ fn match_from(sel: &ComplexSelector, part: usize, e: Option<Element>) -> bool {
     match_part(sel, part, node.kind.type_name(), &d)
 }
 
+/// `match_from` for an element whose data is already borrowed, walking a pre-built ancestor slice (closest parent
+/// last) to avoid registry lookups during a top-down restyle pass.
+fn match_part_with_ancestors(
+    sel: &ComplexSelector,
+    part: usize,
+    ty: &str,
+    d: &NodeData,
+    ancestors: &[Rc<super::element::Node>],
+) -> bool {
+    if !match_simple_data(&sel.parts[part], ty, d) {
+        return false;
+    }
+    if part == 0 {
+        return true;
+    }
+    if sel.combinators[part - 1] == '>' {
+        let Some((parent, rest)) = ancestors.split_last() else { return false };
+        let pd = parent.d.borrow();
+        return match_part_with_ancestors(sel, part - 1, parent.kind.type_name(), &pd, rest);
+    }
+    for i in (0..ancestors.len()).rev() {
+        let anc = &ancestors[i];
+        let ad = anc.d.borrow();
+        if match_part_with_ancestors(sel, part - 1, anc.kind.type_name(), &ad, &ancestors[..i]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `match_from` for an element whose data is already borrowed.
 fn match_part(sel: &ComplexSelector, part: usize, ty: &str, d: &NodeData) -> bool {
     if !match_simple_data(&sel.parts[part], ty, d) {
@@ -2114,47 +2155,63 @@ pub fn matched_rules(e: Element) -> Vec<MatchedRule> {
     out
 }
 
-/// Resolves the style of `e` from the sheets (in cascade order) and its inline declarations.
-pub fn compute_style(e: Element, parent: Option<&ComputedStyle>, sheets: &[Rc<StyleSheet>]) -> ComputedStyle {
-    compute_style_ex(e, parent, sheets).0
+/// Cache key for sharing identical `ComputedStyle`s within a single restyle pass.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StyleCacheKey {
+    parent: usize,
+    len: u8,
+    rules: [(usize, u32, u32); 6],
 }
 
-/// `compute_style`, and whether the result copies a non-inherited property of the parent (`inherit`): the
-/// element then has to be restyled whenever the parent's style changes, not only its inherited properties.
+/// Reusable buffers and style-sharing cache for a single restyle pass.
+#[derive(Default)]
+pub(crate) struct StyleScratch {
+    /// (specificity, cascade order, sheet index, source index, rule index).
+    matches: Vec<(i32, u32, u32, u32, u32)>,
+    tmp: Vec<Token>,
+    cache: FastMap<StyleCacheKey, (Rc<ComputedStyle>, bool)>,
+}
+
+/// Resolves the style of `e` from the sheets (in cascade order) and its inline declarations.
+pub fn compute_style(e: Element, parent: Option<&ComputedStyle>, sheets: &[Rc<StyleSheet>]) -> ComputedStyle {
+    let mut scratch = StyleScratch::default();
+    let parent_rc = parent.map(|p| Rc::new(p.clone()));
+    (*compute_style_ex(e, parent_rc.as_ref(), sheets, None, &mut scratch).0).clone()
+}
+
+/// `compute_style`, returning a shared `Rc<ComputedStyle>` and whether the result copies a non-inherited property
+/// of the parent (`inherit`): the element then has to be restyled whenever the parent's style changes, not only
+/// its inherited properties.
 pub(crate) fn compute_style_ex(
     e: Element,
-    parent: Option<&ComputedStyle>,
+    parent: Option<&Rc<ComputedStyle>>,
     sheets: &[Rc<StyleSheet>],
-) -> (ComputedStyle, bool) {
-    let mut out = ComputedStyle::default();
-    if let Some(p) = parent {
-        out.color = p.color;
-        out.font_size = p.font_size;
-        out.font = p.font.clone();
-        out.font_style = p.font_style;
-        out.text_align = p.text_align;
-        out.no_wrap = p.no_wrap;
-        out.letter_spacing = p.letter_spacing;
-        out.hidden = p.hidden;
-        out.variables = p.variables.clone();
-    }
+    ancestors: Option<&[Rc<super::element::Node>]>,
+    scratch: &mut StyleScratch,
+) -> (Rc<ComputedStyle>, bool) {
     let node = node_of(e);
     let d = node.d.borrow();
     let ty = node.kind.type_name();
-    // Matching rules: (specificity, cascade order, rule, sheet). Only the selectors indexed under the element's
-    // name, classes and type (and universal ones) can match; a rule counts once, with its most specific match.
-    type Match<'a> = (i32, u32, &'a StyleRule, &'a StyleSheet);
-    let mut matches: Vec<Match> = Vec::new();
+    // Matching rules: (specificity, cascade order, sheet index, source index, rule index). Only the selectors
+    // indexed under the element's name, classes and type (and universal ones) can match; a rule counts once, with
+    // its most specific match.
+    scratch.matches.clear();
+    let matches = &mut scratch.matches;
     let mut base = 0u32;
-    for sh in sheets {
+    for (shi, sh) in sheets.iter().enumerate() {
+        let shi = shi as u32;
         let ix = sh.index();
         let mut test = |entries: Option<&Vec<IndexEntry>>| {
             for en in entries.into_iter().flatten() {
                 let src = ix.sheet(sh, en.src);
                 let rule = &src.rules[en.rule as usize];
                 let cs = &rule.selectors[en.selector as usize];
-                if match_part(cs, cs.parts.len() - 1, ty, &d) {
-                    matches.push((cs.specificity, base + en.order, rule, src));
+                let matched = match ancestors {
+                    Some(anc) => match_part_with_ancestors(cs, cs.parts.len() - 1, ty, &d, anc),
+                    None => match_part(cs, cs.parts.len() - 1, ty, &d),
+                };
+                if matched {
+                    matches.push((cs.specificity, base + en.order, shi, en.src, en.rule));
                 }
             }
         };
@@ -2165,36 +2222,89 @@ pub(crate) fn compute_style_ex(
             test(ix.by_class.get(c.as_str()));
         }
         test(ix.by_type.get(ty));
-        test(Some(&ix.universal));
+        if !ix.universal.is_empty() {
+            test(Some(&ix.universal));
+        }
         base += ix.rule_count;
     }
     // One entry per rule (several of its selectors may match), then the cascade.
-    matches.sort_unstable_by_key(|m| (m.1, std::cmp::Reverse(m.0)));
-    matches.dedup_by_key(|m| m.1);
-    matches.sort_unstable_by_key(|m| (m.0, m.1));
-    let rules: Vec<(&StyleRule, &StyleSheet)> = matches.iter().map(|m| (m.2, m.3)).collect();
+    if matches.len() > 1 {
+        matches.sort_unstable_by_key(|m| (m.1, std::cmp::Reverse(m.0)));
+        matches.dedup_by_key(|m| m.1);
+        matches.sort_unstable_by_key(|m| (m.0, m.1));
+    }
     let inline = &d.inline;
+    let cache_key = if inline.is_empty() && matches.len() <= 6 {
+        let mut rules = [(0usize, 0u32, 0u32); 6];
+        for (i, &(_, _, shi, src_i, rule_i)) in matches.iter().enumerate() {
+            rules[i] = (Rc::as_ptr(&sheets[shi as usize]) as usize, src_i, rule_i);
+        }
+        Some(StyleCacheKey { parent: parent.map_or(0, |p| Rc::as_ptr(p) as usize), len: matches.len() as u8, rules })
+    } else {
+        None
+    };
+    if let Some(key) = cache_key
+        && let Some((cached, uses_parent)) = scratch.cache.get(&key)
+    {
+        return (cached.clone(), *uses_parent);
+    }
+
+    let parent_ref = parent.map(Rc::as_ref);
+    let mut out = ComputedStyle::default();
+    if let Some(p) = parent_ref {
+        out.color = p.color;
+        out.font_size = p.font_size;
+        out.font = p.font.clone();
+        out.font_style = p.font_style;
+        out.text_align = p.text_align;
+        out.no_wrap = p.no_wrap;
+        out.letter_spacing = p.letter_spacing;
+        out.hidden = p.hidden;
+        out.variables = p.variables.clone();
+    }
     // Variables first (they may be used by any declaration of this element).
     let mut own: Option<Variables> = None;
-    for decl in rules.iter().flat_map(|(r, _)| r.declarations.iter()).chain(inline.iter()) {
+    for &(_, _, shi, src_i, rule_i) in matches.iter() {
+        let sh = &sheets[shi as usize];
+        let rule = &sh.index().sheet(sh, src_i).rules[rule_i as usize];
+        for decl in &rule.declarations {
+            if decl.name.starts_with("--") {
+                own.get_or_insert_with(|| out.variables.as_deref().cloned().unwrap_or_default())
+                    .insert(decl.name.clone(), decl.value.clone());
+            }
+        }
+    }
+    for decl in inline {
         if decl.name.starts_with("--") {
             own.get_or_insert_with(|| out.variables.as_deref().cloned().unwrap_or_default())
                 .insert(decl.name.clone(), decl.value.clone());
         }
     }
+    let has_own_vars = own.is_some();
     if let Some(v) = own {
         out.variables = Some(Rc::new(v));
     }
     let vars = out.variables.clone();
     let mut uses_parent = false;
+    let tmp = &mut scratch.tmp;
     let mut apply = |out: &mut ComputedStyle, decl: &Declaration, base: &str| {
         if decl.name.starts_with("--") {
             return;
         }
-        let mut tmp = Vec::new();
-        let value = if decl.has_var {
-            substitute_vars(&decl.value, vars.as_deref(), &mut tmp, 0);
-            &tmp
+        let value: &[Token] = if decl.has_var {
+            if decl.value.len() == 1
+                && decl.value[0].ty == TokenType::Function
+                && decl.value[0].text == "var"
+                && !decl.value[0].args.is_empty()
+                && let Some(resolved) = vars.as_deref().and_then(|v| v.get(&decl.value[0].args[0].text))
+                && !contains_var(resolved)
+            {
+                resolved.as_slice()
+            } else {
+                tmp.clear();
+                substitute_vars(&decl.value, vars.as_deref(), tmp, 0);
+                tmp.as_slice()
+            }
         } else {
             &decl.value
         };
@@ -2205,15 +2315,24 @@ pub(crate) fn compute_style_ex(
         {
             uses_parent = true;
         }
-        apply_property(out, &decl.name, decl.prop, value, base, parent);
+        apply_property(out, &decl.name, decl.prop, value, base, parent_ref);
     };
-    for (r, sh) in &rules {
-        for decl in &r.declarations {
-            apply(&mut out, decl, &sh.path);
+    for &(_, _, shi, src_i, rule_i) in matches.iter() {
+        let sh = &sheets[shi as usize];
+        let src = sh.index().sheet(sh, src_i);
+        let rule = &src.rules[rule_i as usize];
+        for decl in &rule.declarations {
+            apply(&mut out, decl, &src.path);
         }
     }
     for decl in inline {
         apply(&mut out, decl, "");
     }
-    (out, uses_parent)
+    let rc = Rc::new(out);
+    if let Some(key) = cache_key
+        && !has_own_vars
+    {
+        scratch.cache.insert(key, (rc.clone(), uses_parent));
+    }
+    (rc, uses_parent)
 }

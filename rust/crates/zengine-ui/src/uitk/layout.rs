@@ -230,8 +230,9 @@ struct LNode {
     e: Element,
     node: Rc<Node>,
     s: Rc<ComputedStyle>,
-    /// Filled when the pass needs them ([`Flex::expand`]).
-    children: Vec<usize>,
+    /// Range in `Flex::child_pool`, filled when the pass needs them ([`Flex::expand`]).
+    child_start: u32,
+    child_len: u32,
     child_count: usize,
     expanded: bool,
     /// Nothing is kept from an earlier pass.
@@ -264,9 +265,11 @@ impl LNode {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Line {
-    items: Vec<usize>,
+    /// Range in `Flex::flow_buf`.
+    start: u32,
+    len: u32,
     size_consumed: f32,
     auto_margins: usize,
     total_grow: f32,
@@ -292,7 +295,7 @@ pub(crate) struct Placed {
 /// Lays out the tree under `root` in a box of `width` x `height` (C++ `YGNodeCalculateLayout`). Returns the results
 /// of every element whose own may have changed, in pre-order.
 pub(crate) fn calculate_layout(root: Element, width: f32, height: f32) -> Vec<Placed> {
-    let mut t = Flex { nodes: Vec::new() };
+    let mut t = Flex { nodes: Vec::new(), child_pool: Vec::new(), flow_buf: Vec::new() };
     t.build(root, true);
     t.calculate(0, width, height);
     let mut out = Vec::with_capacity(t.nodes.len());
@@ -317,6 +320,8 @@ fn round_px(v: f64) -> f64 {
 
 struct Flex {
     nodes: Vec<LNode>,
+    child_pool: Vec<usize>,
+    flow_buf: Vec<usize>,
 }
 
 impl Flex {
@@ -339,7 +344,8 @@ impl Flex {
             e,
             node,
             s: style,
-            children: Vec::new(),
+            child_start: 0,
+            child_len: 0,
             child_count: count,
             expanded: false,
             fresh,
@@ -368,12 +374,15 @@ impl Flex {
         self.nodes[n].expanded = true;
         let node = self.nodes[n].node.clone();
         let count = self.nodes[n].child_count;
-        let mut children = Vec::with_capacity(count);
+        let start = self.child_pool.len();
+        self.child_pool.reserve(count);
         for k in 0..count {
             let c = node.d.borrow().children[k];
-            children.push(self.build(c, false));
+            let idx = self.build(c, false);
+            self.child_pool.push(idx);
         }
-        self.nodes[n].children = children;
+        self.nodes[n].child_start = start as u32;
+        self.nodes[n].child_len = count as u32;
     }
 
     fn calculate(&mut self, n: usize, owner_w: f32, owner_h: f32) {
@@ -437,8 +446,9 @@ impl Flex {
             pb: std::array::from_fn(|k| node.padding[k] + node.border[k]),
             kept: !node.expanded && node.child_count > 0,
         });
-        for k in 0..self.nodes[n].children.len() {
-            let c = self.nodes[n].children[k];
+        let (cs, cl) = (self.nodes[n].child_start as usize, self.nodes[n].child_len as usize);
+        for ci in cs..cs + cl {
+            let c = self.child_pool[ci];
             self.finish(c, index, al, at, out);
         }
     }
@@ -457,18 +467,21 @@ impl Flex {
             return; // with everything under it
         }
         self.expand(n);
-        let node = &mut self.nodes[n];
-        node.zeroed = true;
-        node.pos = [0.0; 4];
-        node.dim = [0.0; 2];
-        node.measured = [0.0; 2];
-        node.padding = [0.0; 4];
-        node.border = [0.0; 4];
-        // The kept results no longer describe the subtree (Yoga resets the whole layout record).
-        node.cache.clear();
-        node.layout_cache = None;
-        for k in 0..self.nodes[n].children.len() {
-            let c = self.nodes[n].children[k];
+        let (cs, cl) = {
+            let node = &mut self.nodes[n];
+            node.zeroed = true;
+            node.pos = [0.0; 4];
+            node.dim = [0.0; 2];
+            node.measured = [0.0; 2];
+            node.padding = [0.0; 4];
+            node.border = [0.0; 4];
+            // The kept results no longer describe the subtree (Yoga resets the whole layout record).
+            node.cache.clear();
+            node.layout_cache = None;
+            (node.child_start as usize, node.child_len as usize)
+        };
+        for ci in cs..cs + cl {
+            let c = self.child_pool[ci];
             self.zero_out(c);
         }
     }
@@ -625,10 +638,11 @@ impl Flex {
         let avail_inner_cross = if main_row { avail_inner_h } else { avail_inner_w };
 
         // STEP 3: flex basis of each item.
-        let children = self.nodes[n].children.clone();
+        let (cs, cl) = (self.nodes[n].child_start as usize, self.nodes[n].child_len as usize);
         let mut single_flex: Option<usize> = None;
         if mode_main == Exactly {
-            for &c in &children {
+            for ci in cs..cs + cl {
+                let c = self.child_pool[ci];
                 if self.nodes[c].flexible() {
                     if single_flex.is_some() || self.nodes[c].grow() == 0.0 || self.nodes[c].shrink() == 0.0 {
                         single_flex = None;
@@ -639,7 +653,8 @@ impl Flex {
             }
         }
         let mut total_main = 0.0;
-        for &c in &children {
+        for ci in cs..cs + cl {
+            let c = self.child_pool[ci];
             if self.nodes[c].s.display_none {
                 self.zero_out(c);
                 continue;
@@ -663,29 +678,38 @@ impl Flex {
         }
 
         // STEP 4: flex lines.
-        let flow: Vec<usize> =
-            children.iter().copied().filter(|&c| !self.nodes[c].s.display_none && !self.nodes[c].s.absolute).collect();
-        let mut start = 0;
+        let flow_start = self.flow_buf.len();
+        for ci in cs..cs + cl {
+            let c = self.child_pool[ci];
+            if !self.nodes[c].s.display_none && !self.nodes[c].s.absolute {
+                self.flow_buf.push(c);
+            }
+        }
+        let flow_end = self.flow_buf.len();
+        let mut start = flow_start;
         let mut line_count = 0usize;
         let mut total_line_cross = 0.0f32;
         let mut max_line_main = 0.0f32;
         let mut lines: Vec<Line> = Vec::new();
-        while start < flow.len() {
-            let mut line = Line::default();
+        while start < flow_end {
+            let line_start = start;
+            let mut line = Line { start: line_start as u32, ..Default::default() };
             let mut consumed_min = 0.0;
-            while start < flow.len() {
-                let c = flow[start];
-                let cs = self.nodes[c].s.clone();
-                if margin_auto(&cs, start_edge(main, rev)) {
-                    line.auto_margins += 1;
-                }
-                if margin_auto(&cs, end_edge(main, rev)) {
-                    line.auto_margins += 1;
-                }
-                let margin_main = margin_axis(&cs, main, avail_inner_w);
-                let fb = bound_within_min_max(&cs, main, self.nodes[c].basis, main_owner);
-                if consumed_min + fb + margin_main > avail_inner_main && wrap && !line.items.is_empty() {
+            while start < flow_end {
+                let c = self.flow_buf[start];
+                let cs_ref = &self.nodes[c].s;
+                let auto_start = margin_auto(cs_ref, start_edge(main, rev));
+                let auto_end = margin_auto(cs_ref, end_edge(main, rev));
+                let margin_main = margin_axis(cs_ref, main, avail_inner_w);
+                let fb = bound_within_min_max(cs_ref, main, self.nodes[c].basis, main_owner);
+                if consumed_min + fb + margin_main > avail_inner_main && wrap && start > line_start {
                     break;
+                }
+                if auto_start {
+                    line.auto_margins += 1;
+                }
+                if auto_end {
+                    line.auto_margins += 1;
                 }
                 self.nodes[c].line = line_count;
                 consumed_min += fb + margin_main;
@@ -694,9 +718,9 @@ impl Flex {
                     line.total_grow += self.nodes[c].grow();
                     line.total_shrink += -self.nodes[c].shrink() * self.nodes[c].basis;
                 }
-                line.items.push(c);
                 start += 1;
             }
+            line.len = (start - line_start) as u32;
             if line.total_grow > 0.0 && line.total_grow < 1.0 {
                 line.total_grow = 1.0;
             }
@@ -778,7 +802,10 @@ impl Flex {
 
             // STEP 7: cross-axis alignment.
             if perform {
-                for &c in &line.items {
+                let ls = line.start as usize;
+                let le = ls + line.len as usize;
+                for fi in ls..le {
+                    let c = self.flow_buf[fi];
                     let mut leading_cross = lead_pb_cross;
                     let align = self.child_align(n, c);
                     let cs = self.nodes[c].s.clone();
@@ -821,7 +848,9 @@ impl Flex {
             }
             total_line_cross += line.cross_dim;
             max_line_main = max_or_defined(max_line_main, line.main_dim);
-            lines.push(line);
+            if perform && wrap {
+                lines.push(line);
+            }
             line_count += 1;
         }
 
@@ -864,8 +893,11 @@ impl Flex {
                 _ => {}
             }
             for line in &lines {
+                let ls = line.start as usize;
+                let le = ls + line.len as usize;
                 let mut line_height = 0.0f32;
-                for &c in &line.items {
+                for fi in ls..le {
+                    let c = self.flow_buf[fi];
                     if defined(self.nodes[c].measured[cross]) {
                         line_height = max_or_defined(
                             line_height,
@@ -874,7 +906,8 @@ impl Flex {
                     }
                 }
                 line_height += extra_per_line;
-                for &c in &line.items {
+                for fi in ls..le {
+                    let c = self.flow_buf[fi];
                     let cs = self.nodes[c].s.clone();
                     match self.child_align(n, c) {
                         Align::FlexStart | Align::Baseline => {
@@ -929,7 +962,8 @@ impl Flex {
         let _ = pb_main;
 
         if perform && s.flex_wrap == 2 {
-            for &c in &flow {
+            for fi in flow_start..flow_end {
+                let c = self.flow_buf[fi];
                 self.nodes[c].pos[cross] = measured[cross] - self.nodes[c].pos[cross] - self.nodes[c].measured[cross];
             }
         }
@@ -937,7 +971,8 @@ impl Flex {
         if perform {
             // STEP 10: trailing positions of a reversed main axis.
             if rev {
-                for &c in &flow {
+                for fi in flow_start..flow_end {
+                    let c = self.flow_buf[fi];
                     let p = self.nodes[c].pos[start_edge(main, true)];
                     self.nodes[c].pos[end_edge(main, true)] = measured[main] - self.nodes[c].measured[main] - p;
                 }
@@ -946,13 +981,15 @@ impl Flex {
             let width_mode = if main_row { mode_main } else { mode_cross };
             let cbw = measured[ROW] - (border_edge(&s, 0) + border_edge(&s, 2));
             let cbh = measured[COL] - (border_edge(&s, 1) + border_edge(&s, 3));
-            for &c in &children {
+            for ci in cs..cs + cl {
+                let c = self.child_pool[ci];
                 if self.nodes[c].s.display_none || !self.nodes[c].s.absolute {
                     continue;
                 }
                 self.layout_absolute_child(n, c, cbw, cbh, width_mode);
             }
         }
+        self.flow_buf.truncate(flow_start);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1039,18 +1076,21 @@ impl Flex {
         use MeasureMode::{AtMost, Exactly, Undefined};
         let original = line.remaining;
         let _ = ow;
+        let ls = line.start as usize;
+        let le = ls + line.len as usize;
         // First pass: freeze the items whose min / max constraints trigger.
         let mut delta = 0.0;
         // Whether an item can still flex after it.
         let mut open = false;
-        for &c in &line.items {
-            let cs = self.nodes[c].s.clone();
-            let basis = bound_within_min_max(&cs, main, self.nodes[c].basis, main_owner);
+        for fi in ls..le {
+            let c = self.flow_buf[fi];
+            let cs = &self.nodes[c].s;
+            let basis = bound_within_min_max(cs, main, self.nodes[c].basis, main_owner);
             if line.remaining < 0.0 {
                 let factor = -self.nodes[c].shrink() * basis;
                 if defined(factor) && factor != 0.0 {
                     let base = basis + line.remaining / line.total_shrink * factor;
-                    let bound = bound_axis(&cs, main, base, avail_inner_main, avail_inner_w);
+                    let bound = bound_axis(cs, main, base, avail_inner_main, avail_inner_w);
                     if defined(base) && defined(bound) && base != bound {
                         delta += bound - basis;
                         line.total_shrink -= -self.nodes[c].shrink() * self.nodes[c].basis;
@@ -1062,7 +1102,7 @@ impl Flex {
                 let grow = self.nodes[c].grow();
                 if defined(grow) && grow != 0.0 {
                     let base = basis + line.remaining / line.total_grow * grow;
-                    let bound = bound_axis(&cs, main, base, avail_inner_main, avail_inner_w);
+                    let bound = bound_axis(cs, main, base, avail_inner_main, avail_inner_w);
                     if defined(base) && defined(bound) && base != bound {
                         delta += bound - basis;
                         line.total_grow -= grow;
@@ -1089,7 +1129,8 @@ impl Flex {
         let main_row = main == ROW;
         let wrap = self.nodes[n].s.flex_wrap != 0;
         let mut distributed = 0.0;
-        for &c in &line.items.clone() {
+        for fi in ls..le {
+            let c = self.flow_buf[fi];
             let cs = self.nodes[c].s.clone();
             let basis = bound_within_min_max(&cs, main, self.nodes[c].basis, main_owner);
             let mut updated = basis;
@@ -1184,7 +1225,7 @@ impl Flex {
         }
         let mut leading = 0.0;
         let mut between = 0.0;
-        let count = line.items.len() as f32;
+        let count = line.len as f32;
         let justify = if line.remaining >= 0.0 {
             s.justify_content
         } else {
@@ -1199,7 +1240,7 @@ impl Flex {
                 Align::Center => leading = line.remaining / 2.0,
                 Align::FlexEnd => leading = line.remaining,
                 Align::SpaceBetween => {
-                    if line.items.len() > 1 {
+                    if line.len > 1 {
                         between += line.remaining / (count - 1.0);
                     }
                 }
@@ -1216,8 +1257,11 @@ impl Flex {
         }
         line.main_dim = lead_pb + leading;
         line.cross_dim = 0.0;
-        let last = line.items.last().copied();
-        for &c in &line.items {
+        let ls = line.start as usize;
+        let le = ls + line.len as usize;
+        let last = if le > ls { Some(self.flow_buf[le - 1]) } else { None };
+        for fi in ls..le {
+            let c = self.flow_buf[fi];
             let cs = self.nodes[c].s.clone();
             if margin_auto(&cs, start_edge(main, rev)) && line.remaining > 0.0 {
                 line.main_dim += line.remaining / line.auto_margins as f32;

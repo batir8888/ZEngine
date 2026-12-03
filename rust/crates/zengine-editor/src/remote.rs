@@ -509,9 +509,8 @@ impl EditorApp {
     /// Commits a scene change the user made this frame before an agent's change or undo.
     fn flush_pending_undo(&mut self) {
         if (self.changed_this_frame || self.pending_commit) && self.editing() {
-            let s = self.scene_snapshot();
             let label = self.change_label.clone();
-            self.undo.commit(s, &label);
+            self.commit_undo_now(&label);
             self.changed_this_frame = false;
             self.pending_commit = false;
         }
@@ -635,8 +634,10 @@ impl EditorApp {
         if m.mutates && !dry && self.editing() {
             self.flush_pending_undo();
         }
-        // Restored after a dry run, and after a failure half-way.
-        let before = m.mutates.then(|| self.scene_snapshot());
+        // Nested copy-on-write recorder: rolled back on dry run or failure, merged on success.
+        if m.mutates {
+            self.engine.scene().borrow_mut().begin_recording();
+        }
         let mut warnings = Vec::new();
         let r = {
             let mut db = self.engine.db().borrow_mut();
@@ -645,18 +646,19 @@ impl EditorApp {
             let doc = ops::scene::Doc { path: &open_path, scene: &mut scene, unknown_types: &[] };
             ops::scene::call(&mut ws, m.name, p, doc, &mut warnings)
         };
-        if let Some(s) = &before
-            && (dry || r.is_err())
-        {
-            self.restore_scene(s);
+        if m.mutates {
+            if dry || r.is_err() {
+                self.engine.scene().borrow_mut().end_recording_and_restore(false);
+            } else {
+                self.engine.scene().borrow_mut().merge_recording();
+            }
         }
         let (mut data, mut human) = r?;
         if m.mutates {
             human = ops::scene::annotate(&mut data, human, &open_path, dry);
             if !dry {
                 if self.editing() {
-                    let s = self.scene_snapshot();
-                    self.undo.commit(s, &format!("Agent: {}", m.name));
+                    self.commit_undo_now(&format!("Agent: {}", m.name));
                     self.engine.mark_scene_dirty();
                 }
                 self.hierarchy_dirty = true;
@@ -739,14 +741,11 @@ impl EditorApp {
         if edit {
             self.flush_pending_undo();
         }
-        let before = edit.then(|| self.scene_snapshot());
         let log_version = zengine_core::log::version();
         let reply = self.script_call(cmd);
         self.run_deferred();
-        if let Some(before) = before {
-            let after = self.scene_snapshot();
-            if after != before {
-                self.undo.commit(after, &format!("Agent: {method}"));
+        if edit {
+            if self.commit_undo_now(&format!("Agent: {method}")) {
                 self.engine.mark_scene_dirty();
                 self.hierarchy_dirty = true;
                 if !self.scene().is_alive(self.selected) {

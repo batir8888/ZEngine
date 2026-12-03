@@ -494,3 +494,103 @@ fn random_edits_match_a_full_layout() {
         }
     }
 }
+
+#[test]
+fn single_pass_measure_text_matches_layout_text() {
+    font();
+    let cases = [
+        ("", 0.0, false, 0.0),
+        ("Hello", 0.0, false, 0.0),
+        ("AVATAR To Wa Yo", 0.0, false, 0.0),
+        ("AVATAR To Wa Yo", 0.0, false, 2.5),
+        ("Line 1\nLine 2\n", 0.0, false, 0.0),
+        ("The quick brown fox jumps over the lazy dog", 80.0, true, 0.0),
+        ("The quick brown fox jumps over the lazy dog", 80.0, true, 1.5),
+        ("Supercalifragilisticexpialidocious word", 60.0, true, 0.0),
+        ("Привет мир, проверка кириллицы и переноса строк", 90.0, true, 0.0),
+        ("a  b   c\nd e f g h i j", 40.0, true, 0.0),
+    ];
+    for (text, max_w, wrap, ls) in cases {
+        for scale in [1.0, 1.5, 2.0] {
+            let m = measure_text(text, "", 14.0, scale, max_w, wrap, ls);
+            let l = layout_text(text, "", 14.0, scale, max_w, wrap, TextAnchor::UpperLeft, max_w, ls);
+            assert_eq!(
+                (m.x, m.y),
+                (l.width.ceil(), l.height),
+                "mismatch for {text:?} (max_w={max_w}, wrap={wrap}, ls={ls}, scale={scale})"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_convex_fill_and_rotated_image_have_anti_aliasing_fringe() {
+    // Non-convex L-shape: ear-clipped interior plus transparent AA fringe.
+    let mut dl = DrawList::default();
+    {
+        let mut p = Painter::new(&mut dl);
+        p.begin_path();
+        p.move_to(Vec2::new(10.0, 10.0));
+        p.line_to(Vec2::new(60.0, 10.0));
+        p.line_to(Vec2::new(60.0, 30.0));
+        p.line_to(Vec2::new(30.0, 30.0));
+        p.line_to(Vec2::new(30.0, 80.0));
+        p.line_to(Vec2::new(10.0, 80.0));
+        p.close_path();
+        p.fill(Color::rgba(1.0, 0.5, 0.2, 1.0));
+    }
+    assert_eq!(dl.vertices.len(), 12, "6 interior + 6 fringe vertices");
+    let solid = dl.vertices.iter().filter(|v| v.a == 1.0).count();
+    let clear = dl.vertices.iter().filter(|v| v.a == 0.0).count();
+    assert_eq!((solid, clear), (6, 6));
+    assert!(dl.indices.len() >= (4 + 12) * 3, "4 interior + 12 fringe triangles");
+    for tri in dl.indices.as_chunks::<3>().0 {
+        let (a, b, c) = (dl.vertices[tri[0] as usize], dl.vertices[tri[1] as usize], dl.vertices[tri[2] as usize]);
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        assert!(area > -1e-4, "triangle must not flip winding: {area}");
+    }
+
+    // Razor-thin concave notch: falls back to zero-inset + outward fringe without inverting triangles.
+    dl.clear();
+    {
+        let mut p = Painter::new(&mut dl);
+        p.begin_path();
+        p.move_to(Vec2::new(0.0, 0.0));
+        p.line_to(Vec2::new(40.0, 0.0));
+        p.line_to(Vec2::new(40.0, 1.0));
+        p.line_to(Vec2::new(1.0, 1.0));
+        p.line_to(Vec2::new(1.0, 40.0));
+        p.line_to(Vec2::new(0.0, 40.0));
+        p.close_path();
+        p.fill(Color::rgba(0.2, 0.8, 0.4, 1.0));
+    }
+    assert_eq!(dl.vertices.iter().filter(|v| v.a == 0.0).count(), 6);
+    for tri in dl.indices.as_chunks::<3>().0 {
+        let (a, b, c) = (dl.vertices[tri[0] as usize], dl.vertices[tri[1] as usize], dl.vertices[tri[2] as usize]);
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        assert!(area >= -1e-4, "thin concave polygon must not flip triangles: {area}");
+    }
+
+    // Axis-aligned image stays a crisp 4-vertex quad; rotated image gets an 8-vertex AA fringe with clamped UVs.
+    let uv = Rect::new(0.25, 0.5, 0.5, 0.25);
+    dl.clear();
+    {
+        let mut p = Painter::new(&mut dl);
+        p.image(Rect::new(0.0, 0.0, 40.0, 20.0), None, uv, Color::rgba(1.0, 1.0, 1.0, 1.0));
+    }
+    assert_eq!(dl.vertices.len(), 4);
+
+    dl.clear();
+    {
+        let mut p = Painter::new(&mut dl);
+        p.transform = Affine::translate(50.0, 50.0) * Affine::rotate(30.0);
+        p.image(Rect::new(0.0, 0.0, 40.0, 20.0), None, uv, Color::rgba(1.0, 1.0, 1.0, 1.0));
+    }
+    assert_eq!(dl.vertices.len(), 8, "4 solid + 4 AA fringe vertices");
+    assert_eq!(dl.vertices.iter().filter(|v| v.a == 1.0).count(), 4);
+    assert_eq!(dl.vertices.iter().filter(|v| v.a == 0.0).count(), 4);
+    for v in &dl.vertices {
+        assert!(v.u >= uv.x - 1e-6 && v.u <= uv.x + uv.w + 1e-6, "u out of sub-rect: {}", v.u);
+        assert!(v.v >= uv.y - 1e-6 && v.v <= uv.y + uv.h + 1e-6, "v out of sub-rect: {}", v.v);
+    }
+}

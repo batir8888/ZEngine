@@ -95,31 +95,42 @@ fn pressed_command_prefers_narrower_contexts() {
 
 #[test]
 fn undo_stack_records_changes_only_and_caps_history() {
+    use zengine_scene::Scene;
+
+    let mut scene = Scene::new();
+    let go = scene.create("Obj", None);
     let mut u = UndoStack::new();
-    u.reset(json!(0));
-    assert!(!u.commit(json!(0), "same"));
-    assert!(u.commit(json!(1), "one"));
-    assert!(u.commit(json!(2), "two"));
+    u.reset(&mut scene);
+    assert!(!u.commit(&mut scene, "same"));
+    scene.transform_mut(go).local_position.x = 1.0;
+    assert!(u.commit(&mut scene, "one"));
+    scene.transform_mut(go).local_position.x = 2.0;
+    assert!(u.commit(&mut scene, "two"));
     assert_eq!(u.undo_label(), "two");
-    assert_eq!(u.undo(), Some(json!(1)));
+    assert!(u.undo(&mut scene));
+    assert_eq!(scene.transform(go).local_position.x, 1.0);
     assert_eq!(u.redo_labels(), ["two"]);
-    assert_eq!(u.undo(), Some(json!(0)));
-    assert!(u.undo().is_none());
-    assert_eq!(u.redo(), Some(json!(1)));
+    assert!(u.undo(&mut scene));
+    assert_eq!(scene.transform(go).local_position.x, 0.0);
+    assert!(!u.undo(&mut scene));
+    assert!(u.redo(&mut scene));
+    assert_eq!(scene.transform(go).local_position.x, 1.0);
     assert_eq!(u.undo_labels(), ["one"]);
     // A new change drops the redo steps.
-    assert!(u.commit(json!(5), "five"));
+    scene.transform_mut(go).local_position.x = 5.0;
+    assert!(u.commit(&mut scene, "five"));
     assert!(!u.can_redo());
     for i in 0..150 {
-        u.commit(json!(100 + i), &format!("s{i}"));
+        scene.transform_mut(go).local_position.x = (100 + i) as f32;
+        assert!(u.commit(&mut scene, &format!("s{i}")));
     }
     assert_eq!(u.undo_labels().len(), UndoStack::MAX_STEPS);
     // "one", "five", s0..s149: the last 100 remain.
     assert_eq!(u.undo_labels()[0], "s50");
 }
 
-/// The stack keeps its states as text: a scene restored from a step and saved again is the same text (numbers kept
-/// as JSON, like script fields, included), so that taking the snapshot again records no step.
+/// Delta undo/redo restores exact scene state (including f64 script fields, hierarchy, components, deletions,
+/// reparenting, and settings) without modifying untouched objects or recording spurious no-op steps.
 #[test]
 fn undo_states_read_back_to_the_same_scene() {
     use zengine_assets::{AssetDatabase, prefab};
@@ -143,17 +154,18 @@ fn undo_states_read_back_to_the_same_scene() {
             "huge": 1e300 / (f + 7.0),
         });
     }
+    let before_json = prefab::save_scene(&mut db, &mut scene).to_string();
     let mut u = UndoStack::new();
-    u.reset(prefab::save_scene(&mut db, &mut scene));
-    assert!(!u.commit(prefab::save_scene(&mut db, &mut scene), "nothing"));
+    u.reset(&mut scene);
+    assert!(!u.commit(&mut scene, "nothing"));
     let go = scene.find_by_name("O3").unwrap();
     scene.transform_mut(go).local_position.y += 0.25;
-    assert!(u.commit(prefab::save_scene(&mut db, &mut scene), "move"));
-    for back in [true, false] {
-        let state = if back { u.undo() } else { u.redo() }.unwrap();
-        assert!(prefab::load_scene(&mut db, &mut scene, &state));
-        assert_eq!(prefab::save_scene(&mut db, &mut scene).to_string(), u.current());
-        assert!(!u.commit(prefab::save_scene(&mut db, &mut scene), "nothing"));
+    assert!(u.commit(&mut scene, "move"));
+    let after_json = prefab::save_scene(&mut db, &mut scene).to_string();
+    for (back, expected) in [(true, &before_json), (false, &after_json)] {
+        assert!(if back { u.undo(&mut scene) } else { u.redo(&mut scene) });
+        assert_eq!(&prefab::save_scene(&mut db, &mut scene).to_string(), expected);
+        assert!(!u.commit(&mut scene, "nothing"));
     }
 }
 

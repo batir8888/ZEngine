@@ -97,6 +97,8 @@ pub trait ComponentStorage {
     fn new_column(&self) -> Box<dyn Column>;
     /// Inserts at `row`; `col` must be this type's column.
     fn insert_into(self: Box<Self>, col: &mut dyn Column, row: usize, id: ObjectId, owner: ObjectId, seq: u64);
+    /// Replaces the component data at `row` in-place (O(1), keeping id, owner, and column order).
+    fn replace_at(self: Box<Self>, col: &mut dyn Column, row: usize);
 }
 
 impl<T: Component> ComponentStorage for T {
@@ -108,5 +110,9 @@ impl<T: Component> ComponentStorage for T {
         col.ids.insert(row, id);
         col.seqs.insert(row, seq);
         col.entries.insert(row, ComponentEntry { id, owner, enabled: true, data: *self });
+    }
+    fn replace_at(self: Box<Self>, col: &mut dyn Column, row: usize) {
+        let col = col.as_any_mut().downcast_mut::<TypedColumn<T>>().expect("column of the component's type");
+        col.entries[row].data = *self;
     }
 }

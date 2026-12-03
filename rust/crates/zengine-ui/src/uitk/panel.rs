@@ -11,14 +11,14 @@ use zengine_assets::Texture;
 use zengine_core::Json;
 use zengine_math::Vec2;
 
-use super::element::{Element, NodeData, VisualElement, geometry_trickle_used, node_of, try_node};
+use super::element::{Element, Node, NodeData, VisualElement, geometry_trickle_used, node_of, try_node};
 use super::events::{BindingSource, Event, EventType, Key, PickingMode, modifiers};
 use super::geometry::{Affine, Rect};
 use super::layout::{Placed, calculate_layout};
 use super::paint::{DrawList, Painter, paint_element};
 use super::style::{
-    ComputedStyle, Cursor, Prop, StyleSheet, affects_layout, affects_transform, compute_style_ex, ease_value,
-    get_animatable, layout_differs, prop_name, pseudo, set_animatable, transform_differs,
+    ComputedStyle, Cursor, Prop, StyleScratch, StyleSheet, affects_layout, affects_transform, compute_style_ex,
+    ease_value, get_animatable, layout_differs, prop_name, pseudo, set_animatable, transform_differs,
 };
 use super::util::fmt_g;
 
@@ -50,6 +50,7 @@ struct State {
     live_content: bool,
     layout_passes: i32,
     style_passes: i32,
+    paint_passes: i32,
     hovered: Option<Element>,
     focused: Option<Element>,
     capture: Option<Element>,
@@ -141,6 +142,7 @@ impl Panel {
                 live_content: false,
                 layout_passes: 0,
                 style_passes: 0,
+                paint_passes: 0,
                 hovered: None,
                 focused: None,
                 capture: None,
@@ -392,6 +394,9 @@ impl PanelInner {
     pub fn style_passes(&self) -> i32 {
         self.st.borrow().style_passes
     }
+    pub fn paint_passes(&self) -> i32 {
+        self.st.borrow().paint_passes
+    }
     pub fn request_layout(&self) {
         let mut st = self.st.borrow_mut();
         st.layout_dirty = true;
@@ -526,20 +531,25 @@ impl PanelInner {
             st.style_dirty = false;
         }
         let mut sheets = self.theme_sheets();
-        self.restyle_rec(self.root, None, false, false, &mut sheets);
-        self.restyle_rec(self.overlay, None, false, false, &mut sheets);
+        let mut scratch = StyleScratch::default();
+        let mut ancestors = Vec::new();
+        self.restyle_rec(self.root, None, false, false, &mut sheets, &mut ancestors, &mut scratch);
+        self.restyle_rec(self.overlay, None, false, false, &mut sheets, &mut ancestors, &mut scratch);
     }
 
     /// Restyles the dirty elements under `e`. `force`: the parent's inherited properties changed;
     /// `parent_changed`: the parent's style changed (for children that `inherit` other properties). Returns whether
     /// a style in the subtree changed (its painted bounds are dropped).
+    #[allow(clippy::too_many_arguments)]
     fn restyle_rec(
         &self,
         e: Element,
-        parent: Option<&ComputedStyle>,
+        parent: Option<&Rc<ComputedStyle>>,
         force: bool,
         parent_changed: bool,
         sheets: &mut Vec<Rc<StyleSheet>>,
+        ancestors: &mut Vec<Rc<Node>>,
+        scratch: &mut StyleScratch,
     ) -> bool {
         let node = node_of(e);
         let (dirty, child_dirty) = {
@@ -556,30 +566,31 @@ impl PanelInner {
         let mut old_style = None;
         if dirty {
             let old = node.d.borrow().style.clone();
-            let (mut target, uses_parent) = compute_style_ex(e, parent, sheets);
+            let (mut target_rc, uses_parent) = compute_style_ex(e, parent, sheets, Some(ancestors), scratch);
             // Same custom properties: keep sharing them (a new map would restyle the whole subtree).
-            if let (Some(a), Some(b)) = (&old.variables, &target.variables)
+            if let (Some(a), Some(b)) = (&old.variables, &target_rc.variables)
                 && !Rc::ptr_eq(a, b)
                 && a == b
             {
-                target.variables = Some(a.clone());
+                Rc::make_mut(&mut target_rc).variables = Some(a.clone());
             }
             let (has_style, time) = (node.d.borrow().has_style, self.time());
             let animated =
-                has_style && (!target.transition_property.is_empty() || !node.d.borrow().transitions.is_empty());
+                has_style && (!target_rc.transition_property.is_empty() || !node.d.borrow().transitions.is_empty());
             if animated {
+                let target = Rc::make_mut(&mut target_rc);
                 // Transitions: animate the properties listed in the new style that changed.
                 let mut transitions = std::mem::take(&mut node.d.borrow_mut().transitions);
                 for pi in 0..Prop::COUNT {
                     let p = Prop::from_index(pi).unwrap();
-                    let Some(to) = get_animatable(&target, p) else { continue };
+                    let Some(to) = get_animatable(target, p) else { continue };
                     let running = transitions.iter().position(|t| t.prop == p);
                     if let Some(ri) = running
                         && transitions[ri].to == to
                     {
                         // Keep animating towards the same target.
                         if let Some(cur) = get_animatable(&old, p) {
-                            set_animatable(&mut target, p, &cur);
+                            set_animatable(target, p, &cur);
                         }
                         continue;
                     }
@@ -622,7 +633,7 @@ impl PanelInner {
                         Some(ri) => transitions[ri] = t,
                         None => transitions.push(t),
                     }
-                    set_animatable(&mut target, p, &from);
+                    set_animatable(target, p, &from);
                 }
                 let running = !transitions.is_empty();
                 node.d.borrow_mut().transitions = transitions;
@@ -633,14 +644,14 @@ impl PanelInner {
                     }
                 }
             }
-            force_children = !has_style || inherited_differ(&old, &target);
-            let relayout = !has_style || layout_differs(&old, &target);
-            let moved = transform_differs(&old, &target);
+            force_children = !has_style || inherited_differ(&old, &target_rc);
+            let relayout = !has_style || layout_differs(&old, &target_rc);
+            let moved = transform_differs(&old, &target_rc);
             // Restyled: its painted bounds go (comparing the whole style costs more than painting it once).
             repaint = true;
             {
                 let mut d = node.d.borrow_mut();
-                d.style = Rc::new(target);
+                d.style = target_rc;
                 d.has_style = true;
                 d.style_dirty = false;
                 d.style_uses_parent = uses_parent;
@@ -663,6 +674,7 @@ impl PanelInner {
         let style = node.d.borrow().style.clone();
         // Whether the style changed at all, for children that inherit non-inherited properties (rare).
         let mut changed: Option<bool> = None;
+        ancestors.push(node.clone());
         let mut i = 0;
         loop {
             let c = node.d.borrow().children.get(i).copied();
@@ -671,8 +683,9 @@ impl PanelInner {
             let uses_parent = node_of(c).d.borrow().style_uses_parent;
             let parent_changed =
                 uses_parent && *changed.get_or_insert_with(|| old_style.as_ref().is_some_and(|o| **o != *style));
-            repaint |= self.restyle_rec(c, Some(&style), force_children, parent_changed, sheets);
+            repaint |= self.restyle_rec(c, Some(&style), force_children, parent_changed, sheets, ancestors, scratch);
         }
+        ancestors.pop();
         sheets.truncate(n);
         if repaint {
             node.d.borrow_mut().ink_epoch = 0;
@@ -705,12 +718,15 @@ impl PanelInner {
     }
 
     /// Takes the results of a layout pass; elements whose boxes changed (and their ancestors) lose their painted
-    /// bounds.
-    fn read_layout(&self, root: Element, placed: &[Placed]) {
+    /// bounds. Returns whether any element's box changed.
+    fn read_layout(&self, root: Element, placed: &[Placed]) -> bool {
         let mut worlds: Vec<Affine> = Vec::with_capacity(placed.len());
         let mut changed_in = vec![false; placed.len()];
         // Children of each entry seen so far (entries are in pre-order, siblings in child order).
         let mut seen = vec![0usize; placed.len()];
+        let trickle = geometry_trickle_used();
+        let mut any_changed = false;
+        let mut notify = Vec::new();
         for (i, p) in placed.iter().enumerate() {
             let (e, parent_world) = match p.parent {
                 usize::MAX => (root, Affine::IDENTITY),
@@ -720,17 +736,21 @@ impl PanelInner {
                     (c, worlds[k])
                 }
             };
-            let (changed, pb_changed, moved, world, count) = {
+            let (changed, pb_changed, moved, world, count, has_cb) = {
                 let mut d = p.node.d.borrow_mut();
                 let (changed, pb_changed) = (p.rect != d.layout, p.pb != d.pb);
                 d.layout = p.rect;
                 d.pb = p.pb;
                 let old = d.world;
                 d.world = parent_world * Self::local_transform(&d);
-                (changed, pb_changed, d.world != old, d.world, d.children.len())
+                let has_cb = changed && (trickle || d.callbacks.iter().any(|c| c.ty == EventType::GeometryChanged));
+                (changed, pb_changed, d.world != old, d.world, d.children.len(), has_cb)
             };
             if changed {
-                self.queue_geometry_changed(e);
+                any_changed = true;
+                if has_cb || p.node.kind.handles_geometry_changed() {
+                    notify.push(e);
+                }
             }
             // A kept subtree moves with its root.
             if p.kept && moved {
@@ -742,6 +762,9 @@ impl PanelInner {
             changed_in[i] = changed || pb_changed;
             worlds.push(world);
         }
+        if !notify.is_empty() {
+            self.st.borrow_mut().geometry_changed.extend(notify);
+        }
         for (i, p) in placed.iter().enumerate().rev() {
             if changed_in[i] {
                 p.node.d.borrow_mut().ink_epoch = 0;
@@ -750,6 +773,7 @@ impl PanelInner {
                 }
             }
         }
+        any_changed
     }
 
     /// World transforms from the current layout (no layout pass).
@@ -772,15 +796,19 @@ impl PanelInner {
             st.layout_passes += 1;
             st.size
         };
+        let mut any_changed = false;
         for r in [self.root, self.overlay] {
             let placed = calculate_layout(r, size.x, size.y);
-            self.read_layout(r, &placed);
+            any_changed |= self.read_layout(r, &placed);
         }
         // Transforms changed inside subtrees the pass skipped.
         self.update_transforms();
         let changed = {
             let mut st = self.st.borrow_mut();
             st.layout_dirty = false;
+            if any_changed {
+                st.repaint = true;
+            }
             std::mem::take(&mut st.geometry_changed)
         };
         if !changed.is_empty() {
@@ -914,8 +942,12 @@ impl PanelInner {
 
     fn painter_pass(&self, out: &mut DrawList, roots: &[Element], reset_live: bool) {
         out.clear();
-        if reset_live {
-            self.st.borrow_mut().live_content = false;
+        {
+            let mut st = self.st.borrow_mut();
+            st.paint_passes += 1;
+            if reset_live {
+                st.live_content = false;
+            }
         }
         let mut p = Painter::new(out);
         p.pixel_ratio = self.render_scale.get();
