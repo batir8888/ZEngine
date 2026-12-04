@@ -1501,7 +1501,7 @@ pub fn generate_shader(
     // Vertex stage.
     s += "#define ZENGINE_SG_SAMPLE(t, uv) t.SampleLevel(sampler##t, uv, 0)\n";
     s += &vs.functions;
-    s += "V2F vert(ZEngineAttributes v) {\n    ZENGINE_SETUP_INSTANCE(v);\n";
+    s += "V2F vert(ZEngineAttributes v) {\n    ZENGINE_SETUP_INSTANCE(v);\n    ZENGINE_SETUP_SKIN(v);\n";
     s += "    ZEngineSGInputs inp;\n    inp.posOS = v.positionOS;\n    inp.nrmOS = v.normalOS;\n    inp.wpos = ZEngineObjectToWorld(v.positionOS);\n";
     s += "    inp.nrm = ZEngineObjectToWorldNormal(v.normalOS);\n    inp.uv = v.uv;\n    inp.spos = ZEngineWorldToClip(inp.wpos);\n";
     s += &sub_defaults;

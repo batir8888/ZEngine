@@ -531,7 +531,9 @@ fn shadow_pass<B: OwnBackend>(
     let own: Vec<&OwnCaster<B>> = seen.own.iter().map(|&i| &casters.own[i as usize]).collect();
     for same in own.chunk_by(|a, b| a.instanced && a.key() == b.key()) {
         let (first, run) = (same[0], &same[0].run);
-        let mesh = &draws[first.caster.draw as usize].r.gpu;
+        let r0 = draws[first.caster.draw as usize].r;
+        let mesh = &r0.gpu;
+        let pose = r0.skin.as_ref();
         list.set_constants(1, bytemuck::bytes_of(&run.object))?;
         list.set_constants(2, bytemuck::cast_slice(run.props.as_deref().unwrap_or(&run.material.props)))?;
         let textures = run.textures.as_ref().unwrap_or(&run.material.textures);
@@ -541,9 +543,13 @@ fn shadow_pass<B: OwnBackend>(
         if let Some(feedback) = &run.material.feedback {
             super::super::virtual_textures::bind_feedback::<B>(list, feedback)?;
         }
-        list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
+        let (vb, offset) = pose.map_or((&*mesh.vb, mesh.vb_offset()), |p| p.vertices(mesh));
+        list.set_vertex_buffer(0, vb, offset);
         list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
-        if first.instanced {
+        if let Some(pose) = pose {
+            list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
+            list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+        } else if first.instanced {
             instances.clear();
             instances.extend(same.iter().map(|o| {
                 let r = draws[o.caster.draw as usize].r;
@@ -622,10 +628,12 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
                 no_shadow.insert(i as u32);
                 continue;
             }
-            let Some((_, caster)) = s.shadow_caster().filter(|_| d.r.skin.is_none()) else {
+            let Some((_, caster)) =
+                s.shadow_caster().filter(|(_, p)| d.r.skin.is_none() || crate::custom::pass_takes_skinning(&s, p))
+            else {
                 continue;
             };
-            let instanced = d.r.block.is_none() && caster.instancing;
+            let instanced = d.r.skin.is_none() && d.r.block.is_none() && caster.instancing;
             if let Some(run) = context.caster(&s, d.mat, d.r, instanced)? {
                 own_casters.insert(i as u32, (run, instanced));
             }

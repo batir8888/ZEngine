@@ -199,6 +199,7 @@ pub fn basis_texture_cache(job: &TextureJob) -> Option<Vec<u8>> {
     }
     let (stamp, settings) = (source_stamp(&job.file), settings_hash(&job.settings));
     let mut plain = TextureJob { cache: PathBuf::new(), tex: None, ..job.clone() };
+    plain.settings.max_size = job.settings.effective_web_max_size();
     plain.settings.compression = TextureImportSettings::COMPRESSION_NONE;
     if stamp == 0 || !decode_texture_file(&mut plain) {
         return None;

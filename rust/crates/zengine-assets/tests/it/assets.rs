@@ -442,3 +442,32 @@ fn raycast_hits_the_closest_mesh() {
     let r = screen_ray(&view, &proj, 0.0, 0.0);
     assert!((r.dir - Vec3::FORWARD).length() < 1e-4);
 }
+
+#[test]
+fn texture_import_settings_web_max_size_and_unix_file_time() {
+    use zengine_assets::TextureImportSettings;
+    use zengine_assets::import::{file_time, settings_hash};
+
+    let def = TextureImportSettings::default();
+    assert_eq!(def.web_max_size, 0);
+    assert_eq!(def.effective_web_max_size(), def.max_size);
+    assert!(def.to_json().get("webMaxSize").is_none());
+
+    let mut custom = def;
+    custom.max_size = 2048;
+    custom.web_max_size = 512;
+    let json = custom.to_json();
+    assert_eq!(json.get("webMaxSize").and_then(|v| v.as_i64()), Some(512));
+    let parsed = TextureImportSettings::from_json(&json);
+    assert_eq!(parsed.web_max_size, 512);
+    assert_eq!(parsed.effective_web_max_size(), 512);
+    assert_ne!(settings_hash(&custom), settings_hash(&def));
+
+    let clamped = TextureImportSettings::from_json(&serde_json::json!({ "webMaxSize": 10 }));
+    assert_eq!(clamped.web_max_size, 32);
+
+    let f = tempfile::NamedTempFile::new().unwrap();
+    let ns = file_time(&f.as_file().metadata().unwrap());
+    // Must be UNIX epoch nanoseconds (> year 2020 = ~1.58e18 ns, < year 2100 = ~4.1e18 ns).
+    assert!(ns > 1_577_836_800_000_000_000 && ns < 4_102_444_800_000_000_000, "unexpected file_time={ns}");
+}

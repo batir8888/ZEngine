@@ -657,3 +657,147 @@ fn own_shaders_draw_skinned_renderers() {
     let swapped = frame(&mut r, &mut scene);
     assert_eq!((swapped(20, 32), swapped(44, 14)), (GREEN, GREEN), "drawn with the other shader");
 }
+
+#[test]
+fn own_shader_shadow_caster_draws_skinned_renderers() {
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let caster_shader = r#"Shader "Test/SkinnedCaster" {
+    Properties { _Cast ("Cast", Float) = 1 }
+    SubShader {
+        HLSLINCLUDE
+        #include "ZEngine.hlsl"
+        struct V2F { float4 pos : SV_POSITION; };
+        ENDHLSL
+        Pass {
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            V2F vert(ZEngineAttributes v) {
+                ZENGINE_SETUP_SKIN(v);
+                V2F o;
+                o.pos = ZEngineObjectToClip(v.positionOS);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target { return float4(0, 0, 1, 1); }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode" = "ShadowCaster" }
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment fragShadow
+            V2F vert(ZEngineAttributes v) {
+                ZENGINE_SETUP_SKIN(v);
+                V2F o;
+                o.pos = ZEngineObjectToClip(v.positionOS);
+                return o;
+            }
+            float4 fragShadow(V2F i) : SV_Target {
+                if (_Cast < 0.5) clip(-1);
+                return 0;
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+    files::write_text_file(dir.path().join("Assets/SkinnedCaster.shader"), caster_shader).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    db.set_provider(Some(Box::new(Stub)));
+    let shader = db.ref_from_path("Assets/SkinnedCaster.shader");
+    let make_mat = |db: &mut AssetDatabase, name: &str, cast: f32| {
+        let m = Material { shader: shader.clone(), shader_properties: json!({ "_Cast": cast }), ..Default::default() };
+        let rel = format!("Assets/{name}.mat");
+        files::write_text_file(dir.path().join(&rel), &serde_json::to_string_pretty(&m.to_json()).unwrap()).unwrap();
+        db.refresh();
+        db.ref_from_path(&rel)
+    };
+    let mat_cast = make_mat(&mut db, "Cast", 1.0);
+    let mat_clip = make_mat(&mut db, "Clip", 0.0);
+
+    let mut scene_cast = strip_before_a_wall(&mat_cast, Quat::IDENTITY);
+    let Some((lit, px_cast)) = shaded_wall(&mut db, &mut scene_cast) else { return };
+    assert!(
+        wall_at(&px_cast, 1.6) < lit - 50,
+        "custom skinned ShadowCaster should shade wall at x=1.6: {}, {lit} lit",
+        wall_at(&px_cast, 1.6),
+    );
+
+    let mut scene_clip = strip_before_a_wall(&mat_clip, Quat::IDENTITY);
+    let Some((lit_clip, px_clip)) = shaded_wall(&mut db, &mut scene_clip) else { return };
+    assert!(
+        wall_at(&px_clip, 1.6) > lit_clip - 10,
+        "clipped custom skinned ShadowCaster should let light through: {}, {lit_clip} lit",
+        wall_at(&px_clip, 1.6),
+    );
+}
+
+#[test]
+fn shader_graph_draws_skinned_renderers() {
+    use zengine_render::custom;
+    use zengine_render::shader::ShaderAsset;
+    use zengine_render::shadergraph::{ShaderGraph, generate_shader, no_subgraphs};
+
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut g = ShaderGraph::new_graph(false);
+    g.target = "Unlit".into();
+    let out = generate_shader(&g, "Test/SGSkinned", "Assets/SGSkinned.shadergraph", None, 0, &no_subgraphs);
+    assert!(out.errors.is_empty(), "{:?}", out.errors);
+    let parsed = ShaderAsset::parse(&out.shader_text, "Assets/SGSkinned.shadergraph");
+    assert!(custom::takes_skinning(&parsed));
+    assert!(custom::pass_takes_skinning(&parsed, parsed.shadow_caster().unwrap().1));
+
+    let dir = tempfile::tempdir().unwrap();
+    files::write_text_file(
+        dir.path().join("Assets/SGSkinned.shadergraph"),
+        &serde_json::to_string(&g.to_json()).unwrap(),
+    )
+    .unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    db.set_provider(Some(Box::new(Stub)));
+    let m = Material { shader: db.ref_from_path("Assets/SGSkinned.shadergraph"), ..Default::default() };
+    files::write_text_file(dir.path().join("Assets/SGSkinned.mat"), &serde_json::to_string(&m.to_json()).unwrap())
+        .unwrap();
+    db.refresh();
+
+    let mut scene = Scene::new();
+    let b0 = scene.create("Bone0", None);
+    let b1 = scene.create("Bone1", None);
+    scene.transform_mut(b1).local_position = Vec3::new(0.0, 1.2, 0.0);
+    let go = scene.create("Strip", None);
+    let sm = scene.add_component(go, "SkinnedMeshRenderer").unwrap();
+    {
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
+        s.mesh = format!("{MODEL}#strip");
+        s.material = db.ref_from_path("Assets/SGSkinned.mat");
+        s.bones = json!([{"$ref": b0}, {"$ref": b1}]);
+    }
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    assert_eq!(r.shader_error("Assets/SGSkinned.shadergraph"), "");
+    let px = r.readback_rgba(&rt).unwrap();
+    let lit = |x: usize, y: usize| {
+        let i = (y * 64 + x) * 4;
+        px[i] > 100 || px[i + 1] > 100 || px[i + 2] > 100
+    };
+    assert!(lit(20, 32) && !lit(44, 32) && lit(44, 14), "Shader Graph mesh did not follow posed bones");
+}

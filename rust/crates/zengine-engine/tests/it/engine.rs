@@ -426,3 +426,42 @@ fn minimal_native_api_is_complete() {
     assert_eq!(e.time_scale.get(), 2.0);
     assert!(e.quit_requested.get());
 }
+
+#[test]
+fn many_particle_systems_simulate_in_parallel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = project(tmp.path(), "EngineParticles");
+    let e = engine(&root);
+    e.new_scene("Particles");
+    let mut ids = Vec::new();
+    {
+        let mut s = e.scene().borrow_mut();
+        for i in 0..16 {
+            let go = s.create(&format!("PS{i}"), None);
+            s.transform_mut(go).local_position = Vec3::new(i as f32 * 2.0, 0.0, 0.0);
+            let ps = ParticleSystem {
+                play_on_awake: true,
+                rate: 60.0,
+                lifetime_min: 2.0,
+                lifetime_max: 2.0,
+                speed_min: 1.0,
+                speed_max: 1.0,
+                ..Default::default()
+            };
+            ids.push(s.add(go, ps).unwrap());
+        }
+    }
+    assert!(e.enter_play());
+    for _ in 0..15 {
+        e.tick(1.0 / 60.0);
+    }
+    {
+        let s = e.scene().borrow();
+        for (i, &id) in ids.iter().enumerate() {
+            let ps = s.get_as::<ParticleSystem>(id).unwrap();
+            assert!(!ps.particles.is_empty(), "system {i} did not emit");
+            assert!(ps.particles.iter().any(|p| p.position.y > 0.05), "system {i} did not simulate");
+        }
+    }
+    e.exit_play();
+}

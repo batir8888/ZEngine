@@ -1404,18 +1404,40 @@ impl EditorApp {
                     progress!("Encode web textures", start as f32 / jobs.len() as f32, &jobs[start].1.name);
                     zengine_platform::JobSystem::get().parallel_for(end - start, |i| {
                         let (guid, job) = &jobs[start + i];
-                        let file = staging.join(guid).join("texture.ptex");
+                        let is_bc = zengine_assets::import::texture_cache_format(&job.cache)
+                            .is_some_and(zengine_assets::TextureFormat::is_bc);
+                        let web_cap = job.settings.effective_web_max_size();
+                        if !is_bc && (job.settings.web_max_size <= 0 || web_cap >= job.settings.max_size) {
+                            return;
+                        }
+                        let file = staging.join(guid).join(format!("texture-{web_cap}.ptex"));
                         let settings = zengine_assets::import::settings_hash(&job.settings);
                         let stamp = zengine_assets::import::source_stamp(&job.file);
-                        let current = zengine_assets::import::texture_cache_current(&file, stamp, settings)
-                            && zengine_assets::import::texture_cache_format(&job.cache)
-                                .is_some_and(zengine_assets::TextureFormat::is_bc);
+                        let current = zengine_assets::import::texture_cache_current(&file, stamp, settings);
                         let made = current
-                            || zengine_basisu_encode::basis_texture_cache(job).is_some_and(|bytes| {
-                                encoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
-                                    && std::fs::write(&file, bytes).is_ok()
-                            });
+                            || if is_bc {
+                                zengine_basisu_encode::basis_texture_cache(job).is_some_and(|bytes| {
+                                    encoded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+                                        && std::fs::write(&file, bytes).is_ok()
+                                })
+                            } else if stamp != 0 {
+                                let mut plain = zengine_assets::import::TextureJob {
+                                    cache: std::path::PathBuf::new(),
+                                    tex: None,
+                                    ..job.clone()
+                                };
+                                plain.settings.max_size = web_cap;
+                                plain.settings.compression = zengine_assets::TextureImportSettings::COMPRESSION_NONE;
+                                zengine_assets::import::decode_texture_file(&mut plain)
+                                    && plain.tex.as_ref().is_some_and(|tex| {
+                                        let bytes = zengine_assets::import::texture_cache_bytes(tex, stamp, settings);
+                                        file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+                                            && std::fs::write(&file, bytes).is_ok()
+                                    })
+                            } else {
+                                false
+                            };
                         if made {
                             *staged[start + i].lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
                         }

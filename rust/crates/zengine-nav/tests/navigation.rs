@@ -229,3 +229,49 @@ fn navmesh_json_layout() {
     assert_eq!(back.spans, d.spans);
     assert_eq!(back.links, vec![-1; 8]);
 }
+
+#[test]
+fn many_agents_navigate_in_parallel() {
+    let (mut scene, mut db) = setup();
+    let settings = default_nav_areas();
+    add_box(&mut scene, "Ground", Vec3::new(0.0, -0.5, 0.0), Vec3::new(24.0, 1.0, 24.0));
+    bake_surface(&mut db, &mut scene, true, None);
+    let mut nav = NavigationSystem::new();
+    nav.attach(&mut db, &mut scene);
+
+    let count = 16;
+    let mut agents = Vec::with_capacity(count);
+    let mut goals = Vec::with_capacity(count);
+    for i in 0..count {
+        let angle = (i as f32 / count as f32) * std::f32::consts::TAU;
+        let start = Vec3::new(angle.cos() * 7.0, 0.0, angle.sin() * 7.0);
+        let goal = Vec3::new(-start.x, 0.0, -start.z);
+        let go = scene.create(&format!("Agent{i}"), None);
+        scene.transform_mut(go).local_position = start;
+        let aid = scene.add_component(go, "NavMeshAgent").unwrap();
+        {
+            let a = scene.get_as_mut::<NavMeshAgent>(aid).unwrap();
+            a.speed = 5.0;
+            a.acceleration = 20.0;
+            a.radius = 0.35;
+        }
+        assert!(nav.set_destination(&mut scene, aid, goal, &settings));
+        agents.push(go);
+        goals.push(goal);
+    }
+
+    for _ in 0..240 {
+        nav.update(&mut scene, 0.05, &settings);
+    }
+    for (&go, &goal) in agents.iter().zip(&goals) {
+        let p = scene.position(go);
+        let dist = Vec3::new(p.x - goal.x, 0.0, p.z - goal.z).length();
+        assert!(dist < 1.0, "agent at {p:?} did not reach {goal:?} (dist={dist})");
+    }
+    for i in 0..count {
+        for j in (i + 1)..count {
+            let d = (scene.position(agents[i]) - scene.position(agents[j])).length();
+            assert!(d > 0.2, "agents {i} and {j} overlapped (d={d})");
+        }
+    }
+}

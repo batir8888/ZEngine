@@ -408,9 +408,35 @@ impl Engine {
         }
         {
             let _p = profile!("Particles");
-            let wind = WindZone::collect(&self.scene.borrow());
+            let mut scene = self.scene.borrow_mut();
+            let wind = WindZone::collect(&scene);
             let gravity = self.physics.borrow().gravity;
-            self.for_each_particle_system(|ps, emitter| ps.simulate(dt, gravity, Some(&wind), Some(emitter)));
+            let active: Vec<(usize, EmitterTransform)> = scene
+                .entries::<ParticleSystem>()
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.enabled && scene.active_in_hierarchy(e.owner))
+                .map(|(idx, e)| (idx, EmitterTransform::of(&scene, e.owner)))
+                .collect();
+            if active.len() >= 2 && !cfg!(target_os = "emscripten") {
+                let entries = scene.entries_mut::<ParticleSystem>();
+                let jobs: Vec<(usize, std::sync::Mutex<ParticleSystem>, EmitterTransform)> = active
+                    .into_iter()
+                    .map(|(idx, emitter)| (idx, std::sync::Mutex::new(std::mem::take(&mut entries[idx].data)), emitter))
+                    .collect();
+                zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+                    let mut ps = jobs[i].1.lock().unwrap_or_else(|e| e.into_inner());
+                    ps.simulate(dt, gravity, Some(&wind), Some(&jobs[i].2));
+                });
+                for (idx, ps, _) in jobs {
+                    entries[idx].data = ps.into_inner().unwrap_or_else(|e| e.into_inner());
+                }
+            } else if !active.is_empty() {
+                let entries = scene.entries_mut::<ParticleSystem>();
+                for (idx, emitter) in active {
+                    entries[idx].data.simulate(dt, gravity, Some(&wind), Some(&emitter));
+                }
+            }
         }
     }
 

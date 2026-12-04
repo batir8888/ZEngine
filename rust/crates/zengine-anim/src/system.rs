@@ -248,14 +248,13 @@ impl Evaluator {
         ClipBinds { _clip: Arc::downgrade(clip), version, paths, targets }
     }
 
-    fn evaluate(&mut self, scene: &Scene, root: ObjectId, samples: &[Sample], out: &mut ValueMap) {
+    fn prepare(&mut self, scene: &Scene, root: ObjectId, samples: &[Sample]) {
         let version = scene.structure_version();
         for s in samples {
             if s.weight <= 0.0 {
                 continue;
             }
             let clip = &s.clip;
-            let time = if clip.looping && clip.length > 1e-6 { s.time % clip.length } else { s.time.min(clip.length) };
             let key = (root, Arc::as_ptr(clip) as usize);
             if self.binds.get(&key).is_none_or(|cb| cb.version != version) {
                 let cb = self.resolve(scene, root, clip, version);
@@ -274,6 +273,18 @@ impl Evaluator {
                     p.go = resolve_animation_path(scene, root, path);
                 }
             }
+        }
+    }
+
+    fn evaluate_prepared(&self, root: ObjectId, samples: &[Sample], out: &mut ValueMap) {
+        for s in samples {
+            if s.weight <= 0.0 {
+                continue;
+            }
+            let clip = &s.clip;
+            let time = if clip.looping && clip.length > 1e-6 { s.time % clip.length } else { s.time.min(clip.length) };
+            let key = (root, Arc::as_ptr(clip) as usize);
+            let Some(cb) = self.binds.get(&key) else { continue };
             for (b, target) in clip.bindings.iter().zip(&cb.targets) {
                 let Some((slot, channel)) = *target else { continue };
                 let p = &cb.paths[slot as usize];
@@ -283,6 +294,34 @@ impl Evaluator {
                     out.entry(value_key(go, channel), || Value { go, channel, path: p.path, sum: 0.0, weight: 0.0 });
                 v.sum += b.curve.evaluate(time) * s.weight;
                 v.weight += s.weight;
+            }
+        }
+    }
+
+    fn evaluate(&mut self, scene: &Scene, root: ObjectId, samples: &[Sample], out: &mut ValueMap) {
+        self.prepare(scene, root, samples);
+        self.evaluate_prepared(root, samples, out);
+    }
+
+    fn populate_rest(&self, scene: &mut Scene, root: ObjectId, samples: &[Sample], rest: &mut FastMap<u64, f32>) {
+        for s in samples {
+            if s.weight <= 0.0 {
+                continue;
+            }
+            let key = (root, Arc::as_ptr(&s.clip) as usize);
+            let Some(cb) = self.binds.get(&key) else { continue };
+            for target in &cb.targets {
+                let Some((slot, channel)) = *target else { continue };
+                let Some(go) = cb.paths[slot as usize].go else { continue };
+                let channel = channel as usize;
+                let vk = value_key(go, channel);
+                if rest.contains_key(&vk) {
+                    continue;
+                }
+                let ch = &self.channels[channel];
+                if let Some(now) = read_animated(scene, go, &ch.component, &ch.property) {
+                    rest.insert(vk, now);
+                }
             }
         }
     }
@@ -594,6 +633,8 @@ pub struct AnimationSystem {
     seen: FastSet<ObjectId>,
 }
 
+type PreparedLayer = (f32, bool, Vec<String>, Vec<Sample>, Vec<Sample>);
+
 impl AnimationSystem {
     pub fn new() -> Self {
         Self::default()
@@ -857,6 +898,48 @@ impl AnimationSystem {
         eval.write(scene, result, writes);
     }
 
+    fn blend_pose_prepared(
+        eval: &Evaluator,
+        root: ObjectId,
+        base_samples: &[Sample],
+        extra_layers: &[PreparedLayer],
+        rest: &FastMap<u64, f32>,
+        scratch: &mut PoseScratch,
+    ) {
+        let PoseScratch { result, layer, reference, .. } = scratch;
+        result.clear();
+        eval.evaluate_prepared(root, base_samples, result);
+        for (weight, additive, mask, lsamples, rsamples) in extra_layers {
+            layer.clear();
+            reference.clear();
+            eval.evaluate_prepared(root, lsamples, layer);
+            if *additive {
+                eval.evaluate_prepared(root, rsamples, reference);
+            }
+            for (key, v) in &layer.entries {
+                if v.weight <= 0.0 || !mask_allows(mask, eval.path(v)) {
+                    continue;
+                }
+                let base = match result.get(*key).filter(|r| r.weight > 0.0) {
+                    Some(r) => r.get(),
+                    None => rest.get(key).copied().unwrap_or(v.get()),
+                };
+                let out = if *additive {
+                    let r = reference.get(*key).map_or(v.get(), Value::get);
+                    base + (v.get() - r) * *weight
+                } else {
+                    base + (v.get() - base) * weight.min(1.0)
+                };
+                let r = result.entry(*key, || *v);
+                r.go = v.go;
+                r.channel = v.channel;
+                r.path = v.path;
+                r.sum = out;
+                r.weight = 1.0;
+            }
+        }
+    }
+
     /// Advances every enabled Animator and poses its hierarchy.
     pub fn update(&mut self, db: &mut AssetDatabase, scene: &mut Scene, dt: f32) {
         self.eval.trim();
@@ -864,6 +947,7 @@ impl AnimationSystem {
         ids.clear();
         ids.extend_from_slice(scene.view::<Animator>());
         seen.clear();
+        let mut active: Vec<(ObjectId, ObjectId)> = Vec::new();
         for &id in &ids {
             seen.insert(id);
             let Some(go) = scene.component_owner(id) else { continue };
@@ -878,7 +962,62 @@ impl AnimationSystem {
             for li in 0..rt.layers.len() {
                 Self::advance_layer(&mut self.fired, go, rt, li, dt * speed);
             }
-            Self::pose(&mut self.eval, &mut self.scratch, scene, go, rt);
+            active.push((id, go));
+        }
+        if active.len() < 2 || cfg!(target_os = "emscripten") {
+            for (id, go) in active {
+                if let Some(rt) = self.runtimes.get_mut(&id) {
+                    Self::pose(&mut self.eval, &mut self.scratch, scene, go, rt);
+                }
+            }
+        } else {
+            struct PoseJob {
+                root: ObjectId,
+                base: Vec<Sample>,
+                extras: Vec<PreparedLayer>,
+                rest: FastMap<u64, f32>,
+            }
+            let mut jobs = Vec::with_capacity(active.len());
+            for (id, go) in active {
+                let Some(rt) = self.runtimes.get_mut(&id) else { continue };
+                if rt.controller.is_none() || rt.layers.is_empty() {
+                    continue;
+                }
+                let mut base = Vec::new();
+                Self::layer_samples(rt, &rt.layers[0], &mut base, false);
+                self.eval.prepare(scene, go, &base);
+                let mut extras = Vec::new();
+                for li in 1..rt.layers.len() {
+                    let l = &rt.layers[li];
+                    if l.weight <= 0.0 {
+                        continue;
+                    }
+                    let additive = l.blending == LayerBlending::Additive as i32;
+                    let (weight, mask) = (l.weight, l.mask.clone());
+                    let mut lsamples = Vec::new();
+                    Self::layer_samples(rt, l, &mut lsamples, false);
+                    self.eval.prepare(scene, go, &lsamples);
+                    let mut rsamples = Vec::new();
+                    if additive {
+                        Self::layer_samples(rt, l, &mut rsamples, true);
+                        self.eval.prepare(scene, go, &rsamples);
+                    }
+                    self.eval.populate_rest(scene, go, &lsamples, &mut rt.rest);
+                    extras.push((weight, additive, mask, lsamples, rsamples));
+                }
+                jobs.push(PoseJob { root: go, base, extras, rest: rt.rest.clone() });
+            }
+            let scratches: Vec<std::sync::Mutex<PoseScratch>> =
+                jobs.iter().map(|_| std::sync::Mutex::new(PoseScratch::default())).collect();
+            zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+                let job = &jobs[i];
+                let mut scratch = scratches[i].lock().unwrap_or_else(|e| e.into_inner());
+                Self::blend_pose_prepared(&self.eval, job.root, &job.base, &job.extras, &job.rest, &mut scratch);
+            });
+            for scratch in scratches {
+                let mut scratch = scratch.into_inner().unwrap_or_else(|e| e.into_inner());
+                self.eval.write(scene, &scratch.result, &mut scratch.writes);
+            }
         }
         if self.runtimes.len() > seen.len() {
             self.runtimes.retain(|k, _| seen.contains(k));

@@ -35,6 +35,7 @@ struct V2F {
 };
 
 V2F vert(ZEngineAttributes v) {
+    ZENGINE_SETUP_SKIN(v);
     V2F o;
     o.wpos = ZEngineObjectToWorld(v.positionOS);
     o.pos = ZEngineWorldToClip(o.wpos);
@@ -77,6 +78,7 @@ struct V2F {
 };
 
 V2F vert(ZEngineAttributes v) {
+    ZENGINE_SETUP_SKIN(v);
     V2F o;
     o.wpos = ZEngineObjectToWorld(v.positionOS);
     o.pos = ZEngineWorldToClip(o.wpos);

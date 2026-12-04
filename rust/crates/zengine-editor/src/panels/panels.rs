@@ -1803,6 +1803,19 @@ impl EditorApp {
             }
             ui::end_combo();
         }
+        ui::begin_field("Web Max Size");
+        let web_label = if s.web_max_size <= 0 { "Same as Max Size".to_string() } else { s.web_max_size.to_string() };
+        if ui::begin_combo("##webmaxsize", &web_label) {
+            if ui::selectable("Same as Max Size", s.web_max_size <= 0) {
+                s.web_max_size = 0;
+            }
+            for v in [32, 64, 128, 256, 512, 1024, 2048, 4096] {
+                if ui::selectable(&v.to_string(), v == s.web_max_size) {
+                    s.web_max_size = v;
+                }
+            }
+            ui::end_combo();
+        }
         ui::begin_field("Compression");
         // Map stored compression enum (0 None, 1 Normal, 2 High, 3 Low) to ordered combo indices.
         const COMP_VALUES: [i32; 4] = [

@@ -195,7 +195,12 @@ impl<B: OwnBackend> Context<'_, B> {
         r: &Rec<OwnDraws<B>>,
         instanced: bool,
     ) -> Result<Option<CustomRun<B>>, String> {
-        let Some(material) = self.frame_material(s, mat, &r.keywords, None, instanced, false, false)? else {
+        let skinned = r.skin.is_some();
+        if skinned && !s.shadow_caster().is_some_and(|(_, p)| custom::pass_takes_skinning(s, p)) {
+            return Ok(None);
+        }
+        let instanced = instanced && !skinned;
+        let Some(material) = self.frame_material(s, mat, &r.keywords, None, instanced, false, skinned)? else {
             return Ok(None);
         };
         self.drawn_with(s, mat, r, instanced, material, None).map(Some)

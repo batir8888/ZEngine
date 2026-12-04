@@ -543,14 +543,81 @@ impl NavigationSystem {
         }
         self.update_carving(scene);
         self.update_links(scene);
+        scene.update_world_matrices();
         let agents = scene.view::<NavMeshAgent>().to_vec();
         let obstacles = scene.view::<NavMeshObstacle>().to_vec();
-        let active: Vec<ObjectId> = agents
-            .into_iter()
-            .filter(|&a| scene.component(a).is_some_and(|e| e.enabled && scene.active_in_hierarchy(e.owner)))
-            .collect();
-        for &a in &active {
-            self.move_agent(scene, a, dt, &active, &obstacles, areas);
+        let mut agent_snaps = Vec::new();
+        for aid in agents {
+            let Some(e) = scene.component(aid) else { continue };
+            if !e.enabled || !scene.active_in_hierarchy(e.owner) {
+                continue;
+            }
+            let Some(a) = scene.get_as::<NavMeshAgent>(aid) else { continue };
+            let fwd = scene.rotation(e.owner).rotate(Vec3::FORWARD);
+            agent_snaps.push(AgentSnap {
+                id: aid,
+                go: e.owner,
+                pos: scene.position(e.owner),
+                base_offset: a.base_offset,
+                radius: a.radius,
+                avoidance_priority: a.avoidance_priority,
+                yaw_deg: fwd.x.atan2(fwd.z) / DEG2RAD,
+            });
+        }
+        let mut obstacle_snaps = Vec::new();
+        for oid in obstacles {
+            let Some(e) = scene.component(oid) else { continue };
+            let Some(o) = scene.get_as::<NavMeshObstacle>(oid) else { continue };
+            if !e.enabled || o.carve || !scene.active_in_hierarchy(e.owner) {
+                continue;
+            }
+            obstacle_snaps.push(ObstacleSnap {
+                pos: scene.local_to_world(e.owner).transform_point(o.center),
+                half_radius: o.size.x.max(o.size.z) * 0.5,
+            });
+        }
+        if agent_snaps.len() >= 4 && !cfg!(target_os = "emscripten") {
+            type NavJob = std::sync::Mutex<(NavMeshAgent, Option<Vec3>, Option<Quat>)>;
+            let jobs: Vec<NavJob> = agent_snaps
+                .iter()
+                .map(|s| {
+                    let agent = scene.get_as_mut::<NavMeshAgent>(s.id).map(std::mem::take).unwrap_or_default();
+                    std::sync::Mutex::new((agent, None, None))
+                })
+                .collect();
+            zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+                let mut g = jobs[i].lock().unwrap_or_else(|e| e.into_inner());
+                let (np, nr) = self.move_agent_pure(i, &mut g.0, dt, &agent_snaps, &obstacle_snaps, areas);
+                g.1 = np;
+                g.2 = nr;
+            });
+            for (s, job) in agent_snaps.iter().zip(jobs) {
+                let (agent, new_pos, new_rot) = job.into_inner().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = scene.get_as_mut::<NavMeshAgent>(s.id) {
+                    *slot = agent;
+                }
+                if let Some(p) = new_pos {
+                    scene.set_position(s.go, p);
+                }
+                if let Some(r) = new_rot {
+                    scene.set_rotation(s.go, r);
+                }
+            }
+        } else {
+            for (i, s) in agent_snaps.iter().enumerate() {
+                let Some(slot) = scene.get_as_mut::<NavMeshAgent>(s.id) else { continue };
+                let mut a = std::mem::take(slot);
+                let (new_pos, new_rot) = self.move_agent_pure(i, &mut a, dt, &agent_snaps, &obstacle_snaps, areas);
+                if let Some(slot) = scene.get_as_mut::<NavMeshAgent>(s.id) {
+                    *slot = a;
+                }
+                if let Some(p) = new_pos {
+                    scene.set_position(s.go, p);
+                }
+                if let Some(r) = new_rot {
+                    scene.set_rotation(s.go, r);
+                }
+            }
         }
     }
 
@@ -654,38 +721,17 @@ impl NavigationSystem {
         self.carve_version = self.carve_version.wrapping_add(1);
     }
 
-    fn move_agent(
+    fn move_agent_pure(
         &self,
-        scene: &mut Scene,
-        aid: ObjectId,
-        dt: f32,
-        all: &[ObjectId],
-        obstacles: &[ObjectId],
-        areas: &[NavArea],
-    ) {
-        let Some(go) = scene.component_owner(aid) else { return };
-        // The agent is taken out of the scene while it moves (the others are read in place).
-        let Some(slot) = scene.get_as_mut::<NavMeshAgent>(aid) else { return };
-        let mut a = std::mem::take(slot);
-        self.move_agent_with(scene, aid, go, &mut a, dt, all, obstacles, areas);
-        if let Some(slot) = scene.get_as_mut::<NavMeshAgent>(aid) {
-            *slot = a;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn move_agent_with(
-        &self,
-        scene: &mut Scene,
-        aid: ObjectId,
-        go: ObjectId,
+        idx: usize,
         a: &mut NavMeshAgent,
         dt: f32,
-        all: &[ObjectId],
-        obstacles: &[ObjectId],
+        agents: &[AgentSnap],
+        obstacles: &[ObstacleSnap],
         areas: &[NavArea],
-    ) {
-        let mut pos = scene.position(go);
+    ) -> (Option<Vec3>, Option<Quat>) {
+        let snap = &agents[idx];
+        let mut pos = snap.pos;
         pos.y -= a.base_offset;
         if !a.initialized {
             a.next_position = pos;
@@ -697,30 +743,28 @@ impl NavigationSystem {
         // Off-mesh link traversal.
         if a.on_link {
             if !a.auto_traverse_off_mesh_link {
-                return; // waits for CompleteOffMeshLink()
+                return (None, None); // waits for CompleteOffMeshLink()
             }
             let len = (a.link_end - a.link_start).length().max(0.01);
             a.link_t = (a.link_t + a.speed * dt / len).min(1.0);
             let mut p = a.link_start + (a.link_end - a.link_start) * a.link_t;
             p.y += (a.link_t * std::f32::consts::PI).sin() * (len * 0.25).min(1.0);
             a.next_position = p;
-            if a.update_position {
-                scene.set_position(go, Vec3::new(p.x, p.y + a.base_offset, p.z));
-            }
+            let new_pos = a.update_position.then_some(Vec3::new(p.x, p.y + a.base_offset, p.z));
             if a.link_t >= 1.0 {
                 a.on_link = false;
                 a.corner = (a.corner + 1).min(a.corners.len() as i32 - 1);
             }
-            return;
+            return (new_pos, None);
         }
         let Some((mi, span)) = self.mesh_at(pos, (a.height * 0.5).max(1.0)) else {
             a.velocity = Vec3::ZERO;
-            return;
+            return (None, None);
         };
         // Repath when carving changed the mesh.
         if a.has_destination && a.auto_repath && a.path_version != self.carve_version && !a.corners.is_empty() {
             let dest = a.destination;
-            self.set_destination_from(a, scene.position(go), dest, areas);
+            self.set_destination_from(a, snap.pos, dest, areas);
         }
 
         let mut desired = Vec3::ZERO;
@@ -737,7 +781,7 @@ impl NavigationSystem {
                     a.link_end = a.corners[a.corner as usize + 1];
                     a.link_t = 0.0;
                     a.velocity = Vec3::ZERO;
-                    return;
+                    return (None, None);
                 }
                 a.corner += 1;
                 target = a.corners[a.corner as usize];
@@ -764,31 +808,21 @@ impl NavigationSystem {
         // Avoidance: push away from nearby agents and obstacles (more important agents push less).
         if desired.length() > 1e-4 {
             let mut push = Vec3::ZERO;
-            for &oid in all {
-                if oid == aid || !scene.component(oid).is_some_and(|e| e.enabled) {
+            for (oi, o) in agents.iter().enumerate() {
+                if oi == idx {
                     continue;
                 }
-                let (Some(o), Some(ogo)) = (scene.get_as::<NavMeshAgent>(oid), scene.component_owner(oid)) else {
-                    continue;
-                };
-                let op = scene.position(ogo);
-                let dv = pos - Vec3::new(op.x, pos.y, op.z);
+                let dv = pos - Vec3::new(o.pos.x, pos.y, o.pos.z);
                 let (dd, r) = (length_xz(dv), a.radius + o.radius + 0.2);
-                if dd >= r || dd < 1e-4 || (op.y - o.base_offset - pos.y).abs() > a.height {
+                if dd >= r || dd < 1e-4 || (o.pos.y - o.base_offset - pos.y).abs() > a.height {
                     continue;
                 }
                 let weight = if o.avoidance_priority <= a.avoidance_priority { 1.0 } else { 0.4 };
                 push += dv * ((1.0 - dd / r) / dd * weight);
             }
-            for &oid in obstacles {
-                let Some(e) = scene.component(oid) else { continue };
-                let Some(o) = scene.get_as::<NavMeshObstacle>(oid) else { continue };
-                if !e.enabled || o.carve || !scene.active_in_hierarchy(e.owner) {
-                    continue;
-                }
-                let op = scene.local_to_world(e.owner).transform_point(o.center);
-                let dv = pos - Vec3::new(op.x, pos.y, op.z);
-                let (dd, r) = (length_xz(dv), a.radius + o.size.x.max(o.size.z) * 0.5 + 0.2);
+            for o in obstacles {
+                let dv = pos - Vec3::new(o.pos.x, pos.y, o.pos.z);
+                let (dd, r) = (length_xz(dv), a.radius + o.half_radius + 0.2);
                 if dd >= r || dd < 1e-4 {
                     continue;
                 }
@@ -827,17 +861,32 @@ impl NavigationSystem {
             next.y = d.spans[span as usize].y;
         }
         a.next_position = next;
-        if a.update_position {
-            scene.set_position(go, Vec3::new(next.x, next.y + a.base_offset, next.z));
-        }
-        if a.update_rotation && length_xz(a.velocity) > 0.05 {
+        let new_pos = a.update_position.then_some(Vec3::new(next.x, next.y + a.base_offset, next.z));
+        let new_rot = if a.update_rotation && length_xz(a.velocity) > 0.05 {
             let want = a.velocity.x.atan2(a.velocity.z) / DEG2RAD;
-            let fwd = scene.rotation(go).rotate(Vec3::FORWARD);
-            let cur = fwd.x.atan2(fwd.z) / DEG2RAD;
+            let cur = snap.yaw_deg;
             let diff = remainder(want - cur, 360.0);
             let max_turn = a.angular_speed * dt;
             let yaw = cur + diff.max(-max_turn).min(max_turn);
-            scene.set_rotation(go, Quat::euler(Vec3::new(0.0, yaw, 0.0)));
-        }
+            Some(Quat::euler(Vec3::new(0.0, yaw, 0.0)))
+        } else {
+            None
+        };
+        (new_pos, new_rot)
     }
+}
+
+struct AgentSnap {
+    id: ObjectId,
+    go: ObjectId,
+    pos: Vec3,
+    base_offset: f32,
+    radius: f32,
+    avoidance_priority: i32,
+    yaw_deg: f32,
+}
+
+struct ObstacleSnap {
+    pos: Vec3,
+    half_radius: f32,
 }
