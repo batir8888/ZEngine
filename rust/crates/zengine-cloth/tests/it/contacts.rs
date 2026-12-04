@@ -247,3 +247,45 @@ fn cloths_that_list_each_other_and_themselves_stay_finite() {
     rig.run(0.5, 60.0);
     assert!(rig.particles().iter().all(|p| p.x.is_finite()));
 }
+
+#[test]
+fn crossed_mesh_edges_do_not_pass_through_each_other() {
+    let run_cross = |listed: bool| -> Vec<Vec3> {
+        // Rigid lower triangle strip along X: x in [0.0, 0.4], z in [0.15, 0.25], y = 2.0.
+        let lower_roots = [v(0.0, 0.0, 0.15), v(0.0, 0.0, 0.25)];
+        let lower_cfg =
+            Cloth { connection: CLOTH_SEQUENCE, restoration: 1.0, restoration_tip: 1.0, ..Cloth::default() };
+        let mut rig = Rig::new(&lower_roots, 2, v(2.0, 0.0, 0.0), lower_cfg);
+
+        // Limp upper triangle strip along Z: x in [0.15, 0.25], z in [0.0, 0.4], starting at y = 2.15.
+        // Its vertices lie at z = 0.0 and z = 0.4 (outside the lower strip's z band), while the lower strip's
+        // vertices lie at x = 0.0 and x = 0.4 (outside the upper strip's x band), so only interior edges cross.
+        let holder = rig.scene.create("Holder", None);
+        let mut roots = Vec::new();
+        for x in [0.15f32, 0.25] {
+            let r = rig.scene.create("Root", Some(holder));
+            rig.scene.transform_mut(r).local_position = v(x, 2.15, 0.0);
+            let tip = rig.scene.create("Tip", Some(r));
+            rig.scene.transform_mut(tip).local_position = v(0.0, 0.0, 0.4);
+            roots.push(r);
+        }
+        let colliders = if listed { vec![rig.character] } else { Vec::new() };
+        let upper_cfg =
+            Cloth { root_bones: roots, connection: CLOTH_SEQUENCE, colliders, thickness: 0.03, radius: 0.01, ..limp() };
+        let upper = rig.scene.add(holder, upper_cfg).expect("cloth");
+        for _ in 0..90 {
+            rig.frame(1.0 / 60.0);
+        }
+        rig.system.debug(&rig.scene, upper).expect("running").particles.iter().map(|p| p.position).collect()
+    };
+
+    let without = run_cross(false);
+    let with_contact = run_cross(true);
+    assert!(without[1].y < 1.85 && without[4].y < 1.85, "falls through without collider: {without:?}");
+    for (root, mid) in [(with_contact[0], with_contact[1]), (with_contact[3], with_contact[4])] {
+        assert!(mid.z > 0.3, "edge did not stay across lower strip: {root:?} -> {mid:?}");
+        let t = (0.25 - root.z) / (mid.z - root.z);
+        let cross_y = root.y + (mid.y - root.y) * t;
+        assert!(cross_y > 2.0, "crossed edge passed below lower strip at z=0.25: y={cross_y}");
+    }
+}

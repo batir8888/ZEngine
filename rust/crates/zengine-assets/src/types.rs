@@ -2,7 +2,7 @@
 
 use serde_json::Map;
 use zengine_core::{Guid, Json};
-use zengine_math::{Aabb, Color, Mat4, Vec2, Vec3, clamp};
+use zengine_math::{Aabb, Color, Mat4, Quat, Vec2, Vec3, clamp};
 use zengine_scene::components::VertexDeformer;
 
 /// Vertex layout shared with the import cache files (8 floats, like the C++ struct).
@@ -119,14 +119,65 @@ impl Mesh {
                 }
             }
         }
-        for d in deformers {
-            normals_moved |= d.moves_normals();
-            d.offsets(|v, position, normal| {
-                if let Some(o) = out.get_mut(v) {
-                    o.position += position;
-                    o.normal += normal;
+        let mut list = Vec::new();
+        list.extend(deformers);
+        let auto_normals = !self.indices.is_empty() && list.iter().any(|d| !d.is_rest() && !d.moves_normals());
+        if !auto_normals {
+            for d in list {
+                normals_moved |= d.moves_normals();
+                d.offsets(|v, position, normal| {
+                    if let Some(o) = out.get_mut(v) {
+                        o.position += position;
+                        o.normal += normal;
+                    }
+                });
+            }
+        } else {
+            let pre_pos: Vec<Vec3> = out.iter().map(|v| v.position).collect();
+            let mut moved = vec![false; out.len()];
+            let mut explicit = vec![false; out.len()];
+            for d in list {
+                let has_normals = d.moves_normals();
+                normals_moved |= has_normals;
+                d.offsets(|v, position, normal| {
+                    if let Some(o) = out.get_mut(v) {
+                        o.position += position;
+                        o.normal += normal;
+                        if has_normals {
+                            if normal != Vec3::ZERO {
+                                explicit[v] = true;
+                            }
+                        } else if position != Vec3::ZERO {
+                            moved[v] = true;
+                        }
+                    }
+                });
+            }
+            if moved.iter().any(|&m| m) {
+                let n = out.len();
+                let mut rest_n = vec![Vec3::ZERO; n];
+                let mut def_n = vec![Vec3::ZERO; n];
+                let mut touched = vec![false; n];
+                for t in self.indices.as_chunks::<3>().0 {
+                    let [a, b, c] = [t[0] as usize, t[1] as usize, t[2] as usize];
+                    if a >= n || b >= n || c >= n || !(moved[a] || moved[b] || moved[c]) {
+                        continue;
+                    }
+                    let rn = (pre_pos[b] - pre_pos[a]).cross(pre_pos[c] - pre_pos[a]);
+                    let dn = (out[b].position - out[a].position).cross(out[c].position - out[a].position);
+                    for i in [a, b, c] {
+                        rest_n[i] += rn;
+                        def_n[i] += dn;
+                        touched[i] = true;
+                    }
                 }
-            });
+                for v in 0..n {
+                    if touched[v] && !explicit[v] && rest_n[v] != Vec3::ZERO && def_n[v] != Vec3::ZERO {
+                        out[v].normal = rotate_normal(out[v].normal, rest_n[v].normalize(), def_n[v].normalize());
+                        normals_moved = true;
+                    }
+                }
+            }
         }
         if normals_moved {
             for o in out.iter_mut() {
@@ -161,6 +212,21 @@ impl Mesh {
             v.normal = v.normal.normalize();
         }
     }
+}
+
+/// Rotates `n` by the shortest arc from unit `from` to unit `to`.
+fn rotate_normal(n: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+    if from == Vec3::ZERO || to == Vec3::ZERO {
+        return n;
+    }
+    let d = from.dot(to);
+    if d < -0.999_999 {
+        let orth = if from.x.abs() < 0.9 { Vec3::RIGHT } else { Vec3::UP };
+        let axis = from.cross(orth).normalize();
+        return Quat::new(axis.x, axis.y, axis.z, 0.0).rotate(n);
+    }
+    let c = from.cross(to);
+    Quat::new(c.x, c.y, c.z, 1.0 + d).normalized().rotate(n)
 }
 
 /// Import settings of a texture file, stored in its .meta under "importer" (FR-AST-04).

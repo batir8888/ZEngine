@@ -93,9 +93,12 @@ struct Part {
     normal_offsets: Vec<f32>,
 }
 
+type PaintMap = Option<(String, Arc<Texture>)>;
+
 #[derive(Debug)]
 pub(crate) struct MeshRig {
     parts: Vec<Part>,
+    paint_map: PaintMap,
     /// Per particle: the part and the vertex it stands for, and that vertex's blend shapes.
     sources: Vec<(u32, u32)>,
     morphs: Vec<Vec<Morph>>,
@@ -210,10 +213,10 @@ fn weld(points: &[Vec3], distance: f32) -> (Vec<u32>, Vec<u32>) {
     (group, first)
 }
 
-/// The paint map's texels as RGBA8.
-fn paint_texels(db: &mut AssetDatabase, map: &str) -> Result<Texture, String> {
-    let texture = db.load_texture(map).ok_or("the paint map cannot be loaded")?;
-    let mut texture = (*texture).clone();
+/// The paint map's texels as RGBA8, along with the loaded handle for reimport detection.
+fn paint_texels(db: &mut AssetDatabase, map: &str) -> Result<(Arc<Texture>, Texture), String> {
+    let handle = db.load_texture(map).ok_or("the paint map cannot be loaded")?;
+    let mut texture = (*handle).clone();
     if texture.format.is_bc() {
         zengine_assets::import::decode_bc(&mut texture);
     }
@@ -221,7 +224,7 @@ fn paint_texels(db: &mut AssetDatabase, map: &str) -> Result<Texture, String> {
     if texture.format != TextureFormat::Rgba8 || needed == 0 || texture.rgba.len() < needed {
         return Err("the paint map has no pixels to read (import it with compression None)".into());
     }
-    Ok(texture)
+    Ok((handle, texture))
 }
 
 /// Red pins, green simulates, anything else is left to the bones. Coordinates wrap.
@@ -237,12 +240,18 @@ fn painted(texture: &Texture, uv: Vec2) -> Paint {
     }
 }
 
-/// What each vertex of every part is, part after part: from the paint map, else the fixed bones, else the pinned top
-/// of all of them.
-fn paint(db: &mut AssetDatabase, scene: &Scene, cloth: &Cloth, parts: &[Skinned]) -> Result<Vec<Paint>, String> {
+/// What each vertex of every part is, part after part: from the paint map (also returning its asset ref and handle),
+/// else the fixed bones, else the pinned top of all of them.
+fn paint(
+    db: &mut AssetDatabase,
+    scene: &Scene,
+    cloth: &Cloth,
+    parts: &[Skinned],
+) -> Result<(Vec<Paint>, PaintMap), String> {
     if !cloth.paint_map.is_empty() {
-        let texture = paint_texels(db, &cloth.paint_map)?;
-        return Ok(parts.iter().flat_map(|p| &p.mesh.vertices).map(|v| painted(&texture, v.uv)).collect());
+        let (handle, texture) = paint_texels(db, &cloth.paint_map)?;
+        let list = parts.iter().flat_map(|p| &p.mesh.vertices).map(|v| painted(&texture, v.uv)).collect();
+        return Ok((list, Some((cloth.paint_map.clone(), handle))));
     }
     let pinned: FastSet<ObjectId> = cloth.fixed_bones.iter().copied().filter(|&b| b != 0).collect();
     if !pinned.is_empty() {
@@ -261,7 +270,7 @@ fn paint(db: &mut AssetDatabase, scene: &Scene, cloth: &Cloth, parts: &[Skinned]
                 if share >= 0.5 { Paint::Fixed } else { Paint::Move }
             }));
         }
-        return Ok(out);
+        return Ok((out, None));
     }
     // The top of the meshes as they stand now.
     let mut palette = Vec::new();
@@ -277,7 +286,7 @@ fn paint(db: &mut AssetDatabase, scene: &Scene, cloth: &Cloth, parts: &[Skinned]
     let (low, high) = heights.iter().fold((f32::MAX, f32::MIN), |(l, h), &y| (l.min(y), h.max(y)));
     let share = cloth.pin_height.clamp(0.0, 1.0);
     let line = high - (high - low) * share - (high - low) * 1e-4;
-    Ok(heights.iter().map(|&y| if share > 0.0 && y >= line { Paint::Fixed } else { Paint::Move }).collect())
+    Ok((heights.iter().map(|&y| if share > 0.0 && y >= line { Paint::Fixed } else { Paint::Move }).collect(), None))
 }
 
 /// The particle graph of a welded mesh, ordered from the pinned groups outwards along its edges: for each particle
@@ -454,7 +463,7 @@ pub(crate) fn build(
         })?;
         spaces.push(space);
     }
-    let vertex_paint = paint(db, scene, cloth, &parts)?;
+    let (vertex_paint, paint_map) = paint(db, scene, cloth, &parts)?;
 
     // The vertices of all parts one after another: where each part's begin, and where each vertex is in the first
     // part's mesh space.
@@ -745,6 +754,7 @@ pub(crate) fn build(
     }
     let rig = MeshRig {
         parts: rig_parts,
+        paint_map,
         sources,
         morphs,
         fixed: t.attributes.iter().map(|&a| a == Attribute::Fixed).collect(),
@@ -796,6 +806,10 @@ impl Rig for MeshRig {
         self.parts
             .iter()
             .all(|part| db.load_mesh(&part.skinned.mesh_ref).is_some_and(|m| Arc::ptr_eq(&m, &part.skinned.mesh)))
+            && self
+                .paint_map
+                .as_ref()
+                .is_none_or(|(guid, tex)| db.load_texture(guid).is_some_and(|t| Arc::ptr_eq(&t, tex)))
     }
 
     fn read(&mut self, scene: &Scene, _cloth: &Cloth, pose: &mut Pose) -> bool {

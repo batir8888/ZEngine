@@ -764,6 +764,49 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
                         add_curve("localScale.y", &|k| at(k, 1));
                         add_curve("localScale.z", &|k| at(k, 2));
                     }
+                    ("weights", 1) => {
+                        let Some(mi) = model.nodes[node].mesh else { continue };
+                        let Some(mesh) = model.meshes.get(mi) else { continue };
+                        let n_weights = mesh
+                            .primitives
+                            .iter()
+                            .filter_map(|p| p.mesh.as_ref().map(|m| m.blend_shapes.len()))
+                            .max()
+                            .unwrap_or(0);
+                        if n_weights == 0 {
+                            continue;
+                        }
+                        let stride = if cubic { n_weights * 3 } else { n_weights };
+                        if values.len() < times.len() * stride {
+                            continue;
+                        }
+                        let weight_at = |k: usize, w: usize| -> f32 {
+                            let base = if cubic { (k * 3 + 1) * n_weights } else { k * n_weights };
+                            values.get(base + w).copied().unwrap_or(0.0)
+                        };
+                        for (pi, prim) in mesh.primitives.iter().enumerate() {
+                            let shapes = prim.mesh.as_ref().map_or(0, |m| m.blend_shapes.len());
+                            if shapes == 0 {
+                                continue;
+                            }
+                            let target_path = if mesh.primitives.len() > 1 {
+                                if node_path.is_empty() {
+                                    format!("{}_{pi}", mesh.name)
+                                } else {
+                                    format!("{node_path}/{}_{pi}", mesh.name)
+                                }
+                            } else {
+                                node_path.clone()
+                            };
+                            for w in 0..shapes {
+                                let b =
+                                    clip.get_or_add(&target_path, "SkinnedMeshRenderer", &format!("blendShape.{w}"));
+                                b.curve.keys = (0..times.len())
+                                    .map(|k| Keyframe { time: times[k], value: weight_at(k, w), mode })
+                                    .collect();
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }

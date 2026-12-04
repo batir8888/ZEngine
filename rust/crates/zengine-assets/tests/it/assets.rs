@@ -10,7 +10,7 @@ use zengine_assets::*;
 use zengine_core::{Json, files};
 use zengine_math::{Color, Mat4, Quat, Ray, Vec3};
 use zengine_scene::Scene;
-use zengine_scene::components::{MeshRenderer, register_builtin_components};
+use zengine_scene::components::{MeshRenderer, VertexDeformer, register_builtin_components};
 
 fn project() -> (tempfile::TempDir, AssetDatabase) {
     let dir = tempfile::tempdir().unwrap();
@@ -471,4 +471,43 @@ fn texture_import_settings_web_max_size_and_unix_file_time() {
     let ns = file_time(&f.as_file().metadata().unwrap());
     // Must be UNIX epoch nanoseconds (> year 2020 = ~1.58e18 ns, < year 2100 = ~4.1e18 ns).
     assert!(ns > 1_577_836_800_000_000_000 && ns < 4_102_444_800_000_000_000, "unexpected file_time={ns}");
+}
+
+#[test]
+fn vertex_deformer_recalculates_normals_when_omitted() {
+    let vtx = |x: f32, z: f32| Vertex { position: Vec3::new(x, 0.0, z), normal: Vec3::UP, ..Default::default() };
+    let mesh = Mesh {
+        name: "two_quads".into(),
+        vertices: vec![
+            vtx(0.0, 0.0),
+            vtx(1.0, 0.0),
+            vtx(0.0, 1.0),
+            vtx(1.0, 1.0),
+            vtx(5.0, 0.0),
+            vtx(6.0, 0.0),
+            vtx(5.0, 1.0),
+            vtx(6.0, 1.0),
+        ],
+        indices: vec![0, 2, 1, 1, 2, 3, 4, 6, 5, 5, 6, 7],
+        ..Default::default()
+    };
+
+    // Position-only deformer tilts quad 0 by 90 degrees around X (face normal becomes -Z).
+    let mut d = VertexDeformer::new("two_quads", 8, 1, &[2, 3], &[0, 0], &[1.0, 1.0]).unwrap();
+    d.set(0, &[0.0, 1.0, -1.0], &[]);
+    let mut out = Vec::new();
+    mesh.deformed_vertices(&[], [&d], &mut out);
+    for (i, v) in out.iter().enumerate().take(4) {
+        assert!((v.normal - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4, "quad 0 v{i} normal: {:?}", v.normal);
+    }
+    for (i, v) in out.iter().enumerate().skip(4) {
+        assert!((v.normal - Vec3::UP).length() < 1e-5, "untouched quad 1 v{i} normal: {:?}", v.normal);
+    }
+
+    // Deformer supplying explicit normal offsets keeps those instead of auto-recalculating.
+    let mut explicit = VertexDeformer::new("two_quads", 8, 1, &[2, 3], &[0, 0], &[1.0, 1.0]).unwrap();
+    explicit.set(0, &[0.0, 1.0, -1.0], &[1.0, -1.0, 0.0]);
+    mesh.deformed_vertices(&[], [&explicit], &mut out);
+    assert!((out[2].normal - Vec3::RIGHT).length() < 1e-4, "explicit normal overwritten: {:?}", out[2].normal);
+    assert!((out[0].normal - Vec3::UP).length() < 1e-5, "unmoved corner normal: {:?}", out[0].normal);
 }
