@@ -469,6 +469,10 @@ pub(super) fn prepare_materials<B: OwnBackend>(
             views.push((9, v));
             cb.misc3[2..].copy_from_slice(&[1.0, mat.detail_normal_scale]);
         }
+        if let Some((_, v, _)) = tex(&mat.detail_mask)? {
+            views.push((10, v));
+            cb.misc2[3] = 1.0;
+        }
         materials.insert(key, MaterialBinds { cb, views, sampler });
     }
     // Cutout casters drop the pixels their albedo's alpha drops, with the levels the visible objects ask for.
@@ -550,6 +554,7 @@ pub(super) fn build_bindless_table<B: OwnBackend>(
                 19 => tex1[0] = idx,
                 8 => tex1[1] = idx,
                 9 => tex1[2] = idx,
+                10 => tex1[3] = idx,
                 _ => {}
             }
         }

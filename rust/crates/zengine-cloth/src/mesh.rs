@@ -15,7 +15,7 @@ use zengine_math::{Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::{Cloth, MAX_DEFORMER_NODES, SkinnedMeshRenderer, VertexDeformer};
 
-use crate::math::{finite, from_to};
+use crate::math::{finite, from_to, orthogonal, part_of};
 use crate::solver::{Attribute, Bend, Link, LinkKind, NONE, Pose, Topology, fold_angle};
 use crate::system::Rig;
 
@@ -63,6 +63,7 @@ struct Follow {
     particle: u32,
     weight: f32,
     height: f32,
+    offset: [f32; 3],
 }
 
 /// A vertex that takes its offset back through its own skin matrix.
@@ -79,10 +80,11 @@ struct Part {
     skinned: Skinned,
     /// Directions of this mesh's space into that of the first part and out of it; None where they are one space.
     space: Option<(Mat4, Mat4)>,
-    /// Bound to the mesh: its nodes are the particles' offsets, then (`lifts` of them, none or one per particle)
-    /// the turns of their normals, then the vertices of `own`. Every frame a copy with this frame's offsets goes to
-    /// the renderer.
+    /// Bound to the mesh: its nodes are the particles' offsets, then (`rot_nodes` of them, 3 orthonormal axes per
+    /// particle when `reduction > 0`, or `lifts` of them for multi-part heights), then the vertices of `own`. Every
+    /// frame a copy with this frame's offsets goes to the renderer.
     deformer: VertexDeformer,
+    rot_nodes: usize,
     lifts: usize,
     own: Vec<Own>,
     // ---- this frame
@@ -112,6 +114,19 @@ pub(crate) struct MeshRig {
     lifted: Vec<Vec3>,
     moved: Vec<Vec3>,
     turns: Vec<Quat>,
+    /// Per particle when reduced (`rot_nodes > 0`): rest orthonormal basis in the first part's mesh space and this
+    /// frame's axis deltas (`rotated - rest`).
+    basis: Vec<[Vec3; 3]>,
+    rot_axes: Vec<[Vec3; 3]>,
+}
+
+/// Orthonormal frame `[tangent, bitangent, normal]` built from a surface normal.
+fn orthonormal_frame(normal: Vec3) -> [Vec3; 3] {
+    let n = normal.normalize();
+    let n = if n != Vec3::ZERO { n } else { Vec3::UP };
+    let t = orthogonal(n);
+    let b = n.cross(t).normalize();
+    [t, b, n]
 }
 
 /// `Σ weight · palette[joint]` of a vertex, as the skinning shader blends it.
@@ -597,7 +612,10 @@ pub(crate) fn build(
             spaces[k as usize].map_or(normal, |(into, _)| into.transform_dir(normal)).normalize()
         })
         .collect();
-    let lifts = if several && count * 2 <= MAX_DEFORMER_NODES { count } else { 0 };
+    let rot_nodes = if cloth.reduction > SEAM && count * 4 <= MAX_DEFORMER_NODES { count * 3 } else { 0 };
+    let lifts = if rot_nodes == 0 && several && count * 2 <= MAX_DEFORMER_NODES { count } else { 0 };
+    let extra = rot_nodes + lifts;
+    let particle_bases: Vec<[Vec3; 3]> = particle_normals.iter().map(|&n| orthonormal_frame(n)).collect();
     for (k, (part, space)) in parts.into_iter().zip(spaces).enumerate() {
         let (mut of, mut node, mut weight) = (Vec::new(), Vec::new(), Vec::new());
         let mut own: Vec<Own> = Vec::new();
@@ -625,8 +643,13 @@ pub(crate) fn build(
             let follows: Vec<Follow> = weighted(near)
                 .map(|(q, weight)| {
                     let over = points[v] - points[vertices[q as usize] as usize];
-                    let height = if layered { over.dot(particle_normals[q as usize]) } else { 0.0 };
-                    Follow { particle: q, weight, height }
+                    let offset = if layered || rot_nodes > 0 {
+                        particle_bases[q as usize].map(|axis| over.dot(axis))
+                    } else {
+                        [0.0; 3]
+                    };
+                    let height = if layered { offset[2] } else { 0.0 };
+                    Follow { particle: q, weight, height, offset }
                 })
                 .collect();
             let wants_own = layered && near.iter().any(|&(_, q)| moving(q)) && {
@@ -665,9 +688,9 @@ pub(crate) fn build(
             if follows.is_empty() {
                 continue;
             }
-            if wants_own && count + lifts + own.len() < MAX_DEFORMER_NODES {
+            if wants_own && count + extra + own.len() < MAX_DEFORMER_NODES {
                 of.push(local as i32);
-                node.push((count + lifts + own.len()) as i32);
+                node.push((count + extra + own.len()) as i32);
                 weight.push(1.0);
                 own.push(Own { vertex: local as u32, follows });
                 continue;
@@ -676,20 +699,29 @@ pub(crate) fn build(
                 of.push(local as i32);
                 node.push(follow.particle as i32);
                 weight.push(follow.weight);
-                if lifts > 0 && follow.height.abs() > SEAM {
+                if rot_nodes > 0 {
+                    for (a, &comp) in follow.offset.iter().enumerate() {
+                        if comp.abs() > SEAM {
+                            of.push(local as i32);
+                            node.push((count + follow.particle as usize * 3 + a) as i32);
+                            weight.push(follow.weight * comp);
+                        }
+                    }
+                } else if lifts > 0 && follow.height.abs() > SEAM {
                     of.push(local as i32);
                     node.push((count + follow.particle as usize) as i32);
                     weight.push(follow.weight * follow.height);
                 }
             }
         }
-        let nodes = count + lifts + own.len();
+        let nodes = count + extra + own.len();
         let deformer = VertexDeformer::new(&part.mesh_ref, part.mesh.vertices.len(), nodes, &of, &node, &weight)
             .ok_or("the mesh cannot be bound")?;
         rig_parts.push(Part {
             skinned: part,
             space,
             deformer,
+            rot_nodes,
             lifts,
             own,
             palette: Vec::new(),
@@ -725,6 +757,8 @@ pub(crate) fn build(
         lifted: vec![Vec3::ZERO; count],
         moved: vec![Vec3::ZERO; count],
         turns: vec![Quat::IDENTITY; count],
+        basis: if rot_nodes > 0 { particle_bases } else { Vec::new() },
+        rot_axes: if rot_nodes > 0 { vec![[Vec3::ZERO; 3]; count] } else { Vec::new() },
     };
     Ok((rig, t))
 }
@@ -833,6 +867,22 @@ impl Rig for MeshRig {
             }
             (self.shared[p], self.moved[p], self.turns[p]) = ((offset, turned), moved, turn);
             self.lifted[p] = lifted;
+            if !self.basis.is_empty() {
+                let blended_turn = part_of(turn, blend);
+                if !self.fixed[p] && blended_turn != Quat::IDENTITY {
+                    let skin = self.skins[p];
+                    let back = skin.inverse();
+                    for (a, &b) in self.basis[p].iter().enumerate() {
+                        let b_part = space.map_or(b, |(_, out)| out.transform_dir(b));
+                        let r_part = back.transform_dir(blended_turn.rotate(skin.transform_dir(b_part)));
+                        let r_root = space.map_or(r_part, |(into, _)| into.transform_dir(r_part)).normalize();
+                        self.rot_axes[p][a] =
+                            if r_root != Vec3::ZERO && finite(r_root) { r_root - b } else { Vec3::ZERO };
+                    }
+                } else {
+                    self.rot_axes[p] = [Vec3::ZERO; 3];
+                }
+            }
         }
         for part in &mut self.parts {
             for (p, &(mut offset, mut turned)) in self.shared.iter().enumerate() {
@@ -843,8 +893,14 @@ impl Rig for MeshRig {
             }
             let count = self.shared.len();
             let into_part = |v: Vec3| part.space.map_or(v, |(_, out)| out.transform_dir(v));
+            for (p, axes) in self.rot_axes.iter().enumerate().take(part.rot_nodes / 3) {
+                for (a, &delta) in axes.iter().enumerate() {
+                    let node = count + p * 3 + a;
+                    set_node(&mut part.offsets, &mut part.normal_offsets, node, into_part(delta), Vec3::ZERO);
+                }
+            }
             for (p, &lifted) in self.lifted.iter().enumerate().take(part.lifts) {
-                let node = count + p;
+                let node = count + part.rot_nodes + p;
                 set_node(&mut part.offsets, &mut part.normal_offsets, node, into_part(lifted), Vec3::ZERO);
             }
             let mesh = &part.skinned.mesh;
@@ -853,7 +909,13 @@ impl Rig for MeshRig {
                 for follow in &own.follows {
                     let q = follow.particle as usize;
                     moved += self.moved[q] * follow.weight;
-                    lifted += self.lifted[q] * (follow.weight * follow.height);
+                    if part.rot_nodes > 0 {
+                        for (a, &delta) in self.rot_axes[q].iter().enumerate() {
+                            lifted += delta * (follow.weight * follow.offset[a]);
+                        }
+                    } else {
+                        lifted += self.lifted[q] * (follow.weight * follow.height);
+                    }
                 }
                 let (mut offset, mut turned) = (Vec3::ZERO, Vec3::ZERO);
                 if moved != Vec3::ZERO || lifted != Vec3::ZERO {
@@ -871,7 +933,7 @@ impl Rig for MeshRig {
                         (offset, turned) = (Vec3::ZERO, Vec3::ZERO);
                     }
                 }
-                let node = count + part.lifts + i;
+                let node = count + part.rot_nodes + part.lifts + i;
                 set_node(&mut part.offsets, &mut part.normal_offsets, node, offset, turned);
             }
             part.deformer.set(0, &part.offsets, &part.normal_offsets);

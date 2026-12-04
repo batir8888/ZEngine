@@ -78,8 +78,9 @@ pub fn compile_stage(
     stage: crate::dxc::Stage,
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
-    let code = crate::program::shipped_wgsl(source, entry, stage, defines)?;
-    let listing = crate::program::shipped_reflection(source, entry, stage, defines)?;
+    let defines = crate::program::webgpu_defines(defines);
+    let code = crate::program::shipped_wgsl(source, entry, stage, &defines)?;
+    let listing = crate::program::shipped_reflection(source, entry, stage, &defines)?;
     Ok((code, listing))
 }
 
@@ -90,8 +91,9 @@ pub fn compile_stage_hashed(
     stage: crate::dxc::Stage,
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
-    let code = crate::program::shipped_wgsl_hashed(source_hash, entry, stage, defines)?;
-    let listing = crate::program::shipped_reflection_hashed(source_hash, entry, stage, defines)?;
+    let defines = crate::program::webgpu_defines(defines);
+    let code = crate::program::shipped_wgsl_hashed(source_hash, entry, stage, &defines)?;
+    let listing = crate::program::shipped_reflection_hashed(source_hash, entry, stage, &defines)?;
     Ok((code, listing))
 }
 

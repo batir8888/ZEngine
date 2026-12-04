@@ -27,7 +27,7 @@ use crate::dxc::Stage;
 #[cfg(not(target_os = "emscripten"))]
 use crate::program::{
     precompile_dxil_stage, precompile_glsl_stage_with, precompile_reflect_stage, precompile_stage,
-    precompile_wgsl_stage_with, webgl_defines,
+    precompile_wgsl_stage_with, webgl_defines, webgpu_defines,
 };
 #[cfg(not(target_os = "emscripten"))]
 use crate::renderer::{BUILTIN_BINDLESS_STAGES, BUILTIN_STAGES, cascade_kernels, culling_kernels};
@@ -402,6 +402,8 @@ pub fn precompile_with_translators(
         job.3.extend(extra.iter().map(|d| (*d).to_owned()));
         if outputs.glsl {
             job.3 = webgl_defines(&job.3);
+        } else if outputs.wgsl {
+            job.3 = webgpu_defines(&job.3);
         }
     }
     for r in compile_all(&jobs, dir, outputs, translators) {

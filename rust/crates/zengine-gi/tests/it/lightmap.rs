@@ -130,9 +130,9 @@ fn lightmaps_bake_and_round_trip() {
     assert!(lm.texels.iter().all(|t| t[0] <= 0.5 + 0.1));
     let back = LightingData::from_json(&data.to_json()).unwrap();
     assert_eq!(back, *data);
-    // The packed form builds ship: the same data with the lightmaps rounded to half floats, as the GPU gets them.
+    // The packed form builds ship: per-atlas compressed ZENGLGT3 container with lightmaps rounded to half floats.
     let packed = data.to_packed();
-    assert!(packed.starts_with(zengine_gi::data::PACKED_MAGIC));
+    assert!(packed.starts_with(zengine_gi::data::PACKED_MAGIC_V3));
     let back = LightingData::from_bytes(&packed).unwrap();
     let mut halfs = (*data).clone();
     for t in halfs.lightmaps.iter_mut().flat_map(|l| l.texels.iter_mut()).flatten() {
@@ -163,10 +163,55 @@ fn lightmaps_bake_and_round_trip() {
     };
     assert_eq!(atlases(&packed).unwrap(), back.lightmaps);
     assert_eq!(atlases(data.to_json().to_string().as_bytes()).unwrap(), back.lightmaps, "the JSON form, in halfs");
-    // Cut short: no data, and the atlas cut through is not handed over.
-    assert!(LightingData::from_reader_light(&packed[..packed.len() - 1]).is_none());
+    // Random-access single atlas read on v3 and legacy v2 backwards-compatibility.
+    let mut one = None;
+    assert!(LightingData::read_atlas_at(std::io::Cursor::new(&packed), 0, |w, h, atlas| {
+        if let zengine_gi::data::Atlas::Halfs(halfs) = atlas {
+            one = Some(Lightmap { width: w, height: h, texels: halfs.texels().collect() });
+            true
+        } else {
+            false
+        }
+    }));
+    assert_eq!(one.as_ref(), Some(&back.lightmaps[0]));
+    assert!(!LightingData::read_atlas_at(std::io::Cursor::new(&packed), 1, |_, _, _| true));
+    assert!(!LightingData::read_atlas_at(std::io::Cursor::new(&packed[..packed.len() - 1]), 0, |_, _, _| true));
     let cut = atlases(&packed[..packed.len() / 3]);
     assert!(cut.is_none(), "{:?}", cut.map(|a| a.len()));
+    assert!(LightingData::from_reader_light(&packed[..16 + 24 + 4]).is_none());
+
+    let packed_v2 = data.to_packed_v2();
+    assert!(packed_v2.starts_with(zengine_gi::data::PACKED_MAGIC));
+    assert_eq!(LightingData::from_bytes(&packed_v2).unwrap(), halfs);
+    assert_eq!(LightingData::from_reader_light(&packed_v2[..]).unwrap().lightmaps.len(), back.lightmaps.len());
+    assert_eq!(atlases(&packed_v2).unwrap(), back.lightmaps);
+    assert!(LightingData::from_reader_light(&packed_v2[..packed_v2.len() - 1]).is_none());
+
+    // Multi-atlas v3 random-access skips earlier atlases cleanly (even if earlier atlas bytes were zeroed).
+    let two = LightingData {
+        lightmaps: vec![
+            Lightmap { width: 2, height: 2, texels: vec![[0.5, 0.0, 0.0]; 4] },
+            Lightmap { width: 2, height: 2, texels: vec![[0.0, 0.25, 0.5]; 4] },
+        ],
+        ..Default::default()
+    };
+    let two_v3 = two.to_packed();
+    let meta_zlen = u32::from_le_bytes(two_v3[8..12].try_into().unwrap()) as usize;
+    let atlas0_offset = u64::from_le_bytes(two_v3[16 + 12..16 + 20].try_into().unwrap()) as usize;
+    let atlas0_zlen = u32::from_le_bytes(two_v3[16 + 20..16 + 24].try_into().unwrap()) as usize;
+    assert_eq!(atlas0_offset, 16 + 2 * 24 + meta_zlen);
+    let mut damaged_a0 = two_v3.clone();
+    damaged_a0[atlas0_offset..atlas0_offset + atlas0_zlen].fill(0);
+    let mut second = None;
+    assert!(LightingData::read_atlas_at(std::io::Cursor::new(&damaged_a0), 1, |w, h, atlas| {
+        if let zengine_gi::data::Atlas::Halfs(halfs) = atlas {
+            second = Some(Lightmap { width: w, height: h, texels: halfs.texels().collect() });
+            true
+        } else {
+            false
+        }
+    }));
+    assert_eq!(second.unwrap().texels, vec![[0.0, 0.25, 0.5]; 4]);
 
     // JSON form also streams without materializing lightmap texels in memory.
     let json_text = data.to_json().to_string();

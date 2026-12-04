@@ -350,6 +350,7 @@ fn materials_and_builtins() {
     assert!(m.to_json().get("detailAlbedoMap").is_none(), "no detail keys without detail maps");
     // Detail maps on the second UV set.
     let detail = Material {
+        detail_mask: "11112222333344445555666677778888".into(),
         detail_albedo_map: "0123456789abcdef0123456789abcdef".into(),
         detail_normal_map: "fedcba9876543210fedcba9876543210".into(),
         detail_normal_scale: 0.5,

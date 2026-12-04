@@ -5,7 +5,7 @@ use zengine_assets::{AssetDatabase, Material};
 use zengine_render::dxc::Stage;
 use zengine_render::glsl::GlslStage;
 use zengine_render::precompile::Outputs;
-use zengine_render::program::{glsl_file_name, webgl_defines};
+use zengine_render::program::{glsl_file_name, webgl_defines, webgpu_defines, wgsl_file_name};
 use zengine_render::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::wgsl::WgslStage;
@@ -94,8 +94,12 @@ fn precompile_web_caches_for_webgpu_and_webgl2() {
         zengine_render::dxil_reflect::output_targets(&text).unwrap();
     }
 
-    // The web player, without compute, looks the built-in stages up by the names the build gave them.
+    // Both WebGPU and WebGL 2 players look the built-in stages up by the names the build gave them.
     let builtin = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+    for (entry, stage) in BUILTIN_STAGES {
+        let name = wgsl_file_name(&builtin, entry, stage, &webgpu_defines(&[]));
+        assert!(webgpu.iter().any(|f| f.ends_with(&name)), "WebGPU {entry}: {name}");
+    }
     for (entry, stage) in BUILTIN_STAGES.into_iter().filter(|s| s.1 != Stage::Compute) {
         let name = glsl_file_name(&builtin, entry, stage, &webgl_defines(&[]));
         assert!(webgl.iter().any(|f| f.ends_with(&name)), "{entry}: {name}");
@@ -112,6 +116,17 @@ fn precompile_web_caches_for_webgpu_and_webgl2() {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}: {e:?}", stage.entry));
         assert!(module.entry_points.iter().any(|e| e.name == stage.entry), "{}", stage.entry);
+        let textures: usize = stage
+            .entries
+            .iter()
+            .flat_map(|g| g.iter())
+            .filter(|e| matches!(e.kind, zengine_render::wgsl::EntryKind::Texture { .. }))
+            .count();
+        assert!(
+            textures <= 16,
+            "{}: binds {textures} sampled textures (WebGPU default maxSampledTexturesPerShaderStage is 16)",
+            stage.entry
+        );
         if matches!(stage.entry.as_str(), "CSTrace" | "CSRenew" | "CSTexels") {
             let buffers: usize = stage
                 .entries

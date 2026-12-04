@@ -8,7 +8,9 @@ use zengine_assets::{AssetDatabase, Mesh};
 use zengine_core::{FastMap, ObjectId};
 use zengine_gi_data::LightingData;
 use zengine_gi_data::data::Atlas;
+use zengine_math::{Aabb, Vec3};
 
+use crate::renderer::draw_list::{DrawGpu, List};
 use crate::resources::View;
 use crate::rhi::Format;
 
@@ -35,11 +37,30 @@ impl<M> Clone for Lightmapped<M> {
     }
 }
 
+fn distance_to_aabb(p: Vec3, b: &Aabb) -> f32 {
+    let dx = (b.min.x - p.x).max(0.0).max(p.x - b.max.x);
+    let dy = (b.min.y - p.y).max(0.0).max(p.y - b.max.y);
+    let dz = (b.min.z - p.z).max(0.0).max(p.z - b.max.z);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+fn upload_atlas<G: LightmapGpu>(gpu: &mut G, width: u32, height: u32, atlas: Atlas<'_>) -> Option<View> {
+    match atlas {
+        Atlas::Halfs(halfs) => gpu.atlas(width, height, Format::Rgb9e5, &halfs.rgb9e5_bytes()),
+        Atlas::Bc6h(blocks) => gpu.atlas(width, height, Format::Bc6h, blocks),
+    }
+}
+
 /// The lightmaps of the scene's lighting data.
 pub(super) struct LightmapState<M> {
     /// The lighting data (address) they came from.
     source: usize,
-    atlases: Vec<View>,
+    packed_v3: bool,
+    atlases: Vec<Option<View>>,
+    loaded_atlases: Vec<View>,
+    atlas_bounds: Vec<Option<Aabb>>,
+    bounds_version: u64,
+    resident_version: u64,
     /// Lightmapped objects: entry index into the data's renderers.
     by_object: FastMap<ObjectId, usize>,
     /// Lightmap meshes by (source mesh address, uv set index).
@@ -51,7 +72,12 @@ impl<M> Default for LightmapState<M> {
     fn default() -> Self {
         LightmapState {
             source: 0,
+            packed_v3: false,
             atlases: Vec::new(),
+            loaded_atlases: Vec::new(),
+            atlas_bounds: Vec::new(),
+            bounds_version: 0,
+            resident_version: 0,
             by_object: FastMap::default(),
             meshes: FastMap::default(),
             data: None,
@@ -60,58 +86,133 @@ impl<M> Default for LightmapState<M> {
 }
 
 impl<M> LightmapState<M> {
-    /// Brings the lightmaps up to date with the scene's lighting data.
-    pub(super) fn update<G: LightmapGpu<Mesh = M>>(&mut self, gpu: &mut G, db: &AssetDatabase, lighting_data: &str) {
+    /// Brings the lightmaps up to date with the scene's lighting data, streaming individual v3 atlases by
+    /// `camera_pos` when `stream_distance > 0.0`.
+    pub(super) fn update<G: LightmapGpu<Mesh = M>, B: DrawGpu>(
+        &mut self,
+        gpu: &mut G,
+        db: &AssetDatabase,
+        lighting_data: &str,
+        camera_pos: Vec3,
+        stream_distance: f32,
+        draws: &List<B>,
+    ) {
         let data = zengine_gi_data::data::load(db, lighting_data).filter(|d| !d.lightmaps.is_empty());
         let key = data.as_ref().map_or(0, |d| Arc::as_ptr(d) as usize);
-        if key == self.source {
+        if key != self.source {
+            let mut state = LightmapState { source: key, ..Default::default() };
+            if let Some(d) = &data {
+                let n_atlases = d.lightmaps.len();
+                state.atlases = vec![None; n_atlases];
+                state.atlas_bounds = vec![None; n_atlases];
+                for (i, e) in d.renderers.iter().enumerate() {
+                    state.by_object.insert(e.object, i);
+                }
+                if d.lightmaps.iter().all(|l| !l.texels.is_empty()) {
+                    for (i, lm) in d.lightmaps.iter().enumerate() {
+                        let mut bytes = vec![0u8; lm.texels.len() * 4];
+                        for (o, t) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&lm.texels) {
+                            *o = zengine_math::rgb9e5(*t).to_le_bytes();
+                        }
+                        match gpu.atlas(lm.width, lm.height, Format::Rgb9e5, &bytes) {
+                            Some(v) => {
+                                state.atlases[i] = Some(v);
+                                state.resident_version += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    state.loaded_atlases = state.atlases.iter().flatten().cloned().collect();
+                } else {
+                    state.packed_v3 = zengine_gi_data::data::is_packed_v3(db, lighting_data);
+                }
+            }
+            state.data = data;
+            *self = state;
+        }
+
+        let Some(d) = self.data.as_ref().filter(|d| !d.lightmaps.is_empty()) else {
+            return;
+        };
+        if !d.lightmaps.iter().all(|l| l.texels.is_empty()) {
             return;
         }
-        let mut state = LightmapState { source: key, ..Default::default() };
-        if let Some(d) = &data {
-            // An atlas that cannot be made leaves its renderers and those of the atlases after it to the probes
-            // (`lightmap_of` finds no atlas).
-            if d.lightmaps.iter().all(|l| !l.texels.is_empty()) {
-                // The JSON form (the editor's): the texels came with the data.
-                for lm in &d.lightmaps {
-                    let mut bytes = vec![0u8; lm.texels.len() * 4];
-                    for (o, t) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&lm.texels) {
-                        *o = zengine_math::rgb9e5(*t).to_le_bytes();
-                    }
-                    match gpu.atlas(lm.width, lm.height, Format::Rgb9e5, &bytes) {
-                        Some(v) => state.atlases.push(v),
-                        None => break,
+
+        if stream_distance > 0.0 && self.packed_v3 {
+            if draws.version() != self.bounds_version {
+                self.atlas_bounds.fill(None);
+                for (_, r) in draws.live_records() {
+                    if let Some(&i) = self.by_object.get(&r.go)
+                        && r.bounds.is_valid()
+                    {
+                        let a = d.renderers[i].atlas as usize;
+                        if let Some(slot) = self.atlas_bounds.get_mut(a) {
+                            match slot {
+                                Some(b) => b.encapsulate(&r.bounds),
+                                None => *slot = Some(r.bounds),
+                            }
+                        }
                     }
                 }
-            } else {
-                // The packed form (builds): the atlases come from the file one at a time, never all in memory.
-                let atlases = &mut state.atlases;
-                zengine_gi_data::data::atlases_any(db, lighting_data, |width, height, atlas| {
-                    let same = d.lightmaps.get(atlases.len()).is_some_and(|l| (l.width, l.height) == (width, height));
-                    let made = same
-                        .then(|| match atlas {
-                            Atlas::Halfs(halfs) => gpu.atlas(width, height, Format::Rgb9e5, &halfs.rgb9e5_bytes()),
-                            Atlas::Bc6h(blocks) => gpu.atlas(width, height, Format::Bc6h, blocks),
-                        })
-                        .flatten();
-                    match made {
-                        Some(v) => {
-                            atlases.push(v);
-                            true
-                        }
-                        None => false,
+                self.bounds_version = draws.version();
+            }
+            let evict_distance = stream_distance * 1.25;
+            let mut changed = false;
+            for i in 0..d.lightmaps.len() {
+                let Some(bounds) = self.atlas_bounds[i] else {
+                    if self.atlases[i].take().is_some() {
+                        changed = true;
                     }
-                });
+                    continue;
+                };
+                let dist = distance_to_aabb(camera_pos, &bounds);
+                if dist <= stream_distance && self.atlases[i].is_none() {
+                    let expected = (d.lightmaps[i].width, d.lightmaps[i].height);
+                    let mut uploaded = None;
+                    zengine_gi_data::data::atlas_at(db, lighting_data, i, |w, h, atlas| {
+                        if (w, h) == expected {
+                            uploaded = upload_atlas(gpu, w, h, atlas);
+                        }
+                        false
+                    });
+                    if let Some(v) = uploaded {
+                        self.atlases[i] = Some(v);
+                        changed = true;
+                    }
+                } else if dist > evict_distance && self.atlases[i].is_some() {
+                    self.atlases[i] = None;
+                    changed = true;
+                }
             }
-            for (i, e) in d.renderers.iter().enumerate() {
-                state.by_object.insert(e.object, i);
+            if changed {
+                self.resident_version += 1;
+                self.loaded_atlases = self.atlases.iter().flatten().cloned().collect();
             }
+        } else if self.loaded_atlases.len() < d.lightmaps.len() {
+            // Non-streaming or v2/JSON packed source: load all atlases sequentially.
+            let mut next = 0usize;
+            let mut uploaded = Vec::with_capacity(d.lightmaps.len());
+            zengine_gi_data::data::atlases_any(db, lighting_data, |width, height, atlas| {
+                let same = d.lightmaps.get(next).is_some_and(|l| (l.width, l.height) == (width, height));
+                next += 1;
+                let made = same.then(|| upload_atlas(gpu, width, height, atlas)).flatten();
+                match made {
+                    Some(v) => {
+                        uploaded.push(v);
+                        true
+                    }
+                    None => false,
+                }
+            });
+            for (i, v) in uploaded.into_iter().enumerate() {
+                self.atlases[i] = Some(v);
+            }
+            self.resident_version += 1;
+            self.loaded_atlases = self.atlases.iter().flatten().cloned().collect();
         }
-        state.data = data;
-        *self = state;
     }
 
-    /// The lightmap of object `go` drawing `mesh` (None: not lightmapped, or baked with another mesh).
+    /// The lightmap of object `go` drawing `mesh` (None: not lightmapped, evicted, or baked with another mesh).
     pub(super) fn lightmap_of<G: LightmapGpu<Mesh = M>>(
         &mut self,
         gpu: &mut G,
@@ -125,7 +226,7 @@ impl<M> LightmapState<M> {
         if !db.load_mesh(&e.mesh_ref).is_some_and(|m| Arc::ptr_eq(&m, mesh)) {
             return None;
         }
-        let atlas = self.atlases.get(e.atlas as usize)?.clone();
+        let atlas = self.atlases.get(e.atlas as usize)?.as_ref()?.clone();
         let uv_index = data.mesh_uvs.iter().position(|u| u.mesh == e.mesh_ref)?;
         let key = (Arc::as_ptr(mesh) as usize, uv_index);
         let lm_mesh = match self.meshes.get(&key) {
@@ -152,18 +253,24 @@ impl<M> LightmapState<M> {
         Some(Lightmapped { atlas, scale_offset: e.scale_offset, mesh: lm_mesh })
     }
 
-    /// Whether object `go` has a lightmap (lightmapped draws are not instanced).
+    /// Whether object `go` has a currently resident lightmap (lightmapped draws are not instanced).
     pub(super) fn is_lightmapped(&self, go: ObjectId) -> bool {
-        self.by_object.contains_key(&go)
+        let Some(&i) = self.by_object.get(&go) else { return false };
+        self.data.as_ref().and_then(|d| self.atlases.get(d.renderers[i].atlas as usize)).is_some_and(Option::is_some)
     }
 
-    /// Identity of the currently loaded lighting data (0 when none).
+    /// Identity of the currently loaded lighting data and atlas residency generation (0 when none).
     pub(super) fn source_key(&self) -> usize {
-        self.source
+        if self.source == 0 { 0 } else { self.source.wrapping_mul(31).wrapping_add(self.resident_version as usize) }
     }
 
-    /// All loaded lightmap atlas views.
+    /// Currently resident lightmap atlas views.
     pub(super) fn atlases(&self) -> &[View] {
-        &self.atlases
+        &self.loaded_atlases
+    }
+
+    /// Count of currently resident lightmap atlases.
+    pub(super) fn resident_count(&self) -> usize {
+        self.loaded_atlases.len()
     }
 }

@@ -1696,13 +1696,14 @@ impl EditorApp {
             changed = true;
         }
         ui::separator_text("Detail Maps");
+        changed |= self.asset_picker("Detail Mask", &mut m.detail_mask, "Texture");
         changed |= self.asset_picker("Detail Albedo", &mut m.detail_albedo_map, "Texture");
         changed |= self.asset_picker("Detail Normal", &mut m.detail_normal_map, "Texture");
         if !m.detail_normal_map.is_empty() {
             ui::begin_field("Detail Normal Scale");
             changed |= ui::slider_float("##dnscale", &mut m.detail_normal_scale, 0.0, 3.0);
         }
-        if !m.detail_albedo_map.is_empty() || !m.detail_normal_map.is_empty() {
+        if !m.detail_albedo_map.is_empty() || !m.detail_normal_map.is_empty() || !m.detail_mask.is_empty() {
             ui::begin_field("Detail Tiling");
             let mut tiling = [m.detail_tiling.x, m.detail_tiling.y];
             if ui::drag_float2("##dtile", &mut tiling, 0.0, 0.0) {

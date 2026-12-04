@@ -586,3 +586,90 @@ fn custom_shaders_with_the_lightmap_macros_take_the_baked_light() {
         assert_eq!(r.shader_error(path), "", "{path}");
     }
 }
+
+#[test]
+fn lightmap_atlases_stream_by_camera_distance() {
+    use zengine_gi::{LightingData, Lightmap, LightmapEntry, LightmapUvs};
+
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    db.register_transient_material(
+        "test:white",
+        Some(Arc::new(Material { color: Color::WHITE, ..Default::default() })),
+    );
+    let plane = db.load_mesh("builtin:Plane").unwrap();
+
+    let mut scene = Scene::new();
+    scene.settings.ambient = Color::BLACK;
+    let p0 = object(&mut scene, "builtin:Plane", "test:white", Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+    let p1 = object(&mut scene, "builtin:Plane", "test:white", Vec3::new(120.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+
+    let data = LightingData {
+        lightmaps: vec![
+            Lightmap { width: 2, height: 2, texels: vec![[1.5, 0.0, 0.0]; 4] },
+            Lightmap { width: 2, height: 2, texels: vec![[0.0, 1.5, 0.0]; 4] },
+        ],
+        renderers: vec![
+            LightmapEntry {
+                object: p0,
+                mesh_ref: "builtin:Plane".into(),
+                atlas: 0,
+                rect: [0, 0, 2, 2],
+                scale_offset: [1.0, 1.0, 0.0, 0.0],
+            },
+            LightmapEntry {
+                object: p1,
+                mesh_ref: "builtin:Plane".into(),
+                atlas: 1,
+                rect: [0, 0, 2, 2],
+                scale_offset: [1.0, 1.0, 0.0, 0.0],
+            },
+        ],
+        mesh_uvs: vec![LightmapUvs {
+            mesh: "builtin:Plane".into(),
+            remap: (0..plane.vertices.len() as u32).collect(),
+            indices: plane.indices.clone(),
+            uv2: vec![[0.5, 0.5]; plane.vertices.len()],
+        }],
+        ..Default::default()
+    };
+    std::fs::write(dir.path().join("Assets/Stream.lighting"), data.to_packed()).unwrap();
+    db.refresh();
+    scene.settings.lighting_data = db.ref_from_path("Assets/Stream.lighting");
+
+    r.set_lightmap_stream_distance(30.0);
+    let mut rt = r.create_render_target(W, H);
+    let look_at = |x: f32| {
+        let eye = Vec3::new(x, 6.0, -0.01);
+        ViewParams {
+            camera_pos: eye,
+            view: Mat4::look_at_lh(eye, Vec3::new(x, 0.0, 0.0), Vec3::UP),
+            proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, W as f32 / H as f32, 0.1, 200.0),
+            clear_color: Color::BLACK,
+            use_skybox: false,
+            draw_debug_lines: false,
+            shadows: false,
+            ..Default::default()
+        }
+    };
+    let center = (H as usize / 2 * W as usize + W as usize / 2) * 4;
+
+    r.render_scene(&mut db, &mut scene, &look_at(0.0), &mut rt);
+    assert_eq!(r.lightmap_resident_atlases(), 1, "only near atlas 0 should stream in");
+    let px0 = r.readback_rgba(&rt).unwrap();
+    assert!(px0[center] > 150 && px0[center + 1] < 30, "atlas 0 should be red: {:?}", &px0[center..center + 4]);
+
+    r.render_scene(&mut db, &mut scene, &look_at(120.0), &mut rt);
+    assert_eq!(r.lightmap_resident_atlases(), 1, "atlas 0 should evict when atlas 1 streams in");
+    let px1 = r.readback_rgba(&rt).unwrap();
+    assert!(px1[center + 1] > 150 && px1[center] < 30, "atlas 1 should be green: {:?}", &px1[center..center + 4]);
+
+    r.set_lightmap_stream_distance(0.0);
+    r.render_scene(&mut db, &mut scene, &look_at(120.0), &mut rt);
+    assert_eq!(r.lightmap_resident_atlases(), 2, "disabling streaming distance loads all atlases");
+}
