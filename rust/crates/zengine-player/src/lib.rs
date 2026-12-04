@@ -29,7 +29,10 @@ use zengine_engine::{BenchRecorder, Engine, EngineConfig, camera_passes, draw_ca
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
 use zengine_platform::{FrameLimiter, Profiler, Window, crash, input, os, profile, profiler};
-use zengine_render::{GraphicsApi, PendingReadBack, RenderTarget, Renderer, UiDrawData, ViewParams};
+use zengine_render::{
+    Antialiasing, GraphicsApi, RenderFrameJob, RenderFrameResult, RenderTarget, RenderThread, RenderViewJob,
+    RenderWorld, Renderer, UiDrawData, ViewParams,
+};
 
 pub use args::{Args, is_server_build};
 pub use signals::{request_stop, reset_stop, stop_requested};
@@ -441,11 +444,14 @@ pub fn run_player_web(args: Args, exe_dir: &Path) -> i32 {
 /// A running game: what [`run_player`]'s frame loop keeps between frames.
 struct Game {
     args: Args,
-    // Window + renderer. Declared before the engine: the engine shuts down first.
+    // Window + render thread. Declared before the engine: the engine shuts down first.
     window: Option<Window>,
-    renderer: Renderer,
-    /// Headless: the offscreen frame. Windowed: swapped with the renderer's back buffer while a frame is drawn.
-    target: RenderTarget,
+    render: RenderThread,
+    /// Double-buffered render world staging slot extracted concurrently with the worker thread (backlog A-1).
+    staging_world: RenderWorld,
+    target_size: (u32, u32),
+    last_gpu_time: Option<(f32, u32)>,
+    last_resolution: [u32; 2],
     engine: Rc<Engine>,
     fps_meter: Option<FpsMeter>,
     benchmark: bool,
@@ -453,13 +459,12 @@ struct Game {
     load_end: Instant,
     gc_before: Json,
     recorder: Option<record::Recorder>,
-    /// ScreenCapture files whose frame is still being read back (a browser cannot wait for the GPU).
-    shots: Vec<(Vec<PathBuf>, PendingReadBack)>,
     last: Instant,
     frame: i32,
     limiter: FrameLimiter,
     dynamic_resolution: dynamic_resolution::DynamicResolution,
-    ui: UiDrawData, // reused every frame
+    ui: UiDrawData,          // reused every frame
+    recycled_ui: UiDrawData, // returned from RenderThread::join for zero-alloc reuse
     last_cursor: (i32, i32),
     remote: Option<remote::Remote>,
 }
@@ -549,6 +554,10 @@ impl Game {
         };
         engine.screen_width.set(sw);
         engine.screen_height.set(sh);
+        let target_size = (sw.max(1) as u32, sh.max(1) as u32);
+        let mut render_db = zengine_assets::AssetDatabase::new();
+        engine.db().borrow().sync_render_mirror(&mut render_db);
+        let render = RenderThread::new(renderer, target, render_db, RenderThread::default_threaded());
         // --record: steady game time per frame (scripts may still change Time.captureDeltaTime).
         let recorder = if args.record.as_os_str().is_empty() {
             None
@@ -560,8 +569,11 @@ impl Game {
         let remote = if args.remote { remote::Remote::start(&args.project, args.remote_port, false) } else { None };
         Ok(Game {
             window,
-            renderer,
-            target,
+            render,
+            staging_world: RenderWorld::default(),
+            target_size,
+            last_gpu_time: None,
+            last_resolution: [target_size.0, target_size.1],
             engine,
             fps_meter,
             benchmark,
@@ -569,29 +581,46 @@ impl Game {
             load_end,
             gc_before: Json::Null,
             recorder,
-            shots: Vec::new(),
             last: Instant::now(),
             frame: 0,
             limiter: FrameLimiter::new(),
             dynamic_resolution: Default::default(),
             ui: UiDrawData::default(),
+            recycled_ui: UiDrawData::default(),
             last_cursor: (-1, -1),
             remote,
             args,
         })
     }
 
-    /// One frame: input -> engine tick -> display / cursor requests -> main camera -> UI -> screenshot -> present
-    /// -> frame cap -> benchmark. False when the game is over.
+    fn apply_finished_frame(&mut self, mut done: RenderFrameResult) {
+        if !done.lod_feedback.is_empty() {
+            RenderWorld::apply_lod_feedback(&mut self.engine.scene().borrow_mut(), &done.lod_feedback);
+        }
+        self.last_gpu_time = done.gpu_time;
+        self.last_resolution = done.resolution;
+        for shot in done.completed_shots {
+            match shot.pixels {
+                Some(px) => Engine::save_screenshots(&shot.paths, shot.width, shot.height, &px),
+                None => log_error!("Frame readback failed (screenshot)"),
+            }
+        }
+        done.ui.vertices.clear();
+        done.ui.batches.clear();
+        self.recycled_ui = done.ui;
+    }
+
+    /// One frame: input -> engine tick -> display / cursor requests -> concurrent extract & camera planning ->
+    /// sync & prepare render world -> submit render job -> screenshot / frame cap / benchmark. False when done.
     fn frame(&mut self) -> bool {
-        let Game { args, window, renderer, target, engine, .. } = self;
+        let mut resized: Option<(u32, u32)> = None;
         if let Some(r) = &mut self.remote {
-            r.drain(engine);
+            r.drain(&self.engine);
             if r.quit {
                 return false;
             }
         }
-        if let Some(w) = window.as_mut() {
+        if let Some(w) = self.window.as_mut() {
             {
                 let _p = profile!("Window.Messages");
                 if !w.pump_messages() {
@@ -603,103 +632,186 @@ impl Game {
                 return true;
             }
             if w.consume_resize() {
-                renderer.resize_backbuffer(w.width(), w.height());
+                let (rw, rh) = (w.width().max(1), w.height().max(1));
+                resized = Some((rw, rh));
+                self.target_size = (rw, rh);
             }
-            engine.screen_width.set(w.width() as i32);
-            engine.screen_height.set(w.height() as i32);
+            self.engine.screen_width.set(w.width() as i32);
+            self.engine.screen_height.set(w.height() as i32);
         }
         let now = Instant::now();
-        let dt = if args.headless { 1.0 / 60.0 } else { now.duration_since(self.last).as_secs_f32() };
+        let dt = if self.args.headless { 1.0 / 60.0 } else { now.duration_since(self.last).as_secs_f32() };
         self.last = now;
 
-        engine.input_enabled.set(true);
-        zengine_engine::bridge::lend_renderer(renderer, || engine.tick(dt));
-        if engine.quit_requested.get() {
+        self.engine.input_enabled.set(true);
+        {
+            let render = &mut self.render;
+            let engine = &self.engine;
+            zengine_engine::bridge::lend_renderer_lazy(
+                || Some(std::ptr::NonNull::from(render.sync_state().0)),
+                || engine.tick(dt),
+            );
+        }
+        if self.engine.quit_requested.get() {
             return false;
         }
-        if let Some(w) = window.as_mut() {
-            apply_window_requests(w, engine, &mut self.last_cursor);
+        if let Some(w) = self.window.as_mut() {
+            apply_window_requests(w, &self.engine, &mut self.last_cursor);
         }
 
-        if window.is_some() {
-            std::mem::swap(renderer.backbuffer(), target);
-        }
-        // Benchmarks keep the project's scale, so that their numbers compare.
-        let gpu = renderer.take_gpu_time();
+        // Compute target scaling from the previous frame's GPU time before waiting on the render thread.
+        let (mut upscaling, mut scale, sharpness) = {
+            let s = self.engine.settings();
+            (s.upscaling, s.render_scale, s.fsr_sharpness)
+        };
         let dynamic = {
-            let s = engine.settings();
+            let s = self.engine.settings();
             (s.dynamic_resolution && !self.benchmark && s.upscaling != 3).then(|| {
                 let max = if matches!(s.upscaling, 1 | 2) { s.render_scale } else { 1.0 };
-                self.dynamic_resolution.update(gpu, max)
+                self.dynamic_resolution.update(self.last_gpu_time, max)
             })
         };
-        draw_frame_at(renderer, engine, target, &mut self.ui, dynamic);
-        let shots = engine.take_screenshot_requests();
-        if self.recorder.is_some() {
-            match renderer.readback_rgba(target) {
-                Some(px) => {
-                    Engine::save_screenshots(&shots, target.width, target.height, &px);
-                    if let Some(rec) = &mut self.recorder {
-                        rec.push(target.width, target.height, px);
-                    }
-                }
-                None => log_error!("Frame readback failed (screenshot / recording)"),
-            }
-        } else if !shots.is_empty() {
-            self.shots.push((shots, renderer.readback_rgba_start(target)));
+        if let Some(d) = dynamic
+            && upscaling != 3
+            && d < (if upscaling == 0 { 1.0 } else { scale }) - 1e-3
+        {
+            upscaling = if upscaling == 0 { 2 } else { upscaling };
+            scale = d;
         }
-        self.shots.retain_mut(|(paths, pending)| match renderer.readback_rgba_take(pending) {
-            None => true,
-            Some(px) => {
-                match px {
-                    Some(px) => Engine::save_screenshots(paths, pending.width, pending.height, &px),
-                    None => log_error!("Frame readback failed (screenshot)"),
-                }
-                false
+        let upscale = (matches!(upscaling, 1 | 2) && scale < 0.999).then_some((upscaling == 2, scale, sharpness));
+        let (tw, th) = self.target_size;
+        let (sw, sh) = match upscale {
+            Some((_, sc, _)) => {
+                let s = sc.clamp(0.25, 1.0);
+                (((tw as f32 * s).round() as u32).max(1), ((th as f32 * s).round() as u32).max(1))
             }
+            None => (tw, th),
+        };
+
+        // Main thread extracts Frame N into back buffer & builds UI concurrently with Frame N-1 rendering.
+        let passes = camera_passes(&self.engine, sw, sh, 0, &base_view_params(&self.engine));
+        let has_display_cam = passes.iter().any(|p| p.target.is_none());
+        let fallback_vp = (!has_display_cam).then(|| {
+            let mut vp = fallback_view_params(&self.engine, sw, sh);
+            vp.temporal_upscale = self.engine.settings().temporal_upscale();
+            vp
         });
-        self.frame += 1;
-        let frame = self.frame;
-        let last_frame = !self.benchmark && args.frames > 0 && frame >= args.frames;
-        if last_frame && !args.screenshot.as_os_str().is_empty() {
-            match renderer.readback_rgba(target) {
+        let temporal_active = fallback_vp.as_ref().is_some_and(|v| v.temporal_upscale.is_some())
+            || passes
+                .iter()
+                .any(|p| p.vp.temporal_upscale.is_some() || matches!(p.vp.antialiasing, Antialiasing::Taa { .. }));
+        {
+            let mut db = self.engine.db().borrow_mut();
+            let mut scene = self.engine.scene().borrow_mut();
+            self.staging_world.extract(&mut db, &mut scene, false, temporal_active);
+        }
+        self.engine.build_ui(tw as i32, th as i32, &mut self.ui);
+
+        // Frame sync point: drain Frame N-1, upload GPU scene changes, swap buffers, mirror AssetDatabase.
+        if let Some(prev) = self.render.join() {
+            self.apply_finished_frame(prev);
+        }
+        let first_vp = passes
+            .iter()
+            .find(|p| p.target.is_none())
+            .or_else(|| passes.first())
+            .map(|p| p.vp.clone())
+            .unwrap_or_else(|| fallback_vp.clone().expect("fallback present"));
+        let mut staging = std::mem::take(&mut self.staging_world);
+        {
+            let mut db = self.engine.db().borrow_mut();
+            let mut scene = self.engine.scene().borrow_mut();
+            let streaming = self.engine.settings().texture_streaming();
+            let time = self.engine.time.get() as f32;
+            let (renderer, _target, render_db) = self.render.sync_state();
+            if let Some((rw, rh)) = resized {
+                renderer.resize_backbuffer(rw, rh);
+            }
+            renderer.update_effects(&mut db, &scene, time);
+            renderer.set_texture_streaming(streaming);
+            staging = renderer.prepare_extracted_scene(&mut db, &mut scene, staging, &first_vp, temporal_active);
+            db.sync_render_mirror(render_db);
+        }
+        self.staging_world = staging;
+
+        let views: Vec<RenderViewJob> = passes
+            .into_iter()
+            .map(|p| RenderViewJob { vp: p.vp, command_buffers: p.command_buffers, target: p.target })
+            .collect();
+        let fallback = fallback_vp.map(|vp| RenderViewJob { vp, command_buffers: Vec::new(), target: None });
+
+        let next_frame = self.frame + 1;
+        let last_frame = !self.benchmark && self.args.frames > 0 && next_frame >= self.args.frames;
+        let shots = self.engine.take_screenshot_requests();
+        let remote_shot = self.remote.as_ref().is_some_and(remote::Remote::wants_screenshot);
+        let screenshot_end = last_frame && !self.args.screenshot.as_os_str().is_empty();
+        let readback_now = self.recorder.is_some() || screenshot_end || remote_shot;
+        let (sync_shots, async_shots) = if readback_now { (shots, Vec::new()) } else { (Vec::new(), shots) };
+
+        let job = RenderFrameJob {
+            views,
+            fallback,
+            upscale,
+            ui: std::mem::take(&mut self.ui),
+            use_backbuffer: self.window.is_some(),
+            present_vsync: self.window.as_ref().map(|_| self.engine.v_sync_count.get() > 0 && !self.benchmark),
+            readback_now,
+            async_shots,
+        };
+        self.render.submit(job);
+        self.ui = std::mem::take(&mut self.recycled_ui);
+
+        if readback_now && let Some(mut done) = self.render.join() {
+            let px = done.readback.take();
+            let [rw, rh] = done.resolution;
+            match px {
                 Some(px) => {
-                    if !zengine_assets::save_png(&args.screenshot, target.width, target.height, &px) {
-                        log_error!("Could not write {}", args.screenshot.display());
+                    Engine::save_screenshots(&sync_shots, rw, rh, &px);
+                    if screenshot_end && !zengine_assets::save_png(&self.args.screenshot, rw, rh, &px) {
+                        log_error!("Could not write {}", self.args.screenshot.display());
+                    }
+                    if let Some(r) = &mut self.remote
+                        && remote_shot
+                    {
+                        r.deliver_screenshots(Some((rw, rh, &px)));
+                    }
+                    if let Some(rec) = &mut self.recorder {
+                        rec.push(rw, rh, px);
                     }
                 }
-                None => log_error!("Screenshot readback failed"),
+                None => {
+                    if self.recorder.is_some() || !sync_shots.is_empty() {
+                        log_error!("Frame readback failed (screenshot / recording)");
+                    }
+                    if screenshot_end {
+                        log_error!("Screenshot readback failed");
+                    }
+                    if let Some(r) = &mut self.remote
+                        && remote_shot
+                    {
+                        r.deliver_screenshots(None);
+                    }
+                }
             }
+            self.apply_finished_frame(done);
         }
-        if let Some(r) = &mut self.remote
-            && r.wants_screenshot()
-        {
-            let px = renderer.readback_rgba(target);
-            r.deliver_screenshots(px.as_deref().map(|p| (target.width, target.height, p)));
-        }
-        let resolution = [target.width, target.height];
-        if window.is_some() {
-            std::mem::swap(renderer.backbuffer(), target);
-        }
-        {
-            // Headless: no surface, nothing to show.
-            let _p = profile!("Present");
-            renderer.present(window.is_some() && engine.v_sync_count.get() > 0 && !self.benchmark);
-        }
+
+        self.frame = next_frame;
+        let frame = self.frame;
         // Application.targetFrameRate: precise cap. Browsers pace the frames themselves.
-        if window.is_some() && !self.benchmark && !cfg!(target_os = "emscripten") {
-            self.limiter.wait(engine.target_frame_rate.get() as f64);
+        if self.window.is_some() && !self.benchmark && !cfg!(target_os = "emscripten") {
+            self.limiter.wait(self.engine.target_frame_rate.get() as f64);
         }
         {
             let mut p = Profiler::get();
             p.add("Frame", dt as f64 * 1000.0);
             p.next_frame();
         }
-        if let (Some(m), Some(w)) = (&mut self.fps_meter, window.as_ref()) {
+        if let (Some(m), Some(w)) = (&mut self.fps_meter, self.window.as_ref()) {
             m.frame(w);
         }
         input::new_frame();
-        if let Some(b) = &mut self.bench {
+        if let Some(mut b) = self.bench.take() {
             if frame == 1 {
                 b.set("startupMs", json!(BenchRecorder::process_uptime_ms()));
                 // The first frame loads what the scene uses lazily (meshes, textures, shaders): a hitch of its own.
@@ -707,20 +819,25 @@ impl Game {
             }
             b.end_frame();
             if b.first_measured_frame() {
-                self.gc_before = BenchRecorder::managed_gc_stats(engine);
+                self.gc_before = BenchRecorder::managed_gc_stats(&self.engine);
             }
             if b.done() {
-                finish_bench(b, renderer, engine, &self.gc_before, args, resolution);
+                if let Some(done) = self.render.join() {
+                    self.apply_finished_frame(done);
+                }
+                let (renderer, _, _) = self.render.sync_state();
+                finish_bench(&mut b, renderer, &self.engine, &self.gc_before, &self.args, self.last_resolution);
                 return false;
             }
+            self.bench = Some(b);
         }
         if let Some(r) = &self.remote {
-            r.publish(engine, frame, (resolution[0], resolution[1]), args.headless);
+            r.publish(&self.engine, frame, (self.last_resolution[0], self.last_resolution[1]), self.args.headless);
         }
         if last_frame {
             return false;
         }
-        if args.headless && args.frames < 0 && !self.benchmark {
+        if self.args.headless && self.args.frames < 0 && !self.benchmark {
             if self.remote.is_none() {
                 return false; // safety: headless needs --frames
             }
@@ -729,9 +846,11 @@ impl Game {
         true
     }
 
-    /// Ends the game: agents see the control server go and the last recorded frames reach the disk before the
-    /// engine shuts down.
+    /// Ends the game: joins the render thread, closes the remote server and recorder, then shuts down the engine.
     fn finish(mut self) -> i32 {
+        if let Some(done) = self.render.join() {
+            self.apply_finished_frame(done);
+        }
         drop(self.remote.take());
         drop(self.recorder.take());
         self.engine.shutdown();

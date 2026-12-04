@@ -365,3 +365,39 @@ fn camera_command_buffer_bridge_lifecycle() {
     let (_, after_rem, _) = call(&api, "render.camCmdBufCount", &cam_id.to_string(), "", 0.0);
     assert_eq!(after_rem, 0.0);
 }
+
+#[test]
+fn lend_renderer_lazy_only_acquires_on_demand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("LazyRend");
+    assert!(create_project_on_disk(&root, "LazyRend"));
+    let _e = engine(&root);
+    let api = native_api();
+    let mut renderer = zengine_render::Renderer::headless().expect("headless renderer");
+
+    // Scope 1: scripts do not query renderer -> acquire callback is never called.
+    let mut acquires = 0usize;
+    zengine_engine::bridge::lend_renderer_lazy(
+        || {
+            acquires += 1;
+            Some(std::ptr::NonNull::from(&mut renderer))
+        },
+        || {},
+    );
+    assert_eq!(acquires, 0);
+
+    // Scope 2: multiple with_renderer calls acquire at most once per lend scope.
+    let mut acquires = 0usize;
+    zengine_engine::bridge::lend_renderer_lazy(
+        || {
+            acquires += 1;
+            Some(std::ptr::NonNull::from(&mut renderer))
+        },
+        || {
+            let empty_cb = r#"{"name":"LazyTest","commands":[]}"#;
+            assert_eq!(call(&api, "render.execCmdBuf", "", empty_cb, 0.0).1, 1.0);
+            assert_eq!(call(&api, "render.execCmdBuf", "", empty_cb, 0.0).1, 1.0);
+        },
+    );
+    assert_eq!(acquires, 1);
+}

@@ -80,7 +80,7 @@ impl<B: OwnBackend> State<B> {
         if self.reflection.in_probe || vp.draw_mode != DrawMode::Shaded {
             return Ok(());
         }
-        let found = ProbeSlots::find(&self.world, vp, |go| vp.hidden.is_some_and(|h| h.contains(&go)));
+        let found = ProbeSlots::find(self.worlds.front(), vp, |go| vp.hidden.is_some_and(|h| h.contains(&go)));
         if found.is_empty() {
             return Ok(());
         }

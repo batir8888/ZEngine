@@ -25,6 +25,7 @@ mod probes;
 mod raytracing;
 mod render;
 mod render_graph;
+mod render_thread;
 mod shader_passes;
 mod shadergraph;
 mod shaders;

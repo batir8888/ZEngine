@@ -52,8 +52,9 @@ mod probes;
 mod rc_scene;
 mod sprite_quads;
 mod streaming;
+pub mod thread;
 mod vt;
-pub(crate) mod world;
+pub mod world;
 pub use backend::{PendingReadBack, Renderer};
 pub use command_buffer::{CameraEvent, CommandBuffer, RenderCommand, RenderTargetId};
 use draw_list::DrawKind;
@@ -62,7 +63,9 @@ pub use graph::{CompiledGraph, PassDecl, PassStage, RenderGraph, ResourceDecl, R
 pub use passes_off::{PASS_NAMES, set_passes_off};
 use streaming::{Cover, StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
+pub use thread::{CompletedShot, RenderFrameJob, RenderFrameResult, RenderThread, RenderViewJob};
 pub use vt::VirtualTextureStats;
+pub use world::{DoubleBufferedWorld, RenderWorld};
 
 pub const SHADOW_SIZE: u32 = 2048;
 pub const SHADOW_CASCADES: usize = 4;

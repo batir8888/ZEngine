@@ -120,7 +120,7 @@ pub(crate) struct WorldVisualEffect {
 
 /// Full `Send + Sync` render world extracted from a `Scene` before preparing views or recording GPU commands.
 #[derive(Default)]
-pub(crate) struct RenderWorld {
+pub struct RenderWorld {
     pub scene_uid: u64,
     pub settings: SceneSettings,
     /// Unready terrains / skinned renderers skipped during this update.
@@ -128,27 +128,29 @@ pub(crate) struct RenderWorld {
     /// Object names by id, populated only while Frame Debugger capture is active.
     pub names: FastMap<ObjectId, String>,
     /// Entity instance batches (incrementally synced on `move_instances`).
-    pub instances: Vec<WorldInstanceBatch>,
+    pub(crate) instances: Vec<WorldInstanceBatch>,
     pub instances_version: u64,
     pub instances_moved: u64,
+    /// True when [`Self::instances`] is up to date for the current [`Self::extract`] call.
+    pub has_instances: bool,
     /// Enabled, active real-time 3D lights (directional / point / spot).
     pub(super) lights: Vec<LightInfo>,
     /// `ProbeVolume::normal_bias` by owner GameObject id.
     pub probe_biases: FastMap<ObjectId, f32>,
     /// Enabled, active reflection probes.
-    pub reflection_probes: Vec<WorldReflectionProbe>,
+    pub(crate) reflection_probes: Vec<WorldReflectionProbe>,
     /// Enabled, active LOD groups.
-    pub lod_groups: Vec<WorldLodGroup>,
+    pub(crate) lod_groups: Vec<WorldLodGroup>,
     /// Enabled, active 2D sprites and tilemaps in scene creation order.
-    pub items_2d: Vec<World2dItem>,
+    pub(crate) items_2d: Vec<World2dItem>,
     /// Enabled, active 2D lights.
-    pub lights_2d: Vec<WorldLight2d>,
+    pub(crate) lights_2d: Vec<WorldLight2d>,
     /// Enabled, active 2D shadow casters.
-    pub shadow_casters_2d: Vec<WorldShadowCaster2d>,
+    pub(crate) shadow_casters_2d: Vec<WorldShadowCaster2d>,
     /// Enabled, active, non-empty particle systems.
-    pub particles: Vec<WorldParticleSystem>,
+    pub(crate) particles: Vec<WorldParticleSystem>,
     /// Enabled, active visual effects.
-    pub effects: Vec<WorldVisualEffect>,
+    pub(crate) effects: Vec<WorldVisualEffect>,
     /// Cache of tilemap cells/resolved entries keyed by TilemapRenderer id: (map_id, revision, tile_gen, data).
     tilemap_cache: FastMap<ObjectId, (ObjectId, u64, u64, Arc<WorldTilemapCells>)>,
 }
@@ -205,6 +207,8 @@ impl RenderWorld {
         // 2. Entity instance batches (only when TAA/FSR motion vectors or real-time RC probes read them).
         if need_instances {
             self.extract_instances(scene);
+        } else {
+            self.has_instances = false;
         }
 
         // 3. Real-time 3D lights.
@@ -279,7 +283,9 @@ impl RenderWorld {
         }
     }
 
-    fn extract_instances(&mut self, scene: &Scene) {
+    /// Extracts or incrementally updates entity instance matrices when TAA or real-time probes need them.
+    pub fn extract_instances(&mut self, scene: &Scene) {
+        self.has_instances = true;
         let ver = scene.instances_version();
         let moved = scene.instances_moved();
         if self.instances_version != ver {
@@ -679,5 +685,43 @@ impl RenderWorld {
         }
         items.sort_unstable_by_key(|i| i.1);
         items.into_iter().map(|i| i.0).collect()
+    }
+}
+
+/// Ping-pong pair of [`RenderWorld`] snapshots: the main thread extracts into [`Self::back_mut`] while the render
+/// thread reads [`Self::front`], swapping at the frame boundary without reallocating (backlog A-1).
+#[derive(Default)]
+pub struct DoubleBufferedWorld {
+    slots: [RenderWorld; 2],
+    front: usize,
+}
+
+const _: () = {
+    fn assert_send_sync<T: Send + Sync>() {}
+    let _ = assert_send_sync::<DoubleBufferedWorld>;
+};
+
+impl DoubleBufferedWorld {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn front(&self) -> &RenderWorld {
+        &self.slots[self.front]
+    }
+
+    pub fn back_mut(&mut self) -> &mut RenderWorld {
+        &mut self.slots[self.front ^ 1]
+    }
+
+    pub fn swap(&mut self) {
+        self.front ^= 1;
+    }
+
+    /// Places `next` into the back slot, makes it [`Self::front`], and returns the displaced slot for reuse.
+    pub fn swap_in(&mut self, next: RenderWorld) -> RenderWorld {
+        let prev = std::mem::replace(self.back_mut(), next);
+        self.swap();
+        prev
     }
 }

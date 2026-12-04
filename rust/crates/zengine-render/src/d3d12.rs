@@ -709,11 +709,21 @@ impl Drop for BindlessSlot {
 }
 
 /// What a submitted list's commands still use: alive until the fence passes.
+struct Keep(#[allow(dead_code)] IUnknown);
+// SAFETY: `Keep::of` accepts only `ID3D12Object` COM interfaces (pipelines, resources, query heaps), which are free-threaded.
+unsafe impl Send for Keep {}
+
+impl Keep {
+    fn of<T: Into<ID3D12Object>>(obj: T) -> Self {
+        Self(obj.into().into())
+    }
+}
+
 struct Submitted {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     uploads: Vec<UploadChunk>,
-    _keep: Vec<IUnknown>,
+    _keep: Vec<Keep>,
     _textures: Vec<Arc<TextureResource>>,
     _bindless: Vec<Arc<BindlessSlot>>,
     /// The ring's head after the list's last table.
@@ -2014,6 +2024,11 @@ struct TextureResource {
     _device: Arc<Inner>,
 }
 
+// SAFETY: `ID3D12Resource` is free-threaded; mutable subresource states are behind `Mutex`.
+unsafe impl Send for TextureResource {}
+// SAFETY: as above.
+unsafe impl Sync for TextureResource {}
+
 impl TextureResource {
     fn subresource(&self, mip: u32, layer: u32) -> u32 {
         let layer = if self.desc.dimension == Dimension::D3 { 0 } else { layer };
@@ -2225,7 +2240,7 @@ pub struct CommandList {
     /// Constants, vertices and texture or buffer data the commands read.
     uploads: Vec<UploadChunk>,
     /// What the recorded commands use, alive until the GPU is done with the list.
-    keep: Vec<IUnknown>,
+    keep: Vec<Keep>,
     textures: Vec<Arc<TextureResource>>,
     bindless_slots: Vec<Arc<BindlessSlot>>,
     pipeline: Option<ID3D12PipelineState>,
@@ -2379,7 +2394,7 @@ impl CommandList {
         if self.pipeline.as_ref() != Some(&p.state) {
             // SAFETY: the list keeps the pipeline alive.
             unsafe { self.list.SetPipelineState(&p.state) };
-            self.keep.push(p.state.clone().into());
+            self.keep.push(Keep::of(p.state.clone()));
             self.pipeline = Some(p.state.clone());
         }
         self.compute = p.compute;
@@ -2461,7 +2476,7 @@ impl CommandList {
                     [buf.key() as u64, r.offset, r.size, r.stride as u64 + 1]
                 }
                 Bind::Accel(a) => {
-                    self.keep.push(a.resource.clone().into());
+                    self.keep.push(Keep::of(a.resource.clone()));
                     [a.address(), 0, 0, u64::MAX]
                 }
             });
@@ -2561,12 +2576,12 @@ impl CommandList {
     fn transition_buffer(&mut self, b: &Buffer, to: D3D12_RESOURCE_STATES) {
         if b.usage.contains(BufferUsage::MAP_READ) {
             // Read-back memory stays a copy destination; the list keeps it until the copy is done.
-            self.keep.push(b.resource.clone().into());
+            self.keep.push(Keep::of(b.resource.clone()));
             return;
         }
         match self.buffer_states.insert(b.key(), to) {
             None => {
-                self.keep.push(b.resource.clone().into());
+                self.keep.push(Keep::of(b.resource.clone()));
                 if to != D3D12_RESOURCE_STATE_COMMON {
                     let barrier = transition(&b.resource, 0, D3D12_RESOURCE_STATE_COMMON, to);
                     // SAFETY: the barrier borrows a buffer the list keeps.
@@ -2675,8 +2690,8 @@ impl CommandList {
 
     /// Puts the first `count` timestamps of `heap`, 8 bytes each, at the start of a [`BufferUsage::MAP_READ`] buffer.
     pub fn resolve_timestamps(&mut self, heap: &TimestampHeap, count: u32, dst: &Buffer) {
-        self.keep.push(heap.heap.clone().into());
-        self.keep.push(dst.resource.clone().into());
+        self.keep.push(Keep::of(heap.heap.clone()));
+        self.keep.push(Keep::of(dst.resource.clone()));
         // SAFETY: both are kept by the list; a read-back buffer stays in the copy destination state.
         unsafe { self.list.ResolveQueryData(&heap.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count, &dst.resource, 0) };
     }
@@ -2946,8 +2961,8 @@ impl CommandList {
             };
             self.list.ResourceBarrier(&[barrier]);
         }
-        self.keep.push(scratch.into());
-        self.keep.push(result.clone().into());
+        self.keep.push(Keep::of(scratch));
+        self.keep.push(Keep::of(result.clone()));
         Ok(Arc::new(AccelStructure { resource: result, _blas: blas, _device: self.inner.clone() }))
     }
 

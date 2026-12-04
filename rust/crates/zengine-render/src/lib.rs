@@ -43,8 +43,9 @@ pub use capture::FrameEvent;
 pub use gpu::GraphicsApi;
 pub use renderer::occlusion::OcclusionCounts;
 pub use renderer::{
-    Antialiasing, CameraEvent, CommandBuffer, CompiledGraph, DrawMode, PASS_NAMES, PassDecl, PassStage,
-    PendingReadBack, RenderCommand, RenderGraph, RenderTargetId, Renderer, RendererStats, ResourceDecl, ResourceId,
+    Antialiasing, CameraEvent, CommandBuffer, CompiledGraph, CompletedShot, DoubleBufferedWorld, DrawMode, PASS_NAMES,
+    PassDecl, PassStage, PendingReadBack, RenderCommand, RenderFrameJob, RenderFrameResult, RenderGraph,
+    RenderTargetId, RenderThread, RenderViewJob, RenderWorld, Renderer, RendererStats, ResourceDecl, ResourceId,
     ResourceKind, StreamingStats, TextureStreaming, UiBatch, UiDraw, UiDrawData, UiGpuVertex, UiVertex, UiView,
     ViewParams, VirtualTextureStats, merge_ui_batches, set_passes_off,
 };

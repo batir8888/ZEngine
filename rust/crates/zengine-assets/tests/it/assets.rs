@@ -511,3 +511,37 @@ fn vertex_deformer_recalculates_normals_when_omitted() {
     assert!((out[2].normal - Vec3::RIGHT).length() < 1e-4, "explicit normal overwritten: {:?}", out[2].normal);
     assert!((out[0].normal - Vec3::UP).length() < 1e-5, "unmoved corner normal: {:?}", out[0].normal);
 }
+
+#[test]
+fn sync_render_mirror_copies_assets_and_respects_invalidation() {
+    let (dir, mut db) = project();
+    let root = dir.path();
+    let mut px = vec![0u8; 4 * 4 * 4];
+    px[0] = 42;
+    save_png(&root.join("Assets/Mirror.png"), 4, 4, &px);
+    db.refresh();
+    let tex_ref = db.ref_from_path("Assets/Mirror.png");
+    let loaded = db.load_texture(&tex_ref).expect("loaded");
+
+    db.register_transient_material(
+        "rt:mat",
+        Some(Arc::new(Material { name: "Transient".into(), shader: "Unlit".into(), ..Default::default() })),
+    );
+
+    let mut mirror = AssetDatabase::new();
+    db.sync_render_mirror(&mut mirror);
+    assert_eq!(mirror.path_from_ref(&tex_ref), "Assets/Mirror.png");
+    let mirrored_tex = mirror.load_texture(&tex_ref).expect("mirrored tex");
+    assert!(Arc::ptr_eq(&loaded, &mirrored_tex));
+    assert_eq!(mirror.load_material("rt:mat").unwrap().shader, "Unlit");
+    assert_eq!(mirror.resolve_epoch(), db.resolve_epoch());
+
+    // Bumping transient version + replacing material propagates on next sync.
+    db.register_transient_material(
+        "rt:mat",
+        Some(Arc::new(Material { name: "Updated".into(), shader: "Standard".into(), ..Default::default() })),
+    );
+    db.sync_render_mirror(&mut mirror);
+    assert_eq!(mirror.load_material("rt:mat").unwrap().shader, "Standard");
+    assert_eq!(mirror.resolve_epoch(), db.resolve_epoch());
+}

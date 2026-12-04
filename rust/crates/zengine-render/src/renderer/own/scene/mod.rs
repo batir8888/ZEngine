@@ -209,44 +209,111 @@ impl<B: OwnBackend> ScenePass<B> {
 }
 
 impl<B: OwnBackend> State<B> {
-    /// The scene pass: extracts the `Send + Sync` [`crate::renderer::world::RenderWorld`] once from `scene`, draws any
-    /// needed reflection probes from it, renders the view without touching `Scene`, and writes LOD feedback back.
+    /// The scene pass: when `scene` is `Some`, syncs GPU draw lists and extracts into the double-buffered
+    /// [`crate::renderer::world::RenderWorld`]; when `None`, renders from `self.worlds.front()` without borrowing
+    /// `Scene` (backlog A-7 / A-1).
     pub(super) fn try_render_scene(
         &mut self,
         db: &mut AssetDatabase,
-        scene: &mut Scene,
+        mut scene: Option<&mut Scene>,
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
         temporal_frame: Option<(&mut super::temporal::History<B>, &mut RenderTarget, &ViewParams<'_>)>,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<(ObjectId, f32, i32)>, String> {
         if self.scene.is_none() {
             self.scene = Some(ScenePass::new(&self.device)?);
         }
-        self.meshes.prune();
-        self.mesh_pool.seal(&self.device)?;
-        self.lm_mesh_pool.seal(&self.device)?;
-        self.update_streaming()?;
-        self.virtual_textures.update(&self.device)?;
+        let mut upload_list = match scene.as_deref_mut() {
+            Some(scene) => {
+                self.meshes.prune();
+                self.mesh_pool.seal(&self.device)?;
+                self.lm_mesh_pool.seal(&self.device)?;
+                self.update_streaming()?;
+                self.virtual_textures.update(&self.device)?;
 
-        let mut upload_list = Some(self.device.command_list()?);
-        let rc_active = vp.auto_lighting
-            && vp.scene_lighting
-            && !crate::program::no_compute()
-            && scene.settings.lighting_data.is_empty();
-        self.extract_world(db, scene, upload_list.as_mut().expect("list"), temporal_frame.is_some(), rc_active, vp)?;
+                let mut list = self.device.command_list()?;
+                let rc_active = vp.auto_lighting
+                    && vp.scene_lighting
+                    && !crate::program::no_compute()
+                    && scene.settings.lighting_data.is_empty();
+                self.extract_world(db, scene, &mut list, temporal_frame.is_some(), rc_active, vp)?;
+                Some(list)
+            }
+            None => self.pending_upload.take(),
+        };
 
         // Reflection probes draw their cubemap faces against the already-extracted RenderWorld (no re-extraction).
         let mut probe_cb = FrameCb::zeroed();
         self.update_probes(db, vp, &mut probe_cb, &mut upload_list)?;
 
         let lod_feedback = self.render_view(db, vp, rt, temporal_frame, upload_list, &probe_cb)?;
-        crate::renderer::world::RenderWorld::apply_lod_feedback(scene, &lod_feedback);
-        Ok(())
+        if let Some(scene) = scene {
+            crate::renderer::world::RenderWorld::apply_lod_feedback(scene, &lod_feedback);
+        }
+        Ok(lod_feedback)
     }
 
-    /// World-update phase (the only part of scene rendering that touches `&mut Scene`): extracts `self.world` and
-    /// brings GPU draw-list records, terrains, poses, morphs, entity chunks, lightmaps and persistent orders up to
-    /// date onto `list`.
+    /// Synchronizes GPU draw-list state for a frame already extracted into `world` on the main thread, swaps
+    /// `world` into [`State::worlds`]'s front slot, and returns the displaced slot for main-thread reuse.
+    pub fn prepare_extracted_scene(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        mut world: crate::renderer::world::RenderWorld,
+        vp: &ViewParams<'_>,
+        temporal: bool,
+    ) -> crate::renderer::world::RenderWorld {
+        let prepare = || -> Result<crate::renderer::world::RenderWorld, String> {
+            if let Some(old) = self.pending_upload.take() {
+                self.device.submit(old)?;
+            }
+            if self.scene.is_none() {
+                self.scene = Some(ScenePass::new(&self.device)?);
+            }
+            self.meshes.prune();
+            self.mesh_pool.seal(&self.device)?;
+            self.lm_mesh_pool.seal(&self.device)?;
+            self.update_streaming()?;
+            self.virtual_textures.update(&self.device)?;
+
+            let mut list = self.device.command_list()?;
+            let rc_active = vp.auto_lighting
+                && vp.scene_lighting
+                && !crate::program::no_compute()
+                && world.settings.lighting_data.is_empty();
+            if self.capture.on && world.names.is_empty() {
+                for &go in scene.objects() {
+                    if let Some(obj) = scene.get(go) {
+                        world.names.insert(go, obj.name.clone());
+                    }
+                }
+            }
+            let lighting_data = world.settings.lighting_data.clone();
+            let left_out = self.sync_scene_gpu(db, scene, &mut list, vp, &lighting_data)?;
+            world.left_out = left_out;
+            let rc_needs_objects = rc_active
+                && self.scene.as_ref().expect("made").probes.needs_scene_objects(
+                    scene.uid(),
+                    vp.gi_view,
+                    self.draws.version(),
+                    self.draws.len(),
+                );
+            if (temporal || rc_needs_objects) && !world.has_instances {
+                world.extract_instances(scene);
+            }
+            self.pending_upload = Some(list);
+            Ok(self.worlds.swap_in(world))
+        };
+        match prepare() {
+            Ok(recycled) => recycled,
+            Err(e) => {
+                self.failed("scene prepare", &e);
+                crate::renderer::world::RenderWorld::default()
+            }
+        }
+    }
+
+    /// Synchronous extract + GPU upload used by [`State::render_scene`].
     fn extract_world(
         &mut self,
         db: &mut AssetDatabase,
@@ -256,9 +323,36 @@ impl<B: OwnBackend> State<B> {
         rc_active: bool,
         vp: &ViewParams,
     ) -> Result<(), String> {
+        let capturing = self.capture.on;
+        let copy_instances = temporal
+            || (rc_active
+                && self.scene.as_ref().expect("made").probes.needs_scene_objects(
+                    scene.uid(),
+                    vp.gi_view,
+                    self.draws.version(),
+                    self.draws.len(),
+                ));
+        let lighting_data = scene.settings.lighting_data.clone();
+        let left_out = self.sync_scene_gpu(db, scene, list, vp, &lighting_data)?;
+        let world = self.worlds.back_mut();
+        world.extract(db, scene, capturing, copy_instances);
+        world.left_out = left_out;
+        self.worlds.swap();
+        Ok(())
+    }
+
+    /// World-update phase (the only part that touches `&mut Scene`): brings GPU draw-list records, terrains,
+    /// poses, morphs, entity chunks, lightmaps and persistent orders up to date onto `list`.
+    fn sync_scene_gpu(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        list: &mut B::CommandList,
+        vp: &ViewParams,
+        lighting_data: &str,
+    ) -> Result<Vec<ObjectId>, String> {
         let items_start = std::time::Instant::now();
         let mut stage = items_start;
-        let capturing = self.capture.on;
         let default_mat = db.load_material("builtin:Default").ok_or("no default material")?;
 
         let State {
@@ -270,7 +364,6 @@ impl<B: OwnBackend> State<B> {
             draws: draw_list,
             other_draws,
             gathers,
-            world,
             bindless_on,
             lightmap_stream_distance,
             ..
@@ -368,23 +461,8 @@ impl<B: OwnBackend> State<B> {
             return Err(e);
         }
 
-        // Extract the Send + Sync RenderWorld snapshot (settings, lights, probes, LOD groups, 2D items, particles,
-        // visual effects, entity batches when needed, and names while capturing).
-        let copy_instances = temporal
-            || (rc_active
-                && pass.probes.needs_scene_objects(scene.uid(), vp.gi_view, draw_list.version(), draw_list.len()));
-        world.extract(db, scene, capturing, copy_instances);
-        world.left_out = left_out;
-
         let mut lightmap_gpu = OwnLightmaps { device, pool: lm_mesh_pool, list, failed: None };
-        pass.lightmaps.update(
-            &mut lightmap_gpu,
-            db,
-            &world.settings.lighting_data,
-            vp.camera_pos,
-            lightmap_stream_distance,
-            draw_list,
-        );
+        pass.lightmaps.update(&mut lightmap_gpu, db, lighting_data, vp.camera_pos, lightmap_stream_distance, draw_list);
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }
@@ -399,7 +477,7 @@ impl<B: OwnBackend> State<B> {
         );
         lap("CPU.Items.Tail", &mut stage);
         cpu_track("CPU.Items", items_start);
-        Ok(())
+        Ok(left_out)
     }
 
     /// Renders view `vp` into `rt` purely from the extracted [`crate::renderer::world::RenderWorld`] and GPU draw list
@@ -432,7 +510,7 @@ impl<B: OwnBackend> State<B> {
 
         let view_proj = vp.view * vp.proj;
         let frustum = Frustum::from_view_proj(&view_proj);
-        let mut all_lights = self.world.gather_lights(vp, true);
+        let mut all_lights = self.worlds.front().gather_lights(vp, true);
         // Without compute the lights are those of the frame constants, as on WebGL 2.
         let no_compute = crate::program::no_compute();
         let most = if no_compute { cb::MAX_LIGHTS } else { light_clusters::BUFFER_LIGHTS };
@@ -441,7 +519,7 @@ impl<B: OwnBackend> State<B> {
             lights.retain(|l| l.light_type == 0);
         }
         self.stats.lights = lights.len() as i32;
-        let (lod, lod_feedback) = self.world.compute_lods(vp);
+        let (lod, lod_feedback) = self.worlds.front().compute_lods(vp);
 
         let State {
             device,
@@ -460,7 +538,7 @@ impl<B: OwnBackend> State<B> {
             lines,
             sprites,
             effects,
-            world,
+            worlds,
             shaders,
             shader_errors,
             custom: customs_state,
@@ -475,7 +553,7 @@ impl<B: OwnBackend> State<B> {
             last_graph,
             ..
         } = self;
-        let world: &crate::renderer::world::RenderWorld = world;
+        let world: &crate::renderer::world::RenderWorld = worlds.front();
         let bindless_on = *bindless_on;
         let pass = pass.as_mut().expect("made");
         timers.harvest(device, false);

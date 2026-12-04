@@ -60,11 +60,15 @@ pub struct EditorHooks {
     pub service: Option<Rc<EditorServiceFn>>,
 }
 
+type LazyRendererFn = dyn FnMut() -> Option<NonNull<Renderer>> + 'static;
+
 thread_local! {
     static EDITOR_HOOKS: RefCell<EditorHooks> = RefCell::new(EditorHooks::default());
     static RENDERER: RefCell<Weak<RefCell<Renderer>>> = const { RefCell::new(Weak::new()) };
     /// The renderer a host lends to scripts during [`lend_renderer`] (taken out while a bridge call uses it).
     static LENT: Cell<Option<NonNull<Renderer>>> = const { Cell::new(None) };
+    /// Optional on-demand acquirer installed by [`lend_renderer_lazy`]; called only if scripts touch the renderer.
+    static LENT_LAZY: Cell<Option<NonNull<LazyRendererFn>>> = const { Cell::new(None) };
 }
 
 /// Installs the editor hooks for this thread (C++ `SetEditorHooks`).
@@ -85,19 +89,56 @@ pub fn set_renderer(renderer: Option<&Rc<RefCell<Renderer>>>) {
 /// Runs `f` (script code: an engine tick, entering Play mode) with `renderer` lent to the scripts' compute shaders
 /// and ray tracing, for hosts that own their renderer (the player, the editor); [`set_renderer`] shares one instead.
 pub fn lend_renderer<T>(renderer: &mut Renderer, f: impl FnOnce() -> T) -> T {
-    struct Restore(Option<NonNull<Renderer>>);
+    struct Restore(Option<NonNull<Renderer>>, Option<NonNull<LazyRendererFn>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             LENT.with(|l| l.set(self.0));
+            LENT_LAZY.with(|z| z.set(self.1));
         }
     }
-    let _restore = Restore(LENT.with(|l| l.replace(Some(NonNull::from(renderer)))));
+    let prev_lent = LENT.with(|l| l.replace(Some(NonNull::from(renderer))));
+    let prev_lazy = LENT_LAZY.with(|z| z.replace(None));
+    let _restore = Restore(prev_lent, prev_lazy);
     f()
 }
 
-/// Runs `f` on the renderer scripts may use: the lent one, else the shared one. None without one (or while it is
-/// in use further up the stack).
+/// Runs `f` with on-demand renderer acquisition (backlog A-1): `acquire` is invoked at most once per scope,
+/// only if scripts actually invoke [`with_renderer`] (compute shaders, ray tracing, or `Graphics.ExecuteCommandBuffer`).
+pub fn lend_renderer_lazy<T>(mut acquire: impl FnMut() -> Option<NonNull<Renderer>>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<NonNull<Renderer>>, Option<NonNull<LazyRendererFn>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            LENT.with(|l| l.set(self.0));
+            LENT_LAZY.with(|z| z.set(self.1));
+        }
+    }
+    let dyn_ref: &mut (dyn FnMut() -> Option<NonNull<Renderer>> + '_) = &mut acquire;
+    // SAFETY: `dyn_ref` lives on this stack frame for the entire `lend_renderer_lazy` call, and `_restore` resets
+    // `LENT` and `LENT_LAZY` before `acquire` drops. `LENT_LAZY` is thread-local and never leaves this thread.
+    let ptr: NonNull<LazyRendererFn> = unsafe {
+        std::mem::transmute::<NonNull<dyn FnMut() -> Option<NonNull<Renderer>> + '_>, NonNull<LazyRendererFn>>(
+            NonNull::from(dyn_ref),
+        )
+    };
+    let prev_lent = LENT.with(|l| l.replace(None));
+    let prev_lazy = LENT_LAZY.with(|z| z.replace(Some(ptr)));
+    let _restore = Restore(prev_lent, prev_lazy);
+    f()
+}
+
+/// Runs `f` on the renderer scripts may use: the lent one, lazily acquired one, else the shared one. None without one
+/// (or while it is in use further up the stack).
 pub(crate) fn with_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
+    if LENT.with(|l| l.get()).is_none()
+        && let Some(mut lazy) = LENT_LAZY.with(Cell::take)
+    {
+        // SAFETY: `lend_renderer_lazy` keeps the callback alive for the scope and taking it prevents reentrancy.
+        let acquired = unsafe { lazy.as_mut()() };
+        LENT.with(|l| l.set(acquired));
+        if acquired.is_none() {
+            LENT_LAZY.with(|z| z.set(Some(lazy)));
+        }
+    }
     if let Some(mut p) = LENT.with(Cell::take) {
         struct Back(NonNull<Renderer>);
         impl Drop for Back {

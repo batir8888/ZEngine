@@ -10,10 +10,10 @@ use crate::Texture;
 ///
 /// `zengine-render` wraps and unwraps its backend view type through [`UiView::new`] and [`UiView::downcast_ref`].
 #[derive(Clone)]
-pub struct UiView(Arc<dyn Any>);
+pub struct UiView(Arc<dyn Any + Send + Sync>);
 
 impl UiView {
-    pub fn new<T: 'static>(view: T) -> Self {
+    pub fn new<T: Send + Sync + 'static>(view: T) -> Self {
         Self(Arc::new(view))
     }
 

@@ -107,8 +107,12 @@ pub(crate) struct State<B: OwnBackend> {
     sprites: super::sprite_quads::SpriteQuads,
     /// Visual effects: their programs by asset version and particle buffers by component.
     effects: effects::Effects<B>,
-    /// Extracted `Send + Sync` render world (backlog A-7): views read this instead of `&Scene`.
-    world: super::world::RenderWorld,
+    /// Double-buffered `Send + Sync` render worlds (backlog A-7 / A-1): main thread extracts into `back`, render
+    /// thread reads `front` without touching `&Scene`.
+    worlds: super::world::DoubleBufferedWorld,
+    /// GPU upload command list recorded during [`State::prepare_extracted_scene`] and consumed by the first view of
+    /// that frame on the render thread.
+    pending_upload: Option<B::CommandList>,
     /// Use bindless material tables + descriptor indexing when the device supports it.
     bindless_on: bool,
     /// Camera distance threshold for v3 lightmap atlas streaming (0 disables eviction/streaming).
@@ -170,7 +174,8 @@ impl<B: OwnBackend> State<B> {
             lines: Default::default(),
             sprites: Default::default(),
             effects: Default::default(),
-            world: Default::default(),
+            worlds: Default::default(),
+            pending_upload: None,
             bindless_on,
             lightmap_stream_distance,
             warned: Mutex::new(FastSet::default()),
@@ -344,6 +349,10 @@ impl<B: OwnBackend> State<B> {
         self.draw_ui_in(list, &quad, target, format, (cw, ch), false)
     }
 
+    pub fn is_capturing(&self) -> bool {
+        self.capture.on
+    }
+
     /// Draws the scene as `vp` sees it into render texture `tex` (a texture with `render_target` set; other textures
     /// are ignored). Materials that sample `tex` read black meanwhile.
     pub fn render_to_texture(
@@ -353,17 +362,40 @@ impl<B: OwnBackend> State<B> {
         vp: &ViewParams<'_>,
         tex: &Arc<Texture>,
     ) {
+        self.render_to_texture_inner(db, Some(scene), vp, tex);
+    }
+
+    /// Draws an already-prepared frame's [`RenderWorld`] into render texture `tex` without touching `Scene`.
+    pub fn render_prepared_to_texture(
+        &mut self,
+        db: &mut AssetDatabase,
+        vp: &ViewParams<'_>,
+        tex: &Arc<Texture>,
+    ) -> Vec<(ObjectId, f32, i32)> {
+        self.render_to_texture_inner(db, None, vp, tex)
+    }
+
+    fn render_to_texture_inner(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: Option<&mut Scene>,
+        vp: &ViewParams<'_>,
+        tex: &Arc<Texture>,
+    ) -> Vec<(ObjectId, f32, i32)> {
         if !tex.render_target || self.render_texture_target(tex).is_none() {
-            return;
+            return Vec::new();
         }
         let key = Arc::as_ptr(tex) as usize;
-        let Some(mut rt) = self.textures.targets.get_mut(&key).and_then(|t| t.1.take()) else { return };
+        let Some(mut rt) = self.textures.targets.get_mut(&key).and_then(|t| t.1.take()) else {
+            return Vec::new();
+        };
         self.textures.drawing_into = key;
-        self.render_scene(db, scene, vp, &mut rt);
+        let feedback = self.render_scene_inner(db, scene, vp, &mut rt);
         self.textures.drawing_into = 0;
         if let Some(t) = self.textures.targets.get_mut(&key) {
             t.1 = Some(rt);
         }
+        feedback
     }
 
     /// The target of render texture `tex` (created on first use), e.g. to draw UI into it or read it back.
@@ -442,14 +474,37 @@ impl<B: OwnBackend> State<B> {
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
     ) {
+        self.render_scene_inner(db, Some(scene), vp, rt);
+    }
+
+    /// Renders an already-prepared frame's [`RenderWorld`] into `rt` without borrowing `Scene` (backlog A-1).
+    pub fn render_prepared_view(
+        &mut self,
+        db: &mut AssetDatabase,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+    ) -> Vec<(ObjectId, f32, i32)> {
+        self.render_scene_inner(db, None, vp, rt)
+    }
+
+    fn render_scene_inner(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: Option<&mut Scene>,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+    ) -> Vec<(ObjectId, f32, i32)> {
         if let Some([x, y, w, h]) = vp.viewport {
             let (x, y) = (x.min(rt.width), y.min(rt.height));
             let rect = [x, y, w.min(rt.width - x), h.min(rt.height - y)];
             if rect != [0, 0, rt.width, rt.height] {
-                if let Err(e) = self.render_viewport(db, scene, vp, rt, rect) {
-                    self.failed("a viewport", &e);
-                }
-                return;
+                return match self.render_viewport(db, scene, vp, rt, rect) {
+                    Ok(feedback) => feedback,
+                    Err(e) => {
+                        self.failed("a viewport", &e);
+                        Vec::new()
+                    }
+                };
             }
         }
         let _p = zengine_platform::profile!("Render.Scene");
@@ -470,22 +525,27 @@ impl<B: OwnBackend> State<B> {
             }
             self.try_render_scene(db, scene, vp, rt, None)
         };
-        if let Err(e) = result {
-            self.timers.discard();
-            self.failed("the scene pass", &e);
-        }
+        let feedback = match result {
+            Ok(feedback) => feedback,
+            Err(e) => {
+                self.timers.discard();
+                self.failed("the scene pass", &e);
+                Vec::new()
+            }
+        };
         self.capture.publish();
+        feedback
     }
 
     fn render_temporal(
         &mut self,
         db: &mut AssetDatabase,
-        scene: &mut Scene,
+        scene: Option<&mut Scene>,
         vp: &ViewParams<'_>,
         dst: &mut RenderTarget,
         scale: f32,
         sharpness: f32,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<(ObjectId, f32, i32)>, String> {
         let mut low = match self.temporal_low.take() {
             Some(rt) if (rt.width, rt.height) == low_size(dst.width, dst.height, scale) => rt,
             _ => {
@@ -493,25 +553,27 @@ impl<B: OwnBackend> State<B> {
                 self.create_render_target(w, h)
             }
         };
+        let scene_uid = scene.as_deref().map_or_else(|| self.worlds.front().scene_uid, Scene::uid);
         let result = (|| {
             if crate::program::no_compute() {
-                self.try_render_scene(db, scene, vp, &mut low, None)?;
-                return self.try_upscale(&low, dst, true, 2.0 * (1.0 - sharpness));
+                let feedback = self.try_render_scene(db, scene, vp, &mut low, None)?;
+                self.try_upscale(&low, dst, true, 2.0 * (1.0 - sharpness))?;
+                return Ok(feedback);
             }
             if self.temporal.is_none() {
                 self.temporal = Some(temporal::Programs::new(&self.device)?);
             }
             let size = [low.width, low.height, dst.width, dst.height];
-            let camera = (scene.uid(), vp.history);
+            let camera = (scene_uid, vp.history);
             let mut history = match dst.temporal.take().and_then(|h| h.downcast::<temporal::History<B>>().ok()) {
                 Some(h) if h.size == size && h.camera == camera => h,
                 _ => Box::new(temporal::History::<B>::new(&self.device, size, camera)?),
             };
             history.sharpness = sharpness;
             let jittered = history.start(vp);
-            self.try_render_scene(db, scene, &jittered, &mut low, Some((&mut history, dst, vp)))?;
+            let feedback = self.try_render_scene(db, scene, &jittered, &mut low, Some((&mut history, dst, vp)))?;
             dst.temporal = Some(history);
-            Ok(())
+            Ok(feedback)
         })();
         self.temporal_low = Some(low);
         result
@@ -522,19 +584,20 @@ impl<B: OwnBackend> State<B> {
     fn render_viewport(
         &mut self,
         db: &mut AssetDatabase,
-        scene: &mut Scene,
+        scene: Option<&mut Scene>,
         vp: &ViewParams<'_>,
         rt: &mut RenderTarget,
         rect: [u32; 4],
-    ) -> Result<(), String> {
+    ) -> Result<Vec<(ObjectId, f32, i32)>, String> {
         let [x, y, w, h] = rect;
         if w == 0 || h == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.viewport_frame += 1;
         let now = self.viewport_frame;
         self.viewport_rts.retain(|_, (_, last)| now.saturating_sub(*last) <= 64);
-        let key = (scene.uid(), vp.history);
+        let scene_uid = scene.as_deref().map_or_else(|| self.worlds.front().scene_uid, Scene::uid);
+        let key = (scene_uid, vp.history);
         let own_history = vp.history != 0 && !vp.keep_color;
         let mut sub = match self.viewport_rts.remove(&key) {
             Some((t, _)) if (t.width, t.height) == (w, h) => t,
@@ -554,12 +617,12 @@ impl<B: OwnBackend> State<B> {
             }
             sub.has_prev = false;
         }
-        self.render_scene(db, scene, &inner, &mut sub);
+        let feedback = self.render_scene_inner(db, scene, &inner, &mut sub);
         let mut list = self.device.command_list()?;
         list.copy_texture_rect(&part, [0, 0], &whole, [x, y], [w, h]);
         self.device.submit(list)?;
         self.viewport_rts.insert(key, (sub, now));
-        Ok(())
+        Ok(feedback)
     }
 
     pub fn shaders(&mut self) -> &mut ShaderLibrary {
