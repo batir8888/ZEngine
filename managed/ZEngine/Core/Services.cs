@@ -361,73 +361,162 @@ namespace ZEngine
         public static void Save() => Native.Service("prefs.save");
     }
 
+    public enum LoadSceneMode { Single = 0, Additive = 1 }
+
     public struct Scene
     {
+        public int handle;
         public string name;
         public string path;
         public int buildIndex;   // position in Build Settings, -1 when the scene is not part of the build
-        public bool IsValid() => !string.IsNullOrEmpty(path);
+        public bool isLoaded => handle > 0;
+        public bool IsValid() => handle > 0 || !string.IsNullOrEmpty(path);
     }
 
     public static unsafe class SceneManager
     {
         // Number of enabled scenes in Build Settings.
         public static int sceneCountInBuildSettings => (int)Native.ServiceFloat("scene.count");
+        // Number of currently loaded scenes in runtime.
+        public static int sceneCount => Math.Max(1, (int)Native.ServiceFloat("scene.loadedCount"));
+
+        public static Scene GetSceneAt(int index)
+        {
+            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            if (index < 0 || index >= count) return default;
+            string idx = index.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            string path = Native.ServiceString("scene.loadedPathAt", idx);
+            string name = Native.ServiceString("scene.loadedNameAt", idx);
+            int handle = (int)Native.ServiceFloat("scene.loadedHandleAt", idx, -1);
+            return new Scene
+            {
+                handle = handle,
+                name = name,
+                path = path,
+                buildIndex = string.IsNullOrEmpty(path) ? -1 : (int)Native.ServiceFloat("scene.indexOfPath", path, -1),
+            };
+        }
 
         public static Scene GetActiveScene()
         {
+            int activeHandle = (int)Native.ServiceFloat("scene.activeHandle", "", 0);
+            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            for (int i = 0; i < count; i++)
+            {
+                Scene s = GetSceneAt(i);
+                if (s.handle == activeHandle) return s;
+            }
             string path = Native.ServiceString("scene.activePath");
-            return new Scene { name = Native.ServiceString("scene.activeName"), path = path, buildIndex = (int)Native.ServiceFloat("scene.indexOfPath", path, -1) };
+            return new Scene
+            {
+                handle = activeHandle,
+                name = Native.ServiceString("scene.activeName"),
+                path = path,
+                buildIndex = (int)Native.ServiceFloat("scene.indexOfPath", path, -1),
+            };
         }
+
+        public static bool SetActiveScene(Scene scene) =>
+            scene.handle > 0 && Native.ServiceFloat("scene.setActive", scene.handle.ToString(System.Globalization.CultureInfo.InvariantCulture)) != 0f;
 
         // Scene at a Build Settings index (path of the scene file).
         public static string GetScenePathByBuildIndex(int buildIndex) => Native.ServiceString("scene.pathByIndex", buildIndex.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
-        public static void LoadScene(int buildIndex)
+        public static void LoadScene(int buildIndex) => LoadScene(buildIndex, LoadSceneMode.Single);
+        public static void LoadScene(int buildIndex, LoadSceneMode mode)
         {
             string p = GetScenePathByBuildIndex(buildIndex);
             if (string.IsNullOrEmpty(p)) { Debug.LogError($"Scene with build index {buildIndex} is not in Build Settings"); return; }
-            LoadScene(p);
+            TryLoadScene(p, mode);
         }
 
         // Accepts a project-relative path or a bare scene name (matched against the build scenes first).
-        public static void LoadScene(string nameOrPath) => TryLoadScene(nameOrPath);
+        public static void LoadScene(string nameOrPath) => TryLoadScene(nameOrPath, LoadSceneMode.Single);
+        public static void LoadScene(string nameOrPath, LoadSceneMode mode) => TryLoadScene(nameOrPath, mode);
 
-        public static void LoadScene(SceneReference scene)
+        public static void LoadScene(SceneReference scene) => LoadScene(scene, LoadSceneMode.Single);
+        public static void LoadScene(SceneReference scene, LoadSceneMode mode)
         {
             if (scene == null || !scene.IsValid) { Debug.LogError("LoadScene: the SceneReference is empty or its scene no longer exists"); return; }
-            TryLoadScene(scene.path);
+            TryLoadScene(scene.path, mode);
         }
 
         // Like LoadScene, but reports whether the scene file was found and the load was requested.
-        public static bool TryLoadScene(string nameOrPath)
+        public static bool TryLoadScene(string nameOrPath) => TryLoadScene(nameOrPath, LoadSceneMode.Single);
+        public static bool TryLoadScene(string nameOrPath, LoadSceneMode mode)
         {
             string? p = ResolvePath(nameOrPath);
             if (p == null) { Debug.LogError($"LoadScene: scene '{nameOrPath}' was not found"); return false; }
-            fixed (byte* s = Native.Utf8(p)) Native.Api.SceneLoad(s);
+            if (mode == LoadSceneMode.Additive) Native.ServiceFloat("scene.loadAdditive", p);
+            else fixed (byte* s = Native.Utf8(p)) Native.Api.SceneLoad(s);
             return true;
         }
 
-        // The load itself happens at the end of the frame; isDone becomes true once the scene is active.
-        public static SceneLoadOperation LoadSceneAsync(string nameOrPath) => new SceneLoadOperation(TryLoadScene(nameOrPath) ? ResolvePath(nameOrPath) : null);
-        public static SceneLoadOperation LoadSceneAsync(int buildIndex) => LoadSceneAsync(GetScenePathByBuildIndex(buildIndex));
-        public static SceneLoadOperation LoadSceneAsync(SceneReference scene) => LoadSceneAsync(scene?.path ?? "");
+        // The load itself happens at the end of the frame; isDone becomes true once the scene is loaded.
+        public static SceneLoadOperation LoadSceneAsync(string nameOrPath) => LoadSceneAsync(nameOrPath, LoadSceneMode.Single);
+        public static SceneLoadOperation LoadSceneAsync(string nameOrPath, LoadSceneMode mode) => new SceneLoadOperation(TryLoadScene(nameOrPath, mode) ? ResolvePath(nameOrPath) : null);
+        public static SceneLoadOperation LoadSceneAsync(int buildIndex) => LoadSceneAsync(buildIndex, LoadSceneMode.Single);
+        public static SceneLoadOperation LoadSceneAsync(int buildIndex, LoadSceneMode mode) => LoadSceneAsync(GetScenePathByBuildIndex(buildIndex), mode);
+        public static SceneLoadOperation LoadSceneAsync(SceneReference scene) => LoadSceneAsync(scene, LoadSceneMode.Single);
+        public static SceneLoadOperation LoadSceneAsync(SceneReference scene, LoadSceneMode mode) => LoadSceneAsync(scene?.path ?? "", mode);
 
-        // The scene by file name or path; only the active scene exists at a time, so this is a lookup of that one.
+        public static SceneLoadOperation UnloadSceneAsync(Scene scene)
+        {
+            if (!scene.isLoaded) return new SceneLoadOperation(null, unload: true);
+            Native.ServiceFloat("scene.unload", scene.handle.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return new SceneLoadOperation(scene.path, unload: true);
+        }
+        public static SceneLoadOperation UnloadSceneAsync(string sceneNameOrPath)
+        {
+            string? resolved = ResolvePath(sceneNameOrPath);
+            Scene found = !string.IsNullOrEmpty(resolved) ? GetSceneByPath(resolved!) : GetSceneByName(sceneNameOrPath);
+            if (!found.isLoaded) return new SceneLoadOperation(null, unload: true);
+            Native.ServiceFloat("scene.unload", found.handle.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return new SceneLoadOperation(found.path, unload: true);
+        }
+        public static SceneLoadOperation UnloadSceneAsync(int sceneBuildIndex)
+        {
+            string p = GetScenePathByBuildIndex(sceneBuildIndex);
+            return string.IsNullOrEmpty(p) ? new SceneLoadOperation(null, unload: true) : UnloadSceneAsync(p);
+        }
+
+        // The scene by file name or path among loaded scenes.
         public static Scene GetSceneByName(string name)
         {
-            Scene a = GetActiveScene();
-            return a.IsValid() && a.name.Equals(name, StringComparison.OrdinalIgnoreCase) ? a : default;
+            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            for (int i = 0; i < count; i++)
+            {
+                Scene s = GetSceneAt(i);
+                if (s.IsValid() && s.name.Equals(name, StringComparison.OrdinalIgnoreCase)) return s;
+            }
+            return default;
         }
         public static Scene GetSceneByPath(string path)
         {
-            Scene a = GetActiveScene();
-            return a.IsValid() && Normalize(a.path) == Normalize(path) ? a : default;
+            string target = Normalize(path);
+            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            for (int i = 0; i < count; i++)
+            {
+                Scene s = GetSceneAt(i);
+                if (s.IsValid() && Normalize(s.path) == target) return s;
+            }
+            return default;
         }
         public static Scene GetSceneByBuildIndex(int buildIndex)
         {
             string p = GetScenePathByBuildIndex(buildIndex);
             return string.IsNullOrEmpty(p) ? default : new Scene { name = System.IO.Path.GetFileNameWithoutExtension(p), path = p, buildIndex = buildIndex };
+        }
+
+        internal static bool HasLoadedPath(string path)
+        {
+            string target = Normalize(path);
+            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            for (int i = 0; i < count; i++)
+            {
+                if (Normalize(GetSceneAt(i).path) == target) return true;
+            }
+            return false;
         }
 
         internal static string Normalize(string p) => (p ?? "").Replace('\\', '/').ToLowerInvariant();
@@ -455,10 +544,20 @@ namespace ZEngine
     public class SceneLoadOperation
     {
         readonly string? _path;
-        internal SceneLoadOperation(string? path) { _path = path; }
-        // False when the scene was not found (the load was never requested).
+        readonly bool _unload;
+        internal SceneLoadOperation(string? path, bool unload = false) { _path = path; _unload = unload; }
+        // False when the scene was not found (the load/unload was never requested).
         public bool isValid => _path != null;
-        public bool isDone => _path == null || SceneManager.Normalize(Native.ServiceString("scene.activePath")) == SceneManager.Normalize(_path);
+        public bool isDone
+        {
+            get
+            {
+                if (_path == null) return true;
+                bool loaded = SceneManager.HasLoadedPath(_path);
+                bool settled = _unload ? !loaded : loaded;
+                return settled && (int)Native.ServiceFloat("scene.pendingCount") == 0;
+            }
+        }
         public float progress => isDone ? 1f : 0f;
     }
 

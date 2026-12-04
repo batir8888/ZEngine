@@ -101,7 +101,7 @@ fn disabling_or_removing_a_cloth_lets_the_bones_go() {
             rig.scene.component_mut(rig.cloth).expect("cloth").enabled = false;
         }
         // Without a restore call first: the update itself gives the bones back.
-        let env = zengine_cloth::Environment { gravity: crate::GRAVITY, wind: &[], time: 0.0 };
+        let env = zengine_cloth::Environment { gravity: crate::GRAVITY, wind: &[], time: 0.0, camera: None };
         rig.system.update(&mut rig.db, &mut rig.scene, &env, 1.0 / 60.0);
         assert_eq!(rig.scene.transform(root).local_rotation, Quat::IDENTITY);
         assert!(rig.system.debug(&rig.scene, rig.cloth).is_none());

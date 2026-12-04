@@ -46,6 +46,14 @@ namespace ZEngine
         }
         public static void DestroyImmediate(Object? obj) => Destroy(obj);
 
+        public static void DontDestroyOnLoad(Object? target)
+        {
+            if (ReferenceEquals(target, null) || !target.Exists) return;
+            uint goId = target is GameObject go ? go.id : (target is Component c ? c.gameObject.id : 0);
+            if (goId != 0)
+                Native.ServiceFloat("scene.dontDestroyOnLoad", goId.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
         public static GameObject? Instantiate(GameObject original) => Instantiate(original, null);
 
         public static GameObject? Instantiate(GameObject original, Transform? parent)

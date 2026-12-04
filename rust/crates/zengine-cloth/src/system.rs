@@ -19,7 +19,7 @@ use crate::{bones, mesh};
 const MAX_STEPS: u32 = 4;
 
 /// What a simulation reads its animated pose from and writes its result to.
-pub(crate) trait Rig {
+pub(crate) trait Rig: Send {
     /// Whether what it was built from is still there and as it was.
     fn is_valid(&self, scene: &Scene) -> bool;
     /// Whether the assets it was built from have not been imported again.
@@ -44,6 +44,8 @@ pub struct Environment<'a> {
     pub wind: &'a [WindSource],
     /// Seconds since play began (wind pulses and turbulence).
     pub time: f32,
+    /// Active camera position for [`Cloth::cull_distance`] (None disables distance culling).
+    pub camera: Option<Vec3>,
 }
 
 struct Instance {
@@ -265,34 +267,40 @@ impl Instance {
         }
     }
 
-    /// Advances by `dt` and writes the result, colliding with the cloths `listed`. True when it took a step, which
-    /// applies velocity commands.
-    fn advance(
+    /// Gathers scene poses and colliders, handles reset/teleport/cull, and prepares the step parameters.
+    #[allow(clippy::type_complexity)]
+    fn prepare(
         &mut self,
-        scene: &mut Scene,
+        scene: &Scene,
         cloth: &Cloth,
         env: &Environment,
         dt: f32,
         listed: &[(ObjectId, &Instance)],
         update: u64,
-    ) -> bool {
+    ) -> Option<(Frame, u32, u32, f32, f32)> {
         if !self.rig.read(scene, cloth, &mut self.next_pose) {
-            return false;
+            return None;
         }
         let frame = Frame { position: scene.position(self.owner), rotation: scene.rotation(self.owner) };
         collide::gather(scene, &cloth.colliders, &mut self.next_colliders);
         let frequency = if cloth.frequency > 0.0 { cloth.frequency.clamp(30.0, 240.0) } else { 90.0 };
         let h = 1.0 / frequency;
+        let culled = cloth.cull_distance > 0.0
+            && env.camera.is_some_and(|cam| {
+                let d = frame.position - cam;
+                d.dot(d) > cloth.cull_distance * cloth.cull_distance
+            });
+        let paused = cloth.paused || culled;
         let leapt = self.started && self.frame.jumped(&frame, cloth.teleport_distance, cloth.teleport_angle);
-        // A paused cloth goes along with its object however far: nothing of its shape is up to the teleport mode.
-        let teleported = leapt && !cloth.paused;
+        // A paused or culled cloth goes along with its object however far: nothing of its shape is up to the teleport mode.
+        let teleported = leapt && !paused;
         if !self.started || cloth.commands.reset || (teleported && cloth.teleport_mode == CLOTH_TELEPORT_RESET) {
             self.particles.reset(&self.next_pose);
             self.jump_to(frame);
             self.remainder = 0.0;
             self.started = true;
             self.jumped = update;
-        } else if teleported || cloth.paused {
+        } else if teleported || paused {
             // An object that did not move leaves the shape untouched to the last bit.
             if self.frame != frame {
                 let from = self.frame;
@@ -304,9 +312,10 @@ impl Instance {
             }
         }
         self.others.retain(|o| listed.iter().any(|&(id, _)| id == o.id));
-        let mut seen: Vec<(Motion, &Topology)> = Vec::with_capacity(listed.len());
         for &(id, other) in listed {
-            let Some(motion) = other.motion(update) else { continue };
+            if other.motion(update).is_none() {
+                continue;
+            }
             if !self.others.iter().any(|o| o.id == id) {
                 self.others.push(Other { id, ..Other::default() });
             }
@@ -315,21 +324,37 @@ impl Instance {
             {
                 o.followed = false;
             }
-            seen.push((motion, &other.topology));
         }
-        // In the order of what was seen.
         let ids: Vec<ObjectId> =
             listed.iter().filter(|(_, other)| other.motion(update).is_some()).map(|&(id, _)| id).collect();
         self.others.sort_by_key(|o| ids.iter().position(|&id| id == o.id).unwrap_or(usize::MAX));
-        let dt = if dt.is_finite() && !cloth.paused { dt.max(0.0) } else { 0.0 };
+        let dt = if dt.is_finite() && !paused { dt.max(0.0) } else { 0.0 };
         let total = self.remainder + dt;
         let wanted = (total / h + 1e-3).floor() as u32;
-        let steps = if cloth.paused { 0 } else { wanted.min(MAX_STEPS) };
+        let steps = if paused { 0 } else { wanted.min(MAX_STEPS) };
+        Some((frame, steps, wanted, h, dt))
+    }
+
+    /// Runs XPBD substeps without touching [`Scene`] (safe to run concurrently across independent cloths).
+    #[allow(clippy::too_many_arguments)]
+    fn solve(
+        &mut self,
+        cloth: &Cloth,
+        gravity: Vec3,
+        wind_sources: &[WindSource],
+        time: f32,
+        seen: &[(Motion<'_>, &Topology)],
+        frame: Frame,
+        steps: u32,
+        wanted: u32,
+        h: f32,
+        dt: f32,
+    ) {
+        let total = self.remainder + dt;
         let wind = |p: Vec3| {
-            if env.wind.is_empty() { Vec3::ZERO } else { WindZone::wind_at(env.wind, p, env.time) }
+            if wind_sources.is_empty() { Vec3::ZERO } else { WindZone::wind_at(wind_sources, p, time) }
         };
         for k in 1..=steps {
-            // Where in this frame the step ends.
             let at = if wanted > steps {
                 k as f32 / steps as f32
             } else {
@@ -347,7 +372,7 @@ impl Instance {
             if k == 1 {
                 self.particles.push(&self.topology, cloth.commands.add_velocity, cloth.commands.set_velocity);
             }
-            for (other, (motion, _)) in self.others.iter_mut().zip(&seen) {
+            for (other, (motion, _)) in self.others.iter_mut().zip(seen) {
                 let mix = |out: &mut Vec<Vec3>, from: &[Vec3], to: &[Vec3]| {
                     out.clear();
                     out.extend(from.iter().zip(to).map(|(&a, &b)| a.lerp(b, at)));
@@ -362,7 +387,7 @@ impl Instance {
             let surfaces: Vec<Surface> = self
                 .others
                 .iter()
-                .zip(&seen)
+                .zip(seen)
                 .map(|(o, (_, topology))| Surface { now: &o.now, before: &o.before, base: &o.base, topology })
                 .collect();
             self.particles.step(
@@ -375,7 +400,7 @@ impl Instance {
                     to,
                     colliders: &self.mid_colliders,
                     colliders_before: &self.step_colliders,
-                    gravity: env.gravity,
+                    gravity,
                     wind: &wind,
                     surfaces: &surfaces,
                 },
@@ -396,11 +421,35 @@ impl Instance {
         }
         std::mem::swap(&mut self.drawn, &mut self.drawn_before);
         self.particles.blended(&self.next_pose, (self.remainder / h).clamp(0.0, 1.0), &mut self.drawn);
+    }
+
+    /// Writes solved particle positions back into the scene and rotates double-buffered frame state.
+    fn finish(&mut self, scene: &mut Scene, cloth: &Cloth, frame: Frame, steps: u32) -> bool {
         self.rig.write(scene, cloth, &self.next_pose, &self.drawn);
         std::mem::swap(&mut self.pose, &mut self.next_pose);
         std::mem::swap(&mut self.colliders, &mut self.next_colliders);
         self.frame = frame;
         steps > 0
+    }
+
+    /// Advances by `dt` and writes the result, colliding with the cloths `listed`. True when it took a step, which
+    /// applies velocity commands.
+    fn advance(
+        &mut self,
+        scene: &mut Scene,
+        cloth: &Cloth,
+        env: &Environment,
+        dt: f32,
+        listed: &[(ObjectId, &Instance)],
+        update: u64,
+    ) -> bool {
+        let Some((frame, steps, wanted, h, dt)) = self.prepare(scene, cloth, env, dt, listed, update) else {
+            return false;
+        };
+        let seen: Vec<(Motion<'_>, &Topology)> =
+            listed.iter().filter_map(|&(_, other)| Some((other.motion(update)?, &other.topology))).collect();
+        self.solve(cloth, env.gravity, env.wind, env.time, &seen, frame, steps, wanted, h, dt);
+        self.finish(scene, cloth, frame, steps)
     }
 }
 
@@ -510,32 +559,95 @@ impl ClothSystem {
             list.iter().map(|&(_, id, _)| (id, listed_cloths(scene, id))).collect();
         let list = after_what_they_list(&list, &listed);
         let running: FastSet<ObjectId> = list.iter().map(|&(id, _)| id).collect();
-        for (id, owner) in list {
-            let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
-            let key = setup_key(scene, owner, &cloth);
-            let mut instance = self.instances.remove(&id);
-            if let Some(i) = &mut instance
-                && (i.key != key || !i.rig.is_valid(scene))
-            {
-                i.rig.release(scene);
-                instance = None;
-            }
-            if instance.is_none() && self.failed.get(&id) != Some(&key) {
-                match build_rig(db, scene, owner, &cloth) {
-                    Ok((rig, topology)) => {
-                        self.failed.remove(&id);
-                        instance = Some(Instance::new(key, owner, rig, topology));
-                    }
-                    Err(why) => {
-                        if !why.is_empty() {
-                            let name = scene.get(owner).map(|g| g.name.clone()).unwrap_or_default();
-                            log_warn!("Cloth on '{name}' does not run: {why}");
-                        }
-                        self.failed.insert(id, key);
-                    }
+        let mut referenced_in_listed: FastSet<ObjectId> = FastSet::default();
+        for deps in listed.values() {
+            for &dep in deps {
+                if running.contains(&dep) {
+                    referenced_in_listed.insert(dep);
                 }
             }
-            let Some(mut instance) = instance else { continue };
+        }
+        let mut owner_counts: FastMap<ObjectId, usize> = FastMap::default();
+        let mut renderer_counts: FastMap<ObjectId, usize> = FastMap::default();
+        for &(id, owner) in &list {
+            *owner_counts.entry(owner).or_insert(0) += 1;
+            if let Some(c) = scene.get_as::<Cloth>(id)
+                && c.cloth_type == CLOTH_MESH
+            {
+                let r = if c.renderer != 0 { c.renderer } else { owner };
+                *renderer_counts.entry(r).or_insert(0) += 1;
+                for &extra in &c.additional_renderers {
+                    *renderer_counts.entry(extra).or_insert(0) += 1;
+                }
+            }
+        }
+        let is_independent = |id: ObjectId, owner: ObjectId| -> bool {
+            listed.get(&id).is_some_and(Vec::is_empty)
+                && !referenced_in_listed.contains(&id)
+                && owner_counts.get(&owner).copied().unwrap_or(0) == 1
+                && scene.get_as::<Cloth>(id).is_none_or(|c| {
+                    c.cloth_type != CLOTH_MESH
+                        || (c.additional_renderers.is_empty()
+                            && renderer_counts
+                                .get(&(if c.renderer != 0 { c.renderer } else { owner }))
+                                .copied()
+                                .unwrap_or(0)
+                                == 1)
+                })
+        };
+        let mut independent = Vec::new();
+        let mut dependent = Vec::new();
+        for (id, owner) in list {
+            if is_independent(id, owner) {
+                independent.push((id, owner));
+            } else {
+                dependent.push((id, owner));
+            }
+        }
+        if independent.len() < 2 || cfg!(target_os = "emscripten") {
+            dependent.splice(0..0, independent);
+        } else {
+            struct Job {
+                id: ObjectId,
+                cloth: Cloth,
+                instance: Instance,
+                params: (Frame, u32, u32, f32, f32),
+            }
+            let mut jobs = Vec::with_capacity(independent.len());
+            for (id, owner) in independent {
+                let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
+                let Some(mut instance) = self.acquire_instance(db, scene, id, owner, &cloth) else { continue };
+                if let Some(params) = instance.prepare(scene, &cloth, env, dt, &[], self.updates) {
+                    jobs.push(std::sync::Mutex::new(Job { id, cloth, instance, params }));
+                } else {
+                    instance.seen = self.updates;
+                    self.instances.insert(id, instance);
+                }
+            }
+            zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+                let mut g = jobs[i].lock().unwrap_or_else(|e| e.into_inner());
+                let (frame, steps, wanted, h, dt) = g.params;
+                let cloth = g.cloth.clone();
+                g.instance.solve(&cloth, env.gravity, env.wind, env.time, &[], frame, steps, wanted, h, dt);
+            });
+            for slot in jobs {
+                let mut job = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+                let (frame, steps, ..) = job.params;
+                let stepped = job.instance.finish(scene, &job.cloth, frame, steps);
+                job.instance.seen = self.updates;
+                if let Some(c) = scene.get_as_mut::<Cloth>(job.id) {
+                    c.commands.reset = false;
+                    if stepped {
+                        c.commands = Default::default();
+                    }
+                }
+                self.instances.insert(job.id, job.instance);
+            }
+        }
+
+        for (id, owner) in dependent {
+            let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
+            let Some(mut instance) = self.acquire_instance(db, scene, id, owner, &cloth) else { continue };
             let others: Vec<(ObjectId, &Instance)> = listed[&id]
                 .iter()
                 .filter(|&other| running.contains(other))
@@ -565,6 +677,40 @@ impl ClothSystem {
     /// No simulation is running.
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
+    }
+
+    fn acquire_instance(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        id: ObjectId,
+        owner: ObjectId,
+        cloth: &Cloth,
+    ) -> Option<Instance> {
+        let key = setup_key(scene, owner, cloth);
+        let mut instance = self.instances.remove(&id);
+        if let Some(i) = &mut instance
+            && (i.key != key || !i.rig.is_valid(scene))
+        {
+            i.rig.release(scene);
+            instance = None;
+        }
+        if instance.is_none() && self.failed.get(&id) != Some(&key) {
+            match build_rig(db, scene, owner, cloth) {
+                Ok((rig, topology)) => {
+                    self.failed.remove(&id);
+                    instance = Some(Instance::new(key, owner, rig, topology));
+                }
+                Err(why) => {
+                    if !why.is_empty() {
+                        let name = scene.get(owner).map(|g| g.name.clone()).unwrap_or_default();
+                        log_warn!("Cloth on '{name}' does not run: {why}");
+                    }
+                    self.failed.insert(id, key);
+                }
+            }
+        }
+        instance
     }
 
     /// How many particles a running cloth has (0: not running).

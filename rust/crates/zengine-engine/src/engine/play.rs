@@ -167,12 +167,21 @@ impl Engine {
         self.cloth.borrow_mut().clear();
         self.state.set(PlayState::Edit);
         self.step_requested.set(false);
-        self.pending_scene_load.borrow_mut().clear();
+        self.pending_scene_ops.borrow_mut().clear();
         self.scene.borrow_mut().set_instances(Vec::new()); // entities drawn during play
         if self.play_recording.replace(false) {
             let mut s = self.scene.borrow_mut();
             s.end_recording_and_restore(true);
             s.path = self.snapshot_scene_path.borrow().clone();
+            let h = self.alloc_scene_handle();
+            let roots = s.roots().to_vec();
+            for r in roots {
+                s.set_scene_handle_recursive(r, h);
+            }
+            s.active_scene_handle = h;
+            let name = super::scene_io::scene_display_name(&s.path, &s.name);
+            *self.loaded_scenes.borrow_mut() = vec![super::LoadedScene { handle: h, name, path: s.path.clone() }];
+            self.active_scene_handle.set(h);
         }
         self.time_scale.set(1.0);
         self.debug_lines.borrow_mut().clear();
@@ -448,10 +457,16 @@ impl Engine {
         }
         let _p = profile!("Cloth");
         let wind = WindZone::collect(&scene);
+        let camera = scene
+            .first_of_each::<zengine_scene::components::Camera>()
+            .into_iter()
+            .find(|&(go, cid)| scene.component(cid).is_some_and(|c| c.enabled) && scene.active_in_hierarchy(go))
+            .map(|(go, _)| scene.position(go));
         let env = zengine_cloth::Environment {
             gravity: self.physics.borrow().gravity,
             wind: &wind,
             time: self.time.get() as f32,
+            camera,
         };
         cloth.update(&mut self.db.borrow_mut(), &mut scene, &env, dt);
     }

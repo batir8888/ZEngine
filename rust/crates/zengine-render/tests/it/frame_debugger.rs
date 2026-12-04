@@ -281,3 +281,26 @@ fn passes_are_gpu_timed() {
     r.draw_ui(&ui, &rt);
     assert!(r.collect_gpu_timings(true).iter().any(|(n, _)| *n == "GPU.UI"));
 }
+
+#[test]
+fn take_gpu_time_reports_desktop_frames() {
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    if !r.gpu_timing_available() {
+        return eprintln!("skipped: the adapter has no timestamp queries");
+    }
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let vp = view();
+    for _ in 0..3 {
+        render(&mut r, &mut db, &mut s, &vp, &mut rt);
+    }
+    r.collect_gpu_timings(true);
+    let (ms, frames) = r.take_gpu_time().expect("expected completed GPU frame times");
+    assert!(frames >= 3 && ms >= 0.0 && ms.is_finite(), "frames={frames} ms={ms}");
+    assert!(r.take_gpu_time().is_none(), "second take_gpu_time should be empty");
+}

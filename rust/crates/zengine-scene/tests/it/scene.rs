@@ -442,3 +442,37 @@ fn ui_components_auto_add_rect_transform_once() {
         .count();
     assert_eq!(rect_count, 1);
 }
+
+#[test]
+fn additive_load_and_dont_destroy_on_load_preserve_handles() {
+    let mut a = Scene::new();
+    let keep = a.create("Keep", None);
+    let child = a.create("KeepChild", Some(keep));
+    let drop_a = a.create("DropA", None);
+    a.set_scene_handle_recursive(drop_a, 1);
+    a.set_dont_destroy_on_load(child);
+    assert!(a.has_dont_destroy());
+    assert_eq!(a.get(keep).unwrap().scene_handle, zengine_scene::DONT_DESTROY_SCENE);
+    assert_eq!(a.get(child).unwrap().scene_handle, zengine_scene::DONT_DESTROY_SCENE);
+
+    let mut b = Scene::new();
+    let b_root = b.create("FromB", None);
+    let _b_child = b.create("ChildB", Some(b_root));
+    let doc_b = SceneSerializer::save(&mut b);
+
+    let (name, roots_b) = SceneSerializer::load_additive(&mut a, &doc_b, 2).expect("additive load");
+    assert_eq!(name, b.name);
+    assert_eq!(roots_b.len(), 1);
+    assert_eq!(a.get(roots_b[0]).unwrap().scene_handle, 2);
+
+    a.destroy_non_persistent();
+    assert!(a.is_alive(keep) && a.is_alive(child));
+    assert!(!a.is_alive(drop_a));
+    assert!(!a.is_alive(roots_b[0]));
+
+    let (_, roots_b2) = SceneSerializer::load_additive(&mut a, &doc_b, 3).expect("second additive");
+    assert!(a.is_alive(roots_b2[0]));
+    a.destroy_scene_objects(3);
+    assert!(!a.is_alive(roots_b2[0]));
+    assert!(a.is_alive(keep));
+}

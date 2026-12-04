@@ -24,6 +24,9 @@ pub mod static_flags {
     pub const ALL: i32 = 63;
 }
 
+/// Scene handle reserved for persistent `DontDestroyOnLoad` objects across single-scene loads.
+pub const DONT_DESTROY_SCENE: i32 = -1;
+
 #[derive(Debug)]
 pub struct GameObject {
     pub id: ObjectId,
@@ -32,6 +35,8 @@ pub struct GameObject {
     pub layer: i32,
     /// [`static_flags`] bits (editor hints for baking/batching/navigation).
     pub static_flags: i32,
+    /// Runtime owning scene handle (`DONT_DESTROY_SCENE` for persistent objects; not serialized).
+    pub scene_handle: i32,
 
     /// Prefab link: GUID of the prefab asset (empty when the object is not part of a prefab instance).
     pub prefab_asset: String,
@@ -65,6 +70,7 @@ impl GameObject {
             tag: "Untagged".into(),
             layer: 0,
             static_flags: 0,
+            scene_handle: 0,
             prefab_asset: String::new(),
             prefab_source: NULL_ID,
             prefab_root: false,
@@ -207,6 +213,8 @@ pub struct Scene {
     /// Project-relative path, empty if unsaved.
     pub path: String,
     pub settings: SceneSettings,
+    /// Runtime handle stamped on newly created root objects (set by the engine scene manager).
+    pub active_scene_handle: i32,
 
     objects: FastMap<ObjectId, GameObject>,
     /// Component id -> location in `columns`.
@@ -282,6 +290,7 @@ impl Scene {
             name: "Untitled".into(),
             path: String::new(),
             settings: SceneSettings::default(),
+            active_scene_handle: 0,
             objects: FastMap::default(),
             components: FastMap::default(),
             columns: Vec::new(),
@@ -744,6 +753,7 @@ impl Scene {
         let seq = self.next_seq;
         self.next_seq += 1;
         let mut go = GameObject::new(id, name, seq);
+        go.scene_handle = self.active_scene_handle;
         let tid = if wanted_tid != NULL_ID && wanted_tid != id && !self.is_id_used(wanted_tid) {
             self.reserve_ids(wanted_tid);
             wanted_tid
@@ -925,7 +935,72 @@ impl Scene {
         self.free_unlinked(&removed);
         self.pending_destroy.clear();
         self.settings = SceneSettings::default();
+        self.active_scene_handle = 0;
         self.bump();
+    }
+
+    /// Assigns `scene_handle` to `root` and all its descendants.
+    pub fn set_scene_handle_recursive(&mut self, root: ObjectId, handle: i32) {
+        if !self.is_alive(root) {
+            return;
+        }
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if let Some(go) = self.objects.get_mut(&id) {
+                go.scene_handle = handle;
+                stack.extend(go.children.iter().copied());
+            }
+        }
+    }
+
+    /// Marks the top-level root subtree containing `go` as persistent across single-scene loads.
+    pub fn set_dont_destroy_on_load(&mut self, go: ObjectId) {
+        if !self.is_alive(go) {
+            return;
+        }
+        let mut root = go;
+        while let Some(parent) = self.transform(root).parent() {
+            if !self.is_alive(parent) {
+                break;
+            }
+            root = parent;
+        }
+        self.set_scene_handle_recursive(root, DONT_DESTROY_SCENE);
+    }
+
+    /// Returns whether any alive root object is marked `DontDestroyOnLoad`.
+    pub fn has_dont_destroy(&self) -> bool {
+        self.roots.iter().any(|id| self.objects.get(id).is_some_and(|g| g.scene_handle == DONT_DESTROY_SCENE))
+    }
+
+    /// Immediately destroys all root subtrees belonging to scene `handle`.
+    pub fn destroy_scene_objects(&mut self, handle: i32) {
+        let targets: Vec<ObjectId> = self
+            .roots
+            .iter()
+            .copied()
+            .filter(|id| self.objects.get(id).is_some_and(|g| g.scene_handle == handle))
+            .collect();
+        for id in targets {
+            if self.is_alive(id) {
+                self.destroy_immediate(id);
+            }
+        }
+    }
+
+    /// Immediately destroys all root subtrees except persistent (`DontDestroyOnLoad`) objects.
+    pub fn destroy_non_persistent(&mut self) {
+        let targets: Vec<ObjectId> = self
+            .roots
+            .iter()
+            .copied()
+            .filter(|id| self.objects.get(id).is_some_and(|g| g.scene_handle != DONT_DESTROY_SCENE))
+            .collect();
+        for id in targets {
+            if self.is_alive(id) {
+                self.destroy_immediate(id);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ components

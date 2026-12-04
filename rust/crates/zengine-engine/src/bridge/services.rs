@@ -126,6 +126,38 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             let file = scene.path.rsplit(['/', '\\']).next().unwrap_or("");
             return r.str(file.rfind('.').map_or(file, |d| &file[..d]));
         }
+        "scene.pendingCount" => return r.num(e.pending_scene_op_count() as f32),
+        "scene.loadedCount" => return r.num(e.loaded_scenes().len() as f32),
+        "scene.loadedPathAt" => {
+            let scenes = e.loaded_scenes();
+            return usize::try_from(atoi(k)).ok().and_then(|i| scenes.get(i)).map_or(0, |sc| r.str(&sc.path));
+        }
+        "scene.loadedNameAt" => {
+            let scenes = e.loaded_scenes();
+            return usize::try_from(atoi(k)).ok().and_then(|i| scenes.get(i)).map_or(0, |sc| r.str(&sc.name));
+        }
+        "scene.loadedHandleAt" => {
+            let scenes = e.loaded_scenes();
+            return r
+                .num(usize::try_from(atoi(k)).ok().and_then(|i| scenes.get(i)).map_or(-1.0, |sc| sc.handle as f32));
+        }
+        "scene.activeHandle" => return r.num(e.active_scene_handle() as f32),
+        "scene.setActive" => return r.num(if e.set_active_scene(atoi(k)) { 1.0 } else { 0.0 }),
+        "scene.loadAdditive" => {
+            e.request_scene_load_additive(k);
+            return r.num(1.0);
+        }
+        "scene.unload" => {
+            e.request_scene_unload(k);
+            return r.num(1.0);
+        }
+        "scene.dontDestroyOnLoad" => {
+            let go = k.trim().parse::<u64>().unwrap_or(0) as zengine_core::ObjectId;
+            if go != 0 {
+                e.dont_destroy_on_load(go);
+            }
+            return r.num(if go != 0 { 1.0 } else { 0.0 });
+        }
         "input.touches" | "input.pen" => return touches(e, s, r),
         "asset.refFromPath" => return r.str(&e.db().borrow().ref_from_path(k)),
         "asset.pathFromRef" => return r.str(&e.db().borrow().path_from_ref(k)),

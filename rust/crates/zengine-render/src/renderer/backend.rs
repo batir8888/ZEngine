@@ -217,7 +217,7 @@ impl Renderer {
     }
 
     /// How long the GPU worked on the presented frames it finished since the last call, in milliseconds, and their
-    /// number; `None` when none finished, and always on backends that do not measure it (only WebGPU does).
+    /// number; `None` when none finished or on backends without GPU timing (WebGL 2).
     pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
         match &self.backend {
             #[cfg(windows)]

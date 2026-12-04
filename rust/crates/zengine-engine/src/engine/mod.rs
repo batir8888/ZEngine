@@ -6,7 +6,10 @@ mod play;
 mod scene_io;
 mod scripts;
 
+pub use scene_io::LoadedScene;
 pub use scripts::hash_script_sources;
+
+use scene_io::SceneOp;
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::path::{Path, PathBuf};
@@ -116,7 +119,10 @@ pub struct Engine {
     play_recording: Cell<bool>,
     snapshot_scene_path: RefCell<String>,
     fixed_accumulator: Cell<f64>,
-    pending_scene_load: RefCell<String>,
+    pending_scene_ops: RefCell<Vec<SceneOp>>,
+    loaded_scenes: RefCell<Vec<LoadedScene>>,
+    next_scene_handle: Cell<i32>,
+    active_scene_handle: Cell<i32>,
     script_diagnostics: RefCell<String>,
     /// The full list behind `script_diagnostics` (see [`Engine::script_diagnostic_list`]).
     script_diagnostic_list: RefCell<Vec<Json>>,
@@ -209,7 +215,10 @@ impl Engine {
             play_recording: Cell::new(false),
             snapshot_scene_path: RefCell::new(String::new()),
             fixed_accumulator: Cell::new(0.0),
-            pending_scene_load: RefCell::new(String::new()),
+            pending_scene_ops: RefCell::new(Vec::new()),
+            loaded_scenes: RefCell::new(Vec::new()),
+            next_scene_handle: Cell::new(1),
+            active_scene_handle: Cell::new(0),
             script_diagnostics: RefCell::new(String::new()),
             script_diagnostic_list: RefCell::new(Vec::new()),
             scripts_ok: Cell::new(true),

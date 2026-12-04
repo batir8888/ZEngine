@@ -211,7 +211,7 @@ fn wind_blows_the_chain() {
     let wind = [WindSource { component: 1, position: Vec3::ZERO, rotation: Quat::IDENTITY, zone }];
     for _ in 0..180 {
         rig.system.restore(&mut rig.scene);
-        let env = Environment { gravity: GRAVITY, wind: &wind, time: 0.0 };
+        let env = Environment { gravity: GRAVITY, wind: &wind, time: 0.0, camera: None };
         rig.system.update(&mut rig.db, &mut rig.scene, &env, 1.0 / 60.0);
     }
     assert!(rig.bones(0)[3].z > 0.2, "{:?}", rig.bones(0)[3]);
@@ -219,7 +219,7 @@ fn wind_blows_the_chain() {
     rig.settings().wind = 0.0;
     for _ in 0..240 {
         rig.system.restore(&mut rig.scene);
-        let env = Environment { gravity: GRAVITY, wind: &wind, time: 0.0 };
+        let env = Environment { gravity: GRAVITY, wind: &wind, time: 0.0, camera: None };
         rig.system.update(&mut rig.db, &mut rig.scene, &env, 1.0 / 60.0);
     }
     assert!(rig.bones(0)[3].z.abs() < 0.02, "{:?}", rig.bones(0)[3]);
@@ -297,4 +297,58 @@ fn scripts_push_and_reset_the_cloth() {
     rig.settings().commands.reset = true;
     rig.frame(1.0 / 60.0);
     assert_near(rig.bones(0)[3], v(SEGMENT * 3.0, 2.0, 0.0), 0.02, "reset to the pose");
+}
+
+#[test]
+fn distance_culling_pauses_far_cloth_and_resumes_when_near() {
+    let mut rig = Rig::chain(4, Cloth { cull_distance: 5.0, ..limp() });
+    // Far from the camera (distance 50 > cull_distance 5): stays rigidly at the initial pose.
+    for _ in 0..60 {
+        rig.system.restore(&mut rig.scene);
+        let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0, camera: Some(v(50.0, 0.0, 0.0)) };
+        rig.system.update(&mut rig.db, &mut rig.scene, &env, 1.0 / 60.0);
+    }
+    assert_near(rig.bones(0)[3], v(SEGMENT * 3.0, 2.0, 0.0), 1e-5, "culled stays at pose");
+
+    // Moving camera within range (distance 1 < 5): cloth resumes falling smoothly under gravity.
+    for _ in 0..180 {
+        rig.system.restore(&mut rig.scene);
+        let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0, camera: Some(v(1.0, 0.0, 0.0)) };
+        rig.system.update(&mut rig.db, &mut rig.scene, &env, 1.0 / 60.0);
+    }
+    assert!(rig.bones(0)[3].y < 2.0 - SEGMENT * 2.5, "resumed cloth should droop: {:?}", rig.bones(0)[3]);
+}
+
+#[test]
+fn many_independent_cloths_simulate_in_parallel() {
+    let mut scene = zengine_scene::Scene::new();
+    let mut db = zengine_assets::AssetDatabase::new();
+    let mut system = zengine_cloth::ClothSystem::new();
+    let mut tip_bones = Vec::new();
+    for i in 0..8 {
+        let character = scene.create(&format!("Char{i}"), None);
+        scene.transform_mut(character).local_position = v(i as f32 * 3.0, 0.0, 0.0);
+        let mut parent = character;
+        let mut root_bone = 0;
+        for b in 0..4 {
+            let bone = scene.create(&format!("B{i}_{b}"), Some(parent));
+            scene.transform_mut(bone).local_position = if b == 0 { v(0.0, 2.0, 0.0) } else { v(SEGMENT, 0.0, 0.0) };
+            if b == 0 {
+                root_bone = bone;
+            }
+            parent = bone;
+        }
+        tip_bones.push(parent);
+        scene.add(character, Cloth { root_bones: vec![root_bone], ..limp() });
+    }
+    for f in 0..120 {
+        system.restore(&mut scene);
+        let env = Environment { gravity: GRAVITY, wind: &[], time: f as f32 / 60.0, camera: None };
+        system.update(&mut db, &mut scene, &env, 1.0 / 60.0);
+    }
+    let y0 = scene.position(tip_bones[0]).y;
+    assert!(y0 < 2.0 - SEGMENT * 2.0, "parallel cloth should droop under gravity: y={y0}");
+    for (i, &tip) in tip_bones.iter().enumerate() {
+        assert!((scene.position(tip).y - y0).abs() < 1e-4, "cloth {i} diverged: {} vs {y0}", scene.position(tip).y);
+    }
 }

@@ -39,7 +39,9 @@ mod test_session;
 pub use bench::BenchRecorder;
 pub use bridge::native_api;
 pub use cameras::{CameraPass, camera_passes, display_has_camera, draw_camera_passes};
-pub use engine::{DebugLine, Engine, EngineConfig, PlayState, ResetHook, find_main_camera, hash_script_sources};
+pub use engine::{
+    DebugLine, Engine, EngineConfig, LoadedScene, PlayState, ResetHook, find_main_camera, hash_script_sources,
+};
 pub use native::minimal_native_api;
 pub use scaffold::{create_project_from_template, create_project_on_disk, is_project_directory};
 pub use settings::{ANTIALIASING_NAMES, BUILTIN_TAGS, BuildScene, ProjectSettings, UPSCALING_NAMES};

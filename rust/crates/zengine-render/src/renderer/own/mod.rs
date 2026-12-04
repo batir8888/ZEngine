@@ -187,7 +187,7 @@ impl<B: OwnBackend> State<B> {
     }
 
     pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
-        self.device.take_gpu_time()
+        self.device.take_gpu_time().or_else(|| self.timers.take_gpu_time())
     }
 
     pub fn has_gpu_mesh(&self, mesh: &Arc<Mesh>) -> bool {
