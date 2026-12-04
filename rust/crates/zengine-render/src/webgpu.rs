@@ -83,6 +83,18 @@ pub fn compile_stage(
     Ok((code, listing))
 }
 
+/// [`compile_stage`] keyed by precomputed [`crate::program::source_hash`].
+pub fn compile_stage_hashed(
+    source_hash: u64,
+    entry: &str,
+    stage: crate::dxc::Stage,
+    defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    let code = crate::program::shipped_wgsl_hashed(source_hash, entry, stage, defines)?;
+    let (_, listing) = crate::program::compile_dxil_cached_hashed(source_hash, entry, stage, defines)?;
+    Ok((code, listing))
+}
+
 /// Browsers have no ray queries.
 pub fn compile_ray_kernel(_source: &str, _entry: &str, _defines: &[String]) -> Result<(Vec<u8>, String), String> {
     Err("WebGPU has no ray queries".into())

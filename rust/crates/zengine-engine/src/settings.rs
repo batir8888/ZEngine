@@ -34,6 +34,8 @@ pub struct ProjectSettings {
     pub product_name: String,
     pub company_name: String,
     pub version: String,
+    /// Texture or `.ico` asset reference (or project-relative path) used as the built player's icon.
+    pub icon: String,
     pub start_scene: String,
     /// Solution file the IDE opens for scripts: "auto" (.slnx when the installed Visual Studio supports it), "sln",
     /// "slnx".
@@ -114,6 +116,7 @@ impl Default for ProjectSettings {
             product_name: "My ZEngine Game".into(),
             company_name: "DefaultCompany".into(),
             version: "0.1.0".into(),
+            icon: String::new(),
             start_scene: "Assets/Scenes/Main.scene".into(),
             script_solution: "auto".into(),
             scripting_defines: String::new(),
@@ -299,6 +302,9 @@ impl ProjectSettings {
         j.insert("productName".into(), json!(self.product_name));
         j.insert("companyName".into(), json!(self.company_name));
         j.insert("version".into(), json!(self.version));
+        if !self.icon.is_empty() {
+            j.insert("icon".into(), json!(self.icon));
+        }
         j.insert("startScene".into(), json!(self.start_scene));
         j.insert("scriptSolution".into(), json!(self.script_solution));
         j.insert("scriptingDefines".into(), json!(self.scripting_defines));
@@ -455,6 +461,7 @@ impl ProjectSettings {
         s.product_name = get_str(j, "productName", &s.product_name);
         s.company_name = get_str(j, "companyName", &s.company_name);
         s.version = get_str(j, "version", &s.version);
+        s.icon = get_str(j, "icon", "");
         s.start_scene = get_str(j, "startScene", &s.start_scene);
         s.script_solution = get_str(j, "scriptSolution", &s.script_solution);
         if s.script_solution != "sln" && s.script_solution != "slnx" {

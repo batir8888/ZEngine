@@ -196,8 +196,9 @@ impl BakeJob {
                 }
             })
             .collect();
-        // The finest spacing of the grids as they come out (at most 64 probes along an axis).
-        let spacing = grids
+        // The finest spacing of the grids as they come out (at most 64 probes along an axis), or for lightmap-only
+        // bakes, 4 texels so tiny local lamps do not speckle the atlas.
+        let probe_spacing = grids
             .iter()
             .flat_map(|g| {
                 let d = g.grid.bounds.max - g.grid.bounds.min;
@@ -205,11 +206,19 @@ impl BakeJob {
                 [d.x / (c[0] - 1) as f32, d.y / (c[1] - 1) as f32, d.z / (c[2] - 1) as f32]
             })
             .fold(f32::INFINITY, f32::min);
+        let spacing = if probe_spacing.is_finite() {
+            probe_spacing
+        } else if !lightmapped.is_empty() && settings.texels_per_unit > 0.0 {
+            4.0 / settings.texels_per_unit
+        } else {
+            f32::INFINITY
+        };
         if spacing.is_finite() {
             let small = scene.keep_small_lights_direct(spacing);
             if !small.is_empty() {
+                let kind = if probe_spacing.is_finite() { "probe spacing" } else { "lightmap bounce cutoff" };
                 zengine_core::log_info!(
-                    "{} light(s) reach less than the probe spacing ({spacing:.2}): their light is not bounced",
+                    "{} light(s) reach less than the {kind} ({spacing:.2}): their light is not bounced",
                     small.len()
                 );
             }

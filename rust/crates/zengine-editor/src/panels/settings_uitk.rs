@@ -954,6 +954,34 @@ impl EditorApp {
         text!("Product name", product_name);
         text!("Company name", company_name);
         text!("Version", version);
+        let icons = |a: &mut EditorApp| -> Vec<(String, String)> {
+            let mut out = vec![("None".to_string(), String::new())];
+            let cur = a.engine.settings().icon.clone();
+            let mut has_cur = cur.is_empty();
+            for r in a.db().all().iter().filter(|r| r.asset_type == AssetType::Texture) {
+                if r.guid.to_string() == cur || r.path == cur {
+                    has_cur = true;
+                }
+                out.push((r.path.clone(), r.guid.to_string()));
+            }
+            if !has_cur {
+                out.push((cur.clone(), cur));
+            }
+            out
+        };
+        f.choice(
+            "Icon",
+            move |a| icons(a).into_iter().map(|i| i.0).collect(),
+            move |a| {
+                let cur = a.engine.settings().icon.clone();
+                icons(a).iter().position(|i| i.1 == cur || (!cur.is_empty() && i.0 == cur)).unwrap_or(0) as i32
+            },
+            move |a, i| {
+                if let Some(entry) = icons(a).get(i.max(0) as usize).filter(|_| i >= 0) {
+                    a.engine.settings_mut().icon = entry.1.clone();
+                }
+            },
+        );
         f.end();
         begin_group(f, "Startup");
         let scenes = |a: &mut EditorApp| -> Vec<String> {

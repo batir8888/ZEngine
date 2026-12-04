@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use zengine_assets::{AssetDatabase, Material, Texture};
+use zengine_core::{Json, files, log_warn};
 use zengine_math::{Aabb, Color, DEG2RAD, Vec3};
 use zengine_scene::components::{Light, MeshRenderer};
 use zengine_scene::{Scene, static_flags};
@@ -32,13 +33,221 @@ pub struct Surface {
     pub double_sided: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct ShaderDefaults {
+    color: Option<Color>,
+    emission: Option<Color>,
+    metallic: Option<f32>,
+}
+
+fn json_color(v: &Json) -> Option<Color> {
+    let a = v.as_array()?;
+    if a.len() < 3 {
+        return None;
+    }
+    let r = a[0].as_f64()? as f32;
+    let g = a[1].as_f64()? as f32;
+    let b = a[2].as_f64()? as f32;
+    let alpha = a.get(3).and_then(Json::as_f64).map_or(1.0, |x| x as f32);
+    Some(Color::rgba(r, g, b, alpha))
+}
+
+fn custom_color(props: &Json, keys: &[&str]) -> Option<Color> {
+    keys.iter().find_map(|k| props.get(*k).and_then(json_color))
+}
+
+fn custom_float(props: &Json, key: &str) -> Option<f32> {
+    props.get(key).and_then(Json::as_f64).map(|v| v as f32)
+}
+
+fn custom_str<'a>(props: &'a Json, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| props.get(*k).and_then(Json::as_str).filter(|s| !s.is_empty()))
+}
+
+/// Texture references `(albedo, emission)` for `mat`, reading `_BaseMap`/`_MainTex` and `_EmissionMap` from
+/// `shader_properties` when `mat` uses a custom shader.
+pub fn material_maps(mat: &Material) -> (&str, &str) {
+    if Material::is_custom_shader(&mat.shader) {
+        let albedo = custom_str(&mat.shader_properties, &["_BaseMap", "_MainTex"]).unwrap_or(&mat.albedo_map);
+        let emission = custom_str(&mat.shader_properties, &["_EmissionMap"]).unwrap_or(&mat.emission_map);
+        (albedo, emission)
+    } else {
+        (&mat.albedo_map, &mat.emission_map)
+    }
+}
+
+fn shader_defaults_from_graph(text: &str) -> ShaderDefaults {
+    let Ok(j) = serde_json::from_str::<Json>(text) else {
+        return ShaderDefaults::default();
+    };
+    let Some(props) = j.get("properties").and_then(Json::as_array) else {
+        return ShaderDefaults::default();
+    };
+    let mut out = ShaderDefaults::default();
+    let mut has_base_color = false;
+    for p in props {
+        let Some(name) = p.get("name").and_then(Json::as_str) else { continue };
+        let Some(val) = p.get("value") else { continue };
+        match name {
+            "_BaseColor" => {
+                if let Some(c) = json_color(val) {
+                    out.color = Some(c);
+                    has_base_color = true;
+                }
+            }
+            "_Color" if !has_base_color => {
+                if let Some(c) = json_color(val) {
+                    out.color = Some(c);
+                }
+            }
+            "_EmissionColor" => {
+                if let Some(c) = json_color(val) {
+                    out.emission = Some(c);
+                }
+            }
+            "_Metallic" => {
+                if let Some(v) = val.as_f64() {
+                    out.metallic = Some(v as f32);
+                } else if let Some(v) = val.as_array().and_then(|a| a.first()).and_then(Json::as_f64) {
+                    out.metallic = Some(v as f32);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn shader_defaults_from_hlsl(text: &str) -> ShaderDefaults {
+    let Some(start) = text.find("Properties") else {
+        return ShaderDefaults::default();
+    };
+    let rest = &text[start + "Properties".len()..];
+    let Some(open) = rest.find('{') else {
+        return ShaderDefaults::default();
+    };
+    let body = &rest[open + 1..];
+    let mut depth = 1i32;
+    let mut end = body.len();
+    for (i, c) in body.char_indices() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let block = &body[..end];
+    let mut out = ShaderDefaults::default();
+    let mut has_base_color = false;
+    for line in block.lines() {
+        let line = line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(name) = line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').find(|w| !w.is_empty()) else {
+            continue;
+        };
+        let Some((_, rhs)) = line.split_once('=') else { continue };
+        let rhs = rhs.trim();
+        match name {
+            "_BaseColor" => {
+                if let Some(c) = parse_hlsl_color(rhs) {
+                    out.color = Some(c);
+                    has_base_color = true;
+                }
+            }
+            "_Color" if !has_base_color => {
+                if let Some(c) = parse_hlsl_color(rhs) {
+                    out.color = Some(c);
+                }
+            }
+            "_EmissionColor" => {
+                if let Some(c) = parse_hlsl_color(rhs) {
+                    out.emission = Some(c);
+                }
+            }
+            "_Metallic" => {
+                if let Some(v) = rhs.split_whitespace().next().and_then(|s| s.parse::<f32>().ok()) {
+                    out.metallic = Some(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn parse_hlsl_color(rhs: &str) -> Option<Color> {
+    let open = rhs.find('(')?;
+    let close = rhs[open + 1..].find(')')? + open + 1;
+    let nums: Vec<f32> = rhs[open + 1..close].split(',').filter_map(|p| p.trim().parse::<f32>().ok()).collect();
+    if nums.len() < 3 {
+        return None;
+    }
+    Some(Color::rgba(nums[0], nums[1], nums[2], nums.get(3).copied().unwrap_or(1.0)))
+}
+
+fn load_shader_defaults(
+    db: &AssetDatabase,
+    shader_ref: &str,
+    cache: &mut HashMap<String, ShaderDefaults>,
+) -> ShaderDefaults {
+    if !Material::is_custom_shader(shader_ref) {
+        return ShaderDefaults::default();
+    }
+    if let Some(&cached) = cache.get(shader_ref) {
+        return cached;
+    }
+    let path = db.path_from_ref(shader_ref);
+    let defaults = if path.is_empty() {
+        ShaderDefaults::default()
+    } else if let Ok(text) = files::read_text_file(db.absolute_path(&path)) {
+        if path.to_ascii_lowercase().ends_with(".shadergraph") {
+            shader_defaults_from_graph(&text)
+        } else {
+            shader_defaults_from_hlsl(&text)
+        }
+    } else {
+        log_warn!("GI bake: could not read shader '{path}' for property defaults");
+        ShaderDefaults::default()
+    };
+    cache.insert(shader_ref.to_owned(), defaults);
+    defaults
+}
+
 impl Surface {
     /// What a material tinted with `tint` reflects and emits; `albedo` and `emission` are the averages of its maps.
     pub fn of(mat: &Material, tint: Color, albedo: Rgb, emission: Rgb) -> Surface {
-        let colour = Color::rgba(mat.color.r * tint.r, mat.color.g * tint.g, mat.color.b * tint.b, 1.0);
-        let (c, e) = (linear(colour), linear(mat.emission));
+        Self::of_with_defaults(mat, &ShaderDefaults::default(), tint, albedo, emission)
+    }
+
+    fn of_with_defaults(mat: &Material, defaults: &ShaderDefaults, tint: Color, albedo: Rgb, emission: Rgb) -> Surface {
+        let custom = Material::is_custom_shader(&mat.shader);
+        let base_color = if custom {
+            custom_color(&mat.shader_properties, &["_BaseColor", "_Color"]).or(defaults.color).unwrap_or(mat.color)
+        } else {
+            mat.color
+        };
+        let base_emission = if custom {
+            custom_color(&mat.shader_properties, &["_EmissionColor"]).or(defaults.emission).unwrap_or(mat.emission)
+        } else {
+            mat.emission
+        };
+        let metallic = if custom {
+            custom_float(&mat.shader_properties, "_Metallic").or(defaults.metallic).unwrap_or(mat.metallic)
+        } else {
+            mat.metallic
+        };
+        let colour = Color::rgba(base_color.r * tint.r, base_color.g * tint.g, base_color.b * tint.b, 1.0);
+        let (c, e) = (linear(colour), linear(base_emission));
         let unlit = mat.shader == "Unlit";
-        let diffuse = if unlit { 0.0 } else { 1.0 - mat.metallic.clamp(0.0, 1.0) };
+        let diffuse = if unlit { 0.0 } else { 1.0 - metallic.clamp(0.0, 1.0) };
         // Unlit surfaces glow with their colour (they are not lit, so they cannot reflect).
         let glow = if unlit { [c[0] * albedo[0], c[1] * albedo[1], c[2] * albedo[2]] } else { [0.0; 3] };
         Surface {
@@ -124,6 +333,7 @@ impl BakeScene {
         let mut surfaces: Vec<Surface> = Vec::new();
         let mut surface_index: HashMap<(usize, [u32; 4]), u32> = HashMap::new();
         let mut texture_avg: HashMap<String, Rgb> = HashMap::new();
+        let mut shader_defaults: HashMap<String, ShaderDefaults> = HashMap::new();
         let default_mat = db.load_material("builtin:Default");
         for (id, mr) in scene.iter::<MeshRenderer>() {
             let Some(go) = scene.component_owner(id) else { continue };
@@ -150,8 +360,10 @@ impl BakeScene {
                             .entry(r.to_owned())
                             .or_insert_with(|| db.load_texture(r).map_or([1.0; 3], |t| average(&t)))
                     };
-                    let (a, em) = (tex(&mat.albedo_map), tex(&mat.emission_map));
-                    surfaces.push(Surface::of(&mat, mr.tint, a, em));
+                    let (albedo_ref, emission_ref) = material_maps(&mat);
+                    let (a, em) = (tex(albedo_ref), tex(emission_ref));
+                    let defaults = load_shader_defaults(db, &mat.shader, &mut shader_defaults);
+                    surfaces.push(Surface::of_with_defaults(&mat, &defaults, mr.tint, a, em));
                     let i = (surfaces.len() - 1) as u32;
                     surface_index.insert(key, i);
                     i

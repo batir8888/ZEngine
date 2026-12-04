@@ -1,10 +1,12 @@
 //! The FSR 3.1.6 shader sources shared by the renderer and the game build.
+#[cfg(not(target_os = "emscripten"))]
 macro_rules! shader {
     ($name:literal) => {
         include_str!(concat!(env!("OUT_DIR"), "/", $name, ".hlsl"))
     };
 }
 
+#[cfg(not(target_os = "emscripten"))]
 pub(super) const KERNELS: [&str; 11] = [
     shader!("clear_depth"),
     shader!("ffx_fsr3upscaler_prepare_inputs_pass"),

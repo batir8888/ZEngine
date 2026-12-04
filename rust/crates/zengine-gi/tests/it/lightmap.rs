@@ -168,3 +168,213 @@ fn lightmaps_bake_and_round_trip() {
     let cut = atlases(&packed[..packed.len() / 3]);
     assert!(cut.is_none(), "{:?}", cut.map(|a| a.len()));
 }
+
+#[test]
+fn custom_shader_albedo_and_maps_used_in_bake_scene() {
+    use zengine_assets::{Material, save_png};
+    use zengine_core::files;
+    use zengine_gi_data::scene::Surface;
+    use zengine_math::Color;
+    use zengine_scene::components::{MeshRenderer, register_builtin_components};
+    use zengine_scene::{Scene, static_flags};
+
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+
+    // Solid green 4x4 texture (sRGB 0, 128, 0).
+    let mut px = vec![0u8; 4 * 4 * 4];
+    for chunk in px.as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&[0, 128, 0, 255]);
+    }
+    assert!(save_png(&root.join("Assets/Green.png"), 4, 4, &px));
+
+    let shader_src = r#"
+Shader "Custom/TestPBR" {
+    Properties {
+        _BaseColor ("Base Color", Color) = (0.4, 0.2, 0.1, 1.0)
+        _Metallic ("Metallic", Range(0, 1)) = 0.5
+        _BaseMap ("Base Map", 2D) = "white" {}
+    }
+    SubShader { Pass { HLSLPROGRAM
+        #include "ZEngine.hlsl"
+    ENDHLSL } }
+}
+"#;
+    files::write_text_file(root.join("Assets/TestPBR.shader"), shader_src).unwrap();
+
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    db.refresh();
+    let tex_ref = db.ref_from_path("Assets/Green.png");
+    let shader_ref = db.ref_from_path("Assets/TestPBR.shader");
+
+    // Material A overrides _BaseColor and _BaseMap via shader_properties.
+    let mat_override = Material {
+        shader: shader_ref.clone(),
+        shader_properties: serde_json::json!({
+            "_BaseColor": [0.2, 0.8, 0.5, 1.0],
+            "_BaseMap": tex_ref,
+        }),
+        ..Default::default()
+    };
+    files::write_text_file(root.join("Assets/Override.mat"), &mat_override.to_json().to_string()).unwrap();
+
+    // Material B leaves _BaseColor / _Metallic unset, expecting shader defaults (0.4, 0.2, 0.1) and metallic 0.5.
+    let mat_default = Material { shader: shader_ref.clone(), ..Default::default() };
+    files::write_text_file(root.join("Assets/Defaults.mat"), &mat_default.to_json().to_string()).unwrap();
+    db.refresh();
+
+    let mut scene = Scene::new();
+    let a = scene.create("OverrideObj", None);
+    scene.get_mut(a).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+    scene.add(
+        a,
+        MeshRenderer {
+            mesh: "builtin:Cube".into(),
+            material: db.ref_from_path("Assets/Override.mat"),
+            ..Default::default()
+        },
+    );
+    let b = scene.create("DefaultsObj", None);
+    scene.get_mut(b).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+    scene.add(
+        b,
+        MeshRenderer {
+            mesh: "builtin:Cube".into(),
+            material: db.ref_from_path("Assets/Defaults.mat"),
+            ..Default::default()
+        },
+    );
+
+    let bake = BakeScene::from_scene(&mut db, &scene);
+    assert_eq!(bake.surfaces.len(), 2);
+    // Surface A: red and blue are 0 from _BaseMap; green = 0.8^2.2 * (128/255)^2.2 * (1 - 0.5) ~= 0.067 (not 0.98).
+    let s_a = bake.surfaces[bake.surface_of[0] as usize];
+    assert!(s_a.albedo[0] < 1e-4 && s_a.albedo[2] < 1e-4, "{:?}", s_a.albedo);
+    let exp_g = 0.8f32.powf(2.2) * (128.0 / 255.0f32).powf(2.2) * 0.5;
+    assert!((s_a.albedo[1] - exp_g).abs() < 1e-3, "got {:?}, expected {exp_g}", s_a.albedo);
+
+    // Surface B: shader default _BaseColor (0.4, 0.2, 0.1) with metallic 0.5 => diffuse 0.5.
+    let s_b = bake.surfaces[bake.surface_of[bake.surface_of.len() - 1] as usize];
+    let exp_r = 0.4f32.powf(2.2) * 0.5;
+    assert!((s_b.albedo[0] - exp_r).abs() < 1e-3, "got {:?}, expected {exp_r}", s_b.albedo);
+
+    // Direct Surface::of check.
+    let direct = Surface::of(&mat_override, Color::WHITE, [1.0; 3], [1.0; 3]);
+    assert!((direct.albedo[0] - 0.2f32.powf(2.2)).abs() < 1e-4);
+}
+
+#[test]
+fn lightmap_targets_skips_unlit_and_non_lightmapped_custom_shaders() {
+    use zengine_assets::Material;
+    use zengine_core::files;
+    use zengine_gi::lightmap_targets;
+    use zengine_scene::components::{MeshRenderer, register_builtin_components};
+    use zengine_scene::{Scene, static_flags};
+
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+
+    files::write_text_file(
+        root.join("Assets/Lm.shader"),
+        "Shader \"Custom/Lm\" { SubShader { Pass { HLSLPROGRAM\nZENGINE_TRANSFER_LIGHTMAP(v, o);\nENDHLSL } } }",
+    )
+    .unwrap();
+    files::write_text_file(
+        root.join("Assets/NoLm.shader"),
+        "Shader \"Custom/NoLm\" { SubShader { Pass { HLSLPROGRAM\n// ZENGINE_TRANSFER_LIGHTMAP(v, o);\nfloat4 frag() : SV_Target { return 1; }\nENDHLSL } } }",
+    )
+    .unwrap();
+    files::write_text_file(root.join("Assets/Lit.shadergraph"), r#"{"target":"Lit","nodes":[]}"#).unwrap();
+    files::write_text_file(root.join("Assets/Unlit.shadergraph"), r#"{"target":"Unlit","nodes":[]}"#).unwrap();
+
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    db.refresh();
+
+    let make_mat = |name: &str, shader: String| {
+        let m = Material { shader, ..Default::default() };
+        files::write_text_file(root.join(format!("Assets/{name}.mat")), &m.to_json().to_string()).unwrap();
+    };
+    make_mat("Std", "Standard".into());
+    make_mat("Unlit", "Unlit".into());
+    make_mat("Lm", db.ref_from_path("Assets/Lm.shader"));
+    make_mat("NoLm", db.ref_from_path("Assets/NoLm.shader"));
+    make_mat("SgLit", db.ref_from_path("Assets/Lit.shadergraph"));
+    make_mat("SgUnlit", db.ref_from_path("Assets/Unlit.shadergraph"));
+    db.refresh();
+
+    let mut scene = Scene::new();
+    for name in ["Std", "Unlit", "Lm", "NoLm", "SgLit", "SgUnlit"] {
+        let go = scene.create(name, None);
+        scene.get_mut(go).unwrap().static_flags = static_flags::CONTRIBUTE_GI;
+        scene.add(
+            go,
+            MeshRenderer {
+                mesh: "builtin:Cube".into(),
+                material: db.ref_from_path(&format!("Assets/{name}.mat")),
+                ..Default::default()
+            },
+        );
+    }
+
+    let targets = lightmap_targets(&mut db, &scene);
+    let names: Vec<&str> = targets.iter().map(|t| scene.get(t.object).unwrap().name.as_str()).collect();
+    assert_eq!(names, ["Std", "Lm", "SgLit"]);
+}
+
+#[test]
+fn lightmap_only_bake_keeps_tiny_lights_direct() {
+    use std::sync::Mutex;
+    use zengine_scene::components::{Light, register_builtin_components};
+
+    register_builtin_components();
+    let mut db = AssetDatabase::new();
+    let mut scene = zengine_scene::Scene::new();
+
+    let add_light = |s: &mut zengine_scene::Scene, light_type: i32, lightmapping: i32, range: f32| {
+        let go = s.create("L", None);
+        s.add(go, Light { light_type, lightmapping, range, ..Default::default() });
+    };
+    add_light(&mut scene, 1, 1, 0.25); // tiny Mixed point (< 4 / 8 = 0.5)
+    add_light(&mut scene, 2, 2, 0.30); // tiny Baked spot (< 0.5)
+    add_light(&mut scene, 1, 2, 5.00); // large Baked point (>= 0.5)
+    add_light(&mut scene, 0, 1, 0.10); // directional Mixed (range does not filter directional lights)
+
+    let bounces: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = bounces.clone();
+    struct NoopTracer;
+    impl RayTracer for NoopTracer {
+        fn trace_probes(&mut self, _: &[Vec3], _: &TracePass<'_>, _: &mut [ProbeSum]) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn trace_texels(&mut self, at: &[Texel], pass: &TracePass<'_>, sums: &mut [TexelSum]) -> Result<bool, String> {
+            (pass.advance)(at.len());
+            for s in sums.iter_mut() {
+                s.rays += pass.rays;
+            }
+            Ok(true)
+        }
+    }
+    let tracer: TracerFactory = Box::new(move |bake_scene| {
+        *captured.lock().unwrap() = bake_scene.lights.iter().map(|l| l.bounces).collect();
+        Ok(Box::new(NoopTracer))
+    });
+
+    let cube = Arc::new(create_builtin_mesh("Cube").unwrap());
+    let target =
+        LightmapTarget { object: 7, mesh_ref: "builtin:Cube".into(), mesh: cube, world: Mat4::IDENTITY, scale: 1.0 };
+    let mut job = BakeJob::start(
+        BakeScene::from_scene(&mut db, &scene),
+        &[],
+        &[target],
+        BakeSettings { lightmap_samples: 16, passes: 1, texels_per_unit: 8.0, ..Default::default() },
+        tracer,
+    );
+    job.wait();
+    assert_eq!(*bounces.lock().unwrap(), vec![false, false, true, true]);
+}

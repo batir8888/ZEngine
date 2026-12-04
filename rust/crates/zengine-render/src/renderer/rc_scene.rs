@@ -46,9 +46,11 @@ const MAX_TRIANGLES: usize = 4_000_000;
 const SPARE_TRIANGLES: usize = 1_000_000;
 
 /// The entry points of [`kernel_source`].
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) const KERNELS: [&str; 4] = ["CSTrace", "CSRenew", "CSTexels", "CSRays"];
 
 /// The kernels of the cascades, the constants they share with this file first.
+#[cfg(not(target_os = "emscripten"))]
 pub(crate) fn kernel_source() -> String {
     let [nx, ny, nz] = COUNTS;
     format!(

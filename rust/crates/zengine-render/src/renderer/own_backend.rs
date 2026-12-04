@@ -44,6 +44,14 @@ pub(crate) trait OwnBackend: Send + Sync + 'static {
 
     fn compile_stage(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<(Vec<u8>, String), String>;
 
+    #[cfg_attr(not(target_os = "emscripten"), allow(dead_code))]
+    fn compile_stage_hashed(
+        source_hash: u64,
+        entry: &str,
+        stage: Stage,
+        defines: &[String],
+    ) -> Result<(Vec<u8>, String), String>;
+
     fn compile_ray_kernel(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String>;
 }
 
@@ -172,6 +180,16 @@ macro_rules! impl_own_backend {
                 defines: &[String],
             ) -> Result<(Vec<u8>, String), String> {
                 crate::$m::compile_stage(source, entry, stage, defines)
+            }
+
+            #[inline(always)]
+            fn compile_stage_hashed(
+                source_hash: u64,
+                entry: &str,
+                stage: Stage,
+                defines: &[String],
+            ) -> Result<(Vec<u8>, String), String> {
+                crate::$m::compile_stage_hashed(source_hash, entry, stage, defines)
             }
 
             #[inline(always)]

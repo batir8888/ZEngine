@@ -1154,11 +1154,96 @@ impl EditorApp {
         };
 
         // ---- engine ----
-        let product: String =
-            e.settings().product_name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+        let (product_raw, company, version, icon_ref) = {
+            let s = e.settings();
+            (s.product_name.clone(), s.company_name.clone(), s.version.clone(), s.icon.clone())
+        };
+        let product: String = product_raw.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
         let exe_name = if target == Target::Linux { product.clone() } else { format!("{product}.exe") };
         if !web {
-            put(&mut r, &support.exe, &exe_name);
+            if target == Target::Windows && cfg!(windows) {
+                let icon_path = if icon_ref.is_empty() {
+                    None
+                } else {
+                    let rel = self.db().path_from_ref(&icon_ref);
+                    let candidate =
+                        if !rel.is_empty() { self.db().absolute_path(&rel) } else { self.project_root.join(&icon_ref) };
+                    if candidate.is_file() {
+                        Some(candidate)
+                    } else {
+                        r.warnings
+                            .push(format!("Player icon '{icon_ref}' was not found; building without custom icon"));
+                        None
+                    }
+                };
+                let staged = self.project_root.join("Library").join("BuildExe").join(&exe_name);
+                let stamp_file = staged.with_extension("exe.stamp");
+                let stamp = {
+                    use std::hash::Hasher;
+                    let mut h = std::hash::DefaultHasher::new();
+                    let file_sig = |p: &Path, h: &mut std::hash::DefaultHasher| {
+                        if let Ok(m) = std::fs::metadata(p) {
+                            h.write_u64(m.len());
+                            if let Ok(t) = m.modified()
+                                && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
+                            {
+                                h.write_u128(d.as_nanos());
+                            }
+                        }
+                    };
+                    file_sig(&support.exe, &mut h);
+                    for s in [&company, &product_raw, &version, &exe_name] {
+                        h.write(s.as_bytes());
+                        h.write_u8(0);
+                    }
+                    if let Some(ip) = &icon_path {
+                        h.write(ip.to_string_lossy().as_bytes());
+                        file_sig(ip, &mut h);
+                    }
+                    format!("{:016x}", h.finish())
+                };
+                let up_to_date =
+                    staged.is_file() && std::fs::read_to_string(&stamp_file).ok().as_deref() == Some(stamp.as_str());
+                if !up_to_date {
+                    if let Some(dir) = staged.parent() {
+                        let _ = std::fs::create_dir_all(dir);
+                    }
+                    match std::fs::copy(&support.exe, &staged) {
+                        Ok(_) => {
+                            let meta = crate::panels::exe_resources::ExeMeta {
+                                company,
+                                product: product_raw,
+                                version,
+                                file_name: exe_name.clone(),
+                                icon_path,
+                            };
+                            if let Err(err) = crate::panels::exe_resources::stamp_windows_exe(&staged, &meta) {
+                                if meta.icon_path.is_some() {
+                                    r.warnings
+                                        .push(format!("Cannot embed player icon ({err}); stamping metadata only"));
+                                    let _ = std::fs::copy(&support.exe, &staged);
+                                    let no_icon = crate::panels::exe_resources::ExeMeta { icon_path: None, ..meta };
+                                    if let Err(e2) = crate::panels::exe_resources::stamp_windows_exe(&staged, &no_icon)
+                                    {
+                                        r.warnings.push(format!("Cannot stamp player exe metadata: {e2}"));
+                                    }
+                                } else {
+                                    r.warnings.push(format!("Cannot stamp player exe metadata: {err}"));
+                                }
+                            }
+                            let _ = std::fs::write(&stamp_file, &stamp);
+                        }
+                        Err(err) => r.warnings.push(format!("Cannot stage player exe {}: {err}", staged.display())),
+                    }
+                }
+                if staged.is_file() {
+                    put(&mut r, &staged, &exe_name);
+                } else {
+                    put(&mut r, &support.exe, &exe_name);
+                }
+            } else {
+                put(&mut r, &support.exe, &exe_name);
+            }
         }
         let server = e.settings().server_build || self.args.server_build;
         if server {

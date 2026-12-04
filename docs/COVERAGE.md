@@ -227,7 +227,7 @@
 | FR-BLD-01 | ◐ | Окно Build Settings: список сцен (вкл/выкл, порядок, индекс сборки; сцены перетаскиваются из Project), платформа (Windows x64, Linux x64, Web), Scripting Backend, Development Build, папка вывода |
 | FR-BLD-02 | ◐ | Windows x64 и Linux x64 с любой из них: плеер, рантайм .NET и DXC другой ОС из `players/<rid>/` редактора (`scripts/players.ps1`, Linux-плеер с Windows — cargo-zigbuild); Linux-сборка с Windows упаковывается в tar.gz. Web (WebGPU, где его нет — WebGL 2; wasm32-unknown-emscripten): плеер из `players/web/` (`scripts/players.ps1 -Rid web`), ассеты в `game.pak`, Build And Run раздаёт сборку локальным сервером; игра со скриптами C# получает плеер с .NET (Mono browser-wasm и движок в одном модуле, `players/web/dotnet/`, `scripts/fetch-dotnet-wasm.ps1`), скрипты — в `game.pak`. macOS и мобильных нет |
 | FR-BLD-03 | ◐ | CoreCLR (JIT) под любую ОС; Mono (интерпретатор) в веб-сборках; NativeAOT (`managed/GameAssembly.dll\|.so`, аналог IL2CPP) под ОС редактора: rd.xml для generic-типов полей скриптов, Jobs без DynamicMethod; бэкенд Mono для настольных сборок удалён по требованию |
-| FR-BLD-04 | ◐ | Название, компания, версия |
+| FR-BLD-04 | ◐ | Название, компания, версия, иконка и ресурсы `.exe` на Windows |
 | FR-BLD-05 | — | Внешние нативные проекты не требуются: NativeAOT-проект редактор пишет сам (`Library/AotBuild`) |
 | FR-BLD-06 | ✗ | |
 | FR-BLD-07 | ✓ | Отчёт: размер по категориям и файлам, время этапов, предупреждения и сообщения хуков; `Library/LastBuildReport.json` |

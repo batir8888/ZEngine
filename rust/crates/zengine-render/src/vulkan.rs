@@ -94,6 +94,16 @@ pub fn compile_stage(
     Ok((spirv_bytes(&words), listing))
 }
 
+/// Hashed stage lookup is only supported for precompiled web caches.
+pub fn compile_stage_hashed(
+    _source_hash: u64,
+    entry: &str,
+    stage: crate::dxc::Stage,
+    _defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    Err(format!("{entry} ({stage:?}): hashed stage lookup is only for precompiled web caches"))
+}
+
 /// A compute kernel with ray queries as pipelines take it (SPIR-V for Vulkan 1.2 with `SPV_KHR_ray_query`), with
 /// DXC's listing of the same kernel as DXIL, bound where its registers say, as [`compile_stage`] does.
 pub fn compile_ray_kernel(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
