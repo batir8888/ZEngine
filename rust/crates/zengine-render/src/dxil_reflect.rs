@@ -8,16 +8,183 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde_json::{Value, json};
+
 use crate::dxc::{CB_BASE, SAMPLER_BASE, SRV_BASE, UAV_BASE};
 use crate::passthrough::Reflection;
 use crate::program::BindKind;
 use crate::rhi;
+
+/// Prefix of a prebuilt shader reflection file (`.refl`), replacing raw DXC listings in web builds.
+pub const PREBUILT_MAGIC: &str = "ZREFL1\n";
+
+struct PrebuiltReflection {
+    reflection: Reflection,
+    raw_buffers: BTreeSet<String>,
+    input_semantics: Vec<(String, u32)>,
+    output_targets: u32,
+}
+
+fn dim_code(dim: rhi::ViewDimension) -> &'static str {
+    match dim {
+        rhi::ViewDimension::D1 => "1d",
+        rhi::ViewDimension::D2 => "2d",
+        rhi::ViewDimension::D2Array => "2darray",
+        rhi::ViewDimension::D3 => "3d",
+        rhi::ViewDimension::Cube => "cube",
+        rhi::ViewDimension::CubeArray => "cubearray",
+    }
+}
+
+fn parse_dim(code: &str) -> Result<rhi::ViewDimension, String> {
+    match code {
+        "1d" => Ok(rhi::ViewDimension::D1),
+        "2d" => Ok(rhi::ViewDimension::D2),
+        "2darray" => Ok(rhi::ViewDimension::D2Array),
+        "3d" => Ok(rhi::ViewDimension::D3),
+        "cube" => Ok(rhi::ViewDimension::Cube),
+        "cubearray" => Ok(rhi::ViewDimension::CubeArray),
+        _ => Err(format!("prebuilt reflection: unknown texture dimension '{code}'")),
+    }
+}
+
+fn sample_code(sample: rhi::SampleType) -> &'static str {
+    match sample {
+        rhi::SampleType::Float => "f",
+        rhi::SampleType::Depth => "d",
+        rhi::SampleType::Sint => "i",
+        rhi::SampleType::Uint => "u",
+    }
+}
+
+fn parse_sample(code: &str) -> Result<rhi::SampleType, String> {
+    match code {
+        "f" => Ok(rhi::SampleType::Float),
+        "d" => Ok(rhi::SampleType::Depth),
+        "i" => Ok(rhi::SampleType::Sint),
+        "u" => Ok(rhi::SampleType::Uint),
+        _ => Err(format!("prebuilt reflection: unknown sample type '{code}'")),
+    }
+}
+
+/// Packs all reflection data derived from a DXC listing into a compact `.refl` string.
+pub fn pack_listing(listing: &str) -> Result<String, String> {
+    let r = reflect(listing)?;
+    let raw = raw_buffers(listing)?;
+    let inputs = input_semantics(listing)?;
+    let outputs = output_targets(listing)?;
+    let res: Vec<Value> = r
+        .resources
+        .iter()
+        .map(|(bind, name, kind)| match kind {
+            BindKind::Uniform { size } => json!([bind, name, "u", size]),
+            BindKind::Storage { read_only } => json!([bind, name, "s", read_only]),
+            BindKind::Sampler { comparison } => json!([bind, name, "m", comparison]),
+            BindKind::Texture { dim, sample } => json!([bind, name, "t", dim_code(*dim), sample_code(*sample)]),
+            BindKind::AccelerationStructure => json!([bind, name, "a"]),
+        })
+        .collect();
+    let mut members = serde_json::Map::new();
+    for (cb, list) in &r.members {
+        let items: Vec<Value> = list.iter().map(|(n, o, s)| json!([n, o, s])).collect();
+        members.insert(cb.clone(), Value::Array(items));
+    }
+    let body = json!({
+        "g": r.group,
+        "r": res,
+        "m": Value::Object(members),
+        "raw": raw.iter().cloned().collect::<Vec<_>>(),
+        "in": inputs.iter().map(|(s, l)| json!([s, l])).collect::<Vec<_>>(),
+        "out": outputs,
+    });
+    let text = serde_json::to_string(&body).map_err(|e| format!("prebuilt reflection encode: {e}"))?;
+    Ok(format!("{PREBUILT_MAGIC}{text}"))
+}
+
+fn parse_prebuilt(text: &str) -> Option<Result<PrebuiltReflection, String>> {
+    let body = text.strip_prefix(PREBUILT_MAGIC)?;
+    Some((|| {
+        let v: Value = serde_json::from_str(body).map_err(|e| format!("prebuilt reflection decode: {e}"))?;
+        let obj = v.as_object().ok_or("prebuilt reflection: expected JSON object")?;
+        let g = obj.get("g").and_then(Value::as_array).ok_or("prebuilt reflection: missing group")?;
+        if g.len() != 3 {
+            return Err("prebuilt reflection: invalid group".into());
+        }
+        let group = [
+            g[0].as_u64().ok_or("prebuilt reflection: group[0]")? as u32,
+            g[1].as_u64().ok_or("prebuilt reflection: group[1]")? as u32,
+            g[2].as_u64().ok_or("prebuilt reflection: group[2]")? as u32,
+        ];
+        let mut resources = Vec::new();
+        for item in obj.get("r").and_then(Value::as_array).into_iter().flatten() {
+            let a = item.as_array().ok_or("prebuilt reflection: resource row")?;
+            let bind = a.first().and_then(Value::as_u64).ok_or("prebuilt reflection: binding")? as u32;
+            let name = a.get(1).and_then(Value::as_str).ok_or("prebuilt reflection: resource name")?.to_owned();
+            let tag = a.get(2).and_then(Value::as_str).ok_or("prebuilt reflection: resource kind")?;
+            let kind = match tag {
+                "u" => BindKind::Uniform {
+                    size: a.get(3).and_then(Value::as_u64).ok_or("prebuilt reflection: uniform size")?,
+                },
+                "s" => BindKind::Storage {
+                    read_only: a.get(3).and_then(Value::as_bool).ok_or("prebuilt reflection: storage rw")?,
+                },
+                "m" => BindKind::Sampler {
+                    comparison: a.get(3).and_then(Value::as_bool).ok_or("prebuilt reflection: sampler cmp")?,
+                },
+                "t" => BindKind::Texture {
+                    dim: parse_dim(a.get(3).and_then(Value::as_str).ok_or("prebuilt reflection: tex dim")?)?,
+                    sample: parse_sample(a.get(4).and_then(Value::as_str).ok_or("prebuilt reflection: tex sample")?)?,
+                },
+                "a" => BindKind::AccelerationStructure,
+                _ => return Err(format!("prebuilt reflection: unknown resource tag '{tag}'")),
+            };
+            resources.push((bind, name, kind));
+        }
+        let mut members = BTreeMap::new();
+        for (cb, list) in obj.get("m").and_then(Value::as_object).into_iter().flatten() {
+            let mut parsed = Vec::new();
+            for item in list.as_array().into_iter().flatten() {
+                let a = item.as_array().ok_or("prebuilt reflection: member row")?;
+                let name = a.first().and_then(Value::as_str).ok_or("prebuilt reflection: member name")?.to_owned();
+                let off = a.get(1).and_then(Value::as_u64).ok_or("prebuilt reflection: member offset")? as usize;
+                let size = a.get(2).and_then(Value::as_u64).ok_or("prebuilt reflection: member size")? as usize;
+                parsed.push((name, off, size));
+            }
+            members.insert(cb.clone(), parsed);
+        }
+        let raw_buffers: BTreeSet<String> = obj
+            .get("raw")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+        let mut input_semantics = Vec::new();
+        for item in obj.get("in").and_then(Value::as_array).into_iter().flatten() {
+            let a = item.as_array().ok_or("prebuilt reflection: input row")?;
+            let sem = a.first().and_then(Value::as_str).ok_or("prebuilt reflection: input semantic")?.to_owned();
+            let loc = a.get(1).and_then(Value::as_u64).ok_or("prebuilt reflection: input location")? as u32;
+            input_semantics.push((sem, loc));
+        }
+        let output_targets = obj.get("out").and_then(Value::as_u64).unwrap_or(0) as u32;
+        Ok(PrebuiltReflection {
+            reflection: Reflection { resources, members, group },
+            raw_buffers,
+            input_semantics,
+            output_targets,
+        })
+    })())
+}
 
 /// A member of a constant buffer or struct: name, offset in the buffer, size in bytes.
 type Member = (String, usize, usize);
 
 /// The bindings (engine binding numbers, see `dxc.rs`), cbuffer members and thread group size of DXC's listing.
 pub fn reflect(listing: &str) -> Result<Reflection, String> {
+    if let Some(prebuilt) = parse_prebuilt(listing) {
+        return prebuilt.map(|p| p.reflection);
+    }
     let lines: Vec<&str> =
         listing.lines().filter_map(|l| l.strip_prefix(';')).map(str::trim).filter(|l| !l.is_empty()).collect();
     let mut out = Reflection { group: group_size(&lines)?, ..Default::default() };
@@ -35,22 +202,10 @@ pub fn reflect(listing: &str) -> Result<Reflection, String> {
         }
     }
     let comparison = comparison_samplers(listing)?;
-    let mut table =
-        listing.lines().map(|l| l.strip_prefix(';').map(str::trim)).skip_while(|l| *l != Some("Resource Bindings:"));
-    if table.next().is_none() {
-        if !sizes.is_empty() || listing.contains("!dx.resources") {
-            return Err("the listing has resources but no Resource Bindings table".into());
-        }
-        return Ok(out);
-    }
-    // Name, Type, Format, Dim, ID, HLSL Bind, Count after a header and a line of dashes, up to an empty comment.
-    for row in table.skip_while(|l| !l.is_some_and(|l| l.starts_with("---"))).skip(1) {
-        let Some(row) = row.filter(|r| !r.is_empty()) else { break };
-        let cols: Vec<&str> = row.split_whitespace().collect();
-        if cols.len() != 7 {
-            return Err(format!("unexpected Resource Bindings row '{row}'"));
-        }
-        let [name, ty, format, dim, _, bind, count] = cols[..] else { unreachable!() };
+    let mut has_bindings = false;
+    for row in resource_rows(listing)? {
+        has_bindings = true;
+        let (name, ty, format, dim, bind, count) = row;
         if count != "1" {
             return Err(format!("'{name}': arrays of resources ({count}) are not supported"));
         }
@@ -73,8 +228,40 @@ pub fn reflect(listing: &str) -> Result<Reflection, String> {
         };
         out.resources.push((base + register, name.to_owned(), kind));
     }
+    if !has_bindings && (!sizes.is_empty() || listing.contains("!dx.resources")) {
+        return Err("the listing has resources but no Resource Bindings table".into());
+    }
     if out.resources.len() < sizes.len() {
         return Err("a cbuffer of Buffer Definitions is missing from Resource Bindings".into());
+    }
+    Ok(out)
+}
+
+type ResourceRow<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, &'a str);
+
+/// Parses rows of the `Resource Bindings:` table into `(name, ty, format, dim, bind, count)`.
+/// DXC uses fixed-width columns, so long names/types can run `ty` and `format` together (`textureunorm_f32`).
+fn resource_rows(listing: &str) -> Result<Vec<ResourceRow<'_>>, String> {
+    let mut table =
+        listing.lines().map(|l| l.strip_prefix(';').map(str::trim)).skip_while(|l| *l != Some("Resource Bindings:"));
+    if table.next().is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for row in table.skip_while(|l| !l.is_some_and(|l| l.starts_with("---"))).skip(1) {
+        let Some(row) = row.filter(|r| !r.is_empty()) else { break };
+        let cols: Vec<&str> = row.split_whitespace().collect();
+        match cols[..] {
+            [name, ty, format, dim, _, bind, count] => out.push((name, ty, format, dim, bind, count)),
+            [name, ty_fmt, dim, _, bind, count] => {
+                let Some(prefix) = ["texture", "cbuffer", "sampler", "UAV"].into_iter().find(|p| ty_fmt.starts_with(p))
+                else {
+                    return Err(format!("unexpected Resource Bindings row '{row}'"));
+                };
+                out.push((name, prefix, &ty_fmt[prefix.len()..], dim, bind, count));
+            }
+            _ => return Err(format!("unexpected Resource Bindings row '{row}'")),
+        }
     }
     Ok(out)
 }
@@ -82,20 +269,13 @@ pub fn reflect(listing: &str) -> Result<Reflection, String> {
 /// The buffers of the listing read or written as raw bytes (`ByteAddressBuffer`) rather than as structures: on D3D12
 /// their views are raw.
 pub fn raw_buffers(listing: &str) -> Result<BTreeSet<String>, String> {
-    let mut raw = BTreeSet::new();
-    let mut table =
-        listing.lines().map(|l| l.strip_prefix(';').map(str::trim)).skip_while(|l| *l != Some("Resource Bindings:"));
-    if table.next().is_none() {
-        return Ok(raw);
+    if let Some(prebuilt) = parse_prebuilt(listing) {
+        return prebuilt.map(|p| p.raw_buffers);
     }
-    for row in table.skip_while(|l| !l.is_some_and(|l| l.starts_with("---"))).skip(1) {
-        let Some(row) = row.filter(|r| !r.is_empty()) else { break };
-        let cols: Vec<&str> = row.split_whitespace().collect();
-        if cols.len() != 7 {
-            return Err(format!("unexpected Resource Bindings row '{row}'"));
-        }
-        if cols[2] == "byte" {
-            raw.insert(cols[0].to_owned());
+    let mut raw = BTreeSet::new();
+    for (name, _, format, ..) in resource_rows(listing)? {
+        if format == "byte" {
+            raw.insert(name.to_owned());
         }
     }
     Ok(raw)
@@ -127,6 +307,9 @@ fn resource(name: &str, format: &str, dim: &str, srv: bool) -> Result<BindKind, 
 /// from SPIR-V: (semantic in upper case with its index, location). DXC numbers the locations of SPIR-V in the order
 /// the inputs are declared, leaving out system values, and so does this; system values (`SV_VertexID`) are left out.
 pub fn input_semantics(listing: &str) -> Result<Vec<(String, u32)>, String> {
+    if let Some(prebuilt) = parse_prebuilt(listing) {
+        return prebuilt.map(|p| p.input_semantics);
+    }
     let mut rows =
         listing.lines().map(|l| l.strip_prefix(';').map(str::trim)).skip_while(|l| *l != Some("Input signature:"));
     if rows.next().is_none() {
@@ -136,8 +319,11 @@ pub fn input_semantics(listing: &str) -> Result<Vec<(String, u32)>, String> {
     let mut inputs = Vec::new();
     for row in rows.skip_while(|l| !l.is_some_and(|l| l.starts_with("---"))).skip(1) {
         let Some(row) = row.filter(|r| !r.is_empty()) else { break };
+        if row == "no parameters" {
+            break;
+        }
         let cols: Vec<&str> = row.split_whitespace().collect();
-        let (&[name, index, _mask, register, system, ..], 6..=7) = (&cols[..], cols.len()) else {
+        let (&[name, index, _mask, register, system, ..], 6..) = (&cols[..], cols.len()) else {
             return Err(format!("unexpected Input signature row '{row}'"));
         };
         let parse = |s: &str| s.parse::<u32>().map_err(|_| format!("unexpected Input signature row '{row}'"));
@@ -151,6 +337,9 @@ pub fn input_semantics(listing: &str) -> Result<Vec<(String, u32)>, String> {
 
 /// The colour targets a fragment stage writes, from the listing's "Output signature" (the highest `SV_Target` + 1).
 pub fn output_targets(listing: &str) -> Result<u32, String> {
+    if let Some(prebuilt) = parse_prebuilt(listing) {
+        return prebuilt.map(|p| p.output_targets);
+    }
     let mut rows =
         listing.lines().map(|l| l.strip_prefix(';').map(str::trim)).skip_while(|l| *l != Some("Output signature:"));
     if rows.next().is_none() {
@@ -159,8 +348,11 @@ pub fn output_targets(listing: &str) -> Result<u32, String> {
     let mut targets = 0;
     for row in rows.skip_while(|l| !l.is_some_and(|l| l.starts_with("---"))).skip(1) {
         let Some(row) = row.filter(|r| !r.is_empty()) else { break };
+        if row == "no parameters" {
+            break;
+        }
         let cols: Vec<&str> = row.split_whitespace().collect();
-        let (&[_name, index, _mask, _register, system, ..], 6..=7) = (&cols[..], cols.len()) else {
+        let (&[_name, index, _mask, _register, system, ..], 6..) = (&cols[..], cols.len()) else {
             return Err(format!("unexpected Output signature row '{row}'"));
         };
         if system == "TARGET" {

@@ -26,6 +26,11 @@ cbuffer RcParams : register(b0) {
     float2 cbJitter;
     uint cbTopNodes;
     uint cbBoxes;
+    // Where the top BVH starts inside `nodes` (after the mesh BVHs).
+    uint cbTopOffset;
+    uint cbPad0;
+    uint cbPad1;
+    uint cbPad2;
     // CSRenew: boxes something changed in; w of the lower corner: the rounds probes near them keep at most.
     float4 cbBoxLo[BOXES];
     float4 cbBoxHi[BOXES];
@@ -90,33 +95,32 @@ struct Light {
     uint pad;
 };
 
+static const uint SKY_TEXELS = 512;
+static const uint PROBE_STRIDE = 6;
+
+// Mesh BVH nodes live in `nodes[0..cbTopOffset]`, top BVH nodes in `nodes[cbTopOffset..]`.
 StructuredBuffer<Node> nodes : register(t0);
 StructuredBuffer<Tri> tris : register(t1);
 StructuredBuffer<Instance> instances : register(t2);
-StructuredBuffer<Node> top : register(t3);
-// Offset into `texels`, width, height.
-StructuredBuffer<uint4> tiles : register(t4);
-StructuredBuffer<float4> texels : register(t5);
-StructuredBuffer<Light> lights : register(t6);
-// 32 x 16, the mapping of SkyImage::sample.
-StructuredBuffer<float4> sky : register(t7);
+// Offset into `texels` (relative to SKY_TEXELS), width, height.
+StructuredBuffer<uint4> tiles : register(t3);
+// Sky (32 x 16 = SKY_TEXELS at offset 0), followed by albedo/emission tile texels.
+StructuredBuffer<float4> texels : register(t4);
+StructuredBuffer<Light> lights : register(t5);
 // CSRays: origin and how far, direction and from where.
-StructuredBuffer<float4> rays : register(t8);
+StructuredBuffer<float4> rays : register(t6);
 
 // Per grid, slot and direction: what the probe finds from where the finer grid leaves rays to it (half floats).
 RWStructuredBuffer<uint2> far : register(u0);
-// Per grid and slot: red, green, blue (the constant and the normal's x, y, z), and the share of rays on backs.
+// PROBE_STRIDE float4s per slot:
+// 0..2 = R/G/B (constant + SH linear), 3 = back-face share, 4 = int4 stamp (world coords, rounds via asint/asfloat),
+// 5 = cell wall crosses along each axis (0..1 or NO_WALL) + flat-axis bitmask (w < 0: rescan walls).
 RWStructuredBuffer<float4> light : register(u1);
-// Per grid and slot: the probe's world coordinates and its rounds.
-RWStructuredBuffer<int4> stamps : register(u2);
-[[vk::image_format("rgba16f")]] RWTexture3D<float4> outR : register(u3);
-[[vk::image_format("rgba16f")]] RWTexture3D<float4> outG : register(u4);
-[[vk::image_format("rgba16f")]] RWTexture3D<float4> outB : register(u5);
-// CSRays: two records per ray.
-RWStructuredBuffer<float4> hits : register(u6);
-// Per grid and slot: where a wall crosses the cell the probe is the first corner of along each axis, in 0..1 (NO_WALL:
-// none), and a bit per axis in w for a wall flat across it; w below 0: to be looked at again.
-RWStructuredBuffer<float4> walls : register(u7);
+[[vk::image_format("rgba16f")]] RWTexture3D<float4> outR : register(u2);
+[[vk::image_format("rgba16f")]] RWTexture3D<float4> outG : register(u3);
+[[vk::image_format("rgba16f")]] RWTexture3D<float4> outB : register(u4);
+// CSRays: three records per ray.
+RWStructuredBuffer<float4> hits : register(u5);
 
 static const float FAR_T = 1e30;
 static const float PI = 3.14159265;
@@ -201,7 +205,7 @@ float4 TileAt(uint tile, float2 uv) {
     float2 f = uv - floor(uv);
     uint x = min(uint(f.x * float(t.y)), t.y - 1);
     uint y = min(uint(f.y * float(t.z)), t.z - 1);
-    return texels[t.x + y * t.y + x];
+    return texels[SKY_TEXELS + t.x + y * t.y + x];
 }
 
 float2 UvAt(Instance i, uint tri, float u, float v) {
@@ -264,11 +268,11 @@ Hit MakeHit(float t, uint inst, uint tri, float u, float v) {
 
 // Pushes the children of inner node `node` of `tree` that the ray meets before `maxT`, the nearer one on top (a macro:
 // a function would copy the stack in and out).
-#define PUSH_CHILDREN(tree, node, maxT) \
+#define PUSH_CHILDREN(tree, base, node, maxT) \
     if (sp + 2 <= STACK) { \
         uint left = node.first; \
-        float a = SlabBox(tree[left].lo, tree[left].hi, o, inv, maxT); \
-        float b = SlabBox(tree[left + 1].lo, tree[left + 1].hi, o, inv, maxT); \
+        float a = SlabBox(tree[(base) + left].lo, tree[(base) + left].hi, o, inv, maxT); \
+        float b = SlabBox(tree[(base) + left + 1].lo, tree[(base) + left + 1].hi, o, inv, maxT); \
         if (max(a, b) < FAR_T) { \
             stack[sp] = a < b ? left + 1 : left; \
             sp += 1; \
@@ -312,7 +316,7 @@ void MeshClosest(uint inst, Instance i, float3 o, float3 d, float from, inout Hi
                 }
             }
         } else {
-            PUSH_CHILDREN(nodes, n, h1.t)
+            PUSH_CHILDREN(nodes, 0, n, h1.t)
         }
     }
 }
@@ -340,7 +344,7 @@ bool MeshAny(Instance i, float3 o, float3 d, float maxT) {
                 }
             }
         } else {
-            PUSH_CHILDREN(nodes, n, maxT)
+            PUSH_CHILDREN(nodes, 0, n, maxT)
         }
     }
     return false;
@@ -355,7 +359,7 @@ void Closest(float3 o, float3 d, float from, float maxT, bool fences, out Hit h0
         return;
     }
     float3 inv = InverseDir(d);
-    if (SlabBox(top[0].lo, top[0].hi, o, inv, maxT) >= FAR_T) {
+    if (SlabBox(nodes[cbTopOffset].lo, nodes[cbTopOffset].hi, o, inv, maxT) >= FAR_T) {
         return;
     }
     uint stack[STACK];
@@ -363,7 +367,7 @@ void Closest(float3 o, float3 d, float from, float maxT, bool fences, out Hit h0
     uint sp = 1;
     while (sp > 0) {
         sp -= 1;
-        Node n = top[stack[sp]];
+        Node n = nodes[cbTopOffset + stack[sp]];
         if (n.count > 0) {
             for (uint k = n.first; k < n.first + n.count; k++) {
                 if (SlabBox(instances[k].lo, instances[k].hi, o, inv, h1.t) >= FAR_T) {
@@ -377,7 +381,7 @@ void Closest(float3 o, float3 d, float from, float maxT, bool fences, out Hit h0
                 MeshClosest(k, i, ToLocal(i, float4(o, 1.0)), ToLocal(i, float4(d, 0.0)), from, h0, h1);
             }
         } else {
-            PUSH_CHILDREN(top, n, h1.t)
+            PUSH_CHILDREN(nodes, cbTopOffset, n, h1.t)
         }
     }
 }
@@ -388,7 +392,7 @@ bool Occluded(float3 o, float3 d, float maxT, bool walls) {
         return false;
     }
     float3 inv = InverseDir(d);
-    if (SlabBox(top[0].lo, top[0].hi, o, inv, maxT) >= FAR_T) {
+    if (SlabBox(nodes[cbTopOffset].lo, nodes[cbTopOffset].hi, o, inv, maxT) >= FAR_T) {
         return false;
     }
     uint stack[STACK];
@@ -396,7 +400,7 @@ bool Occluded(float3 o, float3 d, float maxT, bool walls) {
     uint sp = 1;
     while (sp > 0) {
         sp -= 1;
-        Node n = top[stack[sp]];
+        Node n = nodes[cbTopOffset + stack[sp]];
         if (n.count > 0) {
             for (uint k = n.first; k < n.first + n.count; k++) {
                 if (SlabBox(instances[k].lo, instances[k].hi, o, inv, maxT) >= FAR_T) {
@@ -411,7 +415,7 @@ bool Occluded(float3 o, float3 d, float maxT, bool walls) {
                 }
             }
         } else {
-            PUSH_CHILDREN(top, n, maxT)
+            PUSH_CHILDREN(nodes, cbTopOffset, n, maxT)
         }
     }
     return false;
@@ -464,7 +468,7 @@ float3 Sky(float3 d) {
     float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
     uint x = min(uint(u * 32.0), 31u);
     uint y = min(uint(v * 16.0), 15u);
-    return sky[y * 32 + x].rgb;
+    return texels[y * 32 + x].rgb;
 }
 
 float3 Towards(float4 r, float4 g, float4 b, float3 n) {
@@ -485,16 +489,16 @@ int3 ProbeAt(uint c, uint slot) {
 }
 
 bool Traced(uint at, int3 w) {
-    int4 st = stamps[at];
+    int4 st = asint(light[at * PROBE_STRIDE + 4]);
     return all(st.xyz == w) && st.w > 0;
 }
 
 // The light of probe `at` (traced), and whether it sits in solid matter.
 bool LightOf(uint at, out float4 r, out float4 g, out float4 b) {
-    r = light[at * 4];
-    g = light[at * 4 + 1];
-    b = light[at * 4 + 2];
-    return light[at * 4 + 3].x > INSIDE;
+    r = light[at * PROBE_STRIDE];
+    g = light[at * PROBE_STRIDE + 1];
+    b = light[at * PROBE_STRIDE + 2];
+    return light[at * PROBE_STRIDE + 3].x > INSIDE;
 }
 
 // What the probes hold at a surface, a spacing off it as the shaders read them: probes right at a wall may well be in
@@ -602,7 +606,7 @@ float3 Merged(uint c, int3 w, uint2 texel, uint mask) {
             }
         }
         v /= float(r * r);
-        bool open = light[at * 4 + 3].x <= WALLED;
+        bool open = light[at * PROBE_STRIDE + 3].x <= WALLED;
         uint from = open ? ((mask & (1u << k)) != 0 ? 0 : 1) : 2;
         for (uint j = from; j < 3; j++) {
             sum[j] += v * weight;
@@ -646,7 +650,7 @@ void CSTrace(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     float3 p = float3(w) * spacing;
     uint at = c * PROBES + min(slot, PROBES - 1);
     if (dir == 0) {
-        int4 st = stamps[at];
+        int4 st = asint(light[at * PROBE_STRIDE + 4]);
         gsStamp[local] = all(st.xyz == w) ? st : int4(w, 0);
         gsMask[local] = 0;
         for (uint a = 0; a < 3; a++) {
@@ -659,7 +663,7 @@ void CSTrace(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     // The walls in its cell, for a probe new here or near what changed (cell_walls_at of realtime.rs: rays through the
     // inside of the cell, along its edges they would slide over floors just the height of a row of probes).
-    bool lookForWalls = active && (gsStamp[local].w == 0 || walls[at].w < 0.0);
+    bool lookForWalls = active && (gsStamp[local].w == 0 || light[at * PROBE_STRIDE + 5].w < 0.0);
     if (lookForWalls) {
         for (uint k = dir; k < 3 * WALL_RAYS; k += dirs) {
             uint axis = k / WALL_RAYS;
@@ -720,7 +724,7 @@ void CSTrace(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
             }
         }
         found.w = float(flat);
-        walls[at] = found;
+        light[at * PROBE_STRIDE + 5] = found;
     }
 
     float3 full = 0.0;
@@ -816,9 +820,9 @@ void CSTrace(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     int rounds = gsStamp[local].w;
     float share = 1.0 / float(rounds + 1);
     for (uint k = 0; k < 4; k++) {
-        light[at * 4 + k] = rounds == 0 ? result[k] : lerp(light[at * 4 + k], result[k], share);
+        light[at * PROBE_STRIDE + k] = rounds == 0 ? result[k] : lerp(light[at * PROBE_STRIDE + k], result[k], share);
     }
-    stamps[at] = int4(w, min(rounds + 1, MOST_ROUNDS));
+    light[at * PROBE_STRIDE + 4] = asfloat(int4(w, min(rounds + 1, MOST_ROUNDS)));
 }
 
 // Probes near what changed keep cbBoxLo[].w rounds at most: what they find next counts for more.
@@ -828,7 +832,7 @@ void CSRenew(uint3 id : SV_DispatchThreadID) {
         return;
     }
     uint c = id.x / PROBES;
-    int4 st = stamps[id.x];
+    int4 st = asint(light[id.x * PROBE_STRIDE + 4]);
     if (st.w == 0) {
         return;
     }
@@ -843,9 +847,11 @@ void CSRenew(uint3 id : SV_DispatchThreadID) {
             moved = moved || cbBoxHi[b].w > 0.5;
         }
     }
-    stamps[id.x] = int4(st.xyz, rounds);
+    light[id.x * PROBE_STRIDE + 4] = asfloat(int4(st.xyz, rounds));
     if (moved) {
-        walls[id.x].w = -1.0;
+        float4 cw = light[id.x * PROBE_STRIDE + 5];
+        cw.w = -1.0;
+        light[id.x * PROBE_STRIDE + 5] = cw;
     }
 }
 
@@ -914,7 +920,7 @@ void CSTexels(uint3 id : SV_DispatchThreadID) {
     // the shaders read a pixel's light from its side of a wall only, as far as it counts.
     float4 wall = float4(NO_WALL, NO_WALL, NO_WALL, 0.0);
     if (Traced(at, w)) {
-        float4 cw = walls[at];
+        float4 cw = light[at * PROBE_STRIDE + 5];
         wall.xyz = cw.xyz;
         uint flat = uint(max(cw.w, 0.0));
         float strength = 0.0;

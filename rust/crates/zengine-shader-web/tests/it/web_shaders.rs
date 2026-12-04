@@ -66,7 +66,9 @@ fn precompile_web_caches_for_webgpu_and_webgl2() {
     db.refresh();
 
     let kind = |files: &[PathBuf], ext: &str| files.iter().filter(|f| f.extension().is_some_and(|e| e == ext)).count();
-    let kinds = |files: &[PathBuf]| (kind(files, "spv"), kind(files, "dxil"), kind(files, "wgsl"), kind(files, "glsl"));
+    let kinds = |files: &[PathBuf]| {
+        (kind(files, "spv"), kind(files, "dxil"), kind(files, "refl"), kind(files, "wgsl"), kind(files, "glsl"))
+    };
     let mats: Vec<Arc<Material>> = Vec::new();
     let mut web = |name: &str, outputs| {
         let r = precompile_with(&mut db, &root.join("Build").join(name), &mats, &[], &[], &[], &[], outputs);
@@ -80,9 +82,17 @@ fn precompile_web_caches_for_webgpu_and_webgl2() {
         + culling_kernels().len()
         + cascade_kernels().count()
         + zengine_render::renderer::fsr3_kernels().len();
-    assert_eq!(kinds(&webgpu), (0, stages, stages, 0));
+    assert_eq!(kinds(&webgpu), (0, 0, stages, stages, 0));
     let graphics = BUILTIN_STAGES.iter().filter(|s| s.1 != Stage::Compute).count();
-    assert_eq!(kinds(&webgl), (0, graphics, 0, graphics));
+    assert_eq!(kinds(&webgl), (0, 0, graphics, 0, graphics));
+
+    for f in webgpu.iter().chain(&webgl).filter(|f| f.extension().is_some_and(|e| e == "refl")) {
+        let text = std::fs::read_to_string(f).unwrap();
+        assert!(text.starts_with(zengine_render::dxil_reflect::PREBUILT_MAGIC));
+        zengine_render::dxil_reflect::reflect(&text).unwrap();
+        zengine_render::dxil_reflect::input_semantics(&text).unwrap();
+        zengine_render::dxil_reflect::output_targets(&text).unwrap();
+    }
 
     // The web player, without compute, looks the built-in stages up by the names the build gave them.
     let builtin = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
@@ -102,5 +112,18 @@ fn precompile_web_caches_for_webgpu_and_webgl2() {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{}: {e:?}", stage.entry));
         assert!(module.entry_points.iter().any(|e| e.name == stage.entry), "{}", stage.entry);
+        if matches!(stage.entry.as_str(), "CSTrace" | "CSRenew" | "CSTexels") {
+            let buffers: usize = stage
+                .entries
+                .iter()
+                .flat_map(|g| g.iter())
+                .filter(|e| matches!(e.kind, zengine_render::wgsl::EntryKind::Buffer { .. }))
+                .count();
+            assert!(
+                buffers <= 8,
+                "{}: binds {buffers} storage buffers (WebGPU default maxStorageBuffersPerShaderStage is 8)",
+                stage.entry
+            );
+        }
     }
 }

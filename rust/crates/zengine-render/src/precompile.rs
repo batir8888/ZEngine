@@ -26,7 +26,8 @@ use crate::custom;
 use crate::dxc::Stage;
 #[cfg(not(target_os = "emscripten"))]
 use crate::program::{
-    precompile_dxil_stage, precompile_glsl_stage_with, precompile_stage, precompile_wgsl_stage_with, webgl_defines,
+    precompile_dxil_stage, precompile_glsl_stage_with, precompile_reflect_stage, precompile_stage,
+    precompile_wgsl_stage_with, webgl_defines,
 };
 #[cfg(not(target_os = "emscripten"))]
 use crate::renderer::{BUILTIN_BINDLESS_STAGES, BUILTIN_STAGES, cascade_kernels, culling_kernels};
@@ -110,6 +111,8 @@ pub struct Outputs {
     pub spirv: bool,
     /// DXIL with DXC's listing, which the engine's own backends reflect (D3D12 runs the code).
     pub dxil: bool,
+    /// Compact `.refl` reflection metadata (bindings, semantics, output targets) instead of raw DXIL for web builds.
+    pub reflect: bool,
     /// WGSL for the own WebGPU backend of web builds ([`crate::wgsl`]).
     pub wgsl: bool,
     /// GLSL ES 3.00 for the own WebGL 2 backend of web builds ([`crate::glsl`]): the graphics stages only, compiled
@@ -119,11 +122,11 @@ pub struct Outputs {
 
 impl Outputs {
     /// Desktop builds: SPIR-V and DXIL.
-    pub const DESKTOP: Outputs = Outputs { spirv: true, dxil: true, wgsl: false, glsl: false };
-    /// Web builds on WebGPU: WGSL, with the DXIL listing it is reflected by.
-    pub const WEBGPU: Outputs = Outputs { spirv: false, dxil: true, wgsl: true, glsl: false };
-    /// Web builds on WebGL 2: GLSL, with the DXIL listing it is reflected by, of the graphics stages.
-    pub const WEBGL: Outputs = Outputs { spirv: false, dxil: true, wgsl: false, glsl: true };
+    pub const DESKTOP: Outputs = Outputs { spirv: true, dxil: true, reflect: false, wgsl: false, glsl: false };
+    /// Web builds on WebGPU: WGSL with compact `.refl` reflection metadata.
+    pub const WEBGPU: Outputs = Outputs { spirv: false, dxil: false, reflect: true, wgsl: true, glsl: false };
+    /// Web builds on WebGL 2: GLSL with compact `.refl` reflection metadata of the graphics stages.
+    pub const WEBGL: Outputs = Outputs { spirv: false, dxil: false, reflect: true, wgsl: false, glsl: true };
 }
 
 /// Compiles into `dir` the built-in programs, the variants of the shaders `materials` use (`shaders`: every shader
@@ -438,9 +441,12 @@ fn compile_all(
                     if outputs.spirv {
                         push(tagged(precompile_stage(dir, source, entry, *stage, defines, *reflect)));
                     }
-                    // DXC's listing tells the semantics of every vertex stage: no second one with them.
+                    // DXC's listing or compact `.refl` tells the semantics of every vertex stage: no second one with them.
                     if outputs.dxil && !*reflect {
                         push(tagged(precompile_dxil_stage(dir, source, entry, *stage, defines)));
+                    }
+                    if outputs.reflect && !*reflect {
+                        push(tagged(precompile_reflect_stage(dir, source, entry, *stage, defines)));
                     }
                     if outputs.wgsl && !*reflect {
                         let res = match translators.wgsl {

@@ -167,6 +167,28 @@ fn lightmaps_bake_and_round_trip() {
     assert!(LightingData::from_reader_light(&packed[..packed.len() - 1]).is_none());
     let cut = atlases(&packed[..packed.len() / 3]);
     assert!(cut.is_none(), "{:?}", cut.map(|a| a.len()));
+
+    // JSON form also streams without materializing lightmap texels in memory.
+    let json_text = data.to_json().to_string();
+    let json_bytes = json_text.as_bytes();
+    let json_light = LightingData::from_reader_light(json_bytes).expect("streaming json light");
+    assert_eq!(
+        (&json_light.probe_grids, &json_light.renderers, &json_light.mesh_uvs),
+        (&back.probe_grids, &back.renderers, &back.mesh_uvs)
+    );
+    assert_eq!(sizes(&json_light), sizes(&data));
+    assert!(json_light.lightmaps.iter().all(|l| l.texels.is_empty()));
+
+    let mut bom_json = b"\xEF\xBB\xBF".to_vec();
+    bom_json.extend_from_slice(json_bytes);
+    let bom_light = LightingData::from_reader_light(&bom_json[..]).expect("BOM json light");
+    assert_eq!(sizes(&bom_light), sizes(&data));
+    assert_eq!(atlases(&bom_json).unwrap(), back.lightmaps);
+
+    assert!(LightingData::from_reader_light(&json_bytes[..json_bytes.len() / 2]).is_none());
+    assert!(atlases(&json_bytes[..json_bytes.len() / 2]).is_none());
+    assert!(LightingData::from_reader_light(br#"{"format":"other","lightmaps":[]}"#.as_slice()).is_none());
+    assert!(!LightingData::read_atlases(json_bytes, |_, _, _| false));
 }
 
 #[test]

@@ -95,6 +95,11 @@ impl<B: OwnBackend> Timers<B> {
         }
     }
 
+    /// Last harvested GPU duration in milliseconds for `track`, if available.
+    pub(super) fn last_ms(&self, track: &str) -> Option<f64> {
+        self.last.iter().find(|(t, _)| *t == track).map(|(_, ms)| *ms)
+    }
+
     /// Adds the results that arrived to the profiler (`wait`: block until every slot in flight is done).
     pub(super) fn harvest(&mut self, device: &B::Device, wait: bool) {
         let mut out = Vec::new();

@@ -7,6 +7,7 @@
 use std::borrow::Cow;
 use std::io::Read;
 
+use serde::de::{self, DeserializeSeed, Deserializer as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, json};
 use zengine_core::{Json, base64};
 use zengine_math::{Aabb, Vec3};
@@ -373,9 +374,7 @@ impl LightingData {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).ok()?;
         if magic != *PACKED_MAGIC {
-            let mut bytes = magic.to_vec();
-            r.read_to_end(&mut bytes).ok()?;
-            return Self::from_bytes(&bytes);
+            return Self::from_json_reader(ChainReader::new(&magic, &mut r), Texels::Skip);
         }
         Self::from_packed_stream(&mut flate2::read::ZlibDecoder::new(r), Texels::Skip)
     }
@@ -400,12 +399,64 @@ impl LightingData {
         let data = if magic == *PACKED_MAGIC {
             Self::from_packed_stream(&mut flate2::read::ZlibDecoder::new(r), Texels::Each(&mut f))
         } else {
-            let mut bytes = magic.to_vec();
-            let text = r.read_to_end(&mut bytes).ok().map(|_| bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes));
-            let j = text.and_then(|t| serde_json::from_slice(t).ok());
-            j.and_then(|j| Self::from_json_with(&j, &mut Area::Bytes(&[]), Texels::Each(&mut f)))
+            Self::from_json_reader(ChainReader::new(&magic, &mut r), Texels::Each(&mut f))
         };
         data.is_some_and(|d| !d.lightmaps.is_empty())
+    }
+
+    /// Streams the JSON `.lighting` format without building a DOM in memory, discarding or forwarding texels as
+    /// directed by `texels`.
+    fn from_json_reader(r: impl Read, mut texels: Texels<'_>) -> Option<LightingData> {
+        struct RootSeed<'a, 'f> {
+            data: LightingData,
+            format_ok: bool,
+            texels: &'a mut Texels<'f>,
+        }
+        impl<'de> Visitor<'de> for RootSeed<'_, '_> {
+            type Value = (LightingData, bool);
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a .lighting JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "format" => {
+                            let v: Option<String> = map.next_value()?;
+                            if v.as_deref() != Some("zengine.lighting") {
+                                return Err(de::Error::custom("unexpected .lighting format"));
+                            }
+                            self.format_ok = true;
+                        }
+                        "probeGrids" if matches!(self.texels, Texels::Skip) => {
+                            map.next_value_seed(ProbeGridsSeed(&mut self.data.probe_grids))?;
+                        }
+                        "lightmaps" => {
+                            map.next_value_seed(LightmapsSeed { out: &mut self.data.lightmaps, texels: self.texels })?;
+                        }
+                        "renderers" if matches!(self.texels, Texels::Skip) => {
+                            map.next_value_seed(RenderersSeed(&mut self.data.renderers))?;
+                        }
+                        "meshUvs" if matches!(self.texels, Texels::Skip) => {
+                            map.next_value_seed(MeshUvsSeed(&mut self.data.mesh_uvs))?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok((self.data, self.format_ok))
+            }
+        }
+        let mut de = serde_json::Deserializer::from_reader(r);
+        let seed = RootSeed { data: LightingData::default(), format_ok: false, texels: &mut texels };
+        let (mut data, format_ok) = de.deserialize_map(seed).ok()?;
+        de.end().ok()?;
+        if !format_ok {
+            return None;
+        }
+        let n_lm = data.lightmaps.len();
+        data.renderers.retain(|e| (e.atlas as usize) < n_lm);
+        Some(data)
     }
 
     /// The packed form after its magic: the length of the header, the header, the area read as its fields ask.
@@ -691,4 +742,286 @@ pub fn atlases(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u
 pub fn atlases_any(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u32, Atlas) -> bool) -> bool {
     let path = db.absolute_path(&db.path_from_ref(r));
     std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlases_any(std::io::BufReader::new(file), f))
+}
+
+struct ChainReader<'a, R> {
+    head: &'a [u8],
+    pos: usize,
+    tail: &'a mut R,
+}
+
+impl<'a, R: Read> ChainReader<'a, R> {
+    fn new(magic: &'a [u8; 8], tail: &'a mut R) -> Self {
+        let head = magic.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(magic);
+        Self { head, pos: 0, tail }
+    }
+}
+
+impl<R: Read> Read for ChainReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.head.len() {
+            let n = (self.head.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.head[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        self.tail.read(buf)
+    }
+}
+
+fn base64_decoded_len(s: &str) -> u64 {
+    let b = s.as_bytes();
+    let count = b.iter().filter(|c| !c.is_ascii_whitespace()).count();
+    if count == 0 {
+        return 0;
+    }
+    if count % 4 != 0 {
+        return base64::decode(s).len() as u64;
+    }
+    let pad = b.iter().rev().filter(|c| !c.is_ascii_whitespace()).take(2).filter(|&&c| c == b'=').count() as u64;
+    (count as u64 / 4) * 3 - pad
+}
+
+#[derive(Clone, Copy)]
+enum LmPayloadKind {
+    Bc6h,
+    Halfs,
+    Floats,
+}
+
+struct ProbeGridsSeed<'a>(&'a mut Vec<ProbeGrid>);
+impl<'de> DeserializeSeed<'de> for ProbeGridsSeed<'_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct Seq<'a>(&'a mut Vec<ProbeGrid>);
+        impl<'de> Visitor<'de> for Seq<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("probeGrids array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                #[derive(serde::Deserialize)]
+                struct GridDto {
+                    #[serde(default)]
+                    object: u64,
+                    min: Option<[f32; 3]>,
+                    max: Option<[f32; 3]>,
+                    #[serde(default)]
+                    counts: Vec<u32>,
+                    #[serde(default)]
+                    probes: Option<String>,
+                }
+                while let Some(g) = seq.next_element::<GridDto>()? {
+                    let (Some(min), Some(max)) = (g.min, g.max) else { continue };
+                    if g.counts.len() != 3 || g.counts.iter().any(|&c| c < 2) {
+                        continue;
+                    }
+                    let floats = floats(&g.probes.map(|s| base64::decode(&s)).unwrap_or_default());
+                    let n = (g.counts[0] * g.counts[1] * g.counts[2]) as usize;
+                    if floats.len() != n * 12 {
+                        continue;
+                    }
+                    self.0.push(ProbeGrid {
+                        object: g.object as zengine_core::ObjectId,
+                        bounds: Aabb { min: Vec3::new(min[0], min[1], min[2]), max: Vec3::new(max[0], max[1], max[2]) },
+                        counts: [g.counts[0], g.counts[1], g.counts[2]],
+                        probes: floats.as_chunks::<12>().0.to_vec(),
+                    });
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_seq(Seq(self.0))
+    }
+}
+
+struct LightmapsSeed<'a, 'f> {
+    out: &'a mut Vec<Lightmap>,
+    texels: &'a mut Texels<'f>,
+}
+impl<'de> DeserializeSeed<'de> for LightmapsSeed<'_, '_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct Seq<'a, 'f> {
+            out: &'a mut Vec<Lightmap>,
+            texels: &'a mut Texels<'f>,
+        }
+        impl<'de> Visitor<'de> for Seq<'_, '_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("lightmaps array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                struct AtlasSeed<'a, 'f> {
+                    texels: &'a mut Texels<'f>,
+                }
+                impl<'de> DeserializeSeed<'de> for AtlasSeed<'_, '_> {
+                    type Value = Lightmap;
+                    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Lightmap, D::Error> {
+                        deserializer.deserialize_map(self)
+                    }
+                }
+                impl<'de> Visitor<'de> for AtlasSeed<'_, '_> {
+                    type Value = Lightmap;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("lightmap atlas object")
+                    }
+                    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Lightmap, M::Error> {
+                        let (mut width, mut height) = (0u32, 0u32);
+                        let mut kind: Option<LmPayloadKind> = None;
+                        let mut skipped_len = 0u64;
+                        let mut decoded: Option<Vec<u8>> = None;
+                        while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                            match key.as_ref() {
+                                "width" => width = map.next_value()?,
+                                "height" => height = map.next_value()?,
+                                "bc6h" | "halfs" | "texels" => {
+                                    let k = match key.as_ref() {
+                                        "bc6h" => LmPayloadKind::Bc6h,
+                                        "halfs" => LmPayloadKind::Halfs,
+                                        _ => LmPayloadKind::Floats,
+                                    };
+                                    kind = Some(k);
+                                    let s: String = map.next_value()?;
+                                    match self.texels {
+                                        Texels::Skip => skipped_len = base64_decoded_len(&s),
+                                        _ => decoded = Some(base64::decode(&s)),
+                                    }
+                                }
+                                _ => {
+                                    map.next_value::<IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        let n = width as u64 * height as u64 * 3;
+                        if n == 0 {
+                            return Err(de::Error::custom("empty lightmap dimensions"));
+                        }
+                        let kind = kind.unwrap_or(LmPayloadKind::Floats);
+                        let bc6h_bytes = width.div_ceil(4) as u64 * height.div_ceil(4) as u64 * 16;
+                        match self.texels {
+                            Texels::Skip => {
+                                let want = match kind {
+                                    LmPayloadKind::Bc6h => bc6h_bytes,
+                                    LmPayloadKind::Halfs => n * 2,
+                                    LmPayloadKind::Floats => n * 4,
+                                };
+                                if skipped_len != want {
+                                    return Err(de::Error::custom("lightmap payload size mismatch"));
+                                }
+                            }
+                            Texels::Each(f) => {
+                                let bytes = decoded.unwrap_or_default();
+                                let ok = match kind {
+                                    LmPayloadKind::Bc6h => {
+                                        bytes.len() as u64 == bc6h_bytes && f(width, height, Atlas::Bc6h(&bytes))
+                                    }
+                                    LmPayloadKind::Halfs => {
+                                        bytes.len() as u64 == n * 2 && f(width, height, Atlas::Halfs(Halfs(&bytes)))
+                                    }
+                                    LmPayloadKind::Floats => {
+                                        if bytes.len() as u64 != n * 4 {
+                                            false
+                                        } else {
+                                            let halfs = planar_halfs(floats(&bytes).into_iter());
+                                            halfs.len() as u64 == n * 2 && f(width, height, Atlas::Halfs(Halfs(&halfs)))
+                                        }
+                                    }
+                                };
+                                if !ok {
+                                    return Err(de::Error::custom("lightmap atlas callback stopped or invalid"));
+                                }
+                            }
+                            Texels::Keep => unreachable!("from_json_reader does not use Texels::Keep"),
+                        }
+                        Ok(Lightmap { width, height, texels: Vec::new() })
+                    }
+                }
+                while let Some(lm) = seq.next_element_seed(AtlasSeed { texels: self.texels })? {
+                    self.out.push(lm);
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_seq(Seq { out: self.out, texels: self.texels })
+    }
+}
+
+struct RenderersSeed<'a>(&'a mut Vec<LightmapEntry>);
+impl<'de> DeserializeSeed<'de> for RenderersSeed<'_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct Seq<'a>(&'a mut Vec<LightmapEntry>);
+        impl<'de> Visitor<'de> for Seq<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("renderers array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                #[derive(serde::Deserialize)]
+                struct EntryDto {
+                    #[serde(default)]
+                    object: u64,
+                    #[serde(default)]
+                    mesh: String,
+                    atlas: Option<u64>,
+                    #[serde(default)]
+                    rect: Vec<u32>,
+                    #[serde(rename = "scaleOffset")]
+                    scale_offset: Option<[f32; 4]>,
+                }
+                while let Some(e) = seq.next_element::<EntryDto>()? {
+                    let (Some(scale_offset), Some(atlas)) = (e.scale_offset, e.atlas) else { continue };
+                    if e.rect.len() != 4 {
+                        continue;
+                    }
+                    self.0.push(LightmapEntry {
+                        object: e.object as zengine_core::ObjectId,
+                        mesh_ref: e.mesh,
+                        atlas: atlas as u32,
+                        rect: [e.rect[0], e.rect[1], e.rect[2], e.rect[3]],
+                        scale_offset,
+                    });
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_seq(Seq(self.0))
+    }
+}
+
+struct MeshUvsSeed<'a>(&'a mut Vec<LightmapUvs>);
+impl<'de> DeserializeSeed<'de> for MeshUvsSeed<'_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        struct Seq<'a>(&'a mut Vec<LightmapUvs>);
+        impl<'de> Visitor<'de> for Seq<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("meshUvs array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                #[derive(serde::Deserialize)]
+                struct UvDto {
+                    #[serde(default)]
+                    mesh: String,
+                    remap: Option<String>,
+                    indices: Option<String>,
+                    uv2: Option<String>,
+                }
+                while let Some(u) = seq.next_element::<UvDto>()? {
+                    let remap = u32s(&u.remap.map(|s| base64::decode(&s)).unwrap_or_default());
+                    let indices = u32s(&u.indices.map(|s| base64::decode(&s)).unwrap_or_default());
+                    let uv2: Vec<[f32; 2]> =
+                        floats(&u.uv2.map(|s| base64::decode(&s)).unwrap_or_default()).as_chunks::<2>().0.to_vec();
+                    if uv2.len() != remap.len() {
+                        continue;
+                    }
+                    self.0.push(LightmapUvs { mesh: u.mesh, remap, indices, uv2 });
+                }
+                Ok(())
+            }
+        }
+        deserializer.deserialize_seq(Seq(self.0))
+    }
 }
