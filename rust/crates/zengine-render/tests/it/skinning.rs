@@ -801,3 +801,75 @@ fn shader_graph_draws_skinned_renderers() {
     };
     assert!(lit(20, 32) && !lit(44, 32) && lit(44, 14), "Shader Graph mesh did not follow posed bones");
 }
+
+#[test]
+fn deformer_and_morph_changes_write_motion_vectors_without_ghosting() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(MorphStub)));
+    let mesh_ref = format!("{MORPHED}#m0.0");
+    db.register_transient_material(
+        "test:white",
+        Some(Arc::new(Material { shader: "Unlit".into(), color: Color::WHITE, ..Default::default() })),
+    );
+
+    let mut scene = Scene::new();
+    let b0 = scene.create("B0", None);
+    let b1 = scene.create("B1", None);
+    let go = scene.create("Strip", None);
+    let sm = scene.add_component(go, "SkinnedMeshRenderer").unwrap();
+    {
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
+        s.mesh = format!("{MORPHED}#m0.0");
+        s.material = "test:white".into();
+        s.bones = json!([{"$ref": b0}, {"$ref": b1}]);
+    }
+
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        draw_debug_lines: false,
+        antialiasing: zengine_render::Antialiasing::Taa { sharpness: 0.0 },
+        history: 77,
+        ..Default::default()
+    };
+
+    for _ in 0..6 {
+        r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    }
+
+    let mut deformer = VertexDeformer::new(&mesh_ref, 8, 1, &[4, 5, 6, 7], &[0; 4], &[1.0; 4]).unwrap();
+    deformer.set(0, &[0.0, 1.2, 0.0], &[]);
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().deformer = Some(Box::new(deformer));
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px_deform = r.readback_rgba(&rt).unwrap();
+    let red = |px: &[u8], x: usize, y: usize| px[(y * 64 + x) * 4];
+    assert!(red(&px_deform, 44, 32) < 30, "old deformer position should clear cleanly: {}", red(&px_deform, 44, 32));
+    assert!(red(&px_deform, 44, 14) > 200, "new deformer position should be bright: {}", red(&px_deform, 44, 14));
+
+    // Switch deformer off and engage blend shape instead, then return to rest so both transitions run under TAA.
+    {
+        let s = scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap();
+        s.deformer = None;
+        s.blend_shape_weights = vec![1.0];
+    }
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px_morph = r.readback_rgba(&rt).unwrap();
+    assert!(red(&px_morph, 44, 14) > 200, "morphed pose bright: {}", red(&px_morph, 44, 14));
+
+    scene.get_as_mut::<SkinnedMeshRenderer>(sm).unwrap().blend_shape_weights = vec![0.0];
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px_rest = r.readback_rgba(&rt).unwrap();
+    assert!(red(&px_rest, 44, 14) < 30, "morphed-to-rest cleared cleanly: {}", red(&px_rest, 44, 14));
+    assert!(red(&px_rest, 44, 32) > 200, "rest pose bright: {}", red(&px_rest, 44, 32));
+}

@@ -874,6 +874,52 @@ void CSTexels(uint3 id : SV_DispatchThreadID) {
     if (Traced(at, w)) {
         if (!LightOf(at, r, g, b)) {
             found = true;
+            float4 sr = r;
+            float4 sg = g;
+            float4 sb = b;
+            float wsum = 1.0;
+            float lc = 0.2126 * r.x + 0.7152 * g.x + 0.0722 * b.x;
+            float4 cwSelf = light[at * PROBE_STRIDE + 5];
+            int3 dims = int3(NX, NY, NZ);
+            for (uint axis = 0; axis < 3; axis++) {
+                int dimAxis = axis == 0 ? dims.x : (axis == 1 ? dims.y : dims.z);
+                float wallSelfAxis = axis == 0 ? cwSelf.x : (axis == 1 ? cwSelf.y : cwSelf.z);
+                int coordAxis = axis == 0 ? cell.x : (axis == 1 ? cell.y : cell.z);
+                int3 stepVec = int3(axis == 0 ? 1 : 0, axis == 1 ? 1 : 0, axis == 2 ? 1 : 0);
+                for (int dir = -1; dir <= 1; dir += 2) {
+                    int nAxis = coordAxis + dir;
+                    if (nAxis < 0 || nAxis >= dimAxis) {
+                        continue;
+                    }
+                    int3 nw = w + stepVec * dir;
+                    uint n = SlotOf(c, nw);
+                    if (!Traced(n, nw)) {
+                        continue;
+                    }
+                    float4 cwNbr = light[n * PROBE_STRIDE + 5];
+                    float wallNbrAxis = axis == 0 ? cwNbr.x : (axis == 1 ? cwNbr.y : cwNbr.z);
+                    float wallPos = dir > 0 ? wallSelfAxis : wallNbrAxis;
+                    if (wallPos < NO_WALL) {
+                        continue;
+                    }
+                    float4 nr;
+                    float4 ng;
+                    float4 nb;
+                    if (LightOf(n, nr, ng, nb)) {
+                        continue;
+                    }
+                    float ln = 0.2126 * nr.x + 0.7152 * ng.x + 0.0722 * nb.x;
+                    float diff = abs(ln - lc) / (max(ln, lc) + 0.05);
+                    float wn = 0.08 * exp(-4.0 * diff * diff);
+                    sr += nr * wn;
+                    sg += ng * wn;
+                    sb += nb * wn;
+                    wsum += wn;
+                }
+            }
+            r = sr / wsum;
+            g = sg / wsum;
+            b = sb / wsum;
         } else {
             float best = FAR_T;
             r = 0.0;

@@ -64,14 +64,26 @@ pub(super) fn motion<B: OwnBackend>(
             }
             None
         } else {
-            current.insert(id, (mesh.id, r.world, r.skin.as_ref().map(|p| p.palette.clone())));
+            current.insert(
+                id,
+                (
+                    mesh.id,
+                    r.world,
+                    r.skin.as_ref().map(|p| p.palette.clone()),
+                    r.skin.as_ref().and_then(|p| p.vertices.clone()),
+                ),
+            );
             if let Some(pose) = &r.skin {
-                // Changed weights or deformer offsets alone leave no motion (backlog, debts).
-                old.and_then(|v| v.2.as_ref())
-                    .filter(|p| p.len() == pose.palette.len() && ***p != *pose.palette)
-                    .map(|p| (pose, p))
+                old.and_then(|(_, _, prev_pal, prev_verts)| {
+                    let prev_pal = prev_pal.as_ref()?;
+                    let same_len = prev_pal.len() == pose.palette.len();
+                    let pal_changed = same_len && **prev_pal != *pose.palette;
+                    let verts_changed =
+                        same_len && prev_verts.as_ref().map_or(0, |d| d.1) != pose.vertices.as_ref().map_or(0, |d| d.1);
+                    (pal_changed || verts_changed).then_some((pose, prev_pal, prev_verts.as_ref()))
+                })
             } else {
-                if let Some((_, previous, _)) = old
+                if let Some((_, previous, _, _)) = old
                     && *previous != r.world
                 {
                     data.push(instance(&r.world, previous));
@@ -80,11 +92,16 @@ pub(super) fn motion<B: OwnBackend>(
             }
         };
         let mut vertices = (&*mesh.vb, mesh.vb_offset());
-        let (program, vertex, count) = if let Some((now, old)) = skin {
+        let (program, vertex, count) = if let Some((now, old, prev_verts)) = skin {
             vertices = now.vertices(mesh);
+            let prev = match prev_verts {
+                Some((b, _)) => (b.as_ref(), 0),
+                None => (&*mesh.vb, mesh.vb_offset()),
+            };
             list.set_constants(4, bytemuck::cast_slice(&now.palette))?;
             list.set_constants(6, bytemuck::cast_slice(old))?;
             list.set_vertex_buffer(1, mesh.skin.as_ref().expect("skinned mesh"), 0);
+            list.set_vertex_buffer(2, prev.0, prev.1);
             (&shaders.skin, VertexKind::MotionSkinned, 1)
         } else if !data.is_empty() {
             list.set_vertex_data(1, bytemuck::cast_slice(&data))?;

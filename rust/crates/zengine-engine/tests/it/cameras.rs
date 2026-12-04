@@ -158,12 +158,12 @@ fn anti_aliasing_comes_from_the_camera_or_the_project() {
     set(&e, &|c| c.antialiasing = 1);
     assert_eq!(mode(&e, true), Antialiasing::Off);
 
-    // TAA needs a whole image of its own: a part of the screen and a camera drawing over another get SMAA.
+    // Split-screen viewports keep their own temporal history and get TAA; a camera drawing over another keeps SMAA.
     set(&e, &|c| {
         c.antialiasing = 4;
         c.viewport_size = Vec2::new(0.5, 1.0);
     });
-    assert_eq!(mode(&e, true), Antialiasing::Smaa);
+    assert_eq!(mode(&e, true), taa);
     set(&e, &|c| {
         c.viewport_size = Vec2::new(1.0, 1.0);
         c.clear_flags = CameraClear::Depth as i32;

@@ -80,10 +80,8 @@ pub fn camera_passes(
         vp.antialiasing = match mode {
             2 => Antialiasing::Fxaa,
             3 => Antialiasing::Smaa,
-            // TAA blends the frames of a whole image of its own.
-            4 if target.is_none() && !vp.keep_color && vp.viewport.is_none() => {
-                Antialiasing::Taa { sharpness: engine.settings().fsr_sharpness }
-            }
+            // TAA blends the frames of a camera that owns its colour output (including split-screen viewports).
+            4 if target.is_none() && !vp.keep_color => Antialiasing::Taa { sharpness: engine.settings().fsr_sharpness },
             4 => Antialiasing::Smaa,
             _ => Antialiasing::Off,
         };
