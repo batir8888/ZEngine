@@ -137,7 +137,21 @@ const INSTANCE: usize = std::mem::size_of::<InstanceData>();
 impl<B: OwnBackend> Occlusion<B> {
     fn kernels(&mut self, device: &B::Device) -> Result<&Kernels<B>, String> {
         if self.kernels.is_none() {
+            #[cfg(target_os = "emscripten")]
+            let make = |entry: &str| -> Result<B::Pipeline, String> {
+                use crate::program::shader_hashes as h;
+                let hash = match entry {
+                    "CSHiZFromDepth" | "CSHiZDownsample" => h::CULLING_HI_Z_HASH,
+                    "CSOcclusionItemsEarly" | "CSOcclusionItemsLate" => h::CULLING_ITEMS_HASH,
+                    "CSOcclusionBatchEarly" | "CSOcclusionBatchLate" => h::CULLING_INSTANCES_HASH,
+                    _ => unreachable!("unknown culling kernel {entry}"),
+                };
+                let (dxil, _) = B::compile_stage_hashed(hash, entry, Stage::Compute, &[])?;
+                device.create_compute_pipeline(&dxil)
+            };
+            #[cfg(not(target_os = "emscripten"))]
             let kernels = culling_kernels();
+            #[cfg(not(target_os = "emscripten"))]
             let make = |entry: &str| -> Result<B::Pipeline, String> {
                 let (source, entry) = kernels.iter().find(|k| k.1 == entry).expect("a kernel");
                 let (dxil, _) = B::compile_stage(source, entry, Stage::Compute, &[])?;

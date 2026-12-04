@@ -159,9 +159,19 @@ pub struct LayoutOverrides {
     pub non_filtering_samplers: Vec<u32>,
 }
 
+/// Precomputed FNV-1a hashes of built-in HLSL sources so web players do not embed multi-megabyte shader source
+/// strings solely to compute cache keys.
+pub mod shader_hashes {
+    include!(concat!(env!("OUT_DIR"), "/shader_hashes.rs"));
+}
+
 /// FNV-1a over the parts (each followed by a separator).
 pub(crate) fn hash_parts(parts: &[&str]) -> u64 {
-    let mut h = 1469598103934665603u64;
+    hash_from(1469598103934665603u64, parts)
+}
+
+/// Continues an FNV-1a hash from `h` over `parts` (each followed by a `0xFF` separator).
+pub(crate) fn hash_from(mut h: u64, parts: &[&str]) -> u64 {
     for p in parts {
         for c in p.bytes() {
             h = (h ^ c as u64).wrapping_mul(1099511628211);
@@ -169,6 +179,11 @@ pub(crate) fn hash_parts(parts: &[&str]) -> u64 {
         h = (h ^ 0xFF).wrapping_mul(1099511628211);
     }
     h
+}
+
+/// Content hash of a shader source string, matching [`hash_parts(&[source])`].
+pub fn source_hash(source: &str) -> u64 {
+    hash_parts(&[source])
 }
 
 /// Compiled SPIR-V is kept in %LOCALAPPDATA%/ZEngine/ShaderCache (~/.cache/ZEngine/ShaderCache on Linux),
@@ -385,7 +400,11 @@ pub fn dxil_cache_file(source: &str, entry: &str, stage: Stage, defines: &[Strin
 /// A hash of the source, entry point, stage, defines and how DXC compiles DXIL. DXC's own version is left out:
 /// a player without DXC has to find the names too.
 fn dxil_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
-    let key = hash_parts(&[source, entry, &format!("{stage:?}"), &defines.join(";"), &dxc::dxil_stage_flavour()]);
+    dxil_cache_name_hashed(source_hash(source), entry, stage, defines)
+}
+
+fn dxil_cache_name_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> String {
+    let key = hash_from(source_hash, &[entry, &format!("{stage:?}"), &defines.join(";"), &dxc::dxil_stage_flavour()]);
     format!("{key:016x}.dxil")
 }
 
@@ -421,22 +440,14 @@ pub fn compile_dxil_cached(
     DXIL_REQUESTS.fetch_add(1, Ordering::Relaxed);
     let defines = &*mode_defines(defines);
     let name = dxil_cache_name(source, entry, stage, defines);
-    let shipped = shipped_caches();
-    if let Some(hit) = shipped.iter().find_map(|d| read_dxil(&d.join(&name))) {
-        return Ok(hit);
-    }
-    if !shipped.is_empty() {
-        SHIPPED_MISSES.with(|m| m.set(m.get() + 1));
-        log_warn!("Shader stage {entry} ({stage:?}) was not precompiled into the build; compiling it now");
-    }
-    let file = cache_dir().join(&name);
-    if let Some(hit) = read_dxil(&file) {
+    if let Some(hit) = lookup_dxil_cache(&name) {
         return Ok(hit);
     }
     let (code, listing) = dxc::compile_dxil_stage_listed(source, entry, stage, defines)?;
     let bytes = dxil_file(&code, &listing);
     // Written aside and renamed: another thread or process never reads half a file.
     static WRITES: AtomicU64 = AtomicU64::new(0);
+    let file = cache_dir().join(&name);
     let part = file.with_extension(format!("{}-{}.part", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
     if let Some(dir) = file.parent()
         && std::fs::create_dir_all(dir).is_ok()
@@ -446,6 +457,32 @@ pub fn compile_dxil_cached(
         let _ = std::fs::remove_file(&part);
     }
     Ok((code, listing))
+}
+
+/// Looks up precompiled DXIL and DXC listing by precomputed [`source_hash`] (for web builds without HLSL sources).
+pub fn compile_dxil_cached_hashed(
+    source_hash: u64,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    DXIL_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    let defines = &*mode_defines(defines);
+    let name = dxil_cache_name_hashed(source_hash, entry, stage, defines);
+    lookup_dxil_cache(&name)
+        .ok_or_else(|| format!("{entry} ({stage:?}): precompiled DXIL listing {name} was not found in the build"))
+}
+
+fn lookup_dxil_cache(name: &str) -> Option<(Vec<u8>, String)> {
+    let shipped = shipped_caches();
+    if let Some(hit) = shipped.iter().find_map(|d| read_dxil(&d.join(name))) {
+        return Some(hit);
+    }
+    if !shipped.is_empty() {
+        SHIPPED_MISSES.with(|m| m.set(m.get() + 1));
+        log_warn!("Shader stage {name} was not precompiled into the build; checking user cache");
+    }
+    read_dxil(&cache_dir().join(name))
 }
 
 /// What [`read_dxil`] reads.
@@ -476,15 +513,16 @@ pub fn precompile_dxil_stage(
 }
 
 /// The cache file name of a stage's WGSL ([`crate::wgsl`]): a hash of what its SPIR-V and DXIL come from.
+#[cfg(not(target_os = "emscripten"))]
 fn wgsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
-    let key = hash_parts(&[
-        source,
-        entry,
-        &format!("{stage:?}"),
-        &defines.join(";"),
-        &dxc::dxil_stage_flavour(),
-        "naga-wgsl-1",
-    ]);
+    wgsl_cache_name_hashed(source_hash(source), entry, stage, defines)
+}
+
+fn wgsl_cache_name_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> String {
+    let key = hash_from(
+        source_hash,
+        &[entry, &format!("{stage:?}"), &defines.join(";"), &dxc::dxil_stage_flavour(), "naga-wgsl-1"],
+    );
     format!("{key:016x}.{}", crate::wgsl::EXTENSION)
 }
 
@@ -525,7 +563,13 @@ pub fn precompile_wgsl_stage_with(
 /// A stage's WGSL from the build's shader cache ([`precompile_wgsl_stage`]): web players translate nothing.
 #[cfg(target_os = "emscripten")]
 pub fn shipped_wgsl(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
-    let name = wgsl_cache_name(source, entry, stage, defines);
+    shipped_wgsl_hashed(source_hash(source), entry, stage, defines)
+}
+
+/// [`shipped_wgsl`] keyed by a precomputed [`source_hash`].
+#[cfg(target_os = "emscripten")]
+pub fn shipped_wgsl_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
+    let name = wgsl_cache_name_hashed(source_hash, entry, stage, defines);
     if let Some(bytes) = shipped_caches().iter().find_map(|d| std::fs::read(d.join(&name)).ok()) {
         return Ok(bytes);
     }
@@ -535,14 +579,14 @@ pub fn shipped_wgsl(source: &str, entry: &str, stage: Stage, defines: &[String])
 
 /// The cache file name of a stage's GLSL ([`crate::glsl`]): a hash of what its SPIR-V and DXIL come from.
 fn glsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
-    let key = hash_parts(&[
-        source,
-        entry,
-        &format!("{stage:?}"),
-        &defines.join(";"),
-        &dxc::dxil_stage_flavour(),
-        "naga-glsl-es300-1",
-    ]);
+    glsl_cache_name_hashed(source_hash(source), entry, stage, defines)
+}
+
+fn glsl_cache_name_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> String {
+    let key = hash_from(
+        source_hash,
+        &[entry, &format!("{stage:?}"), &defines.join(";"), &dxc::dxil_stage_flavour(), "naga-glsl-es300-1"],
+    );
     format!("{key:016x}.{}", crate::glsl::EXTENSION)
 }
 
@@ -590,7 +634,13 @@ pub fn glsl_file_name(source: &str, entry: &str, stage: Stage, defines: &[String
 /// A stage's GLSL from the build's shader cache ([`precompile_glsl_stage`]): web players translate nothing.
 #[cfg(target_os = "emscripten")]
 pub fn shipped_glsl(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
-    let name = glsl_file_name(source, entry, stage, defines);
+    shipped_glsl_hashed(source_hash(source), entry, stage, defines)
+}
+
+/// [`shipped_glsl`] keyed by a precomputed [`source_hash`].
+#[cfg(target_os = "emscripten")]
+pub fn shipped_glsl_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
+    let name = glsl_cache_name_hashed(source_hash, entry, stage, &mode_defines(defines));
     if let Some(bytes) = shipped_caches().iter().find_map(|d| std::fs::read(d.join(&name)).ok()) {
         return Ok(bytes);
     }

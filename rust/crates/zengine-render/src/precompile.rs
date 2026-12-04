@@ -12,21 +12,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "emscripten"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use zengine_assets::{AssetDatabase, Material};
 use zengine_core::{Json, log_warn};
 
+#[cfg(not(target_os = "emscripten"))]
 use crate::compute::{KERNEL_DEFINES, kernel_source};
+#[cfg(not(target_os = "emscripten"))]
 use crate::custom;
 use crate::dxc::Stage;
+#[cfg(not(target_os = "emscripten"))]
 use crate::program::{
     precompile_dxil_stage, precompile_glsl_stage_with, precompile_stage, precompile_wgsl_stage_with, webgl_defines,
 };
+#[cfg(not(target_os = "emscripten"))]
 use crate::renderer::{BUILTIN_BINDLESS_STAGES, BUILTIN_STAGES, cascade_kernels, culling_kernels};
-use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY, resolve_set};
+#[cfg(not(target_os = "emscripten"))]
+use crate::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
+use crate::shader::{ShaderAsset, resolve_set};
+#[cfg(not(target_os = "emscripten"))]
 use crate::shaders::ShaderLibrary;
+#[cfg(not(target_os = "emscripten"))]
 use crate::vfx::{VFX_DEFINES, VFX_STAGES, VfxAsset, effect_source};
 
 /// Variants of one pass past this many are not precompiled (they compile when first used).
@@ -91,6 +100,7 @@ pub fn pass_variants(s: &ShaderAsset, pass: usize, materials: &[&Material]) -> (
 }
 
 /// One stage to compile: source, entry point, stage, defines, SPIR-V with semantics (vertex input mapping).
+#[cfg(not(target_os = "emscripten"))]
 type Job = (Arc<String>, String, Stage, Vec<String>, bool);
 
 /// What a build's cache holds of each stage.
@@ -170,6 +180,27 @@ pub fn precompile_with(
 }
 
 /// [`precompile_with`] with explicit web shader translators (from `zengine-shader-web`).
+#[cfg(target_os = "emscripten")]
+#[allow(clippy::too_many_arguments)]
+pub fn precompile_with_translators(
+    _db: &mut AssetDatabase,
+    _dir: &Path,
+    _materials: &[Arc<Material>],
+    _shaders: &[String],
+    _compute: &[String],
+    _effects: &[String],
+    _extra: &[&str],
+    _outputs: Outputs,
+    _translators: WebTranslators,
+) -> PrecompileReport {
+    PrecompileReport {
+        errors: vec!["precompiling shaders is not supported in web players".into()],
+        ..Default::default()
+    }
+}
+
+/// [`precompile_with`] with explicit web shader translators (from `zengine-shader-web`).
+#[cfg(not(target_os = "emscripten"))]
 #[allow(clippy::too_many_arguments)]
 pub fn precompile_with_translators(
     db: &mut AssetDatabase,
@@ -384,6 +415,7 @@ pub fn precompile_with_translators(
 }
 
 /// The jobs on all cores (DXC runs as one process per stage), results in job order.
+#[cfg(not(target_os = "emscripten"))]
 fn compile_all(
     jobs: &[Job],
     dir: &Path,
@@ -432,6 +464,7 @@ fn compile_all(
 }
 
 /// Writes the manifest (left alone when unchanged, so incremental builds do not copy it again).
+#[cfg(not(target_os = "emscripten"))]
 fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<PathBuf, String> {
     let mut shaders = serde_json::Map::new();
     for ((path, pass), variants) in manifest {

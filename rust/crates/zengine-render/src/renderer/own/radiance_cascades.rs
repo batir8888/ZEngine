@@ -9,9 +9,11 @@ use super::timers::Timers;
 use super::*;
 use crate::renderer::draw_list::{DrawGpu, List};
 use crate::renderer::environment::AutoSky;
+#[cfg(not(target_os = "emscripten"))]
+use crate::renderer::rc_scene::kernel_source;
 use crate::renderer::rc_scene::{
     BOXES, CASCADES, COUNTS, Gather, PROBES, REACH, RcScene, SIDES, SPACINGS, corner_around, gpu_lights, gpu_sky,
-    kernel_source, left_centre, rt_lights,
+    left_centre, rt_lights,
 };
 use crate::rhi::{BufferRange, BufferUsage, Dimension};
 use std::collections::hash_map::Entry;
@@ -68,7 +70,19 @@ struct Kernels<B: OwnBackend> {
 
 impl<B: OwnBackend> Kernels<B> {
     fn new(device: &B::Device) -> Result<Kernels<B>, String> {
+        #[cfg(target_os = "emscripten")]
+        let kernel = |entry: &str| -> Result<B::Pipeline, String> {
+            let (code, _) = B::compile_stage_hashed(
+                crate::program::shader_hashes::RADIANCE_CASCADES_HASH,
+                entry,
+                Stage::Compute,
+                &[],
+            )?;
+            device.create_compute_pipeline(&code)
+        };
+        #[cfg(not(target_os = "emscripten"))]
         let source = kernel_source();
+        #[cfg(not(target_os = "emscripten"))]
         let kernel = |entry: &str| -> Result<B::Pipeline, String> {
             let (code, _) = B::compile_stage(&source, entry, Stage::Compute, &[])?;
             device.create_compute_pipeline(&code)

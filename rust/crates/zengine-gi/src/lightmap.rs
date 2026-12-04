@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zengine_assets::{AssetDatabase, Mesh};
-use zengine_core::ObjectId;
+use zengine_assets::{AssetDatabase, Material, Mesh};
+use zengine_core::{Json, ObjectId, files};
 use zengine_math::{Mat4, Vec2, Vec3};
 use zengine_scene::components::MeshRenderer;
 use zengine_scene::{Scene, static_flags};
@@ -25,10 +25,71 @@ pub struct LightmapTarget {
     pub scale: f32,
 }
 
+fn strip_hlsl_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('/', Some('/')) => {
+                while chars.peek().is_some_and(|&c| c != '\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            ('/', Some('*')) => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        out.push('\n');
+                    }
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn shader_takes_lightmap(db: &AssetDatabase, shader_ref: &str, cache: &mut HashMap<String, bool>) -> bool {
+    if shader_ref == "Unlit" {
+        return false;
+    }
+    if !Material::is_custom_shader(shader_ref) {
+        return true;
+    }
+    if let Some(&cached) = cache.get(shader_ref) {
+        return cached;
+    }
+    let path = db.path_from_ref(shader_ref);
+    let takes = if path.is_empty() {
+        true
+    } else if let Ok(text) = files::read_text_file(db.absolute_path(&path)) {
+        if path.to_ascii_lowercase().ends_with(".shadergraph") {
+            serde_json::from_str::<Json>(&text).is_ok_and(|j| {
+                j.get("subgraph").and_then(Json::as_bool) != Some(true)
+                    && j.get("target").and_then(Json::as_str) != Some("Unlit")
+            })
+        } else {
+            strip_hlsl_comments(&text).contains("ZENGINE_TRANSFER_LIGHTMAP")
+        }
+    } else {
+        true
+    };
+    cache.insert(shader_ref.to_owned(), takes);
+    takes
+}
+
 /// The renderers of `scene` that get lightmaps: MeshRenderers on objects marked Contribute GI (enabled, active, rigid
-/// meshes, Scale In Lightmap above 0).
+/// meshes, Scale In Lightmap above 0) whose material supports lightmaps.
 pub fn lightmap_targets(db: &mut AssetDatabase, scene: &Scene) -> Vec<LightmapTarget> {
     let mut out = Vec::new();
+    let mut shader_lm: HashMap<String, bool> = HashMap::new();
     for (id, mr) in scene.iter::<MeshRenderer>() {
         let Some(go) = scene.component_owner(id) else { continue };
         let static_gi = scene.get(go).is_some_and(|g| g.static_flags & static_flags::CONTRIBUTE_GI != 0);
@@ -36,6 +97,12 @@ pub fn lightmap_targets(db: &mut AssetDatabase, scene: &Scene) -> Vec<LightmapTa
             || mr.lightmap_scale <= 0.0
             || !scene.component(id).is_some_and(|e| e.enabled)
             || !scene.active_in_hierarchy(go)
+        {
+            continue;
+        }
+        if !mr.material.is_empty()
+            && let Some(mat) = db.load_material(&mr.material)
+            && !shader_takes_lightmap(db, &mat.shader, &mut shader_lm)
         {
             continue;
         }

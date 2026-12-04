@@ -33,6 +33,15 @@ pub(super) struct Programs<B: OwnBackend> {
 
 impl<B: OwnBackend> Programs<B> {
     pub(super) fn new(device: &B::Device) -> Result<Self, String> {
+        #[cfg(target_os = "emscripten")]
+        let pipelines = crate::program::shader_hashes::FSR3_HASHES
+            .iter()
+            .map(|&hash| {
+                let (code, _) = B::compile_stage_hashed(hash, "CS", Stage::Compute, &[])?;
+                device.create_compute_pipeline(&code)
+            })
+            .collect::<Result<_, String>>()?;
+        #[cfg(not(target_os = "emscripten"))]
         let pipelines = fsr3::KERNELS
             .iter()
             .map(|src| {

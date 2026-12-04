@@ -81,6 +81,7 @@ use zengine_math::Vec4;
 /// time). FrameCB/ObjectCB must match the structs in `renderer::cb`.
 pub const ZENGINE_LIBRARY: &str = include_str!("../shaders/zengine.hlsl");
 /// The built-in shaders of the renderer (compiled after [`ZENGINE_LIBRARY`]).
+#[cfg(not(target_os = "emscripten"))]
 pub const BUILTIN_SHADERS: &str = include_str!("../shaders/builtin.hlsl");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

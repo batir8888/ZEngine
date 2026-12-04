@@ -65,3 +65,24 @@ fn builtin_shaders_pass_naga() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn precomputed_shader_hashes_match_sources() {
+    use zengine_render::program::{shader_hashes as h, source_hash};
+    use zengine_render::renderer::{cascade_kernels, culling_kernels, fsr3_kernels};
+
+    assert_eq!(h::BUILTIN_HASH, source_hash(&format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}")));
+    let fsr3: Vec<_> = fsr3_kernels().collect();
+    assert_eq!(fsr3.len(), h::FSR3_HASHES.len());
+    for (i, (src, _)) in fsr3.iter().enumerate() {
+        assert_eq!(h::FSR3_HASHES[i], source_hash(src), "fsr3 kernel {i}");
+    }
+    let cull = culling_kernels();
+    let hash_for = |entry: &str| cull.iter().find(|k| k.1 == entry).map(|k| source_hash(&k.0)).unwrap();
+    assert_eq!(h::CULLING_HI_Z_HASH, hash_for("CSHiZFromDepth"));
+    assert_eq!(h::CULLING_HI_Z_HASH, hash_for("CSHiZDownsample"));
+    assert_eq!(h::CULLING_INSTANCE_HASH, hash_for("CSInstanceCull"));
+    assert_eq!(h::CULLING_ITEMS_HASH, hash_for("CSOcclusionItemsEarly"));
+    assert_eq!(h::CULLING_INSTANCES_HASH, hash_for("CSOcclusionBatchEarly"));
+    assert_eq!(h::RADIANCE_CASCADES_HASH, source_hash(&cascade_kernels().next().unwrap().0));
+}

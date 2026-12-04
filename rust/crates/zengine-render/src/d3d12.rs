@@ -91,6 +91,16 @@ pub fn compile_stage(
     crate::program::compile_dxil_cached(source, entry, stage, defines)
 }
 
+/// [`compile_stage`] keyed by precomputed [`crate::program::source_hash`].
+pub fn compile_stage_hashed(
+    source_hash: u64,
+    entry: &str,
+    stage: crate::dxc::Stage,
+    defines: &[String],
+) -> Result<(Vec<u8>, String), String> {
+    crate::program::compile_dxil_cached_hashed(source_hash, entry, stage, defines)
+}
+
 /// A compute kernel with ray queries as pipelines take it (shader model 6.5), with DXC's listing.
 pub fn compile_ray_kernel(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     crate::passthrough::dxil(source, entry, defines)

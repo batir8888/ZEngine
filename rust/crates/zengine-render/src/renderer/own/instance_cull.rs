@@ -91,8 +91,19 @@ impl<B: OwnBackend> InstanceCull<B> {
     ) -> Result<Culled<B>, String> {
         let range = r.instances.as_ref().expect("a chunk");
         if self.pipeline.is_none() {
-            let (source, entry) = culling_kernels().into_iter().find(|k| k.1 == "CSInstanceCull").expect("a kernel");
-            let (dxil, _) = B::compile_stage(&source, entry, Stage::Compute, &[])?;
+            #[cfg(target_os = "emscripten")]
+            let (dxil, _) = B::compile_stage_hashed(
+                crate::program::shader_hashes::CULLING_INSTANCE_HASH,
+                "CSInstanceCull",
+                Stage::Compute,
+                &[],
+            )?;
+            #[cfg(not(target_os = "emscripten"))]
+            let (dxil, _) = {
+                let (source, entry) =
+                    culling_kernels().into_iter().find(|k| k.1 == "CSInstanceCull").expect("a kernel");
+                B::compile_stage(&source, entry, Stage::Compute, &[])?
+            };
             self.pipeline = Some(device.create_compute_pipeline(&dxil)?);
         }
         let (visible, args) = self.buffers(device, r)?;

@@ -20,7 +20,9 @@ use crate::dxc::Stage;
 use crate::gpu::GraphicsApi;
 use crate::program::{BindKind, Blend, DepthMode, PipelineKey, VertexKind};
 use crate::resources::{Cache, View};
-use crate::shader::{BUILTIN_SHADERS, ShaderAsset, ZENGINE_LIBRARY};
+use crate::shader::ShaderAsset;
+#[cfg(not(target_os = "emscripten"))]
+use crate::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use crate::shaders::ShaderLibrary;
 use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, RenderTarget};
 use crate::{custom, resources, rhi};
@@ -492,6 +494,7 @@ pub const BUILTIN_BINDLESS_STAGES: [(&str, Stage); 6] = [
 
 /// The compute kernels of GPU culling ([`occlusion`], [`instance_cull`]): HLSL sources and their entry points,
 /// compiled without defines when first used (and precompiled by builds).
+#[cfg(not(target_os = "emscripten"))]
 pub fn culling_kernels() -> [(String, &'static str); 7] {
     let test = include_str!("../shaders/occlusion_test.hlsl");
     let hi_z = include_str!("../shaders/hi_z.hlsl");
@@ -510,11 +513,13 @@ pub fn culling_kernels() -> [(String, &'static str); 7] {
 }
 
 /// FSR 3.1 compute stages compiled into the game's shader cache.
+#[cfg(not(target_os = "emscripten"))]
 pub fn fsr3_kernels() -> impl ExactSizeIterator<Item = (String, &'static str)> {
     fsr3::KERNELS.into_iter().map(|source| (source.to_owned(), "CS"))
 }
 
 /// The compute kernels of real-time light probes.
+#[cfg(not(target_os = "emscripten"))]
 pub fn cascade_kernels() -> impl Iterator<Item = (String, &'static str)> {
     let source = rc_scene::kernel_source();
     rc_scene::KERNELS.into_iter().map(move |entry| (source.clone(), entry))

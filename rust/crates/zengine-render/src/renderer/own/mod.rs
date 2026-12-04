@@ -830,11 +830,25 @@ fn builtin_program<B: OwnBackend>(vs: &str, ps: Option<&str>) -> Result<Program,
 }
 
 fn builtin_program_defines<B: OwnBackend>(vs: &str, ps: Option<&str>, defines: &[String]) -> Result<Program, String> {
-    let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
-    let (vs, listing) = B::compile_stage(&source, vs, Stage::Vertex, defines)?;
-    let ps = match ps {
-        Some(ps) => Some(B::compile_stage(&source, ps, Stage::Fragment, defines)?.0),
-        None => None,
+    #[cfg(target_os = "emscripten")]
+    let (vs, listing, ps) = {
+        let hash = crate::program::shader_hashes::BUILTIN_HASH;
+        let (vs, listing) = B::compile_stage_hashed(hash, vs, Stage::Vertex, defines)?;
+        let ps = match ps {
+            Some(ps) => Some(B::compile_stage_hashed(hash, ps, Stage::Fragment, defines)?.0),
+            None => None,
+        };
+        (vs, listing, ps)
+    };
+    #[cfg(not(target_os = "emscripten"))]
+    let (vs, listing, ps) = {
+        let source = format!("{ZENGINE_LIBRARY}{BUILTIN_SHADERS}");
+        let (vs, listing) = B::compile_stage(&source, vs, Stage::Vertex, defines)?;
+        let ps = match ps {
+            Some(ps) => Some(B::compile_stage(&source, ps, Stage::Fragment, defines)?.0),
+            None => None,
+        };
+        (vs, listing, ps)
     };
     let semantics = crate::dxil_reflect::input_semantics(&listing)?;
     let outputs = ps.is_some() as u32;

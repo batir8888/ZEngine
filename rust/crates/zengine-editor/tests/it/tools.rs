@@ -1014,3 +1014,90 @@ fn settings_window_text_field_label_lookup() {
     assert_eq!(text_field(p.root(), "Name").el(), t.el());
     let _ = Label::new("");
 }
+
+#[test]
+fn exe_resources_version_and_icon_encoding() {
+    use zengine_editor::panels::exe_resources::{ExeMeta, build_icon_resources, build_version_info, parse_version};
+
+    assert_eq!(parse_version("1.2.3.4"), [1, 2, 3, 4]);
+    assert_eq!(parse_version("0.6.0-beta.2"), [0, 6, 0, 0]);
+    assert_eq!(parse_version("2.5"), [2, 5, 0, 0]);
+
+    let meta = ExeMeta {
+        company: "Acme Corp".into(),
+        product: "Space Game".into(),
+        version: "1.4.2".into(),
+        file_name: "Space Game.exe".into(),
+        icon_path: None,
+    };
+    let ver = build_version_info(&meta);
+    let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+    assert!(ver.windows(utf16("Acme Corp").len()).any(|w| w == utf16("Acme Corp")));
+    assert!(ver.windows(utf16("Space Game").len()).any(|w| w == utf16("Space Game")));
+    assert!(ver.windows(utf16("1.4.2").len()).any(|w| w == utf16("1.4.2")));
+
+    let dir = tempfile::tempdir().unwrap();
+    let png = dir.path().join("icon.png");
+    let px = vec![200u8; 32 * 32 * 4];
+    assert!(zengine_assets::save_png(&png, 32, 32, &px));
+    let (icons, group) = build_icon_resources(&png).unwrap();
+    assert_eq!(icons.len(), 4);
+    assert_eq!(group.len(), 6 + 4 * 14);
+    assert!(icons.iter().all(|(_, data)| data.starts_with(b"\x89PNG")));
+}
+
+#[cfg(windows)]
+#[test]
+fn stamp_windows_exe_updates_version_and_icon_resources() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{
+        FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LoadLibraryExW, LoadResource, LockResource, SizeofResource,
+    };
+    use zengine_editor::panels::exe_resources::{ExeMeta, stamp_windows_exe};
+
+    let dir = tempfile::tempdir().unwrap();
+    let exe_copy = dir.path().join("My Custom Game.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &exe_copy).unwrap();
+
+    let png = dir.path().join("app.png");
+    let px = vec![120u8; 32 * 32 * 4];
+    assert!(zengine_assets::save_png(&png, 32, 32, &px));
+
+    let meta = ExeMeta {
+        company: "Studio Z".into(),
+        product: "My Custom Game".into(),
+        version: "2.1.0".into(),
+        file_name: "My Custom Game.exe".into(),
+        icon_path: Some(png),
+    };
+    stamp_windows_exe(&exe_copy, &meta).unwrap();
+
+    let wide: Vec<u16> = exe_copy.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `exe_copy` is loaded purely as a data file.
+    unsafe {
+        let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_DATAFILE);
+        assert!(!module.is_null());
+        let read_res = |ty: u16, id: u16| -> Vec<u8> {
+            let hr = FindResourceW(module, id as usize as *const u16, ty as usize as *const u16);
+            assert!(!hr.is_null(), "missing resource type={ty} id={id}");
+            let sz = SizeofResource(module, hr) as usize;
+            let hg = LoadResource(module, hr);
+            assert!(!hg.is_null());
+            let ptr = LockResource(hg) as *const u8;
+            assert!(!ptr.is_null() && sz > 0);
+            std::slice::from_raw_parts(ptr, sz).to_vec()
+        };
+        let ver = read_res(16, 1);
+        let utf16 = |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        assert!(ver.windows(utf16("Studio Z").len()).any(|w| w == utf16("Studio Z")));
+        assert!(ver.windows(utf16("My Custom Game").len()).any(|w| w == utf16("My Custom Game")));
+        assert!(ver.windows(utf16("2.1.0").len()).any(|w| w == utf16("2.1.0")));
+        let grp = read_res(14, 1);
+        assert_eq!(grp.len(), 6 + 4 * 14);
+        for id in 2..=5 {
+            assert!(read_res(3, id).starts_with(b"\x89PNG"));
+        }
+        FreeLibrary(module);
+    }
+}
