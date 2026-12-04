@@ -40,6 +40,8 @@ pub(super) struct Caster {
     pub(super) chunk: bool,
     /// Skinned: drawn on its own with its bone palette.
     pub(super) skin: bool,
+    /// Non-skinned deformed MeshRenderer: drawn on its own with its deformed vertex buffer.
+    pub(super) deformed: bool,
     pub(super) group: (usize, u32),
 }
 
@@ -96,6 +98,7 @@ impl<B: OwnBackend> Casters<B> {
                 two_sided: d.mat.double_sided,
                 chunk: d.r.instances.is_some(),
                 skin: d.r.skin.is_some(),
+                deformed: matches!(d.r.kind, crate::renderer::draw_list::DrawKind::DeformedMesh(_)),
                 group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
             }
         };
@@ -143,10 +146,10 @@ impl<B: OwnBackend> Casters<B> {
             let of =
                 |kind: u8| (0..draws.len()).filter(move |&i| class[i] == kind).map(move |i| caster(i, kind == CUT));
             let mut p: Vec<Caster> = of(PLAIN).collect();
-            p.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin));
+            p.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin, c.deformed));
             let mut c: Vec<Caster> = of(CUT).collect();
-            c.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin));
-            let all = |c: &Caster| (c.draw, c.slot, c.mesh, c.two_sided, c.chunk, c.skin, c.group);
+            c.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin, c.deformed));
+            let all = |c: &Caster| (c.draw, c.slot, c.mesh, c.two_sided, c.chunk, c.skin, c.deformed, c.group);
             assert!(p.iter().map(all).eq(plain.iter().map(all)), "plain casters");
             assert!(c.iter().map(all).eq(cut.iter().map(all)), "cutout casters");
         }
@@ -188,7 +191,7 @@ impl<'a, B: OwnBackend> CasterKeys<'a, B> {
             let casters = self.casters.plain.iter().chain(&self.casters.cut);
             casters
                 .map(|c| {
-                    (!c.skin).then(|| {
+                    (!c.skin && !c.deformed).then(|| {
                         let d = &self.draws[c.draw as usize];
                         let mut h = rustc_hash::FxHasher::default();
                         c.mesh.hash(&mut h);
@@ -355,11 +358,11 @@ fn shadow_pass<B: OwnBackend>(
     let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
     let mut commands: Vec<rhi::DrawIndexed> = Vec::new();
     let mut draw_runs = |list: &mut B::CommandList, programs: [&Program; 2], run: &[&Caster], multi: bool| {
-        let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin);
+        let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin, c.deformed);
         let mut pooled: Vec<(bool, u32, &[&Caster])> = Vec::new();
         for same in run.chunk_by(|a, b| key(a) == key(b)) {
             let (mesh, two_sided) = (&draws[same[0].draw as usize].r.gpu, same[0].two_sided);
-            if multi && !same[0].skin && !same[0].chunk && mesh.page != NO_PAGE {
+            if multi && !same[0].skin && !same[0].deformed && !same[0].chunk && mesh.page != NO_PAGE {
                 pooled.push((two_sided, mesh.page, same));
                 continue;
             }
@@ -373,6 +376,25 @@ fn shadow_pass<B: OwnBackend>(
                     let (vb, offset) = pose.vertices(mesh);
                     list.set_vertex_buffer(0, vb, offset);
                     list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
+                    list.draw_indexed(mesh.indices, 1, 0, 0, 0);
+                }
+                continue;
+            }
+            if same[0].deformed {
+                let program = programs[0];
+                list.set_pipeline(pipelines.get(
+                    device,
+                    program,
+                    &key_of(program, VertexKind::MeshInstanced, two_sided),
+                )?);
+                list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                for c in same {
+                    let r = draws[c.draw as usize].r;
+                    let (vb, offset) =
+                        r.deformed_vertices.as_ref().map_or((&*mesh.vb, mesh.vb_offset()), |(b, _)| (b.as_ref(), 0));
+                    list.set_vertex_buffer(0, vb, offset);
+                    let one = InstanceData::new(&r.world, None);
+                    list.set_vertex_data(1, bytemuck::bytes_of(&one))?;
                     list.draw_indexed(mesh.indices, 1, 0, 0, 0);
                 }
                 continue;
@@ -543,7 +565,13 @@ fn shadow_pass<B: OwnBackend>(
         if let Some(feedback) = &run.material.feedback {
             super::super::virtual_textures::bind_feedback::<B>(list, feedback)?;
         }
-        let (vb, offset) = pose.map_or((&*mesh.vb, mesh.vb_offset()), |p| p.vertices(mesh));
+        let (vb, offset) = if let Some(p) = pose {
+            p.vertices(mesh)
+        } else if let Some((b, _)) = &r0.deformed_vertices {
+            (b.as_ref(), 0)
+        } else {
+            (&*mesh.vb, mesh.vb_offset())
+        };
         list.set_vertex_buffer(0, vb, offset);
         list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
         if let Some(pose) = pose {
@@ -633,7 +661,8 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             else {
                 continue;
             };
-            let instanced = d.r.skin.is_none() && d.r.block.is_none() && caster.instancing;
+            let instanced =
+                d.r.skin.is_none() && d.r.deformed_vertices.is_none() && d.r.block.is_none() && caster.instancing;
             if let Some(run) = context.caster(&s, d.mat, d.r, instanced)? {
                 own_casters.insert(i as u32, (run, instanced));
             }

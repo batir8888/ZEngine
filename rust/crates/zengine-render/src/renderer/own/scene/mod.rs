@@ -410,6 +410,14 @@ impl<B: OwnBackend> State<B> {
                     }
                     None => false,
                 },
+                DrawKind::DeformedMesh(mid) => {
+                    let (vertices, reach) = match pass.morphs.of_mesh(device, scene, mid, &draw_list[i].mesh) {
+                        Some((v, reach)) => (Some(v), reach),
+                        None => (None, 0.0),
+                    };
+                    draw_list.deformed_mesh(i, vertices, reach);
+                    true
+                }
                 DrawKind::Mesh => true,
             };
             if !drawn {

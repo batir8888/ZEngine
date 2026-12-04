@@ -188,6 +188,9 @@ impl<B: OwnBackend> Default for Morph<B> {
     }
 }
 
+/// Deformed non-skinned vertex buffer, version, and max displacement reach in mesh space.
+pub(super) type DeformedMesh<B> = ((Arc<<B as OwnBackend>::Buffer>, u64), f32);
+
 /// The vertices of the skinned renderers that draw their own, by scene and object, the count of updates and the
 /// vertices to write this update.
 pub(super) struct Morphs<B: OwnBackend> {
@@ -247,11 +250,53 @@ impl<B: OwnBackend> Morphs<B> {
         (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
         Some((buffer, m.version))
     }
+
+    /// The vertices of non-skinned mesh renderer `mid` with its deformers applied to `mesh`, queued in `writes`
+    /// when they change; None when nothing moves or without memory for them (returns buffer, version, and reach).
+    pub(super) fn of_mesh(
+        &mut self,
+        device: &B::Device,
+        scene: &Scene,
+        mid: ObjectId,
+        mesh: &Arc<zengine_assets::Mesh>,
+    ) -> Option<DeformedMesh<B>> {
+        let renderer = scene.get_as::<MeshRenderer>(mid)?;
+        let moving = || renderer.deformers_of(mesh.vertices.len()).filter(|d| !d.is_rest());
+        let mut versions = [0u64; 2];
+        let mut reach = 0.0f32;
+        for (v, d) in versions.iter_mut().zip(moving()) {
+            *v = d.version();
+            reach += d.reach();
+        }
+        if versions[0] == 0 {
+            return None;
+        }
+        let m = self.of.entry((scene.uid(), mid)).or_default();
+        m.used = self.update;
+        let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
+        let same = m.mesh == key && m.weights.is_empty() && m.deformers == versions;
+        if let Some(b) = m.buffers[m.slot].as_ref().filter(|_| same) {
+            return Some(((b.clone(), m.version), reach));
+        }
+        let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
+        m.slot = (m.slot + 1) % m.buffers.len();
+        if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
+            m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
+        }
+        mesh.deformed_vertices(&[], moving(), &mut self.vertices);
+        let buffer = m.buffers[m.slot].clone().expect("made");
+        self.next_version += 1;
+        m.version = self.next_version;
+        self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
+        (m.mesh, m.weights, m.deformers) = (key, Vec::new(), versions);
+        Some(((buffer, m.version), reach))
+    }
 }
 
 impl<B: OwnBackend> DrawGpu for OwnDraws<B> {
     type Mesh = Arc<OwnMesh<B>>;
     type Skin = Arc<OwnPose<B>>;
+    type Vertices = (Arc<B::Buffer>, u64);
     type Instances = Arc<B::Buffer>;
     fn deformable(mesh: &Arc<OwnMesh<B>>) -> bool {
         mesh.skin.is_some()

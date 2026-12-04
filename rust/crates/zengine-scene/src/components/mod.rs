@@ -26,9 +26,10 @@ pub use animation::Animator;
 pub use audio::{AudioListener, AudioReverbZone, AudioSource};
 pub use cloth::{
     CLOTH_AXIS_NAMES, CLOTH_BONE, CLOTH_COLLIDE_EDGE, CLOTH_COLLIDE_NONE, CLOTH_COLLIDE_POINT, CLOTH_COLLISION_NAMES,
-    CLOTH_CONNECTION_NAMES, CLOTH_LINES, CLOTH_LOOP, CLOTH_MESH, CLOTH_PRESET_NAMES, CLOTH_SEQUENCE, CLOTH_SPRING,
-    CLOTH_TELEPORT_KEEP, CLOTH_TELEPORT_NAMES, CLOTH_TELEPORT_RESET, CLOTH_TYPE_NAMES, Cloth, ClothCapsuleCollider,
-    ClothCommands, ClothPlaneCollider, ClothSphereCollider,
+    CLOTH_CONNECTION_NAMES, CLOTH_LINES, CLOTH_LOOP, CLOTH_MESH, CLOTH_PAINT_FIXED, CLOTH_PAINT_MOVE, CLOTH_PAINT_NONE,
+    CLOTH_PAINT_OUT, CLOTH_PRESET_NAMES, CLOTH_SEQUENCE, CLOTH_SPRING, CLOTH_TELEPORT_KEEP, CLOTH_TELEPORT_NAMES,
+    CLOTH_TELEPORT_RESET, CLOTH_TYPE_NAMES, Cloth, ClothCapsuleCollider, ClothCommands, ClothPlaneCollider,
+    ClothSphereCollider, DepthCurve,
 };
 pub use deformer::{MAX_DEFORMER_NODES, VertexDeformer};
 pub use effects::{EmitterTransform, Particle, ParticleSystem, VisualEffect, WindSource, WindZone};

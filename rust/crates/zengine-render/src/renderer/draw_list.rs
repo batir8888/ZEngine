@@ -21,6 +21,8 @@ pub(super) trait DrawGpu {
     type Mesh: Clone;
     /// A skinned record's bone palette of this frame.
     type Skin: Clone;
+    /// A deformed mesh record's vertex buffer and monotonic version.
+    type Vertices: Clone;
     /// A chunked instance batch's instance data.
     type Instances: Clone;
     /// Can the mesh be skinned (it has skin data on the GPU)?
@@ -55,6 +57,8 @@ pub(super) struct Rec<G: DrawGpu> {
     pub(super) bones: Vec<ObjectId>,
     /// Skinned: this frame's bone palette (bind pose * bone world), shared by every pass.
     pub(super) skin: Option<G::Skin>,
+    /// Deformed non-skinned MeshRenderer: per-frame vertex buffer, shared by every pass.
+    pub(super) deformed_vertices: Option<G::Vertices>,
     /// A chunk of an instance batch: its instances, drawn with their matrices instead of `world`.
     pub(super) instances: Option<InstanceRange<G::Instances>>,
 }
@@ -80,6 +84,8 @@ pub(super) type ChunkUpload<'a, G> = dyn FnMut(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DrawKind {
     Mesh,
+    /// A MeshRenderer with a script or cloth deformer: vertices update when the deformer changes.
+    DeformedMesh(ObjectId),
     /// The SkinnedMeshRenderer: bone palette and bounds follow the bones.
     Skinned(ObjectId),
     /// The Terrain: its mesh follows height edits.
@@ -522,7 +528,7 @@ impl<G: DrawGpu> List<G> {
             }
             let place = |list: &mut Self, i: usize| {
                 let r = list.rec_mut(i);
-                if r.kind == DrawKind::Mesh {
+                if matches!(r.kind, DrawKind::Mesh | DrawKind::DeformedMesh(_)) {
                     r.world = scene.world_at_slot(r.slot);
                     r.normal = scene.normal_at_slot(r.slot);
                     let b = mesh_bounds(&r.mesh, &r.world);
@@ -668,6 +674,7 @@ impl<G: DrawGpu> List<G> {
             keywords,
             bones,
             skin: None,
+            deformed_vertices: None,
             instances: None,
         })
     }
@@ -760,6 +767,7 @@ impl<G: DrawGpu> List<G> {
                         keywords: Vec::new(),
                         bones: Vec::new(),
                         skin: None,
+                        deformed_vertices: None,
                         instances: Some(InstanceRange {
                             buffer: buffer.clone(),
                             batch: chunked as u32,
@@ -801,6 +809,7 @@ impl<G: DrawGpu> List<G> {
                     keywords: Vec::new(),
                     bones: Vec::new(),
                     skin: None,
+                    deformed_vertices: None,
                     instances: None,
                 }));
                 list.seqs.push(u64::MAX);
@@ -963,6 +972,24 @@ impl<G: DrawGpu> List<G> {
     /// Skinned record `i` posed for this frame: its bone palette on the GPU and the bounds around its bones.
     pub(super) fn posed(&mut self, i: usize, skin: G::Skin, bounds: Aabb) {
         self.rec_mut(i).skin = Some(skin);
+        self.set_bounds(i, bounds);
+    }
+
+    /// Deformed MeshRenderer record `i` updated for this frame: its GPU vertex buffer and padded world bounds.
+    pub(super) fn deformed_mesh(&mut self, i: usize, vertices: Option<G::Vertices>, reach: f32) {
+        let (world, mesh, mut bounds) = {
+            let r = self.rec_mut(i);
+            r.deformed_vertices = vertices;
+            (r.world, r.mesh.clone(), mesh_bounds(&r.mesh, &r.world))
+        };
+        if reach > 0.0 && bounds.is_valid() {
+            let axis = |a: usize| Vec3::new(world.m[a][0], world.m[a][1], world.m[a][2]).length();
+            let scale = axis(0).max(axis(1)).max(axis(2));
+            let pad = Vec3::new(reach * scale, reach * scale, reach * scale);
+            let _ = &mesh;
+            bounds.encapsulate_point(bounds.min - pad);
+            bounds.encapsulate_point(bounds.max + pad);
+        }
         self.set_bounds(i, bounds);
     }
 

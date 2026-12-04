@@ -91,7 +91,8 @@ pub(super) fn motion<B: OwnBackend>(
                 None
             }
         };
-        let mut vertices = (&*mesh.vb, mesh.vb_offset());
+        let mut vertices =
+            if let Some((b, _)) = &r.deformed_vertices { (b.as_ref(), 0) } else { (&*mesh.vb, mesh.vb_offset()) };
         let (program, vertex, count) = if let Some((now, old, prev_verts)) = skin {
             vertices = now.vertices(mesh);
             let prev = match prev_verts {

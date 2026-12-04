@@ -4,7 +4,7 @@
 //! vertices of a skinned mesh. Settings can change at any time; changing what is simulated (bones, renderer,
 //! pinning) restarts the simulation from the animated pose.
 
-use zengine_core::ObjectId;
+use zengine_core::{Json, ObjectId};
 use zengine_math::Vec3;
 
 use crate::{Archive, Component, PropInfo, p, p_asset, p_range};
@@ -15,6 +15,123 @@ pub const CLOTH_COLLISION_NAMES: &[&str] = &["None", "Point", "Edge"];
 pub const CLOTH_TELEPORT_NAMES: &[&str] = &["Reset", "Keep"];
 pub const CLOTH_PRESET_NAMES: &[&str] = &["Hair", "Long Hair", "Tail", "Skirt", "Cape", "Accessory", "Soft Body"];
 pub const CLOTH_AXIS_NAMES: &[&str] = &["X", "Y", "Z"];
+
+/// Per-vertex paint brush overrides for [`Cloth::paint_mask`].
+pub const CLOTH_PAINT_NONE: u8 = 0;
+pub const CLOTH_PAINT_FIXED: u8 = 1;
+pub const CLOTH_PAINT_MOVE: u8 = 2;
+pub const CLOTH_PAINT_OUT: u8 = 3;
+
+/// Smooth (clamped monotonic cubic Hermite) curve over normalized depth `t` in `0..=1` (0 = roots, 1 = tips).
+/// Empty `keys` falls back to linear interpolation between `start` and `end`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DepthCurve {
+    pub keys: Vec<(f32, f32)>,
+}
+
+impl DepthCurve {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Evaluates the curve at `t` in `[0, 1]`, falling back to `start + (end - start) * t` when empty.
+    pub fn evaluate(&self, t: f32, start: f32, end: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self.keys.len() {
+            0 => start + (end - start) * t,
+            1 => self.keys[0].1,
+            n => {
+                if t <= self.keys[0].0 {
+                    return self.keys[0].1;
+                }
+                if t >= self.keys[n - 1].0 {
+                    return self.keys[n - 1].1;
+                }
+                let mut i = 0;
+                while i + 1 < n && self.keys[i + 1].0 < t {
+                    i += 1;
+                }
+                let (x0, y0) = self.keys[i];
+                let (x1, y1) = self.keys[i + 1];
+                let h = x1 - x0;
+                if h <= 1e-6 {
+                    return y0;
+                }
+                // Fritsch-Carlson monotonic cubic tangents at i and i+1.
+                let slope = |a: usize, b: usize| {
+                    let dx = self.keys[b].0 - self.keys[a].0;
+                    if dx > 1e-6 { (self.keys[b].1 - self.keys[a].1) / dx } else { 0.0 }
+                };
+                let d_cur = slope(i, i + 1);
+                let tangent = |idx: usize| -> f32 {
+                    if idx == 0 || idx + 1 >= n {
+                        d_cur
+                    } else {
+                        let dl = slope(idx - 1, idx);
+                        let dr = slope(idx, idx + 1);
+                        if dl * dr <= 0.0 { 0.0 } else { 0.5 * (dl + dr) }
+                    }
+                };
+                let (mut m0, mut m1) = (tangent(i), tangent(i + 1));
+                if d_cur.abs() <= 1e-9 {
+                    m0 = 0.0;
+                    m1 = 0.0;
+                } else {
+                    let a = m0 / d_cur;
+                    let b = m1 / d_cur;
+                    let sq = a * a + b * b;
+                    if sq > 9.0 {
+                        let s = 3.0 / sq.sqrt();
+                        m0 = s * a * d_cur;
+                        m1 = s * b * d_cur;
+                    }
+                }
+                let u = ((t - x0) / h).clamp(0.0, 1.0);
+                let u2 = u * u;
+                let u3 = u2 * u;
+                let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                let h10 = u3 - 2.0 * u2 + u;
+                let h01 = -2.0 * u3 + 3.0 * u2;
+                let h11 = u3 - u2;
+                let out = h00 * y0 + h10 * h * m0 + h01 * y1 + h11 * h * m1;
+                if out.is_finite() { out } else { y0 + (y1 - y0) * u }
+            }
+        }
+    }
+
+    /// Inserts or replaces a keyframe near `t` (`0..=1`), keeping keys sorted by time.
+    pub fn set_key(&mut self, t: f32, v: f32) {
+        if !t.is_finite() || !v.is_finite() {
+            return;
+        }
+        let t = t.clamp(0.0, 1.0);
+        if let Some(existing) = self.keys.iter_mut().find(|(k, _)| (*k - t).abs() < 1e-4) {
+            existing.1 = v;
+        } else {
+            self.keys.push((t, v));
+            self.keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+    }
+
+    pub fn linear(start: f32, end: f32) -> Self {
+        Self { keys: vec![(0.0, start), (1.0, end)] }
+    }
+
+    pub fn ease_in(start: f32, end: f32) -> Self {
+        let mid = start + (end - start) * 0.15;
+        Self { keys: vec![(0.0, start), (0.5, mid), (1.0, end)] }
+    }
+
+    pub fn ease_out(start: f32, end: f32) -> Self {
+        let mid = start + (end - start) * 0.85;
+        Self { keys: vec![(0.0, start), (0.5, mid), (1.0, end)] }
+    }
+
+    pub fn s_curve(start: f32, end: f32) -> Self {
+        let d = end - start;
+        Self { keys: vec![(0.0, start), (0.25, start + d * 0.1), (0.75, start + d * 0.9), (1.0, end)] }
+    }
+}
 
 /// `Cloth::cloth_type`: chains of bones that hang from fixed roots.
 pub const CLOTH_BONE: i32 = 0;
@@ -157,6 +274,17 @@ pub struct Cloth {
     /// How strongly wind zones push the cloth.
     pub wind: f32,
 
+    /// Per-vertex editor pin overrides ([`CLOTH_PAINT_NONE`], [`CLOTH_PAINT_FIXED`], [`CLOTH_PAINT_MOVE`], [`CLOTH_PAINT_OUT`]).
+    pub paint_mask: Vec<u8>,
+    /// When true, contacts separate rest-pose layer overlaps/crossings cleanly to `thickness`.
+    pub resolve_rest_penetration: bool,
+    /// Optional depth curves overriding or shaping the scalar/tip pairs (empty: use linear pair).
+    pub restoration_curve: DepthCurve,
+    pub radius_curve: DepthCurve,
+    pub damping_curve: DepthCurve,
+    pub inertia_curve: DepthCurve,
+    pub max_distance_curve: DepthCurve,
+
     pub commands: ClothCommands,
 }
 
@@ -212,7 +340,36 @@ impl Default for Cloth {
             teleport_angle: 90.0,
             teleport_mode: CLOTH_TELEPORT_RESET,
             wind: 1.0,
+            paint_mask: Vec::new(),
+            resolve_rest_penetration: true,
+            restoration_curve: DepthCurve::default(),
+            radius_curve: DepthCurve::default(),
+            damping_curve: DepthCurve::default(),
+            inertia_curve: DepthCurve::default(),
+            max_distance_curve: DepthCurve::default(),
             commands: ClothCommands::default(),
+        }
+    }
+}
+
+/// Serializes/deserializes an optional [`DepthCurve`] as `[[t, v], ...]` (or null when empty).
+fn describe_curve(ar: &mut dyn Archive, name: &'static str, curve: &mut DepthCurve) {
+    let mut j = if !ar.reading() && !curve.is_empty() {
+        Json::Array(curve.keys.iter().map(|&(t, v)| Json::Array(vec![Json::from(t), Json::from(v)])).collect())
+    } else {
+        Json::Null
+    };
+    ar.raw(&p(name).hidden(), &mut j);
+    if ar.reading() {
+        curve.keys.clear();
+        if let Some(arr) = j.as_array() {
+            for item in arr {
+                if let Some([t, v]) =
+                    item.as_array().and_then(|pair| Some([pair.first()?.as_f64()?, pair.get(1)?.as_f64()?]))
+                {
+                    curve.set_key(t as f32, v as f32);
+                }
+            }
         }
     }
 }
@@ -324,6 +481,25 @@ impl Component for Cloth {
         ar.float(&p("teleportAngle"), &mut self.teleport_angle);
         ar.choice(&p("teleportMode"), &mut self.teleport_mode, CLOTH_TELEPORT_NAMES);
         ar.float(&p("wind"), &mut self.wind);
+        ar.bool(&p("resolveRestPenetration"), &mut self.resolve_rest_penetration);
+
+        let mut mask_json = if !ar.reading() && !self.paint_mask.is_empty() {
+            Json::Array(self.paint_mask.iter().map(|&v| Json::from(v)).collect())
+        } else {
+            Json::Null
+        };
+        ar.raw(&used(p("paintMask").hidden(), mesh), &mut mask_json);
+        if ar.reading() {
+            self.paint_mask.clear();
+            if let Some(arr) = mask_json.as_array() {
+                self.paint_mask.extend(arr.iter().map(|v| v.as_u64().unwrap_or(0).min(3) as u8));
+            }
+        }
+        describe_curve(ar, "restorationCurve", &mut self.restoration_curve);
+        describe_curve(ar, "radiusCurve", &mut self.radius_curve);
+        describe_curve(ar, "dampingCurve", &mut self.damping_curve);
+        describe_curve(ar, "inertiaCurve", &mut self.inertia_curve);
+        describe_curve(ar, "maxDistanceCurve", &mut self.max_distance_curve);
     }
 
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {

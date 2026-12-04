@@ -605,7 +605,12 @@ pub(super) fn draw_source(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectI
         }
         keywords = mr.keywords.clone();
         let mesh = db.load_mesh(&mr.mesh);
-        (DrawKind::Mesh, mesh?, db.load_material(&mr.material), mr.tint, mr.cast_shadows, mr.receive_shadows)
+        let kind = if mr.deformer.is_some() || mr.cloth_deformer.is_some() {
+            DrawKind::DeformedMesh(mid)
+        } else {
+            DrawKind::Mesh
+        };
+        (kind, mesh?, db.load_material(&mr.material), mr.tint, mr.cast_shadows, mr.receive_shadows)
     } else if let Some(sid) = scene.find_component::<SkinnedMeshRenderer>(go)
         && enabled(scene, sid)
     {

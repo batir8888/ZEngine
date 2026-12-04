@@ -309,3 +309,49 @@ fn uastc_high_quality_and_normal_maps_transcode_to_modern_targets() {
     let uastc = encode_uastc(&[(&rgba, 64, 64)], true, 1, 1.0).unwrap();
     assert!(zengine_basisu::Ktx2::open(&uastc).unwrap().is_uastc);
 }
+
+#[test]
+fn etc2_and_astc_decode_on_cpu_for_paint_maps() {
+    let mut px = vec![0u8; 16 * 16 * 4];
+    for y in 0..16 {
+        for x in 0..16 {
+            let i = (y * 16 + x) * 4;
+            let (r, g, a) = match (x < 8, y < 8) {
+                (true, true) => (255, 0, 255),
+                (false, true) => (0, 255, 255),
+                (true, false) => (0, 0, 128),
+                (false, false) => (255, 0, 64),
+            };
+            px[i..i + 4].copy_from_slice(&[r, g, 0, a]);
+        }
+    }
+    let ktx = encode_uastc(&[(&px, 16, 16)], true, 2, 1.0).unwrap();
+    let k = zengine_basisu::Ktx2::open(&ktx).unwrap();
+    for (target, fmt) in [
+        (zengine_basisu::Target::Etc1, TextureFormat::Etc2Rgb),
+        (zengine_basisu::Target::Etc2Rgba, TextureFormat::Etc2Rgba),
+        (zengine_basisu::Target::Astc4x4, TextureFormat::Astc4x4),
+    ] {
+        let blocks = k.transcode(0, target).unwrap();
+        let mut tex = Texture { width: 16, height: 16, mips: vec![blocks], format: fmt, ..Default::default() };
+        assert!(import::decode_compressed(&mut tex), "{fmt:?}");
+        assert_eq!(tex.format, TextureFormat::Rgba8);
+        assert_eq!(tex.rgba.len(), 16 * 16 * 4);
+        let at = |x: usize, y: usize| {
+            let i = (y * 16 + x) * 4;
+            [tex.rgba[i], tex.rgba[i + 1], tex.rgba[i + 2], tex.rgba[i + 3]]
+        };
+        let red = at(2, 2);
+        let green = at(10, 2);
+        let black = at(2, 10);
+        assert!(red[0] > 200 && red[1] < 50, "{fmt:?} red={red:?}");
+        assert!(green[1] > 200 && green[0] < 50, "{fmt:?} green={green:?}");
+        assert!(black[0] < 40 && black[1] < 40, "{fmt:?} black={black:?}");
+        if fmt != TextureFormat::Etc2Rgb {
+            let alpha_mid = at(2, 10)[3];
+            let alpha_low = at(10, 10)[3];
+            assert!((alpha_mid as i32 - 128).abs() < 20, "{fmt:?} alpha_mid={alpha_mid}");
+            assert!((alpha_low as i32 - 64).abs() < 20, "{fmt:?} alpha_low={alpha_low}");
+        }
+    }
+}

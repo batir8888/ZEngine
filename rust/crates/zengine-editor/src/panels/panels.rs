@@ -281,6 +281,10 @@ pub struct State {
     pub terrain_mode: i32,
     pub terrain_radius: f32,
     pub terrain_strength: f32,
+    /// Cloth Inspector pin-painting brush & depth-curve editor state.
+    pub cloth_brush_mode: i32,
+    pub cloth_brush_radius: f32,
+    pub cloth_curve_slot: i32,
 }
 
 impl Default for State {
@@ -303,6 +307,9 @@ impl Default for State {
             terrain_mode: 0,
             terrain_radius: 8.0,
             terrain_strength: 6.0,
+            cloth_brush_mode: 0,
+            cloth_brush_radius: 0.15,
+            cloth_curve_slot: 0,
         }
     }
 }

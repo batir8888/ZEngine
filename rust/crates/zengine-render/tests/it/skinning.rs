@@ -873,3 +873,58 @@ fn deformer_and_morph_changes_write_motion_vectors_without_ghosting() {
     assert!(red(&px_rest, 44, 14) < 30, "morphed-to-rest cleared cleanly: {}", red(&px_rest, 44, 14));
     assert!(red(&px_rest, 44, 32) > 200, "rest pose bright: {}", red(&px_rest, 44, 32));
 }
+
+#[test]
+fn mesh_renderer_cloth_deformer_shifts_rendered_pixels() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(MorphStub)));
+    db.register_transient_material(
+        "test:unlit_white",
+        Some(Arc::new(Material { shader: "Unlit".into(), ..Default::default() })),
+    );
+    let mesh = format!("{MORPHED}#m0.0");
+    let mut scene = Scene::new();
+    let go = scene.create("ClothMesh", None);
+    let mr = scene
+        .add(go, MeshRenderer { mesh: mesh.clone(), material: "test:unlit_white".into(), ..MeshRenderer::default() })
+        .unwrap();
+    let mut d = VertexDeformer::new(&mesh, 8, 1, &[4, 5, 6, 7], &[0; 4], &[1.0; 4]).unwrap();
+    d.set(0, &[0.0, 1.2, 0.0], &[]);
+    scene.get_as_mut::<MeshRenderer>(mr).unwrap().cloth_deformer = Some(Box::new(d));
+
+    let mut rt = r.create_render_target(64, 64);
+    let look = |eye: Vec3| ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(eye.x, eye.y, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    let mut frame = |r: &mut Renderer, scene: &mut Scene, eye: Vec3| {
+        r.render_scene(&mut db, scene, &look(eye), &mut rt);
+        let px = r.readback_rgba(&rt).unwrap();
+        move |x: usize, y: usize| px[(y * 64 + x) * 4]
+    };
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let lifted = frame(&mut r, &mut scene, eye);
+    assert!(lifted(20, 32) > 150, "left half stays at rest");
+    assert!(lifted(44, 32) < 30, "right half lifted away");
+    assert!(lifted(44, 14) > 150, "right half drawn at lifted position");
+
+    // Moving deformer far outside original mesh bounds must also extend culling bounds.
+    scene.get_as_mut::<MeshRenderer>(mr).unwrap().cloth_deformer.as_mut().unwrap().set(0, &[20.0, 0.0, 0.0], &[]);
+    let far = frame(&mut r, &mut scene, Vec3::new(20.5, 0.0, -1.0));
+    assert!(far(32, 32) > 150, "deformed MeshRenderer outside rest bounds is drawn");
+
+    // Clearing cloth_deformer restores static rest rendering.
+    scene.get_as_mut::<MeshRenderer>(mr).unwrap().cloth_deformer = None;
+    let rest = frame(&mut r, &mut scene, eye);
+    assert!(rest(44, 32) > 150 && rest(44, 14) < 30, "cleared deformer returns to rest");
+}

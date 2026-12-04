@@ -2,15 +2,19 @@
 
 use std::cell::RefCell;
 
-use zengine_cloth::{Attribute, ClothDebug, Preview, Shape};
+use zengine_cloth::{Attribute, ClothDebug, Preview, Shape, apply_paint_brush, inspect_paint};
 use zengine_core::{FastMap, ObjectId};
 use zengine_engine::PlayState;
-use zengine_math::{Color, Vec3};
+use zengine_math::{Color, Ray, Vec3};
 use zengine_render::Renderer;
-use zengine_scene::components::{CLOTH_PRESET_NAMES, Cloth};
+use zengine_scene::components::{
+    CLOTH_MESH, CLOTH_PAINT_FIXED, CLOTH_PAINT_MOVE, CLOTH_PAINT_NONE, CLOTH_PAINT_OUT, CLOTH_PRESET_NAMES, Cloth,
+    DepthCurve,
+};
 
 use crate::app::EditorApp;
 use crate::imtk::ui;
+use crate::panels::canvas_uitk::Canvas;
 
 const COLLIDER: Color = Color::rgba(0.35, 0.95, 0.45, 1.0);
 /// Colliders of the selected cloth that live on other objects.
@@ -138,7 +142,100 @@ impl EditorApp {
         }
     }
 
-    /// Under a Cloth's fields: presets, a restart while playing and what it simulates.
+    /// Interactive Scene view pin-painting brush for mesh cloths in Edit mode; returns true when it owns the mouse.
+    pub(crate) fn cloth_paint_frame(&mut self, dl: &Canvas, sel: Option<ObjectId>, ray: &Ray) -> bool {
+        let Some(sel) = sel else { return false };
+        if !self.scene_view.cloth_paint || !self.scene_hovered || self.camera_drag != 0 || dl.alt || !self.editing() {
+            return false;
+        }
+        let Some(cid) = ({
+            let scene = self.scene();
+            scene
+                .find_component::<Cloth>(sel)
+                .filter(|&id| scene.get_as::<Cloth>(id).is_some_and(|c| c.cloth_type == CLOTH_MESH))
+        }) else {
+            return false;
+        };
+        let inspected = {
+            let scene = self.scene();
+            let Some(cloth) = scene.get_as::<Cloth>(cid) else { return false };
+            let Ok(mut db) = self.engine.db().try_borrow_mut() else { return false };
+            inspect_paint(&mut db, &scene, sel, cloth)
+        };
+        let Some((vertices, triangles)) = inspected else { return false };
+        if let Some(r) = self.renderer.as_mut() {
+            for v in &vertices {
+                let color = match v.state {
+                    CLOTH_PAINT_FIXED => Color::rgba(1.0, 0.3, 0.25, 1.0),
+                    CLOTH_PAINT_MOVE => Color::rgba(0.35, 1.0, 0.4, 1.0),
+                    _ => Color::rgba(0.55, 0.55, 0.55, 0.7),
+                };
+                let s = 0.004;
+                for axis in [Vec3::RIGHT, Vec3::UP, Vec3::FORWARD] {
+                    r.draw_line(v.position - axis * s, v.position + axis * s, color, false);
+                }
+            }
+        }
+        let dir = ray.dir.normalize();
+        let hit = ray_triangle_hit(ray.origin, dir, &vertices, &triangles).or_else(|| {
+            let r_pick = (self.panels.cloth_brush_radius * 1.5).max(0.05);
+            vertices
+                .iter()
+                .filter_map(|v| {
+                    let to = v.position - ray.origin;
+                    let proj = to.dot(dir);
+                    if proj <= 0.0 {
+                        return None;
+                    }
+                    let dist2 = (to - dir * proj).dot(to - dir * proj);
+                    (dist2 <= r_pick * r_pick).then_some((proj, v.position))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, p)| p)
+        });
+        let Some(center) = hit else { return true };
+        let radius = self.panels.cloth_brush_radius.max(0.01);
+        let brush_color = match self.panels.cloth_brush_mode {
+            0 => Color::rgba(1.0, 0.35, 0.25, 1.0),
+            1 => Color::rgba(0.35, 1.0, 0.45, 1.0),
+            2 => Color::rgba(0.65, 0.65, 0.65, 1.0),
+            _ => Color::rgba(1.0, 1.0, 1.0, 1.0),
+        };
+        if let Some(r) = self.renderer.as_mut() {
+            ball(r, center, radius, brush_color, false, 28);
+        }
+        if dl.down(0) {
+            let value = match self.panels.cloth_brush_mode {
+                0 => CLOTH_PAINT_FIXED,
+                1 => CLOTH_PAINT_MOVE,
+                2 => CLOTH_PAINT_OUT,
+                _ => CLOTH_PAINT_NONE,
+            };
+            let changed = {
+                let Ok(mut db) = self.engine.db().try_borrow_mut() else { return true };
+                let scene = self.scene();
+                let mut clone = match scene.get_as::<Cloth>(cid) {
+                    Some(c) => c.clone(),
+                    None => return true,
+                };
+                if apply_paint_brush(&mut db, &scene, sel, &mut clone, center, radius, value) {
+                    drop(scene);
+                    if let Some(c) = self.scene_mut().get_as_mut::<Cloth>(cid) {
+                        c.paint_mask = clone.paint_mask;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed {
+                self.mark_changed("Paint Cloth Pins");
+            }
+        }
+        true
+    }
+
+    /// Under a Cloth's fields: presets, pin paint brush, depth curves, restart while playing and what it simulates.
     pub(crate) fn draw_cloth_extras(&mut self, component: ObjectId) {
         ui::spacing();
         let mut preset = 0;
@@ -151,6 +248,25 @@ impl EditorApp {
             }
             self.mark_changed("Apply Cloth Preset");
         }
+        let is_mesh = self.scene().get_as::<Cloth>(component).is_some_and(|c| c.cloth_type == CLOTH_MESH);
+        if is_mesh && self.engine.state() == PlayState::Edit {
+            ui::checkbox("Paint Pins in Scene view", &mut self.scene_view.cloth_paint);
+            if self.scene_view.cloth_paint {
+                ui::combo(
+                    "Brush Mode",
+                    &mut self.panels.cloth_brush_mode,
+                    &["Pin (Fixed)", "Simulate (Move)", "Exclude (Out)", "Erase (Default)"],
+                );
+                ui::slider_float("Brush Radius", &mut self.panels.cloth_brush_radius, 0.01, 1.0);
+                if ui::button("Clear Painted Pins") {
+                    if let Some(c) = self.scene_mut().get_as_mut::<Cloth>(component) {
+                        c.paint_mask.clear();
+                    }
+                    self.mark_changed("Clear Cloth Pins");
+                }
+            }
+        }
+        self.draw_cloth_curve_editor(component);
         if self.engine.state() != PlayState::Edit {
             if ui::button("Reset Cloth")
                 && let Some(cloth) = self.scene_mut().get_as_mut::<Cloth>(component)
@@ -166,4 +282,130 @@ impl EditorApp {
             }
         }
     }
+
+    fn draw_cloth_curve_editor(&mut self, component: ObjectId) {
+        ui::separator_text("Depth Curves");
+        ui::combo(
+            "Parameter",
+            &mut self.panels.cloth_curve_slot,
+            &["Restoration", "Radius", "Damping", "Inertia", "Max Distance"],
+        );
+        let slot = self.panels.cloth_curve_slot.clamp(0, 4);
+        let (mut curve, base_end) = {
+            let scene = self.scene();
+            let Some(cloth) = scene.get_as::<Cloth>(component) else { return };
+            match slot {
+                0 => (cloth.restoration_curve.clone(), (1.0, cloth.restoration_tip)),
+                1 => (cloth.radius_curve.clone(), (1.0, cloth.radius_tip)),
+                2 => (cloth.damping_curve.clone(), (1.0, 1.0)),
+                3 => (cloth.inertia_curve.clone(), (1.0 - cloth.depth_inertia, 1.0)),
+                _ => (cloth.max_distance_curve.clone(), (0.0, 1.0)),
+            }
+        };
+        let mut changed = false;
+        if ui::button("Linear") {
+            curve = DepthCurve::linear(base_end.0, base_end.1);
+            changed = true;
+        }
+        ui::same_line();
+        if ui::button("Ease In") {
+            curve = DepthCurve::ease_in(base_end.0, base_end.1);
+            changed = true;
+        }
+        ui::same_line();
+        if ui::button("Ease Out") {
+            curve = DepthCurve::ease_out(base_end.0, base_end.1);
+            changed = true;
+        }
+        ui::same_line();
+        if ui::button("S-Curve") {
+            curve = DepthCurve::s_curve(base_end.0, base_end.1);
+            changed = true;
+        }
+        ui::same_line();
+        if ui::button("Reset##curve") {
+            curve.keys.clear();
+            changed = true;
+        }
+        if curve.is_empty() {
+            ui::text_disabled("Linear (no curve override)");
+        } else {
+            let mut remove = None;
+            for idx in 0..curve.keys.len() {
+                let (mut t, mut v) = curve.keys[idx];
+                if ui::drag_float(&format!("t{idx}##ct"), &mut t, 0.0, 1.0) {
+                    curve.keys[idx].0 = t.clamp(0.0, 1.0);
+                    curve.keys.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    changed = true;
+                }
+                ui::same_line();
+                if ui::drag_float(&format!("v{idx}##cv"), &mut v, 0.0, 5.0) {
+                    if idx < curve.keys.len() {
+                        curve.keys[idx].1 = v.max(0.0);
+                    }
+                    changed = true;
+                }
+                ui::same_line();
+                if ui::button(&format!("x##cr{idx}")) {
+                    remove = Some(idx);
+                }
+            }
+            if let Some(idx) = remove {
+                curve.keys.remove(idx);
+                changed = true;
+            }
+            if ui::button("+ Key##ck") {
+                curve.set_key(0.5, curve.evaluate(0.5, base_end.0, base_end.1));
+                changed = true;
+            }
+        }
+        if changed {
+            if let Some(cloth) = self.scene_mut().get_as_mut::<Cloth>(component) {
+                match slot {
+                    0 => cloth.restoration_curve = curve,
+                    1 => cloth.radius_curve = curve,
+                    2 => cloth.damping_curve = curve,
+                    3 => cloth.inertia_curve = curve,
+                    _ => cloth.max_distance_curve = curve,
+                }
+            }
+            self.mark_changed("Edit Cloth Depth Curve");
+        }
+    }
+}
+
+fn ray_triangle_hit(
+    origin: Vec3,
+    dir: Vec3,
+    vertices: &[zengine_cloth::PaintVertex],
+    tris: &[[u32; 3]],
+) -> Option<Vec3> {
+    let mut best_t = f32::MAX;
+    for &[i0, i1, i2] in tris {
+        let (p0, p1, p2) =
+            (vertices[i0 as usize].position, vertices[i1 as usize].position, vertices[i2 as usize].position);
+        let e1 = p1 - p0;
+        let e2 = p2 - p0;
+        let p = dir.cross(e2);
+        let det = e1.dot(p);
+        if det.abs() < 1e-7 {
+            continue;
+        }
+        let inv = 1.0 / det;
+        let tvec = origin - p0;
+        let u = tvec.dot(p) * inv;
+        if !(0.0..=1.0).contains(&u) {
+            continue;
+        }
+        let q = tvec.cross(e1);
+        let v = dir.dot(q) * inv;
+        if v < 0.0 || u + v > 1.0 {
+            continue;
+        }
+        let t = e2.dot(q) * inv;
+        if t > 0.0 && t < best_t {
+            best_t = t;
+        }
+    }
+    (best_t < f32::MAX).then(|| origin + dir * best_t)
 }

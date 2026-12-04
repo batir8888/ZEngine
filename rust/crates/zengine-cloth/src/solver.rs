@@ -233,6 +233,24 @@ impl Particles {
     }
 
     pub(crate) fn step(&mut self, topology: &Topology, s: &Cloth, step: &Step, contacts: &mut Contacts) {
+        self.step_pre_contacts(topology, s, step);
+        if s.thickness > 0.0 && (s.self_collision || !step.surfaces.is_empty()) {
+            let pass = Pass {
+                topology,
+                base: &step.base.positions,
+                surfaces: step.surfaces,
+                itself: s.self_collision,
+                thickness: s.thickness,
+                resolve_rest: s.resolve_rest_penetration,
+                dt: step.dt,
+            };
+            contacts.solve(self, &pass);
+        }
+        self.step_post_contacts(topology, s, step);
+    }
+
+    /// Integrates external forces and internal structural/bending constraints before cloth-vs-cloth contacts.
+    pub(crate) fn step_pre_contacts(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
         let h = step.dt;
         self.start.copy_from_slice(&self.positions);
         self.carried.fill(Vec3::ZERO);
@@ -244,29 +262,22 @@ impl Particles {
         self.angles(topology, s, &step.base.positions, h);
         self.bending(topology, s, h);
         self.touches.fill(Touch::default());
-        let collide = s.collision_mode != CLOTH_COLLIDE_NONE && !step.colliders.is_empty();
-        if collide {
-            self.collisions(topology, s, step);
+        if s.collision_mode != CLOTH_COLLIDE_NONE && !step.colliders.is_empty() {
+            self.collisions(topology, s, step, false);
         }
-        if s.thickness > 0.0 && (s.self_collision || !step.surfaces.is_empty()) {
-            let pass = Pass {
-                topology,
-                base: &step.base.positions,
-                surfaces: step.surfaces,
-                itself: s.self_collision,
-                thickness: s.thickness,
-                dt: h,
-            };
-            contacts.solve(self, &pass);
-        }
-        // Lengths once more after what moved the particles, then the hard limits; colliders have the last word.
+    }
+
+    /// Finishes distance/limit constraints, final collider push-out and velocities after cloth-vs-cloth contacts.
+    pub(crate) fn step_post_contacts(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
+        let h = step.dt;
         self.distances(topology, s, &step.base.positions, h);
         self.spring_limit(topology, s, step.base);
         self.motion_limit(topology, s, step.base);
-        if collide {
-            self.collisions(topology, s, step);
+        if s.collision_mode != CLOTH_COLLIDE_NONE && !step.colliders.is_empty() {
+            self.collisions(topology, s, step, true);
         }
-        self.finish_velocities(topology, s, h);
+        let gravity_mag = if s.cloth_type == CLOTH_SPRING { 0.0 } else { (step.gravity * s.gravity).length() };
+        self.finish_velocities(topology, s, h, gravity_mag);
     }
 
     /// Moves part of the object's own motion into the particles: with full inertia they stay where they were and the
@@ -288,7 +299,12 @@ impl Particles {
                 continue;
             }
             let near = 1.0 - topology.depths[i];
-            let inertia = (s.inertia * (1.0 - s.depth_inertia * near * near)).clamp(0.0, 1.0);
+            let depth_factor = if s.inertia_curve.is_empty() {
+                1.0 - s.depth_inertia * near * near
+            } else {
+                s.inertia_curve.evaluate(topology.depths[i], 1.0 - s.depth_inertia, 1.0)
+            };
+            let inertia = (s.inertia * depth_factor).clamp(0.0, 1.0);
             let ride_move = 1.0 - inertia * (1.0 - over_move);
             let ride_turn = part_of(turned, 1.0 - inertia * (1.0 - over_turn));
             let p = self.positions[i] - step.from.position;
@@ -301,7 +317,9 @@ impl Particles {
 
     fn integrate(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
         let h = step.dt;
-        let keep = 1.0 - per_step(0.2 * s.damping.clamp(0.0, 1.0), h);
+        let base_damp = s.damping.clamp(0.0, 1.0);
+        let scalar_keep = 1.0 - per_step(0.2 * base_damp, h);
+        let has_damping_curve = !s.damping_curve.is_empty();
         // Spring bones rest on their animated pose: gravity is already part of it.
         let gravity = if s.cloth_type == CLOTH_SPRING { Vec3::ZERO } else { step.gravity * s.gravity };
         let spring = spring_step(s.spring_stiffness, h);
@@ -312,6 +330,12 @@ impl Particles {
                 self.velocities[i] = Vec3::ZERO;
                 continue;
             }
+            let keep = if has_damping_curve {
+                let d = (base_damp * s.damping_curve.evaluate(topology.depths[i], 1.0, 1.0)).clamp(0.0, 1.0);
+                1.0 - per_step(0.2 * d, h)
+            } else {
+                scalar_keep
+            };
             let mut v = self.velocities[i] * keep + gravity * h;
             if s.wind != 0.0 {
                 v += (step.wind)(self.positions[i]) * (s.wind * h);
@@ -411,7 +435,7 @@ impl Particles {
                     self.positions[i] = held;
                 }
             }
-            let tip = 1.0 + (s.restoration_tip - 1.0) * topology.depths[i];
+            let tip = s.restoration_curve.evaluate(topology.depths[i], 1.0, s.restoration_tip).max(0.0);
             let back = spring_step(s.restoration * tip, h);
             if back > 0.0 {
                 dir = turn_toward(dir, target, back);
@@ -469,7 +493,7 @@ impl Particles {
                 continue;
             }
             if s.max_distance > 0.0 {
-                let farthest = s.max_distance * topology.depths[i];
+                let farthest = s.max_distance * s.max_distance_curve.evaluate(topology.depths[i], 0.0, 1.0).max(0.0);
                 let d = self.positions[i] - base.positions[i];
                 let len = d.length();
                 if len > farthest {
@@ -494,8 +518,8 @@ impl Particles {
         t.count += 1;
     }
 
-    fn collisions(&mut self, topology: &Topology, s: &Cloth, step: &Step) {
-        let radius = |i: usize| (s.radius * (1.0 + (s.radius_tip - 1.0) * topology.depths[i])).max(0.0);
+    fn collisions(&mut self, topology: &Topology, s: &Cloth, step: &Step, absorb_rest: bool) {
+        let radius = |i: usize| (s.radius * s.radius_curve.evaluate(topology.depths[i], 1.0, s.radius_tip)).max(0.0);
         for (k, shape) in step.colliders.iter().enumerate() {
             let before = step.colliders_before.get(k).unwrap_or(shape);
             let (low, high) = shape.bounds();
@@ -541,7 +565,12 @@ impl Particles {
                     let velocity = shape.velocity_at(before, hit.contact.at, step.dt);
                     for (i, t, w) in [(a, ta, wa), (b, tb, wb)] {
                         if t * w > 0.0 {
-                            self.positions[i] += push * (t * w);
+                            let delta = push * (t * w);
+                            let had_contact = self.touches[i].count > 0;
+                            self.positions[i] += delta;
+                            if absorb_rest && had_contact && delta.length() < 0.002 {
+                                self.old[i] += delta;
+                            }
                             self.touch(i, &hit.contact, velocity);
                         }
                     }
@@ -553,7 +582,12 @@ impl Particles {
                     continue;
                 }
                 if let Some(contact) = shape.touch_point(self.positions[i], radius(i)) {
-                    self.positions[i] += contact.normal * contact.depth;
+                    let delta = contact.normal * contact.depth;
+                    let had_contact = self.touches[i].count > 0;
+                    self.positions[i] += delta;
+                    if absorb_rest && had_contact && contact.depth < 0.002 {
+                        self.old[i] += delta;
+                    }
                     let velocity = shape.velocity_at(before, contact.at, step.dt);
                     self.touch(i, &contact, velocity);
                 }
@@ -561,8 +595,11 @@ impl Particles {
         }
     }
 
-    fn finish_velocities(&mut self, topology: &Topology, s: &Cloth, h: f32) {
+    fn finish_velocities(&mut self, topology: &Topology, s: &Cloth, h: f32, gravity_mag: f32) {
         let drag = per_step(s.friction, h);
+        let g_step = gravity_mag * h;
+        let normal_sleep = g_step * 1.5;
+        let tangent_sleep = g_step * 1.5 * s.friction.clamp(0.0, 1.0);
         for i in 0..self.positions.len() {
             if topology.attributes[i] == Attribute::Fixed {
                 continue;
@@ -573,9 +610,17 @@ impl Particles {
                 let normal = touch.normal.normalize();
                 let surface = touch.velocity / touch.count as f32;
                 let relative = v - surface;
-                let into = relative.dot(normal);
-                let sliding = relative - normal * into;
-                v = surface + sliding * (1.0 - drag) + normal * into.max(0.0);
+                let mut into = relative.dot(normal);
+                let mut sliding = relative - normal * into;
+                if into > 0.0 && into <= normal_sleep {
+                    into = 0.0;
+                }
+                if sliding.length() <= tangent_sleep {
+                    sliding = Vec3::ZERO;
+                } else {
+                    sliding *= 1.0 - drag;
+                }
+                v = surface + sliding + normal * into.max(0.0);
             }
             if s.particle_speed_limit > 0.0 {
                 let speed = v.length();

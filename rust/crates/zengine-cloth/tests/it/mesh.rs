@@ -3,12 +3,17 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use zengine_assets::{AssetDatabase, BlendShape, Material, Mesh, SkinWeight, SubAssetProvider, Texture, Vertex};
-use zengine_cloth::{ClothSystem, Environment};
+use zengine_assets::{
+    AssetDatabase, BlendShape, Material, Mesh, SkinWeight, SubAssetProvider, Texture, TextureFormat, Vertex,
+};
+use zengine_cloth::{ClothSystem, Environment, apply_paint_brush, inspect_paint};
 use zengine_core::ObjectId;
 use zengine_math::{Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
-use zengine_scene::components::{CLOTH_MESH, Cloth, SkinnedMeshRenderer, VertexDeformer};
+use zengine_scene::components::{
+    CLOTH_MESH, CLOTH_PAINT_FIXED, CLOTH_PAINT_MOVE, CLOTH_PAINT_NONE, CLOTH_PAINT_OUT, Cloth, MeshRenderer,
+    SkinnedMeshRenderer, VertexDeformer,
+};
 
 use crate::{GRAVITY, assert_near, v};
 
@@ -720,4 +725,210 @@ fn paint_map_reimport_refreshes_preview_and_simulation() {
     );
     s.run(0.1);
     assert_eq!(s.particles().expect("running").len(), (COLUMNS - 1) * (ROWS + 1));
+}
+
+fn mesh_renderer_drawn(db: &mut AssetDatabase, scene: &Scene, renderer: ObjectId) -> Vec<Vec3> {
+    let r = scene.get_as::<MeshRenderer>(renderer).expect("MeshRenderer");
+    let mesh = db.load_mesh(&r.mesh).expect("mesh");
+    let mut verts = Vec::new();
+    mesh.deformed_vertices(&[], r.deformers_of(mesh.vertices.len()), &mut verts);
+    let world = scene.local_to_world(scene.component_owner(renderer).expect("owner"));
+    verts.into_iter().map(|v| world.transform_point(v.position)).collect()
+}
+
+#[test]
+fn mesh_renderer_cloth_simulates_and_releases() {
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Stub)));
+    let mut scene = Scene::new();
+    let flag = scene.create("Flag", None);
+    scene.transform_mut(flag).local_position = v(1.0, 2.0, 0.0);
+    // Rotate the XZ sheet upright around Z so x=0 is the top edge (y=2.0) and x=1 hangs down to y=1.0.
+    scene.transform_mut(flag).local_rotation =
+        Quat::angle_axis(45.0, Vec3::UP) * Quat::angle_axis(-90.0, Vec3::FORWARD);
+    let mr = scene
+        .add(flag, MeshRenderer { mesh: format!("{MODEL}#m0.0"), ..MeshRenderer::default() })
+        .expect("MeshRenderer");
+    let cloth = scene.add(flag, Cloth { cloth_type: CLOTH_MESH, pin_height: 0.1, ..settings() }).expect("cloth");
+
+    let mut sys = ClothSystem::new();
+    let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0, camera: None };
+    for _ in 0..90 {
+        sys.restore(&mut scene);
+        sys.update(&mut db, &mut scene, &env, 1.0 / 60.0);
+    }
+    let particles = sys.debug(&scene, cloth).expect("running").particles;
+    assert_eq!(particles.len(), (COLUMNS + 1) * (ROWS + 1));
+    assert!(scene.get_as::<MeshRenderer>(mr).expect("mr").cloth_deformer.is_some());
+
+    let drawn = mesh_renderer_drawn(&mut db, &scene, mr);
+    let mesh = sheet();
+    // Top edge (x == 0 in local space) remains pinned at world height ~2.0 while bottom (x == 1) hangs near y ~ 1.0,
+    // and wind blows it laterally (+X/+Z).
+    let top_y = mesh
+        .vertices
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.position.x == 0.0)
+        .map(|(i, _)| drawn[i].y)
+        .fold(0.0, f32::max);
+    let tip_y = mesh
+        .vertices
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.position.x > 0.99)
+        .map(|(i, _)| drawn[i].y)
+        .fold(f32::MAX, f32::min);
+    assert!((top_y - 2.0).abs() < 1e-3, "pinned top moved: {top_y}");
+    assert!(tip_y < 1.2, "free tip did not hang: {tip_y}");
+
+    // Disabling Cloth releases MeshRenderer::cloth_deformer cleanly.
+    scene.remove_component(cloth);
+    sys.update(&mut db, &mut scene, &env, 1.0 / 60.0);
+    assert!(scene.get_as::<MeshRenderer>(mr).expect("mr").cloth_deformer.is_none());
+}
+
+#[test]
+fn multi_part_mesh_renderer_cloth_follows_simulation() {
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Stub)));
+    let mut scene = Scene::new();
+    let root = scene.create("Banner", None);
+    scene.transform_mut(root).local_position = v(0.0, 2.0, 0.0);
+    let main_mr = scene.add(root, MeshRenderer { mesh: format!("{MODEL}#m0.0"), ..MeshRenderer::default() }).unwrap();
+    let trim_obj = scene.create("Trim", Some(root));
+    let trim_mr =
+        scene.add(trim_obj, MeshRenderer { mesh: format!("{MODEL}#trim"), ..MeshRenderer::default() }).unwrap();
+    let mut mask = vec![CLOTH_PAINT_NONE; sheet().vertices.len()];
+    for (i, vert) in sheet().vertices.iter().enumerate() {
+        if vert.position.x == 0.0 {
+            mask[i] = CLOTH_PAINT_FIXED;
+        }
+    }
+    let cloth = scene
+        .add(
+            root,
+            Cloth { cloth_type: CLOTH_MESH, paint_mask: mask, additional_renderers: vec![trim_obj], ..settings() },
+        )
+        .unwrap();
+
+    let mut sys = ClothSystem::new();
+    let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0, camera: None };
+    for _ in 0..90 {
+        sys.restore(&mut scene);
+        sys.update(&mut db, &mut scene, &env, 1.0 / 60.0);
+    }
+    assert!(scene.get_as::<MeshRenderer>(main_mr).unwrap().cloth_deformer.is_some());
+    assert!(scene.get_as::<MeshRenderer>(trim_mr).unwrap().cloth_deformer.is_some());
+    assert!(sys.debug(&scene, cloth).is_some());
+    let trim_verts = mesh_renderer_drawn(&mut db, &scene, trim_mr);
+    assert!(trim_verts.iter().all(|p| p.y < 1.85), "trim did not fall with main mesh: {trim_verts:?}");
+}
+
+#[test]
+fn paint_mask_and_editor_brush_pin_move_and_exclude() {
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Stub)));
+    let mut scene = Scene::new();
+    let go = scene.create("Curtain", None);
+    scene.transform_mut(go).local_position = v(0.0, 2.0, 0.0);
+    let mr = scene.add(go, MeshRenderer { mesh: format!("{MODEL}#m0.0"), ..MeshRenderer::default() }).unwrap();
+    let cloth_id = scene.add(go, Cloth { cloth_type: CLOTH_MESH, pin_height: 0.0, ..settings() }).unwrap();
+
+    // Paint the left corner (x == 0, z == 0..0.5) as fixed via editor brush helper and exclude x > 0.9.
+    let (verts, tris) = inspect_paint(&mut db, &scene, go, scene.get_as::<Cloth>(cloth_id).unwrap()).unwrap();
+    assert!(!verts.is_empty() && !tris.is_empty());
+    let mut cfg = scene.get_as::<Cloth>(cloth_id).unwrap().clone();
+    assert!(apply_paint_brush(&mut db, &scene, go, &mut cfg, v(0.0, 2.0, 0.25), 0.3, CLOTH_PAINT_FIXED));
+    assert!(apply_paint_brush(&mut db, &scene, go, &mut cfg, v(1.0, 2.0, 0.25), 0.3, CLOTH_PAINT_OUT));
+    *scene.get_as_mut::<Cloth>(cloth_id).unwrap() = cfg;
+
+    let (inspected, _) = inspect_paint(&mut db, &scene, go, scene.get_as::<Cloth>(cloth_id).unwrap()).unwrap();
+    let fixed_count = inspected.iter().filter(|p| p.state == CLOTH_PAINT_FIXED).count();
+    let out_count = inspected.iter().filter(|p| p.state == CLOTH_PAINT_OUT).count();
+    assert!(fixed_count > 0 && out_count > 0);
+
+    let mut sys = ClothSystem::new();
+    let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0, camera: None };
+    for _ in 0..90 {
+        sys.restore(&mut scene);
+        sys.update(&mut db, &mut scene, &env, 1.0 / 60.0);
+    }
+    let particle_count = sys.particle_count(cloth_id);
+    assert!(particle_count > 0 && particle_count < verts.len(), "excluded vertices should reduce particles");
+    let drawn = mesh_renderer_drawn(&mut db, &scene, mr);
+    // Out vertices at x = 1.0, z = 0.25 stayed at y = 2.0 while Move vertices in middle drooped.
+    let mesh = sheet();
+    let out_y = mesh
+        .vertices
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.position == v(1.0, 0.0, 0.25))
+        .map(|(i, _)| drawn[i].y)
+        .unwrap();
+    let mid_y = mesh
+        .vertices
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.position == v(0.5, 0.0, 0.25))
+        .map(|(i, _)| drawn[i].y)
+        .unwrap();
+    assert!((out_y - 2.0).abs() < 1e-4, "Out vertex should stay un-simulated: {out_y}");
+    assert!(mid_y < 1.9, "Move vertex should hang in catenary sag: {mid_y}");
+
+    // Erasing mask back to None clears paint_mask cleanly.
+    let mut cfg = scene.get_as::<Cloth>(cloth_id).unwrap().clone();
+    apply_paint_brush(&mut db, &scene, go, &mut cfg, v(0.5, 2.0, 0.25), 5.0, CLOTH_PAINT_NONE);
+    assert!(cfg.paint_mask.is_empty());
+    // Painting explicitly with CLOTH_PAINT_MOVE records Move override in mask.
+    assert!(apply_paint_brush(&mut db, &scene, go, &mut cfg, v(0.5, 2.0, 0.25), 0.3, CLOTH_PAINT_MOVE));
+    assert!(cfg.paint_mask.contains(&CLOTH_PAINT_MOVE));
+}
+
+#[test]
+fn etc2_and_astc_compressed_paint_maps_drive_mesh_cloth() {
+    // 16x16 paint texture matching UV.x: x < 4 => red (Fixed), 4..12 => green (Move), x >= 12 => black (Out).
+    let (w, h) = (16u32, 16u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let px = if x < 4 {
+                [255, 0, 0, 255]
+            } else if x < 12 {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 0, 255]
+            };
+            rgba[i..i + 4].copy_from_slice(&px);
+        }
+    }
+    let ktx = zengine_basisu_encode::encode_uastc(&[(&rgba, w, h)], true, 2, 1.0).unwrap();
+    let container = zengine_basisu::Ktx2::open(&ktx).unwrap();
+
+    for (target, format) in [
+        (zengine_basisu::Target::Etc1, TextureFormat::Etc2Rgb),
+        (zengine_basisu::Target::Etc2Rgba, TextureFormat::Etc2Rgba),
+        (zengine_basisu::Target::Astc4x4, TextureFormat::Astc4x4),
+    ] {
+        let blocks = container.transcode(0, target).unwrap();
+        let tex =
+            Arc::new(Texture { width: w as i32, height: h as i32, format, mips: vec![blocks], ..Texture::default() });
+        let mut s = Sheet::new(Cloth { paint_map: "compressed_paint".into(), ..settings() });
+        s.db.register_transient_texture("compressed_paint", Some(tex));
+        s.run(2.0);
+        let parts = s.particles().unwrap_or_else(|| panic!("{format:?} failed to build cloth from paint map"));
+        assert!(!parts.is_empty());
+        let drawn = s.drawn();
+        let rest = s.vertices_of(s.renderer, false);
+        let mesh = sheet();
+        for (i, v) in mesh.vertices.iter().enumerate() {
+            if v.uv.x < 0.2 || v.uv.x > 0.8 {
+                assert_near(drawn[i].0, rest[i].0, 1e-4, &format!("{format:?} Fixed/Out vertex {}", v.position.x));
+            }
+            if (v.uv.x - 0.5).abs() < 0.15 {
+                assert!(drawn[i].0.y < rest[i].0.y - 0.1, "{format:?} green Move vertex did not hang");
+            }
+        }
+    }
 }

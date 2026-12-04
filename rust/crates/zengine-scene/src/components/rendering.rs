@@ -347,6 +347,10 @@ pub struct MeshRenderer {
     pub property_block: Json,
     /// Runtime extra shader keywords; not saved.
     pub keywords: Vec<String>,
+    /// The deformer a script bound; not stored in scenes.
+    pub deformer: Option<Box<VertexDeformer>>,
+    /// What a running mesh `Cloth` adds on top of the script's deformer; not stored in scenes.
+    pub cloth_deformer: Option<Box<VertexDeformer>>,
     // The renderer keeps the resolved mesh/material cache (C++ `MeshRenderer::Resolved`).
 }
 
@@ -361,7 +365,23 @@ impl Default for MeshRenderer {
             lightmap_scale: 1.0,
             property_block: Json::Object(Map::new()),
             keywords: Vec::new(),
+            deformer: None,
+            cloth_deformer: None,
         }
+    }
+}
+
+impl MeshRenderer {
+    /// The script's deformer if it applies to the renderer's mesh, one of `vertex_count` vertices.
+    pub fn deformer_of(&self, vertex_count: usize) -> Option<&VertexDeformer> {
+        self.deformer.as_deref().filter(|d| d.applies_to(&self.mesh, vertex_count))
+    }
+
+    /// Everything that deforms a mesh of `vertex_count` vertices this renderer draws, the script's deformer and then
+    /// the cloth's: their offsets add up.
+    pub fn deformers_of(&self, vertex_count: usize) -> impl Iterator<Item = &VertexDeformer> {
+        let both = [self.deformer.as_deref(), self.cloth_deformer.as_deref()];
+        both.into_iter().flatten().filter(move |d| d.applies_to(&self.mesh, vertex_count))
     }
 }
 

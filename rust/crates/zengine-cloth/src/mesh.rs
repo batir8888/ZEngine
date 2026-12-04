@@ -13,7 +13,10 @@ use zengine_assets::{AssetDatabase, Mesh, Texture, TextureFormat};
 use zengine_core::{FastMap, FastSet, Json, ObjectId};
 use zengine_math::{Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
-use zengine_scene::components::{Cloth, MAX_DEFORMER_NODES, SkinnedMeshRenderer, VertexDeformer};
+use zengine_scene::components::{
+    CLOTH_PAINT_FIXED, CLOTH_PAINT_MOVE, CLOTH_PAINT_NONE, CLOTH_PAINT_OUT, Cloth, MAX_DEFORMER_NODES, MeshRenderer,
+    SkinnedMeshRenderer, VertexDeformer,
+};
 
 use crate::math::{finite, from_to, orthogonal, part_of};
 use crate::solver::{Attribute, Bend, Link, LinkKind, NONE, Pose, Topology, fold_angle};
@@ -46,10 +49,12 @@ struct Morph {
     normal: Vec3,
 }
 
-/// A SkinnedMeshRenderer, and what it drew when the rig was built.
+/// A SkinnedMeshRenderer or static MeshRenderer, and what it drew when the rig was built.
 #[derive(Debug)]
 struct Skinned {
     renderer: ObjectId,
+    owner: ObjectId,
+    is_skinned: bool,
     mesh_ref: String,
     bone_list: Json,
     mesh: Arc<Mesh>,
@@ -89,6 +94,7 @@ struct Part {
     own: Vec<Own>,
     // ---- this frame
     palette: Vec<Mat4>,
+    world: Mat4,
     offsets: Vec<f32>,
     normal_offsets: Vec<f32>,
 }
@@ -162,8 +168,11 @@ fn bone_palette(scene: &Scene, mesh: &Mesh, bones: &[Option<ObjectId>], out: &mu
     }));
 }
 
-/// The weights of a vertex by bone object.
+/// The weights of a vertex by bone object (empty for static MeshRenderers).
 fn bone_weights(part: &Skinned, vertex: usize) -> [(Option<ObjectId>, f32); 4] {
+    if !part.is_skinned {
+        return [(None, 0.0); 4];
+    }
     let s = &part.mesh.skin[vertex];
     std::array::from_fn(|i| (part.bones.get(s.joints[i] as usize).copied().flatten(), s.weights[i]))
 }
@@ -217,8 +226,8 @@ fn weld(points: &[Vec3], distance: f32) -> (Vec<u32>, Vec<u32>) {
 fn paint_texels(db: &mut AssetDatabase, map: &str) -> Result<(Arc<Texture>, Texture), String> {
     let handle = db.load_texture(map).ok_or("the paint map cannot be loaded")?;
     let mut texture = (*handle).clone();
-    if texture.format.is_bc() {
-        zengine_assets::import::decode_bc(&mut texture);
+    if texture.format != TextureFormat::Rgba8 {
+        zengine_assets::import::decode_compressed(&mut texture);
     }
     let needed = (texture.width.max(0) as usize) * (texture.height.max(0) as usize) * 4;
     if texture.format != TextureFormat::Rgba8 || needed == 0 || texture.rgba.len() < needed {
@@ -240,53 +249,84 @@ fn painted(texture: &Texture, uv: Vec2) -> Paint {
     }
 }
 
+/// Applies editor `paint_mask` overrides on top of the base paint classification.
+fn apply_paint_mask_overrides(cloth: &Cloth, out: &mut [Paint]) {
+    for (v, &state) in cloth.paint_mask.iter().enumerate().take(out.len()) {
+        match state {
+            CLOTH_PAINT_FIXED => out[v] = Paint::Fixed,
+            CLOTH_PAINT_MOVE => out[v] = Paint::Move,
+            CLOTH_PAINT_OUT => out[v] = Paint::Out,
+            _ => {}
+        }
+    }
+}
+
+/// World-space vertex matrix of `part` for vertex `v` in its current scene pose.
+fn vertex_world(scene: &Scene, part: &Skinned, palette: &[Mat4], v: usize) -> Mat4 {
+    if part.is_skinned { skin_matrix(&part.mesh, palette, v) } else { scene.local_to_world(part.owner) }
+}
+
 /// What each vertex of every part is, part after part: from the paint map (also returning its asset ref and handle),
-/// else the fixed bones, else the pinned top of all of them.
+/// else the fixed bones, else the pinned top of all of them, with `cloth.paint_mask` overrides overlaid.
 fn paint(
     db: &mut AssetDatabase,
     scene: &Scene,
     cloth: &Cloth,
     parts: &[Skinned],
 ) -> Result<(Vec<Paint>, PaintMap), String> {
-    if !cloth.paint_map.is_empty() {
+    let (mut out, map_handle) = if !cloth.paint_map.is_empty() {
         let (handle, texture) = paint_texels(db, &cloth.paint_map)?;
         let list = parts.iter().flat_map(|p| &p.mesh.vertices).map(|v| painted(&texture, v.uv)).collect();
-        return Ok((list, Some((cloth.paint_map.clone(), handle))));
-    }
-    let pinned: FastSet<ObjectId> = cloth.fixed_bones.iter().copied().filter(|&b| b != 0).collect();
-    if !pinned.is_empty() {
-        let mut out = Vec::new();
-        for part in parts {
-            let joints: Vec<bool> = part.bones.iter().map(|b| b.is_some_and(|b| pinned.contains(&b))).collect();
-            out.extend((0..part.mesh.vertices.len()).map(|v| {
-                let s = &part.mesh.skin[v];
-                let share: f32 = s
-                    .joints
-                    .iter()
-                    .zip(&s.weights)
-                    .filter(|&(&j, _)| joints.get(j as usize) == Some(&true))
-                    .map(|(_, &w)| w)
-                    .sum();
-                if share >= 0.5 { Paint::Fixed } else { Paint::Move }
-            }));
+        (list, Some((cloth.paint_map.clone(), handle)))
+    } else {
+        let pinned: FastSet<ObjectId> = cloth.fixed_bones.iter().copied().filter(|&b| b != 0).collect();
+        if !pinned.is_empty() {
+            let mut out = Vec::new();
+            for part in parts {
+                if !part.is_skinned {
+                    out.resize(out.len() + part.mesh.vertices.len(), Paint::Move);
+                    continue;
+                }
+                let joints: Vec<bool> = part.bones.iter().map(|b| b.is_some_and(|b| pinned.contains(&b))).collect();
+                out.extend((0..part.mesh.vertices.len()).map(|v| {
+                    let s = &part.mesh.skin[v];
+                    let share: f32 = s
+                        .joints
+                        .iter()
+                        .zip(&s.weights)
+                        .filter(|&(&j, _)| joints.get(j as usize) == Some(&true))
+                        .map(|(_, &w)| w)
+                        .sum();
+                    if share >= 0.5 { Paint::Fixed } else { Paint::Move }
+                }));
+            }
+            (out, None)
+        } else {
+            // The top of the meshes as they stand now.
+            let mut palette = Vec::new();
+            let mut heights = Vec::new();
+            for part in parts {
+                let mesh = &part.mesh;
+                if part.is_skinned {
+                    bone_palette(scene, mesh, &part.bones, &mut palette);
+                }
+                heights.extend(
+                    (0..mesh.vertices.len())
+                        .map(|v| vertex_world(scene, part, &palette, v).transform_point(mesh.vertices[v].position).y),
+                );
+            }
+            let (low, high) = heights.iter().fold((f32::MAX, f32::MIN), |(l, h), &y| (l.min(y), h.max(y)));
+            let share = cloth.pin_height.clamp(0.0, 1.0);
+            let line = high - (high - low) * share - (high - low) * 1e-4;
+            let list =
+                heights.iter().map(|&y| if share > 0.0 && y >= line { Paint::Fixed } else { Paint::Move }).collect();
+            (list, None)
         }
-        return Ok((out, None));
+    };
+    if !cloth.paint_mask.is_empty() {
+        apply_paint_mask_overrides(cloth, &mut out);
     }
-    // The top of the meshes as they stand now.
-    let mut palette = Vec::new();
-    let mut heights = Vec::new();
-    for part in parts {
-        let mesh = &part.mesh;
-        bone_palette(scene, mesh, &part.bones, &mut palette);
-        heights.extend(
-            (0..mesh.vertices.len())
-                .map(|v| skin_matrix(mesh, &palette, v).transform_point(mesh.vertices[v].position).y),
-        );
-    }
-    let (low, high) = heights.iter().fold((f32::MAX, f32::MIN), |(l, h), &y| (l.min(y), h.max(y)));
-    let share = cloth.pin_height.clamp(0.0, 1.0);
-    let line = high - (high - low) * share - (high - low) * 1e-4;
-    Ok((heights.iter().map(|&y| if share > 0.0 && y >= line { Paint::Fixed } else { Paint::Move }).collect(), None))
+    Ok((out, map_handle))
 }
 
 /// The particle graph of a welded mesh, ordered from the pinned groups outwards along its edges: for each particle
@@ -393,21 +433,26 @@ fn name_of(scene: &Scene, object: ObjectId) -> &str {
     scene.get(object).map_or("", |g| g.name.as_str())
 }
 
-/// The SkinnedMeshRenderer components the cloth drives: that of `renderer` (or of the cloth's own object) and those
-/// of the additional ones, each once. An object that is gone is skipped, one without a renderer is an error.
-fn renderers(scene: &Scene, owner: ObjectId, cloth: &Cloth) -> Result<Vec<ObjectId>, String> {
-    let find = |object: ObjectId| scene.find_component::<SkinnedMeshRenderer>(object);
+/// The SkinnedMeshRenderer or MeshRenderer components the cloth drives: that of `renderer` (or of the cloth's own
+/// object) and those of the additional ones, each once. Returns `(component, is_skinned)`.
+fn renderers(scene: &Scene, owner: ObjectId, cloth: &Cloth) -> Result<Vec<(ObjectId, bool)>, String> {
+    let find = |object: ObjectId| {
+        scene
+            .find_component::<SkinnedMeshRenderer>(object)
+            .map(|c| (c, true))
+            .or_else(|| scene.find_component::<MeshRenderer>(object).map(|c| (c, false)))
+    };
     let alive = |&object: &ObjectId| object != 0 && scene.is_alive(object);
-    let missing = "no SkinnedMeshRenderer to simulate (set the renderer)";
+    let missing = "no SkinnedMeshRenderer or MeshRenderer to simulate (set the renderer)";
     let first = if cloth.renderer != 0 { cloth.renderer } else { owner };
-    let mut out: Vec<ObjectId> = Some(first).filter(alive).and_then(find).into_iter().collect();
+    let mut out: Vec<(ObjectId, bool)> = Some(first).filter(alive).and_then(find).into_iter().collect();
     // The cloth's own object may hold only the cloth of a garment whose parts are all listed.
     if out.is_empty() && (cloth.renderer != 0 || cloth.additional_renderers.is_empty()) {
         return Err(missing.into());
     }
     for &object in cloth.additional_renderers.iter().filter(|o| alive(o)) {
-        let component =
-            find(object).ok_or_else(|| format!("'{}' has no SkinnedMeshRenderer", name_of(scene, object)))?;
+        let component = find(object)
+            .ok_or_else(|| format!("'{}' has no SkinnedMeshRenderer or MeshRenderer", name_of(scene, object)))?;
         if !out.contains(&component) {
             out.push(component);
         }
@@ -416,29 +461,57 @@ fn renderers(scene: &Scene, owner: ObjectId, cloth: &Cloth) -> Result<Vec<Object
 }
 
 /// What the renderer `component` draws.
-fn skinned(db: &mut AssetDatabase, scene: &Scene, component: ObjectId) -> Result<Skinned, String> {
-    let renderer = scene.get_as::<SkinnedMeshRenderer>(component).ok_or("no SkinnedMeshRenderer")?;
-    let name = || name_of(scene, scene.component_owner(component).unwrap_or(0));
-    let mesh = db.load_mesh(&renderer.mesh).ok_or_else(|| format!("the mesh of '{}' cannot be loaded", name()))?;
-    if mesh.skin.len() != mesh.vertices.len() || mesh.bind_poses.is_empty() || mesh.vertices.is_empty() {
-        return Err(format!("the mesh of '{}' has no skin", name()));
+fn skinned(
+    db: &mut AssetDatabase,
+    scene: &Scene,
+    (component, is_skinned): (ObjectId, bool),
+) -> Result<Skinned, String> {
+    let owner = scene.component_owner(component).unwrap_or(0);
+    let name = || name_of(scene, owner);
+    if is_skinned {
+        let renderer = scene.get_as::<SkinnedMeshRenderer>(component).ok_or("no SkinnedMeshRenderer")?;
+        let mesh = db.load_mesh(&renderer.mesh).ok_or_else(|| format!("the mesh of '{}' cannot be loaded", name()))?;
+        if mesh.skin.len() != mesh.vertices.len() || mesh.bind_poses.is_empty() || mesh.vertices.is_empty() {
+            return Err(format!("the mesh of '{}' has no skin", name()));
+        }
+        Ok(Skinned {
+            renderer: component,
+            owner,
+            is_skinned: true,
+            mesh_ref: renderer.mesh.clone(),
+            bone_list: renderer.bones.clone(),
+            bones: renderer.bone_objects(scene),
+            mesh,
+        })
+    } else {
+        let renderer = scene.get_as::<MeshRenderer>(component).ok_or("no MeshRenderer")?;
+        let mesh = db.load_mesh(&renderer.mesh).ok_or_else(|| format!("the mesh of '{}' cannot be loaded", name()))?;
+        if mesh.vertices.is_empty() {
+            return Err(format!("the mesh of '{}' has no vertices", name()));
+        }
+        Ok(Skinned {
+            renderer: component,
+            owner,
+            is_skinned: false,
+            mesh_ref: renderer.mesh.clone(),
+            bone_list: Json::Null,
+            bones: Vec::new(),
+            mesh,
+        })
     }
-    Ok(Skinned {
-        renderer: component,
-        mesh_ref: renderer.mesh.clone(),
-        bone_list: renderer.bones.clone(),
-        bones: renderer.bone_objects(scene),
-        mesh,
-    })
 }
 
-/// How the mesh space of `part` maps into that of `first`, from the bind poses of a bone both follow: None inside
-/// where they are one space (the parts of one model). None: they have no bone in common.
-fn space_of(first: &Skinned, part: &Skinned) -> Option<Option<(Mat4, Mat4)>> {
-    let into = part.bones.iter().zip(&part.mesh.bind_poses).find_map(|(&bone, &bind)| {
-        let other = first.bones.iter().zip(&first.mesh.bind_poses).find(|&(&o, _)| bone.is_some() && o == bone)?;
-        Some(bind * other.1.inverse())
-    })?;
+/// How the mesh space of `part` maps into that of `first`, from shared bone bind poses or relative world
+/// transforms: None inside where they are one space. Outer None: skinned parts have no bone in common.
+fn space_of(scene: &Scene, first: &Skinned, part: &Skinned) -> Option<Option<(Mat4, Mat4)>> {
+    let into = if first.is_skinned && part.is_skinned {
+        part.bones.iter().zip(&part.mesh.bind_poses).find_map(|(&bone, &bind)| {
+            let other = first.bones.iter().zip(&first.mesh.bind_poses).find(|&(&o, _)| bone.is_some() && o == bone)?;
+            Some(bind * other.1.inverse())
+        })?
+    } else {
+        scene.local_to_world(part.owner) * scene.local_to_world(first.owner).inverse()
+    };
     let identity = Mat4::IDENTITY;
     let same = into.m.iter().flatten().zip(identity.m.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-4);
     Some((!same).then(|| (into, into.inverse())))
@@ -457,7 +530,7 @@ pub(crate) fn build(
         .collect::<Result<Vec<_>, _>>()?;
     let mut spaces = vec![None];
     for part in &parts[1..] {
-        let space = space_of(&parts[0], part).ok_or_else(|| {
+        let space = space_of(scene, &parts[0], part).ok_or_else(|| {
             let object = scene.component_owner(part.renderer).unwrap_or(0);
             format!("'{}' has no bone in common with the first renderer", name_of(scene, object))
         })?;
@@ -734,6 +807,7 @@ pub(crate) fn build(
             lifts,
             own,
             palette: Vec::new(),
+            world: Mat4::IDENTITY,
             offsets: vec![0.0; nodes * 3],
             normal_offsets: vec![0.0; nodes * 3],
         });
@@ -796,9 +870,14 @@ impl Rig for MeshRig {
     fn is_valid(&self, scene: &Scene) -> bool {
         self.parts.iter().all(|part| {
             let part = &part.skinned;
-            scene
-                .get_as::<SkinnedMeshRenderer>(part.renderer)
-                .is_some_and(|r| r.mesh == part.mesh_ref && r.bones == part.bone_list)
+            if part.is_skinned {
+                scene
+                    .get_as::<SkinnedMeshRenderer>(part.renderer)
+                    .is_some_and(|r| r.mesh == part.mesh_ref && r.bones == part.bone_list)
+            } else {
+                scene.get_as::<MeshRenderer>(part.renderer).is_some_and(|r| r.mesh == part.mesh_ref)
+                    && scene.is_alive(part.owner)
+            }
         })
     }
 
@@ -816,10 +895,19 @@ impl Rig for MeshRig {
         // Per part: its renderer's blend shape weights and the script's deformer.
         let mut renderers = Vec::with_capacity(self.parts.len());
         for part in &mut self.parts {
-            let Some(renderer) = scene.get_as::<SkinnedMeshRenderer>(part.skinned.renderer) else { return false };
-            bone_palette(scene, &part.skinned.mesh, &part.skinned.bones, &mut part.palette);
-            let script = renderer.deformer_of(part.skinned.mesh.vertices.len());
-            renderers.push((&renderer.blend_shape_weights, script));
+            if part.skinned.is_skinned {
+                let Some(renderer) = scene.get_as::<SkinnedMeshRenderer>(part.skinned.renderer) else {
+                    return false;
+                };
+                bone_palette(scene, &part.skinned.mesh, &part.skinned.bones, &mut part.palette);
+                let script = renderer.deformer_of(part.skinned.mesh.vertices.len());
+                renderers.push((renderer.blend_shape_weights.as_slice(), script));
+            } else {
+                let Some(renderer) = scene.get_as::<MeshRenderer>(part.skinned.renderer) else { return false };
+                part.world = scene.local_to_world(part.skinned.owner);
+                let script = renderer.deformer_of(part.skinned.mesh.vertices.len());
+                renderers.push((&[][..], script));
+            }
         }
         pose.positions.clear();
         pose.normals.clear();
@@ -839,7 +927,7 @@ impl Rig for MeshRig {
                 position += moved;
                 normal += turned;
             }
-            let skin = skin_matrix(mesh, &part.palette, v as usize);
+            let skin = if part.skinned.is_skinned { skin_matrix(mesh, &part.palette, v as usize) } else { part.world };
             self.rest[p] = (position, normal);
             self.skins[p] = skin;
             pose.positions.push(skin.transform_point(position));
@@ -933,7 +1021,11 @@ impl Rig for MeshRig {
                 }
                 let (mut offset, mut turned) = (Vec3::ZERO, Vec3::ZERO);
                 if moved != Vec3::ZERO || lifted != Vec3::ZERO {
-                    let skin = skin_matrix(mesh, &part.palette, own.vertex as usize);
+                    let skin = if part.skinned.is_skinned {
+                        skin_matrix(mesh, &part.palette, own.vertex as usize)
+                    } else {
+                        part.world
+                    };
                     let back = skin.inverse();
                     offset = back.transform_dir(moved) + into_part(lifted);
                     // The normal turns with the surface around the nearest particle.
@@ -951,7 +1043,11 @@ impl Rig for MeshRig {
                 set_node(&mut part.offsets, &mut part.normal_offsets, node, offset, turned);
             }
             part.deformer.set(0, &part.offsets, &part.normal_offsets);
-            if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(part.skinned.renderer) {
+            if part.skinned.is_skinned {
+                if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(part.skinned.renderer) {
+                    renderer.cloth_deformer = Some(Box::new(part.deformer.clone()));
+                }
+            } else if let Some(renderer) = scene.get_as_mut::<MeshRenderer>(part.skinned.renderer) {
                 renderer.cloth_deformer = Some(Box::new(part.deformer.clone()));
             }
         }
@@ -962,11 +1058,99 @@ impl Rig for MeshRig {
 
     fn release(&mut self, scene: &mut Scene) {
         for part in &self.parts {
-            if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(part.skinned.renderer)
+            if part.skinned.is_skinned {
+                if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(part.skinned.renderer)
+                    && renderer.cloth_deformer.as_ref().is_some_and(|d| d.version() == part.deformer.version())
+                {
+                    renderer.cloth_deformer = None;
+                }
+            } else if let Some(renderer) = scene.get_as_mut::<MeshRenderer>(part.skinned.renderer)
                 && renderer.cloth_deformer.as_ref().is_some_and(|d| d.version() == part.deformer.version())
             {
                 renderer.cloth_deformer = None;
             }
         }
     }
+}
+
+/// World-space vertex and its current paint state ([`CLOTH_PAINT_FIXED`], [`CLOTH_PAINT_MOVE`] or [`CLOTH_PAINT_OUT`]).
+#[derive(Clone, Copy, Debug)]
+pub struct PaintVertex {
+    pub position: Vec3,
+    pub state: u8,
+}
+
+/// Evaluates world-space vertices, their current paint states, and global triangles of a mesh `Cloth` for editor tools.
+pub fn inspect_paint(
+    db: &mut AssetDatabase,
+    scene: &Scene,
+    owner: ObjectId,
+    cloth: &Cloth,
+) -> Option<(Vec<PaintVertex>, Vec<[u32; 3]>)> {
+    let parts = renderers(scene, owner, cloth)
+        .ok()?
+        .into_iter()
+        .map(|component| skinned(db, scene, component))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let (vertex_paint, _) = paint(db, scene, cloth, &parts).ok()?;
+    let mut palette = Vec::new();
+    let mut vertices = Vec::with_capacity(vertex_paint.len());
+    let mut triangles = Vec::new();
+    let mut offset = 0usize;
+    for part in &parts {
+        if part.is_skinned {
+            bone_palette(scene, &part.mesh, &part.bones, &mut palette);
+        }
+        let n = part.mesh.vertices.len();
+        for v in 0..n {
+            let p = vertex_world(scene, part, &palette, v).transform_point(part.mesh.vertices[v].position);
+            let state = match vertex_paint[offset + v] {
+                Paint::Fixed => CLOTH_PAINT_FIXED,
+                Paint::Move => CLOTH_PAINT_MOVE,
+                Paint::Out => CLOTH_PAINT_OUT,
+            };
+            vertices.push(PaintVertex { position: p, state });
+        }
+        let base = offset as u32;
+        for tri in part.mesh.indices.as_chunks::<3>().0 {
+            if tri.iter().all(|&i| (i as usize) < n) {
+                triangles.push([base + tri[0], base + tri[1], base + tri[2]]);
+            }
+        }
+        offset += n;
+    }
+    Some((vertices, triangles))
+}
+
+/// Paints [`Cloth::paint_mask`] within world-space `radius` of `center` with `value` (`CLOTH_PAINT_*`). Returns true if
+/// any vertex mask entry changed.
+pub fn apply_paint_brush(
+    db: &mut AssetDatabase,
+    scene: &Scene,
+    owner: ObjectId,
+    cloth: &mut Cloth,
+    center: Vec3,
+    radius: f32,
+    value: u8,
+) -> bool {
+    let Some((vertices, _)) = inspect_paint(db, scene, owner, cloth) else { return false };
+    let r = radius.max(1e-4);
+    let r2 = r * r;
+    if cloth.paint_mask.len() < vertices.len() {
+        cloth.paint_mask.resize(vertices.len(), CLOTH_PAINT_NONE);
+    }
+    cloth.paint_mask.truncate(vertices.len());
+    let value = value.min(CLOTH_PAINT_OUT);
+    let mut changed = false;
+    for (i, v) in vertices.iter().enumerate() {
+        if (v.position - center).dot(v.position - center) <= r2 && cloth.paint_mask[i] != value {
+            cloth.paint_mask[i] = value;
+            changed = true;
+        }
+    }
+    if changed && cloth.paint_mask.iter().all(|&s| s == CLOTH_PAINT_NONE) {
+        cloth.paint_mask.clear();
+    }
+    changed
 }

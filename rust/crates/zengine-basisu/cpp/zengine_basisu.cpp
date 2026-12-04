@@ -3,9 +3,202 @@
 #include "../basis_universal/transcoder/basisu_transcoder.h"
 #include "../basis_universal/transcoder/basisu_transcoder_internal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+
+namespace {
+
+inline uint8_t clamp_u8(int v) { return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v)); }
+
+inline int extend_4to8(int v) { return (v << 4) | v; }
+inline int extend_5to8(int v) { return (v << 3) | (v >> 2); }
+inline int extend_6to8(int v) { return (v << 2) | (v >> 4); }
+inline int extend_7to8(int v) { return (v << 1) | (v >> 6); }
+
+// Decodes one 8-byte ETC1 / ETC2 RGB8 4x4 block into 16 RGBA8 pixels (alpha forced to 255).
+void unpack_etc2_rgb_block(const uint8_t* block, basist::color_rgba* out) {
+    static constexpr int kEtc1Mod[8][4] = {
+        {2, 8, -2, -8},       {5, 17, -5, -17},    {9, 29, -9, -29},     {13, 42, -13, -42},
+        {18, 60, -18, -60},   {24, 80, -24, -80},  {33, 106, -33, -106}, {47, 183, -47, -183},
+    };
+    static constexpr int kEtc2Dist[8] = {3, 6, 11, 16, 23, 32, 41, 64};
+
+    const uint32_t hi = (static_cast<uint32_t>(block[0]) << 24) | (static_cast<uint32_t>(block[1]) << 16) |
+                        (static_cast<uint32_t>(block[2]) << 8) | static_cast<uint32_t>(block[3]);
+    const uint32_t lo = (static_cast<uint32_t>(block[4]) << 24) | (static_cast<uint32_t>(block[5]) << 16) |
+                        (static_cast<uint32_t>(block[6]) << 8) | static_cast<uint32_t>(block[7]);
+
+    const bool diff = ((hi >> 1) & 1u) != 0;
+    auto sign3 = [](int v) -> int { return (v & 4) ? (v - 8) : v; };
+
+    if (diff) {
+        const int r = static_cast<int>((hi >> 27) & 31u);
+        const int dr = sign3(static_cast<int>((hi >> 24) & 7u));
+        const int g = static_cast<int>((hi >> 19) & 31u);
+        const int dg = sign3(static_cast<int>((hi >> 16) & 7u));
+        const int b = static_cast<int>((hi >> 11) & 31u);
+        const int db = sign3(static_cast<int>((hi >> 8) & 7u));
+        const int r2 = r + dr;
+        const int g2 = g + dg;
+        const int b2 = b + db;
+
+        if (r2 < 0 || r2 > 31) {
+            // ETC2 T mode
+            const int r1a = static_cast<int>(((hi >> 27) & 3u) << 2) | static_cast<int>((hi >> 24) & 3u);
+            const int g1 = static_cast<int>((hi >> 20) & 15u);
+            const int b1 = static_cast<int>((hi >> 16) & 15u);
+            const int r2t = static_cast<int>((hi >> 12) & 15u);
+            const int g2t = static_cast<int>((hi >> 8) & 15u);
+            const int b2t = static_cast<int>((hi >> 4) & 15u);
+            const int d = kEtc2Dist[((hi >> 2) & 6u) | (hi & 1u)];
+            const int c1[3] = {extend_4to8(r1a), extend_4to8(g1), extend_4to8(b1)};
+            const int c2[3] = {extend_4to8(r2t), extend_4to8(g2t), extend_4to8(b2t)};
+            const int pal[4][3] = {
+                {c1[0], c1[1], c1[2]},
+                {clamp_u8(c2[0] + d), clamp_u8(c2[1] + d), clamp_u8(c2[2] + d)},
+                {c2[0], c2[1], c2[2]},
+                {clamp_u8(c2[0] - d), clamp_u8(c2[1] - d), clamp_u8(c2[2] - d)},
+            };
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 4; ++x) {
+                    const int bit = x * 4 + y;
+                    const uint32_t idx = (((lo >> (bit + 16)) & 1u) << 1) | ((lo >> bit) & 1u);
+                    out[y * 4 + x].set(static_cast<uint8_t>(pal[idx][0]), static_cast<uint8_t>(pal[idx][1]),
+                                       static_cast<uint8_t>(pal[idx][2]), 255);
+                }
+            }
+            return;
+        }
+        if (g2 < 0 || g2 > 31) {
+            // ETC2 H mode
+            const int r1h = static_cast<int>((hi >> 27) & 15u);
+            const int g1h = static_cast<int>(((hi >> 24) & 7u) << 1) | static_cast<int>((hi >> 20) & 1u);
+            const int b1h = static_cast<int>(((hi >> 19) & 1u) << 3) | static_cast<int>((hi >> 15) & 7u);
+            const int r2h = static_cast<int>((hi >> 11) & 15u);
+            const int g2h = static_cast<int>((hi >> 7) & 15u);
+            const int b2h = static_cast<int>((hi >> 3) & 15u);
+            const uint32_t c0v = (static_cast<uint32_t>(extend_4to8(r1h)) << 16) |
+                                 (static_cast<uint32_t>(extend_4to8(g1h)) << 8) | static_cast<uint32_t>(extend_4to8(b1h));
+            const uint32_t c1v = (static_cast<uint32_t>(extend_4to8(r2h)) << 16) |
+                                 (static_cast<uint32_t>(extend_4to8(g2h)) << 8) | static_cast<uint32_t>(extend_4to8(b2h));
+            const uint32_t da = ((hi >> 2) & 1u) ? 4u : 0u;
+            const uint32_t db_ = ((hi & 1u) ? 2u : 0u) | (c0v >= c1v ? 1u : 0u);
+            const int d = kEtc2Dist[da | db_];
+            const int c1[3] = {extend_4to8(r1h), extend_4to8(g1h), extend_4to8(b1h)};
+            const int c2[3] = {extend_4to8(r2h), extend_4to8(g2h), extend_4to8(b2h)};
+            const int pal[4][3] = {
+                {clamp_u8(c1[0] + d), clamp_u8(c1[1] + d), clamp_u8(c1[2] + d)},
+                {clamp_u8(c1[0] - d), clamp_u8(c1[1] - d), clamp_u8(c1[2] - d)},
+                {clamp_u8(c2[0] + d), clamp_u8(c2[1] + d), clamp_u8(c2[2] + d)},
+                {clamp_u8(c2[0] - d), clamp_u8(c2[1] - d), clamp_u8(c2[2] - d)},
+            };
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 4; ++x) {
+                    const int bit = x * 4 + y;
+                    const uint32_t idx = (((lo >> (bit + 16)) & 1u) << 1) | ((lo >> bit) & 1u);
+                    out[y * 4 + x].set(static_cast<uint8_t>(pal[idx][0]), static_cast<uint8_t>(pal[idx][1]),
+                                       static_cast<uint8_t>(pal[idx][2]), 255);
+                }
+            }
+            return;
+        }
+        if (b2 < 0 || b2 > 31) {
+            // ETC2 Planar mode
+            const uint64_t all = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+            const int ro = extend_6to8(static_cast<int>((all >> 57) & 63u));
+            const int go1 = static_cast<int>((all >> 56) & 1u);
+            const int go = extend_7to8((go1 << 6) | static_cast<int>((all >> 49) & 63u));
+            const int bo = extend_6to8((static_cast<int>((all >> 48) & 1u) << 5) |
+                                       (static_cast<int>((all >> 43) & 3u) << 3) |
+                                       static_cast<int>((all >> 39) & 7u));
+            const int rh = extend_6to8((static_cast<int>((all >> 34) & 31u) << 1) |
+                                       static_cast<int>((all >> 32) & 1u));
+            const int gh = extend_7to8(static_cast<int>((all >> 25) & 127u));
+            const int bh = extend_6to8(static_cast<int>((all >> 19) & 63u));
+            const int rv = extend_6to8(static_cast<int>((all >> 13) & 63u));
+            const int gv = extend_7to8(static_cast<int>((all >> 6) & 127u));
+            const int bv = extend_6to8(static_cast<int>(all & 63u));
+            for (int y = 0; y < 4; ++y) {
+                for (int x = 0; x < 4; ++x) {
+                    const int pr = clamp_u8((x * (rh - ro) + y * (rv - ro) + 4 * ro + 2) >> 2);
+                    const int pg = clamp_u8((x * (gh - go) + y * (gv - go) + 4 * go + 2) >> 2);
+                    const int pb = clamp_u8((x * (bh - bo) + y * (bv - bo) + 4 * bo + 2) >> 2);
+                    out[y * 4 + x].set(static_cast<uint8_t>(pr), static_cast<uint8_t>(pg), static_cast<uint8_t>(pb), 255);
+                }
+            }
+            return;
+        }
+    }
+
+    int base[2][3];
+    if (diff) {
+        const int r = static_cast<int>((hi >> 27) & 31u);
+        const int g = static_cast<int>((hi >> 19) & 31u);
+        const int b = static_cast<int>((hi >> 11) & 31u);
+        const int dr = sign3(static_cast<int>((hi >> 24) & 7u));
+        const int dg = sign3(static_cast<int>((hi >> 16) & 7u));
+        const int db = sign3(static_cast<int>((hi >> 8) & 7u));
+        base[0][0] = extend_5to8(r);
+        base[0][1] = extend_5to8(g);
+        base[0][2] = extend_5to8(b);
+        base[1][0] = extend_5to8(r + dr);
+        base[1][1] = extend_5to8(g + dg);
+        base[1][2] = extend_5to8(b + db);
+    } else {
+        base[0][0] = extend_4to8(static_cast<int>((hi >> 28) & 15u));
+        base[0][1] = extend_4to8(static_cast<int>((hi >> 20) & 15u));
+        base[0][2] = extend_4to8(static_cast<int>((hi >> 12) & 15u));
+        base[1][0] = extend_4to8(static_cast<int>((hi >> 24) & 15u));
+        base[1][1] = extend_4to8(static_cast<int>((hi >> 16) & 15u));
+        base[1][2] = extend_4to8(static_cast<int>((hi >> 8) & 15u));
+    }
+
+    const uint32_t tab[2] = {(hi >> 5) & 7u, (hi >> 2) & 7u};
+    const bool flip = (hi & 1u) != 0;
+    for (int y = 0; y < 4; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const int sub = flip ? (y >= 2 ? 1 : 0) : (x >= 2 ? 1 : 0);
+            const int bit = x * 4 + y;
+            const uint32_t idx = (((lo >> (bit + 16)) & 1u) << 1) | ((lo >> bit) & 1u);
+            const int delta = kEtc1Mod[tab[sub]][idx];
+            out[y * 4 + x].set(clamp_u8(base[sub][0] + delta), clamp_u8(base[sub][1] + delta),
+                               clamp_u8(base[sub][2] + delta), 255);
+        }
+    }
+}
+
+// Decodes one 8-byte EAC unsigned 8-bit alpha block into the `.a` channel of 16 RGBA8 pixels.
+void unpack_eac_alpha_block(const uint8_t* block, basist::color_rgba* out) {
+    static constexpr int kEacMod[16][8] = {
+        {-3, -6, -9, -15, 2, 5, 8, 14},     {-3, -7, -10, -13, 2, 6, 9, 12},
+        {-2, -5, -8, -13, 1, 4, 7, 12},     {-2, -4, -6, -13, 1, 3, 5, 12},
+        {-3, -6, -8, -12, 2, 5, 7, 11},     {-3, -7, -9, -11, 2, 6, 8, 10},
+        {-4, -7, -8, -11, 3, 6, 7, 10},     {-3, -5, -8, -11, 2, 4, 7, 10},
+        {-2, -6, -8, -10, 1, 5, 7, 9},      {-2, -5, -8, -10, 1, 4, 7, 9},
+        {-2, -4, -8, -10, 1, 3, 7, 9},      {-2, -5, -7, -10, 1, 4, 6, 9},
+        {-3, -4, -7, -10, 2, 3, 6, 9},      {-1, -2, -3, -10, 0, 1, 2, 9},
+        {-4, -6, -8, -9, 3, 5, 7, 8},       {-3, -5, -7, -9, 2, 4, 6, 8},
+    };
+    const int base = block[0];
+    const int mult = (block[1] >> 4) & 15;
+    const int table = block[1] & 15;
+    uint64_t bits = 0;
+    for (int i = 2; i < 8; ++i) {
+        bits = (bits << 8) | static_cast<uint64_t>(block[i]);
+    }
+    for (int x = 0; x < 4; ++x) {
+        for (int y = 0; y < 4; ++y) {
+            const int pixel = x * 4 + y;
+            const int shift = 45 - pixel * 3;
+            const int idx = static_cast<int>((bits >> shift) & 7u);
+            out[y * 4 + x].a = clamp_u8(base + kEacMod[table][idx] * mult);
+        }
+    }
+}
+
+}  // namespace
 
 extern "C" {
 
@@ -91,6 +284,37 @@ uint32_t zb_unpack_bc_block(uint32_t format, const uint8_t* block, uint8_t* out_
                 return 0;
             }
             break;
+        default:
+            return 0;
+    }
+    std::memcpy(out_rgba, pixels, 64);
+    return 1;
+}
+
+// Unpacks one 4x4 compressed block of `format`: BC1/3/4/5/7, Etc2Rgb (10), Etc2Rgba (11) or Astc4x4 (12)
+// into 16 RGBA8 pixels (64 bytes). Returns 1 on success, 0 on error or unknown format.
+uint32_t zb_unpack_block(uint32_t format, const uint8_t* block, uint8_t* out_rgba) {
+    if (format <= 7u) {
+        return zb_unpack_bc_block(format, block, out_rgba);
+    }
+    zb_transcoder_init();
+    basist::color_rgba pixels[16];
+    switch (format) {
+        case 10:
+            unpack_etc2_rgb_block(block, pixels);
+            break;
+        case 11:
+            unpack_etc2_rgb_block(block + 8, pixels);
+            unpack_eac_alpha_block(block, pixels);
+            break;
+        case 12: {
+            astc_helpers::log_astc_block log_blk;
+            if (!astc_helpers::unpack_block(block, log_blk, 4, 4) ||
+                !astc_helpers::decode_block(log_blk, pixels, 4, 4, astc_helpers::cDecodeModeLDR8)) {
+                return 0;
+            }
+            break;
+        }
         default:
             return 0;
     }

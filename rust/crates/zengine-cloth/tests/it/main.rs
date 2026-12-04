@@ -1,6 +1,7 @@
 //! Cloth simulations run over small scenes, as the engine runs them.
 
 mod bones;
+mod character;
 mod collisions;
 mod contacts;
 mod mesh;
