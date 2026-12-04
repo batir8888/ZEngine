@@ -17,12 +17,12 @@ pub(in crate::renderer) struct OwnMesh<B: OwnBackend> {
     pub(super) id: u64,
     /// The vertices and indices: a page of the mesh pool shared with other meshes ([`mesh_pool`]), or buffers of the
     /// mesh's own ([`NO_PAGE`]: lightmapped copies), from `first_vertex` and `first_index`.
-    pub(super) vb: Arc<B::Buffer>,
-    pub(super) ib: Arc<B::Buffer>,
+    pub(in super::super) vb: Arc<B::Buffer>,
+    pub(in super::super) ib: Arc<B::Buffer>,
     pub(super) page: u32,
     pub(super) first_vertex: u32,
     pub(super) first_index: u32,
-    pub(super) indices: u32,
+    pub(in super::super) indices: u32,
     pub(super) skin: Option<B::Buffer>,
     pub(super) skin_joints: u32,
     pub(super) _slot: Option<mesh_pool::Slot<B>>,
@@ -33,10 +33,10 @@ pub(super) const NO_PAGE: u32 = u32::MAX;
 
 impl<B: OwnBackend> OwnMesh<B> {
     /// Where the mesh's vertices and indices start in its buffers, in bytes.
-    pub(super) fn vb_offset(&self) -> u64 {
+    pub(in super::super) fn vb_offset(&self) -> u64 {
         self.first_vertex as u64 * mesh_pool::VERTEX_BYTES
     }
-    pub(super) fn ib_offset(&self) -> u64 {
+    pub(in super::super) fn ib_offset(&self) -> u64 {
         self.first_index as u64 * mesh_pool::INDEX_BYTES
     }
 }
@@ -44,7 +44,7 @@ impl<B: OwnBackend> OwnMesh<B> {
 /// Samplers of a draw with a material's own shader: s0..s15.
 pub(super) const CUSTOM_SAMPLERS: usize = 16;
 /// Registers of a mesh draw: t0..t34 (`t34` holds the bindless material table).
-pub(super) const MESH_SRVS: usize = 35;
+pub(in super::super) const MESH_SRVS: usize = 35;
 
 /// Samplers of textures by their import settings: filter, wrap, anisotropy.
 pub(in super::super) struct TextureSamplers<B: OwnBackend>(FastMap<(i32, i32, i32), B::Sampler>);
@@ -79,18 +79,32 @@ impl<B: OwnBackend> TextureSamplers<B> {
 
 /// What the mesh draws of a view read besides their material: the sky, reflection probes, light probes, shadow maps
 /// and the light grid's cells.
-pub(super) struct SceneViews<'a, B: OwnBackend> {
-    pub(super) sky: Option<&'a B::View>,
-    pub(super) reflections: Option<&'a B::View>,
-    pub(super) probes: Option<&'a [B::View; 3]>,
-    pub(super) cascades: Option<&'a B::View>,
-    pub(super) local: Option<&'a B::View>,
-    pub(super) cells: Option<(&'a B::Buffer, BufferRange)>,
-    pub(super) materials: Option<(&'a B::Buffer, BufferRange)>,
+pub(in super::super) struct SceneViews<'a, B: OwnBackend> {
+    pub(in super::super) sky: Option<&'a B::View>,
+    pub(in super::super) reflections: Option<&'a B::View>,
+    pub(in super::super) probes: Option<&'a [B::View; 3]>,
+    pub(in super::super) cascades: Option<&'a B::View>,
+    pub(in super::super) local: Option<&'a B::View>,
+    pub(in super::super) cells: Option<(&'a B::Buffer, BufferRange)>,
+    pub(in super::super) materials: Option<(&'a B::Buffer, BufferRange)>,
+}
+
+impl<B: OwnBackend> Clone for SceneViews<'_, B> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: OwnBackend> Copy for SceneViews<'_, B> {}
+
+impl<B: OwnBackend> Default for SceneViews<'_, B> {
+    fn default() -> Self {
+        Self { sky: None, reflections: None, probes: None, cascades: None, local: None, cells: None, materials: None }
+    }
 }
 
 impl<'a, B: OwnBackend> SceneViews<'a, B> {
-    pub(super) fn bind(&self, binds: &mut [OwnBind<'a, B>; MESH_SRVS]) {
+    pub(in super::super) fn bind(&self, binds: &mut [OwnBind<'a, B>; MESH_SRVS]) {
         if let Some(v) = self.sky {
             binds[3] = Bind::Texture(v);
         }
@@ -250,11 +264,11 @@ impl<B: OwnBackend> DrawGpu for OwnDraws<B> {
 pub(in crate::renderer) type DrawList<B> = draw_list::List<OwnDraws<B>>;
 
 /// The samplers every custom shader can read.
-pub(super) struct CustomSamplers<B: OwnBackend> {
-    pub(super) linear: B::Sampler,
-    pub(super) compare: B::Sampler,
-    pub(super) point: B::Sampler,
-    pub(super) clamped: B::Sampler,
+pub(in super::super) struct CustomSamplers<B: OwnBackend> {
+    pub(in super::super) linear: B::Sampler,
+    pub(in super::super) compare: B::Sampler,
+    pub(in super::super) point: B::Sampler,
+    pub(in super::super) clamped: B::Sampler,
 }
 
 impl<B: OwnBackend> Clone for CustomSamplers<B> {
@@ -268,7 +282,7 @@ impl<B: OwnBackend> Copy for CustomSamplers<B> {}
 pub(super) type CustomBindSet<'a, B> = ([OwnBind<'a, B>; MESH_SRVS], [<B as OwnBackend>::Sampler; CUSTOM_SAMPLERS]);
 
 /// What a draw with a custom shader reads: black where no property writes, then the properties' `textures`.
-pub(super) fn custom_binds<'a, B: OwnBackend>(
+pub(in super::super) fn custom_binds<'a, B: OwnBackend>(
     samplers: &CustomSamplers<B>,
     black: &'a B::View,
     textures: &'a custom::CustomTextures<B>,
@@ -368,7 +382,7 @@ impl<B: OwnBackend> LightmapGpu for OwnLightmaps<'_, B> {
 }
 
 /// `mesh` on the GPU, in a page of `pool`, written by `list`; None without vertices or indices.
-pub(super) fn upload_mesh<B: OwnBackend>(
+pub(in super::super) fn upload_mesh<B: OwnBackend>(
     device: &B::Device,
     pool: &mesh_pool::MeshPool<B>,
     list: &mut B::CommandList,

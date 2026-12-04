@@ -148,6 +148,7 @@ impl Engine {
         self.capture_delta_time.set(0.0);
         self.screenshot_requests.borrow_mut().clear();
         self.camera_render_requests.borrow_mut().clear();
+        self.camera_command_buffers.borrow_mut().clear();
         self.db.borrow_mut().clear_transient_textures(); // render textures scripts made
         zengine_tilemap::library::clear_transient(); // tiles created by scripts during play
         self.run_reset_hooks(); // UI Toolkit elements scripts created and never attached

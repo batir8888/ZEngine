@@ -381,6 +381,84 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
             }
             r.num(1.0)
         }
+        // Camera.AddCommandBuffer(CameraEvent, CommandBuffer): k = "<cameraId> <event>", v = CommandBuffer JSON.
+        "render.camAddCmdBuf" => {
+            let mut parts = k.split_whitespace();
+            let cid: ObjectId = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let ev = parts.next().and_then(|s| s.parse::<i32>().ok()).and_then(zengine_render::CameraEvent::from_i32);
+            let cb = serde_json::from_str::<Json>(v).ok().and_then(|j| zengine_render::CommandBuffer::from_json(&j));
+            match (cid, ev, cb) {
+                (id, Some(ev), Some(cb)) if id != 0 => {
+                    e.add_camera_command_buffer(id, ev, std::sync::Arc::new(cb));
+                    r.num(1.0)
+                }
+                _ => 0,
+            }
+        }
+        // Camera.RemoveCommandBuffer(CameraEvent, CommandBuffer): k = "<cameraId> <event>", v = buffer name.
+        "render.camRemoveCmdBuf" => {
+            let mut parts = k.split_whitespace();
+            let cid: ObjectId = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let ev = parts.next().and_then(|s| s.parse::<i32>().ok()).and_then(zengine_render::CameraEvent::from_i32);
+            match (cid, ev) {
+                (id, Some(ev)) if id != 0 => r.num(e.remove_camera_command_buffer(id, ev, v) as f32),
+                _ => 0,
+            }
+        }
+        // Camera.RemoveCommandBuffers(CameraEvent) / RemoveAllCommandBuffers(): k = "<cameraId>", v = optional event.
+        "render.camRemoveAllCmdBufs" => {
+            let cid = id_of(k);
+            if cid == 0 {
+                return 0;
+            }
+            let ev = if v.trim().is_empty() {
+                None
+            } else {
+                let Some(ev) = v.trim().parse::<i32>().ok().and_then(zengine_render::CameraEvent::from_i32) else {
+                    return 0;
+                };
+                Some(ev)
+            };
+            e.remove_all_camera_command_buffers(cid, ev);
+            r.num(1.0)
+        }
+        // Count of attached command buffers: k = "<cameraId> [event]", optional v = event.
+        "render.camCmdBufCount" => {
+            let mut parts = k.split_whitespace();
+            let cid: ObjectId = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            if cid == 0 {
+                return r.num(0.0);
+            }
+            let ev_token = parts.next().filter(|s| !s.is_empty()).or_else(|| (!v.trim().is_empty()).then(|| v.trim()));
+            let list = e.camera_command_buffers_for(cid);
+            let count = match ev_token {
+                None => list.len(),
+                Some(tok) => match tok.parse::<i32>().ok().and_then(zengine_render::CameraEvent::from_i32) {
+                    Some(ev) => list.iter().filter(|(e, _)| *e == ev).count(),
+                    None => 0,
+                },
+            };
+            r.num(count as f32)
+        }
+        // Graphics.ExecuteCommandBuffer / Graphics.Blit: v = CommandBuffer JSON.
+        "render.execCmdBuf" => {
+            let Some(cb) =
+                serde_json::from_str::<Json>(v).ok().and_then(|j| zengine_render::CommandBuffer::from_json(&j))
+            else {
+                return 0;
+            };
+            match crate::bridge::with_renderer(|rend| {
+                let mut db = e.db().borrow_mut();
+                rend.execute_command_buffer(&mut db, &cb, None)
+            }) {
+                Some(Ok(())) => r.num(1.0),
+                Some(Err(err)) => {
+                    zengine_core::log_error!("Graphics.ExecuteCommandBuffer: {err}");
+                    0
+                }
+                None => 0,
+            }
+        }
         // VisualEffect: events (SendEvent, Play, Stop), Reinit, and exposed property values ("x y z w"; get falls back
         // to the graph's default; has answers whether the graph exposes the property).
         "vfx.event" | "vfx.reinit" | "vfx.set" | "vfx.reset" => {

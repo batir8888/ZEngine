@@ -22,6 +22,19 @@ namespace ZEngine
         public static void SetGlobalInt(string name, int value) => SetGlobalFloat(name, value);
         public static void SetGlobalVector(string name, float4 value) => Native.Service("shader.setGlobal", name, V(value.x, value.y, value.z, value.w));
         public static void SetGlobalColor(string name, Color value) => Native.Service("shader.setGlobal", name, V(value.r, value.g, value.b, value.a));
+
+        // Deterministic property identifier for named shader properties and CommandBuffer temporary render targets.
+        public static int PropertyToID(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return 0;
+            uint hash = 2166136261u;
+            foreach (byte b in Encoding.UTF8.GetBytes(name))
+            {
+                hash ^= b;
+                hash *= 16777619u;
+            }
+            return unchecked((int)hash);
+        }
     }
 
     // Values for custom shader properties of one renderer (MeshRenderer.SetPropertyBlock).

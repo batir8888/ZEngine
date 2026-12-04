@@ -19,7 +19,12 @@ mod overlays;
 mod resources;
 mod shadows;
 
+use super::command_buffer::{self, CmdContext, CmdTarget};
+use crate::renderer::graph::{CompiledGraph, PassDecl, PassStage, RenderGraph, ResourceKind};
+use crate::renderer::{CameraEvent, CommandBuffer};
+
 pub(super) use resources::TextureSamplers;
+pub(super) use resources::{CustomSamplers, MESH_SRVS, SceneViews, custom_binds, upload_mesh};
 pub(in crate::renderer) use resources::{DrawList, OwnDraws, OwnMesh};
 
 use super::instance_cull::InstanceCull;
@@ -36,12 +41,12 @@ use crate::rhi::{self, BufferRange, BufferUsage, Compare};
 use zengine_gi_data::SkyImage;
 
 use items::{ListOrders, ViewItems, lap};
-use resources::{CustomSamplers, Morphs, OwnLightmapMesh, OwnLightmaps, OwnPose, SceneViews, sky_texture, upload_mesh};
+use resources::{Morphs, OwnLightmapMesh, OwnLightmaps, OwnPose, sky_texture};
 use shadows::{ShadowContext, ShadowMap};
 
 /// What the scene pass makes on first use and keeps.
 pub(super) struct ScenePass<B: OwnBackend> {
-    mesh: Program,
+    pub(super) mesh: Program,
     /// Meshes writing the g-buffer too.
     mesh_g: Program,
     /// Runs of one mesh drawn instanced, without and with the g-buffer.
@@ -83,15 +88,15 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// Scratch: the instances of a view's particle systems.
     particle_instances: Vec<crate::cb::ParticleInstance>,
     /// s0 of materials without a texture and of the sky.
-    linear: B::Sampler,
+    pub(super) linear: B::Sampler,
     /// s1: shadow map comparisons, lit outside the map.
-    compare: B::Sampler,
+    pub(super) compare: B::Sampler,
     /// s3 (reflection probes) and the unused s2 and s4: linear, clamped.
-    clamped: B::Sampler,
+    pub(super) clamped: B::Sampler,
     /// s2: shadow maps read as values.
-    point: B::Sampler,
-    by_texture: TextureSamplers<B>,
-    white: View,
+    pub(super) point: B::Sampler,
+    pub(super) by_texture: TextureSamplers<B>,
+    pub(super) white: View,
     grid: LightGrid,
     /// The light grid's cells (t33), grown as needed.
     cells: Option<B::Buffer>,
@@ -418,7 +423,7 @@ impl<B: OwnBackend> State<B> {
         }
         let temporal = temporal_frame.is_some();
         let spatial_aa = vp.antialiasing != Antialiasing::Off;
-        if (vp.post.enabled || spatial_aa || temporal) && self.post.is_none() {
+        if (vp.post.enabled || spatial_aa || temporal || !vp.command_buffers.is_empty()) && self.post.is_none() {
             self.post = Some(super::post::PostPass::new(&self.device)?);
         }
         self.stats = RendererStats::default();
@@ -464,6 +469,10 @@ impl<B: OwnBackend> State<B> {
             virtual_textures,
             temporal: temporal_programs,
             bindless_on,
+            compute,
+            rtas,
+            cmd_scratch,
+            last_graph,
             ..
         } = self;
         let world: &crate::renderer::world::RenderWorld = world;
@@ -700,6 +709,49 @@ impl<B: OwnBackend> State<B> {
             black: custom_black.as_own::<B>().ok_or("a texture of another renderer")?.as_ref(),
             time: vp.time,
         };
+        let mut cmd_temps: FastMap<i32, RenderTarget> = FastMap::default();
+        let cam_target_srgb = CmdTarget {
+            color: color.clone(),
+            depth: Some(depth.clone()),
+            format: COLOR_SRGB,
+            width: rt.width,
+            height: rt.height,
+        };
+        if !vp.command_buffers.is_empty() {
+            let copy_prog = &post.as_ref().expect("made").copy;
+            let sv = SceneViews::<B>::default();
+            for (e, cb) in vp.command_buffers.iter().filter(|(e, _)| *e == CameraEvent::BeforeShadowMap) {
+                let mut cx = CmdContext {
+                    device,
+                    pipelines,
+                    list: &mut list,
+                    db,
+                    textures,
+                    meshes,
+                    mesh_pool,
+                    shaders,
+                    shader_errors,
+                    custom: customs_state,
+                    by_texture: &mut pass.by_texture,
+                    copy_prog,
+                    mesh_prog: &pass.mesh,
+                    white: &pass.white,
+                    samplers: custom_samplers,
+                    scratch: cmd_scratch,
+                    compute,
+                    rtas,
+                    virtual_textures,
+                    capture,
+                    stats,
+                    frame_cb: &f,
+                    scene_views: sv,
+                    time: vp.time,
+                    camera_target: Some(cam_target_srgb.clone()),
+                    temps: &mut cmd_temps,
+                };
+                command_buffer::execute_buffer(&mut cx, e.name(), cb)?;
+            }
+        }
         shadows::record_shadow_passes(
             device,
             pipelines,
@@ -731,6 +783,41 @@ impl<B: OwnBackend> State<B> {
             capture,
             stats,
         )?;
+        if !vp.command_buffers.is_empty() {
+            let copy_prog = &post.as_ref().expect("made").copy;
+            let sv = SceneViews::<B>::default();
+            for (e, cb) in vp.command_buffers.iter().filter(|(e, _)| *e == CameraEvent::AfterShadowMap) {
+                let mut cx = CmdContext {
+                    device,
+                    pipelines,
+                    list: &mut list,
+                    db,
+                    textures,
+                    meshes,
+                    mesh_pool,
+                    shaders,
+                    shader_errors,
+                    custom: customs_state,
+                    by_texture: &mut pass.by_texture,
+                    copy_prog,
+                    mesh_prog: &pass.mesh,
+                    white: &pass.white,
+                    samplers: custom_samplers,
+                    scratch: cmd_scratch,
+                    compute,
+                    rtas,
+                    virtual_textures,
+                    capture,
+                    stats,
+                    frame_cb: &f,
+                    scene_views: sv,
+                    time: vp.time,
+                    camera_target: Some(cam_target_srgb.clone()),
+                    temps: &mut cmd_temps,
+                };
+                command_buffer::execute_buffer(&mut cx, e.name(), cb)?;
+            }
+        }
 
         // ---- main pass targets, occlusion culling, runs
         let cells = if grid {
@@ -834,9 +921,26 @@ impl<B: OwnBackend> State<B> {
             skinned,
             sky: &pass.sky,
             samplers: custom_samplers,
-            white: white.as_ref(),
+            white: &pass.white,
             custom_black: &custom_black,
         };
+        let forward_cmds = (!vp.command_buffers.is_empty()).then(|| forward::ForwardCmds::<B> {
+            meshes,
+            mesh_pool,
+            copy_prog: &post.as_ref().expect("made").copy,
+            mesh_prog: &pass.mesh,
+            scratch: cmd_scratch,
+            compute,
+            rtas,
+            temps: &mut cmd_temps,
+            camera_target: CmdTarget {
+                color: target.clone(),
+                depth: Some(depth.clone()),
+                format: main_format,
+                width: rt.width,
+                height: rt.height,
+            },
+        });
         let (occluding, main_span) = forward::record_main_pass(
             device,
             pipelines,
@@ -872,6 +976,7 @@ impl<B: OwnBackend> State<B> {
             timers,
             capture,
             stats,
+            forward_cmds,
         )?;
 
         // ---- sprites, particles, visual effects, debug lines
@@ -916,6 +1021,57 @@ impl<B: OwnBackend> State<B> {
         timers.end(&mut list, main_span);
         cpu_track("CPU.Lines", lines_start);
 
+        if let Ok(compiled) = build_view_graph(
+            !cascades.is_empty() || slice_count > 0,
+            sky.is_some(),
+            post_on,
+            !temporal && spatial_aa,
+            vp.command_buffers,
+        ) {
+            *last_graph = Some(compiled);
+        }
+        if !vp.command_buffers.is_empty() {
+            let copy_prog = &post.as_ref().expect("made").copy;
+            let pre_post_target = CmdTarget {
+                color: hdr.as_ref().unwrap_or(&color).clone(),
+                depth: Some(depth.clone()),
+                format: main_format,
+                width: rt.width,
+                height: rt.height,
+            };
+            for (e, cb) in vp.command_buffers.iter().filter(|(e, _)| *e == CameraEvent::BeforeImageEffects) {
+                let mut cx = CmdContext {
+                    device,
+                    pipelines,
+                    list: &mut list,
+                    db,
+                    textures,
+                    meshes,
+                    mesh_pool,
+                    shaders,
+                    shader_errors,
+                    custom: customs_state,
+                    by_texture: &mut pass.by_texture,
+                    copy_prog,
+                    mesh_prog: &pass.mesh,
+                    white: &pass.white,
+                    samplers: custom_samplers,
+                    scratch: cmd_scratch,
+                    compute,
+                    rtas,
+                    virtual_textures,
+                    capture,
+                    stats,
+                    frame_cb: &f,
+                    scene_views,
+                    time: vp.time,
+                    camera_target: Some(pre_post_target.clone()),
+                    temps: &mut cmd_temps,
+                };
+                command_buffer::execute_buffer(&mut cx, e.name(), cb)?;
+            }
+        }
+        let mut after_post_target = cam_target_srgb;
         // ---- post-processing, temporal resolve, anti-aliasing and submit
         let mut keep_post = true;
         if vp.post.enabled {
@@ -1022,8 +1178,49 @@ impl<B: OwnBackend> State<B> {
                     COLOR_SRGB,
                     (None, false),
                 )?;
+                after_post_target = CmdTarget {
+                    color: full,
+                    depth: Some(full_depth),
+                    format: COLOR_SRGB,
+                    width: dst.width,
+                    height: dst.height,
+                };
             } else {
                 p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref(), gi.as_ref(), [0.0; 2])?;
+            }
+        }
+        if !vp.command_buffers.is_empty() {
+            let copy_prog = &post.as_ref().expect("made").copy;
+            for (e, cb) in vp.command_buffers.iter().filter(|(e, _)| *e == CameraEvent::AfterImageEffects) {
+                let mut cx = CmdContext {
+                    device,
+                    pipelines,
+                    list: &mut list,
+                    db,
+                    textures,
+                    meshes,
+                    mesh_pool,
+                    shaders,
+                    shader_errors,
+                    custom: customs_state,
+                    by_texture: &mut pass.by_texture,
+                    copy_prog,
+                    mesh_prog: &pass.mesh,
+                    white: &pass.white,
+                    samplers: custom_samplers,
+                    scratch: cmd_scratch,
+                    compute,
+                    rtas,
+                    virtual_textures,
+                    capture,
+                    stats,
+                    frame_cb: &f,
+                    scene_views,
+                    time: vp.time,
+                    camera_target: Some(after_post_target.clone()),
+                    temps: &mut cmd_temps,
+                };
+                command_buffer::execute_buffer(&mut cx, e.name(), cb)?;
             }
         }
         // A temporal frame is already smooth; temporal anti-aliasing that could not run falls back to SMAA.
@@ -1034,6 +1231,40 @@ impl<B: OwnBackend> State<B> {
                 Antialiasing::Smaa | Antialiasing::Taa { .. } => {
                     post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt)?
                 }
+            }
+        }
+        if !vp.command_buffers.is_empty() {
+            let copy_prog = &post.as_ref().expect("made").copy;
+            for (e, cb) in vp.command_buffers.iter().filter(|(e, _)| *e == CameraEvent::AfterEverything) {
+                let mut cx = CmdContext {
+                    device,
+                    pipelines,
+                    list: &mut list,
+                    db,
+                    textures,
+                    meshes,
+                    mesh_pool,
+                    shaders,
+                    shader_errors,
+                    custom: customs_state,
+                    by_texture: &mut pass.by_texture,
+                    copy_prog,
+                    mesh_prog: &pass.mesh,
+                    white: &pass.white,
+                    samplers: custom_samplers,
+                    scratch: cmd_scratch,
+                    compute,
+                    rtas,
+                    virtual_textures,
+                    capture,
+                    stats,
+                    frame_cb: &f,
+                    scene_views,
+                    time: vp.time,
+                    camera_target: Some(after_post_target.clone()),
+                    temps: &mut cmd_temps,
+                };
+                command_buffer::execute_buffer(&mut cx, e.name(), cb)?;
             }
         }
         timers.end(&mut list, span);
@@ -1056,4 +1287,188 @@ impl<B: OwnBackend> State<B> {
         }
         Ok(lod_feedback)
     }
+
+    /// Executes an immediate [`CommandBuffer`] (e.g. from C# `Graphics.ExecuteCommandBuffer` / `Graphics.Blit`).
+    pub(super) fn execute_command_buffer(
+        &mut self,
+        db: &mut AssetDatabase,
+        cb: &CommandBuffer,
+        active_rt: Option<&RenderTarget>,
+    ) -> Result<(), String> {
+        if self.scene.is_none() {
+            self.scene = Some(ScenePass::new(&self.device)?);
+        }
+        if self.post.is_none() {
+            self.post = Some(super::post::PostPass::new(&self.device)?);
+        }
+        let State {
+            device,
+            pipelines,
+            textures,
+            scene: pass,
+            post,
+            meshes,
+            mesh_pool,
+            shaders,
+            shader_errors,
+            custom: customs_state,
+            capture,
+            stats,
+            virtual_textures,
+            compute,
+            rtas,
+            cmd_scratch,
+            ..
+        } = self;
+        let pass = pass.as_mut().expect("made");
+        let copy_prog = &post.as_ref().expect("made").copy;
+        let mut list = device.command_list()?;
+        let camera_target = active_rt.and_then(|rt| {
+            Some(CmdTarget {
+                color: rt.srgb_view.as_own::<B>().cloned()?,
+                depth: rt.depth_target.as_own::<B>().cloned(),
+                format: COLOR_SRGB,
+                width: rt.width,
+                height: rt.height,
+            })
+        });
+        let custom_samplers =
+            CustomSamplers { linear: pass.linear, compare: pass.compare, point: pass.point, clamped: pass.clamped };
+        let frame_cb = FrameCb::zeroed();
+        let mut temps: FastMap<i32, RenderTarget> = FastMap::default();
+        let mut cx = CmdContext {
+            device,
+            pipelines,
+            list: &mut list,
+            db,
+            textures,
+            meshes,
+            mesh_pool,
+            shaders,
+            shader_errors,
+            custom: customs_state,
+            by_texture: &mut pass.by_texture,
+            copy_prog,
+            mesh_prog: &pass.mesh,
+            white: &pass.white,
+            samplers: custom_samplers,
+            scratch: cmd_scratch,
+            compute,
+            rtas,
+            virtual_textures,
+            capture,
+            stats,
+            frame_cb: &frame_cb,
+            scene_views: SceneViews::default(),
+            time: 0.0,
+            camera_target,
+            temps: &mut temps,
+        };
+        command_buffer::execute_buffer(&mut cx, "Immediate", cb)?;
+        device.submit(list)?;
+        Ok(())
+    }
+}
+
+fn pass_stage_for(ev: CameraEvent) -> PassStage {
+    match ev {
+        CameraEvent::BeforeShadowMap => PassStage::BeforeShadowMap,
+        CameraEvent::AfterShadowMap => PassStage::AfterShadowMap,
+        CameraEvent::BeforeForwardOpaque => PassStage::BeforeForwardOpaque,
+        CameraEvent::BeforeSkybox => PassStage::BeforeSkybox,
+        CameraEvent::AfterSkybox => PassStage::AfterSkybox,
+        CameraEvent::AfterForwardOpaque => PassStage::AfterForwardOpaque,
+        CameraEvent::BeforeForwardAlpha => PassStage::BeforeForwardAlpha,
+        CameraEvent::AfterForwardAlpha => PassStage::AfterForwardAlpha,
+        CameraEvent::BeforeImageEffects => PassStage::BeforeImageEffects,
+        CameraEvent::AfterImageEffects => PassStage::AfterImageEffects,
+        CameraEvent::AfterEverything => PassStage::AfterEverything,
+    }
+}
+
+fn build_view_graph(
+    has_shadows: bool,
+    has_sky: bool,
+    post_on: bool,
+    has_aa: bool,
+    command_buffers: &[(CameraEvent, Arc<CommandBuffer>)],
+) -> Result<CompiledGraph, String> {
+    let mut graph = RenderGraph::new();
+    let shadow_map = graph.declare_resource("shadow_map", ResourceKind::ShadowMap, false);
+    let hdr_target = graph.declare_resource("hdr_target", ResourceKind::Color, false);
+    let color_target = graph.declare_resource("color_target", ResourceKind::Color, false);
+    let final_target = graph.declare_resource("camera_target", ResourceKind::External, true);
+
+    let main_target = if post_on {
+        hdr_target
+    } else if has_aa {
+        color_target
+    } else {
+        final_target
+    };
+    let after_post_target = if has_aa { color_target } else { final_target };
+
+    if has_shadows {
+        let mut p = PassDecl::new("Shadows", PassStage::Shadows);
+        p.writes.push(shadow_map);
+        graph.add_pass(p);
+    }
+    if has_sky {
+        let mut p = PassDecl::new("Skybox", PassStage::Skybox);
+        p.writes.push(main_target);
+        graph.add_pass(p);
+    }
+    let mut opaque = PassDecl::new("ForwardOpaque", PassStage::ForwardOpaque);
+    if has_shadows {
+        opaque.reads.push(shadow_map);
+    }
+    opaque.writes.push(main_target);
+    graph.add_pass(opaque);
+
+    let mut alpha = PassDecl::new("ForwardAlpha", PassStage::ForwardAlpha);
+    if has_shadows {
+        alpha.reads.push(shadow_map);
+    }
+    alpha.reads.push(main_target);
+    alpha.writes.push(main_target);
+    graph.add_pass(alpha);
+
+    let mut overlays = PassDecl::new("Overlays", PassStage::Overlays);
+    overlays.reads.push(main_target);
+    overlays.writes.push(main_target);
+    graph.add_pass(overlays);
+
+    if post_on {
+        let mut post = PassDecl::new("ImageEffects", PassStage::ImageEffects);
+        post.reads.push(hdr_target);
+        post.writes.push(after_post_target);
+        graph.add_pass(post);
+    }
+    if has_aa {
+        let mut aa = PassDecl::new("AntiAliasing", PassStage::AntiAliasing);
+        aa.reads.push(color_target);
+        aa.writes.push(final_target);
+        graph.add_pass(aa);
+    }
+    for (idx, (ev, cb)) in command_buffers.iter().enumerate() {
+        let target = match ev {
+            CameraEvent::BeforeShadowMap | CameraEvent::AfterShadowMap => shadow_map,
+            CameraEvent::BeforeForwardOpaque
+            | CameraEvent::BeforeSkybox
+            | CameraEvent::AfterSkybox
+            | CameraEvent::AfterForwardOpaque
+            | CameraEvent::BeforeForwardAlpha
+            | CameraEvent::AfterForwardAlpha
+            | CameraEvent::BeforeImageEffects => main_target,
+            CameraEvent::AfterImageEffects => after_post_target,
+            CameraEvent::AfterEverything => final_target,
+        };
+        let label = if cb.name.is_empty() { format!("CommandBuffer#{idx}") } else { cb.name.clone() };
+        let mut p = PassDecl::new(format!("{}:{label}", ev.name()), pass_stage_for(*ev));
+        p.reads.push(target);
+        p.writes.push(target);
+        p.side_effect = true;
+        graph.add_pass(p);
+    }
+    graph.compile()
 }

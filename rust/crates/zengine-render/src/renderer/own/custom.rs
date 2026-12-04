@@ -267,7 +267,7 @@ impl<B: OwnBackend> Context<'_, B> {
 
     /// `targets`: of the main pass (None: a shadow map).
     #[allow(clippy::too_many_arguments)]
-    fn material(
+    pub(super) fn material(
         &mut self,
         s: &ShaderAsset,
         mat: &Material,
@@ -331,7 +331,7 @@ impl<B: OwnBackend> Context<'_, B> {
 
     /// Views and samplers of a shader's texture properties (t4.. / s4..), from `custom::property_values`. Virtual
     /// texture properties bind their page tables (and the tile cache once) and write their constants into `values`.
-    fn property_textures(
+    pub(super) fn property_textures(
         &mut self,
         s: &ShaderAsset,
         names: &[String],

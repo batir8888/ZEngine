@@ -310,3 +310,58 @@ fn managed_service_names_have_rust_handlers() {
     }
     assert!(missing.is_empty(), "C# Native.Service* names without Rust handlers: {missing:#?}");
 }
+
+#[test]
+fn camera_command_buffer_bridge_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("CmdBuf");
+    assert!(create_project_on_disk(&root, "CmdBuf"));
+    let e = engine(&root);
+    e.new_scene("CmdBuf");
+    let cam_id = {
+        let mut s = e.scene().borrow_mut();
+        let go = s.create("Main Camera", None);
+        s.add_component(go, "Camera").unwrap()
+    };
+    let api = native_api();
+
+    let mut cb = zengine_render::CommandBuffer::new("CustomPass");
+    cb.clear_render_target(false, true, zengine_math::Color::rgba(1.0, 0.0, 0.0, 1.0), 1.0);
+    let json = serde_json::to_string(&cb.to_json()).unwrap();
+
+    let (n, v, _) = call(
+        &api,
+        "render.camAddCmdBuf",
+        &format!("{cam_id} {}", zengine_render::CameraEvent::AfterImageEffects as i32),
+        &json,
+        0.0,
+    );
+    assert_eq!((n, v), (1, 1.0));
+
+    let (_, total, _) = call(&api, "render.camCmdBufCount", &cam_id.to_string(), "", 0.0);
+    assert_eq!(total, 1.0);
+    let (_, at_event, _) = call(
+        &api,
+        "render.camCmdBufCount",
+        &format!("{cam_id} {}", zengine_render::CameraEvent::AfterImageEffects as i32),
+        "",
+        0.0,
+    );
+    assert_eq!(at_event, 1.0);
+
+    let passes = zengine_engine::camera_passes(&e, 64, 32, 0, &zengine_render::ViewParams::default());
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0].command_buffers.len(), 1);
+    assert_eq!(passes[0].command_buffers[0].0, zengine_render::CameraEvent::AfterImageEffects);
+
+    let (_, removed, _) = call(
+        &api,
+        "render.camRemoveCmdBuf",
+        &format!("{cam_id} {}", zengine_render::CameraEvent::AfterImageEffects as i32),
+        "CustomPass",
+        0.0,
+    );
+    assert_eq!(removed, 1.0);
+    let (_, after_rem, _) = call(&api, "render.camCmdBufCount", &cam_id.to_string(), "", 0.0);
+    assert_eq!(after_rem, 0.0);
+}

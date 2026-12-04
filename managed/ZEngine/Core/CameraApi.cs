@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using ZEngine.Interop;
+using ZEngine.Rendering;
 
 namespace ZEngine
 {
@@ -233,5 +235,30 @@ namespace ZEngine
 
         // The camera that renders the game view.
         public static Camera? current => main;
+
+        // ---- scriptable command buffers -------------------------------------------------------------------
+        public void AddCommandBuffer(CameraEvent evt, CommandBuffer buffer)
+        {
+            if (buffer == null) return;
+            Native.Service("render.camAddCmdBuf", $"{id} {(int)evt}", buffer.ToJson());
+        }
+
+        public void RemoveCommandBuffer(CameraEvent evt, CommandBuffer buffer)
+        {
+            if (buffer == null) return;
+            Native.Service("render.camRemoveCmdBuf", $"{id} {(int)evt}", buffer.name ?? "");
+        }
+
+        public void RemoveCommandBuffers(CameraEvent evt) =>
+            Native.Service("render.camRemoveAllCmdBufs", id.ToString(CultureInfo.InvariantCulture), ((int)evt).ToString(CultureInfo.InvariantCulture));
+
+        public void RemoveAllCommandBuffers() =>
+            Native.Service("render.camRemoveAllCmdBufs", id.ToString(CultureInfo.InvariantCulture), "");
+
+        public int GetCommandBuffersCount(CameraEvent evt) =>
+            (int)Native.ServiceFloat("render.camCmdBufCount", $"{id} {(int)evt}");
+
+        public int commandBufferCount =>
+            (int)Native.ServiceFloat("render.camCmdBufCount", id.ToString(CultureInfo.InvariantCulture));
     }
 }
