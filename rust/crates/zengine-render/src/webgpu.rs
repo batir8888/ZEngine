@@ -79,7 +79,7 @@ pub fn compile_stage(
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
     let code = crate::program::shipped_wgsl(source, entry, stage, defines)?;
-    let (_, listing) = crate::program::compile_dxil_cached(source, entry, stage, defines)?;
+    let listing = crate::program::shipped_reflection(source, entry, stage, defines)?;
     Ok((code, listing))
 }
 
@@ -91,7 +91,7 @@ pub fn compile_stage_hashed(
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
     let code = crate::program::shipped_wgsl_hashed(source_hash, entry, stage, defines)?;
-    let (_, listing) = crate::program::compile_dxil_cached_hashed(source_hash, entry, stage, defines)?;
+    let listing = crate::program::shipped_reflection_hashed(source_hash, entry, stage, defines)?;
     Ok((code, listing))
 }
 

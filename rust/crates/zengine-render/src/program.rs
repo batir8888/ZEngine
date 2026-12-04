@@ -512,6 +512,78 @@ pub fn precompile_dxil_stage(
     Ok(file)
 }
 
+fn reflect_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
+    reflect_cache_name_hashed(source_hash(source), entry, stage, defines)
+}
+
+fn reflect_cache_name_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> String {
+    let key = hash_from(source_hash, &[entry, &format!("{stage:?}"), &defines.join(";"), &dxc::dxil_stage_flavour()]);
+    format!("{key:016x}.refl")
+}
+
+/// Puts a stage's prebuilt `.refl` metadata into `dir` (replaces full DXIL listings in web builds).
+#[cfg(not(target_os = "emscripten"))]
+pub fn precompile_reflect_stage(
+    dir: &Path,
+    source: &str,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<PathBuf, String> {
+    let file = dir.join(reflect_cache_name(source, entry, stage, &mode_defines(defines)));
+    if file.is_file() {
+        return Ok(file);
+    }
+    let (_, listing) = compile_dxil_cached(source, entry, stage, defines)?;
+    let packed = crate::dxil_reflect::pack_listing(&listing)?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    std::fs::write(&file, packed).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(file)
+}
+
+#[cfg(target_os = "emscripten")]
+pub fn precompile_reflect_stage(
+    _dir: &Path,
+    _source: &str,
+    entry: &str,
+    stage: Stage,
+    _defines: &[String],
+) -> Result<PathBuf, String> {
+    Err(format!("{entry} ({stage:?}): web players do not build reflection caches"))
+}
+
+/// Loads prebuilt `.refl` from shipped caches when present, else falls back to DXIL reflection cache.
+pub fn shipped_reflection(source: &str, entry: &str, stage: Stage, defines: &[String]) -> Result<String, String> {
+    let mode = &*mode_defines(defines);
+    let name = reflect_cache_name(source, entry, stage, mode);
+    if let Some(hit) = lookup_reflect_cache(&name) {
+        return Ok(hit);
+    }
+    Ok(compile_dxil_cached(source, entry, stage, defines)?.1)
+}
+
+/// [`shipped_reflection`] keyed by precomputed [`source_hash`].
+pub fn shipped_reflection_hashed(
+    source_hash: u64,
+    entry: &str,
+    stage: Stage,
+    defines: &[String],
+) -> Result<String, String> {
+    let mode = &*mode_defines(defines);
+    let name = reflect_cache_name_hashed(source_hash, entry, stage, mode);
+    if let Some(hit) = lookup_reflect_cache(&name) {
+        return Ok(hit);
+    }
+    Ok(compile_dxil_cached_hashed(source_hash, entry, stage, defines)?.1)
+}
+
+fn lookup_reflect_cache(name: &str) -> Option<String> {
+    shipped_caches().iter().find_map(|d| {
+        let text = std::fs::read_to_string(d.join(name)).ok()?;
+        text.starts_with(crate::dxil_reflect::PREBUILT_MAGIC).then_some(text)
+    })
+}
+
 /// The cache file name of a stage's WGSL ([`crate::wgsl`]): a hash of what its SPIR-V and DXIL come from.
 #[cfg(not(target_os = "emscripten"))]
 fn wgsl_cache_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {

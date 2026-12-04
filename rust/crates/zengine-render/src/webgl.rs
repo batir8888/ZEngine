@@ -128,7 +128,7 @@ pub fn compile_stage(
 ) -> Result<(Vec<u8>, String), String> {
     let defines = crate::program::webgl_defines(defines);
     let code = crate::program::shipped_glsl(source, entry, stage, &defines)?;
-    let (_, listing) = crate::program::compile_dxil_cached(source, entry, stage, &defines)?;
+    let listing = crate::program::shipped_reflection(source, entry, stage, &defines)?;
     Ok((code, listing))
 }
 
@@ -141,7 +141,7 @@ pub fn compile_stage_hashed(
 ) -> Result<(Vec<u8>, String), String> {
     let defines = crate::program::webgl_defines(defines);
     let code = crate::program::shipped_glsl_hashed(source_hash, entry, stage, &defines)?;
-    let (_, listing) = crate::program::compile_dxil_cached_hashed(source_hash, entry, stage, &defines)?;
+    let listing = crate::program::shipped_reflection_hashed(source_hash, entry, stage, &defines)?;
     Ok((code, listing))
 }
 

@@ -251,3 +251,65 @@ fn dxil_reflection_finds_raw_buffers() {
     let raw: Vec<String> = dxil_reflect::raw_buffers(&listing).unwrap().into_iter().collect();
     assert_eq!(raw, ["bytes", "words"]);
 }
+
+#[test]
+fn pack_listing_round_trips_all_reflection_queries() {
+    use zengine_render::program::{
+        add_shipped_cache, dxil_requests, precompile_reflect_stage, remove_shipped_cache, shipped_misses,
+        shipped_reflection, shipped_reflection_hashed, source_hash,
+    };
+
+    let compute_src = "cbuffer Params { float scale; float4 tint; };\n\
+        Texture2D<float4> src; SamplerState sam; ByteAddressBuffer rawIn; RWStructuredBuffer<float4> dst;\n\
+        [numthreads(8, 4, 1)] void CS(uint3 id : SV_DispatchThreadID) {\n\
+            dst[id.x] = src.SampleLevel(sam, float2(0.5, 0.5), 0) * scale + tint + asfloat(rawIn.Load(0));\n\
+        }\n";
+    let (_, cs_listing) = dxc::compile_dxil_stage_listed(compute_src, "CS", Stage::Compute, &[]).unwrap();
+    let packed_cs = dxil_reflect::pack_listing(&cs_listing).unwrap();
+    assert!(packed_cs.starts_with(dxil_reflect::PREBUILT_MAGIC));
+    assert!(
+        packed_cs.len() * 3 < cs_listing.len(),
+        "expected compact .refl, got {} vs {}",
+        packed_cs.len(),
+        cs_listing.len()
+    );
+
+    let expected_refl = dxil_reflect::reflect(&cs_listing).unwrap();
+    let got_refl = dxil_reflect::reflect(&packed_cs).unwrap();
+    assert_eq!(got_refl.group, expected_refl.group);
+    assert_eq!(got_refl.resources, expected_refl.resources);
+    assert_eq!(got_refl.members, expected_refl.members);
+    assert_eq!(dxil_reflect::raw_buffers(&packed_cs).unwrap(), dxil_reflect::raw_buffers(&cs_listing).unwrap());
+
+    let gfx_src = "struct VSIn { float3 pos : POSITION; float2 uv : TEXCOORD0; };\n\
+        struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };\n\
+        struct PSOut { float4 c0 : SV_Target0; float4 c1 : SV_Target1; };\n\
+        PSIn VSMain(VSIn v) { PSIn o; o.pos = float4(v.pos, 1); o.uv = v.uv; return o; }\n\
+        PSOut PSMain(PSIn i) { PSOut o; o.c0 = float4(i.uv, 0, 1); o.c1 = 1; return o; }\n";
+    let (_, vs_listing) = dxc::compile_dxil_stage_listed(gfx_src, "VSMain", Stage::Vertex, &[]).unwrap();
+    let (_, ps_listing) = dxc::compile_dxil_stage_listed(gfx_src, "PSMain", Stage::Fragment, &[]).unwrap();
+    let packed_vs = dxil_reflect::pack_listing(&vs_listing).unwrap();
+    let packed_ps = dxil_reflect::pack_listing(&ps_listing).unwrap();
+    assert_eq!(dxil_reflect::input_semantics(&packed_vs).unwrap(), dxil_reflect::input_semantics(&vs_listing).unwrap());
+    assert_eq!(dxil_reflect::output_targets(&packed_ps).unwrap(), dxil_reflect::output_targets(&ps_listing).unwrap());
+
+    let dir = tempfile::tempdir().unwrap();
+    let refl_file = precompile_reflect_stage(dir.path(), compute_src, "CS", Stage::Compute, &[]).unwrap();
+    assert!(refl_file.extension().is_some_and(|e| e == "refl") && refl_file.is_file());
+    add_shipped_cache(dir.path().to_path_buf());
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            remove_shipped_cache(&self.0);
+        }
+    }
+    let _g = Guard(dir.path().to_path_buf());
+    let dxil_before = dxil_requests();
+    let misses_before = shipped_misses();
+    let hit = shipped_reflection(compute_src, "CS", Stage::Compute, &[]).unwrap();
+    let hit_hashed = shipped_reflection_hashed(source_hash(compute_src), "CS", Stage::Compute, &[]).unwrap();
+    assert_eq!(hit, hit_hashed);
+    assert!(hit.starts_with(dxil_reflect::PREBUILT_MAGIC));
+    assert_eq!(dxil_requests(), dxil_before);
+    assert_eq!(shipped_misses(), misses_before);
+}

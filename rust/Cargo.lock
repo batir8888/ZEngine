@@ -4195,6 +4195,7 @@ name = "zengine-gi-data"
 version = "0.6.0"
 dependencies = [
  "flate2",
+ "serde",
  "serde_json",
  "zengine-assets",
  "zengine-basisu",
