@@ -9,7 +9,7 @@ use crate::grid::{Bounds, Grid, overlap};
 use crate::solver::{Particles, Topology};
 
 /// Times the contacts of a step are gone over.
-const ITERATIONS: usize = 2;
+const ITERATIONS: usize = 3;
 /// The share of the way a pass pushes: all of it lets contacts that disagree (layers piled on a floor) trade places
 /// step after step.
 const RELAXATION: f32 = 0.8;
@@ -22,7 +22,21 @@ pub(crate) struct Surface<'a> {
     pub topology: &'a Topology,
 }
 
-/// A triangle or a segment of a cloth: body 0 is the cloth being solved, the others its [`Surface`]s.
+/// One active (yielding) cloth in a potentially coupled cloth-vs-cloth solve.
+pub(crate) struct CoupledBody<'a> {
+    pub particles: &'a mut Particles,
+    pub topology: &'a Topology,
+    pub base: &'a [Vec3],
+    pub thickness: f32,
+    pub self_collision: bool,
+    pub resolve_rest: bool,
+    /// Indices into the cluster slice this body collides with.
+    pub peers: &'a [u32],
+    /// Indices into the read-only `external` slice this body collides with.
+    pub external_peers: &'a [u32],
+}
+
+/// A triangle or a segment of a cloth: indices `0..cluster.len()` are active bodies, the rest are read-only [`Surface`]s.
 #[derive(Clone, Copy, Debug)]
 struct Prim {
     body: u32,
@@ -41,10 +55,17 @@ struct Pair {
     keep: f32,
 }
 
-/// What a pair keeps whose animated pose has it `posed` apart: nothing when that is within the thickness (the
-/// pose means it so), else the thickness, and less for pairs that start only just beyond it.
-fn kept(posed: f32, thickness: f32) -> Option<f32> {
-    (posed >= thickness).then(|| thickness.min(posed * 0.8))
+/// What a pair keeps whose animated pose has it `posed` apart: nothing when that is within the thickness (unless
+/// it is a genuine interior rest-pose overlap and `resolve_rest` is enabled), else the thickness, and less for pairs
+/// that start only just beyond it.
+fn kept(posed: f32, thickness: f32, rest_overlap: bool) -> Option<f32> {
+    if posed >= thickness {
+        Some(thickness.min(posed * 0.8))
+    } else if rest_overlap {
+        Some(thickness)
+    } else {
+        None
+    }
 }
 
 /// Which particles each one is tied to, by a link or as corners of a triangle.
@@ -81,58 +102,54 @@ impl Neighbours {
     }
 }
 
-/// Where the bodies of a contact pass are.
+/// Where the bodies of a contact pass are (`0..cluster.len()` are dynamic bodies, the rest are read-only surfaces).
 struct World<'a, 'b> {
-    own: &'a Topology,
-    base: &'a [Vec3],
     surfaces: &'a [Surface<'b>],
-    /// The motion of the step common to everything (the character running). Starts are taken this much further:
-    /// contacts are about motion against each other, and what is common to both sides changes none of them, only
-    /// how large the boxes they are searched in become.
     drift: Vec3,
 }
 
 impl World<'_, '_> {
-    fn topology(&self, body: u32) -> &Topology {
-        match body {
-            0 => self.own,
-            k => self.surfaces[k as usize - 1].topology,
-        }
+    fn topology<'c>(cluster: &'c [CoupledBody<'c>], surfaces: &'c [Surface<'_>], body: u32) -> &'c Topology {
+        let b = body as usize;
+        if b < cluster.len() { cluster[b].topology } else { surfaces[b - cluster.len()].topology }
     }
 
-    fn now(&self, p: &Particles, body: u32, i: u32) -> Vec3 {
-        match body {
-            0 => p.positions[i as usize],
-            k => self.surfaces[k as usize - 1].now[i as usize],
+    fn now(cluster: &[CoupledBody<'_>], surfaces: &[Surface<'_>], body: u32, i: u32) -> Vec3 {
+        let b = body as usize;
+        if b < cluster.len() {
+            cluster[b].particles.positions[i as usize]
+        } else {
+            surfaces[b - cluster.len()].now[i as usize]
         }
     }
 
     /// Where the step began, moved along by the drift.
-    fn before(&self, p: &Particles, body: u32, i: u32) -> Vec3 {
+    fn before(&self, cluster: &[CoupledBody<'_>], body: u32, i: u32) -> Vec3 {
+        let b = body as usize;
         self.drift
-            + match body {
-                0 => p.start[i as usize],
-                k => self.surfaces[k as usize - 1].before[i as usize],
+            + if b < cluster.len() {
+                cluster[b].particles.start[i as usize]
+            } else {
+                self.surfaces[b - cluster.len()].before[i as usize]
             }
     }
 
-    fn pose(&self, body: u32, i: u32) -> Vec3 {
-        match body {
-            0 => self.base[i as usize],
-            k => self.surfaces[k as usize - 1].base[i as usize],
-        }
+    fn pose(cluster: &[CoupledBody<'_>], surfaces: &[Surface<'_>], body: u32, i: u32) -> Vec3 {
+        let b = body as usize;
+        if b < cluster.len() { cluster[b].base[i as usize] } else { surfaces[b - cluster.len()].base[i as usize] }
     }
 
-    /// How easily a contact moves a particle: other cloths do not yield.
-    fn weight(&self, body: u32, i: u32) -> f32 {
-        if body == 0 { self.own.inverse_mass(i as usize) } else { 0.0 }
+    /// How easily a contact moves a particle: listed external cloths do not yield.
+    fn weight(cluster: &[CoupledBody<'_>], body: u32, i: u32) -> f32 {
+        let b = body as usize;
+        if b < cluster.len() { cluster[b].topology.inverse_mass(i as usize) } else { 0.0 }
     }
 
     /// The box around the points `list` of `body`, over the step.
-    fn swept<const N: usize>(&self, p: &Particles, body: u32, list: [u32; N]) -> Bounds {
-        let first = self.now(p, body, list[0]);
+    fn swept<const N: usize>(&self, cluster: &[CoupledBody<'_>], body: u32, list: [u32; N]) -> Bounds {
+        let first = Self::now(cluster, self.surfaces, body, list[0]);
         list.iter().fold((first, first), |(low, high), &i| {
-            let (a, b) = (self.now(p, body, i), self.before(p, body, i));
+            let (a, b) = (Self::now(cluster, self.surfaces, body, i), self.before(cluster, body, i));
             (low.min(a).min(b), high.max(a).max(b))
         })
     }
@@ -199,6 +216,118 @@ struct Push {
     depth: f32,
 }
 
+/// Isolates real roots of `c0 + c1*t + c2*t^2 + c3*t^3 = 0` in `[0, 1]` using critical-point bracketing + bisection.
+fn cubic_roots_01(c0: f32, c1: f32, c2: f32, c3: f32) -> ([f32; 4], usize) {
+    let scale = c0.abs().max(c1.abs()).max(c2.abs()).max(c3.abs());
+    let mut out = [0.0f32; 4];
+    let mut count = 0usize;
+    if scale <= 1e-18 || !scale.is_finite() {
+        return (out, 0);
+    }
+    let (a, b, c, d) = (c0 / scale, c1 / scale, c2 / scale, c3 / scale);
+    let eval = |t: f32| ((d * t + c) * t + b) * t + a;
+    let mut knots = [0.0f32; 4];
+    let mut nk = 1usize;
+    knots[0] = 0.0;
+    let qa = 3.0 * d;
+    let qb = 2.0 * c;
+    let qc = b;
+    if qa.abs() > 1e-9 {
+        let disc = qb * qb - 4.0 * qa * qc;
+        if disc >= 0.0 {
+            let s = disc.sqrt();
+            let (mut r0, mut r1) = ((-qb - s) / (2.0 * qa), (-qb + s) / (2.0 * qa));
+            if r0 > r1 {
+                std::mem::swap(&mut r0, &mut r1);
+            }
+            for r in [r0, r1] {
+                if r > 1e-6 && r < 1.0 - 1e-6 {
+                    knots[nk] = r;
+                    nk += 1;
+                }
+            }
+        }
+    } else if qb.abs() > 1e-9 {
+        let r = -qc / qb;
+        if r > 1e-6 && r < 1.0 - 1e-6 {
+            knots[nk] = r;
+            nk += 1;
+        }
+    }
+    knots[nk] = 1.0;
+    nk += 1;
+    let mut push = |r: f32| {
+        if count < 4 && (count == 0 || (out[count - 1] - r).abs() > 1e-5) {
+            out[count] = r;
+            count += 1;
+        }
+    };
+    for w in knots[..nk].windows(2) {
+        let (mut lo, mut hi) = (w[0], w[1]);
+        let (mut flo, fhi) = (eval(lo), eval(hi));
+        if flo.abs() <= 1e-6 {
+            push(lo);
+        } else if flo * fhi <= 0.0 {
+            for _ in 0..24 {
+                let mid = 0.5 * (lo + hi);
+                let fm = eval(mid);
+                if flo * fm <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                    flo = fm;
+                }
+            }
+            push(0.5 * (lo + hi));
+        }
+    }
+    if eval(1.0).abs() <= 1e-6 {
+        push(1.0);
+    }
+    (out, count)
+}
+
+/// True if particle moving linearly from `before` to `now` becomes coplanar inside moving triangle `[tri_before -> tri]`.
+fn ccd_point_triangle(before: Vec3, now: Vec3, tri_before: [Vec3; 3], tri: [Vec3; 3]) -> bool {
+    let u0 = before - tri_before[0];
+    let u1 = (now - tri[0]) - u0;
+    let e0 = tri_before[1] - tri_before[0];
+    let e1 = (tri[1] - tri[0]) - e0;
+    let f0 = tri_before[2] - tri_before[0];
+    let f1 = (tri[2] - tri[0]) - f0;
+    let n0 = e0.cross(f0);
+    let n1 = e0.cross(f1) + e1.cross(f0);
+    let n2 = e1.cross(f1);
+    let (roots, n) = cubic_roots_01(n0.dot(u0), n0.dot(u1) + n1.dot(u0), n1.dot(u1) + n2.dot(u0), n2.dot(u1));
+    roots[..n].iter().any(|&t| {
+        let pt = before.lerp(now, t);
+        let at: [Vec3; 3] = std::array::from_fn(|i| tri_before[i].lerp(tri[i], t));
+        over_triangle(pt, at)
+    })
+}
+
+/// True if moving edge `a_before -> a` intersects moving edge `b_before -> b` at an interior time `t in [0, 1]`.
+fn ccd_edge_edge(a_before: [Vec3; 2], a: [Vec3; 2], b_before: [Vec3; 2], b: [Vec3; 2], thickness: f32) -> bool {
+    let da0 = a_before[1] - a_before[0];
+    let da1 = (a[1] - a[0]) - da0;
+    let db0 = b_before[1] - b_before[0];
+    let db1 = (b[1] - b[0]) - db0;
+    let ab0 = b_before[0] - a_before[0];
+    let ab1 = (b[0] - a[0]) - ab0;
+    let n0 = da0.cross(db0);
+    let n1 = da0.cross(db1) + da1.cross(db0);
+    let n2 = da1.cross(db1);
+    let (roots, n) = cubic_roots_01(n0.dot(ab0), n0.dot(ab1) + n1.dot(ab0), n1.dot(ab1) + n2.dot(ab0), n2.dot(ab1));
+    let tol = (thickness * 0.15).max(1e-3);
+    roots[..n].iter().any(|&t| {
+        let at = [a_before[0].lerp(a[0], t), a_before[1].lerp(a[1], t)];
+        let bt = [b_before[0].lerp(b[0], t), b_before[1].lerp(b[1], t)];
+        let (su, tu) = closest_on_segments(at[0], at[1], bt[0], bt[1]);
+        let dist = (at[0].lerp(at[1], su) - bt[0].lerp(bt[1], tu)).length();
+        dist <= tol && su > 0.001 && su < 0.999 && tu > 0.001 && tu < 0.999
+    })
+}
+
 /// Keeps a particle `thickness` from a triangle, on the side it began the step on.
 fn point_push(point: [Vec3; 3], triangle: [[Vec3; 3]; 3], thickness: f32) -> Option<(Push, [f32; 3])> {
     let [now, before, pose] = point;
@@ -221,12 +350,14 @@ fn point_push(point: [Vec3; 3], triangle: [[Vec3; 3]; 3], thickness: f32) -> Opt
     let (nearest, weights) = closest_on_triangle(now, tri[0], tri[1], tri[2]);
     let away = now - nearest;
     let distance = away.length();
-    // Through the triangle (not past its rim) during the step.
-    let crossed = side * height < 0.0 && height_before * height < 0.0 && {
+    // Through the triangle (not past its rim) during the step: exact continuous coplanarity check plus linear guard.
+    let linear_crossed = side * height < 0.0 && height_before * height < 0.0 && {
         let t = height_before / (height_before - height);
         let at: [Vec3; 3] = std::array::from_fn(|i| tri_before[i].lerp(tri[i], t));
         over_triangle(before.lerp(now, t), at)
     };
+    let swept_crossed = side * height < 0.0 && !linear_crossed && ccd_point_triangle(before, now, tri_before, tri);
+    let crossed = linear_crossed || swept_crossed;
     let inside = weights.iter().all(|&w| w > 1e-4);
     let (normal, depth) = if crossed || (inside && distance < thickness) {
         (n * side, thickness - side * height)
@@ -258,7 +389,13 @@ fn segment_push(
         apart_before.normalize()
     } else {
         let posed = a_pose[0].lerp(a_pose[1], s) - b_pose[0].lerp(b_pose[1], t);
-        if posed.length() > 1e-5 { posed.normalize() } else { apart.normalize() }
+        if posed.length() > 1e-5 {
+            posed.normalize()
+        } else if apart.length() > 1e-6 {
+            apart.normalize()
+        } else {
+            (a[1] - a[0]).cross(b[1] - b[0]).normalize()
+        }
     };
     if side == Vec3::ZERO {
         return None;
@@ -270,7 +407,9 @@ fn segment_push(
     if interior_only && !interior {
         return None;
     }
-    let passed = along < 0.0 && interior && winding(a_before, b_before) * winding(a, b) < 0.0;
+    let passed = along < 0.0
+        && interior
+        && (winding(a_before, b_before) * winding(a, b) < 0.0 || ccd_edge_edge(a_before, a, b_before, b, thickness));
     let (normal, depth) = if passed || (along < 0.0 && interior && distance < thickness) {
         (side, thickness - along)
     } else if distance < thickness && along >= 0.0 {
@@ -281,10 +420,10 @@ fn segment_push(
     (depth > 0.0).then_some((Push { normal, depth }, s, t))
 }
 
-/// The scratch of a cloth's contacts.
+/// The scratch of a cloth (or coupled cluster) contact solve.
 #[derive(Default, Debug)]
 pub(crate) struct Contacts {
-    neighbours: Neighbours,
+    neighbours: Vec<Neighbours>,
     triangles: Grid,
     triangle_list: Vec<Prim>,
     segments: Grid,
@@ -301,125 +440,205 @@ pub(crate) struct Pass<'a, 'b> {
     pub surfaces: &'a [Surface<'b>],
     pub itself: bool,
     pub thickness: f32,
+    pub resolve_rest: bool,
     pub dt: f32,
 }
 
 impl Contacts {
     /// Finds what comes within the thickness during the step and pushes the particles out of it.
     pub(crate) fn solve(&mut self, particles: &mut Particles, pass: &Pass) {
-        if self.neighbours.starts.len() != pass.topology.len() + 1 {
-            self.neighbours = Neighbours::of(pass.topology);
+        let external_peers: Vec<u32> = (0..pass.surfaces.len() as u32).collect();
+        let mut body = [CoupledBody {
+            particles,
+            topology: pass.topology,
+            base: pass.base,
+            thickness: pass.thickness,
+            self_collision: pass.itself,
+            resolve_rest: pass.resolve_rest,
+            peers: &[],
+            external_peers: &external_peers,
+        }];
+        self.solve_coupled(&mut body, pass.surfaces, pass.dt);
+    }
+
+    /// Two-way (or mixed) cloth-vs-cloth solve over mutually interacting active bodies in `cluster` plus read-only
+    /// `external` surfaces.
+    pub(crate) fn solve_coupled(&mut self, cluster: &mut [CoupledBody<'_>], external: &[Surface<'_>], dt: f32) {
+        if cluster.is_empty() {
+            return;
         }
-        let moved = particles.positions.iter().zip(&particles.start).fold(Vec3::ZERO, |sum, (&a, &b)| sum + (a - b));
-        let drift = moved / particles.positions.len().max(1) as f32;
-        let world = World { own: pass.topology, base: pass.base, surfaces: pass.surfaces, drift };
-        self.find(particles, &world, pass);
+        if self.neighbours.len() != cluster.len() {
+            self.neighbours.resize_with(cluster.len(), Neighbours::default);
+        }
+        for (nb, body) in self.neighbours.iter_mut().zip(cluster.iter()) {
+            if nb.starts.len() != body.topology.len() + 1 {
+                *nb = Neighbours::of(body.topology);
+            }
+        }
+        let mut moved = Vec3::ZERO;
+        let mut total_particles = 0usize;
+        for body in cluster.iter() {
+            for (&a, &b) in body.particles.positions.iter().zip(&body.particles.start) {
+                moved += a - b;
+            }
+            total_particles += body.particles.positions.len();
+        }
+        let drift = moved / total_particles.max(1) as f32;
+        let world = World { surfaces: external, drift };
+        self.find(cluster, &world);
         for _ in 0..ITERATIONS {
             for &pair in &self.pairs {
-                resolve(particles, &world, pass, pair);
+                resolve(cluster, &world, dt, pair);
             }
         }
     }
 
-    fn find(&mut self, p: &Particles, world: &World, pass: &Pass) {
-        let own = pass.topology;
-        let h = pass.thickness;
-        // Cells the size of a segment, but no smaller than the thickness and a step's motion.
-        let mean =
-            own.edges.iter().map(|&[a, b]| (pass.base[a as usize] - pass.base[b as usize]).length()).sum::<f32>()
-                / own.edges.len().max(1) as f32;
-        let motion =
-            (0..own.len() as u32).map(|i| (world.now(p, 0, i) - world.before(p, 0, i)).length()).fold(0.0, f32::max);
-        let cell = mean.max(h + motion);
-        let bodies = pass.surfaces.len() as u32 + 1;
-        let grow = Vec3::new(h, h, h);
-        // Where each body is during the step. Only what reaches both sides of a pair is searched: a listed cloth far
-        // away costs next to nothing.
-        let around = |body: u32| {
-            let empty = (Vec3::new(f32::MAX, f32::MAX, f32::MAX), Vec3::new(f32::MIN, f32::MIN, f32::MIN));
-            (0..world.topology(body).len() as u32).fold(empty, |(low, high), i| {
-                let (a, b) = world.swept(p, body, [i]);
-                (low.min(a), high.max(b))
-            })
-        };
-        let mine = around(0);
-        let mine = (mine.0 - grow, mine.1 + grow);
-        let near: Vec<Option<Bounds>> =
-            (1..bodies).map(|body| Some(around(body)).filter(|b| overlap(b, &mine))).collect();
-        let theirs = near.iter().flatten().copied().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
-        let theirs = theirs.map(|(low, high)| (low - grow, high + grow));
+    fn pair_settings(cluster: &[CoupledBody<'_>], a: u32, b: u32) -> Option<(f32, bool)> {
+        let n = cluster.len();
+        let (a_u, b_u) = (a as usize, b as usize);
+        if a_u >= n {
+            return None;
+        }
+        if a_u == b_u {
+            let ca = &cluster[a_u];
+            return (ca.self_collision && ca.thickness > 0.0).then_some((ca.thickness, ca.resolve_rest));
+        }
+        if b_u < n {
+            let (ca, cb) = (&cluster[a_u], &cluster[b_u]);
+            let linked = ca.peers.contains(&b) || cb.peers.contains(&a);
+            let h = ca.thickness.max(cb.thickness);
+            return (linked && h > 0.0).then_some((h, ca.resolve_rest || cb.resolve_rest));
+        }
+        let ext = (b_u - n) as u32;
+        let ca = &cluster[a_u];
+        (ca.thickness > 0.0 && ca.external_peers.contains(&ext)).then_some((ca.thickness, ca.resolve_rest))
+    }
+
+    fn find(&mut self, cluster: &[CoupledBody<'_>], world: &World) {
+        let dyn_count = cluster.len() as u32;
+        let bodies = dyn_count + world.surfaces.len() as u32;
+        let max_h = cluster.iter().map(|b| b.thickness).fold(0.0f32, f32::max);
+        let any_self = cluster.iter().any(|b| b.self_collision && b.thickness > 0.0);
+        let any_multi = dyn_count > 1 || !world.surfaces.is_empty();
         self.pairs.clear();
-        if !pass.itself && theirs.is_none() {
+        if max_h <= 0.0 || (!any_self && !any_multi) {
             return;
         }
-        // Whether something of `body` in the box `at` can meet anything.
-        let meets = |body: u32, at: &Bounds| match body {
-            0 => pass.itself || theirs.is_some_and(|t| overlap(at, &t)),
-            k => near[k as usize - 1].is_some() && overlap(at, &mine),
-        };
+        let mut edge_sum = 0.0f32;
+        let mut edge_count = 0usize;
+        let mut max_motion = 0.0f32;
+        for (b, body) in cluster.iter().enumerate() {
+            let b = b as u32;
+            for &[u, v] in &body.topology.edges {
+                edge_sum += (body.base[u as usize] - body.base[v as usize]).length();
+                edge_count += 1;
+            }
+            for i in 0..body.topology.len() as u32 {
+                let m = (World::now(cluster, world.surfaces, b, i) - world.before(cluster, b, i)).length();
+                max_motion = max_motion.max(m);
+            }
+        }
+        let mean = if edge_count > 0 { edge_sum / edge_count as f32 } else { 0.0 };
+        let cell = mean.max(max_h + max_motion);
+        let grow = Vec3::new(max_h, max_h, max_h);
+        let body_bounds: Vec<Bounds> = (0..bodies)
+            .map(|body| {
+                let empty = (Vec3::new(f32::MAX, f32::MAX, f32::MAX), Vec3::new(f32::MIN, f32::MIN, f32::MIN));
+                let (lo, hi) =
+                    (0..World::topology(cluster, world.surfaces, body).len() as u32).fold(empty, |acc, i| {
+                        let (a, b) = world.swept(cluster, body, [i]);
+                        (acc.0.min(a), acc.1.max(b))
+                    });
+                (lo - grow, hi + grow)
+            })
+            .collect();
+
+        // A body participates if it collides with itself or overlaps at least one other body it interacts with.
+        let mut active_body = vec![false; bodies as usize];
+        for a in 0..dyn_count {
+            if cluster[a as usize].self_collision && cluster[a as usize].thickness > 0.0 {
+                active_body[a as usize] = true;
+            }
+            for b in 0..bodies {
+                if a != b
+                    && Self::pair_settings(cluster, a, b).is_some()
+                    && overlap(&body_bounds[a as usize], &body_bounds[b as usize])
+                {
+                    active_body[a as usize] = true;
+                    active_body[b as usize] = true;
+                }
+            }
+        }
+        if active_body.iter().all(|&x| !x) {
+            return;
+        }
 
         self.triangle_list.clear();
         self.boxes.clear();
         for body in 0..bodies {
-            for (index, &corners) in world.topology(body).triangles.iter().enumerate() {
-                let at = world.swept(p, body, corners);
-                if meets(body, &at) {
-                    self.triangle_list.push(Prim { body, index: index as u32 });
-                    self.boxes.push(at);
-                }
-            }
-        }
-        let corners = |t: Prim| world.topology(t.body).triangles[t.index as usize];
-        self.triangles.build(cell, self.boxes.iter().copied());
-
-        self.segment_list.clear();
-        self.boxes.clear();
-        for body in 0..bodies {
-            let other = world.topology(body);
-            if body == 0 && !pass.itself {
+            if !active_body[body as usize] {
                 continue;
             }
-            for (index, &ends) in other.edges.iter().enumerate() {
-                let at = world.swept(p, body, ends);
-                if meets(body, &at) {
+            for (index, &corners) in World::topology(cluster, world.surfaces, body).triangles.iter().enumerate() {
+                let at = world.swept(cluster, body, corners);
+                self.triangle_list.push(Prim { body, index: index as u32 });
+                self.boxes.push(at);
+            }
+        }
+        self.triangles.build(cell, self.boxes.iter().copied());
+
+        let need_edges =
+            cluster.iter().any(|b| b.self_collision || !b.peers.is_empty() || !b.external_peers.is_empty());
+        self.segment_list.clear();
+        self.boxes.clear();
+        if need_edges {
+            for body in 0..bodies {
+                if !active_body[body as usize] {
+                    continue;
+                }
+                let topo = World::topology(cluster, world.surfaces, body);
+                for (index, &ends) in topo.edges.iter().enumerate() {
+                    let at = world.swept(cluster, body, ends);
                     self.segment_list.push(Prim { body, index: index as u32 });
                     self.boxes.push(at);
                 }
             }
+            self.segments.build(cell, self.boxes.iter().copied());
         }
-        let ends = |s: Prim| world.topology(s.body).edges[s.index as usize];
-        self.segments.build(cell, self.boxes.iter().copied());
 
         let (neighbours, pairs) = (&self.neighbours, &mut self.pairs);
-        // Particles against triangles: this cloth's against all it collides with, and the others' against its own.
-        for body in 0..bodies {
-            for i in 0..world.topology(body).len() as u32 {
-                let (low, high) = world.swept(p, body, [i]);
+        // Particles of each dynamic body against triangles.
+        for body in 0..dyn_count {
+            if !active_body[body as usize] {
+                continue;
+            }
+            let len = cluster[body as usize].topology.len() as u32;
+            for i in 0..len {
+                let (low, high) = world.swept(cluster, body, [i]);
                 let at = (low - grow, high + grow);
-                if !meets(body, &at) {
-                    continue;
-                }
                 self.triangles.query(&at, |found| {
                     let t = self.triangle_list[found as usize];
-                    let wanted = match (body, t.body) {
-                        (0, 0) => pass.itself,
-                        (0, _) | (_, 0) => true,
-                        _ => false,
-                    };
-                    if !wanted {
+                    let Some((h, resolve_rest)) = Self::pair_settings(cluster, body, t.body) else { return };
+                    let c = World::topology(cluster, world.surfaces, t.body).triangles[t.index as usize];
+                    if body == t.body && c.iter().any(|&c| c == i || neighbours[body as usize].tied(i, c)) {
                         return;
                     }
-                    let c = corners(t);
-                    if body == 0 && t.body == 0 && c.iter().any(|&c| c == i || neighbours.tied(i, c)) {
+                    if World::weight(cluster, body, i)
+                        + c.iter().map(|&c| World::weight(cluster, t.body, c)).sum::<f32>()
+                        <= 0.0
+                    {
                         return;
                     }
-                    if world.weight(body, i) + c.iter().map(|&c| world.weight(t.body, c)).sum::<f32>() <= 0.0 {
-                        return;
-                    }
-                    // What the animated pose already holds this close is meant to be.
-                    let at = world.pose(body, i);
-                    let [a, b, c] = c.map(|c| world.pose(t.body, c));
-                    if let Some(keep) = kept((at - closest_on_triangle(at, a, b, c).0).length(), h) {
+                    let at_p = World::pose(cluster, world.surfaces, body, i);
+                    let [a, b, cp] = c.map(|c| World::pose(cluster, world.surfaces, t.body, c));
+                    let (closest, weights) = closest_on_triangle(at_p, a, b, cp);
+                    let posed = (at_p - closest).length();
+                    let min_w = if body == t.body { 0.02 } else { 1e-3 };
+                    let rest_overlap = resolve_rest
+                        && posed < h * 0.75
+                        && weights.iter().all(|&w| w > min_w)
+                        && face_normal([a, b, cp]) != Vec3::ZERO;
+                    if let Some(keep) = kept(posed, h, rest_overlap) {
                         pairs.push(Pair {
                             first: Prim { body, index: i },
                             second: t,
@@ -431,64 +650,94 @@ impl Contacts {
                 });
             }
         }
-        // This cloth's segments against segments.
+        // Segments of dynamic bodies against segments.
         if self.segment_list.is_empty() {
             return;
         }
-        for (e, &[i, j]) in own.edges.iter().enumerate() {
-            let (low, high) = world.swept(p, 0, [i, j]);
-            let at = (low - grow, high + grow);
-            if !meets(0, &at) {
+        for body in 0..dyn_count {
+            if !active_body[body as usize] {
                 continue;
             }
-            self.segments.query(&at, |found| {
-                let s = self.segment_list[found as usize];
-                let [k, l] = ends(s);
-                if s.body == 0 {
-                    // Each pair of its own once, and none that are tied. (Its segments are all in the list, in
-                    // order: it searches itself everywhere.)
-                    let tied = |a: u32, b: u32| a == b || neighbours.tied(a, b);
-                    if s.index <= e as u32 || tied(i, k) || tied(i, l) || tied(j, k) || tied(j, l) {
+            let topo = cluster[body as usize].topology;
+            for (e, &[i, j]) in topo.edges.iter().enumerate() {
+                let (low, high) = world.swept(cluster, body, [i, j]);
+                let at = (low - grow, high + grow);
+                self.segments.query(&at, |found| {
+                    let s = self.segment_list[found as usize];
+                    if s.body < dyn_count && (s.body, s.index) <= (body, e as u32) {
                         return;
                     }
-                }
-                let weight =
-                    world.weight(0, i) + world.weight(0, j) + world.weight(s.body, k) + world.weight(s.body, l);
-                if weight <= 0.0 {
-                    return;
-                }
-                let (a, b) = (world.pose(0, i), world.pose(0, j));
-                let (c, d) = (world.pose(s.body, k), world.pose(s.body, l));
-                let (u, v) = closest_on_segments(a, b, c, d);
-                if let Some(keep) = kept((a.lerp(b, u) - c.lerp(d, v)).length(), h) {
-                    let first = Prim { body: 0, index: e as u32 };
-                    let interior_only = !own.triangles.is_empty() && !world.topology(s.body).triangles.is_empty();
-                    pairs.push(Pair { first, second: s, point: false, interior_only, keep });
-                }
-            });
+                    let Some((h, resolve_rest)) = Self::pair_settings(cluster, body, s.body) else { return };
+                    let other_topo = World::topology(cluster, world.surfaces, s.body);
+                    let [k, l] = other_topo.edges[s.index as usize];
+                    if body == s.body {
+                        let nb = &neighbours[body as usize];
+                        let tied = |a: u32, b: u32| a == b || nb.tied(a, b);
+                        if tied(i, k) || tied(i, l) || tied(j, k) || tied(j, l) {
+                            return;
+                        }
+                    }
+                    let weight = World::weight(cluster, body, i)
+                        + World::weight(cluster, body, j)
+                        + World::weight(cluster, s.body, k)
+                        + World::weight(cluster, s.body, l);
+                    if weight <= 0.0 {
+                        return;
+                    }
+                    let (a, b) =
+                        (World::pose(cluster, world.surfaces, body, i), World::pose(cluster, world.surfaces, body, j));
+                    let (c, d) = (
+                        World::pose(cluster, world.surfaces, s.body, k),
+                        World::pose(cluster, world.surfaces, s.body, l),
+                    );
+                    let (u, v) = closest_on_segments(a, b, c, d);
+                    let posed = (a.lerp(b, u) - c.lerp(d, v)).length();
+                    let rest_overlap = resolve_rest && posed < h * 0.6 && u > 0.02 && u < 0.98 && v > 0.02 && v < 0.98;
+                    if let Some(keep) = kept(posed, h, rest_overlap) {
+                        let first = Prim { body, index: e as u32 };
+                        let interior_only = !topo.triangles.is_empty() && !other_topo.triangles.is_empty();
+                        pairs.push(Pair { first, second: s, point: false, interior_only, keep });
+                    }
+                });
+            }
         }
     }
 }
 
-/// How fast a particle moves, as the particle being pushed sees it (`own`: its number in this cloth).
-fn velocity(p: &Particles, world: &World, body: u32, i: u32, own: u32, dt: f32) -> Vec3 {
-    match body {
-        0 => (p.positions[i as usize] - p.old[i as usize]) / dt,
-        // Another cloth's motion without the part of its own object's that this particle was carried along by.
-        k => {
-            let surface = &world.surfaces[k as usize - 1];
-            (surface.now[i as usize] - surface.before[i as usize] - p.carried[own as usize]) / dt
-        }
+/// How fast a particle moves, as the particle being pushed sees it (`own`: its body and index).
+fn velocity(
+    cluster: &[CoupledBody<'_>],
+    external: &[Surface<'_>],
+    body: u32,
+    i: u32,
+    own_body: u32,
+    own: u32,
+    dt: f32,
+) -> Vec3 {
+    let b = body as usize;
+    if b < cluster.len() {
+        let p = &cluster[b].particles;
+        (p.positions[i as usize] - p.old[i as usize]) / dt
+    } else {
+        let surface = &external[b - cluster.len()];
+        let carried = cluster[own_body as usize].particles.carried[own as usize];
+        (surface.now[i as usize] - surface.before[i as usize] - carried) / dt
     }
 }
 
-fn resolve(p: &mut Particles, world: &World, pass: &Pass, pair: Pair) {
+fn resolve(cluster: &mut [CoupledBody<'_>], world: &World, dt: f32, pair: Pair) {
     let h = pair.keep;
     // The particles of the contact with their share of the push (negative: the other way).
     let (push, members) = match pair {
         Pair { first: point, second: t, point: true, .. } => {
-            let c = world.topology(t.body).triangles[t.index as usize];
-            let at = |i: u32, body: u32| [world.now(p, body, i), world.before(p, body, i), world.pose(body, i)];
+            let c = World::topology(cluster, world.surfaces, t.body).triangles[t.index as usize];
+            let at = |i: u32, body: u32| {
+                [
+                    World::now(cluster, world.surfaces, body, i),
+                    world.before(cluster, body, i),
+                    World::pose(cluster, world.surfaces, body, i),
+                ]
+            };
             let corner = c.map(|c| at(c, t.body));
             let triangle: [[Vec3; 3]; 3] = std::array::from_fn(|k| [corner[0][k], corner[1][k], corner[2][k]]);
             let Some((push, w)) = point_push(at(point.index, point.body), triangle, h) else { return };
@@ -497,13 +746,15 @@ fn resolve(p: &mut Particles, world: &World, pass: &Pass, pair: Pair) {
             (push, members)
         }
         Pair { first: a, second: b, point: false, interior_only, .. } => {
-            let ends = |s: Prim| world.topology(s.body).edges[s.index as usize];
-            let ([i, j], [k, l]) = (ends(a), ends(b));
+            let ([i, j], [k, l]) = (
+                World::topology(cluster, world.surfaces, a.body).edges[a.index as usize],
+                World::topology(cluster, world.surfaces, b.body).edges[b.index as usize],
+            );
             let of = |s: Prim, [i, j]: [u32; 2]| {
                 [
-                    [world.now(p, s.body, i), world.now(p, s.body, j)],
-                    [world.before(p, s.body, i), world.before(p, s.body, j)],
-                    [world.pose(s.body, i), world.pose(s.body, j)],
+                    [World::now(cluster, world.surfaces, s.body, i), World::now(cluster, world.surfaces, s.body, j)],
+                    [world.before(cluster, s.body, i), world.before(cluster, s.body, j)],
+                    [World::pose(cluster, world.surfaces, s.body, i), World::pose(cluster, world.surfaces, s.body, j)],
                 ]
             };
             let Some((push, s, t)) = segment_push(of(a, [i, j]), of(b, [k, l]), h, interior_only) else { return };
@@ -511,24 +762,27 @@ fn resolve(p: &mut Particles, world: &World, pass: &Pass, pair: Pair) {
             (push, members)
         }
     };
-    let total: f32 = members.iter().map(|&(body, i, share)| world.weight(body, i) * share * share).sum();
+    if push.depth < 1e-6 {
+        return;
+    }
+    let total: f32 = members.iter().map(|&(body, i, share)| World::weight(cluster, body, i) * share * share).sum();
     if total <= 1e-6 {
         return;
     }
     let scale = push.depth / total * RELAXATION;
     // What each particle moves against: the velocity both sides share once they no longer close in on each other
     // (each side's before the push, the lighter giving more), so a contact takes speed away and returns none. A
-    // side that cannot move, pinned or another cloth, sets that velocity alone.
+    // side that cannot move, pinned or a one-sided cloth, sets that velocity alone.
     let against: [Vec3; 4] = std::array::from_fn(|k| {
         let (body, i, share) = members[k];
-        if world.weight(body, i) <= 0.0 {
+        if World::weight(cluster, body, i) <= 0.0 {
             return Vec3::ZERO;
         }
         let side = |first: bool| {
             let own = members.iter().filter(|&&(.., s)| (s > 0.0) == first);
             own.fold((Vec3::ZERO, 0.0), |(sum, give), &(b, j, s)| {
-                let moving = velocity(p, world, b, j, i, pass.dt) * s.abs();
-                (sum + moving, give + world.weight(b, j) * s * s)
+                let moving = velocity(cluster, world.surfaces, b, j, body, i, dt) * s.abs();
+                (sum + moving, give + World::weight(cluster, b, j) * s * s)
             })
         };
         let ((mine, my_give), (theirs, their_give)) = (side(share > 0.0), side(share <= 0.0));
@@ -536,18 +790,17 @@ fn resolve(p: &mut Particles, world: &World, pass: &Pass, pair: Pair) {
         if give > 1e-9 { (mine * their_give + theirs * my_give) / give } else { theirs }
     });
     for (&(body, i, share), surface) in members.iter().zip(against) {
-        let weight = world.weight(body, i);
-        if weight * share.abs() <= 1e-6 {
+        let weight = World::weight(cluster, body, i);
+        if weight * share.abs() <= 1e-6 || (body as usize) >= cluster.len() {
             continue;
         }
-        // The push only moves them apart: it is no motion of theirs, so the position they come from moves along.
-        // What speed passes between the sides is the shared velocity below.
         let moved = push.normal * (scale * weight * share);
-        let i = i as usize;
-        p.positions[i] += moved;
-        p.old[i] += moved;
+        let p = &mut cluster[body as usize].particles;
+        let idx = i as usize;
+        p.positions[idx] += moved;
+        p.old[idx] += moved;
         let normal = if share > 0.0 { push.normal } else { -push.normal };
-        p.touch(i, &Contact { normal, depth: push.depth, at: p.positions[i] }, surface);
+        p.touch(idx, &Contact { normal, depth: push.depth, at: p.positions[idx] }, surface);
     }
 }
 
@@ -614,5 +867,26 @@ mod tests {
         let beyond = [v(3.0, -0.4, -1.0), v(3.0, -0.4, 1.0)];
         let before = [v(3.0, 0.3, -1.0), v(3.0, 0.3, 1.0)];
         assert!(segment_push([beyond, before, before], still, 0.1, false).is_none());
+    }
+
+    #[test]
+    fn continuous_ccd_catches_rotating_triangle_and_crossing_edges() {
+        let tri_before = [v(-1.0, 0.0, -1.0), v(0.0, 0.0, 1.0), v(1.0, 0.0, -1.0)];
+        // Triangle rotates/tilts and rises while particle plunges rapidly from y = 0.6 to y = -0.6.
+        let tri_now = [v(-1.0, 0.25, -1.0), v(0.0, 0.15, 1.0), v(1.0, 0.05, -1.0)];
+        let tri_pose = [tri_now, tri_before, tri_before];
+        let p = point_push([v(0.0, -0.6, 0.0), v(0.0, 0.6, 0.0), v(0.0, 0.6, 0.0)], tri_pose, 0.05)
+            .expect("CCD catches particle passing through moving tilted triangle");
+        assert!(p.0.normal.y > 0.5 && p.0.depth > 0.5, "pushed back up to start side: {:?} {}", p.0.normal, p.0.depth);
+
+        // Two fast skew segments swapping sides linearly while translating along X/Y.
+        let a_before = [v(-1.0, 0.4, 0.0), v(1.0, 0.4, 0.0)];
+        let a_now = [v(-1.0, -0.3, 0.0), v(1.0, -0.3, 0.0)];
+        let b_before = [v(0.0, 0.0, -1.0), v(0.0, 0.0, 1.0)];
+        let b_now = [v(0.1, 0.1, -1.0), v(0.1, 0.1, 1.0)];
+        let (push, s, t) = segment_push([a_now, a_before, a_before], [b_now, b_before, b_before], 0.05, true)
+            .expect("CCD catches crossing segments");
+        assert!(push.normal.y > 0.9 && push.depth > 0.4 && s > 0.1 && s < 0.9 && t > 0.1 && t < 0.9);
+        assert!(ccd_edge_edge(a_before, a_now, b_before, b_now, 0.05));
     }
 }

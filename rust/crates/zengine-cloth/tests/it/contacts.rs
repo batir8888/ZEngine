@@ -289,3 +289,146 @@ fn crossed_mesh_edges_do_not_pass_through_each_other() {
         assert!(cross_y > 2.0, "crossed edge passed below lower strip at z=0.25: y={cross_y}");
     }
 }
+
+#[test]
+fn rest_pose_overlaps_separate_cleanly() {
+    // Two horizontal cloth planes starting only 0.004 m apart while thickness is 0.04 m (overlapping in rest pose).
+    // Upper one lists the lower one and has `resolve_rest_penetration: true`.
+    let base_roots = [v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.3)];
+    let lower_cfg = Cloth { connection: CLOTH_SEQUENCE, restoration: 1.0, restoration_tip: 1.0, ..Cloth::default() };
+    let mut rig = Rig::new(&base_roots, 3, v(1.0, 0.0, 0.0), lower_cfg);
+
+    let holder = rig.scene.create("UpperHolder", None);
+    let mut upper_roots = Vec::new();
+    for &z in &[0.08f32, 0.22] {
+        let mut p = holder;
+        let r = rig.scene.create("URoot", Some(p));
+        rig.scene.transform_mut(r).local_position = v(0.08, 2.004, z);
+        upper_roots.push(r);
+        p = r;
+        for _ in 1..3 {
+            let b = rig.scene.create("UNode", Some(p));
+            rig.scene.transform_mut(b).local_position = v(0.14, 0.0, 0.0);
+            p = b;
+        }
+    }
+    let upper_cfg = Cloth {
+        root_bones: upper_roots,
+        connection: CLOTH_SEQUENCE,
+        colliders: vec![rig.character],
+        thickness: 0.04,
+        radius: 0.01,
+        restoration: 0.0,
+        damping: 0.3,
+        gravity: 0.0,
+        resolve_rest_penetration: true,
+        ..limp()
+    };
+    let upper = rig.scene.add(holder, upper_cfg).expect("upper cloth");
+    for _ in 0..30 {
+        rig.frame(1.0 / 60.0);
+    }
+    let up_parts = rig.system.debug(&rig.scene, upper).expect("running").particles;
+    assert!(
+        up_parts[1].position.y > 2.03 && up_parts[5].position.y > 2.03,
+        "rest-pose overlap should separate to ~2.04: {up_parts:?}"
+    );
+}
+
+#[test]
+fn two_way_mutually_listed_cloths_yield_to_each_other() {
+    // Cloth A (left) and Cloth B (right) mutually list each other in `colliders` so contacts exchange momentum.
+    let mut rig = Rig::new(
+        &[v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.15)],
+        4,
+        v(0.0, -1.0, 0.0),
+        Cloth { connection: CLOTH_SEQUENCE, thickness: 0.04, restoration: 0.02, damping: 0.2, ..limp() },
+    );
+    let holder_b = rig.scene.create("ClothB", None);
+    let mut roots_b = Vec::new();
+    for &z in &[0.0f32, 0.15] {
+        let r = rig.scene.create("BRoot", Some(holder_b));
+        rig.scene.transform_mut(r).local_position = v(0.18, 2.0, z);
+        let mut parent = r;
+        for _ in 1..4 {
+            let b = rig.scene.create("BNode", Some(parent));
+            rig.scene.transform_mut(b).local_position = v(0.0, -SEGMENT, 0.0);
+            parent = b;
+        }
+        roots_b.push(r);
+    }
+    let cloth_b = rig
+        .scene
+        .add(
+            holder_b,
+            Cloth {
+                root_bones: roots_b,
+                connection: CLOTH_SEQUENCE,
+                colliders: vec![rig.character],
+                thickness: 0.04,
+                restoration: 0.02,
+                damping: 0.2,
+                ..limp()
+            },
+        )
+        .expect("cloth b");
+    rig.settings().colliders = vec![holder_b];
+
+    rig.run(0.3, 60.0);
+    // Sweep Cloth A's velocity sharply toward +X into Cloth B and observe B reacting symmetrically.
+    rig.settings().add_velocity(v(3.5, 0.0, 0.0), true);
+    let b_before: Vec<Vec3> =
+        rig.system.debug(&rig.scene, cloth_b).unwrap().particles.into_iter().map(|p| p.position).collect();
+    let mut max_bx = f32::MIN;
+    let mut min_gap = f32::MAX;
+    for _ in 0..45 {
+        rig.frame(1.0 / 60.0);
+        let a = rig.particles();
+        let b: Vec<Vec3> =
+            rig.system.debug(&rig.scene, cloth_b).unwrap().particles.into_iter().map(|p| p.position).collect();
+        max_bx = max_bx.max(b[3].x);
+        min_gap = min_gap.min(b[3].x - a[3].x);
+    }
+    assert!(
+        max_bx - b_before[3].x > 0.12,
+        "Cloth B must yield to Cloth A in two-way contact: before={} max={max_bx}",
+        b_before[3].x
+    );
+    assert!(min_gap > -0.01, "two-way cloths should not pass through each other: min_gap={min_gap}");
+}
+
+#[test]
+fn stacked_cloth_on_floor_collider_settles_without_jitter() {
+    // Two-layer self-colliding sheet folded onto a flat floor collider must settle below 0.05 mm per frame.
+    let settings = Cloth {
+        self_collision: true,
+        thickness: 0.02,
+        radius: 0.01,
+        friction: 0.6,
+        damping: 0.25,
+        tether_compression: 1.0,
+        bend_stiffness: 0.0,
+        ..mesh::settings()
+    };
+    let mut s = Sheet::new(settings);
+    let floor = s.scene.create("Floor", None);
+    s.scene.transform_mut(floor).local_position = v(0.0, 1.45, 0.0);
+    s.scene.add(floor, ClothPlaneCollider::default());
+    s.settings().colliders = vec![floor];
+
+    // Drop and fold over onto floor, then let it settle.
+    s.run(0.5);
+    s.settings().add_velocity(v(-3.0, 2.0, 0.0), false);
+    s.run(4.0);
+
+    let mut max_jitter = 0.0f32;
+    let mut prev = s.particles().expect("running");
+    for _ in 0..30 {
+        s.run(1.0 / 60.0);
+        let now = s.particles().expect("running");
+        let step_move = prev.iter().zip(&now).map(|(a, b)| (*a - *b).length()).fold(0.0f32, f32::max);
+        max_jitter = max_jitter.max(step_move);
+        prev = now;
+    }
+    assert!(max_jitter < 1e-4, "stacked cloth still jittering on floor collider: {max_jitter}");
+}

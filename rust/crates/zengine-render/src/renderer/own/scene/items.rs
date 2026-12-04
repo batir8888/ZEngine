@@ -151,8 +151,11 @@ impl ListOrders {
                         })
                     });
                     let skinned = matches!(r.kind, DrawKind::Skinned(_));
+                    let deformed_mesh = matches!(r.kind, DrawKind::DeformedMesh(_));
                     let tag = if r.instances.is_some() {
                         3
+                    } else if deformed_mesh {
+                        4
                     } else if skinned {
                         2
                     } else if is_lightmapped(r.go) {
@@ -196,16 +199,17 @@ impl ListOrders {
             }
         }
         let skinned = |r: &Rec<OwnDraws<B>>| matches!(r.kind, DrawKind::Skinned(_));
+        let deformed_mesh = |r: &Rec<OwnDraws<B>>| matches!(r.kind, DrawKind::DeformedMesh(_));
         let two_sided = |r: &Rec<OwnDraws<B>>| r.mat.as_ref().unwrap_or(default).double_sided;
         self.plain.clone_from(&slots);
         self.plain.sort_by_key(|&s| {
             let r = &list[s as usize];
-            (r.gpu.id, two_sided(r), r.instances.is_some(), skinned(r))
+            (r.gpu.id, two_sided(r), r.instances.is_some(), skinned(r), deformed_mesh(r))
         });
         self.cut = slots;
         self.cut.sort_by_key(|&s| {
             let r = &list[s as usize];
-            ((mat(r) as usize, r.tint.a.to_bits()), r.gpu.id, r.instances.is_some(), skinned(r))
+            ((mat(r) as usize, r.tint.a.to_bits()), r.gpu.id, r.instances.is_some(), skinned(r), deformed_mesh(r))
         });
         let caster = |s: u32, cutout: bool| {
             let r = &list[s as usize];
@@ -216,6 +220,7 @@ impl ListOrders {
                 two_sided: two_sided(r),
                 chunk: r.instances.is_some(),
                 skin: skinned(r),
+                deformed: deformed_mesh(r),
                 group: if cutout { (mat(r) as usize, r.tint.a.to_bits()) } else { (0, 0) },
             }
         };

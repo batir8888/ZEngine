@@ -15,3 +15,5 @@ zengine-platform.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+zengine-basisu.workspace = true
+zengine-basisu-encode.workspace = true

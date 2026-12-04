@@ -20,6 +20,7 @@ unsafe extern "C" {
     fn zb_ktx2_level_size(t: *mut c_void, level: u32, format: u32) -> u32;
     fn zb_ktx2_transcode(t: *mut c_void, level: u32, format: u32, out: *mut u8, out_size: u32) -> u32;
     fn zb_unpack_bc_block(format: u32, block: *const u8, out_rgba: *mut u8) -> u32;
+    fn zb_unpack_block(format: u32, block: *const u8, out_rgba: *mut u8) -> u32;
 }
 
 /// What a Basis texture is transcoded to (basisu's `transcoder_texture_format` values).
@@ -115,6 +116,68 @@ pub fn decode_bc_image(format: BcFormat, blocks: &[u8], width: usize, height: us
         for x in 0..bx {
             let off = (y * bx + x) * stride;
             let px = decode_bc_block(format, &blocks[off..off + stride])?;
+            let rows = (height - y * 4).min(4);
+            let cols = (width - x * 4).min(4);
+            for j in 0..rows {
+                let dst = ((y * 4 + j) * width + x * 4) * 4;
+                let src = j * 16;
+                rgba[dst..dst + cols * 4].copy_from_slice(&px[src..src + cols * 4]);
+            }
+        }
+    }
+    Some(rgba)
+}
+
+/// A 4x4 compressed GPU block format that [`decode_block`] / [`decode_image`] unpack on the CPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum BlockFormat {
+    Bc1 = 1,
+    Bc3 = 3,
+    Bc4 = 4,
+    Bc5 = 5,
+    Bc7 = 7,
+    Etc2Rgb = 10,
+    Etc2Rgba = 11,
+    Astc4x4 = 12,
+}
+
+impl BlockFormat {
+    /// Bytes per 4x4 block.
+    pub fn block_bytes(self) -> usize {
+        match self {
+            BlockFormat::Bc1 | BlockFormat::Bc4 | BlockFormat::Etc2Rgb => 8,
+            BlockFormat::Bc3 | BlockFormat::Bc5 | BlockFormat::Bc7 | BlockFormat::Etc2Rgba | BlockFormat::Astc4x4 => 16,
+        }
+    }
+}
+
+/// Unpacks one 4x4 block of `format` into 16 RGBA8 pixels (row-major, 64 bytes).
+pub fn decode_block(format: BlockFormat, block: &[u8]) -> Option<[u8; 64]> {
+    if block.len() < format.block_bytes() {
+        return None;
+    }
+    let mut out = [0u8; 64];
+    // SAFETY: `block` has at least `format.block_bytes()` bytes; `out` holds 64 bytes.
+    let ok = unsafe { zb_unpack_block(format as u32, block.as_ptr(), out.as_mut_ptr()) };
+    (ok != 0).then_some(out)
+}
+
+/// Unpacks a `width` x `height` image of `format` blocks into tightly packed RGBA8 pixels.
+pub fn decode_image(format: BlockFormat, blocks: &[u8], width: usize, height: usize) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (bx, by) = (width.div_ceil(4), height.div_ceil(4));
+    let stride = format.block_bytes();
+    if blocks.len() < bx.checked_mul(by)?.checked_mul(stride)? {
+        return None;
+    }
+    let mut rgba = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
+    for y in 0..by {
+        for x in 0..bx {
+            let off = (y * bx + x) * stride;
+            let px = decode_block(format, &blocks[off..off + stride])?;
             let rows = (height - y * 4).min(4);
             let cols = (width - x * 4).min(4);
             for j in 0..rows {

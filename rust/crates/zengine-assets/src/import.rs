@@ -720,6 +720,34 @@ pub fn decode_bc(tex: &mut Texture) -> bool {
     true
 }
 
+/// Decodes Basis KTX2 or any 4x4 block-compressed texture (BC1/3/4/5/7, ETC2 RGB/RGBA, ASTC 4x4) to RGBA8 on CPU.
+pub fn decode_compressed(tex: &mut Texture) -> bool {
+    if tex.format.is_basis() {
+        return transcode_basis(tex, 0);
+    }
+    let format = match tex.format {
+        TextureFormat::Bc1 => zengine_basisu::BlockFormat::Bc1,
+        TextureFormat::Bc3 => zengine_basisu::BlockFormat::Bc3,
+        TextureFormat::Bc4 => zengine_basisu::BlockFormat::Bc4,
+        TextureFormat::Bc5 => zengine_basisu::BlockFormat::Bc5,
+        TextureFormat::Bc7 => zengine_basisu::BlockFormat::Bc7,
+        TextureFormat::Etc2Rgb => zengine_basisu::BlockFormat::Etc2Rgb,
+        TextureFormat::Etc2Rgba => zengine_basisu::BlockFormat::Etc2Rgba,
+        TextureFormat::Astc4x4 => zengine_basisu::BlockFormat::Astc4x4,
+        _ => return false,
+    };
+    let (w, h) = (tex.width.max(0) as usize, tex.height.max(0) as usize);
+    let Some(level) = tex.mips.first() else { return false };
+    if level.len() != w.div_ceil(4) * h.div_ceil(4) * format.block_bytes() {
+        return false;
+    }
+    let Some(rgba) = zengine_basisu::decode_image(format, level, w, h) else { return false };
+    tex.rgba = rgba;
+    tex.mips.clear();
+    tex.format = TextureFormat::Rgba8;
+    true
+}
+
 const TEXTURE_CACHE_VERSION: u32 = 2;
 /// The C++ header struct: 68 bytes of fields padded to 72.
 const TEXTURE_HEADER: usize = 72;

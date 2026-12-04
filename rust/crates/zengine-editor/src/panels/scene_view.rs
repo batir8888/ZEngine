@@ -186,6 +186,8 @@ pub struct State {
     pub terrain_sculpt: bool,
     terrain_flatten_target: f32,
     terrain_stroke: bool,
+    /// Cloth Inspector toggles Edit-mode Scene view pin painting for mesh cloths (`app.panels.cloth_*`).
+    pub cloth_paint: bool,
     pub scene_rt: Option<RenderTarget>,
     pub game_rt: Option<RenderTarget>,
     /// Size of the Scene view image / of the Game view's render target (C++ `sceneSize_`, `gameSize_`).
@@ -249,6 +251,7 @@ impl Default for State {
             terrain_sculpt: false,
             terrain_flatten_target: 0.0,
             terrain_stroke: false,
+            cloth_paint: false,
             scene_rt: None,
             game_rt: None,
             scene_size: Vec2::default(),
@@ -1899,6 +1902,9 @@ impl EditorApp {
         }
         if !sculpting && self.tilemap_scene_tool(&ray) {
             sculpting = true; // tile painting owns the mouse
+        }
+        if !sculpting && self.cloth_paint_frame(dl, sel, &ray) {
+            sculpting = true; // cloth pin painting owns the mouse
         }
         if sculpting {
             gizmo_hot = true;

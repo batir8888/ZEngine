@@ -496,7 +496,7 @@ impl Gather {
         }
         let mut out = Vec::new();
         for (i, r) in draws.live_records() {
-            if !matches!(r.kind, DrawKind::Mesh | DrawKind::Terrain(_))
+            if !matches!(r.kind, DrawKind::Mesh | DrawKind::DeformedMesh(_) | DrawKind::Terrain(_))
                 || r.instances.is_some()
                 || r.mesh.is_skinned()
                 || r.mat.as_ref().is_some_and(|m| m.blend_mode == 2)

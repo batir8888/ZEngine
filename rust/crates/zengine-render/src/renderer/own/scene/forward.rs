@@ -177,6 +177,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             && ra.gpu.id == rb.gpu.id
             && ra.skin.is_none()
             && rb.skin.is_none()
+            && ra.deformed_vertices.is_none()
+            && rb.deformed_vertices.is_none()
             && mat_same
             && ra.receive_shadows == rb.receive_shadows
             && ra.tint == rb.tint
@@ -204,8 +206,11 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         .iter()
         .map(|&(run, _)| {
             let r = draws[run[0].rec].r;
-            let single =
-                run.len() == 1 && r.instances.is_none() && r.skin.is_none() && targets.draw_mode == DrawMode::Shaded;
+            let single = run.len() == 1
+                && r.instances.is_none()
+                && r.skin.is_none()
+                && r.deformed_vertices.is_none()
+                && targets.draw_mode == DrawMode::Shaded;
             single.then(|| lightmaps.lightmap_of(&mut lightmap_gpu, db, r.go, &r.mesh)).flatten()
         })
         .collect();
@@ -269,6 +274,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 && (bindless || run.len() > 1)
                 && r.instances.is_none()
                 && r.skin.is_none()
+                && r.deformed_vertices.is_none()
                 && lightmap.is_none()
                 && custom.is_none()
                 && r.gpu.page != NO_PAGE
@@ -718,7 +724,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 // A skinned renderer's own vertices (blend shapes, deformer), joints and weights, bone palette.
                 let pose = r.skin.as_ref();
-                let (vb, offset) = pose.map_or((&*mesh.vb, mesh.vb_offset()), |p| p.vertices(mesh));
+                let (vb, offset) = if let Some(p) = pose {
+                    p.vertices(mesh)
+                } else if let Some((b, _)) = &r.deformed_vertices {
+                    (b.as_ref(), 0)
+                } else {
+                    (&*mesh.vb, mesh.vb_offset())
+                };
                 list.set_vertex_buffer(0, vb, offset);
                 list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
                 if let Some(pose) = pose {
@@ -882,10 +894,16 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 continue;
             }
             // Morphed vertices are the renderer's own: the next draw binds the mesh's again.
-            let morphed = pose.is_some_and(|p| p.vertices.is_some());
+            let morphed = pose.is_some_and(|p| p.vertices.is_some()) || r.deformed_vertices.is_some();
             if bound_mesh != Some(mesh.id) || morphed {
                 bound_mesh = if morphed { None } else { Some(mesh.id) };
-                let (vb, offset) = pose.map_or((&*mesh.vb, mesh.vb_offset()), |p| p.vertices(mesh));
+                let (vb, offset) = if let Some(p) = pose {
+                    p.vertices(mesh)
+                } else if let Some((b, _)) = &r.deformed_vertices {
+                    (b.as_ref(), 0)
+                } else {
+                    (&*mesh.vb, mesh.vb_offset())
+                };
                 list.set_vertex_buffer(0, vb, offset);
                 list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
             }

@@ -119,8 +119,25 @@ fn renderer_geometry(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) ->
     if let Some(id) = scene.find_component::<MeshRenderer>(go)
         && enabled(scene, id)
     {
-        let mesh = db.load_mesh(&scene.get_as::<MeshRenderer>(id)?.mesh)?;
-        return (!mesh.indices.is_empty()).then(|| (mesh, scene.local_to_world(go)));
+        let mr = scene.get_as::<MeshRenderer>(id)?;
+        let mesh = db.load_mesh(&mr.mesh)?;
+        if mesh.indices.is_empty() {
+            return None;
+        }
+        if mr.deformers_of(mesh.vertices.len()).any(|d| !d.is_rest()) {
+            let mut vertices = Vec::new();
+            mesh.deformed_vertices(&[], mr.deformers_of(mesh.vertices.len()), &mut vertices);
+            return Some((
+                Arc::new(Mesh {
+                    name: mesh.name.clone(),
+                    vertices,
+                    indices: mesh.indices.clone(),
+                    ..Default::default()
+                }),
+                scene.local_to_world(go),
+            ));
+        }
+        return Some((mesh, scene.local_to_world(go)));
     }
     if let Some(id) = scene.find_component::<SkinnedMeshRenderer>(go)
         && enabled(scene, id)

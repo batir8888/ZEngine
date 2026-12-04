@@ -8,11 +8,12 @@ use zengine_core::{FastMap, FastSet, ObjectId, log_warn};
 use zengine_math::Vec3;
 use zengine_scene::Scene;
 use zengine_scene::components::{
-    CLOTH_COLLIDE_NONE, CLOTH_MESH, CLOTH_TELEPORT_RESET, Cloth, SkinnedMeshRenderer, WindSource, WindZone,
+    CLOTH_COLLIDE_NONE, CLOTH_MESH, CLOTH_TELEPORT_RESET, Cloth, MeshRenderer, SkinnedMeshRenderer, WindSource,
+    WindZone,
 };
 
 use crate::collide::{self, Shape};
-use crate::contact::{Contacts, Surface};
+use crate::contact::{Contacts, CoupledBody, Surface};
 use crate::solver::{Attribute, Frame, Particles, Pose, Step, Topology};
 use crate::{bones, mesh};
 
@@ -152,7 +153,7 @@ fn debug_of(cloth: &Cloth, topology: &Topology, positions: &[Vec3]) -> ClothDebu
         .zip(&topology.depths)
         .map(|((&position, &attribute), &depth)| DebugParticle {
             position,
-            radius: cloth.radius * (1.0 + (cloth.radius_tip - 1.0) * depth),
+            radius: cloth.radius * cloth.radius_curve.evaluate(depth, 1.0, cloth.radius_tip),
             attribute,
         })
         .collect();
@@ -162,7 +163,18 @@ fn debug_of(cloth: &Cloth, topology: &Topology, positions: &[Vec3]) -> ClothDebu
 /// A number that changes with the settings a rig is built from, and for mesh cloth with what the renderer draws.
 fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (owner, c.cloth_type, c.connection, c.renderer, &c.paint_map, &c.root_bones, &c.fixed_bones).hash(&mut h);
+    (
+        owner,
+        c.cloth_type,
+        c.connection,
+        c.renderer,
+        &c.paint_map,
+        &c.paint_mask,
+        c.resolve_rest_penetration,
+        &c.root_bones,
+        &c.fixed_bones,
+    )
+        .hash(&mut h);
     for f in [c.tip_length, c.tip_axis.x, c.tip_axis.y, c.tip_axis.z, c.pin_height, c.reduction] {
         f.to_bits().hash(&mut h);
     }
@@ -171,9 +183,12 @@ fn setup_key(scene: &Scene, owner: ObjectId, c: &Cloth) -> u64 {
         for object in std::iter::once(first).chain(c.additional_renderers.iter().copied()) {
             let alive = scene.is_alive(object);
             (object, alive).hash(&mut h);
-            if alive && let Some(r) = scene.get_component::<SkinnedMeshRenderer>(object) {
-                r.mesh.hash(&mut h);
-                r.bone_objects(scene).hash(&mut h);
+            if alive {
+                if let Some(r) = scene.get_component::<SkinnedMeshRenderer>(object) {
+                    (1u8, &r.mesh, r.bone_objects(scene)).hash(&mut h);
+                } else if let Some(r) = scene.get_component::<MeshRenderer>(object) {
+                    (2u8, &r.mesh).hash(&mut h);
+                }
             }
         }
     }
@@ -532,6 +547,8 @@ fn height_of(scene: &Scene, mut go: ObjectId) -> u32 {
 #[derive(Default)]
 pub struct ClothSystem {
     instances: FastMap<ObjectId, Instance>,
+    /// Scratch contacts buffer reused when two-way coupled clusters solve together.
+    cluster_contacts: Contacts,
     /// Cloths that had nothing to simulate, by the `(setup_key, paint_map)` they failed with: not tried again until
     /// one of those changes.
     failed: FastMap<ObjectId, (u64, Option<Arc<Texture>>)>,
@@ -662,23 +679,50 @@ impl ClothSystem {
             }
         }
 
-        for (id, owner) in dependent {
-            let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
-            let Some(mut instance) = self.acquire_instance(db, scene, id, owner, &cloth) else { continue };
-            let others: Vec<(ObjectId, &Instance)> = listed[&id]
-                .iter()
-                .filter(|&other| running.contains(other))
-                .filter_map(|&other| Some((other, self.instances.get(&other)?)))
-                .collect();
-            let stepped = instance.advance(scene, &cloth, env, dt, &others, self.updates);
-            instance.seen = self.updates;
-            if let Some(c) = scene.get_as_mut::<Cloth>(id) {
-                c.commands.reset = false;
-                if stepped {
-                    c.commands = Default::default();
+        let mut processed: FastSet<ObjectId> = FastSet::default();
+        for &(id, owner) in &dependent {
+            if !processed.insert(id) {
+                continue;
+            }
+            // Find connected component under symmetric mutual cloth listing (`a` lists `b` AND `b` lists `a`).
+            let mut cluster_ids = vec![(id, owner)];
+            let mut cursor = 0;
+            while cursor < cluster_ids.len() {
+                let cur = cluster_ids[cursor].0;
+                cursor += 1;
+                for &other in listed.get(&cur).into_iter().flatten() {
+                    if running.contains(&other)
+                        && listed.get(&other).is_some_and(|l| l.contains(&cur))
+                        && !cluster_ids.iter().any(|&(k, _)| k == other)
+                    {
+                        let other_owner = dependent.iter().find(|&&(k, _)| k == other).map_or(0, |&(_, o)| o);
+                        if other_owner != 0 {
+                            processed.insert(other);
+                            cluster_ids.push((other, other_owner));
+                        }
+                    }
                 }
             }
-            self.instances.insert(id, instance);
+            if cluster_ids.len() == 1 {
+                let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
+                let Some(mut instance) = self.acquire_instance(db, scene, id, owner, &cloth) else { continue };
+                let others: Vec<(ObjectId, &Instance)> = listed[&id]
+                    .iter()
+                    .filter(|&other| running.contains(other))
+                    .filter_map(|&other| Some((other, self.instances.get(&other)?)))
+                    .collect();
+                let stepped = instance.advance(scene, &cloth, env, dt, &others, self.updates);
+                instance.seen = self.updates;
+                if let Some(c) = scene.get_as_mut::<Cloth>(id) {
+                    c.commands.reset = false;
+                    if stepped {
+                        c.commands = Default::default();
+                    }
+                }
+                self.instances.insert(id, instance);
+            } else {
+                self.advance_cluster(db, scene, &cluster_ids, &listed, &running, env, dt);
+            }
         }
         // Cloths that were removed or disabled let go of what they drove.
         let updates = self.updates;
@@ -729,6 +773,230 @@ impl ClothSystem {
             }
         }
         instance
+    }
+
+    /// Advances a mutually-listed cluster of `>= 2` cloths in lockstep so cross-cloth collisions are two-way.
+    #[allow(clippy::too_many_arguments)]
+    fn advance_cluster(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        cluster_ids: &[(ObjectId, ObjectId)],
+        listed: &FastMap<ObjectId, Vec<ObjectId>>,
+        running: &FastSet<ObjectId>,
+        env: &Environment,
+        dt: f32,
+    ) {
+        let cluster_set: FastSet<ObjectId> = cluster_ids.iter().map(|&(id, _)| id).collect();
+        // External (one-sided) cloths listed by any cluster member, indexed cleanly across the lockstep solve.
+        let mut ext_ids: Vec<ObjectId> = Vec::new();
+        for &(id, _) in cluster_ids {
+            for &other in listed.get(&id).into_iter().flatten() {
+                if !cluster_set.contains(&other)
+                    && running.contains(&other)
+                    && self.instances.get(&other).and_then(|i| i.motion(self.updates)).is_some()
+                    && !ext_ids.contains(&other)
+                {
+                    ext_ids.push(other);
+                }
+            }
+        }
+        struct Member {
+            id: ObjectId,
+            cloth: Cloth,
+            instance: Instance,
+            frame: Frame,
+            dt: f32,
+            peers: Vec<u32>,
+            ext_peers: Vec<u32>,
+        }
+        let mut members: Vec<Member> = Vec::with_capacity(cluster_ids.len());
+        let mut h = f32::MAX;
+        let mut wanted = 0u32;
+        for &(id, owner) in cluster_ids {
+            let Some(cloth) = scene.get_as::<Cloth>(id).cloned() else { continue };
+            let Some(mut instance) = self.acquire_instance(db, scene, id, owner, &cloth) else { continue };
+            let ext_list: Vec<(ObjectId, &Instance)> =
+                ext_ids.iter().filter_map(|&eid| Some((eid, self.instances.get(&eid)?))).collect();
+            if let Some((frame, _, m_wanted, m_h, m_dt)) =
+                instance.prepare(scene, &cloth, env, dt, &ext_list, self.updates)
+            {
+                h = h.min(m_h);
+                if m_dt > 0.0 {
+                    wanted = wanted.max(m_wanted);
+                }
+                members.push(Member { id, cloth, instance, frame, dt: m_dt, peers: Vec::new(), ext_peers: Vec::new() });
+            } else {
+                instance.seen = self.updates;
+                self.instances.insert(id, instance);
+            }
+        }
+        if members.is_empty() {
+            return;
+        }
+        let steps = wanted.min(MAX_STEPS);
+        for a in 0..members.len() {
+            let id = members[a].id;
+            for &other in listed.get(&id).into_iter().flatten() {
+                if let Some(pos) = members.iter().position(|m| m.id == other) {
+                    if pos != a {
+                        members[a].peers.push(pos as u32);
+                    }
+                } else if let Some(epos) = ext_ids.iter().position(|&eid| eid == other) {
+                    members[a].ext_peers.push(epos as u32);
+                }
+            }
+        }
+        let mut ext_states: Vec<Other> = ext_ids
+            .iter()
+            .map(|&eid| {
+                let mut o = members
+                    .iter()
+                    .find_map(|m| m.instance.others.iter().find(|o| o.id == eid))
+                    .map(|old| Other {
+                        id: old.id,
+                        now: old.now.clone(),
+                        before: old.before.clone(),
+                        base: old.base.clone(),
+                        followed: old.followed,
+                    })
+                    .unwrap_or_else(|| Other { id: eid, ..Other::default() });
+                if self.instances.get(&eid).is_some_and(|i| i.jumped == self.updates) {
+                    o.followed = false;
+                }
+                o
+            })
+            .collect();
+
+        let wind = |p: Vec3| if env.wind.is_empty() { Vec3::ZERO } else { WindZone::wind_at(env.wind, p, env.time) };
+        let updates = self.updates;
+        for k in 1..=steps {
+            let at = if wanted > steps {
+                k as f32 / steps as f32
+            } else {
+                let max_rem = members.iter().map(|m| m.instance.remainder).fold(0.0f32, f32::max);
+                let max_dt = members.iter().map(|m| m.dt).fold(0.0f32, f32::max);
+                ((k as f32 * h - max_rem) / max_dt.max(1e-6)).clamp(0.0, 1.0)
+            };
+            let mix = |out: &mut Vec<Vec3>, from: &[Vec3], to: &[Vec3]| {
+                out.clear();
+                out.extend(from.iter().zip(to).map(|(&a, &b)| a.lerp(b, at)));
+            };
+            for (o, &eid) in ext_states.iter_mut().zip(&ext_ids) {
+                if let Some(ext) = self.instances.get(&eid)
+                    && let Some(motion) = ext.motion(updates)
+                {
+                    mix(&mut o.now, motion.from, motion.to);
+                    mix(&mut o.base, motion.base_from, motion.base_to);
+                    if !o.followed || o.before.len() != o.now.len() {
+                        o.before.clone_from(&o.now);
+                        o.followed = true;
+                    }
+                }
+            }
+            let mut step_targets = Vec::with_capacity(members.len());
+            for m in &mut members {
+                let inst = &mut m.instance;
+                inst.step_pose.between(&inst.pose, &inst.next_pose, at);
+                let to = inst.frame.between(&m.frame, at);
+                inst.mid_colliders.clear();
+                inst.mid_colliders.extend(
+                    inst.next_colliders
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| Shape::between(inst.colliders.get(i).unwrap_or(c), c, at)),
+                );
+                if k == 1 {
+                    inst.particles.push(&inst.topology, m.cloth.commands.add_velocity, m.cloth.commands.set_velocity);
+                }
+                step_targets.push(to);
+                let step = Step {
+                    dt: h,
+                    base: &inst.step_pose,
+                    from: inst.step_frame,
+                    to,
+                    colliders: &inst.mid_colliders,
+                    colliders_before: &inst.step_colliders,
+                    gravity: env.gravity,
+                    wind: &wind,
+                    surfaces: &[],
+                };
+                inst.particles.step_pre_contacts(&inst.topology, &m.cloth, &step);
+            }
+            let ext_surfaces: Vec<Surface<'_>> = ext_ids
+                .iter()
+                .enumerate()
+                .filter_map(|(ei, &eid)| {
+                    let ext = self.instances.get(&eid)?;
+                    let o = &ext_states[ei];
+                    Some(Surface { now: &o.now, before: &o.before, base: &o.base, topology: &ext.topology })
+                })
+                .collect();
+            {
+                let mut coupled: Vec<CoupledBody<'_>> = members
+                    .iter_mut()
+                    .map(|m| CoupledBody {
+                        particles: &mut m.instance.particles,
+                        topology: &m.instance.topology,
+                        base: &m.instance.step_pose.positions,
+                        thickness: m.cloth.thickness,
+                        self_collision: m.cloth.self_collision,
+                        resolve_rest: m.cloth.resolve_rest_penetration,
+                        peers: &m.peers,
+                        external_peers: &m.ext_peers,
+                    })
+                    .collect();
+                self.cluster_contacts.solve_coupled(&mut coupled, &ext_surfaces, h);
+            }
+            drop(ext_surfaces);
+            for o in &mut ext_states {
+                std::mem::swap(&mut o.before, &mut o.now);
+            }
+            for (m, to) in members.iter_mut().zip(step_targets) {
+                let inst = &mut m.instance;
+                let step = Step {
+                    dt: h,
+                    base: &inst.step_pose,
+                    from: inst.step_frame,
+                    to,
+                    colliders: &inst.mid_colliders,
+                    colliders_before: &inst.step_colliders,
+                    gravity: env.gravity,
+                    wind: &wind,
+                    surfaces: &[],
+                };
+                inst.particles.step_post_contacts(&inst.topology, &m.cloth, &step);
+                inst.particles.finish_step(&inst.step_pose);
+                inst.step_frame = to;
+                std::mem::swap(&mut inst.step_colliders, &mut inst.mid_colliders);
+            }
+        }
+        if let Some(first) = members.first_mut() {
+            first.instance.others = ext_states;
+        }
+        for mut m in members {
+            let total = m.instance.remainder + m.dt;
+            let left = total - steps as f32 * h;
+            m.instance.remainder = if wanted > steps { left % h } else { left.max(0.0) };
+            if !m.instance.particles.is_finite() {
+                m.instance.particles.reset(&m.instance.next_pose);
+            }
+            std::mem::swap(&mut m.instance.drawn, &mut m.instance.drawn_before);
+            m.instance.particles.blended(
+                &m.instance.next_pose,
+                (m.instance.remainder / h).clamp(0.0, 1.0),
+                &mut m.instance.drawn,
+            );
+            let stepped = m.instance.finish(scene, &m.cloth, m.frame, steps);
+            m.instance.seen = self.updates;
+            if let Some(c) = scene.get_as_mut::<Cloth>(m.id) {
+                c.commands.reset = false;
+                if stepped {
+                    c.commands = Default::default();
+                }
+            }
+            self.instances.insert(m.id, m.instance);
+        }
     }
 
     /// How many particles a running cloth has (0: not running).

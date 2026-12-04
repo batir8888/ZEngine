@@ -4097,6 +4097,8 @@ version = "0.6.0"
 dependencies = [
  "serde_json",
  "zengine-assets",
+ "zengine-basisu",
+ "zengine-basisu-encode",
  "zengine-core",
  "zengine-math",
  "zengine-platform",
