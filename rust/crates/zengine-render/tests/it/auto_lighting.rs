@@ -386,3 +386,24 @@ fn moving_a_wall_away_lets_the_light_in() {
     let light = settled_mean(&mut r, &mut db, &mut s, &vp, &mut rt);
     assert!(light[1] > dark[1] * 1.5, "{light:?} against {dark:?}");
 }
+
+#[test]
+fn adding_walls_after_settle_rebuilds_bvh_and_darkens_floor() {
+    let _alone = alone();
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let vp = view(true);
+    let mut s = yard();
+    let open = settled_mean(&mut r, &mut db, &mut s, &vp, &mut rt);
+
+    let t = 0.4;
+    wall(&mut s, [-5.0, 4.0, -5.0], [5.0, 4.0 + t, 5.0]);
+    wall(&mut s, [-5.0, 0.0, -5.0], [-5.0 + t, 4.0, 5.0]);
+    wall(&mut s, [5.0 - t, 0.0, -5.0], [5.0, 4.0, 5.0]);
+    wall(&mut s, [-5.0, 0.0, -5.0], [5.0, 4.0, -5.0 + t]);
+    wall(&mut s, [-5.0, 0.0, 5.0 - t], [5.0, 4.0, 5.0]);
+
+    let dark = settled_mean(&mut r, &mut db, &mut s, &vp, &mut rt);
+    assert!(dark[1] < open[1] * 0.65, "enclosing the yard via async BVH should darken floor: {dark:?} vs {open:?}");
+}

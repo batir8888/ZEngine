@@ -62,7 +62,7 @@ impl<B: OwnBackend> Programs<B> {
     }
 }
 
-type PreviousObject = (u64, Mat4, Option<Arc<Vec<[f32; 16]>>>);
+type PreviousObject<B> = (u64, Mat4, Option<Arc<Vec<[f32; 16]>>>, Option<(Arc<<B as OwnBackend>::Buffer>, u64)>);
 
 /// Matches cbFSR3Upscaler in ffx_fsr3upscaler_callbacks_hlsl.h, including the projection extension.
 #[repr(C)]
@@ -105,7 +105,7 @@ pub(super) struct History<B: OwnBackend> {
     /// 0..1, of the view drawn.
     pub(super) sharpness: f32,
     last: std::time::Instant,
-    pub(super) objects: FastMap<(ObjectId, u32), PreviousObject>,
+    pub(super) objects: FastMap<(ObjectId, u32), PreviousObject<B>>,
     pub(super) batch_version: u64,
     /// The latest move of the batches' instances `batches` hold ([`Scene::instances_moved`]).
     pub(super) batch_moved: u64,

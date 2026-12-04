@@ -191,3 +191,62 @@ fn smaa_helps_small_shapes_and_thin_bars() {
         assert!(smaa < off * 0.95 && smaa < fxaa, "{degrees}: SMAA {smaa}, off {off}, FXAA {fxaa}");
     }
 }
+
+#[test]
+fn split_screen_viewports_keep_independent_taa_histories() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut scene = scene(&mut db);
+
+    let left_deg = 7.0;
+    let right_deg = 27.0;
+    let truth_left = reference(&mut r, &mut db, &mut scene, left_deg);
+    let truth_right = reference(&mut r, &mut db, &mut scene, right_deg);
+
+    let mut hard_half = |degrees: f32| {
+        let mut sub = r.create_render_target(SIZE, SIZE);
+        r.render_scene(&mut db, &mut scene, &view(degrees, Antialiasing::Off), &mut sub);
+        grey(&r, &sub)
+    };
+    let hard_left = hard_half(left_deg);
+    let hard_right = hard_half(right_deg);
+
+    let mut split = r.create_render_target(SIZE * 2, SIZE);
+    let vp_left = ViewParams {
+        viewport: Some([0, 0, SIZE, SIZE]),
+        history: 101,
+        ..view(left_deg, Antialiasing::Taa { sharpness: 0.0 })
+    };
+    let vp_right = ViewParams {
+        viewport: Some([SIZE, 0, SIZE, SIZE]),
+        history: 102,
+        ..view(right_deg, Antialiasing::Taa { sharpness: 0.0 })
+    };
+    for _ in 0..24 {
+        r.render_scene(&mut db, &mut scene, &vp_left, &mut split);
+        r.render_scene(&mut db, &mut scene, &vp_right, &mut split);
+    }
+
+    let full = grey(&r, &split);
+    let stride = (SIZE * 2) as usize;
+    let crop = |x0: usize| -> Vec<f32> {
+        let full = &full;
+        (0..SIZE as usize).flat_map(|y| (0..SIZE as usize).map(move |x| full[y * stride + x0 + x])).collect()
+    };
+    let taa_left = crop(0);
+    let taa_right = crop(SIZE as usize);
+
+    let e_hard_left = edge_error(&hard_left, &truth_left, &hard_left);
+    let e_taa_left = edge_error(&taa_left, &truth_left, &hard_left);
+    let e_hard_right = edge_error(&hard_right, &truth_right, &hard_right);
+    let e_taa_right = edge_error(&taa_right, &truth_right, &hard_right);
+    assert!(
+        e_taa_left < e_hard_left * 0.75,
+        "split-screen left TAA should converge independently: {e_taa_left} vs {e_hard_left}"
+    );
+    assert!(
+        e_taa_right < e_hard_right * 0.75,
+        "split-screen right TAA should converge independently: {e_taa_right} vs {e_hard_right}"
+    );
+}

@@ -9,7 +9,7 @@ use zengine_render::program::{glsl_file_name, webgl_defines};
 use zengine_render::renderer::{BUILTIN_STAGES, cascade_kernels, culling_kernels};
 use zengine_render::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use zengine_render::wgsl::WgslStage;
-use zengine_shader_web::{glsl, precompile_with};
+use zengine_shader_web::{glsl, precompile_with, wgsl};
 
 /// The own WebGL 2 backend runs every built-in stage compiled with its defines (no shadow maps): naga must turn each
 /// into GLSL ES 3.00 ([`glsl::translate`]: no cube map arrays, std140 blocks where DXC put the constants) within
@@ -125,5 +125,67 @@ fn precompile_web_caches_for_webgpu_and_webgl2() {
                 stage.entry
             );
         }
+    }
+}
+
+#[test]
+fn branching_cbuffer_property_reads_translate_to_wgsl_and_glsl() {
+    let hlsl = format!(
+        "{ZENGINE_LIBRARY}
+        cbuffer Props : register(b2) {{
+            float4 _Color;
+            float4 _Tint;
+            float _Mode;
+            float _Cutoff;
+            float _Gain;
+            float _Pad;
+            float4 _Palette[4];
+        }};
+        Texture2D _MainTex : register(t0);
+        SamplerState sam_MainTex : register(s0);
+
+        struct VIn {{ float3 pos : POSITION; float2 uv : TEXCOORD0; }};
+        struct VOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; uint idx : TEXCOORD1; }};
+
+        VOut VSMain(VIn i) {{
+            VOut o;
+            o.pos = mul(float4(i.pos, 1.0), world);
+            o.uv = i.uv;
+            o.idx = uint(_Mode) & 3u;
+            return o;
+        }}
+
+        float4 PSMain(VOut i) : SV_Target {{
+            float4 tex = _MainTex.Sample(sam_MainTex, i.uv);
+            float4 pal = _Palette[i.idx];
+            if (_Mode < 0.5) {{
+                if (tex.a < _Cutoff) {{
+                    return float4(0.0, 0.0, 0.0, 1.0);
+                }}
+                return float4(tex.rgb * _Color.rgb, 1.0);
+            }}
+            float4 lit = float4(tex.rgb * _Tint.rgb * _Gain + pal.rgb, 1.0);
+            if (_Mode > 1.5) {{
+                lit.rgb *= _Color.rgb;
+                return lit;
+            }}
+            return lit + float4(pal.a, pal.a, pal.a, 0.0);
+        }}
+        "
+    );
+
+    let defines = webgl_defines(&[]);
+    let vs = zengine_render::vulkan::compile_stage(&hlsl, "VSMain", Stage::Vertex, &defines).unwrap().0;
+    let ps = zengine_render::vulkan::compile_stage(&hlsl, "PSMain", Stage::Fragment, &defines).unwrap().0;
+
+    for (code, stage) in [(&vs, Stage::Vertex), (&ps, Stage::Fragment)] {
+        let w = wgsl::translate(code).unwrap_or_else(|e| panic!("WGSL {stage:?}: {e}"));
+        let module = naga::front::wgsl::parse_str(&w.wgsl).unwrap();
+        let caps =
+            naga::valid::Capabilities::CUBE_ARRAY_TEXTURES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
+        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps).validate(&module).unwrap();
+
+        let g = glsl::translate(code, stage).unwrap_or_else(|e| panic!("GLSL {stage:?}: {e}"));
+        assert!(!g.glsl.is_empty());
     }
 }

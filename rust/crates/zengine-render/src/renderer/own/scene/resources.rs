@@ -131,24 +131,28 @@ pub(in crate::renderer) struct OwnDraws<B: OwnBackend>(std::marker::PhantomData<
 /// vertices it draws instead of the mesh's ([`Morphs`]).
 pub(in crate::renderer) struct OwnPose<B: OwnBackend> {
     pub(super) palette: Arc<Vec<[f32; 16]>>,
-    pub(super) vertices: Option<Arc<B::Buffer>>,
+    /// Deformed vertex buffer and monotonic version; None means the mesh's rest vertices (version 0).
+    pub(super) vertices: Option<(Arc<B::Buffer>, u64)>,
 }
 
 impl<B: OwnBackend> OwnPose<B> {
     /// The vertex buffer and offset the record draws from.
     pub(super) fn vertices<'a>(&'a self, mesh: &'a OwnMesh<B>) -> (&'a B::Buffer, u64) {
         match &self.vertices {
-            Some(b) => (b, 0),
+            Some((b, _)) => (b, 0),
             None => (&mesh.vb, mesh.vb_offset()),
         }
     }
 }
 
-/// The morphed and deformed vertices of a skinned renderer: written again when its weights, deformers or mesh change.
+/// The morphed and deformed vertices of a skinned renderer: written into a ring buffer so the motion pass can still
+/// read the previous frame's vertices alongside the current frame's.
 pub(super) struct Morph<B: OwnBackend> {
-    buffer: Option<Arc<B::Buffer>>,
-    /// What the buffer holds: the mesh (its address and vertex count), the weights and the versions of the deformers
-    /// that move anything (0 past the last).
+    buffers: [Option<Arc<B::Buffer>>; 3],
+    slot: usize,
+    version: u64,
+    /// What the current slot holds: the mesh (its address and vertex count), the weights and the versions of the
+    /// deformers that move anything (0 past the last).
     mesh: (usize, usize),
     weights: Vec<f32>,
     deformers: [u64; 2],
@@ -158,7 +162,15 @@ pub(super) struct Morph<B: OwnBackend> {
 
 impl<B: OwnBackend> Default for Morph<B> {
     fn default() -> Self {
-        Self { buffer: None, mesh: (0, 0), weights: Vec::new(), deformers: [0; 2], used: 0 }
+        Self {
+            buffers: [None, None, None],
+            slot: 0,
+            version: 0,
+            mesh: (0, 0),
+            weights: Vec::new(),
+            deformers: [0; 2],
+            used: 0,
+        }
     }
 }
 
@@ -167,13 +179,14 @@ impl<B: OwnBackend> Default for Morph<B> {
 pub(super) struct Morphs<B: OwnBackend> {
     pub(super) of: FastMap<(u64, ObjectId), Morph<B>>,
     pub(super) update: u64,
+    next_version: u64,
     vertices: Vec<zengine_assets::Vertex>,
     pub(super) writes: Vec<(Arc<B::Buffer>, Vec<u8>)>,
 }
 
 impl<B: OwnBackend> Default for Morphs<B> {
     fn default() -> Self {
-        Self { of: FastMap::default(), update: 0, vertices: Vec::new(), writes: Vec::new() }
+        Self { of: FastMap::default(), update: 0, next_version: 0, vertices: Vec::new(), writes: Vec::new() }
     }
 }
 
@@ -187,7 +200,7 @@ impl<B: OwnBackend> Morphs<B> {
         scene: &Scene,
         sid: ObjectId,
         mesh: &Arc<zengine_assets::Mesh>,
-    ) -> Option<Arc<B::Buffer>> {
+    ) -> Option<(Arc<B::Buffer>, u64)> {
         let renderer = scene.get_as::<SkinnedMeshRenderer>(sid)?;
         let weights = &renderer.blend_shape_weights;
         let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
@@ -203,19 +216,22 @@ impl<B: OwnBackend> Morphs<B> {
         m.used = self.update;
         let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
         let same = m.mesh == key && m.weights == weights && m.deformers == versions;
-        if let Some(b) = m.buffer.as_ref().filter(|_| same) {
-            return Some(b.clone());
+        if let Some(b) = m.buffers[m.slot].as_ref().filter(|_| same) {
+            return Some((b.clone(), m.version));
         }
         let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
-        if m.buffer.as_ref().is_none_or(|b| b.size() < size) {
-            // The lists that drew from the old buffer keep it until they finish.
-            m.buffer = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
+        m.slot = (m.slot + 1) % m.buffers.len();
+        if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
+            // Leave any previous buffer still held by temporal history untouched.
+            m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
         }
         mesh.deformed_vertices(weights, moving(), &mut self.vertices);
-        let buffer = m.buffer.clone().expect("made");
+        let buffer = m.buffers[m.slot].clone().expect("made");
+        self.next_version += 1;
+        m.version = self.next_version;
         self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
         (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
-        Some(buffer)
+        Some((buffer, m.version))
     }
 }
 

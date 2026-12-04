@@ -4,7 +4,10 @@
 //! identical `zengine-render` artifacts.
 
 pub mod glsl;
+mod locals;
 pub mod wgsl;
+
+pub(crate) use locals::fix_non_constructible_locals;
 
 use std::path::Path;
 use std::sync::Arc;

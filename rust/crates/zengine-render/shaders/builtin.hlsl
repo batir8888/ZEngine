@@ -457,13 +457,13 @@ MotionVertex VSMotion(MotionInstance i) {
                          float4(dot(p,i.p0),dot(p,i.p1),dot(p,i.p2),1));
 }
 cbuffer PreviousSkin : register(b6) { row_major float4x4 oldBones[256]; };
-struct MotionSkin { float3 pos : POSITION; uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; };
+struct MotionSkin { float3 pos : POSITION; uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; float3 prevPos : POSITION1; };
 MotionVertex VSSkinMotion(MotionSkin i) {
     float4x4 now = bones[i.joints.x]*i.weights.x + bones[i.joints.y]*i.weights.y +
                    bones[i.joints.z]*i.weights.z + bones[i.joints.w]*i.weights.w;
     float4x4 last = oldBones[i.joints.x]*i.weights.x + oldBones[i.joints.y]*i.weights.y +
                     oldBones[i.joints.z]*i.weights.z + oldBones[i.joints.w]*i.weights.w;
-    return ProjectMotion(mul(float4(i.pos,1),now),mul(float4(i.pos,1),last));
+    return ProjectMotion(mul(float4(i.pos,1),now),mul(float4(i.prevPos,1),last));
 }
 float4 PSMotion(MotionVertex i) : SV_Target {
     return float4(MotionUV(i.previous) - MotionUV(i.current),0,1);

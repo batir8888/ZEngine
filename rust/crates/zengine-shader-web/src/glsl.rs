@@ -17,6 +17,7 @@ pub fn translate(code: &[u8], stage: Stage) -> Result<GlslStage, String> {
     let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
     let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
         .map_err(|e| format!("{entry}: SPIR-V not understood by naga: {e}"))?;
+    crate::fix_non_constructible_locals(&mut module);
     parallel_loop_phis(&mut module);
     let caps = naga::valid::Capabilities::all() - naga::valid::Capabilities::CUBE_ARRAY_TEXTURES;
     let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps)

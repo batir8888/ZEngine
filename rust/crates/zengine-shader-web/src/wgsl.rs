@@ -13,6 +13,7 @@ pub fn translate(code: &[u8]) -> Result<WgslStage, String> {
     let options = naga::front::spv::Options { adjust_coordinate_space: false, ..Default::default() };
     let mut module = naga::front::spv::parse_u8_slice(&bytes, &options)
         .map_err(|e| format!("{}: SPIR-V not understood by naga: {e}", placed.entry))?;
+    crate::fix_non_constructible_locals(&mut module);
     let caps = naga::valid::Capabilities::CUBE_ARRAY_TEXTURES | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32;
     let validate = |m: &naga::Module| {
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), caps).validate(m).map_err(|e| {

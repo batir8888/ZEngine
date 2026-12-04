@@ -196,6 +196,7 @@ struct SceneRays<B: OwnBackend> {
     sky_texels: Vec<[f32; 4]>,
     sky_dirty: bool,
     top_offset: u32,
+    top_nodes: u32,
     pools: u64,
     placed: u64,
     light_list: Vec<RtLight>,
@@ -204,6 +205,7 @@ struct SceneRays<B: OwnBackend> {
     objects_version: u64,
     objects_age: u32,
     last_used: u64,
+    pending: Option<std::sync::mpsc::Receiver<(RcScene, Vec<Aabb>, u64)>>,
 }
 
 impl<B: OwnBackend> Default for SceneRays<B> {
@@ -219,6 +221,7 @@ impl<B: OwnBackend> Default for SceneRays<B> {
             sky_texels: vec![[0.0; 4]; SKY_TEXELS],
             sky_dirty: true,
             top_offset: 0,
+            top_nodes: 0,
             pools: 0,
             placed: 0,
             light_list: Vec::new(),
@@ -227,6 +230,7 @@ impl<B: OwnBackend> Default for SceneRays<B> {
             objects_version: 0,
             objects_age: 0,
             last_used: 0,
+            pending: None,
         }
     }
 }
@@ -259,6 +263,13 @@ impl<B: OwnBackend> SceneRays<B> {
     /// Writes what changed into the buffers.
     fn upload(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
         use crate::renderer::rc_scene::GpuNode;
+        if self.pending.is_some() {
+            if self.sky_dirty && self.texels.buffer.is_some() {
+                self.texels.write_at(list, 0, &self.sky_texels)?;
+                self.sky_dirty = false;
+            }
+            return Ok(());
+        }
         let d = &self.data;
         let fresh = self.pools != d.pools;
         let from = |g: &Grown<B>| if fresh { 0 } else { g.written };
@@ -276,6 +287,7 @@ impl<B: OwnBackend> SceneRays<B> {
             self.nodes.write_at(list, n_off, &d.top)?;
         }
         self.top_offset = n_off as u32;
+        self.top_nodes = d.top.len() as u32;
 
         self.tris.upload(device, list, &d.tris, t)?;
         self.tile_info.upload(device, list, &d.tile_info, ti)?;
@@ -454,7 +466,7 @@ impl<B: OwnBackend> ViewProbes<B> {
             count: 0,
             lights: scene.light_list.len() as u32,
             jitter: [0.0; 2],
-            top_nodes: scene.data.top.len() as u32,
+            top_nodes: scene.top_nodes,
             boxes: 0,
             top_offset: scene.top_offset,
             pad_top: [0; 3],
@@ -580,7 +592,9 @@ impl<B: OwnBackend> Cascades<B> {
         match self.scenes.get(&uid) {
             None => true,
             Some(rays) => {
-                rays.objects_version != version && rays.objects_age + 1 >= OBJECTS_EVERY.max(draws_len as u32 / 1000)
+                rays.pending.is_none()
+                    && rays.objects_version != version
+                    && rays.objects_age + 1 >= OBJECTS_EVERY.max(draws_len as u32 / 1000)
             }
         }
     }
@@ -679,20 +693,52 @@ impl<B: OwnBackend> Cascades<B> {
         let (frame, uid) = (self.frame, world.scene_uid);
         let sky = self.gather.probe_sky(auto_sky, world, f);
         let fresh_scene = !self.scenes.contains_key(&uid);
+        let version = draws.version();
+        let mut changed = None;
+        if let Some(rays) = self.scenes.get_mut(&uid)
+            && let Some(rx) = &rays.pending
+        {
+            match rx.try_recv() {
+                Ok((built_data, boxes, built_version)) => {
+                    rays.data = built_data;
+                    rays.objects_version = built_version;
+                    rays.pending = None;
+                    changed = Some(boxes);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    rays.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let rays = self.scenes.entry(uid).or_default();
         rays.last_used = frame;
-        let version = draws.version();
         rays.objects_age += 1;
-        let changed = if fresh_scene
-            || rays.objects_version != version && rays.objects_age >= OBJECTS_EVERY.max(draws.len() as u32 / 1000)
+        if rays.pending.is_none()
+            && (fresh_scene
+                || (rays.objects_version != version
+                    && rays.objects_age >= OBJECTS_EVERY.max(draws.len() as u32 / 1000)))
         {
-            rays.objects_version = version;
             rays.objects_age = 0;
-            let boxes = rays.set_objects(self.gather.rt_objects(draws, db, world));
-            Some(boxes)
-        } else {
-            None
-        };
+            let objects = self.gather.rt_objects(draws, db, world);
+            if fresh_scene || cfg!(target_os = "emscripten") {
+                rays.objects_version = version;
+                changed = Some(rays.set_objects(objects));
+            } else {
+                let mut data = std::mem::take(&mut rays.data);
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                if std::thread::Builder::new()
+                    .name("zengine-rc-bvh".into())
+                    .spawn(move || {
+                        let boxes = data.set_objects(objects);
+                        let _ = tx.send((data, boxes, version));
+                    })
+                    .is_ok()
+                {
+                    rays.pending = Some(rx);
+                }
+            }
+        }
         let new_light = rays.set_light(rt_lights(lights), &sky);
         rays.upload(device, list)?;
         if new_light || rays.lights.buffer.is_none() {
@@ -737,16 +783,16 @@ impl<B: OwnBackend> Cascades<B> {
     /// The light probes of every view have all their light (tools and tests that want a finished picture; a game just
     /// sees light settle within a moment); `version` is the draw list's. They may still be making it smoother.
     pub(super) fn settled(&self, version: u64) -> bool {
-        self.views
-            .values()
-            .all(|p| p.settled() && self.scenes.get(&p.scene).is_none_or(|s| s.objects_version == version))
+        self.views.values().all(|p| {
+            p.settled() && self.scenes.get(&p.scene).is_none_or(|s| s.pending.is_none() && s.objects_version == version)
+        })
     }
 
     /// The light probes of every view have nothing left to trace at all.
     pub(super) fn refined(&self, version: u64) -> bool {
-        self.views
-            .values()
-            .all(|p| p.refined() && self.scenes.get(&p.scene).is_none_or(|s| s.objects_version == version))
+        self.views.values().all(|p| {
+            p.refined() && self.scenes.get(&p.scene).is_none_or(|s| s.pending.is_none() && s.objects_version == version)
+        })
     }
 
     /// The oracle of tests: rays (origin and how far, direction and from where) through `objects`; per ray the nearest

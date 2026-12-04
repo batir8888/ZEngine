@@ -90,8 +90,10 @@ pub(crate) struct State<B: OwnBackend> {
     backbuffer: RenderTarget,
     /// The window's swap chain (none without a window).
     swapchain: Option<B::Swapchain>,
-    /// The target of the view drawn into part of another (see [`State::render_viewport`]).
-    viewport_rt: Option<RenderTarget>,
+    /// Per-camera intermediate targets for views drawn into part of another ([`State::render_viewport`]) so
+    /// split-screen cameras keep independent temporal history.
+    viewport_rts: FastMap<(u64, u64), (RenderTarget, u64)>,
+    viewport_frame: u64,
     /// The target of the frame drawn at a lower resolution, kept for the next frame.
     low_res: Option<RenderTarget>,
     /// The scene's target of temporal frames, apart from `low_res`: such a frame may be drawn into that one.
@@ -148,7 +150,8 @@ impl<B: OwnBackend> State<B> {
             ui_vertices: Vec::new(),
             backbuffer,
             swapchain: None,
-            viewport_rt: None,
+            viewport_rts: FastMap::default(),
+            viewport_frame: 0,
             low_res: None,
             temporal_low: None,
             reflection: Default::default(),
@@ -513,8 +516,13 @@ impl<B: OwnBackend> State<B> {
         if w == 0 || h == 0 {
             return Ok(());
         }
-        let mut sub = match self.viewport_rt.take() {
-            Some(t) if (t.width, t.height) == (w, h) => t,
+        self.viewport_frame += 1;
+        let now = self.viewport_frame;
+        self.viewport_rts.retain(|_, (_, last)| now.saturating_sub(*last) <= 64);
+        let key = (scene.uid(), vp.history);
+        let own_history = vp.history != 0 && !vp.keep_color;
+        let mut sub = match self.viewport_rts.remove(&key) {
+            Some((t, _)) if (t.width, t.height) == (w, h) => t,
             _ => render_target::<B>(&self.device, w, h)?,
         };
         let view = |rt: &RenderTarget| rt.unorm_view.as_own::<B>().cloned().ok_or("a target of another renderer");
@@ -525,16 +533,17 @@ impl<B: OwnBackend> State<B> {
             self.device.submit(list)?;
         }
         let mut inner = ViewParams { viewport: None, keep_depth: false, ..vp.clone() };
-        // The scratch target is shared, so it keeps no frames to blend.
-        if matches!(inner.antialiasing, Antialiasing::Taa { .. }) {
-            inner.antialiasing = Antialiasing::Smaa;
+        if !own_history {
+            if matches!(inner.antialiasing, Antialiasing::Taa { .. }) {
+                inner.antialiasing = Antialiasing::Smaa;
+            }
+            sub.has_prev = false;
         }
-        sub.has_prev = false; // the scratch target is shared: history only through `vp.history`
         self.render_scene(db, scene, &inner, &mut sub);
         let mut list = self.device.command_list()?;
         list.copy_texture_rect(&part, [0, 0], &whole, [x, y], [w, h]);
         self.device.submit(list)?;
-        self.viewport_rt = Some(sub);
+        self.viewport_rts.insert(key, (sub, now));
         Ok(())
     }
 
