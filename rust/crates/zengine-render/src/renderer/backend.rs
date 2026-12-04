@@ -1359,6 +1359,32 @@ impl Renderer {
         }
     }
 
+    pub fn set_lightmap_stream_distance(&mut self, distance: f32) {
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.set_lightmap_stream_distance(distance),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.set_lightmap_stream_distance(distance),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.set_lightmap_stream_distance(distance),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.set_lightmap_stream_distance(distance),
+        }
+    }
+
+    pub fn lightmap_resident_atlases(&self) -> usize {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.lightmap_resident_atlases(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.lightmap_resident_atlases(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.lightmap_resident_atlases(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.lightmap_resident_atlases(),
+        }
+    }
+
     pub fn virtual_texture_stats(&self) -> VirtualTextureStats {
         match &self.backend {
             #[cfg(windows)]

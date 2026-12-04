@@ -475,6 +475,8 @@ pub struct Material {
     /// Maps that read the second texture coordinates of the mesh ([`Mesh::uv1`]), as [`Material::UV1_ALBEDO`]
     /// and the other `UV1_*` bits; 0 = all read the first. Meshes without them read the first anyway.
     pub uv1_maps: u32,
+    /// Detail albedo/normal mask (Standard shader): blended by `r * a`, modulating detail albedo and normal; empty = none.
+    pub detail_mask: String,
     /// Detail colour over the albedo (Standard shader): multiplied by twice its linear value, so 0.5 grey (128)
     /// leaves the albedo as it is; empty = none.
     pub detail_albedo_map: String,
@@ -510,6 +512,7 @@ impl Default for Material {
             shader_properties: Json::Object(Map::new()),
             keywords: Vec::new(),
             uv1_maps: 0,
+            detail_mask: String::new(),
             detail_albedo_map: String::new(),
             detail_normal_map: String::new(),
             detail_normal_scale: 1.0,
@@ -549,6 +552,7 @@ impl Material {
             ("_MetallicGlossMap", &self.metallic_roughness_map),
             ("_OcclusionMap", &self.occlusion_map),
             ("_EmissionMap", &self.emission_map),
+            ("_DetailMask", &self.detail_mask),
             ("_DetailAlbedoMap", &self.detail_albedo_map),
             ("_DetailNormalMap", &self.detail_normal_map),
         ];
@@ -614,7 +618,10 @@ impl Material {
             let names = UV1_MAP_NAMES.iter().enumerate().filter(|(i, _)| self.uv1_maps & (1 << i) != 0);
             j.insert("uv1Maps".into(), names.map(|(_, n)| Json::from(*n)).collect());
         }
-        if !self.detail_albedo_map.is_empty() || !self.detail_normal_map.is_empty() {
+        if !self.detail_albedo_map.is_empty() || !self.detail_normal_map.is_empty() || !self.detail_mask.is_empty() {
+            if !self.detail_mask.is_empty() {
+                j.insert("detailMask".into(), self.detail_mask.clone().into());
+            }
             j.insert("detailAlbedoMap".into(), self.detail_albedo_map.clone().into());
             j.insert("detailNormalMap".into(), self.detail_normal_map.clone().into());
             j.insert("detailNormalScale".into(), self.detail_normal_scale.into());
@@ -663,6 +670,7 @@ impl Material {
             None => d,
         };
         m.tiling = vec2("tiling", m.tiling);
+        m.detail_mask = s("detailMask");
         m.detail_albedo_map = s("detailAlbedoMap");
         m.detail_normal_map = s("detailNormalMap");
         m.detail_normal_scale = f("detailNormalScale", 1.0);

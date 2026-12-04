@@ -727,13 +727,20 @@ fn packed_lighting(src: &Path, root: &Path, rel: &str, bc6h: bool) -> Option<Pat
         root.join("Library").join("BuildLighting").join(rel)
     };
     let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let is_v3 = |p: &Path| -> bool {
+        use std::io::Read;
+        let mut magic = [0u8; 8];
+        std::fs::File::open(p)
+            .is_ok_and(|mut f| f.read_exact(&mut magic).is_ok() && magic == *zengine_gi::data::PACKED_MAGIC_V3)
+    };
     if let (Some(s), Some(t)) = (modified(src), modified(&staged))
         && t >= s
+        && is_v3(&staged)
     {
         return Some(staged); // packed by an earlier build
     }
     let bytes = std::fs::read(src).ok()?;
-    if bytes.starts_with(zengine_gi::data::PACKED_MAGIC) {
+    if zengine_gi::data::is_packed_magic(&bytes) {
         return None;
     }
     let Some(data) = zengine_gi::LightingData::from_bytes(&bytes) else {

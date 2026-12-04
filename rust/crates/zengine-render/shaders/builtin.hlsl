@@ -3,7 +3,7 @@ cbuffer MaterialCB : register(b2) {
     float4 emission;
     float4 misc;            // x: specular, y: shininess, z: unlit, w: has texture
     float4 tiling;          // xy, zw: of the detail maps
-    float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff, z: maps on uv1 (MapUv)
+    float4 misc2;           // x: blend mode (0 opaque, 1 cutout, 2 transparent), y: alpha cutoff, z: maps on uv1 (MapUv), w: has detail mask
     float4 misc3;           // x: has normal map, y: normal scale, z: has detail normal map, w: its scale
     float4 misc4;           // x: metallic, y: roughness, z: occlusion strength
     float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map, w: has detail albedo
@@ -11,6 +11,7 @@ cbuffer MaterialCB : register(b2) {
 Texture2D emissionTex : register(t19);   // colour (sRGB), multiplies the emission colour
 Texture2D detailAlbedoTex : register(t8);   // raw: twice its value multiplies the albedo (0.5 grey neutral)
 Texture2D detailNormalTex : register(t9);   // tangent space, over the normal map
+Texture2D detailMaskTex : register(t10);    // mask (r * a) modulating detail albedo and normal
 #ifdef ZENGINE_BINDLESS
 struct ZEngineBindlessMaterial {
     float4 matColor;
@@ -22,7 +23,7 @@ struct ZEngineBindlessMaterial {
     float4 misc4;
     float4 misc5;
     uint4 tex0;   // x: albedo, y: normal, z: metalRough, w: occlusion
-    uint4 tex1;   // x: emission, y: detailAlbedo, z: detailNormal, w: unused
+    uint4 tex1;   // x: emission, y: detailAlbedo, z: detailNormal, w: detailMask
 };
 StructuredBuffer<ZEngineBindlessMaterial> zengineMaterials : register(t34);
 #ifdef __spirv__
@@ -236,10 +237,15 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
         tn.xy *= mMisc3.y;
         N = PerturbNormal(N, i.wpos, nuv, tn);
     }
+    float detailMask = 1.0;
+    if (mMisc2.w > 0.5 && (mMisc3.z > 0.5 || mMisc5.w > 0.5)) {
+        float4 dm = ZE_SAMPLE(detailMaskTex, bm.tex1.w, ZE_UV(1u));
+        detailMask = dm.r * dm.a;
+    }
     if (mMisc3.z > 0.5) {   // the detail normal tilts the surface again, in the frame of its own coordinates
         float2 duv = ZE_UV(32u);
         float3 dn = ZEngineUnpackNormal(ZE_SAMPLE(detailNormalTex, bm.tex1.z, duv));
-        dn.xy *= mMisc3.w;
+        dn.xy *= mMisc3.w * detailMask;
         N = PerturbNormal(N, i.wpos, duv, dn);
     }
     float3 V = normalize(cameraPos.xyz - i.wpos);
@@ -250,7 +256,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
         albedo *= t.rgb;
         alpha *= t.a;
     }
-    if (mMisc5.w > 0.5) albedo *= ZE_SAMPLE(detailAlbedoTex, bm.tex1.y, ZE_UV(32u)).rgb * 2.0;
+    if (mMisc5.w > 0.5) albedo *= lerp(float3(1.0, 1.0, 1.0), ZE_SAMPLE(detailAlbedoTex, bm.tex1.y, ZE_UV(32u)).rgb * 2.0, detailMask);
     if (mMisc2.x > 0.5 && mMisc2.x < 1.5) clip(alpha - mMisc2.y);
     float outAlpha = mMisc2.x > 1.5 ? saturate(alpha) : 1.0;
     float3 em = ToLinear(mEmission.rgb);

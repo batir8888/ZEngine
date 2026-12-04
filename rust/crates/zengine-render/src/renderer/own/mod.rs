@@ -110,6 +110,8 @@ pub(crate) struct State<B: OwnBackend> {
     world: super::world::RenderWorld,
     /// Use bindless material tables + descriptor indexing when the device supports it.
     bindless_on: bool,
+    /// Camera distance threshold for v3 lightmap atlas streaming (0 disables eviction/streaming).
+    lightmap_stream_distance: f32,
     /// What was reported as not ported, once each.
     warned: Mutex<FastSet<&'static str>>,
 }
@@ -121,6 +123,11 @@ impl<B: OwnBackend> State<B> {
         let backbuffer = render_target::<B>(&device, 1, 1)?;
         let timers = timers::Timers::new(&device);
         let bindless_on = device.bindless() && std::env::var_os("ZENGINE_BINDLESS").is_none_or(|v| v != "0");
+        let lightmap_stream_distance = std::env::var("ZENGINE_LIGHTMAP_STREAM_DISTANCE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| *v > 0.0)
+            .unwrap_or(0.0);
         Ok(State {
             timers,
             capture: Capture::default(),
@@ -160,6 +167,7 @@ impl<B: OwnBackend> State<B> {
             effects: Default::default(),
             world: Default::default(),
             bindless_on,
+            lightmap_stream_distance,
             warned: Mutex::new(FastSet::default()),
         })
     }
@@ -787,6 +795,14 @@ impl<B: OwnBackend> State<B> {
 
     pub fn supports_virtual_textures(&self) -> bool {
         true
+    }
+
+    pub fn set_lightmap_stream_distance(&mut self, distance: f32) {
+        self.lightmap_stream_distance = distance.max(0.0);
+    }
+
+    pub fn lightmap_resident_atlases(&self) -> usize {
+        self.scene.as_ref().map_or(0, |s| s.lightmaps.resident_count())
     }
 
     pub fn virtual_texture_stats(&self) -> VirtualTextureStats {

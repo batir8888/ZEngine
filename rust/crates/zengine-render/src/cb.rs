@@ -112,7 +112,7 @@ pub struct BindlessMaterial {
     pub cb: MaterialCb,
     /// Bindless SRV indices: albedo, normal, metallic-roughness, occlusion.
     pub tex0: [u32; 4],
-    /// Bindless SRV indices: emission, detail albedo, detail normal, unused.
+    /// Bindless SRV indices: emission, detail albedo, detail normal, detail mask.
     pub tex1: [u32; 4],
 }
 

@@ -5,7 +5,7 @@
 //! with the cosine lobe and divided by pi).
 
 use std::borrow::Cow;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 
 use serde::de::{self, DeserializeSeed, Deserializer as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, json};
@@ -14,6 +14,8 @@ use zengine_math::{Aabb, Vec3};
 
 /// Coefficients of one probe: per channel r, g, b the constant and the x, y, z of the normal.
 pub type ProbeCoeffs = [f32; 12];
+
+type RawV3Atlas = (u32, u32, u8, Vec<u8>);
 
 /// A regular grid of probes over a box (one ProbeVolume).
 #[derive(Clone, Debug, PartialEq)]
@@ -109,8 +111,72 @@ pub struct LightingData {
     pub mesh_uvs: Vec<LightmapUvs>,
 }
 
-/// The start of the packed form of a `.lighting` file ([`LightingData::to_packed`]).
+/// The start of the legacy packed form of a `.lighting` file (single zlib stream).
 pub const PACKED_MAGIC: &[u8; 8] = b"ZENGLGT2";
+/// Per-atlas packed form of a `.lighting` file (metadata chunk + independent zlib stream per atlas).
+pub const PACKED_MAGIC_V3: &[u8; 8] = b"ZENGLGT3";
+
+/// Whether `bytes` begin with a packed `.lighting` magic (`ZENGLGT2` or `ZENGLGT3`).
+pub fn is_packed_magic(bytes: &[u8]) -> bool {
+    bytes.starts_with(PACKED_MAGIC) || bytes.starts_with(PACKED_MAGIC_V3)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct V3Atlas {
+    width: u32,
+    height: u32,
+    format: u8,
+    offset: u64,
+    zlen: u32,
+}
+
+fn read_v3_table(r: &mut impl Read) -> Option<(u32, Vec<V3Atlas>)> {
+    let mut hdr = [0u8; 8];
+    r.read_exact(&mut hdr).ok()?;
+    let meta_zlen = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
+    let count = u32::from_le_bytes(hdr[4..8].try_into().ok()?) as usize;
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(count.checked_mul(24)?).ok()?;
+    buf.resize(count * 24, 0);
+    r.read_exact(&mut buf).ok()?;
+    let mut atlases = Vec::with_capacity(count);
+    let mut min_offset = 16u64 + count as u64 * 24 + meta_zlen as u64;
+    for chunk in buf.as_chunks::<24>().0 {
+        let width = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
+        let height = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
+        let format = chunk[8];
+        let offset = u64::from_le_bytes(chunk[12..20].try_into().ok()?);
+        let zlen = u32::from_le_bytes(chunk[20..24].try_into().ok()?);
+        if width == 0 || height == 0 || format > 1 || offset < min_offset {
+            return None;
+        }
+        min_offset = offset.checked_add(zlen as u64)?;
+        atlases.push(V3Atlas { width, height, format, offset, zlen });
+    }
+    Some((meta_zlen, atlases))
+}
+
+fn zlib_compress(raw: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(raw).and_then(|_| z.finish()).unwrap_or_default()
+}
+
+fn zlib_decompress(compressed: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    flate2::read::ZlibDecoder::new(compressed).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+fn emit_atlas(width: u32, height: u32, format: u8, raw: &[u8], f: &mut dyn FnMut(u32, u32, Atlas) -> bool) -> bool {
+    let n = width as u64 * height as u64 * 3;
+    let bc6h_bytes = width.div_ceil(4) as u64 * height.div_ceil(4) as u64 * 16;
+    match format {
+        0 => raw.len() as u64 == n * 2 && f(width, height, Atlas::Halfs(Halfs(raw))),
+        1 => raw.len() as u64 == bc6h_bytes && f(width, height, Atlas::Bc6h(raw)),
+        _ => false,
+    }
+}
 
 /// Where the binary fields go: base64 strings in the JSON form, the byte area after the header in the packed form
 /// (the field is then `[offset, length]` into it).
@@ -324,27 +390,31 @@ type Bc6hEncoder<'a> = &'a mut dyn FnMut(&[[f32; 3]], u32, u32) -> Option<Vec<u8
 impl LightingData {
     /// The JSON form (binary fields as base64, lightmaps as 32-bit floats), what the bake writes.
     pub fn to_json(&self) -> Json {
-        self.to_json_with(&mut Blobs::Base64, None)
+        self.to_json_with(&mut Blobs::Base64, None, None)
     }
 
-    /// The packed form, what builds ship: [`PACKED_MAGIC`], then zlib of a little-endian u32 length, the JSON of
-    /// [`to_json`](Self::to_json) with the binary fields in the bytes after it and the lightmaps as half floats
-    /// (`halfs`), and those bytes.
+    /// The per-atlas packed form builds ship ([`PACKED_MAGIC_V3`]): independent zlib metadata header + per-atlas
+    /// zlib payloads (half floats for web builds) so players can stream individual atlases by distance.
     pub fn to_packed(&self) -> Vec<u8> {
-        self.pack_with(None)
+        self.pack_with_v3(None)
     }
 
     /// Like [`to_packed`](Self::to_packed), but desktop builds encode each lightmap whose dimensions are multiples of
     /// 4 as BC6H UF16 blocks (`bc6h`, 16 bytes per 4x4 block — a quarter of RGB9E5's VRAM) via `encode`; atlases the
     /// encoder declines fall back to `halfs`.
     pub fn to_packed_bc6h(&self, mut encode: impl FnMut(&[[f32; 3]], u32, u32) -> Option<Vec<u8>>) -> Vec<u8> {
-        self.pack_with(Some(&mut encode))
+        self.pack_with_v3(Some(&mut encode))
     }
 
-    fn pack_with(&self, bc6h: Option<Bc6hEncoder<'_>>) -> Vec<u8> {
+    /// Legacy single-stream packed form ([`PACKED_MAGIC`], v2).
+    pub fn to_packed_v2(&self) -> Vec<u8> {
+        self.pack_with_v2(None)
+    }
+
+    fn pack_with_v2(&self, bc6h: Option<Bc6hEncoder<'_>>) -> Vec<u8> {
         use std::io::Write;
         let mut area = Vec::new();
-        let header = self.to_json_with(&mut Blobs::Area(&mut area), bc6h).to_string();
+        let header = self.to_json_with(&mut Blobs::Area(&mut area), bc6h, None).to_string();
         let mut z = flate2::write::ZlibEncoder::new(PACKED_MAGIC.to_vec(), flate2::Compression::default());
         let written = z
             .write_all(&(header.len() as u32).to_le_bytes())
@@ -353,8 +423,77 @@ impl LightingData {
         written.and_then(|_| z.finish()).unwrap_or_default() // writing to memory does not fail
     }
 
+    fn pack_with_v3(&self, bc6h: Option<Bc6hEncoder<'_>>) -> Vec<u8> {
+        let mut area = Vec::new();
+        let mut atlases: Vec<(u32, u32, u8, Vec<u8>)> = Vec::with_capacity(self.lightmaps.len());
+        let header = self.to_json_with(&mut Blobs::Area(&mut area), bc6h, Some(&mut atlases)).to_string();
+        let mut meta_raw = Vec::with_capacity(4 + header.len() + area.len());
+        meta_raw.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        meta_raw.extend_from_slice(header.as_bytes());
+        meta_raw.extend_from_slice(&area);
+        let meta_z = zlib_compress(&meta_raw);
+
+        let header_size = 16usize + atlases.len() * 24;
+        let total_atlas_bytes: usize = atlases.iter().map(|a| a.3.len()).sum();
+        let mut out = Vec::with_capacity(header_size + meta_z.len() + total_atlas_bytes);
+        out.extend_from_slice(PACKED_MAGIC_V3);
+        out.extend_from_slice(&(meta_z.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(atlases.len() as u32).to_le_bytes());
+        let mut cursor = (header_size + meta_z.len()) as u64;
+        for &(w, h, fmt, ref zbytes) in &atlases {
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&h.to_le_bytes());
+            out.push(fmt);
+            out.extend_from_slice(&[0u8; 3]);
+            out.extend_from_slice(&cursor.to_le_bytes());
+            out.extend_from_slice(&(zbytes.len() as u32).to_le_bytes());
+            cursor += zbytes.len() as u64;
+        }
+        out.extend_from_slice(&meta_z);
+        for (_, _, _, zbytes) in atlases {
+            out.extend_from_slice(&zbytes);
+        }
+        out
+    }
+
     /// The data of a `.lighting` file in either form.
     pub fn from_bytes(bytes: &[u8]) -> Option<LightingData> {
+        if bytes.starts_with(PACKED_MAGIC_V3) {
+            let mut rest = &bytes[PACKED_MAGIC_V3.len()..];
+            let (meta_zlen, table) = read_v3_table(&mut rest)?;
+            let meta_start = 16usize.checked_add(table.len() * 24)?;
+            let meta_end = meta_start.checked_add(meta_zlen as usize)?;
+            let raw_meta = zlib_decompress(bytes.get(meta_start..meta_end)?)?;
+            let len = u32::from_le_bytes(*raw_meta.first_chunk::<4>()?) as usize;
+            let header: Json = serde_json::from_slice(raw_meta.get(4..4 + len)?).ok()?;
+            let mut data = Self::from_json_with(&header, &mut Area::Bytes(&raw_meta[4 + len..]), Texels::Skip)?;
+            if data.lightmaps.len() != table.len() {
+                return None;
+            }
+            for (i, entry) in table.iter().enumerate() {
+                let start = usize::try_from(entry.offset).ok()?;
+                let end = start.checked_add(entry.zlen as usize)?;
+                let raw = zlib_decompress(bytes.get(start..end)?)?;
+                let lm = &mut data.lightmaps[i];
+                let n = entry.width as u64 * entry.height as u64 * 3;
+                let bc6h_bytes = entry.width.div_ceil(4) as u64 * entry.height.div_ceil(4) as u64 * 16;
+                match entry.format {
+                    0 => {
+                        if raw.len() as u64 != n * 2 {
+                            return None;
+                        }
+                        lm.texels = from_planar_halfs(&raw).as_chunks::<3>().0.to_vec();
+                    }
+                    1 => {
+                        if raw.len() as u64 != bc6h_bytes {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            return Some(data);
+        }
         if let Some(z) = bytes.strip_prefix(PACKED_MAGIC) {
             let mut raw = Vec::new();
             std::io::Read::read_to_end(&mut flate2::read::ZlibDecoder::new(z), &mut raw).ok()?;
@@ -373,6 +512,22 @@ impl LightingData {
     pub fn from_reader_light(mut r: impl Read) -> Option<LightingData> {
         let mut magic = [0u8; 8];
         r.read_exact(&mut magic).ok()?;
+        if magic == *PACKED_MAGIC_V3 {
+            let (meta_zlen, table) = read_v3_table(&mut r)?;
+            let mut meta_z = Vec::new();
+            meta_z.try_reserve_exact(meta_zlen as usize).ok()?;
+            if (&mut r).take(meta_zlen as u64).read_to_end(&mut meta_z).ok()? != meta_zlen as usize {
+                return None;
+            }
+            let raw_meta = zlib_decompress(&meta_z)?;
+            let len = u32::from_le_bytes(*raw_meta.first_chunk::<4>()?) as usize;
+            let header = serde_json::from_slice(raw_meta.get(4..4 + len)?).ok()?;
+            let data = Self::from_json_with(&header, &mut Area::Bytes(&raw_meta[4 + len..]), Texels::Skip)?;
+            if data.lightmaps.len() != table.len() {
+                return None;
+            }
+            return Some(data);
+        }
         if magic != *PACKED_MAGIC {
             return Self::from_json_reader(ChainReader::new(&magic, &mut r), Texels::Skip);
         }
@@ -396,12 +551,97 @@ impl LightingData {
         if r.read_exact(&mut magic).is_err() {
             return false;
         }
+        if magic == *PACKED_MAGIC_V3 {
+            let Some((meta_zlen, table)) = read_v3_table(&mut r) else { return false };
+            if table.is_empty() {
+                return false;
+            }
+            let meta_start = 16u64 + table.len() as u64 * 24;
+            let mut cursor = meta_start + meta_zlen as u64;
+            if std::io::copy(&mut (&mut r).take(meta_zlen as u64), &mut std::io::sink()).ok() != Some(meta_zlen as u64)
+            {
+                return false;
+            }
+            for entry in table {
+                let skip = entry.offset.saturating_sub(cursor);
+                if skip > 0 && std::io::copy(&mut (&mut r).take(skip), &mut std::io::sink()).ok() != Some(skip) {
+                    return false;
+                }
+                let mut zbytes = Vec::new();
+                if zbytes.try_reserve_exact(entry.zlen as usize).is_err()
+                    || (&mut r).take(entry.zlen as u64).read_to_end(&mut zbytes).ok() != Some(entry.zlen as usize)
+                {
+                    return false;
+                }
+                cursor = entry.offset + entry.zlen as u64;
+                let Some(raw) = zlib_decompress(&zbytes) else { return false };
+                if !emit_atlas(entry.width, entry.height, entry.format, &raw, &mut f) {
+                    return false;
+                }
+            }
+            return true;
+        }
         let data = if magic == *PACKED_MAGIC {
             Self::from_packed_stream(&mut flate2::read::ZlibDecoder::new(r), Texels::Each(&mut f))
         } else {
             Self::from_json_reader(ChainReader::new(&magic, &mut r), Texels::Each(&mut f))
         };
         data.is_some_and(|d| !d.lightmaps.is_empty())
+    }
+
+    /// Reads and decodes only atlas `index` from a seekable `.lighting` source without decompressing other atlases
+    /// when stored in [`PACKED_MAGIC_V3`].
+    pub fn read_atlas_at<R: Read + Seek>(mut r: R, index: usize, mut f: impl FnMut(u32, u32, Atlas) -> bool) -> bool {
+        let mut magic = [0u8; 8];
+        if r.read_exact(&mut magic).is_err() {
+            return false;
+        }
+        if magic == *PACKED_MAGIC_V3 {
+            let mut hdr = [0u8; 8];
+            if r.read_exact(&mut hdr).is_err() {
+                return false;
+            }
+            let count = u32::from_le_bytes(hdr[4..8].try_into().unwrap_or([0; 4])) as usize;
+            if index >= count || r.seek(SeekFrom::Start(16 + index as u64 * 24)).is_err() {
+                return false;
+            }
+            let mut row = [0u8; 24];
+            if r.read_exact(&mut row).is_err() {
+                return false;
+            }
+            let width = u32::from_le_bytes(row[0..4].try_into().unwrap_or([0; 4]));
+            let height = u32::from_le_bytes(row[4..8].try_into().unwrap_or([0; 4]));
+            let format = row[8];
+            let offset = u64::from_le_bytes(row[12..20].try_into().unwrap_or([0; 8]));
+            let zlen = u32::from_le_bytes(row[20..24].try_into().unwrap_or([0; 4]));
+            if width == 0 || height == 0 || format > 1 || r.seek(SeekFrom::Start(offset)).is_err() {
+                return false;
+            }
+            let mut zbytes = Vec::new();
+            if zbytes.try_reserve_exact(zlen as usize).is_err()
+                || (&mut r).take(zlen as u64).read_to_end(&mut zbytes).ok() != Some(zlen as usize)
+            {
+                return false;
+            }
+            let Some(raw) = zlib_decompress(&zbytes) else { return false };
+            return emit_atlas(width, height, format, &raw, &mut f);
+        }
+        if r.seek(SeekFrom::Start(0)).is_err() {
+            return false;
+        }
+        let mut cur = 0usize;
+        let mut found = false;
+        Self::read_atlases_any(r, |w, h, atlas| {
+            let match_idx = cur == index;
+            cur += 1;
+            if match_idx {
+                found = f(w, h, atlas);
+                false
+            } else {
+                true
+            }
+        });
+        found
     }
 
     /// Streams the JSON `.lighting` format without building a DOM in memory, discarding or forwarding texels as
@@ -472,7 +712,12 @@ impl LightingData {
         Self::from_json_with(&header, &mut Area::Stream { r, pos: 0, end: 0, failed: false }, texels)
     }
 
-    fn to_json_with(&self, blobs: &mut Blobs, mut bc6h: Option<Bc6hEncoder<'_>>) -> Json {
+    fn to_json_with(
+        &self,
+        blobs: &mut Blobs,
+        mut bc6h: Option<Bc6hEncoder<'_>>,
+        mut v3_atlases: Option<&mut Vec<RawV3Atlas>>,
+    ) -> Json {
         let packed = matches!(blobs, Blobs::Area(_));
         let grids: Vec<Json> = self
             .probe_grids
@@ -491,7 +736,7 @@ impl LightingData {
             .lightmaps
             .iter()
             .map(|l| {
-                let (key, bytes) = if packed {
+                let (fmt, key, bytes) = if packed {
                     let expected = l.width.div_ceil(4) as usize * l.height.div_ceil(4) as usize * 16;
                     if l.width % 4 == 0
                         && l.height % 4 == 0
@@ -499,14 +744,19 @@ impl LightingData {
                         && let Some(blocks) = enc(&l.texels, l.width, l.height)
                         && blocks.len() == expected
                     {
-                        ("bc6h", blocks)
+                        (1u8, "bc6h", blocks)
                     } else {
-                        ("halfs", planar_halfs(l.texels.iter().flatten().copied()))
+                        (0u8, "halfs", planar_halfs(l.texels.iter().flatten().copied()))
                     }
                 } else {
-                    ("texels", f32_bytes(l.texels.iter().flatten().copied()))
+                    (0u8, "texels", f32_bytes(l.texels.iter().flatten().copied()))
                 };
-                json!({"width": l.width, "height": l.height, key: blobs.put(bytes)})
+                if let Some(out) = v3_atlases.as_deref_mut() {
+                    out.push((l.width, l.height, fmt, zlib_compress(&bytes)));
+                    json!({"width": l.width, "height": l.height, "format": key})
+                } else {
+                    json!({"width": l.width, "height": l.height, key: blobs.put(bytes)})
+                }
             })
             .collect();
         let renderers: Vec<Json> = self
@@ -530,7 +780,17 @@ impl LightingData {
             .collect();
         let mut j = Map::new();
         j.insert("format".into(), "zengine.lighting".into());
-        j.insert("version".into(), if packed { 2 } else { 1 }.into());
+        j.insert(
+            "version".into(),
+            if v3_atlases.is_some() {
+                3
+            } else if packed {
+                2
+            } else {
+                1
+            }
+            .into(),
+        );
         j.insert("probeGrids".into(), grids.into());
         if !self.lightmaps.is_empty() {
             j.insert("lightmaps".into(), lightmaps.into());
@@ -591,6 +851,9 @@ impl LightingData {
                 Kind::Bc6h(b)
             } else if let Some(h) = l.get("halfs") {
                 Kind::Halfs(h)
+            } else if l.get("format").and_then(Json::as_str).is_some() && matches!(texels, Texels::Skip) {
+                data.lightmaps.push(Lightmap { width, height, texels: Vec::new() });
+                continue;
             } else {
                 Kind::Floats(l.get("texels"))
             };
@@ -742,6 +1005,25 @@ pub fn atlases(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u
 pub fn atlases_any(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u32, Atlas) -> bool) -> bool {
     let path = db.absolute_path(&db.path_from_ref(r));
     std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlases_any(std::io::BufReader::new(file), f))
+}
+
+/// Reads and decodes a single lightmap atlas `index` from asset `r` without decompressing other atlases in v3 files.
+pub fn atlas_at(
+    db: &zengine_assets::AssetDatabase,
+    r: &str,
+    index: usize,
+    f: impl FnMut(u32, u32, Atlas) -> bool,
+) -> bool {
+    let path = db.absolute_path(&db.path_from_ref(r));
+    std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlas_at(std::io::BufReader::new(file), index, f))
+}
+
+/// Whether asset `r` uses the per-atlas compressed `ZENGLGT3` container.
+pub fn is_packed_v3(db: &zengine_assets::AssetDatabase, r: &str) -> bool {
+    let path = db.absolute_path(&db.path_from_ref(r));
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).is_ok() && magic == *PACKED_MAGIC_V3
 }
 
 struct ChainReader<'a, R> {

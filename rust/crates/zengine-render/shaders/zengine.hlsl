@@ -308,6 +308,9 @@ float SampleCascade(int c, float3 wpos, float3 N) {
     float4 ls = mul(float4(p, 1.0), cascadeVP[c]);
     float2 uv = ls.xy * float2(0.5, -0.5) + 0.5;
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ls.z > 1.0) return 1.0;
+#ifdef ZENGINE_SHADOW_1TAP
+    return shadowMap.SampleCmpLevelZero(samShadow, float3(uv, c), ls.z - 0.0008);
+#else
     if (lightSoft[0].x > 0.0) return SoftCascade(c, uv, ls.z, 0.0008, lightSoft[0].x, wpos);
     float2 a, b, wa, wb;
     ZEngineShadowTaps(uv, params.z, a, b, wa, wb);
@@ -316,6 +319,7 @@ float SampleCascade(int c, float3 wpos, float3 N) {
             + shadowMap.SampleCmpLevelZero(samShadow, float3(b.x, a.y, c), z) * wb.x) * wa.y
          + (shadowMap.SampleCmpLevelZero(samShadow, float3(a.x, b.y, c), z) * wa.x
             + shadowMap.SampleCmpLevelZero(samShadow, float3(b.x, b.y, c), z) * wb.x) * wb.y;
+#endif
 }
 
 // Directional shadow: the cascade covering the view depth, blended into the next one (or faded out at the shadow
@@ -392,6 +396,10 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
     float3 ndc = c.xyz / c.w;
     float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ndc.z > 1.0) return 1.0;
+#ifdef ZENGINE_SHADOW_1TAP
+    float sum = localShadowMap.SampleCmpLevelZero(samShadow, float3(uv, slice), ndc.z - 0.00005);
+    return lerp(1.0, sum, ls.y);
+#else
     float4 soft = ZENGINE_LIGHT_SOFT(k);
     if (soft.x > 0.0) return lerp(1.0, SoftLocal(slice, uv, ndc.z, soft, wpos), ls.y);
     float2 a, b, wa, wb;
@@ -402,6 +410,7 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
               + (localShadowMap.SampleCmpLevelZero(samShadow, float3(a.x, b.y, slice), z) * wa.x
                  + localShadowMap.SampleCmpLevelZero(samShadow, float3(b.x, b.y, slice), z) * wb.x) * wb.y;
     return lerp(1.0, sum, ls.y);
+#endif
 #endif
 }
 

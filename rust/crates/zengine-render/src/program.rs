@@ -331,6 +331,21 @@ fn mode_defines(defines: &[String]) -> std::borrow::Cow<'_, [String]> {
     }
 }
 
+/// Defines added to WebGPU stages ([`webgpu_defines`]) for single-tap shadow sampling and staying within the
+/// browser's sampled texture limit per stage.
+pub const WEBGPU_DEFINES: [&str; 1] = ["ZENGINE_SHADOW_1TAP=1"];
+
+/// Appends [`WEBGPU_DEFINES`] to `defines` without duplicates.
+pub fn webgpu_defines(defines: &[String]) -> Vec<String> {
+    let mut all = defines.to_vec();
+    for d in WEBGPU_DEFINES {
+        if !all.iter().any(|x| x == d) {
+            all.push(d.to_owned());
+        }
+    }
+    all
+}
+
 /// Defines of every stage the own WebGL 2 backend runs, on top of the mode without compute ([`webgl_defines`]):
 /// GLSL ES 3.00 has no cube map arrays (no reflection probes) and no `textureQueryLevels`, and ANGLE on Direct3D 11
 /// links the lit shaders only with the light arrays read at constant indices. That unrolls the light loop eight
@@ -630,6 +645,12 @@ pub fn precompile_wgsl_stage_with(
     _translate: fn(&[u8]) -> Result<crate::wgsl::WgslStage, String>,
 ) -> Result<PathBuf, String> {
     Err(format!("{entry} ({stage:?}): web players do not translate shaders to WGSL"))
+}
+
+/// The name a web player on WebGPU looks a stage of `defines` ([`webgpu_defines`] already) up by in the build's
+/// shader cache.
+pub fn wgsl_file_name(source: &str, entry: &str, stage: Stage, defines: &[String]) -> String {
+    wgsl_cache_name_hashed(source_hash(source), entry, stage, &mode_defines(defines))
 }
 
 /// A stage's WGSL from the build's shader cache ([`precompile_wgsl_stage`]): web players translate nothing.

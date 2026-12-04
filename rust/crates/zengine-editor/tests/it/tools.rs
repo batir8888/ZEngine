@@ -702,7 +702,7 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     assert_eq!((t.width, t.height), (16, 16));
     assert_eq!(player.load_mesh(&tri).expect("mesh from its cache").vertices.len(), 3);
     let shipped = std::fs::read(out.join("Assets/Main.lighting")).unwrap();
-    assert!(shipped.starts_with(zengine_gi::data::PACKED_MAGIC));
+    assert!(shipped.starts_with(zengine_gi::data::PACKED_MAGIC_V3));
     let back = zengine_gi::LightingData::from_bytes(&shipped).unwrap();
     let halfs: Vec<[f32; 3]> = lighting.lightmaps[0]
         .texels

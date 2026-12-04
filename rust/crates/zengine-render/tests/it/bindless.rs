@@ -103,6 +103,10 @@ fn bindless_matches_fallback() {
     db.register_transient_texture("bl:emission", Some(tex_1x1(true, [40, 210, 255, 255])));
     db.register_transient_texture("bl:detail_albedo", Some(tex_1x1(false, [192, 160, 96, 255])));
     db.register_transient_texture("bl:detail_normal", Some(tex_1x1(false, [140, 110, 250, 255])));
+    db.register_transient_texture(
+        "bl:detail_mask",
+        Some(tex_2x2(false, [[255, 0, 0, 255], [0, 0, 0, 255], [255, 0, 0, 0], [180, 0, 0, 200]])),
+    );
 
     let meshes = ["builtin:Cube", "builtin:Sphere", "builtin:Cylinder", "builtin:Capsule"];
     let mut mats = Vec::new();
@@ -140,6 +144,7 @@ fn bindless_matches_fallback() {
             3 => {
                 m.emission = Color::rgba(0.6, 0.4, 0.2, 1.0);
                 m.emission_map = "bl:emission".into();
+                m.detail_mask = "bl:detail_mask".into();
                 m.detail_albedo_map = "bl:detail_albedo".into();
                 m.detail_normal_map = "bl:detail_normal".into();
                 m.detail_tiling = Vec2::new(2.0, 2.0);
@@ -508,6 +513,93 @@ fn bindless_lightmaps_match_fallback() {
     assert_images_close(&img_on, &img_off, "lightmaps");
     let lit_pixels = img_on.as_chunks::<4>().0.iter().filter(|p| p[0] > 40 || p[1] > 40 || p[2] > 40).count();
     assert!(lit_pixels > 500, "expected lit lightmapped pixels, got {lit_pixels}");
+    let msgs = r.debug_messages();
+    assert!(msgs.is_empty(), "backend debug messages:\n{}", msgs.join("\n"));
+}
+
+#[test]
+fn detail_mask_controls_detail_albedo_classic_and_bindless() {
+    let Some(mut r) = renderer() else { return };
+    if !r.bindless_supported() {
+        skip_or_fail("device does not support bindless textures");
+        return;
+    }
+
+    let mut db = AssetDatabase::new();
+    db.register_transient_texture("dm:detail_albedo", Some(tex_1x1(false, [20, 240, 20, 255])));
+    db.register_transient_texture("dm:mask_full", Some(tex_1x1(false, [255, 255, 255, 255])));
+    db.register_transient_texture("dm:mask_zero_r", Some(tex_1x1(false, [0, 255, 255, 255])));
+    db.register_transient_texture("dm:mask_zero_a", Some(tex_1x1(false, [255, 255, 255, 0])));
+
+    let base_mat = || Material {
+        color: Color::rgba(0.9, 0.9, 0.9, 1.0),
+        metallic: 0.0,
+        roughness: 0.9,
+        detail_albedo_map: "dm:detail_albedo".into(),
+        ..Default::default()
+    };
+    db.register_transient_material(
+        "dm:full",
+        Some(Arc::new(Material { detail_mask: "dm:mask_full".into(), ..base_mat() })),
+    );
+    db.register_transient_material(
+        "dm:zero_r",
+        Some(Arc::new(Material { detail_mask: "dm:mask_zero_r".into(), ..base_mat() })),
+    );
+    db.register_transient_material(
+        "dm:zero_a",
+        Some(Arc::new(Material { detail_mask: "dm:mask_zero_a".into(), ..base_mat() })),
+    );
+    db.register_transient_material(
+        "dm:unmasked_no_detail",
+        Some(Arc::new(Material {
+            color: Color::rgba(0.9, 0.9, 0.9, 1.0),
+            metallic: 0.0,
+            roughness: 0.9,
+            ..Default::default()
+        })),
+    );
+
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(50.0 * DEG2RAD, W as f32 / H as f32, 0.1, 100.0),
+        clear_color: Color::BLACK,
+        use_skybox: false,
+        draw_debug_lines: false,
+        shadows: false,
+        ..Default::default()
+    };
+
+    let render_mat = |r: &mut Renderer, db: &mut AssetDatabase, mat: &str, bindless: bool| {
+        let mut scene = Scene::new();
+        let sun = scene.create("Sun", None);
+        scene.transform_mut(sun).local_rotation = Quat::euler(Vec3::new(20.0, 0.0, 0.0));
+        scene.add(sun, Light { intensity: 1.5, shadows: false, ..Default::default() });
+        add_mesh(&mut scene, "Quad", Vec3::ZERO, Vec3::new(2.0, 2.0, 2.0), "builtin:Cube", mat);
+        let mut rt = r.create_render_target(W, H);
+        r.set_bindless(bindless);
+        r.render_scene(db, &mut scene, &vp, &mut rt);
+        r.readback_rgba(&rt).unwrap()
+    };
+
+    for bindless in [false, true] {
+        let base = render_mat(&mut r, &mut db, "dm:unmasked_no_detail", bindless);
+        let zero_r = render_mat(&mut r, &mut db, "dm:zero_r", bindless);
+        let zero_a = render_mat(&mut r, &mut db, "dm:zero_a", bindless);
+        let full = render_mat(&mut r, &mut db, "dm:full", bindless);
+
+        assert_images_close(&base, &zero_r, "zero red channel suppresses detail albedo");
+        assert_images_close(&base, &zero_a, "zero alpha channel suppresses detail albedo");
+        let center = ((H / 2) * W + (W / 2)) as usize * 4;
+        assert!(
+            full[center] + 30 < base[center],
+            "full detail mask should attenuate red via green detail albedo (bindless={bindless}): full={:?} base={:?}",
+            &full[center..center + 4],
+            &base[center..center + 4]
+        );
+    }
     let msgs = r.debug_messages();
     assert!(msgs.is_empty(), "backend debug messages:\n{}", msgs.join("\n"));
 }

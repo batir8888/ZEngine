@@ -111,7 +111,7 @@ pub(super) struct ScenePass<B: OwnBackend> {
     /// The real-time light probes of automatic lighting.
     pub(super) probes: super::radiance_cascades::Cascades<B>,
     /// The lightmaps of baked lighting.
-    lightmaps: LightmapState<OwnLightmapMesh<B>>,
+    pub(super) lightmaps: LightmapState<OwnLightmapMesh<B>>,
     /// The last view-projection of each camera (`ViewParams::history`): motion blur.
     history: FastMap<u64, Mat4>,
     /// Big entity batches culled on the GPU.
@@ -228,14 +228,7 @@ impl<B: OwnBackend> State<B> {
             && vp.scene_lighting
             && !crate::program::no_compute()
             && scene.settings.lighting_data.is_empty();
-        self.extract_world(
-            db,
-            scene,
-            upload_list.as_mut().expect("list"),
-            temporal_frame.is_some(),
-            rc_active,
-            vp.gi_view,
-        )?;
+        self.extract_world(db, scene, upload_list.as_mut().expect("list"), temporal_frame.is_some(), rc_active, vp)?;
 
         // Reflection probes draw their cubemap faces against the already-extracted RenderWorld (no re-extraction).
         let mut probe_cb = FrameCb::zeroed();
@@ -256,7 +249,7 @@ impl<B: OwnBackend> State<B> {
         list: &mut B::CommandList,
         temporal: bool,
         rc_active: bool,
-        gi_view: u64,
+        vp: &ViewParams,
     ) -> Result<(), String> {
         let items_start = std::time::Instant::now();
         let mut stage = items_start;
@@ -274,9 +267,11 @@ impl<B: OwnBackend> State<B> {
             gathers,
             world,
             bindless_on,
+            lightmap_stream_distance,
             ..
         } = self;
         let bindless_on = *bindless_on;
+        let lightmap_stream_distance = *lightmap_stream_distance;
         let pass = pass.as_mut().expect("made");
 
         draw_list::select_list(draw_list, other_draws, gathers, scene.uid());
@@ -372,12 +367,19 @@ impl<B: OwnBackend> State<B> {
         // visual effects, entity batches when needed, and names while capturing).
         let copy_instances = temporal
             || (rc_active
-                && pass.probes.needs_scene_objects(scene.uid(), gi_view, draw_list.version(), draw_list.len()));
+                && pass.probes.needs_scene_objects(scene.uid(), vp.gi_view, draw_list.version(), draw_list.len()));
         world.extract(db, scene, capturing, copy_instances);
         world.left_out = left_out;
 
         let mut lightmap_gpu = OwnLightmaps { device, pool: lm_mesh_pool, list, failed: None };
-        pass.lightmaps.update(&mut lightmap_gpu, db, &world.settings.lighting_data);
+        pass.lightmaps.update(
+            &mut lightmap_gpu,
+            db,
+            &world.settings.lighting_data,
+            vp.camera_pos,
+            lightmap_stream_distance,
+            draw_list,
+        );
         if let Some(e) = lightmap_gpu.failed {
             return Err(e);
         }

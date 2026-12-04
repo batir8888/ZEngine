@@ -97,6 +97,34 @@ fn button() -> Mesh {
     m
 }
 
+fn ridge() -> Mesh {
+    let mut m = Mesh { name: "ridge".into(), bind_poses: vec![Mat4::IDENTITY; 2], ..Mesh::default() };
+    let cols = [0.0f32, 0.5, 1.0];
+    let rows = [0.0f32, 0.25, 0.5];
+    for &z in &rows {
+        for &x in &cols {
+            m.vertices.push(Vertex { position: v(x, 0.0, z), normal: Vec3::UP, uv: Vec2::new(x, z * 2.0) });
+            m.skin.push(SkinWeight { joints: [u8::from(x != 0.0), 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] });
+        }
+    }
+    for rz in 0..2 {
+        for cx in 0..2 {
+            let a = (rz * 3 + cx) as u32;
+            let (b, c, d) = (a + 1, a + 3, a + 4);
+            m.indices.extend([a, c, b, b, c, d]);
+        }
+    }
+    // Offset fin triangle welded into `(1.0, 0.0, 0.25)` when `reduction = 0.15`.
+    let base = m.vertices.len() as u32;
+    for pos in [v(1.06, 0.06, 0.25), v(1.0, 0.0, 0.24), v(1.0, 0.0, 0.26)] {
+        m.vertices.push(Vertex { position: pos, normal: Vec3::UP, uv: Vec2::new(1.0, 0.5) });
+        m.skin.push(SkinWeight { joints: [1, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] });
+    }
+    m.indices.extend([base, base + 1, base + 2]);
+    m.recalculate_bounds();
+    m
+}
+
 struct Stub;
 impl SubAssetProvider for Stub {
     fn handles(&self, _: &AssetDatabase, guid: &str) -> bool {
@@ -107,6 +135,7 @@ impl SubAssetProvider for Stub {
             "trim" => trim(1.0),
             "scaled" => trim(10.0),
             "button" => button(),
+            "ridge" => ridge(),
             _ => sheet(),
         }))
     }
@@ -626,4 +655,26 @@ fn the_backstop_keeps_the_sheet_off_the_body_side() {
     for ((p, _), vertex) in s.drawn().iter().zip(&mesh.vertices) {
         assert!(p.y > 1.9, "held up: {p:?} from {:?}", vertex.position);
     }
+}
+
+#[test]
+fn reduced_proxy_rotates_offset_vertices_with_surface() {
+    let mut s = Sheet::new(Cloth { reduction: 0.15, ..settings() });
+    s.renderer().mesh = format!("{MODEL}#ridge");
+    s.run(2.5);
+    assert_eq!(s.particles().expect("running").len(), 9, "fin welded into its 9 grid particles");
+    let drawn = s.drawn();
+    let (anchor, anchor_normal) = drawn[5]; // (1.0, 0.0, 0.25)
+    let (tip, _) = drawn[9]; // rest offset (+0.06, +0.06, 0) from anchor
+    let delta = tip - anchor;
+    // Free edge has swung downward (~90 deg): the rest +Y height became +X along the turned surface normal,
+    // and the rest +X tangent became downward (-Y) instead of keeping unrotated +0.06 in Y.
+    assert!(
+        anchor_normal.x > 0.7 && delta.y < -0.02 && delta.dot(anchor_normal) > 0.02,
+        "offset vertex did not rotate with surface: delta={delta:?} normal={anchor_normal:?}"
+    );
+    assert!(
+        (delta.length() - (0.06f32.hypot(0.06))).abs() < 0.03,
+        "offset length changed excessively: delta={delta:?}"
+    );
 }
