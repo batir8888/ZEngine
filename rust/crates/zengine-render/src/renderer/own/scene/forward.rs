@@ -1,10 +1,13 @@
 //! Main forward pass: occlusion culling setup, instanced run grouping, lightmaps, custom shaders, skybox, and opaque
 //! / transparent mesh draw recording.
 
+use super::super::command_buffer::{self, CmdContext, CmdScratch, CmdTarget};
+use super::super::compute::OwnCompute;
 use super::super::custom;
 use super::super::instance_cull::{self, InstanceCull};
 use super::super::mesh_pool;
 use super::super::occlusion::{Occlusion, ViewCulling};
+use super::super::raytracing::OwnRtas;
 use super::super::timers::{Span, Timers};
 use super::super::*;
 use super::items::{Culling, Draw, Part, PoolKey, PooledLmRuns, PooledRuns};
@@ -47,8 +50,21 @@ pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
     pub(super) skinned: &'a Program,
     pub(super) sky: &'a Program,
     pub(super) samplers: CustomSamplers<B>,
-    pub(super) white: &'a B::View,
+    pub(super) white: &'a View,
     pub(super) custom_black: &'a View,
+}
+
+/// Disjoint state needed to execute [`CameraEvent`] command buffers inside [`record_main_pass`].
+pub(super) struct ForwardCmds<'a, B: OwnBackend> {
+    pub(super) meshes: &'a mut Cache<Mesh, OwnMesh<B>>,
+    pub(super) mesh_pool: &'a mut mesh_pool::MeshPool<B>,
+    pub(super) copy_prog: &'a Program,
+    pub(super) mesh_prog: &'a Program,
+    pub(super) scratch: &'a mut CmdScratch<B>,
+    pub(super) compute: &'a mut OwnCompute<B>,
+    pub(super) rtas: &'a OwnRtas<B>,
+    pub(super) temps: &'a mut FastMap<i32, RenderTarget>,
+    pub(super) camera_target: CmdTarget<B>,
 }
 
 /// Plans occlusion culling and instanced runs, binds the main targets, draws the skybox, and records opaque,
@@ -89,6 +105,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     timers: &mut Timers<B>,
     capture: &mut Capture,
     stats: &mut RendererStats,
+    mut cmds: Option<ForwardCmds<'_, B>>,
 ) -> Result<(Option<ViewCulling<B>>, Span), String> {
     let overdraw = targets.draw_mode == DrawMode::Overdraw;
     // Occlusion culling of this camera's main pass: when the frustum leaves enough triangles.
@@ -309,19 +326,57 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     };
     timers.end(list, span);
     list.bind_for_draws();
-    let set_targets = |list: &mut B::CommandList| match (targets.gbuffer, targets.gi_targets) {
-        (Some(g), Some([indirect, diffuse])) => {
-            list.set_targets(&[targets.target, g, indirect, diffuse], Some(targets.depth))
-        }
-        (Some(g), None) => list.set_targets(&[targets.target, g], Some(targets.depth)),
-        _ => list.set_targets(&[targets.target], Some(targets.depth)),
-    };
-    set_targets(list);
+    set_main_targets::<B>(list, targets);
     let main_span = timers.begin(list, "GPU.Main");
     list.set_constants(0, bytemuck::bytes_of(f))?;
     debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
     light_rows.resize(light_clusters::LIGHT_ROWS_MAX, [0.0; 4]);
     list.set_constants(7, bytemuck::cast_slice(light_rows))?;
+
+    fire_forward_event(
+        CameraEvent::BeforeForwardOpaque,
+        device,
+        pipelines,
+        list,
+        db,
+        vp,
+        f,
+        light_rows,
+        scene_views,
+        targets,
+        programs,
+        shaders,
+        shader_errors,
+        textures,
+        customs_state,
+        by_texture,
+        virtual_textures,
+        capture,
+        stats,
+        &mut cmds,
+    )?;
+    fire_forward_event(
+        CameraEvent::BeforeSkybox,
+        device,
+        pipelines,
+        list,
+        db,
+        vp,
+        f,
+        light_rows,
+        scene_views,
+        targets,
+        programs,
+        shaders,
+        shader_errors,
+        textures,
+        customs_state,
+        by_texture,
+        virtual_textures,
+        capture,
+        stats,
+        &mut cmds,
+    )?;
     if vp.use_skybox && !vp.keep_color && capture.record(|| crate::capture::sky_event(scene_views.sky.is_some())) {
         // A fullscreen triangle at the far plane, under everything.
         let mut key =
@@ -338,6 +393,28 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         list.set_samplers(&[programs.samplers.linear])?;
         list.draw(3, 1);
     }
+    fire_forward_event(
+        CameraEvent::AfterSkybox,
+        device,
+        pipelines,
+        list,
+        db,
+        vp,
+        f,
+        light_rows,
+        scene_views,
+        targets,
+        programs,
+        shaders,
+        shader_errors,
+        textures,
+        customs_state,
+        by_texture,
+        virtual_textures,
+        capture,
+        stats,
+        &mut cmds,
+    )?;
     let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
     // The runs of a part of the pass (see `Part`), with the view's culling; with `overlay`, `these` instead, as the
     // dark edges of the shaded wireframe view (without culling, lightmaps or statistics).
@@ -345,6 +422,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     let mut draw_runs = |list: &mut B::CommandList,
                          timers: &mut Timers<B>,
                          capture: &mut Capture,
+                         cmds: &mut Option<ForwardCmds<'_, B>>,
                          part: Part,
                          view: Option<&ViewCulling<B>>,
                          these: &[(&[Item], bool)],
@@ -354,6 +432,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         let (mut bound_mat, mut bound_mesh) = (None, None);
         let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
         let mut blending = false;
+        let mut alpha_started = false;
         let mut waiting: Option<PooledRuns<'_, B>> = None;
         let mut waiting_lm: Option<PooledLmRuns<'_, B>> = None;
         for (k, &(run, transparent_pass)) in these.iter().enumerate() {
@@ -369,9 +448,57 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
             }
             if transparent_pass && !blending {
+                if !overlay && !alpha_started {
+                    alpha_started = true;
+                    fire_forward_event(
+                        CameraEvent::AfterForwardOpaque,
+                        device,
+                        pipelines,
+                        list,
+                        db,
+                        vp,
+                        f,
+                        light_rows,
+                        scene_views,
+                        targets,
+                        programs,
+                        shaders,
+                        shader_errors,
+                        textures,
+                        customs_state,
+                        by_texture,
+                        virtual_textures,
+                        capture,
+                        stats,
+                        cmds,
+                    )?;
+                    fire_forward_event(
+                        CameraEvent::BeforeForwardAlpha,
+                        device,
+                        pipelines,
+                        list,
+                        db,
+                        vp,
+                        f,
+                        light_rows,
+                        scene_views,
+                        targets,
+                        programs,
+                        shaders,
+                        shader_errors,
+                        textures,
+                        customs_state,
+                        by_texture,
+                        virtual_textures,
+                        capture,
+                        stats,
+                        cmds,
+                    )?;
+                    (bound_mat, bound_mesh) = (None, None);
+                }
                 if let Some(snapshot) = targets.opaque_snapshot {
                     list.copy_texture(targets.target, snapshot);
-                    set_targets(list);
+                    set_main_targets::<B>(list, targets);
                 }
                 blending = true;
                 timers.end(list, section);
@@ -626,7 +753,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         }
                     }
                     if copied {
-                        set_targets(list);
+                        set_main_targets::<B>(list, targets);
                         list.set_resources(&binds)?;
                     }
                     list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
@@ -723,8 +850,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     [programs.samplers.clamped, programs.samplers.compare, programs.samplers.point];
                 list.set_samplers(&[mb.sampler, compare, point, clamped])?;
                 let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+                let white_view = programs.white.as_own::<B>().ok_or("a texture of another renderer")?;
                 for reg in [0, 16, 17, 19] {
-                    binds[reg] = Bind::Texture(programs.white);
+                    binds[reg] = Bind::Texture(white_view);
                 }
                 for (reg, v) in &mb.views {
                     binds[*reg] = Bind::Texture(v.as_own::<B>().ok_or("a texture of another renderer")?);
@@ -843,6 +971,76 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         if let Some(w) = waiting_lm.take() {
             w.draw(list)?;
         }
+        if !overlay && part != Part::Early && !alpha_started {
+            fire_forward_event(
+                CameraEvent::AfterForwardOpaque,
+                device,
+                pipelines,
+                list,
+                db,
+                vp,
+                f,
+                light_rows,
+                scene_views,
+                targets,
+                programs,
+                shaders,
+                shader_errors,
+                textures,
+                customs_state,
+                by_texture,
+                virtual_textures,
+                capture,
+                stats,
+                cmds,
+            )?;
+            fire_forward_event(
+                CameraEvent::BeforeForwardAlpha,
+                device,
+                pipelines,
+                list,
+                db,
+                vp,
+                f,
+                light_rows,
+                scene_views,
+                targets,
+                programs,
+                shaders,
+                shader_errors,
+                textures,
+                customs_state,
+                by_texture,
+                virtual_textures,
+                capture,
+                stats,
+                cmds,
+            )?;
+        }
+        if !overlay && part != Part::Early {
+            fire_forward_event(
+                CameraEvent::AfterForwardAlpha,
+                device,
+                pipelines,
+                list,
+                db,
+                vp,
+                f,
+                light_rows,
+                scene_views,
+                targets,
+                programs,
+                shaders,
+                shader_errors,
+                textures,
+                customs_state,
+                by_texture,
+                virtual_textures,
+                capture,
+                stats,
+                cmds,
+            )?;
+        }
         timers.end(list, section);
         cpu_track(if blending { "CPU.Transparent" } else { "CPU.Opaque" }, started);
         if overlay {
@@ -852,15 +1050,15 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     };
     if split {
         // Occlusion culling: first what was seen last frame, then what its depth does not hide.
-        draw_runs(list, timers, capture, Part::Early, occluding.as_ref(), &runs, false)?;
+        draw_runs(list, timers, capture, &mut cmds, Part::Early, occluding.as_ref(), &runs, false)?;
         let v = occluding.as_mut().expect("culling on");
         let span = timers.begin(list, "GPU.Occlusion");
         occlusion.late(v, list, device, targets.depth_sampled, view_proj)?;
         timers.end(list, span);
-        set_targets(list);
-        draw_runs(list, timers, capture, Part::Late, occluding.as_ref(), &runs, false)?;
+        set_main_targets::<B>(list, targets);
+        draw_runs(list, timers, capture, &mut cmds, Part::Late, occluding.as_ref(), &runs, false)?;
     } else {
-        draw_runs(list, timers, capture, Part::All, occluding.as_ref(), &runs, false)?;
+        draw_runs(list, timers, capture, &mut cmds, Part::All, occluding.as_ref(), &runs, false)?;
     }
     if targets.draw_mode == DrawMode::ShadedWireframe {
         // Dark edges over the shaded result: the opaque objects one at a time, with the overlay's frame block.
@@ -868,14 +1066,88 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         edges.debug_params[0] = 9.0;
         list.set_constants(0, bytemuck::bytes_of(&edges))?;
         let each: Vec<(&[Item], bool)> = opaque.chunks(1).map(|run| (run, false)).collect();
-        draw_runs(list, timers, capture, Part::All, None, &each, true)?;
+        draw_runs(list, timers, capture, &mut cmds, Part::All, None, &each, true)?;
         list.set_constants(0, bytemuck::bytes_of(f))?;
     }
     if transparent.is_empty()
         && let Some(snapshot) = targets.opaque_snapshot
     {
         list.copy_texture(targets.target, snapshot);
-        set_targets(list);
+        set_main_targets::<B>(list, targets);
     }
     Ok((occluding, main_span))
+}
+
+fn set_main_targets<B: OwnBackend>(list: &mut B::CommandList, targets: &ForwardTargets<'_, B>) {
+    match (targets.gbuffer, targets.gi_targets) {
+        (Some(g), Some([indirect, diffuse])) => {
+            list.set_targets(&[targets.target, g, indirect, diffuse], Some(targets.depth))
+        }
+        (Some(g), None) => list.set_targets(&[targets.target, g], Some(targets.depth)),
+        _ => list.set_targets(&[targets.target], Some(targets.depth)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fire_forward_event<B: OwnBackend>(
+    ev: CameraEvent,
+    device: &B::Device,
+    pipelines: &mut B::PipelineCache,
+    list: &mut B::CommandList,
+    db: &mut AssetDatabase,
+    vp: &ViewParams<'_>,
+    f: &FrameCb,
+    light_rows: &[[f32; 4]],
+    scene_views: &SceneViews<'_, B>,
+    targets: &ForwardTargets<'_, B>,
+    programs: &ForwardPrograms<'_, B>,
+    shaders: &mut ShaderLibrary,
+    shader_errors: &mut HashMap<String, String>,
+    textures: &mut Textures,
+    customs_state: &mut custom::Customs<B>,
+    by_texture: &mut TextureSamplers<B>,
+    virtual_textures: &mut super::super::virtual_textures::VirtualTextures<B>,
+    capture: &mut Capture,
+    stats: &mut RendererStats,
+    cmds: &mut Option<ForwardCmds<'_, B>>,
+) -> Result<(), String> {
+    let Some(c) = cmds.as_mut() else { return Ok(()) };
+    let mut dirty = false;
+    for (e, cb) in vp.command_buffers.iter().filter(|(e, _)| *e == ev) {
+        let mut cx = CmdContext {
+            device,
+            pipelines,
+            list,
+            db,
+            textures,
+            meshes: c.meshes,
+            mesh_pool: c.mesh_pool,
+            shaders,
+            shader_errors,
+            custom: customs_state,
+            by_texture,
+            copy_prog: c.copy_prog,
+            mesh_prog: c.mesh_prog,
+            white: programs.white,
+            samplers: programs.samplers,
+            scratch: c.scratch,
+            compute: c.compute,
+            rtas: c.rtas,
+            virtual_textures,
+            capture,
+            stats,
+            frame_cb: f,
+            scene_views: *scene_views,
+            time: vp.time,
+            camera_target: Some(c.camera_target.clone()),
+            temps: c.temps,
+        };
+        dirty |= command_buffer::execute_buffer(&mut cx, e.name(), cb)?;
+    }
+    if dirty {
+        set_main_targets::<B>(list, targets);
+        list.set_constants(0, bytemuck::bytes_of(f))?;
+        list.set_constants(7, bytemuck::cast_slice(light_rows))?;
+    }
+    Ok(())
 }

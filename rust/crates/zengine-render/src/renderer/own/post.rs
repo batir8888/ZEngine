@@ -81,7 +81,7 @@ pub(super) struct PostPass<B: OwnBackend> {
     ssao: Program,
     exposure: Program,
     composite: Program,
-    copy: Program,
+    pub(super) copy: Program,
     /// FidelityFX Super Resolution 1: the upscale and the sharpening.
     easu: Program,
     rcas: Program,

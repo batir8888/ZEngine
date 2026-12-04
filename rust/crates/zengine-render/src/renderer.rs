@@ -28,6 +28,7 @@ use crate::target::{COLOR_FORMAT, COLOR_SRGB, DEPTH_FORMAT, RenderTarget};
 use crate::{custom, resources, rhi};
 
 mod backend;
+pub mod command_buffer;
 mod custom_material;
 mod debug_lines;
 mod draw_list;
@@ -36,6 +37,7 @@ mod environment;
 mod frame;
 mod fsr3;
 mod gi;
+pub mod graph;
 mod instance_cull;
 mod light_clusters;
 mod lightmaps;
@@ -53,8 +55,10 @@ mod streaming;
 mod vt;
 pub(crate) mod world;
 pub use backend::{PendingReadBack, Renderer};
+pub use command_buffer::{CameraEvent, CommandBuffer, RenderCommand, RenderTargetId};
 use draw_list::DrawKind;
 use frame::Item;
+pub use graph::{CompiledGraph, PassDecl, PassStage, RenderGraph, ResourceDecl, ResourceId, ResourceKind};
 pub use passes_off::{PASS_NAMES, set_passes_off};
 use streaming::{Cover, StreamHint, Streaming};
 pub use streaming::{StreamingStats, TextureStreaming};
@@ -166,6 +170,8 @@ pub struct ViewParams<'a> {
     pub static_flags: i32,
     /// Occlusion culling on the GPU: objects hidden behind what the view draws are not drawn ([`occlusion`]).
     pub occlusion_culling: bool,
+    /// Attached scriptable command buffers scheduled at [`CameraEvent`] injection points.
+    pub command_buffers: &'a [(CameraEvent, Arc<CommandBuffer>)],
 }
 
 impl Default for ViewParams<'_> {
@@ -203,6 +209,7 @@ impl Default for ViewParams<'_> {
             temporal_upscale: None,
             static_flags: 0,
             occlusion_culling: true,
+            command_buffers: &[],
         }
     }
 }

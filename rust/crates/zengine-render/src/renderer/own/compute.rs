@@ -75,14 +75,13 @@ fn build_kernel<B: OwnBackend>(
     Ok(Kernel::from_reflection(name, OwnKernel { pipeline, raw }, &reflection))
 }
 
-/// Records `d` with `groups` thread groups and submits it; `tlas`: its acceleration structures by binding.
-fn run<B: OwnBackend>(
-    device: &B::Device,
+/// Records `d` onto `list` with `groups` thread groups; `tlas`: its acceleration structures by binding.
+pub(super) fn record_dispatch<B: OwnBackend>(
+    list: &mut B::CommandList,
     d: &Dispatch<'_, OwnKernel<B>, B::Buffer>,
     tlas: &[(u32, Arc<B::AccelStructure>)],
     groups: [u32; 3],
 ) -> Result<(), String> {
-    let mut list = device.command_list()?;
     list.set_pipeline(&d.pipeline.pipeline);
     for (binding, data) in &d.constants {
         list.set_constants(binding - CB_BASE, data)?;
@@ -114,7 +113,48 @@ fn run<B: OwnBackend>(
     }
     let [x, y, z] = groups;
     list.dispatch(x.max(1), y.max(1), z.max(1));
+    Ok(())
+}
+
+/// Records `d` with `groups` thread groups and submits it; `tlas`: its acceleration structures by binding.
+fn run<B: OwnBackend>(
+    device: &B::Device,
+    d: &Dispatch<'_, OwnKernel<B>, B::Buffer>,
+    tlas: &[(u32, Arc<B::AccelStructure>)],
+    groups: [u32; 3],
+) -> Result<(), String> {
+    let mut list = device.command_list()?;
+    record_dispatch::<B>(&mut list, d, tlas, groups)?;
     device.submit(list).map(|_| ())
+}
+
+/// Resolves and compiles (if needed) a compute dispatch and its bound acceleration structures.
+pub(super) type PreparedDispatch<'a, B> =
+    (Dispatch<'a, OwnKernel<B>, <B as OwnBackend>::Buffer>, Vec<(u32, Arc<<B as OwnBackend>::AccelStructure>)>);
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_dispatch<'a, B: OwnBackend>(
+    device: &B::Device,
+    shaders: &mut ShaderLibrary,
+    shader_errors: &mut HashMap<String, String>,
+    db: &mut AssetDatabase,
+    compute: &'a mut OwnCompute<B>,
+    rtas: &super::raytracing::OwnRtas<B>,
+    shader_ref: &str,
+    kernel: i32,
+) -> Option<PreparedDispatch<'a, B>> {
+    let mut build = |source: &str, path: &str, name: &str| build_kernel::<B>(device, source, path, name);
+    compute.state(shaders, shader_errors, db, shader_ref, &mut build)?;
+    let d = compute.dispatch(shader_ref, kernel)?;
+    let mut tlas = Vec::new();
+    for &(binding, name, id) in &d.accels {
+        let Some(t) = rtas.tlas(id) else {
+            log_error!("Compute kernel {}: the acceleration structure of '{name}' is not built", d.kernel);
+            return None;
+        };
+        tlas.push((binding, t));
+    }
+    Some((d, tlas))
 }
 
 impl<B: OwnBackend> State<B> {

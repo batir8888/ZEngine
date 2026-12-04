@@ -1410,4 +1410,35 @@ impl Renderer {
             Backend::WebGl(d) => d.virtual_texture_residency(tex),
         }
     }
+
+    pub fn execute_command_buffer(
+        &mut self,
+        db: &mut AssetDatabase,
+        cb: &crate::renderer::CommandBuffer,
+        active_rt: Option<&RenderTarget>,
+    ) -> Result<(), String> {
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.execute_cmd_buffer(db, cb, active_rt),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.execute_cmd_buffer(db, cb, active_rt),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.execute_cmd_buffer(db, cb, active_rt),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.execute_cmd_buffer(db, cb, active_rt),
+        }
+    }
+
+    pub fn last_render_graph(&self) -> Option<&crate::renderer::CompiledGraph> {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.last_render_graph(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.last_render_graph(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.last_render_graph(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.last_render_graph(),
+        }
+    }
 }

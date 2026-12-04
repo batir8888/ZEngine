@@ -42,10 +42,6 @@
 - Осталось ~636 вызовов `Native.Get*/Set*` по имени свойства (`bridge/objects.rs`, 0,27–0,47 мкс) и 188 вызовов `Native.Service*` с текстом/JSON (`bridge/services.rs`, 2–3 мкс — в основном редактор, UI Toolkit, тайлмапы, редкие настройки и ассеты).
 - Дальше: переводить оставшиеся сервисы и числовые индексы свойств только если профилировщик игр покажет упор в них.
 
-### A-5. Рендер нельзя расширить
-
-Статус: открыто. Один встроенный forward-пайплайн (`renderer/own/scene/{mod,forward,shadows,resources,overlays,items,motion}.rs`); в C# нет `CommandBuffer` и пользовательских проходов. Нужен граф проходов с явными ресурсами/зависимостями и точками вставки из C#.
-
 ### A-6. Два мира объектов
 
 Статус: решено (развивать). Частичные обновления матриц (`move_instances` по чанкам 256 экземпляров в `EntitiesGraphicsSystem` → `Scene::move_instances` → `draw_list::List::update_tail`) ускорили `Entities100kFew` (1 % движущихся) с 16,6 → 13,9 мс (`CPU.Items.Tail` ~0,08–0,10 мс), а параллельный расчёт чанков (`draw_list::chunk_instances` и `move_tail` на `JobSystem`, 2026-12-03) ускорил `Entities100kAll` с 16,8 → 14,2 мс.

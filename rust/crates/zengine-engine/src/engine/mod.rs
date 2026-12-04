@@ -14,18 +14,19 @@ use scene_io::SceneOp;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use zengine_anim::AnimationSystem;
 use zengine_assets::{AssetDatabase, ImportHooks};
 use zengine_audio::AudioSystem;
 use zengine_cloth::ClothSystem;
-use zengine_core::{Json, ObjectId, files, log_error, progress};
+use zengine_core::{FastMap, Json, ObjectId, files, log_error, progress};
 use zengine_math::{Color, Quat, Vec2, Vec3};
 use zengine_nav::NavigationSystem;
 use zengine_physics::{Physics2DWorld, PhysicsEvent, PhysicsWorld};
 use zengine_platform::os;
 use zengine_project::PackageManager;
-use zengine_render::UiDrawData;
+use zengine_render::{CameraEvent, CommandBuffer, UiDrawData};
 use zengine_scene::Scene;
 use zengine_scene::components::{Camera, register_builtin_components};
 use zengine_script::{NativeApi, ScriptSystem};
@@ -91,6 +92,8 @@ thread_local! {
     static CURRENT: RefCell<Weak<Engine>> = const { RefCell::new(Weak::new()) };
 }
 
+pub type CameraCommandBuffers = FastMap<ObjectId, Vec<(CameraEvent, Arc<CommandBuffer>)>>;
+
 /// The runtime facade. Created with [`Engine::new`] (an `Rc`, so the C# bridge can reach it through
 /// [`Engine::current`]); every method takes `&self`.
 pub struct Engine {
@@ -155,6 +158,8 @@ pub struct Engine {
     pub screenshot_requests: RefCell<Vec<PathBuf>>,
     /// Camera.Render: camera components the host draws into their targets with the next frame.
     pub camera_render_requests: RefCell<Vec<ObjectId>>,
+    /// Per-camera attached CommandBuffers keyed by camera component id (backlog A-5).
+    pub camera_command_buffers: RefCell<CameraCommandBuffers>,
 
     // --- input / screen (set by the host application) -----------------------------------------------------------
     pub input_enabled: Cell<bool>,
@@ -241,6 +246,7 @@ impl Engine {
             capture_delta_time: Cell::new(0.0),
             screenshot_requests: RefCell::new(Vec::new()),
             camera_render_requests: RefCell::new(Vec::new()),
+            camera_command_buffers: RefCell::new(FastMap::default()),
             input_enabled: Cell::new(true),
             input_origin: Cell::new(Vec2::new(0.0, 0.0)),
             input_scale: Cell::new(1.0),
@@ -511,6 +517,45 @@ impl Engine {
     /// Script gizmos (OnDrawGizmos...) collected by the editor for the current frame.
     pub fn gizmo_lines(&self) -> RefMut<'_, Vec<DebugLine>> {
         self.gizmo_lines.borrow_mut()
+    }
+
+    // ------------------------------------------------------------------ camera command buffers
+
+    pub fn add_camera_command_buffer(&self, camera: ObjectId, event: CameraEvent, cb: Arc<CommandBuffer>) {
+        self.camera_command_buffers.borrow_mut().entry(camera).or_default().push((event, cb));
+    }
+
+    pub fn remove_camera_command_buffer(&self, camera: ObjectId, event: CameraEvent, name: &str) -> usize {
+        let mut map = self.camera_command_buffers.borrow_mut();
+        let Some(list) = map.get_mut(&camera) else { return 0 };
+        let before = list.len();
+        list.retain(|(ev, buf)| !(*ev == event && buf.name == name));
+        let removed = before - list.len();
+        if list.is_empty() {
+            map.remove(&camera);
+        }
+        removed
+    }
+
+    pub fn remove_all_camera_command_buffers(&self, camera: ObjectId, event: Option<CameraEvent>) {
+        let mut map = self.camera_command_buffers.borrow_mut();
+        match event {
+            Some(ev) => {
+                if let Some(list) = map.get_mut(&camera) {
+                    list.retain(|(e, _)| *e != ev);
+                    if list.is_empty() {
+                        map.remove(&camera);
+                    }
+                }
+            }
+            None => {
+                map.remove(&camera);
+            }
+        }
+    }
+
+    pub fn camera_command_buffers_for(&self, camera: ObjectId) -> Vec<(CameraEvent, Arc<CommandBuffer>)> {
+        self.camera_command_buffers.borrow().get(&camera).cloned().unwrap_or_default()
     }
 }
 

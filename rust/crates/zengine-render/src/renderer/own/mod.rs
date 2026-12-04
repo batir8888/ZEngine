@@ -15,6 +15,7 @@ use super::*;
 use crate::rhi::{self, Address, Bind, Filter, Format, Program, SamplerDesc, TextureDesc, Usage, ViewDesc};
 use zengine_gi_data::rt::{ProbeStats, RtObject};
 
+pub(super) mod command_buffer;
 mod compute;
 mod custom;
 mod effects;
@@ -114,6 +115,10 @@ pub(crate) struct State<B: OwnBackend> {
     lightmap_stream_distance: f32,
     /// What was reported as not ported, once each.
     warned: Mutex<FastSet<&'static str>>,
+    /// Reusable scratch buffers/meshes for `CommandBuffer` execution (backlog A-5).
+    cmd_scratch: command_buffer::CmdScratch<B>,
+    /// Last compiled per-view `RenderGraph` for inspection/testing (backlog A-5).
+    last_graph: Option<crate::renderer::CompiledGraph>,
 }
 
 impl<B: OwnBackend> State<B> {
@@ -169,6 +174,8 @@ impl<B: OwnBackend> State<B> {
             bindless_on,
             lightmap_stream_distance,
             warned: Mutex::new(FastSet::default()),
+            cmd_scratch: Default::default(),
+            last_graph: None,
         })
     }
 
@@ -811,6 +818,19 @@ impl<B: OwnBackend> State<B> {
 
     pub fn virtual_texture_residency(&self, tex: &Arc<Texture>) -> Option<(u32, usize)> {
         self.virtual_textures.policy.residency(tex)
+    }
+
+    pub fn last_render_graph(&self) -> Option<&crate::renderer::CompiledGraph> {
+        self.last_graph.as_ref()
+    }
+
+    pub fn execute_cmd_buffer(
+        &mut self,
+        db: &mut AssetDatabase,
+        cb: &crate::renderer::CommandBuffer,
+        active_rt: Option<&RenderTarget>,
+    ) -> Result<(), String> {
+        self.execute_command_buffer(db, cb, active_rt)
     }
 }
 

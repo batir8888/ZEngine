@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use zengine_assets::Texture;
 use zengine_core::ObjectId;
-use zengine_render::{Antialiasing, RenderTarget, Renderer, ViewParams};
+use zengine_render::{Antialiasing, CameraEvent, CommandBuffer, RenderTarget, Renderer, ViewParams};
 use zengine_scene::Scene;
 use zengine_scene::components::{
     Camera, CameraClear, PostSettings, camera_view, post_process_disabled, resolve_camera_post,
@@ -22,6 +22,8 @@ pub struct CameraPass {
     /// The render texture the camera draws into (None: the display).
     pub target: Option<Arc<Texture>>,
     pub vp: ViewParams<'static>,
+    /// Scriptable [`CommandBuffer`] entries attached to this camera (backlog A-5).
+    pub command_buffers: Vec<(CameraEvent, Arc<CommandBuffer>)>,
 }
 
 /// The cameras that draw a frame of `width` x `height` on `display`, in drawing order, with their views built on
@@ -88,7 +90,8 @@ pub fn camera_passes(
         vp.history = cid as u64 | 1 << 32;
         // Debug lines and gizmos belong to the game view.
         vp.draw_debug_lines &= target.is_none();
-        passes.push((target.is_some(), cam.depth, CameraPass { camera: cid, go, target, vp }));
+        let command_buffers = engine.camera_command_buffers_for(cid);
+        passes.push((target.is_some(), cam.depth, CameraPass { camera: cid, go, target, vp, command_buffers }));
     }
     passes.sort_by_key(|(offscreen, depth, _)| (!offscreen, *depth)); // stable: scene order among equals
     passes.into_iter().map(|(_, _, p)| p).collect()
@@ -136,10 +139,12 @@ pub fn draw_camera_passes(
     for p in passes {
         let mut db = engine.db().borrow_mut();
         let mut scene = engine.scene().borrow_mut();
+        let mut vp = p.vp.clone();
+        vp.command_buffers = &p.command_buffers;
         match &p.target {
-            Some(t) => renderer.render_to_texture(&mut db, &mut scene, &p.vp, t),
+            Some(t) => renderer.render_to_texture(&mut db, &mut scene, &vp, t),
             None => {
-                renderer.render_scene(&mut db, &mut scene, &p.vp, rt);
+                renderer.render_scene(&mut db, &mut scene, &vp, rt);
                 on_screen = true;
             }
         }
