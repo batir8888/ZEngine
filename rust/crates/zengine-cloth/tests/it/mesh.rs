@@ -678,3 +678,46 @@ fn reduced_proxy_rotates_offset_vertices_with_surface() {
         "offset length changed excessively: delta={delta:?}"
     );
 }
+
+#[test]
+fn paint_map_reimport_refreshes_preview_and_simulation() {
+    let strip = |pinned_cols: usize, active_cols: usize| {
+        let mut rgba = Vec::new();
+        for x in 0..=COLUMNS {
+            rgba.extend_from_slice(if x < pinned_cols {
+                &[255, 0, 0, 255]
+            } else if x < active_cols {
+                &[0, 255, 0, 255]
+            } else {
+                &[0, 0, 0, 255]
+            });
+        }
+        Arc::new(Texture { width: COLUMNS as i32 + 1, height: 1, rgba, ..Texture::default() })
+    };
+
+    let mut s = Sheet::new(Cloth { paint_map: "paint_reimport".into(), ..settings() });
+    let mut preview = zengine_cloth::Preview::default();
+    // Initial paint map has no pinned vertices -> preview fails and simulation does not start.
+    s.db.register_transient_texture("paint_reimport", Some(strip(0, COLUMNS + 1)));
+    assert!(preview.show(&mut s.db, &s.scene, s.cloth).is_none());
+    s.run(0.1);
+    assert!(s.particles().is_none());
+
+    // Reimporting paint map with pinned column 0 wakes both Preview and ClothSystem without changing settings.
+    s.db.register_transient_texture("paint_reimport", Some(strip(1, COLUMNS + 1)));
+    assert_eq!(
+        preview.show(&mut s.db, &s.scene, s.cloth).expect("preview").particles.len(),
+        (COLUMNS + 1) * (ROWS + 1)
+    );
+    s.run(0.1);
+    assert_eq!(s.particles().expect("running").len(), (COLUMNS + 1) * (ROWS + 1));
+
+    // Narrowing the painted strip rebuilds both the kept preview and the live simulation rig.
+    s.db.register_transient_texture("paint_reimport", Some(strip(1, COLUMNS - 1)));
+    assert_eq!(
+        preview.show(&mut s.db, &s.scene, s.cloth).expect("preview").particles.len(),
+        (COLUMNS - 1) * (ROWS + 1)
+    );
+    s.run(0.1);
+    assert_eq!(s.particles().expect("running").len(), (COLUMNS - 1) * (ROWS + 1));
+}

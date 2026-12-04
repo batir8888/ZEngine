@@ -3,7 +3,12 @@
 
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Quat, Vec3};
+use zengine_scene::components::SkinnedMeshRenderer;
 use zengine_scene::{Archive, PropInfo, Scene, Transform};
+
+fn blend_shape_index(property: &str) -> Option<usize> {
+    property.strip_prefix("blendShape.").and_then(|s| s.parse::<usize>().ok())
+}
 
 /// One numeric property of an object that can be animated, with its current value.
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +235,17 @@ pub fn collect_animatable(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableProp
         if ty == "Script" || ty == "Animator" {
             continue;
         }
+        if ty == "SkinnedMeshRenderer"
+            && let Some(smr) = entry.data.downcast_ref::<SkinnedMeshRenderer>()
+        {
+            for (i, &w) in smr.blend_shape_weights.iter().enumerate() {
+                out.push(AnimatableProperty {
+                    component: ty.to_owned(),
+                    property: format!("blendShape.{i}"),
+                    value: w,
+                });
+            }
+        }
         let mut lister = PropertyLister { out: &mut out, component: ty.to_owned() };
         entry.data.describe(&mut lister);
     }
@@ -246,6 +262,13 @@ pub fn read_animated(scene: &mut Scene, go: ObjectId, component: &str, property:
     if component == "GameObject" {
         let active = scene.get(go)?.active_self();
         return (property == "active").then_some(if active { 1.0 } else { 0.0 });
+    }
+    if component == "SkinnedMeshRenderer"
+        && let Some(idx) = blend_shape_index(property)
+    {
+        return scene
+            .get_component::<SkinnedMeshRenderer>(go)
+            .map(|s| s.blend_shape_weights.get(idx).copied().unwrap_or(0.0));
     }
     let (base, sub) = split_property(property);
     if component == Transform::TYPE_NAME {
@@ -273,6 +296,16 @@ pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property
             return false;
         }
         scene.set_active(go, value > 0.5);
+        return true;
+    }
+    if component == "SkinnedMeshRenderer"
+        && let Some(idx) = blend_shape_index(property)
+    {
+        let Some(smr) = scene.get_component_mut::<SkinnedMeshRenderer>(go) else { return false };
+        if idx >= smr.blend_shape_weights.len() {
+            smr.blend_shape_weights.resize(idx + 1, 0.0);
+        }
+        smr.blend_shape_weights[idx] = value;
         return true;
     }
     let (base, sub) = split_property(property);

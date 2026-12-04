@@ -36,6 +36,8 @@ struct Pair {
     second: Prim,
     /// The first is a particle (its body and number) against a triangle; otherwise both are segments.
     point: bool,
+    /// Only enforce edge-edge contacts at interior segment crossings (`triangles` non-empty on both sides).
+    interior_only: bool,
     keep: f32,
 }
 
@@ -239,7 +241,12 @@ fn point_push(point: [Vec3; 3], triangle: [[Vec3; 3]; 3], thickness: f32) -> Opt
 
 /// Keeps two segments `thickness` apart, each on the side it began the step on. With the push of the first (the
 /// second goes the other way): how far along each segment they are nearest.
-fn segment_push(one: [[Vec3; 2]; 3], other: [[Vec3; 2]; 3], thickness: f32) -> Option<(Push, f32, f32)> {
+fn segment_push(
+    one: [[Vec3; 2]; 3],
+    other: [[Vec3; 2]; 3],
+    thickness: f32,
+    interior_only: bool,
+) -> Option<(Push, f32, f32)> {
     let [a, a_before, a_pose] = one;
     let [b, b_before, b_pose] = other;
     let (s, t) = closest_on_segments(a[0], a[1], b[0], b[1]);
@@ -260,6 +267,9 @@ fn segment_push(one: [[Vec3; 2]; 3], other: [[Vec3; 2]; 3], thickness: f32) -> O
     // The way round the segments wind about each other changes when they pass through one another.
     let winding = |a: [Vec3; 2], b: [Vec3; 2]| (a[1] - a[0]).cross(b[1] - b[0]).dot(b[0] - a[0]);
     let interior = s > 0.001 && s < 0.999 && t > 0.001 && t < 0.999;
+    if interior_only && !interior {
+        return None;
+    }
     let passed = along < 0.0 && interior && winding(a_before, b_before) * winding(a, b) < 0.0;
     let (normal, depth) = if passed || (along < 0.0 && interior && distance < thickness) {
         (side, thickness - along)
@@ -321,8 +331,6 @@ impl Contacts {
         let motion =
             (0..own.len() as u32).map(|i| (world.now(p, 0, i) - world.before(p, 0, i)).length()).fold(0.0, f32::max);
         let cell = mean.max(h + motion);
-        // Segments matter where one of the two sides spans no surface.
-        let loose = own.triangles.is_empty();
         let bodies = pass.surfaces.len() as u32 + 1;
         let grow = Vec3::new(h, h, h);
         // Where each body is during the step. Only what reaches both sides of a pair is searched: a listed cloth far
@@ -368,8 +376,7 @@ impl Contacts {
         self.boxes.clear();
         for body in 0..bodies {
             let other = world.topology(body);
-            let wanted = if body == 0 { pass.itself && loose } else { loose || other.triangles.is_empty() };
-            if !wanted {
+            if body == 0 && !pass.itself {
                 continue;
             }
             for (index, &ends) in other.edges.iter().enumerate() {
@@ -413,7 +420,13 @@ impl Contacts {
                     let at = world.pose(body, i);
                     let [a, b, c] = c.map(|c| world.pose(t.body, c));
                     if let Some(keep) = kept((at - closest_on_triangle(at, a, b, c).0).length(), h) {
-                        pairs.push(Pair { first: Prim { body, index: i }, second: t, point: true, keep });
+                        pairs.push(Pair {
+                            first: Prim { body, index: i },
+                            second: t,
+                            point: true,
+                            interior_only: false,
+                            keep,
+                        });
                     }
                 });
             }
@@ -449,7 +462,8 @@ impl Contacts {
                 let (u, v) = closest_on_segments(a, b, c, d);
                 if let Some(keep) = kept((a.lerp(b, u) - c.lerp(d, v)).length(), h) {
                     let first = Prim { body: 0, index: e as u32 };
-                    pairs.push(Pair { first, second: s, point: false, keep });
+                    let interior_only = !own.triangles.is_empty() && !world.topology(s.body).triangles.is_empty();
+                    pairs.push(Pair { first, second: s, point: false, interior_only, keep });
                 }
             });
         }
@@ -482,7 +496,7 @@ fn resolve(p: &mut Particles, world: &World, pass: &Pass, pair: Pair) {
                 [(point.body, point.index, 1.0), (t.body, c[0], -w[0]), (t.body, c[1], -w[1]), (t.body, c[2], -w[2])];
             (push, members)
         }
-        Pair { first: a, second: b, point: false, .. } => {
+        Pair { first: a, second: b, point: false, interior_only, .. } => {
             let ends = |s: Prim| world.topology(s.body).edges[s.index as usize];
             let ([i, j], [k, l]) = (ends(a), ends(b));
             let of = |s: Prim, [i, j]: [u32; 2]| {
@@ -492,7 +506,7 @@ fn resolve(p: &mut Particles, world: &World, pass: &Pass, pair: Pair) {
                     [world.pose(s.body, i), world.pose(s.body, j)],
                 ]
             };
-            let Some((push, s, t)) = segment_push(of(a, [i, j]), of(b, [k, l]), h) else { return };
+            let Some((push, s, t)) = segment_push(of(a, [i, j]), of(b, [k, l]), h, interior_only) else { return };
             let members = [(a.body, i, 1.0 - s), (a.body, j, s), (b.body, k, t - 1.0), (b.body, l, -t)];
             (push, members)
         }
@@ -587,7 +601,8 @@ mod tests {
         let along_x = [v(-1.0, 0.0, 0.0), v(1.0, 0.0, 0.0)];
         let along_z = |y: f32| [v(0.0, y, -1.0), v(0.0, y, 1.0)];
         let still = [along_x, along_x, along_x];
-        let push = |now: f32, before: f32| segment_push([along_z(now), along_z(before), along_z(0.5)], still, 0.1);
+        let push =
+            |now: f32, before: f32| segment_push([along_z(now), along_z(before), along_z(0.5)], still, 0.1, false);
         let (p, s, t) = push(0.03, 0.3).expect("near");
         assert!((p.depth - 0.07).abs() < 1e-5 && p.normal.y > 0.99 && (s - 0.5).abs() < 1e-5 && (t - 0.5).abs() < 1e-5);
         let (p, ..) = push(-0.4, 0.3).expect("through");
@@ -598,6 +613,6 @@ mod tests {
         // Past the end of the other: not through it.
         let beyond = [v(3.0, -0.4, -1.0), v(3.0, -0.4, 1.0)];
         let before = [v(3.0, 0.3, -1.0), v(3.0, 0.3, 1.0)];
-        assert!(segment_push([beyond, before, before], still, 0.1).is_none());
+        assert!(segment_push([beyond, before, before], still, 0.1, false).is_none());
     }
 }

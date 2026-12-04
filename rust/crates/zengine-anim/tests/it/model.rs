@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 use zengine_anim::{
-    ModelImportClip, ModelImportSettings, extract_model_materials, install, instantiate_model, load_clip, load_model,
-    model_import_settings, resolve_animation_path, sample, set_model_import_settings,
+    AnimationSystem, ModelImportClip, ModelImportSettings, collect_animatable, extract_model_materials, install,
+    instantiate_model, load_clip, load_model, model_import_settings, read_animated, resolve_animation_path, sample,
+    set_model_import_settings,
 };
 use zengine_assets::{AssetDatabase, AssetType};
 use zengine_core::{Json, ObjectId, files};
@@ -479,4 +480,87 @@ fn rotation_keys_on_opposite_hemispheres_turn_the_short_way() {
         let angle = 2.0 * q.w.abs().min(1.0).acos().to_degrees();
         assert!(near(angle, degrees, 1.0) && q.x.abs() < 1e-4 && q.y.abs() < 1e-4, "{t} s: {angle} degrees, {q:?}");
     }
+}
+
+#[test]
+fn gltf_morph_weight_animations_import_and_play() {
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    install(&mut db);
+
+    let mut j: Json = serde_json::from_str(&morph_gltf()).unwrap();
+    let mut anim_buf: Vec<u8> = Vec::new();
+    let mut put = |fs: &[f32]| {
+        let o = anim_buf.len();
+        fs.iter().for_each(|f| anim_buf.extend(f.to_le_bytes()));
+        (o, anim_buf.len() - o)
+    };
+    // Times: [0.0, 1.0] (2 floats), LINEAR weights for 2 targets: [0.0, 1.0, 1.0, 0.25] (4 scalars).
+    // CUBICSPLINE weights for 2 targets: [in0, in1, val0, val1, out0, out1] per keyframe.
+    let times_v = put(&[0.0, 1.0]);
+    let linear_v = put(&[0.0, 1.0, 1.0, 0.25]);
+    let cubic_v = put(&[0.0, 0.0, 0.2, 0.8, 0.0, 0.0, 0.0, 0.0, 0.9, 0.1, 0.0, 0.0]);
+    let buf_idx = j["buffers"].as_array().unwrap().len();
+    j["buffers"].as_array_mut().unwrap().push(
+        json!({"byteLength": anim_buf.len(), "uri": format!("data:application/octet-stream;base64,{}", base64(&anim_buf))}),
+    );
+    let views = j["bufferViews"].as_array_mut().unwrap();
+    let v0 = views.len();
+    for (o, len) in [times_v, linear_v, cubic_v] {
+        views.push(json!({"buffer": buf_idx, "byteOffset": o, "byteLength": len}));
+    }
+    let accessors = j["accessors"].as_array_mut().unwrap();
+    let a0 = accessors.len();
+    accessors.push(json!({"bufferView": v0, "componentType": 5126, "count": 2, "type": "SCALAR"}));
+    accessors.push(json!({"bufferView": v0 + 1, "componentType": 5126, "count": 4, "type": "SCALAR"}));
+    accessors.push(json!({"bufferView": v0 + 2, "componentType": 5126, "count": 12, "type": "SCALAR"}));
+    j["animations"] = json!([
+        {
+            "name": "MorphLinear",
+            "samplers": [{"input": a0, "output": a0 + 1, "interpolation": "LINEAR"}],
+            "channels": [{"sampler": 0, "target": {"node": 3, "path": "weights"}}]
+        },
+        {
+            "name": "MorphCubic",
+            "samplers": [{"input": a0, "output": a0 + 2, "interpolation": "CUBICSPLINE"}],
+            "channels": [{"sampler": 0, "target": {"node": 3, "path": "weights"}}]
+        }
+    ]);
+    files::write_text_file(root.join("Assets/morph_anim.gltf"), &j.to_string()).unwrap();
+    db.refresh();
+    let r = db.find_by_path("Assets/morph_anim.gltf").unwrap().guid.to_string();
+
+    let cubic = load_clip(&mut db, &format!("{r}#anim1")).expect("cubic clip");
+    let c0 =
+        &cubic.bindings[cubic.find("Armature/Body", "SkinnedMeshRenderer", "blendShape.0").expect("bs0")].curve.keys;
+    let c1 =
+        &cubic.bindings[cubic.find("Armature/Body", "SkinnedMeshRenderer", "blendShape.1").expect("bs1")].curve.keys;
+    assert!(near(c0[0].value, 0.2, 1e-5) && near(c0[1].value, 0.9, 1e-5), "{c0:?}");
+    assert!(near(c1[0].value, 0.8, 1e-5) && near(c1[1].value, 0.1, 1e-5), "{c1:?}");
+
+    let mut scene = Scene::new();
+    let container = instantiate_model(&mut db, &mut scene, &r, None).expect("instance");
+    let body = find_named(&scene, "Body").expect("Body");
+    let props = collect_animatable(&mut scene, body);
+    assert!(
+        props.iter().any(|p| p.component == "SkinnedMeshRenderer" && p.property == "blendShape.0")
+            && props.iter().any(|p| p.component == "SkinnedMeshRenderer" && p.property == "blendShape.1"),
+        "{props:?}"
+    );
+    assert!(near(read_animated(&mut scene, body, "SkinnedMeshRenderer", "blendShape.0").unwrap(), 0.25, 1e-5));
+
+    let mut sys = AnimationSystem::new();
+    sys.update(&mut db, &mut scene, 0.0);
+    sys.update(&mut db, &mut scene, 0.5);
+    let smr = scene.get_component::<SkinnedMeshRenderer>(body).unwrap();
+    assert!(
+        near(smr.blend_shape_weights[0], 0.5, 1e-4) && near(smr.blend_shape_weights[1], 0.625, 1e-4),
+        "weights at t=0.5: {:?}",
+        smr.blend_shape_weights
+    );
+    let _ = container;
 }

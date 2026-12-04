@@ -1,8 +1,9 @@
 //! The cloth simulations of a scene: one per enabled `Cloth` component, advanced with a fixed step.
 
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
-use zengine_assets::AssetDatabase;
+use zengine_assets::{AssetDatabase, Texture};
 use zengine_core::{FastMap, FastSet, ObjectId, log_warn};
 use zengine_math::Vec3;
 use zengine_scene::Scene;
@@ -193,11 +194,24 @@ fn build_rig(db: &mut AssetDatabase, scene: &Scene, owner: ObjectId, cloth: &Clo
 /// A rig and what it is made of, or why there is none.
 type Built = Result<(Box<dyn Rig>, Topology), String>;
 
+/// Current loaded paint map asset handle if this mesh cloth reads one.
+fn current_paint_map(db: &mut AssetDatabase, cloth: &Cloth) -> Option<Arc<Texture>> {
+    (!cloth.paint_map.is_empty() && cloth.cloth_type == CLOTH_MESH).then(|| db.load_texture(&cloth.paint_map)).flatten()
+}
+
+fn same_texture(a: &Option<Arc<Texture>>, b: &Option<Arc<Texture>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
+}
+
 /// What a cloth would simulate, in its current pose (gizmos in edit mode). It keeps what it built: for a large mesh
 /// that takes tens of milliseconds, too long for every frame.
 #[derive(Default)]
 pub struct Preview {
-    built: Option<(u64, Built)>,
+    built: Option<(u64, Option<Arc<Texture>>, Built)>,
     pose: Pose,
 }
 
@@ -207,16 +221,18 @@ impl Preview {
         let owner = scene.component_owner(component)?;
         let cloth = scene.get_as::<Cloth>(component)?;
         let key = setup_key(scene, owner, cloth);
-        let keep = self.built.as_ref().is_some_and(|(k, built)| {
+        let paint = current_paint_map(db, cloth);
+        let keep = self.built.as_ref().is_some_and(|(k, saved_paint, built)| {
             // Chains are cheap to build and follow every change of the hierarchy that way.
             *k == key
+                && same_texture(saved_paint, &paint)
                 && cloth.cloth_type == CLOTH_MESH
                 && built.as_ref().map_or(true, |(rig, _)| rig.is_valid(scene) && rig.is_current(db))
         });
         if !keep {
-            self.built = Some((key, build_rig(db, scene, owner, cloth)));
+            self.built = Some((key, paint, build_rig(db, scene, owner, cloth)));
         }
-        let (_, built) = self.built.as_mut()?;
+        let (_, _, built) = self.built.as_mut()?;
         let (rig, topology) = built.as_mut().ok()?;
         rig.read(scene, cloth, &mut self.pose).then(|| debug_of(cloth, topology, &self.pose.positions))
     }
@@ -516,8 +532,9 @@ fn height_of(scene: &Scene, mut go: ObjectId) -> u32 {
 #[derive(Default)]
 pub struct ClothSystem {
     instances: FastMap<ObjectId, Instance>,
-    /// Cloths that had nothing to simulate, by the [`setup_key`] they failed with: not tried again until it changes.
-    failed: FastMap<ObjectId, u64>,
+    /// Cloths that had nothing to simulate, by the `(setup_key, paint_map)` they failed with: not tried again until
+    /// one of those changes.
+    failed: FastMap<ObjectId, (u64, Option<Arc<Texture>>)>,
     updates: u64,
 }
 
@@ -688,14 +705,15 @@ impl ClothSystem {
         cloth: &Cloth,
     ) -> Option<Instance> {
         let key = setup_key(scene, owner, cloth);
+        let paint = current_paint_map(db, cloth);
         let mut instance = self.instances.remove(&id);
         if let Some(i) = &mut instance
-            && (i.key != key || !i.rig.is_valid(scene))
+            && (i.key != key || !i.rig.is_valid(scene) || !i.rig.is_current(db))
         {
             i.rig.release(scene);
             instance = None;
         }
-        if instance.is_none() && self.failed.get(&id) != Some(&key) {
+        if instance.is_none() && !self.failed.get(&id).is_some_and(|(k, p)| *k == key && same_texture(p, &paint)) {
             match build_rig(db, scene, owner, cloth) {
                 Ok((rig, topology)) => {
                     self.failed.remove(&id);
@@ -706,7 +724,7 @@ impl ClothSystem {
                         let name = scene.get(owner).map(|g| g.name.clone()).unwrap_or_default();
                         log_warn!("Cloth on '{name}' does not run: {why}");
                     }
-                    self.failed.insert(id, key);
+                    self.failed.insert(id, (key, paint));
                 }
             }
         }
