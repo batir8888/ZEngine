@@ -31,6 +31,10 @@ pub trait SubAssetProvider: Send {
     fn invalidate_all(&mut self);
     /// The provider as `Any`, for [`AssetDatabase::with_provider_as`].
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+    /// Clones cached sub-asset handles for a dedicated render-thread database mirror (backlog A-1).
+    fn clone_for_render(&self) -> Option<Box<dyn SubAssetProvider>> {
+        None
+    }
 }
 
 /// Runs the ScriptedImporter for `path`, writing artifacts and manifest.json into `out_dir`.
@@ -1633,7 +1637,67 @@ impl AssetDatabase {
         }
         out
     }
+
+    /// Incrementally synchronizes `mirror` for use by the dedicated render thread (backlog A-1).
+    /// Zero work when project version, transient assets, cache generation, and cache lengths are unchanged.
+    pub fn sync_render_mirror(&self, mirror: &mut AssetDatabase) {
+        if mirror.root != self.root {
+            mirror.root = self.root.clone();
+        }
+        let version_changed = mirror.version != self.version;
+        let transient_changed = mirror.transient_version != self.transient_version;
+        let gen_changed = mirror.cache_generation != self.cache_generation;
+        if version_changed {
+            mirror.records = self.records.clone();
+            mirror.by_guid = self.by_guid.clone();
+            mirror.by_path = self.by_path.clone();
+            mirror.mounts = self.mounts.clone();
+            mirror.cache_only = self.cache_only.clone();
+            mirror.version = self.version;
+        }
+        if transient_changed {
+            mirror.transient_materials = self.transient_materials.clone();
+            mirror.transient_textures = self.transient_textures.clone();
+            mirror.transient_version = self.transient_version;
+        }
+        if gen_changed {
+            mirror.mesh_cache.clear();
+            mirror.texture_cache.clear();
+            mirror.material_cache.clear();
+            mirror.cache_generation = self.cache_generation;
+        }
+        sync_arc_cache(&self.mesh_cache, &mut mirror.mesh_cache);
+        sync_arc_cache(&self.texture_cache, &mut mirror.texture_cache);
+        sync_arc_cache(&self.material_cache, &mut mirror.material_cache);
+        if mirror.stamp_epoch != self.stamp_epoch || version_changed || gen_changed {
+            mirror.stamp_epoch = self.stamp_epoch;
+            if self.file_stamps.len() != mirror.file_stamps.len() || version_changed || gen_changed {
+                mirror.file_stamps = self.file_stamps.clone();
+            }
+        }
+        if (mirror.provider.is_none() || version_changed || gen_changed)
+            && let Some(provider) = &self.provider
+            && let Some(cloned) = provider.clone_for_render()
+        {
+            mirror.provider = Some(cloned);
+        }
+    }
 }
+
+fn sync_arc_cache<T>(src: &FastMap<String, Option<Arc<T>>>, dst: &mut FastMap<String, Option<Arc<T>>>) {
+    if src.len() > dst.len() {
+        for (k, v) in src {
+            if !dst.contains_key(k) {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+    }
+}
+
+const _: () = {
+    fn assert_send<T: Send>() {}
+    let _ = assert_send::<AssetDatabase>;
+};
 
 /// 64x64 builtin textures: "Checker", "Soft" (radial falloff for particles and glows), anything else white.
 fn builtin_texture(n: &str) -> Texture {

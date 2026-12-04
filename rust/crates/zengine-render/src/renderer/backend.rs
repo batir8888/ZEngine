@@ -564,6 +564,19 @@ impl Renderer {
         }
     }
 
+    pub fn is_capturing(&self) -> bool {
+        match &self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.is_capturing(),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.is_capturing(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.is_capturing(),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.is_capturing(),
+        }
+    }
+
     pub fn set_frame_capture(&mut self, on: bool, limit: i32) {
         match &mut self.backend {
             #[cfg(windows)]
@@ -739,6 +752,68 @@ impl Renderer {
             Backend::WebGpu(d) => d.render_scene(db, scene, vp, rt),
             #[cfg(target_os = "emscripten")]
             Backend::WebGl(d) => d.render_scene(db, scene, vp, rt),
+        }
+    }
+
+    pub fn prepare_extracted_scene(
+        &mut self,
+        db: &mut AssetDatabase,
+        scene: &mut Scene,
+        world: super::world::RenderWorld,
+        vp: &ViewParams<'_>,
+        temporal: bool,
+    ) -> super::world::RenderWorld {
+        let off = passes_off::view(vp);
+        let vp = off.as_ref().unwrap_or(vp);
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.prepare_extracted_scene(db, scene, world, vp, temporal),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.prepare_extracted_scene(db, scene, world, vp, temporal),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.prepare_extracted_scene(db, scene, world, vp, temporal),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.prepare_extracted_scene(db, scene, world, vp, temporal),
+        }
+    }
+
+    pub fn render_prepared_view(
+        &mut self,
+        db: &mut AssetDatabase,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+    ) -> Vec<(ObjectId, f32, i32)> {
+        let off = passes_off::view(vp);
+        let vp = off.as_ref().unwrap_or(vp);
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.render_prepared_view(db, vp, rt),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.render_prepared_view(db, vp, rt),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.render_prepared_view(db, vp, rt),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.render_prepared_view(db, vp, rt),
+        }
+    }
+
+    pub fn render_prepared_to_texture(
+        &mut self,
+        db: &mut AssetDatabase,
+        vp: &ViewParams<'_>,
+        tex: &Arc<Texture>,
+    ) -> Vec<(ObjectId, f32, i32)> {
+        let off = passes_off::view(vp);
+        let vp = off.as_ref().unwrap_or(vp);
+        match &mut self.backend {
+            #[cfg(windows)]
+            Backend::D3d12(d) => d.render_prepared_to_texture(db, vp, tex),
+            #[cfg(not(target_os = "emscripten"))]
+            Backend::Vulkan(d) => d.render_prepared_to_texture(db, vp, tex),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGpu(d) => d.render_prepared_to_texture(db, vp, tex),
+            #[cfg(target_os = "emscripten")]
+            Backend::WebGl(d) => d.render_prepared_to_texture(db, vp, tex),
         }
     }
 
@@ -1442,3 +1517,9 @@ impl Renderer {
         }
     }
 }
+
+#[cfg(not(target_os = "emscripten"))]
+const _: () = {
+    fn assert_send<T: Send>() {}
+    let _ = assert_send::<Renderer>;
+};

@@ -29,7 +29,7 @@ pub fn register_zmodel_loader(loader: ZModelLoader) {
 }
 
 /// Caches of models, clips and controllers; serves model meshes, textures and materials to the asset database.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct AnimAssets {
     models: HashMap<String, Option<Arc<ModelData>>>,
     clips: HashMap<String, Option<Arc<AnimationClip>>>,
@@ -154,6 +154,10 @@ impl SubAssetProvider for AnimAssets {
 
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
+    }
+
+    fn clone_for_render(&self) -> Option<Box<dyn SubAssetProvider>> {
+        Some(Box::new(self.clone()))
     }
 }
 

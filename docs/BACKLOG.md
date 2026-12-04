@@ -27,14 +27,6 @@
 
 ## Архитектура
 
-### A-1. Игровая логика в одном потоке
-
-Статус: в работе (сделаны параллельный отбор кастеров `seen_casters`, ускорение `CPU.Items` вдвое; параллельная запись теневых списков отклонена — медленнее на D3D12 из-за отдельных `ExecuteCommandLists` и мьютексов, см. [bench-log/2026-11.md](bench-log/2026-11.md)).
-
-- `Engine` живёт в `Rc<Engine>` / `RefCell` + thread-local `Engine::current()`; скрипты, физика, анимация, навигация, частицы и звук идут последовательно в `Engine::tick` (`rust/crates/zengine-engine/src/engine/play.rs`; фасад разделён на `engine/{mod,play,scene_io,scripts}.rs`).
-- Сделано: полный `Send + Sync` мир рендера (`renderer/world.rs`, A-7 закрыт 2026-12-03) — `extract_world` и `render_view` полностью отделены, виды и запись команд не берут `&Scene`; независимые системы мира распараллелены через `JobSystem` (оценка поз анимации в `zengine-anim`, CPU-частицы в `zengine-engine`, навигация в `zengine-nav`).
-- Осталось: вынести `render_view` в отдельный поток рендера с двойной буферизацией `RenderWorld`.
-
 ### A-2. Мост C# ↔ движок по строкам
 
 Статус: открыто. На прямые функции `NativeApi` переведены Transform, 3D/2D физика (`Rb*`, `Rb2d*`, `Phys2dQuery`), навигация (`NavAgentState`, `NavQuery`, `NavAgentOp`, `NavArea`), аудиомикшер и громкость (`AudioMixer`), частые геттеры времени и статуса (`TimeExtra`, `AppFlags`) и параметры аниматора (`AnimParam`).
