@@ -58,6 +58,8 @@ pub struct Cloth {
     pub blend_weight: f32,
     /// Simulation steps per second.
     pub frequency: f32,
+    /// Camera distance beyond which simulation pauses and moves rigidly (0: never culled).
+    pub cull_distance: f32,
     /// The simulation takes no steps: the cloth keeps its shape over the animated pose and goes along with its
     /// object rigidly.
     pub paused: bool,
@@ -164,6 +166,7 @@ impl Default for Cloth {
             cloth_type: CLOTH_BONE,
             blend_weight: 1.0,
             frequency: 90.0,
+            cull_distance: 0.0,
             paused: false,
             root_bones: Vec::new(),
             connection: CLOTH_LINES,
@@ -268,6 +271,7 @@ impl Component for Cloth {
         let spring = self.cloth_type == CLOTH_SPRING;
         ar.float(&p_range("blendWeight", 0.0, 1.0), &mut self.blend_weight);
         ar.float(&p_range("frequency", 30.0, 240.0), &mut self.frequency);
+        ar.float(&p_range("cullDistance", 0.0, 500.0), &mut self.cull_distance);
         ar.bool(&p("paused"), &mut self.paused);
 
         ar.object_refs(&used(p("rootBones"), bones), &mut self.root_bones);

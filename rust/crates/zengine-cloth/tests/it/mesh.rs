@@ -188,7 +188,7 @@ impl Sheet {
     pub fn run(&mut self, seconds: f32) {
         for _ in 0..(seconds * 60.0).round() as usize {
             self.system.restore(&mut self.scene);
-            let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0 };
+            let env = Environment { gravity: GRAVITY, wind: &[], time: 0.0, camera: None };
             self.system.update(&mut self.db, &mut self.scene, &env, 1.0 / 60.0);
         }
     }

@@ -18,8 +18,8 @@ pub use archive::{Archive, JsonReader, JsonWriter, PropInfo, p, p_asset, p_range
 pub use component::{Component, ComponentRegistry};
 pub use delta::{ComponentRecord, ObjectRecord, SceneDelta};
 pub use scene::{
-    GameObject, INSTANCE_CHUNK, InstanceBatch, Scene, SceneListener, SceneSettings, StructureChange, SubtreeChange,
-    static_flags,
+    DONT_DESTROY_SCENE, GameObject, INSTANCE_CHUNK, InstanceBatch, Scene, SceneListener, SceneSettings,
+    StructureChange, SubtreeChange, static_flags,
 };
 pub use serializer::SceneSerializer;
 pub use storage::ComponentEntry;

@@ -601,7 +601,7 @@ pub(crate) fn build(
     for (k, (part, space)) in parts.into_iter().zip(spaces).enumerate() {
         let (mut of, mut node, mut weight) = (Vec::new(), Vec::new(), Vec::new());
         let mut own: Vec<Own> = Vec::new();
-        for local in 0..part.mesh.vertices.len() {
+        let bind_vertex = |local: usize, near: &mut Vec<(f32, u32)>| -> (bool, Vec<Follow>) {
             let v = starts[k] + local;
             let p = particle_of_group[group_of[v] as usize];
             near.clear();
@@ -616,30 +616,60 @@ pub(crate) fn build(
                     near.push((0.0, p));
                 }
             } else if several && vertex_paint[v] == Paint::Move {
-                nearest(&sorted, points[v], &mut near);
+                nearest(&sorted, points[v], near);
             }
             if near.is_empty() {
+                return (false, Vec::new());
+            }
+            let layered = k > 0 || p == NONE;
+            let follows: Vec<Follow> = weighted(near)
+                .map(|(q, weight)| {
+                    let over = points[v] - points[vertices[q as usize] as usize];
+                    let height = if layered { over.dot(particle_normals[q as usize]) } else { 0.0 };
+                    Follow { particle: q, weight, height }
+                })
+                .collect();
+            let wants_own = layered && near.iter().any(|&(_, q)| moving(q)) && {
+                let mine = bone_weights(&part, local);
+                let apart = weighted(near).map(|(q, w)| w * skin_difference(mine, particle_weights[q as usize]));
+                apart.sum::<f32>() > OWN_SKIN
+            };
+            (wants_own, follows)
+        };
+        type VertexBind = (bool, Vec<Follow>);
+        let n_verts = part.mesh.vertices.len();
+        let bound: Vec<VertexBind> = if n_verts >= 512 && !cfg!(target_os = "emscripten") {
+            const CHUNK: usize = 256;
+            let num_chunks = n_verts.div_ceil(CHUNK);
+            let slots: Vec<std::sync::Mutex<Vec<VertexBind>>> =
+                (0..num_chunks).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+            zengine_platform::JobSystem::get().parallel_for(num_chunks, |c| {
+                let begin = c * CHUNK;
+                let end = (begin + CHUNK).min(n_verts);
+                let mut local_near = Vec::new();
+                let mut out = Vec::with_capacity(end - begin);
+                for local in begin..end {
+                    out.push(bind_vertex(local, &mut local_near));
+                }
+                *slots[c].lock().unwrap_or_else(|e| e.into_inner()) = out;
+            });
+            let mut all = Vec::with_capacity(n_verts);
+            for slot in slots {
+                all.extend(slot.into_inner().unwrap_or_else(|e| e.into_inner()));
+            }
+            all
+        } else {
+            (0..n_verts).map(|local| bind_vertex(local, &mut near)).collect()
+        };
+        for (local, (wants_own, follows)) in bound.into_iter().enumerate() {
+            if follows.is_empty() {
                 continue;
             }
-            // The first part's own particles are taken as its mesh moves them. Another part's vertex, and a piece
-            // riding from afar, may lie over the surface and may be skinned unlike what it follows.
-            let layered = k > 0 || p == NONE;
-            let follows = weighted(&near).map(|(q, weight)| {
-                let over = points[v] - points[vertices[q as usize] as usize];
-                let height = if layered { over.dot(particle_normals[q as usize]) } else { 0.0 };
-                Follow { particle: q, weight, height }
-            });
-            let unlike =
-                layered && near.iter().any(|&(_, q)| moving(q)) && count + lifts + own.len() < MAX_DEFORMER_NODES && {
-                    let mine = bone_weights(&part, local);
-                    let apart = weighted(&near).map(|(q, w)| w * skin_difference(mine, particle_weights[q as usize]));
-                    apart.sum::<f32>() > OWN_SKIN
-                };
-            if unlike {
+            if wants_own && count + lifts + own.len() < MAX_DEFORMER_NODES {
                 of.push(local as i32);
                 node.push((count + lifts + own.len()) as i32);
                 weight.push(1.0);
-                own.push(Own { vertex: local as u32, follows: follows.collect() });
+                own.push(Own { vertex: local as u32, follows });
                 continue;
             }
             for follow in follows {

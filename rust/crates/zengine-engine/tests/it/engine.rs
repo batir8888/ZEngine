@@ -465,3 +465,85 @@ fn many_particle_systems_simulate_in_parallel() {
     }
     e.exit_play();
 }
+
+#[test]
+fn multi_scene_additive_unload_and_dont_destroy_on_load() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = project(tmp.path(), "EngineMultiScene");
+    let e = engine(&root);
+
+    e.new_scene("Main");
+    {
+        let mut s = e.scene().borrow_mut();
+        s.create("MainObj", None);
+    }
+    assert!(e.save_scene("Assets/Scenes/Main.scene"));
+
+    e.new_scene("Sub");
+    {
+        let mut s = e.scene().borrow_mut();
+        s.create("SubObj", None);
+    }
+    assert!(e.save_scene("Assets/Scenes/Sub.scene"));
+
+    e.new_scene("Next");
+    {
+        let mut s = e.scene().borrow_mut();
+        s.create("NextObj", None);
+    }
+    assert!(e.save_scene("Assets/Scenes/Next.scene"));
+
+    assert!(e.open_scene("Assets/Scenes/Main.scene"));
+    assert!(e.enter_play());
+
+    let main_handle = e.active_scene_handle();
+    assert_eq!(e.loaded_scenes().len(), 1);
+
+    e.request_scene_load_additive("Assets/Scenes/Sub.scene");
+    e.tick(1.0 / 60.0);
+    let scenes = e.loaded_scenes();
+    assert_eq!(scenes.len(), 2);
+    assert_eq!(e.active_scene_handle(), main_handle);
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("MainObj").is_some());
+        assert!(s.find_by_name("SubObj").is_some());
+    }
+
+    let sub_handle = scenes[1].handle;
+    assert!(e.set_active_scene(sub_handle));
+    assert_eq!(e.active_scene_handle(), sub_handle);
+    assert_eq!(e.scene().borrow().path, "Assets/Scenes/Sub.scene");
+
+    e.request_scene_unload("Assets/Scenes/Sub.scene");
+    e.tick(1.0 / 60.0);
+    assert_eq!(e.loaded_scenes().len(), 1);
+    assert_eq!(e.active_scene_handle(), main_handle);
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("MainObj").is_some());
+        assert!(s.find_by_name("SubObj").is_none());
+    }
+
+    // Mark MainObj (and a child) DontDestroyOnLoad and load Next in Single mode.
+    {
+        let mut s = e.scene().borrow_mut();
+        let main_obj = s.find_by_name("MainObj").unwrap();
+        let child = s.create("MainChild", Some(main_obj));
+        s.set_dont_destroy_on_load(child);
+    }
+    e.request_scene_load("Assets/Scenes/Next.scene");
+    e.tick(1.0 / 60.0);
+    assert_eq!(e.loaded_scenes().len(), 1);
+    assert_eq!(e.scene().borrow().path, "Assets/Scenes/Next.scene");
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("MainObj").is_some());
+        assert!(s.find_by_name("MainChild").is_some());
+        assert!(s.find_by_name("NextObj").is_some());
+    }
+
+    e.exit_play();
+    assert_eq!(e.loaded_scenes().len(), 1);
+    assert_eq!(e.scene().borrow().path, "Assets/Scenes/Main.scene");
+}

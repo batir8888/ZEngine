@@ -73,7 +73,7 @@ impl Rig {
         self.system.restore(&mut self.scene);
         logic(&mut self.scene);
         self.time += dt;
-        let env = Environment { gravity: GRAVITY, wind: &[], time: self.time };
+        let env = Environment { gravity: GRAVITY, wind: &[], time: self.time, camera: None };
         self.system.update(&mut self.db, &mut self.scene, &env, dt);
     }
 

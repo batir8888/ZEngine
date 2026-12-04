@@ -23,6 +23,9 @@ pub(super) struct Timers<B: OwnBackend> {
     tick_ms: f64,
     /// Results harvested last, per track (milliseconds).
     pub(super) last: Vec<(&'static str, f64)>,
+    /// Accumulated GPU work time and rendered frame count since the last [`Self::take_gpu_time`].
+    gpu_ms: std::cell::Cell<f64>,
+    gpu_frames: std::cell::Cell<u32>,
 }
 
 /// The end query of a span [`Timers::begin`] started.
@@ -45,6 +48,8 @@ impl<B: OwnBackend> Timers<B> {
             current: None,
             tick_ms: 1000.0 / frequency.max(1) as f64,
             last: Vec::new(),
+            gpu_ms: std::cell::Cell::new(0.0),
+            gpu_frames: std::cell::Cell::new(0),
         }
     }
 
@@ -100,6 +105,16 @@ impl<B: OwnBackend> Timers<B> {
         self.last.iter().find(|(t, _)| *t == track).map(|(_, ms)| *ms)
     }
 
+    /// Returns accumulated GPU frame time `(total_ms, frames)` since the last call, or `None` if no frames completed.
+    pub(super) fn take_gpu_time(&self) -> Option<(f32, u32)> {
+        let frames = self.gpu_frames.get();
+        if frames == 0 {
+            return None;
+        }
+        self.gpu_frames.set(0);
+        Some((self.gpu_ms.replace(0.0) as f32, frames))
+    }
+
     /// Adds the results that arrived to the profiler (`wait`: block until every slot in flight is done).
     pub(super) fn harvest(&mut self, device: &B::Device, wait: bool) {
         let mut out = Vec::new();
@@ -108,13 +123,27 @@ impl<B: OwnBackend> Timers<B> {
             if wait && device.wait(fence).is_err() || !device.reached(fence) {
                 continue;
             }
-            if let Ok(bytes) = device.read_buffer_now(&slot.readback) {
+            if !slot.spans.is_empty()
+                && let Ok(bytes) = device.read_buffer_now(&slot.readback)
+            {
                 let tick = |i: u32| u64::from_le_bytes(bytes[i as usize * 8..][..8].try_into().expect("8 bytes"));
+                let (mut min_t0, mut max_t1, mut has_main) = (u64::MAX, 0u64, false);
                 for &(track, begin) in &slot.spans {
                     let (t0, t1) = (tick(begin), tick(begin + 1));
                     if t1 >= t0 {
                         add_timing(&mut out, track, (t1 - t0) as f64 * self.tick_ms);
+                        min_t0 = min_t0.min(t0);
+                        max_t1 = max_t1.max(t1);
                     }
+                    if track == "GPU.Main" {
+                        has_main = true;
+                    }
+                }
+                if min_t0 != u64::MAX && max_t1 >= min_t0 {
+                    self.gpu_ms.set(self.gpu_ms.get() + (max_t1 - min_t0) as f64 * self.tick_ms);
+                }
+                if has_main {
+                    self.gpu_frames.set(self.gpu_frames.get() + 1);
                 }
             }
             slot.spans.clear();

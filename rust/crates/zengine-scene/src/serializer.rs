@@ -195,6 +195,14 @@ impl SceneSerializer {
         }
         scene.clear();
         scene.name = get_str(d, "name", "Untitled");
+        Self::apply_settings(scene, doc);
+        Self::build(scene, doc, None, true, true, None);
+        true
+    }
+
+    /// Applies scene environment, sky, fog, and lighting settings from `doc` onto `scene`.
+    pub fn apply_settings(scene: &mut Scene, doc: &Json) {
+        let Some(d) = doc.as_object() else { return };
         if let Some(s) = d.get("settings").and_then(Json::as_object) {
             let st = &mut scene.settings;
             st.ambient = color_from_json(s.get("ambient"), st.ambient);
@@ -218,8 +226,20 @@ impl SceneSerializer {
             st.fog_end = get_f32(s, "fogEnd", 120.0);
             st.lighting_data = get_str(s, "lightingData", "");
         }
-        Self::build(scene, doc, None, true, true, None);
-        true
+    }
+
+    /// Appends all objects from scene JSON `doc` into `scene` under `scene_handle` with fresh remapped ids.
+    pub fn load_additive(scene: &mut Scene, doc: &Json, scene_handle: i32) -> Option<(String, Vec<ObjectId>)> {
+        let d = doc.as_object()?;
+        if d.get("format").and_then(Json::as_str) != Some("zengine.scene") {
+            return None;
+        }
+        let name = get_str(d, "name", "Untitled");
+        let roots = Self::build(scene, doc, None, true, false, None);
+        for &r in &roots {
+            scene.set_scene_handle_recursive(r, scene_handle);
+        }
+        Some((name, roots))
     }
 
     /// Adds the objects described by `doc` under `parent`; returns the created roots. Ids are remapped;
