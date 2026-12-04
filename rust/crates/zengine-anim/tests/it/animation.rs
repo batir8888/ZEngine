@@ -440,3 +440,68 @@ fn animator_binding_cache() {
     assert!(near(scene.transform(a_other).local_position.x, 3.0, EPS), "the object now named Arm is");
     assert!(near(scene.transform(b_arm).local_position.x, 3.0, EPS));
 }
+
+#[test]
+fn many_animators_pose_and_fire_events_in_parallel() {
+    let (_dir, mut db) = project();
+    let mut base_clip = AnimationClip { name: "Base".into(), length: 1.0, looping: true, ..Default::default() };
+    key(&mut base_clip.get_or_add("Arm", "Transform", "localPosition.x").curve, 0.0, 0.0, KeyMode::Linear);
+    key(&mut base_clip.get_or_add("Arm", "Transform", "localPosition.x").curve, 1.0, 10.0, KeyMode::Linear);
+    base_clip.events.push(AnimationEvent {
+        time: 0.25,
+        function: "Step".into(),
+        int_parameter: 7,
+        ..Default::default()
+    });
+    let base_ref = save_clip(&mut db, &mut base_clip);
+
+    let mut add_clip = AnimationClip { name: "Add".into(), length: 1.0, looping: true, ..Default::default() };
+    key(&mut add_clip.get_or_add("Arm", "Transform", "localPosition.y").curve, 0.0, 1.0, KeyMode::Constant);
+    key(&mut add_clip.get_or_add("Arm", "Transform", "localPosition.y").curve, 1.0, 1.0, KeyMode::Constant);
+    let add_ref = save_clip(&mut db, &mut add_clip);
+
+    let ctl = AnimatorController {
+        layers: vec![
+            AnimLayer {
+                name: "Base".into(),
+                default_state: "Run".into(),
+                states: vec![state("Run", &base_ref)],
+                ..Default::default()
+            },
+            AnimLayer {
+                name: "Additive".into(),
+                default_state: "Lift".into(),
+                weight: 0.5,
+                blending: LayerBlending::Override as i32,
+                states: vec![state("Lift", &add_ref)],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let ctl_ref = save_controller(&mut db, &ctl, "ParallelCtl");
+
+    let mut scene = Scene::new();
+    let mut arms = Vec::with_capacity(8);
+    let mut roots = Vec::with_capacity(8);
+    for i in 0..8 {
+        let root = scene.create(&format!("Char{i}"), None);
+        let arm = scene.create("Arm", Some(root));
+        scene.add(root, Animator { controller: ctl_ref.clone(), ..Default::default() });
+        roots.push(root);
+        arms.push(arm);
+    }
+
+    let mut anim = AnimationSystem::new();
+    anim.begin_play();
+    anim.update(&mut db, &mut scene, 0.5);
+
+    let fired = anim.take_events();
+    let event_gos: Vec<_> = fired.iter().filter(|e| e.event.function == "Step").map(|e| e.game_object).collect();
+    assert_eq!(event_gos, roots);
+    for &arm in &arms {
+        let p = scene.transform(arm).local_position;
+        assert!(near(p.x, 5.0, EPS), "{p:?}");
+        assert!(near(p.y, 0.5, EPS), "{p:?}");
+    }
+}

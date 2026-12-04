@@ -276,8 +276,10 @@ pub fn precompile_with_translators(
                         .collect();
                     sets.extend(instanced);
                 }
-                // Skinned renderers take the skinned variants of the shaders that skin (never instanced).
-                if custom::takes_skinning(&s) && p.is_forward() {
+                // Skinned renderers take the skinned variants of the shaders/casters that skin (never instanced).
+                if (custom::takes_skinning(&s) && p.is_forward())
+                    || (p.is_shadow_caster() && custom::pass_takes_skinning(&s, p))
+                {
                     let skinned: Vec<Vec<String>> = sets
                         .iter()
                         .filter(|set| !set.iter().any(|k| k == custom::INSTANCING))

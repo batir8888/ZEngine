@@ -83,3 +83,69 @@ fn garbage_is_refused() {
     let file = encode(&chain(16, false));
     assert!(Ktx2::open(&file[..file.len() / 2]).is_none_or(|k| k.transcode(0, Target::Rgba8).is_none()));
 }
+
+#[test]
+fn basis_texture_cache_respects_web_max_size() {
+    use zengine_assets::import::{
+        TextureJob, read_texture_cache, run_texture_job, settings_hash, source_stamp, texture_cache_format,
+    };
+    use zengine_assets::{TextureFormat, TextureImportSettings};
+    use zengine_basisu_encode::basis_texture_cache;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("tex.bmp");
+    let px_len = 64 * 64 * 4;
+    let mut bmp = vec![0u8; 54 + px_len];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&((54 + px_len) as u32).to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&64i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&64i32.to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&32u16.to_le_bytes());
+    for i in 0..64 * 64 {
+        let base = 54 + i * 4;
+        bmp[base] = (i % 64 * 4) as u8;
+        bmp[base + 1] = (i / 64 * 4) as u8;
+        bmp[base + 2] = 128;
+        bmp[base + 3] = 255;
+    }
+    std::fs::write(&src, &bmp).unwrap();
+
+    let mut settings = TextureImportSettings {
+        max_size: 64,
+        web_max_size: 32,
+        compression: TextureImportSettings::COMPRESSION_LOW,
+        ..Default::default()
+    };
+    let stamp = source_stamp(&src);
+    assert_ne!(stamp, 0);
+
+    let cache_path = dir.path().join("desktop.ptex");
+    let mut job = TextureJob { file: src.clone(), cache: cache_path.clone(), settings, ..Default::default() };
+    run_texture_job(&mut job);
+    assert!(cache_path.exists(), "desktop cache was not written: {}", job.error);
+
+    let web_bytes = basis_texture_cache(&job).expect("basis_texture_cache should encode web cache");
+    let web_cache = dir.path().join("web.ptex");
+    std::fs::write(&web_cache, &web_bytes).unwrap();
+    assert_eq!(texture_cache_format(&web_cache), Some(TextureFormat::Basis));
+    let mut out_job = TextureJob { cache: web_cache, ..Default::default() };
+    assert!(read_texture_cache(&mut out_job, stamp, settings_hash(&settings)));
+    let tex = out_job.tex.expect("decoded web texture cache");
+    assert_eq!((tex.width, tex.height), (32, 32));
+    assert!(!tex.mips.is_empty());
+
+    // When web_max_size is 0, effective_web_max_size falls back to max_size (64).
+    settings.web_max_size = 0;
+    let fallback_job = TextureJob { file: src, cache: cache_path, settings, ..Default::default() };
+    let fallback_bytes = basis_texture_cache(&fallback_job).expect("fallback encode");
+    let fallback_cache = dir.path().join("web_fallback.ptex");
+    std::fs::write(&fallback_cache, &fallback_bytes).unwrap();
+    assert_eq!(texture_cache_format(&fallback_cache), Some(TextureFormat::Basis));
+    let mut fb_out = TextureJob { cache: fallback_cache, ..Default::default() };
+    assert!(read_texture_cache(&mut fb_out, stamp, settings_hash(&settings)));
+    let fb_tex = fb_out.tex.unwrap();
+    assert_eq!((fb_tex.width, fb_tex.height), (64, 64));
+}

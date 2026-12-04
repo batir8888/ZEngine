@@ -44,6 +44,11 @@ pub fn takes_skinning(s: &ShaderAsset) -> bool {
     s.forward_passes().next().is_some() && s.forward_passes().all(|(_, p)| own_code_has(s, p, SKIN_MACRO))
 }
 
+/// Whether pass `p` of `s` skins its vertices (`ZENGINE_SETUP_SKIN` in its own code or HLSLINCLUDE).
+pub fn pass_takes_skinning(s: &ShaderAsset, p: &ShaderPass) -> bool {
+    own_code_has(s, p, SKIN_MACRO)
+}
+
 /// Whether the program of pass `p` or the HLSLINCLUDE blocks it comes with have `text`.
 fn own_code_has(s: &ShaderAsset, p: &ShaderPass, text: &str) -> bool {
     let includes = p.origin.as_ref().map_or(&s.includes, |(_, includes)| includes);

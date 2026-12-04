@@ -179,6 +179,8 @@ pub struct TextureImportSettings {
     pub aniso: i32,
     /// Larger images are downscaled by halving on import.
     pub max_size: i32,
+    /// Optional cap for web builds (`0` uses `max_size`).
+    pub web_max_size: i32,
     /// 0 none (RGBA8), 1 normal (BC7 color / BC5 normal / BC4 mask; web ETC1S / UASTC normal),
     /// 2 high (BC7/BC5/BC4 high; web UASTC + RDO), 3 low (BC1/BC3 color / BC5 normal / BC4 mask; web ETC1S).
     pub compression: i32,
@@ -200,6 +202,7 @@ impl Default for TextureImportSettings {
             filter: 2,
             aniso: 8,
             max_size: 8192,
+            web_max_size: 0,
             compression: 0,
             sprite_border: [0; 4],
             streaming_mipmaps: false,
@@ -235,6 +238,10 @@ impl TextureImportSettings {
         j.insert("filterMode".into(), pick(&FILTERS, self.filter).into());
         j.insert("anisoLevel".into(), self.aniso.into());
         j.insert("maxSize".into(), self.max_size.into());
+        // Only when set so textures using max_size keep their desktop settings hash.
+        if self.web_max_size > 0 {
+            j.insert("webMaxSize".into(), self.web_max_size.into());
+        }
         j.insert("compression".into(), pick(&COMPRESSIONS, self.compression).into());
         // Only when set: the settings hash keys the import cache, and textures without a border keep theirs.
         if self.sprite_border != [0; 4] {
@@ -263,6 +270,8 @@ impl TextureImportSettings {
         s.filter = pick("filterMode", &FILTERS, s.filter);
         s.aniso = int("anisoLevel", s.aniso).clamp(1, 16);
         s.max_size = int("maxSize", s.max_size).clamp(32, 16384);
+        let raw_web_max = int("webMaxSize", 0);
+        s.web_max_size = if raw_web_max > 0 { raw_web_max.clamp(32, 16384) } else { 0 };
         s.compression = pick("compression", &COMPRESSIONS, s.compression);
         if let Some(b) = o.get("spriteBorder").and_then(Json::as_array) {
             for (i, v) in b.iter().take(4).enumerate() {
@@ -272,6 +281,11 @@ impl TextureImportSettings {
         s.streaming_mipmaps = flag("streamingMipmaps", false);
         s.streaming_priority = int("streamingMipmapsPriority", 0).clamp(-128, 127);
         s
+    }
+
+    /// Effective texture max size for web builds (`web_max_size` when positive, otherwise `max_size`).
+    pub fn effective_web_max_size(&self) -> i32 {
+        if self.web_max_size > 0 { self.web_max_size } else { self.max_size }
     }
 }
 

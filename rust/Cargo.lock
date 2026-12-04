@@ -3992,6 +3992,7 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-math",
+ "zengine-platform",
  "zengine-render",
  "zengine-scene",
 ]
@@ -4249,6 +4250,7 @@ dependencies = [
  "zengine-assets",
  "zengine-core",
  "zengine-math",
+ "zengine-platform",
  "zengine-scene",
 ]
 

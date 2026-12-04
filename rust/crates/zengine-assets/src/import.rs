@@ -19,20 +19,9 @@ pub fn source_stamp(p: &Path) -> u64 {
     file_time(&meta) ^ meta.len().wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// Last write time in the units of the C++ `file_time_type` (100 ns ticks since 1601 on Windows).
+/// Last write time in nanoseconds since `UNIX_EPOCH` (`0` if unavailable or before epoch).
 pub fn file_time(meta: &std::fs::Metadata) -> u64 {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        meta.last_write_time()
-    }
-    #[cfg(not(windows))]
-    {
-        meta.modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos() as u64)
-    }
+    meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
 }
 
 /// [`file_time`] of a path; 0 when it does not exist.
