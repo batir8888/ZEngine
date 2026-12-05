@@ -1002,7 +1002,7 @@ impl EditorApp {
                 }
             },
         );
-        f.note("Builds start with the first scene of File > Build Settings.");
+        f.note("Builds start with the first scene of File > Build Profiles.");
         f.end();
         begin_group(f, "Scripting");
         f.choice(

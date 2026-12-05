@@ -48,7 +48,7 @@ pub const WINDOWS: &[WindowEntry] = &[
     w("###UIBuilder", "UI Builder", |a| &mut a.show.ui_builder),
     w("UI Toolkit Debugger", "UI Toolkit Debugger", |a| &mut a.show.uitk_debugger),
     w("UI Toolkit Samples", "UI Toolkit Samples", |a| &mut a.show.uitk_samples),
-    u("Build Settings", "Build Settings", |a| &mut a.show.build),
+    u("Build Profiles", "Build Profiles", |a| &mut a.show.build),
     u("Project Settings", "Project Settings", |a| &mut a.show.settings),
     u("Preferences", "Preferences", |a| &mut a.show.prefs),
     u("Shortcuts", "Shortcuts", |a| &mut a.show.shortcuts),

@@ -192,12 +192,43 @@ fn info(root: &Path) -> CliResult<Report> {
         .unwrap_or_else(|| json!({}));
     let pid = editor_pid(root);
     let server = discovery::find(root);
-    let target = match s.build_target {
+    let eff = s.effective_build_profile(None).expect("effective build profile");
+    let target = match eff.target {
         0 => "windows",
         1 => "linux",
         2 => "web",
         _ => "host",
     };
+    let backend = if eff.target == 2 {
+        "mono"
+    } else if eff.scripting_backend == 1 {
+        "aot"
+    } else {
+        "coreclr"
+    };
+    let scenes_in_build = s.scenes_for_profile(&eff);
+    let profiles: Vec<Json> = s
+        .build_profiles
+        .iter()
+        .map(|p| {
+            let b = if p.target == 2 {
+                "mono"
+            } else if p.scripting_backend == 1 {
+                "aot"
+            } else {
+                "coreclr"
+            };
+            json!({
+                "name": p.name,
+                "target": zengine_engine::BuildProfile::target_name(p.target),
+                "scriptingBackend": b,
+                "developmentBuild": p.development_build,
+                "serverBuild": p.server_build,
+                "output": p.output,
+                "overrideScenes": p.override_scenes,
+            })
+        })
+        .collect();
     let data = json!({
         "root": root.display().to_string(),
         "productName": s.product_name,
@@ -205,11 +236,13 @@ fn info(root: &Path) -> CliResult<Report> {
         "version": s.version,
         "startScene": s.start_scene,
         "buildScenes": s.build_scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect::<Vec<_>>(),
-        "scenesInBuild": s.scenes_in_build(),
+        "scenesInBuild": scenes_in_build,
+        "activeBuildProfile": s.active_build_profile,
+        "buildProfiles": profiles,
         "buildTarget": target,
-        "developmentBuild": s.development_build,
-        "serverBuild": s.server_build,
-        "scriptingBackend": if s.scripting_backend == 1 { "aot" } else { "coreclr" },
+        "developmentBuild": eff.development_build,
+        "serverBuild": eff.server_build,
+        "scriptingBackend": backend,
         "editorVersion": v.editor_version,
         "format": v.format,
         "versionCheck": version_check_name(check),
@@ -230,10 +263,13 @@ fn info(root: &Path) -> CliResult<Report> {
         v.format,
         version_check_name(check),
         s.start_scene,
-        s.scenes_in_build().join(", "),
+        scenes_in_build.join(", "),
         scenes.len(),
         scripts.len()
     );
+    if !s.active_build_profile.is_empty() {
+        human += &format!("  build profile: {} ({target}, {backend})\n", s.active_build_profile);
+    }
     if let Some(pid) = pid {
         human += &format!("  open in an editor (process {pid})\n");
     }

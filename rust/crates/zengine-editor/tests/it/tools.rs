@@ -732,24 +732,77 @@ fn zengine_player_boot(out: &Path) -> bool {
 }
 
 #[test]
-fn build_settings_window_lists_the_scenes_and_the_report() {
+fn build_profiles_window_lists_profiles_scenes_and_report() {
     let dir = tempfile::tempdir().unwrap();
     let mut app = open_app(dir.path());
     app.exe_dir = fake_editor_dir(dir.path());
     app.show.build = true;
     frames(&mut app, 3);
-    let root = window_root(&app, "Build Settings");
+    let root = window_root(&app, "Build Profiles");
+    // Starter profiles are created on first open and default to this machine's platform.
+    assert_eq!(app.engine.settings().build_profiles.len(), 3);
+    let expected_active = if cfg!(windows) { "Windows" } else { "Linux" };
+    assert_eq!(app.engine.settings().active_build_profile, expected_active);
+    assert!(has_label(root, expected_active));
+    let _ = button(root, &format!("{expected_active}  (PC)"));
+    let _ = button(root, "Web");
     // An empty list starts from the start scene.
     let start = app.engine.settings().start_scene.clone();
     assert_eq!(app.engine.settings().scenes_in_build(), vec![start.clone()]);
     assert!(has_label(root, &start));
-    assert!(!app.engine.settings().build_output.is_empty());
-    let out = PathBuf::from(app.engine.settings().build_output.clone());
+    let out = {
+        let s = app.engine.settings();
+        s.default_profile_output(s.active_profile().unwrap(), &app.project_root)
+    };
     click(button(root, "Build"));
     frames(&mut app, 2);
     assert!(app.build_pipeline.last_build.success, "{:?}", app.build_pipeline.last_build);
+    assert_eq!(app.build_pipeline.last_build.profile, expected_active);
     assert!(out.is_dir());
     assert!(has_label(root, "Last Build"));
+
+    // Add, duplicate and delete profiles from the UI.
+    click(button(root, "+ Add"));
+    frames(&mut app, 2);
+    assert_eq!(app.engine.settings().build_profiles.len(), 4);
+    assert_eq!(app.engine.settings().active_build_profile, "New Profile");
+    click(button(root, "Duplicate"));
+    frames(&mut app, 2);
+    assert_eq!(app.engine.settings().build_profiles.len(), 5);
+    assert_eq!(app.engine.settings().active_build_profile, "New Profile Copy");
+    click(button(root, "Delete"));
+    frames(&mut app, 2);
+    assert_eq!(app.engine.settings().build_profiles.len(), 4);
+
+    // Profile scene override replaces the scene list shipped in the built ProjectSettings.json.
+    let alt_scene = "Assets/Scenes/Alt.scene";
+    let alt_abs = app.project_root.join(alt_scene);
+    std::fs::create_dir_all(alt_abs.parent().unwrap()).unwrap();
+    std::fs::write(&alt_abs, "{}").unwrap();
+    app.db().refresh();
+    {
+        let mut s = app.engine.settings_mut();
+        let prof = s.active_profile_mut().unwrap();
+        prof.override_scenes = true;
+        prof.scenes = vec![zengine_engine::BuildScene { path: alt_scene.into(), enabled: true }];
+    }
+    let override_out = dir.path().join("OverrideOut");
+    let (ok, msg) = app.build_player(&override_out);
+    assert!(ok, "{msg}");
+    assert_eq!(app.build_pipeline.last_build.scenes, vec![alt_scene]);
+    let shipped = zengine_engine::ProjectSettings::read(&override_out);
+    assert_eq!(shipped.scenes_in_build(), vec![alt_scene]);
+
+    // --build-profile selects a named profile or fails cleanly if missing.
+    app.args.build_profile = expected_active.into();
+    let host_out = dir.path().join("HostOut");
+    let (ok, msg) = app.build_player(&host_out);
+    assert!(ok, "{msg}");
+    assert_eq!(app.build_pipeline.last_build.profile, expected_active);
+    assert_eq!(app.build_pipeline.last_build.scenes, vec![start]);
+    app.args.build_profile = "MissingProfile".into();
+    let (ok, msg) = app.build_player(&host_out);
+    assert!(!ok && msg.contains("MissingProfile"), "{msg}");
     app.shutdown();
 }
 

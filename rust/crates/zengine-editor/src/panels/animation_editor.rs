@@ -366,7 +366,7 @@ impl EditorApp {
                 "Settings" | "Project Settings" => Some(&mut s.settings),
                 "Lighting" => Some(&mut s.lighting),
                 "Preferences" => Some(&mut s.prefs),
-                "Build Settings" => Some(&mut s.build),
+                "Build Profiles" | "Build Settings" => Some(&mut s.build),
                 "Shortcuts" => Some(&mut s.shortcuts),
                 "Physics Debugger" => Some(&mut s.physics_debugger),
                 "Frame Debugger" => Some(&mut s.frame_debugger),

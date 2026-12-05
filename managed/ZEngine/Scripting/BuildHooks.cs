@@ -21,6 +21,7 @@ namespace ZEngine.Build
     public sealed class BuildSummary
     {
         public string outputPath = "";
+        public string profile = "";
         public string platform = "WindowsStandalone64";
         public bool developmentBuild;
         public BuildResult result;
@@ -125,6 +126,7 @@ namespace ZEngine.Build
             if (j.ValueKind != JsonValueKind.Object) return r;
             string S(JsonElement e, string k) => e.TryGetProperty(k, out JsonElement v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
             r.summary.outputPath = S(j, "outputPath");
+            r.summary.profile = S(j, "profile");
             r.summary.platform = S(j, "platform");
             r.summary.developmentBuild = j.TryGetProperty("developmentBuild", out JsonElement dev) && dev.ValueKind == JsonValueKind.True;
             r.summary.result = Enum.TryParse(S(j, "result"), out BuildResult res) ? res : BuildResult.Unknown;

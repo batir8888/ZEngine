@@ -68,10 +68,11 @@ pub const META: &[Meta] = &[
         path: "build",
         mode: Batch,
         writes: true,
-        errors: &[P, ProjectInvalid, ProjectLocked, CompileErrors, BuildFailed, ToolMissing, Timeout],
+        errors: &[P, ProjectInvalid, ProjectLocked, NotFound, CompileErrors, BuildFailed, ToolMissing, Timeout],
     },
     Meta { path: "build report", mode: Offline, writes: false, errors: &[P, NotFound] },
     Meta { path: "build targets", mode: Offline, writes: false, errors: &[] },
+    Meta { path: "build profiles", mode: Offline, writes: false, errors: &[P, ProjectInvalid] },
     Meta {
         path: "test list",
         mode: Batch,

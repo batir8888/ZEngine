@@ -105,8 +105,8 @@ impl EditorApp {
             }
             menu::separator();
             if menu::menu_item(
-                "Build Settings...",
-                self.shortcut_text("File/Build Settings...").as_deref(),
+                "Build Profiles...",
+                self.shortcut_text("File/Build Profiles...").as_deref(),
                 false,
                 true,
             ) {

@@ -2,7 +2,7 @@
 
 use serde_json::json;
 use zengine_core::Json;
-use zengine_engine::{BuildScene, ProjectSettings};
+use zengine_engine::{BuildProfile, BuildScene, ProjectSettings};
 use zengine_math::{Vec2, Vec3};
 use zengine_nav::NavArea;
 
@@ -155,4 +155,63 @@ fn reading_clamps_and_ignores_bad_values() {
     assert_eq!(s.collision_matrix, [u32::MAX; 32]);
     assert_eq!(s.build_scenes, [BuildScene { path: "S.scene".into(), enabled: true }]);
     assert_eq!(ProjectSettings::from_json(&json!(42)), ProjectSettings::default());
+}
+
+#[test]
+fn build_profiles_round_trip_and_migration() {
+    let mut s = ProjectSettings {
+        product_name: "My:Game".into(),
+        scripting_defines: "BASE;SHARED".into(),
+        build_scenes: vec![BuildScene { path: "Assets/A.scene".into(), enabled: true }],
+        build_target: 1,
+        development_build: true,
+        server_build: true,
+        scripting_backend: 1,
+        build_output: "Build/CustomLinux".into(),
+        ..Default::default()
+    };
+    s.ensure_default_build_profiles();
+    assert_eq!(s.build_profiles.len(), 3);
+    assert_eq!(s.active_build_profile, "Linux");
+    let linux = s.active_profile().unwrap();
+    assert_eq!(linux.target, 1);
+    assert!(linux.development_build);
+    assert!(linux.server_build);
+    assert_eq!(linux.scripting_backend, 1);
+    assert_eq!(linux.output, "Build/CustomLinux");
+    assert_eq!(s.unique_build_profile_name("linux", None), "linux 2");
+
+    // Custom profile with scene override and extra defines round-trips cleanly.
+    let mut demo = BuildProfile::default_for_target("Web Demo", 2);
+    demo.development_build = true;
+    demo.server_build = true; // Web ignores server_build
+    demo.scripting_defines = "DEMO; SHARED;WEB_ONLY".into();
+    demo.override_scenes = true;
+    demo.scenes = vec![
+        BuildScene { path: "Assets/Demo.scene".into(), enabled: true },
+        BuildScene { path: "Assets/Off.scene".into(), enabled: false },
+    ];
+    s.build_profiles.push(demo);
+    s.active_build_profile = "Web Demo".into();
+
+    let saved = s.to_json();
+    assert!(saved.get("buildTarget").is_none());
+    let loaded = ProjectSettings::from_json(&saved);
+    assert_eq!(loaded.active_build_profile, "Web Demo");
+    assert_eq!(loaded.build_profiles.len(), 4);
+    let active = loaded.active_profile().unwrap();
+    assert!(!active.server_build);
+    assert_eq!(loaded.scenes_for_profile(active), ["Assets/Demo.scene"]);
+    assert_eq!(loaded.defines_for_profile(active), ["BASE", "SHARED", "DEMO", "WEB_ONLY"]);
+    assert_eq!(
+        loaded.default_profile_output(active, std::path::Path::new("Proj")),
+        std::path::PathBuf::from("Proj").join("Build").join("My_Game-Web Demo")
+    );
+    assert!(loaded.effective_build_profile(Some("Missing")).is_err());
+
+    let full = loaded.to_json_full();
+    let prof3 = &full["buildProfiles"][3];
+    assert_eq!(prof3["scriptingBackend"], "coreclr");
+    assert_eq!(prof3["serverBuild"], false);
+    assert_eq!(prof3["overrideScenes"], true);
 }

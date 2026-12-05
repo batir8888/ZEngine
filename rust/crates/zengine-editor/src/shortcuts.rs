@@ -242,7 +242,7 @@ impl EditorApp {
                 a.save_current_scene(true)
             }
         });
-        self.add_command("File/Build Settings...", "Global", "Ctrl+Shift+B", |a| a.show.build = true);
+        self.add_command("File/Build Profiles...", "Global", "Ctrl+Shift+B", |a| a.show.build = true);
         self.add_command("File/Build And Run", "Global", "Ctrl+B", |a| {
             if a.editing() {
                 a.request_build_and_run()

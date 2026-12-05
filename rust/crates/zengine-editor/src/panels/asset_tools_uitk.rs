@@ -1,5 +1,5 @@
-//! Asset tool windows on UI Toolkit (C++ `AssetToolsUITK.cpp`, 551 lines): Build Settings (scenes in build,
-//! options, last build report), References, Export Package, Import Package, Memory Profiler. The data is in
+//! Asset tool windows on UI Toolkit (C++ `AssetToolsUITK.cpp`, 551 lines): Build Profiles (profiles, scenes in
+//! build, options, last build report), References, Export Package, Import Package, Memory Profiler. The data is in
 //! `EditorApp::asset_ops` (`asset_ops.rs`), `build_pipeline` and `memory_profiler`.
 
 use std::cell::RefCell;
@@ -9,6 +9,7 @@ use std::rc::Rc;
 use serde_json::json;
 use zengine_assets::AssetType;
 use zengine_core::Json;
+use zengine_engine::{BuildProfile, BuildScene, ProjectSettings};
 use zengine_math::Vec2;
 use zengine_ui::uitk::{
     Button, Element, EventType, Handle, Label, Owned, Painter, ProgressBar, Rect, SelectionType, StyleSheet, Toggle,
@@ -21,10 +22,15 @@ use crate::{icons, platform};
 
 use super::build_pipeline::{BuildReport, Target};
 
-/// The platforms of Build Settings, by `ProjectSettings::build_target`.
+/// The platforms a build profile can target, by `BuildProfile::target`.
 const PLATFORMS: [&str; 3] = ["Windows x64", "Linux x64", "Web (WebGL 2)"];
 
 const ASSET_TOOLS_USS: &str = r#"
+.bs-side-head { flex-direction: row; align-items: center; padding: 2px 8px 6px 14px; flex-shrink: 0; }
+.bs-side-head .st-nav-group { padding: 0; }
+.bs-profile-head { flex-direction: row; align-items: center; padding-bottom: 2px; flex-shrink: 0; }
+.bs-profile-head .st-title { padding: 0; flex-grow: 1; flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; }
+.bs-profile-head > .unity-button { margin-left: 4px; flex-shrink: 0; }
 .bs-scenes { height: 132px; flex-shrink: 0; margin: 0 0 4px 0; border-width: 1px; border-color: var(--line); background-color: var(--bg-sunken); border-radius: 4px; }
 .bs-scene { min-height: 22px; padding: 0 2px; }
 .bs-scene:hover { background-color: var(--bg-raised); }
@@ -141,13 +147,91 @@ pub(crate) fn glyph_button(b: Handle<Button>, glyph: u8, tooltip: &str) {
     });
 }
 
-fn build_scenes_key(a: &EditorApp) -> String {
-    a.engine
-        .settings()
-        .build_scenes
-        .iter()
-        .map(|b| format!("{}{}\n", b.path, if b.enabled { "1" } else { "0" }))
-        .collect()
+fn format_scenes(scenes: &[BuildScene]) -> String {
+    scenes.iter().map(|b| format!("{}{}\n", b.path, if b.enabled { "1" } else { "0" })).collect()
+}
+
+fn active_profile_scenes(s: &ProjectSettings) -> &Vec<BuildScene> {
+    match s.active_profile() {
+        Some(p) if p.override_scenes => &p.scenes,
+        _ => &s.build_scenes,
+    }
+}
+
+fn active_profile_scenes_mut(s: &mut ProjectSettings) -> &mut Vec<BuildScene> {
+    if s.active_profile().is_some_and(|p| p.override_scenes)
+        && let Some(i) = s.active_profile_index()
+    {
+        return &mut s.build_profiles[i].scenes;
+    }
+    &mut s.build_scenes
+}
+
+fn active_scenes_key(a: &EditorApp) -> String {
+    let s = a.engine.settings();
+    let active = &s.active_build_profile;
+    let override_flag = s.active_profile().is_some_and(|p| p.override_scenes);
+    format!("{active}|{}|{}", if override_flag { "1" } else { "0" }, format_scenes(active_profile_scenes(&s)))
+}
+
+fn profiles_sidebar_key(a: &EditorApp) -> String {
+    let s = a.engine.settings();
+    let mut out = format!("{}\n", s.active_build_profile);
+    for p in &s.build_profiles {
+        out.push_str(&format!(
+            "{}|{}|{}|{}|{}\n",
+            p.name, p.target, p.scripting_backend, p.development_build, p.server_build
+        ));
+    }
+    out
+}
+
+fn build_settings_persist_key(a: &EditorApp) -> String {
+    let s = a.engine.settings();
+    let mut out = format!("{}|{}\n", s.active_build_profile, format_scenes(&s.build_scenes));
+    for p in &s.build_profiles {
+        out.push_str(&format!(
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}\n",
+            p.name,
+            p.target,
+            p.scripting_backend,
+            p.development_build,
+            p.server_build,
+            p.scripting_defines,
+            p.output,
+            p.override_scenes,
+            format_scenes(&p.scenes)
+        ));
+    }
+    out
+}
+
+fn platform_label(target: Target) -> String {
+    let i = match target {
+        Target::Windows => 0,
+        Target::Linux => 1,
+        Target::Web => 2,
+    };
+    if target == Target::host() { format!("{} (this PC)", PLATFORMS[i]) } else { PLATFORMS[i].to_string() }
+}
+
+fn profile_summary_parts(p: &BuildProfile) -> (&'static str, &'static str, &'static str) {
+    let target = Target::from_index(p.target);
+    let backend = if target == Target::Web {
+        "Mono"
+    } else if p.scripting_backend == 1 {
+        "NativeAOT"
+    } else {
+        "CoreCLR"
+    };
+    let kind = if target != Target::Web && p.server_build {
+        "server"
+    } else if p.development_build {
+        "development"
+    } else {
+        "release"
+    };
+    (PLATFORMS[p.target.clamp(0, PLATFORMS.len() as i32 - 1) as usize], backend, kind)
 }
 
 fn num(j: &Json, k: &str) -> f64 {
@@ -205,11 +289,12 @@ fn build_report_card(b: &mut Form<EditorApp>, r: &BuildReport) {
         .find(|p| p.split(' ').next().is_some_and(|os| r.platform.contains(os)))
         .copied()
         .unwrap_or(r.platform.as_str());
-    let what = [platform, r.scripting_backend.as_str(), if r.development { "development" } else { "" }]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let what =
+        [r.profile.as_str(), platform, r.scripting_backend.as_str(), if r.development { "development" } else { "" }]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
     b.text(&if what.is_empty() { r.time.clone() } else { format!("{}  ·  {what}", r.time) }, "ed-cell--dim");
     b.end();
     if !r.success {
@@ -285,18 +370,30 @@ fn build_report_card(b: &mut Form<EditorApp>, r: &BuildReport) {
 }
 
 impl EditorApp {
-    // ------------------------------------------------------------------ Build Settings
+    // ------------------------------------------------------------------ Build Profiles
 
-    pub fn build_build_settings_ui(&mut self, f: &mut Form<EditorApp>) {
+    pub fn build_build_profiles_ui(&mut self, f: &mut Form<EditorApp>) {
         use_styles(f);
         super::settings_uitk::use_settings_styles(f);
-        // The player reads the copied ProjectSettings.json, so list edits are written to disk right away.
+        // The player reads the copied ProjectSettings.json, so profile and scene edits are written to disk right away.
         let mut saved_key: Option<String> = None;
         f.on_sync(move |a| {
-            let k = build_scenes_key(a);
+            let mut s = a.engine.settings_mut();
+            // An empty list starts from the start scene, so the window shows what would be built.
+            if s.build_scenes.is_empty() && !s.start_scene.is_empty() {
+                let start = s.start_scene.clone();
+                s.build_scenes.push(BuildScene { path: start, enabled: true });
+            }
+            if let Some(first) = s.scenes_in_build().into_iter().next() {
+                s.start_scene = first;
+            }
+            s.ensure_default_build_profiles();
+            drop(s);
+
+            let k = build_settings_persist_key(a);
             match &saved_key {
-                None => saved_key = Some(k), // first sync: the list as loaded
-                Some(s) if *s != k => {
+                None => saved_key = Some(k), // first sync: settings as loaded/initialized
+                Some(prev) if *prev != k => {
                     saved_key = Some(k);
                     a.engine.save_project_settings();
                 }
@@ -310,53 +407,104 @@ impl EditorApp {
                         BuildReport::from_json(&serde_json::from_str(&t).unwrap_or(Json::Null));
                 }
             }
-            let default_out = |name: &str| a.project_root.join("Build").join(name).to_string_lossy().into_owned();
-            let mut s = a.engine.settings_mut();
-            // An empty list starts from the start scene, so the window shows what would be built.
-            if s.build_scenes.is_empty() && !s.start_scene.is_empty() {
-                let start = s.start_scene.clone();
-                s.build_scenes.push(zengine_engine::BuildScene { path: start, enabled: true });
-            }
-            if let Some(first) = s.scenes_in_build().into_iter().next() {
-                s.start_scene = first;
-            }
-            if s.build_output.is_empty() {
-                s.build_output = default_out(&s.product_name);
-            }
-            if !(0..PLATFORMS.len() as i32).contains(&s.build_target) {
-                s.build_target = if cfg!(windows) { 0 } else { 1 };
-            }
         });
 
         f.begin_box("st-split bs-root");
-        // Platforms: the target of the build.
+        // Sidebar: named Build Profiles.
         f.begin_box("st-side");
-        f.text("Platforms", "st-nav-group");
-        for (i, name) in PLATFORMS.iter().enumerate() {
-            let item = f.btn(name, move |a| a.engine.settings_mut().build_target = i as i32, "st-item");
-            f.on_sync(move |a| {
-                let on = a.engine.settings().build_target == i as i32;
-                if item.el().has_class("st-item--on") != on {
-                    item.el().enable_class("st-item--on", on);
+        f.begin_row("bs-side-head");
+        f.text("Build Profiles", "st-nav-group");
+        f.flex();
+        f.btn(
+            "+ Add",
+            |a| {
+                let mut s = a.engine.settings_mut();
+                let name = s.unique_build_profile_name("New Profile", None);
+                s.build_profiles
+                    .push(BuildProfile::default_for_target(name.clone(), ProjectSettings::host_build_target()));
+                s.active_build_profile = name;
+            },
+            "ed-mini",
+        )
+        .set_tooltip("Create a new build profile");
+        f.end();
+        f.begin_scroll("st-nav");
+        f.rebuilding(
+            |a| profiles_sidebar_key(a),
+            |b, a| {
+                let s = a.engine.settings();
+                let active_idx = s.active_profile_index();
+                let profiles = s.build_profiles.clone();
+                drop(s);
+                for (i, p) in profiles.iter().enumerate() {
+                    let name = p.name.clone();
+                    let label = if Target::from_index(p.target) == Target::host() {
+                        format!("{name}  (PC)")
+                    } else {
+                        name.clone()
+                    };
+                    let item = b.btn(
+                        &label,
+                        move |a| {
+                            a.engine.settings_mut().active_build_profile = name.clone();
+                        },
+                        "st-item",
+                    );
+                    if active_idx == Some(i) {
+                        item.add_class("st-item--on");
+                    }
+                    let (_, backend, kind) = profile_summary_parts(p);
+                    item.set_tooltip(&format!("{} · {backend} · {kind}", platform_label(Target::from_index(p.target))));
                 }
-            });
-            if Target::from_index(i as i32) == Target::host() {
-                item.set_tooltip("This machine's platform");
-                item.set_text(&format!("{name}  (this PC)"));
-            }
-        }
+            },
+            "",
+        );
+        f.end();
         f.end();
 
         f.begin_box("st-main");
         let page = f.begin_scroll("st-page");
         super::settings_uitk::pad_page(page.el());
-        f.dyn_text(
-            |a| PLATFORMS[a.engine.settings().build_target.clamp(0, PLATFORMS.len() as i32 - 1) as usize].to_string(),
-            "st-title",
+
+        f.begin_row("bs-profile-head");
+        f.dyn_text(|a| a.engine.settings().active_profile().map_or_else(String::new, |p| p.name.clone()), "st-title");
+        f.btn(
+            "Duplicate",
+            |a| {
+                let mut s = a.engine.settings_mut();
+                let Some(idx) = s.active_profile_index() else { return };
+                let mut copy = s.build_profiles[idx].clone();
+                let name = s.unique_build_profile_name(&format!("{} Copy", copy.name), None);
+                copy.name = name.clone();
+                copy.output.clear();
+                s.build_profiles.insert(idx + 1, copy);
+                s.active_build_profile = name;
+            },
+            "",
+        )
+        .set_tooltip("Duplicate the selected build profile");
+        let del = f.btn(
+            "Delete",
+            |a| {
+                let mut s = a.engine.settings_mut();
+                if s.build_profiles.len() <= 1 {
+                    return;
+                }
+                let Some(idx) = s.active_profile_index() else { return };
+                s.build_profiles.remove(idx);
+                let next = idx.min(s.build_profiles.len() - 1);
+                s.active_build_profile = s.build_profiles[next].name.clone();
+            },
+            "",
         );
+        del.set_tooltip("Delete the selected build profile");
+        f.enable_if(del, |a| a.engine.settings().build_profiles.len() > 1);
+        f.end();
+
         f.dyn_text(
             |a| {
-                let target = Target::from_index(a.engine.settings().build_target);
+                let target =
+                    a.engine.settings().active_profile().map_or_else(Target::host, |p| Target::from_index(p.target));
                 if target == Target::Web {
                     "A page that runs the game in the browser: the player compiled to WebAssembly (players/web/ next \
                      to the editor), the game packed into game.pak. C# scripts run on .NET's Mono interpreter."
@@ -375,7 +523,41 @@ impl EditorApp {
             "st-desc",
         );
 
-        // Scenes in build.
+        // Profile identity & target platform.
+        super::settings_uitk::begin_group(f, "Profile");
+        f.text_in(
+            "Name",
+            |a| a.engine.settings().active_profile().map_or_else(String::new, |p| p.name.clone()),
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                let Some(idx) = s.active_profile_index() else { return };
+                let trimmed = v.trim();
+                if trimmed.is_empty() || s.build_profiles[idx].name == trimmed {
+                    return;
+                }
+                let unique = s.unique_build_profile_name(trimmed, Some(idx));
+                s.build_profiles[idx].name = unique.clone();
+                s.active_build_profile = unique;
+            },
+            true,
+        );
+        f.choice(
+            "Platform",
+            |_| [Target::Windows, Target::Linux, Target::Web].into_iter().map(platform_label).collect(),
+            |a| a.engine.settings().active_profile().map_or(0, |p| p.target.clamp(0, 2)),
+            |a, i| {
+                let mut s = a.engine.settings_mut();
+                if let Some(p) = s.active_profile_mut() {
+                    p.target = i.clamp(0, 2);
+                    if p.target == 2 {
+                        p.server_build = false;
+                    }
+                }
+            },
+        );
+        f.end();
+
+        // Scenes in build (shared across profiles unless the active profile overrides them).
         f.begin_box("st-group");
         f.begin_row("bs-group-head");
         f.text("Scenes In Build", "st-group__title");
@@ -383,21 +565,43 @@ impl EditorApp {
         f.dyn_text(
             |a| {
                 let s = a.engine.settings();
-                let on = s.build_scenes.iter().filter(|b| b.enabled).count();
-                match s.build_scenes.len() {
+                let list = active_profile_scenes(&s);
+                let on = list.iter().filter(|b| b.enabled).count();
+                let count = match list.len() {
                     0 => "No scenes".to_string(),
                     n if n == on => format!("{n} scene(s)"),
                     n => format!("{on} of {n} scenes"),
-                }
+                };
+                let scope =
+                    if s.active_profile().is_some_and(|p| p.override_scenes) { "profile override" } else { "shared" };
+                format!("{count} · {scope}")
             },
             "ed-cell--dim",
         );
         f.end();
+        f.bool(
+            "Override Global Scene List",
+            |a| a.engine.settings().active_profile().is_some_and(|p| p.override_scenes),
+            |a, v| {
+                let mut s = a.engine.settings_mut();
+                let shared = s.build_scenes.clone();
+                if let Some(p) = s.active_profile_mut() {
+                    p.override_scenes = v;
+                    if v && p.scenes.is_empty() {
+                        p.scenes = shared;
+                    }
+                }
+            },
+        );
+        f.tip("Use a separate scene list for this build profile instead of the shared project scene list.");
         let scenes = f.begin_scroll("bs-scenes");
         f.rebuilding(
-            |a| build_scenes_key(a),
+            |a| active_scenes_key(a),
             |b, a| {
-                let list = a.engine.settings().build_scenes.clone();
+                let list = {
+                    let s = a.engine.settings();
+                    active_profile_scenes(&s).clone()
+                };
                 if list.is_empty() {
                     b.text("Drop scenes here from the Project panel.", "bs-empty");
                 }
@@ -406,10 +610,14 @@ impl EditorApp {
                     b.begin_row("ed-check-row bs-scene");
                     b.bool(
                         "",
-                        move |a| a.engine.settings().build_scenes.get(i).is_some_and(|s| s.enabled),
+                        move |a| {
+                            let s = a.engine.settings();
+                            active_profile_scenes(&s).get(i).is_some_and(|s| s.enabled)
+                        },
                         move |a, v| {
-                            if let Some(s) = a.engine.settings_mut().build_scenes.get_mut(i) {
-                                s.enabled = v;
+                            let mut s = a.engine.settings_mut();
+                            if let Some(item) = active_profile_scenes_mut(&mut s).get_mut(i) {
+                                item.enabled = v;
                             }
                         },
                     );
@@ -428,7 +636,8 @@ impl EditorApp {
                     let glyph = b.btn(
                         "",
                         move |a| {
-                            let l = &mut a.engine.settings_mut().build_scenes;
+                            let mut s = a.engine.settings_mut();
+                            let l = active_profile_scenes_mut(&mut s);
                             if i > 0 && i < l.len() {
                                 l.swap(i, i - 1);
                             }
@@ -439,7 +648,8 @@ impl EditorApp {
                     let glyph = b.btn(
                         "",
                         move |a| {
-                            let l = &mut a.engine.settings_mut().build_scenes;
+                            let mut s = a.engine.settings_mut();
+                            let l = active_profile_scenes_mut(&mut s);
                             if i + 1 < l.len() {
                                 l.swap(i, i + 1);
                             }
@@ -450,7 +660,8 @@ impl EditorApp {
                     let glyph = b.btn(
                         "",
                         move |a| {
-                            let l = &mut a.engine.settings_mut().build_scenes;
+                            let mut s = a.engine.settings_mut();
+                            let l = active_profile_scenes_mut(&mut s);
                             if i < l.len() {
                                 l.remove(i);
                             }
@@ -473,7 +684,8 @@ impl EditorApp {
             let Some(e) = zengine_engine::Engine::current() else { return String::new() };
             let is_scene = e.db().try_borrow().ok().and_then(|db| db.find_by_path(&path).map(|r| r.asset_type))
                 == Some(AssetType::Scene);
-            let dup = e.settings().build_scenes.iter().any(|b| b.path == path);
+            let s = e.settings();
+            let dup = active_profile_scenes(&s).iter().any(|b| b.path == path);
             if is_scene && !dup { path } else { String::new() }
         };
         let se = scenes.el();
@@ -488,7 +700,8 @@ impl EditorApp {
                 let p = scene_from_payload(&e.new_value).replace('\\', "/");
                 if !p.is_empty() {
                     q.push(move |a| {
-                        a.engine.settings_mut().build_scenes.push(zengine_engine::BuildScene { path: p, enabled: true })
+                        let mut s = a.engine.settings_mut();
+                        active_profile_scenes_mut(&mut s).push(BuildScene { path: p, enabled: true });
                     });
                 }
             });
@@ -498,25 +711,31 @@ impl EditorApp {
             "Add Open Scene",
             |a| {
                 let p = a.scene().path.replace('\\', "/");
-                a.engine.settings_mut().build_scenes.push(zengine_engine::BuildScene { path: p, enabled: true });
+                let mut s = a.engine.settings_mut();
+                active_profile_scenes_mut(&mut s).push(BuildScene { path: p, enabled: true });
             },
             "",
         );
         f.enable_if(add_open, |a| {
             let open = a.scene().path.clone();
-            !open.is_empty() && !a.engine.settings().build_scenes.iter().any(|b| b.path == open)
+            let s = a.engine.settings();
+            !open.is_empty() && !active_profile_scenes(&s).iter().any(|b| b.path == open)
         });
         f.note("Drag scenes here from the Project panel. Index 0 starts the game.").add_class("bs-hint");
         f.end();
         f.end();
 
-        // Player options.
+        // Player options for the active profile.
         super::settings_uitk::begin_group(f, "Player");
-        f.choice(
+        let backend = f.choice(
             "Scripting Backend",
             |_| vec!["CoreCLR (JIT)".into(), "NativeAOT".into()],
-            |a| a.engine.settings().scripting_backend.clamp(0, 1),
-            |a, i| a.engine.settings_mut().scripting_backend = i,
+            |a| a.engine.settings().active_profile().map_or(0, |p| p.scripting_backend.clamp(0, 1)),
+            |a, i| {
+                if let Some(p) = a.engine.settings_mut().active_profile_mut() {
+                    p.scripting_backend = i.clamp(0, 1);
+                }
+            },
         );
         f.tip(
             "CoreCLR: the scripts run on the .NET runtime that goes along with the game.\nNativeAOT: the scripts and \
@@ -524,55 +743,106 @@ impl EditorApp {
              Needs the .NET 11 SDK and the platform linker (Visual Studio C++ tools, clang or gcc), and builds for \
              this machine's OS only.",
         );
+        f.show_if(backend, |a| {
+            a.engine.settings().active_profile().is_none_or(|p| Target::from_index(p.target) != Target::Web)
+        });
         let aot_other = f.help("NativeAOT builds for this machine's OS only: use CoreCLR for this platform.", 2);
         f.show_if(aot_other, |a| {
-            let s = a.engine.settings();
-            let target = Target::from_index(s.build_target);
-            s.scripting_backend == 1 && target != Target::host() && target != Target::Web
+            a.engine.settings().active_profile().is_some_and(|p| {
+                let target = Target::from_index(p.target);
+                p.scripting_backend == 1 && target != Target::host() && target != Target::Web
+            })
+        });
+        let web_mono = f.note("Web builds run C# scripts on .NET's Mono interpreter.");
+        f.show_if(web_mono, |a| {
+            a.engine.settings().active_profile().is_some_and(|p| Target::from_index(p.target) == Target::Web)
         });
         f.bool(
             "Development Build",
-            |a| a.engine.settings().development_build,
-            |a, v| a.engine.settings_mut().development_build = v,
+            |a| a.engine.settings().active_profile().is_some_and(|p| p.development_build),
+            |a, v| {
+                if let Some(p) = a.engine.settings_mut().active_profile_mut() {
+                    p.development_build = v;
+                }
+            },
         );
         f.tip("Keeps debug symbols (.pdb) and defines DEVELOPMENT_BUILD for scripts.");
-        f.bool(
+        let server_toggle = f.bool(
             "Dedicated Server Build",
-            |a| a.engine.settings().server_build,
-            |a, v| a.engine.settings_mut().server_build = v,
+            |a| a.engine.settings().active_profile().is_some_and(|p| p.server_build),
+            |a, v| {
+                if let Some(p) = a.engine.settings_mut().active_profile_mut() {
+                    p.server_build = v;
+                }
+            },
         );
         f.tip(
             "Headless player for game servers: no window, graphics or audio; textures, audio clips and fonts are left \
              out.\nScripts see ZENGINE_SERVER and Application.isBatchMode.",
         );
+        f.show_if(server_toggle, |a| {
+            a.engine.settings().active_profile().is_none_or(|p| Target::from_index(p.target) != Target::Web)
+        });
+        let defines = f.text_in(
+            "Scripting Defines",
+            |a| a.engine.settings().active_profile().map_or_else(String::new, |p| p.scripting_defines.clone()),
+            |a, v| {
+                if let Some(p) = a.engine.settings_mut().active_profile_mut() {
+                    p.scripting_defines = v;
+                }
+            },
+            true,
+        );
+        defines.input().set_placeholder("DEMO;NO_IAP");
+        f.tip(
+            "Extra preprocessor symbols for this build profile, separated by ';'.\nCombined with Project Settings > \
+             Player > Scripting defines.",
+        );
         f.end();
 
         super::settings_uitk::begin_group(f, "Output");
         f.begin_row("");
-        f.text_in(
+        let out_field = f.text_in(
             "Folder",
-            |a| a.engine.settings().build_output.clone(),
-            |a, v| a.engine.settings_mut().build_output = v,
+            |a| a.engine.settings().active_profile().map_or_else(String::new, |p| p.output.clone()),
+            |a, v| {
+                if let Some(p) = a.engine.settings_mut().active_profile_mut() {
+                    p.output = v;
+                }
+            },
             true,
         );
+        out_field.input().set_placeholder("Default (Build/<Product>-<Profile>)");
         f.btn(
             "Browse...",
             |a| {
-                if let Some(p) = platform::pick_folder("Select the output folder") {
-                    a.engine.settings_mut().build_output = p.to_string_lossy().into_owned();
+                if let Some(p) = platform::pick_folder("Select the output folder")
+                    && let Some(prof) = a.engine.settings_mut().active_profile_mut()
+                {
+                    prof.output = p.to_string_lossy().into_owned();
                 }
             },
             "",
         );
         f.end();
         f.dyn_text(
-            |a| match Target::from_index(a.engine.settings().build_target) {
-                Target::Linux if !cfg!(unix) => {
-                    "Files of earlier builds that this one does not make are removed. A Linux build made here is also \
-                     packed into <folder>.tar.gz, which keeps the executable bit."
-                        .to_string()
+            |a| {
+                let s = a.engine.settings();
+                let Some(p) = s.active_profile() else { return String::new() };
+                let resolved = if p.output.is_empty() {
+                    format!("Default folder: {}. ", s.default_profile_output(p, &a.project_root).display())
+                } else {
+                    String::new()
+                };
+                match Target::from_index(p.target) {
+                    Target::Linux if !cfg!(unix) => {
+                        format!(
+                            "{resolved}Files of earlier builds that this one does not make are removed. A Linux build \
+                             made here is also packed into <folder>.tar.gz, which keeps the executable bit."
+                        )
+                    }
+                    _ => format!("{resolved}Files of earlier builds that this one does not make are removed."),
                 }
-                _ => "Files of earlier builds that this one does not make are removed.".to_string(),
             },
             "ed-note",
         );
@@ -601,18 +871,9 @@ impl EditorApp {
         f.dyn_text(
             |a| {
                 let s = a.engine.settings();
-                let backend = if s.scripting_backend == 1 { "NativeAOT" } else { "CoreCLR" };
-                let kind = if s.server_build {
-                    "server"
-                } else if s.development_build {
-                    "development"
-                } else {
-                    "release"
-                };
-                format!(
-                    "{}, {backend}, {kind}",
-                    PLATFORMS[s.build_target.clamp(0, PLATFORMS.len() as i32 - 1) as usize]
-                )
+                let Some(p) = s.active_profile() else { return String::new() };
+                let (plat, backend, kind) = profile_summary_parts(p);
+                format!("{} — {plat}, {backend}, {kind}", p.name)
             },
             "st-status",
         );
@@ -621,7 +882,8 @@ impl EditorApp {
         f.enable_if(build, |a| a.editing());
         let build_run = f.btn("Build And Run", |a| a.request_build(true), "st-primary");
         f.enable_if(build_run, |a| {
-            let target = Target::from_index(a.engine.settings().build_target);
+            let target =
+                a.engine.settings().active_profile().map_or_else(Target::host, |p| Target::from_index(p.target));
             a.editing() && (target == Target::host() || target == Target::Web)
         });
         f.tip("Builds, then starts the game (builds for this machine's platform; web builds open in the browser)");

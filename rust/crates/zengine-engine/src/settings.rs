@@ -5,7 +5,7 @@
 //! the `f32`, as nlohmann did: 0.02 is written as 0.019999999552965164).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Map, json};
 use zengine_core::{Json, files};
@@ -23,6 +23,172 @@ pub const ANTIALIASING_NAMES: [&str; 5] = ["Auto", "Off", "FXAA", "SMAA", "TAA"]
 pub struct BuildScene {
     pub path: String,
     pub enabled: bool,
+}
+
+/// A named build profile: target platform, scripting backend, flags, defines, output folder and optional scene list.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildProfile {
+    pub name: String,
+    /// Target platform: 0 Windows x64, 1 Linux x64, 2 Web (WebGL 2 / WebGPU).
+    pub target: i32,
+    /// Scripting backend: 0 CoreCLR (JIT), 1 NativeAOT.
+    pub scripting_backend: i32,
+    pub development_build: bool,
+    /// Dedicated server: headless player without textures, audio and fonts.
+    pub server_build: bool,
+    /// Extra scripting defines for this profile, separated by ';' or ','.
+    pub scripting_defines: String,
+    /// Output folder (project-relative or absolute); empty = default `Build/<Product>-<Profile>`.
+    pub output: String,
+    /// When true, `scenes` replaces `ProjectSettings::build_scenes` for builds with this profile.
+    pub override_scenes: bool,
+    pub scenes: Vec<BuildScene>,
+}
+
+impl BuildProfile {
+    pub fn target_name(target: i32) -> &'static str {
+        match target {
+            0 => "windows",
+            1 => "linux",
+            2 => "web",
+            _ => Self::target_name(ProjectSettings::host_build_target()),
+        }
+    }
+
+    pub fn target_from_name(s: &str) -> Option<i32> {
+        if s.eq_ignore_ascii_case("windows") {
+            Some(0)
+        } else if s.eq_ignore_ascii_case("linux") {
+            Some(1)
+        } else if s.eq_ignore_ascii_case("web") {
+            Some(2)
+        } else {
+            None
+        }
+    }
+
+    pub fn default_for_target(name: impl Into<String>, target: i32) -> Self {
+        Self {
+            name: name.into(),
+            target: target.clamp(0, 2),
+            scripting_backend: 0,
+            development_build: false,
+            server_build: false,
+            scripting_defines: String::new(),
+            output: String::new(),
+            override_scenes: false,
+            scenes: Vec::new(),
+        }
+    }
+
+    pub fn scripting_define_list(&self) -> Vec<String> {
+        split_scripting_defines(&self.scripting_defines)
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut j = Map::new();
+        j.insert("name".into(), json!(self.name));
+        j.insert("target".into(), json!(Self::target_name(self.target)));
+        if self.scripting_backend == 1 {
+            j.insert("scriptingBackend".into(), json!("aot"));
+        }
+        if self.development_build {
+            j.insert("developmentBuild".into(), json!(true));
+        }
+        if self.server_build && self.target != 2 {
+            j.insert("serverBuild".into(), json!(true));
+        }
+        if !self.scripting_defines.is_empty() {
+            j.insert("scriptingDefines".into(), json!(self.scripting_defines));
+        }
+        if !self.output.is_empty() {
+            j.insert("output".into(), json!(self.output));
+        }
+        if self.override_scenes {
+            j.insert("overrideScenes".into(), json!(true));
+        }
+        if !self.scenes.is_empty() {
+            let bs: Vec<Json> = self.scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
+            j.insert("scenes".into(), Json::Array(bs));
+        }
+        Json::Object(j)
+    }
+
+    pub fn to_json_full(&self) -> Json {
+        let mut j = self.to_json();
+        let m = j.as_object_mut().expect("to_json returns an object");
+        let backend = if self.scripting_backend == 1 { "aot" } else { "coreclr" };
+        let bs: Vec<Json> = self.scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
+        for (k, v) in [
+            ("scriptingBackend", json!(backend)),
+            ("developmentBuild", json!(self.development_build)),
+            ("serverBuild", json!(self.server_build && self.target != 2)),
+            ("scriptingDefines", json!(self.scripting_defines)),
+            ("output", json!(self.output)),
+            ("overrideScenes", json!(self.override_scenes)),
+            ("scenes", Json::Array(bs)),
+        ] {
+            m.entry(k).or_insert(v);
+        }
+        j
+    }
+
+    pub fn from_json(j: &Json) -> Option<Self> {
+        if !j.is_object() {
+            return None;
+        }
+        let name = get_str(j, "name", "");
+        if name.trim().is_empty() {
+            return None;
+        }
+        let target = match j.get("target") {
+            Some(Json::String(s)) => Self::target_from_name(s).unwrap_or_else(ProjectSettings::host_build_target),
+            Some(v) => v
+                .as_i64()
+                .or_else(|| v.as_f64().map(|x| x as i64))
+                .filter(|v| (0..=2).contains(v))
+                .map_or_else(ProjectSettings::host_build_target, |v| v as i32),
+            None => ProjectSettings::host_build_target(),
+        };
+        let scripting_backend = match j.get("scriptingBackend") {
+            Some(Json::String(s)) => i32::from(s.eq_ignore_ascii_case("aot")),
+            Some(_) => get_i32(j, "scriptingBackend", 0).clamp(0, 1),
+            None => 0,
+        };
+        let development_build = get_bool(j, "developmentBuild", false);
+        let server_build = target != 2 && get_bool(j, "serverBuild", false);
+        let scripting_defines = get_str(j, "scriptingDefines", "");
+        let output = get_str(j, "output", "");
+        let override_scenes = get_bool(j, "overrideScenes", false);
+        let mut scenes = Vec::new();
+        if let Some(a) = j.get("scenes").and_then(Json::as_array) {
+            for b in a.iter().filter(|b| b.is_object()) {
+                let path = get_str(b, "path", "");
+                if !path.is_empty() {
+                    scenes.push(BuildScene { path, enabled: get_bool(b, "enabled", true) });
+                }
+            }
+        }
+        Some(Self {
+            name,
+            target,
+            scripting_backend,
+            development_build,
+            server_build,
+            scripting_defines,
+            output,
+            override_scenes,
+            scenes,
+        })
+    }
+}
+
+fn split_scripting_defines(s: &str) -> Vec<String> {
+    s.split([';', ',']).map(|s| s.trim_matches([' ', '\t'])).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+fn sanitize_path_part(s: &str) -> String {
+    s.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect()
 }
 
 /// Built-in tags (custom ones are added in the settings).
@@ -46,6 +212,10 @@ pub struct ProjectSettings {
     pub reload_scripts_on_play: bool,
     /// Build Settings: scenes of the game in build-index order (disabled ones are left out); empty = start scene only.
     pub build_scenes: Vec<BuildScene>,
+    /// Named build profiles (`buildProfiles` in ProjectSettings.json).
+    pub build_profiles: Vec<BuildProfile>,
+    /// Name of the active build profile (`activeBuildProfile` in ProjectSettings.json).
+    pub active_build_profile: String,
     pub development_build: bool,
     /// Dedicated server: headless player without textures, audio and fonts.
     pub server_build: bool,
@@ -122,6 +292,8 @@ impl Default for ProjectSettings {
             scripting_defines: String::new(),
             reload_scripts_on_play: true,
             build_scenes: Vec::new(),
+            build_profiles: Vec::new(),
+            active_build_profile: String::new(),
             development_build: false,
             server_build: false,
             build_target: -1,
@@ -186,7 +358,7 @@ impl ProjectSettings {
     }
 
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 39] = [
+    pub const KEYS: [&'static str; 41] = [
         "productName",
         "companyName",
         "version",
@@ -196,6 +368,8 @@ impl ProjectSettings {
         "reloadScriptsOnPlay",
         "audioMixer",
         "buildScenes",
+        "activeBuildProfile",
+        "buildProfiles",
         "developmentBuild",
         "serverBuild",
         "buildTarget",
@@ -289,12 +463,147 @@ impl ProjectSettings {
 
     /// The scripting defines split at ';' and ',' (trimmed, empty entries dropped).
     pub fn scripting_define_list(&self) -> Vec<String> {
-        self.scripting_defines
-            .split([';', ','])
-            .map(|s| s.trim_matches([' ', '\t']))
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect()
+        split_scripting_defines(&self.scripting_defines)
+    }
+
+    pub fn host_build_target() -> i32 {
+        if cfg!(windows) { 0 } else { 1 }
+    }
+
+    pub fn find_build_profile_index(&self, name: &str) -> Option<usize> {
+        self.build_profiles
+            .iter()
+            .position(|p| p.name == name)
+            .or_else(|| self.build_profiles.iter().position(|p| p.name.eq_ignore_ascii_case(name)))
+    }
+
+    pub fn find_build_profile(&self, name: &str) -> Option<&BuildProfile> {
+        self.find_build_profile_index(name).and_then(|i| self.build_profiles.get(i))
+    }
+
+    pub fn active_profile_index(&self) -> Option<usize> {
+        if self.build_profiles.is_empty() {
+            return None;
+        }
+        self.find_build_profile_index(&self.active_build_profile).or(Some(0))
+    }
+
+    pub fn active_profile(&self) -> Option<&BuildProfile> {
+        self.active_profile_index().and_then(|i| self.build_profiles.get(i))
+    }
+
+    pub fn active_profile_mut(&mut self) -> Option<&mut BuildProfile> {
+        self.active_profile_index().and_then(|i| self.build_profiles.get_mut(i))
+    }
+
+    pub fn unique_build_profile_name(&self, base: &str, skip_index: Option<usize>) -> String {
+        let base = base.trim();
+        let base = if base.is_empty() { "Profile" } else { base };
+        let taken = |cand: &str| {
+            self.build_profiles
+                .iter()
+                .enumerate()
+                .any(|(i, p)| Some(i) != skip_index && p.name.eq_ignore_ascii_case(cand))
+        };
+        if !taken(base) {
+            return base.to_owned();
+        }
+        let mut n = 2;
+        loop {
+            let cand = format!("{base} {n}");
+            if !taken(&cand) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn ensure_default_build_profiles(&mut self) {
+        if self.build_profiles.is_empty() {
+            let mut profiles = vec![
+                BuildProfile::default_for_target("Windows", 0),
+                BuildProfile::default_for_target("Linux", 1),
+                BuildProfile::default_for_target("Web", 2),
+            ];
+            let active_idx = if (0..=2).contains(&self.build_target) {
+                self.build_target as usize
+            } else {
+                Self::host_build_target() as usize
+            };
+            let p = &mut profiles[active_idx];
+            p.development_build = self.development_build;
+            p.server_build = p.target != 2 && self.server_build;
+            p.scripting_backend = self.scripting_backend.clamp(0, 1);
+            p.output = std::mem::take(&mut self.build_output);
+            self.active_build_profile = p.name.clone();
+            self.build_profiles = profiles;
+            self.build_target = -1;
+            self.development_build = false;
+            self.server_build = false;
+            self.scripting_backend = 0;
+        } else if self.find_build_profile_index(&self.active_build_profile).is_none() {
+            self.active_build_profile = self.build_profiles[0].name.clone();
+        }
+    }
+
+    pub fn effective_build_profile(&self, profile_override: Option<&str>) -> Result<BuildProfile, String> {
+        if let Some(name) = profile_override.filter(|s| !s.is_empty()) {
+            return self.find_build_profile(name).cloned().ok_or_else(|| {
+                if self.build_profiles.is_empty() {
+                    format!("Build profile '{name}' was not found: no build profiles are configured.")
+                } else {
+                    let names: Vec<&str> = self.build_profiles.iter().map(|p| p.name.as_str()).collect();
+                    format!("Unknown build profile '{name}' (available: {})", names.join(", "))
+                }
+            });
+        }
+        if let Some(p) = self.active_profile() {
+            return Ok(p.clone());
+        }
+        let target = if (0..=2).contains(&self.build_target) { self.build_target } else { Self::host_build_target() };
+        Ok(BuildProfile {
+            name: String::new(),
+            target,
+            scripting_backend: self.scripting_backend.clamp(0, 1),
+            development_build: self.development_build,
+            server_build: target != 2 && self.server_build,
+            scripting_defines: String::new(),
+            output: self.build_output.clone(),
+            override_scenes: false,
+            scenes: Vec::new(),
+        })
+    }
+
+    pub fn scenes_for_profile(&self, profile: &BuildProfile) -> Vec<String> {
+        if profile.override_scenes {
+            profile.scenes.iter().filter(|b| b.enabled).map(|b| b.path.clone()).collect()
+        } else {
+            self.scenes_in_build()
+        }
+    }
+
+    pub fn defines_for_profile(&self, profile: &BuildProfile) -> Vec<String> {
+        let mut defines = self.scripting_define_list();
+        for d in profile.scripting_define_list() {
+            if !defines.contains(&d) {
+                defines.push(d);
+            }
+        }
+        defines
+    }
+
+    pub fn default_profile_output(&self, profile: &BuildProfile, project_root: &Path) -> PathBuf {
+        if !profile.output.is_empty() {
+            let p = PathBuf::from(&profile.output);
+            return if p.is_absolute() { p } else { project_root.join(p) };
+        }
+        let product = sanitize_path_part(&self.product_name);
+        if !profile.name.is_empty() {
+            let prof = sanitize_path_part(profile.name.trim());
+            project_root.join("Build").join(format!("{product}-{prof}"))
+        } else {
+            project_root.join("Build").join(product)
+        }
     }
 
     pub fn to_json(&self) -> Json {
@@ -336,20 +645,28 @@ impl ProjectSettings {
                 self.build_scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
             j.insert("buildScenes".into(), Json::Array(bs));
         }
-        if self.development_build {
-            j.insert("developmentBuild".into(), json!(true));
-        }
-        if self.server_build {
-            j.insert("serverBuild".into(), json!(true));
-        }
-        if self.build_target >= 0 {
-            j.insert("buildTarget".into(), json!(self.build_target));
-        }
-        if self.scripting_backend != 0 {
-            j.insert("scriptingBackend".into(), json!(self.scripting_backend));
-        }
-        if !self.build_output.is_empty() {
-            j.insert("buildOutput".into(), json!(self.build_output));
+        if self.build_profiles.is_empty() {
+            if self.development_build {
+                j.insert("developmentBuild".into(), json!(true));
+            }
+            if self.server_build {
+                j.insert("serverBuild".into(), json!(true));
+            }
+            if self.build_target >= 0 {
+                j.insert("buildTarget".into(), json!(self.build_target));
+            }
+            if self.scripting_backend != 0 {
+                j.insert("scriptingBackend".into(), json!(self.scripting_backend));
+            }
+            if !self.build_output.is_empty() {
+                j.insert("buildOutput".into(), json!(self.build_output));
+            }
+        } else {
+            if !self.active_build_profile.is_empty() {
+                j.insert("activeBuildProfile".into(), json!(self.active_build_profile));
+            }
+            let ps: Vec<Json> = self.build_profiles.iter().map(BuildProfile::to_json).collect();
+            j.insert("buildProfiles".into(), Json::Array(ps));
         }
         j.insert("maxRealVoices".into(), json!(self.max_real_voices));
         let g = self.gravity;
@@ -410,6 +727,8 @@ impl ProjectSettings {
         let a = self.transparency_sort_axis;
         let bs: Vec<Json> = self.build_scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
         let order: Map<String, Json> = self.execution_order.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        let bp: Vec<Json> = self.build_profiles.iter().map(BuildProfile::to_json_full).collect();
+        m.insert("buildProfiles".into(), Json::Array(bp));
         let rest = [
             ("executionOrder", Json::Object(order)),
             ("tags", json!(self.tags)),
@@ -418,6 +737,7 @@ impl ProjectSettings {
             ("transparencySortAxis", json!([f(a.x), f(a.y), f(a.z)])),
             ("audioMixer", json!(self.audio_mixer)),
             ("buildScenes", Json::Array(bs)),
+            ("activeBuildProfile", json!(self.active_build_profile)),
             ("developmentBuild", json!(self.development_build)),
             ("serverBuild", json!(self.server_build)),
             ("buildTarget", json!(self.build_target)),
@@ -477,6 +797,17 @@ impl ProjectSettings {
                     s.build_scenes.push(BuildScene { path, enabled: get_bool(b, "enabled", true) });
                 }
             }
+        }
+        if let Some(a) = j.get("buildProfiles").and_then(Json::as_array) {
+            for p in a {
+                if let Some(profile) = BuildProfile::from_json(p) {
+                    s.build_profiles.push(profile);
+                }
+            }
+        }
+        s.active_build_profile = get_str(j, "activeBuildProfile", "");
+        if !s.build_profiles.is_empty() && s.find_build_profile_index(&s.active_build_profile).is_none() {
+            s.active_build_profile = s.build_profiles[0].name.clone();
         }
         s.development_build = get_bool(j, "developmentBuild", false);
         s.server_build = get_bool(j, "serverBuild", false);

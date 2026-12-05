@@ -207,6 +207,19 @@ fn validate(root: &Path) -> CliResult<Report> {
             is.error("settings", settings_file, format!("Build scene '{}' does not exist", b.path));
         }
     }
+    for p in &s.build_profiles {
+        if p.override_scenes {
+            for b in p.scenes.iter().filter(|b| b.enabled) {
+                if !root.join(&b.path).is_file() {
+                    is.error(
+                        "settings",
+                        settings_file,
+                        format!("Build profile '{}' scene '{}' does not exist", p.name, b.path),
+                    );
+                }
+            }
+        }
+    }
 
     let (ne, nw) = (is.errors.len(), is.warnings.len());
     let data = json!({
