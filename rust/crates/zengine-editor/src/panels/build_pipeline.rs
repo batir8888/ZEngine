@@ -59,7 +59,8 @@ pub struct BuildReport {
     pub error: String,
     pub output_path: String,
     pub time: String,
-    /// "WindowsStandalone64" | "LinuxStandalone64".
+    pub profile: String,
+    /// "WindowsStandalone64" | "LinuxStandalone64" | "WebGL".
     pub platform: String,
     /// "CoreCLR" | "NativeAOT".
     pub scripting_backend: String,
@@ -94,6 +95,7 @@ impl BuildReport {
             "success": self.success,
             "error": self.error,
             "outputPath": self.output_path,
+            "profile": self.profile,
             "platform": self.platform,
             "scriptingBackend": self.scripting_backend,
             "developmentBuild": self.development,
@@ -131,6 +133,7 @@ impl BuildReport {
         r.success = j.get("success").and_then(Json::as_bool).unwrap_or(false);
         r.error = s("error", "");
         r.output_path = s("outputPath", "");
+        r.profile = s("profile", "");
         r.platform = s("platform", "WindowsStandalone64");
         r.scripting_backend = s("scriptingBackend", "CoreCLR");
         r.development = j.get("developmentBuild").and_then(Json::as_bool).unwrap_or(false);
@@ -943,7 +946,6 @@ impl EditorApp {
         let mut r = BuildReport {
             output_path: out_dir.to_string_lossy().into_owned(),
             development,
-            scenes: e.settings().scenes_in_build(),
             time: now_text(),
             ..Default::default()
         };
@@ -968,23 +970,34 @@ impl EditorApp {
         if self.prefs.console_clear_on_build {
             log::clear();
         }
+        let profile_override = (!self.args.build_profile.is_empty()).then_some(self.args.build_profile.as_str());
+        let profile = match e.settings().effective_build_profile(profile_override) {
+            Ok(p) => p,
+            Err(err) => return fail(r, err),
+        };
+        let development = development || profile.development_build || self.args.development_build;
+        r.development = development;
+        r.profile = profile.name.clone();
+        r.scenes = e.settings().scenes_for_profile(&profile);
         // The steps for the progress window (the same choices as below; a bad choice fails at once anyway).
         {
-            let s = e.settings();
             let target = match self.args.build_target.as_str() {
                 "linux" => Target::Linux,
                 "windows" => Target::Windows,
                 "web" => Target::Web,
-                _ => Target::from_index(s.build_target),
+                _ => Target::from_index(profile.target),
             };
             let aot = match self.args.scripting_backend.as_str() {
                 "aot" => true,
                 "coreclr" => false,
-                _ => s.scripting_backend == 1,
+                _ => profile.scripting_backend == 1,
             };
-            let server = s.server_build || self.args.server_build;
-            let title = format!("Building the {} player", target.name());
-            drop(s);
+            let server = profile.server_build || self.args.server_build;
+            let title = if !profile.name.is_empty() {
+                format!("Building {} ({})", profile.name, target.name())
+            } else {
+                format!("Building the {} player", target.name())
+            };
             self.set_progress_title(&title);
             let plan: Vec<(&str, f32)> = BUILD_STEPS
                 .iter()
@@ -1017,20 +1030,20 @@ impl EditorApp {
             r.warnings.push("Could not save ProjectSettings.json; the build may use an outdated scene list".into());
         }
         if r.scenes.is_empty() {
-            return fail(r, "No scenes in the build. Add scenes in File > Build Settings.".into());
+            return fail(r, "No scenes in the build. Add scenes in File > Build Profiles.".into());
         }
         for s in r.scenes.clone() {
             let abs = self.db().absolute_path(&s);
             if abs.as_os_str().is_empty() || !abs.exists() {
-                return fail(r, format!("Scene in Build Settings does not exist: {s}"));
+                return fail(r, format!("Scene in Build Profiles does not exist: {s}"));
             }
         }
-        // Target platform: --build-target, else the Build Settings choice, else this machine's.
+        // Target platform: --build-target, else the active/selected Build Profile, else this machine's.
         let target = match self.args.build_target.as_str() {
             "windows" => Target::Windows,
             "linux" => Target::Linux,
             "web" => Target::Web,
-            "" => Target::from_index(e.settings().build_target),
+            "" => Target::from_index(profile.target),
             other => return fail(r, format!("Unknown build target '{other}' (windows, linux, web)")),
         };
         r.platform = target.platform().into();
@@ -1060,12 +1073,12 @@ impl EditorApp {
                 Err(err) => return fail(r, err),
             }
         };
-        // Scripting backend: --scripting-backend, else the Build Settings choice. The web player's scripts always run
+        // Scripting backend: --scripting-backend, else the Build Profile choice. The web player's scripts always run
         // on Mono's interpreter, whatever the choice (with NativeAOT they went to Library/AotBuild, not to game.pak).
         let aot = match self.args.scripting_backend.as_str() {
             "aot" => true,
             "coreclr" => false,
-            "" => e.settings().scripting_backend == 1,
+            "" => profile.scripting_backend == 1,
             other => return fail(r, format!("Unknown scripting backend '{other}' (coreclr, aot)")),
         } && !web;
         r.scripting_backend = if web_scripts {
@@ -1078,7 +1091,7 @@ impl EditorApp {
             "CoreCLR"
         }
         .into();
-        if web && (e.settings().server_build || self.args.server_build) {
+        if web && (profile.server_build || self.args.server_build) {
             return fail(r, "Dedicated servers are not built for the web: choose Windows or Linux.".into());
         }
         let aot_zengine = managed.join("aot").join("ZEngine.dll");
@@ -1252,7 +1265,7 @@ impl EditorApp {
                 put(&mut r, &support.exe, &exe_name);
             }
         }
-        let server = e.settings().server_build || self.args.server_build;
+        let server = profile.server_build || self.args.server_build;
         if server {
             // The player starts as a dedicated server; graphics-only and audio content is left out.
             let boot = self.project_root.join("Library").join("ServerBoot.json");
@@ -1655,7 +1668,26 @@ impl EditorApp {
             copy_ok = false;
             r.warnings.push(format!("Imported-asset copy aborted: {err}"));
         }
-        put(&mut r, &root.join("ProjectSettings").join("ProjectSettings.json"), "ProjectSettings/ProjectSettings.json");
+        if profile.override_scenes {
+            let mut ps = e.settings().clone();
+            ps.build_scenes = profile.scenes.clone();
+            if let Some(first) = r.scenes.first() {
+                ps.start_scene = first.clone();
+            }
+            let text = crate::json_dump(&ps.to_json(), 2);
+            let staged = root.join("Library").join("BuildProjectSettings.json");
+            let unchanged = zengine_core::files::read_text_file(&staged).is_ok_and(|cur| cur == text);
+            if !unchanged {
+                let _ = zengine_core::files::write_text_file(&staged, &text);
+            }
+            put(&mut r, &staged, "ProjectSettings/ProjectSettings.json");
+        } else {
+            put(
+                &mut r,
+                &root.join("ProjectSettings").join("ProjectSettings.json"),
+                "ProjectSettings/ProjectSettings.json",
+            );
+        }
         // Every scene of the build list must have been copied (or it would be missing in the player).
         for s in r.scenes.clone() {
             if !written.contains(&s.replace('\\', "/")) {
@@ -1689,11 +1721,11 @@ impl EditorApp {
                 let _ = std::fs::remove_dir_all(&scripts_out);
             }
             let _ = std::fs::create_dir_all(&scripts_out);
-            let mut defines = e.settings().scripting_define_list();
-            if development {
+            let mut defines = e.settings().defines_for_profile(&profile);
+            if development && !defines.iter().any(|d| d == "DEVELOPMENT_BUILD") {
                 defines.push("DEVELOPMENT_BUILD".into());
             }
-            if server {
+            if server && !defines.iter().any(|d| d == "ZENGINE_SERVER") {
                 defines.push("ZENGINE_SERVER".into());
             }
             match e.scripts().compile_project(&root, &scripts_out, &r.platform, &defines) {
@@ -1983,7 +2015,10 @@ impl EditorApp {
     /// Builds the player into `out_dir`: (success, message). The report is kept and saved to
     /// Library/LastBuildReport.json.
     pub fn build_player(&mut self, out_dir: &Path) -> (bool, String) {
-        let development = self.engine.settings().development_build || self.args.development_build;
+        let profile_override = (!self.args.build_profile.is_empty()).then_some(self.args.build_profile.as_str());
+        let profile_dev =
+            self.engine.settings().effective_build_profile(profile_override).is_ok_and(|p| p.development_build);
+        let development = profile_dev || self.args.development_build;
         self.begin_progress("Building the player", &out_dir.to_string_lossy(), false, true);
         let report = self.run_build(out_dir, development);
         self.end_progress();
@@ -2012,10 +2047,14 @@ impl EditorApp {
         (true, msg)
     }
 
-    /// Build Settings' Build / Build And Run: builds into the output folder of the settings at the next frame.
+    /// Build Profiles' Build / Build And Run: builds into the output folder of the active profile at the next frame.
     pub fn request_build(&mut self, run: bool) {
         self.build_pipeline.requested = Some(Box::new(move |a: &mut EditorApp| {
-            let out = PathBuf::from(&a.engine.settings().build_output);
+            let out = {
+                let s = a.engine.settings();
+                let profile = s.effective_build_profile(None).expect("default profile");
+                s.default_profile_output(&profile, &a.project_root)
+            };
             let (ok, err) = a.build_player(&out);
             match (ok, err == BUILD_CANCELLED) {
                 (true, _) => a.set_status("Build succeeded", 0),
@@ -2053,10 +2092,10 @@ impl EditorApp {
 
     pub fn draw_build_window(&mut self) {
         self.dock_window(
-            "Build Settings",
+            "Build Profiles",
             Vec2::new(900.0, 640.0),
             |a| &mut a.show.build,
-            |app| app.toolkit_window("Build Settings", |f, app| app.build_build_settings_ui(f), None, 0.0, 0.0),
+            |app| app.toolkit_window("Build Profiles", |f, app| app.build_build_profiles_ui(f), None, 0.0, 0.0),
         );
     }
 }

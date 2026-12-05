@@ -77,6 +77,7 @@ fn with_diagnostics_data(mut e: CliError, data: Json) -> CliError {
 pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
     match &b.sub {
         Some(BuildSub::Targets) => return Ok(targets(g)),
+        Some(BuildSub::Profiles) => return profiles(g),
         Some(BuildSub::Report) => {
             let root = project::find(g.project.as_deref())?;
             let p = root.join("Library").join("LastBuildReport.json");
@@ -89,14 +90,11 @@ pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
     let root = project::find(g.project.as_deref())?;
     project::ensure_closed(&root)?;
     let settings = project::settings(&root)?;
+    let profile =
+        settings.effective_build_profile(b.args.profile.as_deref()).map_err(|e| CliError::new(Kind::NotFound, e))?;
     let out_dir = match &b.args.out {
         Some(o) => abs(o),
-        None if !settings.build_output.is_empty() => root.join(&settings.build_output),
-        None => {
-            let product: String =
-                settings.product_name.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
-            root.join("Build").join(product)
-        }
+        None => settings.default_profile_output(&profile, &root),
     };
     let editor = spawn::find_tool(Tool::Editor, g.editor.as_deref())?;
     let report_path = root.join("Library").join("LastBuildReport.json");
@@ -104,6 +102,10 @@ pub fn build(g: &Global, b: &BuildCmd, out: &Out) -> CliResult<Report> {
     let mut args = base_args(g, &root);
     args.push("--build".into());
     args.push(out_dir.as_os_str().into());
+    if let Some(name) = &b.args.profile {
+        args.push("--build-profile".into());
+        args.push(name.into());
+    }
     if b.args.development {
         args.push("--development-build".into());
     }
@@ -169,16 +171,84 @@ fn build_summary(r: &Json) -> String {
     if r["success"].as_bool() != Some(true) {
         return format!("Build failed: {}", r["error"].as_str().unwrap_or("?"));
     }
+    let profile = r["profile"].as_str().filter(|s| !s.is_empty());
+    let head = match profile {
+        Some(name) => format!("{} / {}", name, r["platform"].as_str().unwrap_or("")),
+        None => r["platform"].as_str().unwrap_or("").to_string(),
+    };
     format!(
-        "Build succeeded: {}\n  {} ({}), {} files, {:.1} MB, {:.1} s\n  scenes: {}",
+        "Build succeeded: {}\n  {head} ({}), {} files, {:.1} MB, {:.1} s\n  scenes: {}",
         r["outputPath"].as_str().unwrap_or(""),
-        r["platform"].as_str().unwrap_or(""),
         if r["developmentBuild"].as_bool() == Some(true) { "development" } else { "release" },
         r["files"].as_array().map_or(0, Vec::len),
         r["totalSize"].as_f64().unwrap_or(0.0) / 1048576.0,
         r["totalMs"].as_f64().unwrap_or(0.0) / 1000.0,
         r["scenes"].as_array().into_iter().flatten().filter_map(Json::as_str).collect::<Vec<_>>().join(", ")
     )
+}
+
+fn profiles(g: &Global) -> CliResult<Report> {
+    let root = project::find(g.project.as_deref())?;
+    let s = project::settings(&root)?;
+    if s.build_profiles.is_empty() {
+        let eff = s.effective_build_profile(None).expect("legacy fallback");
+        let target = zengine_engine::BuildProfile::target_name(eff.target);
+        let backend = if eff.target == 2 {
+            "mono"
+        } else if eff.scripting_backend == 1 {
+            "aot"
+        } else {
+            "coreclr"
+        };
+        return Ok(Report::new(json!({
+            "active": Json::Null,
+            "profiles": [],
+            "effective": {
+                "target": target,
+                "scriptingBackend": backend,
+                "developmentBuild": eff.development_build,
+                "serverBuild": eff.server_build,
+                "output": s.default_profile_output(&eff, &root).display().to_string(),
+            }
+        }))
+        .human(format!("No build profiles configured yet (using {target}, {backend}).")));
+    }
+    let active_idx = s.active_profile_index();
+    let list: Vec<Json> = s
+        .build_profiles
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let mut j = p.to_json_full();
+            if let Some(m) = j.as_object_mut() {
+                m.insert("active".into(), json!(active_idx == Some(i)));
+                m.insert("resolvedOutput".into(), json!(s.default_profile_output(p, &root).display().to_string()));
+            }
+            j
+        })
+        .collect();
+    let mut human = Vec::new();
+    for (i, p) in s.build_profiles.iter().enumerate() {
+        let mark = if active_idx == Some(i) { "*" } else { " " };
+        let target = zengine_engine::BuildProfile::target_name(p.target);
+        let backend = if p.target == 2 {
+            "mono"
+        } else if p.scripting_backend == 1 {
+            "aot"
+        } else {
+            "coreclr"
+        };
+        let kind = if p.target != 2 && p.server_build {
+            "server"
+        } else if p.development_build {
+            "development"
+        } else {
+            "release"
+        };
+        let out_dir = s.default_profile_output(p, &root);
+        human.push(format!("{mark} {}  ({target}, {backend}, {kind}) -> {}", p.name, out_dir.display()));
+    }
+    Ok(Report::new(json!({"active": s.active_build_profile, "profiles": list})).human(human.join("\n")))
 }
 
 /// This machine's OS builds with both backends; another OS needs its prebuilt player in the editor's

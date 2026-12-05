@@ -121,6 +121,30 @@ fn project_lifecycle() {
     let (_, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "buildScenes.0.path"]);
     assert_eq!(env["data"]["value"], "Assets/Scenes/Main.scene");
 
+    // Build profiles: empty at creation, configurable via settings, listed by `build profiles`.
+    let (code, env) = zengine(&["-p", &p(&root), "build", "profiles"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["profiles"], serde_json::json!([]));
+    let bad_profile = r#"{"target":"windows"}"#;
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "buildProfiles.0", bad_profile]);
+    assert_eq!(code, 10, "a profile without name is rejected: {env}");
+    let profile = r#"{"name":"Release Win","target":"windows","scriptingBackend":"coreclr","developmentBuild":false,"serverBuild":false,"scriptingDefines":"","output":"","overrideScenes":false,"scenes":[]}"#;
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "buildProfiles.0", profile]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) =
+        zengine(&["-p", &p(&root), "project", "settings", "set", "buildProfiles.0.developmentBuild", "true"]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "activeBuildProfile", "Release Win"]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&["-p", &p(&root), "build", "profiles"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["active"], "Release Win");
+    assert_eq!(env["data"]["profiles"][0]["name"], "Release Win");
+    assert_eq!(env["data"]["profiles"][0]["developmentBuild"], true);
+    let (code, env) = zengine(&["-p", &p(&root), "build", "--profile", "NoSuchProfile"]);
+    assert_eq!(code, 11, "{env}");
+    assert_eq!(env["errors"][0]["code"], "NOT_FOUND");
+
     // Numeric segments name string keys in objects ("layers": {"0": "Default", ...}).
     let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "get", "layers.0"]);
     assert_eq!(code, 0, "{env}");

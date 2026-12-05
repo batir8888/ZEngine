@@ -79,9 +79,10 @@
 | `project upgrade [--dry-run]` | offline | обновление формата проекта до версии редактора |
 | `project clean --library\|--temp\|--logs\|--all [--dry-run]` | offline | удаление генерируемых папок |
 | `project open [--scene S]` | launch | открыть проект в окне редактора (с сервером управления, `--remote`) и сразу вернуться |
-| `build [--out DIR] [--development] [--target windows\|linux] [--backend coreclr\|aot] [--server]` | batch | сборка плеера; `data` — `Library/LastBuildReport.json`. `--target`, `--backend` и `--server` заменяют выбор Build Settings на эту сборку. Другая ОС берёт плеер, ZEngine.dll, рантайм .NET и DXC из `players/<rid>/` редактора (нет их — `BUILD_FAILED` с путём); `--backend aot` — NativeAOT, только под ОС этой машины; `--server` — выделенный сервер (`boot.json`, без текстур, звука и шрифтов) |
+| `build [--profile NAME] [--out DIR] [--development] [--target windows\|linux\|web] [--backend coreclr\|aot] [--server]` | batch | сборка плеера; `data` — `Library/LastBuildReport.json`. `--profile` выбирает профиль из `buildProfiles`, а `--target`, `--backend` и `--server` заменяют его настройки на эту сборку. Другая ОС берёт плеер, ZEngine.dll, рантайм .NET и DXC из `players/<rid>/` редактора (нет их — `BUILD_FAILED` с путём); `--backend aot` — NativeAOT, только под ОС этой машины; `--server` — выделенный сервер (`boot.json`, без текстур, звука и шрифтов) |
 | `build report` | offline | последний отчёт сборки |
 | `build targets` | offline | доступные цели и бэкенды: ОС этой машины (coreclr, aot) и другая, если у редактора есть `players/<rid>/` (coreclr) |
+| `build profiles` | offline | список профилей сборки из `ProjectSettings.json` и активный профиль |
 | `test run [--platform edit\|play\|all] [--filter TEXT] [--results FILE]` | batch | тесты проекта; `data.summary` и `data.failures` с сообщениями и стеком, NUnit XML на диске |
 | `test list [--platform edit\|play\|all] [--filter TEXT]` | batch/live | тесты: `id`, `fullName`, класс, сборка, `mode`, категории, `ignored` (в открытом редакторе — через него, как команды C#-кода) |
 | `scripts exec <Namespace.Class.Method>` | batch | статический метод editor-кода (`--execute-method`) |
@@ -344,7 +345,7 @@ zengine -p C:\Games\Demo editor stop --save
 * `zengine-editor --log-file <path>`: журнал в указанный файл (раньше — только папка пользователя или `Logs/editor.log`).
 * `zengine-editor --remote [--remote-port N]` и настройка Preferences > Allow local agents: сервер управления (см. выше).
   Очередь вызовов разбирается раз в кадр (до 8 мс), вызов будит простаивающий редактор.
-* `zengine-editor --build <dir> --development-build`: development-сборка независимо от Build Settings.
+* `zengine-editor --build <dir> [--build-profile <name>] --development-build`: выбор профиля и development-сборка независимо от активного профиля.
 * `zengine-editor --project <dir> --rpc <метод> [--rpc-params <json|@файл>] [--rpc-result <файл>]`: метод сервера
   управления на C#-коде проекта (`scripts.*`, `cmd.*`, `schema.script/api`) без окна; ответ JSON-RPC — в файл (или
   stdout), код выхода — как у `zengine`.
@@ -353,7 +354,7 @@ zengine -p C:\Games\Demo editor stop --save
 * `tools/apidocs/apidump` вызывает дампер API из `ZEngine.dll` (`ZEngine.ApiDump`) — тот же, что `zengine schema api`.
 * `zengine-player --log-file <path>` и `--no-audio` (без аудиоустройства — тихие автоматические прогоны).
 * `zengine-player --remote [--remote-port N]`: сервер управления в игре и выделенном сервере (см. «Запущенная игра»).
-* `zengine-editor --build <dir> --build-target windows|linux --scripting-backend coreclr|aot --server-build`: цель, бэкенд и вид сборки вместо Build Settings.
+* `zengine-editor --build <dir> --build-target windows|linux --scripting-backend coreclr|aot --server-build`: цель, бэкенд и вид сборки вместо активного профиля Build Profiles.
 * `zengine_core::log::set_stdout(false)` выключает копию журнала движка в stdout. `zengine` вызывает её, чтобы
   stdout содержал только результат; предупреждения и ошибки движка, записанные во время команды, попадают
   в `warnings` с префиксом `engine:`.

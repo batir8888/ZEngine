@@ -398,13 +398,15 @@ pub struct Args {
     pub frames: i32,
     pub play: bool,
     pub build: PathBuf,
-    /// `--development-build`: the `--build` makes a development player whatever the Build Settings say.
+    /// `--build-profile <name>`: the build profile to use for `--build` instead of the active one.
+    pub build_profile: String,
+    /// `--development-build`: the `--build` makes a development player whatever the Build Profiles say.
     pub development_build: bool,
-    /// `--build-target windows|linux|web`: the target of `--build` instead of the Build Settings one.
+    /// `--build-target windows|linux|web`: the target of `--build` instead of the Build Profile's one.
     pub build_target: String,
-    /// `--scripting-backend coreclr|aot`: the scripting backend of `--build` instead of the Build Settings one.
+    /// `--scripting-backend coreclr|aot`: the scripting backend of `--build` instead of the Build Profile's one.
     pub scripting_backend: String,
-    /// `--server-build`: a dedicated server build, whatever the Build Settings say.
+    /// `--server-build`: a dedicated server build, whatever the Build Profiles say.
     pub server_build: bool,
     /// `--log-file <path>`: the log goes there instead of the user folder / the project's Logs/editor.log.
     pub log_file: PathBuf,
@@ -456,6 +458,7 @@ impl Args {
                 "--frames" => a.frames = next().parse().unwrap_or(-1),
                 "--play" => a.play = true,
                 "--build" => a.build = next().into(),
+                "--build-profile" => a.build_profile = next(),
                 "--development-build" => a.development_build = true,
                 "--build-target" => a.build_target = next(),
                 "--scripting-backend" => a.scripting_backend = next(),
@@ -993,8 +996,8 @@ impl EditorApp {
 
         // Batch modes (no window, for CI):
         //   zengine-editor --create-project <dir>
-        //   zengine-editor --project <dir> --build <outDir> [--development-build] [--build-target windows|linux|web]
-        //                [--scripting-backend coreclr|aot] [--server-build]
+        //   zengine-editor --project <dir> --build <outDir> [--build-profile <name>] [--development-build]
+        //                [--build-target windows|linux|web] [--scripting-backend coreclr|aot] [--server-build]
         // Any mode: --log-file <path> (the log file instead of the user folder / <project>/Logs/editor.log).
         //   zengine-editor --project <dir> --run-tests [--test-platform editmode|playmode|all] [--test-filter text]
         //                [--test-results file.xml]          exit code: 0 passed, 2 failed tests, 3 could not run
@@ -2500,11 +2503,9 @@ impl EditorApp {
 
     pub fn build_and_run(&mut self) {
         let out = {
-            let mut ps = self.engine.settings_mut();
-            if ps.build_output.is_empty() {
-                ps.build_output = self.project_root.join("Build").join(&ps.product_name).to_string_lossy().into_owned();
-            }
-            PathBuf::from(&ps.build_output)
+            let ps = self.engine.settings();
+            let profile = ps.effective_build_profile(None).expect("default profile");
+            ps.default_profile_output(&profile, &self.project_root)
         };
         let (ok, msg) = self.build_player(&out);
         if !ok && msg == panels::build_pipeline::BUILD_CANCELLED {
@@ -2515,7 +2516,7 @@ impl EditorApp {
             }
         } else {
             self.show.build = true;
-            self.set_status("Build failed — see Build Settings", 2);
+            self.set_status("Build failed — see Build Profiles", 2);
         }
     }
 }

@@ -190,13 +190,14 @@ mode: batch · writes the project
 
 | Argument | | Description |
 |---|---|---|
-| `--out <DIR>` |  | Output folder (default: the Build Settings folder, else Build/<ProductName>) |
-| `--development` |  | Development build, whatever the Build Settings say |
-| `--target <TARGET>` | windows \| linux \| web | Target platform instead of the Build Settings one (another OS needs the editor's players/<rid>/: `build targets`) |
-| `--backend <BACKEND>` | coreclr \| aot | Scripting backend instead of the Build Settings one (aot: NativeAOT, for this machine's OS only) |
+| `--profile <NAME>` |  | Build profile name from ProjectSettings.json (default: activeBuildProfile) |
+| `--out <DIR>` |  | Output folder (default: the Build Profile folder, else Build/<ProductName>-<Profile>) |
+| `--development` |  | Development build, whatever the Build Profile says |
+| `--target <TARGET>` | windows \| linux \| web | Target platform instead of the Build Profile one (another OS needs the editor's players/<rid>/: `build targets`) |
+| `--backend <BACKEND>` | coreclr \| aot | Scripting backend instead of the Build Profile one (aot: NativeAOT, for this machine's OS only) |
 | `--server` |  | Dedicated server build (no window, renderer or audio; textures, audio and fonts left out) |
 
-Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_INVALID`, `PROJECT_LOCKED`, `COMPILE_ERRORS`, `BUILD_FAILED`, `TOOL_MISSING`, `TIMEOUT`
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_INVALID`, `PROJECT_LOCKED`, `NOT_FOUND`, `COMPILE_ERRORS`, `BUILD_FAILED`, `TOOL_MISSING`, `TIMEOUT`
 
 ### `zengine build report`
 
@@ -213,6 +214,14 @@ Build targets and scripting backends this machine can build
 mode: offline
 
 Errors: `USAGE`, `INTERNAL`
+
+### `zengine build profiles`
+
+Build profiles configured in ProjectSettings.json
+
+mode: offline
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_INVALID`
 
 ### `zengine test list`
 

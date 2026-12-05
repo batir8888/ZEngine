@@ -286,16 +286,19 @@ pub struct BuildCmd {
 
 #[derive(Args, Debug)]
 pub struct BuildArgs {
-    /// Output folder (default: the Build Settings folder, else Build/<ProductName>)
+    /// Build profile name from ProjectSettings.json (default: activeBuildProfile)
+    #[arg(long, value_name = "NAME")]
+    pub profile: Option<String>,
+    /// Output folder (default: the Build Profile folder, else Build/<ProductName>-<Profile>)
     #[arg(long, value_name = "DIR")]
     pub out: Option<PathBuf>,
-    /// Development build, whatever the Build Settings say
+    /// Development build, whatever the Build Profile says
     #[arg(long)]
     pub development: bool,
-    /// Target platform instead of the Build Settings one (another OS needs the editor's players/<rid>/: `build targets`)
+    /// Target platform instead of the Build Profile one (another OS needs the editor's players/<rid>/: `build targets`)
     #[arg(long, value_enum)]
     pub target: Option<BuildTarget>,
-    /// Scripting backend instead of the Build Settings one (aot: NativeAOT, for this machine's OS only)
+    /// Scripting backend instead of the Build Profile one (aot: NativeAOT, for this machine's OS only)
     #[arg(long, value_enum)]
     pub backend: Option<ScriptingBackend>,
     /// Dedicated server build (no window, renderer or audio; textures, audio and fonts left out)
@@ -325,6 +328,8 @@ pub enum BuildSub {
     Report,
     /// Build targets and scripting backends this machine can build
     Targets,
+    /// Build profiles configured in ProjectSettings.json
+    Profiles,
 }
 
 impl BuildSub {
@@ -332,6 +337,7 @@ impl BuildSub {
         match self {
             BuildSub::Report => "report",
             BuildSub::Targets => "targets",
+            BuildSub::Profiles => "profiles",
         }
     }
 }

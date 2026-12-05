@@ -44,5 +44,5 @@ pub use engine::{
 };
 pub use native::minimal_native_api;
 pub use scaffold::{create_project_from_template, create_project_on_disk, is_project_directory};
-pub use settings::{ANTIALIASING_NAMES, BUILTIN_TAGS, BuildScene, ProjectSettings, UPSCALING_NAMES};
+pub use settings::{ANTIALIASING_NAMES, BUILTIN_TAGS, BuildProfile, BuildScene, ProjectSettings, UPSCALING_NAMES};
 pub use test_session::{TestResult, TestSession};

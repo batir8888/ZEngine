@@ -121,7 +121,7 @@ release и кладёт рядом с бинарниками в `rust/target/rel
 
 ## Сборка игр под другую ОС и NativeAOT
 
-Build Settings (и `zengine build --target windows|linux --backend coreclr|aot`) собирают игру под Windows x64 или
+Build Profiles (и `zengine build --profile <имя>` / `--target windows|linux --backend coreclr|aot`) собирают игру под Windows x64 или
 Linux x64 с любой из этих ОС, со скриптами на одном из двух бэкендов:
 
 | Бэкенд | Что в сборке | Под какую ОС |
@@ -158,7 +158,7 @@ Roslyn — `managed\aot\ZEngine.dll`: его собирает `dist.ps1`, вру
 
 ## Веб-сборки
 
-Платформа Web в Build Settings (и `zengine build --target web`) собирает игру для браузера: `index.html`, плеер и
+Профиль для платформы Web в Build Profiles (и `zengine build --target web`) собирает игру для браузера: `index.html`, плеер и
 `game.pak` (сцены, ассеты и шейдеры, заранее скомпилированные для обоих API браузера). Плеер рисует через WebGPU — свой
 бэкенд движка на `webgpu.h` (порт `emdawnwebgpu` Emscripten), тот же рендерер, что на D3D12 и Vulkan. Где браузер не даёт
 WebGPU, он берёт WebGL 2 (свой бэкенд на `glow`, с урезанной графикой, см. ограничения ниже); `?webgl` в адресе страницы включает
