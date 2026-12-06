@@ -44,7 +44,7 @@ scripts\build-fast.cmd       rem → dist\ быстрее: всё с thin LTO
 ```bat
 scripts\player-windows.cmd   rem players\win-x64\
 scripts\player-linux.cmd     rem players\linux-x64\ (кросс-компиляция cargo-zigbuild)
-scripts\player-web.cmd       rem players\web\ (WebGPU и WebGL 2, плеер с .NET)
+scripts\player-web.cmd       rem players\web\ и players\web-mt\ (WebGPU и WebGL 2, плеер с .NET, одно- и многопоточный)
 ```
 
 Управляемый слой (ZEngine.dll и Roslyn) по умолчанию прекомпилируется ReadyToRun — редактор стартует и впервые
@@ -195,17 +195,20 @@ WebGL 2) и отдают всем страницам ту видеокарту, 
 языку браузера), как назначить браузеру дискретную видеокарту в «Параметры → Система → Дисплей → Графика»; закрытая
 подсказка на этом сайте больше не появляется. Встроенные AMD от дискретных по имени не отличить, им подсказки нет.
 
-Плееры для браузера редактор берёт из `players\web\` (с .NET — из `players\web\dotnet\`). Их собирают Emscripten SDK
-6.0.2 в `rust\.emsdk` и, для плеера с .NET, отдельный .NET SDK 11 с workload `wasm-tools` в `rust\.dotnet` (в системный
-.NET workload без прав администратора не поставить). Версия Emscripten — та же, что приносит workload .NET 11: он
-линкует движок с Mono в один модуль. Порт `emdawnwebgpu` Emscripten SDK скачивает при первой сборке плеера; кэш
-Emscripten у workload заморожен, поэтому `players.ps1` линкует плеер с .NET с копией этого кэша в `rust\.dotnet\emcache`
-(около 400 МБ) и кладёт туда порт. Оба скрипта скачивают около 1,5 ГБ:
+Плееры для браузера редактор берёт из `players\web\` (и `players\web-mt\` при включённой в профиле сборки опции
+«Enable Multithreading», с .NET — из `players\web[-mt]\dotnet\`, для Mono AOT — из `players\web[-mt]\aot-sdk\`). Их
+собирают Emscripten SDK 6.0.2 в `rust\.emsdk` и, для плеера с .NET, отдельный .NET SDK 11 с workload `wasm-tools`
+(и `wasm-experimental` для `web-mt`) в `rust\.dotnet` (в системный .NET workload без прав администратора не поставить).
+Версия Emscripten — та же, что приносит workload .NET 11: он линкует движок с Mono в один модуль. Порт `emdawnwebgpu`
+Emscripten SDK скачивает при первой сборке плеера; кэш Emscripten у workload заморожен, поэтому `players.ps1` линкует
+плеер с .NET с копией этого кэша в `rust\.dotnet\emcache` (около 400 МБ) и кладёт туда порт. Оба скрипта скачивают
+около 1,5 ГБ; для `web-mt` `players.ps1` сам проверяет и при необходимости доустанавливает nightly Rust (`rust-src`)
+и workload `wasm-experimental` (`fetch-dotnet-wasm.ps1 -Threads`):
 
 ```bat
 powershell -ExecutionPolicy Bypass -File scripts\fetch-emsdk.ps1        rem Emscripten SDK в rust\.emsdk
 powershell -ExecutionPolicy Bypass -File scripts\fetch-dotnet-wasm.ps1  rem .NET SDK + wasm-tools в rust\.dotnet
-scripts\player-web.cmd                                                 rem или scripts\build-release.cmd -Players web
+scripts\player-web.cmd                                                 rem собирает players\web\ и players\web-mt\ (или -Players web,web-mt в build-release.cmd)
 ```
 
 Ограничения: браузер не ждёт GPU, поэтому `ComputeBuffer.GetData` бросает исключение — буферы читает
