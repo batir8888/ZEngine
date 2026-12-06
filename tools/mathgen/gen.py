@@ -76,7 +76,10 @@ class Writer:
     def __call__(self, s=''):
         if s.startswith('}'):
             self.depth -= 1
-        self.lines.append(('    ' * self.depth + s) if s else '')
+        if s.startswith('#'):
+            self.lines.append(s)
+        else:
+            self.lines.append(('    ' * self.depth + s) if s else '')
         if s.endswith('{') and not s.startswith('}'):
             self.depth += 1
 
@@ -164,9 +167,20 @@ def gen_vector(w, b, n):
         w()
         w(f'public static readonly {T} zero;')
     w()
-    for params, body in vector_ctors(b, n):
-        # float4 is built in a register: four field stores read back by one 16-byte load stall the CPU.
-        if b == 'float' and n == 4:
+    ctors = vector_ctors(b, n)
+    simd = b == 'float' and n == 4
+    if simd:
+        # On ZENGINE_WEB (32-bit Mono WASM), jiterpreter miscompiles Vector128 + Unsafe.BitCast and shifts float4
+        # slots on the stack; emit plain scalar assignments there and keep Vector128 on desktop / NativeAOT.
+        w('#if ZENGINE_WEB')
+        for params, body in ctors:
+            if params == [(T, 'xyzw')]:
+                body = ['this = xyzw;']
+            w(INL)
+            w(f'public {T}({", ".join(f"{t} {p}" for t, p in params)}) {{ {" ".join(body)} }}')
+        w('#else')
+        for params, body in ctors:
+            # float4 is built in a register: four field stores read back by one 16-byte load stall the CPU.
             if params == [(S, 'v')]:
                 body = ['this = F(Vector128.Create(v));']
             else:
@@ -178,8 +192,13 @@ def gen_vector(w, b, n):
                     body = [f'this = F(Vector128.Create({parts[0]}));']
                 else:
                     body = [f'this = F(Vector128.Create({", ".join(parts)}));']
-        w(INL)
-        w(f'public {T}({", ".join(f"{t} {p}" for t, p in params)}) {{ {" ".join(body)} }}')
+            w(INL)
+            w(f'public {T}({", ".join(f"{t} {p}" for t, p in params)}) {{ {" ".join(body)} }}')
+        w('#endif')
+    else:
+        for params, body in ctors:
+            w(INL)
+            w(f'public {T}({", ".join(f"{t} {p}" for t, p in params)}) {{ {" ".join(body)} }}')
     w()
     # Conversions.
     w(f'{INL} public static implicit operator {T}({S} v) => new {T}(v);')
@@ -189,10 +208,8 @@ def gen_vector(w, b, n):
         w(f'{INL} public static {kw} operator {T}({src}{n} v) => new {T}(v);')
     w()
 
-    simd = b == 'float' and n == 4
-
-    def binop(op, ret, lt, rt, le, re):
-        if simd and op in '+-*/' and ret == T:
+    def binop(op, ret, lt, rt, le, re, use_simd=simd):
+        if use_simd and op in '+-*/' and ret == T:
             v = lambda t, e: f'V({e})' if t == T else f'Vector128.Create({e})'
             w(f'{INL} public static {ret} operator {op}({lt} lhs, {rt} rhs) => F({v(lt, "lhs")} {op} {v(rt, "rhs")});')
             return
@@ -203,18 +220,33 @@ def gen_vector(w, b, n):
     sl = lambda ch: 'lhs'
     sr = lambda ch: 'rhs'
 
-    def three(op, ret):
-        binop(op, ret, T, T, vl, vr)
-        binop(op, ret, T, S, vl, sr)
-        binop(op, ret, S, T, sl, vr)
+    def three(op, ret, use_simd=simd):
+        binop(op, ret, T, T, vl, vr, use_simd)
+        binop(op, ret, T, S, vl, sr, use_simd)
+        binop(op, ret, S, T, sl, vr, use_simd)
 
     if b in NUMERIC:
-        for op in ['*', '+', '-', '/', '%']:
-            three(op, T)
+        if simd:
+            w('#if ZENGINE_WEB')
+            for op in ['*', '+', '-', '/']:
+                three(op, T, False)
+            w('#else')
+            for op in ['*', '+', '-', '/']:
+                three(op, T, True)
+            w('#endif')
+            three('%', T, False)
+        else:
+            for op in ['*', '+', '-', '/', '%']:
+                three(op, T)
         one = lit(b, 1)
         if simd:
+            w('#if ZENGINE_WEB')
+            w(f'{INL} public static {T} operator ++({T} val) => new {T}({", ".join(f"val.{ch} + {one}" for ch in c)});')
+            w(f'{INL} public static {T} operator --({T} val) => new {T}({", ".join(f"val.{ch} - {one}" for ch in c)});')
+            w('#else')
             w(f'{INL} public static {T} operator ++({T} val) => F(V(val) + Vector128<float>.One);')
             w(f'{INL} public static {T} operator --({T} val) => F(V(val) - Vector128<float>.One);')
+            w('#endif')
         else:
             w(f'{INL} public static {T} operator ++({T} val) => new {T}({", ".join(f"val.{ch} + {one}" for ch in c)});')
             w(f'{INL} public static {T} operator --({T} val) => new {T}({", ".join(f"val.{ch} - {one}" for ch in c)});')
@@ -222,7 +254,11 @@ def gen_vector(w, b, n):
             three(op, B)
         neg = (lambda ch: f'unchecked((uint)-val.{ch})') if b == 'uint' else (lambda ch: f'-val.{ch}')
         if simd:   # flips the sign bit, as the scalar negation (0 - x would turn -0 into +0)
+            w('#if ZENGINE_WEB')
+            w(f'{INL} public static {T} operator -({T} val) => new {T}({", ".join(neg(ch) for ch in c)});')
+            w('#else')
             w(f'{INL} public static {T} operator -({T} val) => F(V(val) ^ Vector128.Create(-0.0f));')
+            w('#endif')
         else:
             w(f'{INL} public static {T} operator -({T} val) => new {T}({", ".join(neg(ch) for ch in c)});')
         w(f'{INL} public static {T} operator +({T} val) => new {T}({", ".join(f"+val.{ch}" for ch in c)});')
@@ -286,8 +322,12 @@ def file_vectors(b):
     w = Writer()
     w(HEADER)
     for u in ['System', 'System.ComponentModel', 'System.Globalization', 'System.Runtime.CompilerServices',
-              'System.Runtime.InteropServices'] + (['System.Runtime.Intrinsics'] if b == 'float' else []):
+              'System.Runtime.InteropServices']:
         w(f'using {u};')
+    if b == 'float':
+        w('#if !ZENGINE_WEB')
+        w('using System.Runtime.Intrinsics;')
+        w('#endif')
     w()
     w('namespace ZEngine')
     w('{')
@@ -573,7 +613,16 @@ def gen_fn(w, f, b, mode, n):
         if isinstance(body, tuple):
             w(f'{INL} public static {ret} {f.name}({params}) {{ {body[0]} return {body[1]}; }}')
             return
-        w(f'{INL} public static {ret} {f.name}({params}) => {subst(expr if body == "VEC" else body, b, f.params, None)};')
+        simd_expr = subst(expr if body == 'VEC' else body, b, f.params, None)
+        if 'Vector128' in simd_expr:
+            scalar_body = f'new {ret}({", ".join(subst(expr, b, f.params, ch) for ch in comps(n))})'
+            w('#if ZENGINE_WEB')
+            w(f'{INL} public static {ret} {f.name}({params}) => {scalar_body};')
+            w('#else')
+            w(f'{INL} public static {ret} {f.name}({params}) => {simd_expr};')
+            w('#endif')
+            return
+        w(f'{INL} public static {ret} {f.name}({params}) => {simd_expr};')
         return
     body = subst(expr, b, f.params, None) if mode == 'scalar' else \
         f'new {ret}({", ".join(subst(expr, b, f.params, ch) for ch in comps(n))})'
@@ -753,8 +802,11 @@ public static {S}4x4 fastinverse({S}4x4 m)
 def file_math():
     w = Writer()
     w(HEADER)
-    for u in ['System', 'System.Numerics', 'System.Runtime.CompilerServices', 'System.Runtime.Intrinsics']:
+    for u in ['System', 'System.Numerics', 'System.Runtime.CompilerServices']:
         w(f'using {u};')
+    w('#if !ZENGINE_WEB')
+    w('using System.Runtime.Intrinsics;')
+    w('#endif')
     w()
     w(PRAGMA)
     w('namespace ZEngine')

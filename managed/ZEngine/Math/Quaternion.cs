@@ -1,7 +1,9 @@
 using System;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+#if !ZENGINE_WEB
 using System.Runtime.Intrinsics;
+#endif
 
 #pragma warning disable CS8981 // lowercase type names (math, noise, quaternion, half), as in Unity.Mathematics
 namespace ZEngine
@@ -238,6 +240,12 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static quaternion mul(quaternion a, quaternion b)
         {
+#if ZENGINE_WEB
+            // Unity.Mathematics: a.wwww * b + (a.xyzx * b.wwwx + a.yzxy * b.zxyy) * (1, 1, 1, -1) - a.zxyz * b.yzxz, unrolled.
+            float ax = a.value.x, ay = a.value.y, az = a.value.z, aw = a.value.w, bx = b.value.x, by = b.value.y, bz = b.value.z, bw = b.value.w;
+            return new quaternion(aw * bx + (ax * bw + ay * bz) - az * by, aw * by + (ay * bw + az * bx) - ax * bz,
+                                  aw * bz + (az * bw + ax * by) - ay * bx, aw * bw - (ax * bx + ay * by) - az * bz);
+#else
             // a.wwww * b + (a.xyzx * b.wwwx + a.yzxy * b.zxyy) * (1, 1, 1, -1) - a.zxyz * b.yzxz on SIMD registers; the sign
             // flip of w is exact, so the bits match the scalar formula.
             Vector128<float> av = V(a.value), bv = V(b.value);
@@ -247,6 +255,7 @@ namespace ZEngine
                                   Vector128.Create(0.0f, 0.0f, 0.0f, -0.0f)) -
                                  Vector128.Shuffle(av, Vector128.Create(2, 0, 1, 2)) * Vector128.Shuffle(bv, Vector128.Create(1, 2, 0, 2));
             return new quaternion(F(r));
+#endif
         }
 
         // v rotated by q.
