@@ -27,6 +27,7 @@ pub(crate) trait OwnBackend: Send + Sync + 'static {
     const NAME: &'static str;
     const SRV_SLOTS: u32;
     const UAV_SLOTS: u32;
+    const SUPPORTS_BUNDLES: bool;
 
     type Device: OwnDevice<Self>;
     type CommandList: OwnCommandList<Self>;
@@ -39,6 +40,7 @@ pub(crate) trait OwnBackend: Send + Sync + 'static {
     type Swapchain: OwnSwapchain<Self>;
     type TimestampHeap: Send + Sync + 'static;
     type AccelStructure: Send + Sync + 'static;
+    type RenderBundle: Send + Sync + 'static;
     #[cfg(target_os = "emscripten")]
     type PendingReadBack: 'static;
 
@@ -64,6 +66,7 @@ pub(crate) trait OwnViewDesc: Send + Sync + 'static {
 }
 
 pub(crate) trait OwnSwapchain<B: OwnBackend + ?Sized>: 'static {
+    fn acquire(&mut self) -> Result<(), String>;
     fn back_buffer(&self) -> &B::Texture;
     fn has_buffers(&self) -> bool;
     fn size(&self) -> (u32, u32);
@@ -130,6 +133,10 @@ pub(crate) trait OwnCommandList<B: OwnBackend + ?Sized>: 'static {
     fn draw_indexed_multi(&mut self, draws: &[DrawIndexed]) -> Result<(), String>;
     fn resolve_timestamps(&mut self, heap: &B::TimestampHeap, count: u32, dst: &B::Buffer);
     fn set_constants(&mut self, slot: u32, data: &[u8]) -> Result<(), String>;
+    fn set_constant_buffer(&mut self, slot: u32, b: &B::Buffer, offset: u64);
+    fn begin_bundle(&mut self, colors: &[crate::rhi::Format], depth: Option<crate::rhi::Format>) -> Result<(), String>;
+    fn finish_bundle(&mut self) -> Result<B::RenderBundle, String>;
+    fn execute_bundle(&mut self, bundle: &B::RenderBundle);
     fn set_index_buffer(&mut self, b: &B::Buffer, offset: u64, wide: bool);
     fn set_pipeline(&mut self, p: &B::Pipeline);
     fn set_resources(&mut self, binds: &[OwnBind<'_, B>]) -> Result<(), String>;
@@ -157,6 +164,7 @@ macro_rules! impl_own_backend {
             const NAME: &'static str = crate::$m::NAME;
             const SRV_SLOTS: u32 = crate::$m::SRV_SLOTS;
             const UAV_SLOTS: u32 = crate::$m::UAV_SLOTS;
+            const SUPPORTS_BUNDLES: bool = crate::$m::SUPPORTS_BUNDLES;
 
             type Device = crate::$m::Device;
             type CommandList = crate::$m::CommandList;
@@ -169,6 +177,7 @@ macro_rules! impl_own_backend {
             type Swapchain = crate::$m::Swapchain;
             type TimestampHeap = crate::$m::TimestampHeap;
             type AccelStructure = crate::$m::AccelStructure;
+            type RenderBundle = crate::$m::RenderBundle;
             #[cfg(target_os = "emscripten")]
             type PendingReadBack = crate::$m::PendingReadBack;
 
@@ -213,6 +222,10 @@ macro_rules! impl_own_backend {
         }
 
         impl OwnSwapchain<$tag> for crate::$m::Swapchain {
+            #[inline(always)]
+            fn acquire(&mut self) -> Result<(), String> {
+                Self::acquire(self)
+            }
             #[inline(always)]
             fn back_buffer(&self) -> &crate::$m::Texture {
                 Self::back_buffer(self)
@@ -461,6 +474,26 @@ macro_rules! impl_own_backend {
             #[inline(always)]
             fn set_constants(&mut self, slot: u32, data: &[u8]) -> Result<(), String> {
                 Self::set_constants(self, slot, data)
+            }
+            #[inline(always)]
+            fn set_constant_buffer(&mut self, slot: u32, b: &crate::$m::Buffer, offset: u64) {
+                Self::set_constant_buffer(self, slot, b, offset)
+            }
+            #[inline(always)]
+            fn begin_bundle(
+                &mut self,
+                colors: &[crate::rhi::Format],
+                depth: Option<crate::rhi::Format>,
+            ) -> Result<(), String> {
+                Self::begin_bundle(self, colors, depth)
+            }
+            #[inline(always)]
+            fn finish_bundle(&mut self) -> Result<crate::$m::RenderBundle, String> {
+                Self::finish_bundle(self)
+            }
+            #[inline(always)]
+            fn execute_bundle(&mut self, bundle: &crate::$m::RenderBundle) {
+                Self::execute_bundle(self, bundle)
             }
             #[inline(always)]
             fn set_index_buffer(&mut self, b: &crate::$m::Buffer, offset: u64, wide: bool) {

@@ -120,8 +120,7 @@ VSOut VSMeshInst(VSInInst i) {
     return o;
 }
 
-#ifdef ZENGINE_BINDLESS
-// Bindless instanced lightmapped meshes: per-vertex uv2 stream + per-instance transform, material, atlas and ST.
+// Instanced lightmapped meshes: per-vertex uv2 stream + per-instance transform, lightmap ST (and bindless ids).
 struct VSInLMInst {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
     float2 uv2 : TEXCOORD1;
@@ -139,11 +138,12 @@ VSOut VSMeshLMInst(VSInLMInst i) {
     o.nrm = mul(i.nrm, n);
     o.uv = i.uv;
     o.uv2 = i.uv2 * i.lmSt.xy + i.lmSt.zw;
+#ifdef ZENGINE_BINDLESS
     o.matId = asuint(i.n0.w);
     o.lmTex = asuint(i.n1.w);
+#endif
     return o;
 }
-#endif
 
 struct VSInSkin {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;

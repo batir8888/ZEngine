@@ -77,6 +77,9 @@ const CPU_BLOCK: u32 = 256;
 
 /// The API's name, for users.
 pub const NAME: &str = "Direct3D 12";
+/// D3D12 uses bindless + MDI rather than WebGPU-style render bundles.
+pub const SUPPORTS_BUNDLES: bool = false;
+pub type RenderBundle = ();
 
 /// A render program's code as [`PipelineCache`] takes it.
 pub type Program = DxilProgram;
@@ -2088,6 +2091,11 @@ pub struct Swapchain {
 
 impl Swapchain {
     /// The buffer this frame draws into, until [`Device::present`].
+    /// Prepares the current back buffer for presentation (no-op on D3D12).
+    pub fn acquire(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn back_buffer(&self) -> &Texture {
         // SAFETY: reading the chain's index.
         &self.buffers[unsafe { self.chain.GetCurrentBackBufferIndex() } as usize]
@@ -2430,6 +2438,16 @@ impl CommandList {
         self.transition_buffer(b, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
         self.root_cbv(slot, b.address() + offset);
     }
+
+    pub fn begin_bundle(&mut self, _colors: &[Format], _depth: Option<Format>) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn finish_bundle(&mut self) -> Result<RenderBundle, String> {
+        Ok(())
+    }
+
+    pub fn execute_bundle(&mut self, _bundle: &RenderBundle) {}
 
     fn root_cbv(&mut self, slot: u32, address: u64) {
         // SAFETY: the address points into memory the list keeps.

@@ -390,6 +390,8 @@ pub(super) fn pick_and_sort_items<'a, B: OwnBackend>(
 pub(super) enum PoolKey<S: Copy + Eq> {
     /// Non-bindless fallback: one material pointer and mesh-pool page.
     Material(usize, usize),
+    /// Non-bindless lightmapped pooling: one material pointer, lightmap atlas pointer, and lightmap-pool page.
+    MaterialLm(usize, usize, usize),
     /// Bindless: double-sidedness, sampler, and mesh-pool page across materials.
     Bindless(bool, S, usize),
 }

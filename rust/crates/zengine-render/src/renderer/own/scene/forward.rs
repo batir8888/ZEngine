@@ -46,12 +46,65 @@ pub(super) struct ForwardPrograms<'a, B: OwnBackend> {
     pub(super) inst: &'a Program,
     pub(super) inst_bindless: Option<&'a Program>,
     pub(super) lm_bindless: Option<&'a Program>,
+    pub(super) lm_inst: Option<&'a Program>,
     pub(super) lit: &'a Program,
     pub(super) skinned: &'a Program,
     pub(super) sky: &'a Program,
     pub(super) samplers: CustomSamplers<B>,
     pub(super) white: &'a View,
     pub(super) custom_black: &'a View,
+}
+
+/// Persistent constant buffers (`b0`, `b7`) and small LRU cache of WebGPU render bundles for the main opaque pass.
+pub(super) struct BundleCache<B: OwnBackend> {
+    frame_cb: Option<B::Buffer>,
+    light_rows: Option<B::Buffer>,
+    /// High-water mark of rows written into `light_rows` on the previous frame (for minimal writes).
+    prev_light_rows: usize,
+    /// Key of the previous cache miss: a bundle is recorded only once the same static opaque key repeats on 2 frames,
+    /// avoiding throwaway bundle allocations when opaque transforms mutate every frame.
+    last_miss_key: u64,
+    /// `(key, bundle, draw_calls, objects, triangles)` — MRU at index 0, capped at 8 entries.
+    entries: Vec<(u64, B::RenderBundle, i32, i32, i32)>,
+}
+
+impl<B: OwnBackend> Default for BundleCache<B> {
+    fn default() -> Self {
+        BundleCache { frame_cb: None, light_rows: None, prev_light_rows: 0, last_miss_key: 0, entries: Vec::new() }
+    }
+}
+
+impl<B: OwnBackend> BundleCache<B> {
+    fn ensure_buffers(&mut self, device: &B::Device) -> Result<(&B::Buffer, &B::Buffer), String> {
+        let usage = rhi::BufferUsage::READ;
+        if self.frame_cb.is_none() {
+            let size = (std::mem::size_of::<FrameCb>() as u64).next_multiple_of(256);
+            self.frame_cb = Some(device.create_buffer(size, usage)?);
+        }
+        if self.light_rows.is_none() {
+            let size = ((light_clusters::LIGHT_ROWS_MAX * 16) as u64).next_multiple_of(256);
+            self.light_rows = Some(device.create_buffer(size, usage)?);
+        }
+        Ok((self.frame_cb.as_ref().expect("frame_cb"), self.light_rows.as_ref().expect("light_rows")))
+    }
+
+    fn get(&mut self, key: u64) -> Option<(&B::RenderBundle, i32, i32, i32)> {
+        let pos = self.entries.iter().position(|e| e.0 == key)?;
+        if pos != 0 {
+            let entry = self.entries.remove(pos);
+            self.entries.insert(0, entry);
+        }
+        let e = &self.entries[0];
+        Some((&e.1, e.2, e.3, e.4))
+    }
+
+    fn insert(&mut self, key: u64, bundle: B::RenderBundle, draw_calls: i32, objects: i32, triangles: i32) {
+        self.entries.retain(|e| e.0 != key);
+        self.entries.insert(0, (key, bundle, draw_calls, objects, triangles));
+        if self.entries.len() > 8 {
+            self.entries.truncate(8);
+        }
+    }
 }
 
 /// Disjoint state needed to execute [`CameraEvent`] command buffers inside [`record_main_pass`].
@@ -105,6 +158,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     timers: &mut Timers<B>,
     capture: &mut Capture,
     stats: &mut RendererStats,
+    bundles: &mut BundleCache<B>,
     mut cmds: Option<ForwardCmds<'_, B>>,
 ) -> Result<(Option<ViewCulling<B>>, Span), String> {
     let overdraw = targets.draw_mode == DrawMode::Overdraw;
@@ -334,10 +388,21 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     list.bind_for_draws();
     set_main_targets::<B>(list, targets);
     let main_span = timers.begin(list, "GPU.Main");
-    list.set_constants(0, bytemuck::bytes_of(f))?;
     debug_assert!(light_rows.len() <= light_clusters::LIGHT_ROWS_MAX);
+    let active_light_rows = light_rows.len();
     light_rows.resize(light_clusters::LIGHT_ROWS_MAX, [0.0; 4]);
-    list.set_constants(7, bytemuck::cast_slice(light_rows))?;
+    if B::SUPPORTS_BUNDLES {
+        let upload_rows = active_light_rows.max(bundles.prev_light_rows).max(1);
+        bundles.prev_light_rows = active_light_rows;
+        let (frame_buf, light_buf) = bundles.ensure_buffers(device)?;
+        list.write_buffer(frame_buf, 0, bytemuck::bytes_of(f))?;
+        list.write_buffer(light_buf, 0, bytemuck::cast_slice(&light_rows[..upload_rows]))?;
+        list.set_constant_buffer(0, frame_buf, 0);
+        list.set_constant_buffer(7, light_buf, 0);
+    } else {
+        list.set_constants(0, bytemuck::bytes_of(f))?;
+        list.set_constants(7, bytemuck::cast_slice(light_rows))?;
+    }
 
     fire_forward_event(
         CameraEvent::BeforeForwardOpaque,
@@ -435,13 +500,117 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                          overlay: bool| {
         let counted = *stats;
         // The draws come sorted by material: its state is bound when it changes, a mesh's buffers when that does.
-        let (mut bound_mat, mut bound_mesh) = (None, None);
+        let mut bound_mat: Option<(usize, bool, u8)> = None;
+        let mut bound_lm_atlas: Option<usize> = None;
+        let mut bound_mesh: Option<u64> = None;
         let (mut section, mut started) = (timers.begin(list, "GPU.Opaque"), std::time::Instant::now());
         let mut blending = false;
         let mut alpha_started = false;
         let mut waiting: Option<PooledRuns<'_, B>> = None;
         let mut waiting_lm: Option<PooledLmRuns<'_, B>> = None;
-        for (k, &(run, transparent_pass)) in these.iter().enumerate() {
+
+        // WebGPU render bundle fast-path for the static opaque slice of `these`.
+        let opaque_end =
+            these.iter().enumerate().take_while(|&(k, &(_, t))| !t && (part != Part::Early || k < unculled)).count();
+        let bundle_eligible = B::SUPPORTS_BUNDLES
+            && !overlay
+            && !capturing
+            && !overdraw
+            && matches!(part, Part::All | Part::Early)
+            && opaque_end >= 4
+            && these[..opaque_end].iter().enumerate().all(|(k, &(run, _))| {
+                let r = draws[run[0].rec].r;
+                if r.skin.is_some() || r.deformed_vertices.is_some() || r.instances.is_some() {
+                    return false;
+                }
+                if run.iter().any(|it| lod_fade.contains_key(&draws[it.rec].r.go)) {
+                    return false;
+                }
+                if let Some(c) = &customs[k]
+                    && (!c.material.grabs.is_empty() || c.material.feedback.is_some())
+                {
+                    return false;
+                }
+                true
+            });
+        let mut recording_bundle: Option<(u64, RendererStats)> = None;
+        let mut start_k = 0usize;
+        if bundle_eligible {
+            use std::hash::{Hash, Hasher};
+            let mut h = rustc_hash::FxHasher::default();
+            (part as u8).hash(&mut h);
+            (targets.main_format as u8).hash(&mut h);
+            targets.g_format.map(|f| f as u8).hash(&mut h);
+            targets.gi_on.hash(&mut h);
+            (targets.draw_mode as u8).hash(&mut h);
+            draw_list.structure().hash(&mut h);
+            db.resolve_epoch().hash(&mut h);
+            (bundles.frame_cb.as_ref().map(|b| b as *const _ as usize)).hash(&mut h);
+            (bundles.light_rows.as_ref().map(|b| b as *const _ as usize)).hash(&mut h);
+            scene_views.sky.map(|v| v as *const _ as usize).hash(&mut h);
+            scene_views.reflections.map(|v| v as *const _ as usize).hash(&mut h);
+            scene_views.probes.map(|v| v as *const _ as usize).hash(&mut h);
+            scene_views.cascades.map(|v| v as *const _ as usize).hash(&mut h);
+            scene_views.local.map(|v| v as *const _ as usize).hash(&mut h);
+            scene_views.cells.map(|(b, r)| (b as *const _ as usize, r.offset, r.size)).hash(&mut h);
+            if let Some(v) = view {
+                (v.args() as *const _ as usize).hash(&mut h);
+                (v.output() as *const _ as usize).hash(&mut h);
+            }
+            opaque_end.hash(&mut h);
+            for (k, &(run, _)) in these[..opaque_end].iter().enumerate() {
+                run.len().hash(&mut h);
+                for it in run {
+                    let r = draws[it.rec].r;
+                    it.rec.hash(&mut h);
+                    (Arc::as_ptr(it.mat) as usize).hash(&mut h);
+                    r.gpu.id.hash(&mut h);
+                    bytemuck::bytes_of(&r.world.m).hash(&mut h);
+                    bytemuck::bytes_of(&[r.tint.r, r.tint.g, r.tint.b, r.tint.a]).hash(&mut h);
+                    r.receive_shadows.hash(&mut h);
+                }
+                if let Some(lm) = &lightmapped[k] {
+                    (lm.atlas.as_own::<B>().map(|v| v as *const _ as usize)).hash(&mut h);
+                    lm.mesh.mesh.id.hash(&mut h);
+                    bytemuck::bytes_of(&lm.scale_offset).hash(&mut h);
+                }
+            }
+            let key = h.finish();
+            if let Some((bundle, dc, objs, tris)) = bundles.get(key) {
+                list.execute_bundle(bundle);
+                stats.draw_calls += dc;
+                stats.objects += objs;
+                stats.triangles += tris;
+                start_k = opaque_end;
+                if opaque_end < these.len()
+                    && let (Some(fb), Some(lb)) = (&bundles.frame_cb, &bundles.light_rows)
+                {
+                    list.set_constant_buffer(0, fb, 0);
+                    list.set_constant_buffer(7, lb, 0);
+                }
+            } else if bundles.last_miss_key == key {
+                bundles.last_miss_key = 0;
+                let mut color_formats: SmallVec<[Format; 4]> = SmallVec::new();
+                color_formats.push(targets.main_format);
+                if let Some(g) = targets.gbuffer {
+                    color_formats.push(g.desc().format);
+                    if let Some([indirect, diffuse]) = targets.gi_targets {
+                        color_formats.push(indirect.desc().format);
+                        color_formats.push(diffuse.desc().format);
+                    }
+                }
+                list.begin_bundle(&color_formats, Some(DEPTH_FORMAT))?;
+                if let (Some(fb), Some(lb)) = (&bundles.frame_cb, &bundles.light_rows) {
+                    list.set_constant_buffer(0, fb, 0);
+                    list.set_constant_buffer(7, lb, 0);
+                }
+                recording_bundle = Some((key, *stats));
+            } else {
+                bundles.last_miss_key = key;
+            }
+        }
+
+        for (k, &(run, transparent_pass)) in these.iter().enumerate().skip(start_k) {
             if (transparent_pass || k >= unculled) && part == Part::Early {
                 break;
             }
@@ -451,6 +620,22 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 if let Some(w) = waiting_lm.take() {
                     w.draw(list)?;
+                }
+                if let Some((key, before)) = recording_bundle.take() {
+                    let bundle = list.finish_bundle()?;
+                    list.execute_bundle(&bundle);
+                    bundles.insert(
+                        key,
+                        bundle,
+                        stats.draw_calls - before.draw_calls,
+                        stats.objects - before.objects,
+                        stats.triangles - before.triangles,
+                    );
+                    (bound_mat, bound_lm_atlas, bound_mesh) = (None, None, None);
+                    if let (Some(fb), Some(lb)) = (&bundles.frame_cb, &bundles.light_rows) {
+                        list.set_constant_buffer(0, fb, 0);
+                        list.set_constant_buffer(7, lb, 0);
+                    }
                 }
             }
             if transparent_pass && !blending {
@@ -500,7 +685,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         stats,
                         cmds,
                     )?;
-                    (bound_mat, bound_mesh) = (None, None);
+                    (bound_mat, bound_lm_atlas, bound_mesh) = (None, None, None);
                 }
                 if let Some(snapshot) = targets.opaque_snapshot {
                     list.copy_texture(targets.target, snapshot);
@@ -593,9 +778,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 }
                 None => PoolKey::Material(mat_key, Arc::as_ptr(&mesh.vb) as usize),
             };
-            // Lightmapped bindless MDI: neighbouring lightmapped opaque built-in draws on the same lightmap pool page
-            // share one `VSMeshLMInst` multi-draw.
-            let lm_bindless = lightmap
+            // Lightmapped instanced MDI: neighbouring lightmapped opaque built-in draws on the same lightmap pool page
+            // share one `VSMeshLMInst` multi-draw (bindless on D3D12/Vulkan, per-material + atlas on WebGPU/WebGL 2).
+            let lm_pooled = lightmap
                 .filter(|lm| {
                     multi
                         && !overlay
@@ -604,14 +789,21 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         && !lod_fade.contains_key(&r.go)
                         && matches!(plan, None | Some(Culling::Plain))
                         && lm.mesh.mesh.page != NO_PAGE
-                        && programs.lm_bindless.is_some()
                 })
                 .and_then(|lm| {
-                    let mid = item_mat_id(it)?;
-                    let aid = lm.atlas.as_own::<B>().and_then(|v| device.bindless_index(v))?;
-                    Some((lm, mid, aid))
+                    if let (Some(prog), Some(mid), Some(aid)) = (
+                        programs.lm_bindless,
+                        item_mat_id(it),
+                        lm.atlas.as_own::<B>().and_then(|v| device.bindless_index(v)),
+                    ) {
+                        Some((lm, prog, true, mid, aid))
+                    } else if B::SUPPORTS_BUNDLES {
+                        programs.lm_inst.map(|prog| (lm, prog, false, 0, 0))
+                    } else {
+                        None
+                    }
                 });
-            if let Some((lm, mid, aid)) = lm_bindless {
+            if let Some((lm, program, is_bindless, mid, aid)) = lm_pooled {
                 if let Some(w) = waiting.take() {
                     w.draw(list)?;
                     bound_mesh = None;
@@ -625,11 +817,20 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     r.receive_shadows,
                     Some([1.0, 1.0, 0.0, 0.0]),
                 );
-                let lm_key = PoolKey::Bindless(
-                    it.mat.double_sided,
-                    materials[&mat_key].sampler,
-                    Arc::as_ptr(&lm.mesh.mesh.vb) as usize,
-                );
+                let atlas_view = lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?;
+                let lm_key = if is_bindless {
+                    PoolKey::Bindless(
+                        it.mat.double_sided,
+                        materials[&mat_key].sampler,
+                        Arc::as_ptr(&lm.mesh.mesh.vb) as usize,
+                    )
+                } else {
+                    PoolKey::MaterialLm(
+                        mat_key,
+                        atlas_view as *const _ as usize,
+                        Arc::as_ptr(&lm.mesh.mesh.vb) as usize,
+                    )
+                };
                 if let Some(w) = waiting_lm.take() {
                     if w.joins(lm_key, &lm_object) {
                         waiting_lm = Some(w);
@@ -641,7 +842,6 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 if let Some(w) = waiting_lm.as_mut() {
                     w.add(&lm.mesh, r, mid, aid, lm.scale_offset);
                 } else {
-                    let program = programs.lm_bindless.expect("bindless lightmap program");
                     let mut key = PipelineKey::with_id(
                         program.id,
                         VertexKind::MeshLightmappedInstanced,
@@ -657,10 +857,21 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         [programs.samplers.clamped, programs.samplers.compare, programs.samplers.point];
                     list.set_samplers(&[mb.sampler, compare, point, clamped])?;
                     let mut binds: [OwnBind<'_, B>; MESH_SRVS] = [Bind::None; MESH_SRVS];
+                    if !is_bindless {
+                        list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
+                        let white_view = programs.white.as_own::<B>().ok_or("a texture of another renderer")?;
+                        for reg in [0, 16, 17, 19] {
+                            binds[reg] = Bind::Texture(white_view);
+                        }
+                        for (reg, v) in &mb.views {
+                            binds[*reg] = Bind::Texture(v.as_own::<B>().ok_or("a texture of another renderer")?);
+                        }
+                        binds[24] = Bind::Texture(atlas_view);
+                    }
                     scene_views.bind(&mut binds);
                     list.set_resources(&binds)?;
                     list.set_constants(1, bytemuck::bytes_of(&lm_object))?;
-                    bound_mat = None;
+                    (bound_mat, bound_lm_atlas) = (None, None);
                     let mut w = PooledLmRuns::new(lm_key, lm_object, &lm.mesh);
                     w.add(&lm.mesh, r, mid, aid, lm.scale_offset);
                     waiting_lm = Some(w);
@@ -780,7 +991,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     stats.objects += n as i32;
                     stats.triangles += tris * n as i32 * passes;
                 }
-                (bound_mat, bound_mesh) = (None, None);
+                (bound_mat, bound_lm_atlas, bound_mesh) = (None, None, None);
                 continue;
             }
             if bindless_id.is_some() {
@@ -803,7 +1014,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 scene_views.bind(&mut binds);
                 list.set_resources(&binds)?;
                 list.set_constants(1, bytemuck::bytes_of(&pool_object))?;
-                bound_mat = None;
+                (bound_mat, bound_lm_atlas) = (None, None);
                 let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
                 w.add(mesh, run.iter().map(|it| (draws[it.rec].r, item_mat_id(it))), true, pool_args.is_some());
                 waiting = Some(w);
@@ -816,8 +1027,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 continue;
             }
             // Between single and instanced draws of one material only the pipeline changes; a lightmapped draw
-            // binds its lightmap too.
-            let rebind = lightmap.is_some() || bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass));
+            // rebinds only when its material or lightmap atlas changes.
+            let lm_atlas_ptr = lightmap.and_then(|lm| lm.atlas.as_own::<B>().map(|v| v as *const _ as usize));
+            let rebind = bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass))
+                || bound_lm_atlas != lm_atlas_ptr;
             let pose = r.skin.as_ref().filter(|_| lightmap.is_none());
             let kind = if lightmap.is_some() {
                 2
@@ -856,6 +1069,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_pipeline(pipelines.get(device, program, &key)?);
             }
             if rebind {
+                bound_lm_atlas = lm_atlas_ptr;
                 let mb = &materials[&mat_key];
                 list.set_constants(2, bytemuck::bytes_of(&mb.cb))?;
                 let [clamped, compare, point] =
@@ -988,6 +1202,21 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         }
         if let Some(w) = waiting_lm.take() {
             w.draw(list)?;
+        }
+        if let Some((key, before)) = recording_bundle.take() {
+            let bundle = list.finish_bundle()?;
+            list.execute_bundle(&bundle);
+            bundles.insert(
+                key,
+                bundle,
+                stats.draw_calls - before.draw_calls,
+                stats.objects - before.objects,
+                stats.triangles - before.triangles,
+            );
+            if let (Some(fb), Some(lb)) = (&bundles.frame_cb, &bundles.light_rows) {
+                list.set_constant_buffer(0, fb, 0);
+                list.set_constant_buffer(7, lb, 0);
+            }
         }
         if !overlay && part != Part::Early && !alpha_started {
             fire_forward_event(

@@ -447,35 +447,54 @@ uint ZEngineLightCell(float3 wpos) {
 
 // ZEngineLightRadiance; `facing`: the caller has no use for light from behind the surface, whose shadow is skipped.
 float3 ZEngineLightRadianceTo(int k, float3 N, float3 wpos, bool facing, out float3 L) {
-    float type = ZENGINE_LIGHT_COLOR(k).w;
+    float4 lc = ZENGINE_LIGHT_COLOR(k);
+    float type = lc.w;
     float att = 1.0, s = 1.0;
     bool receive = lodFade.z < 0.5;   // lodFade.z = 1: the renderer does not receive shadows
     if (type < 0.5) {
         L = normalize(ZENGINE_LIGHT_POS(k).xyz);
+#ifndef ZENGINE_GLES
+        if (facing && dot(N, L) <= 0.0) return 0;
+#endif
         if (k == 0 && params.y > 0.5 && receive) s = lerp(1.0, SampleShadow(wpos, N), lightShadow[0].y);   // y: strength
     } else {
         float4 lp = ZENGINE_LIGHT_POS(k);
-        float4 cone = ZENGINE_LIGHT_CONE(k);
         float3 d = lp.xyz - wpos;
         float d2 = dot(d, d);
-        float dist = sqrt(d2);
-        L = d / max(dist, 1e-4);
         float r = max(lp.w, 1e-3);
-        if (cone.z > 0.5) {
-            float q = d2 / (r * r);
-            att = saturate(1.0 - q * q);
-            att = att * att / max(d2, 1e-4);
-        } else {
-            att = saturate(1.0 - dist / r);
-            att *= att;
+        float r2 = r * r;
+#ifndef ZENGINE_GLES
+        if (d2 >= r2) {
+            L = float3(0.0, 1.0, 0.0);
+            return 0;
         }
+        if (facing && dot(N, d) <= 0.0) {
+            L = float3(0.0, 1.0, 0.0);
+            return 0;
+        }
+#endif
+        float invDist = rsqrt(max(d2, 1e-8));
+        L = d * invDist;
+        float dist = d2 * invDist;
+        float4 cone = ZENGINE_LIGHT_CONE(k);
         if (type > 1.5) {
             float t = saturate(dot(-L, ZENGINE_LIGHT_DIR(k).xyz) * cone.x + cone.y);
-            att *= t * t;
+#ifndef ZENGINE_GLES
+            if (t <= 0.0) return 0;
+#endif
+            att = t * t;
         }
-        if (att > 0.0 && receive && (!facing || dot(N, L) > 0.0)) s = ZEngineLocalShadow(k, wpos, N, L, dist);
+        if (cone.z > 0.5) {
+            float q = d2 / r2;
+            float w = saturate(1.0 - q * q);
+            att *= w * w / max(d2, 1e-4);
+        } else {
+            float w = saturate(1.0 - dist / r);
+            att *= w * w;
+        }
+        if (att > 0.0 && receive) s = ZEngineLocalShadow(k, wpos, N, L, dist);
     }
-    return ZENGINE_LIGHT_COLOR(k).rgb * (att * s);
+    return lc.rgb * (att * s);
 }
 
 // Direction towards light k and the radiance reaching a point (colour * intensity * attenuation * shadow).
@@ -660,21 +679,34 @@ float3 ZEngineEnvBRDF(float3 F0, float roughness, float NdV) {
     return F0 * ab.x + ab.y;
 }
 
-// Light i of ZEnginePBRAmbient (GGX specular, Lambert diffuse).
-void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float k, float NdV, float3 F0,
-                        inout float3 diffuse, inout float3 spec) {
+// Fast inner PBR light step with loop-invariant terms hoisted (`a2Minus1 = a2 - 1`, `invK = 1 - k`,
+// `ndvTerm = NdV * invK + k`). `ZENGINE_PI` cancels between `D` and the radiance conversion.
+void ZEngineAddPBRLightFast(int i, float3 N, float3 V, float3 wpos, float a2, float a2Minus1, float k, float invK,
+                            float ndvTerm, float3 F0, inout float3 diffuse, inout float3 spec) {
     float3 L;
     float3 radiance = ZEngineLightRadianceTo(i, N, wpos, true, L);
     float NdL = saturate(dot(N, L));
-    if (NdL <= 0.0 || !any(radiance > 0.0)) return;   // facing away, or out of the light's reach
+#ifndef ZENGINE_GLES
+    if (!any(radiance > 0.0) || NdL <= 0.0) return;
+#endif
     float3 H = normalize(L + V);
     float NdH = saturate(dot(N, H)), VdH = saturate(dot(V, H));
-    float d = NdH * NdH * (a2 - 1.0) + 1.0;
-    float D = a2 / (ZENGINE_PI * d * d);
-    float vis = 0.25 / ((NdL * (1.0 - k) + k) * (NdV * (1.0 - k) + k));
-    float3 F = F0 + (1.0 - F0) * pow(1.0 - VdH, 5.0);
-    diffuse += radiance * NdL * (1.0 - F);
-    spec += radiance * NdL * F * (D * vis * ZENGINE_PI);   // PI: lights are specified as radiance, not irradiance
+    float d = NdH * NdH * a2Minus1 + 1.0;
+    float Dpi = a2 / (d * d);
+    float vis = 0.25 / ((NdL * invK + k) * ndvTerm);
+    float f1 = 1.0 - VdH;
+    float f2 = f1 * f1;
+    float3 F = F0 + (1.0 - F0) * (f2 * f2 * f1);
+    float3 radNdL = radiance * NdL;
+    diffuse += radNdL * (1.0 - F);
+    spec += radNdL * F * (Dpi * vis);
+}
+
+// Light i of ZEnginePBRAmbient (GGX specular, Lambert diffuse).
+void ZEngineAddPBRLight(int i, float3 N, float3 V, float3 wpos, float a2, float k, float NdV, float3 F0,
+                        inout float3 diffuse, inout float3 spec) {
+    float invK = 1.0 - k;
+    ZEngineAddPBRLightFast(i, N, V, wpos, a2, a2 - 1.0, k, invK, NdV * invK + k, F0, diffuse, spec);
 }
 
 // Octahedral normal encoding (two 0..1 values) for the g-buffer.
@@ -701,11 +733,13 @@ float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao,
     float NdV = max(dot(N, V), 1e-3);
     roughness = clamp(roughness, 0.0, 1.0);
     float lr = max(roughness, 0.08);   // punctual highlights of a perfect mirror would be a single pixel
-    float a = lr * lr, a2 = a * a;
+    float a = lr * lr, a2 = a * a, a2Minus1 = a2 - 1.0;
     float k = (lr + 1.0) * (lr + 1.0) * 0.125;
+    float invK = 1.0 - k;
+    float ndvTerm = NdV * invK + k;
     float3 F0 = lerp((0.16 * specularScale).xxx, albedo, metallic);
     float3 diffuse = 0, spec = 0;
-#define ZENGINE_LIGHT(i) ZEngineAddPBRLight(i, N, V, wpos, a2, k, NdV, F0, diffuse, spec)
+#define ZENGINE_LIGHT(i) ZEngineAddPBRLightFast(i, N, V, wpos, a2, a2Minus1, k, invK, ndvTerm, F0, diffuse, spec)
     ZENGINE_EACH_LIGHT_AT(wpos, ZENGINE_LIGHT)
 #undef ZENGINE_LIGHT
     float3 R = reflect(-V, N);

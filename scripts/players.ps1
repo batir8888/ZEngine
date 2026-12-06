@@ -1,4 +1,4 @@
-# Usage: scripts/players.ps1 -Rid linux-x64|win-x64|web [-Prefix <folder>] [-Config Release|Debug]
+﻿# Usage: scripts/players.ps1 -Rid linux-x64|win-x64|web|web-mt [-Prefix <folder>] [-Config Release|Debug]
 # Lays out <Prefix>/players/<rid>/ (default: dist/players/<rid>/): what the editor needs to build games for that OS
 # from this one (see "Сборка игр под другую ОС" in docs/BUILD.md):
 #   zengine-player(.exe)   the player of that OS
@@ -18,7 +18,7 @@
 # (managed/ZEngine.Web, built with the .NET SDK of rust/.dotnet, see scripts/fetch-dotnet-wasm.ps1; without it this
 # player is skipped). Web builds need no shader compiler.
 param(
-    [Parameter(Mandatory = $true)][ValidateSet("linux-x64", "win-x64", "web")][string]$Rid,
+    [Parameter(Mandatory = $true)][ValidateSet("linux-x64", "win-x64", "web", "web-mt")][string]$Rid,
     [string]$Prefix = "",
     [ValidateSet("Release", "Debug")][string]$Config = "Release"
 )
@@ -32,7 +32,8 @@ $out = Join-Path (Join-Path $Prefix "players") $Rid
 $exe = if ($Rid -eq "win-x64") { "zengine-player.exe" } else { "zengine-player" }
 $targetDir = if ($Config -eq "Release") { "dist" } else { "debug" }
 
-if ($Rid -eq "web") {
+if ($Rid -eq "web" -or $Rid -eq "web-mt") {
+    $webMt = ($Rid -eq "web-mt")
     $emsdk = Join-Path $root "rust/.emsdk"
     # emcc.exe in Emscripten 6 (emcc.bat in 3.1.x), emcc on Linux.
     $emcc = @("emcc.exe", "emcc.bat", "emcc") | Where-Object { Test-Path (Join-Path $emsdk "upstream/emscripten/$_") }
@@ -50,14 +51,30 @@ if ($Rid -eq "web") {
     $env:CC_wasm32_unknown_emscripten = $emcc
     $env:AR_wasm32_unknown_emscripten = $emcc -replace "^emcc", "emar"
     $env:CXX_wasm32_unknown_emscripten = $emcc -replace "^emcc", "em++"
+    $env:CFLAGS_wasm32_unknown_emscripten = if ($webMt) { "-msimd128 -pthread" } else { "-msimd128" }
+    $env:CXXFLAGS_wasm32_unknown_emscripten = if ($webMt) { "-msimd128 -pthread" } else { "-msimd128" }
     $triple = "wasm32-unknown-emscripten"
-    Write-Host "=== Web player ($triple)"
+    $prevRustflags = $env:CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS
+    $cargoPrefix = @()
+    $buildStd = @()
+    if ($webMt) {
+        $nightlyComponents = & rustup +nightly component list --installed 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not ($nightlyComponents | Where-Object { $_ -like "rust-src*" })) {
+            throw "web-mt requires nightly Rust with rust-src (to rebuild std with +atomics): rustup toolchain install nightly --component rust-src"
+        }
+        $cargoPrefix = @("+nightly")
+        $buildStd = @("-Z", "build-std=std,panic_abort")
+        $env:CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS = "-C target-feature=+simd128,+atomics,+bulk-memory,+mutable-globals -C link-arg=-pthread -C link-arg=-sPTHREAD_POOL_SIZE=4"
+    }
+    Write-Host "=== Web player ($triple, rid=$Rid)"
     Push-Location (Join-Path $root "rust")
     try {
         $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
-        & rustup target add $triple
-        if ($LASTEXITCODE -ne 0) { throw "rustup target add $triple failed" }
-        $cargoArgs = @("build", "-p", "zengine-player", "--target", $triple)
+        if (-not $webMt) {
+            & rustup target add $triple
+            if ($LASTEXITCODE -ne 0) { throw "rustup target add $triple failed" }
+        }
+        $cargoArgs = $cargoPrefix + @("build") + $buildStd + @("-p", "zengine-player", "--target", $triple)
         if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
         & cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -71,15 +88,18 @@ if ($Rid -eq "web") {
     # .NET runtime relinked with both by the wasm-tools workload.
     $dotnetRoot = Join-Path $root "rust/.dotnet"
     $dotnet = Join-Path $dotnetRoot $(if ($isWin) { "dotnet.exe" } else { "dotnet" })
+    $hasMtPack = Test-Path (Join-Path $dotnetRoot "packs/Microsoft.NETCore.App.Runtime.Mono.multithread.browser-wasm")
     if (-not (Test-Path $dotnet)) {
-        Write-Warning "No .NET SDK with wasm-tools in rust/.dotnet (scripts/fetch-dotnet-wasm.ps1): players/web has no player for games with C# scripts"
+        Write-Warning "No .NET SDK with wasm-tools in rust/.dotnet (scripts/fetch-dotnet-wasm.ps1): players/$Rid has no player for games with C# scripts"
+    } elseif ($webMt -and -not $hasMtPack) {
+        Write-Warning "No multithreaded Mono WASM pack in rust/.dotnet (run scripts/fetch-dotnet-wasm.ps1 -Threads): players/$Rid has no player for games with C# scripts"
     } else {
-        Write-Host "=== Web player with .NET"
+        Write-Host "=== Web player with .NET (rid=$Rid)"
         $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zengine-web-" + [Guid]::NewGuid())
         Push-Location (Join-Path $root "rust")
         try {
             $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")
-            $cargoArgs = @("rustc", "-p", "zengine-player", "--lib", "--crate-type", "staticlib", "--target", $triple)
+            $cargoArgs = $cargoPrefix + @("rustc") + $buildStd + @("-p", "zengine-player", "--lib", "--crate-type", "staticlib", "--target", $triple)
             if ($Config -eq "Release") { $cargoArgs += "--profile", "dist" }
             & cargo @cargoArgs
             if ($LASTEXITCODE -ne 0) { throw "cargo rustc (staticlib) failed" }
@@ -115,23 +135,42 @@ if ($Rid -eq "web") {
             & $dotnet build (Join-Path $root "managed/ZEngine/ZEngine.csproj") -c Release -p:ZEngineWeb=true `
                 -p:BaseIntermediateOutputPath=obj/web/ -o (Join-Path $tmp "zengine")
             if ($LASTEXITCODE -ne 0) { throw "dotnet build of ZEngine (web flavor) failed" }
-            & $dotnet publish (Join-Path $root "managed/ZEngine.Web/ZEngine.Web.csproj") -c Release -o (Join-Path $tmp "publish") `
-                "-p:WasmCachePath=$emCache$([IO.Path]::DirectorySeparatorChar)" `
-                "-p:ZEngineWebDll=$(Join-Path $tmp 'zengine/ZEngine.dll')" `
-                "-p:ZEngineNativeLib=$(Join-Path $root "rust/target/$triple/$targetDir/libzengine_player.a")"
+            $nativeLib = Join-Path $root "rust/target/$triple/$targetDir/libzengine_player.a"
+            $publishArgs = @(
+                "publish", (Join-Path $root "managed/ZEngine.Web/ZEngine.Web.csproj"),
+                "-c", "Release", "-o", (Join-Path $tmp "publish"),
+                "-p:WasmCachePath=$emCache$([IO.Path]::DirectorySeparatorChar)",
+                "-p:ZEngineWebDll=$(Join-Path $tmp 'zengine/ZEngine.dll')",
+                "-p:ZEngineNativeLib=$nativeLib"
+            )
+            if ($webMt) { $publishArgs += "-p:ZEngineWebThreads=true" }
+            & $dotnet @publishArgs
             if ($LASTEXITCODE -ne 0) { throw "dotnet publish of managed/ZEngine.Web failed" }
+            $dotnetSubdir = if ($webMt) { "dotnet-mt" } else { "dotnet" }
+            $aotSubdir = if ($webMt) { "aot-sdk-mt" } else { "aot-sdk" }
             # Also next to the cargo target folder, where an editor run from rust/target finds it.
-            foreach ($dir in @((Join-Path $out "dotnet"), (Join-Path $root "rust/target/$triple/dotnet"))) {
+            foreach ($dir in @((Join-Path $out "dotnet"), (Join-Path $root "rust/target/$triple/$dotnetSubdir"))) {
                 if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
                 New-Item -ItemType Directory -Force $dir | Out-Null
                 Copy-Item -Recurse (Join-Path $tmp "publish/wwwroot/_framework") $dir
+            }
+            # Stage Web AOT SDK assets so the editor can AOT-compile game scripts without rebuilding the Rust engine.
+            $sigFile = Get-ChildItem (Join-Path $root "managed/ZEngine.Web/obj/Release") -Recurse -Filter "NativeSignatures.g.cs" | Select-Object -First 1
+            foreach ($aotDir in @((Join-Path $out "aot-sdk"), (Join-Path $root "rust/target/$triple/$aotSubdir"))) {
+                if (Test-Path $aotDir) { Remove-Item -Recurse -Force $aotDir }
+                New-Item -ItemType Directory -Force $aotDir | Out-Null
+                Copy-Item -Force $nativeLib (Join-Path $aotDir "libzengine_player.a")
+                Copy-Item -Force (Join-Path $tmp "zengine/ZEngine.dll") (Join-Path $aotDir "ZEngine.dll")
+                Copy-Item -Force (Join-Path $root "managed/ZEngine.Web/Program.cs") (Join-Path $aotDir "Program.cs")
+                if ($sigFile) { Copy-Item -Force $sigFile.FullName (Join-Path $aotDir "NativeSignatures.g.cs") }
             }
         } finally {
             if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
         }
     }
+    $env:CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUSTFLAGS = $prevRustflags
     Write-Host ""
-    Write-Host "players/web ready: $out"
+    Write-Host "players/$Rid ready: $out"
     return
 }
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ("zengine-players-" + [Guid]::NewGuid())

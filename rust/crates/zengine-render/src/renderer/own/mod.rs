@@ -295,12 +295,14 @@ impl<B: OwnBackend> State<B> {
     /// Shows the back buffer in the window (a no-op without one). `vsync`: at the next vertical blank.
     pub fn present(&mut self, vsync: bool) {
         let Some(mut chain) = self.swapchain.take() else { return };
-        let result = self.device.command_list().and_then(|mut list| {
-            let back = chain.back_buffer();
-            let d = back.desc();
-            let (format, w, h) = (d.format, d.width, d.height);
-            self.show_backbuffer_in(&mut list, back, format, w, h)?;
-            self.device.present(&mut chain, list, vsync)
+        let result = chain.acquire().and_then(|()| {
+            self.device.command_list().and_then(|mut list| {
+                let back = chain.back_buffer();
+                let d = back.desc();
+                let (format, w, h) = (d.format, d.width, d.height);
+                self.show_backbuffer_in(&mut list, back, format, w, h)?;
+                self.device.present(&mut chain, list, vsync)
+            })
         });
         self.swapchain = chain.has_buffers().then_some(chain);
         if let Err(e) = result {

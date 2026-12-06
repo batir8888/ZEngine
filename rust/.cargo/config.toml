@@ -2,3 +2,7 @@
 # be installed. The `.res` icon from build-support/win_icon.rs is a regular input for it, as for link.exe.
 [target.x86_64-pc-windows-msvc]
 linker = "rust-lld.exe"
+
+# Enable 128-bit WebAssembly SIMD for all web player crates (supported by every WebGPU-capable browser).
+[target.wasm32-unknown-emscripten]
+rustflags = ["-C", "target-feature=+simd128"]

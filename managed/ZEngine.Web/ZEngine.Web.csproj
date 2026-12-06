@@ -17,21 +17,26 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!-- Scripts may use any API of the base library: nothing is trimmed. -->
-    <PublishTrimmed>false</PublishTrimmed>
+    <PublishTrimmed Condition="'$(ZEngineWebAot)' != 'true'">false</PublishTrimmed>
+    <PublishTrimmed Condition="'$(ZEngineWebAot)' == 'true'">true</PublishTrimmed>
+    <TrimMode Condition="'$(ZEngineWebAot)' == 'true'">partial</TrimMode>
     <CompressionEnabled>false</CompressionEnabled>
     <WasmFingerprintAssets>false</WasmFingerprintAssets>
     <WasmBuildNative>true</WasmBuildNative>
     <!-- No DWARF (it would make the module six times larger); function names stay for stack traces. -->
     <WasmNativeDebugSymbols>false</WasmNativeDebugSymbols>
     <WasmNativeStrip>false</WasmNativeStrip>
+    <WasmEnableSIMD>true</WasmEnableSIMD>
+    <WasmEnableThreads Condition="'$(ZEngineWebThreads)' == 'true'">true</WasmEnableThreads>
+    <RunAOTCompilation Condition="'$(ZEngineWebAot)' == 'true'">true</RunAOTCompilation>
+    <WasmStripILAfterAOT Condition="'$(ZEngineWebAot)' == 'true'">true</WasmStripILAfterAOT>
     <EmccStackSize>8MB</EmccStackSize>
     <EmccInitialHeapSize>268435456</EmccInitialHeapSize>
     <!-- As zengine-player's build.rs links the web player without .NET: WebGPU through the emdawnwebgpu port,
-         WebGL 2 through EGL, a plain ArrayBuffer
-         heap, the engine's legacy Wasm exception instructions translated to the standardized ones Mono uses, and
-         undefined symbols left to abort if called: wasm-bindgen's intrinsics, which glow links but never calls on
-         Emscripten. -->
-    <EmccExtraLDFlags>-sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGROWABLE_ARRAYBUFFERS=0 -sBINARYEN_EXTRA_PASSES=--translate-to-exnref -lEGL -lGL --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=0 --profiling-funcs</EmccExtraLDFlags>
+         WebGL 2 through EGL, mimalloc for fast small allocations, a plain ArrayBuffer heap (or SharedArrayBuffer when
+         threads are enabled), standardized Wasm exceptions, and undefined wasm-bindgen intrinsics left to abort if called. -->
+    <EmccExtraLDFlags>-msimd128 -sMALLOC=mimalloc -sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGROWABLE_ARRAYBUFFERS=0 -sBINARYEN_EXTRA_PASSES=--translate-to-exnref -lEGL -lGL --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=0 --profiling-funcs</EmccExtraLDFlags>
+    <EmccExtraLDFlags Condition="'$(ZEngineWebThreads)' == 'true'">$(EmccExtraLDFlags) -pthread -sPTHREAD_POOL_SIZE=4</EmccExtraLDFlags>
     <ZEngineSources>$(MSBuildThisFileDirectory)..\ZEngine\</ZEngineSources>
   </PropertyGroup>
 

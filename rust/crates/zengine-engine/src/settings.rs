@@ -36,6 +36,8 @@ pub struct BuildProfile {
     pub development_build: bool,
     /// Dedicated server: headless player without textures, audio and fonts.
     pub server_build: bool,
+    /// Web builds only: enables WebAssembly threads (`-pthread` / `SharedArrayBuffer`, requires COOP/COEP headers).
+    pub web_multithreading: bool,
     /// Extra scripting defines for this profile, separated by ';' or ','.
     pub scripting_defines: String,
     /// Output folder (project-relative or absolute); empty = default `Build/<Product>-<Profile>`.
@@ -74,6 +76,7 @@ impl BuildProfile {
             scripting_backend: 0,
             development_build: false,
             server_build: false,
+            web_multithreading: false,
             scripting_defines: String::new(),
             output: String::new(),
             override_scenes: false,
@@ -97,6 +100,9 @@ impl BuildProfile {
         }
         if self.server_build && self.target != 2 {
             j.insert("serverBuild".into(), json!(true));
+        }
+        if self.web_multithreading && self.target == 2 {
+            j.insert("webMultithreading".into(), json!(true));
         }
         if !self.scripting_defines.is_empty() {
             j.insert("scriptingDefines".into(), json!(self.scripting_defines));
@@ -123,6 +129,7 @@ impl BuildProfile {
             ("scriptingBackend", json!(backend)),
             ("developmentBuild", json!(self.development_build)),
             ("serverBuild", json!(self.server_build && self.target != 2)),
+            ("webMultithreading", json!(self.web_multithreading && self.target == 2)),
             ("scriptingDefines", json!(self.scripting_defines)),
             ("output", json!(self.output)),
             ("overrideScenes", json!(self.override_scenes)),
@@ -157,6 +164,7 @@ impl BuildProfile {
         };
         let development_build = get_bool(j, "developmentBuild", false);
         let server_build = target != 2 && get_bool(j, "serverBuild", false);
+        let web_multithreading = target == 2 && get_bool(j, "webMultithreading", false);
         let scripting_defines = get_str(j, "scriptingDefines", "");
         let output = get_str(j, "output", "");
         let override_scenes = get_bool(j, "overrideScenes", false);
@@ -175,6 +183,7 @@ impl BuildProfile {
             scripting_backend,
             development_build,
             server_build,
+            web_multithreading,
             scripting_defines,
             output,
             override_scenes,
@@ -567,6 +576,7 @@ impl ProjectSettings {
             scripting_backend: self.scripting_backend.clamp(0, 1),
             development_build: self.development_build,
             server_build: target != 2 && self.server_build,
+            web_multithreading: false,
             scripting_defines: String::new(),
             output: self.build_output.clone(),
             override_scenes: false,

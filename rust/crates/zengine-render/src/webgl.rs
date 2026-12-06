@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use glow::HasContext;
+use smallvec::SmallVec;
 
 use crate::dxc::MAX_CB_SLOTS;
 use crate::glsl::{GlslStage, SamplerDim, SamplerKind};
@@ -55,6 +56,9 @@ const UNITS: usize = 32;
 
 /// The API's name, for users.
 pub const NAME: &str = "WebGL 2";
+/// WebGL 2 has no render bundles.
+pub const SUPPORTS_BUNDLES: bool = false;
+pub type RenderBundle = ();
 
 /// A render program's code as [`PipelineCache`] takes it.
 pub type Program = GlslProgram;
@@ -298,7 +302,7 @@ struct Attach {
     format: Format,
 }
 
-type FramebufferKey = (Vec<Attach>, Option<Attach>);
+type FramebufferKey = (SmallVec<[Attach; 4]>, Option<Attach>);
 
 /// A vertex attribute as the context has it.
 #[derive(Clone, Copy, PartialEq)]
@@ -1358,6 +1362,11 @@ pub struct Swapchain {
 
 impl Swapchain {
     /// The buffer frames are drawn into.
+    /// Prepares the current back buffer for presentation (no-op on WebGL 2).
+    pub fn acquire(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn back_buffer(&self) -> &Texture {
         self.back.as_ref().expect("a swap chain with buffers")
     }
@@ -1652,6 +1661,16 @@ impl CommandList {
         self.cmds.push(Cmd::Constants(slot, Source::Buffer(b.inner.clone(), offset)));
     }
 
+    pub fn begin_bundle(&mut self, _colors: &[Format], _depth: Option<Format>) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn finish_bundle(&mut self) -> Result<RenderBundle, String> {
+        Ok(())
+    }
+
+    pub fn execute_bundle(&mut self, _bundle: &RenderBundle) {}
+
     /// Texture registers `t0..` of the next draws read `views` (None: nothing there).
     pub fn set_textures(&mut self, views: &[Option<&View>]) -> Result<(), String> {
         assert!(views.len() as u32 <= SRV_SLOTS, "{} textures", views.len());
@@ -1899,6 +1918,8 @@ impl CommandList {
 struct Logical {
     colors: Vec<Arc<ViewInner>>,
     depth: Option<Arc<ViewInner>>,
+    /// Cached framebuffer for `(colors, depth)` at layer 0; invalidated by `Cmd::Targets`.
+    fb: Option<glow::Framebuffer>,
     pipeline: Option<Arc<PipelineInner>>,
     constants: [Option<Source>; MAX_CB_SLOTS as usize],
     textures: Vec<Option<Arc<ViewInner>>>,
@@ -1929,11 +1950,10 @@ impl<'a> Player<'a> {
         // SAFETY: plain calls on the current context; the uploads re-specify the context's own stream buffers.
         unsafe {
             if !self.list.constants.is_empty() {
-                let mut data = Vec::with_capacity(self.list.constants.len() + CHUNK_TAIL);
-                data.extend_from_slice(&self.list.constants);
-                data.resize(self.list.constants.len() + CHUNK_TAIL, 0);
+                let need = (self.list.constants.len() + CHUNK_TAIL) as i32;
                 gl.bind_buffer(glow::UNIFORM_BUFFER, Some(self.ctx.constants));
-                gl.buffer_data_u8_slice(glow::UNIFORM_BUFFER, &data, glow::STREAM_DRAW);
+                gl.buffer_data_size(glow::UNIFORM_BUFFER, need, glow::STREAM_DRAW);
+                gl.buffer_sub_data_u8_slice(glow::UNIFORM_BUFFER, 0, &self.list.constants);
             }
             if !self.list.vertices.is_empty() {
                 gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.ctx.vertices));
@@ -1965,6 +1985,7 @@ impl<'a> Player<'a> {
             Cmd::Targets(colors, depth) => {
                 s.colors = colors.clone();
                 s.depth = depth.clone();
+                s.fb = None;
                 let first = colors.first().or(depth.as_ref());
                 let (w, h) = first.map_or((1, 1), |v| v.texture.desc.mip_size(v.mips.start));
                 s.viewport = [0, 0, w as i32, h as i32];
@@ -2034,6 +2055,23 @@ impl<'a> Player<'a> {
         self.i.bind_framebuffer(self.ctx, key)
     }
 
+    /// Binds and caches the layer-0 framebuffer for the current `self.state.colors` and `self.state.depth`.
+    fn target_framebuffer(&mut self) -> glow::Framebuffer {
+        if let Some(fb) = self.state.fb {
+            if self.ctx.bound.framebuffer != Some(Some(fb)) {
+                // SAFETY: `fb` was made for the current live targets and stays valid for this list.
+                unsafe { self.i.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fb)) };
+                self.ctx.bound.framebuffer = Some(Some(fb));
+            }
+            return fb;
+        }
+        let at = |v: &ViewInner| v.attach(v.layers.start);
+        let key = (self.state.colors.iter().map(|v| at(v)).collect(), self.state.depth.as_deref().map(at));
+        let fb = self.i.bind_framebuffer(self.ctx, key);
+        self.state.fb = Some(fb);
+        fb
+    }
+
     /// Clears with nothing masked or scissored; the next draw sets its state again.
     fn unmasked(&mut self, clear: impl FnOnce(&glow::Context)) {
         let gl = &self.i.gl;
@@ -2089,7 +2127,7 @@ impl<'a> Player<'a> {
         let depth = f.is_depth();
         let fb = |player: &mut Player, v: &ViewInner| {
             let a = v.attach(v.layers.start);
-            let key = if depth { (Vec::new(), Some(a)) } else { (vec![a], None) };
+            let key = if depth { (SmallVec::new(), Some(a)) } else { (smallvec::smallvec![a], None) };
             player.i.bind_framebuffer(player.ctx, key);
             player.ctx.bound.framebuffer.flatten()
         };
@@ -2212,14 +2250,11 @@ impl<'a> Player<'a> {
         if self.state.colors.is_empty() && self.state.depth.is_none() {
             return Err("WebGL 2: a draw without targets".into());
         }
-        let colors: Vec<Arc<ViewInner>> = self.state.colors.clone();
-        let depth = self.state.depth.clone();
-        let refs: Vec<&ViewInner> = colors.iter().map(|v| &**v).collect();
-        let fb = self.framebuffer(&refs, depth.as_deref(), 0);
+        let fb = self.target_framebuffer();
         let i = self.i;
         let gl = &i.gl;
         let linked = &p.program;
-        i.draw_buffers(self.ctx, fb, refs.len(), linked.outputs);
+        i.draw_buffers(self.ctx, fb, self.state.colors.len(), linked.outputs);
         // SAFETY: plain state calls on the current context with objects the list keeps alive.
         unsafe {
             if self.ctx.bound.program != Some(linked.raw) {
@@ -2248,18 +2283,18 @@ impl<'a> Player<'a> {
                 b.scissor = Some(self.state.scissor);
             }
             self.blocks(linked);
-            self.units(linked, &colors, depth.as_deref());
+            self.units(linked);
             self.attributes(&p, base_vertex, first_instance)?;
             if indexed {
-                let Some((buffer, offset, wide)) = self.state.index.clone() else {
+                let Some((buffer, offset, wide)) = self.state.index.as_ref() else {
                     return Err("WebGL 2: an indexed draw without an index buffer".into());
                 };
                 if self.ctx.bound.index != Some(buffer.raw) {
                     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(buffer.raw));
                     self.ctx.bound.index = Some(buffer.raw);
                 }
-                let (ty, size) = if wide { (glow::UNSIGNED_INT, 4) } else { (glow::UNSIGNED_SHORT, 2) };
-                let at = offset + first as u64 * size;
+                let (ty, size) = if *wide { (glow::UNSIGNED_INT, 4) } else { (glow::UNSIGNED_SHORT, 2) };
+                let at = *offset + first as u64 * size;
                 gl.draw_elements_instanced(p.mode, count as i32, ty, at as i32, instances as i32);
             } else {
                 gl.draw_arrays_instanced(p.mode, first as i32, count as i32, instances as i32);
@@ -2343,12 +2378,14 @@ impl<'a> Player<'a> {
 
     /// Fills the program's texture units: the view of each sampler's texture register (a blank one where there is
     /// none of the sampler's kind, or where the view is also drawn into) and the sampler object for it.
-    fn units(&mut self, linked: &Linked, colors: &[Arc<ViewInner>], depth: Option<&ViewInner>) {
+    fn units(&mut self, linked: &Linked) {
         let i = self.i;
         let gl = &i.gl;
+        let colors = &self.state.colors;
+        let depth = self.state.depth.as_deref();
         for (unit, u) in linked.units.iter().enumerate() {
             let target = dim_target(u.dim);
-            let view = self.state.textures.get(u.texture as usize).cloned().flatten();
+            let view = self.state.textures.get(u.texture as usize).and_then(|v| v.as_deref());
             let view = view.filter(|v| {
                 let t = &v.texture;
                 let drawn = colors.iter().map(|c| &**c).chain(depth).any(|a| a.texture.id == t.id);
@@ -2434,12 +2471,12 @@ impl<'a> Player<'a> {
         let gl = &self.i.gl;
         let mut enabled = 0u32;
         for (slot, layout) in p.vertex.iter().enumerate() {
-            let Some(source) = self.state.vertex.get(slot).cloned().flatten() else {
+            let Some(source) = self.state.vertex.get(slot).and_then(|s| s.as_ref()) else {
                 return Err(format!("WebGL 2: a draw without vertex buffer {slot}"));
             };
             let (buffer, offset) = match source {
-                Source::Stream(offset) => (self.ctx.vertices, offset as i64),
-                Source::Buffer(b, offset) => (b.raw, offset as i64),
+                Source::Stream(offset) => (self.ctx.vertices, *offset as i64),
+                Source::Buffer(b, offset) => (b.raw, *offset as i64),
             };
             let shift = if layout.instance { first_instance as i64 } else { base_vertex as i64 };
             for a in &layout.attributes {

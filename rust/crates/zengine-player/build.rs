@@ -37,6 +37,7 @@ fn main() {
         "--use-port=emdawnwebgpu",
         "-sALLOW_MEMORY_GROWTH=1",
         "-sGROWABLE_ARRAYBUFFERS=0",
+        "-sMALLOC=mimalloc",
         "-sWASM_LEGACY_EXCEPTIONS=0",
         "-sBINARYEN_EXTRA_PASSES=--translate-to-exnref",
         "-sINITIAL_MEMORY=268435456",
@@ -45,6 +46,7 @@ fn main() {
         "-sFORCE_FILESYSTEM=1",
         "-sERROR_ON_UNDEFINED_SYMBOLS=0",
         "-sWASM_BIGINT=1",
+        "-msimd128",
         "-O2",
         "-sEXPORTED_RUNTIME_METHODS=FS,addRunDependency,removeRunDependency",
     ] {

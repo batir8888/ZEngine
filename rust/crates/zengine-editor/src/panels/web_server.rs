@@ -131,8 +131,10 @@ fn respond(
 ) -> std::io::Result<()> {
     let tag = tag.map(|t| format!("ETag: {t}\r\n")).unwrap_or_default();
     let length = if status == 304 { String::new() } else { format!("Content-Length: {}\r\n", body.len()) };
-    let head =
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ty}\r\n{length}Cache-Control: no-cache\r\n{tag}\r\n");
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ty}\r\n{length}Cache-Control: no-cache\r\n\
+         Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n{tag}\r\n"
+    );
     out.write_all(head.as_bytes())?;
     if !head_only {
         out.write_all(body)?;

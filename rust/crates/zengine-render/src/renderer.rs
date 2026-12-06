@@ -444,9 +444,10 @@ const EXPOSURE_SPEED: f32 = 1.5;
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 45] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 46] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
+    ("VSMeshLMInst", Stage::Vertex),
     ("VSSkinned", Stage::Vertex),
     ("VSMotion", Stage::Vertex),
     ("VSSkinMotion", Stage::Vertex),
