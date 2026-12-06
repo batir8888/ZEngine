@@ -176,7 +176,7 @@ fn active_scenes_key(a: &EditorApp) -> String {
 
 fn profiles_sidebar_key(a: &EditorApp) -> String {
     let s = a.engine.settings();
-    let mut out = format!("{}\n", s.active_build_profile);
+    let mut out = String::new();
     for p in &s.build_profiles {
         out.push_str(&format!(
             "{}|{}|{}|{}|{}\n",
@@ -453,6 +453,13 @@ impl EditorApp {
                     if active_idx == Some(i) {
                         item.add_class("st-item--on");
                     }
+                    let name_sync = p.name.clone();
+                    b.on_sync(move |a| {
+                        let on = a.engine.settings().active_profile().is_some_and(|p| p.name == name_sync);
+                        if item.el().has_class("st-item--on") != on {
+                            item.el().enable_class("st-item--on", on);
+                        }
+                    });
                     let (_, backend, kind) = profile_summary_parts(p);
                     item.set_tooltip(&format!("{} · {backend} · {kind}", platform_label(Target::from_index(p.target))));
                 }

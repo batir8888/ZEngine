@@ -142,6 +142,21 @@ pub fn editing(e: Element) -> bool {
     f.is_some_and(|f| f == e || e.is_ancestor_of(f)) || c.is_some_and(|c| c == e || e.is_ancestor_of(c))
 }
 
+/// True while an interactive value field inside `e` has focus (text/number typing) or `e` holds pointer capture.
+/// Plain `Button` and `Toggle` clicks keep focus after finishing; they must not stall block rebuilds.
+fn editing_block(e: Element) -> bool {
+    let Some(p) = e.panel() else { return false };
+    let c = p.pointer_capture();
+    if c.is_some_and(|c| c == e || e.is_ancestor_of(c)) {
+        return true;
+    }
+    let Some(f) = p.focused() else { return false };
+    if !(f == e || e.is_ancestor_of(f)) {
+        return false;
+    }
+    f.downcast::<Button>().is_none() && f.downcast::<Toggle>().is_none()
+}
+
 /// Work queued by toolkit callbacks for the context (run by [`Form::apply`]).
 pub type Deferred<C> = Box<dyn FnOnce(&mut C)>;
 
@@ -924,7 +939,7 @@ impl<C: 'static> Form<C> {
             let k = (b.key)(ctx);
             if !b.built || k != b.last {
                 // Keep the text being typed: a block whose field has focus is rebuilt once editing ends.
-                if !(b.built && editing(b.container)) {
+                if !(b.built && editing_block(b.container)) {
                     b.container.clear();
                     let mut form = Form::with_queue(b.container, self.queue.clone());
                     (b.build.clone())(&mut form, ctx);
