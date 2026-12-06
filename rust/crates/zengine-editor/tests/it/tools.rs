@@ -744,8 +744,24 @@ fn build_profiles_window_lists_profiles_scenes_and_report() {
     let expected_active = if cfg!(windows) { "Windows" } else { "Linux" };
     assert_eq!(app.engine.settings().active_build_profile, expected_active);
     assert!(has_label(root, expected_active));
-    let _ = button(root, &format!("{expected_active}  (PC)"));
-    let _ = button(root, "Web");
+    let host_btn_label = format!("{expected_active}  (PC)");
+    let host_btn = button(root, &host_btn_label);
+    let web_btn = button(root, "Web");
+    assert!(host_btn.has_class("st-item--on"));
+    assert!(!web_btn.has_class("st-item--on"));
+    web_btn.panel().unwrap().set_focus(Some(web_btn));
+    click(web_btn);
+    frames(&mut app, 2);
+    assert_eq!(app.engine.settings().active_build_profile, "Web");
+    assert!(web_btn.has_class("st-item--on"), "selection highlight must update while the button still has focus");
+    assert!(!host_btn.has_class("st-item--on"));
+    assert!(has_label(root, "Web"));
+    host_btn.panel().unwrap().set_focus(Some(host_btn));
+    click(host_btn);
+    frames(&mut app, 2);
+    assert_eq!(app.engine.settings().active_build_profile, expected_active);
+    assert!(host_btn.has_class("st-item--on"));
+    assert!(!web_btn.has_class("st-item--on"));
     // An empty list starts from the start scene.
     let start = app.engine.settings().start_scene.clone();
     assert_eq!(app.engine.settings().scenes_in_build(), vec![start.clone()]);
