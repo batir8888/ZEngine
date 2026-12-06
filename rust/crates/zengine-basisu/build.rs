@@ -47,6 +47,9 @@ fn main() {
     for d in OFF {
         build.define(d, "0");
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("emscripten") {
+        build.flag("-msimd128");
+    }
     build.file("cpp/zengine_basisu.cpp");
     build.file("basis_universal/transcoder/basisu_transcoder.cpp");
     build.compile("zengine_basisu");

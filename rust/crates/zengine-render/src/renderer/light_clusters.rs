@@ -78,6 +78,8 @@ pub(super) struct LightGrid {
     pub words: Vec<u32>,
     /// Cell and light of every overlap, by light (kept between views for their memory).
     pairs: Vec<(u32, u32)>,
+    /// View-space sphere centres (kept between views to avoid per-frame allocations).
+    centres: Vec<[f32; 3]>,
 }
 
 impl LightGrid {
@@ -93,8 +95,9 @@ impl LightGrid {
                 p.x * row(m, 0)[2] + p.y * row(m, 1)[2] + p.z * row(m, 2)[2] + row(m, 3)[2],
             ]
         };
-        let centres: Vec<[f32; 3]> = spheres.iter().map(|s| to_view(s.1)).collect();
-        let far = centres.iter().zip(spheres).map(|(c, s)| c[2] + s.2).fold(GRID_NEAR * 2.0, f32::max);
+        self.centres.clear();
+        self.centres.extend(spheres.iter().map(|s| to_view(s.1)));
+        let far = self.centres.iter().zip(spheres).map(|(c, s)| c[2] + s.2).fold(GRID_NEAR * 2.0, f32::max);
         let per_doubling = CELLS_Z as f32 / (far / GRID_NEAR).log2();
         let slice_of = |z: f32| {
             let s = (z.max(GRID_NEAR) / GRID_NEAR).log2() * per_doubling;
@@ -103,7 +106,7 @@ impl LightGrid {
         let depth_of = |s: usize| GRID_NEAR * (s as f32 / per_doubling).exp2();
 
         self.pairs.clear();
-        for (&[x, y, z], &(index, _, r)) in centres.iter().zip(spheres) {
+        for (&[x, y, z], &(index, _, r)) in self.centres.iter().zip(spheres) {
             if z + r <= 0.0 {
                 continue;
             }
@@ -172,7 +175,7 @@ impl LightGrid {
             next += n;
         }
         self.words.resize(next as usize, 0);
-        let mut filled = vec![0u8; CELLS];
+        let mut filled = [0u8; CELLS];
         for &(cell, light) in &self.pairs {
             let c = cell as usize;
             let head = self.words[c];

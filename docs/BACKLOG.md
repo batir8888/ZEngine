@@ -46,7 +46,7 @@
 
 Статус: отложено (десктопный MDI + bindless завершён 2026-12-03). Сделаны: общий пул мешей и пул лайтмап-мешей (`mesh_pool.rs`), MDI для простых и bindless cutout-кастеров теней (`shadow_pass`), SIMD-подписи кастеров (`CasterKeys`), bindless-текстуры и таблица материалов (`t34`) для обычных (`PooledRuns`) и лайтмап-объектов (`PooledLmRuns`, `VSMeshLMInst`) на D3D12 и Vulkan с выровненной сортировкой `ListOrders` и запасным путём для старых GPU, WebGPU и WebGL 2 (`ZENGINE_BINDLESS=0` для A/B). На `Mats300` `CPU.Opaque` 0,594 → 0,091 мс (−84,8 %), `GPU.Opaque` 0,321 → 0,145 мс (−52,8 %); на `SnowLevel` (200 лайтмап-объектов) `CPU.Opaque` −45,9 % (D3D12) / −54,6 % (Vulkan); подробности в [bench-log/2026-12.md](bench-log/2026-12.md). Count buffer на GPU и WebGL `WEBGL_multi_draw` проверены и отклонены.
 
-- Отложено: render bundles в WebGPU (требует постоянных буферов констант), исследование meshlets / mesh shaders / DGC / Work Graphs.
+- Отложено: исследование meshlets / mesh shaders / DGC / Work Graphs. (WebGPU Render Bundles и не-bindless батчинг лайтмап `VSMeshLMInst` реализованы 2026-12-06.)
 
 ## Сборки
 
@@ -64,9 +64,9 @@
 
 ### B-4. FPS веб-сборок
 
-Статус: открыто. Сделаны: динамическое разрешение (`dynamic_resolution.rs`, включая десктоп D3D12/Vulkan через GPU-таймеры `Timers::take_gpu_time`), частичная заливка буфера команд и кэш bind groups в `webgpu.rs`, отключение SSRTGI и 1-tap выборка теней (`ZENGINE_SHADOW_1TAP`) в вебе (Norilsk 1280×720 WebGPU: RTX 199 FPS, Intel UHD ~60 FPS; замеры в [bench-log/2026-11.md](bench-log/2026-11.md)).
+Статус: открыто. Сделаны: динамическое разрешение (`dynamic_resolution.rs`, включая десктоп D3D12/Vulkan и WebGPU `timestamp-query`), WASM SIMD128 (`zengine-math`, `zengine-basisu`, `ZEngine.Web`), пул `UploadPool` + межкадровые кэши bind groups + прямой present в canvas + `WGPURenderBundle` (`webgpu.rs`, `forward.rs`), `VSMeshLMInst` для WebGPU, оптимизация горячего пути `webgl.rs` (кэш FBO, без лишних аллокаций и клонов `Arc`), `mimalloc`, полноценный Web Mono AOT (`--target web --backend aot`, `PublishTrimmed` + `WasmStripILAfterAOT`), опция `Enable Multithreading` (`web-mt`, COOP/COEP, `jobs.rs`), оптимизация шейдера локального света (`zengine.hlsl`) и `light_clusters.rs`, отключение SSRTGI и 1-tap выборка теней (`ZENGINE_SHADOW_1TAP`) в вебе (замеры в [bench-log/2026-11.md](bench-log/2026-11.md) и [bench-log/2026-12.md](bench-log/2026-12.md)).
 
-- Осталось: на Intel UHD тяжёлые кадры всё ещё упираются в перекрывающиеся локальные лампы (~6,7 мс GPU).
+- Осталось: сборка `players/web-mt` требует nightly Rust с `rust-src` (`-Z build-std`) и воркслоад `.NET` `wasm-experimental` (`scripts/fetch-dotnet-wasm.ps1 -Threads`); на Intel UHD тяжёлые кадры всё ещё упираются в перекрывающиеся локальные лампы.
 
 ### B-6. Кэш веб-сборки между загрузками страницы
 

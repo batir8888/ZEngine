@@ -1,5 +1,5 @@
 //! Four-lane f32 vector for the math kernels: SSE2 on x86_64 (part of the x86_64 baseline, so no runtime
-//! detection), plain arrays elsewhere (LLVM vectorizes those for NEON).
+//! detection), Wasm SIMD128 on wasm32 when enabled, plain arrays elsewhere (LLVM vectorizes those for NEON).
 //!
 //! Every operation is a separate multiply or add (no fused multiply-add), in the same order as the scalar code it
 //! replaces, so results stay bit-identical to the scalar math.
@@ -85,7 +85,81 @@ mod imp {
     }
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod imp {
+    use std::arch::wasm32::*;
+
+    #[derive(Clone, Copy)]
+    #[repr(transparent)]
+    pub struct F4(v128);
+
+    impl F4 {
+        #[inline(always)]
+        pub fn load(a: &[f32; 4]) -> F4 {
+            // SAFETY: `a` is a valid 16-byte slice; `v128_load` supports unaligned loads.
+            F4(unsafe { v128_load(a.as_ptr().cast()) })
+        }
+        #[inline(always)]
+        pub fn new(x: f32, y: f32, z: f32, w: f32) -> F4 {
+            F4(f32x4(x, y, z, w))
+        }
+        #[inline(always)]
+        pub fn splat(v: f32) -> F4 {
+            F4(f32x4_splat(v))
+        }
+        #[inline(always)]
+        pub fn store(self) -> [f32; 4] {
+            let mut r = [0.0f32; 4];
+            // SAFETY: `r` is 16 bytes; `v128_store` supports unaligned stores.
+            unsafe { v128_store(r.as_mut_ptr().cast(), self.0) };
+            r
+        }
+        #[inline(always)]
+        pub fn add(self, b: F4) -> F4 {
+            F4(f32x4_add(self.0, b.0))
+        }
+        #[inline(always)]
+        pub fn sub(self, b: F4) -> F4 {
+            F4(f32x4_sub(self.0, b.0))
+        }
+        #[inline(always)]
+        pub fn mul(self, b: F4) -> F4 {
+            F4(f32x4_mul(self.0, b.0))
+        }
+        #[inline(always)]
+        pub fn abs(self) -> F4 {
+            F4(f32x4_abs(self.0))
+        }
+        #[inline(always)]
+        pub fn select_ge_zero(self, a: F4, b: F4) -> F4 {
+            let m = f32x4_ge(self.0, f32x4_splat(0.0));
+            F4(v128_bitselect(a.0, b.0, m))
+        }
+        #[inline(always)]
+        pub fn all_ge_zero(self) -> bool {
+            i32x4_all_true(f32x4_ge(self.0, f32x4_splat(0.0)))
+        }
+        #[inline(always)]
+        pub fn ge_zero_mask(self) -> u32 {
+            i32x4_bitmask(f32x4_ge(self.0, f32x4_splat(0.0))) as u32
+        }
+        #[inline(always)]
+        pub fn transpose(r: [F4; 4]) -> [F4; 4] {
+            let t0 = u32x4_shuffle::<0, 4, 1, 5>(r[0].0, r[1].0);
+            let t1 = u32x4_shuffle::<0, 4, 1, 5>(r[2].0, r[3].0);
+            let t2 = u32x4_shuffle::<2, 6, 3, 7>(r[0].0, r[1].0);
+            let t3 = u32x4_shuffle::<2, 6, 3, 7>(r[2].0, r[3].0);
+            [
+                F4(u32x4_shuffle::<0, 1, 4, 5>(t0, t1)),
+                F4(u32x4_shuffle::<2, 3, 6, 7>(t0, t1)),
+                F4(u32x4_shuffle::<0, 1, 4, 5>(t2, t3)),
+                F4(u32x4_shuffle::<2, 3, 6, 7>(t2, t3)),
+            ]
+        }
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", all(target_arch = "wasm32", target_feature = "simd128"))))]
 mod imp {
     #[derive(Clone, Copy)]
     #[repr(transparent)]

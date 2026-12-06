@@ -56,6 +56,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     mesh_inst_bindless: Option<(Program, Program, Program)>,
     /// Bindless instanced lightmapped variants (`VSMeshLMInst` + `ZENGINE_BINDLESS=1`): plain, g-buffer, GI.
     mesh_lm_bindless: Option<(Program, Program, Program)>,
+    /// Non-bindless instanced lightmapped variants (`VSMeshLMInst`): plain, g-buffer, GI (WebGPU / WebGL 2 / fallback).
+    mesh_lm_inst: Option<(Program, Program, Program)>,
     /// Lightmapped meshes (the lightmap UVs as a second stream), without and with the g-buffer.
     mesh_lm: Program,
     mesh_lm_g: Program,
@@ -127,6 +129,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     orders: ListOrders,
     /// Vertices of skinned renderers with blend shapes or a deformer.
     morphs: Morphs<B>,
+    /// Persistent constant buffers and WebGPU render bundle cache for the main opaque pass.
+    bundles: forward::BundleCache<B>,
 }
 
 impl<B: OwnBackend> ScenePass<B> {
@@ -154,6 +158,14 @@ impl<B: OwnBackend> ScenePass<B> {
         } else {
             (None, None, None)
         };
+        let mesh_lm_inst = (|| -> Result<(Program, Program, Program), String> {
+            Ok((
+                builtin_program::<B>("VSMeshLMInst", Some("PSMesh"))?,
+                Program { outputs: 2, ..builtin_program::<B>("VSMeshLMInst", Some("PSMeshG"))? },
+                Program { outputs: 4, ..builtin_program::<B>("VSMeshLMInst", Some("PSMeshGI"))? },
+            ))
+        })()
+        .ok();
         Ok(ScenePass {
             mesh: builtin_program::<B>("VSMesh", Some("PSMesh"))?,
             mesh_g: Program { outputs: 2, ..builtin_program::<B>("VSMesh", Some("PSMeshG"))? },
@@ -161,6 +173,7 @@ impl<B: OwnBackend> ScenePass<B> {
             mesh_inst_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshInst", Some("PSMeshG"))? },
             mesh_inst_bindless,
             mesh_lm_bindless,
+            mesh_lm_inst,
             mesh_lm: builtin_program::<B>("VSMeshLM", Some("PSMesh"))?,
             mesh_lm_g: Program { outputs: 2, ..builtin_program::<B>("VSMeshLM", Some("PSMeshG"))? },
             mesh_gi: Program { outputs: 4, ..builtin_program::<B>("VSMesh", Some("PSMeshGI"))? },
@@ -204,6 +217,7 @@ impl<B: OwnBackend> ScenePass<B> {
             spare_instances: Vec::new(),
             orders: ListOrders::default(),
             morphs: Morphs::default(),
+            bundles: forward::BundleCache::default(),
         })
     }
 }
@@ -975,6 +989,7 @@ impl<B: OwnBackend> State<B> {
         }
         let inst_bindless = select_bindless(pass.mesh_inst_bindless.as_ref(), bindless_on, gbuffer.is_some(), gi_on);
         let lm_bindless = select_bindless(pass.mesh_lm_bindless.as_ref(), bindless_on, gbuffer.is_some(), gi_on);
+        let lm_inst = select_bindless(pass.mesh_lm_inst.as_ref(), true, gbuffer.is_some(), gi_on);
         let scene_views = SceneViews::<B> {
             sky: sky.map(|v| &**v),
             reflections,
@@ -1003,6 +1018,7 @@ impl<B: OwnBackend> State<B> {
             inst,
             inst_bindless: inst_bindless.filter(|_| material_ids.is_some()),
             lm_bindless: lm_bindless.filter(|_| material_ids.is_some()),
+            lm_inst,
             lit,
             skinned,
             sky: &pass.sky,
@@ -1062,6 +1078,7 @@ impl<B: OwnBackend> State<B> {
             timers,
             capture,
             stats,
+            &mut pass.bundles,
             forward_cmds,
         )?;
 

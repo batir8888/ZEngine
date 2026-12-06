@@ -2,7 +2,10 @@
 # (managed/ZEngine.Web, scripts/players.ps1 -Rid web). A separate SDK, because installing a workload into the system's
 # .NET (Program Files) needs administrator rights. The workload brings Emscripten 6.0.2 (.NET 11), the version
 # scripts/fetch-emsdk.ps1 installs into rust/.emsdk: the engine and the .NET runtime are linked into one module.
-param([string]$Version = "11.0.100")
+param(
+    [string]$Version = "11.0.100",
+    [switch]$Threads
+)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -18,6 +21,8 @@ if ($installed -notlike "$($Version.Split('.')[0]).*") {
 $env:DOTNET_ROOT = $dest
 $env:DOTNET_MULTILEVEL_LOOKUP = "0"
 $env:DOTNET_CLI_TELEMETRY_OPTOUT = "1"
-& $exe workload install wasm-tools --skip-manifest-update
-if ($LASTEXITCODE -ne 0) { throw "dotnet workload install wasm-tools failed" }
-Write-Host ".NET SDK $Version with wasm-tools installed in $dest"
+$workloads = @("wasm-tools")
+if ($Threads) { $workloads += "wasm-experimental" }
+& $exe workload install @workloads --skip-manifest-update
+if ($LASTEXITCODE -ne 0) { throw "dotnet workload install $($workloads -join ' ') failed" }
+Write-Host ".NET SDK $Version with $($workloads -join ', ') installed in $dest"

@@ -39,8 +39,15 @@ impl JobSystem {
 
     fn new() -> JobSystem {
         let hw = thread::available_parallelism().map_or(2, |n| n.get()).max(2);
-        // Web builds have no threads: every job runs on the calling thread.
-        let n = if cfg!(target_os = "emscripten") { 0 } else { (hw - 1).min(15) }; // the main thread works too
+        // Single-threaded web builds run every job on the calling thread; multithreaded (`+atomics` / `-pthread`)
+        // web builds spawn up to 4 worker threads matching the Emscripten pthread pool.
+        let n = if cfg!(all(target_os = "emscripten", not(target_feature = "atomics"))) {
+            0
+        } else if cfg!(target_os = "emscripten") {
+            (hw - 1).clamp(1, 4)
+        } else {
+            (hw - 1).min(15) // the main thread works too
+        };
         let queue = Arc::new(Queue { jobs: Mutex::new(VecDeque::new()), wake: Condvar::new() });
         for i in 0..n {
             let q = queue.clone();

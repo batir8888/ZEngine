@@ -73,6 +73,9 @@ pub const ADAPTER_VAR: &str = "ZENGINE_VULKAN_ADAPTER";
 
 /// The API's name, for users.
 pub const NAME: &str = "Vulkan";
+/// Vulkan uses bindless + MDI rather than WebGPU-style render bundles.
+pub const SUPPORTS_BUNDLES: bool = false;
+pub type RenderBundle = ();
 
 /// A render program's code as [`PipelineCache`] takes it.
 pub type Program = SpirvProgram;
@@ -2760,6 +2763,11 @@ pub struct Swapchain {
 
 impl Swapchain {
     /// The buffer this frame draws into, until [`Device::present`].
+    /// Prepares the current back buffer for presentation (no-op on Vulkan; acquisition happens after present).
+    pub fn acquire(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn back_buffer(&self) -> &Texture {
         &self.buffers[self.current as usize]
     }
@@ -3344,6 +3352,16 @@ impl CommandList {
         self.use_buffer(b, BufferState::Read);
         self.push_buffer(slot, b.inner.buffer, offset, b.size - offset);
     }
+
+    pub fn begin_bundle(&mut self, _colors: &[Format], _depth: Option<Format>) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn finish_bundle(&mut self) -> Result<RenderBundle, String> {
+        Ok(())
+    }
+
+    pub fn execute_bundle(&mut self, _bundle: &RenderBundle) {}
 
     /// Points `b<slot>` of the next draws or dispatches at `buffer` from `offset`, which has `left` bytes from there:
     /// like a root descriptor of D3D12, the binding has no size of its own, so it shows the shader all there is. The
