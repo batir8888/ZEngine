@@ -1,6 +1,8 @@
 using System;
 using System.Runtime.CompilerServices;
+#if !ZENGINE_WEB
 using System.Runtime.Intrinsics;
+#endif
 
 #pragma warning disable CS8981 // lowercase type names (math, noise, quaternion, half), as in Unity.Mathematics
 namespace ZEngine
@@ -305,6 +307,16 @@ namespace ZEngine
         public static void transform(float4x4 m, ReadOnlySpan<float3> source, Span<float3> destination)
         {
             int n = Math.Min(source.Length, destination.Length);
+#if ZENGINE_WEB
+            for (int i = 0; i < n; i++)
+            {
+                float3 p = source[i];
+                destination[i] = new float3(
+                    m.c0.x * p.x + m.c1.x * p.y + m.c2.x * p.z + m.c3.x,
+                    m.c0.y * p.x + m.c1.y * p.y + m.c2.y * p.z + m.c3.y,
+                    m.c0.z * p.x + m.c1.z * p.y + m.c2.z * p.z + m.c3.z);
+            }
+#else
             Vector128<float> c0 = Vector128.LoadUnsafe(ref m.c0.x), c1 = Vector128.LoadUnsafe(ref m.c1.x);
             Vector128<float> c2 = Vector128.LoadUnsafe(ref m.c2.x), c3 = Vector128.LoadUnsafe(ref m.c3.x);
             for (int i = 0; i < n; i++)
@@ -313,12 +325,23 @@ namespace ZEngine
                 Vector128<float> r = c0 * Vector128.Create(p.x) + c1 * Vector128.Create(p.y) + c2 * Vector128.Create(p.z) + c3;
                 destination[i] = new float3(r.GetElement(0), r.GetElement(1), r.GetElement(2));
             }
+#endif
         }
 
         // Many directions rotated and scaled by the upper 3x3 of m.
         public static void rotate(float4x4 m, ReadOnlySpan<float3> source, Span<float3> destination)
         {
             int n = Math.Min(source.Length, destination.Length);
+#if ZENGINE_WEB
+            for (int i = 0; i < n; i++)
+            {
+                float3 p = source[i];
+                destination[i] = new float3(
+                    m.c0.x * p.x + m.c1.x * p.y + m.c2.x * p.z,
+                    m.c0.y * p.x + m.c1.y * p.y + m.c2.y * p.z,
+                    m.c0.z * p.x + m.c1.z * p.y + m.c2.z * p.z);
+            }
+#else
             Vector128<float> c0 = Vector128.LoadUnsafe(ref m.c0.x), c1 = Vector128.LoadUnsafe(ref m.c1.x), c2 = Vector128.LoadUnsafe(ref m.c2.x);
             for (int i = 0; i < n; i++)
             {
@@ -326,6 +349,7 @@ namespace ZEngine
                 Vector128<float> r = c0 * Vector128.Create(p.x) + c1 * Vector128.Create(p.y) + c2 * Vector128.Create(p.z);
                 destination[i] = new float3(r.GetElement(0), r.GetElement(1), r.GetElement(2));
             }
+#endif
         }
 
         // Unity's clamping without NaN handling (the helpers above keep the results of the Unity originals).

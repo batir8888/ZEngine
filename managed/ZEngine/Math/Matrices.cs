@@ -1,6 +1,8 @@
 using System;
 using System.Runtime.CompilerServices;
+#if !ZENGINE_WEB
 using System.Runtime.Intrinsics;
+#endif
 
 #pragma warning disable CS8981 // lowercase type names (math, noise, quaternion, half), as in Unity.Mathematics
 namespace ZEngine
@@ -240,6 +242,18 @@ namespace ZEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4x4 float4x4(quaternion rotation, float3 translation) => new float4x4(rotation, translation);
         [MethodImpl(MethodImplOptions.AggressiveInlining)] public static float4x4 float4x4(RigidTransform transform) => new float4x4(transform);
 
+#if ZENGINE_WEB
+        // Scalar products on Mono WASM (avoids Vector128 + Unsafe.As under jiterpreter).
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float4 mul(float4x4 a, float4 b) => a.c0 * b.x + a.c1 * b.y + a.c2 * b.z + a.c3 * b.w;
+
+        public static float4x4 mul(float4x4 a, float4x4 b)
+            => new float4x4(
+                a.c0 * b.c0.x + a.c1 * b.c0.y + a.c2 * b.c0.z + a.c3 * b.c0.w,
+                a.c0 * b.c1.x + a.c1 * b.c1.y + a.c2 * b.c1.z + a.c3 * b.c1.w,
+                a.c0 * b.c2.x + a.c1 * b.c2.y + a.c2 * b.c2.z + a.c3 * b.c2.w,
+                a.c0 * b.c3.x + a.c1 * b.c3.y + a.c2 * b.c3.z + a.c3 * b.c3.w);
+#else
         // The 4x4 products run on packed SIMD registers: a column of the matrix is one Vector128.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static float4 mul(float4x4 a, float4 b)
@@ -268,6 +282,7 @@ namespace ZEngine
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static Vector128<float> Load(ref float4 v) => Vector128.LoadUnsafe(ref v.x);
+#endif
 
         // Direction b rotated (and scaled) by the upper 3x3 of a; point b transformed by a (affine part, w = 1).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
