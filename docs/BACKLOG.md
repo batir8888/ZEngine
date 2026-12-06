@@ -66,7 +66,7 @@
 
 Статус: открыто. Сделаны: динамическое разрешение (`dynamic_resolution.rs`, включая десктоп D3D12/Vulkan и WebGPU `timestamp-query`), WASM SIMD128 (`zengine-math`, `zengine-basisu`, `ZEngine.Web`), пул `UploadPool` + межкадровые кэши bind groups + прямой present в canvas + `WGPURenderBundle` (`webgpu.rs`, `forward.rs`), `VSMeshLMInst` для WebGPU, оптимизация горячего пути `webgl.rs` (кэш FBO, без лишних аллокаций и клонов `Arc`), `mimalloc`, полноценный Web Mono AOT (`--target web --backend aot`, `PublishTrimmed` + `WasmStripILAfterAOT`), опция `Enable Multithreading` (`web-mt`, COOP/COEP, `jobs.rs`), оптимизация шейдера локального света (`zengine.hlsl`) и `light_clusters.rs`, отключение SSRTGI и 1-tap выборка теней (`ZENGINE_SHADOW_1TAP`) в вебе (замеры в [bench-log/2026-11.md](bench-log/2026-11.md) и [bench-log/2026-12.md](bench-log/2026-12.md)).
 
-- Осталось: сборка `players/web-mt` требует nightly Rust с `rust-src` (`-Z build-std`) и воркслоад `.NET` `wasm-experimental` (`scripts/fetch-dotnet-wasm.ps1 -Threads`); на Intel UHD тяжёлые кадры всё ещё упираются в перекрывающиеся локальные лампы.
+- Осталось: `scripts/player-web.cmd` собирает оба варианта (`players/web` и `players/web-mt`) с автоустановкой nightly Rust (`rust-src`) и `.NET` `wasm-experimental`; на Intel UHD тяжёлые кадры всё ещё упираются в перекрывающиеся локальные лампы.
 
 ### B-6. Кэш веб-сборки между загрузками страницы
 

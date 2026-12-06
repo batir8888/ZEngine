@@ -38,6 +38,8 @@
     <EmccExtraLDFlags>-msimd128 -sMALLOC=mimalloc -sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGROWABLE_ARRAYBUFFERS=0 -sBINARYEN_EXTRA_PASSES=--translate-to-exnref -lEGL -lGL --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=0 --profiling-funcs</EmccExtraLDFlags>
     <EmccExtraLDFlags Condition="'$(ZEngineWebThreads)' == 'true'">$(EmccExtraLDFlags) -pthread -sPTHREAD_POOL_SIZE=4</EmccExtraLDFlags>
     <ZEngineSources>$(MSBuildThisFileDirectory)..\ZEngine\</ZEngineSources>
+    <!-- Single-threaded and multithreaded builds use separate obj subfolders (obj/ and obj/mt/): never glob them. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>

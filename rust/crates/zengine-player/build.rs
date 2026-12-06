@@ -28,6 +28,9 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("emscripten") {
         return;
     }
+    let has_atomics =
+        std::env::var("CARGO_CFG_TARGET_FEATURE").map(|f| f.split(',').any(|t| t == "atomics")).unwrap_or(false);
+    let environment = if has_atomics { "-sENVIRONMENT=web,worker" } else { "-sENVIRONMENT=web" };
     for arg in [
         "-sUSE_WEBGL2=1",
         "-sMIN_WEBGL_VERSION=2",
@@ -42,7 +45,7 @@ fn main() {
         "-sBINARYEN_EXTRA_PASSES=--translate-to-exnref",
         "-sINITIAL_MEMORY=268435456",
         "-sSTACK_SIZE=8388608",
-        "-sENVIRONMENT=web",
+        environment,
         "-sFORCE_FILESYSTEM=1",
         "-sERROR_ON_UNDEFINED_SYMBOLS=0",
         "-sWASM_BIGINT=1",
