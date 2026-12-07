@@ -71,12 +71,20 @@ pub fn player_main() -> i32 {
     run(args, &exe_dir)
 }
 
-/// The web player with C# scripts: Mono's host (managed/ZEngine.Web) calls this from its Main with the managed entry
-/// point. The game starts and schedules its frames; this returns to Main, and the page drives the frames.
+/// The web player with C# scripts: Mono's host (`managed/ZEngine.Web`) calls this from `Main` to hand over
+/// `NativeEntry.Initialize`. In multithreaded .NET WASM `Main` runs on a background worker, so this only stores the
+/// entry point; the page then calls [`zengine_web_start`] on the browser's main thread.
 #[cfg(target_os = "emscripten")]
 #[unsafe(no_mangle)]
-pub extern "C" fn zengine_web_main(initialize: zengine_script::InitFn) -> i32 {
+pub extern "C" fn zengine_web_register(initialize: zengine_script::InitFn) {
     zengine_script::set_web_entry(initialize);
+}
+
+/// Starts the web player with C# scripts on the browser's main thread after `Main` has registered
+/// `NativeEntry.Initialize` via [`zengine_web_register`]. Schedules the frame loop and returns.
+#[cfg(target_os = "emscripten")]
+#[unsafe(no_mangle)]
+pub extern "C" fn zengine_web_start() -> i32 {
     player_main()
 }
 

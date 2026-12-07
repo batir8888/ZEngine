@@ -32,7 +32,6 @@
          WebGL 2 through EGL, mimalloc for fast small allocations, a plain ArrayBuffer heap (or SharedArrayBuffer when
          threads are enabled), standardized Wasm exceptions, and undefined wasm-bindgen intrinsics left to abort if called. -->
     <EmccExtraLDFlags>-msimd128 -sMALLOC=mimalloc -sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGROWABLE_ARRAYBUFFERS=0 -sBINARYEN_EXTRA_PASSES=--translate-to-exnref -lEGL -lGL --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=0 --profiling-funcs</EmccExtraLDFlags>
-    <EmccExtraLDFlags Condition="'$(ZEngineWebThreads)' == 'true'">$(EmccExtraLDFlags) -pthread -sPTHREAD_POOL_SIZE=4</EmccExtraLDFlags>
     <ZEngineSources>$(MSBuildThisFileDirectory)..\ZEngine\</ZEngineSources>
     <!-- Single-threaded and multithreaded builds use separate obj subfolders (obj/ and obj/mt/): never glob them. -->
     <DefaultItemExcludes>$(DefaultItemExcludes);obj/**</DefaultItemExcludes>
@@ -43,6 +42,8 @@
     <NativeFileReference Include="$(ZEngineNativeLib)" />
     <!-- Web Audio pulls the mixer's output through it (zengine-audio's web.rs). -->
     <EmccExportedFunction Include="_zengine_audio_render" />
+    <!-- Starts the engine on the browser's main thread after Main registers NativeEntry.Initialize. -->
+    <EmccExportedFunction Include="_zengine_web_start" />
   </ItemGroup>
 
   <!-- Mono's interpreter calls native function pointers only with signatures it has a wrapper for, and the build

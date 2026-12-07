@@ -51,20 +51,31 @@ type LoadAssemblyFn = unsafe extern "C" fn(
 pub type InitFn = unsafe extern "C" fn(native: *const NativeApi, managed: *mut ManagedApi) -> i32;
 
 #[cfg(target_os = "emscripten")]
-thread_local! {
-    static WEB_ENTRY: std::cell::Cell<Option<InitFn>> = const { std::cell::Cell::new(None) };
+static WEB_ENTRY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(target_os = "emscripten")]
+fn web_entry() -> Option<InitFn> {
+    let raw = WEB_ENTRY.load(std::sync::atomic::Ordering::Acquire);
+    if raw == 0 {
+        None
+    } else {
+        // SAFETY: `raw` was stored by `set_web_entry` from a valid `InitFn`.
+        Some(unsafe { std::mem::transmute::<usize, InitFn>(raw) })
+    }
 }
 
 /// Web player: the managed entry point Mono's host passed in (managed/ZEngine.Web); the runtime starts with it.
+/// Stored atomically because multithreaded .NET WASM runs `Main` on a background worker while the engine starts on the
+/// browser's main thread.
 #[cfg(target_os = "emscripten")]
 pub fn set_web_entry(init: InitFn) {
-    WEB_ENTRY.set(Some(init));
+    WEB_ENTRY.store(init as usize, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether this process has a .NET runtime to start: always, except a web player without one (no scripts).
 pub fn has_web_entry() -> bool {
     #[cfg(target_os = "emscripten")]
-    return WEB_ENTRY.get().is_some();
+    return WEB_ENTRY.load(std::sync::atomic::Ordering::Acquire) != 0;
     #[cfg(not(target_os = "emscripten"))]
     true
 }
@@ -367,7 +378,7 @@ impl ManagedRuntime {
         self.dir = managed_dir.to_path_buf();
         #[cfg(target_os = "emscripten")]
         {
-            let init = WEB_ENTRY.get().ok_or("This web player has no .NET runtime (the build has no scripts)")?;
+            let init = web_entry().ok_or("This web player has no .NET runtime (the build has no scripts)")?;
             self.exchange_tables(init, native_api)?;
             log_info!("Mono (.NET browser-wasm) started; scripts load from '{}'", managed_dir.display());
             return Ok(());
