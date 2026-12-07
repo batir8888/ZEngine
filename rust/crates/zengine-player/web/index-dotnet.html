@@ -251,6 +251,31 @@
   WebAssembly.instantiate = (source, imports) => instantiate(source, withStubs(imports));
   WebAssembly.instantiateStreaming = (source, imports) => instantiateStreaming(source, withStubs(imports));
 
+  // In multithreaded .NET WASM, each worker grows its own WebAssembly.Table for Mono's jiterpreter (traces, jit-call
+  // thunks, interp-entry wrappers), while the browser's main thread does not because .NET assumes managed code never
+  // runs there. Since the engine ticks C# scripts on the main thread, grow and populate the main thread's table to
+  // match the workers' layout so jiterpreter traces work on the main thread and worker-compiled indices never trap.
+  function initUiJiterpreterTable(runtime) {
+    if (!runtime.runtimeBuildInfo?.wasmEnableThreads) return;
+    const mod = runtime.Module;
+    const ex = mod?.wasmExports;
+    const table = ex?.__indirect_function_table;
+    if (!table || typeof ex.mono_jiterp_placeholder_trace !== 'function') return;
+    const tableSize = mod.ccall('mono_jiterp_get_option_as_int', 'number', ['string'], ['jiterpreter-table-size']);
+    if (!(tableSize > 0)) return;
+    let at = table.length;
+    table.grow(tableSize + 1 + 36 + 1);
+    const fillRange = (count, fn) => {
+      for (let i = 0; i < count; i++) table.set(at + i, fn);
+      at += count;
+    };
+    fillRange(tableSize, ex.mono_jiterp_placeholder_trace);
+    fillRange(1, ex.mono_jiterp_placeholder_jit_call);
+    for (let k = 2; k <= 37; k++) {
+      fillRange(1, table.get(ex.mono_jiterp_get_interp_entry_func(k)));
+    }
+  }
+
   async function start() {
     let module = null;
     const early = [];
@@ -265,6 +290,7 @@
     const integrated = integratedGpu(device !== null);
     const { dotnet } = await import(`./_framework/${versioned('dotnet.js')}`);
     const runtime = await dotnet
+      .withConfig({ pthreadPoolInitialSize: 10, pthreadPoolUnusedSize: 2 })
       .withModuleConfig({
         canvas,
         preinitializedWebGPUDevice: device,
@@ -284,7 +310,13 @@
     canvas.focus();
     if (integrated) showGpuHint();
     dropOtherBuilds().catch(() => {});
-    const code = await runtime.runMain();
+    const mainCode = await runtime.runMain();
+    if (mainCode !== 0) {
+      fail(`The game stopped (exit code ${mainCode}).`);
+      return;
+    }
+    initUiJiterpreterTable(runtime);
+    const code = module._zengine_web_start();
     if (code !== 0) fail(`The game stopped (exit code ${code}).`);
   }
 
