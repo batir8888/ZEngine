@@ -16,7 +16,7 @@
 # the player for browsers (wasm32-unknown-emscripten with the Emscripten SDK of rust/.emsdk, see scripts/fetch-emsdk.ps1),
 # dotnet/_framework/ (the player for games with C# scripts: .NET for browser-wasm (Mono) relinked with the engine as a
 # static library, built with the .NET SDK of rust/.dotnet, see scripts/fetch-dotnet-wasm.ps1; without it this player is
-# skipped), and aot-sdk/ for Web Mono AOT builds. -Rid web-mt builds the multithreaded variant (SharedArrayBuffer /
+# skipped). -Rid web-mt builds the multithreaded variant (SharedArrayBuffer /
 # pthreads) in its own target dir (rust/target/web-mt) and obj folder (obj/mt/), installing nightly Rust (rust-src) and
 # the .NET wasm-experimental workload automatically when missing. Web builds need no shader compiler.
 param(
@@ -165,22 +165,11 @@ if ($Rid -eq "web" -or $Rid -eq "web-mt") {
                 & $dotnet @publishArgs
                 if ($LASTEXITCODE -ne 0) { throw "dotnet publish of managed/ZEngine.Web failed" }
                 $dotnetSubdir = if ($webMt) { "dotnet-mt" } else { "dotnet" }
-                $aotSubdir = if ($webMt) { "aot-sdk-mt" } else { "aot-sdk" }
                 # Also next to the cargo target folder, where an editor run from rust/target finds it.
                 foreach ($dir in @((Join-Path $out "dotnet"), (Join-Path $root "rust/target/$triple/$dotnetSubdir"))) {
                     if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
                     New-Item -ItemType Directory -Force $dir | Out-Null
                     Copy-Item -Recurse (Join-Path $tmp "publish/wwwroot/_framework") $dir
-                }
-                # Stage Web AOT SDK assets so the editor can AOT-compile game scripts without rebuilding the Rust engine.
-                $sigFile = Get-ChildItem (Join-Path $webObj "Release") -Recurse -Filter "NativeSignatures.g.cs" | Select-Object -First 1
-                foreach ($aotDir in @((Join-Path $out "aot-sdk"), (Join-Path $root "rust/target/$triple/$aotSubdir"))) {
-                    if (Test-Path $aotDir) { Remove-Item -Recurse -Force $aotDir }
-                    New-Item -ItemType Directory -Force $aotDir | Out-Null
-                    Copy-Item -Force $nativeLib (Join-Path $aotDir "libzengine_player.a")
-                    Copy-Item -Force (Join-Path $tmp "zengine/ZEngine.dll") (Join-Path $aotDir "ZEngine.dll")
-                    Copy-Item -Force (Join-Path $root "managed/ZEngine.Web/Program.cs") (Join-Path $aotDir "Program.cs")
-                    if ($sigFile) { Copy-Item -Force $sigFile.FullName (Join-Path $aotDir "NativeSignatures.g.cs") }
                 }
             } finally {
                 if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
