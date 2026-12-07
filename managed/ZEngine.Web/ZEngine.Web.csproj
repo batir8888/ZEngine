@@ -17,9 +17,7 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <!-- Scripts may use any API of the base library: nothing is trimmed. -->
-    <PublishTrimmed Condition="'$(ZEngineWebAot)' != 'true'">false</PublishTrimmed>
-    <PublishTrimmed Condition="'$(ZEngineWebAot)' == 'true'">true</PublishTrimmed>
-    <TrimMode Condition="'$(ZEngineWebAot)' == 'true'">partial</TrimMode>
+    <PublishTrimmed>false</PublishTrimmed>
     <CompressionEnabled>false</CompressionEnabled>
     <WasmFingerprintAssets>false</WasmFingerprintAssets>
     <WasmBuildNative>true</WasmBuildNative>
@@ -28,8 +26,6 @@
     <WasmNativeStrip>false</WasmNativeStrip>
     <WasmEnableSIMD>true</WasmEnableSIMD>
     <WasmEnableThreads Condition="'$(ZEngineWebThreads)' == 'true'">true</WasmEnableThreads>
-    <RunAOTCompilation Condition="'$(ZEngineWebAot)' == 'true'">true</RunAOTCompilation>
-    <WasmStripILAfterAOT Condition="'$(ZEngineWebAot)' == 'true'">true</WasmStripILAfterAOT>
     <EmccStackSize>8MB</EmccStackSize>
     <EmccInitialHeapSize>268435456</EmccInitialHeapSize>
     <!-- As zengine-player's build.rs links the web player without .NET: WebGPU through the emdawnwebgpu port,

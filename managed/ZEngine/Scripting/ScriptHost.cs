@@ -171,10 +171,6 @@ namespace ZEngine
 #if ZENGINE_AOT && !ZENGINE_WEB
                 // Only the manifest ships: the assemblies are not files.
                 List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).ToList();
-#elif ZENGINE_WEB
-                // Web AOT builds compile script assemblies into _framework (only the manifest is in game.pak);
-                // Web interpreter builds ship the .dll files in game.pak.
-                List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).ToList();
 #else
                 List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).Where(File.Exists).ToList();
 #endif
@@ -184,38 +180,6 @@ namespace ZEngine
 #if ZENGINE_AOT && !ZENGINE_WEB
                 foreach (string file in files)
                     loaded.Add(Assembly.Load(Path.GetFileNameWithoutExtension(file)));
-#elif ZENGINE_WEB
-                ScriptLoadContext? alc = null;
-                foreach (string file in files)
-                {
-                    string asmName = Path.GetFileNameWithoutExtension(file);
-                    if (!File.Exists(file))
-                    {
-                        loaded.Add(Assembly.Load(asmName));
-                        continue;
-                    }
-                    try
-                    {
-                        loaded.Add(Assembly.Load(asmName));
-                        continue;
-                    }
-                    catch (FileNotFoundException) { }
-                    alc ??= new ScriptLoadContext();
-                    string pdbPath = Path.ChangeExtension(file, ".pdb");
-                    byte[] image = File.ReadAllBytes(file);
-                    using var ms = new MemoryStream(image);
-                    Assembly asm;
-                    if (File.Exists(pdbPath))
-                    {
-                        using var pdb = new MemoryStream(File.ReadAllBytes(pdbPath));
-                        asm = alc.LoadFromStream(ms, pdb);
-                    }
-                    else asm = alc.LoadFromStream(ms);
-                    alc.Scripts[asm.GetName().Name ?? asmName] = asm;
-                    s_images[asm] = image;
-                    loaded.Add(asm);
-                }
-                s_alc = alc;
 #else
                 var alc = new ScriptLoadContext();
                 foreach (string file in files)

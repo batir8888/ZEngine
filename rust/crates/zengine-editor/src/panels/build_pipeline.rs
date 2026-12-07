@@ -356,8 +356,6 @@ const WEB_DOTNET_INDEX_HTML: &str = include_str!("../../../zengine-player/web/in
 /// The folder of the web player with .NET below the web player's (`players/web/dotnet/`): `_framework/`, as
 /// managed/ZEngine.Web publishes it.
 const WEB_DOTNET_DIR: &str = "dotnet";
-/// The folder holding the Web AOT SDK (`libzengine_player.a`, `ZEngine.dll`, `Program.cs`, `NativeSignatures.g.cs`).
-const WEB_AOT_SDK_DIR: &str = "aot-sdk";
 
 /// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK2`, the length of the index as a
 /// little-endian u32, the JSON index `[{path, size, packed}]`, then the files back to back. A file that deflate makes
@@ -615,151 +613,6 @@ fn publish_aot(
         files.push((publish.join(symbols), symbols.to_string()));
     }
     Ok(files)
-}
-
-/// Finds a .NET 11 SDK with the `wasm-tools` workload installed (for Web Mono AOT builds): `ZENGINE_WASM_DOTNET`,
-/// `rust/.dotnet` next to the workspace/editor, or the system SDK.
-fn web_wasm_dotnet_sdk(exe_dir: &Path) -> Option<PathBuf> {
-    let name = if cfg!(windows) { "dotnet.exe" } else { "dotnet" };
-    let has_wasm_tools = |exe: &Path| {
-        exe.is_file()
-            && exe
-                .parent()
-                .map(|r| r.join("packs").join("Microsoft.NET.Runtime.MonoAOTCompiler.Task").is_dir())
-                .unwrap_or(false)
-    };
-    if let Ok(env_root) = std::env::var("ZENGINE_WASM_DOTNET") {
-        let p = PathBuf::from(&env_root);
-        let exe = if p.is_file() { p } else { p.join(name) };
-        if has_wasm_tools(&exe) {
-            return Some(exe);
-        }
-    }
-    for anc in exe_dir.ancestors().take(5) {
-        for sub in ["rust/.dotnet", ".dotnet", "wasm-dotnet"] {
-            let exe = anc.join(sub).join(name);
-            if has_wasm_tools(&exe) {
-                return Some(exe);
-            }
-        }
-    }
-    dotnet_sdk().filter(|exe| has_wasm_tools(exe))
-}
-
-/// Generates a `Microsoft.NET.Sdk.WebAssembly` project that AOT-compiles `ZEngine.dll` and all player script
-/// assemblies together with `libzengine_player.a` into a native WebAssembly `dotnet.native.wasm`.
-fn web_aot_project(sdk_dir: &Path, scripts: &[PathBuf], multithreading: bool) -> String {
-    let xml = |p: &Path| {
-        p.to_string_lossy().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-    };
-    let mut refs =
-        format!("    <Reference Include=\"ZEngine\" HintPath=\"{}\" />\n", xml(&sdk_dir.join("ZEngine.dll")));
-    let mut roots = String::from("    <TrimmerRootAssembly Include=\"ZEngine\" />\n");
-    for dll in scripts {
-        let name = dll.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        refs.push_str(&format!("    <Reference Include=\"{}\" HintPath=\"{}\" />\n", xml(Path::new(&name)), xml(dll)));
-        roots.push_str(&format!("    <TrimmerRootAssembly Include=\"{}\" />\n", xml(Path::new(&name))));
-    }
-    let mt_prop = if multithreading { "    <WasmEnableThreads>true</WasmEnableThreads>\n" } else { "" };
-    let mt_ld = if multithreading { " -pthread -sPTHREAD_POOL_SIZE=4" } else { "" };
-    format!(
-        r#"<Project Sdk="Microsoft.NET.Sdk.WebAssembly">
-  <!-- Written by the ZEngine editor for full Web Mono AOT builds (rewritten by every build). -->
-  <PropertyGroup>
-    <TargetFramework>net11.0</TargetFramework>
-    <LangVersion>15.0</LangVersion>
-    <OutputType>Exe</OutputType>
-    <AssemblyName>ZEngine.Web</AssemblyName>
-    <RootNamespace>ZEngine.Web</RootNamespace>
-    <EnableDefaultItems>false</EnableDefaultItems>
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <InvariantGlobalization>true</InvariantGlobalization>
-    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <PublishTrimmed>true</PublishTrimmed>
-    <TrimMode>partial</TrimMode>
-    <CompressionEnabled>false</CompressionEnabled>
-    <WasmFingerprintAssets>false</WasmFingerprintAssets>
-    <WasmBuildNative>true</WasmBuildNative>
-    <RunAOTCompilation>true</RunAOTCompilation>
-    <WasmStripILAfterAOT>true</WasmStripILAfterAOT>
-    <WasmEnableSIMD>true</WasmEnableSIMD>
-{mt_prop}    <WasmNativeDebugSymbols>false</WasmNativeDebugSymbols>
-    <WasmNativeStrip>false</WasmNativeStrip>
-    <EmccStackSize>8MB</EmccStackSize>
-    <EmccInitialHeapSize>268435456</EmccInitialHeapSize>
-    <EmccExtraLDFlags>-msimd128 -sMALLOC=mimalloc -sUSE_WEBGL2=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sGROWABLE_ARRAYBUFFERS=0 -sBINARYEN_EXTRA_PASSES=--translate-to-exnref -lEGL -lGL --use-port=emdawnwebgpu -sERROR_ON_UNDEFINED_SYMBOLS=0 --profiling-funcs{mt_ld}</EmccExtraLDFlags>
-  </PropertyGroup>
-  <ItemGroup>
-    <Compile Include="{program}" />
-    <Compile Include="{sigs}" />
-{refs}{roots}    <NativeFileReference Include="{native_lib}" />
-    <EmccExportedFunction Include="_zengine_audio_render" />
-  </ItemGroup>
-</Project>
-"#,
-        program = xml(&sdk_dir.join("Program.cs")),
-        sigs = xml(&sdk_dir.join("NativeSignatures.g.cs")),
-        native_lib = xml(&sdk_dir.join("libzengine_player.a")),
-    )
-}
-
-/// Compiles `ZEngine.dll` and all game script assemblies into native WebAssembly with Mono AOT (`dotnet publish`).
-/// Returns the published directory containing `_framework/`.
-fn publish_web_aot(
-    exe_dir: &Path,
-    sdk_dir: &Path,
-    scripts: &[PathBuf],
-    dir: &Path,
-    multithreading: bool,
-    tick: &mut dyn FnMut() -> bool,
-) -> Result<PathBuf, String> {
-    let dotnet = web_wasm_dotnet_sdk(exe_dir).ok_or(
-        "Web Mono AOT needs the .NET 11 SDK with the wasm-tools workload (run scripts/fetch-dotnet-wasm.ps1 or set \
-         ZENGINE_WASM_DOTNET).",
-    )?;
-    let dotnet_root = dotnet.parent().ok_or("Invalid dotnet path")?;
-    let em_cache = dotnet_root.join("emcache");
-    if !em_cache.join("sysroot").is_dir() {
-        return Err(format!(
-            "Emscripten cache {} is not initialized: run scripts/players.ps1 -Rid web once to prepare it.",
-            em_cache.display()
-        ));
-    }
-    let project = dir.join("ZEngine.Web.csproj");
-    let publish = dir.join("publish");
-    let _ = std::fs::remove_dir_all(&publish);
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    zengine_core::files::write_text_file(&project, &web_aot_project(sdk_dir, scripts, multithreading))
-        .map_err(|e| format!("{}: {e}", project.display()))?;
-    let mut cmd = std::process::Command::new(&dotnet);
-    let cache_prop = format!("-p:WasmCachePath={}{}", em_cache.display(), std::path::MAIN_SEPARATOR);
-    cmd.arg("publish")
-        .arg(&project)
-        .args(["-c", "Release", "-nologo", "-v:minimal", "-o"])
-        .arg(&publish)
-        .arg(&cache_prop);
-    cmd.env("DOTNET_ROOT", dotnet_root)
-        .env("DOTNET_MULTILEVEL_LOOKUP", "0")
-        .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
-        .env("DOTNET_NOLOGO", "1")
-        .current_dir(dir);
-    log_info!("Build: Web Mono AOT compile ({} publish {})", dotnet.display(), project.display());
-    let out = output_polled(&mut cmd, tick).map_err(|e| format!("Cannot run {}: {e}", dotnet.display()))?;
-    let Some(out) = out else { return Err(BUILD_CANCELLED.into()) };
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    let fw_root = publish.join("wwwroot");
-    if !out.status.success() || !fw_root.join("_framework").join("dotnet.js").is_file() {
-        let mut errors: Vec<&str> = Vec::new();
-        for l in text.lines().map(str::trim).filter(|l| l.contains("error")) {
-            if !errors.contains(&l) && errors.len() < 20 {
-                errors.push(l);
-            }
-        }
-        let tail: Vec<&str> = text.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect();
-        let detail = if errors.is_empty() { tail.join("\n") } else { errors.join("\n") };
-        return Err(format!("Web Mono AOT compilation failed ({}):\n{detail}", project.display()));
-    }
-    Ok(fw_root)
 }
 
 /// The report category of a file of the build (C++ `Category`).
@@ -1092,29 +945,6 @@ impl EditorApp {
         })
     }
 
-    /// The folder holding the Web AOT SDK (`libzengine_player.a`, `ZEngine.dll`, `Program.cs`, `NativeSignatures.g.cs`).
-    fn web_aot_sdk_dir(&self, multithreading: bool) -> Result<PathBuf, String> {
-        let complete = |d: &Path| {
-            d.join("libzengine_player.a").is_file()
-                && d.join("ZEngine.dll").is_file()
-                && d.join("Program.cs").is_file()
-                && d.join("NativeSignatures.g.cs").is_file()
-        };
-        let rid = if multithreading { "web-mt" } else { Target::Web.rid() };
-        let dir = self.players_dir().join(rid).join(WEB_AOT_SDK_DIR);
-        if complete(&dir) {
-            return Ok(dir);
-        }
-        let dev_sub = if multithreading { "aot-sdk-mt" } else { WEB_AOT_SDK_DIR };
-        let dev = self.exe_dir.parent().map(|t| t.join("wasm32-unknown-emscripten").join(dev_sub));
-        dev.filter(|d| complete(d)).ok_or_else(|| {
-            format!(
-                "The Web AOT SDK was not found: {} is missing. Build it with scripts/players.ps1 -Rid {rid}.",
-                dir.join("libzengine_player.a").display()
-            )
-        })
-    }
-
     /// Builds the player into `out_dir` (C++ `RunBuild`).
     pub fn run_build(&mut self, out_dir: &Path, development: bool) -> BuildReport {
         let e = self.engine.clone();
@@ -1180,7 +1010,7 @@ impl EditorApp {
                 .filter(|(name, _)| match *name {
                     "Import textures" | "Compile shaders" => !server,
                     "Encode web textures" => target == Target::Web && !server,
-                    "NativeAOT compile" => aot,
+                    "NativeAOT compile" => aot && target != Target::Web,
                     "Compile player scripts" => true,
                     "Pack tar.gz" => target == Target::Linux && !cfg!(unix),
                     "Pack web" => target == Target::Web,
@@ -1228,25 +1058,7 @@ impl EditorApp {
         let web_mt = web && profile.web_multithreading;
         // Web builds with C# scripts run them on the player with the .NET runtime; others take the lighter player.
         let web_scripts = web && e.script_assembly_path().exists() && e.scripts().ready();
-        // Scripting backend: --scripting-backend, else the Build Profile choice. On Web with C# scripts, `aot`
-        // runs full Mono AOT compilation of ZEngine and all game scripts into `dotnet.native.wasm`.
-        let want_aot = match self.args.scripting_backend.as_str() {
-            "aot" => true,
-            "coreclr" => false,
-            "" => profile.scripting_backend == 1,
-            other => return fail(r, format!("Unknown scripting backend '{other}' (coreclr, aot)")),
-        };
-        let aot = want_aot && !web;
-        let web_aot = want_aot && web_scripts;
-        let web_aot_sdk = if web_aot {
-            match self.web_aot_sdk_dir(web_mt) {
-                Ok(d) => Some(d),
-                Err(err) => return fail(r, err),
-            }
-        } else {
-            None
-        };
-        let mut web_player = if web && !web_aot {
+        let web_player = if web {
             match if web_scripts { self.web_dotnet_dir(web_mt) } else { self.web_player_dir(web_mt) } {
                 Ok(d) => Some(d),
                 Err(err) => return fail(r, err),
@@ -1267,9 +1079,15 @@ impl EditorApp {
                 Err(err) => return fail(r, err),
             }
         };
-        r.scripting_backend = if web_aot {
-            "MonoAOT"
-        } else if web_scripts {
+        // Scripting backend: --scripting-backend, else the Build Profile choice. The web player's scripts always run
+        // on Mono's interpreter, whatever the choice (with NativeAOT they went to Library/AotBuild, not to game.pak).
+        let aot = match self.args.scripting_backend.as_str() {
+            "aot" => true,
+            "coreclr" => false,
+            "" => profile.scripting_backend == 1,
+            other => return fail(r, format!("Unknown scripting backend '{other}' (coreclr, aot)")),
+        } && !web;
+        r.scripting_backend = if web_scripts {
             "Mono"
         } else if web {
             "None"
@@ -1886,9 +1704,8 @@ impl EditorApp {
         progress!("Compile player scripts", 0.0, "C# (Roslyn), without ZENGINE_EDITOR");
 
         // ---- scripts for the player (no ZENGINE_EDITOR, editor-only assemblies left out, optimized) ----
-        // NativeAOT / Web Mono AOT compile them in Library/[Web]AotBuild; only their manifest goes into the build.
-        let aot_dir = root.join("Library").join(if web_aot { "WebAotBuild" } else { "AotBuild" });
-        let any_aot = aot || web_aot;
+        // NativeAOT compiles them in Library/AotBuild; only their manifest goes into the build.
+        let aot_dir = root.join("Library").join("AotBuild");
         if aot && !e.scripts().ready() {
             return fail(
                 r,
@@ -1904,12 +1721,9 @@ impl EditorApp {
             );
         }
         if e.script_assembly_path().exists() && e.scripts().ready() {
-            let scripts_out = if any_aot {
-                aot_dir.join("ScriptAssemblies")
-            } else {
-                out_dir.join("Library").join("ScriptAssemblies")
-            };
-            if any_aot {
+            let scripts_out =
+                if aot { aot_dir.join("ScriptAssemblies") } else { out_dir.join("Library").join("ScriptAssemblies") };
+            if aot {
                 let _ = std::fs::remove_dir_all(&scripts_out);
             }
             let _ = std::fs::create_dir_all(&scripts_out);
@@ -1925,7 +1739,7 @@ impl EditorApp {
                 Ok(diag) if !diag.is_empty() => r.warnings.push(diag),
                 Ok(_) => {}
             }
-            if any_aot {
+            if aot {
                 aot_scripts = std::fs::read_dir(&scripts_out)
                     .into_iter()
                     .flatten()
@@ -1979,19 +1793,6 @@ impl EditorApp {
                         }
                     }
                 }
-                Err(err) => return fail(r, err),
-            }
-            step(&mut r, "NativeAOT compile", &mut step_start);
-        } else if let Some(sdk_dir) = &web_aot_sdk {
-            progress!("NativeAOT compile", 0.0, "Mono AOT -> WebAssembly (dotnet publish)");
-            let started = Instant::now();
-            let exe_dir = self.exe_dir.clone();
-            let mut tick = || {
-                let t = started.elapsed().as_secs_f32();
-                self.report_progress("NativeAOT compile", 0.95 * (1.0 - (-t / 90.0).exp()), "")
-            };
-            match publish_web_aot(&exe_dir, sdk_dir, &aot_scripts, &aot_dir, web_mt, &mut tick) {
-                Ok(fw_root) => web_player = Some(fw_root),
                 Err(err) => return fail(r, err),
             }
             step(&mut r, "NativeAOT compile", &mut step_start);
@@ -2061,12 +1862,7 @@ impl EditorApp {
             // The player of the other kind may be left from an earlier build, and files of earlier versions of this
             // one (uncompressed before 2026-11-22).
             let framework = web_out.join("_framework");
-            let deflated_dir = match (web_aot, web_mt) {
-                (false, false) => "WebPlayer",
-                (true, false) => "WebPlayer-aot",
-                (false, true) => "WebPlayer-mt",
-                (true, true) => "WebPlayer-aot-mt",
-            };
+            let deflated_dir = if web_mt { "WebPlayer-mt" } else { "WebPlayer" };
             let deflated = self.project_root.join("Library").join(deflated_dir);
             for name in WEB_PLAYER_FILES {
                 if web_scripts || web_name(name) != name {
@@ -2085,10 +1881,9 @@ impl EditorApp {
                 let mut rels: BTreeSet<String> = found.iter().map(|f| rel_path(f, &src)).collect();
                 // The assemblies of the base library the game cannot reach stay out, and the boot config of
                 // dotnet.js no longer lists them (the runtime downloads every assembly it lists).
-                // Web Mono AOT builds are already trimmed by ILLink during `dotnet publish`.
                 let mut boot = src.join("dotnet.js");
                 let js = std::fs::read_to_string(&boot).unwrap_or_default();
-                if !web_aot && let Some(roots) = web_boot_roots(&js) {
+                if let Some(roots) = web_boot_roots(&js) {
                     let scripts = out_dir.join("Library").join("ScriptAssemblies");
                     let cmd = json!({"cmd": "webAssemblies", "framework": src.to_string_lossy(),
                         "scripts": scripts.to_string_lossy(), "roots": roots});

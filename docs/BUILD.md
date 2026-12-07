@@ -196,7 +196,7 @@ WebGL 2) и отдают всем страницам ту видеокарту, 
 подсказка на этом сайте больше не появляется. Встроенные AMD от дискретных по имени не отличить, им подсказки нет.
 
 Плееры для браузера редактор берёт из `players\web\` (и `players\web-mt\` при включённой в профиле сборки опции
-«Enable Multithreading», с .NET — из `players\web[-mt]\dotnet\`, для Mono AOT — из `players\web[-mt]\aot-sdk\`). Их
+«Enable Multithreading», с .NET — из `players\web[-mt]\dotnet\`). Их
 собирают Emscripten SDK 6.0.2 в `rust\.emsdk` и, для плеера с .NET, отдельный .NET SDK 11 с workload `wasm-tools`
 (и `wasm-experimental` для `web-mt`) в `rust\.dotnet` (в системный .NET workload без прав администратора не поставить).
 Версия Emscripten — та же, что приносит workload .NET 11: он линкует движок с Mono в один модуль. Порт `emdawnwebgpu`

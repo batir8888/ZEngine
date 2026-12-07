@@ -218,7 +218,7 @@ fn platform_label(target: Target) -> String {
 fn profile_summary_parts(p: &BuildProfile) -> (&'static str, &'static str, &'static str) {
     let target = Target::from_index(p.target);
     let backend = if target == Target::Web {
-        if p.scripting_backend == 1 { "Mono AOT" } else { "Mono" }
+        "Mono"
     } else if p.scripting_backend == 1 {
         "NativeAOT"
     } else {
@@ -760,22 +760,8 @@ impl EditorApp {
                 p.scripting_backend == 1 && target != Target::host() && target != Target::Web
             })
         });
-        let web_backend = f.choice(
-            "Scripting Backend",
-            |_| vec!["Mono (Interpreter)".into(), "Mono (AOT)".into()],
-            |a| a.engine.settings().active_profile().map_or(0, |p| p.scripting_backend.clamp(0, 1)),
-            |a, i| {
-                if let Some(p) = a.engine.settings_mut().active_profile_mut() {
-                    p.scripting_backend = i.clamp(0, 1);
-                }
-            },
-        );
-        f.tip(
-            "Mono (Interpreter): fast web builds; C# scripts are interpreted by Mono.\n\
-             Mono (AOT): compiles ZEngine and all game C# scripts ahead-of-time into WebAssembly (much faster C#, \
-             slower build; requires the .NET 11 SDK with wasm-tools).",
-        );
-        f.show_if(web_backend, |a| {
+        let web_mono = f.note("Web builds run C# scripts on .NET's Mono interpreter.");
+        f.show_if(web_mono, |a| {
             a.engine.settings().active_profile().is_some_and(|p| Target::from_index(p.target) == Target::Web)
         });
         let web_mt = f.bool(
