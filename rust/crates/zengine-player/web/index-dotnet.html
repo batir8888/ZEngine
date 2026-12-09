@@ -276,6 +276,46 @@
     }
   }
 
+  // In .NET 11 multithreaded WASM, dotnet.runtime.js marks loaded workers via `worker.info.isLoaded = true` while
+  // `PThread.getNewWorker` checks `worker.loaded`. Without `worker.loaded = true`, once `unusedWorkers.length` reaches
+  // `pthreadPoolUnusedSize`, `getNewWorker` allocates a fresh unloaded worker, pushes it, and immediately returns it
+  // via `pop()`, leaving already-loaded workers unused and deadlocking synchronous main-thread waits.
+  function fixPthreadPoolLoaded(runtime) {
+    if (!runtime.runtimeBuildInfo?.wasmEnableThreads) return;
+    const pt = runtime.Module?.PThread;
+    if (!pt) return;
+    for (const worker of pt.unusedWorkers ?? []) {
+      if (worker.info?.isLoaded) worker.loaded = true;
+    }
+    const origLoad = pt.loadWasmModuleToWorker;
+    if (typeof origLoad === 'function') {
+      pt.loadWasmModuleToWorker = (worker) => {
+        const promise = origLoad(worker);
+        return promise.then((w) => {
+          worker.loaded = true;
+          return w;
+        });
+      };
+    }
+  }
+
+  // Size the Emscripten pthread pool from `navigator.hardwareConcurrency` and cap .NET's PortableThreadPool to match.
+  // Blocking the browser's main thread (e.g. synchronous `Parallel.For`, `Task.Wait`, or Rust `JobSystem::parallel_for`)
+  // prevents new Web Workers from finishing their load handshake until the main thread returns to the JS event loop, so
+  // all concurrently active threads must fit in the preloaded pool.
+  function webMtThreadConfig() {
+    const hw = Math.max(1, Math.floor(navigator.hardwareConcurrency) || 4);
+    const monoServiceThreads = 6; // deputy, JS I/O, finalizer, timer, ThreadPool gate, Main/runtime helper
+    const rustJobWorkers = Math.min(4, Math.max(1, hw - 1)); // matches zengine-platform/src/jobs.rs
+    const rustPhysicsWorkers = hw >= 4 ? Math.min(4, Math.floor(hw / 2)) : 0; // matches zengine-physics/src/world3d.rs
+    const dotnetThreadPoolMax = Math.min(Math.max(hw, 2), 8);
+    const dotnetThreadPoolMin = Math.min(hw, dotnetThreadPoolMax);
+    const pthreadPoolUnusedSize = Math.min(4, Math.max(2, Math.ceil(dotnetThreadPoolMax / 2)));
+    const pthreadPoolInitialSize =
+      monoServiceThreads + rustJobWorkers + rustPhysicsWorkers + dotnetThreadPoolMax + pthreadPoolUnusedSize;
+    return { pthreadPoolInitialSize, pthreadPoolUnusedSize, dotnetThreadPoolMin, dotnetThreadPoolMax };
+  }
+
   async function start() {
     let module = null;
     const early = [];
@@ -289,8 +329,12 @@
     }
     const integrated = integratedGpu(device !== null);
     const { dotnet } = await import(`./_framework/${versioned('dotnet.js')}`);
+    const threads = webMtThreadConfig();
     const runtime = await dotnet
-      .withConfig({ pthreadPoolInitialSize: 10, pthreadPoolUnusedSize: 2 })
+      .withConfig({
+        pthreadPoolInitialSize: threads.pthreadPoolInitialSize,
+        pthreadPoolUnusedSize: threads.pthreadPoolUnusedSize,
+      })
       .withModuleConfig({
         canvas,
         preinitializedWebGPUDevice: device,
@@ -299,9 +343,13 @@
       .withApplicationArgumentsFromQuery()
       // the player reads them here: Mono's Main keeps its own (`?arg=--bench&arg=bench.json`, one value per arg)
       .withEnvironmentVariable('ZENGINE_ARGS', new URLSearchParams(location.search).getAll('arg').join('\n'))
+      // Cap .NET PortableThreadPool (hex values, ignored by single-threaded Mono WASM) to the preloaded pool budget.
+      .withEnvironmentVariable('DOTNET_ThreadPool_ForceMinWorkerThreads', threads.dotnetThreadPoolMin.toString(16))
+      .withEnvironmentVariable('DOTNET_ThreadPool_ForceMaxWorkerThreads', threads.dotnetThreadPoolMax.toString(16))
       // the assemblies and the runtime (.wasm) come deflated; the scripts (.js) as they are
       .withResourceLoader((type, name, url) => (url.split('?')[0].endsWith('.wasm') ? fetchWasm(url) : undefined))
       .create();
+    fixPthreadPoolLoaded(runtime);
     module = runtime.Module;
     for (const [file, data] of early.splice(0)) writeGameFile(module, file, data);
     await pak;
