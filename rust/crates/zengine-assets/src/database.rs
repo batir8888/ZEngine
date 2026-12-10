@@ -144,7 +144,7 @@ fn stem(path: &str) -> String {
 }
 
 /// "<guid>#<sub>" -> (guid, sub).
-fn split_sub_ref(r: &str) -> Option<(&str, &str)> {
+pub fn split_sub_ref(r: &str) -> Option<(&str, &str)> {
     r.split_once('#')
 }
 
@@ -766,15 +766,27 @@ impl AssetDatabase {
         let mut seen = HashSet::new();
         let jobs: Vec<Mutex<TextureJob>> = refs
             .iter()
-            .filter(|r| {
-                !r.is_empty()
-                    && !r.starts_with("builtin:")
-                    && !self.texture_cache.contains_key(*r)
-                    && split_sub_ref(r).is_none() // sub-assets load through their model / importer
-                    && seen.insert((*r).clone())
+            .filter_map(|r| {
+                if r.is_empty() || r.starts_with("builtin:") {
+                    return None;
+                }
+                let base = if let Some((guid, _)) = split_sub_ref(r) {
+                    // Sprite sheet sub-ref: prefetch the underlying Texture asset; model sub-assets load via provider.
+                    let is_tex =
+                        self.find_by_guid(Guid::parse(guid)).is_some_and(|rec| rec.asset_type == AssetType::Texture)
+                            || self.find_by_path(guid).is_some_and(|rec| rec.asset_type == AssetType::Texture);
+                    if !is_tex {
+                        return None;
+                    }
+                    guid
+                } else {
+                    r.as_str()
+                };
+                if self.texture_cache.contains_key(base) || !seen.insert(base.to_owned()) {
+                    return None;
+                }
+                self.make_texture_job(base).map(Mutex::new)
             })
-            .filter_map(|r| self.make_texture_job(r))
-            .map(Mutex::new)
             .collect();
         if jobs.is_empty() {
             return 0;
@@ -795,10 +807,32 @@ impl AssetDatabase {
                 log_error!("Failed to decode texture '{}': {}", job.file.display(), job.error);
             }
             if keep_loaded {
-                self.texture_cache.insert(job.reference, job.tex.map(Arc::new));
+                let tex = job.tex.map(|t| Arc::new(self.attach_sprite_meta(&job.reference, t)));
+                self.texture_cache.insert(job.reference, tex);
             }
         }
         decoded.into_inner()
+    }
+
+    fn attach_sprite_meta(&self, r: &str, mut t: Texture) -> Texture {
+        let path = self.path_from_ref(r);
+        if path.is_empty() {
+            return t;
+        }
+        t.normal_map = self.sprite_normal_map(r);
+        let sm = self.sprite_meta(&path);
+        t.sprite_pivot = sm.pivot;
+        t.sprite_pixels_per_unit = sm.pixels_per_unit;
+        t.sprite_physics_shape = sm.physics_shape;
+        t.sprites = sm.sprites;
+        t
+    }
+
+    fn is_texture_base(&self, base: &str) -> bool {
+        self.transient_textures.contains_key(base)
+            || base.starts_with("builtin:")
+            || self.find_by_guid(Guid::parse(base)).is_some_and(|rec| rec.asset_type == AssetType::Texture)
+            || self.find_by_path(base).is_some_and(|rec| rec.asset_type == AssetType::Texture)
     }
 
     pub fn load_texture(&mut self, r: &str) -> Option<Arc<Texture>> {
@@ -824,7 +858,10 @@ impl AssetDatabase {
             return tex;
         }
         let tex = if let Some((guid, sub)) = split_sub_ref(r) {
-            if self.provider_handles(guid) {
+            if self.is_texture_base(guid) {
+                // Sprite sheet subregion: share the underlying Texture Arc so GPU batching merges sub-sprites.
+                return self.load_texture(guid);
+            } else if self.provider_handles(guid) {
                 self.with_provider(|p, db| p.texture(db, guid, sub)).flatten()
             } else {
                 self.load_imported_texture(guid, sub).map(Arc::new)
@@ -833,13 +870,12 @@ impl AssetDatabase {
             Some(Arc::new(builtin_texture(name)))
         } else {
             // Import cache (Library/Imported/<guid>/texture.ptex), else decode the file (and fill the cache).
-            let normal_map = self.sprite_normal_map(r);
             self.make_texture_job(r).and_then(|mut job| {
                 import::run_texture_job(&mut job);
                 if job.tex.is_none() && !job.error.is_empty() {
                     log_error!("Failed to decode texture '{}': {}", self.path_from_ref(r), job.error);
                 }
-                job.tex.map(|t| Arc::new(Texture { normal_map, ..t }))
+                job.tex.map(|t| Arc::new(self.attach_sprite_meta(r, t)))
             })
         };
         self.texture_cache.insert(r.to_owned(), tex.clone());
@@ -878,6 +914,28 @@ impl AssetDatabase {
     /// Texture import settings (defaults when the .meta has none).
     pub fn texture_import_settings(&self, path: &str) -> TextureImportSettings {
         self.importer_settings(path).map(|j| TextureImportSettings::from_json(&j)).unwrap_or_default()
+    }
+
+    /// Sprite sheet and single-sprite metadata from the texture's `.meta` (`sprites`, `spritePivot`,
+    /// `spritePixelsPerUnit`, `spritePhysicsShape`).
+    pub fn sprite_meta(&self, path: &str) -> crate::types::SpriteMeta {
+        self.importer_settings(path).map(|j| crate::types::SpriteMeta::from_importer_json(&j)).unwrap_or_default()
+    }
+
+    /// Writes sprite sheet / single-sprite metadata into the texture's `.meta` without disturbing other importer
+    /// settings or invalidating the binary pixel cache, and clears the in-memory texture cache entry.
+    pub fn set_sprite_meta(&mut self, path: &str, meta: &crate::types::SpriteMeta) -> bool {
+        let mut importer = self.importer_settings(path).filter(Json::is_object).unwrap_or(Json::Object(Map::new()));
+        let o = importer.as_object_mut().expect("object");
+        meta.apply_to_importer_json(o);
+        if !self.set_importer_settings(path, AssetType::Texture, importer) {
+            return false;
+        }
+        let guid = self.ref_from_path(path);
+        self.texture_cache.remove(&guid);
+        self.texture_cache.remove(path);
+        self.cache_generation += 1;
+        true
     }
 
     /// The secondary textures of a sprite texture (`importer.secondaryTextures`: name -> texture reference).

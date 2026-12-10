@@ -15,17 +15,13 @@ pub struct RaycastHit {
     pub normal: Vec3,
 }
 
-/// Size of a sprite quad in object space (world units before the object's scale).
-fn sprite_local_size(db: &mut AssetDatabase, scene: &Scene, sprite_component: ObjectId) -> (f32, f32) {
-    let Some(sp) = scene.get_as::<SpriteRenderer>(sprite_component) else { return (1.0, 1.0) };
-    if sp.sprite.is_empty() {
-        return (1.0, 1.0);
-    }
-    let (ppu, cols, rows) = (sp.pixels_per_unit.max(0.001), sp.columns.max(1) as f32, sp.rows.max(1) as f32);
-    match db.load_texture(&sp.sprite) {
-        Some(tex) => (tex.width as f32 / cols / ppu, tex.height as f32 / rows / ppu),
-        None => (1.0, 1.0),
-    }
+/// Local bounding rectangle `[x0, y0, x1, y1]` of a sprite quad in object space (world units before scale).
+fn sprite_local_rect(db: &mut AssetDatabase, scene: &Scene, sprite_component: ObjectId) -> [f32; 4] {
+    let Some(sp) = scene.get_as::<SpriteRenderer>(sprite_component).cloned() else {
+        return [-0.5, -0.5, 0.5, 0.5];
+    };
+    let tex = if sp.sprite.is_empty() { None } else { db.load_texture(&sp.sprite) };
+    crate::resolve_sprite_metrics(tex.as_deref(), &sp).local_rect
 }
 
 fn first_enabled<T: zengine_scene::Component>(scene: &Scene, go: ObjectId) -> Option<(ObjectId, bool)> {
@@ -54,10 +50,10 @@ pub fn object_bounds(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) ->
         return Some(b);
     }
     if let Some(sid) = scene.find_component::<SpriteRenderer>(go) {
-        let (w, h) = sprite_local_size(db, scene, sid);
+        let [x0, y0, x1, y1] = sprite_local_rect(db, scene, sid);
         let mut local = Aabb::default();
-        local.encapsulate_point(Vec3::new(-w * 0.5, -h * 0.5, -0.01));
-        local.encapsulate_point(Vec3::new(w * 0.5, h * 0.5, 0.01));
+        local.encapsulate_point(Vec3::new(x0, y0, -0.01));
+        local.encapsulate_point(Vec3::new(x1, y1, 0.01));
         return Some(local.transformed(&scene.local_to_world(go)));
     }
     if let Some(tid) = scene.find_component::<Terrain>(go) {
@@ -137,8 +133,8 @@ pub fn raycast(
             {
                 let p = ray.at(t);
                 let local = w.inverse().transform_point(p);
-                let (sw, sh) = sprite_local_size(db, scene, sid);
-                if local.x.abs() <= sw * 0.5 && local.y.abs() <= sh * 0.5 {
+                let [x0, y0, x1, y1] = sprite_local_rect(db, scene, sid);
+                if local.x >= x0 && local.x <= x1 && local.y >= y0 && local.y <= y1 {
                     best = t;
                     let n = if normal.dot(ray.dir) > 0.0 { -normal } else { normal };
                     hit = Some(RaycastHit { object: go, distance: t, point: p, normal: n });

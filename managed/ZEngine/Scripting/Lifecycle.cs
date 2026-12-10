@@ -126,6 +126,7 @@ namespace ZEngine
                     return "{\"json\":" + JsonSerializer.Serialize(ScriptHost.NewScriptableJson(root.GetProperty("type").GetString() ?? "")) + "}";
                 case "scriptableReset":   // play mode starts or stops: its own instances (changes made while playing are not kept)
                     ScriptableAssets.Clear();
+                    SceneManager.ResetEvents();
                     Jobs.JobsRuntime.OnPlayStarting();
                     return "{}";
                 case "scriptableChanged":   // an asset file was edited: loaded instances take the new values
@@ -168,6 +169,34 @@ namespace ZEngine
                     return UIElements.UITK.DispatchEvent(root);
                 case "uitkMakeItem":
                     return UIElements.UITK.MakeItem(root);
+                case "sceneLoaded":
+                    SceneManager.OnSceneLoaded(
+                        root.GetProperty("name").GetString() ?? "",
+                        root.GetProperty("path").GetString() ?? "",
+                        root.GetProperty("handle").GetInt32(),
+                        root.GetProperty("mode").GetInt32());
+                    return "{}";
+                case "activeSceneChanged":
+                    SceneManager.OnActiveSceneChanged(
+                        root.GetProperty("oldName").GetString() ?? "",
+                        root.GetProperty("oldPath").GetString() ?? "",
+                        root.GetProperty("oldHandle").GetInt32(),
+                        root.GetProperty("newName").GetString() ?? "",
+                        root.GetProperty("newPath").GetString() ?? "",
+                        root.GetProperty("newHandle").GetInt32());
+                    return "{}";
+                case "sceneUnloaded":
+                    SceneManager.OnSceneUnloaded(
+                        root.GetProperty("name").GetString() ?? "",
+                        root.GetProperty("path").GetString() ?? "",
+                        root.GetProperty("handle").GetInt32());
+                    return "{}";
+                case "invokeMethod":
+                    ScriptHost.SendMessage(
+                        root.GetProperty("go").GetUInt32(),
+                        root.GetProperty("method").GetString() ?? "",
+                        null);
+                    return "{}";
                 case "uitkBindItem":
                     return UIElements.UITK.BindItem(root);
                 case "uitkSelection":

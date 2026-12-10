@@ -279,6 +279,7 @@ fn dxgi(f: Format) -> DXGI_FORMAT {
         Format::Rgb9e5 => DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
         Format::R32Float => DXGI_FORMAT_R32_FLOAT,
         Format::Rg32Float => DXGI_FORMAT_R32G32_FLOAT,
+        Format::Rgba32Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
         Format::R32Uint => DXGI_FORMAT_R32_UINT,
         Format::Bc1 => DXGI_FORMAT_BC1_UNORM,
         Format::Bc1Srgb => DXGI_FORMAT_BC1_UNORM_SRGB,

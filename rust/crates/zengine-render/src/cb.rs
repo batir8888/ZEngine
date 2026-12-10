@@ -227,24 +227,22 @@ pub struct SpriteLitVertex {
     pub axis: [f32; 4],
 }
 
-/// Most 2D lights in a view (see `Light2DCB` in builtin.hlsl).
-pub const MAX_LIGHTS_2D: usize = 16;
-/// Points of all freeform 2D lights of a view (two per float4).
-pub const MAX_FREEFORM_POINTS_2D: usize = 256;
+/// Texels per 2D light in the `l2dData` Rgba32Float data texture (pos, color, shape, dir, layers, vol/bounds).
+pub const LIGHT2D_TEXELS_PER_LIGHT: u32 = 6;
+/// Width of the `l2dPolyTex` Rg32Float polygon-points texture (points packed row-major, no hard cap).
+pub const LIGHT2D_POLY_TEX_WIDTH: u32 = 256;
+/// Distinct cookie texture slots bound in a single 2D-lit pass (lights sharing a cookie reuse one slot).
+pub const LIGHT2D_COOKIE_SLOTS: usize = 8;
 
-/// The 2D lights of a view (b5).
+/// Header constant buffer for the 2D light list (b5); per-light records live in `l2dData` (t25) and
+/// freeform polygon points live in `l2dPolyTex` (t26), removing the old 16-light / 256-point limits.
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct Light2dCb {
+    /// x: light count, y: shadow map bins, z: shadow rows, w: reserved
     pub count: [f32; 4],
+    /// Sorting layers targeted by at least one light (8 bits per float, layers 0..31).
     pub lit_layers: [f32; 4],
-    pub pos: [[f32; 4]; MAX_LIGHTS_2D],
-    pub color: [[f32; 4]; MAX_LIGHTS_2D],
-    pub shape: [[f32; 4]; MAX_LIGHTS_2D],
-    pub dir: [[f32; 4]; MAX_LIGHTS_2D],
-    pub layers: [[f32; 4]; MAX_LIGHTS_2D],
-    /// Freeform light polygons (world xy, two points per float4).
-    pub poly: [[f32; 4]; MAX_FREEFORM_POINTS_2D / 2],
 }
 
 /// pow(c, 2.2) for vertex colours (sprites, tiles, particles): a table with linear interpolation over [0, 1]

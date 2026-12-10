@@ -165,6 +165,7 @@ fn gl_format(f: Format) -> (u32, Option<(u32, u32)>) {
         Format::Rgb9e5 => plain(glow::RGB9_E5, glow::RGB, glow::UNSIGNED_INT_5_9_9_9_REV),
         Format::R32Float => plain(glow::R32F, glow::RED, glow::FLOAT),
         Format::Rg32Float => plain(glow::RG32F, glow::RG, glow::FLOAT),
+        Format::Rgba32Float => plain(glow::RGBA32F, glow::RGBA, glow::FLOAT),
         Format::R32Uint => plain(glow::R32UI, glow::RED_INTEGER, glow::UNSIGNED_INT),
         Format::Depth32Float => plain(glow::DEPTH_COMPONENT32F, glow::DEPTH_COMPONENT, glow::FLOAT),
         Format::Depth24Stencil8 => plain(glow::DEPTH24_STENCIL8, glow::DEPTH_STENCIL, glow::UNSIGNED_INT_24_8),
@@ -195,7 +196,9 @@ fn is_bgra(f: Format) -> bool {
 /// Formats sampled without filtering: depth without a comparison, integers, and 32-bit floats unless the context
 /// filters them (`OES_texture_float_linear`).
 fn unfilterable(f: Format, float_linear: bool) -> bool {
-    f.is_depth() || f == Format::R32Uint || (!float_linear && matches!(f, Format::R32Float | Format::Rg32Float))
+    f.is_depth()
+        || f == Format::R32Uint
+        || (!float_linear && matches!(f, Format::R32Float | Format::Rg32Float | Format::Rgba32Float))
 }
 
 fn compare(c: Compare) -> u32 {

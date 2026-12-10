@@ -7,9 +7,31 @@ namespace ZEngine
     public sealed unsafe partial class GameObject : Object
     {
         static readonly Dictionary<uint, GameObject> s_cache = new();
+        static readonly Dictionary<string, GameObject> s_prefabs = new();
         Transform? _transform;
+        internal string? prefabGuid;
+        string? _prefabName;
+
+        internal bool IsPrefabAsset => id == 0 && !string.IsNullOrEmpty(prefabGuid);
 
         GameObject(uint id) { this.id = id; }
+
+        GameObject(string prefabGuid, string prefabName)
+        {
+            this.id = 0;
+            this.prefabGuid = prefabGuid;
+            _prefabName = prefabName;
+        }
+
+        internal static GameObject? FromPrefabRef(string? guid)
+        {
+            if (string.IsNullOrEmpty(guid)) return null;
+            if (s_prefabs.TryGetValue(guid, out GameObject? cached)) return cached;
+            string path = Native.ServiceString("asset.pathFromRef", guid);
+            var go = new GameObject(guid, AssetPathHelper.NameOf(path));
+            s_prefabs[guid] = go;
+            return go;
+        }
 
         public GameObject() : this("GameObject") { }
 
@@ -42,14 +64,22 @@ namespace ZEngine
             foreach (uint k in dead) s_cache.Remove(k);
         }
 
-        internal static void ClearCache() => s_cache.Clear();
+        internal static void ClearCache()
+        {
+            s_cache.Clear();
+            s_prefabs.Clear();
+        }
 
-        internal override bool Exists => Native.Api.GoExists(id) != 0;
+        internal override bool Exists => id != 0 ? Native.Api.GoExists(id) != 0 : !string.IsNullOrEmpty(prefabGuid);
 
         public override string name
         {
-            get => Native.Read(Native.Api.GoGetName, id);
-            set { fixed (byte* p = Native.Utf8(value)) Native.Api.GoSetName(id, p); }
+            get => IsPrefabAsset ? (_prefabName ?? "") : Native.Read(Native.Api.GoGetName, id);
+            set
+            {
+                if (IsPrefabAsset) { _prefabName = value ?? ""; return; }
+                fixed (byte* p = Native.Utf8(value)) Native.Api.GoSetName(id, p);
+            }
         }
 
         public string tag

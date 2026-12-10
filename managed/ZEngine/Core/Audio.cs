@@ -10,6 +10,13 @@ namespace ZEngine
             get { float v = 1f; return Native.Api.AudioMixer(0, null, 0f, &v) != 0 ? v : 1f; }
             set => Native.Api.AudioMixer(1, null, value, null);
         }
+
+        // Global pause for all AudioSources (except those with ignoreListenerPause = true).
+        public static bool pause
+        {
+            get => Native.ServiceFloat("audio.getListenerPause") != 0f;
+            set => Native.Service("audio.setListenerPause", "", "", value ? 1f : 0f);
+        }
     }
 
     // The project's mixer (Project Settings > Audio): groups, effects, snapshots and exposed parameters.
@@ -71,8 +78,15 @@ namespace ZEngine
         public float spatialBlend { get => Native.GetFloat(id, "spatialBlend"); set => Native.SetFloat(id, "spatialBlend", value); }
         // Audio asset reference (GUID string).
         public string clip { get => Native.GetString(id, "clip"); set => Native.SetString(id, "clip", value); }
+        /// Typed AudioClip wrapper for the current clip reference.
+        public AudioClip? clipAsset
+        {
+            get { string r = clip; return string.IsNullOrEmpty(r) ? null : AudioClip.FromRef(r); }
+            set => clip = value?.reference ?? "";
+        }
         public string group { get => Native.GetString(id, "group"); set => Native.SetString(id, "group", value); }
         public bool mute { get => Native.GetBool(id, "mute"); set => Native.SetBool(id, "mute", value); }
+        public bool ignoreListenerPause { get => Native.GetBool(id, "ignoreListenerPause"); set => Native.SetBool(id, "ignoreListenerPause", value); }
         // 0 = most important. Over the voice limit (Project Settings) the least important sources are silenced.
         public int priority { get => Native.GetInt(id, "priority", 128); set => Native.SetInt(id, "priority", value); }
         public float dopplerLevel { get => Native.GetFloat(id, "dopplerLevel", 1f); set => Native.SetFloat(id, "dopplerLevel", value); }
@@ -81,7 +95,37 @@ namespace ZEngine
         public AudioRolloffMode rolloffMode { get => (AudioRolloffMode)Native.GetInt(id, "rolloffMode"); set => Native.SetInt(id, "rolloffMode", (int)value); }
 
         public bool isPlaying => Native.Api.AudioIsPlaying(id) != 0;
+        public float time
+        {
+            get => Native.ServiceFloat("audio.getTime", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            set => Native.Service("audio.setTime", id.ToString(System.Globalization.CultureInfo.InvariantCulture), "", value);
+        }
         public void Play() => Native.Api.AudioPlay(id);
         public void Stop() => Native.Api.AudioStop(id);
+        public void Pause() => Native.Service("audio.pause", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        public void UnPause() => Native.Service("audio.unpause", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        public void PlayOneShot(AudioClip? clip, float volumeScale = 1f)
+        {
+            if (clip != null) PlayOneShot(clip.reference, volumeScale);
+        }
+
+        public void PlayOneShot(string clipRef, float volumeScale = 1f)
+        {
+            if (string.IsNullOrEmpty(clipRef)) return;
+            Native.Service("audio.playOneShot", id.ToString(System.Globalization.CultureInfo.InvariantCulture), clipRef, volumeScale);
+        }
+
+        public static void PlayClipAtPoint(AudioClip? clip, float3 position, float volume = 1f)
+        {
+            if (clip != null) PlayClipAtPoint(clip.reference, position, volume);
+        }
+
+        public static void PlayClipAtPoint(string clipRef, float3 position, float volume = 1f)
+        {
+            if (string.IsNullOrEmpty(clipRef)) return;
+            var ic = System.Globalization.CultureInfo.InvariantCulture;
+            Native.Service("audio.playClipAtPoint", clipRef, $"{position.x.ToString("R", ic)} {position.y.ToString("R", ic)} {position.z.ToString("R", ic)}", volume);
+        }
     }
 }

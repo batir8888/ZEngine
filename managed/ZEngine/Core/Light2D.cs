@@ -20,10 +20,26 @@ namespace ZEngine.Rendering.Universal
         public float pointLightInnerAngle { get => Native.GetFloat(id, "pointLightInnerAngle", 360f); set => Native.SetFloat(id, "pointLightInnerAngle", value); }
         public float pointLightOuterAngle { get => Native.GetFloat(id, "pointLightOuterAngle", 360f); set => Native.SetFloat(id, "pointLightOuterAngle", value); }
         public float falloffIntensity { get => Native.GetFloat(id, "falloffIntensity", 0.5f); set => Native.SetFloat(id, "falloffIntensity", value); }
+        /// Cookie sprite for Sprite lights.
+        public Sprite? lightCookieSprite
+        {
+            get
+            {
+                string r = Native.GetString(id, "lightCookieSprite");
+                return string.IsNullOrEmpty(r) ? null : Sprite.FromRef(r);
+            }
+            set => Native.SetString(id, "lightCookieSprite", value?.reference ?? "");
+        }
+        /// Direct access to the cookie sprite asset reference string.
+        public string lightCookieSpriteRef { get => Native.GetString(id, "lightCookieSprite"); set => Native.SetString(id, "lightCookieSprite", value ?? ""); }
         // Sorting layer names, comma separated, or "All".
         public string targetSortingLayers { get => Native.GetString(id, "targetSortingLayers"); set => Native.SetString(id, "targetSortingLayers", value); }
         public bool shadowsEnabled { get => Native.GetBool(id, "shadowsEnabled"); set => Native.SetBool(id, "shadowsEnabled", value); }
         public float shadowIntensity { get => Native.GetFloat(id, "shadowIntensity", 0.75f); set => Native.SetFloat(id, "shadowIntensity", value); }
+        public bool volumetricEnabled { get => Native.GetBool(id, "volumetricEnabled"); set => Native.SetBool(id, "volumetricEnabled", value); }
+        public bool volumeIntensityEnabled { get => volumetricEnabled; set => volumetricEnabled = value; }
+        public float volumeIntensity { get => Native.GetFloat(id, "volumeIntensity", 1f); set => Native.SetFloat(id, "volumeIntensity", value); }
+        public float shadowVolumeIntensity { get => Native.GetFloat(id, "shadowVolumeIntensity", 0.75f); set => Native.SetFloat(id, "shadowVolumeIntensity", value); }
         public NormalMapQuality normalMapQuality { get => (NormalMapQuality)Native.GetInt(id, "normalMapQuality", 2); set => Native.SetInt(id, "normalMapQuality", (int)value); }
         public float normalMapDistance { get => Native.GetFloat(id, "normalMapDistance", 3f); set => Native.SetFloat(id, "normalMapDistance", value); }
         // Freeform lights: the polygon (object space; z is ignored) and how far the light fades out around it.

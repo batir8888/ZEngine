@@ -275,3 +275,61 @@ fn many_agents_navigate_in_parallel() {
         }
     }
 }
+
+#[test]
+fn navmesh_2d_xy_baking_and_agent_without_tilt() {
+    let (mut scene, mut db) = setup();
+    let settings = default_nav_areas();
+
+    // Central wall obstacle in XY plane from y=-2..2, x=-0.5..0.5.
+    let wall = scene.create("Wall2D", None);
+    scene.transform_mut(wall).local_position = Vec3::new(0.0, 0.0, 0.0);
+    let bc = scene.add_component(wall, "BoxCollider2D").unwrap();
+    scene.get_as_mut::<zengine_scene::components::BoxCollider2D>(bc).unwrap().size = zengine_math::Vec2::new(1.0, 4.0);
+
+    // 2D NavMeshSurface covering XY [-6..6, -6..6].
+    let surf_go = scene.create("Surface2D", None);
+    let surf = scene.add_component(surf_go, "NavMeshSurface").unwrap();
+    {
+        let sf = scene.get_as_mut::<NavMeshSurface>(surf).unwrap();
+        sf.build.is_2d = true;
+        sf.build.cell_size = 0.25;
+        sf.build.agent_radius = 0.3;
+        sf.collect_objects = 1; // Volume
+        sf.center = Vec3::new(0.0, 0.0, 0.0);
+        sf.size = Vec3::new(12.0, 12.0, 2.0);
+    }
+    let data = zengine_nav::bake(&mut db, &mut scene, surf, None).expect("2D bake succeeded");
+    set_surface_data(scene.get_as_mut::<NavMeshSurface>(surf).unwrap(), Some(data.clone()));
+    assert!(!data.spans.is_empty());
+    assert!(data.is_2d());
+    assert!(data.span_at(Vec3::new(-3.0, 0.0, 0.0), 1.0) >= 0, "left side walkable");
+    assert!(data.span_at(Vec3::new(0.0, 0.0, 0.0), 1.0) < 0, "wall blocked");
+
+    let mut nav = NavigationSystem::new();
+    nav.attach(&mut db, &mut scene);
+    let path = nav
+        .calculate_path(Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0), -1, &settings)
+        .expect("2D path around wall");
+    assert_eq!(path.status, NavPathStatus::Complete);
+    assert!(path.corners.len() >= 3, "path detours around wall: {:?}", path.corners);
+
+    // 2D agent moves in XY and never tilts around X or Y.
+    let ag = scene.create("Enemy2D", None);
+    scene.transform_mut(ag).local_position = Vec3::new(-3.0, 0.0, 0.0);
+    let aid = scene.add_component(ag, "NavMeshAgent").unwrap();
+    {
+        let a = scene.get_as_mut::<NavMeshAgent>(aid).unwrap();
+        a.speed = 6.0;
+        a.acceleration = 24.0;
+        a.update_up_axis = false;
+    }
+    assert!(nav.set_destination(&mut scene, aid, Vec3::new(3.0, 0.0, 0.0), &settings));
+    for _ in 0..240 {
+        nav.update(&mut scene, 0.05, &settings);
+        let q = scene.rotation(ag);
+        assert!(q.x.abs() < 1e-4 && q.y.abs() < 1e-4, "2D agent must not tilt around X/Y: {q:?}");
+    }
+    let end = scene.position(ag);
+    assert!(Vec3::new(end.x - 3.0, end.y, 0.0).length() < 0.5, "reached 2D goal: {end:?}");
+}

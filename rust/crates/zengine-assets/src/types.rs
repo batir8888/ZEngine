@@ -420,6 +420,317 @@ impl TextureFormat {
     }
 }
 
+/// A named sprite subregion inside a sprite-sheet texture (`.meta` -> `importer.sprites`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteSubRegion {
+    pub name: String,
+    /// Pixel rectangle `[x, y, width, height]` in source texture pixels (bottom-left origin, Unity convention).
+    pub rect: [f32; 4],
+    /// Normalized pivot `[px, py]` in `0..1` relative to the rect's bottom-left (`[0.5, 0.5]` = center).
+    pub pivot: [f32; 2],
+    /// 9-slice border `[left, bottom, right, top]` in source pixels.
+    pub border: [f32; 4],
+    /// Pixels per unit (`0.0` = inherit from texture or SpriteRenderer).
+    pub pixels_per_unit: f32,
+    /// Custom physics shapes: list of polygon outlines in pixels relative to the rect's bottom-left.
+    pub physics_shape: Vec<Vec<[f32; 2]>>,
+}
+
+impl Default for SpriteSubRegion {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            rect: [0.0, 0.0, 0.0, 0.0],
+            pivot: [0.5, 0.5],
+            border: [0.0; 4],
+            pixels_per_unit: 0.0,
+            physics_shape: Vec::new(),
+        }
+    }
+}
+
+fn parse_f32(v: &Json) -> Option<f32> {
+    v.as_f64().map(|f| f as f32)
+}
+
+fn parse_physics_shapes(v: &Json) -> Vec<Vec<[f32; 2]>> {
+    let Some(polys) = v.as_array() else { return Vec::new() };
+    let mut out = Vec::new();
+    for poly in polys {
+        let Some(pts) = poly.as_array() else { continue };
+        let mut ring = Vec::with_capacity(pts.len());
+        for pt in pts {
+            if let Some(a) = pt.as_array()
+                && a.len() >= 2
+                && let (Some(x), Some(y)) = (parse_f32(&a[0]), parse_f32(&a[1]))
+            {
+                ring.push([x, y]);
+            } else if let Some(o) = pt.as_object()
+                && let (Some(x), Some(y)) = (o.get("x").and_then(parse_f32), o.get("y").and_then(parse_f32))
+            {
+                ring.push([x, y]);
+            }
+        }
+        if ring.len() >= 2 {
+            out.push(ring);
+        }
+    }
+    out
+}
+
+fn physics_shapes_to_json(shapes: &[Vec<[f32; 2]>]) -> Json {
+    Json::Array(
+        shapes
+            .iter()
+            .map(|ring| Json::Array(ring.iter().map(|&[x, y]| Json::Array(vec![x.into(), y.into()])).collect()))
+            .collect(),
+    )
+}
+
+impl SpriteSubRegion {
+    pub fn from_json(j: &Json) -> Option<Self> {
+        let o = j.as_object()?;
+        let name = o.get("name").and_then(Json::as_str).unwrap_or("").to_owned();
+        if name.is_empty() {
+            return None;
+        }
+        let mut s = Self { name, ..Default::default() };
+        if let Some(r) = o.get("rect") {
+            if let Some(a) = r.as_array() {
+                for (i, v) in a.iter().take(4).enumerate() {
+                    s.rect[i] = parse_f32(v).unwrap_or(0.0);
+                }
+            } else if let Some(ro) = r.as_object() {
+                s.rect[0] = ro.get("x").and_then(parse_f32).unwrap_or(0.0);
+                s.rect[1] = ro.get("y").and_then(parse_f32).unwrap_or(0.0);
+                s.rect[2] = ro.get("width").or_else(|| ro.get("w")).and_then(parse_f32).unwrap_or(0.0);
+                s.rect[3] = ro.get("height").or_else(|| ro.get("h")).and_then(parse_f32).unwrap_or(0.0);
+            }
+        }
+        if let Some(p) = o.get("pivot") {
+            if let Some(a) = p.as_array()
+                && a.len() >= 2
+            {
+                s.pivot[0] = parse_f32(&a[0]).unwrap_or(0.5);
+                s.pivot[1] = parse_f32(&a[1]).unwrap_or(0.5);
+            } else if let Some(po) = p.as_object() {
+                s.pivot[0] = po.get("x").and_then(parse_f32).unwrap_or(0.5);
+                s.pivot[1] = po.get("y").and_then(parse_f32).unwrap_or(0.5);
+            }
+        }
+        if let Some(b) = o.get("border").and_then(Json::as_array) {
+            for (i, v) in b.iter().take(4).enumerate() {
+                s.border[i] = parse_f32(v).unwrap_or(0.0).max(0.0);
+            }
+        }
+        s.pixels_per_unit = o.get("pixelsPerUnit").and_then(parse_f32).unwrap_or(0.0).max(0.0);
+        if let Some(ps) = o.get("physicsShape") {
+            s.physics_shape = parse_physics_shapes(ps);
+        }
+        Some(s)
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut o = Map::new();
+        o.insert("name".into(), self.name.clone().into());
+        o.insert("rect".into(), Json::Array(self.rect.iter().map(|&v| v.into()).collect()));
+        if self.pivot != [0.5, 0.5] {
+            o.insert("pivot".into(), Json::Array(self.pivot.iter().map(|&v| v.into()).collect()));
+        }
+        if self.border != [0.0; 4] {
+            o.insert("border".into(), Json::Array(self.border.iter().map(|&v| v.into()).collect()));
+        }
+        if self.pixels_per_unit > 0.0 {
+            o.insert("pixelsPerUnit".into(), self.pixels_per_unit.into());
+        }
+        if !self.physics_shape.is_empty() {
+            o.insert("physicsShape".into(), physics_shapes_to_json(&self.physics_shape));
+        }
+        Json::Object(o)
+    }
+}
+
+/// Sprite sheet and single-sprite metadata stored in a texture's `.meta` under `"importer"` (outside the binary
+/// pixel cache hash, like `secondaryTextures`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteMeta {
+    /// Default normalized pivot for single-sprite usage (`[0.5, 0.5]` = center).
+    pub pivot: [f32; 2],
+    /// Default pixels per unit (`0.0` = use SpriteRenderer's `pixels_per_unit`).
+    pub pixels_per_unit: f32,
+    /// Single-sprite custom physics shapes in pixels relative to texture bottom-left.
+    pub physics_shape: Vec<Vec<[f32; 2]>>,
+    /// Named subregions for multi-sprite sheets (`SpriteMode = Multiple`).
+    pub sprites: Vec<SpriteSubRegion>,
+}
+
+impl Default for SpriteMeta {
+    fn default() -> Self {
+        Self { pivot: [0.5, 0.5], pixels_per_unit: 0.0, physics_shape: Vec::new(), sprites: Vec::new() }
+    }
+}
+
+impl SpriteMeta {
+    pub fn from_importer_json(j: &Json) -> Self {
+        let mut m = Self::default();
+        let Some(o) = j.as_object() else { return m };
+        if let Some(p) = o.get("spritePivot") {
+            if let Some(a) = p.as_array()
+                && a.len() >= 2
+            {
+                m.pivot[0] = parse_f32(&a[0]).unwrap_or(0.5);
+                m.pivot[1] = parse_f32(&a[1]).unwrap_or(0.5);
+            } else if let Some(po) = p.as_object() {
+                m.pivot[0] = po.get("x").and_then(parse_f32).unwrap_or(0.5);
+                m.pivot[1] = po.get("y").and_then(parse_f32).unwrap_or(0.5);
+            }
+        }
+        m.pixels_per_unit = o.get("spritePixelsPerUnit").and_then(parse_f32).unwrap_or(0.0).max(0.0);
+        if let Some(ps) = o.get("spritePhysicsShape") {
+            m.physics_shape = parse_physics_shapes(ps);
+        }
+        if let Some(arr) = o.get("sprites").and_then(Json::as_array) {
+            m.sprites = arr.iter().filter_map(SpriteSubRegion::from_json).collect();
+        }
+        m
+    }
+
+    pub fn apply_to_importer_json(&self, o: &mut Map<String, Json>) {
+        if self.pivot != [0.5, 0.5] {
+            o.insert("spritePivot".into(), Json::Array(self.pivot.iter().map(|&v| v.into()).collect()));
+        } else {
+            o.remove("spritePivot");
+        }
+        if self.pixels_per_unit > 0.0 {
+            o.insert("spritePixelsPerUnit".into(), self.pixels_per_unit.into());
+        } else {
+            o.remove("spritePixelsPerUnit");
+        }
+        if !self.physics_shape.is_empty() {
+            o.insert("spritePhysicsShape".into(), physics_shapes_to_json(&self.physics_shape));
+        } else {
+            o.remove("spritePhysicsShape");
+        }
+        if !self.sprites.is_empty() {
+            o.insert("sprites".into(), Json::Array(self.sprites.iter().map(SpriteSubRegion::to_json).collect()));
+        } else {
+            o.remove("sprites");
+        }
+    }
+}
+
+/// Resolved geometry and UV metrics for a `SpriteRenderer` (handles subregions, uniform grids, pivot,
+/// `drawMode` Simple/Sliced/Tiled, and `flipX`/`flipY`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpriteMetrics {
+    /// Local bounding rectangle `[x0, y0, x1, y1]` in object space (world units before Transform scale).
+    pub local_rect: [f32; 4],
+    /// Natural (un-stretched) size of one sprite tile in object space.
+    pub natural_size: [f32; 2],
+    /// UV rectangle `[u0, v0, u1, v1]` in top-left-origin texture coordinates (before flipX/flipY).
+    pub uv: [f32; 4],
+    /// Pixel rectangle `[x, y, w, h]` in source texture pixels (bottom-left origin).
+    pub pixel_rect: [f32; 4],
+    /// Normalized pivot `[px, py]` in 0..1 (bottom-left origin, before flip).
+    pub pivot: [f32; 2],
+    /// 9-slice border `[left, bottom, right, top]` in source pixels.
+    pub border: [f32; 4],
+    /// Effective pixels per unit.
+    pub pixels_per_unit: f32,
+    /// Whether the sprite samples a sub-rect of a larger texture (needs 0.5-texel inset when bilinear).
+    pub is_subrect: bool,
+}
+
+/// Resolves geometry, UV, pivot, and border metrics for a `SpriteRenderer` and its optional `Texture`.
+pub fn resolve_sprite_metrics(tex: Option<&Texture>, sp: &zengine_scene::components::SpriteRenderer) -> SpriteMetrics {
+    use zengine_scene::components::SpriteDrawMode;
+    let sub_name = crate::database::split_sub_ref(&sp.sprite).map(|(_, sub)| sub);
+    let (uv, pixel_rect, natural_size, pivot, border, ppu, is_subrect) = match tex {
+        None => {
+            let ppu = sp.pixels_per_unit.max(0.001);
+            ([0.0, 0.0, 1.0, 1.0], [0.0, 0.0, ppu, ppu], [1.0, 1.0], [0.5, 0.5], [0.0; 4], ppu, false)
+        }
+        Some(t) => {
+            let src_w = if t.source_width > 0 { t.source_width } else { t.width }.max(1) as f32;
+            let src_h = if t.source_height > 0 { t.source_height } else { t.height }.max(1) as f32;
+            if let Some(sub) = sub_name.and_then(|name| t.sprite_region(name)) {
+                let rx = sub.rect[0].clamp(0.0, src_w);
+                let ry = sub.rect[1].clamp(0.0, src_h);
+                let rw = sub.rect[2].max(0.0).min(src_w - rx);
+                let rh = sub.rect[3].max(0.0).min(src_h - ry);
+                let u0 = rx / src_w;
+                let u1 = (rx + rw) / src_w;
+                let v0 = 1.0 - (ry + rh) / src_h;
+                let v1 = 1.0 - ry / src_h;
+                let ppu = if sub.pixels_per_unit > 0.0 {
+                    sub.pixels_per_unit
+                } else if t.sprite_pixels_per_unit > 0.0 {
+                    t.sprite_pixels_per_unit
+                } else {
+                    sp.pixels_per_unit
+                }
+                .max(0.001);
+                let is_sub = rw < src_w - 0.5 || rh < src_h - 0.5;
+                ([u0, v0, u1, v1], [rx, ry, rw, rh], [rw / ppu, rh / ppu], sub.pivot, sub.border, ppu, is_sub)
+            } else {
+                let cols = sp.columns.max(1);
+                let rows = sp.rows.max(1);
+                let frame = sp.frame.clamp(0, cols * rows - 1);
+                let col = frame % cols;
+                let row = frame / cols;
+                let u0 = col as f32 / cols as f32;
+                let u1 = (col + 1) as f32 / cols as f32;
+                let v0 = row as f32 / rows as f32;
+                let v1 = (row + 1) as f32 / rows as f32;
+                let ppu = sp.pixels_per_unit.max(0.001);
+                let cell_w = t.width.max(1) as f32 / cols as f32;
+                let cell_h = t.height.max(1) as f32 / rows as f32;
+                let px_w = src_w / cols as f32;
+                let px_h = src_h / rows as f32;
+                let px_x = col as f32 * px_w;
+                let px_y = (rows - 1 - row) as f32 * px_h;
+                let border = [
+                    t.sprite_border[0] as f32,
+                    t.sprite_border[1] as f32,
+                    t.sprite_border[2] as f32,
+                    t.sprite_border[3] as f32,
+                ];
+                (
+                    [u0, v0, u1, v1],
+                    [px_x, px_y, px_w, px_h],
+                    [cell_w / ppu, cell_h / ppu],
+                    t.sprite_pivot,
+                    border,
+                    ppu,
+                    cols > 1 || rows > 1,
+                )
+            }
+        }
+    };
+    let (w, h) = if sp.draw_mode == SpriteDrawMode::Sliced as i32 || sp.draw_mode == SpriteDrawMode::Tiled as i32 {
+        (
+            if sp.size.x > 0.0 { sp.size.x } else { natural_size[0] },
+            if sp.size.y > 0.0 { sp.size.y } else { natural_size[1] },
+        )
+    } else {
+        (natural_size[0], natural_size[1])
+    };
+    let px = if sp.flip_x { 1.0 - pivot[0] } else { pivot[0] };
+    let py = if sp.flip_y { 1.0 - pivot[1] } else { pivot[1] };
+    let x0 = -w * px;
+    let y0 = -h * py;
+    SpriteMetrics {
+        local_rect: [x0, y0, x0 + w, y0 + h],
+        natural_size,
+        uv,
+        pixel_rect,
+        pivot,
+        border,
+        pixels_per_unit: ppu,
+        is_subrect,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Texture {
     pub name: String,
@@ -441,6 +752,14 @@ pub struct Texture {
     pub mips: Vec<Vec<u8>>,
     /// 9-slice border in source pixels (left, bottom, right, top), from the import settings.
     pub sprite_border: [i32; 4],
+    /// Single-sprite normalized pivot `[px, py]` in 0..1 (bottom-left origin), from `.meta`.
+    pub sprite_pivot: [f32; 2],
+    /// Single-sprite default pixels per unit (`0.0` = inherit from renderer), from `.meta`.
+    pub sprite_pixels_per_unit: f32,
+    /// Single-sprite custom physics shapes in source pixels (bottom-left origin), from `.meta`.
+    pub sprite_physics_shape: Vec<Vec<[f32; 2]>>,
+    /// Multi-sprite sheet subregions (`SpriteMode = Multiple`), from `.meta`.
+    pub sprites: Vec<SpriteSubRegion>,
     /// A render texture: no pixels here, cameras draw into its GPU target of `width` x `height`.
     pub render_target: bool,
     /// Sprites: the normal map lit by 2D lights (the secondary texture `_NormalMap` of the .meta importer, a
@@ -468,6 +787,10 @@ impl Default for Texture {
             format: TextureFormat::Rgba8,
             mips: Vec::new(),
             sprite_border: [0; 4],
+            sprite_pivot: [0.5, 0.5],
+            sprite_pixels_per_unit: 0.0,
+            sprite_physics_shape: Vec::new(),
+            sprites: Vec::new(),
             render_target: false,
             normal_map: String::new(),
             streaming_mipmaps: false,
@@ -477,6 +800,25 @@ impl Default for Texture {
 }
 
 impl Texture {
+    /// Looks up a named sprite subregion (or falls back to numeric index if `sub` is an integer).
+    pub fn sprite_region(&self, sub: &str) -> Option<&SpriteSubRegion> {
+        self.sprites
+            .iter()
+            .find(|s| s.name == sub)
+            .or_else(|| sub.parse::<usize>().ok().and_then(|i| self.sprites.get(i)))
+    }
+
+    /// Returns the custom physics shapes (in source pixels relative to the sprite rect's bottom-left)
+    /// and the pixel rect `[x, y, w, h]` for either a named subregion or the whole texture.
+    pub fn sprite_physics_shapes(&self, sub: Option<&str>) -> (&[Vec<[f32; 2]>], [f32; 4]) {
+        let src_w = if self.source_width > 0 { self.source_width } else { self.width }.max(1) as f32;
+        let src_h = if self.source_height > 0 { self.source_height } else { self.height }.max(1) as f32;
+        if let Some(reg) = sub.and_then(|s| self.sprite_region(s)) {
+            (&reg.physics_shape, reg.rect)
+        } else {
+            (&self.sprite_physics_shape, [0.0, 0.0, src_w, src_h])
+        }
+    }
     /// A render texture of `width` x `height` (filter and wrap as in [`TextureImportSettings`]).
     pub fn render_texture(name: &str, width: i32, height: i32, filter_mode: i32, wrap_mode: i32) -> Texture {
         let (w, h) = (width.clamp(1, 8192), height.clamp(1, 8192));
@@ -920,4 +1262,53 @@ pub struct PackageItem {
     /// 0 new, 1 replaces the asset with the same GUID, 2 path taken by another asset.
     pub status: i32,
     pub selected: bool,
+}
+
+#[cfg(test)]
+mod sprite_meta_tests {
+    use super::*;
+    use zengine_scene::components::SpriteRenderer;
+
+    #[test]
+    fn sprite_subregions_roundtrip_and_metrics() {
+        let meta = SpriteMeta {
+            pivot: [0.25, 0.75],
+            pixels_per_unit: 64.0,
+            physics_shape: vec![vec![[0.0, 0.0], [32.0, 0.0], [32.0, 16.0]]],
+            sprites: vec![SpriteSubRegion {
+                name: "idle_0".into(),
+                rect: [64.0, 32.0, 32.0, 48.0],
+                pivot: [0.5, 0.0],
+                border: [4.0, 4.0, 4.0, 4.0],
+                pixels_per_unit: 32.0,
+                physics_shape: vec![],
+            }],
+        };
+        let mut importer = Map::new();
+        meta.apply_to_importer_json(&mut importer);
+        let parsed = SpriteMeta::from_importer_json(&Json::Object(importer));
+        assert_eq!(parsed.pivot, [0.25, 0.75]);
+        assert_eq!(parsed.pixels_per_unit, 64.0);
+        assert_eq!(parsed.sprites.len(), 1);
+        assert_eq!(parsed.sprites[0].name, "idle_0");
+        assert_eq!(parsed.sprites[0].rect, [64.0, 32.0, 32.0, 48.0]);
+        assert_eq!(parsed.sprites[0].border, [4.0, 4.0, 4.0, 4.0]);
+
+        let tex = Texture {
+            width: 128,
+            height: 128,
+            source_width: 128,
+            source_height: 128,
+            sprite_pivot: parsed.pivot,
+            sprite_pixels_per_unit: parsed.pixels_per_unit,
+            sprites: parsed.sprites.clone(),
+            ..Default::default()
+        };
+        let sr = SpriteRenderer { sprite: "guid123#idle_0".into(), ..Default::default() };
+        let m = resolve_sprite_metrics(Some(&tex), &sr);
+        assert!((m.natural_size[0] - 1.0).abs() < 1e-4 && (m.natural_size[1] - 1.5).abs() < 1e-4, "{m:?}");
+        assert!((m.uv[0] - 0.5).abs() < 1e-4 && (m.uv[2] - 0.75).abs() < 1e-4, "{:?}", m.uv);
+        assert!((m.pivot[0] - 0.5).abs() < 1e-4 && m.pivot[1].abs() < 1e-4);
+        assert_eq!(m.border, [4.0, 4.0, 4.0, 4.0]);
+    }
 }

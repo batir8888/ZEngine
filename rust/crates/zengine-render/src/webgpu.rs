@@ -131,6 +131,7 @@ fn format(f: Format) -> WGPUTextureFormat {
         Format::Rgb9e5 => WGPUTextureFormat_RGB9E5Ufloat,
         Format::R32Float => WGPUTextureFormat_R32Float,
         Format::Rg32Float => WGPUTextureFormat_RG32Float,
+        Format::Rgba32Float => WGPUTextureFormat_RGBA32Float,
         Format::R32Uint => WGPUTextureFormat_R32Uint,
         Format::Bc1 => WGPUTextureFormat_BC1RGBAUnorm,
         Format::Bc1Srgb => WGPUTextureFormat_BC1RGBAUnormSrgb,
@@ -156,7 +157,15 @@ fn format(f: Format) -> WGPUTextureFormat {
 
 /// Formats a texture of `f` may be used for as storage.
 fn storage_capable(f: Format) -> bool {
-    matches!(f, Format::Rgba8Unorm | Format::Rgba16Float | Format::R32Float | Format::Rg32Float | Format::R32Uint)
+    matches!(
+        f,
+        Format::Rgba8Unorm
+            | Format::Rgba16Float
+            | Format::R32Float
+            | Format::Rg32Float
+            | Format::Rgba32Float
+            | Format::R32Uint
+    )
 }
 
 fn view_dimension(d: ViewDimension) -> WGPUTextureViewDimension {

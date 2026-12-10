@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
 use zengine_core::{FastMap, FastSet, Json, ObjectId};
-use zengine_math::{Aabb, Color, DEG2RAD, Mat4, Vec3, clamp};
+use zengine_math::{Aabb, Color, DEG2RAD, Mat4, Vec2, Vec3, clamp};
 use zengine_scene::components::{
     Grid, Light, Light2D, LodGroup, ParticleSystem, ProbeVolume, ReflectionProbe, ShadowCaster2D, SortingGroup,
-    SpriteRenderer, Tilemap, TilemapRenderer, VisualEffect, grid_of,
+    SpriteRenderer, TileCell, Tilemap, TilemapCollider2D, TilemapRenderer, VisualEffect, grid_of,
 };
 use zengine_scene::{INSTANCE_CHUNK, Scene, SceneSettings};
 use zengine_tilemap::{Resolved, cached_cells, library};
@@ -93,12 +93,17 @@ pub(crate) struct WorldLight2d {
     pub light: Light2D,
 }
 
-/// Extracted enabled 2D shadow caster (with optional fallback sprite when the caster has no explicit polygon).
+/// Snapshot of a tilemap's cells used as a fallback shadow-caster shape when `TilemapCollider2D` is not yet built.
+pub(crate) type TilemapShadowSnapshot = (Grid, Vec<String>, Vec<(i64, TileCell)>);
+
+/// Extracted enabled 2D shadow caster (with optional fallback sprite or tilemap when the caster has no explicit polygon).
 pub(crate) struct WorldShadowCaster2d {
     pub go: ObjectId,
     pub world: Mat4,
     pub caster: ShadowCaster2D,
     pub fallback_sprite: Option<(ObjectId, SpriteRenderer)>,
+    pub fallback_tilemap_polygons: Vec<Vec<Vec2>>,
+    pub fallback_tilemap: Option<TilemapShadowSnapshot>,
 }
 
 /// Extracted enabled, non-empty particle system.
@@ -550,18 +555,34 @@ impl RenderWorld {
                 if !e.enabled || !sc.casts_shadows || !scene.active_in_hierarchy(go) {
                     continue;
                 }
-                let fallback_sprite = if sc.points().len() < 2 {
-                    scene
-                        .find_component::<SpriteRenderer>(go)
-                        .and_then(|sid| scene.get_as::<SpriteRenderer>(sid).map(|sp| (sid, sp.clone())))
-                } else {
-                    None
-                };
+                let mut fallback_sprite = None;
+                let mut fallback_tilemap_polygons = Vec::new();
+                let mut fallback_tilemap = None;
+                if sc.points().len() < 2 {
+                    if let Some(tc) = scene.get_component::<TilemapCollider2D>(go)
+                        && !tc.polygons.is_empty()
+                    {
+                        fallback_tilemap_polygons = tc.polygons.clone();
+                    } else if let (Some(tm), Some(g)) = (
+                        scene.get_component::<Tilemap>(go),
+                        grid_of(scene, go).and_then(|gid| scene.get_as::<Grid>(gid)),
+                    ) {
+                        let refs = tm.tile_refs().to_vec();
+                        let cells: Vec<(i64, TileCell)> = tm.cells().iter().map(|(&k, &c)| (k, c)).collect();
+                        fallback_tilemap = Some((g.clone(), refs, cells));
+                    } else {
+                        fallback_sprite = scene
+                            .find_component::<SpriteRenderer>(go)
+                            .and_then(|sid| scene.get_as::<SpriteRenderer>(sid).map(|sp| (sid, sp.clone())));
+                    }
+                }
                 self.shadow_casters_2d.push(WorldShadowCaster2d {
                     go,
                     world: scene.local_to_world(go),
                     caster: sc.clone(),
                     fallback_sprite,
+                    fallback_tilemap_polygons,
+                    fallback_tilemap,
                 });
             }
         }

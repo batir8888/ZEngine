@@ -1473,10 +1473,20 @@ impl ScriptSystem {
         }
         let Some(f) = self.managed_api().and_then(|a| a.invoke_collision) else { return };
         for e in events {
-            let mut msg = e.kind as i32;
-            if e.is_2d {
-                msg += 4; // OnCollisionEnter2D ... OnTriggerExit2D
-            }
+            let msg = match (e.kind, e.is_2d) {
+                (PhysicsMessage::CollisionEnter, false) => 0,
+                (PhysicsMessage::CollisionExit, false) => 1,
+                (PhysicsMessage::TriggerEnter, false) => 2,
+                (PhysicsMessage::TriggerExit, false) => 3,
+                (PhysicsMessage::CollisionEnter, true) => 4,
+                (PhysicsMessage::CollisionExit, true) => 5,
+                (PhysicsMessage::TriggerEnter, true) => 6,
+                (PhysicsMessage::TriggerExit, true) => 7,
+                (PhysicsMessage::CollisionStay, false) => 8,
+                (PhysicsMessage::TriggerStay, false) => 9,
+                (PhysicsMessage::CollisionStay, true) => 10,
+                (PhysicsMessage::TriggerStay, true) => 11,
+            };
             for side in 0..2 {
                 let (me, other) = if side == 0 { (e.a, e.b) } else { (e.b, e.a) };
                 let comps: Vec<ObjectId> = {

@@ -83,8 +83,10 @@ pub(super) struct ScenePass<B: OwnBackend> {
     sprite: Program,
     /// Sprites and tilemaps under 2D lights.
     lit_sprite: Program,
-    /// The rows of the 2D shadow maps (grown as needed) and how many fit.
-    shadow_2d: Option<(View, u32)>,
+    /// Additive volumetric 2D light beams & shadows.
+    volumetric_light_2d: Program,
+    /// GPU data textures for 2D lights (`l2dData`, `l2dPolyTex`, `l2dShadow`), grown as needed.
+    lights_2d_tex: overlays::Lights2dTextures,
     /// Particle systems: a quad per instance, turned to the camera.
     billboard: Program,
     /// Scratch: the instances of a view's particle systems.
@@ -191,7 +193,8 @@ impl<B: OwnBackend> ScenePass<B> {
             line: builtin_program::<B>("VSLine", Some("PSLine"))?,
             sprite: builtin_program::<B>("VSParticle", Some("PSParticle"))?,
             lit_sprite: builtin_program::<B>("VSSprite", Some("PSSprite"))?,
-            shadow_2d: None,
+            volumetric_light_2d: builtin_program::<B>("VSSprite", Some("PSLight2DVolumetric"))?,
+            lights_2d_tex: overlays::Lights2dTextures::default(),
             billboard: builtin_program::<B>("VSParticleBillboard", Some("PSParticle"))?,
             particle_instances: Vec::new(),
             linear: device.create_sampler(&linear)?,
@@ -761,7 +764,7 @@ impl<B: OwnBackend> State<B> {
             mesh_pool,
             sprites,
             effects,
-            &mut pass.shadow_2d,
+            &mut pass.lights_2d_tex,
             &mut particle_instances,
             pass.point,
             pass.clamped,
@@ -1088,6 +1091,7 @@ impl<B: OwnBackend> State<B> {
             device,
             pipelines,
             &pass.lit_sprite,
+            &pass.volumetric_light_2d,
             &pass.sprite,
             &pass.billboard,
             pass.clamped,

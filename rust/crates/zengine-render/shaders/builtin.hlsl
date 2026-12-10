@@ -1303,28 +1303,28 @@ float4 PSRcas(FsOut i) : SV_Target {
     return float4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);
 }
 
-// ---- sprites and tiles lit by 2D lights (FR-GFX-16) ----
-// Light2DCB lists the lights of the view; the batch's ObjectCB tint carries x: sorting layer index, y: shadow
-// caster id of the sprite when it does not shadow itself (0: none), z: 1 with a normal map (normalTex).
+// ---- sprites and tiles lit by 2D lights (FR-GFX-16, backlog 2D-4) ----
+// Light2DCB holds counts and the combined lit sorting-layer mask; per-light records live in l2dData (t25, 6 float4
+// texels per light row: pos, color, shape, dir, layers, vol/bounds) and freeform polygon vertices live in l2dPolyTex
+// (t26, 256 points per row), removing the old 16-light / 256-point constant-buffer caps on all backends incl. WebGL 2.
+// The batch's ObjectCB tint carries x: sorting layer index, y: shadow caster id (0: none), z: 1 with normal map,
+// w: 1 for unlit sprites.
 cbuffer Light2DCB : register(b5) {
-    float4 l2dCount;        // x lights, y shadow map bins
+    float4 l2dCount;        // x lights, y shadow map bins, z shadow rows, w cookie slots
     float4 l2dLit;          // sorting layers some light targets, 8 bits per component (layers 0..31)
-    float4 l2dPos[16];      // xy position, z height for normal mapping (<= 0: none), w type (1 freeform, 2 sprite,
-                            // 3 point, 4 global)
-    float4 l2dColor[16];    // rgb colour * intensity, w shadow map row (< 0: no shadows)
-    float4 l2dShape[16];    // point: inner, outer radius, cos(inner half angle), cos(outer half angle);
-                            // sprite: half width, half height, cookie slot; freeform: first point, points, falloff size
-    float4 l2dDir[16];      // xy axis (point: cone direction; sprite: x axis; freeform: x shadow reach), z falloff
-                            // exponent, w shadow intensity
-    float4 l2dLayers[16];   // sorting layers the light targets, 8 bits per component
-    float4 l2dPoly[128];    // freeform polygons: world xy, two points per float4
 };
+Texture2D<float4> l2dData : register(t25);
+Texture2D<float2> l2dPolyTex : register(t26);
 // Per light row, per angle bin: nearest occluder distance / outer radius, its caster id (read with Load).
 Texture2D<float2> l2dShadow : register(t27);
 Texture2D l2dCookie0 : register(t28);
 Texture2D l2dCookie1 : register(t29);
 Texture2D l2dCookie2 : register(t30);
 Texture2D l2dCookie3 : register(t31);
+Texture2D l2dCookie4 : register(t32);
+Texture2D l2dCookie5 : register(t33);
+Texture2D l2dCookie6 : register(t34);
+Texture2D l2dCookie7 : register(t35);
 struct SpriteIn { float3 pos : POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; float4 axis : TEXCOORD1; };
 struct SpriteOut {
     float4 pos : SV_POSITION; float2 uv : TEXCOORD0; float4 col : COLOR0; float4 axis : TEXCOORD1; float3 wpos : TEXCOORD2;
@@ -1344,11 +1344,10 @@ bool L2DBit(float4 mask, float layer) {
     float c = mask[clamp(l / 8, 0, 3)];
     return fmod(floor(c / exp2((float)(l % 8))), 2.0) >= 1.0;
 }
-float L2DShadow(int k, float2 d, float r, float outer, float caster) {
+float L2DShadowRow(int row, float2 d, float r, float outer, float caster) {
     float bins = l2dCount.y;
     float u = (atan2(d.y, d.x) / 6.2831853 + 0.5) * bins;
     float dist = r / max(outer, 1e-4);
-    int row = (int)l2dColor[k].w;
     float s = 0.0;
     [unroll] for (int t = -1; t <= 1; t++) {
         int bin = ((int)floor(u) + t + (int)bins) % (int)bins;
@@ -1359,13 +1358,12 @@ float L2DShadow(int k, float2 d, float r, float outer, float caster) {
     return s / 3.0;
 }
 float2 L2DPoint(int e) {
-    float4 v = l2dPoly[e / 2];
-    return (e % 2) == 0 ? v.xy : v.zw;
+    return l2dPolyTex.Load(int3(e % 256, e / 256, 0));
 }
-// Freeform light k at p: 1 inside its polygon, fading with the distance to it over the falloff size outside.
-float L2DFreeform(int k, float2 p) {
-    int first = (int)l2dShape[k].x;
-    int n = (int)l2dShape[k].y;
+// Freeform light at p: 1 inside its polygon, fading with the distance to it over the falloff size outside.
+float L2DFreeform(float4 shape, float falloffExp, float2 p) {
+    int first = (int)shape.x;
+    int n = (int)shape.y;
     float dmin = 1e9;
     bool inside = false;
     float2 b = L2DPoint(first + n - 1);
@@ -1378,50 +1376,61 @@ float L2DFreeform(int k, float2 p) {
         b = a;
     }
     if (inside) return 1.0;
-    float size = l2dShape[k].z;
-    return size > 1e-4 ? pow(1.0 - saturate(dmin / size), l2dDir[k].z) : 0.0;
+    float size = shape.z;
+    return size > 1e-4 ? pow(1.0 - saturate(dmin / size), falloffExp) : 0.0;
 }
 float4 L2DCookie(float slot, float2 uv) {
     if (slot < 0.5) return l2dCookie0.Sample(samUI, uv);
     if (slot < 1.5) return l2dCookie1.Sample(samUI, uv);
     if (slot < 2.5) return l2dCookie2.Sample(samUI, uv);
-    return l2dCookie3.Sample(samUI, uv);
+    if (slot < 3.5) return l2dCookie3.Sample(samUI, uv);
+    if (slot < 4.5) return l2dCookie4.Sample(samUI, uv);
+    if (slot < 5.5) return l2dCookie5.Sample(samUI, uv);
+    if (slot < 6.5) return l2dCookie6.Sample(samUI, uv);
+    return l2dCookie7.Sample(samUI, uv);
 }
 // The light reaching a point of sorting layer `layer` with normal N (z toward the viewer).
 float3 Light2DAt(float3 wpos, float3 N, bool normalMapped, float layer, float caster) {
     float3 sum = 0.0;
     int n = (int)l2dCount.x;
     for (int k = 0; k < n; k++) {
-        if (!L2DBit(l2dLayers[k], layer)) continue;
-        float type = l2dPos[k].w;
-        float3 col = l2dColor[k].rgb;
+        float4 layers = l2dData.Load(int3(4, k, 0));
+        if (!L2DBit(layers, layer)) continue;
+        float4 pos = l2dData.Load(int3(0, k, 0));
+        float type = pos.w;
+        float4 col4 = l2dData.Load(int3(1, k, 0));
+        float3 col = col4.rgb;
         if (type > 3.5) {   // global
             sum += col;
             continue;
         }
-        float2 d = wpos.xy - l2dPos[k].xy;
+        float2 d = wpos.xy - pos.xy;
+        float4 vol = l2dData.Load(int3(5, k, 0));
+        if (vol.z > 0.0 && dot(d, d) > vol.z * vol.z) continue;
+        float4 shape = l2dData.Load(int3(2, k, 0));
+        float4 dir = l2dData.Load(int3(3, k, 0));
         float att = 0.0;
         if (type > 2.5) {   // point
             float r = length(d);
-            float inner = l2dShape[k].x;
-            float outer = max(l2dShape[k].y, inner + 1e-4);
-            att = pow(1.0 - saturate((r - inner) / (outer - inner)), l2dDir[k].z);
-            float c = r > 1e-4 ? dot(d / r, l2dDir[k].xy) : 1.0;
-            att *= saturate((c - l2dShape[k].w) / max(l2dShape[k].z - l2dShape[k].w, 1e-4));
-            if (l2dColor[k].w >= 0.0 && att > 0.0) att *= 1.0 - l2dDir[k].w * L2DShadow(k, d, r, outer, caster);
+            float inner = shape.x;
+            float outer = max(shape.y, inner + 1e-4);
+            att = pow(1.0 - saturate((r - inner) / (outer - inner)), dir.z);
+            float c = r > 1e-4 ? dot(d / r, dir.xy) : 1.0;
+            att *= saturate((c - shape.w) / max(shape.z - shape.w, 1e-4));
+            if (col4.w >= 0.0 && dir.w > 0.0 && att > 0.0) att *= 1.0 - dir.w * L2DShadowRow((int)col4.w, d, r, outer, caster);
         } else if (type < 1.5) {    // freeform
-            att = L2DFreeform(k, wpos.xy);
-            if (l2dColor[k].w >= 0.0 && att > 0.0) att *= 1.0 - l2dDir[k].w * L2DShadow(k, d, length(d), l2dDir[k].x, caster);
+            att = L2DFreeform(shape, dir.z, wpos.xy);
+            if (col4.w >= 0.0 && dir.w > 0.0 && att > 0.0) att *= 1.0 - dir.w * L2DShadowRow((int)col4.w, d, length(d), dir.x, caster);
         } else {            // sprite: its cookie over the light's rectangle
-            float2 ax = l2dDir[k].xy;
+            float2 ax = dir.xy;
             float2 ay = float2(-ax.y, ax.x);
-            float2 uv = float2(dot(d, ax) / l2dShape[k].x, -dot(d, ay) / l2dShape[k].y) * 0.5 + 0.5;
+            float2 uv = float2(dot(d, ax) / shape.x, -dot(d, ay) / shape.y) * 0.5 + 0.5;
             if (any(uv < 0.0) || any(uv > 1.0)) continue;
-            float4 ck = L2DCookie(l2dShape[k].z, uv);
+            float4 ck = L2DCookie(shape.z, uv);
             col *= ck.rgb * ck.a;
             att = 1.0;
         }
-        float h = l2dPos[k].z;
+        float h = pos.z;
         if (normalMapped && h > 0.0) att *= saturate(dot(N, normalize(float3(-d, h))));
         sum += col * att;
     }
@@ -1431,7 +1440,7 @@ float3 Light2DAt(float3 wpos, float3 N, bool normalMapped, float layer, float ca
 // the light loop inside crashes the Direct3D shader compiler (web builds on Chrome and Edge for Windows).
 float4 PSSprite(SpriteOut i) : SV_Target {
     float4 c = albedoTex.Sample(samUI, i.uv) * i.col;
-    if (l2dCount.x > 0.5 && L2DBit(l2dLit, tint.x)) {   // a layer no 2D light targets stays unlit
+    if (tint.w < 0.5 && l2dCount.x > 0.5 && L2DBit(l2dLit, tint.x)) {   // unlit flag or layer without 2D light stays unlit
         bool normalMapped = tint.z > 0.5;
         float3 N = float3(0.0, 0.0, 1.0);
         if (normalMapped) {
@@ -1444,6 +1453,47 @@ float4 PSSprite(SpriteOut i) : SV_Target {
         c.rgb *= Light2DAt(i.wpos, N, normalMapped, tint.x, tint.y);
     }
     return c;
+}
+// Additive volumetric 2D light beam & shadow pass: one quad per volumetric light (`axis.x` = light index,
+// `axis.y` = volume intensity, `axis.z` = shadow volume intensity). Single exit for WebGL/ANGLE compatibility.
+float4 PSLight2DVolumetric(SpriteOut i) : SV_Target {
+    int k = (int)round(i.axis.x);
+    float volInt = i.axis.y;
+    float volShd = i.axis.z;
+    float4 pos = l2dData.Load(int3(0, k, 0));
+    float4 col4 = l2dData.Load(int3(1, k, 0));
+    float4 shape = l2dData.Load(int3(2, k, 0));
+    float4 dir = l2dData.Load(int3(3, k, 0));
+    float type = pos.w;
+    float3 col = col4.rgb * volInt;
+    float2 d = i.wpos.xy - pos.xy;
+    float att = 0.0;
+    if (type > 2.5 && type < 3.5) {         // point
+        float r = length(d);
+        float inner = shape.x;
+        float outer = max(shape.y, inner + 1e-4);
+        att = pow(1.0 - saturate((r - inner) / (outer - inner)), dir.z);
+        float c = r > 1e-4 ? dot(d / r, dir.xy) : 1.0;
+        att *= saturate((c - shape.w) / max(shape.z - shape.w, 1e-4));
+        if (col4.w >= 0.0 && volShd > 0.0 && att > 0.0) {
+            att *= 1.0 - volShd * L2DShadowRow((int)col4.w, d, r, outer, 0.0);
+        }
+    } else if (type < 1.5) {                // freeform
+        att = L2DFreeform(shape, dir.z, i.wpos.xy);
+        if (col4.w >= 0.0 && volShd > 0.0 && att > 0.0) {
+            att *= 1.0 - volShd * L2DShadowRow((int)col4.w, d, length(d), dir.x, 0.0);
+        }
+    } else if (type < 2.5) {                // sprite cookie
+        float2 ax = dir.xy;
+        float2 ay = float2(-ax.y, ax.x);
+        float2 uv = float2(dot(d, ax) / shape.x, -dot(d, ay) / shape.y) * 0.5 + 0.5;
+        if (all(uv >= 0.0) && all(uv <= 1.0)) {
+            float4 ck = L2DCookie(shape.z, uv);
+            col *= ck.rgb * ck.a;
+            att = 1.0;
+        }
+    }
+    return float4(col * att, 1.0);
 }
 
 // ---- UI (pixel coordinates, colours are already linear) ----

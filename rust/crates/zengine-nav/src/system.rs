@@ -17,10 +17,6 @@ use crate::{
     load, set_surface_data, surface_data,
 };
 
-fn length_xz(v: Vec3) -> f32 {
-    (v.x * v.x + v.z * v.z).sqrt()
-}
-
 /// IEEE remainder (C++ `std::remainder`): `x - n * y` with `n` the nearest integer to `x / y` (ties to even).
 fn remainder(x: f32, y: f32) -> f32 {
     let (x, y) = (x as f64, y as f64);
@@ -95,8 +91,8 @@ fn line_of_sight(m: &MeshState, from_span: i32, a: Vec3, b: Vec3, area_mask: i32
         return None;
     }
     let area = d.spans[s as usize].area;
-    let (ax, az) = ((a.x - d.origin.x) / d.cell, (a.z - d.origin.z) / d.cell);
-    let (bx, bz) = ((b.x - d.origin.x) / d.cell, (b.z - d.origin.z) / d.cell);
+    let (ax, az) = d.grid_coords(a);
+    let (bx, bz) = d.grid_coords(b);
     let (mut x, mut z) = (d.span_x[s as usize], d.span_z[s as usize]);
     let (tx, tz) = (bx.floor() as i32, bz.floor() as i32);
     let (dx, dz) = (bx - ax, bz - az);
@@ -227,6 +223,14 @@ impl NavigationSystem {
         self.cost_override.clear();
     }
 
+    /// Whether the navmesh matching `p` (or all attached navmeshes) is 2D XY.
+    pub fn is_2d_at(&self, p: Vec3) -> bool {
+        if let Some((mi, _)) = self.mesh_at(p, 2.0) {
+            return self.meshes[mi].data.is_2d();
+        }
+        !self.meshes.is_empty() && self.meshes.iter().all(|m| m.data.is_2d())
+    }
+
     /// The mesh (and span) whose floor is closest to `p` within `vertical`.
     fn mesh_at(&self, p: Vec3, vertical: f32) -> Option<(usize, i32)> {
         let mut best = None;
@@ -236,7 +240,7 @@ impl NavigationSystem {
             if s < 0 {
                 continue;
             }
-            let dy = (m.data.spans[s as usize].y - p.y).abs();
+            let dy = (m.data.spans[s as usize].y - m.data.height_of(p)).abs();
             if dy < best_dy {
                 best_dy = dy;
                 best = Some((i, s));
@@ -245,15 +249,15 @@ impl NavigationSystem {
         best
     }
 
-    /// The closest walkable point within `max_distance` (inside the query's own cell its x/z are kept).
+    /// The closest walkable point within `max_distance` (inside the query's own cell its planar coords are kept).
     pub fn sample_position(&self, p: Vec3, max_distance: f32, area_mask: i32) -> Option<NavHit> {
         let mut out = NavHit::default();
         let mut best = max_distance;
         for m in &self.meshes {
             let d = &*m.data;
             let r = (max_distance / d.cell).ceil() as i32;
-            let cx = ((p.x - d.origin.x) / d.cell).floor() as i32;
-            let cz = ((p.z - d.origin.z) / d.cell).floor() as i32;
+            let (fx, fz) = d.grid_coords(p);
+            let (cx, cz) = (fx.floor() as i32, fz.floor() as i32);
             for z in cz - r..=cz + r {
                 for x in cx - r..=cx + r {
                     if !d.in_grid(x, z) {
@@ -266,8 +270,7 @@ impl NavigationSystem {
                         }
                         let mut q = d.span_position(s);
                         if x == cx && z == cz {
-                            q.x = p.x;
-                            q.z = p.z;
+                            q = d.on_plane(p, d.spans[s as usize].y);
                         }
                         let dist = (q - p).length();
                         if dist <= best {
@@ -275,9 +278,9 @@ impl NavigationSystem {
                             out = NavHit {
                                 hit: true,
                                 position: q,
+                                normal: d.normal(),
                                 distance: dist,
                                 area: d.spans[s as usize].area as i32,
-                                ..NavHit::default()
                             };
                         }
                     }
@@ -298,22 +301,23 @@ impl NavigationSystem {
         };
         let m = &self.meshes[mi];
         let d = &*m.data;
+        out.normal = d.normal();
         // March in half-cell steps and stop at the first step that cannot be taken.
         let delta = to - from;
-        let len = length_xz(delta);
+        let len = d.planar_len(delta);
         let steps = ((len / (d.cell * 0.5)).ceil() as i32).max(1);
-        let mut prev = Vec3::new(from.x, d.spans[s as usize].y, from.z);
+        let mut prev = d.on_plane(from, d.spans[s as usize].y);
         for i in 1..=steps {
             let p = from + delta * (i as f32 / steps as f32);
             let Some(ns) = line_of_sight(m, s, prev, p, area_mask) else {
                 out.hit = true;
                 out.position = prev;
-                out.distance = length_xz(prev - from);
+                out.distance = d.planar_len(prev - from);
                 out.area = d.spans[s as usize].area as i32;
                 return out;
             };
             s = ns;
-            prev = Vec3::new(p.x, d.spans[s as usize].y, p.z);
+            prev = d.on_plane(p, d.spans[s as usize].y);
         }
         out.position = prev;
         out.distance = len;
@@ -349,7 +353,7 @@ impl NavigationSystem {
         if min_cost == f32::MAX {
             return None;
         }
-        let goal = if s1 >= 0 { Vec3::new(to.x, d.spans[s1 as usize].y, to.z) } else { to };
+        let goal = if s1 >= 0 { d.on_plane(to, d.spans[s1 as usize].y) } else { to };
         let h = |s: i32| (d.span_position(s) - goal).length() * min_cost;
         // Off-mesh links that start on this mesh.
         let mut link_from: HashMap<i32, Vec<usize>> = HashMap::new();
@@ -436,7 +440,7 @@ impl NavigationSystem {
         }
         seq.reverse();
         seq_link.reverse();
-        let start = Vec3::new(from.x, d.spans[s0 as usize].y, from.z);
+        let start = d.on_plane(from, d.spans[s0 as usize].y);
         let finish = if out.status == NavPathStatus::Complete { goal } else { d.span_position(end) };
         // Straighten each run between off-mesh links with line-of-sight checks.
         out.corners.push(start);
@@ -500,7 +504,11 @@ impl NavigationSystem {
 
     /// `pos`: the agent object's position (the base offset is removed here).
     fn set_destination_from(&self, a: &mut NavMeshAgent, mut pos: Vec3, target: Vec3, areas: &[NavArea]) -> bool {
-        pos.y -= a.base_offset;
+        if self.is_2d_at(pos) {
+            pos.z -= a.base_offset;
+        } else {
+            pos.y -= a.base_offset;
+        }
         a.destination = target;
         a.has_destination = true;
         let Some(path) = self.calculate_path(pos, target, a.area_mask, areas) else {
@@ -522,8 +530,11 @@ impl NavigationSystem {
     pub fn warp(&mut self, scene: &mut Scene, agent: ObjectId, position: Vec3) {
         let Some(go) = scene.component_owner(agent) else { return };
         let mut p = position;
+        let mut is_2d = self.is_2d_at(position);
         if let Some((mi, s)) = self.mesh_at(position, 2.0) {
-            p.y = self.meshes[mi].data.spans[s as usize].y;
+            let d = &*self.meshes[mi].data;
+            is_2d = d.is_2d();
+            p = d.on_plane(position, d.spans[s as usize].y);
         }
         let Some(a) = scene.get_as_mut::<NavMeshAgent>(agent) else { return };
         let offset = a.base_offset;
@@ -533,7 +544,8 @@ impl NavigationSystem {
         a.link_at.clear();
         a.has_destination = false;
         a.on_link = false;
-        scene.set_position(go, Vec3::new(p.x, p.y + offset, p.z));
+        let world = if is_2d { Vec3::new(p.x, p.y, p.z + offset) } else { Vec3::new(p.x, p.y + offset, p.z) };
+        scene.set_position(go, world);
     }
 
     /// Per frame while playing: carving, off-mesh links, agents.
@@ -553,7 +565,9 @@ impl NavigationSystem {
                 continue;
             }
             let Some(a) = scene.get_as::<NavMeshAgent>(aid) else { continue };
-            let fwd = scene.rotation(e.owner).rotate(Vec3::FORWARD);
+            let rot = scene.rotation(e.owner);
+            let fwd = rot.rotate(Vec3::FORWARD);
+            let up = rot.rotate(Vec3::UP);
             agent_snaps.push(AgentSnap {
                 id: aid,
                 go: e.owner,
@@ -562,6 +576,7 @@ impl NavigationSystem {
                 radius: a.radius,
                 avoidance_priority: a.avoidance_priority,
                 yaw_deg: fwd.x.atan2(fwd.z) / DEG2RAD,
+                roll_z_deg: (-up.x).atan2(up.y) / DEG2RAD,
             });
         }
         let mut obstacle_snaps = Vec::new();
@@ -574,6 +589,7 @@ impl NavigationSystem {
             obstacle_snaps.push(ObstacleSnap {
                 pos: scene.local_to_world(e.owner).transform_point(o.center),
                 half_radius: o.size.x.max(o.size.z) * 0.5,
+                half_radius_2d: o.size.x.max(o.size.y) * 0.5,
             });
         }
         if agent_snaps.len() >= 4 && !cfg!(target_os = "emscripten") {
@@ -638,13 +654,13 @@ impl NavigationSystem {
             if ma != mb {
                 continue;
             }
-            let spans = &self.meshes[ma].data.spans;
+            let d = &*self.meshes[ma].data;
             self.links.push(Link {
                 mesh: ma,
                 start_span: sa,
                 end_span: sb,
-                start: Vec3::new(pa.x, spans[sa as usize].y, pa.z),
-                end: Vec3::new(pb.x, spans[sb as usize].y, pb.z),
+                start: d.on_plane(pa, d.spans[sa as usize].y),
+                end: d.on_plane(pb, d.spans[sb as usize].y),
                 bidirectional: l.bi_directional,
                 cost_override: l.cost_override,
                 area: l.area,
@@ -703,14 +719,27 @@ impl NavigationSystem {
                 let r = d.settings.agent_radius;
                 let x0 = ((bmin.x - r - d.origin.x) / d.cell).floor() as i32;
                 let x1 = ((bmax.x + r - d.origin.x) / d.cell).floor() as i32;
-                let z0 = ((bmin.z - r - d.origin.z) / d.cell).floor() as i32;
-                let z1 = ((bmax.z + r - d.origin.z) / d.cell).floor() as i32;
+                let (z0, z1) = if d.is_2d() {
+                    (
+                        ((bmin.y - r - d.origin.y) / d.cell).floor() as i32,
+                        ((bmax.y + r - d.origin.y) / d.cell).floor() as i32,
+                    )
+                } else {
+                    (
+                        ((bmin.z - r - d.origin.z) / d.cell).floor() as i32,
+                        ((bmax.z + r - d.origin.z) / d.cell).floor() as i32,
+                    )
+                };
                 for z in z0.max(0)..=z1.min(d.depth - 1) {
                     for x in x0.max(0)..=x1.min(d.width - 1) {
                         let c = d.column(x, z);
                         for s in d.columns[c] as usize..d.columns[c + 1] as usize {
                             let y = d.spans[s].y;
-                            if y <= bmax.y && y + d.settings.agent_height >= bmin.y {
+                            if d.is_2d() {
+                                if y >= bmin.z - 0.5 && y <= bmax.z + 0.5 {
+                                    m.blocked[s] = 1;
+                                }
+                            } else if y <= bmax.y && y + d.settings.agent_height >= bmin.y {
                                 m.blocked[s] = 1;
                             }
                         }
@@ -731,8 +760,13 @@ impl NavigationSystem {
         areas: &[NavArea],
     ) -> (Option<Vec3>, Option<Quat>) {
         let snap = &agents[idx];
+        let hint_2d = self.is_2d_at(snap.pos);
         let mut pos = snap.pos;
-        pos.y -= a.base_offset;
+        if hint_2d {
+            pos.z -= a.base_offset;
+        } else {
+            pos.y -= a.base_offset;
+        }
         if !a.initialized {
             a.next_position = pos;
             a.initialized = true;
@@ -748,9 +782,16 @@ impl NavigationSystem {
             let len = (a.link_end - a.link_start).length().max(0.01);
             a.link_t = (a.link_t + a.speed * dt / len).min(1.0);
             let mut p = a.link_start + (a.link_end - a.link_start) * a.link_t;
-            p.y += (a.link_t * std::f32::consts::PI).sin() * (len * 0.25).min(1.0);
+            if !hint_2d {
+                p.y += (a.link_t * std::f32::consts::PI).sin() * (len * 0.25).min(1.0);
+            }
             a.next_position = p;
-            let new_pos = a.update_position.then_some(Vec3::new(p.x, p.y + a.base_offset, p.z));
+            let world = if hint_2d {
+                Vec3::new(p.x, p.y, p.z + a.base_offset)
+            } else {
+                Vec3::new(p.x, p.y + a.base_offset, p.z)
+            };
+            let new_pos = a.update_position.then_some(world);
             if a.link_t >= 1.0 {
                 a.on_link = false;
                 a.corner = (a.corner + 1).min(a.corners.len() as i32 - 1);
@@ -761,6 +802,9 @@ impl NavigationSystem {
             a.velocity = Vec3::ZERO;
             return (None, None);
         };
+        let m = &self.meshes[mi];
+        let d = &*m.data;
+        let is_2d = d.is_2d();
         // Repath when carving changed the mesh.
         if a.has_destination && a.auto_repath && a.path_version != self.carve_version && !a.corners.is_empty() {
             let dest = a.destination;
@@ -772,7 +816,7 @@ impl NavigationSystem {
         if moving {
             let mut target = a.corners[a.corner as usize];
             let mut to = target - pos;
-            let mut dist = length_xz(to);
+            let mut dist = d.planar_len(to);
             // Advance through corners we have reached.
             while dist < (a.speed * dt).max(0.05) && a.corner + 1 < a.corners.len() as i32 {
                 if a.link_at.get(a.corner as usize).is_some_and(|&l| l >= 0) {
@@ -786,9 +830,9 @@ impl NavigationSystem {
                 a.corner += 1;
                 target = a.corners[a.corner as usize];
                 to = target - pos;
-                dist = length_xz(to);
+                dist = d.planar_len(to);
             }
-            let remaining = a.corners[a.corner as usize..].windows(2).fold(dist, |r, w| r + length_xz(w[1] - w[0]));
+            let remaining = a.corners[a.corner as usize..].windows(2).fold(dist, |r, w| r + d.planar_len(w[1] - w[0]));
             let mut want_speed = a.speed;
             if remaining <= a.stopping_distance + 1e-3 {
                 want_speed = 0.0;
@@ -799,7 +843,11 @@ impl NavigationSystem {
                 }
             }
             if dist > 1e-4 {
-                desired = Vec3::new(to.x / dist, 0.0, to.z / dist) * want_speed;
+                desired = if is_2d {
+                    Vec3::new(to.x / dist, to.y / dist, 0.0) * want_speed
+                } else {
+                    Vec3::new(to.x / dist, 0.0, to.z / dist) * want_speed
+                };
             }
             if dist < 1e-3 && a.corner + 1 >= a.corners.len() as i32 {
                 desired = Vec3::ZERO;
@@ -812,24 +860,33 @@ impl NavigationSystem {
                 if oi == idx {
                     continue;
                 }
-                let dv = pos - Vec3::new(o.pos.x, pos.y, o.pos.z);
-                let (dd, r) = (length_xz(dv), a.radius + o.radius + 0.2);
-                if dd >= r || dd < 1e-4 || (o.pos.y - o.base_offset - pos.y).abs() > a.height {
+                let (dv, vert_diff) = if is_2d {
+                    (Vec3::new(pos.x - o.pos.x, pos.y - o.pos.y, 0.0), (o.pos.z - o.base_offset - pos.z).abs())
+                } else {
+                    (Vec3::new(pos.x - o.pos.x, 0.0, pos.z - o.pos.z), (o.pos.y - o.base_offset - pos.y).abs())
+                };
+                let (dd, r) = (d.planar_len(dv), a.radius + o.radius + 0.2);
+                if dd >= r || dd < 1e-4 || vert_diff > a.height {
                     continue;
                 }
                 let weight = if o.avoidance_priority <= a.avoidance_priority { 1.0 } else { 0.4 };
                 push += dv * ((1.0 - dd / r) / dd * weight);
             }
             for o in obstacles {
-                let dv = pos - Vec3::new(o.pos.x, pos.y, o.pos.z);
-                let (dd, r) = (length_xz(dv), a.radius + o.half_radius + 0.2);
+                let dv = if is_2d {
+                    Vec3::new(pos.x - o.pos.x, pos.y - o.pos.y, 0.0)
+                } else {
+                    Vec3::new(pos.x - o.pos.x, 0.0, pos.z - o.pos.z)
+                };
+                let ob_r = if is_2d { o.half_radius_2d } else { o.half_radius };
+                let (dd, r) = (d.planar_len(dv), a.radius + ob_r + 0.2);
                 if dd >= r || dd < 1e-4 {
                     continue;
                 }
                 push += dv * ((1.0 - dd / r) / dd * 1.5);
             }
             desired += push * a.speed;
-            let l = length_xz(desired);
+            let l = d.planar_len(desired);
             if l > a.speed {
                 desired *= a.speed / l;
             }
@@ -841,15 +898,17 @@ impl NavigationSystem {
         a.velocity = if dl > max_dv && dl > 0.0 { a.velocity + dv * (max_dv / dl) } else { desired };
         let step = a.velocity * dt;
         let mut next = pos;
-        let m = &self.meshes[mi];
-        let d = &*m.data;
-        if length_xz(step) > 1e-6 {
+        if d.planar_len(step) > 1e-6 {
             // Stay on the mesh: try the full move, then each axis (sliding along edges).
-            let tries = [pos + step, pos + Vec3::new(step.x, 0.0, 0.0), pos + Vec3::new(0.0, 0.0, step.z)];
+            let tries = if is_2d {
+                [pos + step, pos + Vec3::new(step.x, 0.0, 0.0), pos + Vec3::new(0.0, step.y, 0.0)]
+            } else {
+                [pos + step, pos + Vec3::new(step.x, 0.0, 0.0), pos + Vec3::new(0.0, 0.0, step.z)]
+            };
             let mut moved = false;
             for t in tries {
                 if let Some(ns) = line_of_sight(m, span, pos, t, a.area_mask) {
-                    next = Vec3::new(t.x, d.spans[ns as usize].y, t.z);
+                    next = d.on_plane(t, d.spans[ns as usize].y);
                     moved = true;
                     break;
                 }
@@ -858,17 +917,32 @@ impl NavigationSystem {
                 a.velocity = Vec3::ZERO;
             }
         } else {
-            next.y = d.spans[span as usize].y;
+            next = d.on_plane(next, d.spans[span as usize].y);
         }
         a.next_position = next;
-        let new_pos = a.update_position.then_some(Vec3::new(next.x, next.y + a.base_offset, next.z));
-        let new_rot = if a.update_rotation && length_xz(a.velocity) > 0.05 {
-            let want = a.velocity.x.atan2(a.velocity.z) / DEG2RAD;
-            let cur = snap.yaw_deg;
-            let diff = remainder(want - cur, 360.0);
-            let max_turn = a.angular_speed * dt;
-            let yaw = cur + diff.max(-max_turn).min(max_turn);
-            Some(Quat::euler(Vec3::new(0.0, yaw, 0.0)))
+        let world_next = if is_2d {
+            Vec3::new(next.x, next.y, next.z + a.base_offset)
+        } else {
+            Vec3::new(next.x, next.y + a.base_offset, next.z)
+        };
+        let new_pos = a.update_position.then_some(world_next);
+        let new_rot = if a.update_rotation && d.planar_len(a.velocity) > 0.05 {
+            if is_2d {
+                // 2D XY agent: rotate strictly around Z without tilting X/Y axes (aligns +Y up with velocity).
+                let want = (-a.velocity.x).atan2(a.velocity.y) / DEG2RAD;
+                let cur = snap.roll_z_deg;
+                let diff = remainder(want - cur, 360.0);
+                let max_turn = a.angular_speed * dt;
+                let z_deg = cur + diff.max(-max_turn).min(max_turn);
+                Some(Quat::euler(Vec3::new(0.0, 0.0, z_deg)))
+            } else {
+                let want = a.velocity.x.atan2(a.velocity.z) / DEG2RAD;
+                let cur = snap.yaw_deg;
+                let diff = remainder(want - cur, 360.0);
+                let max_turn = a.angular_speed * dt;
+                let yaw = cur + diff.max(-max_turn).min(max_turn);
+                Some(Quat::euler(Vec3::new(0.0, yaw, 0.0)))
+            }
         } else {
             None
         };
@@ -884,9 +958,11 @@ struct AgentSnap {
     radius: f32,
     avoidance_priority: i32,
     yaw_deg: f32,
+    roll_z_deg: f32,
 }
 
 struct ObstacleSnap {
     pos: Vec3,
     half_radius: f32,
+    half_radius_2d: f32,
 }

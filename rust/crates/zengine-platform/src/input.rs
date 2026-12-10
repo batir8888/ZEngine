@@ -130,6 +130,65 @@ impl Default for PointerSample {
     }
 }
 
+/// Detected physical controller family (DualShock / DualSense vs Xbox / XInput vs Switch).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum GamepadType {
+    #[default]
+    Unknown = 0,
+    Xbox = 1,
+    DualShock = 2,
+    DualSense = 3,
+    Switch = 4,
+    Generic = 5,
+}
+
+/// Identifying metadata of the currently connected primary gamepad.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GamepadInfo {
+    pub kind: GamepadType,
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub name: String,
+}
+
+/// Classifies a gamepad by USB vendor/product IDs and display name.
+pub fn classify_gamepad(vendor_id: u16, product_id: u16, name: &str) -> GamepadType {
+    let low = name.to_ascii_lowercase();
+    if vendor_id == 0x054C {
+        // Sony Interactive Entertainment: DualSense (0x0CE6), DualSense Edge (0x0DF2), else DualShock.
+        if product_id == 0x0CE6 || product_id == 0x0DF2 || low.contains("dualsense") || low.contains("ps5") {
+            return GamepadType::DualSense;
+        }
+        return GamepadType::DualShock;
+    }
+    if vendor_id == 0x045E {
+        return GamepadType::Xbox;
+    }
+    if vendor_id == 0x057E {
+        return GamepadType::Switch;
+    }
+    if low.contains("dualsense") || low.contains("ps5") {
+        return GamepadType::DualSense;
+    }
+    if low.contains("dualshock")
+        || low.contains("ps4")
+        || low.contains("ps3")
+        || low.contains("playstation")
+        || low.contains("sony")
+        || low.contains("wireless controller")
+    {
+        return GamepadType::DualShock;
+    }
+    if low.contains("xbox") || low.contains("xinput") {
+        return GamepadType::Xbox;
+    }
+    if low.contains("switch") || low.contains("nintendo") || low.contains("joy-con") || low.contains("pro controller") {
+        return GamepadType::Switch;
+    }
+    if !name.is_empty() { GamepadType::Generic } else { GamepadType::Unknown }
+}
+
 /// Gamepad buttons: 0 A, 1 B, 2 X, 3 Y, 4 LB, 5 RB, 6 Back, 7 Start, 8 left stick, 9 right stick,
 /// 10..13 d-pad up/down/left/right. Axes: 0 LX, 1 LY, 2 RX, 3 RY, 4 LT, 5 RT.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -458,6 +517,25 @@ impl InputState {
 }
 
 static INPUT: LazyLock<Mutex<InputState>> = LazyLock::new(|| Mutex::new(InputState::default()));
+static GAMEPAD_INFO: LazyLock<Mutex<GamepadInfo>> = LazyLock::new(|| Mutex::new(GamepadInfo::default()));
+
+/// Metadata (controller family, vendor/product IDs, name) of the primary connected gamepad.
+pub fn gamepad_info() -> GamepadInfo {
+    GAMEPAD_INFO.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[cfg(not(target_os = "emscripten"))]
+fn update_gamepad_info(vendor: u16, product: u16, name: &str) {
+    let mut g = GAMEPAD_INFO.lock().unwrap_or_else(|e| e.into_inner());
+    if g.vendor_id == vendor && g.product_id == product && g.name == name {
+        return;
+    }
+    g.vendor_id = vendor;
+    g.product_id = product;
+    g.name.clear();
+    g.name.push_str(name);
+    g.kind = classify_gamepad(vendor, product, name);
+}
 
 /// The process-wide input state (fed by [`crate::Window`]).
 pub fn input() -> MutexGuard<'static, InputState> {
@@ -543,8 +621,10 @@ mod gamepad {
             let g = slot.get_or_insert_with(|| Gilrs::new().ok()).as_mut()?;
             while g.next_event().is_some() {}
             let Some((_, pad)) = g.gamepads().find(|(_, p)| p.is_connected()) else {
+                super::update_gamepad_info(0, 0, "");
                 return Some(GamepadSnapshot::default());
             };
+            super::update_gamepad_info(pad.vendor_id().unwrap_or(0), pad.product_id().unwrap_or(0), pad.name());
             const BUTTONS: [Button; 14] = [
                 Button::South,
                 Button::East,

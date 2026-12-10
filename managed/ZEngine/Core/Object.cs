@@ -25,6 +25,8 @@ namespace ZEngine
             bool bn = ReferenceEquals(b, null) || !b.Exists;
             if (an && bn) return true;
             if (an || bn) return false;
+            if (a is GameObject ga && b is GameObject gb && (ga.IsPrefabAsset || gb.IsPrefabAsset))
+                return ga.IsPrefabAsset && gb.IsPrefabAsset && string.Equals(ga.prefabGuid, gb.prefabGuid, StringComparison.OrdinalIgnoreCase);
             return ReferenceEquals(a, b) || (a!.id == b!.id && a.GetType() == b.GetType());
         }
         public static bool operator !=(Object? a, Object? b) => !(a == b);
@@ -59,7 +61,13 @@ namespace ZEngine
         public static GameObject? Instantiate(GameObject original, Transform? parent)
         {
             if (ReferenceEquals(original, null) || !original.Exists) return null;
-            uint cloneId = Native.Api.GoInstantiate(original.id, parent != null ? parent.goId : 0);
+            uint parentId = parent != null ? parent.goId : 0;
+            if (original.IsPrefabAsset)
+            {
+                uint goId = (uint)Native.ServiceValue("asset.instantiatePrefab", original.prefabGuid!, parentId != 0 ? parentId.ToString(System.Globalization.CultureInfo.InvariantCulture) : "");
+                return GameObject.FromId(goId);
+            }
+            uint cloneId = Native.Api.GoInstantiate(original.id, parentId);
             return GameObject.FromId(cloneId);
         }
 

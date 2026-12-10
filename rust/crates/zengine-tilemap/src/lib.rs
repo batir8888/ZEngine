@@ -12,5 +12,7 @@ mod resolve;
 pub use asset::{
     Neighbor, PaletteCell, RuleOutput, RuleTransform, TileAsset, TileCollider, TileKind, TilePaletteAsset, TileRule,
 };
-pub use collider::{build_polygons, shape_key, update_tilemap_colliders};
+pub use collider::{
+    build_polygons, build_polygons_for_tilemap, build_polygons_from_cells, shape_key, update_tilemap_colliders,
+};
 pub use resolve::{Resolved, cached_cells, frame_at, resolve, resolved_cells};

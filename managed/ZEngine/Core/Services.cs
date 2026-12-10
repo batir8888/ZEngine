@@ -321,6 +321,27 @@ namespace ZEngine
         public static int width { get { int* wh = stackalloc int[2]; Native.Api.ScreenSize(wh); return wh[0]; } }
         public static int height { get { int* wh = stackalloc int[2]; Native.Api.ScreenSize(wh); return wh[1]; } }
 
+        public static Rect safeArea
+        {
+            get
+            {
+                string s = Native.ServiceString("screen.safeArea");
+                if (!string.IsNullOrEmpty(s))
+                {
+                    string[] p = s.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (p.Length >= 4 &&
+                        float.TryParse(p[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float x) &&
+                        float.TryParse(p[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float y) &&
+                        float.TryParse(p[2], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float w) &&
+                        float.TryParse(p[3], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float h))
+                    {
+                        return new Rect(x, y, w, h);
+                    }
+                }
+                return new Rect(0f, 0f, width, height);
+            }
+        }
+
         // Takes effect in standalone players (the editor's Game view ignores it).
         public static bool fullScreen
         {
@@ -331,6 +352,7 @@ namespace ZEngine
     }
 
     public enum CursorLockMode { None = 0, Locked = 1, Confined = 2 }
+    public enum CursorMode { Auto = 0, ForceSoftware = 1 }
 
     public static class Cursor
     {
@@ -343,6 +365,12 @@ namespace ZEngine
         {
             get => (CursorLockMode)(int)Native.ServiceFloat("cursor.getLock");
             set => Native.Service("cursor.setLock", "", "", (float)(int)value);
+        }
+        public static void SetCursor(Texture2D? texture, float2 hotspot, CursorMode cursorMode = CursorMode.Auto)
+        {
+            string texRef = texture?.reference ?? "";
+            string hs = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{hotspot.x} {hotspot.y}");
+            Native.Service("cursor.setCursor", texRef, hs, (int)cursorMode);
         }
     }
 
@@ -539,6 +567,44 @@ namespace ZEngine
             string candidate = bare ? "Assets/Scenes/" + wanted : wanted;
             return Native.ServiceString("asset.refFromPath", candidate).Length > 0 ? candidate : null;
         }
+
+        public static event Action<Scene, LoadSceneMode>? sceneLoaded;
+        public static event Action<Scene, Scene>? activeSceneChanged;
+        public static event Action<Scene>? sceneUnloaded;
+
+        static Scene MakeScene(string name, string path, int handle)
+            => new()
+            {
+                name = name,
+                path = path,
+                handle = handle,
+                buildIndex = string.IsNullOrEmpty(path) ? -1 : (int)Native.ServiceFloat("scene.indexOfPath", path, -1),
+            };
+
+        internal static void OnSceneLoaded(string name, string path, int handle, int mode)
+        {
+            try { sceneLoaded?.Invoke(MakeScene(name, path, handle), (LoadSceneMode)mode); }
+            catch (Exception e) { Debug.ReportException(e); }
+        }
+
+        internal static void OnActiveSceneChanged(string oldName, string oldPath, int oldHandle, string newName, string newPath, int newHandle)
+        {
+            try { activeSceneChanged?.Invoke(MakeScene(oldName, oldPath, oldHandle), MakeScene(newName, newPath, newHandle)); }
+            catch (Exception e) { Debug.ReportException(e); }
+        }
+
+        internal static void OnSceneUnloaded(string name, string path, int handle)
+        {
+            try { sceneUnloaded?.Invoke(MakeScene(name, path, handle)); }
+            catch (Exception e) { Debug.ReportException(e); }
+        }
+
+        internal static void ResetEvents()
+        {
+            sceneLoaded = null;
+            activeSceneChanged = null;
+            sceneUnloaded = null;
+        }
     }
 
     public class SceneLoadOperation
@@ -600,7 +666,17 @@ namespace ZEngine
 
     public enum GamepadButton { A = 0, B, X, Y, LeftShoulder, RightShoulder, Back, Start, LeftStick, RightStick, DPadUp, DPadDown, DPadLeft, DPadRight }
 
-    // First connected XInput controller.
+    public enum GamepadType
+    {
+        Unknown = 0,
+        Xbox = 1,
+        DualShock = 2,
+        DualSense = 3,
+        Switch = 4,
+        Generic = 5,
+    }
+
+    // First connected gamepad (XInput / DualShock / DualSense / Switch / generic).
     public static unsafe class Gamepad
     {
         public static bool isConnected => Native.Api.GamepadConnected() != 0;
@@ -609,6 +685,25 @@ namespace ZEngine
         public static float leftTrigger => Native.Api.GamepadAxis(4);
         public static float rightTrigger => Native.Api.GamepadAxis(5);
         public static bool GetButton(GamepadButton b) => Native.Api.GamepadButton((int)b) != 0;
+
+        static (GamepadType kind, int vendor, int product, string name) ReadInfo()
+        {
+            string raw = Native.ServiceString("input.gamepadInfo");
+            if (string.IsNullOrEmpty(raw)) return (GamepadType.Unknown, 0, 0, "");
+            var parts = raw.Split('|', 4);
+            int k = parts.Length > 0 && int.TryParse(parts[0], out int kv) ? kv : 0;
+            int vid = parts.Length > 1 && int.TryParse(parts[1], out int vv) ? vv : 0;
+            int pid = parts.Length > 2 && int.TryParse(parts[2], out int pv) ? pv : 0;
+            string n = parts.Length > 3 ? parts[3] : "";
+            return ((GamepadType)k, vid, pid, n);
+        }
+
+        public static GamepadType type => ReadInfo().kind;
+        public static string name => ReadInfo().name;
+        public static int vendorId => ReadInfo().vendor;
+        public static int productId => ReadInfo().product;
+        public static bool isPlayStation => type is GamepadType.DualShock or GamepadType.DualSense;
+        public static bool isXbox => type == GamepadType.Xbox;
     }
 
     public enum TouchPhase { Began, Moved, Stationary, Ended, Canceled }

@@ -503,3 +503,93 @@ fn point_effector_and_compound_trigger() {
     let count = |k| ev.iter().filter(|e| e.kind == k && e.a == gate && e.b == drop).count();
     assert_eq!((count(PhysicsEventKind::TriggerEnter), count(PhysicsEventKind::TriggerExit)), (1, 1));
 }
+
+#[test]
+fn stay_events_casts_bounds_closest_point_ignore_and_constraints() {
+    register_builtin_components();
+    let mut s = Scene::new();
+    let floor = ground(&mut s);
+
+    // Two resting boxes: one dynamic on the floor (produces CollisionStay), one inside a trigger (TriggerStay).
+    let box_a = boxed(&mut s, "BoxA", Vec3::new(0.0, 0.6, 0.0), 0);
+    let zone = object(&mut s, "Zone", Vec3::new(5.0, 0.5, 0.0));
+    let zc = add::<BoxCollider2D>(&mut s, zone, "BoxCollider2D");
+    {
+        let z = get::<BoxCollider2D>(&mut s, zc);
+        z.size = Vec2::new(3.0, 3.0);
+        z.base.is_trigger = true;
+    }
+    let inside = boxed(&mut s, "Inside", Vec3::new(5.0, 0.5, 0.0), 0);
+    s.get_component_mut::<Rigidbody2D>(inside).unwrap().gravity_scale = 0.0;
+
+    // Two aligned boxes along +X for CircleCastAll / BoxCastAll / Collider2D.Cast.
+    let target1 = object(&mut s, "Target1", Vec3::new(15.0, 5.0, 0.0));
+    let tc1 = add::<BoxCollider2D>(&mut s, target1, "BoxCollider2D");
+    let target2 = object(&mut s, "Target2", Vec3::new(18.0, 5.0, 0.0));
+    let _tc2 = add::<BoxCollider2D>(&mut s, target2, "BoxCollider2D");
+
+    // A body with FreezePositionX + FreezeRotation constraints.
+    let frozen = boxed(&mut s, "FrozenX", Vec3::new(-6.0, 3.0, 0.0), 0);
+    {
+        let rb = s.get_component_mut::<Rigidbody2D>(frozen).unwrap();
+        rb.constraints = 1 | 4; // FreezePositionX | FreezeRotation
+        rb.interpolation = 1; // Interpolate
+    }
+
+    // Two bodies on layers 4 and 5 to test IgnoreLayerCollision & IgnoreCollision.
+    let l4 = boxed(&mut s, "Layer4", Vec3::new(-12.0, 3.0, 0.0), 0);
+    s.get_mut(l4).unwrap().layer = 4;
+    let l5 = object(&mut s, "Layer5Floor", Vec3::new(-12.0, 1.5, 0.0));
+    s.get_mut(l5).unwrap().layer = 5;
+    let l5c = add::<BoxCollider2D>(&mut s, l5, "BoxCollider2D");
+    get::<BoxCollider2D>(&mut s, l5c).size = Vec2::new(4.0, 1.0);
+
+    let mut w = Physics2DWorld::new();
+    w.begin_play(&s, Vec2::new(0.0, -9.81), &all_layers());
+    assert_eq!(w.get_ignore_layer_collision(4, 5), Some(false));
+    w.ignore_layer_collision(4, 5, true);
+    assert_eq!(w.get_ignore_layer_collision(4, 5), Some(true));
+    assert_eq!(w.get_layer_collision_mask(4).unwrap() & (1 << 5), 0);
+
+    // Multi-hit CircleCastAll & BoxCastAll along +X through Target1 and Target2.
+    let c_hits = w.circle_cast_all(Vec2::new(12.0, 5.0), 0.4, Vec2::new(1.0, 0.0), 10.0, ALL, false);
+    let hit_gos: Vec<_> = c_hits.iter().map(|h| h.game_object).collect();
+    assert!(hit_gos.contains(&target1) && hit_gos.contains(&target2), "CircleCastAll hits: {hit_gos:?}");
+
+    let b_hits = w.box_cast_all(Vec2::new(12.0, 5.0), Vec2::new(0.5, 0.5), 0.0, Vec2::new(1.0, 0.0), 10.0, ALL, false);
+    assert!(b_hits.len() >= 2, "BoxCastAll hits: {}", b_hits.len());
+
+    // Collider2D.Cast from Target1 towards Target2.
+    let cast_hits = w.collider_cast(tc1, Vec2::new(1.0, 0.0), 10.0, ALL, false, true);
+    assert!(cast_hits.iter().any(|h| h.game_object == target2), "Collider2D.Cast hits Target2: {cast_hits:?}");
+
+    // Collider bounds & ClosestPoint.
+    let (mn, mx) = w.collider_bounds(&s, tc1).expect("bounds");
+    assert!((mn.x - 14.5).abs() < 0.05 && (mx.x - 15.5).abs() < 0.05);
+    let cp = w.closest_point(&s, tc1, Vec2::new(17.0, 5.0));
+    assert!((cp.x - 15.5).abs() < 0.05 && (cp.y - 5.0).abs() < 0.05, "{cp:?}");
+
+    // Push frozen body sideways; X must remain locked while Y falls under gravity.
+    w.set_velocity(frozen, Vec2::new(10.0, 0.0));
+    let mut ev = Vec::new();
+    run(&mut w, &mut s, 60, Some(&mut ev));
+
+    assert!(
+        ev.iter().any(|e| e.kind == PhysicsEventKind::CollisionStay
+            && (e.a == box_a || e.b == box_a)
+            && (e.a == floor || e.b == floor)),
+        "expected CollisionStay between BoxA and floor"
+    );
+    assert!(
+        ev.iter().any(|e| e.kind == PhysicsEventKind::TriggerStay
+            && ((e.a == zone && e.b == inside) || (e.b == zone && e.a == inside))),
+        "expected TriggerStay between Zone and Inside"
+    );
+    assert!((pos(&s, frozen).x - (-6.0)).abs() < 0.05, "FreezePositionX violated: {:?}", pos(&s, frozen));
+    assert!(pos(&s, frozen).y < 2.5, "Y must still fall: {:?}", pos(&s, frozen));
+    assert!(pos(&s, l4).y < 1.0, "Layer4 must fall through ignored Layer5 (top y=2.0): {:?}", pos(&s, l4));
+
+    // Interpolation blends smoothly without NaN.
+    w.interpolate(&mut s, 0.5, 1.0 / 60.0);
+    assert!(pos(&s, frozen).y.is_finite());
+}

@@ -161,6 +161,192 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         "input.touches" | "input.pen" => return touches(e, s, r),
         "asset.refFromPath" => return r.str(&e.db().borrow().ref_from_path(k)),
         "asset.pathFromRef" => return r.str(&e.db().borrow().path_from_ref(k)),
+        "asset.spriteInfo" => {
+            if k.is_empty() {
+                return 0;
+            }
+            let mut db = e.db().borrow_mut();
+            let Some(tex) = db.load_texture(k) else { return 0 };
+            let (base_ref, sub_name) = match zengine_assets::split_sub_ref(k) {
+                Some((g, s)) => (g.to_owned(), Some(s)),
+                None => (k.to_owned(), None),
+            };
+            let src_w = if tex.source_width > 0 { tex.source_width } else { tex.width }.max(1) as f32;
+            let src_h = if tex.source_height > 0 { tex.source_height } else { tex.height }.max(1) as f32;
+            let (name, rect, pivot, border, ppu) = if let Some(sub) = sub_name.and_then(|n| tex.sprite_region(n)) {
+                let ppu = if sub.pixels_per_unit > 0.0 {
+                    sub.pixels_per_unit
+                } else if tex.sprite_pixels_per_unit > 0.0 {
+                    tex.sprite_pixels_per_unit
+                } else {
+                    100.0
+                };
+                (sub.name.clone(), sub.rect, sub.pivot, sub.border, ppu)
+            } else {
+                let ppu = if tex.sprite_pixels_per_unit > 0.0 { tex.sprite_pixels_per_unit } else { 100.0 };
+                let border = [
+                    tex.sprite_border[0] as f32,
+                    tex.sprite_border[1] as f32,
+                    tex.sprite_border[2] as f32,
+                    tex.sprite_border[3] as f32,
+                ];
+                (tex.name.clone(), [0.0, 0.0, src_w, src_h], tex.sprite_pivot, border, ppu)
+            };
+            let j = json!({
+                "name": name,
+                "textureRef": base_ref,
+                "texWidth": tex.width,
+                "texHeight": tex.height,
+                "rect": rect,
+                "pivot": pivot,
+                "border": border,
+                "ppu": ppu
+            });
+            return r.large(&j.to_string());
+        }
+        "asset.textureInfo" => {
+            if k.is_empty() {
+                return 0;
+            }
+            let mut db = e.db().borrow_mut();
+            let Some(tex) = db.load_texture(k) else { return 0 };
+            let j = json!({
+                "name": tex.name,
+                "width": tex.width,
+                "height": tex.height,
+                "sRGB": tex.srgb,
+                "mipmaps": tex.mipmaps,
+                "filterMode": tex.filter_mode,
+                "wrapMode": tex.wrap_mode
+            });
+            return r.large(&j.to_string());
+        }
+        "asset.instantiatePrefab" => {
+            if k.is_empty() {
+                return 0;
+            }
+            let parent = if v.is_empty() { None } else { Some(id_of(v)).filter(|&id| id != 0) };
+            let go = {
+                let mut db = e.db().borrow_mut();
+                let mut scene = e.scene().borrow_mut();
+                zengine_assets::prefab::instantiate(&mut db, &mut scene, k, parent).unwrap_or(0)
+            };
+            if go != 0 {
+                e.scripts().flush_pending(e.scene());
+            }
+            return r.num(go as f32);
+        }
+        "resources.find" | "resources.findAll" => {
+            let norm = k.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
+            let want_type = v.trim();
+            let db = e.db().borrow();
+            let type_name = |t: zengine_assets::AssetType| -> &'static str {
+                use zengine_assets::AssetType as T;
+                match t {
+                    T::Prefab => "Prefab",
+                    T::Audio => "Audio",
+                    T::Texture => "Texture",
+                    T::Font => "Font",
+                    T::Material => "Material",
+                    T::Text => "Text",
+                    T::ScriptableObject => "ScriptableObject",
+                    T::Animation => "AnimationClip",
+                    T::Tile => "Tile",
+                    T::VisualTreeAsset => "VisualTreeAsset",
+                    T::StyleSheet => "StyleSheet",
+                    T::Scene => "Scene",
+                    T::Mesh => "Mesh",
+                    T::Shader => "Shader",
+                    _ => "Other",
+                }
+            };
+            let type_matches = |t: zengine_assets::AssetType| -> bool {
+                want_type.is_empty()
+                    || want_type.eq_ignore_ascii_case("Object")
+                    || type_name(t).eq_ignore_ascii_case(want_type)
+                    || (want_type.eq_ignore_ascii_case("Sprite") && t == zengine_assets::AssetType::Texture)
+            };
+            let rel_in_resources = |asset_path: &str| -> Option<String> {
+                let p = asset_path.replace('\\', "/");
+                let low = p.to_ascii_lowercase();
+                let start = if let Some(idx) = low.rfind("/resources/") {
+                    idx + "/resources/".len()
+                } else if low.starts_with("resources/") {
+                    "resources/".len()
+                } else {
+                    return None;
+                };
+                let rest = &p[start..];
+                let no_ext = match rest.rfind('.') {
+                    Some(dot) if rest.rfind('/').is_none_or(|sl| dot > sl) => &rest[..dot],
+                    _ => rest,
+                };
+                Some(no_ext.to_ascii_lowercase())
+            };
+            if s == "resources.find" {
+                if norm.is_empty() {
+                    return r.str("");
+                }
+                for rec in db.all() {
+                    if !type_matches(rec.asset_type) {
+                        continue;
+                    }
+                    if let Some(rel) = rel_in_resources(&rec.path)
+                        && rel == norm
+                    {
+                        return r.str(&format!("{}|{}", rec.guid, type_name(rec.asset_type)));
+                    }
+                }
+                // Check sprite sheet subregions: "Resources/Sheet/SubName" or "Resources/Sheet#SubName".
+                if want_type.is_empty()
+                    || want_type.eq_ignore_ascii_case("Sprite")
+                    || want_type.eq_ignore_ascii_case("Object")
+                {
+                    let split = norm.rsplit_once('#').or_else(|| norm.rsplit_once('/'));
+                    if let Some((parent_rel, sub_low)) = split {
+                        for rec in db.all() {
+                            if rec.asset_type != zengine_assets::AssetType::Texture {
+                                continue;
+                            }
+                            if let Some(rel) = rel_in_resources(&rec.path)
+                                && rel == parent_rel
+                            {
+                                let meta = db.sprite_meta(&rec.path);
+                                if let Some(sr) = meta.sprites.iter().find(|s| s.name.eq_ignore_ascii_case(sub_low)) {
+                                    return r.str(&format!("{}#{}|Sprite", rec.guid, sr.name));
+                                }
+                            }
+                        }
+                    }
+                }
+                return r.str("");
+            } else {
+                let mut lines: Vec<String> = Vec::new();
+                for rec in db.all() {
+                    if !type_matches(rec.asset_type) {
+                        continue;
+                    }
+                    let Some(rel) = rel_in_resources(&rec.path) else { continue };
+                    let exact = !norm.is_empty() && rel == norm;
+                    let under = norm.is_empty() || exact || rel.starts_with(&format!("{norm}/"));
+                    if !under {
+                        continue;
+                    }
+                    if want_type.eq_ignore_ascii_case("Sprite") && rec.asset_type == zengine_assets::AssetType::Texture
+                    {
+                        let meta = db.sprite_meta(&rec.path);
+                        if !meta.sprites.is_empty() {
+                            for sr in &meta.sprites {
+                                lines.push(format!("{}#{}|Sprite", rec.guid, sr.name));
+                            }
+                            continue;
+                        }
+                    }
+                    lines.push(format!("{}|{}", rec.guid, type_name(rec.asset_type)));
+                }
+                return r.large(&lines.join("\n"));
+            }
+        }
         "asset.readText" | "asset.writeText" => {
             // Text of an asset file by reference (timelines and other JSON assets read from scripts).
             let abs = {
@@ -244,6 +430,68 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             e.request_screenshot(k, f as i32);
             return 1;
         }
+        "screen.safeArea" => {
+            let (w, h) = (e.screen_width.get().max(0), e.screen_height.get().max(0));
+            return r.str(&format!("0 0 {w} {h}"));
+        }
+        "cursor.setCursor" => {
+            if k.is_empty() {
+                *e.custom_cursor.borrow_mut() = None;
+                e.custom_cursor_version.set(e.custom_cursor_version.get().wrapping_add(1));
+                return 1;
+            }
+            let tex = e.db().borrow_mut().load_texture(k);
+            let Some(tex) = tex else { return 0 };
+            if tex.width <= 0 || tex.height <= 0 || tex.rgba.len() < (tex.width as usize * tex.height as usize * 4) {
+                return 0;
+            }
+            let mut parts = v.split_whitespace();
+            let hx = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0).max(0.0) as u16;
+            let hy = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0).max(0.0) as u16;
+            *e.custom_cursor.borrow_mut() = Some(crate::engine::CustomCursorRequest {
+                rgba: tex.rgba.clone(),
+                width: tex.width as u32,
+                height: tex.height as u32,
+                hotspot_x: hx,
+                hotspot_y: hy,
+            });
+            e.custom_cursor_version.set(e.custom_cursor_version.get().wrapping_add(1));
+            return 1;
+        }
+        "ui.getSelected" => return r.num(e.ui().borrow().selected() as f32),
+        "ui.setSelected" => {
+            e.ui().borrow_mut().set_selected(id_of(k));
+            return 1;
+        }
+        "ui.scrollNormalized" => {
+            let mut parts = v.split_whitespace();
+            let x = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+            let y = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(1.0);
+            e.ui().borrow().set_scroll_normalized(&mut e.scene().borrow_mut(), id_of(k), zengine_math::Vec2::new(x, y));
+            return 1;
+        }
+        "ui.buttonAddClick" => {
+            let btn_cid = id_of(k);
+            let mut parts = v.splitn(2, ' ');
+            let target = parts.next().map_or(0, id_of);
+            let method = parts.next().unwrap_or("").trim();
+            if target == 0 || method.is_empty() {
+                return 0;
+            }
+            let mut scene = e.scene().borrow_mut();
+            let Some(btn) = scene.get_as_mut::<zengine_scene::components::UIButton>(btn_cid) else { return 0 };
+            if !btn.on_click.is_array() {
+                btn.on_click = Json::Array(Vec::new());
+            }
+            btn.on_click.as_array_mut().expect("array").push(json!({"target": {"$ref": target}, "method": method}));
+            return 1;
+        }
+        "ui.buttonClearClicks" => {
+            let mut scene = e.scene().borrow_mut();
+            let Some(btn) = scene.get_as_mut::<zengine_scene::components::UIButton>(id_of(k)) else { return 0 };
+            btn.on_click = Json::Array(Vec::new());
+            return 1;
+        }
         "tf.setSibling" => {
             let go = id_of(k);
             let mut scene = e.scene().borrow_mut();
@@ -288,6 +536,46 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
     }
     match s {
         "input.touchSupported" => r.num(if input::touch_supported() { 1.0 } else { 0.0 }),
+        "input.gamepadInfo" => {
+            let info = input::gamepad_info();
+            r.str(&format!("{}|{}|{}|{}", info.kind as i32, info.vendor_id, info.product_id, info.name))
+        }
+        "audio.playOneShot" => {
+            let comp = id_of(k);
+            let ok = e.audio().borrow_mut().play_one_shot(&e.scene().borrow(), &e.db().borrow(), comp, v, f);
+            r.num(if ok { 1.0 } else { 0.0 })
+        }
+        "audio.playClipAtPoint" => {
+            let mut pos = [0.0f32; 3];
+            for (slot, tok) in pos.iter_mut().zip(v.split_whitespace()) {
+                *slot = tok.parse::<f32>().unwrap_or(0.0);
+            }
+            let ok = e.audio().borrow_mut().play_clip_at_point(
+                &e.db().borrow(),
+                k,
+                zengine_math::Vec3::new(pos[0], pos[1], pos[2]),
+                f,
+            );
+            r.num(if ok { 1.0 } else { 0.0 })
+        }
+        "audio.pause" => {
+            e.audio().borrow_mut().pause(id_of(k));
+            r.num(1.0)
+        }
+        "audio.unpause" => {
+            e.audio().borrow_mut().unpause(id_of(k));
+            r.num(1.0)
+        }
+        "audio.getTime" => r.num(e.audio().borrow().playback_time(id_of(k))),
+        "audio.setTime" => {
+            e.audio().borrow_mut().set_playback_time(id_of(k), f);
+            r.num(1.0)
+        }
+        "audio.getListenerPause" => r.num(if e.audio().borrow().listener_pause() { 1.0 } else { 0.0 }),
+        "audio.setListenerPause" => {
+            e.audio().borrow_mut().set_listener_pause(f != 0.0);
+            r.num(1.0)
+        }
         "app.dataPath" => r.str(&format!("{}/Assets", e.project_root().to_string_lossy())),
         "app.persistentDataPath" => r.str(&e.persistent_data_path().to_string_lossy().replace('\\', "/")),
         "app.productName" => r.str(&e.settings().product_name),

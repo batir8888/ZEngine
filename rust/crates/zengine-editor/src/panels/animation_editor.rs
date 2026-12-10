@@ -547,8 +547,13 @@ impl EditorApp {
 
         // 2. Pose.
         if a.need_pose || changed_clip || a.time != a.applied_time || !a.record {
-            for b in &clip.bindings {
-                let Some(go) = resolve_animation_path(&scene, root, &b.path) else { continue };
+            let paths = clip
+                .bindings
+                .iter()
+                .map(|b| b.path.as_str())
+                .chain(clip.object_bindings.iter().map(|b| b.path.as_str()));
+            for path in paths {
+                let Some(go) = resolve_animation_path(&scene, root, path) else { continue };
                 if a.originals.contains_key(&go) {
                     continue;
                 }

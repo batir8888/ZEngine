@@ -11,19 +11,19 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rapier2d::dynamics::{
-    GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, MotorModel, RigidBodyBuilder, RigidBodyHandle,
-    RigidBodyType,
+    GenericJoint, ImpulseJointHandle, JointAxesMask, JointAxis, LockedAxes, MotorModel, RigidBodyBuilder,
+    RigidBodyHandle, RigidBodyType,
 };
 use rapier2d::geometry::{
     ActiveCollisionTypes, Collider, ColliderBuilder, ColliderHandle, Group, InteractionGroups, InteractionTestMode,
-    SharedShape,
+    SharedShape, SolverFlags,
 };
 use rapier2d::math::{Pose, Rotation, Vector};
 use rapier2d::parry::bounding_volume::BoundingVolume;
 use rapier2d::parry::query::ShapeCastOptions;
 use rapier2d::parry::shape::{Ball, Cuboid};
 use rapier2d::pipeline::{
-    ActiveHooks, ContactModificationContext, PhysicsHooks, PhysicsWorld as RapierWorld, QueryFilter,
+    ActiveHooks, ContactModificationContext, PairFilterContext, PhysicsHooks, PhysicsWorld as RapierWorld, QueryFilter,
 };
 use rapier2d::prelude::{Ray, SpringCoefficients};
 use zengine_core::ObjectId;
@@ -181,6 +181,21 @@ struct Hooks {
     platforms: HashMap<ColliderHandle, f32>,
     /// Conveyor speed.
     surfaces: HashMap<ColliderHandle, f32>,
+    /// Pairs of collider component IDs (`(min, max)`) whose contacts and trigger overlaps are ignored.
+    ignored_pairs: HashSet<(ObjectId, ObjectId)>,
+}
+
+impl Hooks {
+    fn is_ignored(&self, ctx: &PairFilterContext) -> bool {
+        if self.ignored_pairs.is_empty() {
+            return false;
+        }
+        let (Some(c1), Some(c2)) = (ctx.colliders.get(ctx.collider1), ctx.colliders.get(ctx.collider2)) else {
+            return false;
+        };
+        let (a, b) = (c1.user_data as ObjectId, c2.user_data as ObjectId);
+        self.ignored_pairs.contains(&(a.min(b), a.max(b)))
+    }
 }
 
 // Contact states of a one-way platform manifold (kept in the manifold's user data, like Rapier's own
@@ -190,6 +205,14 @@ const PLATFORM_ALLOWED: u32 = 1;
 const PLATFORM_FORBIDDEN: u32 = 2;
 
 impl PhysicsHooks for Hooks {
+    fn filter_contact_pair(&self, ctx: &PairFilterContext) -> Option<SolverFlags> {
+        if self.is_ignored(ctx) { None } else { Some(SolverFlags::COMPUTE_RIGID_IMPULSES) }
+    }
+
+    fn filter_intersection_pair(&self, ctx: &PairFilterContext) -> bool {
+        !self.is_ignored(ctx)
+    }
+
     fn modify_solver_contacts(&self, ctx: &mut ContactModificationContext) {
         let sides = [(ctx.collider1, 1.0f32), (ctx.collider2, -1.0f32)];
         // The platform's up direction (its collider's local +Y in the world).
@@ -248,6 +271,12 @@ struct BodyRec {
     /// 0 dynamic, 1 kinematic, 2 static.
     body_type: i32,
     mass: f32,
+    /// 0 None, 1 Interpolate, 2 Extrapolate.
+    interpolation: i32,
+    prev_pos: Vec2,
+    prev_angle: f32,
+    curr_pos: Vec2,
+    curr_angle: f32,
     written_pos: Vec2,
     written_angle: f32,
     mass_dirty: bool,
@@ -391,6 +420,11 @@ impl Impl {
                     rb: 0,
                     body_type,
                     mass: 0.0,
+                    interpolation: 0,
+                    prev_pos: p.p,
+                    prev_angle: p.angle,
+                    curr_pos: p.p,
+                    curr_angle: p.angle,
                     written_pos: p.p,
                     written_angle: p.angle,
                     mass_dirty: true,
@@ -408,6 +442,7 @@ impl Impl {
         br.seen = true;
         br.rb = rb.map_or(0, |(id, _)| id);
         let Some((_, rb)) = rb else { return };
+        br.interpolation = rb.interpolation.clamp(0, 2);
         if br.mass != rb.mass {
             br.mass = rb.mass;
             br.mass_dirty = true;
@@ -422,8 +457,18 @@ impl Impl {
         if body.gravity_scale() != rb.gravity_scale {
             body.set_gravity_scale(rb.gravity_scale, true);
         }
-        if body.is_rotation_locked() != rb.freeze_rotation {
-            body.lock_rotations(rb.freeze_rotation, true);
+        let mut locks = LockedAxes::empty();
+        if rb.constraints & 1 != 0 {
+            locks |= LockedAxes::TRANSLATION_LOCKED_X;
+        }
+        if rb.constraints & 2 != 0 {
+            locks |= LockedAxes::TRANSLATION_LOCKED_Y;
+        }
+        if rb.freeze_rotation || (rb.constraints & 4 != 0) {
+            locks |= LockedAxes::ROTATION_LOCKED;
+        }
+        if body.locked_axes() != locks {
+            body.set_locked_axes(locks, true);
         }
         if body.is_ccd_enabled() != rb.continuous {
             body.enable_ccd(rb.continuous);
@@ -537,7 +582,13 @@ impl Impl {
             Collider2DRef::Tilemap(tc) => {
                 for poly in &tc.polygons {
                     let pts: Vec<Vec2> = poly.iter().map(|&p| local(p + base.offset)).collect();
-                    add_polygon(&pts, 0.0, &mut shapes);
+                    if is_convex(&pts) {
+                        add_polygon(&pts, 0.0, &mut shapes);
+                    } else {
+                        for tri in triangulate(pts) {
+                            add_polygon(&tri, 0.0, &mut shapes);
+                        }
+                    }
                 }
             }
         }
@@ -551,11 +602,14 @@ impl Impl {
                 .filter(|pe| pe.use_one_way)
                 .map(|pe| (pe.surface_arc * 0.5 * DEG2RAD).cos());
         }
-        let hooks = if platform.is_some() || surface.is_some() {
+        let mut hooks = if platform.is_some() || surface.is_some() {
             ActiveHooks::MODIFY_SOLVER_CONTACTS
         } else {
             ActiveHooks::empty()
         };
+        if self.hooks.ignored_pairs.iter().any(|&(a, b)| a == comp || b == comp) {
+            hooks |= ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR;
+        }
         let groups = self.groups_for(scene.get(go).map_or(0, |g| g.layer));
         let mut handles = Vec::with_capacity(shapes.len());
         for (pose, shape) in shapes {
@@ -681,6 +735,10 @@ impl Impl {
             } else {
                 body.set_position(Pose::new(v(p.p), p.angle), true);
             }
+            br.prev_pos = p.p;
+            br.prev_angle = p.angle;
+            br.curr_pos = p.p;
+            br.curr_angle = p.angle;
             br.written_pos = p.p;
             br.written_angle = p.angle;
         }
@@ -922,6 +980,8 @@ impl Impl {
             }
             let pose = self.world.bodies[br.handle].position();
             let (p, a) = (f(pose.translation), pose.rotation.angle());
+            br.curr_pos = p;
+            br.curr_angle = a;
             if p == br.written_pos && a == br.written_angle {
                 continue; // at rest: nothing moved
             }
@@ -1005,6 +1065,8 @@ impl Impl {
         for (k, t) in &contacts {
             if !self.contacts.contains_key(k) {
                 events.push(ev(PhysicsEventKind::CollisionEnter, t));
+            } else {
+                events.push(ev(PhysicsEventKind::CollisionStay, t));
             }
         }
         for (k, t) in &self.contacts {
@@ -1019,6 +1081,8 @@ impl Impl {
         for (k, t) in &sensors {
             if !self.sensor_overlaps.contains_key(k) {
                 events.push(ev(PhysicsEventKind::TriggerEnter, t));
+            } else {
+                events.push(ev(PhysicsEventKind::TriggerStay, t));
             }
         }
         for (k, t) in &self.sensor_overlaps {
@@ -1110,6 +1174,13 @@ impl Physics2DWorld {
     pub fn step(&mut self, scene: &mut Scene, dt: f32, events: &mut Vec<PhysicsEvent>) {
         let Some(imp) = &mut self.imp else { return };
         imp.sync(scene);
+        for br in imp.bodies.values_mut() {
+            if br.body_type != 2 {
+                let pose = imp.world.bodies[br.handle].position();
+                br.prev_pos = f(pose.translation);
+                br.prev_angle = pose.rotation.angle();
+            }
+        }
         imp.apply_effectors(scene);
         imp.world.integration_parameters.dt = dt;
         let before: HashMap<RigidBodyHandle, Vector> = imp
@@ -1132,6 +1203,118 @@ impl Physics2DWorld {
         }
         imp.write_back(scene);
         imp.collect_events(events, &before);
+    }
+
+    /// Applies Rigidbody2D interpolation (1 = Interpolate, 2 = Extrapolate) after fixed steps for the remaining
+    /// `alpha` fraction of `fixed_dt`. Updates `written_pos`/`written_angle` so the next `sync()` does not mistake
+    /// the interpolated pose for a script teleport.
+    pub fn interpolate(&mut self, scene: &mut Scene, alpha: f32, fixed_dt: f32) {
+        let Some(imp) = &mut self.imp else { return };
+        let alpha = alpha.clamp(0.0, 1.0);
+        for (&go, br) in imp.bodies.iter_mut() {
+            if br.body_type == 2 || br.interpolation == 0 || !scene.is_alive(go) {
+                continue;
+            }
+            let (p, a) = if br.interpolation == 1 {
+                let dp = br.curr_pos - br.prev_pos;
+                let da = angle_delta(br.curr_angle, br.prev_angle);
+                (br.prev_pos + dp * alpha, br.prev_angle + da * alpha)
+            } else {
+                let b = &imp.world.bodies[br.handle];
+                let dt = alpha * fixed_dt;
+                (br.curr_pos + f(b.linvel()) * dt, br.curr_angle + b.angvel() * dt)
+            };
+            if len(p - br.written_pos) <= 1e-6 && angle_delta(a, br.written_angle).abs() <= 1e-6 {
+                continue;
+            }
+            let cur = scene.position(go);
+            let e = scene.rotation(go).to_euler();
+            scene.set_world_pose(go, Vec3::new(p.x, p.y, cur.z), Quat::euler(Vec3::new(e.x, e.y, a * RAD2DEG)));
+            br.written_pos = p;
+            br.written_angle = a;
+        }
+    }
+
+    // ------------------------------------------------------------------ layer matrix & ignore collision
+
+    pub fn set_collision_matrix(&mut self, matrix: CollisionMatrix) {
+        let Some(imp) = &mut self.imp else { return };
+        imp.matrix = matrix;
+        for (_, c) in imp.world.colliders.iter_mut() {
+            let bits = c.collision_groups().memberships.bits();
+            let layer = if bits != 0 { bits.trailing_zeros() as usize } else { 0 };
+            let mask = matrix[layer.min(31)];
+            c.set_collision_groups(InteractionGroups::new(
+                Group::from_bits_retain(1u32 << layer.min(31)),
+                Group::from_bits_retain(mask),
+                InteractionTestMode::And,
+            ));
+        }
+        imp.world.wake_up_all(true);
+    }
+
+    pub fn ignore_layer_collision(&mut self, layer1: i32, layer2: i32, ignore: bool) {
+        if !(0..32).contains(&layer1) || !(0..32).contains(&layer2) {
+            return;
+        }
+        let Some(imp) = &mut self.imp else { return };
+        let (l1, l2) = (layer1 as usize, layer2 as usize);
+        let mut m = imp.matrix;
+        if ignore {
+            m[l1] &= !(1u32 << l2);
+            m[l2] &= !(1u32 << l1);
+        } else {
+            m[l1] |= 1u32 << l2;
+            m[l2] |= 1u32 << l1;
+        }
+        self.set_collision_matrix(m);
+    }
+
+    pub fn get_ignore_layer_collision(&self, layer1: i32, layer2: i32) -> Option<bool> {
+        if !(0..32).contains(&layer1) || !(0..32).contains(&layer2) {
+            return None;
+        }
+        let imp = self.imp.as_ref()?;
+        Some((imp.matrix[layer1 as usize] & (1u32 << layer2 as usize)) == 0)
+    }
+
+    pub fn get_layer_collision_mask(&self, layer: i32) -> Option<u32> {
+        if !(0..32).contains(&layer) {
+            return None;
+        }
+        let imp = self.imp.as_ref()?;
+        Some(imp.matrix[layer as usize])
+    }
+
+    pub fn ignore_collision(&mut self, c1: ObjectId, c2: ObjectId, ignore: bool) {
+        if c1 == 0 || c2 == 0 || c1 == c2 {
+            return;
+        }
+        let Some(imp) = &mut self.imp else { return };
+        let key = (c1.min(c2), c1.max(c2));
+        if ignore {
+            imp.hooks.ignored_pairs.insert(key);
+        } else {
+            imp.hooks.ignored_pairs.remove(&key);
+        }
+        let filter_hooks = ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR;
+        for cid in [c1, c2] {
+            let needs_filter = imp.hooks.ignored_pairs.iter().any(|&(a, b)| a == cid || b == cid);
+            if let Some(rec) = imp.shapes.get(&cid) {
+                for &h in &rec.colliders {
+                    if let Some(c) = imp.world.colliders.get_mut(h) {
+                        let mut cur = c.active_hooks();
+                        if needs_filter {
+                            cur |= filter_hooks;
+                        } else {
+                            cur.remove(filter_hooks);
+                        }
+                        c.set_active_hooks(cur);
+                    }
+                }
+            }
+        }
+        imp.world.wake_up_all(true);
     }
 
     // ------------------------------------------------------------------ queries (layer mask; triggers optional)
@@ -1285,6 +1468,270 @@ impl Physics2DWorld {
         self.cast(Pose::new(v(origin), angle_deg * DEG2RAD), &Cuboid::new(half), direction, distance, mask, triggers)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn cast_all_filtered(
+        &self,
+        pose: Pose,
+        shape: &dyn rapier2d::parry::shape::Shape,
+        direction: Vec2,
+        distance: f32,
+        mask: u32,
+        triggers: bool,
+        exclude_collider: Option<ObjectId>,
+        exclude_body: Option<RigidBodyHandle>,
+    ) -> Vec<RaycastHit2D> {
+        let Some(imp) = &self.imp else { return Vec::new() };
+        let l = len(direction);
+        if l < 1e-8 {
+            return Vec::new();
+        }
+        let dir = v(direction * (1.0 / l));
+        let max_d = distance.min(1e6);
+        let options = ShapeCastOptions { max_time_of_impact: max_d, ..ShapeCastOptions::default() };
+        let mut skipped: HashSet<ColliderHandle> = HashSet::new();
+        let mut seen_comp: HashSet<ObjectId> = HashSet::new();
+        let mut out = Vec::new();
+        for _ in 0..256 {
+            let pred = |h: ColliderHandle, c: &Collider| {
+                if skipped.contains(&h) {
+                    return false;
+                }
+                if exclude_collider.is_some_and(|ex| c.user_data as ObjectId == ex) {
+                    return false;
+                }
+                if exclude_body.is_some_and(|eb| c.parent() == Some(eb)) {
+                    return false;
+                }
+                Impl::query_predicate(mask, triggers)(h, c)
+            };
+            let filter = QueryFilter::default().predicate(&pred);
+            let Some((h, hit)) = imp.world.cast_shape(&pose, dir, shape, options, filter) else { break };
+            skipped.insert(h);
+            let Some((collider, game_object)) = imp.hit_of(h) else { continue };
+            if !seen_comp.insert(collider) {
+                continue;
+            }
+            out.push(RaycastHit2D {
+                hit: true,
+                game_object,
+                collider,
+                point: f(hit.witness1),
+                normal: f(hit.normal1),
+                distance: hit.time_of_impact,
+                fraction: if distance > 0.0 { hit.time_of_impact / distance } else { 0.0 },
+            });
+        }
+        out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        out
+    }
+
+    pub fn circle_cast_all(
+        &self,
+        origin: Vec2,
+        radius: f32,
+        direction: Vec2,
+        distance: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<RaycastHit2D> {
+        self.cast_all_filtered(
+            Pose::from_translation(v(origin)),
+            &Ball::new(radius.max(1e-4)),
+            direction,
+            distance,
+            mask,
+            triggers,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn box_cast_all(
+        &self,
+        origin: Vec2,
+        size: Vec2,
+        angle_deg: f32,
+        direction: Vec2,
+        distance: f32,
+        mask: u32,
+        triggers: bool,
+    ) -> Vec<RaycastHit2D> {
+        let half = Vector::new(size.x.abs() * 0.5, size.y.abs() * 0.5);
+        self.cast_all_filtered(
+            Pose::new(v(origin), angle_deg * DEG2RAD),
+            &Cuboid::new(half),
+            direction,
+            distance,
+            mask,
+            triggers,
+            None,
+            None,
+        )
+    }
+
+    /// Casts every sub-shape of `collider` along `direction` for `distance`, ignoring itself (and optionally sibling
+    /// colliders attached to the same Rigidbody2D).
+    pub fn collider_cast(
+        &self,
+        collider: ObjectId,
+        direction: Vec2,
+        distance: f32,
+        mask: u32,
+        triggers: bool,
+        ignore_siblings: bool,
+    ) -> Vec<RaycastHit2D> {
+        let Some(imp) = &self.imp else { return Vec::new() };
+        let Some(rec) = imp.shapes.get(&collider) else { return Vec::new() };
+        let exclude_body = if ignore_siblings { imp.body_of(rec.body_go) } else { None };
+        let mut best_by_comp: HashMap<ObjectId, RaycastHit2D> = HashMap::new();
+        for &h in &rec.colliders {
+            let Some(c) = imp.world.colliders.get(h) else { continue };
+            let hits = self.cast_all_filtered(
+                *c.position(),
+                c.shape(),
+                direction,
+                distance,
+                mask,
+                triggers,
+                Some(collider),
+                exclude_body,
+            );
+            for hit in hits {
+                best_by_comp
+                    .entry(hit.collider)
+                    .and_modify(|cur| {
+                        if hit.distance < cur.distance {
+                            *cur = hit;
+                        }
+                    })
+                    .or_insert(hit);
+            }
+        }
+        let mut out: Vec<RaycastHit2D> = best_by_comp.into_values().collect();
+        out.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        out
+    }
+
+    /// World-space 2D axis-aligned bounding box `(min, max)` of a Collider2D component.
+    pub fn collider_bounds(&self, scene: &Scene, collider: ObjectId) -> Option<(Vec2, Vec2)> {
+        if let Some(imp) = &self.imp
+            && let Some(rec) = imp.shapes.get(&collider)
+            && !rec.colliders.is_empty()
+        {
+            let mut aabb: Option<rapier2d::parry::bounding_volume::Aabb> = None;
+            for &h in &rec.colliders {
+                if let Some(c) = imp.world.colliders.get(h) {
+                    let b = c.compute_aabb();
+                    aabb = Some(match aabb {
+                        None => b,
+                        Some(cur) => cur.merged(&b),
+                    });
+                }
+            }
+            if let Some(b) = aabb {
+                return Some((f(b.mins), f(b.maxs)));
+            }
+        }
+        // Fallback before physics starts or in edit mode: compute from component geometry.
+        let entry = scene.component(collider)?;
+        let c = Collider2DRef::of(&entry.data)?;
+        let p = pose_of(scene, entry.owner);
+        let base = c.base();
+        let to_world = |loc: Vec2| {
+            let s = Vec2::new(loc.x * p.scale.x, loc.y * p.scale.y);
+            p.p + rotate(s, p.angle)
+        };
+        let mut lo = Vec2::new(f32::MAX, f32::MAX);
+        let mut hi = Vec2::new(-f32::MAX, -f32::MAX);
+        let mut grow = |q: Vec2| {
+            lo = Vec2::new(lo.x.min(q.x), lo.y.min(q.y));
+            hi = Vec2::new(hi.x.max(q.x), hi.y.max(q.y));
+        };
+        match c {
+            Collider2DRef::Box(b) => {
+                let h = b.size * 0.5;
+                let o = base.offset;
+                for q in [
+                    Vec2::new(o.x - h.x, o.y - h.y),
+                    Vec2::new(o.x + h.x, o.y - h.y),
+                    Vec2::new(o.x + h.x, o.y + h.y),
+                    Vec2::new(o.x - h.x, o.y + h.y),
+                ] {
+                    grow(to_world(q));
+                }
+            }
+            Collider2DRef::Circle(ci) => {
+                let center = to_world(base.offset);
+                let r = ci.radius.max(0.0) * p.scale.x.abs().max(p.scale.y.abs());
+                grow(Vec2::new(center.x - r, center.y - r));
+                grow(Vec2::new(center.x + r, center.y + r));
+            }
+            Collider2DRef::Capsule(ca) => {
+                let h = ca.size * 0.5;
+                let o = base.offset;
+                for q in [
+                    Vec2::new(o.x - h.x, o.y - h.y),
+                    Vec2::new(o.x + h.x, o.y - h.y),
+                    Vec2::new(o.x + h.x, o.y + h.y),
+                    Vec2::new(o.x - h.x, o.y + h.y),
+                ] {
+                    grow(to_world(q));
+                }
+            }
+            Collider2DRef::Polygon(poly) => {
+                for pt in points2d(&poly.points) {
+                    grow(to_world(pt + base.offset));
+                }
+            }
+            Collider2DRef::Edge(e) => {
+                for pt in points2d(&e.points) {
+                    grow(to_world(pt + base.offset));
+                }
+            }
+            Collider2DRef::Tilemap(tc) => {
+                for poly in &tc.polygons {
+                    for &pt in poly {
+                        grow(to_world(pt + base.offset));
+                    }
+                }
+            }
+        }
+        (lo.x <= hi.x && lo.y <= hi.y).then_some((lo, hi))
+    }
+
+    /// Closest point on or inside `collider` to world-space `point` (returns `point` itself when inside).
+    pub fn closest_point(&self, scene: &Scene, collider: ObjectId, point: Vec2) -> Vec2 {
+        if let Some(imp) = &self.imp
+            && let Some(rec) = imp.shapes.get(&collider)
+            && !rec.colliders.is_empty()
+        {
+            let qp = v(point);
+            let mut best_pt = point;
+            let mut best_d2 = f32::MAX;
+            for &h in &rec.colliders {
+                if let Some(c) = imp.world.colliders.get(h) {
+                    let proj = c.shape().project_point(c.position(), qp, true);
+                    if proj.is_inside {
+                        return point;
+                    }
+                    let cand = f(proj.point);
+                    let d = cand - point;
+                    let d2 = d.x * d.x + d.y * d.y;
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_pt = cand;
+                    }
+                }
+            }
+            return best_pt;
+        }
+        if let Some((lo, hi)) = self.collider_bounds(scene, collider) {
+            return Vec2::new(point.x.clamp(lo.x, hi.x), point.y.clamp(lo.y, hi.y));
+        }
+        point
+    }
+
     // ------------------------------------------------------------------ Rigidbody2D control (by GameObject id)
 
     fn body(&self, go: ObjectId) -> Option<&rapier2d::dynamics::RigidBody> {
@@ -1303,15 +1750,23 @@ impl Physics2DWorld {
         self.body(go).map(|b| (f(b.linvel()), b.angvel() * RAD2DEG))
     }
 
-    pub fn set_velocity(&mut self, go: ObjectId, vel: Vec2) {
+    pub fn set_velocity(&mut self, go: ObjectId, mut vel: Vec2) {
         if let Some(b) = self.body_mut(go) {
+            let locks = b.locked_axes();
+            if locks.contains(LockedAxes::TRANSLATION_LOCKED_X) {
+                vel.x = 0.0;
+            }
+            if locks.contains(LockedAxes::TRANSLATION_LOCKED_Y) {
+                vel.y = 0.0;
+            }
             b.set_linvel(v(vel), true);
         }
     }
 
     pub fn set_angular_velocity(&mut self, go: ObjectId, deg_per_sec: f32) {
         if let Some(b) = self.body_mut(go) {
-            b.set_angvel(deg_per_sec * DEG2RAD, true);
+            let w = if b.locked_axes().contains(LockedAxes::ROTATION_LOCKED) { 0.0 } else { deg_per_sec * DEG2RAD };
+            b.set_angvel(w, true);
         }
     }
 

@@ -15,13 +15,13 @@ pub mod ui;
 
 pub use database::{
     AssetDatabase, BUILTIN_MATERIALS, BUILTIN_TEXTURES, CACHE_ONLY_ASSETS, ChangedFn, ImportFn, ImportHooks,
-    SubAssetProvider,
+    SubAssetProvider, split_sub_ref,
 };
 pub use import::save_png;
 pub use picking::{RaycastHit, hierarchy_bounds, object_bounds, raycast, screen_ray};
 pub use primitives::{BUILTIN_MESHES, create_builtin_mesh};
 pub use types::{
-    AssetRecord, AssetType, BlendShape, Material, MemoryItem, Mesh, PackageItem, SkinWeight, Texture, TextureFormat,
-    TextureImportSettings, Vertex,
+    AssetRecord, AssetType, BlendShape, Material, MemoryItem, Mesh, PackageItem, SkinWeight, SpriteMeta, SpriteMetrics,
+    SpriteSubRegion, Texture, TextureFormat, TextureImportSettings, Vertex, resolve_sprite_metrics,
 };
 pub use ui::{UiBatch, UiDrawData, UiVertex, UiView};

@@ -881,10 +881,10 @@ fn draw_scalar(f: &ScriptFieldInfo, o: &Opts, current: &Json, out: &mut Json, ct
         }
         "enum" => changed = draw_enum(f, insp, current, out),
         "asset" => changed = asset_field(f, current, out, ctx),
-        "ref" if ctx.in_asset => {
+        "ref" if ctx.in_asset && f.ref_type != "GameObject" => {
             ui::text_disabled(&format!("{} (scene objects cannot be referenced from assets)", f.ref_type));
         }
-        "ref" => changed = ref_field(f, current, out),
+        "ref" => changed = ref_field(f, current, out, ctx.in_asset),
         _ => ui::text_disabled("(unsupported)"),
     }
     changed
@@ -894,6 +894,9 @@ fn draw_scalar(f: &ScriptFieldInfo, o: &Opts, current: &Json, out: &mut Json, ct
 fn display_value(f: &ScriptFieldInfo, v: &Json, ctx: &ValueCtx) -> String {
     match f.ty.as_str() {
         "ref" => {
+            if let Some(g) = v.get("$asset").and_then(Json::as_str).filter(|s| !s.is_empty()) {
+                return stem(&ctx.db.path_from_ref(g));
+            }
             let id = v.get("$ref").and_then(Json::as_u64).unwrap_or(0) as ObjectId;
             ctx.scene.get(id).filter(|_| id != 0).map_or("None".to_string(), |g| g.name.clone())
         }
@@ -1154,24 +1157,64 @@ fn ref_choices(ty: &str, accepts: &[String]) -> Vec<(ObjectId, String)> {
     imtk::scene_objects_matching("GameObject").into_iter().filter(|(id, _)| fit.contains(id)).collect()
 }
 
-/// A scene object / component reference: an object field listing the objects with that component, accepting
-/// hierarchy drops; a click shows the object.
-fn ref_field(f: &ScriptFieldInfo, current: &Json, out: &mut Json) -> bool {
+/// A scene object / component reference (and `.prefab` assets when `f.ref_type == "GameObject"`): accepts
+/// hierarchy drops and (for GameObject) Project window prefab drops; a click pings the object or asset.
+fn ref_field(f: &ScriptFieldInfo, current: &Json, out: &mut Json, in_asset: bool) -> bool {
+    let allow_prefab = f.ref_type == "GameObject";
+    let asset_ref = current.get("$asset").and_then(Json::as_str).unwrap_or("").to_string();
     let id = current.get("$ref").and_then(Json::as_u64).unwrap_or(0);
-    let mut value = if id != 0 { Json::from(id) } else { Json::Null };
+    let mut value = if allow_prefab && !asset_ref.is_empty() {
+        Json::from(asset_ref)
+    } else if id != 0 {
+        Json::from(id)
+    } else {
+        Json::Null
+    };
     let (t1, t2, t3) = (f.ref_type.clone(), f.ref_type.clone(), f.ref_type.clone());
     let (a1, a3) = (f.ref_accepts.clone(), f.ref_accepts.clone());
     let changed = ui::object_picker(
         "##v",
         &mut value,
-        move || ref_choices(&t1, &a1).into_iter().map(|(id, n)| (n, Json::from(id))).collect(),
+        move || {
+            let mut choices: Vec<(String, Json)> = if in_asset {
+                Vec::new()
+            } else {
+                ref_choices(&t1, &a1).into_iter().map(|(id, n)| (n, Json::from(id))).collect()
+            };
+            if allow_prefab
+                && let Some(e) = zengine_engine::Engine::current()
+                && let Ok(mut db) = e.db().try_borrow_mut()
+            {
+                for (label, guid) in asset_picker_entries(&mut db, "Prefab") {
+                    choices.push((format!("{label} (Prefab)"), Json::from(guid)));
+                }
+            }
+            choices
+        },
         move |v| {
+            if let Some(g) = v.as_str().filter(|s| !s.is_empty()) {
+                if let Some(e) = zengine_engine::Engine::current()
+                    && let Ok(mut db) = e.db().try_borrow_mut()
+                {
+                    return format!("{} (Prefab)", asset_display_name(&mut db, g));
+                }
+                return format!("{g} (Prefab)");
+            }
             let Some(id) = v.as_u64().filter(|i| *i != 0) else { return String::new() };
             let Some(name) = imtk::scene_object_name(id as ObjectId) else { return "Missing".into() };
             if t2.is_empty() || t2 == "GameObject" || t2 == name { name } else { format!("{name} ({t2})") }
         },
         move |p| {
-            if p.get("type").and_then(Json::as_str) != Some("gameObject") {
+            let kind = p.get("type").and_then(Json::as_str).unwrap_or("");
+            if allow_prefab && kind == "asset" {
+                let Some(e) = zengine_engine::Engine::current() else { return Json::Null };
+                let Ok(db) = e.db().try_borrow() else { return Json::Null };
+                return match db.find_by_path(p.get("path").and_then(Json::as_str).unwrap_or("")) {
+                    Some(rec) if rec.asset_type == AssetType::Prefab => Json::from(rec.guid.to_string()),
+                    _ => Json::Null,
+                };
+            }
+            if in_asset || kind != "gameObject" {
                 return Json::Null;
             }
             let id = p.get("id").and_then(Json::as_u64).unwrap_or(0) as ObjectId;
@@ -1180,13 +1223,24 @@ fn ref_field(f: &ScriptFieldInfo, current: &Json, out: &mut Json) -> bool {
     );
     if let Some(of) = ui::last_item().and_then(|e| e.downcast::<ObjectField>()) {
         of.set_ping(|v| {
-            if let Some(id) = v.as_u64().filter(|i| *i != 0) {
+            if let Some(g) = v.as_str().filter(|s| !s.is_empty()).map(str::to_string) {
+                crate::app::defer(move |a| {
+                    let path = a.db().path_from_ref(&g);
+                    if !path.is_empty() {
+                        a.ping_asset(&path);
+                    }
+                });
+            } else if let Some(id) = v.as_u64().filter(|i| *i != 0) {
                 crate::app::defer(move |a| a.ping_object(id as ObjectId));
             }
         });
     }
     if changed {
-        *out = serde_json::json!({"$ref": value.as_u64().unwrap_or(0)});
+        if let Some(g) = value.as_str().filter(|s| !s.is_empty()) {
+            *out = serde_json::json!({"$asset": g});
+        } else {
+            *out = serde_json::json!({"$ref": value.as_u64().unwrap_or(0)});
+        }
     }
     changed
 }

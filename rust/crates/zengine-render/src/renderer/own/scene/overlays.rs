@@ -3,12 +3,21 @@
 use super::super::mesh_pool;
 use super::super::*;
 use super::resources::{OwnMesh, upload_mesh};
-use crate::cb::{ObjectCb, SpriteLitVertex, SpriteVertex};
+use crate::cb::{LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT, ObjectCb, SpriteLitVertex, SpriteVertex};
 use crate::renderer::frame;
-use crate::renderer::lights2d::{self, Lights2dFrame, SHADOW_BINS};
+use crate::renderer::lights2d::{self, COOKIE_SLOTS, Lights2dFrame, SHADOW_BINS};
 use crate::renderer::sprite_quads::LitQuads;
 use crate::renderer::world::RenderWorld;
 use crate::rhi;
+
+/// Grow-on-demand GPU textures holding 2D light records (`t25`), freeform polygon points (`t26`),
+/// and 1D polar shadow map rows (`t27`).
+#[derive(Default)]
+pub(super) struct Lights2dTextures {
+    pub(super) data: Option<(View, u32)>,
+    pub(super) poly: Option<(View, u32)>,
+    pub(super) shadow: Option<(View, u32)>,
+}
 
 /// A run of lit sprite quads: its textures and sampler, vertices, sorting layer and shadow caster id.
 pub(super) struct LitRun<B: OwnBackend> {
@@ -20,6 +29,7 @@ pub(super) struct LitRun<B: OwnBackend> {
     pub(super) count: u32,
     pub(super) layer: f32,
     pub(super) caster: f32,
+    pub(super) unlit: bool,
 }
 
 type SpriteRun<B> = (Option<View>, <B as OwnBackend>::Sampler, u32, Option<FrameEvent>);
@@ -51,7 +61,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     mesh_pool: &mesh_pool::MeshPool<B>,
     sprites: &mut crate::renderer::sprite_quads::SpriteQuads,
     effects: &mut super::super::effects::Effects<B>,
-    shadow_2d: &mut Option<(View, u32)>,
+    lights_2d_tex: &mut Lights2dTextures,
     particle_instances: &mut Vec<crate::cb::ParticleInstance>,
     point_sampler: B::Sampler,
     clamped_sampler: B::Sampler,
@@ -63,7 +73,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     let order = world.draw_2d_order(vp.camera_pos, cam_fwd, vp);
     sprites.begin_view(db, order.len());
     let mut cookie_error = None;
-    let lights_2d = if order.is_empty() {
+    let lights_2d = if order.is_empty() && world.lights_2d.is_empty() {
         None
     } else {
         let cookie = |t: &Arc<Texture>| match upload::<B>(device, textures, t) {
@@ -86,7 +96,7 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
     let mut lit = lights_2d.as_ref().map(|l| LitQuads::new(&l.no_self_shadow));
     sprites.gather(db, world, vp, &order, frustum, sprite_hidden, lit.as_mut());
     let (lit_verts, lit_batches) = lit.map_or_else(Default::default, |l| (l.verts, l.batches));
-    let mut lights_2d = lights_2d.filter(|_| !lit_verts.is_empty());
+    let mut lights_2d = lights_2d.filter(|l| !lit_verts.is_empty() || !l.volumetric_verts.is_empty());
     let mut sprite_runs = Vec::with_capacity(sprites.batches.len());
     let mut lit_runs: Vec<LitRun<B>> = Vec::with_capacity(lit_batches.len());
     if let Some(l) = &mut lights_2d {
@@ -106,17 +116,64 @@ pub(super) fn prepare_overlays<B: OwnBackend>(
                 let name = b.tex.as_ref().map_or_else(|| "untextured".to_owned(), |t| t.name.clone());
                 crate::capture::sprite_event("Sprite (2D lights)", &name, b.count)
             });
-            lit_runs.push(LitRun { event, view, normal, sampler, count: b.count, layer: b.layer, caster: b.caster });
+            lit_runs.push(LitRun {
+                event,
+                view,
+                normal,
+                sampler,
+                count: b.count,
+                layer: b.layer,
+                caster: b.caster,
+                unlit: b.unlit,
+            });
+        }
+        // Upload per-light data texture (t25: LIGHT2D_TEXELS_PER_LIGHT x light_count Rgba32Float).
+        {
+            let rows = l.light_count.max(1);
+            if lights_2d_tex.data.as_ref().is_none_or(|(_, cap)| *cap < rows) {
+                let cap = rows.next_power_of_two().max(16);
+                let desc = TextureDesc::d2(LIGHT2D_TEXELS_PER_LIGHT, cap, Format::Rgba32Float, Usage::SAMPLED);
+                let texture = device.create_texture(&desc)?;
+                lights_2d_tex.data = Some((View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)), cap));
+            }
+            let view = lights_2d_tex.data.as_ref().expect("made").0.clone();
+            let target = view.as_own::<B>().expect("made here");
+            list.write_texture_box(
+                target,
+                [0; 3],
+                [LIGHT2D_TEXELS_PER_LIGHT, l.light_count, 1],
+                bytemuck::cast_slice(&l.light_data),
+            )?;
+            l.light_data_view = Some(view);
+        }
+        // Upload freeform polygon points texture (t26: LIGHT2D_POLY_TEX_WIDTH x poly_rows Rg32Float).
+        {
+            let rows = l.poly_rows.max(1);
+            if lights_2d_tex.poly.as_ref().is_none_or(|(_, cap)| *cap < rows) {
+                let cap = rows.next_power_of_two().max(4);
+                let desc = TextureDesc::d2(LIGHT2D_POLY_TEX_WIDTH, cap, Format::Rg32Float, Usage::SAMPLED);
+                let texture = device.create_texture(&desc)?;
+                lights_2d_tex.poly = Some((View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)), cap));
+            }
+            let view = lights_2d_tex.poly.as_ref().expect("made").0.clone();
+            let target = view.as_own::<B>().expect("made here");
+            list.write_texture_box(
+                target,
+                [0; 3],
+                [LIGHT2D_POLY_TEX_WIDTH, rows, 1],
+                bytemuck::cast_slice(&l.poly_points),
+            )?;
+            l.poly_view = Some(view);
         }
         if !l.rows.is_empty() {
             let n = l.rows.len() as u32;
-            if shadow_2d.as_ref().is_none_or(|(_, rows)| *rows < n) {
+            if lights_2d_tex.shadow.as_ref().is_none_or(|(_, rows)| *rows < n) {
                 let rows = n.next_power_of_two().max(4);
                 let desc = TextureDesc::d2(SHADOW_BINS, rows, Format::Rg32Float, Usage::SAMPLED);
                 let texture = device.create_texture(&desc)?;
-                *shadow_2d = Some((View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)), rows));
+                lights_2d_tex.shadow = Some((View::own(Arc::new(device.create_view(&texture, &whole(&desc))?)), rows));
             }
-            let view = shadow_2d.as_ref().expect("made").0.clone();
+            let view = lights_2d_tex.shadow.as_ref().expect("made").0.clone();
             let target = view.as_own::<B>().expect("made here");
             list.write_texture_box(target, [0; 3], [SHADOW_BINS, n, 1], bytemuck::cast_slice(&l.rows.concat()))?;
             l.shadow = Some(view);
@@ -189,6 +246,7 @@ pub(super) fn draw_overlays<B: OwnBackend>(
     device: &B::Device,
     pipelines: &mut B::PipelineCache,
     lit_sprite: &Program,
+    volumetric_light_2d: &Program,
     sprite: &Program,
     billboard: &Program,
     clamped_sampler: B::Sampler,
@@ -207,48 +265,80 @@ pub(super) fn draw_overlays<B: OwnBackend>(
     // Sprites and tilemaps by batches, alpha blended, depth tested but not written: with the sprite program under
     // 2D lights, as plain quads without.
     if let Some(l) = &overlays.lights_2d {
-        list.set_vertex_data(0, bytemuck::cast_slice(&overlays.lit_verts))?;
-        let mut key = PipelineKey::with_id(lit_sprite.id, VertexKind::Sprite, Some(main_format), Some(DEPTH_FORMAT));
-        (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
-        key.cull = rhi::Cull::None;
-        key.depth_mode = DepthMode::Test;
-        key.blend = Blend::Alpha;
-        list.set_pipeline(pipelines.get(device, lit_sprite, &key)?);
-        list.set_constants(5, bytemuck::bytes_of(&l.cb))?;
         const ALBEDO: usize = 0;
         const NORMAL: usize = 2;
+        const L2D_DATA: usize = 25;
+        const L2D_POLY: usize = 26;
         const SHADOW: usize = 27;
         const COOKIES: usize = 28;
         let foreign = "a texture of another renderer";
-        let mut first = 0;
-        for run in &overlays.lit_runs {
-            if let Some(e) = &run.event
-                && !capture.record(|| e.clone())
-            {
-                continue;
+        list.set_constants(5, bytemuck::bytes_of(&l.cb))?;
+        let mut shared_binds: [OwnBind<'_, B>; COOKIES + COOKIE_SLOTS] = [Bind::None; COOKIES + COOKIE_SLOTS];
+        if let Some(d) = &l.light_data_view {
+            shared_binds[L2D_DATA] = Bind::Texture(d.as_own::<B>().ok_or(foreign)?);
+        }
+        if let Some(p) = &l.poly_view {
+            shared_binds[L2D_POLY] = Bind::Texture(p.as_own::<B>().ok_or(foreign)?);
+        }
+        if let Some(s) = &l.shadow {
+            shared_binds[SHADOW] = Bind::Texture(s.as_own::<B>().ok_or(foreign)?);
+        }
+        for (i, c) in l.cookies.iter().enumerate() {
+            if let Some(c) = c {
+                shared_binds[COOKIES + i] = Bind::Texture(c.as_own::<B>().ok_or(foreign)?);
             }
-            let mut o = ObjectCb::zeroed();
-            o.tint = [run.layer, run.caster, if run.normal.is_some() { 1.0 } else { 0.0 }, 0.0];
-            list.set_constants(1, bytemuck::bytes_of(&o))?;
-            let mut binds: [OwnBind<'_, B>; COOKIES + 4] = [Bind::None; COOKIES + 4];
-            binds[ALBEDO] = Bind::Texture(run.view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or(foreign)?);
-            if let Some(n) = &run.normal {
-                binds[NORMAL] = Bind::Texture(n.as_own::<B>().ok_or(foreign)?);
-            }
-            if let Some(s) = &l.shadow {
-                binds[SHADOW] = Bind::Texture(s.as_own::<B>().ok_or(foreign)?);
-            }
-            for (i, c) in l.cookies.iter().enumerate() {
-                if let Some(c) = c {
-                    binds[COOKIES + i] = Bind::Texture(c.as_own::<B>().ok_or(foreign)?);
+        }
+        if !overlays.lit_verts.is_empty() {
+            list.set_vertex_data(0, bytemuck::cast_slice(&overlays.lit_verts))?;
+            let mut key =
+                PipelineKey::with_id(lit_sprite.id, VertexKind::Sprite, Some(main_format), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+            key.cull = rhi::Cull::None;
+            key.depth_mode = DepthMode::Test;
+            key.blend = Blend::Alpha;
+            list.set_pipeline(pipelines.get(device, lit_sprite, &key)?);
+            let mut first = 0;
+            for run in &overlays.lit_runs {
+                if let Some(e) = &run.event
+                    && !capture.record(|| e.clone())
+                {
+                    continue;
                 }
+                let mut o = ObjectCb::zeroed();
+                o.tint = [
+                    run.layer,
+                    run.caster,
+                    if run.normal.is_some() { 1.0 } else { 0.0 },
+                    if run.unlit { 1.0 } else { 0.0 },
+                ];
+                list.set_constants(1, bytemuck::bytes_of(&o))?;
+                let mut binds = shared_binds;
+                binds[ALBEDO] = Bind::Texture(run.view.as_ref().map_or(Some(white), View::as_own::<B>).ok_or(foreign)?);
+                if let Some(n) = &run.normal {
+                    binds[NORMAL] = Bind::Texture(n.as_own::<B>().ok_or(foreign)?);
+                }
+                list.set_resources(&binds)?;
+                // The shader's sampler is `s2`.
+                list.set_samplers(&[run.sampler; 3])?;
+                list.draw_from(run.count, 1, first, 0);
+                stats.draw_calls += 1;
+                first += run.count;
             }
-            list.set_resources(&binds)?;
-            // The shader's sampler is `s2`.
-            list.set_samplers(&[run.sampler; 3])?;
-            list.draw_from(run.count, 1, first, 0);
+        }
+        // Additive volumetric 2D light beams & shadows.
+        if !l.volumetric_verts.is_empty() {
+            list.set_vertex_data(0, bytemuck::cast_slice(&l.volumetric_verts))?;
+            let mut key =
+                PipelineKey::with_id(volumetric_light_2d.id, VertexKind::Sprite, Some(main_format), Some(DEPTH_FORMAT));
+            (key.gbuffer, key.gbuffer_gi) = (g_format, gi_on);
+            key.cull = rhi::Cull::None;
+            key.depth_mode = DepthMode::Test;
+            key.blend = Blend::Additive;
+            list.set_pipeline(pipelines.get(device, volumetric_light_2d, &key)?);
+            list.set_resources(&shared_binds)?;
+            list.set_samplers(&[clamped_sampler; 3])?;
+            list.draw_from(l.volumetric_verts.len() as u32, 1, 0, 0);
             stats.draw_calls += 1;
-            first += run.count;
         }
     } else if !sprites_verts.is_empty() {
         list.set_vertex_data(0, bytemuck::cast_slice(sprites_verts))?;

@@ -66,8 +66,12 @@ namespace ZEngine
             if (t == typeof(ReflectionProbe)) return "ReflectionProbe";
             if (t == typeof(Rendering.Universal.Light2D)) return "Light2D";
             if (t == typeof(Rendering.Universal.ShadowCaster2D)) return "ShadowCaster2D";
+            if (t == typeof(Rendering.PostProcess)) return "PostProcess";
+            if (t == typeof(Rendering.Volume)) return "Volume";
             if (t == typeof(MeshRenderer)) return "MeshRenderer";
             if (t == typeof(SkinnedMeshRenderer)) return "SkinnedMeshRenderer";
+            if (t == typeof(SpriteRenderer)) return "SpriteRenderer";
+            if (t == typeof(Rendering.SortingGroup)) return "SortingGroup";
             if (t == typeof(Rigidbody)) return "Rigidbody";
             if (t == typeof(BoxCollider)) return "BoxCollider";
             if (t == typeof(SphereCollider)) return "SphereCollider";
@@ -89,6 +93,16 @@ namespace ZEngine
             if (t == typeof(SpringJoint)) return "SpringJoint";
             if (t == typeof(RectTransform)) return "RectTransform";
             if (t == typeof(UI.Canvas)) return "Canvas";
+            if (t == typeof(UI.CanvasGroup)) return "CanvasGroup";
+            if (t == typeof(UI.VerticalLayoutGroup)) return "VerticalLayoutGroup";
+            if (t == typeof(UI.HorizontalLayoutGroup)) return "HorizontalLayoutGroup";
+            if (t == typeof(UI.ContentSizeFitter)) return "ContentSizeFitter";
+            if (t == typeof(UI.LayoutElement)) return "LayoutElement";
+            if (t == typeof(UI.RectMask2D)) return "RectMask2D";
+            if (t == typeof(UI.Mask)) return "Mask";
+            if (t == typeof(UI.ScrollRect)) return "ScrollRect";
+            if (t == typeof(UI.Outline)) return "UIOutline";
+            if (t == typeof(UI.Shadow)) return "UIShadow";
             if (t == typeof(UI.Image)) return "UIImage";
             if (t == typeof(UI.Text)) return "UIText";
             if (t == typeof(UI.Button)) return "UIButton";
@@ -134,8 +148,12 @@ namespace ZEngine
                 "ReflectionProbe" => new ReflectionProbe(),
                 "Light2D" => new Rendering.Universal.Light2D(),
                 "ShadowCaster2D" => new Rendering.Universal.ShadowCaster2D(),
+                "PostProcess" => new Rendering.PostProcess(),
+                "Volume" => new Rendering.Volume(),
                 "MeshRenderer" => new MeshRenderer(),
                 "SkinnedMeshRenderer" => new SkinnedMeshRenderer(),
+                "SpriteRenderer" => new SpriteRenderer(),
+                "SortingGroup" => new Rendering.SortingGroup(),
                 "Rigidbody" => new Rigidbody(),
                 "BoxCollider" => new BoxCollider(),
                 "SphereCollider" => new SphereCollider(),
@@ -157,6 +175,16 @@ namespace ZEngine
                 "SpringJoint" => new SpringJoint(),
                 "RectTransform" => new RectTransform(),
                 "Canvas" => new UI.Canvas(),
+                "CanvasGroup" => new UI.CanvasGroup(),
+                "VerticalLayoutGroup" => new UI.VerticalLayoutGroup(),
+                "HorizontalLayoutGroup" => new UI.HorizontalLayoutGroup(),
+                "ContentSizeFitter" => new UI.ContentSizeFitter(),
+                "LayoutElement" => new UI.LayoutElement(),
+                "RectMask2D" => new UI.RectMask2D(),
+                "Mask" => new UI.Mask(),
+                "ScrollRect" => new UI.ScrollRect(),
+                "UIOutline" => new UI.Outline(),
+                "UIShadow" => new UI.Shadow(),
                 "UIImage" => new UI.Image(),
                 "UIText" => new UI.Text(),
                 "UIButton" => new UI.Button(),

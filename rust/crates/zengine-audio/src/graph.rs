@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::decode::Pcm;
 use crate::dsp::{CHANNELS, Delay, Distortion, PassFilter, PeakEq, Reverb};
@@ -185,6 +185,24 @@ impl Source {
             Source::Stream(_) => false,
         }
     }
+    /// Current position in source frames (0 for streams before reads).
+    fn frame_pos(&self) -> u64 {
+        match self {
+            Source::Pcm { pcm, pos } => (*pos / pcm.channels.max(1)) as u64,
+            Source::Stream(_) => 0,
+        }
+    }
+
+    /// Seeks PCM source to `frame` (returns true on PCM; streams are not seeked on the callback thread).
+    fn seek_frame(&mut self, frame: usize) -> bool {
+        match self {
+            Source::Pcm { pcm, pos } => {
+                *pos = frame.saturating_mul(pcm.channels).min(pcm.samples.len());
+                true
+            }
+            Source::Stream(_) => false,
+        }
+    }
 }
 
 /// The per-frame parameters of a voice, set by the main thread.
@@ -196,11 +214,13 @@ pub struct VoiceParams {
     pub doppler: f32,
     /// Per-channel gains of 3D sounds (attenuation and panning); 1 for 2D sounds.
     pub pan: [f32; 2],
+    /// When true, playback stays silent without advancing or finishing.
+    pub paused: bool,
 }
 
 impl Default for VoiceParams {
     fn default() -> Self {
-        Self { volume: 1.0, pitch: 1.0, doppler: 1.0, pan: [1.0, 1.0] }
+        Self { volume: 1.0, pitch: 1.0, doppler: 1.0, pan: [1.0, 1.0], paused: false }
     }
 }
 
@@ -212,6 +232,9 @@ pub struct Voice {
     pub looping: bool,
     /// Cleared by the callback once a non-looping sound reached its end (read by the main thread).
     playing: Arc<AtomicBool>,
+    /// Current playback position in source frames (updated on the callback thread, read lock-free on main thread).
+    position_frames: Arc<AtomicU64>,
+    stream_frames: u64,
     /// Source rate / output rate.
     rate_ratio: f64,
     /// Linear interpolation between frames `a` and `b` (`frac` in 0..1); `b_end` marks the padding after the end.
@@ -226,14 +249,27 @@ pub struct Voice {
 
 impl Voice {
     pub fn new(source: Source, group: usize, output_rate: u32, playing: Arc<AtomicBool>) -> Self {
+        Self::with_position(source, group, output_rate, playing, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn with_position(
+        source: Source,
+        group: usize,
+        output_rate: u32,
+        playing: Arc<AtomicBool>,
+        position_frames: Arc<AtomicU64>,
+    ) -> Self {
         let rate_ratio = source.sample_rate() as f64 / output_rate.max(1) as f64;
         playing.store(true, Ordering::Relaxed);
+        position_frames.store(source.frame_pos(), Ordering::Relaxed);
         Self {
             source,
             group,
             params: VoiceParams::default(),
             looping: false,
             playing,
+            position_frames,
+            stream_frames: 0,
             rate_ratio,
             frac: 0.0,
             a: [0.0; 2],
@@ -241,6 +277,15 @@ impl Voice {
             b_end: false,
             primed: false,
             last_gain: None,
+        }
+    }
+
+    fn seek(&mut self, frame: usize) {
+        if self.source.seek_frame(frame) {
+            self.primed = false;
+            self.frac = 0.0;
+            self.b_end = false;
+            self.position_frames.store(self.source.frame_pos(), Ordering::Relaxed);
         }
     }
 
@@ -254,9 +299,11 @@ impl Voice {
 
     fn fetch(&mut self) -> Option<[f32; 2]> {
         if let Some(f) = self.source.read() {
+            self.stream_frames = self.stream_frames.wrapping_add(1);
             return Some(f);
         }
         if self.looping && self.source.rewind() {
+            self.stream_frames = 0;
             return self.source.read();
         }
         None
@@ -319,6 +366,11 @@ impl Voice {
                 break;
             }
         }
+        let pos = match &self.source {
+            Source::Pcm { .. } => self.source.frame_pos(),
+            Source::Stream(_) => self.stream_frames,
+        };
+        self.position_frames.store(pos, Ordering::Relaxed);
     }
 }
 
@@ -418,6 +470,7 @@ impl Graph {
             }
             for v in self.voices.iter_mut().flatten() {
                 if v.playing()
+                    && !v.params.paused
                     && let Some(g) = self.groups.get_mut(v.group)
                 {
                     v.mix(&mut g.buf[..n]);
@@ -460,6 +513,7 @@ pub enum Command {
     Play(usize, Box<Voice>),
     Stop(usize),
     Voice(usize, VoiceParams),
+    Seek(usize, usize),
     Volume(f32),
     GroupGain(usize, f32),
     Effect {
@@ -542,6 +596,11 @@ impl Renderer {
             Command::Voice(slot, params) => {
                 if let Some(Some(v)) = g.voices.get_mut(slot) {
                     v.params = params;
+                }
+            }
+            Command::Seek(slot, frame) => {
+                if let Some(Some(v)) = g.voices.get_mut(slot) {
+                    v.seek(frame);
                 }
             }
             Command::Volume(v) => g.volume = v,

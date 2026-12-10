@@ -257,6 +257,74 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
             }
             r.large(&out)
         }
+        "p2d.bounds" => {
+            let scene = e.scene().borrow();
+            let Some((lo, hi)) = e.physics_2d().borrow().collider_bounds(&scene, go) else {
+                return r.str("");
+            };
+            let z = scene.component_owner(go).map_or(0.0, |owner| scene.position(owner).z);
+            let cx = (lo.x + hi.x) * 0.5;
+            let cy = (lo.y + hi.y) * 0.5;
+            let sx = (hi.x - lo.x).max(0.0);
+            let sy = (hi.y - lo.y).max(0.0);
+            r.str(&format!("{} {} {} {} {} 0", gf(cx), gf(cy), gf(z), gf(sx), gf(sy)))
+        }
+        "p2d.closestPoint" => {
+            let mut p = [0.0f32; 2];
+            scan_f32(v, &mut p);
+            let scene = e.scene().borrow();
+            let pt = e.physics_2d().borrow().closest_point(&scene, go, Vec2::new(p[0], p[1]));
+            r.str(&format!("{} {}", gf(pt.x), gf(pt.y)))
+        }
+        "p2d.ignoreLayerCollision" => {
+            let mut it = v.split_whitespace();
+            let l1 = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+            let l2 = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+            let ignore = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(1) != 0;
+            if (0..32).contains(&l1) && (0..32).contains(&l2) {
+                let mut st = e.settings_mut();
+                if ignore {
+                    st.collision_matrix[l1 as usize] &= !(1u32 << l2 as usize);
+                    st.collision_matrix[l2 as usize] &= !(1u32 << l1 as usize);
+                } else {
+                    st.collision_matrix[l1 as usize] |= 1u32 << l2 as usize;
+                    st.collision_matrix[l2 as usize] |= 1u32 << l1 as usize;
+                }
+                let m = st.collision_matrix;
+                drop(st);
+                e.physics_2d().borrow_mut().set_collision_matrix(m);
+            }
+            r.num(1.0)
+        }
+        "p2d.getIgnoreLayerCollision" => {
+            let mut it = v.split_whitespace();
+            let l1 = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+            let l2 = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(-1);
+            let ignored = e.physics_2d().borrow().get_ignore_layer_collision(l1, l2).unwrap_or_else(|| {
+                if (0..32).contains(&l1) && (0..32).contains(&l2) {
+                    (e.settings().collision_matrix[l1 as usize] & (1u32 << l2 as usize)) == 0
+                } else {
+                    false
+                }
+            });
+            r.num(if ignored { 1.0 } else { 0.0 })
+        }
+        "p2d.getLayerCollisionMask" => {
+            let l = k.trim().parse::<i32>().unwrap_or(-1);
+            let mask =
+                e.physics_2d().borrow().get_layer_collision_mask(l).unwrap_or_else(|| {
+                    if (0..32).contains(&l) { e.settings().collision_matrix[l as usize] } else { 0 }
+                });
+            r.str(&(mask as i32).to_string())
+        }
+        "p2d.ignoreCollision" => {
+            let mut it = v.split_whitespace();
+            let c1 = it.next().map_or(0, id_of);
+            let c2 = it.next().map_or(0, id_of);
+            let ignore = it.next().and_then(|s| s.parse::<i32>().ok()).unwrap_or(1) != 0;
+            e.physics_2d().borrow_mut().ignore_collision(c1, c2, ignore);
+            r.num(1.0)
+        }
         _ => 0,
     }
 }
@@ -550,6 +618,27 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
                 }
             }
         }
+        "render.objectBounds" => {
+            let go = id_of(k);
+            let mut db = e.db().borrow_mut();
+            let mut scene = e.scene().borrow_mut();
+            let Some(b) = zengine_assets::object_bounds(&mut db, &mut scene, go) else {
+                return r.str("");
+            };
+            let c = b.center();
+            let s = b.max - b.min;
+            r.str(&format!("{} {} {} {} {} {}", c.x, c.y, c.z, s.x, s.y, s.z))
+        }
+        "render.sortingLayerIndex" => {
+            let layers = &e.settings().sorting_layers;
+            let idx = layers.iter().position(|n| n == k).unwrap_or(0);
+            r.num(idx as f32)
+        }
+        "render.sortingLayerName" => {
+            let layers = &e.settings().sorting_layers;
+            let name = k.trim().parse::<usize>().ok().and_then(|i| layers.get(i)).map_or("Default", String::as_str);
+            r.str(name)
+        }
         _ => 0,
     }
 }
@@ -621,8 +710,14 @@ fn agent_state(e: &Engine, id: ObjectId) -> Option<[f32; 18]> {
     } else if !a.has_destination {
         remaining = 1e30;
     }
-    let pos = scene.position(owner) - Vec3::new(0.0, a.base_offset, 0.0);
-    let on_mesh = e.navigation().borrow().sample_position(pos, a.height * 0.5, -1).is_some();
+    let raw_pos = scene.position(owner);
+    let nav = e.navigation().borrow();
+    let pos = if nav.is_2d_at(raw_pos) {
+        raw_pos - Vec3::new(0.0, 0.0, a.base_offset)
+    } else {
+        raw_pos - Vec3::new(0.0, a.base_offset, 0.0)
+    };
+    let on_mesh = nav.sample_position(pos, a.height * 0.5, -1).is_some();
     let steer = if a.corner >= 0 && corner < a.corners.len() { a.corners[corner] } else { a.next_position };
     let b = |x: bool| if x { 1.0 } else { 0.0 };
     let (v, d, n) = (a.velocity, a.destination, a.next_position);
@@ -750,13 +845,15 @@ unsafe extern "C" fn nav_agent_op(
             let delta = unsafe { read3(vec) };
             let mut scene = e.scene().borrow_mut();
             let owner = scene.component_owner(comp).unwrap_or(0);
-            let (offset, mask) = {
+            let (base_off, mask) = {
                 let a = scene.get_as::<NavMeshAgent>(comp).expect("agent");
-                (Vec3::new(0.0, a.base_offset, 0.0), a.area_mask)
+                (a.base_offset, a.area_mask)
             };
             let from = scene.position(owner);
+            let nav = e.navigation().borrow();
+            let offset = if nav.is_2d_at(from) { Vec3::new(0.0, 0.0, base_off) } else { Vec3::new(0.0, base_off, 0.0) };
             let mut to = from + delta;
-            let h = e.navigation().borrow().raycast(from - offset, to - offset, mask);
+            let h = nav.raycast(from - offset, to - offset, mask);
             if h.hit {
                 to = h.position + offset;
             }
@@ -771,7 +868,10 @@ unsafe extern "C" fn nav_agent_op(
             {
                 a.on_link = false;
                 a.corner = (a.corner + 1).min(a.corners.len() as i32 - 1);
-                let to = a.link_end + Vec3::new(0.0, a.base_offset, 0.0);
+                let is_2d = e.navigation().borrow().is_2d_at(a.link_end);
+                let offset =
+                    if is_2d { Vec3::new(0.0, 0.0, a.base_offset) } else { Vec3::new(0.0, a.base_offset, 0.0) };
+                let to = a.link_end + offset;
                 scene.set_position(owner, to);
             }
             1
