@@ -96,6 +96,7 @@ pub struct FontLibrary {
     default_path: PathBuf,
     fonts: FastMap<String, Option<FontArc>>,
     atlases: FastMap<String, Option<Arc<FontAtlas>>>,
+    fallbacks: Option<Vec<FontArc>>,
 }
 
 static LIBRARY: LazyLock<Mutex<FontLibrary>> = LazyLock::new(|| Mutex::new(FontLibrary::default()));
@@ -180,6 +181,7 @@ impl FontLibrary {
     pub fn clear(&mut self) {
         self.fonts.clear();
         self.atlases.clear();
+        self.fallbacks = None;
         GENERATION.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -222,6 +224,24 @@ impl FontLibrary {
         fd
     }
 
+    fn fallback_fonts(&mut self, db: Option<&AssetDatabase>) -> Vec<FontArc> {
+        if let Some(list) = &self.fallbacks {
+            return list.clone();
+        }
+        let mut list = Vec::new();
+        if let Some(def) = self.load(db, DEFAULT_KEY) {
+            list.push(def);
+        }
+        if let Some(sys) = SYSTEM_FONTS.iter().find_map(|f| try_file(Path::new(f))) {
+            list.push(sys);
+        }
+        if let Some(repo) = try_file(&repository_font()) {
+            list.push(repo);
+        }
+        self.fallbacks = Some(list.clone());
+        list
+    }
+
     /// `font_ref` is "", "builtin:Default", `"file:<absolute path>"` or a font asset GUID (resolved through `db`;
     /// without a database GUIDs fall back to the default font). Returns None when no font can be loaded.
     pub fn atlas(&mut self, db: Option<&AssetDatabase>, font_ref: &str, pixel_size: i32) -> Option<Arc<FontAtlas>> {
@@ -230,8 +250,10 @@ impl FontLibrary {
         if let Some(a) = self.atlases.get(&key) {
             return a.clone();
         }
-        let atlas = self.load(db, font_ref).and_then(|font| {
-            let a = build_atlas(font, pixel_size);
+        let font = self.load(db, font_ref);
+        let fallbacks = if font.is_some() { self.fallback_fonts(db) } else { Vec::new() };
+        let atlas = font.and_then(|font| {
+            let a = build_atlas(font, &fallbacks, pixel_size);
             if a.is_none() {
                 log::error(format!("Could not pack font atlas at {pixel_size} px"));
             }
@@ -254,7 +276,7 @@ struct Raster {
     advance: f32,
 }
 
-fn build_atlas(font: FontArc, pixel_size: i32) -> Option<FontAtlas> {
+fn build_atlas(font: FontArc, fallbacks: &[FontArc], pixel_size: i32) -> Option<FontAtlas> {
     let px = pixel_size as f32;
     let height = font.height_unscaled();
     if height <= 0.0 {
@@ -263,17 +285,26 @@ fn build_atlas(font: FontArc, pixel_size: i32) -> Option<FontAtlas> {
     let scale = px / height; // stbtt_ScaleForPixelHeight
 
     // Rasterise every available candidate code point (stb packs with oversampling 1).
+    // Missing code points fall back to the fallback font chain (e.g. Cyrillic in a Latin-only font).
     let mut glyphs = Vec::new();
     for &(lo, hi) in CANDIDATES {
         for cp in lo..=hi {
             let Some(c) = char::from_u32(cp) else { continue };
-            let id = font.glyph_id(c);
-            if id.0 == 0 && cp != 0x20 {
+            let primary_id = font.glyph_id(c);
+            let (src_font, id, src_scale) = if primary_id.0 != 0 || cp == 0x20 {
+                (&font, primary_id, scale)
+            } else if let Some((fb, fb_id, fb_h)) = fallbacks.iter().find_map(|fb| {
+                let id = fb.glyph_id(c);
+                let h = fb.height_unscaled();
+                (id.0 != 0 && h > 0.0).then_some((fb, id, h))
+            }) {
+                (fb, fb_id, px / fb_h)
+            } else {
                 continue;
-            }
-            let advance = font.h_advance_unscaled(id) * scale;
+            };
+            let advance = src_font.h_advance_unscaled(id) * src_scale;
             let mut r = Raster { cp, w: 0, h: 0, x0: 0.0, y0: 0.0, coverage: Vec::new(), advance };
-            if let Some(og) = font.outline_glyph(id.with_scale_and_position(PxScale::from(px), point(0.0, 0.0))) {
+            if let Some(og) = src_font.outline_glyph(id.with_scale_and_position(PxScale::from(px), point(0.0, 0.0))) {
                 let b = og.px_bounds();
                 r.x0 = b.min.x;
                 r.y0 = b.min.y;
@@ -426,5 +457,13 @@ mod tests {
     #[test]
     fn repository_font_is_a_fallback_everywhere() {
         assert!(try_file(&repository_font()).is_some(), "{}", repository_font().display());
+    }
+
+    #[test]
+    fn fallback_font_populates_cyrillic_glyphs() {
+        let mut lib = FontLibrary::default();
+        let atlas = lib.atlas(None, "", 24).expect("default atlas");
+        // Cyrillic 'А' (U+0410) must be present directly in glyphs rather than falling back to '?'.
+        assert!(atlas.glyphs.contains_key(&0x0410), "expected Cyrillic glyph U+0410 in atlas");
     }
 }

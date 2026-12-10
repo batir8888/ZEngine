@@ -50,8 +50,9 @@ namespace ZEngine
             public FieldDesc? Element;        // list: element descriptor
             public bool IsArray;              // list: T[] (otherwise List<T>)
             public List<FieldDesc>? Children; // struct: serialized fields of a [Serializable] type
-            public bool HasComponentRef;      // value holds component references (resolved after all scripts exist)
+            public bool HasComponentRef;      // value holds object/component references (resolved after all objects/scripts exist)
             public string? Inspector;         // inspector attributes (InspectorSchema.cs): JSON object, null without any
+            public string[]? OldNames;        // [FormerlySerializedAs] fallback property names
         }
 
         sealed class ScriptType
@@ -123,7 +124,21 @@ namespace ZEngine
                 if (inst.Destroyed) continue;
                 MethodInfo? m = MessageMethod(inst.Target.GetType(), method, arg?.GetType());
                 if (m == null) continue;
-                try { m.Invoke(inst.Target, m.GetParameters().Length == 0 ? null : new[] { arg }); }
+                try
+                {
+                    ParameterInfo[] ps = m.GetParameters();
+                    object?[]? args = null;
+                    if (ps.Length == 1)
+                    {
+                        object? coerced = arg;
+                        Type pt = ps[0].ParameterType;
+                        if (coerced is int iv && pt == typeof(float)) coerced = (float)iv;
+                        else if (coerced is int iv2 && pt == typeof(double)) coerced = (double)iv2;
+                        else if (coerced is float fv && pt == typeof(double)) coerced = (double)fv;
+                        args = new[] { coerced };
+                    }
+                    m.Invoke(inst.Target, args);
+                }
                 catch (Exception e) { Debug.ReportException(e); }
                 called++;
             }
@@ -173,18 +188,34 @@ namespace ZEngine
         // with no parameter or one parameter accepting `argType` (any one parameter when the argument is null).
         static readonly Dictionary<(Type, string, Type?), MethodInfo?> s_messageMethods = new();
 
+        static bool ArgFitsParam(Type paramType, Type argType)
+            => paramType.IsAssignableFrom(argType)
+               || (argType == typeof(int) && (paramType == typeof(float) || paramType == typeof(double)))
+               || (argType == typeof(float) && paramType == typeof(double));
+
         static MethodInfo? MessageMethod(Type type, string method, Type? argType)
         {
             var key = (type, method, argType);
             if (s_messageMethods.TryGetValue(key, out MethodInfo? cached)) return cached;
             MethodInfo? found = null;
+            MethodInfo? zeroParam = null;
             for (Type? t = type; t != null && t != typeof(MonoBehaviour) && found == null; t = t.BaseType)
                 foreach (MethodInfo x in t.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
                 {
                     if (x.Name != method) continue;
                     ParameterInfo[] ps = x.GetParameters();
-                    if (ps.Length == 0 || ps.Length == 1 && (argType == null || ps[0].ParameterType.IsAssignableFrom(argType))) { found = x; break; }
+                    if (argType != null)
+                    {
+                        if (ps.Length == 1 && ArgFitsParam(ps[0].ParameterType, argType)) { found = x; break; }
+                        if (ps.Length == 0 && zeroParam == null) zeroParam = x;
+                    }
+                    else if (ps.Length == 0 || ps.Length == 1)
+                    {
+                        found = x;
+                        break;
+                    }
                 }
+            found ??= zeroParam;
             s_messageMethods[key] = found;
             return found;
         }
@@ -588,6 +619,11 @@ namespace ZEngine
                     if (f.GetCustomAttribute<MultilineAttribute>() is { } ml) d.Lines = Math.Max(1, ml.lines);
                     if (f.GetCustomAttribute<TextAreaAttribute>() is { } ta) d.Lines = Math.Max(1, Math.Max(ta.minLines, ta.maxLines));
                     d.Inspector = InspectorJson(f);
+                    string[] oldNames = f.GetCustomAttributes<ZEngine.Serialization.FormerlySerializedAsAttribute>()
+                        .Select(a => a.oldName)
+                        .Where(n => !string.IsNullOrEmpty(n))
+                        .ToArray();
+                    if (oldNames.Length > 0) d.OldNames = oldNames;
                     list.Add(d);
                 }
             }
@@ -598,7 +634,7 @@ namespace ZEngine
         {
             string? kind = ScalarKind(t);
             if (kind != null)
-                return new FieldDesc { Kind = kind, FieldType = t, HasComponentRef = kind == "ref" && t != typeof(GameObject) };
+                return new FieldDesc { Kind = kind, FieldType = t, HasComponentRef = kind == "ref" };
             if (depth >= MaxDepth) return null;
 
             Type? elem = ListElementType(t);
@@ -621,7 +657,7 @@ namespace ZEngine
         static string? ScalarKind(Type t)
         {
             if (t == typeof(int) || t == typeof(long) || t == typeof(short) || t == typeof(byte) ||
-                t == typeof(uint) || t == typeof(ushort) || t == typeof(sbyte)) return "int";
+                t == typeof(uint) || t == typeof(ushort) || t == typeof(sbyte) || t == typeof(LayerMask)) return "int";
             if (t == typeof(float) || t == typeof(double)) return "float";
             if (t == typeof(bool)) return "bool";
             if (t == typeof(string)) return "string";
@@ -669,7 +705,8 @@ namespace ZEngine
                 case "int":
                     {
                         long x = 0;
-                        try { if (v != null) x = Convert.ToInt64(v); } catch (Exception) { }
+                        if (v is LayerMask lm) x = lm.value;
+                        else { try { if (v != null) x = Convert.ToInt64(v); } catch (Exception) { } }
                         w.WriteNumberValue(x);
                         break;
                     }
@@ -718,6 +755,13 @@ namespace ZEngine
                             w.WriteEndObject();
                             break;
                         }
+                        if (v is Component pc && pc.IsPrefabAsset)
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("$asset", pc.prefabGo!.prefabGuid);
+                            w.WriteEndObject();
+                            break;
+                        }
                         uint goId = 0;
                         if (v is GameObject liveGo && liveGo.Exists) goId = liveGo.id;
                         else if (v is Component c && c.Exists) goId = c.goId;
@@ -757,8 +801,10 @@ namespace ZEngine
                 {
                     case "int":
                         {
-                            long x = e.ValueKind == JsonValueKind.Number ? (long)Math.Round(e.GetDouble()) : 0;
-                            value = Convert.ChangeType(x, f.FieldType);
+                            long x = e.ValueKind == JsonValueKind.Number ? (long)Math.Round(e.GetDouble())
+                                   : e.ValueKind == JsonValueKind.Object && e.TryGetProperty("value", out JsonElement ve) && ve.ValueKind == JsonValueKind.Number ? (long)Math.Round(ve.GetDouble())
+                                   : 0;
+                            value = f.FieldType == typeof(LayerMask) ? (object)(LayerMask)(int)x : Convert.ChangeType(x, f.FieldType);
                             return true;
                         }
                     case "float":
@@ -798,7 +844,9 @@ namespace ZEngine
                             if (e.TryGetProperty("$asset", out JsonElement ar) && ar.ValueKind == JsonValueKind.String)
                             {
                                 string? guid = ar.GetString();
-                                value = f.FieldType == typeof(GameObject) ? GameObject.FromPrefabRef(guid) : null;
+                                value = f.FieldType == typeof(GameObject) ? GameObject.FromPrefabRef(guid)
+                                      : typeof(Component).IsAssignableFrom(f.FieldType) ? Component.FromPrefabRef(f.FieldType, guid)
+                                      : null;
                                 return true;
                             }
                             if (!e.TryGetProperty("$ref", out JsonElement r) || r.ValueKind != JsonValueKind.Number)
@@ -837,7 +885,7 @@ namespace ZEngine
                             object? obj = CreateDefault(f.FieldType);   // boxed for structs; fields are set on the box
                             if (obj == null) return false;
                             foreach (FieldDesc c in f.Children!)
-                                if (e.TryGetProperty(c.Name, out JsonElement ce) && ReadValue(c, ce, out object? cv))
+                                if (TryGetFieldProperty(e, c, out JsonElement ce) && ReadValue(c, ce, out object? cv))
                                     c.Info!.SetValue(obj, cv);
                             value = obj;
                             return true;
@@ -845,6 +893,16 @@ namespace ZEngine
                 }
             }
             catch (Exception) { }
+            return false;
+        }
+
+        static bool TryGetFieldProperty(in JsonElement obj, FieldDesc f, out JsonElement value)
+        {
+            if (obj.TryGetProperty(f.Name, out value)) return true;
+            if (f.OldNames != null)
+                foreach (string old in f.OldNames)
+                    if (obj.TryGetProperty(old, out value)) return true;
+            value = default;
             return false;
         }
 
@@ -859,8 +917,8 @@ namespace ZEngine
                 if (doc.RootElement.ValueKind != JsonValueKind.Object) return;
                 foreach (FieldDesc f in GetFields(st))
                 {
-                    if (!doc.RootElement.TryGetProperty(f.Name, out JsonElement e)) continue;
-                    // Component references may point at scripts that do not exist yet: resolve before the next message.
+                    if (!TryGetFieldProperty(doc.RootElement, f, out JsonElement e)) continue;
+                    // Object and component references may point at objects/scripts that do not exist yet: resolve before the next message.
                     if (f.HasComponentRef) { s_pendingRefs.Add((inst, f, e.Clone())); continue; }
                     if (ReadValue(f, e, out object? v)) f.Info!.SetValue(inst.Target, v);
                 }
@@ -1141,7 +1199,7 @@ namespace ZEngine
             if (fields.ValueKind != JsonValueKind.Object) return;
             foreach (FieldDesc f in FieldsOf(target.GetType(), stopAt))
             {
-                if (!fields.TryGetProperty(f.Name, out JsonElement e)) continue;
+                if (!TryGetFieldProperty(fields, f, out JsonElement e)) continue;
                 try { if (ReadValue(f, e, out object? v)) f.Info!.SetValue(target, v); }
                 catch (Exception) { }
             }

@@ -418,6 +418,7 @@ cbuffer PostCB : register(b3) {
     float4 p12;  // x radius, y thickness, z rays, w steps per ray
     float4 p13;  // x occlusion intensity, y bounce intensity, z bent normals on, w history usable
     float4 p14;  // xy size of its textures, z spatial filter step
+    float4 p15;  // lens distortion: x intensity (-1..1), y scale, zw center (0.5, 0.5)
 };
 Texture2D depthTex : register(t2);
 Texture2D aoTex : register(t3);
@@ -1119,6 +1120,15 @@ float4 SsrUpsampled(float2 uv) {
 
 float4 PSComposite(FsOut i) : SV_Target {
     float2 uv = i.uv;
+    if (abs(p15.x) > 1e-4 || (p15.y > 0.0 && abs(p15.y - 1.0) > 1e-4)) {
+        float2 center = p15.zw;
+        float scale = p15.y > 0.0 ? max(p15.y, 0.01) : 1.0;
+        float2 ld = (uv - center) / scale;
+        float r2 = dot(ld, ld);
+        float2 duv = center + ld * (1.0 + p15.x * 0.5 * r2);
+        if (any(duv < 0.0) || any(duv > 1.0)) return float4(0.0, 0.0, 0.0, 1.0);
+        uv = duv;
+    }
     float3 base;
     if (p5.x > 0) {   // chromatic aberration: red and blue shifted towards / away from the centre
         float2 dir = (uv - 0.5) * p5.x * 0.025;

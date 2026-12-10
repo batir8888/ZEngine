@@ -179,10 +179,10 @@ fn json_matches_cpp_layout() {
         &["isGlobal", "priority", "weight", "blendDistance", "size", "overrideExposure", "exposure", "autoExposure"]
     );
     // 5 volume fields, 10 override flags (screen-space reflections and global illumination added to the C++ 8),
-    // 39 effect parameters.
-    assert_eq!(keys.len(), 5 + 10 + 39);
+    // 42 effect parameters.
+    assert_eq!(keys.len(), 5 + 10 + 42);
     // PostProcess has no override flags.
-    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 39);
+    assert_eq!(write(&mut PostProcess::default()).as_object().expect("object").len(), 42);
 }
 
 #[test]
@@ -544,4 +544,55 @@ fn physics2d_families_and_refs() {
     j.base.connected_body = 7;
     j.remap_object_refs(&|id| id + 100);
     assert_eq!(j.base.connected_body, 107);
+}
+
+#[test]
+fn particle_emit_with_params_overrides_individual_fields() {
+    let pose = EmitterTransform {
+        position: Vec3::new(0.0, 0.0, 0.0),
+        rotation: zengine_math::Quat::IDENTITY,
+        lossy_scale: Vec3::ONE,
+        local_to_world: zengine_math::Mat4::IDENTITY,
+    };
+    let mut ps = ParticleSystem::default();
+    let params = ParticleEmitParams {
+        position: Some(Vec3::new(3.0, 4.0, 5.0)),
+        velocity: Some(Vec3::new(1.0, 2.0, -1.0)),
+        start_lifetime: Some(4.5),
+        start_size: Some(0.75),
+        start_color: Some(Color::rgba(1.0, 0.25, 0.5, 1.0)),
+        rotation: Some(90.0),
+        angular_velocity: Some(15.0),
+        apply_shape_to_position: false,
+    };
+    ps.emit_with_params(2, Some(&pose), &params);
+    assert_eq!(ps.particles.len(), 2);
+    for p in &ps.particles {
+        assert_eq!(p.position, Vec3::new(3.0, 4.0, 5.0));
+        assert_eq!(p.velocity, Vec3::new(1.0, 2.0, -1.0));
+        assert!((p.lifetime - 4.5).abs() < 1e-5);
+        assert!((p.size - 0.75).abs() < 1e-5);
+        assert_eq!(p.color0, Color::rgba(1.0, 0.25, 0.5, 1.0));
+        assert!((p.rotation - 90.0).abs() < 1e-5);
+        assert!((p.angular_velocity - 15.0).abs() < 1e-5);
+    }
+}
+
+#[test]
+fn post_settings_lens_distortion_serializes_and_blends() {
+    register_builtin_components();
+    let mut scene = Scene::new();
+    let v_go = scene.create("Vol", None);
+    let mut vol = Volume { overrides: PostSettings::LENS, weight: 0.5, ..Default::default() };
+    vol.profile.lens_distortion = 0.8;
+    vol.profile.lens_distortion_scale = 1.4;
+    vol.profile.lens_distortion_center = Vec2::new(0.3, 0.7);
+    scene.add(v_go, vol);
+
+    let blended = resolve_post_settings(&scene, None, Vec3::ZERO);
+    assert!(blended.enabled);
+    assert!((blended.lens_distortion - 0.4).abs() < 1e-5);
+    assert!((blended.lens_distortion_scale - 1.2).abs() < 1e-5);
+    assert!((blended.lens_distortion_center.x - 0.4).abs() < 1e-5);
+    assert!((blended.lens_distortion_center.y - 0.6).abs() < 1e-5);
 }

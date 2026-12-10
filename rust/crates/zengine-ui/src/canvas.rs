@@ -383,11 +383,31 @@ fn tile_spans(start: f32, end: f32, size: f32) -> Vec<(f32, f32, f32)> {
 /// the sprite's size. Borders larger than the rect shrink to fit it. `rect` is x0, y0, x1, y1 in element space.
 fn emit_bordered(n: &Node, out: &mut UiDrawData, tex: &Arc<Texture>, img: &UIImage, rect: [f32; 4], color: Color) {
     let [x0, y0, x1, y1] = rect;
-    let (sw, sh) = (
-        if tex.source_width > 0 { tex.source_width } else { tex.width }.max(1) as f32,
-        if tex.source_height > 0 { tex.source_height } else { tex.height }.max(1) as f32,
-    );
-    let [l, b, r, t] = tex.sprite_border.map(|v| v.max(0) as f32);
+    let tex_w = if tex.source_width > 0 { tex.source_width } else { tex.width }.max(1) as f32;
+    let tex_h = if tex.source_height > 0 { tex.source_height } else { tex.height }.max(1) as f32;
+    let (u0, v_top, u1, v_bot, sw, sh, raw_border) = if let Some((_, sub)) = zengine_assets::split_sub_ref(&img.sprite)
+        && let Some(reg) = tex.sprite_region(sub)
+    {
+        let rx = reg.rect[0].clamp(0.0, tex_w);
+        let ry = reg.rect[1].clamp(0.0, tex_h);
+        let rw = reg.rect[2].max(0.0).min(tex_w - rx);
+        let rh = reg.rect[3].max(0.0).min(tex_h - ry);
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
+        (
+            rx / tex_w,
+            1.0 - (ry + rh) / tex_h,
+            (rx + rw) / tex_w,
+            1.0 - ry / tex_h,
+            rw,
+            rh,
+            reg.border.map(|v| v.max(0.0)),
+        )
+    } else {
+        (0.0, 0.0, 1.0, 1.0, tex_w, tex_h, tex.sprite_border.map(|v| v.max(0) as f32))
+    };
+    let [l, b, r, t] = raw_border;
     let (l, r) = if l + r > sw { (l * sw / (l + r), r * sw / (l + r)) } else { (l, r) };
     let (b, t) = if b + t > sh { (b * sh / (b + t), t * sh / (b + t)) } else { (b, t) };
     let ppu = img.pixels_per_unit_multiplier.max(0.01);
@@ -399,8 +419,8 @@ fn emit_bordered(n: &Node, out: &mut UiDrawData, tex: &Arc<Texture>, img: &UIIma
     let (bb, bt) = fit(b, t, (y1 - y0).max(0.0));
     let xs = [x0, x0 + bl, x1 - br, x1];
     let ys = [y0, y0 + bb, y1 - bt, y1];
-    let us = [0.0, l / sw, 1.0 - r / sw, 1.0];
-    let vs = [1.0, 1.0 - b / sh, t / sh, 0.0];
+    let us = [u0, u0 + l / tex_w, u1 - r / tex_w, u1];
+    let vs = [v_bot, v_bot - b / tex_h, v_top + t / tex_h, v_top];
     let mut tiled = img.image_type == UIImage::TILED;
     let (tile_w, tile_h) = ((sw - l - r) / ppu, (sh - b - t) / ppu);
     if tiled {

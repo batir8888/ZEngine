@@ -27,6 +27,9 @@ namespace ZEngine
             if (an || bn) return false;
             if (a is GameObject ga && b is GameObject gb && (ga.IsPrefabAsset || gb.IsPrefabAsset))
                 return ga.IsPrefabAsset && gb.IsPrefabAsset && string.Equals(ga.prefabGuid, gb.prefabGuid, StringComparison.OrdinalIgnoreCase);
+            if (a is Component ca && b is Component cb && (ca.IsPrefabAsset || cb.IsPrefabAsset))
+                return ca.IsPrefabAsset && cb.IsPrefabAsset && ca.GetType() == cb.GetType()
+                    && string.Equals(ca.prefabGo!.prefabGuid, cb.prefabGo!.prefabGuid, StringComparison.OrdinalIgnoreCase);
             return ReferenceEquals(a, b) || (a!.id == b!.id && a.GetType() == b.GetType());
         }
         public static bool operator !=(Object? a, Object? b) => !(a == b);
@@ -38,8 +41,8 @@ namespace ZEngine
         public static void Destroy(Object? obj)
         {
             if (ReferenceEquals(obj, null)) return;
-            if (obj is GameObject go) Native.Api.GoDestroy(go.id);
-            else if (obj is Component c) c.DestroyComponent();
+            if (obj is GameObject go) { if (!go.IsPrefabAsset) Native.Api.GoDestroy(go.id); }
+            else if (obj is Component c) { if (!c.IsPrefabAsset) c.DestroyComponent(); }
         }
         public static void Destroy(Object? obj, float delay)
         {

@@ -1,7 +1,7 @@
 //! Post-processing: camera-level effects ([`PostProcess`]), volumes ([`Volume`]) and their blending.
 
 use zengine_core::ObjectId;
-use zengine_math::{Color, Vec3, clamp};
+use zengine_math::{Color, Vec2, Vec3, clamp};
 
 use crate::{Archive, Component, Scene, p, p_range};
 
@@ -71,6 +71,12 @@ pub struct PostSettings {
     pub chromatic_aberration: f32,
     /// 0..1
     pub grain: f32,
+    /// Lens distortion intensity (-1..1; 0 = off).
+    pub lens_distortion: f32,
+    /// Lens distortion global zoom scale (0.01..5, default 1).
+    pub lens_distortion_scale: f32,
+    /// Lens distortion center in normalized UV space (default 0.5, 0.5).
+    pub lens_distortion_center: Vec2,
 }
 
 impl Default for PostSettings {
@@ -117,6 +123,9 @@ impl Default for PostSettings {
             ssrtgi_denoise: true,
             chromatic_aberration: 0.0,
             grain: 0.0,
+            lens_distortion: 0.0,
+            lens_distortion_scale: 1.0,
+            lens_distortion_center: Vec2::new(0.5, 0.5),
         }
     }
 }
@@ -230,6 +239,9 @@ impl PostSettings {
         group(ar, o, "overrideLens", Self::LENS);
         ar.float(&p_range("chromaticAberration", 0.0, 1.0), &mut self.chromatic_aberration);
         ar.float(&p_range("grain", 0.0, 1.0), &mut self.grain);
+        ar.float(&p_range("lensDistortion", -1.0, 1.0), &mut self.lens_distortion);
+        ar.float(&p_range("lensDistortionScale", 0.01, 5.0), &mut self.lens_distortion_scale);
+        ar.vector2(&p("lensDistortionCenter"), &mut self.lens_distortion_center);
     }
 }
 
@@ -453,6 +465,9 @@ pub fn resolve_camera_post(
         if o & PostSettings::LENS != 0 {
             s.chromatic_aberration = mix(s.chromatic_aberration, pr.chromatic_aberration, t);
             s.grain = mix(s.grain, pr.grain, t);
+            s.lens_distortion = mix(s.lens_distortion, pr.lens_distortion, t);
+            s.lens_distortion_scale = mix(s.lens_distortion_scale, pr.lens_distortion_scale, t);
+            s.lens_distortion_center = s.lens_distortion_center * (1.0 - t) + pr.lens_distortion_center * t;
         }
     }
     s.enabled = any;

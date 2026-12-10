@@ -57,6 +57,9 @@ namespace ZEngine.Rendering
 
         public float chromaticAberration { get => Native.GetFloat(id, "chromaticAberration"); set => Native.SetFloat(id, "chromaticAberration", value); }
         public float grain { get => Native.GetFloat(id, "grain"); set => Native.SetFloat(id, "grain", value); }
+        public float lensDistortion { get => Native.GetFloat(id, "lensDistortion"); set => Native.SetFloat(id, "lensDistortion", value); }
+        public float lensDistortionScale { get => Native.GetFloat(id, "lensDistortionScale", 1f); set => Native.SetFloat(id, "lensDistortionScale", value); }
+        public float2 lensDistortionCenter { get => Native.GetVec2(id, "lensDistortionCenter"); set => Native.SetVec2(id, "lensDistortionCenter", value); }
     }
 
     /// Camera-level post-processing component.

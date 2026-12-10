@@ -209,6 +209,17 @@ pub(super) fn physics_2d(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i3
             e.physics_2d().borrow_mut().set_awake(go, v == "1");
             r.num(1.0)
         }
+        "p2d.setPosition" => {
+            let mut f = [0.0f32; 2];
+            scan_f32(v, &mut f);
+            e.physics_2d().borrow_mut().set_position(go, Vec2::new(f[0], f[1]));
+            r.num(1.0)
+        }
+        "p2d.setRotation" => {
+            let deg = v.trim().parse::<f32>().unwrap_or(0.0);
+            e.physics_2d().borrow_mut().set_rotation(go, deg);
+            r.num(1.0)
+        }
         "p2d.gravity" => {
             let w = e.physics_2d().borrow();
             let g2 = if w.active() { w.gravity() } else { e.settings().gravity_2d };

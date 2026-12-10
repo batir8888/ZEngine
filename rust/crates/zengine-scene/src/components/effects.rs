@@ -157,6 +157,19 @@ impl Default for Particle {
     }
 }
 
+/// Per-particle overrides for [`ParticleSystem::emit_with_params`].
+#[derive(Clone, Debug, Default)]
+pub struct ParticleEmitParams {
+    pub position: Option<Vec3>,
+    pub velocity: Option<Vec3>,
+    pub start_lifetime: Option<f32>,
+    pub start_size: Option<f32>,
+    pub start_color: Option<Color>,
+    pub rotation: Option<f32>,
+    pub angular_velocity: Option<f32>,
+    pub apply_shape_to_position: bool,
+}
+
 /// CPU particle emitter drawn as camera-facing billboards.
 #[derive(Clone, Debug)]
 pub struct ParticleSystem {
@@ -315,6 +328,10 @@ impl ParticleSystem {
     }
 
     pub fn emit(&mut self, count: i32, emitter: Option<&EmitterTransform>) {
+        self.emit_with_params(count, emitter, &ParticleEmitParams::default());
+    }
+
+    pub fn emit_with_params(&mut self, count: i32, emitter: Option<&EmitterTransform>, params: &ParticleEmitParams) {
         let Some(t) = emitter else { return };
         let rot = t.rotation;
         let origin = t.position;
@@ -350,21 +367,37 @@ impl ParticleSystem {
                 );
                 dir = Vec3::new(0.0, 0.0, 1.0);
             }
-            p.lifetime = 0.01f32.max(self.rand_range(self.lifetime_min, self.lifetime_max));
+            p.lifetime = 0.01f32
+                .max(params.start_lifetime.unwrap_or_else(|| self.rand_range(self.lifetime_min, self.lifetime_max)));
             let speed = self.rand_range(self.speed_min, self.speed_max);
-            p.size = self.rand_range(self.size_min, self.size_max);
-            p.rotation = if self.random_rotation { self.rand_range(0.0, 360.0) } else { 0.0 };
+            p.size = params.start_size.unwrap_or_else(|| self.rand_range(self.size_min, self.size_max));
+            p.rotation =
+                params.rotation.unwrap_or_else(|| if self.random_rotation { self.rand_range(0.0, 360.0) } else { 0.0 });
             // C++ evaluates `rotationSpeed * (Rand() < 0.5f ? -1 : 1) * Rand()` left to right.
             let sign = if self.rand() < 0.5 { -1.0 } else { 1.0 };
-            p.angular_velocity = self.rotation_speed * sign * self.rand();
-            p.color0 = self.start_color;
-            p.color1 = self.end_color;
-            if self.world_space {
-                p.position = origin + rot.rotate(local_pos.mul_elem(scale));
-                p.velocity = rot.rotate(dir) * speed;
+            p.angular_velocity = params.angular_velocity.unwrap_or_else(|| self.rotation_speed * sign * self.rand());
+            if let Some(col) = params.start_color {
+                p.color0 = col;
+                p.color1 = Color::rgba(col.r, col.g, col.b, col.a * self.end_color.a);
             } else {
-                p.position = local_pos;
-                p.velocity = dir * speed;
+                p.color0 = self.start_color;
+                p.color1 = self.end_color;
+            }
+            if self.world_space {
+                let base_pos = origin + rot.rotate(local_pos.mul_elem(scale));
+                p.position = match params.position {
+                    Some(pos) if params.apply_shape_to_position => pos + rot.rotate(local_pos.mul_elem(scale)),
+                    Some(pos) => pos,
+                    None => base_pos,
+                };
+                p.velocity = params.velocity.unwrap_or_else(|| rot.rotate(dir) * speed);
+            } else {
+                p.position = match params.position {
+                    Some(pos) if params.apply_shape_to_position => pos + local_pos,
+                    Some(pos) => pos,
+                    None => local_pos,
+                };
+                p.velocity = params.velocity.unwrap_or_else(|| dir * speed);
             }
             self.particles.push(p);
         }

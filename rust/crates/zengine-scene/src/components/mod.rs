@@ -32,7 +32,7 @@ pub use cloth::{
     ClothSphereCollider, DepthCurve,
 };
 pub use deformer::{MAX_DEFORMER_NODES, VertexDeformer};
-pub use effects::{EmitterTransform, Particle, ParticleSystem, VisualEffect, WindSource, WindZone};
+pub use effects::{EmitterTransform, Particle, ParticleEmitParams, ParticleSystem, VisualEffect, WindSource, WindZone};
 pub use light2d::{LIGHT2D_TYPE_NAMES, Light2D, Light2DType, NORMAL_MAP_QUALITY_NAMES, ShadowCaster2D};
 pub use navigation::{
     NAV_AREA_JUMP, NAV_AREA_NOT_WALKABLE, NAV_AREA_WALKABLE, NAV_MAX_AREAS, NavBuildSettings, NavMeshAgent,

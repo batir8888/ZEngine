@@ -1825,6 +1825,31 @@ impl Physics2DWorld {
         }
     }
 
+    /// Teleports a body to `p` immediately (updating interpolation state, without altering velocity).
+    pub fn set_position(&mut self, go: ObjectId, p: Vec2) {
+        let Some(imp) = self.imp.as_mut() else { return };
+        let Some(br) = imp.bodies.get_mut(&go) else { return };
+        let body = &mut imp.world.bodies[br.handle];
+        let angle = body.rotation().angle();
+        body.set_position(Pose::new(v(p), angle), true);
+        br.prev_pos = p;
+        br.curr_pos = p;
+        br.written_pos = p;
+    }
+
+    /// Rotates a body to `deg` immediately (works even when `FreezeRotation` is set, updating interpolation state).
+    pub fn set_rotation(&mut self, go: ObjectId, deg: f32) {
+        let Some(imp) = self.imp.as_mut() else { return };
+        let Some(br) = imp.bodies.get_mut(&go) else { return };
+        let body = &mut imp.world.bodies[br.handle];
+        let pos = Vec2::new(body.translation().x, body.translation().y);
+        let angle = deg * DEG2RAD;
+        body.set_position(Pose::new(v(pos), angle), true);
+        br.prev_angle = angle;
+        br.curr_angle = angle;
+        br.written_angle = angle;
+    }
+
     pub fn mass(&self, go: ObjectId) -> f32 {
         self.body(go).map_or(0.0, |b| b.mass())
     }

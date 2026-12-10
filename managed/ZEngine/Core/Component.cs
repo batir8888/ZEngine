@@ -13,11 +13,15 @@ namespace ZEngine
         // script (most GetComponent calls on scripted objects in play mode) skip the native type name and the type
         // switch. Only a live instance is trusted: anything else takes the full lookup again.
         static readonly HashSet<uint> s_scripts = new();
+        static readonly Dictionary<(Type, string), Component> s_prefabComponents = new();
         internal uint goId;
+        internal GameObject? prefabGo;
 
-        internal override bool Exists => Native.Api.CompGetGameObject(id) != 0;
+        internal bool IsPrefabAsset => id == 0 && prefabGo != null && prefabGo.IsPrefabAsset;
 
-        public GameObject gameObject => GameObject.FromId(goId)!;
+        internal override bool Exists => IsPrefabAsset || (id != 0 && Native.Api.CompGetGameObject(id) != 0);
+
+        public GameObject gameObject => IsPrefabAsset ? prefabGo! : GameObject.FromId(goId)!;
         public Transform transform => gameObject.transform;
 
         public override string name
@@ -222,10 +226,30 @@ namespace ZEngine
         // Wrapper that was already created for `compId`, or null (never creates one).
         internal static Component? PeekCached(uint compId) => s_cache.TryGetValue(compId, out Component? c) ? c : null;
 
+        internal static Component? FromPrefabRef(Type type, string? guid)
+        {
+            if (string.IsNullOrEmpty(guid) || !typeof(Component).IsAssignableFrom(type) || type.IsAbstract) return null;
+            var key = (type, guid);
+            if (s_prefabComponents.TryGetValue(key, out Component? cached)) return cached;
+            GameObject? go = GameObject.FromPrefabRef(guid);
+            if (go == null) return null;
+            Component? comp = null;
+            try { comp = Activator.CreateInstance(type, nonPublic: true) as Component; }
+            catch (Exception) { }
+            comp ??= System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(type) as Component;
+            if (comp == null) return null;
+            comp.id = 0;
+            comp.goId = 0;
+            comp.prefabGo = go;
+            s_prefabComponents[key] = comp;
+            return comp;
+        }
+
         internal static void ClearCache()
         {
             s_cache.Clear();
             s_scripts.Clear();
+            s_prefabComponents.Clear();
         }
     }
 

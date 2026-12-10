@@ -707,6 +707,12 @@ pub(super) fn post_constants(
     p.prev_view_proj = cb::mat(&prev);
     let ssr_steps = if post.ssr_half { 32.0 } else { 48.0 };
     p.p10 = [post.ssr_intensity, post.ssr_max_distance.max(0.1), post.ssr_thickness.max(0.001), ssr_steps];
+    p.p15 = [
+        post.lens_distortion,
+        post.lens_distortion_scale.max(0.01),
+        post.lens_distortion_center.x,
+        post.lens_distortion_center.y,
+    ];
     p
 }
 
