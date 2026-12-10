@@ -117,6 +117,8 @@ namespace ZEngine
         public bool usedByComposite { get => Native.GetBool(id, "usedByComposite"); set => Native.SetBool(id, "usedByComposite", value); }
         public float friction { get => Native.GetFloat(id, "friction", 0.4f); set => Native.SetFloat(id, "friction", value); }
         public float bounciness { get => Native.GetFloat(id, "bounciness"); set => Native.SetFloat(id, "bounciness", value); }
+        public LayerMask includeLayers { get => Native.GetInt(id, "includeLayers"); set => Native.SetInt(id, "includeLayers", value); }
+        public LayerMask excludeLayers { get => Native.GetInt(id, "excludeLayers"); set => Native.SetInt(id, "excludeLayers", value); }
         public Rigidbody2D? attachedRigidbody
         {
             get

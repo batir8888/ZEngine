@@ -28,6 +28,13 @@ namespace ZEngine
                 float x1 = Math.Clamp(r.xMax, x0, 1f), y1 = Math.Clamp(r.yMax, y0, 1f);
                 return Rect.MinMaxRect(MathF.Round(x0 * w), MathF.Round(y0 * h), MathF.Round(x1 * w), MathF.Round(y1 * h));
             }
+            set
+            {
+                RenderTexture? t = targetTexture;
+                float w = t?.width ?? Screen.width, h = t?.height ?? Screen.height;
+                if (w > 0f && h > 0f)
+                    rect = new Rect(value.x / w, value.y / h, value.width / w, value.height / h);
+            }
         }
         public int pixelWidth => (int)pixelRect.width;
         public int pixelHeight => (int)pixelRect.height;

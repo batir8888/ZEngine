@@ -86,6 +86,10 @@ pub struct Collider2DBase {
     pub used_by_composite: bool,
     pub friction: f32,
     pub bounciness: f32,
+    /// Additional layers this collider can contact (OR'd with the layer collision matrix row).
+    pub include_layers: i32,
+    /// Layers this collider never contacts (applied after `include_layers`).
+    pub exclude_layers: i32,
 }
 
 impl Default for Collider2DBase {
@@ -97,6 +101,8 @@ impl Default for Collider2DBase {
             used_by_composite: false,
             friction: 0.4,
             bounciness: 0.0,
+            include_layers: 0,
+            exclude_layers: 0,
         }
     }
 }
@@ -109,6 +115,8 @@ impl Collider2DBase {
         ar.bool(&p("usedByComposite"), &mut self.used_by_composite);
         ar.float(&p_range("friction", 0.0, 2.0), &mut self.friction);
         ar.float(&p_range("bounciness", 0.0, 1.0), &mut self.bounciness);
+        ar.int(&p("includeLayers").layer_mask(), &mut self.include_layers);
+        ar.int(&p("excludeLayers").layer_mask(), &mut self.exclude_layers);
     }
 }
 

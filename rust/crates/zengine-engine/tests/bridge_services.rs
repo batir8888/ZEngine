@@ -29,6 +29,7 @@ fn scripts_through_the_bridge() {
     touch_and_pen(&engine, &root);
     services(&engine, &root);
     cloth(&engine, &root);
+    ui_rect_and_collider_layers(&engine, &root);
     audio(&engine, &root);
 
     engine.shutdown();
@@ -823,5 +824,74 @@ fn audio(e: &Engine, root: &Path) {
         s.find_component::<AudioSource>(s.find_by_name("Speaker").unwrap()).unwrap()
     };
     assert!(e.audio().borrow().is_playing(src));
+    e.exit_play();
+}
+
+fn ui_rect_and_collider_layers(e: &Engine, root: &Path) {
+    let script = r#"
+using ZEngine;
+using ZEngine.UI;
+using System;
+
+public class UiRectAndLayersProbe : MonoBehaviour
+{
+    void Start()
+    {
+        var canvasGo = new GameObject("Canvas");
+        var canvas = canvasGo.AddComponent<Canvas>();
+        canvas.scaleMode = CanvasScaleMode.ScaleWithScreenSize;
+        canvas.referenceResolution = new float2(1920f, 1080f);
+        canvas.matchWidthOrHeight = 0.5f;
+        var canvasRt = canvasGo.AddComponent<RectTransform>();
+
+        var panelGo = new GameObject("Panel");
+        panelGo.transform.SetParent(canvasGo.transform, false);
+        var panelRt = panelGo.AddComponent<RectTransform>();
+        panelRt.anchorMin = new float2(0f, 0f);
+        panelRt.anchorMax = new float2(1f, 1f);
+        panelRt.sizeDelta = float2.zero;
+        panelRt.pivot = new float2(0.5f, 0.5f);
+
+        Rect pr = panelRt.rect;
+        bool rectOk = MathF.Abs(pr.width - 1920f) < 1f && MathF.Abs(pr.height - 1080f) < 1f
+            && MathF.Abs(pr.x + 960f) < 1f && MathF.Abs(pr.y + 540f) < 1f;
+        new GameObject($"Rect:{rectOk}");
+
+        bool okCenter = RectTransformUtility.ScreenPointToLocalPointInRectangle(
+            panelRt, new float2(Screen.width * 0.5f, Screen.height * 0.5f), null, out float2 lc);
+        bool okTopRight = RectTransformUtility.ScreenPointToLocalPointInRectangle(
+            panelRt, new float2(Screen.width, Screen.height), null, out float2 ltr);
+        bool utilOk = okCenter && okTopRight
+            && MathF.Abs(lc.x) < 1f && MathF.Abs(lc.y) < 1f
+            && MathF.Abs(ltr.x - 960f) < 1f && MathF.Abs(ltr.y - 540f) < 1f
+            && RectTransformUtility.RectangleContainsScreenPoint(panelRt, new float2(Screen.width * 0.5f, Screen.height * 0.5f));
+        new GameObject($"Util:{utilOk}");
+
+        var camGo = new GameObject("Cam");
+        var cam = camGo.AddComponent<Camera>();
+        cam.pixelRect = new Rect(0f, 0f, Screen.width * 0.5f, Screen.height * 0.5f);
+        Rect cpr = cam.pixelRect;
+        bool camOk = MathF.Abs(cpr.width - Screen.width * 0.5f) <= 1f && MathF.Abs(cpr.height - Screen.height * 0.5f) <= 1f;
+        new GameObject($"CamPixelRect:{camOk}");
+
+        var boxGo = new GameObject("Box2D");
+        var col = boxGo.AddComponent<BoxCollider2D>();
+        col.includeLayers = 1 << 3;
+        col.excludeLayers = 1 << 5;
+        bool maskOk = col.includeLayers.value == (1 << 3) && col.excludeLayers.value == (1 << 5);
+        new GameObject($"ColLayers:{maskOk}");
+    }
+}
+"#;
+    write(&root.join("Assets/Scripts/UiRectAndLayersProbe.cs"), script);
+    rebuild(e);
+    host(e, "UiRectHost", "UiRectAndLayersProbe");
+    e.screen_width.set(960);
+    e.screen_height.set(540);
+    assert!(e.enter_play());
+    tick(e, 2, DT);
+    for n in ["Rect:True", "Util:True", "CamPixelRect:True", "ColLayers:True"] {
+        assert!(has(e, n), "{n} missing: {:?}", names(e));
+    }
     e.exit_play();
 }
