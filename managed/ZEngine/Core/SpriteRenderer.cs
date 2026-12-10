@@ -1,0 +1,164 @@
+using System;
+using System.Globalization;
+using ZEngine.Interop;
+
+namespace ZEngine
+{
+    public enum SpriteDrawMode
+    {
+        Simple = 0,
+        Sliced = 1,
+        Tiled = 2,
+    }
+
+    public sealed class SpriteRenderer : Behaviour
+    {
+        public Sprite? sprite
+        {
+            get
+            {
+                string r = Native.GetString(id, "sprite");
+                return string.IsNullOrEmpty(r) ? null : Sprite.FromRef(r);
+            }
+            set => Native.SetString(id, "sprite", value?.reference ?? "");
+        }
+
+        /// Direct access to the underlying sprite asset reference string (`guid` or `guid#subsprite`).
+        public string spriteRef
+        {
+            get => Native.GetString(id, "sprite");
+            set => Native.SetString(id, "sprite", value ?? "");
+        }
+
+        public Color color
+        {
+            get => Native.GetColor(id, "color");
+            set => Native.SetColor(id, "color", value);
+        }
+
+        public bool flipX
+        {
+            get => Native.GetBool(id, "flipX");
+            set => Native.SetBool(id, "flipX", value);
+        }
+
+        public bool flipY
+        {
+            get => Native.GetBool(id, "flipY");
+            set => Native.SetBool(id, "flipY", value);
+        }
+
+        public string sortingLayerName
+        {
+            get => Native.GetString(id, "sortingLayer");
+            set => Native.SetString(id, "sortingLayer", value ?? "Default");
+        }
+
+        public int sortingLayerID
+        {
+            get => (int)Native.ServiceFloat("render.sortingLayerIndex", sortingLayerName);
+            set => sortingLayerName = Native.ServiceString("render.sortingLayerName", value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        public int sortingOrder
+        {
+            get => Native.GetInt(id, "sortingOrder");
+            set => Native.SetInt(id, "sortingOrder", value);
+        }
+
+        public float pixelsPerUnit
+        {
+            get => Native.GetFloat(id, "pixelsPerUnit");
+            set => Native.SetFloat(id, "pixelsPerUnit", value);
+        }
+
+        public int columns
+        {
+            get => Native.GetInt(id, "columns");
+            set => Native.SetInt(id, "columns", value);
+        }
+
+        public int rows
+        {
+            get => Native.GetInt(id, "rows");
+            set => Native.SetInt(id, "rows", value);
+        }
+
+        public int frame
+        {
+            get => Native.GetInt(id, "frame");
+            set => Native.SetInt(id, "frame", value);
+        }
+
+        public bool pointFilter
+        {
+            get => Native.GetBool(id, "pointFilter");
+            set => Native.SetBool(id, "pointFilter", value);
+        }
+
+        public SpriteDrawMode drawMode
+        {
+            get => (SpriteDrawMode)Native.GetInt(id, "drawMode");
+            set => Native.SetInt(id, "drawMode", (int)value);
+        }
+
+        public float2 size
+        {
+            get
+            {
+                float3 v = Native.GetVec3(id, "size");
+                return new float2(v.x, v.y);
+            }
+            set => Native.SetVec3(id, "size", new float3(value.x, value.y, 0f));
+        }
+
+        public bool unlit
+        {
+            get => Native.GetBool(id, "unlit");
+            set => Native.SetBool(id, "unlit", value);
+        }
+
+        public string material
+        {
+            get => Native.GetString(id, "material");
+            set => Native.SetString(id, "material", value ?? "");
+        }
+
+        public Bounds bounds
+        {
+            get
+            {
+                string raw = Native.ServiceString("render.objectBounds", goId.ToString(CultureInfo.InvariantCulture));
+                if (string.IsNullOrEmpty(raw)) return default;
+                var parts = raw.Split(' ');
+                if (parts.Length < 6) return default;
+                static float P(string s) => float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : 0f;
+                return new Bounds(new float3(P(parts[0]), P(parts[1]), P(parts[2])), new float3(P(parts[3]), P(parts[4]), P(parts[5])));
+            }
+        }
+    }
+}
+
+namespace ZEngine.Rendering
+{
+    public sealed class SortingGroup : Behaviour
+    {
+        public string sortingLayerName
+        {
+            get => Native.GetString(id, "sortingLayer");
+            set => Native.SetString(id, "sortingLayer", value ?? "Default");
+        }
+
+        public int sortingLayerID
+        {
+            get => (int)Native.ServiceFloat("render.sortingLayerIndex", sortingLayerName);
+            set => sortingLayerName = Native.ServiceString("render.sortingLayerName", value.ToString(CultureInfo.InvariantCulture));
+        }
+
+        public int sortingOrder
+        {
+            get => Native.GetInt(id, "sortingOrder");
+            set => Native.SetInt(id, "sortingOrder", value);
+        }
+    }
+}

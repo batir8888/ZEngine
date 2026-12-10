@@ -203,6 +203,30 @@ impl Window {
         self.lock = lock;
         LOCKED.set(lock == CursorLock::Locked);
     }
+
+    /// Sets a custom RGBA cursor image on the HTML5 canvas, or restores the default cursor when `None`.
+    pub fn set_custom_cursor(&mut self, custom: Option<(&[u8], u32, u32, u16, u16)>) {
+        match custom {
+            Some((rgba, w, h, hx, hy)) if w > 0 && h > 0 && rgba.len() >= (w as usize * h as usize * 4) => {
+                let mut hex = String::with_capacity(rgba.len() * 2);
+                for b in &rgba[..(w as usize * h as usize * 4)] {
+                    use std::fmt::Write;
+                    let _ = write!(&mut hex, "{b:02x}");
+                }
+                let js = format!(
+                    "(function(){{var c=document.createElement('canvas');c.width={w};c.height={h};var g=c.getContext('2d');var d=g.createImageData({w},{h});var s='{hex}';for(var i=0;i<d.data.length;i++)d.data[i]=parseInt(s.substr(i*2,2),16);g.putImageData(d,0,0);var t=document.getElementById('canvas');if(t)t.style.cursor='url('+c.toDataURL('image/png')+') {hx} {hy}, auto';}})()"
+                );
+                if let Ok(cs) = std::ffi::CString::new(js) {
+                    // SAFETY: NUL-terminated JavaScript snippet.
+                    unsafe { emscripten_run_script(cs.as_ptr()) };
+                }
+            }
+            _ => {
+                // SAFETY: NUL-terminated JavaScript snippet.
+                unsafe { emscripten_run_script(c"document.getElementById('canvas').style.cursor = ''".as_ptr()) };
+            }
+        }
+    }
 }
 
 /// Runs `frame` once per browser animation frame until it returns false. Returns right away: the page keeps running

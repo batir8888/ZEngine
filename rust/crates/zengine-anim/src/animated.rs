@@ -151,6 +151,77 @@ impl Archive for NumericAccess<'_> {
     fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
 }
 
+/// One asset-reference property of an object that can be animated, with its current reference string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimatableAssetProperty {
+    pub component: String,
+    pub property: String,
+    pub value: String,
+}
+
+/// Reads or writes one `asset_ref` property through `describe`.
+struct AssetRefAccess<'a> {
+    target: &'a str,
+    write: bool,
+    found: bool,
+    value: String,
+}
+
+impl Archive for AssetRefAccess<'_> {
+    fn reading(&self) -> bool {
+        self.write
+    }
+    fn bool(&mut self, _: &PropInfo, _: &mut bool) {}
+    fn int(&mut self, _: &PropInfo, _: &mut i32) {}
+    fn float(&mut self, _: &PropInfo, _: &mut f32) {}
+    fn text(&mut self, _: &PropInfo, _: &mut String) {}
+    fn vector(&mut self, _: &PropInfo, _: &mut Vec3) {}
+    fn rotation(&mut self, _: &PropInfo, _: &mut Quat) {}
+    fn colour(&mut self, _: &PropInfo, _: &mut Color) {}
+    fn choice(&mut self, _: &PropInfo, _: &mut i32, _: &[&str]) {}
+    fn asset_ref(&mut self, p: &PropInfo, v: &mut String) {
+        if self.found || self.target != p.name {
+            return;
+        }
+        self.found = true;
+        if self.write {
+            v.clone_from(&self.value);
+        } else {
+            self.value.clone_from(v);
+        }
+    }
+    fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
+}
+
+struct AssetPropertyLister<'a> {
+    out: &'a mut Vec<AnimatableAssetProperty>,
+    component: String,
+}
+
+impl Archive for AssetPropertyLister<'_> {
+    fn reading(&self) -> bool {
+        false
+    }
+    fn bool(&mut self, _: &PropInfo, _: &mut bool) {}
+    fn int(&mut self, _: &PropInfo, _: &mut i32) {}
+    fn float(&mut self, _: &PropInfo, _: &mut f32) {}
+    fn text(&mut self, _: &PropInfo, _: &mut String) {}
+    fn vector(&mut self, _: &PropInfo, _: &mut Vec3) {}
+    fn rotation(&mut self, _: &PropInfo, _: &mut Quat) {}
+    fn colour(&mut self, _: &PropInfo, _: &mut Color) {}
+    fn choice(&mut self, _: &PropInfo, _: &mut i32, _: &[&str]) {}
+    fn asset_ref(&mut self, p: &PropInfo, v: &mut String) {
+        if !skip(p) {
+            self.out.push(AnimatableAssetProperty {
+                component: self.component.clone(),
+                property: p.name.into(),
+                value: v.clone(),
+            });
+        }
+    }
+    fn raw(&mut self, _: &PropInfo, _: &mut Json) {}
+}
+
 /// Lists numeric properties (`reading() == false`, so nothing is modified).
 struct PropertyLister<'a> {
     out: &'a mut Vec<AnimatableProperty>,
@@ -334,6 +405,41 @@ pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property
     }
     let Some(cid) = scene.find_component_by_name(go, component) else { return false };
     let mut a = NumericAccess { target: base, sub, write: true, found: false, value };
+    if let Some(e) = scene.component_mut(cid) {
+        e.data.describe(&mut a);
+    }
+    a.found
+}
+
+/// Every asset-reference property of `go` that can be animated (e.g. `SpriteRenderer.sprite`).
+pub fn collect_animatable_assets(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableAssetProperty> {
+    let mut out = Vec::new();
+    let Some(obj) = scene.get(go) else { return out };
+    let comps = obj.components().to_vec();
+    for cid in comps {
+        let Some(entry) = scene.component_mut(cid) else { continue };
+        let ty = entry.data.type_name();
+        if ty == "Script" || ty == "Animator" {
+            continue;
+        }
+        let mut lister = AssetPropertyLister { out: &mut out, component: ty.to_owned() };
+        entry.data.describe(&mut lister);
+    }
+    out
+}
+
+/// Reads one animated asset-reference property of `go`; `None` when it does not exist.
+pub fn read_animated_asset(scene: &mut Scene, go: ObjectId, component: &str, property: &str) -> Option<String> {
+    let cid = scene.find_component_by_name(go, component)?;
+    let mut a = AssetRefAccess { target: property, write: false, found: false, value: String::new() };
+    scene.component_mut(cid)?.data.describe(&mut a);
+    a.found.then_some(a.value)
+}
+
+/// Writes one animated asset-reference property of `go`; false when it does not exist.
+pub fn write_animated_asset(scene: &mut Scene, go: ObjectId, component: &str, property: &str, value: &str) -> bool {
+    let Some(cid) = scene.find_component_by_name(go, component) else { return false };
+    let mut a = AssetRefAccess { target: property, write: true, found: false, value: value.to_owned() };
     if let Some(e) = scene.component_mut(cid) {
         e.data.describe(&mut a);
     }

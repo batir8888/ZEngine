@@ -105,6 +105,15 @@ namespace ZEngine
         public WaitForSeconds(float seconds) { remaining = seconds; }
     }
 
+    // Suspends a coroutine for `seconds` of unscaled (real) time, ignoring Time.timeScale.
+    public sealed class WaitForSecondsRealtime : YieldInstruction
+    {
+        public float waitTime { get; set; }
+        internal float remaining;
+        public WaitForSecondsRealtime(float time) { waitTime = time; remaining = time; }
+        public void Reset() { remaining = waitTime; }
+    }
+
     public sealed class WaitForEndOfFrame : YieldInstruction { }
     public sealed class WaitForFixedUpdate : YieldInstruction { }
 
@@ -130,14 +139,19 @@ namespace ZEngine
         internal Coroutine(IEnumerator routine) { Routine = routine; }
 
         // Advances the routine by one frame. Returns false when finished.
-        internal bool Step(float dt)
+        internal bool Step(float dt, float unscaledDt = -1f)
         {
             if (Stopped || Finished) return false;
+            float udt = unscaledDt >= 0f ? unscaledDt : dt;
             switch (_wait)
             {
                 case WaitForSeconds ws:
                     ws.remaining -= dt;
                     if (ws.remaining > 0f) return true;
+                    break;
+                case WaitForSecondsRealtime wsr:
+                    wsr.remaining -= udt;
+                    if (wsr.remaining > 0f) return true;
                     break;
                 case WaitUntil wu:
                     if (!wu.predicate()) return true;
@@ -166,10 +180,10 @@ namespace ZEngine
     {
         public MonoBehaviour Target = null!;
         public Action? Awake, OnEnable, Start, Update, LateUpdate, FixedUpdate, OnDisable, OnDestroy;
-        public Action<Collision>? OnCollisionEnter, OnCollisionExit;
-        public Action<Collider>? OnTriggerEnter, OnTriggerExit;
-        public Action<Collision2D>? OnCollisionEnter2D, OnCollisionExit2D;
-        public Action<Collider2D>? OnTriggerEnter2D, OnTriggerExit2D;
+        public Action<Collision>? OnCollisionEnter, OnCollisionStay, OnCollisionExit;
+        public Action<Collider>? OnTriggerEnter, OnTriggerStay, OnTriggerExit;
+        public Action<Collision2D>? OnCollisionEnter2D, OnCollisionStay2D, OnCollisionExit2D;
+        public Action<Collider2D>? OnTriggerEnter2D, OnTriggerStay2D, OnTriggerExit2D;
         public readonly List<Coroutine> Coroutines = new();
         public bool Destroyed;
     }

@@ -83,6 +83,9 @@ pub struct TileAsset {
     pub collider: i32,
     /// Rule tile: the first matching rule wins, else the default sprite (frames\[0\]).
     pub rules: Vec<TileRule>,
+    /// Custom physics shape polygons in normalized `[0..1, 0..1]` cell space (bottom-left origin), used when
+    /// `collider == TileCollider::Sprite` (falls back to the sprite's `.meta` `physicsShape`, then to full cell).
+    pub physics_shapes: Vec<Vec<Vec2>>,
 }
 
 impl Default for TileAsset {
@@ -98,6 +101,7 @@ impl Default for TileAsset {
             color: Color::WHITE,
             collider: TileCollider::Sprite as i32,
             rules: Vec::new(),
+            physics_shapes: Vec::new(),
         }
     }
 }
@@ -158,6 +162,7 @@ impl TileAsset {
                 _ => TileCollider::Sprite as i32,
             },
             rules: Vec::new(),
+            physics_shapes: parse_shapes(o.get("physicsShapes")),
         };
         if let Some(f) = o.get("frame").and_then(Json::as_f64) {
             t.frames = vec![f as i32];
@@ -211,8 +216,41 @@ impl TileAsset {
                 .collect();
             o.insert("rules".into(), Json::Array(rules));
         }
+        if !self.physics_shapes.is_empty() {
+            let shapes: Vec<Json> = self
+                .physics_shapes
+                .iter()
+                .map(|poly| Json::Array(poly.iter().map(|p| json!([p.x, p.y])).collect()))
+                .collect();
+            o.insert("physicsShapes".into(), Json::Array(shapes));
+        }
         j
     }
+}
+
+fn parse_shapes(j: Option<&Json>) -> Vec<Vec<Vec2>> {
+    let Some(polys) = j.and_then(Json::as_array) else { return Vec::new() };
+    let mut out = Vec::new();
+    for poly in polys {
+        let Some(pts) = poly.as_array() else { continue };
+        let mut ring = Vec::with_capacity(pts.len());
+        for pt in pts {
+            if let Some(a) = pt.as_array()
+                && a.len() >= 2
+                && let (Some(x), Some(y)) = (a[0].as_f64(), a[1].as_f64())
+            {
+                ring.push(Vec2::new(x as f32, y as f32));
+            } else if let Some(o) = pt.as_object()
+                && let (Some(x), Some(y)) = (o.get("x").and_then(Json::as_f64), o.get("y").and_then(Json::as_f64))
+            {
+                ring.push(Vec2::new(x as f32, y as f32));
+            }
+        }
+        if ring.len() >= 3 {
+            out.push(ring);
+        }
+    }
+    out
 }
 
 /// One painted cell of a palette.

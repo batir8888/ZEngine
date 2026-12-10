@@ -229,26 +229,47 @@ impl EditorApp {
                 let fill = d.spans.len() < 60000;
                 let edge = Color::rgba(0.2, 0.85, 1.0, 1.0);
                 let inner = Color::rgba(0.25, 0.6, 1.0, 0.35);
+                let is_2d = d.is_2d();
                 let at = |i: i32| {
                     let mut p = d.span_position(i);
-                    p.y += lift;
+                    if is_2d {
+                        p.z -= lift;
+                    } else {
+                        p.y += lift;
+                    }
                     p
                 };
                 for i in 0..d.spans.len() {
                     let p = at(i as i32);
-                    let (x0, x1, z0, z1) = (p.x - c * 0.5, p.x + c * 0.5, p.z - c * 0.5, p.z + c * 0.5);
                     let link = |k: usize| d.links.get(i * 8 + k).copied().unwrap_or(-1);
-                    if link(0) < 0 {
-                        lines.push((Vec3::new(x1, p.y, z0), Vec3::new(x1, p.y, z1), edge, true));
-                    }
-                    if link(4) < 0 {
-                        lines.push((Vec3::new(x0, p.y, z0), Vec3::new(x0, p.y, z1), edge, true));
-                    }
-                    if link(2) < 0 {
-                        lines.push((Vec3::new(x0, p.y, z1), Vec3::new(x1, p.y, z1), edge, true));
-                    }
-                    if link(6) < 0 {
-                        lines.push((Vec3::new(x0, p.y, z0), Vec3::new(x1, p.y, z0), edge, true));
+                    if is_2d {
+                        let (x0, x1, y0, y1) = (p.x - c * 0.5, p.x + c * 0.5, p.y - c * 0.5, p.y + c * 0.5);
+                        if link(0) < 0 {
+                            lines.push((Vec3::new(x1, y0, p.z), Vec3::new(x1, y1, p.z), edge, true));
+                        }
+                        if link(4) < 0 {
+                            lines.push((Vec3::new(x0, y0, p.z), Vec3::new(x0, y1, p.z), edge, true));
+                        }
+                        if link(2) < 0 {
+                            lines.push((Vec3::new(x0, y1, p.z), Vec3::new(x1, y1, p.z), edge, true));
+                        }
+                        if link(6) < 0 {
+                            lines.push((Vec3::new(x0, y0, p.z), Vec3::new(x1, y0, p.z), edge, true));
+                        }
+                    } else {
+                        let (x0, x1, z0, z1) = (p.x - c * 0.5, p.x + c * 0.5, p.z - c * 0.5, p.z + c * 0.5);
+                        if link(0) < 0 {
+                            lines.push((Vec3::new(x1, p.y, z0), Vec3::new(x1, p.y, z1), edge, true));
+                        }
+                        if link(4) < 0 {
+                            lines.push((Vec3::new(x0, p.y, z0), Vec3::new(x0, p.y, z1), edge, true));
+                        }
+                        if link(2) < 0 {
+                            lines.push((Vec3::new(x0, p.y, z1), Vec3::new(x1, p.y, z1), edge, true));
+                        }
+                        if link(6) < 0 {
+                            lines.push((Vec3::new(x0, p.y, z0), Vec3::new(x1, p.y, z0), edge, true));
+                        }
                     }
                     if fill {
                         for k in [0, 2] {

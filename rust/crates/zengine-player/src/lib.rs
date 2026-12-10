@@ -331,8 +331,8 @@ pub fn cursor_lock(mode: i32) -> CursorLock {
 }
 
 /// Applies what scripts asked of the window this frame (Screen.fullScreen / SetResolution, Cursor.visible /
-/// lockState). `last_cursor` is the (visible, lock) state applied so far.
-fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut (i32, i32)) {
+/// lockState / SetCursor). `last_cursor` is `(visible, lock, custom_version)` applied so far.
+fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut (i32, i32, u64)) {
     let fullscreen = engine.fullscreen_request.get();
     let [rw, rh] = engine.resolution_request.get();
     if fullscreen >= 0 || rw > 0 {
@@ -345,10 +345,20 @@ fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut
         engine.fullscreen_request.set(-1);
         engine.resolution_request.set([0, 0]);
     }
-    let cursor = (engine.cursor_visible.get(), engine.cursor_lock.get());
-    if cursor != *last_cursor {
-        window.set_cursor_state(cursor.0 != 0, cursor_lock(cursor.1));
-        *last_cursor = cursor;
+    let cur_vis_lock = (engine.cursor_visible.get(), engine.cursor_lock.get());
+    if cur_vis_lock != (last_cursor.0, last_cursor.1) {
+        window.set_cursor_state(cur_vis_lock.0 != 0, cursor_lock(cur_vis_lock.1));
+        last_cursor.0 = cur_vis_lock.0;
+        last_cursor.1 = cur_vis_lock.1;
+    }
+    let ver = engine.custom_cursor_version.get();
+    if ver != last_cursor.2 {
+        let req = engine.custom_cursor.borrow();
+        match req.as_ref() {
+            Some(c) => window.set_custom_cursor(Some((&c.rgba, c.width, c.height, c.hotspot_x, c.hotspot_y))),
+            None => window.set_custom_cursor(None),
+        }
+        last_cursor.2 = ver;
     }
 }
 
@@ -473,7 +483,7 @@ struct Game {
     dynamic_resolution: dynamic_resolution::DynamicResolution,
     ui: UiDrawData,          // reused every frame
     recycled_ui: UiDrawData, // returned from RenderThread::join for zero-alloc reuse
-    last_cursor: (i32, i32),
+    last_cursor: (i32, i32, u64),
     remote: Option<remote::Remote>,
 }
 
@@ -595,7 +605,7 @@ impl Game {
             dynamic_resolution: Default::default(),
             ui: UiDrawData::default(),
             recycled_ui: UiDrawData::default(),
-            last_cursor: (-1, -1),
+            last_cursor: (-1, -1, 0),
             remote,
             args,
         })

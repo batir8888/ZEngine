@@ -52,8 +52,8 @@ pub use post::{PostProcess, PostSettings, Volume, post_process_disabled, resolve
 pub use probes::{PROBE_REFRESH_NAMES, ProbeRefresh, ProbeVolume, ReflectionProbe};
 pub use rendering::{
     CAMERA_ANTIALIASING_NAMES, CAMERA_CLEAR_NAMES, Camera, CameraClear, GATE_FIT_NAMES, GateFit, LIGHTMAPPING_NAMES,
-    Light, LightType, LodGroup, MeshRenderer, SkinnedMeshRenderer, SortingGroup, SpriteRenderer, camera_view,
-    focal_length_to_fov, fov_to_focal_length,
+    Light, LightType, LodGroup, MeshRenderer, SkinnedMeshRenderer, SortingGroup, SpriteDrawMode, SpriteRenderer,
+    camera_view, focal_length_to_fov, fov_to_focal_length,
 };
 pub use script::ScriptComponent;
 pub use terrain::{HeightmapImage, Terrain, TerrainGeometry};
@@ -62,7 +62,12 @@ pub use tilemap::{
     grid_of, tile_key, tile_key_x, tile_key_y,
 };
 pub use timeline::PlayableDirector;
-pub use ui::{Canvas, CanvasScaleMode, RectTransform, TextAlign, UIButton, UIImage, UISlider, UIText, UIToggle};
+pub use ui::{
+    Canvas, CanvasGroup, CanvasRenderMode, CanvasScaleMode, CanvasScreenMatchMode, ContentSizeFitter, FitMode,
+    HorizontalLayoutGroup, LayoutElement, LayoutGroupBase, Mask, RectMask2D, RectTransform, ScrollMovementType,
+    ScrollRect, TextAlign, UIButton, UIImage, UINavigationMode, UIOutline, UIShadow, UISlider, UIText, UIToggle,
+    VerticalLayoutGroup,
+};
 pub use uidocument::UIDocument;
 
 use zengine_core::{Json, ObjectId};

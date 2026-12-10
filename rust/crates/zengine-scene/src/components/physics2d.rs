@@ -19,6 +19,10 @@ pub struct Rigidbody2D {
     pub angular_drag: f32,
     pub gravity_scale: f32,
     pub freeze_rotation: bool,
+    /// Bitmask: 1 FreezePositionX, 2 FreezePositionY, 4 FreezeRotation (Unity `RigidbodyConstraints2D`).
+    pub constraints: i32,
+    /// 0 None, 1 Interpolate, 2 Extrapolate (Unity `RigidbodyInterpolation2D`).
+    pub interpolation: i32,
     pub continuous: bool,
     pub simulated: bool,
 }
@@ -32,6 +36,8 @@ impl Default for Rigidbody2D {
             angular_drag: 0.05,
             gravity_scale: 1.0,
             freeze_rotation: false,
+            constraints: 0,
+            interpolation: 0,
             continuous: false,
             simulated: true,
         }
@@ -48,7 +54,22 @@ impl Component for Rigidbody2D {
         ar.float(&p_range("linearDrag", 0.0, 100.0), &mut self.linear_drag);
         ar.float(&p_range("angularDrag", 0.0, 100.0), &mut self.angular_drag);
         ar.float(&p("gravityScale"), &mut self.gravity_scale);
+        let prev_fr = self.freeze_rotation;
+        let prev_c = self.constraints;
         ar.bool(&p("freezeRotation"), &mut self.freeze_rotation);
+        ar.int(&p("constraints"), &mut self.constraints);
+        if ar.reading() {
+            if self.freeze_rotation != prev_fr {
+                if self.freeze_rotation {
+                    self.constraints |= 4;
+                } else {
+                    self.constraints &= !4;
+                }
+            } else if self.constraints != prev_c {
+                self.freeze_rotation = (self.constraints & 4) != 0;
+            }
+        }
+        ar.choice(&p("interpolation"), &mut self.interpolation, &["None", "Interpolate", "Extrapolate"]);
         ar.bool(&p("continuous"), &mut self.continuous);
         ar.bool(&p("simulated"), &mut self.simulated);
     }

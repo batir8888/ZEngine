@@ -9,7 +9,7 @@ use zengine_math::{Quat, Vec3};
 use zengine_scene::Scene;
 use zengine_scene::components::Animator;
 
-use crate::animated::{read_animated, resolve_animation_path, split_property, write_animated};
+use crate::animated::{read_animated, resolve_animation_path, split_property, write_animated, write_animated_asset};
 use crate::assets::{load_clip, load_controller};
 use crate::clip::{AnimationClip, AnimationEvent};
 use crate::controller::{
@@ -127,6 +127,40 @@ struct PathBind {
     go: Option<ObjectId>,
 }
 
+/// One animated asset-reference property of one object: highest-weight sample wins.
+#[derive(Clone)]
+struct AssetValue {
+    go: ObjectId,
+    channel: usize,
+    path: u32,
+    value: String,
+    weight: f32,
+}
+
+/// Discrete asset-reference values keyed by object and channel, in insertion order.
+#[derive(Default)]
+struct AssetMap {
+    entries: Vec<(u64, AssetValue)>,
+    index: FastMap<u64, usize>,
+}
+
+impl AssetMap {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index.clear();
+    }
+    fn get(&self, key: u64) -> Option<&AssetValue> {
+        self.index.get(&key).map(|&i| &self.entries[i].1)
+    }
+    fn entry(&mut self, key: u64, init: impl FnOnce() -> AssetValue) -> &mut AssetValue {
+        let i = *self.index.entry(key).or_insert_with(|| {
+            self.entries.push((key, init()));
+            self.entries.len() - 1
+        });
+        &mut self.entries[i].1
+    }
+}
+
 /// The objects and channels of a clip's bindings below a root, resolved once per structure version.
 struct ClipBinds {
     /// Keeps the clip's allocation, so no other clip takes its address (the key) while this entry lives; a clip
@@ -134,8 +168,10 @@ struct ClipBinds {
     _clip: Weak<AnimationClip>,
     version: u64,
     paths: Vec<PathBind>,
-    /// Per binding: its path (index into `paths`) and channel; `None` for empty curves.
+    /// Per numeric binding: its path (index into `paths`) and channel; `None` for empty curves.
     targets: Vec<Option<(u32, u32)>>,
+    /// Per asset-ref binding: its path (index into `paths`) and channel; `None` for empty curves.
+    object_targets: Vec<Option<(u32, u32)>>,
 }
 
 /// Interned channels and paths and resolved bindings, kept between frames.
@@ -163,7 +199,9 @@ struct TransformWrite {
 #[derive(Default)]
 struct PoseScratch {
     result: ValueMap,
+    result_assets: AssetMap,
     layer: ValueMap,
+    layer_assets: AssetMap,
     reference: ValueMap,
     samples: Vec<Sample>,
     writes: Vec<TransformWrite>,
@@ -245,7 +283,24 @@ impl Evaluator {
             });
             targets.push(Some((slot, self.channel_of(&b.component, &b.property) as u32)));
         }
-        ClipBinds { _clip: Arc::downgrade(clip), version, paths, targets }
+        let mut object_targets = Vec::with_capacity(clip.object_bindings.len());
+        for b in &clip.object_bindings {
+            if b.curve.is_empty() {
+                object_targets.push(None);
+                continue;
+            }
+            let path = self.path_id(&b.path);
+            let slot = *slot_of.entry(path).or_insert_with(|| {
+                paths.push(PathBind {
+                    path,
+                    name_at: last_segment_at(&b.path),
+                    go: resolve_animation_path(scene, root, &b.path),
+                });
+                paths.len() as u32 - 1
+            });
+            object_targets.push(Some((slot, self.channel_of(&b.component, &b.property) as u32)));
+        }
+        ClipBinds { _clip: Arc::downgrade(clip), version, paths, targets, object_targets }
     }
 
     fn prepare(&mut self, scene: &Scene, root: ObjectId, samples: &[Sample]) {
@@ -276,7 +331,13 @@ impl Evaluator {
         }
     }
 
-    fn evaluate_prepared(&self, root: ObjectId, samples: &[Sample], out: &mut ValueMap) {
+    fn evaluate_prepared(
+        &self,
+        root: ObjectId,
+        samples: &[Sample],
+        out: &mut ValueMap,
+        mut out_assets: Option<&mut AssetMap>,
+    ) {
         for s in samples {
             if s.weight <= 0.0 {
                 continue;
@@ -295,12 +356,40 @@ impl Evaluator {
                 v.sum += b.curve.evaluate(time) * s.weight;
                 v.weight += s.weight;
             }
+            if let Some(assets) = out_assets.as_deref_mut() {
+                for (b, target) in clip.object_bindings.iter().zip(&cb.object_targets) {
+                    let Some((slot, channel)) = *target else { continue };
+                    let p = &cb.paths[slot as usize];
+                    let Some(go) = p.go else { continue };
+                    let Some(val) = b.curve.evaluate(time) else { continue };
+                    let channel = channel as usize;
+                    let a = assets.entry(value_key(go, channel), || AssetValue {
+                        go,
+                        channel,
+                        path: p.path,
+                        value: String::new(),
+                        weight: 0.0,
+                    });
+                    if a.weight <= 0.0 || s.weight > a.weight {
+                        a.value.clear();
+                        a.value.push_str(val);
+                        a.weight = s.weight;
+                    }
+                }
+            }
         }
     }
 
-    fn evaluate(&mut self, scene: &Scene, root: ObjectId, samples: &[Sample], out: &mut ValueMap) {
+    fn evaluate(
+        &mut self,
+        scene: &Scene,
+        root: ObjectId,
+        samples: &[Sample],
+        out: &mut ValueMap,
+        out_assets: Option<&mut AssetMap>,
+    ) {
         self.prepare(scene, root, samples);
-        self.evaluate_prepared(root, samples, out);
+        self.evaluate_prepared(root, samples, out, out_assets);
     }
 
     fn populate_rest(&self, scene: &mut Scene, root: ObjectId, samples: &[Sample], rest: &mut FastMap<u64, f32>) {
@@ -328,7 +417,7 @@ impl Evaluator {
 
     /// Writes the final values; the Transform parts of an object are applied together so Euler/quaternion
     /// components stay consistent.
-    fn write(&self, scene: &mut Scene, values: &ValueMap, writes: &mut Vec<TransformWrite>) {
+    fn write(&self, scene: &mut Scene, values: &ValueMap, assets: &AssetMap, writes: &mut Vec<TransformWrite>) {
         writes.clear();
         for (_, a) in &values.entries {
             if a.weight <= 0.0 || scene.get(a.go).is_none() {
@@ -418,6 +507,13 @@ impl Evaluator {
                 t.local_rotation = q.normalized();
             }
         }
+        for (_, a) in &assets.entries {
+            if a.weight <= 0.0 || scene.get(a.go).is_none() {
+                continue;
+            }
+            let ch = &self.channels[a.channel];
+            write_animated_asset(scene, a.go, &ch.component, &ch.property, &a.value);
+        }
     }
 
     /// The current value of an animated property (for blending over the pose below).
@@ -440,8 +536,9 @@ fn mask_allows(mask: &[String], path: &str) -> bool {
 pub fn sample(scene: &mut Scene, root: ObjectId, clip: &Arc<AnimationClip>, time: f32) {
     let mut ev = Evaluator::default();
     let mut values = ValueMap::default();
-    ev.evaluate(scene, root, &[Sample { clip: clip.clone(), time, weight: 1.0 }], &mut values);
-    ev.write(scene, &values, &mut Vec::new());
+    let mut assets = AssetMap::default();
+    ev.evaluate(scene, root, &[Sample { clip: clip.clone(), time, weight: 1.0 }], &mut values, Some(&mut assets));
+    ev.write(scene, &values, &assets, &mut Vec::new());
 }
 
 /// Playables: weighted clip samples per layer, blended like Animator layers and written to the hierarchy under
@@ -449,6 +546,7 @@ pub fn sample(scene: &mut Scene, root: ObjectId, clip: &Arc<AnimationClip>, time
 pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer], output_weight: f32) {
     let mut ev = Evaluator::default();
     let mut result = ValueMap::default();
+    let mut result_assets = AssetMap::default();
     for (li, l) in layers.iter().enumerate() {
         if l.weight <= 0.0 {
             continue;
@@ -460,10 +558,10 @@ pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer],
             samples.push(Sample { clip: clip.clone(), time: s.time, weight: s.weight });
             reference.push(Sample { clip: clip.clone(), time: 0.0, weight: s.weight });
         }
-        let (mut layer, mut refs) = (ValueMap::default(), ValueMap::default());
-        ev.evaluate(scene, root, &samples, &mut layer);
+        let (mut layer, mut layer_assets, mut refs) = (ValueMap::default(), AssetMap::default(), ValueMap::default());
+        ev.evaluate(scene, root, &samples, &mut layer, (!l.additive).then_some(&mut layer_assets));
         if l.additive {
-            ev.evaluate(scene, root, &reference, &mut refs);
+            ev.evaluate(scene, root, &reference, &mut refs, None);
         }
         for (key, v) in &layer.entries {
             if v.weight <= 0.0 || !mask_allows(&l.mask, ev.path(v)) {
@@ -487,6 +585,21 @@ pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer],
             r.sum = out;
             r.weight = 1.0;
         }
+        if !l.additive {
+            for (key, a) in &layer_assets.entries {
+                if a.weight <= 0.0 || !mask_allows(&l.mask, &ev.paths[a.path as usize]) {
+                    continue;
+                }
+                if li == 0 || l.weight >= 0.5 || result_assets.get(*key).is_none() {
+                    let r = result_assets.entry(*key, || a.clone());
+                    r.go = a.go;
+                    r.channel = a.channel;
+                    r.path = a.path;
+                    r.value.clone_from(&a.value);
+                    r.weight = 1.0;
+                }
+            }
+        }
     }
     if output_weight < 1.0 {
         let keys: Vec<u64> = result.entries.iter().map(|(k, _)| *k).collect();
@@ -496,8 +609,11 @@ pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer],
             let e = result.entry(k, || r);
             e.sum = cur + (r.get() - cur) * output_weight.max(0.0);
         }
+        if output_weight < 0.5 {
+            result_assets.clear();
+        }
     }
-    ev.write(scene, &result, &mut Vec::new());
+    ev.write(scene, &result, &result_assets, &mut Vec::new());
 }
 
 // ---- state machines ---------------------------------------------------------------------------------------
@@ -843,11 +959,12 @@ impl AnimationSystem {
         if rt.controller.is_none() || rt.layers.is_empty() {
             return;
         }
-        let PoseScratch { result, layer, reference, samples, writes } = scratch;
+        let PoseScratch { result, result_assets, layer, layer_assets, reference, samples, writes } = scratch;
         result.clear();
+        result_assets.clear();
         samples.clear();
         Self::layer_samples(rt, &rt.layers[0], samples, false);
-        eval.evaluate(scene, root, samples, result);
+        eval.evaluate(scene, root, samples, result, Some(result_assets));
         for li in 1..rt.layers.len() {
             let l = &rt.layers[li];
             if l.weight <= 0.0 {
@@ -858,12 +975,13 @@ impl AnimationSystem {
             samples.clear();
             Self::layer_samples(rt, l, samples, false);
             layer.clear();
+            layer_assets.clear();
             reference.clear();
-            eval.evaluate(scene, root, samples, layer);
+            eval.evaluate(scene, root, samples, layer, (!additive).then_some(layer_assets));
             if additive {
                 samples.clear();
                 Self::layer_samples(rt, &rt.layers[li], samples, true); // the pose the layer adds on top of
-                eval.evaluate(scene, root, samples, reference);
+                eval.evaluate(scene, root, samples, reference, None);
             }
             for (key, v) in &layer.entries {
                 if v.weight <= 0.0 || !mask_allows(&mask, eval.path(v)) {
@@ -893,9 +1011,24 @@ impl AnimationSystem {
                 r.sum = out;
                 r.weight = 1.0;
             }
+            if !additive {
+                for (key, a) in &layer_assets.entries {
+                    if a.weight <= 0.0 || !mask_allows(&mask, &eval.paths[a.path as usize]) {
+                        continue;
+                    }
+                    if weight >= 0.5 || result_assets.get(*key).is_none() {
+                        let r = result_assets.entry(*key, || a.clone());
+                        r.go = a.go;
+                        r.channel = a.channel;
+                        r.path = a.path;
+                        r.value.clone_from(&a.value);
+                        r.weight = 1.0;
+                    }
+                }
+            }
         }
         samples.clear(); // holds the clips
-        eval.write(scene, result, writes);
+        eval.write(scene, result, result_assets, writes);
     }
 
     fn blend_pose_prepared(
@@ -906,15 +1039,17 @@ impl AnimationSystem {
         rest: &FastMap<u64, f32>,
         scratch: &mut PoseScratch,
     ) {
-        let PoseScratch { result, layer, reference, .. } = scratch;
+        let PoseScratch { result, result_assets, layer, layer_assets, reference, .. } = scratch;
         result.clear();
-        eval.evaluate_prepared(root, base_samples, result);
+        result_assets.clear();
+        eval.evaluate_prepared(root, base_samples, result, Some(result_assets));
         for (weight, additive, mask, lsamples, rsamples) in extra_layers {
             layer.clear();
+            layer_assets.clear();
             reference.clear();
-            eval.evaluate_prepared(root, lsamples, layer);
+            eval.evaluate_prepared(root, lsamples, layer, (!*additive).then_some(layer_assets));
             if *additive {
-                eval.evaluate_prepared(root, rsamples, reference);
+                eval.evaluate_prepared(root, rsamples, reference, None);
             }
             for (key, v) in &layer.entries {
                 if v.weight <= 0.0 || !mask_allows(mask, eval.path(v)) {
@@ -936,6 +1071,21 @@ impl AnimationSystem {
                 r.path = v.path;
                 r.sum = out;
                 r.weight = 1.0;
+            }
+            if !*additive {
+                for (key, a) in &layer_assets.entries {
+                    if a.weight <= 0.0 || !mask_allows(mask, &eval.paths[a.path as usize]) {
+                        continue;
+                    }
+                    if *weight >= 0.5 || result_assets.get(*key).is_none() {
+                        let r = result_assets.entry(*key, || a.clone());
+                        r.go = a.go;
+                        r.channel = a.channel;
+                        r.path = a.path;
+                        r.value.clone_from(&a.value);
+                        r.weight = 1.0;
+                    }
+                }
             }
         }
     }
@@ -1016,7 +1166,7 @@ impl AnimationSystem {
             });
             for scratch in scratches {
                 let mut scratch = scratch.into_inner().unwrap_or_else(|e| e.into_inner());
-                self.eval.write(scene, &scratch.result, &mut scratch.writes);
+                self.eval.write(scene, &scratch.result, &scratch.result_assets, &mut scratch.writes);
             }
         }
         if self.runtimes.len() > seen.len() {

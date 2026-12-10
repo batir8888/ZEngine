@@ -244,3 +244,52 @@ fn assets_and_collider() {
     assert!(h.hit && h.game_object == level && h.point.y.abs() < 0.01, "{h:?}"); // the ladder does not collide
     w.shutdown();
 }
+
+#[test]
+fn custom_tile_physics_shapes_and_concave_triangulation() {
+    let db = AssetDatabase::new();
+    // Thin vertical wall on the left 20% of the tile + concave L-shape tile.
+    let thin = library::register_transient(&TileAsset {
+        collider: TileCollider::Sprite as i32,
+        physics_shapes: vec![vec![Vec2::new(0.0, 0.0), Vec2::new(0.2, 0.0), Vec2::new(0.2, 1.0), Vec2::new(0.0, 1.0)]],
+        ..Default::default()
+    });
+    let l_shape = library::register_transient(&TileAsset {
+        collider: TileCollider::Sprite as i32,
+        physics_shapes: vec![vec![
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 0.3),
+            Vec2::new(0.3, 0.3),
+            Vec2::new(0.3, 1.0),
+            Vec2::new(0.0, 1.0),
+        ]],
+        ..Default::default()
+    });
+
+    let (mut s, level, tm_id) = grid_scene(true);
+    let col = s.add_component(level, "TilemapCollider2D").unwrap();
+    {
+        let tm = s.get_as_mut::<Tilemap>(tm_id).unwrap();
+        tm.set_tile(0, 0, &thin, 0);
+        // Flip X moves the thin wall from x=[0..0.2] to x=[0.8..1.0] in cell (2, 0).
+        tm.set_tile(2, 0, &thin, TILE_FLIP_X);
+        tm.set_tile(5, 0, &l_shape, 0);
+    }
+    update_tilemap_colliders(&db, &mut s);
+    let polys = &s.get_as::<TilemapCollider2D>(col).unwrap().polygons;
+    assert_eq!(polys.len(), 3, "three custom-shaped tiles emit exact polygons");
+
+    let mut w = Physics2DWorld::default();
+    w.begin_play(&s, Vec2::new(0.0, 0.0), &[u32::MAX; 32]);
+    // Cell (0,0): thin wall at x=0.1 hits, open right side at x=0.7 misses.
+    assert!(w.raycast(Vec2::new(0.1, 2.0), Vec2::new(0.0, -1.0), 5.0, u32::MAX, false).hit);
+    assert!(!w.raycast(Vec2::new(0.7, 2.0), Vec2::new(0.0, -1.0), 5.0, u32::MAX, false).hit);
+    // Cell (2,0) flipped X: x=2.2 misses, x=2.9 hits.
+    assert!(!w.raycast(Vec2::new(2.2, 2.0), Vec2::new(0.0, -1.0), 5.0, u32::MAX, false).hit);
+    assert!(w.raycast(Vec2::new(2.9, 2.0), Vec2::new(0.0, -1.0), 5.0, u32::MAX, false).hit);
+    // Concave L-shape at cell (5,0): upper-right notch (5.7, 0.7) is empty, bottom arm (5.7, 0.15) is solid!
+    assert!(w.overlap_point(Vec2::new(5.7, 0.7), u32::MAX, false).is_empty(), "concave notch must stay open");
+    assert!(!w.overlap_point(Vec2::new(5.7, 0.15), u32::MAX, false).is_empty(), "L-shape lower arm must be solid");
+    w.shutdown();
+}

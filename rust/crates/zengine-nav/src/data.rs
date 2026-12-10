@@ -106,20 +106,55 @@ impl NavMeshData {
         }
     }
 
-    /// Span under/near a position: within `vertical` of its floor. -1 when there is none.
+    /// True when this navmesh lies in the 2D XY plane (grid axes X/Y, `span.y` stores plane Z).
+    pub fn is_2d(&self) -> bool {
+        self.settings.is_2d
+    }
+
+    /// Surface normal of the navigation plane (`+Y` in 3D XZ, `-Z` in 2D XY).
+    pub fn normal(&self) -> Vec3 {
+        if self.settings.is_2d { Vec3::new(0.0, 0.0, -1.0) } else { Vec3::UP }
+    }
+
+    /// Continuous grid coordinates `(gx, gz)` for world point `p` (X/Z in 3D, X/Y in 2D).
+    pub fn grid_coords(&self, p: Vec3) -> (f32, f32) {
+        if self.settings.is_2d {
+            ((p.x - self.origin.x) / self.cell, (p.y - self.origin.y) / self.cell)
+        } else {
+            ((p.x - self.origin.x) / self.cell, (p.z - self.origin.z) / self.cell)
+        }
+    }
+
+    /// Coordinate along the normal axis (`p.y` in 3D, `p.z` in 2D).
+    pub fn height_of(&self, p: Vec3) -> f32 {
+        if self.settings.is_2d { p.z } else { p.y }
+    }
+
+    /// Planar distance of vector `v` (XZ in 3D, XY in 2D).
+    pub fn planar_len(&self, v: Vec3) -> f32 {
+        if self.settings.is_2d { (v.x * v.x + v.y * v.y).sqrt() } else { (v.x * v.x + v.z * v.z).sqrt() }
+    }
+
+    /// Projects `p` onto a span's surface plane (`span_h` = `span.y`).
+    pub fn on_plane(&self, p: Vec3, span_h: f32) -> Vec3 {
+        if self.settings.is_2d { Vec3::new(p.x, p.y, span_h) } else { Vec3::new(p.x, span_h, p.z) }
+    }
+
+    /// Span under/near a position: within `vertical` of its floor/plane. -1 when there is none.
     pub fn span_at(&self, p: Vec3, vertical: f32) -> i32 {
         if self.width <= 0 {
             return -1;
         }
-        let x = ((p.x - self.origin.x) / self.cell).floor() as i32;
-        let z = ((p.z - self.origin.z) / self.cell).floor() as i32;
+        let (gx, gz) = self.grid_coords(p);
+        let (x, z) = (gx.floor() as i32, gz.floor() as i32);
         if !self.in_grid(x, z) {
             return -1;
         }
         let c = self.column(x, z);
+        let h = self.height_of(p);
         let (mut best, mut best_dy) = (-1, f32::MAX);
         for s in self.columns[c]..self.columns[c + 1] {
-            let dy = (p.y - self.spans[s as usize].y).abs();
+            let dy = (h - self.spans[s as usize].y).abs();
             if dy <= vertical && dy < best_dy {
                 best_dy = dy;
                 best = s as i32;
@@ -128,14 +163,22 @@ impl NavMeshData {
         best
     }
 
-    /// Centre of a span's cell at its floor height.
+    /// Centre of a span's cell at its floor height (3D XZ) or plane Z (2D XY).
     pub fn span_position(&self, s: i32) -> Vec3 {
         let s = s as usize;
-        Vec3::new(
-            self.origin.x + (self.span_x[s] as f32 + 0.5) * self.cell,
-            self.spans[s].y,
-            self.origin.z + (self.span_z[s] as f32 + 0.5) * self.cell,
-        )
+        if self.settings.is_2d {
+            Vec3::new(
+                self.origin.x + (self.span_x[s] as f32 + 0.5) * self.cell,
+                self.origin.y + (self.span_z[s] as f32 + 0.5) * self.cell,
+                self.spans[s].y,
+            )
+        } else {
+            Vec3::new(
+                self.origin.x + (self.span_x[s] as f32 + 0.5) * self.cell,
+                self.spans[s].y,
+                self.origin.z + (self.span_z[s] as f32 + 0.5) * self.cell,
+            )
+        }
     }
 
     pub fn in_grid(&self, x: i32, z: i32) -> bool {
@@ -156,12 +199,21 @@ impl NavMeshData {
             lo = lo.min(s.y);
             hi = hi.max(s.y);
         }
-        b.encapsulate_point(Vec3::new(self.origin.x, lo, self.origin.z));
-        b.encapsulate_point(Vec3::new(
-            self.origin.x + self.width as f32 * self.cell,
-            hi,
-            self.origin.z + self.depth as f32 * self.cell,
-        ));
+        if self.settings.is_2d {
+            b.encapsulate_point(Vec3::new(self.origin.x, self.origin.y, lo));
+            b.encapsulate_point(Vec3::new(
+                self.origin.x + self.width as f32 * self.cell,
+                self.origin.y + self.depth as f32 * self.cell,
+                hi,
+            ));
+        } else {
+            b.encapsulate_point(Vec3::new(self.origin.x, lo, self.origin.z));
+            b.encapsulate_point(Vec3::new(
+                self.origin.x + self.width as f32 * self.cell,
+                hi,
+                self.origin.z + self.depth as f32 * self.cell,
+            ));
+        }
         b
     }
 
@@ -172,13 +224,17 @@ impl NavMeshData {
         let mut j = Map::new();
         j.insert("format".into(), json!("zengine.navmesh"));
         j.insert("version".into(), json!(1));
-        j.insert(
-            "settings".into(),
-            json!({
-                "agentRadius": s.agent_radius, "agentHeight": s.agent_height, "maxSlope": s.max_slope,
-                "stepHeight": s.step_height, "cellSize": s.cell_size, "cellHeight": s.cell_height,
-            }),
-        );
+        let mut st = Map::new();
+        st.insert("agentRadius".into(), json!(s.agent_radius));
+        st.insert("agentHeight".into(), json!(s.agent_height));
+        st.insert("maxSlope".into(), json!(s.max_slope));
+        st.insert("stepHeight".into(), json!(s.step_height));
+        st.insert("cellSize".into(), json!(s.cell_size));
+        st.insert("cellHeight".into(), json!(s.cell_height));
+        if s.is_2d {
+            st.insert("is2D".into(), json!(true));
+        }
+        j.insert("settings".into(), Json::Object(st));
         j.insert("origin".into(), json!([self.origin.x, self.origin.y, self.origin.z]));
         j.insert("width".into(), json!(self.width));
         j.insert("depth".into(), json!(self.depth));
@@ -213,6 +269,7 @@ impl NavMeshData {
             step_height: f(s, "stepHeight", 0.4),
             cell_size: f(s, "cellSize", 0.0),
             cell_height: f(s, "cellHeight", 0.05),
+            is_2d: s.and_then(|o| o.get("is2D")).and_then(Json::as_bool).unwrap_or(false),
         };
         if let Some(o) = j.get("origin").and_then(Json::as_array).filter(|o| o.len() == 3) {
             let c = |k: usize| o[k].as_f64().unwrap_or(0.0) as f32;

@@ -705,6 +705,7 @@ pub struct EditorApp {
     last_script_poll: f64,
     last_backup: f64,
     applied_cursor: (i32, i32),
+    applied_custom_cursor: (bool, u64),
     /// Profiler window paused (frames are not recorded).
     pub profiler_paused: bool,
     pub auto: AutomationState,
@@ -880,6 +881,7 @@ impl EditorApp {
             last_script_poll: 0.0,
             last_backup: 0.0,
             applied_cursor: (1, 0),
+            applied_custom_cursor: (false, 0),
             profiler_paused: false,
             auto: AutomationState { frames: args.frames, ..Default::default() },
             remote: Default::default(),
@@ -1747,6 +1749,23 @@ impl EditorApp {
                     w.set_cursor_state(want.0 != 0, lock);
                 }
                 self.applied_cursor = want;
+            }
+            let want_custom = (active, if active { e.custom_cursor_version.get() } else { 0 });
+            if want_custom != self.applied_custom_cursor {
+                if let Some(w) = self.window.as_mut() {
+                    if active {
+                        let req = e.custom_cursor.borrow();
+                        match req.as_ref() {
+                            Some(c) => {
+                                w.set_custom_cursor(Some((&c.rgba, c.width, c.height, c.hotspot_x, c.hotspot_y)));
+                            }
+                            None => w.set_custom_cursor(None),
+                        }
+                    } else {
+                        w.set_custom_cursor(None);
+                    }
+                }
+                self.applied_custom_cursor = want_custom;
             }
         }
         {

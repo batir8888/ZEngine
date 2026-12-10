@@ -54,6 +54,12 @@ pub struct Light2D {
     /// Freeform lights: the polygon (object space, `[[x, y], ...]`) and how far the light fades out around it.
     pub shape_path: Json,
     pub shape_light_falloff_size: f32,
+    /// Volumetric 2D light beam rendered additively (with 2D shadow casting).
+    pub volumetric_enabled: bool,
+    /// Intensity of the additive volumetric light beam.
+    pub volume_intensity: f32,
+    /// Strength of 2D shadows inside the volumetric light beam (0..1).
+    pub shadow_volume_intensity: f32,
 }
 
 impl Default for Light2D {
@@ -75,6 +81,9 @@ impl Default for Light2D {
             normal_map_distance: 3.0,
             shape_path: Self::default_shape(),
             shape_light_falloff_size: 0.5,
+            volumetric_enabled: false,
+            volume_intensity: 1.0,
+            shadow_volume_intensity: 0.75,
         }
     }
 }
@@ -117,6 +126,9 @@ impl Component for Light2D {
         ar.choice(&p("normalMapQuality"), &mut self.normal_map_quality, &NORMAL_MAP_QUALITY_NAMES);
         ar.float(&p("normalMapDistance"), &mut self.normal_map_distance);
         ar.float(&p("shapeLightFalloffSize"), &mut self.shape_light_falloff_size);
+        ar.bool(&p("volumetricEnabled"), &mut self.volumetric_enabled);
+        ar.float(&p_range("volumeIntensity", 0.0, 10.0), &mut self.volume_intensity);
+        ar.float(&p_range("shadowVolumeIntensity", 0.0, 1.0), &mut self.shadow_volume_intensity);
         ar.raw(&p("shapePath").hidden(), &mut self.shape_path);
         if ar.reading() && !self.shape_path.is_array() {
             self.shape_path = Self::default_shape();

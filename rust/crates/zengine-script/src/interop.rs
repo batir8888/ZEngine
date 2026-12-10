@@ -378,7 +378,7 @@ impl Default for NativeApi {
     }
 }
 
-/// Physics event kinds delivered to scripts (+4 for the 2D variants: OnCollisionEnter2D ... OnTriggerExit2D).
+/// Physics event kinds delivered to scripts.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PhysicsMessage {
@@ -386,6 +386,8 @@ pub enum PhysicsMessage {
     CollisionExit = 1,
     TriggerEnter = 2,
     TriggerExit = 3,
+    CollisionStay = 4,
+    TriggerStay = 5,
 }
 
 /// Messages sent from native to managed script instances.

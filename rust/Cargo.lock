@@ -4256,6 +4256,7 @@ dependencies = [
  "zengine-math",
  "zengine-platform",
  "zengine-scene",
+ "zengine-tilemap",
 ]
 
 [[package]]

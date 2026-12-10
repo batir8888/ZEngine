@@ -11,7 +11,7 @@ use winit::event::{DeviceEvent, DeviceId, ElementState, Ime, MouseButton, MouseS
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::PhysicalKey;
 use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
-use winit::window::{CursorGrabMode, Fullscreen, WindowAttributes, WindowId};
+use winit::window::{Cursor, CursorGrabMode, CursorIcon, CustomCursor, Fullscreen, WindowAttributes, WindowId};
 use zengine_math::Vec2;
 
 use crate::input::{self, CursorLock, InputEvent, PointerKind, PointerSample};
@@ -209,6 +209,29 @@ impl Window {
             input::input().forget_mouse();
         }
         self.state.lock = lock;
+    }
+
+    /// Sets a custom RGBA cursor image with hotspot, or restores the default system cursor when `None`.
+    pub fn set_custom_cursor(&mut self, custom: Option<(&[u8], u32, u32, u16, u16)>) {
+        match custom {
+            Some((rgba, w, h, hx, hy)) if w > 0 && h > 0 && w <= u16::MAX as u32 && h <= u16::MAX as u32 => {
+                let hx = hx.min((w - 1) as u16);
+                let hy = hy.min((h - 1) as u16);
+                match CustomCursor::from_rgba(rgba.to_vec(), w as u16, h as u16, hx, hy) {
+                    Ok(source) => {
+                        let cursor = self.event_loop.create_custom_cursor(source);
+                        self.native().set_cursor(Cursor::Custom(cursor));
+                    }
+                    Err(e) => {
+                        zengine_core::log_warn!("Cursor.SetCursor: invalid custom cursor image: {e}");
+                        self.native().set_cursor(Cursor::Icon(CursorIcon::Default));
+                    }
+                }
+            }
+            _ => {
+                self.native().set_cursor(Cursor::Icon(CursorIcon::Default));
+            }
+        }
     }
 }
 

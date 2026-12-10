@@ -505,3 +505,38 @@ fn many_animators_pose_and_fire_events_in_parallel() {
         assert!(near(p.y, 0.5, EPS), "{p:?}");
     }
 }
+
+#[test]
+fn sprite_frame_object_curves() {
+    let (_dir, mut db) = project();
+    let mut walk = AnimationClip { name: "SpriteWalk".into(), length: 0.6, looping: false, ..Default::default() };
+    {
+        let ob = walk.get_or_add_object("", "SpriteRenderer", "sprite");
+        ob.curve.keys.push(zengine_anim::ObjectKeyframe { time: 0.0, value: "sheet#walk_0".into() });
+        ob.curve.keys.push(zengine_anim::ObjectKeyframe { time: 0.2, value: "sheet#walk_1".into() });
+        ob.curve.keys.push(zengine_anim::ObjectKeyframe { time: 0.4, value: "sheet#walk_2".into() });
+    }
+    let walk_ref = save_clip(&mut db, &mut walk);
+    let loaded = load_clip(&mut db, &walk_ref).expect("loaded");
+    assert_eq!(loaded.object_bindings.len(), 1);
+    assert_eq!(loaded.object_bindings[0].curve.keys.len(), 3);
+    assert_eq!(loaded.object_bindings[0].curve.evaluate(0.05), Some("sheet#walk_0"));
+    assert_eq!(loaded.object_bindings[0].curve.evaluate(0.25), Some("sheet#walk_1"));
+    assert_eq!(loaded.object_bindings[0].curve.evaluate(0.55), Some("sheet#walk_2"));
+
+    let mut scene = Scene::new();
+    let go = scene.create("Hero", None);
+    let sr = scene.add_component(go, "SpriteRenderer").unwrap();
+    let anim = scene.add_component(go, "Animator").unwrap();
+    scene.get_as_mut::<Animator>(anim).unwrap().clip = walk_ref;
+
+    let mut sys = AnimationSystem::new();
+    sys.begin_play();
+    sys.update(&mut db, &mut scene, 0.05);
+    assert_eq!(scene.get_as::<zengine_scene::components::SpriteRenderer>(sr).unwrap().sprite, "sheet#walk_0");
+    sys.update(&mut db, &mut scene, 0.2);
+    assert_eq!(scene.get_as::<zengine_scene::components::SpriteRenderer>(sr).unwrap().sprite, "sheet#walk_1");
+    sys.update(&mut db, &mut scene, 0.2);
+    assert_eq!(scene.get_as::<zengine_scene::components::SpriteRenderer>(sr).unwrap().sprite, "sheet#walk_2");
+    sys.end_play();
+}

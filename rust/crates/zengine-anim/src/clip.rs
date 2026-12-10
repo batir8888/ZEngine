@@ -161,6 +161,82 @@ pub struct AnimationEvent {
     pub int_parameter: i32,
 }
 
+/// A discrete keyframe storing an asset reference string (e.g. SpriteRenderer.sprite `"guid#subsprite"`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectKeyframe {
+    pub time: f32,
+    pub value: String,
+}
+
+/// Stepped curve of asset-reference keyframes (Unity `PPtrCurve` equivalent).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjectCurve {
+    pub keys: Vec<ObjectKeyframe>,
+}
+
+impl ObjectCurve {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn end_time(&self) -> f32 {
+        self.keys.last().map_or(0.0, |k| k.time)
+    }
+
+    pub fn sort(&mut self) {
+        self.keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    }
+
+    pub fn set(&mut self, time: f32, value: impl Into<String>) {
+        let value = value.into();
+        if let Some(k) = self.keys.iter_mut().find(|k| (k.time - time).abs() < 1e-4) {
+            k.time = time;
+            k.value = value;
+        } else {
+            self.keys.push(ObjectKeyframe { time, value });
+            self.sort();
+        }
+    }
+
+    pub fn remove(&mut self, time: f32) -> bool {
+        if let Some(i) = self.keys.iter().position(|k| (k.time - time).abs() < 1e-4) {
+            self.keys.remove(i);
+            return true;
+        }
+        false
+    }
+
+    /// Constant/stepped lookup: the last keyframe at or before `time` (or the first if `time` precedes all keys).
+    pub fn evaluate(&self, time: f32) -> Option<&str> {
+        let first = self.keys.first()?;
+        if time < first.time {
+            return Some(&first.value);
+        }
+        let idx = self.keys.partition_point(|k| k.time <= time + 1e-6);
+        Some(&self.keys[idx.saturating_sub(1)].value)
+    }
+}
+
+/// One animated asset-reference property (e.g. `SpriteRenderer.sprite`) in an [`AnimationClip`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectBinding {
+    pub path: String,
+    pub component: String,
+    pub property: String,
+    pub curve: ObjectCurve,
+}
+
+impl ObjectBinding {
+    pub fn new(path: &str, component: &str, property: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            component: component.to_owned(),
+            property: property.to_owned(),
+            curve: ObjectCurve::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AnimationClip {
     pub name: String,
@@ -168,13 +244,22 @@ pub struct AnimationClip {
     /// Seconds; the last key time unless overridden.
     pub length: f32,
     pub bindings: Vec<AnimationBinding>,
+    /// Discrete asset-reference tracks (e.g. frame-by-frame `SpriteRenderer.sprite` animation).
+    pub object_bindings: Vec<ObjectBinding>,
     /// Sorted by time.
     pub events: Vec<AnimationEvent>,
 }
 
 impl Default for AnimationClip {
     fn default() -> Self {
-        Self { name: String::new(), looping: true, length: 0.0, bindings: Vec::new(), events: Vec::new() }
+        Self {
+            name: String::new(),
+            looping: true,
+            length: 0.0,
+            bindings: Vec::new(),
+            object_bindings: Vec::new(),
+            events: Vec::new(),
+        }
     }
 }
 
@@ -192,7 +277,9 @@ pub(crate) fn get_i32(o: &Map<String, Json>, k: &str, def: i32) -> i32 {
 }
 impl AnimationClip {
     pub fn recalculate_length(&mut self) {
-        self.length = self.bindings.iter().map(|b| b.curve.end_time()).fold(0.0, f32::max);
+        let num_end = self.bindings.iter().map(|b| b.curve.end_time()).fold(0.0, f32::max);
+        let obj_end = self.object_bindings.iter().map(|b| b.curve.end_time()).fold(0.0, f32::max);
+        self.length = num_end.max(obj_end);
     }
 
     /// Puts the rotation keys of each object on one side of the quaternion sphere: every key on the side of the one
@@ -260,6 +347,27 @@ impl AnimationClip {
         }
     }
 
+    pub fn find_object(&self, path: &str, component: &str, property: &str) -> Option<usize> {
+        self.object_bindings.iter().position(|b| b.path == path && b.component == component && b.property == property)
+    }
+
+    pub fn get_or_add_object(&mut self, path: &str, component: &str, property: &str) -> &mut ObjectBinding {
+        let i = match self.find_object(path, component, property) {
+            Some(i) => i,
+            None => {
+                self.object_bindings.push(ObjectBinding::new(path, component, property));
+                self.object_bindings.len() - 1
+            }
+        };
+        &mut self.object_bindings[i]
+    }
+
+    pub fn remove_object(&mut self, index: usize) {
+        if index < self.object_bindings.len() {
+            self.object_bindings.remove(index);
+        }
+    }
+
     pub fn to_json(&self) -> Json {
         let mut j = Map::new();
         j.insert("format".into(), "zengine.animation".into());
@@ -285,6 +393,27 @@ impl AnimationClip {
             })
             .collect();
         j.insert("curves".into(), Json::Array(curves));
+        if !self.object_bindings.is_empty() {
+            let oc: Vec<Json> = self
+                .object_bindings
+                .iter()
+                .map(|b| {
+                    let mut c = Map::new();
+                    c.insert("path".into(), b.path.clone().into());
+                    c.insert("component".into(), b.component.clone().into());
+                    c.insert("property".into(), b.property.clone().into());
+                    let keys: Vec<Json> = b
+                        .curve
+                        .keys
+                        .iter()
+                        .map(|k| Json::Array(vec![Json::from(k.time), Json::from(k.value.clone())]))
+                        .collect();
+                    c.insert("keys".into(), Json::Array(keys));
+                    Json::Object(c)
+                })
+                .collect();
+            j.insert("objectCurves".into(), Json::Array(oc));
+        }
         if !self.events.is_empty() {
             let ev: Vec<Json> = self
                 .events
@@ -335,6 +464,31 @@ impl AnimationClip {
                 b.curve.sort();
             }
             clip.bindings.push(b);
+        }
+        for key_name in ["objectCurves", "assetCurves"] {
+            for c in o.get(key_name).and_then(Json::as_array).into_iter().flatten() {
+                let Some(c) = c.as_object() else { continue };
+                let mut b = ObjectBinding::new(
+                    &get_str(c, "path", ""),
+                    &get_str(c, "component", "SpriteRenderer"),
+                    &get_str(c, "property", "sprite"),
+                );
+                if let Some(keys) = c.get("keys").and_then(Json::as_array) {
+                    for k in keys {
+                        if let Some(arr) = k.as_array().filter(|a| a.len() >= 2) {
+                            let time = arr[0].as_f64().unwrap_or(0.0) as f32;
+                            let value = arr[1].as_str().unwrap_or("").to_owned();
+                            b.curve.keys.push(ObjectKeyframe { time, value });
+                        } else if let Some(ko) = k.as_object() {
+                            let time = get_f32(ko, "time", 0.0);
+                            let value = get_str(ko, "value", "");
+                            b.curve.keys.push(ObjectKeyframe { time, value });
+                        }
+                    }
+                    b.curve.sort();
+                }
+                clip.object_bindings.push(b);
+            }
         }
         if let Some(events) = o.get("events").and_then(Json::as_array) {
             for e in events {

@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 #[cfg(not(target_os = "emscripten"))]
@@ -126,6 +126,10 @@ struct VoiceState {
     slot: usize,
     /// Cleared by the callback when a non-looping sound ends.
     playing: Arc<AtomicBool>,
+    /// Current playback frame reported by the callback thread.
+    position_frames: Arc<AtomicU64>,
+    source_sample_rate: u32,
+    paused: bool,
     /// Current parameters (volume 0 while virtual) and the last ones the callback received.
     params: VoiceParams,
     sent: Option<VoiceParams>,
@@ -134,6 +138,22 @@ struct VoiceState {
     last_pos: Option<Vec3>,
     virtualized: bool,
     audibility: f32,
+}
+
+/// Main-thread state of an overlapping one-shot voice (`PlayOneShot` / `PlayClipAtPoint`).
+struct OneShotState {
+    slot: usize,
+    playing: Arc<AtomicBool>,
+    owner_comp: Option<ObjectId>,
+    fixed_pos: Option<Vec3>,
+    volume_scale: f32,
+    ignore_listener_pause: bool,
+    spatial_blend: f32,
+    min_distance: f32,
+    max_distance: f32,
+    rolloff_mode: i32,
+    params: VoiceParams,
+    sent: Option<VoiceParams>,
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +177,7 @@ pub struct AudioSystem {
     headless: bool,
     master: f32,
     muted: bool,
+    listener_paused: bool,
     max_real_voices: usize,
     /// Runtime multipliers per group (linear).
     group_volumes: HashMap<String, f32>,
@@ -171,6 +192,7 @@ pub struct AudioSystem {
     file_cache: HashMap<String, Arc<[u8]>>,
 
     voices: BTreeMap<ObjectId, VoiceState>,
+    one_shots: Vec<OneShotState>,
     listener: Listener,
     last_listener: Option<Vec3>,
     last_update: Instant,
@@ -346,6 +368,7 @@ impl AudioSystem {
             headless: false,
             master: 1.0,
             muted: false,
+            listener_paused: false,
             max_real_voices: 32,
             group_volumes: HashMap::new(),
             mixer: AudioMixerAsset::default(),
@@ -354,6 +377,7 @@ impl AudioSystem {
             import_version: u64::MAX,
             file_cache: HashMap::new(),
             voices: BTreeMap::new(),
+            one_shots: Vec::new(),
             listener: Listener { pos: Vec3::ZERO, forward: Vec3::FORWARD, up: Vec3::UP, velocity: Vec3::ZERO },
             last_listener: None,
             last_update: Instant::now(),
@@ -413,6 +437,7 @@ impl AudioSystem {
             zone: DEFAULT_ZONE,
         });
         self.voices.clear();
+        self.one_shots.clear();
         self.transition = None;
         true
     }
@@ -427,6 +452,7 @@ impl AudioSystem {
         // The device stops first (its callback owns the graph and the voices), then the streaming worker.
         drop(self.output.take());
         self.voices.clear();
+        self.one_shots.clear();
         self.transition = None;
     }
 
@@ -450,6 +476,14 @@ impl AudioSystem {
     }
     pub fn muted(&self) -> bool {
         self.muted
+    }
+
+    /// Global `AudioListener.pause`: pauses every source and one-shot without `ignore_listener_pause`.
+    pub fn set_listener_pause(&mut self, paused: bool) {
+        self.listener_paused = paused;
+    }
+    pub fn listener_pause(&self) -> bool {
+        self.listener_paused
     }
 
     fn output_volume(&self) -> f32 {
@@ -625,11 +659,17 @@ impl AudioSystem {
                 out.send(Command::Stop(state.slot));
                 out.free_slots.push(state.slot);
             }
+            for os in &self.one_shots {
+                out.send(Command::Stop(os.slot));
+                out.free_slots.push(os.slot);
+            }
             out.zone[0] = 0.0;
             let [wet, room_size, damping] = out.zone;
             out.send(Command::Zone { wet, room_size, damping });
         }
         self.voices.clear();
+        self.one_shots.clear();
+        self.listener_paused = false;
         self.last_listener = None;
     }
 
@@ -760,18 +800,21 @@ impl AudioSystem {
         let spatial = src.spatial_blend > 0.01;
         let pos = scene.position(owner);
         let gain = if src.mute { 0.0 } else { src.volume };
-        let mut params = VoiceParams { volume: gain, pitch: src.pitch, ..Default::default() };
+        let effective_paused = self.listener_paused && !src.ignore_listener_pause;
+        let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
         if spatial {
             (params.pan, params.doppler) = spatialize(&self.listener, pos, Vec3::ZERO, src);
             if src.rolloff_mode == 2 {
                 params.volume *= custom_gain(&self.listener, pos, src);
             }
         }
+        let source_sample_rate = source.sample_rate();
         let Some(out) = &mut self.output else { return false };
         let group = out.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
         let slot = out.alloc_slot();
         let playing = Arc::new(AtomicBool::new(true));
-        let mut v = Voice::new(source, group, out.sample_rate, playing.clone());
+        let position_frames = Arc::new(AtomicU64::new(0));
+        let mut v = Voice::with_position(source, group, out.sample_rate, playing.clone(), position_frames.clone());
         v.params = params;
         v.looping = src.looping;
         out.send(Command::Play(slot, Box::new(v)));
@@ -783,6 +826,9 @@ impl AudioSystem {
             VoiceState {
                 slot,
                 playing,
+                position_frames,
+                source_sample_rate,
+                paused: false,
                 params,
                 sent: Some(params),
                 gain: params.volume,
@@ -792,6 +838,165 @@ impl AudioSystem {
             },
         );
         true
+    }
+
+    /// Plays an overlapping clip through an AudioSource without stopping its primary voice or other one-shots.
+    pub fn play_one_shot(
+        &mut self,
+        scene: &Scene,
+        db: &AssetDatabase,
+        component: ObjectId,
+        clip_ref: &str,
+        volume_scale: f32,
+    ) -> bool {
+        if clip_ref.is_empty() {
+            return false;
+        }
+        let Some(src) = scene.get_as::<AudioSource>(component).cloned() else { return false };
+        let Some(owner) = scene.component_owner(component) else { return false };
+        if !self.ensure_started() {
+            return false;
+        }
+        let rel = db.path_from_ref(clip_ref);
+        if rel.is_empty() {
+            return false;
+        }
+        let file = db.absolute_path(&rel);
+        if self.import_version != db.version() {
+            self.import_cache.clear();
+            self.import_version = db.version();
+        }
+        let import = self.import_cache.entry(rel.clone()).or_insert_with(|| audio_import_settings(db, &rel)).clone();
+        let Some((source, feed)) = self.open_source(&file, &import, false) else { return false };
+
+        let spatial = src.spatial_blend > 0.01;
+        let pos = scene.position(owner);
+        let scale = volume_scale.max(0.0);
+        let gain = if src.mute { 0.0 } else { src.volume * scale };
+        let effective_paused = self.listener_paused && !src.ignore_listener_pause;
+        let mut params = VoiceParams { volume: gain, pitch: src.pitch, paused: effective_paused, ..Default::default() };
+        if spatial {
+            (params.pan, params.doppler) = spatialize(&self.listener, pos, Vec3::ZERO, &src);
+            if src.rolloff_mode == 2 {
+                params.volume *= custom_gain(&self.listener, pos, &src);
+            }
+        }
+        let Some(out) = &mut self.output else { return false };
+        let group = out.find_group(if src.group.is_empty() { "Master" } else { &src.group }).unwrap_or(0);
+        let slot = out.alloc_slot();
+        let playing = Arc::new(AtomicBool::new(true));
+        let mut v = Voice::new(source, group, out.sample_rate, playing.clone());
+        v.params = params;
+        out.send(Command::Play(slot, Box::new(v)));
+        if let Some(feed) = feed {
+            out.streams.add(feed);
+        }
+        self.one_shots.push(OneShotState {
+            slot,
+            playing,
+            owner_comp: Some(component),
+            fixed_pos: None,
+            volume_scale: scale,
+            ignore_listener_pause: src.ignore_listener_pause,
+            spatial_blend: src.spatial_blend,
+            min_distance: src.min_distance,
+            max_distance: src.max_distance,
+            rolloff_mode: src.rolloff_mode,
+            params,
+            sent: Some(params),
+        });
+        true
+    }
+
+    /// Plays a 3D one-shot clip at world `position` without creating a temporary GameObject.
+    pub fn play_clip_at_point(&mut self, db: &AssetDatabase, clip_ref: &str, position: Vec3, volume: f32) -> bool {
+        if clip_ref.is_empty() {
+            return false;
+        }
+        if !self.ensure_started() {
+            return false;
+        }
+        let rel = db.path_from_ref(clip_ref);
+        if rel.is_empty() {
+            return false;
+        }
+        let file = db.absolute_path(&rel);
+        if self.import_version != db.version() {
+            self.import_cache.clear();
+            self.import_version = db.version();
+        }
+        let import = self.import_cache.entry(rel.clone()).or_insert_with(|| audio_import_settings(db, &rel)).clone();
+        let Some((source, feed)) = self.open_source(&file, &import, false) else { return false };
+
+        let gain = volume.clamp(0.0, 1.0);
+        let dummy = AudioSource { spatial_blend: 1.0, volume: gain, ..Default::default() };
+        let mut params = VoiceParams { volume: gain, pitch: 1.0, paused: self.listener_paused, ..Default::default() };
+        (params.pan, params.doppler) = spatialize(&self.listener, position, Vec3::ZERO, &dummy);
+
+        let Some(out) = &mut self.output else { return false };
+        let slot = out.alloc_slot();
+        let playing = Arc::new(AtomicBool::new(true));
+        let mut v = Voice::new(source, 0, out.sample_rate, playing.clone());
+        v.params = params;
+        out.send(Command::Play(slot, Box::new(v)));
+        if let Some(feed) = feed {
+            out.streams.add(feed);
+        }
+        self.one_shots.push(OneShotState {
+            slot,
+            playing,
+            owner_comp: None,
+            fixed_pos: Some(position),
+            volume_scale: gain,
+            ignore_listener_pause: false,
+            spatial_blend: 1.0,
+            min_distance: dummy.min_distance,
+            max_distance: dummy.max_distance,
+            rolloff_mode: dummy.rolloff_mode,
+            params,
+            sent: Some(params),
+        });
+        true
+    }
+
+    pub fn pause(&mut self, component: ObjectId) {
+        if let Some(state) = self.voices.get_mut(&component) {
+            state.paused = true;
+            state.params.paused = true;
+            if let Some(out) = &mut self.output
+                && out.try_send(Command::Voice(state.slot, state.params))
+            {
+                state.sent = Some(state.params);
+            }
+        }
+    }
+
+    pub fn unpause(&mut self, component: ObjectId) {
+        if let Some(state) = self.voices.get_mut(&component) {
+            state.paused = false;
+            state.params.paused = self.listener_paused;
+            if let Some(out) = &mut self.output
+                && out.try_send(Command::Voice(state.slot, state.params))
+            {
+                state.sent = Some(state.params);
+            }
+        }
+    }
+
+    /// Current playback time in seconds (0 when stopped).
+    pub fn playback_time(&self, component: ObjectId) -> f32 {
+        let Some(state) = self.voices.get(&component) else { return 0.0 };
+        state.position_frames.load(Ordering::Relaxed) as f32 / state.source_sample_rate.max(1) as f32
+    }
+
+    /// Seeks a playing or paused AudioSource to `seconds`.
+    pub fn set_playback_time(&mut self, component: ObjectId, seconds: f32) {
+        let Some(state) = self.voices.get(&component) else { return };
+        let frame = (seconds.max(0.0) * state.source_sample_rate.max(1) as f32).round() as usize;
+        state.position_frames.store(frame as u64, Ordering::Relaxed);
+        if let Some(out) = &mut self.output {
+            out.send(Command::Seek(state.slot, frame));
+        }
     }
 
     pub fn stop(&mut self, component: ObjectId) {
@@ -804,7 +1009,7 @@ impl AudioSystem {
     }
 
     pub fn is_playing(&self, component: ObjectId) -> bool {
-        self.voices.get(&component).is_some_and(|v| v.playing.load(Ordering::Relaxed))
+        self.voices.get(&component).is_some_and(|v| v.playing.load(Ordering::Relaxed) && !v.paused)
     }
 
     /// Playing but silenced by the voice limit.
@@ -924,6 +1129,7 @@ impl AudioSystem {
                 v.doppler = 1.0;
             }
             v.pitch = src.pitch;
+            v.paused = state.paused || (self.listener_paused && !src.ignore_listener_pause);
             state.gain = gain;
             state.audibility = audibility;
             let group_volume =
@@ -952,6 +1158,52 @@ impl AudioSystem {
             if state.sent != Some(state.params) && out.try_send(Command::Voice(state.slot, state.params)) {
                 state.sent = Some(state.params);
             }
+        }
+
+        // Update and retire overlapping one-shot voices.
+        let mut i = 0;
+        while i < self.one_shots.len() {
+            if !self.one_shots[i].playing.load(Ordering::Relaxed) {
+                let os = self.one_shots.swap_remove(i);
+                out.send(Command::Stop(os.slot));
+                out.free_slots.push(os.slot);
+                continue;
+            }
+            let os = &mut self.one_shots[i];
+            if let Some(cid) = os.owner_comp {
+                if let (Some(src), Some(owner)) = (scene.get_as::<AudioSource>(cid), scene.component_owner(cid)) {
+                    let mut gain = if src.mute { 0.0 } else { src.volume * os.volume_scale };
+                    if src.spatial_blend > 0.01 {
+                        let p = scene.position(owner);
+                        (os.params.pan, os.params.doppler) = spatialize(&listener, p, Vec3::ZERO, src);
+                        if src.rolloff_mode == 2 {
+                            gain *= custom_gain(&listener, p, src);
+                        }
+                    } else {
+                        os.params.pan = [1.0, 1.0];
+                        os.params.doppler = 1.0;
+                    }
+                    os.params.volume = gain;
+                    os.params.pitch = src.pitch;
+                    os.params.paused = self.listener_paused && !src.ignore_listener_pause;
+                } else {
+                    os.params.paused = self.listener_paused && !os.ignore_listener_pause;
+                }
+            } else if let Some(pos) = os.fixed_pos {
+                let dummy = AudioSource {
+                    spatial_blend: os.spatial_blend,
+                    min_distance: os.min_distance,
+                    max_distance: os.max_distance,
+                    rolloff_mode: os.rolloff_mode,
+                    ..Default::default()
+                };
+                (os.params.pan, os.params.doppler) = spatialize(&listener, pos, Vec3::ZERO, &dummy);
+                os.params.paused = self.listener_paused && !os.ignore_listener_pause;
+            }
+            if os.sent != Some(os.params) && out.try_send(Command::Voice(os.slot, os.params)) {
+                os.sent = Some(os.params);
+            }
+            i += 1;
         }
     }
 }
@@ -1134,5 +1386,86 @@ mod tests {
 
         assert!(energy > 1.0, "the scenario produced sound");
         assert_eq!(crate::rt_check::violations(), before, "allocations or frees on the callback path");
+    }
+
+    #[test]
+    fn one_shot_pause_seek_and_listener_pause() {
+        zengine_scene::components::register_builtin_components();
+        let dir = tempfile::tempdir().unwrap();
+        let audio_dir = dir.path().join("Assets/Audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let clip_path = audio_dir.join("beep.wav");
+        write_tone(&clip_path, 1.0, 1);
+        let mut db = AssetDatabase::new();
+        db.set_project_root(dir.path());
+        db.refresh();
+        let clip_ref = db.ref_from_path("Assets/Audio/beep.wav");
+
+        let mut scene = Scene::new();
+        let go = scene.create("Speaker", None);
+        let src = scene.add_component(go, "AudioSource").unwrap();
+        {
+            let s = scene.get_as_mut::<AudioSource>(src).unwrap();
+            s.clip = clip_ref.clone();
+            s.play_on_awake = false;
+            s.looping = true;
+        }
+        let ui_go = scene.create("UiSpeaker", None);
+        let ui_src = scene.add_component(ui_go, "AudioSource").unwrap();
+        {
+            let s = scene.get_as_mut::<AudioSource>(ui_src).unwrap();
+            s.clip = clip_ref.clone();
+            s.play_on_awake = false;
+            s.ignore_listener_pause = true;
+            s.looping = true;
+        }
+
+        let mut audio = AudioSystem::new();
+        audio.set_headless(true);
+        assert!(audio.ensure_started());
+
+        // Play, advance, check playback_time, pause & verify silence/frozen time, seek, unpause.
+        assert!(audio.play(&scene, &db, src));
+        let mut buf = vec![0.0f32; 4800 * 2];
+        audio.update(&scene);
+        audio.read_frames(&mut buf);
+        let t1 = audio.playback_time(src);
+        assert!(t1 > 0.05 && t1 < 0.25, "t1={t1}");
+
+        audio.pause(src);
+        assert!(!audio.is_playing(src));
+        audio.update(&scene);
+        audio.read_frames(&mut buf);
+        let energy_paused: f32 = buf.iter().map(|x| x * x).sum();
+        assert!(energy_paused < 1e-6, "paused voice must be silent, energy={energy_paused}");
+        let t2 = audio.playback_time(src);
+        assert!((t2 - t1).abs() < 1e-3, "time froze while paused: {t1} vs {t2}");
+
+        audio.set_playback_time(src, 0.5);
+        audio.unpause(src);
+        audio.update(&scene);
+        audio.read_frames(&mut buf);
+        let t3 = audio.playback_time(src);
+        assert!(t3 >= 0.5, "seeked time={t3}");
+
+        // Global listener pause silences normal source, but ui_src with ignore_listener_pause keeps playing.
+        assert!(audio.play(&scene, &db, ui_src));
+        audio.set_listener_pause(true);
+        assert!(audio.listener_pause());
+        audio.update(&scene);
+        audio.read_frames(&mut buf);
+        let energy_ui: f32 = buf.iter().map(|x| x * x).sum();
+        assert!(energy_ui > 0.1, "ignore_listener_pause source must keep playing");
+
+        // PlayOneShot & PlayClipAtPoint produce audio even without looping voice.
+        audio.stop(src);
+        audio.stop(ui_src);
+        audio.set_listener_pause(false);
+        assert!(audio.play_one_shot(&scene, &db, src, &clip_ref, 0.8));
+        assert!(audio.play_clip_at_point(&db, &clip_ref, Vec3::ZERO, 0.5));
+        audio.update(&scene);
+        audio.read_frames(&mut buf);
+        let energy_oneshot: f32 = buf.iter().map(|x| x * x).sum();
+        assert!(energy_oneshot > 0.1, "one-shot clips must produce sound");
     }
 }

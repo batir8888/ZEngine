@@ -16,6 +16,7 @@ pub enum Format {
     Rgb9e5,
     R32Float,
     Rg32Float,
+    Rgba32Float,
     R32Uint,
     Bc1,
     Bc1Srgb,
@@ -54,6 +55,7 @@ impl Format {
             | Format::Depth32Float
             | Format::Depth24Stencil8 => (4, 1),
             Format::Rgba16Float | Format::Rg32Float => (8, 1),
+            Format::Rgba32Float => (16, 1),
             Format::Bc1 | Format::Bc1Srgb | Format::Bc4 | Format::Etc2Rgb | Format::Etc2RgbSrgb | Format::EacR => {
                 (8, 4)
             }

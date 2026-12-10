@@ -374,3 +374,161 @@ fn a_font_file_finds_its_bold_face_next_to_it() {
     assert_eq!(face("Roboto-Medium.ttf"), None);
     assert_eq!(zengine_ui::font::bold_face("builtin:Default"), None);
 }
+
+#[test]
+fn ui1_expand_groups_layouts_masks_scroll_rich_text_nav_and_pointer() {
+    use zengine_scene::components::{
+        Camera, CanvasGroup, CanvasRenderMode, CanvasScreenMatchMode, ContentSizeFitter, FitMode,
+        HorizontalLayoutGroup, LayoutElement, Mask, RectMask2D, ScrollRect, UIOutline, UIShadow, VerticalLayoutGroup,
+    };
+    use zengine_ui::UiInput;
+
+    register_builtin_components();
+    let mut scene = Scene::new();
+    let mut db = AssetDatabase::new();
+    let mut ui = UiSystem::new();
+    let mut data = UiDrawData::default();
+
+    // 1. CanvasScaler Expand mode on 21:9 (2520x1080) with 1920x1080 reference: scale = min(2520/1920, 1080/1080) = 1.0.
+    let canvas = scene.create("ExpandCanvas", None);
+    let (_, cv) = add::<Canvas>(&mut scene, canvas, "Canvas");
+    cv.scale_mode = CanvasScaleMode::ScaleWithScreenSize as i32;
+    cv.reference_resolution = Vec2::new(1920.0, 1080.0);
+    cv.screen_match_mode = CanvasScreenMatchMode::Expand as i32;
+
+    // 2. VerticalLayoutGroup + ContentSizeFitter + LayoutElement.
+    let panel = make_element(&mut scene, canvas, "VBox", Vec2::new(0.0, 0.0), Vec2::new(200.0, 300.0));
+    let (_, vlg) = add::<VerticalLayoutGroup>(&mut scene, panel, "VerticalLayoutGroup");
+    vlg.base.spacing = 10.0;
+    vlg.base.padding_top = 10.0;
+    vlg.base.padding_bottom = 10.0;
+    vlg.base.child_force_expand_height = false;
+    let (_, csf) = add::<ContentSizeFitter>(&mut scene, panel, "ContentSizeFitter");
+    csf.vertical_fit = FitMode::PreferredSize as i32;
+
+    let b1_go = make_element(&mut scene, panel, "Btn1", Vec2::new(0.0, 0.0), Vec2::new(100.0, 40.0));
+    let (b1, _) = add::<UIButton>(&mut scene, b1_go, "UIButton");
+    add::<UIImage>(&mut scene, b1_go, "UIImage");
+    let (_, le1) = add::<LayoutElement>(&mut scene, b1_go, "LayoutElement");
+    le1.preferred_height = 40.0;
+
+    let b2_go = make_element(&mut scene, panel, "Btn2", Vec2::new(0.0, 0.0), Vec2::new(100.0, 40.0));
+    let (b2, _) = add::<UIButton>(&mut scene, b2_go, "UIButton");
+    add::<UIImage>(&mut scene, b2_go, "UIImage");
+    let (_, le2) = add::<LayoutElement>(&mut scene, b2_go, "LayoutElement");
+    le2.preferred_height = 60.0;
+
+    // 3. HorizontalLayoutGroup with 2 children.
+    let hbox = make_element(&mut scene, canvas, "HBox", Vec2::new(400.0, 0.0), Vec2::new(220.0, 50.0));
+    let (_, hlg) = add::<HorizontalLayoutGroup>(&mut scene, hbox, "HorizontalLayoutGroup");
+    hlg.base.spacing = 20.0;
+    let hc1 = make_element(&mut scene, hbox, "H1", Vec2::new(0.0, 0.0), Vec2::new(50.0, 50.0));
+    let hc2 = make_element(&mut scene, hbox, "H2", Vec2::new(0.0, 0.0), Vec2::new(50.0, 50.0));
+
+    // 4. CanvasGroup blocking raycasts + alpha propagation.
+    let cg_go = make_element(&mut scene, canvas, "Group", Vec2::new(-500.0, 0.0), Vec2::new(100.0, 100.0));
+    let (_, cg) = add::<CanvasGroup>(&mut scene, cg_go, "CanvasGroup");
+    cg.alpha = 0.5;
+    cg.blocks_raycasts = false;
+    add::<UIImage>(&mut scene, cg_go, "UIImage");
+
+    // 5. RectMask2D + ScrollRect clipping & scrolling.
+    let sv = make_element(&mut scene, canvas, "ScrollView", Vec2::new(0.0, -300.0), Vec2::new(200.0, 100.0));
+    add::<RectMask2D>(&mut scene, sv, "RectMask2D");
+    let content = make_element(&mut scene, sv, "Content", Vec2::new(0.0, 0.0), Vec2::new(200.0, 400.0));
+    add::<UIImage>(&mut scene, content, "UIImage");
+    let (_, sr) = add::<ScrollRect>(&mut scene, sv, "ScrollRect");
+    sr.content = content;
+    sr.viewport = sv;
+
+    // 6. Mask with show_mask_graphic = false.
+    let mask_go = make_element(&mut scene, canvas, "MaskNode", Vec2::new(-500.0, -300.0), Vec2::new(80.0, 80.0));
+    let (_, m) = add::<Mask>(&mut scene, mask_go, "Mask");
+    m.show_mask_graphic = false;
+    add::<UIImage>(&mut scene, mask_go, "UIImage");
+
+    // 7. Rich Text + Outline + Shadow.
+    let rt_go = make_element(&mut scene, canvas, "RichLabel", Vec2::new(500.0, 200.0), Vec2::new(300.0, 80.0));
+    let (_, tx) = add::<UIText>(&mut scene, rt_go, "UIText");
+    tx.text = "<b>Hi</b> <color=#ff0000>Red</color>".into();
+    tx.rich_text = true;
+    add::<UIOutline>(&mut scene, rt_go, "UIOutline");
+    add::<UIShadow>(&mut scene, rt_go, "UIShadow");
+
+    // 8. WorldSpace canvas in front of a camera.
+    let cam_go = scene.create("MainCam", None);
+    scene.transform_mut(cam_go).local_position = Vec3::new(0.0, 0.0, -10.0);
+    add::<Camera>(&mut scene, cam_go, "Camera");
+    let wcanvas = scene.create("WorldCanvas", None);
+    scene.transform_mut(wcanvas).local_position = Vec3::new(0.0, 0.0, 0.0);
+    let (_, wrt) = add::<RectTransform>(&mut scene, wcanvas, "RectTransform");
+    wrt.size_delta = Vec2::new(4.0, 2.0);
+    let (_, wcv) = add::<Canvas>(&mut scene, wcanvas, "Canvas");
+    wcv.render_mode = CanvasRenderMode::WorldSpace as i32;
+    wcv.world_camera = cam_go;
+    let wpanel = make_element(&mut scene, wcanvas, "WorldPanel", Vec2::new(0.0, 0.0), Vec2::new(2.0, 1.0));
+    add::<UIImage>(&mut scene, wpanel, "UIImage");
+
+    ui.build(&scene, &mut db, 2520, 1080, &mut data);
+
+    // Check Expand scale == 1.0 (not distorted on 21:9).
+    assert!(near(ui.pixels_per_unit(panel), 1.0));
+    // Check ContentSizeFitter vertical size == padTop(10) + b1(40) + spacing(10) + b2(60) + padBot(10) = 130.
+    let (pmn, pmx) = ui.screen_rect(panel).unwrap();
+    assert!(near(pmx.y - pmn.y, 130.0), "panel height = {}", pmx.y - pmn.y);
+    // Check VerticalLayoutGroup stacked b2 below b1 (screen Y grows downwards).
+    let (b1mn, b1mx) = ui.screen_rect(b1_go).unwrap();
+    let (b2mn, b2mx) = ui.screen_rect(b2_go).unwrap();
+    assert!(b2mn.y > b1mx.y, "b2 ({b2mn:?}) should be below b1 ({b1mx:?})");
+    assert!(near(b1mx.y - b1mn.y, 40.0) && near(b2mx.y - b2mn.y, 60.0));
+    // Check HorizontalLayoutGroup placed hc2 to the right of hc1.
+    let (_, h1mx) = ui.screen_rect(hc1).unwrap();
+    let (h2mn, _) = ui.screen_rect(hc2).unwrap();
+    assert!(h2mn.x > h1mx.x, "H2 should be right of H1");
+
+    // Check RectMask2D produced a clipped batch.
+    assert!(data.batches.iter().any(|b| b.clip.is_some()), "RectMask2D must emit clipped batch");
+
+    // Check WorldSpace canvas projected inside viewport center.
+    let (wmn, wmx) = ui.screen_rect(wpanel).expect("world panel projected");
+    assert!(wmn.x < 1260.0 && wmx.x > 1260.0 && wmn.y < 540.0 && wmx.y > 540.0, "{wmn:?}..{wmx:?}");
+
+    // Check CanvasGroup blocks_raycasts = false: pointer over cg_go does NOT hit cg_go.
+    let cgc = center(&ui, cg_go);
+    ui.update_canvases(&mut scene, cgc, false, true, false);
+    assert!(!ui.pointer_over_ui(), "CanvasGroup with blocks_raycasts=false must not block raycasts");
+
+    // Check pointer enter / down / up / exit events.
+    let b1c = center(&ui, b1_go);
+    ui.update_canvases(&mut scene, b1c, false, true, false);
+    let pe = ui.take_pointer_events();
+    assert!(pe.iter().any(|e| e.kind == UiEventKind::PointerEnter && e.component == b1_go), "{pe:?}");
+    ui.update_canvases(&mut scene, b1c, true, true, false);
+    let pe = ui.take_pointer_events();
+    assert!(pe.iter().any(|e| e.kind == UiEventKind::PointerDown && e.component == b1_go), "{pe:?}");
+    ui.update_canvases(&mut scene, b1c, false, true, false);
+    let pe = ui.take_pointer_events();
+    assert!(pe.iter().any(|e| e.kind == UiEventKind::PointerUp && e.component == b1_go), "{pe:?}");
+    let ev = ui.take_events();
+    assert!(ev.iter().any(|e| e.kind == UiEventKind::Click && e.component == b1), "{ev:?}");
+
+    // Check keyboard/gamepad focus navigation from Btn1 down to Btn2 and submit!
+    ui.set_selected(b1_go);
+    assert_eq!(ui.selected(), b1_go);
+    ui.update_canvases_with_input(&mut scene, &UiInput { nav_y: -1, enabled: true, ..UiInput::default() }, false);
+    assert_eq!(ui.selected(), b2_go, "nav down moved focus to Btn2");
+    ui.update_canvases_with_input(&mut scene, &UiInput { submit: true, enabled: true, ..UiInput::default() }, false);
+    let ev = ui.take_events();
+    assert!(ev.iter().any(|e| e.kind == UiEventKind::Click && e.component == b2), "submit clicked Btn2: {ev:?}");
+
+    // Check ScrollRect wheel scrolling updates content anchored_position & normalized_position.
+    let svc = center(&ui, sv);
+    let before_y = scene.get_component::<RectTransform>(content).unwrap().anchored_position.y;
+    ui.update_canvases_with_input(
+        &mut scene,
+        &UiInput { mouse: svc, wheel: -2.0, enabled: true, ..UiInput::default() },
+        false,
+    );
+    let after_y = scene.get_component::<RectTransform>(content).unwrap().anchored_position.y;
+    assert!(after_y > before_y, "wheel scroll moved content: {before_y} -> {after_y}");
+}

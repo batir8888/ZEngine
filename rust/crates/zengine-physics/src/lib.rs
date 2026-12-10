@@ -17,6 +17,8 @@ pub enum PhysicsEventKind {
     CollisionExit,
     TriggerEnter,
     TriggerExit,
+    CollisionStay,
+    TriggerStay,
 }
 
 /// A contact or trigger overlap that started or ended during a step.

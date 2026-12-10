@@ -26,6 +26,8 @@ pub struct NavBuildSettings {
     pub cell_size: f32,
     /// Vertical rasterization step.
     pub cell_height: f32,
+    /// When true, bakes in the 2D XY plane from 2D colliders and TilemapCollider2D instead of 3D XZ geometry.
+    pub is_2d: bool,
 }
 
 impl Default for NavBuildSettings {
@@ -37,6 +39,7 @@ impl Default for NavBuildSettings {
             step_height: 0.4,
             cell_size: 0.0,
             cell_height: 0.05,
+            is_2d: false,
         }
     }
 }
@@ -88,6 +91,7 @@ impl Component for NavMeshSurface {
         ar.float(&p_range("maxSlope", 0.0, 60.0), &mut b.max_slope);
         ar.float(&p_range("stepHeight", 0.0, 2.0), &mut b.step_height);
         ar.float(&p_range("cellSize", 0.0, 1.0), &mut b.cell_size);
+        ar.bool(&p("is2D"), &mut b.is_2d);
         ar.choice(
             &p("collectObjects"),
             &mut self.collect_objects,
@@ -265,6 +269,8 @@ pub struct NavMeshAgent {
     pub area_mask: i32,
     pub update_position: bool,
     pub update_rotation: bool,
+    /// When false (2D XY games), prevents tilting X/Y axes when orienting the agent.
+    pub update_up_axis: bool,
     pub auto_traverse_off_mesh_link: bool,
     pub auto_repath: bool,
     // --- runtime (not serialized)
@@ -301,6 +307,7 @@ impl Default for NavMeshAgent {
             area_mask: -1,
             update_position: true,
             update_rotation: true,
+            update_up_axis: true,
             auto_traverse_off_mesh_link: true,
             auto_repath: true,
             has_destination: false,
@@ -339,6 +346,7 @@ impl Component for NavMeshAgent {
         ar.int(&p("areaMask"), &mut self.area_mask);
         ar.bool(&p("updatePosition"), &mut self.update_position);
         ar.bool(&p("updateRotation"), &mut self.update_rotation);
+        ar.bool(&p("updateUpAxis"), &mut self.update_up_axis);
         ar.bool(&p("autoTraverseOffMeshLink"), &mut self.auto_traverse_off_mesh_link);
         ar.bool(&p("autoRepath"), &mut self.auto_repath);
     }

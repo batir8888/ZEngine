@@ -319,8 +319,10 @@ unsafe extern "C" fn phys2d_query(
     cap: i32,
 ) -> i32 {
     bridge("phys2d_query", 0, |e| {
-        // The number of floats in `args` per kind.
-        const ARGS: [usize; 7] = [5, 6, 8, 5, 3, 5, 2];
+        // The number of floats in `args` per kind:
+        // 0 raycast, 1 circle_cast, 2 box_cast, 3 raycast_all, 4 overlap_circle, 5 overlap_box, 6 overlap_point,
+        // 7 circle_cast_all, 8 box_cast_all, 9 collider_cast (args: [collider_id_bits, dx, dy, dist, ignore_siblings]).
+        const ARGS: [usize; 10] = [5, 6, 8, 5, 3, 5, 2, 6, 8, 5];
         let Some(&n) = usize::try_from(kind).ok().and_then(|k| ARGS.get(k)) else { return 0 };
         if args.is_null() {
             return 0;
@@ -366,7 +368,14 @@ unsafe extern "C" fn phys2d_query(
             }
             4 => objects(w.overlap_circle(v(0), a[2], mask, triggers)),
             5 => objects(w.overlap_box(v(0), v(2), a[4], mask, triggers)),
-            _ => objects(w.overlap_point(v(0), mask, triggers)),
+            6 => objects(w.overlap_point(v(0), mask, triggers)),
+            7 => hit_list(&w.circle_cast_all(v(0), a[2], v(3), a[5], mask, triggers)),
+            8 => hit_list(&w.box_cast_all(v(0), v(2), a[4], v(5), a[7], mask, triggers)),
+            _ => {
+                let cid = a[0].to_bits();
+                let ignore_siblings = a[4] != 0.0;
+                hit_list(&w.collider_cast(cid, v(1), a[3], mask, triggers, ignore_siblings))
+            }
         }
     })
 }

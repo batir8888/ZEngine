@@ -568,6 +568,7 @@ impl Inner {
             Format::Rgb9e5 => vk::Format::E5B9G9R9_UFLOAT_PACK32,
             Format::R32Float => vk::Format::R32_SFLOAT,
             Format::Rg32Float => vk::Format::R32G32_SFLOAT,
+            Format::Rgba32Float => vk::Format::R32G32B32A32_SFLOAT,
             Format::R32Uint => vk::Format::R32_UINT,
             Format::Bc1 => vk::Format::BC1_RGBA_UNORM_BLOCK,
             Format::Bc1Srgb => vk::Format::BC1_RGBA_SRGB_BLOCK,

@@ -44,6 +44,88 @@ namespace ZEngine
         public static T? EntityIdToObject<T>(EntityId entityId) where T : Object => Object.FromEntityId(entityId) as T;
 
         public static bool EntityIdIsValid(EntityId entityId) => Object.FromEntityId(entityId) != null;
+
+        static string QueryTypeName(Type t)
+        {
+            if (t == typeof(GameObject)) return "Prefab";
+            if (t == typeof(Sprite)) return "Sprite";
+            if (t == typeof(Texture2D) || t == typeof(Texture)) return "Texture";
+            if (t == typeof(AudioClip)) return "Audio";
+            if (t == typeof(Font)) return "Font";
+            if (t == typeof(Material)) return "Material";
+            if (t == typeof(TextAsset)) return "Text";
+            if (typeof(ScriptableObject).IsAssignableFrom(t)) return "ScriptableObject";
+            if (t == typeof(AnimationClip)) return "AnimationClip";
+            if (typeof(TileBase).IsAssignableFrom(t)) return "Tile";
+            if (t == typeof(UIElements.VisualTreeAsset)) return "VisualTreeAsset";
+            if (t == typeof(UIElements.StyleSheet)) return "StyleSheet";
+            return "";
+        }
+
+        static Object? InstantiateLoaded(Type requestedType, string guid, string nativeType)
+        {
+            if (string.IsNullOrEmpty(guid)) return null;
+            if (requestedType == typeof(GameObject) || (requestedType == typeof(Object) && nativeType == "Prefab"))
+                return GameObject.FromPrefabRef(guid);
+            if (requestedType == typeof(Sprite) || (requestedType == typeof(Object) && nativeType == "Sprite"))
+                return Sprite.FromRef(guid);
+            if (requestedType == typeof(Texture2D) || requestedType == typeof(Texture) || (requestedType == typeof(Object) && nativeType == "Texture"))
+                return Texture2D.FromRef(guid);
+            if (requestedType == typeof(AudioClip) || (requestedType == typeof(Object) && nativeType == "Audio"))
+                return AudioClip.FromRef(guid);
+            if (requestedType == typeof(Font) || (requestedType == typeof(Object) && nativeType == "Font"))
+                return Font.FromRef(guid);
+            if (requestedType == typeof(Material) || (requestedType == typeof(Object) && nativeType == "Material"))
+                return Material.FromRef(guid);
+            if (requestedType == typeof(TextAsset) || (requestedType == typeof(Object) && nativeType == "Text"))
+                return TextAsset.FromRef(guid);
+            if (typeof(ScriptableObject).IsAssignableFrom(requestedType) || (requestedType == typeof(Object) && nativeType == "ScriptableObject"))
+                return ScriptableAssets.Load(requestedType == typeof(Object) ? typeof(ScriptableObject) : requestedType, guid);
+            return null;
+        }
+
+        public static Object? Load(string path) => Load(path, typeof(Object));
+
+        public static Object? Load(string path, Type systemTypeInstance)
+        {
+            if (string.IsNullOrEmpty(path) || systemTypeInstance == null) return null;
+            string raw = Interop.Native.ServiceString("resources.find", path, QueryTypeName(systemTypeInstance));
+            if (string.IsNullOrEmpty(raw)) return null;
+            int bar = raw.IndexOf('|');
+            string guid = bar >= 0 ? raw[..bar] : raw;
+            string kind = bar >= 0 ? raw[(bar + 1)..] : "";
+            Object? obj = InstantiateLoaded(systemTypeInstance, guid, kind);
+            return obj != null && systemTypeInstance.IsInstanceOfType(obj) ? obj : null;
+        }
+
+        public static T? Load<T>(string path) where T : Object => Load(path, typeof(T)) as T;
+
+        public static Object[] LoadAll(string path, Type systemTypeInstance)
+        {
+            if (systemTypeInstance == null) return Array.Empty<Object>();
+            string raw = Interop.Native.ServiceStringLarge("resources.findAll", path ?? "", QueryTypeName(systemTypeInstance));
+            if (string.IsNullOrEmpty(raw)) return Array.Empty<Object>();
+            var list = new List<Object>();
+            foreach (string line in raw.Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                int bar = line.IndexOf('|');
+                string guid = bar >= 0 ? line[..bar] : line;
+                string kind = bar >= 0 ? line[(bar + 1)..] : "";
+                if (InstantiateLoaded(systemTypeInstance, guid, kind) is { } obj && systemTypeInstance.IsInstanceOfType(obj))
+                    list.Add(obj);
+            }
+            return list.ToArray();
+        }
+
+        public static Object[] LoadAll(string path) => LoadAll(path, typeof(Object));
+
+        public static T[] LoadAll<T>(string path) where T : Object
+        {
+            var raw = LoadAll(path, typeof(T));
+            var outArr = new T[raw.Length];
+            for (int i = 0; i < raw.Length; i++) outArr[i] = (T)raw[i];
+            return outArr;
+        }
     }
 
     public abstract partial class Object

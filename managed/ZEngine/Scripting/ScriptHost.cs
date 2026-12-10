@@ -130,6 +130,45 @@ namespace ZEngine
             return called;
         }
 
+        // Dispatches IPointerEnter/Exit/Down/Up/Click interfaces to running scripts on `goId` (or ancestors).
+        internal static void DispatchPointerEvent(uint goId, int kind)
+        {
+            if (goId == 0) return;
+            float3 mp = Input.mousePosition;
+            var data = new UI.PointerEventData
+            {
+                position = new float2(mp.x, mp.y),
+                pointerTarget = GameObject.FromId(goId),
+                button = 0,
+            };
+            uint cur = goId;
+            while (cur != 0)
+            {
+                if (s_byGo.TryGetValue(cur, out List<ScriptInstance>? scripts))
+                {
+                    bool handled = false;
+                    foreach (ScriptInstance inst in scripts.ToArray())
+                    {
+                        if (inst.Destroyed || !inst.Target.enabled) continue;
+                        try
+                        {
+                            switch (kind)
+                            {
+                                case 0 when inst.Target is UI.IPointerClickHandler h: h.OnPointerClick(data); handled = true; break;
+                                case 2 when inst.Target is UI.IPointerEnterHandler h: h.OnPointerEnter(data); handled = true; break;
+                                case 3 when inst.Target is UI.IPointerExitHandler h: h.OnPointerExit(data); handled = true; break;
+                                case 4 when inst.Target is UI.IPointerDownHandler h: h.OnPointerDown(data); handled = true; break;
+                                case 5 when inst.Target is UI.IPointerUpHandler h: h.OnPointerUp(data); handled = true; break;
+                            }
+                        }
+                        catch (Exception e) { Debug.ReportException(e); }
+                    }
+                    if (handled) return;
+                }
+                cur = Native.Api.TfGetParent(cur);
+            }
+        }
+
         // The method SendMessage calls on a script type: the most derived type's first instance method named `method`
         // with no parameter or one parameter accepting `argType` (any one parameter when the argument is null).
         static readonly Dictionary<(Type, string, Type?), MethodInfo?> s_messageMethods = new();
@@ -333,12 +372,16 @@ namespace ZEngine
             inst.OnDisable = Bind(st, mb, "OnDisable");
             inst.OnDestroy = Bind(st, mb, "OnDestroy");
             inst.OnCollisionEnter = BindArg<Collision>(st, mb, "OnCollisionEnter");
+            inst.OnCollisionStay = BindArg<Collision>(st, mb, "OnCollisionStay");
             inst.OnCollisionExit = BindArg<Collision>(st, mb, "OnCollisionExit");
             inst.OnTriggerEnter = BindArg<Collider>(st, mb, "OnTriggerEnter");
+            inst.OnTriggerStay = BindArg<Collider>(st, mb, "OnTriggerStay");
             inst.OnTriggerExit = BindArg<Collider>(st, mb, "OnTriggerExit");
             inst.OnCollisionEnter2D = BindArg<Collision2D>(st, mb, "OnCollisionEnter2D");
+            inst.OnCollisionStay2D = BindArg<Collision2D>(st, mb, "OnCollisionStay2D");
             inst.OnCollisionExit2D = BindArg<Collision2D>(st, mb, "OnCollisionExit2D");
             inst.OnTriggerEnter2D = BindArg<Collider2D>(st, mb, "OnTriggerEnter2D");
+            inst.OnTriggerStay2D = BindArg<Collider2D>(st, mb, "OnTriggerStay2D");
             inst.OnTriggerExit2D = BindArg<Collider2D>(st, mb, "OnTriggerExit2D");
             if (s_byComp.TryGetValue(compId, out ScriptInstance? previous)) UnindexByObject(previous);
             s_byComp[compId] = inst;
@@ -447,6 +490,10 @@ namespace ZEngine
                     case 5: inst.OnCollisionExit2D?.Invoke(new Collision2D(other, data)); break;
                     case 6: if (other.GetComponent<Collider2D>() is { } c6) inst.OnTriggerEnter2D?.Invoke(c6); break;
                     case 7: if (other.GetComponent<Collider2D>() is { } c7) inst.OnTriggerExit2D?.Invoke(c7); break;
+                    case 8: inst.OnCollisionStay?.Invoke(new Collision(other, data)); break;
+                    case 9: if (other.GetComponent<Collider>() is { } c9) inst.OnTriggerStay?.Invoke(c9); break;
+                    case 10: inst.OnCollisionStay2D?.Invoke(new Collision2D(other, data)); break;
+                    case 11: if (other.GetComponent<Collider2D>() is { } c11) inst.OnTriggerStay2D?.Invoke(c11); break;
                 }
                 return 0;
             }
@@ -460,11 +507,12 @@ namespace ZEngine
         static void StepCoroutines(ScriptInstance inst)
         {
             float dt = Time.deltaTime;
+            float udt = Time.unscaledDeltaTime;
             for (int i = inst.Coroutines.Count - 1; i >= 0; i--)
             {
                 Coroutine co = inst.Coroutines[i];
                 bool alive;
-                try { alive = co.Step(dt); }
+                try { alive = co.Step(dt, udt); }
                 catch (Exception e)
                 {
                     Debug.ReportException(e);
@@ -663,8 +711,15 @@ namespace ZEngine
                     break;
                 case "ref":
                     {
+                        if (v is GameObject go && go.IsPrefabAsset)
+                        {
+                            w.WriteStartObject();
+                            w.WriteString("$asset", go.prefabGuid);
+                            w.WriteEndObject();
+                            break;
+                        }
                         uint goId = 0;
-                        if (v is GameObject go && go.Exists) goId = go.id;
+                        if (v is GameObject liveGo && liveGo.Exists) goId = liveGo.id;
                         else if (v is Component c && c.Exists) goId = c.goId;
                         w.WriteStartObject();
                         w.WriteNumber("$ref", goId);
@@ -739,7 +794,14 @@ namespace ZEngine
                         }
                     case "ref":
                         {
-                            if (e.ValueKind != JsonValueKind.Object || !e.TryGetProperty("$ref", out JsonElement r) || r.ValueKind != JsonValueKind.Number)
+                            if (e.ValueKind != JsonValueKind.Object) return false;
+                            if (e.TryGetProperty("$asset", out JsonElement ar) && ar.ValueKind == JsonValueKind.String)
+                            {
+                                string? guid = ar.GetString();
+                                value = f.FieldType == typeof(GameObject) ? GameObject.FromPrefabRef(guid) : null;
+                                return true;
+                            }
+                            if (!e.TryGetProperty("$ref", out JsonElement r) || r.ValueKind != JsonValueKind.Number)
                                 return false;
                             uint goId = r.GetUInt32();
                             GameObject? go = goId != 0 ? GameObject.FromId(goId) : null;

@@ -125,6 +125,7 @@ namespace ZEngine.AI
         public int areaMask { get => Native.GetInt(id, "areaMask", -1); set => Native.SetInt(id, "areaMask", value); }
         public bool updatePosition { get => Native.GetBool(id, "updatePosition", true); set => Native.SetBool(id, "updatePosition", value); }
         public bool updateRotation { get => Native.GetBool(id, "updateRotation", true); set => Native.SetBool(id, "updateRotation", value); }
+        public bool updateUpAxis { get => Native.GetBool(id, "updateUpAxis", true); set => Native.SetBool(id, "updateUpAxis", value); }
         public bool autoTraverseOffMeshLink { get => Native.GetBool(id, "autoTraverseOffMeshLink", true); set => Native.SetBool(id, "autoTraverseOffMeshLink", value); }
         public bool autoRepath { get => Native.GetBool(id, "autoRepath", true); set => Native.SetBool(id, "autoRepath", value); }
 
@@ -233,6 +234,8 @@ namespace ZEngine.AI
         public float agentHeight { get => Native.GetFloat(id, "agentHeight", 2f); set => Native.SetFloat(id, "agentHeight", value); }
         public float maxSlope { get => Native.GetFloat(id, "maxSlope", 45f); set => Native.SetFloat(id, "maxSlope", value); }
         public float stepHeight { get => Native.GetFloat(id, "stepHeight", 0.4f); set => Native.SetFloat(id, "stepHeight", value); }
+        public float cellSize { get => Native.GetFloat(id, "cellSize"); set => Native.SetFloat(id, "cellSize", value); }
+        public bool is2D { get => Native.GetBool(id, "is2D"); set => Native.SetBool(id, "is2D", value); }
         public int defaultArea { get => Native.GetInt(id, "defaultArea"); set => Native.SetInt(id, "defaultArea", value); }
         public int layerMask { get => Native.GetInt(id, "layerMask", -1); set => Native.SetInt(id, "layerMask", value); }
 

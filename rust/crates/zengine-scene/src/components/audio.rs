@@ -35,6 +35,8 @@ pub struct AudioSource {
     pub rolloff_mode: i32,
     /// `[[normalized distance, gain], ...]`
     pub custom_rolloff: Json,
+    /// When true, continues playing while `AudioListener.pause` is active.
+    pub ignore_listener_pause: bool,
 }
 
 impl Default for AudioSource {
@@ -55,6 +57,7 @@ impl Default for AudioSource {
             doppler_level: 1.0,
             rolloff_mode: 0,
             custom_rolloff: Json::Array(vec![point(0.0, 1.0), point(1.0, 0.0)]),
+            ignore_listener_pause: false,
         }
     }
 }
@@ -78,6 +81,7 @@ impl Component for AudioSource {
         ar.int(&p("priority"), &mut self.priority);
         ar.float(&p_range("dopplerLevel", 0.0, 5.0), &mut self.doppler_level);
         ar.choice(&p("rolloffMode"), &mut self.rolloff_mode, ROLLOFF);
+        ar.bool(&p("ignoreListenerPause"), &mut self.ignore_listener_pause);
         ar.raw(&p("customRolloff").hidden(), &mut self.custom_rolloff);
     }
 }

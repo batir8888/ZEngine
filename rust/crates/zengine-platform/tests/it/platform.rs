@@ -307,3 +307,15 @@ fn http_file_urls_and_images() {
     });
     assert!(post.error.contains("Only GET"));
 }
+
+#[test]
+fn gamepad_type_classification() {
+    use zengine_platform::input::{GamepadType, classify_gamepad};
+    assert_eq!(classify_gamepad(0x054C, 0x09CC, "Wireless Controller"), GamepadType::DualShock);
+    assert_eq!(classify_gamepad(0x054C, 0x0CE6, "DualSense Wireless Controller"), GamepadType::DualSense);
+    assert_eq!(classify_gamepad(0x045E, 0x02EA, "Xbox One S Controller"), GamepadType::Xbox);
+    assert_eq!(classify_gamepad(0x057E, 0x2009, "Pro Controller"), GamepadType::Switch);
+    assert_eq!(classify_gamepad(0, 0, "PS5 Controller"), GamepadType::DualSense);
+    assert_eq!(classify_gamepad(0, 0, "XInput Controller #1"), GamepadType::Xbox);
+    assert_eq!(classify_gamepad(0x1234, 0x5678, "Arcade Stick"), GamepadType::Generic);
+}

@@ -27,6 +27,7 @@ namespace ZEngine
         protected AssetObject() { id = NextManagedId(); }
         internal override bool Exists => true;
         public override string name { get => m_name; set => m_name = value ?? ""; }
+        internal static string AssetNameFromPath(string path) => AssetPathHelper.NameOf(path);
     }
 
     public sealed class Mesh : AssetObject
@@ -100,6 +101,45 @@ namespace ZEngine
         public FilterMode filterMode = FilterMode.Trilinear;
         public TextureWrapMode wrapMode = TextureWrapMode.Repeat;
         internal Color32[] pixels;
+        internal string reference = "";
+
+        internal Texture2D(string assetRef, string assetName, int w, int h, bool srgb, bool mips, FilterMode filter, TextureWrapMode wrap)
+        {
+            reference = assetRef ?? "";
+            name = assetName ?? "";
+            width = Math.Max(w, 0);
+            height = Math.Max(h, 0);
+            sRGB = srgb;
+            mipmaps = mips;
+            filterMode = filter;
+            wrapMode = wrap;
+            pixels = Array.Empty<Color32>();
+        }
+
+        public static Texture2D? FromRef(string? assetRef)
+        {
+            if (string.IsNullOrEmpty(assetRef)) return null;
+            string json = Native.ServiceString("asset.textureInfo", assetRef);
+            if (string.IsNullOrEmpty(json))
+                return new Texture2D(assetRef, "", 0, 0, true, true, FilterMode.Trilinear, TextureWrapMode.Repeat);
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                var r = doc.RootElement;
+                string n = r.TryGetProperty("name", out var pn) ? pn.GetString() ?? "" : "";
+                int w = r.TryGetProperty("width", out var pw) ? pw.GetInt32() : 0;
+                int h = r.TryGetProperty("height", out var ph) ? ph.GetInt32() : 0;
+                bool srgb = !r.TryGetProperty("sRGB", out var ps) || ps.GetBoolean();
+                bool mips = !r.TryGetProperty("mipmaps", out var pm) || pm.GetBoolean();
+                var filter = r.TryGetProperty("filterMode", out var pf) ? (FilterMode)pf.GetInt32() : FilterMode.Trilinear;
+                var wrap = r.TryGetProperty("wrapMode", out var pwr) ? (TextureWrapMode)pwr.GetInt32() : TextureWrapMode.Repeat;
+                return new Texture2D(assetRef, n, w, h, srgb, mips, filter, wrap);
+            }
+            catch
+            {
+                return new Texture2D(assetRef, "", 0, 0, true, true, FilterMode.Trilinear, TextureWrapMode.Repeat);
+            }
+        }
 
         // Replaces the size and contents with a decoded PNG/JPEG/TGA/BMP image (ImageConversion.LoadImage).
         public unsafe bool LoadImage(byte[] data)
@@ -149,6 +189,7 @@ namespace ZEngine
     // Material data: "Standard" (lit) or "Unlit" shading with a color and an optional texture.
     public sealed class Material : AssetObject
     {
+        internal string reference = "";
         public string shader = "Standard";
         public Color color = Color.white;
         public Texture2D? mainTexture;
@@ -160,12 +201,169 @@ namespace ZEngine
         public bool doubleSided;
         public Material() { }
         public Material(string shaderName) { shader = shaderName; }
+
+        public static Material? FromRef(string? assetRef)
+        {
+            if (string.IsNullOrEmpty(assetRef)) return null;
+            string path = Native.ServiceString("asset.pathFromRef", assetRef);
+            var m = new Material { reference = assetRef, name = AssetNameFromPath(path) };
+            return m;
+        }
     }
 
     public sealed class TextAsset : AssetObject
     {
+        internal string reference = "";
         public readonly string text;
         public TextAsset(string text) { this.text = text ?? ""; }
         public byte[] bytes => System.Text.Encoding.UTF8.GetBytes(text);
+
+        public static TextAsset? FromRef(string? assetRef)
+        {
+            if (string.IsNullOrEmpty(assetRef)) return null;
+            string content = Native.ServiceStringLarge("asset.readText", assetRef);
+            string path = Native.ServiceString("asset.pathFromRef", assetRef);
+            return new TextAsset(content) { reference = assetRef, name = AssetNameFromPath(path) };
+        }
+    }
+
+    /// Reference to an audio asset (`.wav`, `.ogg`, `.mp3`, `.flac`) assignable in script fields and loaded via `Resources.Load<AudioClip>`.
+    public sealed class AudioClip : AssetObject
+    {
+        internal string reference;
+        internal AudioClip(string assetRef, string clipName)
+        {
+            reference = assetRef ?? "";
+            name = clipName ?? "";
+        }
+
+        public static AudioClip? FromRef(string? assetRef)
+        {
+            if (string.IsNullOrEmpty(assetRef)) return null;
+            string path = Native.ServiceString("asset.pathFromRef", assetRef);
+            return new AudioClip(assetRef, AssetNameFromPath(path));
+        }
+
+        public static implicit operator string(AudioClip? clip) => clip?.reference ?? "";
+    }
+
+    /// Reference to a TrueType/OpenType font asset (`.ttf`, `.otf`) assignable in script fields and UI Text.
+    public sealed class Font : AssetObject
+    {
+        internal string reference;
+        internal Font(string assetRef, string fontName)
+        {
+            reference = assetRef ?? "";
+            name = fontName ?? "";
+        }
+
+        public static Font? FromRef(string? assetRef)
+        {
+            if (string.IsNullOrEmpty(assetRef)) return null;
+            string path = Native.ServiceString("asset.pathFromRef", assetRef);
+            return new Font(assetRef, AssetNameFromPath(path));
+        }
+
+        public static implicit operator string(Font? font) => font?.reference ?? "";
+    }
+
+    internal static class AssetPathHelper
+    {
+        internal static string NameOf(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return "";
+            int s = Math.Max(path.LastIndexOf('/'), path.LastIndexOf('\\'));
+            string file = s >= 0 ? path[(s + 1)..] : path;
+            int dot = file.LastIndexOf('.');
+            return dot > 0 ? file[..dot] : file;
+        }
+    }
+
+    // A 2D sprite asset or named subregion of a sprite-sheet texture (`"<guid>"` or `"<guid>#<subsprite>"`).
+    public sealed class Sprite : AssetObject
+    {
+        internal string reference;
+        readonly string m_textureRef;
+        Texture2D? m_texture;
+
+        public Rect rect { get; }
+        /// Pivot in pixels relative to the bottom-left corner of `rect` (Unity convention).
+        public float2 pivot { get; }
+        /// Normalized pivot in `0..1` relative to `rect`.
+        public float2 pivotNormalized => rect.width > 0f && rect.height > 0f
+            ? new float2(pivot.x / rect.width, pivot.y / rect.height)
+            : new float2(0.5f, 0.5f);
+        /// 9-slice border (left, bottom, right, top) in pixels.
+        public float4 border { get; }
+        public float pixelsPerUnit { get; }
+        public Texture2D? texture => m_texture ??= Texture2D.FromRef(m_textureRef);
+
+        public Bounds bounds
+        {
+            get
+            {
+                float ppu = Math.Max(pixelsPerUnit, 0.001f);
+                float w = rect.width / ppu;
+                float h = rect.height / ppu;
+                float2 pn = pivotNormalized;
+                float3 min = new(-w * pn.x, -h * pn.y, 0f);
+                float3 max = new(w * (1f - pn.x), h * (1f - pn.y), 0f);
+                return new Bounds((min + max) * 0.5f, max - min);
+            }
+        }
+
+        internal Sprite(string assetRef, string spriteName, string textureRef, Rect rect, float2 pivotNorm, float4 border, float ppu)
+        {
+            reference = assetRef ?? "";
+            name = spriteName ?? "";
+            m_textureRef = textureRef ?? "";
+            this.rect = rect;
+            this.pivot = new float2(pivotNorm.x * rect.width, pivotNorm.y * rect.height);
+            this.border = border;
+            this.pixelsPerUnit = ppu > 0f ? ppu : 100f;
+        }
+
+        public static Sprite Create(Texture2D texture, Rect rect, float2 pivotNormalized, float pixelsPerUnit = 100f, float4 border = default)
+        {
+            if (texture == null) throw new ArgumentNullException(nameof(texture));
+            var s = new Sprite(texture.reference, texture.name, texture.reference, rect, pivotNormalized, border, pixelsPerUnit);
+            s.m_texture = texture;
+            return s;
+        }
+
+        public static Sprite? FromRef(string? assetRef)
+        {
+            if (string.IsNullOrEmpty(assetRef)) return null;
+            string json = Native.ServiceString("asset.spriteInfo", assetRef);
+            if (string.IsNullOrEmpty(json))
+            {
+                int hash = assetRef.IndexOf('#');
+                string texRef = hash >= 0 ? assetRef[..hash] : assetRef;
+                string subName = hash >= 0 ? assetRef[(hash + 1)..] : "";
+                return new Sprite(assetRef, subName, texRef, new Rect(0, 0, 100, 100), new float2(0.5f, 0.5f), float4.zero, 100f);
+            }
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(json);
+                var r = doc.RootElement;
+                string n = r.TryGetProperty("name", out var pn) ? pn.GetString() ?? "" : "";
+                string texRef = r.TryGetProperty("textureRef", out var pt) ? pt.GetString() ?? "" : assetRef;
+                Rect rc = default;
+                if (r.TryGetProperty("rect", out var pr) && pr.GetArrayLength() >= 4)
+                    rc = new Rect(pr[0].GetSingle(), pr[1].GetSingle(), pr[2].GetSingle(), pr[3].GetSingle());
+                float2 pv = new(0.5f, 0.5f);
+                if (r.TryGetProperty("pivot", out var pp) && pp.GetArrayLength() >= 2)
+                    pv = new float2(pp[0].GetSingle(), pp[1].GetSingle());
+                float4 bd = float4.zero;
+                if (r.TryGetProperty("border", out var pb) && pb.GetArrayLength() >= 4)
+                    bd = new float4(pb[0].GetSingle(), pb[1].GetSingle(), pb[2].GetSingle(), pb[3].GetSingle());
+                float ppu = r.TryGetProperty("ppu", out var pu) ? pu.GetSingle() : 100f;
+                return new Sprite(assetRef, n, texRef, rc, pv, bd, ppu);
+            }
+            catch
+            {
+                return new Sprite(assetRef, "", assetRef, new Rect(0, 0, 100, 100), new float2(0.5f, 0.5f), float4.zero, 100f);
+            }
+        }
     }
 }

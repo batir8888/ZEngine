@@ -515,10 +515,24 @@ impl Component for SortingGroup {
     }
 }
 
-/// Flat textured quad in the scene (2D games); a texture can be a grid of frames.
+/// How a [`SpriteRenderer`] maps its texture onto the quad.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SpriteDrawMode {
+    /// Natural sprite size (pixels / pixels_per_unit), stretched only by Transform scale.
+    #[default]
+    Simple = 0,
+    /// 9-slice using the sprite's border, sized to [`SpriteRenderer::size`].
+    Sliced = 1,
+    /// Repeats the sprite (or its 9-slice edges/center) across [`SpriteRenderer::size`].
+    Tiled = 2,
+}
+
+/// Flat textured quad in the scene (2D games); supports sprite-sheet subregions (`guid#name`),
+/// uniform grid frames, Sliced/Tiled draw modes, and per-sprite unlit/material overrides.
 #[derive(Clone, Debug)]
 pub struct SpriteRenderer {
-    /// Texture asset reference, empty = white square.
+    /// Texture or sprite subregion asset reference (`guid` or `guid#subsprite`), empty = white square.
     pub sprite: String,
     pub color: Color,
     pub flip_x: bool,
@@ -528,13 +542,21 @@ pub struct SpriteRenderer {
     /// Higher draws on top within the layer.
     pub sorting_order: i32,
     pub pixels_per_unit: f32,
-    /// Sprite sheet layout.
+    /// Sprite sheet layout (used when `sprite` does not reference a named subregion).
     pub columns: i32,
     pub rows: i32,
     /// Selected cell (row-major, left to right, top to bottom).
     pub frame: i32,
     /// Nearest-neighbour sampling (pixel art).
     pub point_filter: bool,
+    /// 0 Simple, 1 Sliced (9-slice), 2 Tiled.
+    pub draw_mode: i32,
+    /// Quad size in world units (before Transform scale) when `draw_mode` is Sliced or Tiled.
+    pub size: Vec2,
+    /// When true, ignores 2D lights regardless of sorting layer.
+    pub unlit: bool,
+    /// Optional Material asset reference (e.g. Unlit material or color/normal override).
+    pub material: String,
 }
 
 impl Default for SpriteRenderer {
@@ -551,6 +573,10 @@ impl Default for SpriteRenderer {
             rows: 1,
             frame: 0,
             point_filter: false,
+            draw_mode: SpriteDrawMode::Simple as i32,
+            size: Vec2::new(1.0, 1.0),
+            unlit: false,
+            material: String::new(),
         }
     }
 }
@@ -571,6 +597,10 @@ impl Component for SpriteRenderer {
         ar.int(&p("rows"), &mut self.rows);
         ar.int(&p("frame"), &mut self.frame);
         ar.bool(&p("pointFilter"), &mut self.point_filter);
+        ar.choice(&p("drawMode"), &mut self.draw_mode, &["Simple", "Sliced", "Tiled"]);
+        ar.vector2(&p("size"), &mut self.size);
+        ar.bool(&p("unlit"), &mut self.unlit);
+        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use serde_json::json;
 use zengine_assets::AssetDatabase;
 use zengine_core::{Json, ObjectId, files, log_error, log_warn};
 use zengine_platform::profile;
@@ -259,15 +260,64 @@ impl Engine {
         self.active_scene_handle.get()
     }
 
+    fn notify_scene_loaded(&self, loaded: &LoadedScene, mode: i32) {
+        if self.scripts.ready() {
+            let _ = self.scripts.call(&json!({
+                "cmd": "sceneLoaded",
+                "name": loaded.name,
+                "path": loaded.path,
+                "handle": loaded.handle,
+                "mode": mode,
+            }));
+        }
+    }
+
+    fn notify_active_scene_changed(&self, prev: Option<&LoadedScene>, next: Option<&LoadedScene>) {
+        if self.scripts.ready() {
+            let _ = self.scripts.call(&json!({
+                "cmd": "activeSceneChanged",
+                "oldName": prev.map_or("", |s| s.name.as_str()),
+                "oldPath": prev.map_or("", |s| s.path.as_str()),
+                "oldHandle": prev.map_or(0, |s| s.handle),
+                "newName": next.map_or("", |s| s.name.as_str()),
+                "newPath": next.map_or("", |s| s.path.as_str()),
+                "newHandle": next.map_or(0, |s| s.handle),
+            }));
+        }
+    }
+
+    fn notify_scene_unloaded(&self, removed: &LoadedScene) {
+        if self.scripts.ready() {
+            let _ = self.scripts.call(&json!({
+                "cmd": "sceneUnloaded",
+                "name": removed.name,
+                "path": removed.path,
+                "handle": removed.handle,
+            }));
+        }
+    }
+
     pub fn set_active_scene(&self, handle: i32) -> bool {
-        let Some(target) = self.loaded_scenes.borrow().iter().find(|s| s.handle == handle).cloned() else {
+        let prev_handle = self.active_scene_handle.get();
+        let (prev, target) = {
+            let list = self.loaded_scenes.borrow();
+            let prev = list.iter().find(|s| s.handle == prev_handle).cloned();
+            let target = list.iter().find(|s| s.handle == handle).cloned();
+            (prev, target)
+        };
+        let Some(target) = target else {
             return false;
         };
         self.active_scene_handle.set(handle);
-        let mut s = self.scene.borrow_mut();
-        s.active_scene_handle = handle;
-        s.name = target.name;
-        s.path = target.path;
+        {
+            let mut s = self.scene.borrow_mut();
+            s.active_scene_handle = handle;
+            s.name = target.name.clone();
+            s.path = target.path.clone();
+        }
+        if prev_handle != handle {
+            self.notify_active_scene_changed(prev.as_ref(), Some(&target));
+        }
         true
     }
 
@@ -313,6 +363,10 @@ impl Engine {
 
     fn exec_load_single(&self, raw: &str) {
         let Some((path, doc)) = self.read_scene_doc(raw, "LoadScene") else { return };
+        let prev_active = {
+            let cur_h = self.active_scene_handle.get();
+            self.loaded_scenes.borrow().iter().find(|s| s.handle == cur_h).cloned()
+        };
         if !self.scene.borrow().has_dont_destroy() {
             let ready = self.scripts.ready();
             if ready {
@@ -339,6 +393,11 @@ impl Engine {
             if self.config.borrow().audio {
                 self.audio.borrow_mut().begin_play(&self.scene.borrow(), &self.db.borrow());
             }
+            let next_active = self.loaded_scenes.borrow().first().cloned();
+            if let Some(loaded) = &next_active {
+                self.notify_active_scene_changed(prev_active.as_ref(), Some(loaded));
+                self.notify_scene_loaded(loaded, 0);
+            }
             return;
         }
 
@@ -358,7 +417,8 @@ impl Engine {
             name
         };
         let display = scene_display_name(&path, &doc_name);
-        *self.loaded_scenes.borrow_mut() = vec![LoadedScene { handle: h, name: display, path: path.clone() }];
+        let loaded = LoadedScene { handle: h, name: display, path: path.clone() };
+        *self.loaded_scenes.borrow_mut() = vec![loaded.clone()];
         self.active_scene_handle.set(h);
         self.prefetch_scene_assets();
         self.physics.borrow_mut().shutdown();
@@ -373,6 +433,8 @@ impl Engine {
         if self.config.borrow().audio {
             self.audio.borrow_mut().begin_play(&self.scene.borrow(), &self.db.borrow());
         }
+        self.notify_active_scene_changed(prev_active.as_ref(), Some(&loaded));
+        self.notify_scene_loaded(&loaded, 0);
     }
 
     fn exec_load_additive(&self, raw: &str) {
@@ -386,12 +448,14 @@ impl Engine {
             name
         };
         let display = scene_display_name(&path, &doc_name);
-        self.loaded_scenes.borrow_mut().push(LoadedScene { handle: h, name: display, path });
+        let loaded = LoadedScene { handle: h, name: display, path };
+        self.loaded_scenes.borrow_mut().push(loaded.clone());
         self.prefetch_scene_assets();
         self.navigation.borrow_mut().attach(&mut self.db.borrow_mut(), &mut self.scene.borrow_mut());
         if self.scripts.ready() {
             self.scripts.prepare(&self.scene);
         }
+        self.notify_scene_loaded(&loaded, 1);
     }
 
     fn exec_unload(&self, target: &str) {
@@ -409,13 +473,14 @@ impl Engine {
 
         let mut s = self.scene.borrow_mut();
         s.destroy_scene_objects(removed.handle);
-        if self.active_scene_handle.get() == removed.handle {
-            match fallback {
+        let active_changed = self.active_scene_handle.get() == removed.handle;
+        if active_changed {
+            match &fallback {
                 Some(next) => {
                     self.active_scene_handle.set(next.handle);
                     s.active_scene_handle = next.handle;
-                    s.name = next.name;
-                    s.path = next.path;
+                    s.name = next.name.clone();
+                    s.path = next.path.clone();
                 }
                 None => {
                     self.active_scene_handle.set(0);
@@ -426,6 +491,10 @@ impl Engine {
         drop(s);
         if self.scripts.ready() {
             self.scripts.prepare(&self.scene);
+        }
+        self.notify_scene_unloaded(&removed);
+        if active_changed {
+            self.notify_active_scene_changed(Some(&removed), fallback.as_ref());
         }
     }
 }

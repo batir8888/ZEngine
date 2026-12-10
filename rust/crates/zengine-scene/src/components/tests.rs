@@ -68,6 +68,16 @@ const ALL: &[&str] = &[
     "UIButton",
     "UIToggle",
     "UISlider",
+    "CanvasGroup",
+    "VerticalLayoutGroup",
+    "HorizontalLayoutGroup",
+    "ContentSizeFitter",
+    "LayoutElement",
+    "RectMask2D",
+    "Mask",
+    "ScrollRect",
+    "UIOutline",
+    "UIShadow",
     "Script",
     "Light2D",
     "ShadowCaster2D",
@@ -465,7 +475,7 @@ fn physics2d_json_matches_cpp_layout() {
     let j = write(&mut Rigidbody2D::default());
     assert_eq!(
         j.to_string(),
-        r#"{"bodyType":"Dynamic","mass":1.0,"linearDrag":0.0,"angularDrag":0.05000000074505806,"gravityScale":1.0,"freezeRotation":false,"continuous":false,"simulated":true}"#
+        r#"{"bodyType":"Dynamic","mass":1.0,"linearDrag":0.0,"angularDrag":0.05000000074505806,"gravityScale":1.0,"freezeRotation":false,"constraints":0,"interpolation":"None","continuous":false,"simulated":true}"#
     );
     let j = write(&mut BoxCollider2D::default());
     assert_eq!(

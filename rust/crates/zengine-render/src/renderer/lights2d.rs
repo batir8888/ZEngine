@@ -15,8 +15,10 @@ use zengine_scene::components::{Light2DType, SpriteRenderer};
 use super::ViewParams;
 use super::sprite_quads::SpriteQuads;
 use super::world::{RenderWorld, WorldLight2d};
-use crate::cb;
-use crate::cb::{Light2dCb, MAX_FREEFORM_POINTS_2D, MAX_LIGHTS_2D, SpriteLitVertex, SpriteVertex};
+use crate::cb::{
+    self, LIGHT2D_COOKIE_SLOTS, LIGHT2D_POLY_TEX_WIDTH, LIGHT2D_TEXELS_PER_LIGHT, Light2dCb, SpriteLitVertex,
+    SpriteVertex,
+};
 use crate::sprites::sorting_layer_index;
 
 /// A shadow caster: its id and world polygon.
@@ -24,20 +26,31 @@ type Caster2d = (f32, Vec<Vec2>);
 
 /// Angle bins of a shadow map row.
 pub(super) const SHADOW_BINS: u32 = 512;
-/// Sprite lights with a cookie in one view.
-const COOKIE_SLOTS: usize = 4;
+/// Distinct cookie texture slots in one view (lights sharing the same cookie reuse a slot).
+pub(super) const COOKIE_SLOTS: usize = LIGHT2D_COOKIE_SLOTS;
 /// Sprite light cookies are sized at this many pixels per world unit (Unity's default for sprites).
 const COOKIE_PIXELS_PER_UNIT: f32 = 100.0;
 
 /// The 2D lighting of a view, with the texture views `V` of a backend.
 pub(super) struct Lights2dFrame<V> {
     pub cb: Light2dCb,
+    /// Per-light data rows (`LIGHT2D_TEXELS_PER_LIGHT` float4s per light, uploaded to `t25` Rgba32Float).
+    pub light_data: Vec<[f32; 4]>,
+    pub light_count: u32,
+    pub light_data_view: Option<V>,
+    /// Freeform polygon world-XY points (padded to a multiple of `LIGHT2D_POLY_TEX_WIDTH`, uploaded to `t26` Rg32Float).
+    pub poly_points: Vec<[f32; 2]>,
+    pub poly_rows: u32,
+    pub poly_view: Option<V>,
     pub cookies: [Option<V>; COOKIE_SLOTS],
     /// The rows of the shadow map, [`SHADOW_BINS`] texels each; the backend writes them and sets `shadow`.
     pub rows: Vec<Vec<[f32; 2]>>,
     pub shadow: Option<V>,
     /// The caster id of each object whose ShadowCaster2D does not shadow itself.
     pub no_self_shadow: FastMap<ObjectId, f32>,
+    /// Additive volumetric light beam quads (6 vertices per volumetric light; `axis.x = light index`,
+    /// `axis.y = volume_intensity`, `axis.z = shadow_volume_intensity`).
+    pub volumetric_verts: Vec<SpriteLitVertex>,
 }
 
 /// Sets bit `layer` of a mask with 8 bits per float.
@@ -48,11 +61,9 @@ fn set_bit(mask: &mut [f32; 4], layer: usize) {
     }
 }
 
-/// The size of a sprite in world units before scaling (its texture's cell at its pixels per unit; 1x1 without).
-pub(super) fn sprite_size(tex: Option<&Arc<Texture>>, sp: &SpriteRenderer) -> (f32, f32) {
-    let Some(t) = tex else { return (1.0, 1.0) };
-    let ppu = sp.pixels_per_unit.max(0.001);
-    (t.width as f32 / sp.columns.max(1) as f32 / ppu, t.height as f32 / sp.rows.max(1) as f32 / ppu)
+/// Local bounding rectangle `[x0, y0, x1, y1]` of a sprite in world units before scaling.
+pub(super) fn sprite_rect(tex: Option<&Arc<Texture>>, sp: &SpriteRenderer) -> [f32; 4] {
+    zengine_assets::resolve_sprite_metrics(tex.map(Arc::as_ref), sp).local_rect
 }
 
 fn cross(a: Vec2, b: Vec2) -> f32 {
@@ -133,8 +144,8 @@ pub fn shadow_row(light: Vec2, outer: f32, casters: &[Caster2d]) -> Vec<[f32; 2]
     row
 }
 
-/// The 2D lights of a view (at most [`MAX_LIGHTS_2D`]: global lights first, then the nearest to the camera of
-/// those in view), their cookies and shadow maps; None without any enabled Light2D.
+/// The 2D lights of a view (unlimited count via data textures: global lights first, then nearest to the camera
+/// of those in view), their cookies, shadow maps, and volumetric light quads; None without any enabled Light2D.
 /// `cookie` gives a texture's view.
 pub(super) fn gather_lights2d<V>(
     db: &mut AssetDatabase,
@@ -144,34 +155,67 @@ pub(super) fn gather_lights2d<V>(
     sprites: &mut SpriteQuads,
     mut cookie: impl FnMut(&Arc<Texture>) -> Option<V>,
 ) -> Option<Lights2dFrame<V>> {
-    let mut lights: Vec<(f32, &WorldLight2d)> = Vec::new();
+    let mut lights: Vec<(f32, &WorldLight2d, Option<Vec<Vec2>>, f32)> = Vec::new();
     for entry in &world.lights_2d {
         let l = &entry.light;
         let pos = entry.pos;
-        let reach = match l.light_type {
-            t if t == Light2DType::Global as i32 => -1.0,
-            t if t == Light2DType::Point as i32 => l.outer_radius.max(0.0),
-            _ => 1e6, // sprite lights: their cookie's size is known later
-        };
-        if (0.0..1e6).contains(&reach) && !frustum.intersects_sphere(pos, reach) {
-            continue;
+        match l.light_type {
+            t if t == Light2DType::Global as i32 => {
+                lights.push((-1.0, entry, None, 0.0));
+            }
+            t if t == Light2DType::Point as i32 => {
+                let reach = l.outer_radius.max(0.0);
+                if !frustum.intersects_sphere(pos, reach) {
+                    continue;
+                }
+                lights.push(((pos - vp.camera_pos).length(), entry, None, reach));
+            }
+            t if t == Light2DType::Freeform as i32 => {
+                let origin = entry.world.transform_point(Vec3::ZERO);
+                let o = Vec2::new(origin.x, origin.y);
+                let pts: Vec<Vec2> = l
+                    .points()
+                    .iter()
+                    .map(|p| {
+                        let w = entry.world.transform_point(Vec3::new(p[0], p[1], 0.0));
+                        Vec2::new(w.x, w.y)
+                    })
+                    .collect();
+                if pts.len() < 3 {
+                    continue;
+                }
+                let falloff = l.shape_light_falloff_size.max(0.0);
+                let reach = pts.iter().map(|p| (p.x - o.x).hypot(p.y - o.y)).fold(0.0f32, f32::max) + falloff;
+                if !frustum.intersects_sphere(origin, reach) {
+                    continue;
+                }
+                lights.push(((pos - vp.camera_pos).length(), entry, Some(pts), reach));
+            }
+            _ => {
+                // Sprite light: cookie size resolved below.
+                lights.push(((pos - vp.camera_pos).length(), entry, None, 0.0));
+            }
         }
-        let rank = if reach < 0.0 { -1.0 } else { (pos - vp.camera_pos).length() };
-        lights.push((rank, entry));
     }
     if lights.is_empty() {
         return None;
     }
     lights.sort_by(|a, b| a.0.total_cmp(&b.0));
-    lights.truncate(MAX_LIGHTS_2D);
+    // Practical GPU texture height cap (8192 lights per view).
+    lights.truncate(8192);
 
     let mut f = Light2dCb::zeroed();
     let mut cookies: [Option<V>; COOKIE_SLOTS] = [const { None }; COOKIE_SLOTS];
-    let mut slots = 0;
+    let mut cookie_ptrs: [usize; COOKIE_SLOTS] = [0; COOKIE_SLOTS];
+    let mut slots = 0usize;
     let (casters, no_self_shadow) = shadow_casters_2d(db, world, sprites);
     let mut rows: Vec<Vec<[f32; 2]>> = Vec::new();
-    let mut poly_points = 0usize;
-    for (k, (_, entry)) in lights.iter().enumerate() {
+    let mut light_data: Vec<[f32; 4]> = Vec::with_capacity(lights.len() * LIGHT2D_TEXELS_PER_LIGHT as usize);
+    let mut poly_points: Vec<[f32; 2]> = Vec::new();
+    let mut volumetric_verts: Vec<SpriteLitVertex> = Vec::new();
+    let mut light_count = 0u32;
+
+    for (_, entry, pre_pts, pre_reach) in lights {
         let (world_mat, l) = (entry.world, &entry.light);
         let origin = world_mat.transform_point(Vec3::ZERO);
         let axis = |v: Vec3| {
@@ -182,10 +226,14 @@ pub(super) fn gather_lights2d<V>(
         let (up, _) = axis(Vec3::UP);
         let c = l.color;
         let lin = [cb::gamma_to_linear(c.r), cb::gamma_to_linear(c.g), cb::gamma_to_linear(c.b)];
-        f.color[k] = [lin[0] * l.intensity, lin[1] * l.intensity, lin[2] * l.intensity, -1.0];
+        let mut color4 = [lin[0] * l.intensity, lin[1] * l.intensity, lin[2] * l.intensity, -1.0];
         let height = if l.normal_map_quality == 2 { 0.0 } else { l.normal_map_distance.max(0.01) };
-        f.pos[k] = [origin.x, origin.y, height, l.light_type as f32];
-        // Target sorting layers.
+        let pos4 = [origin.x, origin.y, height, l.light_type as f32];
+        let mut shape4 = [0.0f32; 4];
+        let mut dir4 = [0.0f32; 4];
+        let bound_radius;
+        let mut vol_bounds: Option<[f32; 4]> = None; // [x0, y0, x1, y1] in world XY
+
         let mut mask = [0.0f32; 4];
         let all = l.target_sorting_layers.trim();
         if all.is_empty() || all.eq_ignore_ascii_case("All") {
@@ -195,10 +243,9 @@ pub(super) fn gather_lights2d<V>(
                 set_bit(&mut mask, sorting_layer_index(&vp.sorting_layers, name.trim()) as usize);
             }
         }
-        f.layers[k] = mask;
-        for (lit, m) in f.lit_layers.iter_mut().zip(mask) {
-            *lit = ((*lit as u32) | m as u32) as f32;
-        }
+        let want_shadows = (l.shadows_enabled && l.shadow_intensity > 0.0)
+            || (l.volumetric_enabled && l.shadow_volume_intensity > 0.0);
+
         match l.light_type {
             t if t == Light2DType::Point as i32 => {
                 let outer = l.outer_radius.max(0.001);
@@ -212,73 +259,144 @@ pub(super) fn gather_lights2d<V>(
                         ci = co + 1e-4;
                     }
                 }
-                f.shape[k] = [inner, outer, ci, co];
+                shape4 = [inner, outer, ci, co];
                 let up_len = (up.x * up.x + up.y * up.y).sqrt();
                 let dir = if up_len > 1e-6 { up * (1.0 / up_len) } else { Vec2::new(0.0, 1.0) };
                 let falloff = 0.5 + 3.0 * l.falloff_intensity.clamp(0.0, 1.0);
-                f.dir[k] = [dir.x, dir.y, falloff, l.shadow_intensity.clamp(0.0, 1.0)];
-                if l.shadows_enabled && l.shadow_intensity > 0.0 && !casters.is_empty() {
-                    f.color[k][3] = rows.len() as f32;
+                dir4 =
+                    [dir.x, dir.y, falloff, if l.shadows_enabled { l.shadow_intensity.clamp(0.0, 1.0) } else { 0.0 }];
+                bound_radius = outer;
+                if want_shadows && !casters.is_empty() {
+                    color4[3] = rows.len() as f32;
                     rows.push(shadow_row(Vec2::new(origin.x, origin.y), outer, &casters));
+                }
+                if l.volumetric_enabled && l.volume_intensity > 0.0 {
+                    vol_bounds = Some([origin.x - outer, origin.y - outer, origin.x + outer, origin.y + outer]);
                 }
             }
             t if t == Light2DType::Freeform as i32 => {
-                // The polygon in world space; lit inside, fading over the falloff size outside.
-                let pts: Vec<Vec2> = l
-                    .points()
-                    .iter()
-                    .map(|p| {
-                        let w = world_mat.transform_point(Vec3::new(p[0], p[1], 0.0));
-                        Vec2::new(w.x, w.y)
-                    })
-                    .collect();
-                if pts.len() < 3 || poly_points + pts.len() > MAX_FREEFORM_POINTS_2D {
-                    f.color[k] = [0.0; 4];
+                let Some(pts) = pre_pts else { continue };
+                if pts.len() < 3 {
                     continue;
                 }
-                for (i, p) in pts.iter().enumerate() {
-                    let e = poly_points + i;
-                    let slot = &mut f.poly[e / 2];
-                    slot[(e % 2) * 2] = p.x;
-                    slot[(e % 2) * 2 + 1] = p.y;
+                let first_pt = poly_points.len();
+                let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                    (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+                for p in &pts {
+                    poly_points.push([p.x, p.y]);
+                    min_x = min_x.min(p.x);
+                    min_y = min_y.min(p.y);
+                    max_x = max_x.max(p.x);
+                    max_y = max_y.max(p.y);
                 }
                 let falloff_size = l.shape_light_falloff_size.max(0.0);
-                f.shape[k] = [poly_points as f32, pts.len() as f32, falloff_size, 0.0];
-                poly_points += pts.len();
-                // Shadows: from the object's position over the polygon's reach.
+                shape4 = [first_pt as f32, pts.len() as f32, falloff_size, 0.0];
                 let o = Vec2::new(origin.x, origin.y);
-                let outer = pts.iter().map(|p| (p.x - o.x).hypot(p.y - o.y)).fold(0.0f32, f32::max) + falloff_size;
+                let outer = pre_reach.max(0.001);
                 let falloff = 0.5 + 3.0 * l.falloff_intensity.clamp(0.0, 1.0);
-                f.dir[k] = [outer.max(0.001), 0.0, falloff, l.shadow_intensity.clamp(0.0, 1.0)];
-                if l.shadows_enabled && l.shadow_intensity > 0.0 && !casters.is_empty() {
-                    f.color[k][3] = rows.len() as f32;
-                    rows.push(shadow_row(o, outer.max(0.001), &casters));
+                dir4 = [outer, 0.0, falloff, if l.shadows_enabled { l.shadow_intensity.clamp(0.0, 1.0) } else { 0.0 }];
+                bound_radius = outer;
+                if want_shadows && !casters.is_empty() {
+                    color4[3] = rows.len() as f32;
+                    rows.push(shadow_row(o, outer, &casters));
+                }
+                if l.volumetric_enabled && l.volume_intensity > 0.0 {
+                    vol_bounds =
+                        Some([min_x - falloff_size, min_y - falloff_size, max_x + falloff_size, max_y + falloff_size]);
                 }
             }
             t if t == Light2DType::Sprite as i32 => {
-                let tex = db.load_texture(&l.light_cookie_sprite);
-                let view = tex.as_ref().and_then(&mut cookie);
-                let (Some(t), Some(view)) = (tex, view) else {
-                    f.color[k] = [0.0; 4]; // nothing to draw without a cookie
-                    continue;
-                };
-                if slots >= COOKIE_SLOTS {
-                    f.color[k] = [0.0; 4];
-                    continue;
-                }
-                cookies[slots] = Some(view);
+                let Some(t) = db.load_texture(&l.light_cookie_sprite) else { continue };
                 let half = Vec2::new(t.width as f32, t.height as f32) * (0.5 / COOKIE_PIXELS_PER_UNIT);
                 let up_len = (up.x * up.x + up.y * up.y).sqrt();
+                let hx = half.x * right_len.max(1e-4);
+                let hy = half.y * up_len.max(1e-4);
+                let reach = hx.hypot(hy);
+                if !frustum.intersects_sphere(origin, reach) {
+                    continue;
+                }
+                // Deduplicate identical cookie textures across Sprite lights so they share a slot.
+                let ptr = Arc::as_ptr(&t) as usize;
+                let slot = if let Some(existing) = cookie_ptrs[..slots].iter().position(|&p| p == ptr) {
+                    existing
+                } else {
+                    if slots >= COOKIE_SLOTS {
+                        continue;
+                    }
+                    let Some(view) = cookie(&t) else { continue };
+                    let s = slots;
+                    cookies[s] = Some(view);
+                    cookie_ptrs[s] = ptr;
+                    slots += 1;
+                    s
+                };
                 let dir = if right_len > 1e-6 { right * (1.0 / right_len) } else { Vec2::new(1.0, 0.0) };
-                f.shape[k] = [half.x * right_len.max(1e-4), half.y * up_len.max(1e-4), slots as f32, 0.0];
-                f.dir[k] = [dir.x, dir.y, 1.0, 0.0];
-                slots += 1;
+                shape4 = [hx, hy, slot as f32, 0.0];
+                dir4 = [dir.x, dir.y, 1.0, 0.0];
+                bound_radius = reach;
+                if l.volumetric_enabled && l.volume_intensity > 0.0 {
+                    vol_bounds = Some([origin.x - reach, origin.y - reach, origin.x + reach, origin.y + reach]);
+                }
             }
-            _ => {}
+            _ => {
+                bound_radius = 0.0; // Global light has no spatial bound
+            }
+        }
+
+        for (lit, m) in f.lit_layers.iter_mut().zip(mask) {
+            *lit = ((*lit as u32) | m as u32) as f32;
+        }
+        let vol_int = if l.volumetric_enabled { l.volume_intensity.max(0.0) } else { 0.0 };
+        let vol_shd = if l.volumetric_enabled { l.shadow_volume_intensity.clamp(0.0, 1.0) } else { 0.0 };
+        let vol4 = [vol_int, vol_shd, bound_radius, 0.0];
+        let k = light_count;
+        light_data.push(pos4);
+        light_data.push(color4);
+        light_data.push(shape4);
+        light_data.push(dir4);
+        light_data.push(mask);
+        light_data.push(vol4);
+        light_count += 1;
+
+        if let Some([x0, y0, x1, y1]) = vol_bounds {
+            let z = origin.z;
+            let axis = [k as f32, vol_int, vol_shd, 0.0];
+            let pts = [[x0, y1, z], [x1, y1, z], [x1, y0, z], [x0, y0, z]];
+            let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+            for idx in [0, 1, 2, 0, 2, 3] {
+                volumetric_verts.push(SpriteLitVertex {
+                    pos: pts[idx],
+                    uv: uvs[idx],
+                    color: [1.0, 1.0, 1.0, 1.0],
+                    axis,
+                });
+            }
         }
     }
-    f.count = [lights.len() as f32, SHADOW_BINS as f32, rows.len() as f32, 0.0];
-    Some(Lights2dFrame { cb: f, cookies, rows, shadow: None, no_self_shadow })
+
+    if light_count == 0 {
+        return None;
+    }
+
+    // Pad polygon point data to full rows of LIGHT2D_POLY_TEX_WIDTH (at least 1 row so texture is always valid).
+    let poly_rows = (poly_points.len() as u32).div_ceil(LIGHT2D_POLY_TEX_WIDTH).max(1);
+    poly_points.resize((poly_rows * LIGHT2D_POLY_TEX_WIDTH) as usize, [0.0, 0.0]);
+
+    f.count = [light_count as f32, SHADOW_BINS as f32, rows.len() as f32, slots as f32];
+    Some(Lights2dFrame {
+        cb: f,
+        light_data,
+        light_count,
+        light_data_view: None,
+        poly_points,
+        poly_rows,
+        poly_view: None,
+        cookies,
+        rows,
+        shadow: None,
+        no_self_shadow,
+        volumetric_verts,
+    })
 }
 
 /// The world polygons of the enabled ShadowCaster2D components (id = 1 + index), and the ids of those that do
@@ -289,28 +407,49 @@ fn shadow_casters_2d(
     sprites: &mut SpriteQuads,
 ) -> (Vec<Caster2d>, FastMap<ObjectId, f32>) {
     let (mut out, mut own) = (Vec::new(), FastMap::default());
+    let mut next_id = 1.0f32;
     for entry in &world.shadow_casters_2d {
         let sc = &entry.caster;
-        let mut local: Vec<[f32; 2]> = sc.points();
-        if local.len() < 2 {
-            // The rectangle of the object's sprite.
-            let Some((sid, sp)) = &entry.fallback_sprite else { continue };
+        let explicit: Vec<[f32; 2]> = sc.points();
+        let mut polys: Vec<Vec<[f32; 2]>> = Vec::new();
+        if explicit.len() >= 2 {
+            polys.push(explicit);
+        } else if !entry.fallback_tilemap_polygons.is_empty() {
+            for poly in &entry.fallback_tilemap_polygons {
+                if poly.len() >= 2 {
+                    polys.push(poly.iter().map(|p| [p.x, p.y]).collect());
+                }
+            }
+        } else if let Some((g, refs, cells)) = &entry.fallback_tilemap {
+            for poly in zengine_tilemap::build_polygons_from_cells(db, g, refs, cells) {
+                if poly.len() >= 2 {
+                    polys.push(poly.iter().map(|p| [p.x, p.y]).collect());
+                }
+            }
+        } else if let Some((sid, sp)) = &entry.fallback_sprite {
+            // The rectangle of the object's sprite (honouring subregion, pivot and Sliced/Tiled size).
             let tex = sprites.sprite_texture(db, *sid, &sp.sprite);
-            let (w, h) = sprite_size(tex.as_ref(), sp);
-            local = vec![[-w * 0.5, -h * 0.5], [w * 0.5, -h * 0.5], [w * 0.5, h * 0.5], [-w * 0.5, h * 0.5]];
+            let [x0, y0, x1, y1] = sprite_rect(tex.as_ref(), sp);
+            polys.push(vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]);
         }
-        let poly: Vec<Vec2> = local
-            .iter()
-            .map(|p| {
-                let w = entry.world.transform_point(Vec3::new(p[0], p[1], 0.0));
-                Vec2::new(w.x, w.y)
-            })
-            .collect();
-        let id = out.len() as f32 + 1.0;
+        if polys.is_empty() {
+            continue;
+        }
+        let id = next_id;
+        next_id += 1.0;
         if !sc.self_shadows {
             own.insert(entry.go, id);
         }
-        out.push((id, poly));
+        for local in polys {
+            let poly: Vec<Vec2> = local
+                .iter()
+                .map(|p| {
+                    let w = entry.world.transform_point(Vec3::new(p[0], p[1], 0.0));
+                    Vec2::new(w.x, w.y)
+                })
+                .collect();
+            out.push((id, poly));
+        }
     }
     (out, own)
 }
@@ -325,7 +464,7 @@ pub(super) fn lit_vertex(v: &SpriteVertex, axis: [f32; 4]) -> SpriteLitVertex {
     SpriteLitVertex { pos: v.pos, uv: v.uv, color: v.color, axis }
 }
 
-/// A run of lit quads with one texture, filter, sorting layer, shadow caster id and normal map.
+/// A run of lit quads with one texture, filter, sorting layer, shadow caster id, normal map and unlit flag.
 pub(super) struct LitBatch {
     pub tex: Option<Arc<Texture>>,
     pub point: bool,
@@ -333,12 +472,24 @@ pub(super) struct LitBatch {
     pub layer: f32,
     pub caster: f32,
     pub normal: String,
+    pub unlit: bool,
 }
 
 impl LitBatch {
     pub(super) fn new(tex: Option<Arc<Texture>>, point: bool, count: u32, layer: f32, caster: f32) -> Self {
         let normal = tex.as_ref().map(|t| t.normal_map.clone()).unwrap_or_default();
-        LitBatch { tex, point, count, layer, caster, normal }
+        LitBatch { tex, point, count, layer, caster, normal, unlit: false }
+    }
+
+    pub(super) fn with_material(mut self, normal_override: Option<&str>, unlit: bool) -> Self {
+        if self.normal.is_empty()
+            && let Some(n) = normal_override
+            && !n.is_empty()
+        {
+            self.normal = n.to_owned();
+        }
+        self.unlit = unlit;
+        self
     }
 }
 
@@ -348,10 +499,78 @@ pub(super) fn push_lit(batches: &mut Vec<LitBatch>, b: LitBatch) {
         && last.point == b.point
         && last.layer == b.layer
         && last.caster == b.caster
+        && last.unlit == b.unlit
+        && last.normal == b.normal
         && last.tex.as_ref().map(Arc::as_ptr) == b.tex.as_ref().map(Arc::as_ptr)
     {
         last.count += b.count;
         return;
     }
     batches.push(b);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::world::WorldLight2d;
+    use zengine_scene::components::{Light2D, Light2DType};
+
+    #[test]
+    fn supports_over_143_lights_and_over_256_freeform_points_and_volumetrics() {
+        let mut db = AssetDatabase::new();
+        let mut world = RenderWorld::default();
+
+        // 1 global light.
+        world.lights_2d.push(WorldLight2d {
+            world: Mat4::IDENTITY,
+            pos: Vec3::ZERO,
+            light: Light2D { light_type: Light2DType::Global as i32, ..Default::default() },
+        });
+
+        // 115 freeform lights with 4 points each (= 460 polygon points > old 256 limit).
+        for i in 0..115 {
+            let pos = Vec3::new((i % 15) as f32, (i / 15) as f32, 0.0);
+            world.lights_2d.push(WorldLight2d {
+                world: Mat4::from_translation(pos),
+                pos,
+                light: Light2D {
+                    light_type: Light2DType::Freeform as i32,
+                    shape_path: serde_json::json!([[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]]),
+                    shape_light_falloff_size: 0.5,
+                    ..Default::default()
+                },
+            });
+        }
+
+        // 34 point lights (2 with volumetric enabled).
+        for i in 0..34 {
+            let pos = Vec3::new(i as f32 * 0.5, -2.0, 0.0);
+            world.lights_2d.push(WorldLight2d {
+                world: Mat4::from_translation(pos),
+                pos,
+                light: Light2D {
+                    light_type: Light2DType::Point as i32,
+                    outer_radius: 4.0,
+                    volumetric_enabled: i < 2,
+                    volume_intensity: 0.75,
+                    ..Default::default()
+                },
+            });
+        }
+
+        let vp = ViewParams {
+            camera_pos: Vec3::new(5.0, 3.0, -20.0),
+            view: Mat4::look_at_lh(Vec3::new(5.0, 3.0, -20.0), Vec3::new(5.0, 3.0, 0.0), Vec3::UP),
+            proj: Mat4::ortho_lh(60.0, 60.0, 0.1, 100.0),
+            ..Default::default()
+        };
+        let frustum = Frustum::from_view_proj(&(vp.view * vp.proj));
+        let mut sprites = SpriteQuads::default();
+        let frame =
+            gather_lights2d::<()>(&mut db, &world, &vp, &frustum, &mut sprites, |_| None).expect("lights gathered");
+        assert_eq!(frame.light_count, 150, "all 150 lights packed without old 16-light cap");
+        assert_eq!(frame.light_data.len(), 150 * LIGHT2D_TEXELS_PER_LIGHT as usize);
+        assert!(frame.poly_points.len() >= 460, "all 460 freeform points packed without old 256 cap");
+        assert_eq!(frame.volumetric_verts.len(), 12, "2 volumetric lights emit 2 quads (12 verts)");
+    }
 }

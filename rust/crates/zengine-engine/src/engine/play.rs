@@ -6,10 +6,11 @@ use serde_json::json;
 use zengine_core::{ObjectId, log_error, log_warn};
 use zengine_math::Vec2;
 use zengine_physics::{PhysicsEvent, PhysicsEventKind};
-use zengine_platform::{input, profile};
+use zengine_platform::{input, keys, profile};
 use zengine_render::UiDrawData;
-use zengine_scene::components::{Cloth, EmitterTransform, ParticleSystem, WindZone};
+use zengine_scene::components::{Cloth, EmitterTransform, ParticleSystem, UIButton, WindZone};
 use zengine_script::{AnimationEventArgs, CollisionEvent, PhysicsMessage};
+use zengine_ui::{UiEventKind, UiInput};
 
 use super::{Engine, PlayState};
 
@@ -19,6 +20,8 @@ fn collision_event(e: &PhysicsEvent) -> CollisionEvent {
         PhysicsEventKind::CollisionExit => PhysicsMessage::CollisionExit,
         PhysicsEventKind::TriggerEnter => PhysicsMessage::TriggerEnter,
         PhysicsEventKind::TriggerExit => PhysicsMessage::TriggerExit,
+        PhysicsEventKind::CollisionStay => PhysicsMessage::CollisionStay,
+        PhysicsEventKind::TriggerStay => PhysicsMessage::TriggerStay,
     };
     CollisionEvent {
         kind,
@@ -191,6 +194,9 @@ impl Engine {
         }
         self.cursor_visible.set(1);
         self.cursor_lock.set(0);
+        *self.custom_cursor.borrow_mut() = None;
+        self.custom_cursor_version.set(self.custom_cursor_version.get().wrapping_add(1));
+        self.ui_prev_stick.set((0, 0));
         if ready && self.is_editor() {
             self.scripts.lifecycle("enteringEditMode");
         }
@@ -340,29 +346,116 @@ impl Engine {
             *self.ui_scratch.borrow_mut() = scratch;
         }
         self.ui_builds_at_tick.set(self.ui.borrow().build_count());
-        let (m, down) = {
+        let enabled = self.input_enabled.get();
+        let (m, down, wheel, nav_x, nav_y, tab_next, tab_prev, submit, cancel) = {
             let i = input::input();
-            (i.mouse_position(), i.mouse_down(0))
+            let shift = i.key_down(keys::VK_SHIFT as i32);
+            let mut nx = 0i32;
+            let mut ny = 0i32;
+            if i.key_pressed(keys::VK_LEFT as i32) || i.gamepad_button_pressed(12) {
+                nx -= 1;
+            }
+            if i.key_pressed(keys::VK_RIGHT as i32) || i.gamepad_button_pressed(13) {
+                nx += 1;
+            }
+            if i.key_pressed(keys::VK_UP as i32) || i.gamepad_button_pressed(10) {
+                ny += 1;
+            }
+            if i.key_pressed(keys::VK_DOWN as i32) || i.gamepad_button_pressed(11) {
+                ny -= 1;
+            }
+            // Quantized gamepad left-stick edge detection for discrete UI focus moves.
+            let sx = {
+                let v = i.gamepad_axis(0);
+                if v > 0.55 {
+                    1
+                } else if v < -0.55 {
+                    -1
+                } else {
+                    0
+                }
+            };
+            let sy = {
+                let v = i.gamepad_axis(1);
+                if v > 0.55 {
+                    1
+                } else if v < -0.55 {
+                    -1
+                } else {
+                    0
+                }
+            };
+            let (psx, psy) = self.ui_prev_stick.get();
+            self.ui_prev_stick.set((sx, sy));
+            if sx != 0 && sx != psx {
+                nx = sx;
+            }
+            if sy != 0 && sy != psy {
+                ny = sy;
+            }
+            let tab = i.key_pressed(keys::VK_TAB as i32);
+            let sub = i.key_pressed(keys::VK_RETURN as i32)
+                || i.key_pressed(keys::VK_SPACE as i32)
+                || i.gamepad_button_pressed(0);
+            let can = i.key_pressed(keys::VK_ESCAPE as i32) || i.gamepad_button_pressed(1);
+            (i.mouse_position(), i.mouse_down(0), i.wheel(), nx, ny, tab && !shift, tab && shift, sub, can)
         };
         let origin = self.input_origin.get();
         let is = self.input_scale.get().max(1e-3);
         let mouse = Vec2::new((m.x - origin.x) / is, (m.y - origin.y) / is);
-        let enabled = self.input_enabled.get();
         // Document callbacks (C# UI Toolkit handlers) run with no engine borrow held.
         let mut docs = std::mem::take(self.ui.borrow_mut().documents_mut());
         let over = docs.update(mouse, enabled);
         *self.ui.borrow_mut().documents_mut() = docs;
-        let events = {
+        let ui_inp =
+            UiInput { mouse, mouse_down: down, wheel, nav_x, nav_y, tab_next, tab_prev, submit, cancel, enabled };
+        let (events, pointer_events, serialized_clicks) = {
             let mut ui = self.ui.borrow_mut();
-            ui.update_canvases(&mut self.scene.borrow_mut(), mouse, down, enabled, over);
-            ui.take_events()
+            let mut scene = self.scene.borrow_mut();
+            ui.update_canvases_with_input(&mut scene, &ui_inp, over);
+            let ev = ui.take_events();
+            let pev = ui.take_pointer_events();
+            let mut clicks: Vec<(ObjectId, String)> = Vec::new();
+            for e in &ev {
+                if e.kind == UiEventKind::Click
+                    && let Some(btn) = scene.get_as::<UIButton>(e.component)
+                    && let Some(arr) = btn.on_click.as_array()
+                {
+                    for entry in arr {
+                        let Some(obj) = entry.as_object() else { continue };
+                        let Some(method) = obj.get("method").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                            continue;
+                        };
+                        let target = obj
+                            .get("target")
+                            .and_then(|t| {
+                                t.as_u64()
+                                    .or_else(|| t.as_object().and_then(|m| m.get("$ref")).and_then(|r| r.as_u64()))
+                            })
+                            .map(|id| id as ObjectId)
+                            .unwrap_or(0);
+                        if target != 0 {
+                            clicks.push((target, method.to_owned()));
+                        }
+                    }
+                }
+            }
+            (ev, pev, clicks)
         };
-        if !events.is_empty() && ready {
-            let ev: Vec<zengine_script::UiEvent> = events
-                .iter()
-                .map(|e| zengine_script::UiEvent { component: e.component, kind: e.kind as i32, value: e.value })
-                .collect();
-            self.scripts.dispatch_ui_events(&ev);
+        if ready {
+            if !events.is_empty() || !pointer_events.is_empty() {
+                let mut ev: Vec<zengine_script::UiEvent> = Vec::with_capacity(events.len() + pointer_events.len());
+                for e in &pointer_events {
+                    ev.push(zengine_script::UiEvent { component: e.component, kind: e.kind as i32, value: e.value });
+                }
+                for e in &events {
+                    ev.push(zengine_script::UiEvent { component: e.component, kind: e.kind as i32, value: e.value });
+                }
+                self.scripts.dispatch_ui_events(&ev);
+            }
+            for (target, method) in serialized_clicks {
+                let _ = self.scripts.call(&json!({"cmd": "invokeMethod", "go": target, "method": method}));
+            }
         }
     }
 
@@ -384,6 +477,8 @@ impl Engine {
         if steps == 8 {
             self.fixed_accumulator.set(0.0);
         }
+        let alpha = if fixed > 1e-6 { (self.fixed_accumulator.get() as f32 / fixed).clamp(0.0, 1.0) } else { 0.0 };
+        self.physics_2d.borrow_mut().interpolate(&mut self.scene.borrow_mut(), alpha, fixed);
     }
 
     /// Navigation, animation (plus animation events) and CPU particles for the current frame.

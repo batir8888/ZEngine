@@ -1,5 +1,7 @@
-//! Runtime canvas UI (C++ UI.h / UI.cpp `UISystem`): layout of RectTransforms below screen-space canvases,
-//! draw data for images, text, toggles and sliders, and pointer interaction (buttons, toggles, sliders).
+//! Runtime canvas UI (C++ UI.h / UI.cpp `UISystem`): layout of RectTransforms below canvases
+//! (ScreenSpaceOverlay, ScreenSpaceCamera, WorldSpace), layout groups, ContentSizeFitter, CanvasGroup,
+//! RectMask2D / Mask, ScrollRect, Rich Text / Outline / Shadow / inline sprite icons, draw data for
+//! images, text, toggles and sliders, pointer events (enter/exit/down/up/click) and keyboard/gamepad focus.
 //!
 //! The components live in zengine-scene (`Canvas`, `RectTransform`, `UIImage`, ...). UI Toolkit documents
 //! ([`UiDocumentSystem`]) are drawn after the canvases and take the pointer first.
@@ -7,32 +9,58 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use zengine_assets::{AssetDatabase, Texture};
-use zengine_assets::{UiBatch, UiDrawData, UiVertex};
+use zengine_assets::{AssetDatabase, Texture, UiBatch, UiDrawData, UiVertex};
 use zengine_core::ObjectId;
-use zengine_math::{Color, DEG2RAD, Vec2, clamp, lerp};
+use zengine_math::{Color, DEG2RAD, Mat4, Vec2, Vec3, clamp, lerp};
 use zengine_scene::Scene;
 use zengine_scene::components::{
-    Canvas, CanvasScaleMode, RectTransform, UIButton, UIImage, UISlider, UIText, UIToggle,
+    Camera, Canvas, CanvasGroup, CanvasRenderMode, CanvasScaleMode, CanvasScreenMatchMode, ContentSizeFitter, FitMode,
+    HorizontalLayoutGroup, LayoutElement, LayoutGroupBase, Mask, RectMask2D, RectTransform, ScrollMovementType,
+    ScrollRect, UIButton, UIImage, UINavigationMode, UIOutline, UIShadow, UISlider, UIText, UIToggle,
+    VerticalLayoutGroup, camera_view,
 };
 
 use crate::font::{FontLibrary, GlyphInfo, next_codepoint};
 use crate::uidocument::UiDocumentSystem;
 
-/// C++ `UIEventKind`.
+/// Canvas UI event kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
 pub enum UiEventKind {
     Click = 0,
     ValueChanged = 1,
+    PointerEnter = 2,
+    PointerExit = 3,
+    PointerDown = 4,
+    PointerUp = 5,
 }
 
-/// A button click or a toggle / slider change (C++ `UIEvent`).
+/// A button click, toggle/slider value change, or pointer transition on a UI element.
+///
+/// For `Click` and `ValueChanged`, `component` is the `UIButton` / `UIToggle` / `UISlider` component id.
+/// For `PointerEnter` / `PointerExit` / `PointerDown` / `PointerUp`, `component` is the target `GameObject` id.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UiEvent {
-    /// The UIButton / UIToggle / UISlider component.
     pub component: ObjectId,
     pub kind: UiEventKind,
     pub value: f32,
+}
+
+/// Frame input for canvas UI interaction (pointer, scroll wheel, keyboard and gamepad focus navigation).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UiInput {
+    pub mouse: Vec2,
+    pub mouse_down: bool,
+    pub wheel: f32,
+    /// Discrete navigation step (-1, 0, +1) along X (left/right arrows, D-pad, stick).
+    pub nav_x: i32,
+    /// Discrete navigation step (-1, 0, +1) along Y (+1 up, -1 down).
+    pub nav_y: i32,
+    pub tab_next: bool,
+    pub tab_prev: bool,
+    pub submit: bool,
+    pub cancel: bool,
+    pub enabled: bool,
 }
 
 /// 2D affine map: (x, y) -> (a x + c y + tx, b x + d y + ty).
@@ -78,7 +106,97 @@ impl Affine {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+/// Perspective/orthographic screen projection for a `WorldSpace` canvas.
+/// Maps canvas `(cx, cy, 1)` -> homogeneous screen pixel `(px*w, py*w, w)` via a 3x3 row-vector matrix `h`.
+#[derive(Clone, Copy, Debug)]
+struct WorldProj {
+    /// Row-vector homography: `[cx, cy, 1] * h = [px*w, py*w, w]`.
+    h: [[f32; 3]; 3],
+    /// Inverse of `h` for screen pixel -> canvas point hit-testing.
+    inv: Option<[[f32; 3]; 3]>,
+    /// Approximate pixels per canvas unit at canvas center (for font raster size).
+    approx_scale: f32,
+}
+
+impl WorldProj {
+    fn from_mvp(mvp: Mat4, vp: [f32; 4], center: Vec2) -> Self {
+        let [vx, vy, vw, vh] = vp;
+        let hw = 0.5 * vw;
+        let hh = 0.5 * vh;
+        let cx0 = vx + hw;
+        let cy0 = vy + hh;
+        let m = mvp.m;
+        let row = |r: usize| [m[r][0] * hw + m[r][3] * cx0, -m[r][1] * hh + m[r][3] * cy0, m[r][3]];
+        let h = [row(0), row(1), row(3)];
+        let inv = invert_3x3(h);
+        let mut s = Self { h, inv, approx_scale: 1.0 };
+        if let (Some(p0), Some(px), Some(py)) = (
+            s.project(center),
+            s.project(Vec2::new(center.x + 1.0, center.y)),
+            s.project(Vec2::new(center.x, center.y + 1.0)),
+        ) {
+            let dx = ((px.x - p0.x).powi(2) + (px.y - p0.y).powi(2)).sqrt();
+            let dy = ((py.x - p0.x).powi(2) + (py.y - p0.y).powi(2)).sqrt();
+            s.approx_scale = ((dx + dy) * 0.5).max(0.01);
+        }
+        s
+    }
+
+    fn project(&self, c: Vec2) -> Option<Vec2> {
+        let w = c.x * self.h[0][2] + c.y * self.h[1][2] + self.h[2][2];
+        if w <= 1e-4 {
+            return None;
+        }
+        let x = (c.x * self.h[0][0] + c.y * self.h[1][0] + self.h[2][0]) / w;
+        let y = (c.x * self.h[0][1] + c.y * self.h[1][1] + self.h[2][1]) / w;
+        Some(Vec2::new(x, y))
+    }
+
+    fn unproject(&self, px: Vec2) -> Option<Vec2> {
+        let inv = self.inv?;
+        let w = px.x * inv[0][2] + px.y * inv[1][2] + inv[2][2];
+        if w.abs() < 1e-6 {
+            return None;
+        }
+        let cx = (px.x * inv[0][0] + px.y * inv[1][0] + inv[2][0]) / w;
+        let cy = (px.x * inv[0][1] + px.y * inv[1][1] + inv[2][1]) / w;
+        // Reject points that map behind the camera.
+        let cw = cx * self.h[0][2] + cy * self.h[1][2] + self.h[2][2];
+        if cw <= 1e-4 {
+            return None;
+        }
+        Some(Vec2::new(cx, cy))
+    }
+}
+
+fn invert_3x3(m: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+    let a = m[0][0];
+    let b = m[0][1];
+    let c = m[0][2];
+    let d = m[1][0];
+    let e = m[1][1];
+    let f = m[1][2];
+    let g = m[2][0];
+    let h = m[2][1];
+    let i = m[2][2];
+    let c00 = e * i - f * h;
+    let c01 = -(d * i - f * g);
+    let c02 = d * h - e * g;
+    let det = a * c00 + b * c01 + c * c02;
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let id = 1.0 / det;
+    let c10 = -(b * i - c * h);
+    let c11 = a * i - c * g;
+    let c12 = -(a * h - b * g);
+    let c20 = b * f - c * e;
+    let c21 = -(a * f - c * d);
+    let c22 = a * e - b * d;
+    Some([[c00 * id, c10 * id, c20 * id], [c01 * id, c11 * id, c21 * id], [c02 * id, c12 * id, c22 * id]])
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Node {
     /// Element rect in its parent's space (canvas units, y up).
     min: Vec2,
@@ -89,24 +207,97 @@ struct Node {
     /// Canvas pixels per unit.
     scale: f32,
     canvas: ObjectId,
-    /// Target height in pixels (for the y flip).
-    height: i32,
+    /// Viewport origin in screen pixels (top-left).
+    vp_origin: Vec2,
+    /// Viewport height in pixels (for the y flip).
+    vp_height: f32,
+    /// Present for `WorldSpace` canvases.
+    world_proj: Option<WorldProj>,
+    /// Inherited CanvasGroup opacity.
+    alpha: f32,
+    /// Inherited CanvasGroup interactability.
+    interactable: bool,
+    /// Inherited CanvasGroup raycast blocking.
+    blocks_raycasts: bool,
+    /// Active pixel clip rectangle `[x0, y0, x1, y1]` from ancestor `RectMask2D`/`Mask`/camera viewport.
+    clip: Option<[f32; 4]>,
+}
+
+impl Default for Node {
+    fn default() -> Self {
+        Self {
+            min: Vec2::new(0.0, 0.0),
+            size: Vec2::new(0.0, 0.0),
+            world: Affine::default(),
+            parent_size: Vec2::new(0.0, 0.0),
+            scale: 1.0,
+            canvas: 0,
+            vp_origin: Vec2::new(0.0, 0.0),
+            vp_height: 0.0,
+            world_proj: None,
+            alpha: 1.0,
+            interactable: true,
+            blocks_raycasts: true,
+            clip: None,
+        }
+    }
 }
 
 impl Node {
     /// Canvas-space point -> screen pixels (top-left origin).
-    fn corner(&self, x: f32, y: f32) -> Vec2 {
+    fn corner_opt(&self, x: f32, y: f32) -> Option<Vec2> {
         let c = self.world.apply(Vec2::new(x, y));
-        Vec2::new(c.x * self.scale, self.height as f32 - c.y * self.scale)
+        if let Some(wp) = &self.world_proj {
+            wp.project(c)
+        } else {
+            Some(Vec2::new(self.vp_origin.x + c.x * self.scale, self.vp_origin.y + self.vp_height - c.y * self.scale))
+        }
     }
+
     /// Corners of a rect in element space: top-left, top-right, bottom-right, bottom-left (pixels).
-    fn rect_corners(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> [Vec2; 4] {
-        [self.corner(x0, y1), self.corner(x1, y1), self.corner(x1, y0), self.corner(x0, y0)]
+    /// Returns `None` if any corner lies behind the camera in `WorldSpace`.
+    fn rect_corners_opt(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<[Vec2; 4]> {
+        Some([self.corner_opt(x0, y1)?, self.corner_opt(x1, y1)?, self.corner_opt(x1, y0)?, self.corner_opt(x0, y0)?])
     }
+
     /// Screen pixel -> element space.
     fn local_point(&self, pixel: Vec2) -> Option<Vec2> {
-        let canvas = Vec2::new(pixel.x / self.scale, (self.height as f32 - pixel.y) / self.scale);
+        let canvas = if let Some(wp) = &self.world_proj {
+            wp.unproject(pixel)?
+        } else {
+            Vec2::new(
+                (pixel.x - self.vp_origin.x) / self.scale,
+                (self.vp_origin.y + self.vp_height - pixel.y) / self.scale,
+            )
+        };
         Some(self.world.invert()?.apply(canvas))
+    }
+
+    /// Screen-space axis-aligned bounding box `[x0, y0, x1, y1]` of an element-space rect.
+    fn screen_aabb(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Option<[f32; 4]> {
+        let c = self.rect_corners_opt(x0, y0, x1, y1)?;
+        let (mut mn_x, mut mn_y, mut mx_x, mut mx_y) = (c[0].x, c[0].y, c[0].x, c[0].y);
+        for p in &c[1..] {
+            mn_x = mn_x.min(p.x);
+            mn_y = mn_y.min(p.y);
+            mx_x = mx_x.max(p.x);
+            mx_y = mx_y.max(p.y);
+        }
+        Some([mn_x, mn_y, mx_x, mx_y])
+    }
+}
+
+fn intersect_clip(a: Option<[f32; 4]>, b: [f32; 4]) -> [f32; 4] {
+    match a {
+        Some(p) => [p[0].max(b[0]), p[1].max(b[1]), p[2].min(b[2]), p[3].min(b[3])],
+        None => b,
+    }
+}
+
+fn clip_contains(clip: Option<[f32; 4]>, p: Vec2) -> bool {
+    match clip {
+        Some([x0, y0, x1, y1]) => p.x >= x0 && p.x <= x1 && p.y >= y0 && p.y <= y1,
+        None => true,
     }
 }
 
@@ -137,7 +328,13 @@ fn add_quad(
     u1: f32,
     v1: f32,
     c: Color,
+    clip: Option<[f32; 4]>,
 ) {
+    if let Some([cx0, cy0, cx1, cy1]) = clip
+        && (cx1 <= cx0 || cy1 <= cy0)
+    {
+        return;
+    }
     let color = [to_linear(c.r), to_linear(c.g), to_linear(c.b), c.a];
     let v = |pos: Vec2, u: f32, vv: f32| UiVertex { pos: [pos.x, pos.y], uv: [u, vv], color };
     let q = [v(p[0], u0, v0), v(p[1], u1, v0), v(p[2], u1, v1), v(p[3], u0, v1)];
@@ -146,16 +343,20 @@ fn add_quad(
     if let Some(last) = out.batches.last_mut()
         && same_texture(&last.texture, &tex)
         && last.view.is_none()
-        && last.clip.is_none()
+        && last.clip == clip
     {
         last.count += 6;
     } else {
-        out.batches.push(UiBatch { first, count: 6, texture: tex, view: None, clip: None });
+        out.batches.push(UiBatch { first, count: 6, texture: tex, view: None, clip });
     }
 }
 
 fn tint(c: Color, t: Color) -> Color {
     Color::rgba(c.r * t.r, c.g * t.g, c.b * t.b, c.a * t.a)
+}
+
+fn apply_alpha(c: Color, alpha: f32) -> Color {
+    Color::rgba(c.r, c.g, c.b, c.a * alpha)
 }
 
 /// Most quads a tiled image makes; beyond that its tiles stretch instead (a tiny sprite on a huge rect).
@@ -190,7 +391,6 @@ fn emit_bordered(n: &Node, out: &mut UiDrawData, tex: &Arc<Texture>, img: &UIIma
     let (l, r) = if l + r > sw { (l * sw / (l + r), r * sw / (l + r)) } else { (l, r) };
     let (b, t) = if b + t > sh { (b * sh / (b + t), t * sh / (b + t)) } else { (b, t) };
     let ppu = img.pixels_per_unit_multiplier.max(0.01);
-    // Borders in element units, shrunk together when the rect is smaller than they are.
     let fit = |lo: f32, hi: f32, size: f32| {
         let (lo, hi) = (lo / ppu, hi / ppu);
         if lo + hi > size && lo + hi > 0.0 { (lo * size / (lo + hi), hi * size / (lo + hi)) } else { (lo, hi) }
@@ -199,7 +399,6 @@ fn emit_bordered(n: &Node, out: &mut UiDrawData, tex: &Arc<Texture>, img: &UIIma
     let (bb, bt) = fit(b, t, (y1 - y0).max(0.0));
     let xs = [x0, x0 + bl, x1 - br, x1];
     let ys = [y0, y0 + bb, y1 - bt, y1];
-    // Texture coordinates at those lines (v = 0 is the top row of the image).
     let us = [0.0, l / sw, 1.0 - r / sw, 1.0];
     let vs = [1.0, 1.0 - b / sh, t / sh, 0.0];
     let mut tiled = img.image_type == UIImage::TILED;
@@ -222,27 +421,389 @@ fn emit_bordered(n: &Node, out: &mut UiDrawData, tex: &Arc<Texture>, img: &UIIma
             let y_spans =
                 if tiled && j == 1 { tile_spans(ys[1], ys[2], tile_h) } else { vec![(ys[j], ys[j + 1], 1.0)] };
             for &(ya, yb, fy) in &y_spans {
-                // Tiles grow from the bottom: a cut tile shows its lower part.
                 let v_bottom = vs[j];
                 let v_top = vs[j] + (vs[j + 1] - vs[j]) * fy;
                 for &(xa, xb, fx) in &x_spans {
                     let u_right = us[i] + (us[i + 1] - us[i]) * fx;
-                    let p = n.rect_corners(xa, ya, xb, yb);
-                    add_quad(out, Some(tex.clone()), &p, us[i], v_top, u_right, v_bottom, color);
+                    if let Some(p) = n.rect_corners_opt(xa, ya, xb, yb) {
+                        add_quad(out, Some(tex.clone()), &p, us[i], v_top, u_right, v_bottom, color, n.clip);
+                    }
                 }
             }
         }
     }
 }
 
-/// Lays out canvases, produces their draw data and handles pointer interaction (C++ `UISystem`).
+/// Intrinsic / preferred layout metrics for a UI element along one axis: `(min, preferred, flexible)`.
+#[derive(Clone, Copy, Debug, Default)]
+struct AxisMetrics {
+    min: f32,
+    preferred: f32,
+    flexible: f32,
+}
+
+fn measure_text_size(tx: &UIText, db: &AssetDatabase, max_w: f32) -> Vec2 {
+    if tx.text.is_empty() || tx.font_size <= 0.5 {
+        return Vec2::new(0.0, 0.0);
+    }
+    let px = (tx.font_size.round() as i32).max(6);
+    let Some(atlas) = FontLibrary::get().atlas(Some(db), &tx.font, px) else {
+        return Vec2::new(0.0, tx.font_size);
+    };
+    let k = tx.font_size / atlas.pixel_size as f32;
+    let tokens = tokenize_rich_text(&tx.text, tx.color, tx.font_size, tx.rich_text);
+    let mut lines_w: Vec<f32> = vec![0.0];
+    let mut pen = 0.0f32;
+    let mut prev = 0u32;
+    let limit = if tx.wrap && max_w > 0.0 { max_w } else { 1e30 };
+    for tok in &tokens {
+        match tok {
+            RichToken::Newline => {
+                if let Some(last) = lines_w.last_mut() {
+                    *last = (*last).max(pen);
+                }
+                lines_w.push(0.0);
+                pen = 0.0;
+                prev = 0;
+            }
+            RichToken::Glyph { cp, size_scale, .. } => {
+                let Some(gi) = atlas.glyph(*cp) else { continue };
+                let sk = k * *size_scale;
+                let adv = gi.advance * sk;
+                if prev != 0 {
+                    pen += atlas.kerning(prev, *cp) * sk;
+                }
+                if pen + adv > limit && pen > 0.0 {
+                    if let Some(last) = lines_w.last_mut() {
+                        *last = (*last).max(pen);
+                    }
+                    lines_w.push(0.0);
+                    pen = 0.0;
+                }
+                pen += adv;
+                prev = *cp;
+            }
+            RichToken::Sprite { size_scale, .. } => {
+                let sz = atlas.line_height * k * *size_scale * 0.9;
+                if pen + sz > limit && pen > 0.0 {
+                    if let Some(last) = lines_w.last_mut() {
+                        *last = (*last).max(pen);
+                    }
+                    lines_w.push(0.0);
+                    pen = 0.0;
+                }
+                pen += sz;
+                prev = 0;
+            }
+        }
+    }
+    if let Some(last) = lines_w.last_mut() {
+        *last = (*last).max(pen);
+    }
+    let w = lines_w.into_iter().fold(0.0f32, f32::max);
+    let h = atlas.line_height * k * (tx.text.lines().count().max(1) as f32).max(1.0);
+    // Use actual wrapped line count from pen wraps.
+    let line_count = {
+        let mut count = 1usize;
+        let mut p = 0.0f32;
+        let mut pr = 0u32;
+        for tok in &tokens {
+            match tok {
+                RichToken::Newline => {
+                    count += 1;
+                    p = 0.0;
+                    pr = 0;
+                }
+                RichToken::Glyph { cp, size_scale, .. } => {
+                    if let Some(gi) = atlas.glyph(*cp) {
+                        let sk = k * *size_scale;
+                        let adv = gi.advance * sk;
+                        if pr != 0 {
+                            p += atlas.kerning(pr, *cp) * sk;
+                        }
+                        if p + adv > limit && p > 0.0 {
+                            count += 1;
+                            p = 0.0;
+                        }
+                        p += adv;
+                        pr = *cp;
+                    }
+                }
+                RichToken::Sprite { size_scale, .. } => {
+                    let sz = atlas.line_height * k * *size_scale * 0.9;
+                    if p + sz > limit && p > 0.0 {
+                        count += 1;
+                        p = 0.0;
+                    }
+                    p += sz;
+                    pr = 0;
+                }
+            }
+        }
+        count
+    };
+    let _ = h;
+    Vec2::new(w, atlas.line_height * k * line_count as f32)
+}
+
+fn is_layout_ignored(scene: &Scene, go: ObjectId) -> bool {
+    scene.get_component::<LayoutElement>(go).is_some_and(|le| {
+        scene.find_component::<LayoutElement>(go).and_then(|c| scene.component(c)).is_some_and(|e| e.enabled)
+            && le.ignore_layout
+    })
+}
+
+fn active_layout_group(scene: &Scene, go: ObjectId) -> Option<(bool, LayoutGroupBase)> {
+    if let Some(cid) = scene.find_component::<VerticalLayoutGroup>(go)
+        && scene.component(cid).is_some_and(|e| e.enabled)
+        && let Some(v) = scene.get_as::<VerticalLayoutGroup>(cid)
+    {
+        return Some((true, v.base.clone()));
+    }
+    if let Some(cid) = scene.find_component::<HorizontalLayoutGroup>(go)
+        && scene.component(cid).is_some_and(|e| e.enabled)
+        && let Some(h) = scene.get_as::<HorizontalLayoutGroup>(cid)
+    {
+        return Some((false, h.base.clone()));
+    }
+    None
+}
+
+fn measure_axis(scene: &Scene, db: &AssetDatabase, go: ObjectId, vertical: bool, depth: u32) -> AxisMetrics {
+    if depth > 32 {
+        return AxisMetrics::default();
+    }
+    let mut m = if let Some((is_vert, base)) = active_layout_group(scene, go) {
+        let mut kids: Vec<AxisMetrics> = Vec::new();
+        for &child in scene.transform(go).children() {
+            if !scene.get(child).is_some_and(|g| g.active_self()) {
+                continue;
+            }
+            if scene.get_component::<RectTransform>(child).is_none() || is_layout_ignored(scene, child) {
+                continue;
+            }
+            kids.push(measure_axis(scene, db, child, vertical, depth + 1));
+        }
+        let pad =
+            if vertical { base.padding_top + base.padding_bottom } else { base.padding_left + base.padding_right };
+        let along = is_vert == vertical;
+        if along {
+            let mut min_sum = pad;
+            let mut pref_sum = pad;
+            let mut flex_sum = 0.0f32;
+            for (idx, km) in kids.iter().enumerate() {
+                if idx > 0 {
+                    min_sum += base.spacing;
+                    pref_sum += base.spacing;
+                }
+                min_sum += km.min;
+                pref_sum += km.preferred.max(km.min);
+                flex_sum += km.flexible.max(0.0);
+            }
+            AxisMetrics { min: min_sum, preferred: pref_sum, flexible: flex_sum }
+        } else {
+            let mut min_max = 0.0f32;
+            let mut pref_max = 0.0f32;
+            let mut flex_max = 0.0f32;
+            for km in &kids {
+                min_max = min_max.max(km.min);
+                pref_max = pref_max.max(km.preferred.max(km.min));
+                flex_max = flex_max.max(km.flexible);
+            }
+            AxisMetrics { min: min_max + pad, preferred: pref_max + pad, flexible: flex_max }
+        }
+    } else if let Some(tx) = scene.get_component::<UIText>(go) {
+        let wrap_w = scene.get_component::<RectTransform>(go).map_or(0.0, |rt| rt.size_delta.x.max(0.0));
+        let sz = measure_text_size(tx, db, if vertical { wrap_w } else { 0.0 });
+        let v = if vertical { sz.y } else { sz.x };
+        AxisMetrics { min: 0.0, preferred: v, flexible: 0.0 }
+    } else if let Some(rt) = scene.get_component::<RectTransform>(go) {
+        let v = if vertical { rt.size_delta.y.max(0.0) } else { rt.size_delta.x.max(0.0) };
+        AxisMetrics { min: v, preferred: v, flexible: 0.0 }
+    } else {
+        AxisMetrics::default()
+    };
+
+    if let Some(cid) = scene.find_component::<LayoutElement>(go)
+        && scene.component(cid).is_some_and(|e| e.enabled)
+        && let Some(le) = scene.get_as::<LayoutElement>(cid)
+    {
+        let (mn, pr, fl) = if vertical {
+            (le.min_height, le.preferred_height, le.flexible_height)
+        } else {
+            (le.min_width, le.preferred_width, le.flexible_width)
+        };
+        if mn >= 0.0 {
+            m.min = mn;
+        }
+        if pr >= 0.0 {
+            m.preferred = pr;
+        }
+        if fl >= 0.0 {
+            m.flexible = fl;
+        }
+    }
+    m.preferred = m.preferred.max(m.min);
+    m
+}
+
+/// Computes `(min, size)` overrides in parent space for all non-ignored children of a layout group.
+fn layout_group_rects(
+    scene: &Scene,
+    db: &AssetDatabase,
+    parent: ObjectId,
+    pmin: Vec2,
+    psize: Vec2,
+    is_vert: bool,
+    base: &LayoutGroupBase,
+) -> HashMap<ObjectId, (Vec2, Vec2)> {
+    let mut children: Vec<ObjectId> = scene
+        .transform(parent)
+        .children()
+        .iter()
+        .copied()
+        .filter(|&c| {
+            scene.get(c).is_some_and(|g| g.active_self())
+                && scene.get_component::<RectTransform>(c).is_some()
+                && !is_layout_ignored(scene, c)
+        })
+        .collect();
+    if base.reverse_arrangement {
+        children.reverse();
+    }
+    let mut out = HashMap::with_capacity(children.len());
+    if children.is_empty() {
+        return out;
+    }
+
+    let inner_x = pmin.x + base.padding_left;
+    let inner_y = pmin.y + base.padding_bottom;
+    let inner_w = (psize.x - base.padding_left - base.padding_right).max(0.0);
+    let inner_h = (psize.y - base.padding_top - base.padding_bottom).max(0.0);
+
+    let (vert_align, horiz_align) = (base.child_alignment / 3, base.child_alignment % 3);
+    let n = children.len();
+    let total_spacing = base.spacing * (n.saturating_sub(1) as f32);
+
+    // Measure each child along main and cross axes.
+    let mut main_sizes: Vec<f32> = Vec::with_capacity(n);
+    let mut cross_sizes: Vec<f32> = Vec::with_capacity(n);
+    let mut main_flex: Vec<f32> = Vec::with_capacity(n);
+    let mut min_sum = 0.0f32;
+    let mut pref_sum = 0.0f32;
+    let mut flex_sum = 0.0f32;
+
+    let ctrl_main = if is_vert { base.child_control_height } else { base.child_control_width };
+    let ctrl_cross = if is_vert { base.child_control_width } else { base.child_control_height };
+    let exp_main = if is_vert { base.child_force_expand_height } else { base.child_force_expand_width };
+    let exp_cross = if is_vert { base.child_force_expand_width } else { base.child_force_expand_height };
+    let avail_main = (if is_vert { inner_h } else { inner_w } - total_spacing).max(0.0);
+    let avail_cross = if is_vert { inner_w } else { inner_h };
+
+    let mut metrics_main: Vec<AxisMetrics> = Vec::with_capacity(n);
+    for &c in &children {
+        let rt = scene.get_component::<RectTransform>(c).expect("checked");
+        let mm = if ctrl_main {
+            measure_axis(scene, db, c, is_vert, 0)
+        } else {
+            let s = if is_vert { rt.size_delta.y.max(0.0) } else { rt.size_delta.x.max(0.0) };
+            AxisMetrics { min: s, preferred: s, flexible: 0.0 }
+        };
+        let cm = if ctrl_cross {
+            measure_axis(scene, db, c, !is_vert, 0)
+        } else {
+            let s = if is_vert { rt.size_delta.x.max(0.0) } else { rt.size_delta.y.max(0.0) };
+            AxisMetrics { min: s, preferred: s, flexible: 0.0 }
+        };
+        let fl = if exp_main { mm.flexible.max(1.0) } else { mm.flexible };
+        min_sum += mm.min;
+        pref_sum += mm.preferred;
+        flex_sum += fl;
+        metrics_main.push(mm);
+        main_flex.push(fl);
+
+        let cross_sz = if !ctrl_cross {
+            cm.preferred
+        } else if exp_cross || cm.flexible > 0.0 {
+            avail_cross.max(cm.min)
+        } else {
+            cm.preferred.clamp(cm.min, avail_cross.max(cm.min))
+        };
+        cross_sizes.push(cross_sz);
+    }
+
+    // Distribute available main-axis space between min, preferred, and flexible.
+    let extra_for_pref = (avail_main - min_sum).max(0.0);
+    let pref_span = (pref_sum - min_sum).max(0.0);
+    let pref_t = if pref_span > 1e-4 { (extra_for_pref / pref_span).clamp(0.0, 1.0) } else { 1.0 };
+    let extra_for_flex = (avail_main - pref_sum).max(0.0);
+    let mut used_main = total_spacing;
+    for i in 0..n {
+        let base_sz = if !ctrl_main {
+            metrics_main[i].preferred
+        } else {
+            let mut s = lerp(metrics_main[i].min, metrics_main[i].preferred, pref_t);
+            if flex_sum > 1e-4 && extra_for_flex > 0.0 {
+                s += extra_for_flex * (main_flex[i] / flex_sum);
+            }
+            s
+        };
+        main_sizes.push(base_sz);
+        used_main += base_sz;
+    }
+
+    let spare_main = (if is_vert { inner_h } else { inner_w } - used_main).max(0.0);
+    let main_offset = match if is_vert { vert_align } else { horiz_align } {
+        0 => 0.0,
+        1 => spare_main * 0.5,
+        _ => spare_main,
+    };
+
+    let mut cursor = main_offset;
+    for (i, &c) in children.iter().enumerate() {
+        let msz = main_sizes[i];
+        let csz = cross_sizes[i];
+        let spare_cross = (avail_cross - csz).max(0.0);
+        let cross_off = match if is_vert { horiz_align } else { vert_align } {
+            0 => 0.0,
+            1 => spare_cross * 0.5,
+            _ => spare_cross,
+        };
+        let (cmin, csize) = if is_vert {
+            // Vertical layout fills top-down (canvas y is up).
+            let y_top = inner_y + inner_h - cursor;
+            (Vec2::new(inner_x + cross_off, y_top - msz), Vec2::new(csz, msz))
+        } else {
+            // Horizontal layout fills left-to-right; cross_off=0 is top in TextAlign (Upper*).
+            let y_top = inner_y + inner_h - cross_off;
+            (Vec2::new(inner_x + cursor, y_top - csz), Vec2::new(msz, csz))
+        };
+        out.insert(c, (cmin, csize));
+        cursor += msz + base.spacing;
+    }
+    out
+}
+
+/// Lays out canvases, produces their draw data and handles pointer & keyboard/gamepad interaction.
 #[derive(Default)]
 pub struct UiSystem {
     nodes: HashMap<ObjectId, Node>,
     draw_order: Vec<ObjectId>,
     events: Vec<UiEvent>,
+    pointer_events: Vec<UiEvent>,
+    /// Interactable button/toggle/slider currently under pointer.
     hovered: ObjectId,
+    /// Raw topmost raycast-target GameObject currently under pointer (for IPointerEnter/Exit).
+    pointer_target: ObjectId,
+    /// Raw target GameObject that received PointerDown.
+    pointer_down_target: ObjectId,
+    /// Interactable button/toggle/slider currently held down.
     pressed: ObjectId,
+    /// Currently selected / focused selectable GameObject (`EventSystem.currentSelectedGameObject`).
+    selected: ObjectId,
+    /// Active ScrollRect being dragged by pointer.
+    dragging_scroll: ObjectId,
+    last_mouse: Vec2,
     pointer_over: bool,
     prev_down: bool,
     /// Identity of the scene of the last build.
@@ -277,6 +838,14 @@ impl UiSystem {
     pub fn pressed(&self) -> ObjectId {
         self.pressed
     }
+    /// Currently focused selectable GameObject (`EventSystem.currentSelectedGameObject`), or 0 when none.
+    pub fn selected(&self) -> ObjectId {
+        self.selected
+    }
+    /// Sets the currently focused UI GameObject (`EventSystem.SetSelectedGameObject`).
+    pub fn set_selected(&mut self, go: ObjectId) {
+        self.selected = go;
+    }
     /// The UI Toolkit documents (C++ `Documents()`).
     pub fn documents(&self) -> &UiDocumentSystem {
         &self.documents
@@ -291,22 +860,58 @@ impl UiSystem {
     fn layout_children(
         &mut self,
         scene: &Scene,
+        db: &AssetDatabase,
         parent: ObjectId,
         pmin: Vec2,
         psize: Vec2,
         pworld: &Affine,
         scale: f32,
         canvas: ObjectId,
-        height: i32,
+        vp_origin: Vec2,
+        vp_height: f32,
+        world_proj: Option<WorldProj>,
+        parent_alpha: f32,
+        parent_interactable: bool,
+        parent_blocks_raycasts: bool,
+        parent_clip: Option<[f32; 4]>,
     ) {
+        let overrides = active_layout_group(scene, parent)
+            .map(|(is_vert, base)| layout_group_rects(scene, db, parent, pmin, psize, is_vert, &base));
+
         for &child in scene.transform(parent).children() {
             let Some(rt) = scene.get_component::<RectTransform>(child) else { continue };
-            let amin = pmin + mul(rt.anchor_min, psize);
-            let amax = pmin + mul(rt.anchor_max, psize);
-            let size = (amax - amin) + rt.size_delta;
-            let reference = amin + mul(amax - amin, rt.pivot);
-            let pivot_pos = reference + rt.anchored_position;
-            let min = pivot_pos - mul(rt.pivot, size);
+            let (mut min, mut size) = if let Some((omin, osize)) = overrides.as_ref().and_then(|m| m.get(&child)) {
+                (*omin, *osize)
+            } else {
+                let amin = pmin + mul(rt.anchor_min, psize);
+                let amax = pmin + mul(rt.anchor_max, psize);
+                let size = (amax - amin) + rt.size_delta;
+                let reference = amin + mul(amax - amin, rt.pivot);
+                let pivot_pos = reference + rt.anchored_position;
+                let min = pivot_pos - mul(rt.pivot, size);
+                (min, size)
+            };
+
+            // ContentSizeFitter adjusts width/height around the pivot when not already overridden by a parent group.
+            if overrides.as_ref().and_then(|m| m.get(&child)).is_none()
+                && let Some(cid) = scene.find_component::<ContentSizeFitter>(child)
+                && scene.component(cid).is_some_and(|e| e.enabled)
+                && let Some(csf) = scene.get_as::<ContentSizeFitter>(cid)
+            {
+                let old_pivot_pos = min + mul(rt.pivot, size);
+                if csf.horizontal_fit == FitMode::MinSize as i32 || csf.horizontal_fit == FitMode::PreferredSize as i32
+                {
+                    let mx = measure_axis(scene, db, child, false, 0);
+                    size.x = if csf.horizontal_fit == FitMode::MinSize as i32 { mx.min } else { mx.preferred };
+                }
+                if csf.vertical_fit == FitMode::MinSize as i32 || csf.vertical_fit == FitMode::PreferredSize as i32 {
+                    let my = measure_axis(scene, db, child, true, 0);
+                    size.y = if csf.vertical_fit == FitMode::MinSize as i32 { my.min } else { my.preferred };
+                }
+                min = old_pivot_pos - mul(rt.pivot, size);
+            }
+
+            let pivot_pos = min + mul(rt.pivot, size);
 
             // Rotation / scale about the pivot.
             let rad = rt.rotation * DEG2RAD;
@@ -323,27 +928,221 @@ impl UiSystem {
             local.ty = pivot_pos.y - (local.b * pivot_pos.x + local.d * pivot_pos.y);
             let world = local.then(pworld);
 
-            self.nodes.insert(child, Node { min, size, world, parent_size: psize, scale, canvas, height });
+            // CanvasGroup propagation.
+            let (mut alpha, mut interactable, mut blocks_raycasts) =
+                (parent_alpha, parent_interactable, parent_blocks_raycasts);
+            if let Some(cid) = scene.find_component::<CanvasGroup>(child)
+                && scene.component(cid).is_some_and(|e| e.enabled)
+                && let Some(cg) = scene.get_as::<CanvasGroup>(cid)
+            {
+                if cg.ignore_parent_groups {
+                    alpha = clamp(cg.alpha, 0.0, 1.0);
+                    interactable = cg.interactable;
+                    blocks_raycasts = cg.blocks_raycasts;
+                } else {
+                    alpha *= clamp(cg.alpha, 0.0, 1.0);
+                    interactable &= cg.interactable;
+                    blocks_raycasts &= cg.blocks_raycasts;
+                }
+            }
+
+            let node = Node {
+                min,
+                size,
+                world,
+                parent_size: psize,
+                scale,
+                canvas,
+                vp_origin,
+                vp_height,
+                world_proj,
+                alpha,
+                interactable,
+                blocks_raycasts,
+                clip: parent_clip,
+            };
+            self.nodes.insert(child, node);
+
             let Some(go) = scene.get(child) else { continue };
             if go.active_self() {
                 if scene.active_in_hierarchy(child) {
                     self.draw_order.push(child);
                 }
-                self.layout_children(scene, child, min, size, &world, scale, canvas, height);
+
+                // Compute child clip if this element carries an enabled RectMask2D or Mask.
+                let mut child_clip = parent_clip;
+                if let Some(cid) = scene.find_component::<RectMask2D>(child)
+                    && scene.component(cid).is_some_and(|e| e.enabled)
+                    && let Some(rm) = scene.get_as::<RectMask2D>(cid)
+                    && let Some(r) = node.screen_aabb(
+                        min.x + rm.padding_left,
+                        min.y + rm.padding_bottom,
+                        min.x + size.x - rm.padding_right,
+                        min.y + size.y - rm.padding_top,
+                    )
+                {
+                    child_clip = Some(intersect_clip(child_clip, r));
+                }
+                if let Some(cid) = scene.find_component::<Mask>(child)
+                    && scene.component(cid).is_some_and(|e| e.enabled)
+                    && let Some(r) = node.screen_aabb(min.x, min.y, min.x + size.x, min.y + size.y)
+                {
+                    child_clip = Some(intersect_clip(child_clip, r));
+                }
+
+                self.layout_children(
+                    scene,
+                    db,
+                    child,
+                    min,
+                    size,
+                    &world,
+                    scale,
+                    canvas,
+                    vp_origin,
+                    vp_height,
+                    world_proj,
+                    alpha,
+                    interactable,
+                    blocks_raycasts,
+                    child_clip,
+                );
             }
         }
     }
 
-    fn layout_canvas(&mut self, scene: &Scene, cgo: ObjectId, width: i32, height: i32) {
-        let Some(cv) = scene.get_component::<Canvas>(cgo) else { return };
-        let scale = if cv.scale_mode == CanvasScaleMode::ConstantPixelSize as i32 {
+    fn resolve_camera(scene: &Scene, explicit: ObjectId) -> Option<(ObjectId, Camera)> {
+        if explicit != 0
+            && scene.is_alive(explicit)
+            && scene.active_in_hierarchy(explicit)
+            && let Some(cid) = scene.find_component::<Camera>(explicit)
+            && scene.component(cid).is_some_and(|e| e.enabled)
+            && let Some(cam) = scene.get_as::<Camera>(cid)
+        {
+            return Some((explicit, cam.clone()));
+        }
+        // Fallback: first enabled active camera without a render target texture (lowest depth or main).
+        let mut best: Option<(i32, ObjectId, Camera)> = None;
+        for (go, cid) in scene.first_of_each::<Camera>() {
+            if !scene.active_in_hierarchy(go) || !scene.component(cid).is_some_and(|e| e.enabled) {
+                continue;
+            }
+            let Some(cam) = scene.get_as::<Camera>(cid) else { continue };
+            if !cam.target_texture.is_empty() {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(d, _, _)| cam.depth < *d) {
+                best = Some((cam.depth, go, cam.clone()));
+            }
+        }
+        best.map(|(_, go, cam)| (go, cam))
+    }
+
+    fn canvas_scale(cv: &Canvas, width: f32, height: f32) -> f32 {
+        if cv.scale_mode == CanvasScaleMode::ConstantPixelSize as i32 {
             cv.scale_factor.max(0.01)
         } else {
-            let lw = (width as f32 / cv.reference_resolution.x.max(1.0)).log2();
-            let lh = (height as f32 / cv.reference_resolution.y.max(1.0)).log2();
-            lerp(lw, lh, clamp(cv.match_, 0.0, 1.0)).exp2()
+            let rw = cv.reference_resolution.x.max(1.0);
+            let rh = cv.reference_resolution.y.max(1.0);
+            let sx = width / rw;
+            let sy = height / rh;
+            if cv.screen_match_mode == CanvasScreenMatchMode::Expand as i32 {
+                sx.min(sy).max(1e-4)
+            } else if cv.screen_match_mode == CanvasScreenMatchMode::Shrink as i32 {
+                sx.max(sy).max(1e-4)
+            } else {
+                let lw = sx.max(1e-6).log2();
+                let lh = sy.max(1e-6).log2();
+                lerp(lw, lh, clamp(cv.match_, 0.0, 1.0)).exp2()
+            }
+        }
+    }
+
+    fn layout_canvas(&mut self, scene: &Scene, db: &AssetDatabase, cgo: ObjectId, width: i32, height: i32) {
+        let Some(cv) = scene.get_component::<Canvas>(cgo) else { return };
+
+        // CanvasGroup on the Canvas root itself.
+        let (root_alpha, root_interactable, root_blocks) = if let Some(cid) = scene.find_component::<CanvasGroup>(cgo)
+            && scene.component(cid).is_some_and(|e| e.enabled)
+            && let Some(cg) = scene.get_as::<CanvasGroup>(cid)
+        {
+            (clamp(cg.alpha, 0.0, 1.0), cg.interactable, cg.blocks_raycasts)
+        } else {
+            (1.0, true, true)
         };
-        let size = Vec2::new(width as f32 / scale, height as f32 / scale);
+
+        if cv.render_mode == CanvasRenderMode::WorldSpace as i32 {
+            let Some((cam_go, cam)) = Self::resolve_camera(scene, cv.world_camera) else { return };
+            let [vx, vy, vw, vh] = cam.pixel_rect(width.max(1) as u32, height.max(1) as u32);
+            if vw == 0 || vh == 0 {
+                return;
+            }
+            let aspect = vw as f32 / vh as f32;
+            let rt_size = scene
+                .get_component::<RectTransform>(cgo)
+                .map_or(Vec2::new(100.0, 100.0), |rt| Vec2::new(rt.size_delta.x.max(1.0), rt.size_delta.y.max(1.0)));
+            let pivot = scene.get_component::<RectTransform>(cgo).map_or(Vec2::new(0.5, 0.5), |rt| rt.pivot);
+            let origin = mul(rt_size, pivot);
+            // Local canvas point (cx, cy) -> (cx - origin.x, cy - origin.y, 0) in object space -> world -> clip.
+            let canvas_to_world =
+                Mat4::from_translation(Vec3::new(-origin.x, -origin.y, 0.0)) * scene.local_to_world(cgo);
+            let mvp = canvas_to_world * (camera_view(scene, cam_go) * cam.projection(aspect));
+            let vp = [vx as f32, vy as f32, vw as f32, vh as f32];
+            let wp = WorldProj::from_mvp(mvp, vp, origin);
+            let clip = Some([vx as f32, vy as f32, (vx + vw) as f32, (vy + vh) as f32]);
+            let node = Node {
+                min: Vec2::new(0.0, 0.0),
+                size: rt_size,
+                world: Affine::default(),
+                parent_size: rt_size,
+                scale: wp.approx_scale,
+                canvas: cgo,
+                vp_origin: Vec2::new(vx as f32, vy as f32),
+                vp_height: vh as f32,
+                world_proj: Some(wp),
+                alpha: root_alpha,
+                interactable: root_interactable,
+                blocks_raycasts: root_blocks,
+                clip,
+            };
+            self.nodes.insert(cgo, node);
+            self.layout_children(
+                scene,
+                db,
+                cgo,
+                Vec2::new(0.0, 0.0),
+                rt_size,
+                &Affine::default(),
+                wp.approx_scale,
+                cgo,
+                Vec2::new(vx as f32, vy as f32),
+                vh as f32,
+                Some(wp),
+                root_alpha,
+                root_interactable,
+                root_blocks,
+                clip,
+            );
+            return;
+        }
+
+        // ScreenSpaceOverlay or ScreenSpaceCamera.
+        let (vp_origin, vp_w, vp_h, root_clip) = if cv.render_mode == CanvasRenderMode::ScreenSpaceCamera as i32
+            && let Some((_, cam)) = Self::resolve_camera(scene, cv.world_camera)
+        {
+            let [vx, vy, vw, vh] = cam.pixel_rect(width.max(1) as u32, height.max(1) as u32);
+            if vw == 0 || vh == 0 {
+                return;
+            }
+            let sub = vx > 0 || vy > 0 || vw < width as u32 || vh < height as u32;
+            let clip = sub.then_some([vx as f32, vy as f32, (vx + vw) as f32, (vy + vh) as f32]);
+            (Vec2::new(vx as f32, vy as f32), vw as f32, vh as f32, clip)
+        } else {
+            (Vec2::new(0.0, 0.0), width as f32, height as f32, None)
+        };
+
+        let scale = Self::canvas_scale(cv, vp_w, vp_h);
+        let size = Vec2::new(vp_w / scale, vp_h / scale);
         self.nodes.insert(
             cgo,
             Node {
@@ -353,31 +1152,77 @@ impl UiSystem {
                 parent_size: size,
                 scale,
                 canvas: cgo,
-                height,
+                vp_origin,
+                vp_height: vp_h,
+                world_proj: None,
+                alpha: root_alpha,
+                interactable: root_interactable,
+                blocks_raycasts: root_blocks,
+                clip: root_clip,
             },
         );
-        self.layout_children(scene, cgo, Vec2::new(0.0, 0.0), size, &Affine::default(), scale, cgo, height);
+        self.layout_children(
+            scene,
+            db,
+            cgo,
+            Vec2::new(0.0, 0.0),
+            size,
+            &Affine::default(),
+            scale,
+            cgo,
+            vp_origin,
+            vp_h,
+            None,
+            root_alpha,
+            root_interactable,
+            root_blocks,
+            root_clip,
+        );
     }
 
     // ------------------------------------------------------------------ drawing
 
     fn emit_node(&self, scene: &Scene, db: &mut AssetDatabase, go: ObjectId, out: &mut UiDrawData) {
         let Some(n) = self.nodes.get(&go) else { return };
+        if n.alpha <= 1e-4 {
+            return;
+        }
         let Some(obj) = scene.get(go) else { return };
         let (x0, y0, x1, y1) = (n.min.x, n.min.y, n.min.x + n.size.x, n.min.y + n.size.y);
 
+        // If an enabled Mask has `show_mask_graphic == false`, skip drawing UIImage on this node.
+        let hide_mask_graphic = scene
+            .find_component::<Mask>(go)
+            .filter(|&cid| scene.component(cid).is_some_and(|e| e.enabled))
+            .and_then(|cid| scene.get_as::<Mask>(cid))
+            .is_some_and(|m| !m.show_mask_graphic);
+
         let mut tint_color = Color::rgba(1.0, 1.0, 1.0, 1.0);
         if let Some(button) = scene.get_component::<UIButton>(go) {
-            tint_color = if !button.interactable {
+            tint_color = if !button.interactable || !n.interactable {
                 button.disabled_color
             } else if self.pressed == go {
                 button.pressed_color
             } else if self.hovered == go {
                 button.hover_color
+            } else if self.selected == go {
+                button.selected_color
             } else {
                 button.normal_color
             };
         }
+
+        // Collect optional UIOutline / UIShadow components attached to the same GameObject.
+        let comp_outline = scene
+            .find_component::<UIOutline>(go)
+            .filter(|&cid| scene.component(cid).is_some_and(|e| e.enabled))
+            .and_then(|cid| scene.get_as::<UIOutline>(cid))
+            .map(|o| (o.effect_color, o.effect_distance));
+        let comp_shadow = scene
+            .find_component::<UIShadow>(go)
+            .filter(|&cid| scene.component(cid).is_some_and(|e| e.enabled))
+            .and_then(|cid| scene.get_as::<UIShadow>(cid))
+            .map(|s| (s.effect_color, s.effect_distance));
 
         for &cid in obj.components() {
             let Some(entry) = scene.component(cid) else { continue };
@@ -386,54 +1231,87 @@ impl UiSystem {
             }
             let data = &entry.data;
             if let Some(img) = data.downcast_ref::<UIImage>() {
+                if hide_mask_graphic {
+                    continue;
+                }
                 let tex = if img.sprite.is_empty() { None } else { db.load_texture(&img.sprite) };
+                let col = apply_alpha(tint(img.color, tint_color), n.alpha);
                 if matches!(img.image_type, UIImage::SLICED | UIImage::TILED)
                     && let Some(t) = &tex
                 {
-                    emit_bordered(n, out, t, img, [x0, y0, x1, y1], tint(img.color, tint_color));
+                    emit_bordered(n, out, t, img, [x0, y0, x1, y1], col);
                     continue;
                 }
                 let fill = clamp(img.fill_amount, 0.0, 1.0);
                 if fill <= 0.0 {
                     continue;
                 }
-                let p = n.rect_corners(x0, y0, x0 + (x1 - x0) * fill, y1);
-                add_quad(out, tex, &p, 0.0, 0.0, fill, 1.0, tint(img.color, tint_color));
+                // Support sprite subregions ("guid#subname") on Simple UIImage.
+                let (u0, v0, u1, v1) = if let Some(t) = &tex
+                    && let Some((_, sub)) = zengine_assets::split_sub_ref(&img.sprite)
+                    && let Some(reg) = t.sprite_region(sub)
+                {
+                    let sw = t.source_width.max(t.width).max(1) as f32;
+                    let sh = t.source_height.max(t.height).max(1) as f32;
+                    let ru0 = reg.rect[0] / sw;
+                    let ru1 = (reg.rect[0] + reg.rect[2]) / sw;
+                    let rv_top = 1.0 - (reg.rect[1] + reg.rect[3]) / sh;
+                    let rv_bot = 1.0 - reg.rect[1] / sh;
+                    (ru0, rv_top, ru0 + (ru1 - ru0) * fill, rv_bot)
+                } else {
+                    (0.0, 0.0, fill, 1.0)
+                };
+                if let Some(p) = n.rect_corners_opt(x0, y0, x0 + (x1 - x0) * fill, y1) {
+                    add_quad(out, tex, &p, u0, v0, u1, v1, col, n.clip);
+                }
             } else if let Some(tg) = data.downcast_ref::<UIToggle>() {
-                let p = n.rect_corners(x0, y0, x1, y1);
-                let mut bg = tg.background_color;
-                if !tg.interactable {
-                    bg.a *= 0.5;
-                }
-                if self.pressed == go {
-                    bg = Color::rgba(bg.r * 0.8, bg.g * 0.8, bg.b * 0.8, bg.a);
-                } else if self.hovered == go {
-                    bg = Color::rgba((bg.r * 1.25).min(1.0), (bg.g * 1.25).min(1.0), (bg.b * 1.25).min(1.0), bg.a);
-                }
-                add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, bg);
-                if tg.is_on {
-                    let (ix, iy) = (n.size.x * 0.2, n.size.y * 0.2);
-                    let p = n.rect_corners(x0 + ix, y0 + iy, x1 - ix, y1 - iy);
-                    add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, tg.check_color);
+                if let Some(p) = n.rect_corners_opt(x0, y0, x1, y1) {
+                    let mut bg = tg.background_color;
+                    if !tg.interactable || !n.interactable {
+                        bg.a *= 0.5;
+                    }
+                    if self.pressed == go {
+                        bg = Color::rgba(bg.r * 0.8, bg.g * 0.8, bg.b * 0.8, bg.a);
+                    } else if self.hovered == go || self.selected == go {
+                        bg = Color::rgba((bg.r * 1.25).min(1.0), (bg.g * 1.25).min(1.0), (bg.b * 1.25).min(1.0), bg.a);
+                    }
+                    add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, apply_alpha(bg, n.alpha), n.clip);
+                    if tg.is_on
+                        && let Some(cp) = n.rect_corners_opt(
+                            x0 + n.size.x * 0.2,
+                            y0 + n.size.y * 0.2,
+                            x1 - n.size.x * 0.2,
+                            y1 - n.size.y * 0.2,
+                        )
+                    {
+                        add_quad(out, None, &cp, 0.0, 0.0, 1.0, 1.0, apply_alpha(tg.check_color, n.alpha), n.clip);
+                    }
                 }
             } else if let Some(sl) = data.downcast_ref::<UISlider>() {
                 let range = sl.max_value - sl.min_value;
                 let t = if range != 0.0 { clamp((sl.value - sl.min_value) / range, 0.0, 1.0) } else { 0.0 };
                 let (track_h, cy) = (n.size.y * 0.3, (y0 + y1) * 0.5);
                 let hw = (n.size.x * 0.5).min(n.size.y * 0.8);
-                let p = n.rect_corners(x0, cy - track_h * 0.5, x1, cy + track_h * 0.5);
-                add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, sl.background_color);
+                if let Some(p) = n.rect_corners_opt(x0, cy - track_h * 0.5, x1, cy + track_h * 0.5) {
+                    add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, apply_alpha(sl.background_color, n.alpha), n.clip);
+                }
                 let hx = x0 + hw * 0.5 + (n.size.x - hw) * t;
-                let p = n.rect_corners(x0, cy - track_h * 0.5, hx, cy + track_h * 0.5);
-                add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, sl.fill_color);
+                if let Some(p) = n.rect_corners_opt(x0, cy - track_h * 0.5, hx, cy + track_h * 0.5) {
+                    add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, apply_alpha(sl.fill_color, n.alpha), n.clip);
+                }
                 let mut hc = sl.handle_color;
                 if self.pressed == go {
                     hc = Color::rgba(hc.r * 0.8, hc.g * 0.8, hc.b * 0.8, hc.a);
+                } else if self.selected == go {
+                    hc = Color::rgba((hc.r * 1.1).min(1.0), (hc.g * 1.1).min(1.0), (hc.b * 1.1).min(1.0), hc.a);
                 }
-                let p = n.rect_corners(hx - hw * 0.5, cy - n.size.y * 0.5, hx + hw * 0.5, cy + n.size.y * 0.5);
-                add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, hc);
+                if let Some(p) =
+                    n.rect_corners_opt(hx - hw * 0.5, cy - n.size.y * 0.5, hx + hw * 0.5, cy + n.size.y * 0.5)
+                {
+                    add_quad(out, None, &p, 0.0, 0.0, 1.0, 1.0, apply_alpha(hc, n.alpha), n.clip);
+                }
             } else if let Some(tx) = data.downcast_ref::<UIText>() {
-                emit_text(n, tx, db, out);
+                emit_text(n, tx, db, out, comp_shadow, comp_outline);
             }
         }
     }
@@ -471,10 +1349,11 @@ impl UiSystem {
         }
 
         // Root canvases (a Canvas below another Canvas is part of the parent's tree).
-        let mut canvases: Vec<(i32, ObjectId)> = Vec::new();
+        // Draw order: WorldSpace first, then ScreenSpaceCamera, then ScreenSpaceOverlay; within each by sort_order.
+        let mut canvases: Vec<(i32, i32, ObjectId)> = Vec::new();
         for (go, cid) in scene.first_of_each::<Canvas>() {
             let Some(cv) = scene.get_as::<Canvas>(cid) else { continue };
-            if !scene.active_in_hierarchy(go) {
+            if !scene.active_in_hierarchy(go) || !scene.component(cid).is_some_and(|e| e.enabled) {
                 continue;
             }
             let mut nested = false;
@@ -487,12 +1366,17 @@ impl UiSystem {
                 t = scene.transform(p).parent();
             }
             if !nested {
-                canvases.push((cv.sort_order, go));
+                let bucket = match cv.render_mode {
+                    2 => 0, // WorldSpace
+                    1 => 1, // ScreenSpaceCamera
+                    _ => 2, // ScreenSpaceOverlay
+                };
+                canvases.push((bucket, cv.sort_order, go));
             }
         }
-        canvases.sort_by_key(|c| c.0); // stable
-        for &(_, c) in &canvases {
-            self.layout_canvas(scene, c, width, height);
+        canvases.sort_by_key(|c| (c.0, c.1)); // stable
+        for &(_, _, c) in &canvases {
+            self.layout_canvas(scene, db, c, width, height);
         }
         for &id in &self.draw_order {
             if scene.is_alive(id) {
@@ -505,12 +1389,19 @@ impl UiSystem {
     // ------------------------------------------------------------------ interaction
 
     fn contains(n: &Node, pixel: Vec2) -> bool {
+        if !clip_contains(n.clip, pixel) {
+            return false;
+        }
         let Some(l) = n.local_point(pixel) else { return false };
         l.x >= n.min.x && l.x <= n.min.x + n.size.x && l.y >= n.min.y && l.y <= n.min.y + n.size.y
     }
 
     fn pick_internal(&self, scene: &Scene, p: Vec2, only_raycast: bool) -> Option<ObjectId> {
         for &id in self.draw_order.iter().rev() {
+            let Some(n) = self.nodes.get(&id) else { continue };
+            if only_raycast && !n.blocks_raycasts {
+                continue;
+            }
             let Some(go) = scene.get(id) else { continue };
             let mut target = !only_raycast;
             for &cid in go.components() {
@@ -523,14 +1414,14 @@ impl UiSystem {
                     target |= i.raycast_target;
                 } else if let Some(t) = d.downcast_ref::<UIText>() {
                     target |= t.raycast_target;
-                } else if d.is::<UIToggle>() || d.is::<UISlider>() || d.is::<UIButton>() {
+                } else if d.is::<UIToggle>() || d.is::<UISlider>() || d.is::<UIButton>() || d.is::<ScrollRect>() {
                     target = true;
                 }
             }
             if !target {
                 continue;
             }
-            if self.nodes.get(&id).is_some_and(|n| Self::contains(n, p)) {
+            if Self::contains(n, p) {
                 return Some(id);
             }
         }
@@ -543,9 +1434,12 @@ impl UiSystem {
     }
 
     /// The closest object (`id` or an ancestor) with an interactable button, toggle or slider; 0 when none.
-    fn handler_for(scene: &Scene, id: ObjectId) -> ObjectId {
+    fn handler_for(&self, scene: &Scene, id: ObjectId) -> ObjectId {
         let mut cur = Some(id).filter(|&g| scene.is_alive(g));
         while let Some(g) = cur {
+            if self.nodes.get(&g).is_some_and(|n| !n.interactable) {
+                return 0;
+            }
             let Some(go) = scene.get(g) else { break };
             for &cid in go.components() {
                 let Some(e) = scene.component(cid) else { continue };
@@ -569,6 +1463,235 @@ impl UiSystem {
         0
     }
 
+    /// Finds the closest ancestor (or self) with an enabled `ScrollRect`.
+    fn scroll_rect_for(&self, scene: &Scene, id: ObjectId) -> Option<ObjectId> {
+        let mut cur = Some(id).filter(|&g| scene.is_alive(g));
+        while let Some(g) = cur {
+            if let Some(cid) = scene.find_component::<ScrollRect>(g)
+                && scene.component(cid).is_some_and(|e| e.enabled)
+            {
+                return Some(g);
+            }
+            cur = scene.transform(g).parent();
+        }
+        None
+    }
+
+    fn apply_scroll_delta(&self, scene: &mut Scene, sr_go: ObjectId, delta_canvas: Vec2) {
+        let Some(cid) = scene.find_component::<ScrollRect>(sr_go) else { return };
+        let Some(sr) = scene.get_as::<ScrollRect>(cid).cloned() else { return };
+        let content_go = sr.content;
+        if content_go == 0 || !scene.is_alive(content_go) {
+            return;
+        }
+        let vp_go = if sr.viewport != 0 && scene.is_alive(sr.viewport) { sr.viewport } else { sr_go };
+        let Some(vp_node) = self.nodes.get(&vp_go) else { return };
+        let Some(content_node) = self.nodes.get(&content_go) else { return };
+        let excess_x = (content_node.size.x - vp_node.size.x).max(0.0);
+        let excess_y = (content_node.size.y - vp_node.size.y).max(0.0);
+
+        let Some(rt_cid) = scene.find_component::<RectTransform>(content_go) else { return };
+        let Some(rt) = scene.get_as_mut::<RectTransform>(rt_cid) else { return };
+        if sr.horizontal {
+            rt.anchored_position.x += delta_canvas.x;
+            if sr.movement_type != ScrollMovementType::Unrestricted as i32 {
+                rt.anchored_position.x = clamp(rt.anchored_position.x, -excess_x, 0.0);
+            }
+        }
+        if sr.vertical {
+            rt.anchored_position.y += delta_canvas.y;
+            if sr.movement_type != ScrollMovementType::Unrestricted as i32 {
+                rt.anchored_position.y = clamp(rt.anchored_position.y, 0.0, excess_y);
+            }
+        }
+        let nx = if excess_x > 1e-4 { clamp(-rt.anchored_position.x / excess_x, 0.0, 1.0) } else { 0.0 };
+        let ny = if excess_y > 1e-4 { clamp(1.0 - rt.anchored_position.y / excess_y, 0.0, 1.0) } else { 1.0 };
+        if let Some(sr_mut) = scene.get_as_mut::<ScrollRect>(cid) {
+            sr_mut.normalized_position = Vec2::new(nx, ny);
+        }
+    }
+
+    /// Sets `ScrollRect.normalized_position` and immediately updates its `content` `RectTransform.anchored_position`.
+    pub fn set_scroll_normalized(&self, scene: &mut Scene, sr_go: ObjectId, pos: Vec2) {
+        let Some(cid) = scene.find_component::<ScrollRect>(sr_go) else { return };
+        let pos = Vec2::new(clamp(pos.x, 0.0, 1.0), clamp(pos.y, 0.0, 1.0));
+        let (content_go, vp_raw, horiz, vert) = match scene.get_as_mut::<ScrollRect>(cid) {
+            Some(sr) => {
+                sr.normalized_position = pos;
+                (sr.content, sr.viewport, sr.horizontal, sr.vertical)
+            }
+            None => return,
+        };
+        let vp_go = if vp_raw != 0 && scene.is_alive(vp_raw) { vp_raw } else { sr_go };
+        if content_go == 0 || !scene.is_alive(content_go) {
+            return;
+        }
+        if let (Some(vp_node), Some(content_node)) = (self.nodes.get(&vp_go), self.nodes.get(&content_go))
+            && let Some(rt_cid) = scene.find_component::<RectTransform>(content_go)
+            && let Some(rt) = scene.get_as_mut::<RectTransform>(rt_cid)
+        {
+            let excess_x = (content_node.size.x - vp_node.size.x).max(0.0);
+            let excess_y = (content_node.size.y - vp_node.size.y).max(0.0);
+            if horiz {
+                rt.anchored_position.x = -pos.x * excess_x;
+            }
+            if vert {
+                rt.anchored_position.y = (1.0 - pos.y) * excess_y;
+            }
+        }
+    }
+
+    fn is_selectable(&self, scene: &Scene, go: ObjectId) -> bool {
+        if !scene.is_alive(go) || !scene.active_in_hierarchy(go) {
+            return false;
+        }
+        let Some(n) = self.nodes.get(&go) else { return false };
+        if !n.interactable || n.alpha <= 1e-4 {
+            return false;
+        }
+        if let Some(cid) = scene.find_component::<UIButton>(go)
+            && scene.component(cid).is_some_and(|e| e.enabled)
+            && let Some(b) = scene.get_as::<UIButton>(cid)
+        {
+            return b.interactable && b.navigation_mode != UINavigationMode::None as i32;
+        }
+        if let Some(cid) = scene.find_component::<UIToggle>(go)
+            && scene.component(cid).is_some_and(|e| e.enabled)
+            && let Some(t) = scene.get_as::<UIToggle>(cid)
+        {
+            return t.interactable;
+        }
+        if let Some(cid) = scene.find_component::<UISlider>(go)
+            && scene.component(cid).is_some_and(|e| e.enabled)
+            && let Some(s) = scene.get_as::<UISlider>(cid)
+        {
+            return s.interactable;
+        }
+        false
+    }
+
+    fn navigate_focus(&mut self, scene: &mut Scene, inp: &UiInput) {
+        if self.selected != 0 && !self.is_selectable(scene, self.selected) {
+            self.selected = 0;
+        }
+
+        // Slider left/right adjustment when a slider has focus.
+        if self.selected != 0
+            && inp.nav_x != 0
+            && let Some(sid) = scene.find_component::<UISlider>(self.selected)
+            && scene.component(sid).is_some_and(|e| e.enabled)
+            && let Some(sl) = scene.get_as_mut::<UISlider>(sid)
+            && sl.interactable
+        {
+            let step = if sl.whole_numbers { 1.0 } else { (sl.max_value - sl.min_value).abs() * 0.05 };
+            let next = clamp(sl.value + inp.nav_x as f32 * step, sl.min_value, sl.max_value);
+            let next = if sl.whole_numbers { next.round() } else { next };
+            if (next - sl.value).abs() > 1e-6 {
+                sl.value = next;
+                self.events.push(UiEvent { component: sid, kind: UiEventKind::ValueChanged, value: next });
+            }
+            return;
+        }
+
+        let selectables: Vec<ObjectId> =
+            self.draw_order.iter().copied().filter(|&go| self.is_selectable(scene, go)).collect();
+        if selectables.is_empty() {
+            return;
+        }
+
+        // Tab / Shift+Tab cycling.
+        if inp.tab_next || inp.tab_prev {
+            if self.selected == 0 {
+                self.selected = selectables[0];
+            } else if let Some(idx) = selectables.iter().position(|&id| id == self.selected) {
+                let next = if inp.tab_prev {
+                    (idx + selectables.len() - 1) % selectables.len()
+                } else {
+                    (idx + 1) % selectables.len()
+                };
+                self.selected = selectables[next];
+            } else {
+                self.selected = selectables[0];
+            }
+            return;
+        }
+
+        // Directional navigation (arrow keys / D-pad / gamepad stick).
+        if inp.nav_x != 0 || inp.nav_y != 0 {
+            if self.selected == 0 {
+                self.selected = selectables[0];
+                return;
+            }
+            // Check explicit navigation links on UIButton first.
+            if let Some(btn) = scene.get_component::<UIButton>(self.selected) {
+                let explicit_target = if inp.nav_y > 0 {
+                    btn.select_on_up
+                } else if inp.nav_y < 0 {
+                    btn.select_on_down
+                } else if inp.nav_x < 0 {
+                    btn.select_on_left
+                } else {
+                    btn.select_on_right
+                };
+                if explicit_target != 0 && self.is_selectable(scene, explicit_target) {
+                    self.selected = explicit_target;
+                    return;
+                }
+                if btn.navigation_mode == UINavigationMode::Explicit as i32
+                    || (btn.navigation_mode == UINavigationMode::Horizontal as i32 && inp.nav_x == 0)
+                    || (btn.navigation_mode == UINavigationMode::Vertical as i32 && inp.nav_y == 0)
+                {
+                    return;
+                }
+            }
+
+            // Screen-space center search (screen Y is down, so nav_y > 0 means screen dy < 0).
+            let Some((mn, mx)) = self.screen_rect(self.selected) else { return };
+            let cur_center = Vec2::new((mn.x + mx.x) * 0.5, (mn.y + mx.y) * 0.5);
+            let dir = {
+                let dx = inp.nav_x as f32;
+                let dy = -(inp.nav_y as f32);
+                let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+                Vec2::new(dx / len, dy / len)
+            };
+            let mut best: Option<(f32, ObjectId)> = None;
+            for &cand in &selectables {
+                if cand == self.selected {
+                    continue;
+                }
+                let Some((cmn, cmx)) = self.screen_rect(cand) else { continue };
+                let cc = Vec2::new((cmn.x + cmx.x) * 0.5, (cmn.y + cmx.y) * 0.5);
+                let delta = cc - cur_center;
+                let proj = delta.x * dir.x + delta.y * dir.y;
+                if proj <= 1.0 {
+                    continue;
+                }
+                let perp = (delta.x * dir.y - delta.y * dir.x).abs();
+                let score = proj + perp * 2.5;
+                if best.is_none_or(|(s, _)| score < s) {
+                    best = Some((score, cand));
+                }
+            }
+            if let Some((_, next)) = best {
+                self.selected = next;
+            }
+        }
+
+        // Submit activates the focused control.
+        if inp.submit && self.selected != 0 {
+            let go = self.selected;
+            if let Some(bid) = scene.find_component::<UIButton>(go) {
+                self.events.push(UiEvent { component: bid, kind: UiEventKind::Click, value: 0.0 });
+            } else if let Some(tid) = scene.find_component::<UIToggle>(go)
+                && let Some(t) = scene.get_as_mut::<UIToggle>(tid)
+            {
+                t.is_on = !t.is_on;
+                let value = if t.is_on { 1.0 } else { 0.0 };
+                self.events.push(UiEvent { component: tid, kind: UiEventKind::ValueChanged, value });
+            }
+        }
+    }
+
     fn slider_value_from_mouse(&self, scene: &Scene, id: ObjectId, mouse: Vec2) -> Option<f32> {
         let n = self.nodes.get(&id)?;
         let sl = scene.get_component::<UISlider>(id)?;
@@ -588,8 +1711,13 @@ impl UiSystem {
         self.built_w = 0;
         self.built_h = 0;
         self.events.clear();
+        self.pointer_events.clear();
         self.hovered = 0;
+        self.pointer_target = 0;
+        self.pointer_down_target = 0;
         self.pressed = 0;
+        self.selected = 0;
+        self.dragging_scroll = 0;
         self.pointer_over = false;
         self.prev_down = false;
     }
@@ -610,24 +1738,103 @@ impl UiSystem {
         enabled: bool,
         over_document: bool,
     ) {
+        self.update_canvases_with_input(
+            scene,
+            &UiInput { mouse, mouse_down, enabled, ..UiInput::default() },
+            over_document,
+        );
+    }
+
+    /// Full canvas UI update with pointer, scroll wheel, and keyboard/gamepad navigation.
+    pub fn update_canvases_with_input(&mut self, scene: &mut Scene, inp: &UiInput, over_document: bool) {
         if over_document {
             // UI Toolkit documents are drawn on top: they take the pointer first.
+            if self.pointer_target != 0 {
+                self.pointer_events.push(UiEvent {
+                    component: self.pointer_target,
+                    kind: UiEventKind::PointerExit,
+                    value: 0.0,
+                });
+                self.pointer_target = 0;
+            }
             self.pointer_over = true;
             self.hovered = 0;
-            self.prev_down = mouse_down && enabled;
+            self.dragging_scroll = 0;
+            self.prev_down = inp.mouse_down && inp.enabled;
+            self.last_mouse = inp.mouse;
             return;
         }
-        let down = mouse_down && enabled;
-        let hit = if enabled { self.pick_internal(scene, mouse, true) } else { None };
-        self.pointer_over = hit.is_some() || self.pressed != 0;
-        self.hovered = hit.map(|h| Self::handler_for(scene, h)).unwrap_or(0);
+        let mouse = inp.mouse;
+        let down = inp.mouse_down && inp.enabled;
+        let hit = if inp.enabled { self.pick_internal(scene, mouse, true) } else { None };
+        let new_target = hit.unwrap_or(0);
+
+        // Emit PointerExit / PointerEnter transitions on raw raycast target.
+        if new_target != self.pointer_target {
+            if self.pointer_target != 0 && scene.is_alive(self.pointer_target) {
+                self.pointer_events.push(UiEvent {
+                    component: self.pointer_target,
+                    kind: UiEventKind::PointerExit,
+                    value: 0.0,
+                });
+            }
+            if new_target != 0 {
+                self.pointer_events.push(UiEvent {
+                    component: new_target,
+                    kind: UiEventKind::PointerEnter,
+                    value: 0.0,
+                });
+            }
+            self.pointer_target = new_target;
+        }
+
+        self.pointer_over = hit.is_some() || self.pressed != 0 || self.dragging_scroll != 0;
+        self.hovered = hit.map(|h| self.handler_for(scene, h)).unwrap_or(0);
 
         let press_edge = down && !self.prev_down;
         let release_edge = !down && self.prev_down;
+        let mouse_delta = mouse - self.last_mouse;
         self.prev_down = down;
+        self.last_mouse = mouse;
+
+        // Mouse wheel scrolling on ScrollRect.
+        if inp.enabled
+            && inp.wheel.abs() > 1e-4
+            && let Some(h) = hit
+            && let Some(sr_go) = self.scroll_rect_for(scene, h)
+            && let Some(sr) = scene.get_component::<ScrollRect>(sr_go).cloned()
+        {
+            let step = inp.wheel * sr.scroll_sensitivity;
+            let delta = if sr.vertical {
+                Vec2::new(0.0, -step)
+            } else if sr.horizontal {
+                Vec2::new(step, 0.0)
+            } else {
+                Vec2::new(0.0, 0.0)
+            };
+            self.apply_scroll_delta(scene, sr_go, delta);
+        }
 
         if press_edge {
             self.pressed = self.hovered;
+            self.pointer_down_target = new_target;
+            if new_target != 0 {
+                self.pointer_events.push(UiEvent { component: new_target, kind: UiEventKind::PointerDown, value: 0.0 });
+            }
+            if self.hovered != 0 {
+                self.selected = self.hovered;
+            }
+            // Start ScrollRect drag when not pressing a slider.
+            let is_slider = self.pressed != 0 && scene.find_component::<UISlider>(self.pressed).is_some();
+            if !is_slider && let Some(h) = hit {
+                self.dragging_scroll = self.scroll_rect_for(scene, h).unwrap_or(0);
+            }
+        }
+
+        if down && self.dragging_scroll != 0 && (mouse_delta.x.abs() > 1e-4 || mouse_delta.y.abs() > 1e-4) {
+            let scale = self.pixels_per_unit(self.dragging_scroll).max(1e-3);
+            let delta = Vec2::new(mouse_delta.x / scale, -mouse_delta.y / scale);
+            self.apply_scroll_delta(scene, self.dragging_scroll, delta);
         }
 
         if self.pressed != 0 {
@@ -644,20 +1851,36 @@ impl UiSystem {
             }
         }
 
-        if release_edge && self.pressed != 0 {
-            let go = self.pressed;
-            if scene.is_alive(go) && go == self.hovered {
-                if let Some(bid) = scene.find_component::<UIButton>(go) {
-                    self.events.push(UiEvent { component: bid, kind: UiEventKind::Click, value: 0.0 });
-                } else if let Some(tid) = scene.find_component::<UIToggle>(go)
-                    && let Some(t) = scene.get_as_mut::<UIToggle>(tid)
-                {
-                    t.is_on = !t.is_on;
-                    let value = if t.is_on { 1.0 } else { 0.0 };
-                    self.events.push(UiEvent { component: tid, kind: UiEventKind::ValueChanged, value });
-                }
+        if release_edge {
+            if self.pointer_down_target != 0 && scene.is_alive(self.pointer_down_target) {
+                self.pointer_events.push(UiEvent {
+                    component: self.pointer_down_target,
+                    kind: UiEventKind::PointerUp,
+                    value: 0.0,
+                });
             }
-            self.pressed = 0;
+            self.pointer_down_target = 0;
+            self.dragging_scroll = 0;
+
+            if self.pressed != 0 {
+                let go = self.pressed;
+                if scene.is_alive(go) && go == self.hovered {
+                    if let Some(bid) = scene.find_component::<UIButton>(go) {
+                        self.events.push(UiEvent { component: bid, kind: UiEventKind::Click, value: 0.0 });
+                    } else if let Some(tid) = scene.find_component::<UIToggle>(go)
+                        && let Some(t) = scene.get_as_mut::<UIToggle>(tid)
+                    {
+                        t.is_on = !t.is_on;
+                        let value = if t.is_on { 1.0 } else { 0.0 };
+                        self.events.push(UiEvent { component: tid, kind: UiEventKind::ValueChanged, value });
+                    }
+                }
+                self.pressed = 0;
+            }
+        }
+
+        if inp.enabled {
+            self.navigate_focus(scene, inp);
         }
     }
 
@@ -665,12 +1888,17 @@ impl UiSystem {
         std::mem::take(&mut self.events)
     }
 
+    /// Pointer transition events (`PointerEnter`, `PointerExit`, `PointerDown`, `PointerUp`) targeting GameObjects.
+    pub fn take_pointer_events(&mut self) -> Vec<UiEvent> {
+        std::mem::take(&mut self.pointer_events)
+    }
+
     // ------------------------------------------------------------------ queries
 
     /// Four corners (top-left, top-right, bottom-right, bottom-left) in pixels; None if `go` is not laid out.
     pub fn screen_corners(&self, go: ObjectId) -> Option<[Vec2; 4]> {
         let n = self.nodes.get(&go)?;
-        Some(n.rect_corners(n.min.x, n.min.y, n.min.x + n.size.x, n.min.y + n.size.y))
+        n.rect_corners_opt(n.min.x, n.min.y, n.min.x + n.size.x, n.min.y + n.size.y)
     }
 
     /// Bounding rectangle (min, max) of an element in screen pixels (top-left origin).
@@ -700,15 +1928,213 @@ impl UiSystem {
     }
 }
 
-/// A glyph placed on a line.
-#[derive(Clone, Copy)]
-struct PlacedGlyph {
-    gi: GlyphInfo,
-    x: f32,
-    cp: u32,
+// ------------------------------------------------------------------ Rich Text & Text Rendering
+
+#[derive(Clone, Debug)]
+enum RichToken {
+    Newline,
+    Glyph { cp: u32, color: Color, size_scale: f32, bold: bool, italic: bool },
+    Sprite { name: String, color: Color, size_scale: f32 },
 }
 
-fn emit_text(n: &Node, tx: &UIText, db: &AssetDatabase, out: &mut UiDrawData) {
+fn parse_rich_color(spec: &str, base: Color) -> Option<Color> {
+    let s = spec.trim().trim_matches('"').trim_matches('\'');
+    if let Some(hex) = s.strip_prefix('#') {
+        let h = |a: &str| u8::from_str_radix(a, 16).ok().map(|v| v as f32 / 255.0);
+        let h1 = |a: &str| u8::from_str_radix(a, 16).ok().map(|v| (v * 17) as f32 / 255.0);
+        return match hex.len() {
+            3 => Some(Color::rgba(h1(&hex[0..1])?, h1(&hex[1..2])?, h1(&hex[2..3])?, base.a)),
+            4 => Some(Color::rgba(h1(&hex[0..1])?, h1(&hex[1..2])?, h1(&hex[2..3])?, h1(&hex[3..4])?)),
+            6 => Some(Color::rgba(h(&hex[0..2])?, h(&hex[2..4])?, h(&hex[4..6])?, base.a)),
+            8 => Some(Color::rgba(h(&hex[0..2])?, h(&hex[2..4])?, h(&hex[4..6])?, h(&hex[6..8])?)),
+            _ => None,
+        };
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "red" => Some(Color::rgba(1.0, 0.0, 0.0, base.a)),
+        "green" => Some(Color::rgba(0.0, 1.0, 0.0, base.a)),
+        "blue" => Some(Color::rgba(0.0, 0.0, 1.0, base.a)),
+        "white" => Some(Color::rgba(1.0, 1.0, 1.0, base.a)),
+        "black" => Some(Color::rgba(0.0, 0.0, 0.0, base.a)),
+        "yellow" => Some(Color::rgba(1.0, 0.92, 0.016, base.a)),
+        "cyan" | "aqua" => Some(Color::rgba(0.0, 1.0, 1.0, base.a)),
+        "magenta" | "fuchsia" => Some(Color::rgba(1.0, 0.0, 1.0, base.a)),
+        "gray" | "grey" => Some(Color::rgba(0.5, 0.5, 0.5, base.a)),
+        "orange" => Some(Color::rgba(1.0, 0.65, 0.0, base.a)),
+        "purple" => Some(Color::rgba(0.5, 0.0, 0.5, base.a)),
+        "clear" => Some(Color::rgba(0.0, 0.0, 0.0, 0.0)),
+        _ => None,
+    }
+}
+
+fn tokenize_rich_text(text: &str, base_color: Color, base_size: f32, rich: bool) -> Vec<RichToken> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut color_stack = vec![base_color];
+    let mut size_stack = vec![1.0f32];
+    let mut bold_depth = 0u32;
+    let mut italic_depth = 0u32;
+
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if rich
+            && bytes[i] == b'<'
+            && let Some(rel_end) = text[i + 1..].find('>')
+        {
+            let tag = text[i + 1..i + 1 + rel_end].trim();
+            let low = tag.to_ascii_lowercase();
+            let mut consumed = true;
+            if low == "b" {
+                bold_depth += 1;
+            } else if low == "/b" {
+                bold_depth = bold_depth.saturating_sub(1);
+            } else if low == "i" {
+                italic_depth += 1;
+            } else if low == "/i" {
+                italic_depth = italic_depth.saturating_sub(1);
+            } else if low == "/color" {
+                if color_stack.len() > 1 {
+                    color_stack.pop();
+                }
+            } else if let Some(rest) = tag.strip_prefix("color=").or_else(|| tag.strip_prefix("COLOR=")) {
+                if let Some(c) = parse_rich_color(rest, *color_stack.last().unwrap_or(&base_color)) {
+                    color_stack.push(c);
+                } else {
+                    consumed = false;
+                }
+            } else if low == "/size" {
+                if size_stack.len() > 1 {
+                    size_stack.pop();
+                }
+            } else if let Some(rest) = tag.strip_prefix("size=").or_else(|| tag.strip_prefix("SIZE=")) {
+                if let Ok(px) = rest.trim().trim_end_matches("px").parse::<f32>()
+                    && px > 0.5
+                    && base_size > 0.5
+                {
+                    size_stack.push((px / base_size).clamp(0.25, 4.0));
+                } else {
+                    consumed = false;
+                }
+            } else if low.starts_with("sprite") {
+                // Supports `<sprite=name>` and `<sprite name="name">`.
+                let name = if let Some(v) = tag[6..].trim().strip_prefix('=') {
+                    Some(v.trim().trim_matches('"').trim_matches('\''))
+                } else if let Some(pos) = low.find("name=") {
+                    let after = tag[pos + 5..].trim();
+                    let s = after.trim_matches('"').trim_matches('\'');
+                    Some(s.split_whitespace().next().unwrap_or(s).trim_matches('"').trim_matches('\''))
+                } else {
+                    None
+                };
+                if let Some(name) = name.filter(|s| !s.is_empty()) {
+                    out.push(RichToken::Sprite {
+                        name: name.to_owned(),
+                        color: *color_stack.last().unwrap_or(&base_color),
+                        size_scale: *size_stack.last().unwrap_or(&1.0),
+                    });
+                } else {
+                    consumed = false;
+                }
+            } else {
+                consumed = false;
+            }
+            if consumed {
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        let cp = next_codepoint(text, &mut i);
+        if cp == '\r' as u32 {
+            continue;
+        }
+        if cp == '\n' as u32 {
+            out.push(RichToken::Newline);
+        } else {
+            out.push(RichToken::Glyph {
+                cp,
+                color: *color_stack.last().unwrap_or(&base_color),
+                size_scale: *size_stack.last().unwrap_or(&1.0),
+                bold: bold_depth > 0,
+                italic: italic_depth > 0,
+            });
+        }
+    }
+    out
+}
+
+/// A glyph or inline sprite placed on a line.
+#[derive(Clone)]
+enum PlacedItem {
+    Glyph { gi: GlyphInfo, x: f32, cp: u32, color: Color, size_scale: f32, bold: bool, italic: bool },
+    Sprite { tex: Option<Arc<Texture>>, uv: [f32; 4], x: f32, width: f32, height: f32, color: Color },
+}
+
+impl PlacedItem {
+    fn x_mut(&mut self) -> &mut f32 {
+        match self {
+            PlacedItem::Glyph { x, .. } | PlacedItem::Sprite { x, .. } => x,
+        }
+    }
+    fn x(&self) -> f32 {
+        match self {
+            PlacedItem::Glyph { x, .. } | PlacedItem::Sprite { x, .. } => *x,
+        }
+    }
+    fn end_x(&self, k: f32) -> f32 {
+        match self {
+            PlacedItem::Glyph { gi, x, size_scale, .. } => *x + gi.advance * k * *size_scale,
+            PlacedItem::Sprite { x, width, .. } => *x + *width,
+        }
+    }
+}
+
+fn resolve_inline_sprite(db: &mut AssetDatabase, name: &str) -> (Option<Arc<Texture>>, [f32; 4]) {
+    // Try direct texture/sprite ref first ("guid", "guid#sub", "builtin:..."), then search by file stem / subsprite.
+    let mut r = name.to_owned();
+    if db.load_texture(&r).is_none() {
+        let lower = name.to_ascii_lowercase();
+        let found = db
+            .all()
+            .iter()
+            .find(|rec| {
+                rec.asset_type == zengine_assets::AssetType::Texture
+                    && std::path::Path::new(&rec.path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&lower))
+            })
+            .map(|rec| rec.guid);
+        if let Some(g) = found {
+            r = g.to_string();
+        }
+    }
+    let tex = db.load_texture(&r);
+    let uv = if let Some(t) = &tex
+        && let Some((_, sub)) = zengine_assets::split_sub_ref(&r)
+        && let Some(reg) = t.sprite_region(sub)
+    {
+        let sw = t.source_width.max(t.width).max(1) as f32;
+        let sh = t.source_height.max(t.height).max(1) as f32;
+        [
+            reg.rect[0] / sw,
+            1.0 - (reg.rect[1] + reg.rect[3]) / sh,
+            (reg.rect[0] + reg.rect[2]) / sw,
+            1.0 - reg.rect[1] / sh,
+        ]
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
+    };
+    (tex, uv)
+}
+
+fn emit_text(
+    n: &Node,
+    tx: &UIText,
+    db: &mut AssetDatabase,
+    out: &mut UiDrawData,
+    comp_shadow: Option<(Color, Vec2)>,
+    comp_outline: Option<(Color, Vec2)>,
+) {
     if tx.text.is_empty() || tx.font_size <= 0.5 {
         return;
     }
@@ -716,58 +2142,74 @@ fn emit_text(n: &Node, tx: &UIText, db: &AssetDatabase, out: &mut UiDrawData) {
     let px = (tx.font_size * n.scale * world_scale).round() as i32;
     let Some(atlas) = FontLibrary::get().atlas(Some(db), &tx.font, px.max(6)) else { return };
     let k = tx.font_size / atlas.pixel_size as f32; // atlas pixels -> canvas units
+    let line_h = atlas.line_height * k;
 
-    let mut lines: Vec<Vec<PlacedGlyph>> = vec![Vec::new()];
+    let tokens = tokenize_rich_text(&tx.text, tx.color, tx.font_size, tx.rich_text);
+    let mut lines: Vec<Vec<PlacedItem>> = vec![Vec::new()];
     let mut pen = 0.0f32;
     let mut last_space: Option<usize> = None;
     let mut prev = 0u32;
     let max_w = if tx.wrap { n.size.x } else { 1e30 };
-    let mut i = 0;
-    while i < tx.text.len() {
-        let cp = next_codepoint(&tx.text, &mut i);
-        if cp == '\r' as u32 {
-            continue;
-        }
-        if cp == '\n' as u32 {
-            lines.push(Vec::new());
-            pen = 0.0;
-            last_space = None;
-            prev = 0;
-            continue;
-        }
-        let Some(gi) = atlas.glyph(cp).copied() else { continue };
-        let adv = gi.advance * k;
-        if prev != 0 {
-            pen += atlas.kerning(prev, cp) * k;
-        }
+
+    let wrap_line = |lines: &mut Vec<Vec<PlacedItem>>, pen: &mut f32, last_space: &mut Option<usize>| {
         let line = lines.last_mut().expect("at least one line");
-        if pen + adv > max_w && !line.is_empty() {
-            let mut carry = Vec::new();
-            if let Some(ls) = last_space {
-                carry = line.split_off(ls + 1);
-                line.truncate(ls); // drop the space
-            }
-            let shift = carry.first().map_or(pen, |g| g.x);
-            for g in &mut carry {
-                g.x -= shift;
-            }
-            pen -= shift;
-            if carry.is_empty() {
+        let mut carry = Vec::new();
+        if let Some(ls) = *last_space {
+            carry = line.split_off(ls + 1);
+            line.truncate(ls);
+        }
+        let shift = carry.first().map_or(*pen, PlacedItem::x);
+        for g in &mut carry {
+            *g.x_mut() -= shift;
+        }
+        *pen -= shift;
+        if carry.is_empty() {
+            *pen = 0.0;
+        }
+        lines.push(carry);
+        *last_space = None;
+    };
+
+    for tok in tokens {
+        match tok {
+            RichToken::Newline => {
+                lines.push(Vec::new());
                 pen = 0.0;
+                last_space = None;
+                prev = 0;
             }
-            lines.push(carry);
-            last_space = None;
+            RichToken::Glyph { cp, color, size_scale, bold, italic } => {
+                let Some(gi) = atlas.glyph(cp).copied() else { continue };
+                let sk = k * size_scale;
+                let adv = gi.advance * sk;
+                if prev != 0 {
+                    pen += atlas.kerning(prev, cp) * sk;
+                }
+                if pen + adv > max_w && !lines.last().expect("line").is_empty() {
+                    wrap_line(&mut lines, &mut pen, &mut last_space);
+                }
+                let cur = lines.last_mut().expect("at least one line");
+                cur.push(PlacedItem::Glyph { gi, x: pen, cp, color, size_scale, bold, italic });
+                if cp == ' ' as u32 {
+                    last_space = Some(cur.len() - 1);
+                }
+                pen += adv;
+                prev = cp;
+            }
+            RichToken::Sprite { name, color, size_scale } => {
+                let sz = line_h * size_scale * 0.9;
+                if pen + sz > max_w && !lines.last().expect("line").is_empty() {
+                    wrap_line(&mut lines, &mut pen, &mut last_space);
+                }
+                let (tex, uv) = resolve_inline_sprite(db, &name);
+                let cur = lines.last_mut().expect("at least one line");
+                cur.push(PlacedItem::Sprite { tex, uv, x: pen, width: sz, height: sz, color });
+                pen += sz;
+                prev = 0;
+            }
         }
-        let cur = lines.last_mut().expect("at least one line");
-        cur.push(PlacedGlyph { gi, x: pen, cp });
-        if cp == ' ' as u32 {
-            last_space = Some(cur.len() - 1);
-        }
-        pen += adv;
-        prev = cp;
     }
 
-    let line_h = atlas.line_height * k;
     let total = line_h * lines.len() as f32;
     let (vert, horiz) = (tx.alignment / 3, tx.alignment % 3);
     let top = match vert {
@@ -776,34 +2218,115 @@ fn emit_text(n: &Node, tx: &UIText, db: &AssetDatabase, out: &mut UiDrawData) {
         _ => n.size.y - total,
     };
     let y1 = n.min.y + n.size.y;
-    let axis_aligned = n.world.b.abs() < 1e-4 && n.world.c.abs() < 1e-4;
+    let axis_aligned = n.world_proj.is_none() && n.world.b.abs() < 1e-4 && n.world.c.abs() < 1e-4;
+
+    // Collect effect passes (shadow, then outline, then main pass).
+    let shadow = if tx.shadow_enabled { Some((tx.shadow_color, tx.shadow_distance)) } else { comp_shadow };
+    let outline = if tx.outline_enabled { Some((tx.outline_color, tx.outline_distance)) } else { comp_outline };
+
+    let emit_glyph_quad = |out: &mut UiDrawData,
+                           cx0: f32,
+                           cx1: f32,
+                           cy_t: f32,
+                           cy_b: f32,
+                           gi: &GlyphInfo,
+                           color: Color,
+                           italic: bool,
+                           offset: Vec2| {
+        let shear = if italic { (cy_t - cy_b) * 0.2 } else { 0.0 };
+        let Some(p0) = n.corner_opt(cx0 + offset.x + shear, cy_t + offset.y) else { return };
+        let Some(p1) = n.corner_opt(cx1 + offset.x + shear, cy_t + offset.y) else { return };
+        let Some(p2) = n.corner_opt(cx1 + offset.x, cy_b + offset.y) else { return };
+        let Some(p3) = n.corner_opt(cx0 + offset.x, cy_b + offset.y) else { return };
+        let mut p = [p0, p1, p2, p3];
+        if axis_aligned {
+            let (ox, oy) = (p[0].x.round() - p[0].x, p[0].y.round() - p[0].y);
+            for pt in &mut p {
+                pt.x += ox;
+                pt.y += oy;
+            }
+        }
+        add_quad(out, Some(atlas.texture.clone()), &p, gi.u0, gi.v0, gi.u1, gi.v1, apply_alpha(color, n.alpha), n.clip);
+    };
+
     for (li, line) in lines.iter().enumerate() {
         let Some(last) = line.last() else { continue };
-        let w = last.x + last.gi.advance * k;
+        let w = last.end_x(k);
         let left = match horiz {
             0 => 0.0,
             1 => (n.size.x - w) * 0.5,
             _ => n.size.x - w,
         };
         let baseline = top + li as f32 * line_h + atlas.ascent * k;
-        for g in line {
-            if g.cp == ' ' as u32 {
-                continue;
-            }
-            let (gx0, gx1) = (left + g.x + g.gi.x0 * k, left + g.x + g.gi.x1 * k);
-            let (gy0, gy1) = (baseline + g.gi.y0 * k, baseline + g.gi.y1 * k); // y down from the rect top
-            // To canvas space (y up).
-            let (cx0, cx1) = (n.min.x + gx0, n.min.x + gx1);
-            let (cy_t, cy_b) = (y1 - gy0, y1 - gy1);
-            let mut p = [n.corner(cx0, cy_t), n.corner(cx1, cy_t), n.corner(cx1, cy_b), n.corner(cx0, cy_b)];
-            if axis_aligned {
-                let (ox, oy) = (p[0].x.round() - p[0].x, p[0].y.round() - p[0].y);
-                for q in &mut p {
-                    q.x += ox;
-                    q.y += oy;
+
+        // 1. Shadow pass.
+        if let Some((sc, sd)) = shadow {
+            for item in line {
+                if let PlacedItem::Glyph { gi, x, cp, size_scale, italic, .. } = item
+                    && *cp != ' ' as u32
+                {
+                    let sk = k * *size_scale;
+                    let (cx0, cx1) = (n.min.x + left + *x + gi.x0 * sk, n.min.x + left + *x + gi.x1 * sk);
+                    let (cy_t, cy_b) = (y1 - (baseline + gi.y0 * sk), y1 - (baseline + gi.y1 * sk));
+                    emit_glyph_quad(out, cx0, cx1, cy_t, cy_b, gi, sc, *italic, sd);
                 }
             }
-            add_quad(out, Some(atlas.texture.clone()), &p, g.gi.u0, g.gi.v0, g.gi.u1, g.gi.v1, tx.color);
+        }
+
+        // 2. Outline pass (4 diagonal offsets).
+        if let Some((oc, od)) = outline {
+            let offsets =
+                [Vec2::new(od.x, od.y), Vec2::new(-od.x, od.y), Vec2::new(od.x, -od.y), Vec2::new(-od.x, -od.y)];
+            for item in line {
+                if let PlacedItem::Glyph { gi, x, cp, size_scale, italic, .. } = item
+                    && *cp != ' ' as u32
+                {
+                    let sk = k * *size_scale;
+                    let (cx0, cx1) = (n.min.x + left + *x + gi.x0 * sk, n.min.x + left + *x + gi.x1 * sk);
+                    let (cy_t, cy_b) = (y1 - (baseline + gi.y0 * sk), y1 - (baseline + gi.y1 * sk));
+                    for &off in &offsets {
+                        emit_glyph_quad(out, cx0, cx1, cy_t, cy_b, gi, oc, *italic, off);
+                    }
+                }
+            }
+        }
+
+        // 3. Main glyphs & inline sprites.
+        let bold_dx = (0.75 / n.scale.max(0.5)).min(1.0);
+        for item in line {
+            match item {
+                PlacedItem::Glyph { gi, x, cp, color, size_scale, bold, italic } => {
+                    if *cp == ' ' as u32 {
+                        continue;
+                    }
+                    let sk = k * *size_scale;
+                    let (cx0, cx1) = (n.min.x + left + *x + gi.x0 * sk, n.min.x + left + *x + gi.x1 * sk);
+                    let (cy_t, cy_b) = (y1 - (baseline + gi.y0 * sk), y1 - (baseline + gi.y1 * sk));
+                    emit_glyph_quad(out, cx0, cx1, cy_t, cy_b, gi, *color, *italic, Vec2::new(0.0, 0.0));
+                    if *bold {
+                        emit_glyph_quad(out, cx0, cx1, cy_t, cy_b, gi, *color, *italic, Vec2::new(bold_dx, 0.0));
+                    }
+                }
+                PlacedItem::Sprite { tex, uv, x, width, height, color } => {
+                    let cx0 = n.min.x + left + *x;
+                    let cx1 = cx0 + *width;
+                    let cy_b = y1 - (baseline + atlas.descent * k * 0.25);
+                    let cy_t = cy_b + *height;
+                    if let Some(p) = n.rect_corners_opt(cx0, cy_b, cx1, cy_t) {
+                        add_quad(
+                            out,
+                            tex.clone(),
+                            &p,
+                            uv[0],
+                            uv[1],
+                            uv[2],
+                            uv[3],
+                            apply_alpha(*color, n.alpha),
+                            n.clip,
+                        );
+                    }
+                }
+            }
         }
     }
 }

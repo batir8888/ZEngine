@@ -94,6 +94,16 @@ thread_local! {
 
 pub type CameraCommandBuffers = FastMap<ObjectId, Vec<(CameraEvent, Arc<CommandBuffer>)>>;
 
+/// Custom RGBA cursor requested via `Cursor.SetCursor`.
+#[derive(Clone, Debug)]
+pub struct CustomCursorRequest {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub hotspot_x: u16,
+    pub hotspot_y: u16,
+}
+
 /// The runtime facade. Created with [`Engine::new`] (an `Rc`, so the C# bridge can reach it through
 /// [`Engine::current`]); every method takes `&self`.
 pub struct Engine {
@@ -186,6 +196,12 @@ pub struct Engine {
     pub cursor_visible: Cell<i32>,
     /// 0 free, 1 locked, 2 confined.
     pub cursor_lock: Cell<i32>,
+    /// Custom cursor image set by `Cursor.SetCursor` (None = default OS cursor).
+    pub custom_cursor: RefCell<Option<CustomCursorRequest>>,
+    /// Incremented whenever `custom_cursor` changes so hosts update the window cursor once.
+    pub custom_cursor_version: Cell<u64>,
+    /// Previous quantized gamepad left-stick direction `(x, y)` for discrete UI focus steps.
+    pub(super) ui_prev_stick: Cell<(i32, i32)>,
 }
 
 pub(super) fn dump(j: &Json) -> String {
@@ -260,6 +276,9 @@ impl Engine {
             resolution_request: Cell::new([0, 0]),
             cursor_visible: Cell::new(1),
             cursor_lock: Cell::new(0),
+            custom_cursor: RefCell::new(None),
+            custom_cursor_version: Cell::new(0),
+            ui_prev_stick: Cell::new((0, 0)),
         });
         e.make_current();
         e.add_reset_hook(Box::new(|_| crate::bridge::reset())); // UI Toolkit elements scripts created
