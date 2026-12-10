@@ -15,6 +15,46 @@ namespace ZEngine.UI
         public float2 localScale { get => Native.GetVec2(id, "scale"); set => Native.SetVec2(id, "scale", value); }
         // Counter-clockwise rotation in degrees.
         public float rotation { get => Native.GetFloat(id, "rotation"); set => Native.SetFloat(id, "rotation", value); }
+
+        // Computed rectangle in local space relative to the pivot (after anchors, Canvas scaling and layout groups).
+        public Rect rect
+        {
+            get
+            {
+                string raw = Native.ServiceString("ui.rect", goId.ToString(CultureInfo.InvariantCulture));
+                if (string.IsNullOrEmpty(raw)) return Rect.zero;
+                string[] parts = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length < 4) return Rect.zero;
+                return new Rect(
+                    float.Parse(parts[0], CultureInfo.InvariantCulture),
+                    float.Parse(parts[1], CultureInfo.InvariantCulture),
+                    float.Parse(parts[2], CultureInfo.InvariantCulture),
+                    float.Parse(parts[3], CultureInfo.InvariantCulture));
+            }
+        }
+    }
+
+    // Coordinate conversions between screen pixels (bottom-left origin) and RectTransform local space.
+    public static class RectTransformUtility
+    {
+        public static bool ScreenPointToLocalPointInRectangle(RectTransform? rect, float2 screenPoint, Camera? cam, out float2 localPoint)
+        {
+            localPoint = float2.zero;
+            if (rect == null || !rect.Exists) return false;
+            uint camGo = cam != null && cam.Exists ? cam.gameObject.id : 0u;
+            string payload = string.Create(CultureInfo.InvariantCulture, $"{screenPoint.x:R} {screenPoint.y:R} {camGo}");
+            string raw = Native.ServiceString("ui.screenToLocal", rect.gameObject.id.ToString(CultureInfo.InvariantCulture), payload);
+            if (string.IsNullOrEmpty(raw)) return false;
+            string[] parts = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length < 2) return false;
+            localPoint = new float2(
+                float.Parse(parts[0], CultureInfo.InvariantCulture),
+                float.Parse(parts[1], CultureInfo.InvariantCulture));
+            return true;
+        }
+
+        public static bool RectangleContainsScreenPoint(RectTransform? rect, float2 screenPoint, Camera? cam = null)
+            => rect != null && rect.Exists && ScreenPointToLocalPointInRectangle(rect, screenPoint, cam, out float2 local) && rect.rect.Contains(local);
     }
 
     public enum CanvasRenderMode { ScreenSpaceOverlay = 0, ScreenSpaceCamera = 1, WorldSpace = 2 }

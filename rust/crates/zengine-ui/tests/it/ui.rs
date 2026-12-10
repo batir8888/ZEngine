@@ -532,3 +532,89 @@ fn ui1_expand_groups_layouts_masks_scroll_rich_text_nav_and_pointer() {
     let after_y = scene.get_component::<RectTransform>(content).unwrap().anchored_position.y;
     assert!(after_y > before_y, "wheel scroll moved content: {before_y} -> {after_y}");
 }
+
+#[test]
+fn rect_and_screen_to_local() {
+    use zengine_scene::components::{Camera, CanvasRenderMode};
+
+    let mut scene = Scene::new();
+    let db = AssetDatabase::new();
+
+    // Scaled ScreenSpaceOverlay canvas: 1920x1080 reference rendered at 960x540 (scale = 0.5).
+    let canvas = scene.create("Canvas", None);
+    let (_, cv) = add::<Canvas>(&mut scene, canvas, "Canvas");
+    cv.scale_mode = CanvasScaleMode::ScaleWithScreenSize as i32;
+    cv.reference_resolution = Vec2::new(1920.0, 1080.0);
+    cv.match_ = 0.5;
+    add::<RectTransform>(&mut scene, canvas, "RectTransform");
+
+    // Stretched panel filling the canvas (sizeDelta == (0, 0), computed rect == 1920x1080).
+    let stretched = scene.create("Stretched", Some(canvas));
+    let (_, srt) = add::<RectTransform>(&mut scene, stretched, "RectTransform");
+    srt.anchor_min = Vec2::new(0.0, 0.0);
+    srt.anchor_max = Vec2::new(1.0, 1.0);
+    srt.size_delta = Vec2::new(0.0, 0.0);
+    srt.pivot = Vec2::new(0.5, 0.5);
+
+    // Rotated & scaled child anchored at bottom-left (100, 200) in canvas units.
+    let child = scene.create("Child", Some(canvas));
+    let (_, crt) = add::<RectTransform>(&mut scene, child, "RectTransform");
+    crt.anchor_min = Vec2::new(0.0, 0.0);
+    crt.anchor_max = Vec2::new(0.0, 0.0);
+    crt.anchored_position = Vec2::new(100.0, 200.0);
+    crt.size_delta = Vec2::new(80.0, 40.0);
+    crt.pivot = Vec2::new(0.5, 0.5);
+    crt.rotation = 90.0;
+    crt.scale = Vec2::new(2.0, 1.0);
+
+    // Query BEFORE any ui.build() call (verifies lazy layout).
+    let mut ui = UiSystem::new();
+    let [cx, cy, cw, ch] = ui.rect_of(&scene, &db, canvas, 960, 540).expect("canvas rect");
+    assert!(near(cx, -960.0) && near(cy, -540.0) && near(cw, 1920.0) && near(ch, 1080.0), "{cx} {cy} {cw} {ch}");
+
+    let [sx, sy, sw, sh] = ui.rect_of(&scene, &db, stretched, 960, 540).expect("stretched rect");
+    assert!(near(sx, -960.0) && near(sy, -540.0) && near(sw, 1920.0) && near(sh, 1080.0), "{sx} {sy} {sw} {sh}");
+
+    // Mutating size_delta and pivot on stretched is reflected immediately in rect_of.
+    {
+        let rt = scene.get_component_mut::<RectTransform>(stretched).unwrap();
+        rt.size_delta = Vec2::new(-200.0, -80.0);
+        rt.pivot = Vec2::new(0.0, 0.0);
+    }
+    let [sx2, sy2, sw2, sh2] = ui.rect_of(&scene, &db, stretched, 960, 540).expect("updated rect");
+    assert!(near(sx2, 0.0) && near(sy2, 0.0) && near(sw2, 1720.0) && near(sh2, 1000.0), "{sx2} {sy2} {sw2} {sh2}");
+
+    // screen_to_local_point uses bottom-left pixel coordinates (Input.mousePosition / Camera.WorldToScreenPoint).
+    let p_center = ui.screen_to_local_point(&scene, &db, canvas, Vec2::new(480.0, 270.0), 0, 960, 540).unwrap();
+    assert!(near(p_center.x, 0.0) && near(p_center.y, 0.0), "{p_center:?}");
+    let p_bl = ui.screen_to_local_point(&scene, &db, canvas, Vec2::new(0.0, 0.0), 0, 960, 540).unwrap();
+    assert!(near(p_bl.x, -960.0) && near(p_bl.y, -540.0), "{p_bl:?}");
+    let p_tr = ui.screen_to_local_point(&scene, &db, canvas, Vec2::new(960.0, 540.0), 0, 960, 540).unwrap();
+    assert!(near(p_tr.x, 960.0) && near(p_tr.y, 540.0), "{p_tr:?}");
+
+    // Rotated 90° CCW & scaled (2, 1) child: local (+10, 0) maps to canvas (100, 220) -> screen (50, 110) at scale 0.5.
+    let p_child = ui.screen_to_local_point(&scene, &db, child, Vec2::new(50.0, 110.0), 0, 960, 540).unwrap();
+    assert!(near(p_child.x, 10.0) && near(p_child.y, 0.0), "{p_child:?}");
+
+    // ScreenSpaceCamera with a top-half split-screen camera viewport.
+    let cam_go = scene.create("SplitCam", None);
+    let (_, cam) = add::<Camera>(&mut scene, cam_go, "Camera");
+    cam.viewport_position = Vec2::new(0.0, 0.5);
+    cam.viewport_size = Vec2::new(1.0, 0.5);
+    let cam_canvas = scene.create("CamCanvas", None);
+    let (_, ccv) = add::<Canvas>(&mut scene, cam_canvas, "Canvas");
+    ccv.render_mode = CanvasRenderMode::ScreenSpaceCamera as i32;
+    ccv.world_camera = cam_go;
+    ccv.scale_mode = CanvasScaleMode::ConstantPixelSize as i32;
+    add::<RectTransform>(&mut scene, cam_canvas, "RectTransform");
+
+    let [ccx, ccy, ccw, cch] = ui.rect_of(&scene, &db, cam_canvas, 1000, 1000).expect("cam canvas rect");
+    assert!(near(ccx, -500.0) && near(ccy, -250.0) && near(ccw, 1000.0) && near(cch, 500.0), "{ccx} {ccy} {ccw} {cch}");
+    // Bottom of top-half viewport is y=500 in bottom-left screen coords -> local y = -250.
+    let p_cam_bot =
+        ui.screen_to_local_point(&scene, &db, cam_canvas, Vec2::new(500.0, 500.0), cam_go, 1000, 1000).unwrap();
+    assert!(near(p_cam_bot.x, 0.0) && near(p_cam_bot.y, -250.0), "{p_cam_bot:?}");
+    let p_cam_top =
+        ui.screen_to_local_point(&scene, &db, cam_canvas, Vec2::new(500.0, 1000.0), cam_go, 1000, 1000).unwrap();
+    assert!(near(p_cam_top.x, 0.0) && near(p_cam_top.y, 250.0), "{p_cam_top:?}");
+}

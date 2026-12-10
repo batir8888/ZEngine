@@ -831,6 +831,7 @@ pub struct UiSystem {
     build_count: u64,
     built_w: i32,
     built_h: i32,
+    layout_structure_version: u64,
     /// UI Toolkit documents, drawn after the canvases.
     documents: UiDocumentSystem,
 }
@@ -1344,28 +1345,15 @@ impl UiSystem {
         }
     }
 
-    /// [`Self::build`] without the documents (a host that must not hold its borrows while document callbacks run
-    /// builds them itself through [`Self::documents_mut`]). False for an empty target (nothing to draw).
-    pub fn build_canvases(
-        &mut self,
-        scene: &Scene,
-        db: &mut AssetDatabase,
-        width: i32,
-        height: i32,
-        out: &mut UiDrawData,
-    ) -> bool {
+    fn layout_all_canvases(&mut self, scene: &Scene, db: &AssetDatabase, width: i32, height: i32) {
         self.scene = scene as *const Scene as usize;
-        self.build_count += 1;
         self.built_w = width;
         self.built_h = height;
+        self.layout_structure_version = scene.structure_version();
         self.nodes.clear();
         self.draw_order.clear();
-        out.width = width.max(0) as u32;
-        out.height = height.max(0) as u32;
-        out.vertices.clear();
-        out.batches.clear();
         if width <= 0 || height <= 0 {
-            return false;
+            return;
         }
 
         // Root canvases (a Canvas below another Canvas is part of the parent's tree).
@@ -1397,6 +1385,36 @@ impl UiSystem {
         canvases.sort_by_key(|c| (c.0, c.1)); // stable
         for &(_, _, c) in &canvases {
             self.layout_canvas(scene, db, c, width, height);
+        }
+    }
+
+    fn ensure_layout(&mut self, scene: &Scene, db: &AssetDatabase, width: i32, height: i32, go: ObjectId) {
+        if !self.last_build_matches(scene, width, height)
+            || self.layout_structure_version != scene.structure_version()
+            || !self.nodes.contains_key(&go)
+        {
+            self.layout_all_canvases(scene, db, width, height);
+        }
+    }
+
+    /// [`Self::build`] without the documents (a host that must not hold its borrows while document callbacks run
+    /// builds them itself through [`Self::documents_mut`]). False for an empty target (nothing to draw).
+    pub fn build_canvases(
+        &mut self,
+        scene: &Scene,
+        db: &mut AssetDatabase,
+        width: i32,
+        height: i32,
+        out: &mut UiDrawData,
+    ) -> bool {
+        self.build_count += 1;
+        out.width = width.max(0) as u32;
+        out.height = height.max(0) as u32;
+        out.vertices.clear();
+        out.batches.clear();
+        self.layout_all_canvases(scene, db, width, height);
+        if width <= 0 || height <= 0 {
+            return false;
         }
         for &id in &self.draw_order {
             if scene.is_alive(id) {
@@ -1945,6 +1963,122 @@ impl UiSystem {
     /// The canvas object that contains `go`.
     pub fn canvas_of(&self, go: ObjectId) -> Option<ObjectId> {
         self.nodes.get(&go).map(|n| n.canvas)
+    }
+
+    /// Computed local rectangle `[x, y, width, height]` of `go` relative to its pivot (Unity `RectTransform.rect`).
+    pub fn rect_of(
+        &mut self,
+        scene: &Scene,
+        db: &AssetDatabase,
+        go: ObjectId,
+        width: i32,
+        height: i32,
+    ) -> Option<[f32; 4]> {
+        if !scene.is_alive(go) {
+            return None;
+        }
+        self.ensure_layout(scene, db, width, height, go);
+        let rt = scene.get_component::<RectTransform>(go);
+        let pivot = rt.map_or(Vec2::new(0.5, 0.5), |r| r.pivot);
+        let size = if let Some(n) = self.nodes.get(&go) {
+            if n.canvas == go {
+                n.size
+            } else if let Some(r) = rt {
+                let parent_group =
+                    scene.transform(go).parent().is_some_and(|p| active_layout_group(scene, p).is_some());
+                let has_fitter = scene
+                    .find_component::<ContentSizeFitter>(go)
+                    .filter(|&cid| scene.component(cid).is_some_and(|e| e.enabled))
+                    .and_then(|cid| scene.get_as::<ContentSizeFitter>(cid))
+                    .is_some_and(|csf| {
+                        csf.horizontal_fit == FitMode::MinSize as i32
+                            || csf.horizontal_fit == FitMode::PreferredSize as i32
+                            || csf.vertical_fit == FitMode::MinSize as i32
+                            || csf.vertical_fit == FitMode::PreferredSize as i32
+                    });
+                if parent_group || has_fitter {
+                    n.size
+                } else {
+                    mul(r.anchor_max - r.anchor_min, n.parent_size) + r.size_delta
+                }
+            } else {
+                n.size
+            }
+        } else {
+            rt?.size_delta
+        };
+        Some([-pivot.x * size.x, -pivot.y * size.y, size.x, size.y])
+    }
+
+    /// Converts a screen point in bottom-left pixel coordinates (matching `Input.mousePosition` and
+    /// `Camera.WorldToScreenPoint`) into `go`'s pivot-relative local space (Unity
+    /// `RectTransformUtility.ScreenPointToLocalPointInRectangle`).
+    ///
+    /// Pass `cam_go = 0` for `ScreenSpaceOverlay` or to use the canvas's own camera.
+    #[allow(clippy::too_many_arguments)]
+    pub fn screen_to_local_point(
+        &mut self,
+        scene: &Scene,
+        db: &AssetDatabase,
+        go: ObjectId,
+        screen_point: Vec2,
+        cam_go: ObjectId,
+        width: i32,
+        height: i32,
+    ) -> Option<Vec2> {
+        if !scene.is_alive(go) || width <= 0 || height <= 0 {
+            return None;
+        }
+        self.ensure_layout(scene, db, width, height, go);
+        let n = *self.nodes.get(&go)?;
+        let pixel = Vec2::new(screen_point.x, height as f32 - screen_point.y);
+        let canvas_pt = if n.world_proj.is_some() {
+            let wp = if cam_go != 0 {
+                let cam = scene
+                    .find_component::<Camera>(cam_go)
+                    .filter(|&cid| scene.component(cid).is_some_and(|e| e.enabled))
+                    .and_then(|cid| scene.get_as::<Camera>(cid))?;
+                let [vx, vy, vw, vh] = cam.pixel_rect(width as u32, height as u32);
+                if vw == 0 || vh == 0 {
+                    return None;
+                }
+                let aspect = vw as f32 / vh as f32;
+                let rt_size = scene.get_component::<RectTransform>(n.canvas).map_or(Vec2::new(100.0, 100.0), |rt| {
+                    Vec2::new(rt.size_delta.x.max(1.0), rt.size_delta.y.max(1.0))
+                });
+                let cpivot = scene.get_component::<RectTransform>(n.canvas).map_or(Vec2::new(0.5, 0.5), |rt| rt.pivot);
+                let origin = mul(rt_size, cpivot);
+                let canvas_to_world =
+                    Mat4::from_translation(Vec3::new(-origin.x, -origin.y, 0.0)) * scene.local_to_world(n.canvas);
+                let mvp = canvas_to_world * (camera_view(scene, cam_go) * cam.projection(aspect));
+                WorldProj::from_mvp(mvp, [vx as f32, vy as f32, vw as f32, vh as f32], origin)
+            } else {
+                n.world_proj?
+            };
+            wp.unproject(pixel)?
+        } else {
+            let (vp_origin, vp_height, scale) = if cam_go != 0
+                && let Some(cv) = scene.get_component::<Canvas>(n.canvas)
+                && cv.render_mode == CanvasRenderMode::ScreenSpaceCamera as i32
+                && let Some(cam) = scene
+                    .find_component::<Camera>(cam_go)
+                    .filter(|&cid| scene.component(cid).is_some_and(|e| e.enabled))
+                    .and_then(|cid| scene.get_as::<Camera>(cid))
+            {
+                let [vx, vy, vw, vh] = cam.pixel_rect(width as u32, height as u32);
+                if vw == 0 || vh == 0 {
+                    return None;
+                }
+                (Vec2::new(vx as f32, vy as f32), vh as f32, Self::canvas_scale(cv, vw as f32, vh as f32))
+            } else {
+                (n.vp_origin, n.vp_height, n.scale)
+            };
+            Vec2::new((pixel.x - vp_origin.x) / scale, (vp_origin.y + vp_height - pixel.y) / scale)
+        };
+        let elem = n.world.invert()?.apply(canvas_pt);
+        let pivot = scene.get_component::<RectTransform>(go).map_or(Vec2::new(0.5, 0.5), |rt| rt.pivot);
+        let pivot_pos = n.min + mul(pivot, n.size);
+        Some(elem - pivot_pos)
     }
 }
 

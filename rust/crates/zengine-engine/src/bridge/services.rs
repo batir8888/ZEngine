@@ -463,6 +463,35 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             e.ui().borrow_mut().set_selected(id_of(k));
             return 1;
         }
+        "ui.rect" => {
+            let go = id_of(k);
+            let (w, h) = (e.screen_width.get().max(1), e.screen_height.get().max(1));
+            let Some([x, y, rw, rh]) = e.ui().borrow_mut().rect_of(&e.scene().borrow(), &e.db().borrow(), go, w, h)
+            else {
+                return 0;
+            };
+            return r.str(&format!("{x} {y} {rw} {rh}"));
+        }
+        "ui.screenToLocal" => {
+            let go = id_of(k);
+            let mut parts = v.split_whitespace();
+            let Some(sx) = parts.next().and_then(|s| s.parse::<f32>().ok()) else { return 0 };
+            let Some(sy) = parts.next().and_then(|s| s.parse::<f32>().ok()) else { return 0 };
+            let cam_go = parts.next().map_or(0, id_of);
+            let (w, h) = (e.screen_width.get().max(1), e.screen_height.get().max(1));
+            let Some(p) = e.ui().borrow_mut().screen_to_local_point(
+                &e.scene().borrow(),
+                &e.db().borrow(),
+                go,
+                zengine_math::Vec2::new(sx, sy),
+                cam_go,
+                w,
+                h,
+            ) else {
+                return 0;
+            };
+            return r.str(&format!("{} {}", p.x, p.y));
+        }
         "ui.scrollNormalized" => {
             let mut parts = v.split_whitespace();
             let x = parts.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);

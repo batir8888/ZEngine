@@ -593,3 +593,79 @@ fn stay_events_casts_bounds_closest_point_ignore_and_constraints() {
     w.interpolate(&mut s, 0.5, 1.0 / 60.0);
     assert!(pos(&s, frozen).y.is_finite());
 }
+
+#[test]
+fn collider_exclude_and_include_layers() {
+    let mut s = Scene::new();
+
+    // Layer 1 = ship hull (dynamic boxes), Layer 2 = walls/floors.
+    // Floor A (layer 2) excludes layer 1; Floor B (layer 2) does not.
+    let hull_a = boxed(&mut s, "HullA", Vec3::new(0.0, 2.5, 0.0), 0);
+    s.get_mut(hull_a).unwrap().layer = 1;
+    let floor_a = object(&mut s, "FloorA", Vec3::new(0.0, 0.0, 0.0));
+    s.get_mut(floor_a).unwrap().layer = 2;
+    let fa_col = add::<BoxCollider2D>(&mut s, floor_a, "BoxCollider2D");
+    {
+        let c = get::<BoxCollider2D>(&mut s, fa_col);
+        c.size = Vec2::new(4.0, 1.0);
+        c.base.exclude_layers = 1 << 1;
+    }
+
+    let hull_b = boxed(&mut s, "HullB", Vec3::new(10.0, 2.5, 0.0), 0);
+    s.get_mut(hull_b).unwrap().layer = 1;
+    let floor_b = object(&mut s, "FloorB", Vec3::new(10.0, 0.0, 0.0));
+    s.get_mut(floor_b).unwrap().layer = 2;
+    let fb_col = add::<BoxCollider2D>(&mut s, floor_b, "BoxCollider2D");
+    get::<BoxCollider2D>(&mut s, fb_col).size = Vec2::new(4.0, 1.0);
+
+    // Layers 3 and 4 are ignored in the matrix, but Pair C opts back in via include_layers,
+    // while Pair D sets both include_layers and exclude_layers (exclude wins).
+    let box_c = boxed(&mut s, "BoxC", Vec3::new(20.0, 2.5, 0.0), 0);
+    s.get_mut(box_c).unwrap().layer = 3;
+    s.get_component_mut::<BoxCollider2D>(box_c).unwrap().base.include_layers = 1 << 4;
+    let floor_c = object(&mut s, "FloorC", Vec3::new(20.0, 0.0, 0.0));
+    s.get_mut(floor_c).unwrap().layer = 4;
+    let fc_col = add::<BoxCollider2D>(&mut s, floor_c, "BoxCollider2D");
+    {
+        let c = get::<BoxCollider2D>(&mut s, fc_col);
+        c.size = Vec2::new(4.0, 1.0);
+        c.base.include_layers = 1 << 3;
+    }
+
+    let box_d = boxed(&mut s, "BoxD", Vec3::new(30.0, 2.5, 0.0), 0);
+    s.get_mut(box_d).unwrap().layer = 3;
+    {
+        let b = &mut s.get_component_mut::<BoxCollider2D>(box_d).unwrap().base;
+        b.include_layers = 1 << 4;
+        b.exclude_layers = 1 << 4; // exclude beats include
+    }
+    let floor_d = object(&mut s, "FloorD", Vec3::new(30.0, 0.0, 0.0));
+    s.get_mut(floor_d).unwrap().layer = 4;
+    let fd_col = add::<BoxCollider2D>(&mut s, floor_d, "BoxCollider2D");
+    {
+        let c = get::<BoxCollider2D>(&mut s, fd_col);
+        c.size = Vec2::new(4.0, 1.0);
+        c.base.include_layers = 1 << 3;
+    }
+
+    let mut matrix = all_layers();
+    matrix[3] &= !(1u32 << 4);
+    matrix[4] &= !(1u32 << 3);
+
+    let mut w = Physics2DWorld::new();
+    w.begin_play(&s, Vec2::new(0.0, -9.81), &matrix);
+    // Changing an unrelated layer pair in the matrix must preserve per-collider overrides.
+    w.ignore_layer_collision(8, 9, true);
+
+    run(&mut w, &mut s, 60, None);
+
+    assert!(pos(&s, hull_a).y < -0.5, "HullA must fall through excluded FloorA: {:?}", pos(&s, hull_a));
+    assert!(pos(&s, hull_b).y > 0.8, "HullB must land on non-excluded FloorB: {:?}", pos(&s, hull_b));
+    assert!(pos(&s, box_c).y > 0.8, "BoxC must land on included FloorC: {:?}", pos(&s, box_c));
+    assert!(pos(&s, box_d).y < -0.5, "BoxD must fall through when exclude overrides include: {:?}", pos(&s, box_d));
+
+    // Runtime mutation: excluding layer 1 on FloorB lets resting HullB fall through.
+    get::<BoxCollider2D>(&mut s, fb_col).base.exclude_layers = 1 << 1;
+    run(&mut w, &mut s, 60, None);
+    assert!(pos(&s, hull_b).y < -0.5, "HullB must fall after runtime exclude_layers update: {:?}", pos(&s, hull_b));
+}

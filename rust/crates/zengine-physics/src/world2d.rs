@@ -292,6 +292,8 @@ struct ShapeRec {
     signature: u64,
     /// World scale the shapes were built with (compared with a tolerance: see [`scale_changed`]).
     scale: Vec2,
+    include_layers: u32,
+    exclude_layers: u32,
     seen: bool,
 }
 
@@ -380,11 +382,12 @@ impl Impl {
         self.bodies.get(&go).map(|b| b.handle)
     }
 
-    fn groups_for(&self, layer: i32) -> InteractionGroups {
+    fn groups_for(&self, layer: i32, include_layers: i32, exclude_layers: i32) -> InteractionGroups {
         let l = (layer & 31) as usize;
+        let mask = (self.matrix[l] | include_layers as u32) & !(exclude_layers as u32);
         InteractionGroups::new(
             Group::from_bits_retain(1u32 << l),
-            Group::from_bits_retain(self.matrix[l]),
+            Group::from_bits_retain(mask),
             InteractionTestMode::And,
         )
     }
@@ -610,7 +613,7 @@ impl Impl {
         if self.hooks.ignored_pairs.iter().any(|&(a, b)| a == comp || b == comp) {
             hooks |= ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR;
         }
-        let groups = self.groups_for(scene.get(go).map_or(0, |g| g.layer));
+        let groups = self.groups_for(scene.get(go).map_or(0, |g| g.layer), base.include_layers, base.exclude_layers);
         let mut handles = Vec::with_capacity(shapes.len());
         for (pose, shape) in shapes {
             let mut types = ActiveCollisionTypes::default();
@@ -636,7 +639,10 @@ impl Impl {
             }
             handles.push(h);
         }
-        self.shapes.get_mut(&comp).expect("exists").colliders = handles;
+        let rec = self.shapes.get_mut(&comp).expect("exists");
+        rec.colliders = handles;
+        rec.include_layers = base.include_layers as u32;
+        rec.exclude_layers = base.exclude_layers as u32;
         if let Some(br) = self.bodies.get_mut(&body_go) {
             br.mass_dirty = true;
         }
@@ -1240,10 +1246,13 @@ impl Physics2DWorld {
     pub fn set_collision_matrix(&mut self, matrix: CollisionMatrix) {
         let Some(imp) = &mut self.imp else { return };
         imp.matrix = matrix;
+        let shapes = &imp.shapes;
         for (_, c) in imp.world.colliders.iter_mut() {
             let bits = c.collision_groups().memberships.bits();
             let layer = if bits != 0 { bits.trailing_zeros() as usize } else { 0 };
-            let mask = matrix[layer.min(31)];
+            let (inc, exc) =
+                shapes.get(&(c.user_data as ObjectId)).map_or((0, 0), |s| (s.include_layers, s.exclude_layers));
+            let mask = (matrix[layer.min(31)] | inc) & !exc;
             c.set_collision_groups(InteractionGroups::new(
                 Group::from_bits_retain(1u32 << layer.min(31)),
                 Group::from_bits_retain(mask),
