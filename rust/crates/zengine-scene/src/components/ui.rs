@@ -303,7 +303,8 @@ pub struct UIButton {
     pub select_on_down: ObjectId,
     pub select_on_left: ObjectId,
     pub select_on_right: ObjectId,
-    /// Serialized persistent click handlers: JSON array of `{"target": {"$ref": goId}, "method": "MethodName"}`.
+    /// Serialized persistent click handlers: JSON array of
+    /// `{"target": {"$ref": goId}, "method": "MethodName", "arg"?: int|bool|float|string, "argType"?: "int"|"bool"|"float"|"string"}`.
     pub on_click: Json,
 }
 

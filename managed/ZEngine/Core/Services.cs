@@ -883,3 +883,13 @@ namespace ZEngine
         }
     }
 }
+
+namespace ZEngine.Serialization
+{
+    [AttributeUsage(AttributeTargets.Field, AllowMultiple = true, Inherited = false)]
+    public sealed class FormerlySerializedAsAttribute : Attribute
+    {
+        public string oldName { get; }
+        public FormerlySerializedAsAttribute(string oldName) { this.oldName = oldName; }
+    }
+}

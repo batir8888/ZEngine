@@ -1,10 +1,12 @@
 using System.Collections;
 using System.Reflection;
+using System.Text.Json;
 using Xunit;
 using ZEngine;
 using ZEngine.Interop;
 using ZEngine.Rendering;
 using ZEngine.Rendering.Universal;
+using ZEngine.Serialization;
 using ZEngine.UI;
 
 namespace ZEngine.Tests;
@@ -84,5 +86,69 @@ public sealed class Backlog2DAndUiTests
         var rightHit = new RaycastHit2D { normal = new float2(1f, 0f) };
         Assert.True(filter.Matches(upHit));
         Assert.False(filter.Matches(rightHit));
+    }
+
+    sealed class SampleScript : MonoBehaviour
+    {
+        public GameObject? targetGo = null;
+        public LayerMask groundMask = default;
+        [FormerlySerializedAs("oldSpeed")]
+        public float moveSpeed = 0f;
+    }
+
+    [Fact]
+    public void ScriptHostDefersGameObjectRefsAndSupportsLayerMaskAndFormerlySerializedAs()
+    {
+        var schema = ScriptHost.SchemaOf(typeof(SampleScript));
+        var goField = Assert.Single(schema, f => f.Name == "targetGo");
+        Assert.True(goField.HasComponentRef);
+
+        var maskField = Assert.Single(schema, f => f.Name == "groundMask");
+        Assert.Equal("int", maskField.Kind);
+
+        var speedField = Assert.Single(schema, f => f.Name == "moveSpeed");
+        Assert.NotNull(speedField.OldNames);
+        Assert.Contains("oldSpeed", speedField.OldNames);
+
+        var instance = new SampleScript();
+        using var doc = JsonDocument.Parse("{\"groundMask\": 12, \"oldSpeed\": 7.5}");
+        ScriptHost.DeserializeObject(instance, typeof(MonoBehaviour), doc.RootElement);
+        Assert.Equal(12, instance.groundMask.value);
+        Assert.Equal(7.5f, instance.moveSpeed);
+    }
+
+    [Fact]
+    public void LifecycleParseInvokeArgSupportsPrimitives()
+    {
+        using (var d = JsonDocument.Parse("{\"arg\": 42, \"argType\": \"int\"}"))
+            Assert.Equal(42, Lifecycle.ParseInvokeArg(d.RootElement));
+        using (var d = JsonDocument.Parse("{\"arg\": true, \"argType\": \"bool\"}"))
+            Assert.Equal(true, Lifecycle.ParseInvokeArg(d.RootElement));
+        using (var d = JsonDocument.Parse("{\"arg\": 3.5, \"argType\": \"float\"}"))
+            Assert.Equal(3.5f, Lifecycle.ParseInvokeArg(d.RootElement));
+        using (var d = JsonDocument.Parse("{\"arg\": \"hello\", \"argType\": \"string\"}"))
+            Assert.Equal("hello", Lifecycle.ParseInvokeArg(d.RootElement));
+        using (var d = JsonDocument.Parse("{\"arg\": 7}"))
+            Assert.Equal(7, Lifecycle.ParseInvokeArg(d.RootElement));
+        using (var d = JsonDocument.Parse("{}"))
+            Assert.Null(Lifecycle.ParseInvokeArg(d.RootElement));
+    }
+
+    [Fact]
+    public void ParticleSystemEmitParamsSerializesOnlySetFields()
+    {
+        var p = new ParticleSystem.EmitParams
+        {
+            position = new float3(1f, 2f, 3f),
+            velocity = new float3(0f, 5f, 0f),
+            startLifetime = 2.5f,
+            startColor = new Color(1f, 0f, 0.5f, 1f),
+        };
+        p.ResetVelocity();
+        using var doc = JsonDocument.Parse(p.ToJson());
+        Assert.True(doc.RootElement.TryGetProperty("position", out _));
+        Assert.False(doc.RootElement.TryGetProperty("velocity", out _));
+        Assert.Equal(2.5f, doc.RootElement.GetProperty("startLifetime").GetSingle());
+        Assert.Equal(4, doc.RootElement.GetProperty("startColor").GetArrayLength());
     }
 }

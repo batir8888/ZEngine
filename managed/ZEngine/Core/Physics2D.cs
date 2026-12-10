@@ -65,8 +65,26 @@ namespace ZEngine
             get { float* v = stackalloc float[3]; Native.Api.Rb2dGetVelocity(goId, v); return v[2]; }
             set => Native.Api.Rb2dSetAngularVelocity(goId, value);
         }
-        public float2 position => new(transform.position.x, transform.position.y);
-        public float rotation => transform.eulerAngles.z;
+        public float2 position
+        {
+            get => new(transform.position.x, transform.position.y);
+            set
+            {
+                float3 p = transform.position;
+                transform.position = new float3(value.x, value.y, p.z);
+                Native.Service("p2d.setPosition", Go, P2D.F(value.x) + " " + P2D.F(value.y));
+            }
+        }
+        public float rotation
+        {
+            get => transform.eulerAngles.z;
+            set
+            {
+                float3 e = transform.eulerAngles;
+                transform.eulerAngles = new float3(e.x, e.y, value);
+                Native.Service("p2d.setRotation", Go, P2D.F(value));
+            }
+        }
 
         public void AddForce(float2 force, ForceMode2D mode = ForceMode2D.Force)
         {

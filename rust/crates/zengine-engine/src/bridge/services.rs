@@ -472,18 +472,38 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         }
         "ui.buttonAddClick" => {
             let btn_cid = id_of(k);
-            let mut parts = v.splitn(2, ' ');
-            let target = parts.next().map_or(0, id_of);
-            let method = parts.next().unwrap_or("").trim();
-            if target == 0 || method.is_empty() {
-                return 0;
-            }
+            let entry = if v.trim_start().starts_with('{') {
+                let Ok(val) = serde_json::from_str::<Json>(v) else { return 0 };
+                let target = val.get("target").and_then(Json::as_u64).unwrap_or(0) as zengine_core::ObjectId;
+                let method = val.get("method").and_then(Json::as_str).unwrap_or("").trim();
+                if target == 0 || method.is_empty() {
+                    return 0;
+                }
+                let mut obj = json!({"target": {"$ref": target}, "method": method});
+                if let Some(arg) = val.get("arg")
+                    && !arg.is_null()
+                {
+                    obj["arg"] = arg.clone();
+                }
+                if let Some(arg_type) = val.get("argType").and_then(Json::as_str) {
+                    obj["argType"] = Json::String(arg_type.to_owned());
+                }
+                obj
+            } else {
+                let mut parts = v.splitn(2, ' ');
+                let target = parts.next().map_or(0, id_of);
+                let method = parts.next().unwrap_or("").trim();
+                if target == 0 || method.is_empty() {
+                    return 0;
+                }
+                json!({"target": {"$ref": target}, "method": method})
+            };
             let mut scene = e.scene().borrow_mut();
             let Some(btn) = scene.get_as_mut::<zengine_scene::components::UIButton>(btn_cid) else { return 0 };
             if !btn.on_click.is_array() {
                 btn.on_click = Json::Array(Vec::new());
             }
-            btn.on_click.as_array_mut().expect("array").push(json!({"target": {"$ref": target}, "method": method}));
+            btn.on_click.as_array_mut().expect("array").push(entry);
             return 1;
         }
         "ui.buttonClearClicks" => {

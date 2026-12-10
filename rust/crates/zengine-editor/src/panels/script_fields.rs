@@ -881,9 +881,6 @@ fn draw_scalar(f: &ScriptFieldInfo, o: &Opts, current: &Json, out: &mut Json, ct
         }
         "enum" => changed = draw_enum(f, insp, current, out),
         "asset" => changed = asset_field(f, current, out, ctx),
-        "ref" if ctx.in_asset && f.ref_type != "GameObject" => {
-            ui::text_disabled(&format!("{} (scene objects cannot be referenced from assets)", f.ref_type));
-        }
         "ref" => changed = ref_field(f, current, out, ctx.in_asset),
         _ => ui::text_disabled("(unsupported)"),
     }
@@ -1160,7 +1157,7 @@ fn ref_choices(ty: &str, accepts: &[String]) -> Vec<(ObjectId, String)> {
 /// A scene object / component reference (and `.prefab` assets when `f.ref_type == "GameObject"`): accepts
 /// hierarchy drops and (for GameObject) Project window prefab drops; a click pings the object or asset.
 fn ref_field(f: &ScriptFieldInfo, current: &Json, out: &mut Json, in_asset: bool) -> bool {
-    let allow_prefab = f.ref_type == "GameObject";
+    let allow_prefab = true;
     let asset_ref = current.get("$asset").and_then(Json::as_str).unwrap_or("").to_string();
     let id = current.get("$ref").and_then(Json::as_u64).unwrap_or(0);
     let mut value = if allow_prefab && !asset_ref.is_empty() {

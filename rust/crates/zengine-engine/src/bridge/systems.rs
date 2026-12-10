@@ -122,7 +122,43 @@ unsafe extern "C" fn comp_call(
                     1
                 }
                 "Emit" => {
-                    ps.emit(farg as i32, Some(&emitter));
+                    if !s.is_empty()
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&s)
+                    {
+                        let vec3 = |key: &str| {
+                            let a = v.get(key)?.as_array()?;
+                            Some(zengine_math::Vec3::new(
+                                a.first()?.as_f64()? as f32,
+                                a.get(1)?.as_f64()? as f32,
+                                a.get(2)?.as_f64()? as f32,
+                            ))
+                        };
+                        let col = |key: &str| {
+                            let a = v.get(key)?.as_array()?;
+                            Some(zengine_math::Color::rgba(
+                                a.first()?.as_f64()? as f32,
+                                a.get(1)?.as_f64()? as f32,
+                                a.get(2)?.as_f64()? as f32,
+                                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            ))
+                        };
+                        let params = zengine_scene::components::ParticleEmitParams {
+                            position: vec3("position"),
+                            velocity: vec3("velocity"),
+                            start_lifetime: v.get("startLifetime").and_then(|x| x.as_f64()).map(|x| x as f32),
+                            start_size: v.get("startSize").and_then(|x| x.as_f64()).map(|x| x as f32),
+                            start_color: col("startColor"),
+                            rotation: v.get("rotation").and_then(|x| x.as_f64()).map(|x| x as f32),
+                            angular_velocity: v.get("angularVelocity").and_then(|x| x.as_f64()).map(|x| x as f32),
+                            apply_shape_to_position: v
+                                .get("applyShapeToPosition")
+                                .and_then(|x| x.as_bool())
+                                .unwrap_or(false),
+                        };
+                        ps.emit_with_params(farg as i32, Some(&emitter), &params);
+                    } else {
+                        ps.emit(farg as i32, Some(&emitter));
+                    }
                     1
                 }
                 "IsPlaying" => ret(if ps.playing { 1.0 } else { 0.0 }),

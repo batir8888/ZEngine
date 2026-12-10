@@ -415,7 +415,7 @@ impl Engine {
             ui.update_canvases_with_input(&mut scene, &ui_inp, over);
             let ev = ui.take_events();
             let pev = ui.take_pointer_events();
-            let mut clicks: Vec<(ObjectId, String)> = Vec::new();
+            let mut clicks: Vec<(ObjectId, String, Option<zengine_core::Json>, Option<String>)> = Vec::new();
             for e in &ev {
                 if e.kind == UiEventKind::Click
                     && let Some(btn) = scene.get_as::<UIButton>(e.component)
@@ -435,7 +435,9 @@ impl Engine {
                             .map(|id| id as ObjectId)
                             .unwrap_or(0);
                         if target != 0 {
-                            clicks.push((target, method.to_owned()));
+                            let arg = obj.get("arg").filter(|v| !v.is_null()).cloned();
+                            let arg_type = obj.get("argType").and_then(|v| v.as_str()).map(str::to_owned);
+                            clicks.push((target, method.to_owned(), arg, arg_type));
                         }
                     }
                 }
@@ -453,8 +455,15 @@ impl Engine {
                 }
                 self.scripts.dispatch_ui_events(&ev);
             }
-            for (target, method) in serialized_clicks {
-                let _ = self.scripts.call(&json!({"cmd": "invokeMethod", "go": target, "method": method}));
+            for (target, method, arg, arg_type) in serialized_clicks {
+                let mut req = json!({"cmd": "invokeMethod", "go": target, "method": method});
+                if let Some(a) = arg {
+                    req["arg"] = a;
+                }
+                if let Some(t) = arg_type {
+                    req["argType"] = zengine_core::Json::String(t);
+                }
+                let _ = self.scripts.call(&req);
             }
         }
     }

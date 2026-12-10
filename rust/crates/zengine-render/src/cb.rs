@@ -130,6 +130,8 @@ pub struct PostCb {
     pub p10: [f32; 4],
     /// p11..p14 (screen-space ray-traced global illumination)
     pub gi: [f32; 16],
+    /// p15 (lens distortion: intensity, scale, center.x, center.y)
+    pub p15: [f32; 4],
 }
 
 /// One instance of an instanced draw (VSMeshInst): world rows, then the first three rows of the inverse transpose.

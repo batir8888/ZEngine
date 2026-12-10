@@ -195,7 +195,7 @@ namespace ZEngine
                     ScriptHost.SendMessage(
                         root.GetProperty("go").GetUInt32(),
                         root.GetProperty("method").GetString() ?? "",
-                        null);
+                        ParseInvokeArg(root));
                     return "{}";
                 case "uitkBindItem":
                     return UIElements.UITK.BindItem(root);
@@ -452,6 +452,32 @@ namespace ZEngine
                 case "exitingPlayMode": ZEngineEditor.EditorApplication.RaisePlayMode(ZEngineEditor.PlayModeStateChange.ExitingPlayMode); break;
                 case "enteringEditMode": ZEngineEditor.EditorApplication.RaisePlayMode(ZEngineEditor.PlayModeStateChange.EnteredEditMode); break;
             }
+        }
+
+        internal static object? ParseInvokeArg(JsonElement root)
+        {
+            if (!root.TryGetProperty("arg", out JsonElement a) || a.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                return null;
+            string? ty = root.TryGetProperty("argType", out JsonElement t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+            switch (ty)
+            {
+                case "int":
+                    return a.ValueKind == JsonValueKind.Number ? (int)Math.Round(a.GetDouble()) : 0;
+                case "float":
+                    return a.ValueKind == JsonValueKind.Number ? a.GetSingle() : 0f;
+                case "bool":
+                    return a.ValueKind == JsonValueKind.True;
+                case "string":
+                    return a.ValueKind == JsonValueKind.String ? (a.GetString() ?? "") : a.ToString();
+            }
+            return a.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                JsonValueKind.String => a.GetString() ?? "",
+                JsonValueKind.Number => a.TryGetInt32(out int i) ? (object)i : a.GetSingle(),
+                _ => null,
+            };
         }
 
 #pragma warning disable CS0618   // the obsolete attributes are still honoured

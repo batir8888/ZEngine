@@ -248,6 +248,41 @@ namespace ZEngine.UI
                            string.Create(CultureInfo.InvariantCulture, $"{target.id} {methodName}"));
         }
 
+        public void AddPersistentListener(GameObject target, string methodName, int arg)
+            => AddPersistentListenerJson(target, methodName, "int", arg);
+
+        public void AddPersistentListener(GameObject target, string methodName, bool arg)
+            => AddPersistentListenerJson(target, methodName, "bool", arg);
+
+        public void AddPersistentListener(GameObject target, string methodName, float arg)
+            => AddPersistentListenerJson(target, methodName, "float", arg);
+
+        public void AddPersistentListener(GameObject target, string methodName, string arg)
+            => AddPersistentListenerJson(target, methodName, "string", arg ?? "");
+
+        void AddPersistentListenerJson(GameObject target, string methodName, string argType, object arg)
+        {
+            if (target == null || !target.Exists || string.IsNullOrEmpty(methodName)) return;
+            using var ms = new System.IO.MemoryStream();
+            using (var w = new System.Text.Json.Utf8JsonWriter(ms))
+            {
+                w.WriteStartObject();
+                w.WriteNumber("target", target.id);
+                w.WriteString("method", methodName);
+                w.WriteString("argType", argType);
+                switch (arg)
+                {
+                    case int i: w.WriteNumber("arg", i); break;
+                    case bool b: w.WriteBoolean("arg", b); break;
+                    case float f: w.WriteNumber("arg", f); break;
+                    case string s: w.WriteString("arg", s); break;
+                }
+                w.WriteEndObject();
+            }
+            Native.Service("ui.buttonAddClick", id.ToString(CultureInfo.InvariantCulture),
+                           System.Text.Encoding.UTF8.GetString(ms.ToArray()));
+        }
+
         public void ClearPersistentListeners()
             => Native.Service("ui.buttonClearClicks", id.ToString(CultureInfo.InvariantCulture));
     }
