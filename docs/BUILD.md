@@ -49,8 +49,7 @@ scripts\player-web.cmd       rem players\web\ и players\web-mt\ (WebGPU и WebG
 
 Управляемый слой (ZEngine.dll и Roslyn) по умолчанию прекомпилируется ReadyToRun — редактор стартует и впервые
 компилирует скрипты быстрее; `-NoReadyToRun` даёт обычную IL-сборку (быстрее собирается). Rust-часть собирается двумя параллельными `cargo`:
-плеер — с fat LTO (профиль `dist`), редактор и `zengine` — с thin LTO (`dist-thin`); после правки в движке это
-~3,5 мин вместо прежних 5. `-Fast` собирает с thin LTO и плеер (~2,5 мин, плеер на 1–9% медленнее) — чтобы
+плеер — с fat LTO (профиль `dist`), редактор и `zengine` — обычным `release` без LTO. `-Fast` собирает плеер с thin LTO (`dist-thin`, плеер на 1–9% медленнее) — чтобы
 попробовать dist, а не выпускать игры. При запуске из
 `rust\target` без `dist` путь к управляемому слою задаёт переменная `ZENGINE_MANAGED_DIR`.
 
@@ -227,9 +226,9 @@ scripts\player-web.cmd                                                 rem со�
 | Профиль | Для чего | Настройки |
 |---|---|---|
 | `dev` (`cargo build`) | повседневная разработка | свои крейты `opt-level = 1`, зависимости `opt-level = 3`; отладочная информация — только номера строк (бэктрейсы, крэш-репорты) |
-| `release` (`--release`) | бенчмарки, тесты в release | обычный release, быстро пересобирается |
-| `dist` (`--profile dist`) | плеер в `scripts\dist.ps1 -Config Release` и `players.ps1` (он уходит в игры) | fat LTO, `codegen-units = 1`: на 5–25% быстрее release; LTO однопоточная, ~3 мин на плеер |
-| `dist-thin` (`--profile dist-thin`) | редактор и `zengine` в `dist.ps1`; с `-Fast` — и плеер | thin LTO: линкуется в 2–3 раза быстрее fat, плеер на 1–9% медленнее fat |
+| `release` (`--release`) | редактор и `zengine` в `dist.ps1`, бенчмарки, тесты в release | обычный release без LTO, быстро пересобирается и линкуется |
+| `dist` (`--profile dist`) | плеер в `scripts\dist.ps1 -Config Release` и `players.ps1` (он уходит в игры) | fat LTO (с `codegen-units` по умолчанию, чтобы зависимости собирались параллельно): на 5–25% быстрее release |
+| `dist-thin` (`--profile dist-thin`) | плеер в `dist.ps1 -Fast` | thin LTO: линкуется в 2–3 раза быстрее fat, плеер на 1–9% медленнее fat |
 
 На Windows линкует `rust-lld` из тулчейна (быстрее `link.exe`). Чтобы пройти крейт отладчиком без «optimized out»,
 временно добавьте `[profile.dev.package.<крейт>]` с `opt-level = 0` и `debug = "full"`.
