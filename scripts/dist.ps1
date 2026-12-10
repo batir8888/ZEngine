@@ -30,17 +30,16 @@ $rid = if ($isWin) { "win-x64" } elseif ($IsMacOS) { "osx-arm64" } else { "linux
 
 Write-Host "=== Rust: zengine-editor, zengine-player, zengine ($Config$(if ($Fast) { ', fast' }))"
 $rust = Join-Path $root "rust"
-# Release: the player that ships in games gets fat LTO (profile dist), the editor and the command line thin LTO
-# (dist-thin); the two profiles have separate target folders and locks, so both cargo runs go at once and the build
-# takes as long as the player's single-threaded LTO (~3.5 min after an engine edit, against 5 min with all three
-# fat). -Fast builds the player with thin LTO too (~2.5 min), for trying a dist out rather than shipping games.
-# Debug builds everything with the dev profile.
+# Release: the player that ships in games gets fat LTO (profile dist), the editor and the command line plain release
+# (no LTO: ~2s link vs ~5m15s thin LTO, frame delta within noise); the two profiles have separate target folders and
+# locks, so both cargo runs go at once. -Fast builds the player with thin LTO (dist-thin) for trying a dist out rather
+# than shipping games. Debug builds everything with the dev profile.
 $builds = if ($Config -eq "Debug") {
     @{ "debug" = @("zengine-editor", "zengine-player", "zengine-cli") }
 } elseif ($Fast) {
-    @{ "dist-thin" = @("zengine-editor", "zengine-player", "zengine-cli") }
+    @{ "dist-thin" = @("zengine-player"); "release" = @("zengine-editor", "zengine-cli") }
 } else {
-    @{ "dist" = @("zengine-player"); "dist-thin" = @("zengine-editor", "zengine-cli") }
+    @{ "dist" = @("zengine-player"); "release" = @("zengine-editor", "zengine-cli") }
 }
 # Uncommitted sources mark the build id "+dirty"; the variable is only for the cargo runs started here.
 $env:ZENGINE_BUILD_DIRTY = & (Join-Path $PSScriptRoot "build-dirty.ps1")

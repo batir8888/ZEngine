@@ -121,13 +121,13 @@ cd "$root/rust"
 if [ -n "$dist" ]; then
     echo "=== Rust: zengine-editor, zengine-player, zengine ($config, dist)"
     if [ "$config" = release ]; then
-        # As in dist.ps1: the shipped player with fat LTO, the editor and the command line with thin LTO, at once
+        # As in dist.ps1: the shipped player with fat LTO, the editor and the command line with plain release, at once
         # (separate target folders and locks).
         cargo build -p zengine-player --profile dist &
         player_build=$!
-        cargo build -p zengine-editor -p zengine-cli --profile dist-thin
+        cargo build -p zengine-editor -p zengine-cli --release
         wait "$player_build"
-        target="$root/rust/target/dist-thin"
+        target="$root/rust/target/release"
         player_target="$root/rust/target/dist"
     else
         cargo build -p zengine-editor -p zengine-player -p zengine-cli
