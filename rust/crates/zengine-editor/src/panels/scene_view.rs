@@ -2123,44 +2123,49 @@ impl EditorApp {
         let mut names = HashMap::new();
         {
             let scene = self.scene();
-            for &go in scene.objects() {
-                if !scene.active_in_hierarchy(go) || !self.is_scene_visible(&scene, go) {
-                    continue;
+            let mut seen_icons: zengine_core::FastSet<ObjectId> = zengine_core::FastSet::default();
+            let mut push_icon = |go: ObjectId, kind: i32, tint: Color| {
+                if !seen_icons.insert(go) || !scene.active_in_hierarchy(go) || !self.is_scene_visible(&scene, go) {
+                    return;
                 }
                 let p = scene.position(go);
                 let depth = (p - cam_pos).dot(cam_fwd);
                 if !self.cam.ortho && depth < 0.05 {
-                    continue;
+                    return;
                 }
                 let n = view_proj.project(p);
                 let sp = Vec2::new(o.x + (n.x * 0.5 + 0.5) * w, o.y + (0.5 - n.y * 0.5) * h);
                 if sp.x < o.x - 20.0 || sp.y < o.y - 20.0 || sp.x > o.x + w + 20.0 || sp.y > o.y + h + 20.0 {
-                    continue;
+                    return;
                 }
-                let sel = self.is_selected(go);
-                let icon = if scene.find_component::<Camera>(go).is_some() && cats.cameras {
-                    Some((0, Color::rgba(0.75, 0.82, 0.95, 1.0)))
-                } else if let Some(l) = scene.get_component::<Light>(go).filter(|_| cats.lights) {
-                    let c = l.color;
-                    let kind = if l.light_type == LightType::Point as i32 {
+                icons.push(Icon { go, p: sp, depth, kind, selected: self.is_selected(go), tint });
+                names.insert(go, scene.get(go).map(|g| g.name.clone()).unwrap_or_default());
+            };
+            if cats.cameras {
+                for e in scene.entries::<Camera>() {
+                    push_icon(e.owner, 0, Color::rgba(0.75, 0.82, 0.95, 1.0));
+                }
+            }
+            if cats.lights {
+                for e in scene.entries::<Light>() {
+                    let c = e.data.color;
+                    let kind = if e.data.light_type == LightType::Point as i32 {
                         2
-                    } else if l.light_type == LightType::Spot as i32 {
+                    } else if e.data.light_type == LightType::Spot as i32 {
                         3
                     } else {
                         1
                     };
-                    Some((kind, Color::rgba(0.55 + c.r * 0.45, 0.55 + c.g * 0.45, 0.45 + c.b * 0.35, 1.0)))
-                } else if cats.audio
-                    && (scene.find_component::<AudioSource>(go).is_some()
-                        || scene.find_component::<AudioReverbZone>(go).is_some())
-                {
-                    Some((4, Color::rgba(0.6, 0.78, 1.0, 1.0)))
-                } else {
-                    None
-                };
-                if let Some((kind, tint)) = icon {
-                    icons.push(Icon { go, p: sp, depth, kind, selected: sel, tint });
-                    names.insert(go, scene.get(go).map(|g| g.name.clone()).unwrap_or_default());
+                    push_icon(e.owner, kind, Color::rgba(0.55 + c.r * 0.45, 0.55 + c.g * 0.45, 0.45 + c.b * 0.35, 1.0));
+                }
+            }
+            if cats.audio {
+                let tint = Color::rgba(0.6, 0.78, 1.0, 1.0);
+                for e in scene.entries::<AudioSource>() {
+                    push_icon(e.owner, 4, tint);
+                }
+                for e in scene.entries::<AudioReverbZone>() {
+                    push_icon(e.owner, 4, tint);
                 }
             }
         }

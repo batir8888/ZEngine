@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use zengine_assets::Texture;
 use zengine_core::{Json, ObjectId};
-use zengine_math::{Color, Vec2};
+use zengine_math::Vec2;
 use zengine_render::resources::View;
 use zengine_ui::uitk::{
     self, DrawList, Element, Event, EventType, Handle, Key, Kind, Label, Owned, Panel, PanelInner, Rect, StyleSheet,
@@ -209,7 +209,7 @@ struct EmitBatch {
     clip_min: Vec2,
     clip_max: Vec2,
     texture: Option<Arc<Texture>>,
-    vertices: Vec<gui::Vertex>,
+    vertices: Vec<zengine_render::UiVertex>,
 }
 
 #[derive(Default)]
@@ -768,12 +768,10 @@ fn build_batches(list: &DrawList, origin: Vec2, out: &mut Vec<EmitBatch>) {
         b.vertices.reserve(c.index_count as usize);
         for i in c.first_index..c.first_index + c.index_count {
             let dv = &list.vertices[list.indices[i as usize] as usize];
-            b.vertices.push(gui::Vertex {
-                x: origin.x + dv.x,
-                y: origin.y + dv.y,
-                u: dv.u,
-                v: dv.v,
-                col: gui::from_color(Color::rgba(dv.r, dv.g, dv.b, dv.a)),
+            b.vertices.push(zengine_render::UiVertex {
+                pos: [origin.x + dv.x, origin.y + dv.y],
+                uv: [dv.u, dv.v],
+                color: [dv.r, dv.g, dv.b, dv.a],
             });
         }
     }
@@ -786,9 +784,9 @@ fn submit_batches(batches: &[EmitBatch]) {
         // Render targets shown in the panel (looked up every frame: the view may change).
         let view = b.texture.as_ref().and_then(external_view);
         if view.is_some() {
-            gui::add_triangles(&b.vertices, None, view.as_ref());
+            gui::add_ui_triangles(&b.vertices, None, view.as_ref());
         } else {
-            gui::add_triangles(&b.vertices, b.texture.as_ref(), None);
+            gui::add_ui_triangles(&b.vertices, b.texture.as_ref(), None);
         }
         gui::pop_clip_rect();
     }

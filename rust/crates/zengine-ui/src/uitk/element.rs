@@ -929,6 +929,12 @@ impl<T: ?Sized> Handle<T> {
     pub fn set_user_json(self, j: Json) {
         self.node().d.borrow_mut().user_json = j;
     }
+    /// Borrows the user JSON immutably without cloning.
+    pub fn read_user_json<R>(self, f: impl FnOnce(&Json) -> R) -> R {
+        let node = self.node();
+        let d = node.d.borrow();
+        f(&d.user_json)
+    }
     /// Edits the user JSON in place (it is turned into an object when it is null).
     pub fn with_user_json<R>(self, f: impl FnOnce(&mut Json) -> R) -> R {
         let node = self.node();

@@ -1254,6 +1254,43 @@ pub fn is_any_item_active() -> bool {
 
 // ------------------------------------------------------------------ drawing
 
+/// A triangle list already in [`UiVertex`] form (zero color pack/unpack, direct memcpy via `extend_from_slice`).
+pub fn add_ui_triangles(v: &[UiVertex], texture: Option<&Arc<Texture>>, view: Option<&View>) {
+    if v.is_empty() {
+        return;
+    }
+    with(|c| {
+        let Some(h) = c.draw_target() else { return };
+        let Some(w) = c.win_mut(h) else { return };
+        let cl = *w.clip_stack.last().expect("clip");
+        if cl[2] <= cl[0] || cl[3] <= cl[1] {
+            return;
+        }
+        let same_tex = |b: &Batch| match (&b.texture, texture) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let same_view = |b: &Batch| match (&b.view, view) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.id == b.id,
+            _ => false,
+        };
+        let merge = w.batches.last().is_some_and(|b| same_tex(b) && same_view(b) && b.clip == cl);
+        if !merge {
+            w.batches.push(Batch {
+                texture: texture.cloned(),
+                view: view.cloned(),
+                first: w.vertices.len() as u32,
+                count: 0,
+                clip: cl,
+            });
+        }
+        w.vertices.extend_from_slice(v);
+        w.batches.last_mut().expect("batch").count += v.len() as u32;
+    });
+}
+
 /// A triangle list with one texture (None: solid) or GPU view, clipped to the window's clip rectangle.
 pub fn add_triangles(v: &[Vertex], texture: Option<&Arc<Texture>>, view: Option<&View>) {
     if v.is_empty() {
@@ -1286,6 +1323,7 @@ pub fn add_triangles(v: &[Vertex], texture: Option<&Arc<Texture>>, view: Option<
                 clip: cl,
             });
         }
+        w.vertices.reserve(v.len());
         for x in v {
             let col = to_color(x.col);
             w.vertices.push(UiVertex { pos: [x.x, x.y], uv: [x.u, x.v], color: [col.r, col.g, col.b, col.a] });
@@ -1392,14 +1430,16 @@ pub fn is_drag_dropped() -> bool {
 /// The windows of this frame (back to front, topmost last) as one UI draw.
 pub fn draw_data() -> UiDrawData {
     with(|c| {
+        let frame = c.frame;
+        let visible = |w: &&Win| w.last_frame == frame && w.flags & flags::HIDDEN == 0;
+        let total_verts: usize = c.windows.iter().filter(visible).map(|w| w.vertices.len()).sum();
+        let total_batches: usize = c.windows.iter().filter(visible).map(|w| w.batches.len()).sum();
         let mut data = UiDrawData {
             width: c.io.display_size.x as u32,
             height: c.io.display_size.y as u32,
-            vertices: Vec::new(),
-            batches: Vec::new(),
+            vertices: Vec::with_capacity(total_verts),
+            batches: Vec::with_capacity(total_batches),
         };
-        let frame = c.frame;
-        let visible = |w: &&Win| w.last_frame == frame && w.flags & flags::HIDDEN == 0;
         let normal = c.windows.iter().filter(visible).filter(|w| w.flags & flags::TOPMOST == 0);
         let top = c.windows.iter().filter(visible).filter(|w| w.flags & flags::TOPMOST != 0);
         for w in normal.chain(top) {

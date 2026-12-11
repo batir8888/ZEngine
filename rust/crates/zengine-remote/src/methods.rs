@@ -826,7 +826,9 @@ pub const METHODS: &[Method] = &[
 ];
 
 pub fn find(name: &str) -> Option<&'static Method> {
-    METHODS.iter().find(|m| m.name == name)
+    static BY_NAME: std::sync::LazyLock<zengine_core::FastMap<&'static str, &'static Method>> =
+        std::sync::LazyLock::new(|| METHODS.iter().map(|m| (m.name, m)).collect());
+    BY_NAME.get(name).copied()
 }
 
 fn type_ok(ty: &str, v: &Json) -> bool {
