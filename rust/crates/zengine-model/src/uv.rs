@@ -765,16 +765,21 @@ pub fn check_uvs(mesh: &BMesh) -> UvReport {
         }
     }
 
-    // Approximate overlap detection (for meshes up to 25k tris)
+    // Sweep-and-prune overlap detection along U (for meshes up to 25k tris): O(T log T) average instead of O(T^2).
     let mut overlapping_pairs = 0usize;
     if uv_tris.len() <= 25_000 {
+        uv_tris.sort_by(|a, b| a.2[0].total_cmp(&b.2[0]));
         for i in 0..uv_tris.len() {
             let (fi, ti, bi) = uv_tris[i];
+            let max_x = bi[2] - 1e-5;
             for &(fj, tj, bj) in &uv_tris[i + 1..] {
+                if bj[0] >= max_x {
+                    break;
+                }
                 if fi == fj {
                     continue;
                 }
-                if bi[2] <= bj[0] + 1e-5 || bj[2] <= bi[0] + 1e-5 || bi[3] <= bj[1] + 1e-5 || bj[3] <= bi[1] + 1e-5 {
+                if bi[3] <= bj[1] + 1e-5 || bj[3] <= bi[1] + 1e-5 {
                     continue;
                 }
                 if uv_tris_strictly_overlap(&ti, &tj) {

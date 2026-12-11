@@ -418,6 +418,7 @@ impl Evaluator {
     /// Writes the final values; the Transform parts of an object are applied together so Euler/quaternion
     /// components stay consistent.
     fn write(&self, scene: &mut Scene, values: &ValueMap, assets: &AssetMap, writes: &mut Vec<TransformWrite>) {
+        let mut write_index: FastMap<ObjectId, usize> = FastMap::default();
         writes.clear();
         for (_, a) in &values.entries {
             if a.weight <= 0.0 || scene.get(a.go).is_none() {
@@ -429,20 +430,23 @@ impl Evaluator {
                 write_animated(scene, a.go, &ch.component, &ch.property, v);
                 continue;
             }
-            // An object's bindings are usually consecutive.
-            let i = match writes.iter().rposition(|w| w.go == a.go) {
-                Some(i) => i,
-                None => {
-                    writes.push(TransformWrite {
-                        go: a.go,
-                        position: Vec3::ZERO,
-                        scale: Vec3::ZERO,
-                        euler: Vec3::ZERO,
-                        rotation: Quat::IDENTITY,
-                        mask: 0,
-                    });
-                    writes.len() - 1
-                }
+            // Fast path: consecutive bindings of the same bone hit `writes.last()` in O(1); fallback uses FastMap.
+            let i = if writes.last().is_some_and(|w| w.go == a.go) {
+                writes.len() - 1
+            } else if let Some(&idx) = write_index.get(&a.go) {
+                idx
+            } else {
+                let idx = writes.len();
+                writes.push(TransformWrite {
+                    go: a.go,
+                    position: Vec3::ZERO,
+                    scale: Vec3::ZERO,
+                    euler: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                    mask: 0,
+                });
+                write_index.insert(a.go, idx);
+                idx
             };
             let w = &mut writes[i];
             let sub = ch.sub;
@@ -541,79 +545,93 @@ pub fn sample(scene: &mut Scene, root: ObjectId, clip: &Arc<AnimationClip>, time
     ev.write(scene, &values, &assets, &mut Vec::new());
 }
 
+thread_local! {
+    static PLAYABLE_STATE: std::cell::RefCell<(Evaluator, PoseScratch)> =
+        std::cell::RefCell::new((Evaluator::default(), PoseScratch::default()));
+}
+
 /// Playables: weighted clip samples per layer, blended like Animator layers and written to the hierarchy under
 /// `root`. `output_weight` < 1 blends the result over the current pose.
 pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer], output_weight: f32) {
-    let mut ev = Evaluator::default();
-    let mut result = ValueMap::default();
-    let mut result_assets = AssetMap::default();
-    for (li, l) in layers.iter().enumerate() {
-        if l.weight <= 0.0 {
-            continue;
-        }
-        let mut samples = Vec::new();
-        let mut reference = Vec::new();
-        for s in &l.samples {
-            let Some(clip) = &s.clip else { continue };
-            samples.push(Sample { clip: clip.clone(), time: s.time, weight: s.weight });
-            reference.push(Sample { clip: clip.clone(), time: 0.0, weight: s.weight });
-        }
-        let (mut layer, mut layer_assets, mut refs) = (ValueMap::default(), AssetMap::default(), ValueMap::default());
-        ev.evaluate(scene, root, &samples, &mut layer, (!l.additive).then_some(&mut layer_assets));
-        if l.additive {
-            ev.evaluate(scene, root, &reference, &mut refs, None);
-        }
-        for (key, v) in &layer.entries {
-            if v.weight <= 0.0 || !mask_allows(&l.mask, ev.path(v)) {
+    PLAYABLE_STATE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (ev, scratch) = &mut *guard;
+        let PoseScratch { result, result_assets, layer, layer_assets, reference: refs, samples, writes } = scratch;
+        result.clear();
+        result_assets.clear();
+        let mut ref_samples = Vec::new();
+        for (li, l) in layers.iter().enumerate() {
+            if l.weight <= 0.0 {
                 continue;
             }
-            let base = match result.get(*key).filter(|r| r.weight > 0.0) {
-                Some(r) => r.get(),
-                None => ev.read(scene, v).unwrap_or(v.get()), // the current pose
-            };
-            // Mixer weights below 1 fade towards the current pose (like Unity's playable output).
-            let value = if v.weight < 1.0 && li == 0 { base + (v.get() - base) * v.weight } else { v.get() };
-            let out = if l.additive {
-                let r = refs.get(*key).map_or(v.get(), Value::get);
-                base + (v.get() - r) * l.weight
-            } else if li == 0 {
-                value
-            } else {
-                base + (v.get() - base) * l.weight.min(1.0)
-            };
-            let r = result.entry(*key, || *v);
-            r.sum = out;
-            r.weight = 1.0;
-        }
-        if !l.additive {
-            for (key, a) in &layer_assets.entries {
-                if a.weight <= 0.0 || !mask_allows(&l.mask, &ev.paths[a.path as usize]) {
+            samples.clear();
+            ref_samples.clear();
+            for s in &l.samples {
+                let Some(clip) = &s.clip else { continue };
+                samples.push(Sample { clip: clip.clone(), time: s.time, weight: s.weight });
+                if l.additive {
+                    ref_samples.push(Sample { clip: clip.clone(), time: 0.0, weight: s.weight });
+                }
+            }
+            layer.clear();
+            layer_assets.clear();
+            refs.clear();
+            ev.evaluate(scene, root, samples, layer, (!l.additive).then_some(&mut *layer_assets));
+            if l.additive {
+                ev.evaluate(scene, root, &ref_samples, refs, None);
+            }
+            for (key, v) in &layer.entries {
+                if v.weight <= 0.0 || !mask_allows(&l.mask, ev.path(v)) {
                     continue;
                 }
-                if li == 0 || l.weight >= 0.5 || result_assets.get(*key).is_none() {
-                    let r = result_assets.entry(*key, || a.clone());
-                    r.go = a.go;
-                    r.channel = a.channel;
-                    r.path = a.path;
-                    r.value.clone_from(&a.value);
-                    r.weight = 1.0;
+                let base = match result.get(*key).filter(|r| r.weight > 0.0) {
+                    Some(r) => r.get(),
+                    None => ev.read(scene, v).unwrap_or(v.get()), // the current pose
+                };
+                // Mixer weights below 1 fade towards the current pose (like Unity's playable output).
+                let value = if v.weight < 1.0 && li == 0 { base + (v.get() - base) * v.weight } else { v.get() };
+                let out = if l.additive {
+                    let r = refs.get(*key).map_or(v.get(), Value::get);
+                    base + (v.get() - r) * l.weight
+                } else if li == 0 {
+                    value
+                } else {
+                    base + (v.get() - base) * l.weight.min(1.0)
+                };
+                let r = result.entry(*key, || *v);
+                r.sum = out;
+                r.weight = 1.0;
+            }
+            if !l.additive {
+                for (key, a) in &layer_assets.entries {
+                    if a.weight <= 0.0 || !mask_allows(&l.mask, &ev.paths[a.path as usize]) {
+                        continue;
+                    }
+                    if li == 0 || l.weight >= 0.5 || result_assets.get(*key).is_none() {
+                        let r = result_assets.entry(*key, || a.clone());
+                        r.go = a.go;
+                        r.channel = a.channel;
+                        r.path = a.path;
+                        r.value.clone_from(&a.value);
+                        r.weight = 1.0;
+                    }
                 }
             }
         }
-    }
-    if output_weight < 1.0 {
-        let keys: Vec<u64> = result.entries.iter().map(|(k, _)| *k).collect();
-        for k in keys {
-            let r = *result.get(k).expect("key");
-            let cur = ev.read(scene, &r).unwrap_or(r.get());
-            let e = result.entry(k, || r);
-            e.sum = cur + (r.get() - cur) * output_weight.max(0.0);
+        if output_weight < 1.0 {
+            let keys: Vec<u64> = result.entries.iter().map(|(k, _)| *k).collect();
+            for k in keys {
+                let r = *result.get(k).expect("key");
+                let cur = ev.read(scene, &r).unwrap_or(r.get());
+                let e = result.entry(k, || r);
+                e.sum = cur + (r.get() - cur) * output_weight.max(0.0);
+            }
+            if output_weight < 0.5 {
+                result_assets.clear();
+            }
         }
-        if output_weight < 0.5 {
-            result_assets.clear();
-        }
-    }
-    ev.write(scene, &result, &result_assets, &mut Vec::new());
+        ev.write(scene, result, result_assets, writes);
+    });
 }
 
 // ---- state machines ---------------------------------------------------------------------------------------
@@ -745,6 +763,7 @@ pub struct AnimationSystem {
     fired: Vec<FiredEvent>,
     eval: Evaluator,
     scratch: PoseScratch,
+    parallel_scratches: Vec<PoseScratch>,
     ids: Vec<ObjectId>,
     seen: FastSet<ObjectId>,
 }
@@ -1157,15 +1176,18 @@ impl AnimationSystem {
                 }
                 jobs.push(PoseJob { root: go, base, extras, rest: rt.rest.clone() });
             }
-            let scratches: Vec<std::sync::Mutex<PoseScratch>> =
-                jobs.iter().map(|_| std::sync::Mutex::new(PoseScratch::default())).collect();
+            if self.parallel_scratches.len() < jobs.len() {
+                self.parallel_scratches.resize_with(jobs.len(), PoseScratch::default);
+            }
+            // SAFETY: each worker accesses a distinct index `i` in `self.parallel_scratches[..jobs.len()]`.
+            let scratches_ptr = self.parallel_scratches.as_mut_ptr() as usize;
+            let eval_ref = &self.eval;
             zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
                 let job = &jobs[i];
-                let mut scratch = scratches[i].lock().unwrap_or_else(|e| e.into_inner());
-                Self::blend_pose_prepared(&self.eval, job.root, &job.base, &job.extras, &job.rest, &mut scratch);
+                let scratch = unsafe { &mut *(scratches_ptr as *mut PoseScratch).add(i) };
+                Self::blend_pose_prepared(eval_ref, job.root, &job.base, &job.extras, &job.rest, scratch);
             });
-            for scratch in scratches {
-                let mut scratch = scratch.into_inner().unwrap_or_else(|e| e.into_inner());
+            for scratch in &mut self.parallel_scratches[..jobs.len()] {
                 self.eval.write(scene, &scratch.result, &scratch.result_assets, &mut scratch.writes);
             }
         }

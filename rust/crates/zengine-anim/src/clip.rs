@@ -290,23 +290,30 @@ impl AnimationClip {
     /// left as they are.
     pub fn continuous_rotations(&mut self, rest: impl Fn(&str) -> Option<Quat>) {
         const PROPS: [&str; 4] = ["localRotation.x", "localRotation.y", "localRotation.z", "localRotation.w"];
-        let mut done: Vec<String> = Vec::new();
-        for b in 0..self.bindings.len() {
-            let (path, component) = (self.bindings[b].path.as_str(), self.bindings[b].component.as_str());
-            if self.bindings[b].property != PROPS[0] || done.iter().any(|d| d == path) {
-                continue;
+        // Single O(B) pass to collect the 4 quaternion channel indices per (path, component).
+        let mut groups: zengine_core::FastMap<(String, String), [Option<usize>; 4]> = zengine_core::FastMap::default();
+        let mut order: Vec<(String, String)> = Vec::new();
+        for (i, b) in self.bindings.iter().enumerate() {
+            let Some(slot) = PROPS.iter().position(|&p| p == b.property) else { continue };
+            let key = (b.path.clone(), b.component.clone());
+            let entry = groups.entry(key.clone()).or_insert_with(|| {
+                order.push(key);
+                [None; 4]
+            });
+            if entry[slot].is_none() {
+                entry[slot] = Some(i);
             }
-            done.push(path.to_owned());
-            let Some(at) = PROPS.map(|p| self.find(path, component, p)).into_iter().collect::<Option<Vec<_>>>() else {
-                continue;
-            };
+        }
+        for key in order {
+            let [Some(i0), Some(i1), Some(i2), Some(i3)] = groups[&key] else { continue };
+            let at = [i0, i1, i2, i3];
             let keys = |c: usize| &self.bindings[at[c]].curve.keys;
             let n = keys(0).len();
             if (1..4).any(|c| keys(c).len() != n || keys(c).iter().zip(keys(0)).any(|(a, b)| a.time != b.time)) {
                 continue;
             }
             let mut flip = Vec::with_capacity(n);
-            let mut prev = rest(path).map(|q| [q.x, q.y, q.z, q.w]);
+            let mut prev = rest(&key.0).map(|q| [q.x, q.y, q.z, q.w]);
             for k in 0..n {
                 let mut q = [0, 1, 2, 3].map(|c| keys(c)[k].value);
                 let dot = prev.map_or(1.0, |p| p.iter().zip(&q).map(|(a, b)| a * b).sum::<f32>());
