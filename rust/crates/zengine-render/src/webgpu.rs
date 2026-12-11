@@ -2107,35 +2107,38 @@ pub type SpirvProgram = crate::rhi::Program;
 /// `program::RenderStates` as on D3D12.
 #[derive(Default)]
 pub struct PipelineCache {
-    pipelines: HashMap<PipelineKey, Pipeline>,
+    pipelines: zengine_core::FastMap<PipelineKey, Pipeline>,
     created: usize,
 }
 
 impl PipelineCache {
     pub fn get(&mut self, device: &Device, program: &SpirvProgram, key: &PipelineKey) -> Result<&Pipeline, String> {
-        if !self.pipelines.contains_key(key) {
-            if key.program != program.id {
-                return Err(format!("the key is of program {}, not {}", key.program, program.id));
+        use std::collections::hash_map::Entry;
+        match self.pipelines.entry(*key) {
+            Entry::Occupied(e) => Ok(e.into_mut()),
+            Entry::Vacant(e) => {
+                if key.program != program.id {
+                    return Err(format!("the key is of program {}, not {}", key.program, program.id));
+                }
+                let outputs = program.ps.as_ref().map(|_| program.outputs);
+                // WebGPU clamps depth bias.
+                let states = RenderStates::new(key, outputs, false);
+                let vertex = key.vertex.buffers();
+                let pipeline = device.create_render_pipeline(&PipelineDesc {
+                    vs: &program.vs,
+                    ps: program.ps.as_deref().filter(|_| states.fragment),
+                    vertex: &vertex,
+                    semantics: &[],
+                    targets: &states.targets,
+                    depth: states.depth,
+                    topology: states.topology,
+                    cull: states.cull,
+                    wireframe: states.wireframe,
+                })?;
+                self.created += 1;
+                Ok(e.insert(pipeline))
             }
-            let outputs = program.ps.as_ref().map(|_| program.outputs);
-            // WebGPU clamps depth bias.
-            let states = RenderStates::new(key, outputs, false);
-            let vertex = key.vertex.buffers();
-            let pipeline = device.create_render_pipeline(&PipelineDesc {
-                vs: &program.vs,
-                ps: program.ps.as_deref().filter(|_| states.fragment),
-                vertex: &vertex,
-                semantics: &[],
-                targets: &states.targets,
-                depth: states.depth,
-                topology: states.topology,
-                cull: states.cull,
-                wireframe: states.wireframe,
-            })?;
-            self.created += 1;
-            self.pipelines.insert(*key, pipeline);
         }
-        Ok(&self.pipelines[key])
     }
 
     /// Pipelines created so far (a cleared cache keeps counting).

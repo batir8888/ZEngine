@@ -186,8 +186,10 @@ impl<B: OwnBackend> Fullscreen<'_, B> {
         if let Some(f) = frame {
             list.set_constants(0, bytemuck::bytes_of(f))?;
         }
-        let binds: Vec<OwnBind<'_, B>> = srcs.iter().map(|s| s.map_or(Bind::None, Bind::Texture)).collect();
-        list.set_resources(&binds)?;
+        let mut stack_binds: smallvec::SmallVec<[OwnBind<'_, B>; 8]> =
+            srcs.iter().map(|s| s.map_or(Bind::None, Bind::Texture)).collect();
+        list.set_resources(&stack_binds)?;
+        stack_binds.clear();
         list.set_samplers(&[self.sampler; 4])?;
         list.draw(3, 1);
         Ok(())

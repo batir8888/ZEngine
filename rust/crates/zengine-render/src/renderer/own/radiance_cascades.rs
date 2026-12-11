@@ -727,16 +727,11 @@ impl<B: OwnBackend> Cascades<B> {
             } else {
                 let mut data = std::mem::take(&mut rays.data);
                 let (tx, rx) = std::sync::mpsc::sync_channel(1);
-                if std::thread::Builder::new()
-                    .name("zengine-rc-bvh".into())
-                    .spawn(move || {
-                        let boxes = data.set_objects(objects);
-                        let _ = tx.send((data, boxes, version));
-                    })
-                    .is_ok()
-                {
-                    rays.pending = Some(rx);
-                }
+                zengine_platform::JobSystem::get().submit(move || {
+                    let boxes = data.set_objects(objects);
+                    let _ = tx.send((data, boxes, version));
+                });
+                rays.pending = Some(rx);
             }
         }
         let new_light = rays.set_light(rt_lights(lights), &sky);

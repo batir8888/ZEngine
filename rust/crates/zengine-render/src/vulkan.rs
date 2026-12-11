@@ -410,7 +410,7 @@ struct SamplerState {
     made: HashMap<SamplerDesc, u32>,
     samplers: Vec<vk::Sampler>,
     /// Sets of combinations the draws used.
-    sets: HashMap<Vec<u32>, vk::DescriptorSet>,
+    sets: zengine_core::FastMap<Vec<u32>, vk::DescriptorSet>,
     pools: Vec<vk::DescriptorPool>,
     /// Sets left in the last pool.
     left: u32,
@@ -2196,6 +2196,7 @@ impl Device {
                 targets: None,
                 rendering: false,
                 binds: [Binds::default(), Binds::default()],
+                last_samplers: [(0, [0; SAMPLER_SLOTS as usize]); 2],
                 constants: [([vk::DescriptorBufferInfo::default(); MAX_CB_SLOTS as usize], 0); 2],
                 storage: [false; 2],
                 uav_written: false,
@@ -2841,35 +2842,38 @@ pub type SpirvProgram = crate::rhi::Program;
 /// `program::RenderStates` as on D3D12.
 #[derive(Default)]
 pub struct PipelineCache {
-    pipelines: HashMap<PipelineKey, Pipeline>,
+    pipelines: zengine_core::FastMap<PipelineKey, Pipeline>,
     created: usize,
 }
 
 impl PipelineCache {
     pub fn get(&mut self, device: &Device, program: &SpirvProgram, key: &PipelineKey) -> Result<&Pipeline, String> {
-        if !self.pipelines.contains_key(key) {
-            if key.program != program.id {
-                return Err(format!("the key is of program {}, not {}", key.program, program.id));
+        use std::collections::hash_map::Entry;
+        match self.pipelines.entry(*key) {
+            Entry::Occupied(e) => Ok(e.into_mut()),
+            Entry::Vacant(e) => {
+                if key.program != program.id {
+                    return Err(format!("the key is of program {}, not {}", key.program, program.id));
+                }
+                let outputs = program.ps.as_ref().map(|_| program.outputs);
+                // Every device the backend runs on clamps depth bias.
+                let states = RenderStates::new(key, outputs, false);
+                let vertex = key.vertex.buffers();
+                let pipeline = device.create_render_pipeline(&PipelineDesc {
+                    vs: &program.vs,
+                    ps: program.ps.as_deref().filter(|_| states.fragment),
+                    vertex: &vertex,
+                    semantics: &[],
+                    targets: &states.targets,
+                    depth: states.depth,
+                    topology: states.topology,
+                    cull: states.cull,
+                    wireframe: states.wireframe,
+                })?;
+                self.created += 1;
+                Ok(e.insert(pipeline))
             }
-            let outputs = program.ps.as_ref().map(|_| program.outputs);
-            // Every device the backend runs on clamps depth bias.
-            let states = RenderStates::new(key, outputs, false);
-            let vertex = key.vertex.buffers();
-            let pipeline = device.create_render_pipeline(&PipelineDesc {
-                vs: &program.vs,
-                ps: program.ps.as_deref().filter(|_| states.fragment),
-                vertex: &vertex,
-                semantics: &[],
-                targets: &states.targets,
-                depth: states.depth,
-                topology: states.topology,
-                cull: states.cull,
-                wireframe: states.wireframe,
-            })?;
-            self.created += 1;
-            self.pipelines.insert(*key, pipeline);
         }
-        Ok(&self.pipelines[key])
     }
 
     /// Pipelines created so far (a cleared cache keeps counting).
@@ -3042,6 +3046,8 @@ pub struct CommandList {
     rendering: bool,
     /// Of draws and of dispatches.
     binds: [Binds; 2],
+    /// Last bound sampler set per bind point (count, ids).
+    last_samplers: [(usize, [u32; SAMPLER_SLOTS as usize]); 2],
     /// Constant buffers `b0..` of draws and of dispatches, and which of them were set since the last one (a bit per
     /// slot): pushed together before the next.
     constants: [([vk::DescriptorBufferInfo; MAX_CB_SLOTS as usize], u32); 2],
@@ -3443,16 +3449,20 @@ impl CommandList {
     /// Registers `t0..` of the next draws or dispatches: textures and buffers moved to the shader-read state.
     pub fn set_resources(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= SRV_SLOTS, "{} resources", binds.len());
-        let (mut bound, mut key) = (Vec::with_capacity(binds.len()), Vec::with_capacity(binds.len()));
-        for b in binds {
-            let (b, k) = self.bound(b, false)?;
-            bound.push(b);
-            key.push(k);
+        let mut bound = [Bound::None; SRV_SLOTS as usize];
+        let mut key = [[0u64; 4]; SRV_SLOTS as usize];
+        for (i, b) in binds.iter().enumerate() {
+            let (bd, k) = self.bound(b, false)?;
+            bound[i] = bd;
+            key[i] = k;
         }
+        let n = binds.len();
         let state = &mut self.binds[self.compute as usize];
-        if key != state.textures_key {
-            state.textures = bound;
-            state.textures_key = key;
+        if &key[..n] != state.textures_key.as_slice() {
+            state.textures.clear();
+            state.textures.extend_from_slice(&bound[..n]);
+            state.textures_key.clear();
+            state.textures_key.extend_from_slice(&key[..n]);
             state.texture_set = None;
         }
         Ok(())
@@ -3482,8 +3492,16 @@ impl CommandList {
     /// Sampler registers `s0..` of the next draws or dispatches.
     pub fn set_samplers(&mut self, samplers: &[Sampler]) -> Result<(), String> {
         assert!(samplers.len() as u32 <= SAMPLER_SLOTS, "{} samplers", samplers.len());
-        let ids: Vec<u32> = samplers.iter().map(|s| s.id).collect();
-        let set = self.inner.sampler_set(&ids)?;
+        let mut ids = [0u32; SAMPLER_SLOTS as usize];
+        for (dst, s) in ids.iter_mut().zip(samplers) {
+            *dst = s.id;
+        }
+        let n = samplers.len();
+        let comp = self.compute as usize;
+        if self.last_samplers[comp].0 == n && self.last_samplers[comp].1[..n] == ids[..n] {
+            return Ok(());
+        }
+        let set = self.inner.sampler_set(&ids[..n])?;
         // SAFETY: sets of samplers live as long as the device; every pipeline's layout starts with the base
         // layout's sets.
         unsafe {
@@ -3496,6 +3514,7 @@ impl CommandList {
                 &[],
             )
         };
+        self.last_samplers[comp] = (n, ids);
         Ok(())
     }
 
@@ -3521,11 +3540,12 @@ impl CommandList {
 
     /// A set of `layout` holding `bound` at its registers; a register left empty reads nothing.
     fn write_set(&mut self, layout: &SetLayout, bound: &[Bound], storage: bool) -> Result<vk::DescriptorSet, String> {
+        use smallvec::SmallVec;
         let set = self.allocate_set(layout.layout)?;
-        let count: usize = layout.bindings.iter().map(|b| b.count as usize).sum();
-        // Filled before the writes point into them.
-        let (mut images, mut buffers) = (Vec::with_capacity(count), Vec::with_capacity(count));
-        let mut accels = Vec::with_capacity(count);
+        // Filled before the writes point into them (inline on stack for the common <= 36 slot case).
+        let mut images: SmallVec<[vk::DescriptorImageInfo; 64]> = SmallVec::new();
+        let mut buffers: SmallVec<[vk::DescriptorBufferInfo; 16]> = SmallVec::new();
+        let mut accels: SmallVec<[vk::AccelerationStructureKHR; 4]> = SmallVec::new();
         for b in &layout.bindings {
             for element in 0..b.count {
                 let at = bound.get((b.register + element) as usize).copied().unwrap_or(Bound::None);
@@ -3574,7 +3594,7 @@ impl CommandList {
         }
         // The structures of a write hang off it; one per register of that kind, each with its own slice.
         let mut accel_at = 0;
-        let mut accel_infos: Vec<_> = layout
+        let mut accel_infos: SmallVec<[vk::WriteDescriptorSetAccelerationStructureKHR<'_>; 4]> = layout
             .bindings
             .iter()
             .filter(|b| b.kind == Kind::Accel)
@@ -3586,7 +3606,7 @@ impl CommandList {
             .collect();
         let mut accel_infos = accel_infos.iter_mut();
         let (mut image_at, mut buffer_at) = (0, 0);
-        let writes: Vec<_> = layout
+        let writes: SmallVec<[vk::WriteDescriptorSet<'_>; 64]> = layout
             .bindings
             .iter()
             .map(|b| {
@@ -3655,8 +3675,11 @@ impl CommandList {
                     set
                 }
                 _ => {
-                    let bound = if storage { state.storage.clone() } else { state.textures.clone() };
-                    match self.write_set(layout, &bound, storage) {
+                    let mut stack_bound = [Bound::None; SRV_SLOTS as usize];
+                    let src = if storage { state.storage.as_slice() } else { state.textures.as_slice() };
+                    let n = src.len();
+                    stack_bound[..n].copy_from_slice(src);
+                    match self.write_set(layout, &stack_bound[..n], storage) {
                         Ok(set) => set,
                         Err(e) => {
                             self.error.get_or_insert(e);

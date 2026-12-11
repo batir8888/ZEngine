@@ -1128,14 +1128,21 @@ impl<B: OwnBackend> State<B> {
         timers.end(&mut list, main_span);
         cpu_track("CPU.Lines", lines_start);
 
-        if let Ok(compiled) = build_view_graph(
-            !cascades.is_empty() || slice_count > 0,
-            sky.is_some(),
-            post_on,
-            !temporal && spatial_aa,
-            vp.command_buffers,
-        ) {
-            *last_graph = Some(compiled);
+        {
+            let graph_key = (!cascades.is_empty() || slice_count > 0, sky.is_some(), post_on, !temporal && spatial_aa);
+            thread_local! {
+                static LAST_GRAPH_KEY: std::cell::Cell<Option<(bool, bool, bool, bool)>> = const { std::cell::Cell::new(None) };
+            }
+            let need_graph = !vp.command_buffers.is_empty()
+                || last_graph.is_none()
+                || LAST_GRAPH_KEY.with(|k| k.get() != Some(graph_key));
+            if need_graph
+                && let Ok(compiled) =
+                    build_view_graph(graph_key.0, graph_key.1, graph_key.2, graph_key.3, vp.command_buffers)
+            {
+                *last_graph = Some(compiled);
+                LAST_GRAPH_KEY.with(|k| k.set(vp.command_buffers.is_empty().then_some(graph_key)));
+            }
         }
         if !vp.command_buffers.is_empty() {
             let copy_prog = &post.as_ref().expect("made").copy;

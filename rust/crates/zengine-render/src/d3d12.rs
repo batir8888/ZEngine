@@ -628,8 +628,8 @@ struct Ring {
 }
 
 impl Ring {
-    /// Index of `n` consecutive descriptors, or None until the GPU frees some.
-    fn alloc(&self, n: u32) -> Option<u32> {
+    /// Index of `n` consecutive descriptors and the updated ring head, or None until the GPU frees some.
+    fn alloc(&self, n: u32) -> Option<(u32, u64)> {
         let (n, size) = (n as u64, RING_DESCRIPTORS as u64);
         let mut pos = self.pos.lock().unwrap();
         let (head, tail) = *pos;
@@ -638,8 +638,9 @@ impl Ring {
         if head + skip + n - tail > size {
             return None;
         }
-        pos.0 = head + skip + n;
-        Some(((head + skip) % size) as u32)
+        let new_head = head + skip + n;
+        pos.0 = new_head;
+        Some((((head + skip) % size) as u32, new_head))
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -663,7 +664,7 @@ struct Samplers {
 #[derive(Default)]
 struct SamplerState {
     made: HashMap<SamplerDesc, u32>,
-    tables: HashMap<Vec<u32>, u32>,
+    tables: zengine_core::FastMap<Vec<u32>, u32>,
     /// The next free entry of the shader-visible heap.
     next_table: u32,
 }
@@ -838,10 +839,10 @@ impl Inner {
     }
 
     /// `n` consecutive descriptors of the ring, waiting for the GPU when it is full.
-    fn ring_alloc(&self, n: u32) -> Result<u32, String> {
+    fn ring_alloc(&self, n: u32) -> Result<(u32, u64), String> {
         loop {
-            if let Some(i) = self.ring.alloc(n) {
-                return Ok(i);
+            if let Some(pair) = self.ring.alloc(n) {
+                return Ok(pair);
             }
             let oldest = self.in_flight.lock().unwrap().first().map(|(v, _)| *v);
             match oldest {
@@ -1807,7 +1808,8 @@ impl Device {
                 strides: Vec::new(),
                 ring_end: 0,
                 last_srvs: [Vec::new(), Vec::new()],
-                buffer_states: HashMap::new(),
+                last_samplers: [(0, [0; SAMPLER_SLOTS as usize]); 2],
+                buffer_states: zengine_core::FastMap::default(),
                 vertex_buffers: Vec::new(),
                 vertex_dirty: false,
                 storage: [false; 2],
@@ -2133,35 +2135,38 @@ pub type DxilProgram = crate::rhi::Program;
 /// `program::RenderStates`.
 #[derive(Default)]
 pub struct PipelineCache {
-    pipelines: HashMap<PipelineKey, Pipeline>,
+    pipelines: zengine_core::FastMap<PipelineKey, Pipeline>,
     created: usize,
 }
 
 impl PipelineCache {
     pub fn get(&mut self, device: &Device, program: &DxilProgram, key: &PipelineKey) -> Result<&Pipeline, String> {
-        if !self.pipelines.contains_key(key) {
-            if key.program != program.id {
-                return Err(format!("the key is of program {}, not {}", key.program, program.id));
+        use std::collections::hash_map::Entry;
+        match self.pipelines.entry(*key) {
+            Entry::Occupied(e) => Ok(e.into_mut()),
+            Entry::Vacant(e) => {
+                if key.program != program.id {
+                    return Err(format!("the key is of program {}, not {}", key.program, program.id));
+                }
+                let outputs = program.ps.as_ref().map(|_| program.outputs);
+                // D3D12 always clamps depth bias: no downlevel flags are missing.
+                let states = RenderStates::new(key, outputs, false);
+                let vertex = key.vertex.buffers();
+                let pipeline = device.create_render_pipeline(&PipelineDesc {
+                    vs: &program.vs,
+                    ps: program.ps.as_deref().filter(|_| states.fragment),
+                    vertex: &vertex,
+                    semantics: &program.semantics,
+                    targets: &states.targets,
+                    depth: states.depth,
+                    topology: states.topology,
+                    cull: states.cull,
+                    wireframe: states.wireframe,
+                })?;
+                self.created += 1;
+                Ok(e.insert(pipeline))
             }
-            let outputs = program.ps.as_ref().map(|_| program.outputs);
-            // D3D12 always clamps depth bias: no downlevel flags are missing.
-            let states = RenderStates::new(key, outputs, false);
-            let vertex = key.vertex.buffers();
-            let pipeline = device.create_render_pipeline(&PipelineDesc {
-                vs: &program.vs,
-                ps: program.ps.as_deref().filter(|_| states.fragment),
-                vertex: &vertex,
-                semantics: &program.semantics,
-                targets: &states.targets,
-                depth: states.depth,
-                topology: states.topology,
-                cull: states.cull,
-                wireframe: states.wireframe,
-            })?;
-            self.created += 1;
-            self.pipelines.insert(*key, pipeline);
         }
-        Ok(&self.pipelines[key])
     }
 
     /// Pipelines created so far (a cleared cache keeps counting).
@@ -2262,8 +2267,10 @@ pub struct CommandList {
     ring_end: u64,
     /// The last texture table of draws and of dispatches, to reuse it.
     last_srvs: [Vec<[u64; 4]>; 2],
+    /// The last sampler table of draws and of dispatches (count, ids).
+    last_samplers: [(usize, [u32; SAMPLER_SLOTS as usize]); 2],
     /// Buffers decay to the common state when a list ends, so each list tracks them from there.
-    buffer_states: HashMap<usize, D3D12_RESOURCE_STATES>,
+    buffer_states: zengine_core::FastMap<usize, D3D12_RESOURCE_STATES>,
     /// Address and size of each vertex buffer slot, set before the next draw when `vertex_dirty`.
     vertex_buffers: Vec<Option<(u64, u32)>>,
     vertex_dirty: bool,
@@ -2482,9 +2489,9 @@ impl CommandList {
     /// Registers `t0..` of the next draws or dispatches: textures and buffers moved to the shader-read state.
     pub fn set_resources(&mut self, binds: &[Bind]) -> Result<(), String> {
         assert!(binds.len() as u32 <= SRV_SLOTS, "{} resources", binds.len());
-        let mut key = Vec::with_capacity(binds.len());
-        for b in binds {
-            key.push(match *b {
+        let mut key = [[0u64; 4]; SRV_SLOTS as usize];
+        for (slot, b) in key.iter_mut().zip(binds) {
+            *slot = match *b {
                 Bind::None => [0; 4],
                 Bind::Texture(v) => {
                     self.transition(v, SHADER_READ);
@@ -2498,14 +2505,17 @@ impl CommandList {
                     self.keep.push(Keep::of(a.resource.clone()));
                     [a.address(), 0, 0, u64::MAX]
                 }
-            });
+            };
         }
-        if key == self.last_srvs[self.compute as usize] {
+        let slice = &key[..binds.len()];
+        let comp = self.compute as usize;
+        if slice == self.last_srvs[comp].as_slice() {
             return Ok(());
         }
         let table = self.table(binds, SRV_SLOTS, false)?;
         self.root_table(ROOT_SRV, table);
-        self.last_srvs[self.compute as usize] = key;
+        self.last_srvs[comp].clear();
+        self.last_srvs[comp].extend_from_slice(slice);
         Ok(())
     }
 
@@ -2536,23 +2546,28 @@ impl CommandList {
     /// A table of `binds` in the ring (`slots` long below binding tier 3): views of textures copied, of buffers
     /// made in place; `storage`: storage views.
     fn table(&mut self, binds: &[Bind], slots: u32, storage: bool) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, String> {
-        let i = self.inner.clone();
-        let count = if i.full_tables { slots } else { binds.len().max(1) as u32 };
-        let start = i.ring_alloc(count)?;
-        self.ring_end = i.ring.pos.lock().unwrap().0;
+        let count = if self.inner.full_tables { slots } else { binds.len().max(1) as u32 };
+        let (start, ring_end) = self.inner.ring_alloc(count)?;
+        self.ring_end = ring_end;
+        let i = &self.inner;
         let null = if storage { i.null_uav.handle } else { i.null_srv.handle };
+        let mut dst_starts = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; SRV_SLOTS as usize];
+        let mut src_starts = [D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 }; SRV_SLOTS as usize];
+        let mut copy_n = 0usize;
         for n in 0..count {
             let dst = i.ring.cpu(start + n);
-            let copy = |src: D3D12_CPU_DESCRIPTOR_HANDLE| {
-                // SAFETY: both handles point at descriptors that exist; the ring entry is the list's until it
-                // retires.
-                unsafe { i.device.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) }
-            };
             match binds.get(n as usize).copied().unwrap_or(Bind::None) {
-                Bind::None => copy(null),
+                Bind::None => {
+                    dst_starts[copy_n] = dst;
+                    src_starts[copy_n] = null;
+                    copy_n += 1;
+                }
                 Bind::Texture(v) => {
                     let d = if storage { &v.uav } else { &v.srv };
-                    copy(d.as_ref().expect(if storage { "a storage texture" } else { "a sampled texture" }).handle)
+                    dst_starts[copy_n] = dst;
+                    src_starts[copy_n] =
+                        d.as_ref().expect(if storage { "a storage texture" } else { "a sampled texture" }).handle;
+                    copy_n += 1;
                 }
                 // SAFETY: a view of a buffer the list keeps, written into the list's ring entry.
                 Bind::Buffer(b, r) => unsafe {
@@ -2579,15 +2594,38 @@ impl CommandList {
                 },
             }
         }
+        if copy_n > 0 {
+            // SAFETY: all `copy_n` handles point at live descriptors and the list's ring entries.
+            unsafe {
+                i.device.CopyDescriptors(
+                    copy_n as u32,
+                    dst_starts.as_ptr(),
+                    None,
+                    copy_n as u32,
+                    src_starts.as_ptr(),
+                    None,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
         Ok(i.ring.gpu(start))
     }
 
     /// Sampler registers `s0..` of the next draws or dispatches.
     pub fn set_samplers(&mut self, samplers: &[Sampler]) -> Result<(), String> {
         assert!(samplers.len() as u32 <= SAMPLER_SLOTS, "{} samplers", samplers.len());
-        let ids: Vec<u32> = samplers.iter().map(|s| s.id).collect();
-        let table = self.inner.sampler_table(&ids)?;
+        let mut ids = [0u32; SAMPLER_SLOTS as usize];
+        for (dst, s) in ids.iter_mut().zip(samplers) {
+            *dst = s.id;
+        }
+        let n = samplers.len();
+        let comp = self.compute as usize;
+        if self.last_samplers[comp].0 == n && self.last_samplers[comp].1[..n] == ids[..n] {
+            return Ok(());
+        }
+        let table = self.inner.sampler_table(&ids[..n])?;
         self.root_table(ROOT_SAMPLER, table);
+        self.last_samplers[comp] = (n, ids);
         Ok(())
     }
 
@@ -2697,7 +2735,16 @@ impl CommandList {
 
     /// Zeroes `size` bytes of `b` from `offset`.
     pub fn clear_buffer(&mut self, b: &Buffer, offset: u64, size: u64) -> Result<(), String> {
-        self.write_buffer(b, offset, &vec![0; size as usize])
+        if size == 0 {
+            return Ok(());
+        }
+        let (upload, at, dst) = self.upload_space(size, 4)?;
+        // SAFETY: the upload slice holds `size` bytes; the GPU reads it only after submission.
+        unsafe { std::ptr::write_bytes(dst, 0, size as usize) };
+        self.transition_buffer(b, D3D12_RESOURCE_STATE_COPY_DEST);
+        // SAFETY: both buffers are kept by the list; ranges lie inside them.
+        unsafe { self.list.CopyBufferRegion(&b.resource, offset, &upload, at, size) };
+        Ok(())
     }
 
     /// Copies `size` bytes of `src` from `src_offset` to `dst` at `dst_offset`.
