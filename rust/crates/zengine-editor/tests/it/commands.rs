@@ -30,6 +30,7 @@ fn key_combos_parse_and_print() {
 
 fn app(dir: &std::path::Path) -> EditorApp {
     zengine_editor::platform::set_thread_user_data_dir(Some(dir.join("user")));
+    zengine_editor::register_panels();
     let mut a = EditorApp::new(Args::default());
     a.ephemeral = true;
     a.shortcuts.dir = Some(dir.join("Shortcuts"));

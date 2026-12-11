@@ -1,0 +1,42 @@
+[package]
+name = "zengine-editor-tools"
+description = "ZEngine editor tools: build pipeline, asset tools, dev tools, diagnostics, profiler, memory profiler, UI builder/debugger and code preview."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-platform.workspace = true
+zengine-scene.workspace = true
+zengine-project.workspace = true
+zengine-assets.workspace = true
+zengine-basisu-encode.workspace = true
+zengine-render.workspace = true
+zengine-shader-web.workspace = true
+zengine-ui.workspace = true
+zengine-script.workspace = true
+zengine-engine.workspace = true
+zengine-build.workspace = true
+zengine-gi.workspace = true
+zengine-model.workspace = true
+zengine-anim.workspace = true
+zengine-editor-ui.workspace = true
+zengine-editor-core.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tar.workspace = true
+flate2.workspace = true
+image.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

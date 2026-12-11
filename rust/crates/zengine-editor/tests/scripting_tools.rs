@@ -35,6 +35,7 @@ fn open_app(dir: &Path, exe_dir: Option<&Path>) -> (EditorApp, PathBuf) {
     if !root.exists() {
         assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
     }
+    zengine_editor::register_panels();
     let mut app = EditorApp::new(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
@@ -233,6 +234,7 @@ fn editor_services_without_scripts() {
     assert!(!service("editor.nope", "", "", 0.0).0);
     // Without scripts nothing runs and the batch needs a project.
     assert!(!app.has_managed_inspector("Anything"));
+    zengine_editor::register_panels();
     let mut batch = EditorApp::new(Args::default());
     assert_eq!(batch.run_execute_method_batch(Path::new("")), 2);
     app.shutdown();
@@ -256,7 +258,8 @@ fn ui_builder_edits_and_saves_documents() {
     assert!(!app.ui_builder_test_command("ub-add:Label"), "no document yet");
     assert!(app.run_test_command(&format!("ub-open:{path}")));
     {
-        let ub = app.ui_builder_window.ub.borrow();
+        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.ui_builder_window);
+        let ub = ub_rc.borrow();
         assert_eq!(ub.uss_path, "Assets/NewUIDocument.uss");
         assert!(ub.uss_text.contains("flex-grow"));
         assert_eq!(ub.element_paths().len(), 1);
@@ -268,7 +271,8 @@ fn ui_builder_edits_and_saves_documents() {
     }
     assert!(app.ui_builder_test_command("ub-style:width=120px"));
     {
-        let ub = app.ui_builder_window.ub.borrow();
+        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.ui_builder_window);
+        let ub = ub_rc.borrow();
         assert_eq!(ub.selected, vec![1, 0]);
         let n = ub.selected_node().unwrap();
         assert_eq!(n.ty, "Button");
@@ -291,10 +295,11 @@ fn ui_builder_edits_and_saves_documents() {
     let text = std::fs::read_to_string(root.join("Assets/NewUIDocument.uxml")).unwrap();
     assert!(text.contains("<ui:Button text=\"Button\" name=\"ok\" style=\"width: 120px; height: 20px;\" />"), "{text}");
     assert!(text.contains("<ui:Style src=\"NewUIDocument.uss\" />"), "{text}");
-    assert!(!app.ui_builder_window.ub.borrow().dirty);
+    assert!(!zengine_editor::panels::ui_builder_window::ub(&mut app.ui_builder_window).borrow().dirty);
     // Undo restores the document before the last edit; deleting and duplicating work on the selection.
     {
-        let mut ub = app.ui_builder_window.ub.borrow_mut();
+        let ub_rc = zengine_editor::panels::ui_builder_window::ub(&mut app.ui_builder_window);
+        let mut ub = ub_rc.borrow_mut();
         assert!(ub.can_undo());
         ub.undo();
         assert!(ub.selected.is_empty());
@@ -346,7 +351,7 @@ fn toolkit_debugger_inspects_the_samples_window() {
     let pick =
         app.ui_debugger_window.host.as_ref().unwrap().root().q_as::<zengine_ui::uitk::Button>("pick", "").unwrap();
     assert_eq!(pick.text(), "Pick Element");
-    let dbg = app.ui_debugger_window.dbg.clone();
+    let dbg = zengine_editor::panels::ui_debugger_window::dbg_state(&mut app.ui_debugger_window);
     // Choose the samples panel in the dropdown, as a user would.
     let dd = app
         .ui_debugger_window

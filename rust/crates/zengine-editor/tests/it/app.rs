@@ -11,6 +11,7 @@ fn open_app(dir: &std::path::Path) -> EditorApp {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
+    zengine_editor::register_panels();
     let mut app = EditorApp::new(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));
@@ -387,6 +388,7 @@ fn ray_tracing_project_opened_later_asks_for_a_restart() {
     let file = root.join("ProjectSettings").join("ProjectSettings.json");
     std::fs::write(&file, serde_json::to_string_pretty(&settings.to_json()).unwrap()).unwrap();
     assert!(zengine_engine::ProjectSettings::read(&root).ray_tracing);
+    zengine_editor::register_panels();
     let mut app = EditorApp::new(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.path().join("Shortcuts"));
