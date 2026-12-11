@@ -70,9 +70,22 @@ fn cross(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
 }
 
-/// Distance along the ray from the origin at angle `phi` to segment a-b (None when it misses).
-fn ray_segment(phi: f32, a: Vec2, b: Vec2) -> Option<f32> {
-    let dir = Vec2::new(phi.cos(), phi.sin());
+/// Precomputed unit direction vectors `(cos(phi), sin(phi))` for all `SHADOW_BINS` angle bins.
+fn shadow_bin_dirs() -> &'static [[f32; 2]; SHADOW_BINS as usize] {
+    static DIRS: std::sync::OnceLock<[[f32; 2]; SHADOW_BINS as usize]> = std::sync::OnceLock::new();
+    DIRS.get_or_init(|| {
+        let n = SHADOW_BINS as usize;
+        std::array::from_fn(|bin| {
+            let phi = ((bin as f32 + 0.5) / n as f32 - 0.5) * TAU;
+            let (s, c) = phi.sin_cos();
+            [c, s]
+        })
+    })
+}
+
+/// Distance along the ray from the origin in unit direction `dir` to segment a-b (None when it misses).
+#[inline]
+fn ray_segment_dir(dir: Vec2, a: Vec2, b: Vec2) -> Option<f32> {
     let e = b - a;
     let denom = cross(dir, e);
     if denom.abs() < 1e-9 {
@@ -129,10 +142,11 @@ pub fn shadow_row(light: Vec2, outer: f32, casters: &[Caster2d]) -> Vec<[f32; 2]
             let start = if delta >= 0.0 { ta } else { tb };
             let u0 = (start / TAU + 0.5) * n as f32;
             let u1 = u0 + delta.abs() / TAU * n as f32;
+            let dirs = shadow_bin_dirs();
             for k in u0.floor() as i64..=u1.ceil() as i64 {
                 let bin = k.rem_euclid(n as i64) as usize;
-                let phi = ((bin as f32 + 0.5) / n as f32 - 0.5) * TAU;
-                if let Some(t) = ray_segment(phi, a, b) {
+                let [cx, sy] = dirs[bin];
+                if let Some(t) = ray_segment_dir(Vec2::new(cx, sy), a, b) {
                     let d = t / outer.max(1e-4);
                     if d < row[bin][0] {
                         row[bin] = [d, *id];

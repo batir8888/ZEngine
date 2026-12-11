@@ -41,7 +41,7 @@ pub(super) fn grabs_of(s: &ShaderAsset, indices: &[usize], main: bool) -> Vec<(u
 /// The program of variant `key` from `cache`, made by `build` on first use. What did not build stays None; the errors
 /// of a variant all draws need go to the log and `errors` (by shader file, for the editor).
 pub(super) fn cached_program<P>(
-    cache: &mut HashMap<String, Option<Arc<P>>>,
+    cache: &mut zengine_core::FastMap<String, Option<Arc<P>>>,
     errors: &mut HashMap<String, String>,
     key: String,
     s: &ShaderAsset,

@@ -34,7 +34,7 @@ pub(super) fn motion<B: OwnBackend>(
     fs.pass(list, &shaders.camera, &h.motion, HDR_FORMAT, &cb, &[None, None, Some(sampled)])?;
     list.set_targets(&[&h.motion], Some(depth));
     list.set_constants(0, bytemuck::bytes_of(frame))?;
-    let mut current = FastMap::default();
+    let mut current = FastMap::with_capacity_and_hasher(h.objects.len(), Default::default());
     let mut data: Vec<[[f32; 4]; 6]> = Vec::new();
     let instance = |now: &Mat4, last: &Mat4| {
         let a = now.transposed().m;

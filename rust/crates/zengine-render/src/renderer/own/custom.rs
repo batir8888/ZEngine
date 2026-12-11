@@ -106,7 +106,7 @@ type Variant<B> = (Vec<String>, Option<Arc<CustomMaterial<B>>>);
 
 /// The programs, default textures and this view's materials.
 pub(super) struct Customs<B: OwnBackend> {
-    programs: HashMap<String, Option<Arc<CustomProgram>>>,
+    programs: FastMap<String, Option<Arc<CustomProgram>>>,
     view: FastMap<ViewKey, Vec<Variant<B>>>,
     /// GrabPass textures by name, with the format and size they were made for.
     grabs: FastMap<String, (Arc<B::Texture>, GrabSize)>,
@@ -119,7 +119,7 @@ pub(super) struct Customs<B: OwnBackend> {
 impl<B: OwnBackend> Default for Customs<B> {
     fn default() -> Self {
         Self {
-            programs: HashMap::new(),
+            programs: FastMap::default(),
             view: FastMap::default(),
             grabs: FastMap::default(),
             black: None,
