@@ -9,54 +9,40 @@ license.workspace = true
 [dependencies]
 mimalloc.workspace = true
 zengine-core.workspace = true
-zengine-build.workspace = true
-zengine-math.workspace = true
+zengine-editor-ui.workspace = true
+zengine-editor-core.workspace = true
+zengine-editor-graphs.workspace = true
+zengine-editor-tools.workspace = true
+zengine-editor-scripting.workspace = true
 zengine-platform.workspace = true
-zengine-scene.workspace = true
-zengine-project.workspace = true
-zengine-assets.workspace = true
-zengine-basisu-encode.workspace = true
-zengine-render.workspace = true
-zengine-shader-web.workspace = true
-zengine-physics.workspace = true
-zengine-anim.workspace = true
-zengine-audio.workspace = true
-zengine-cloth.workspace = true
-zengine-model.workspace = true
-zengine-nav.workspace = true
-zengine-tilemap.workspace = true
-zengine-ui.workspace = true
-zengine-script.workspace = true
-zengine-engine.workspace = true
-zengine-remote.workspace = true
-zengine-gi.workspace = true
-zengine-gi-gpu.workspace = true
-serde_json.workspace = true
-chrono.workspace = true
-tar.workspace = true
-flate2.workspace = true
-image.workspace = true
-resvg.workspace = true
-rfd = "0.17"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_System_LibraryLoader",
-    "Win32_System_ProcessStatus",
-    "Win32_System_Threading",
-    "Win32_UI_HiDpi",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
-] }
-windows = { version = "0.62", features = [
-    "Win32_Foundation",
-    "Win32_System_Com",
-    "Win32_System_Ole",
-    "Win32_System_Variant",
-    "Win32_UI_WindowsAndMessaging",
-] }
 
 [dev-dependencies]
 tempfile.workspace = true
+serde_json.workspace = true
+zengine-assets.workspace = true
+zengine-anim.workspace = true
+zengine-engine.workspace = true
+zengine-math.workspace = true
+zengine-project.workspace = true
+zengine-render.workspace = true
+zengine-scene.workspace = true
+zengine-script.workspace = true
+zengine-tilemap.workspace = true
+zengine-ui.workspace = true
+zengine-remote.workspace = true
+zengine-gi.workspace = true
+zengine-physics.workspace = true
+zengine-audio.workspace = true
+zengine-nav.workspace = true
+zengine-cloth.workspace = true
+zengine-model.workspace = true
+zengine-build.workspace = true
+image.workspace = true
+flate2.workspace = true
+tar.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }

@@ -1,0 +1,23 @@
+[package]
+name = "zengine-editor-scripting"
+description = "ZEngine editor scripting bridge: C# EditorWindow/Handles/MenuItem/Gizmos/EditorTool integration and script inspector fields."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core.workspace = true
+zengine-math.workspace = true
+zengine-platform.workspace = true
+zengine-scene.workspace = true
+zengine-assets.workspace = true
+zengine-render.workspace = true
+zengine-ui.workspace = true
+zengine-script.workspace = true
+zengine-engine.workspace = true
+zengine-remote.workspace = true
+zengine-model.workspace = true
+zengine-editor-ui.workspace = true
+zengine-editor-core.workspace = true
+serde_json.workspace = true

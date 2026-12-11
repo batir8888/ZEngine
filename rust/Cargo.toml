@@ -38,6 +38,11 @@ zengine-basisu-encode = { path = "crates/zengine-basisu-encode" }
 zengine-build = { path = "crates/zengine-build" }
 zengine-cloth = { path = "crates/zengine-cloth" }
 zengine-model = { path = "crates/zengine-model" }
+zengine-editor-ui = { path = "crates/zengine-editor-ui" }
+zengine-editor-core = { path = "crates/zengine-editor-core" }
+zengine-editor-graphs = { path = "crates/zengine-editor-graphs" }
+zengine-editor-tools = { path = "crates/zengine-editor-tools" }
+zengine-editor-scripting = { path = "crates/zengine-editor-scripting" }
 rand = "0.8"
 rustc-hash = "1.1"
 mimalloc = { version = "0.1", default-features = false }

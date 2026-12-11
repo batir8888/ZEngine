@@ -22,6 +22,7 @@ fn open_app(dir: &std::path::Path) -> Option<EditorApp> {
     gui::use_local_clipboard(true);
     let root = dir.join("Proj");
     assert!(zengine_engine::create_project_on_disk(&root, "Proj"));
+    zengine_editor::register_panels();
     let mut app = EditorApp::new(Args::default());
     app.ephemeral = true;
     app.shortcuts.dir = Some(dir.join("Shortcuts"));

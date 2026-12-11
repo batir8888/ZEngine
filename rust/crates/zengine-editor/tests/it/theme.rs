@@ -39,7 +39,17 @@ fn declared(look: &Look) -> Vec<String> {
 #[test]
 fn every_variable_of_the_editor_styles_is_declared_by_the_look() {
     let mut used = Vec::new();
-    names_used(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut used);
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for name in [
+        "zengine-editor",
+        "zengine-editor-ui",
+        "zengine-editor-core",
+        "zengine-editor-graphs",
+        "zengine-editor-tools",
+        "zengine-editor-scripting",
+    ] {
+        names_used(&crates_dir.join(name).join("src"), &mut used);
+    }
     assert!(used.len() > 300, "the scan found {} uses", used.len());
     let names = declared(&Look::new(0));
     let missing: Vec<_> = used.iter().filter(|(n, _)| !names.contains(n)).collect();

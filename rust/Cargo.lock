@@ -4120,15 +4120,50 @@ dependencies = [
 name = "zengine-editor"
 version = "0.6.0"
 dependencies = [
- "chrono",
  "flate2",
  "image",
  "mimalloc",
- "resvg",
- "rfd",
  "serde_json",
  "tar",
  "tempfile",
+ "windows-sys 0.61.2",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-audio",
+ "zengine-build",
+ "zengine-cloth",
+ "zengine-core",
+ "zengine-editor-core",
+ "zengine-editor-graphs",
+ "zengine-editor-scripting",
+ "zengine-editor-tools",
+ "zengine-editor-ui",
+ "zengine-engine",
+ "zengine-gi",
+ "zengine-math",
+ "zengine-model",
+ "zengine-nav",
+ "zengine-physics",
+ "zengine-platform",
+ "zengine-project",
+ "zengine-remote",
+ "zengine-render",
+ "zengine-scene",
+ "zengine-script",
+ "zengine-tilemap",
+ "zengine-ui",
+]
+
+[[package]]
+name = "zengine-editor-core"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "image",
+ "rfd",
+ "serde_json",
+ "tar",
  "windows",
  "windows-sys 0.61.2",
  "zengine-anim",
@@ -4138,6 +4173,7 @@ dependencies = [
  "zengine-build",
  "zengine-cloth",
  "zengine-core",
+ "zengine-editor-ui",
  "zengine-engine",
  "zengine-gi",
  "zengine-gi-gpu",
@@ -4151,8 +4187,99 @@ dependencies = [
  "zengine-render",
  "zengine-scene",
  "zengine-script",
- "zengine-shader-web",
  "zengine-tilemap",
+ "zengine-ui",
+]
+
+[[package]]
+name = "zengine-editor-graphs"
+version = "0.6.0"
+dependencies = [
+ "image",
+ "serde_json",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-editor-core",
+ "zengine-editor-ui",
+ "zengine-engine",
+ "zengine-math",
+ "zengine-platform",
+ "zengine-render",
+ "zengine-scene",
+ "zengine-script",
+ "zengine-tilemap",
+ "zengine-ui",
+]
+
+[[package]]
+name = "zengine-editor-scripting"
+version = "0.6.0"
+dependencies = [
+ "serde_json",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-editor-core",
+ "zengine-editor-ui",
+ "zengine-engine",
+ "zengine-math",
+ "zengine-model",
+ "zengine-platform",
+ "zengine-remote",
+ "zengine-render",
+ "zengine-scene",
+ "zengine-script",
+ "zengine-ui",
+]
+
+[[package]]
+name = "zengine-editor-tools"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "flate2",
+ "image",
+ "serde_json",
+ "tar",
+ "tempfile",
+ "windows-sys 0.61.2",
+ "zengine-anim",
+ "zengine-assets",
+ "zengine-basisu-encode",
+ "zengine-build",
+ "zengine-core",
+ "zengine-editor-core",
+ "zengine-editor-ui",
+ "zengine-engine",
+ "zengine-gi",
+ "zengine-math",
+ "zengine-model",
+ "zengine-platform",
+ "zengine-project",
+ "zengine-render",
+ "zengine-scene",
+ "zengine-script",
+ "zengine-shader-web",
+ "zengine-ui",
+]
+
+[[package]]
+name = "zengine-editor-ui"
+version = "0.6.0"
+dependencies = [
+ "chrono",
+ "image",
+ "resvg",
+ "rfd",
+ "serde_json",
+ "tar",
+ "windows-sys 0.61.2",
+ "zengine-assets",
+ "zengine-core",
+ "zengine-math",
+ "zengine-platform",
+ "zengine-render",
+ "zengine-scene",
  "zengine-ui",
 ]
 
