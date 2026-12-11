@@ -235,6 +235,8 @@ pub struct TextureJob {
     /// `Library/Imported/<guid>/texture.ptex` (empty: no cache).
     pub cache: PathBuf,
     pub settings: TextureImportSettings,
+    /// Parsed `.meta` `"importer"` JSON (read once alongside `settings` to avoid re-reading `.meta` for sprite info).
+    pub importer_json: Option<zengine_core::Json>,
     pub tex: Option<Texture>,
     pub error: String,
 }

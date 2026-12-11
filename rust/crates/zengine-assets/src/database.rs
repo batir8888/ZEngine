@@ -718,6 +718,8 @@ impl AssetDatabase {
         if path.is_empty() {
             return None;
         }
+        let importer_json = self.importer_settings(&path);
+        let settings = importer_json.as_ref().map(TextureImportSettings::from_json).unwrap_or_default();
         Some(TextureJob {
             reference: r.to_owned(),
             name: stem(&path),
@@ -726,7 +728,8 @@ impl AssetDatabase {
                 .find_by_path(&path)
                 .map(|rec| self.imported_dir(&rec.guid.to_string()).join("texture.ptex"))
                 .unwrap_or_default(),
-            settings: self.texture_import_settings(&path),
+            settings,
+            importer_json,
             ..Default::default()
         })
     }
@@ -807,20 +810,23 @@ impl AssetDatabase {
                 log_error!("Failed to decode texture '{}': {}", job.file.display(), job.error);
             }
             if keep_loaded {
-                let tex = job.tex.map(|t| Arc::new(self.attach_sprite_meta(&job.reference, t)));
+                let tex = job.tex.map(|t| Arc::new(Self::attach_sprite_meta_from_json(job.importer_json.as_ref(), t)));
                 self.texture_cache.insert(job.reference, tex);
             }
         }
         decoded.into_inner()
     }
 
-    fn attach_sprite_meta(&self, r: &str, mut t: Texture) -> Texture {
-        let path = self.path_from_ref(r);
-        if path.is_empty() {
-            return t;
-        }
-        t.normal_map = self.sprite_normal_map(r);
-        let sm = self.sprite_meta(&path);
+    fn attach_sprite_meta_from_json(importer: Option<&Json>, mut t: Texture) -> Texture {
+        let Some(j) = importer else { return t };
+        t.normal_map = j
+            .get("secondaryTextures")
+            .and_then(Json::as_object)
+            .and_then(|s| s.get("_NormalMap"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let sm = crate::types::SpriteMeta::from_importer_json(j);
         t.sprite_pivot = sm.pivot;
         t.sprite_pixels_per_unit = sm.pixels_per_unit;
         t.sprite_physics_shape = sm.physics_shape;
@@ -875,7 +881,7 @@ impl AssetDatabase {
                 if job.tex.is_none() && !job.error.is_empty() {
                     log_error!("Failed to decode texture '{}': {}", self.path_from_ref(r), job.error);
                 }
-                job.tex.map(|t| Arc::new(self.attach_sprite_meta(r, t)))
+                job.tex.map(|t| Arc::new(Self::attach_sprite_meta_from_json(job.importer_json.as_ref(), t)))
             })
         };
         self.texture_cache.insert(r.to_owned(), tex.clone());
@@ -1519,7 +1525,7 @@ impl AssetDatabase {
     }
 
     fn prefab_stamp_rec(&mut self, r: &str, visiting: &mut Vec<String>) -> u64 {
-        let mut s = self.prefab_file_stamp(r);
+        let mut s = self.cached_file_stamp(r);
         if visiting.iter().any(|v| v == r) {
             return s; // cycle: stop
         }
@@ -1541,6 +1547,7 @@ impl AssetDatabase {
 
     pub fn invalidate_prefab(&mut self, r: &str) {
         self.prefab_cache.remove(r);
+        self.file_stamps.remove(r);
         self.resolved_prefab_cache.clear(); // prefabs nesting this one resolve differently now
     }
 
@@ -1549,7 +1556,7 @@ impl AssetDatabase {
         if r.is_empty() {
             return None;
         }
-        let stamp = self.prefab_file_stamp(r);
+        let stamp = self.cached_file_stamp(r);
         if let Some(e) = self.prefab_cache.get(r)
             && e.stamp == stamp
         {

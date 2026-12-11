@@ -24,11 +24,6 @@ fn sprite_local_rect(db: &mut AssetDatabase, scene: &Scene, sprite_component: Ob
     crate::resolve_sprite_metrics(tex.as_deref(), &sp).local_rect
 }
 
-fn first_enabled<T: zengine_scene::Component>(scene: &Scene, go: ObjectId) -> Option<(ObjectId, bool)> {
-    let id = scene.find_component::<T>(go)?;
-    Some((id, scene.component(id)?.enabled))
-}
-
 /// World-space bounds of an object's renderer (`None` when it has no geometry).
 pub fn object_bounds(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) -> Option<Aabb> {
     if let Some(sm) = scene.get_component::<SkinnedMeshRenderer>(go) {
@@ -103,61 +98,79 @@ pub fn raycast(
 ) -> Option<RaycastHit> {
     let mut best = if max_distance > 0.0 { max_distance } else { 1e30 };
     let mut hit = None;
-    for go in scene.objects().to_vec() {
-        if ignore.is_some_and(|i| i.contains(&go)) {
+    let mut seen_objects: FastSet<ObjectId> = FastSet::default();
+
+    // 1. SkinnedMeshRenderer: picked by (padded) bone bounds.
+    let skinned: Vec<ObjectId> = scene
+        .entries::<SkinnedMeshRenderer>()
+        .iter()
+        .filter(|e| e.enabled && !ignore.is_some_and(|i| i.contains(&e.owner)))
+        .map(|e| e.owner)
+        .collect();
+    for go in skinned {
+        if !seen_objects.insert(go) || !scene.active_in_hierarchy(go) {
             continue;
         }
-        if let Some((_, enabled)) = first_enabled::<SkinnedMeshRenderer>(scene, go) {
-            // Skinned meshes are picked by their (padded) bone bounds.
-            if enabled
-                && scene.active_in_hierarchy(go)
-                && let Some(wb) = object_bounds(db, scene, go)
-                && let Some(tb) = ray_aabb(ray, &wb)
-                && tb < best
-            {
-                best = tb;
-                hit = Some(RaycastHit { object: go, distance: tb, point: ray.at(tb), normal: -ray.dir });
-            }
+        if let Some(wb) = object_bounds(db, scene, go)
+            && let Some(tb) = ray_aabb(ray, &wb)
+            && tb < best
+        {
+            best = tb;
+            hit = Some(RaycastHit { object: go, distance: tb, point: ray.at(tb), normal: -ray.dir });
+        }
+    }
+
+    // 2. SpriteRenderer: picked through quad plane intersection.
+    let sprites: Vec<(ObjectId, ObjectId)> = scene
+        .entries::<SpriteRenderer>()
+        .iter()
+        .filter(|e| e.enabled && !ignore.is_some_and(|i| i.contains(&e.owner)))
+        .map(|e| (e.owner, e.id))
+        .collect();
+    for (go, sid) in sprites {
+        if !seen_objects.insert(go) || !scene.active_in_hierarchy(go) {
             continue;
         }
-        if let Some((sid, enabled)) = first_enabled::<SpriteRenderer>(scene, go) {
-            if !enabled || !scene.active_in_hierarchy(go) {
-                continue;
+        let w = scene.local_to_world(go);
+        let (pos, normal) = (w.translation(), w.transform_dir(Vec3::FORWARD).normalize());
+        if let Some(t) = ray_plane(ray, pos, normal)
+            && t > 0.0
+            && t < best
+        {
+            let p = ray.at(t);
+            let local = w.inverse().transform_point(p);
+            let [x0, y0, x1, y1] = sprite_local_rect(db, scene, sid);
+            if local.x >= x0 && local.x <= x1 && local.y >= y0 && local.y <= y1 {
+                best = t;
+                let n = if normal.dot(ray.dir) > 0.0 { -normal } else { normal };
+                hit = Some(RaycastHit { object: go, distance: t, point: p, normal: n });
             }
-            // Sprites are picked through their quad: intersect with the object's plane.
-            let w = scene.local_to_world(go);
-            let (pos, normal) = (w.translation(), w.transform_dir(Vec3::FORWARD).normalize());
-            if let Some(t) = ray_plane(ray, pos, normal)
-                && t > 0.0
-                && t < best
-            {
-                let p = ray.at(t);
-                let local = w.inverse().transform_point(p);
-                let [x0, y0, x1, y1] = sprite_local_rect(db, scene, sid);
-                if local.x >= x0 && local.x <= x1 && local.y >= y0 && local.y <= y1 {
-                    best = t;
-                    let n = if normal.dot(ray.dir) > 0.0 { -normal } else { normal };
-                    hit = Some(RaycastHit { object: go, distance: t, point: p, normal: n });
-                }
-            }
+        }
+    }
+
+    // 3. MeshRenderer + Terrain: triangle-accurate object-space test.
+    let mut mesh_targets: Vec<(ObjectId, Option<String>, Option<ObjectId>)> = Vec::new();
+    for e in scene.entries::<MeshRenderer>() {
+        if e.enabled && !ignore.is_some_and(|i| i.contains(&e.owner)) && seen_objects.insert(e.owner) {
+            mesh_targets.push((e.owner, Some(e.data.mesh.clone()), None));
+        }
+    }
+    for e in scene.entries::<Terrain>() {
+        if e.enabled && !ignore.is_some_and(|i| i.contains(&e.owner)) && seen_objects.insert(e.owner) {
+            mesh_targets.push((e.owner, None, Some(e.id)));
+        }
+    }
+    for (go, mesh_ref, terrain_id) in mesh_targets {
+        if !scene.active_in_hierarchy(go) {
             continue;
         }
-        let mesh = match first_enabled::<MeshRenderer>(scene, go) {
-            Some((mid, true)) => {
-                if !scene.active_in_hierarchy(go) {
-                    continue;
-                }
-                let r = scene.get_as::<MeshRenderer>(mid).expect("found").mesh.clone();
-                db.load_mesh(&r)
+        let mesh = match (mesh_ref, terrain_id) {
+            (Some(r), _) => db.load_mesh(&r),
+            (None, Some(tid)) => {
+                let t = scene.get_as_mut::<Terrain>(tid).expect("found");
+                Some(db.terrain_mesh(tid, t))
             }
-            Some((_, false)) => continue,
-            None => match first_enabled::<Terrain>(scene, go) {
-                Some((tid, true)) if scene.active_in_hierarchy(go) => {
-                    let t = scene.get_as_mut::<Terrain>(tid).expect("found");
-                    Some(db.terrain_mesh(tid, t))
-                }
-                _ => continue,
-            },
+            _ => continue,
         };
         let Some(mesh) = mesh.filter(|m| !m.indices.is_empty()) else { continue };
 

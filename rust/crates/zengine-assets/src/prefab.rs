@@ -480,6 +480,10 @@ pub fn check_for_changes(db: &mut AssetDatabase, scene: &mut Scene) -> bool {
             assets.push(a);
         }
     }
+    if assets.is_empty() {
+        return false;
+    }
+    db.new_stamp_epoch();
     let mut changed = false;
     for a in assets {
         let now = db.prefab_stamp(&a);
