@@ -1043,12 +1043,21 @@ impl Rig for MeshRig {
                 set_node(&mut part.offsets, &mut part.normal_offsets, node, offset, turned);
             }
             part.deformer.set(0, &part.offsets, &part.normal_offsets);
+            let update_in_place = |slot: &mut Option<Box<zengine_scene::components::VertexDeformer>>| {
+                if let Some(existing) = slot.as_deref_mut()
+                    && existing.same_binding(&part.deformer)
+                {
+                    existing.copy_from(&part.deformer);
+                } else {
+                    *slot = Some(Box::new(part.deformer.clone()));
+                }
+            };
             if part.skinned.is_skinned {
                 if let Some(renderer) = scene.get_as_mut::<SkinnedMeshRenderer>(part.skinned.renderer) {
-                    renderer.cloth_deformer = Some(Box::new(part.deformer.clone()));
+                    update_in_place(&mut renderer.cloth_deformer);
                 }
             } else if let Some(renderer) = scene.get_as_mut::<MeshRenderer>(part.skinned.renderer) {
-                renderer.cloth_deformer = Some(Box::new(part.deformer.clone()));
+                update_in_place(&mut renderer.cloth_deformer);
             }
         }
     }

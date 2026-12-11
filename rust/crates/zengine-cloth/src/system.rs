@@ -660,9 +660,9 @@ impl ClothSystem {
             }
             zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
                 let mut g = jobs[i].lock().unwrap_or_else(|e| e.into_inner());
-                let (frame, steps, wanted, h, dt) = g.params;
-                let cloth = g.cloth.clone();
-                g.instance.solve(&cloth, env.gravity, env.wind, env.time, &[], frame, steps, wanted, h, dt);
+                let Job { cloth, instance, params, .. } = &mut *g;
+                let (frame, steps, wanted, h, dt) = *params;
+                instance.solve(cloth, env.gravity, env.wind, env.time, &[], frame, steps, wanted, h, dt);
             });
             for slot in jobs {
                 let mut job = slot.into_inner().unwrap_or_else(|e| e.into_inner());

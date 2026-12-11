@@ -344,6 +344,10 @@ struct Impl {
     contacts: BTreeMap<(ObjectId, ObjectId), Touch>,
     /// (sensor collider, visitor collider) -> overlapping shape pairs, from the last step.
     sensor_overlaps: BTreeMap<(ObjectId, ObjectId), Touch>,
+    /// Reusable scratch maps for `step()` / `collect_events()` (avoids per-step allocations).
+    before_vel: HashMap<RigidBodyHandle, Vector>,
+    next_contacts: BTreeMap<(ObjectId, ObjectId), Touch>,
+    next_sensors: BTreeMap<(ObjectId, ObjectId), Touch>,
     // Active Rigidbody2D, Collider2D and Joint2D components (object order), rebuilt when the scene's structure or
     // an object's active state changes instead of scanning every object on every step.
     lists_version: u64,
@@ -664,16 +668,17 @@ impl Impl {
         for s in self.shapes.values_mut() {
             s.seen = false;
         }
-        let rbs = self.active_bodies.clone();
-        for id in rbs {
+        let rbs = std::mem::take(&mut self.active_bodies);
+        for &id in &rbs {
             let Some(rb) = scene.get_as::<Rigidbody2D>(id) else { continue };
             if component_enabled(scene, id) && rb.simulated {
                 let go = scene.component_owner(id).expect("component alive");
                 self.ensure_body(scene, go, Some((id, rb)));
             }
         }
-        let colliders = self.active_colliders.clone();
-        for id in colliders {
+        self.active_bodies = rbs;
+        let colliders = std::mem::take(&mut self.active_colliders);
+        for &id in &colliders {
             let Some(entry) = scene.component(id) else { continue };
             let Some(c) = Collider2DRef::of(&entry.data) else { continue };
             if !entry.enabled {
@@ -710,6 +715,7 @@ impl Impl {
             }
             self.build_shapes(scene, id, c);
         }
+        self.active_colliders = colliders;
         // Gone: shapes of removed colliders, bodies nothing uses any more.
         let gone: Vec<ObjectId> = self.shapes.iter().filter(|(_, s)| !s.seen).map(|(id, _)| *id).collect();
         for id in gone {
@@ -779,8 +785,8 @@ impl Impl {
 
     fn sync_joints(&mut self, scene: &Scene) {
         let mut live = HashSet::new();
-        let joints = self.active_joints.clone();
-        for id in joints {
+        let joints = std::mem::take(&mut self.active_joints);
+        for &id in &joints {
             let Some(entry) = scene.component(id) else { continue };
             let Some(j) = Joint2DRef::of(&entry.data) else { continue };
             if !entry.enabled {
@@ -901,6 +907,7 @@ impl Impl {
             let handle = self.world.insert_impulse_joint(a, b, joint);
             self.joints.insert(id, JointRec { handle, helper });
         }
+        self.active_joints = joints;
         let dead: Vec<ObjectId> = self.joints.keys().filter(|id| !live.contains(*id)).copied().collect();
         for id in dead {
             let rec = self.joints.remove(&id).expect("listed");
@@ -1004,7 +1011,8 @@ impl Impl {
     /// after the solver resolved it).
     fn collect_events(&mut self, events: &mut Vec<PhysicsEvent>, before: &HashMap<RigidBodyHandle, Vector>) {
         let comp_of = |c: &Collider| c.user_data as ObjectId;
-        let mut contacts: BTreeMap<(ObjectId, ObjectId), Touch> = BTreeMap::new();
+        let mut contacts = std::mem::take(&mut self.next_contacts);
+        contacts.clear();
         for pair in self.world.narrow_phase.contact_pairs() {
             if !pair.has_any_active_contact() {
                 continue;
@@ -1038,7 +1046,8 @@ impl Impl {
             t.relative_velocity = f(vel(c1) - vel(c2));
             contacts.insert(key, t);
         }
-        let mut sensors: BTreeMap<(ObjectId, ObjectId), Touch> = BTreeMap::new();
+        let mut sensors = std::mem::take(&mut self.next_sensors);
+        sensors.clear();
         for (h1, h2, intersecting) in self.world.narrow_phase.intersection_pairs() {
             if !intersecting {
                 continue;
@@ -1096,8 +1105,8 @@ impl Impl {
                 events.push(ev(PhysicsEventKind::TriggerExit, t));
             }
         }
-        self.contacts = contacts;
-        self.sensor_overlaps = sensors;
+        self.next_contacts = std::mem::replace(&mut self.contacts, contacts);
+        self.next_sensors = std::mem::replace(&mut self.sensor_overlaps, sensors);
     }
 
     /// A query filter: layer mask and (optionally) triggers.
@@ -1144,6 +1153,9 @@ impl Physics2DWorld {
             joints: HashMap::new(),
             contacts: BTreeMap::new(),
             sensor_overlaps: BTreeMap::new(),
+            before_vel: HashMap::new(),
+            next_contacts: BTreeMap::new(),
+            next_sensors: BTreeMap::new(),
             lists_version: u64::MAX,
             active_bodies: Vec::new(),
             active_colliders: Vec::new(),
@@ -1189,13 +1201,13 @@ impl Physics2DWorld {
         }
         imp.apply_effectors(scene);
         imp.world.integration_parameters.dt = dt;
-        let before: HashMap<RigidBodyHandle, Vector> = imp
-            .world
-            .bodies
-            .iter()
-            .filter(|(_, b)| !b.is_fixed() && !b.is_sleeping())
-            .map(|(h, b)| (h, b.linvel()))
-            .collect();
+        let mut before = std::mem::take(&mut imp.before_vel);
+        before.clear();
+        for (h, b) in imp.world.bodies.iter() {
+            if !b.is_fixed() && !b.is_sleeping() {
+                before.insert(h, b.linvel());
+            }
+        }
         {
             let Impl { world, hooks, .. } = &mut **imp;
             world.step_with_events(&*hooks, &());
@@ -1209,6 +1221,7 @@ impl Physics2DWorld {
         }
         imp.write_back(scene);
         imp.collect_events(events, &before);
+        imp.before_vel = before;
     }
 
     /// Applies Rigidbody2D interpolation (1 = Interpolate, 2 = Extrapolate) after fixed steps for the remaining
@@ -1329,7 +1342,30 @@ impl Physics2DWorld {
     // ------------------------------------------------------------------ queries (layer mask; triggers optional)
 
     pub fn raycast(&self, origin: Vec2, direction: Vec2, distance: f32, mask: u32, triggers: bool) -> RaycastHit2D {
-        self.raycast_all(origin, direction, distance, mask, triggers).first().copied().unwrap_or_default()
+        let Some(imp) = &self.imp else { return RaycastHit2D::default() };
+        let l = len(direction);
+        if l < 1e-8 {
+            return RaycastHit2D::default();
+        }
+        let distance = distance.min(1e6);
+        let ray = Ray::new(v(origin), v(direction * (1.0 / l)));
+        let pred = Impl::query_predicate(mask, triggers);
+        let filter = QueryFilter::default().predicate(&pred);
+        let Some((h, i)) = imp.world.cast_ray_and_get_normal(&ray, distance, true, filter) else {
+            return RaycastHit2D::default();
+        };
+        let Some((collider, game_object)) = imp.hit_of(h) else {
+            return RaycastHit2D::default();
+        };
+        RaycastHit2D {
+            hit: true,
+            game_object,
+            collider,
+            point: f(ray.point_at(i.time_of_impact)),
+            normal: f(i.normal),
+            distance: i.time_of_impact,
+            fraction: if distance > 0.0 { i.time_of_impact / distance } else { 0.0 },
+        }
     }
 
     /// Every collider along the ray, closest first (one hit per collider).

@@ -226,21 +226,56 @@ pub fn build_polygons(db: &AssetDatabase, scene: &mut Scene, go: ObjectId) -> Ve
     build_polygons_for_tilemap(db, &g, tm)
 }
 
+/// FNV-1a hash of the collider shape inputs + `db_ver`, formatted into a stack buffer (zero heap allocations).
+fn shape_key_hex(scene: &Scene, go: ObjectId, db_ver: u64) -> [u8; 16] {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(db_ver);
+    if let (Some(tm), Some(g)) =
+        (scene.get_component::<Tilemap>(go), grid_of(scene, go).and_then(|g| scene.get_as::<Grid>(g)))
+    {
+        mix(1);
+        mix(tm.revision());
+        mix(library::generation());
+        mix(g.cell_size.x.to_bits() as u64);
+        mix(g.cell_size.y.to_bits() as u64);
+        mix(g.cell_gap.x.to_bits() as u64);
+        mix(g.cell_gap.y.to_bits() as u64);
+        mix(g.cell_layout as u64);
+    } else {
+        mix(0);
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 16];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = HEX[((h >> (60 - i * 4)) & 0xf) as usize];
+    }
+    out
+}
+
 /// Refreshes the shapes of every TilemapCollider2D whose tilemap changed. Call before each 2D physics step (the
 /// physics world rebuilds a collider when its shape key changes).
 pub fn update_tilemap_colliders(db: &AssetDatabase, scene: &mut Scene) {
-    let ids: Vec<ObjectId> = scene.view::<TilemapCollider2D>().to_vec();
+    let count = scene.view::<TilemapCollider2D>().len();
+    if count == 0 {
+        return;
+    }
     let db_ver = db.version();
-    for id in ids {
-        let Some(go) = scene.component_owner(id) else { continue };
-        let key = format!("{}|{}", shape_key(scene, go), db_ver);
-        if scene.get_as::<TilemapCollider2D>(id).is_some_and(|c| c.shape_key == key) {
-            continue;
+    let mut dirty: Vec<(ObjectId, ObjectId, [u8; 16])> = Vec::new();
+    for e in scene.entries::<TilemapCollider2D>() {
+        let hex = shape_key_hex(scene, e.owner, db_ver);
+        if e.data.shape_key.as_bytes() != hex {
+            dirty.push((e.id, e.owner, hex));
         }
+    }
+    for (id, go, hex) in dirty {
         let polygons = build_polygons(db, scene, go);
         if let Some(c) = scene.get_as_mut::<TilemapCollider2D>(id) {
             c.polygons = polygons;
-            c.shape_key = key;
+            c.shape_key = std::str::from_utf8(&hex).unwrap_or("").to_owned();
         }
     }
 }

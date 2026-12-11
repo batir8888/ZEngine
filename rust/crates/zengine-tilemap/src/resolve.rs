@@ -69,21 +69,23 @@ fn rebuild(db: &AssetDatabase, tm: &Tilemap) -> HashMap<i64, Resolved> {
             r.frame_offset = (a.start_time * a.speed).round() as i32;
         } else if a.kind == TileKind::Rule as i32 {
             let same = |dx: i32, dy: i32| cells.get(&tile_key(x + dx, y + dy)).is_some_and(|c| c.tile == cell.tile);
+            const TF_NONE: &[(u8, bool, bool)] = &[(0, false, false)];
+            const TF_ROTATED: &[(u8, bool, bool)] =
+                &[(0, false, false), (1, false, false), (2, false, false), (3, false, false)];
+            const TF_MIRROR_X: &[(u8, bool, bool)] = &[(0, false, false), (0, true, false)];
+            const TF_MIRROR_Y: &[(u8, bool, bool)] = &[(0, false, false), (0, false, true)];
+            const TF_MIRROR_XY: &[(u8, bool, bool)] =
+                &[(0, false, false), (0, true, false), (0, false, true), (0, true, true)];
             'rules: for (ri, rule) in a.rules.iter().enumerate() {
                 // Candidate transforms: (rotation steps, mirror x, mirror y).
-                let mut tfs = vec![(0, false, false)];
-                match rule.transform {
-                    t if t == RuleTransform::Rotated as i32 => {
-                        tfs = vec![(0, false, false), (1, false, false), (2, false, false), (3, false, false)]
-                    }
-                    t if t == RuleTransform::MirrorX as i32 => tfs.push((0, true, false)),
-                    t if t == RuleTransform::MirrorY as i32 => tfs.push((0, false, true)),
-                    t if t == RuleTransform::MirrorXY as i32 => {
-                        tfs.extend([(0, true, false), (0, false, true), (0, true, true)])
-                    }
-                    _ => {}
-                }
-                for (rot, mx, my) in tfs {
+                let tfs: &[(u8, bool, bool)] = match rule.transform {
+                    t if t == RuleTransform::Rotated as i32 => TF_ROTATED,
+                    t if t == RuleTransform::MirrorX as i32 => TF_MIRROR_X,
+                    t if t == RuleTransform::MirrorY as i32 => TF_MIRROR_Y,
+                    t if t == RuleTransform::MirrorXY as i32 => TF_MIRROR_XY,
+                    _ => TF_NONE,
+                };
+                for &(rot, mx, my) in tfs {
                     let ok = (0..8).all(|i| {
                         if rule.neighbors[i] == Neighbor::Any as i32 {
                             return true;

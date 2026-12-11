@@ -1,12 +1,13 @@
 //! Runtime navigation (C++ `NavigationSystem`): the attached navmeshes, A* paths with area costs and off-mesh links,
 //! sampling and ray casts, carving obstacles and agent movement.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::Arc;
 
 use zengine_assets::AssetDatabase;
-use zengine_core::ObjectId;
+use zengine_core::{FastMap, ObjectId};
 use zengine_math::{DEG2RAD, Quat, Vec3};
 use zengine_scene::Scene;
 
@@ -54,12 +55,10 @@ struct MeshState {
 
 #[derive(Clone, Debug)]
 struct Link {
-    mesh: usize,
     start_span: i32,
     end_span: i32,
     start: Vec3,
     end: Vec3,
-    bidirectional: bool,
     cost_override: f32,
     area: i32,
 }
@@ -67,8 +66,81 @@ struct Link {
 pub struct NavigationSystem {
     meshes: Vec<MeshState>,
     links: Vec<Link>,
+    /// Pre-indexed off-mesh links per mesh: `link_from[mesh_idx][span] = indices into self.links`.
+    link_from: Vec<FastMap<i32, Vec<usize>>>,
     cost_override: BTreeMap<i32, f32>,
     carve_version: u32,
+}
+
+#[derive(Default)]
+struct AStarScratch {
+    stamp: Vec<u32>,
+    closed_stamp: Vec<u32>,
+    g: Vec<f32>,
+    parent: Vec<i32>,
+    parent_link: Vec<i32>,
+    epoch: u32,
+    open: BinaryHeap<Reverse<(u32, i32)>>,
+}
+
+impl AStarScratch {
+    fn begin(&mut self, n: usize) -> u32 {
+        if self.stamp.len() < n {
+            self.stamp.resize(n, 0);
+            self.closed_stamp.resize(n, 0);
+            self.g.resize(n, f32::MAX);
+            self.parent.resize(n, -1);
+            self.parent_link.resize(n, -1);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.closed_stamp.fill(0);
+            self.epoch = 1;
+        }
+        self.open.clear();
+        self.epoch
+    }
+}
+
+thread_local! {
+    static ASTAR_SCRATCH: RefCell<AStarScratch> = RefCell::new(AStarScratch::default());
+}
+
+struct SpatialGrid2D {
+    inv_cell: f32,
+    agent_cells: FastMap<(i32, i32), Vec<usize>>,
+    obstacle_cells: FastMap<(i32, i32), Vec<usize>>,
+    max_agent_r: f32,
+    max_obstacle_r: f32,
+}
+
+impl SpatialGrid2D {
+    fn build(agents: &[AgentSnap], obstacles: &[ObstacleSnap], is_2d: bool) -> Self {
+        let mut max_agent_r = 0.5f32;
+        for a in agents {
+            max_agent_r = max_agent_r.max(a.radius);
+        }
+        let mut max_obstacle_r = 0.5f32;
+        for o in obstacles {
+            max_obstacle_r = max_obstacle_r.max(if is_2d { o.half_radius_2d } else { o.half_radius });
+        }
+        let cell = (max_agent_r.max(max_obstacle_r) * 2.0 + 0.5).max(1.0);
+        let inv_cell = 1.0 / cell;
+        let mut agent_cells: FastMap<(i32, i32), Vec<usize>> = FastMap::default();
+        for (i, a) in agents.iter().enumerate() {
+            let (px, py) = if is_2d { (a.pos.x, a.pos.y) } else { (a.pos.x, a.pos.z) };
+            let key = ((px * inv_cell).floor() as i32, (py * inv_cell).floor() as i32);
+            agent_cells.entry(key).or_default().push(i);
+        }
+        let mut obstacle_cells: FastMap<(i32, i32), Vec<usize>> = FastMap::default();
+        for (i, o) in obstacles.iter().enumerate() {
+            let (px, py) = if is_2d { (o.pos.x, o.pos.y) } else { (o.pos.x, o.pos.z) };
+            let key = ((px * inv_cell).floor() as i32, (py * inv_cell).floor() as i32);
+            obstacle_cells.entry(key).or_default().push(i);
+        }
+        Self { inv_cell, agent_cells, obstacle_cells, max_agent_r, max_obstacle_r }
+    }
 }
 
 impl Default for NavigationSystem {
@@ -149,13 +221,20 @@ fn line_of_sight(m: &MeshState, from_span: i32, a: Vec3, b: Vec3, area_mask: i32
 
 impl NavigationSystem {
     pub fn new() -> Self {
-        Self { meshes: Vec::new(), links: Vec::new(), cost_override: BTreeMap::new(), carve_version: 1 }
+        Self {
+            meshes: Vec::new(),
+            links: Vec::new(),
+            link_from: Vec::new(),
+            cost_override: BTreeMap::new(),
+            carve_version: 1,
+        }
     }
 
     /// Loads the data of every NavMeshSurface in the scene (keeps freshly built data in memory).
     pub fn attach(&mut self, db: &mut AssetDatabase, scene: &mut Scene) {
         self.meshes.clear();
         self.links.clear();
+        self.link_from.clear();
         let surfaces = scene.view::<NavMeshSurface>().to_vec();
         for sid in surfaces {
             let Some(go) = scene.component_owner(sid) else { continue };
@@ -342,10 +421,6 @@ impl NavigationSystem {
             return None;
         }
         let n = d.spans.len();
-        let mut g = vec![f32::MAX; n];
-        let mut parent = vec![-1i32; n];
-        let mut parent_link = vec![-1i32; n];
-        let mut closed = vec![false; n];
         let min_cost = (0..NAV_MAX_AREAS)
             .filter(|a| (area_mask as u32) & (1u32 << a) != 0)
             .map(|a| self.area_cost(a, areas))
@@ -355,91 +430,92 @@ impl NavigationSystem {
         }
         let goal = if s1 >= 0 { d.on_plane(to, d.spans[s1 as usize].y) } else { to };
         let h = |s: i32| (d.span_position(s) - goal).length() * min_cost;
-        // Off-mesh links that start on this mesh.
-        let mut link_from: HashMap<i32, Vec<usize>> = HashMap::new();
-        for (i, l) in self.links.iter().enumerate() {
-            if l.mesh != mi {
-                continue;
-            }
-            link_from.entry(l.start_span).or_default().push(i);
-            if l.bidirectional {
-                link_from.entry(l.end_span).or_default().push(i);
-            }
-        }
-        // Min-heap on (f, span); f is never negative, so its bits order like the value.
-        let mut open = BinaryHeap::new();
-        g[s0 as usize] = 0.0;
-        open.push(Reverse((h(s0).to_bits(), s0)));
-        let mut best = s0;
-        let mut best_h = h(s0);
-        while let Some(Reverse((_, s))) = open.pop() {
-            let su = s as usize;
-            if closed[su] {
-                continue;
-            }
-            closed[su] = true;
-            let hs = h(s);
-            if hs < best_h {
-                best_h = hs;
-                best = s;
-            }
-            if s == s1 {
-                break;
-            }
-            let ps = d.span_position(s);
-            for dir in 0..8 {
-                let t = d.links[su * 8 + dir];
-                if t < 0 || closed[t as usize] || !walkable(m, t, area_mask) {
+        let empty_links: FastMap<i32, Vec<usize>> = FastMap::default();
+        let link_from = self.link_from.get(mi).unwrap_or(&empty_links);
+        let (end, seq, seq_link) = ASTAR_SCRATCH.with(|cell| {
+            let mut sc = cell.borrow_mut();
+            let epoch = sc.begin(n);
+            let s0u = s0 as usize;
+            sc.stamp[s0u] = epoch;
+            sc.g[s0u] = 0.0;
+            sc.parent[s0u] = -1;
+            sc.parent_link[s0u] = -1;
+            sc.open.push(Reverse((h(s0).to_bits(), s0)));
+            let mut best = s0;
+            let mut best_h = h(s0);
+            while let Some(Reverse((_, s))) = sc.open.pop() {
+                let su = s as usize;
+                if sc.closed_stamp[su] == epoch {
                     continue;
                 }
-                let tu = t as usize;
-                let cost = g[su] + (d.span_position(t) - ps).length() * self.area_cost(d.spans[tu].area as i32, areas);
-                if cost < g[tu] {
-                    g[tu] = cost;
-                    parent[tu] = s;
-                    parent_link[tu] = -1;
-                    open.push(Reverse(((cost + h(t)).to_bits(), t)));
+                sc.closed_stamp[su] = epoch;
+                let hs = h(s);
+                if hs < best_h {
+                    best_h = hs;
+                    best = s;
+                }
+                if s == s1 {
+                    break;
+                }
+                let ps = d.span_position(s);
+                let g_su = sc.g[su];
+                for dir in 0..8 {
+                    let t = d.links[su * 8 + dir];
+                    if t < 0 || sc.closed_stamp[t as usize] == epoch || !walkable(m, t, area_mask) {
+                        continue;
+                    }
+                    let tu = t as usize;
+                    let cost =
+                        g_su + (d.span_position(t) - ps).length() * self.area_cost(d.spans[tu].area as i32, areas);
+                    if sc.stamp[tu] != epoch || cost < sc.g[tu] {
+                        sc.stamp[tu] = epoch;
+                        sc.g[tu] = cost;
+                        sc.parent[tu] = s;
+                        sc.parent_link[tu] = -1;
+                        sc.open.push(Reverse(((cost + h(t)).to_bits(), t)));
+                    }
+                }
+                for &li in link_from.get(&s).map_or(&[][..], |v| v.as_slice()) {
+                    let l = &self.links[li];
+                    if (area_mask as u32) & (1u32 << l.area) == 0 {
+                        continue;
+                    }
+                    let t = if l.start_span == s { l.end_span } else { l.start_span };
+                    if t < 0 || sc.closed_stamp[t as usize] == epoch || !walkable(m, t, area_mask) {
+                        continue;
+                    }
+                    let tu = t as usize;
+                    let lc = if l.cost_override >= 0.0 {
+                        l.cost_override
+                    } else {
+                        (l.end - l.start).length() * self.area_cost(l.area, areas)
+                    };
+                    let cost = g_su + lc;
+                    if sc.stamp[tu] != epoch || cost < sc.g[tu] {
+                        sc.stamp[tu] = epoch;
+                        sc.g[tu] = cost;
+                        sc.parent[tu] = s;
+                        sc.parent_link[tu] = li as i32;
+                        sc.open.push(Reverse(((cost + h(t)).to_bits(), t)));
+                    }
                 }
             }
-            for &li in link_from.get(&s).map_or(&[][..], |v| v.as_slice()) {
-                let l = &self.links[li];
-                if (area_mask as u32) & (1u32 << l.area) == 0 {
-                    continue;
-                }
-                let t = if l.start_span == s { l.end_span } else { l.start_span };
-                if t < 0 || closed[t as usize] || !walkable(m, t, area_mask) {
-                    continue;
-                }
-                let tu = t as usize;
-                let lc = if l.cost_override >= 0.0 {
-                    l.cost_override
-                } else {
-                    (l.end - l.start).length() * self.area_cost(l.area, areas)
-                };
-                let cost = g[su] + lc;
-                if cost < g[tu] {
-                    g[tu] = cost;
-                    parent[tu] = s;
-                    parent_link[tu] = li as i32;
-                    open.push(Reverse(((cost + h(t)).to_bits(), t)));
-                }
+            let end = if s1 >= 0 && sc.closed_stamp[s1 as usize] == epoch { s1 } else { best };
+            let (mut seq, mut seq_link) = (Vec::new(), Vec::new());
+            let mut s = end;
+            while s >= 0 {
+                seq.push(s);
+                seq_link.push(sc.parent_link[s as usize]);
+                s = sc.parent[s as usize];
             }
-        }
-        let end = if s1 >= 0 && closed[s1 as usize] { s1 } else { best };
+            seq.reverse();
+            seq_link.reverse();
+            (end, seq, seq_link)
+        });
         let mut out = NavPath {
             status: if end == s1 { NavPathStatus::Complete } else { NavPathStatus::Partial },
             ..NavPath::default()
         };
-        // seq_link[i]: the link used to arrive at seq[i].
-        let (mut seq, mut seq_link) = (Vec::new(), Vec::new());
-        let mut s = end;
-        while s >= 0 {
-            seq.push(s);
-            seq_link.push(parent_link[s as usize]);
-            s = parent[s as usize];
-        }
-        seq.reverse();
-        seq_link.reverse();
         let start = d.on_plane(from, d.spans[s0 as usize].y);
         let finish = if out.status == NavPathStatus::Complete { goal } else { d.span_position(end) };
         // Straighten each run between off-mesh links with line-of-sight checks.
@@ -592,6 +668,10 @@ impl NavigationSystem {
                 half_radius_2d: o.size.x.max(o.size.y) * 0.5,
             });
         }
+        let use_grid = agent_snaps.len() + obstacle_snaps.len() > 24;
+        let grid_3d = use_grid.then(|| SpatialGrid2D::build(&agent_snaps, &obstacle_snaps, false));
+        let grid_2d = (use_grid && self.meshes.iter().any(|m| m.data.is_2d()))
+            .then(|| SpatialGrid2D::build(&agent_snaps, &obstacle_snaps, true));
         if agent_snaps.len() >= 4 && !cfg!(target_os = "emscripten") {
             type NavJob = std::sync::Mutex<(NavMeshAgent, Option<Vec3>, Option<Quat>)>;
             let jobs: Vec<NavJob> = agent_snaps
@@ -603,7 +683,16 @@ impl NavigationSystem {
                 .collect();
             zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
                 let mut g = jobs[i].lock().unwrap_or_else(|e| e.into_inner());
-                let (np, nr) = self.move_agent_pure(i, &mut g.0, dt, &agent_snaps, &obstacle_snaps, areas);
+                let (np, nr) = self.move_agent_pure(
+                    i,
+                    &mut g.0,
+                    dt,
+                    &agent_snaps,
+                    &obstacle_snaps,
+                    grid_3d.as_ref(),
+                    grid_2d.as_ref(),
+                    areas,
+                );
                 g.1 = np;
                 g.2 = nr;
             });
@@ -623,7 +712,16 @@ impl NavigationSystem {
             for (i, s) in agent_snaps.iter().enumerate() {
                 let Some(slot) = scene.get_as_mut::<NavMeshAgent>(s.id) else { continue };
                 let mut a = std::mem::take(slot);
-                let (new_pos, new_rot) = self.move_agent_pure(i, &mut a, dt, &agent_snaps, &obstacle_snaps, areas);
+                let (new_pos, new_rot) = self.move_agent_pure(
+                    i,
+                    &mut a,
+                    dt,
+                    &agent_snaps,
+                    &obstacle_snaps,
+                    grid_3d.as_ref(),
+                    grid_2d.as_ref(),
+                    areas,
+                );
                 if let Some(slot) = scene.get_as_mut::<NavMeshAgent>(s.id) {
                     *slot = a;
                 }
@@ -639,6 +737,8 @@ impl NavigationSystem {
 
     fn update_links(&mut self, scene: &Scene) {
         self.links.clear();
+        self.link_from.clear();
+        self.link_from.resize_with(self.meshes.len(), FastMap::default);
         for (lid, l) in scene.iter::<OffMeshLink>() {
             let Some(e) = scene.component(lid) else { continue };
             if !e.enabled || !l.activated || !scene.active_in_hierarchy(e.owner) {
@@ -655,16 +755,19 @@ impl NavigationSystem {
                 continue;
             }
             let d = &*self.meshes[ma].data;
+            let li = self.links.len();
             self.links.push(Link {
-                mesh: ma,
                 start_span: sa,
                 end_span: sb,
                 start: d.on_plane(pa, d.spans[sa as usize].y),
                 end: d.on_plane(pb, d.spans[sb as usize].y),
-                bidirectional: l.bi_directional,
                 cost_override: l.cost_override,
                 area: l.area,
             });
+            self.link_from[ma].entry(sa).or_default().push(li);
+            if l.bi_directional {
+                self.link_from[ma].entry(sb).or_default().push(li);
+            }
         }
     }
 
@@ -750,6 +853,7 @@ impl NavigationSystem {
         self.carve_version = self.carve_version.wrapping_add(1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn move_agent_pure(
         &self,
         idx: usize,
@@ -757,6 +861,8 @@ impl NavigationSystem {
         dt: f32,
         agents: &[AgentSnap],
         obstacles: &[ObstacleSnap],
+        grid_3d: Option<&SpatialGrid2D>,
+        grid_2d: Option<&SpatialGrid2D>,
         areas: &[NavArea],
     ) -> (Option<Vec3>, Option<Quat>) {
         let snap = &agents[idx];
@@ -854,36 +960,84 @@ impl NavigationSystem {
             }
         }
         // Avoidance: push away from nearby agents and obstacles (more important agents push less).
-        if desired.length() > 1e-4 {
+        if desired.dot(desired) > 1e-8 {
             let mut push = Vec3::ZERO;
-            for (oi, o) in agents.iter().enumerate() {
+            let check_agent = |oi: usize, push: &mut Vec3| {
                 if oi == idx {
-                    continue;
+                    return;
                 }
+                let o = &agents[oi];
                 let (dv, vert_diff) = if is_2d {
                     (Vec3::new(pos.x - o.pos.x, pos.y - o.pos.y, 0.0), (o.pos.z - o.base_offset - pos.z).abs())
                 } else {
                     (Vec3::new(pos.x - o.pos.x, 0.0, pos.z - o.pos.z), (o.pos.y - o.base_offset - pos.y).abs())
                 };
-                let (dd, r) = (d.planar_len(dv), a.radius + o.radius + 0.2);
-                if dd >= r || dd < 1e-4 || vert_diff > a.height {
-                    continue;
+                if vert_diff > a.height {
+                    return;
                 }
+                let r = a.radius + o.radius + 0.2;
+                let dd_sq = dv.x * dv.x + dv.y * dv.y + dv.z * dv.z;
+                if dd_sq >= r * r || dd_sq < 1e-8 {
+                    return;
+                }
+                let dd = dd_sq.sqrt();
                 let weight = if o.avoidance_priority <= a.avoidance_priority { 1.0 } else { 0.4 };
-                push += dv * ((1.0 - dd / r) / dd * weight);
-            }
-            for o in obstacles {
+                *push += dv * ((1.0 - dd / r) / dd * weight);
+            };
+            let check_obstacle = |o: &ObstacleSnap, push: &mut Vec3| {
                 let dv = if is_2d {
                     Vec3::new(pos.x - o.pos.x, pos.y - o.pos.y, 0.0)
                 } else {
                     Vec3::new(pos.x - o.pos.x, 0.0, pos.z - o.pos.z)
                 };
                 let ob_r = if is_2d { o.half_radius_2d } else { o.half_radius };
-                let (dd, r) = (d.planar_len(dv), a.radius + ob_r + 0.2);
-                if dd >= r || dd < 1e-4 {
-                    continue;
+                let r = a.radius + ob_r + 0.2;
+                let dd_sq = dv.x * dv.x + dv.y * dv.y + dv.z * dv.z;
+                if dd_sq >= r * r || dd_sq < 1e-8 {
+                    return;
                 }
-                push += dv * ((1.0 - dd / r) / dd * 1.5);
+                let dd = dd_sq.sqrt();
+                *push += dv * ((1.0 - dd / r) / dd * 1.5);
+            };
+            if let Some(grid) = if is_2d { grid_2d } else { grid_3d } {
+                let (px, py) = if is_2d { (pos.x, pos.y) } else { (pos.x, pos.z) };
+                let ar = a.radius + grid.max_agent_r + 0.2;
+                let (ax0, ax1) =
+                    (((px - ar) * grid.inv_cell).floor() as i32, ((px + ar) * grid.inv_cell).floor() as i32);
+                let (ay0, ay1) =
+                    (((py - ar) * grid.inv_cell).floor() as i32, ((py + ar) * grid.inv_cell).floor() as i32);
+                for cy in ay0..=ay1 {
+                    for cx in ax0..=ax1 {
+                        if let Some(list) = grid.agent_cells.get(&(cx, cy)) {
+                            for &oi in list {
+                                check_agent(oi, &mut push);
+                            }
+                        }
+                    }
+                }
+                if !grid.obstacle_cells.is_empty() {
+                    let or = a.radius + grid.max_obstacle_r + 0.2;
+                    let (ox0, ox1) =
+                        (((px - or) * grid.inv_cell).floor() as i32, ((px + or) * grid.inv_cell).floor() as i32);
+                    let (oy0, oy1) =
+                        (((py - or) * grid.inv_cell).floor() as i32, ((py + or) * grid.inv_cell).floor() as i32);
+                    for cy in oy0..=oy1 {
+                        for cx in ox0..=ox1 {
+                            if let Some(list) = grid.obstacle_cells.get(&(cx, cy)) {
+                                for &oi in list {
+                                    check_obstacle(&obstacles[oi], &mut push);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for oi in 0..agents.len() {
+                    check_agent(oi, &mut push);
+                }
+                for o in obstacles {
+                    check_obstacle(o, &mut push);
+                }
             }
             desired += push * a.speed;
             let l = d.planar_len(desired);

@@ -368,7 +368,18 @@ pub fn blend_weights(tree: &BlendTree, x: f32, y: f32) -> Vec<f32> {
     let ch = &tree.children;
     if tree.ty == BlendType::Simple1D as i32 {
         // Linear between the two neighbouring thresholds (children are taken in threshold order).
-        let mut order: Vec<usize> = (0..n).collect();
+        // Avoid heap allocation for the common <= 16 child case.
+        let mut stack_order = [0usize; 16];
+        let mut heap_order = Vec::new();
+        let order: &mut [usize] = if n <= stack_order.len() {
+            for (i, slot) in stack_order[..n].iter_mut().enumerate() {
+                *slot = i;
+            }
+            &mut stack_order[..n]
+        } else {
+            heap_order.extend(0..n);
+            &mut heap_order[..]
+        };
         order.sort_by(|&a, &b| ch[a].threshold.total_cmp(&ch[b].threshold));
         let (first, last) = (order[0], order[n - 1]);
         if x <= ch[first].threshold {

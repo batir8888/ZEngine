@@ -44,6 +44,20 @@ pub struct VertexDeformer {
 }
 
 impl VertexDeformer {
+    /// True when both deformers share the same immutable mesh binding (so offsets can be updated in place).
+    pub fn same_binding(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.binding, &other.binding) && self.positions.len() == other.positions.len()
+    }
+
+    /// Copies offset state and version from `other` in place, reusing existing `Vec` allocations.
+    pub fn copy_from(&mut self, other: &Self) {
+        self.positions.clone_from(&other.positions);
+        self.normals.clone_from(&other.normals);
+        self.version = other.version;
+        self.rest = other.rest;
+        self.reach = other.reach;
+    }
+
     /// A deformer of `nodes` nodes over the `vertex_count` vertices of `mesh`, at rest. Entry `i` makes vertex
     /// `vertices[i]` follow node `node[i]` by `weights[i]`; entries come in any order, a vertex without any stays and
     /// entries of one vertex and node add up. None: no or too many nodes, lists of different lengths, a vertex or a

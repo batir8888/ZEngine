@@ -266,6 +266,14 @@ impl Reverb {
     }
 
     pub fn process(&mut self, buf: &mut [f32]) {
+        if self.wet <= 1e-6 {
+            if (self.dry - 1.0).abs() > 1e-6 {
+                for s in buf.iter_mut() {
+                    *s *= self.dry;
+                }
+            }
+            return;
+        }
         let feedback = 0.7 + self.room_size.clamp(0.0, 1.0) * 0.28;
         let damp = self.damping.clamp(0.0, 1.0) * 0.4;
         for frame in buf.as_chunks_mut::<CHANNELS>().0 {
