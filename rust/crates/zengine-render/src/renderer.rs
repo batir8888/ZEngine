@@ -272,6 +272,8 @@ pub struct UiDraw<V> {
     ids: Vec<u64>,
     /// The batches it covers, those [`ui_clip`] skips included.
     pub batches: std::ops::Range<usize>,
+    /// True when the draw's textured batches use `filterMode: Point` (nearest-neighbour sampling).
+    pub point: bool,
 }
 
 /// The clip rectangle of a UI batch in target pixels (`width` x `height`), `None` for a batch that draws nothing
@@ -339,21 +341,31 @@ pub fn merge_ui_batches<V>(
         let Some([x0, y0, x1, y1]) = ui_clip(data, b, width, height) else { continue };
         let view = view_of(b);
         let encode = !srgb_target && view.as_ref().is_some_and(|v| v.2);
-        let fits = |d: &UiDraw<V>| view.as_ref().is_none_or(|v| d.ids.len() < UI_TEXTURE_SLOTS || d.ids.contains(&v.1));
+        let point = b.texture.as_ref().is_some_and(|t| t.filter_mode == 0);
+        let fits = |d: &UiDraw<V>| {
+            view.as_ref().is_none_or(|v| {
+                d.ids.is_empty() || (d.point == point && (d.ids.len() < UI_TEXTURE_SLOTS || d.ids.contains(&v.1)))
+            })
+        };
         if !merged.last().is_some_and(fits) {
             let first = verts.len() as u32;
-            merged.push(UiDraw { first, count: 0, views: Vec::new(), ids: Vec::new(), batches: i..i });
+            merged.push(UiDraw { first, count: 0, views: Vec::new(), ids: Vec::new(), batches: i..i, point });
         }
         let d = merged.last_mut().expect("draw");
         let slot = match view {
-            Some((v, id, _)) => match d.ids.iter().position(|x| *x == id) {
-                Some(i) => i as u32,
-                None => {
-                    d.views.push(v);
-                    d.ids.push(id);
-                    d.ids.len() as u32 - 1
+            Some((v, id, _)) => {
+                if d.ids.is_empty() {
+                    d.point = point;
                 }
-            },
+                match d.ids.iter().position(|x| *x == id) {
+                    Some(i) => i as u32,
+                    None => {
+                        d.views.push(v);
+                        d.ids.push(id);
+                        d.ids.len() as u32 - 1
+                    }
+                }
+            }
             None => UI_SOLID,
         } | if encode { UI_ENCODE } else { 0 };
         d.count += b.count;

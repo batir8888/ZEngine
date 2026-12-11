@@ -410,6 +410,82 @@ fn remap_object_refs() {
     let bone = scene.create("Bone", None);
     let s = SkinnedMeshRenderer { bones: json!([{"$ref": bone}, {"$ref": 9999}, 3]), ..Default::default() };
     assert_eq!(s.bone_objects(&scene), vec![Some(bone), None, None]);
+
+    let mut btn = UIButton {
+        select_on_up: 1,
+        select_on_down: 2,
+        select_on_left: 3,
+        select_on_right: 4,
+        on_click: json!([
+            {"target": {"$ref": 7}, "method": "OnPlay"},
+            {"target": 9, "method": "OnQuit"},
+            {"target": null, "method": "Ignored"},
+        ]),
+        ..Default::default()
+    };
+    btn.remap_object_refs(&map);
+    assert_eq!((btn.select_on_up, btn.select_on_down, btn.select_on_left, btn.select_on_right), (101, 102, 103, 104));
+    assert_eq!(
+        btn.on_click,
+        json!([
+            {"target": {"$ref": 107}, "method": "OnPlay"},
+            {"target": 109, "method": "OnQuit"},
+            {"target": null, "method": "Ignored"},
+        ])
+    );
+
+    let mut canvas = Canvas { world_camera: 11, ..Default::default() };
+    canvas.remap_object_refs(&map);
+    assert_eq!(canvas.world_camera, 111);
+
+    let mut sr = ScrollRect { content: 12, viewport: 13, ..Default::default() };
+    sr.remap_object_refs(&map);
+    assert_eq!((sr.content, sr.viewport), (112, 113));
+}
+
+#[test]
+fn ui_button_on_click_target_remaps_on_scene_load_and_clone() {
+    register_builtin_components();
+    let mut src = Scene::new();
+    let controller = src.create("HubController", None);
+    let btn_go = src.create("StartButton", None);
+    let btn_id = src.add(
+        btn_go,
+        UIButton {
+            select_on_down: controller,
+            on_click: json!([{"target": {"$ref": controller}, "method": "LoadHub"}]),
+            ..Default::default()
+        },
+    );
+    assert!(btn_id.is_some());
+    let doc = crate::SceneSerializer::save(&mut src);
+
+    // Load additively into a scene whose ObjectId counter has already advanced (simulating Main Menu -> Hub with
+    // persistent objects, or SceneManager.LoadScene with offset IDs).
+    let mut dst = Scene::new();
+    for i in 0..10 {
+        dst.create(&format!("Old{i}"), None);
+    }
+    assert!(crate::SceneSerializer::load_additive(&mut dst, &doc, 1).is_some());
+    let new_ctrl = dst.find_by_name("HubController").expect("controller");
+    let new_btn_go = dst.find_by_name("StartButton").expect("button");
+    assert_ne!(new_ctrl, controller, "loaded scene should allocate fresh offset ids");
+    let new_btn = dst.find_component::<UIButton>(new_btn_go).and_then(|c| dst.get_as::<UIButton>(c)).unwrap();
+    assert_eq!(new_btn.select_on_down, new_ctrl);
+    assert_eq!(new_btn.on_click[0]["target"]["$ref"].as_u64(), Some(new_ctrl as u64));
+
+    // Cloning a parent subtree should also remap internal UIButton targets.
+    let root = dst.create("MenuRoot", None);
+    dst.set_parent(new_ctrl, Some(root), false, None);
+    dst.set_parent(new_btn_go, Some(root), false, None);
+    let cloned_root = crate::SceneSerializer::clone_subtree(&mut dst, root, None, false).unwrap();
+    let children = dst.transform(cloned_root).children().to_vec();
+    let cloned_ctrl = children.iter().copied().find(|&id| dst.get(id).unwrap().name == "HubController").unwrap();
+    let cloned_btn_go = children.iter().copied().find(|&id| dst.get(id).unwrap().name == "StartButton").unwrap();
+    assert_ne!(cloned_ctrl, new_ctrl);
+    let cloned_btn = dst.find_component::<UIButton>(cloned_btn_go).and_then(|c| dst.get_as::<UIButton>(c)).unwrap();
+    assert_eq!(cloned_btn.select_on_down, cloned_ctrl);
+    assert_eq!(cloned_btn.on_click[0]["target"]["$ref"].as_u64(), Some(cloned_ctrl as u64));
 }
 
 #[test]

@@ -47,6 +47,7 @@ impl OwnViews for View {
 struct UiProgram<B: OwnBackend> {
     program: Program,
     sampler: B::Sampler,
+    point_sampler: B::Sampler,
     white: View,
 }
 
@@ -746,12 +747,17 @@ impl<B: OwnBackend> State<B> {
         list.set_target(target);
         list.set_pipeline(pipeline);
         list.set_constants(3, bytemuck::cast_slice(&screen))?;
-        list.set_samplers(&[ui.sampler; 3])?;
         list.set_vertex_data(0, bytemuck::cast_slice(&verts))?;
         let white = ui.white.as_own::<B>().expect("white");
+        let mut bound_point: Option<bool> = None;
         for d in &merged {
             if count_stats && !self.capture.record(|| ui_event(data, d.batches.clone(), d.count, size.0, size.1)) {
                 continue;
+            }
+            if bound_point != Some(d.point) {
+                let s = if d.point { ui.point_sampler } else { ui.sampler };
+                list.set_samplers(&[s; 3])?;
+                bound_point = Some(d.point);
             }
             let slots: Vec<Option<&B::View>> = (0..UI_TEXTURE_SLOTS)
                 .map(|slot| Some(d.views.get(slot).and_then(View::as_own::<B>).unwrap_or(white).as_ref()))
@@ -985,7 +991,10 @@ fn ui_program<B: OwnBackend>(device: &B::Device) -> Result<UiProgram<B>, String>
     let mut sampler = SamplerDesc::new(Filter::Linear, Address::Clamp);
     sampler.mip = Filter::Linear;
     let sampler = device.create_sampler(&sampler)?;
-    Ok(UiProgram { program, sampler, white: white_texture::<B>(device)? })
+    let mut point = SamplerDesc::new(Filter::Nearest, Address::Clamp);
+    point.mip = Filter::Nearest;
+    let point_sampler = device.create_sampler(&point)?;
+    Ok(UiProgram { program, sampler, point_sampler, white: white_texture::<B>(device)? })
 }
 
 /// Textures on the GPU by the address of their asset (the weak pointers tell when one was dropped).
