@@ -4,6 +4,7 @@
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Vec2};
 
+use super::ref_id;
 use crate::{Archive, Component, ComponentRegistry, p, p_asset, p_range};
 
 /// C++ `CanvasScaleMode`.
@@ -86,6 +87,9 @@ impl Component for Canvas {
         ar.vector2(&p("referenceResolution"), &mut self.reference_resolution);
         ar.choice(&p("screenMatchMode"), &mut self.screen_match_mode, MATCH_MODES);
         ar.float(&p_range("match", 0.0, 1.0), &mut self.match_);
+    }
+    fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
+        self.world_camera = map(self.world_camera);
     }
 }
 
@@ -345,6 +349,23 @@ impl Component for UIButton {
         ar.object_ref(&p("selectOnLeft"), &mut self.select_on_left);
         ar.object_ref(&p("selectOnRight"), &mut self.select_on_right);
         ar.raw(&p("onClick").hidden(), &mut self.on_click);
+    }
+    fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
+        self.select_on_up = map(self.select_on_up);
+        self.select_on_down = map(self.select_on_down);
+        self.select_on_left = map(self.select_on_left);
+        self.select_on_right = map(self.select_on_right);
+        if let Some(arr) = self.on_click.as_array_mut() {
+            for entry in arr {
+                if let Some(target) = entry.get_mut("target") {
+                    if let Some(id) = ref_id(target) {
+                        target["$ref"] = Json::from(map(id));
+                    } else if let Some(id) = target.as_u64() {
+                        *target = Json::from(map(id as ObjectId));
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -704,6 +725,10 @@ impl Component for ScrollRect {
         ar.float(&p_range("elasticity", 0.0, 1.0), &mut self.elasticity);
         ar.float(&p("scrollSensitivity"), &mut self.scroll_sensitivity);
         ar.vector2(&p("normalizedPosition"), &mut self.normalized_position);
+    }
+    fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {
+        self.content = map(self.content);
+        self.viewport = map(self.viewport);
     }
 }
 

@@ -115,3 +115,62 @@ fn clip_edges_match_scissor_rounding() {
         }
     }
 }
+
+#[test]
+fn ui_point_filter_keeps_sharp_texels_and_batches_with_linear() {
+    let Some(mut r) = renderer() else { return };
+    let rt = r.create_render_target(W, H);
+    let make = |name: &str, filter_mode: i32| {
+        Arc::new(Texture {
+            name: name.into(),
+            width: 2,
+            height: 1,
+            source_width: 2,
+            source_height: 1,
+            srgb: false,
+            mipmaps: false,
+            wrap_mode: 1,
+            filter_mode,
+            aniso_level: 1,
+            rgba: vec![0, 0, 0, 255, 255, 255, 255, 255],
+            ..Default::default()
+        })
+    };
+    let point_tex = make("point2x1", 0);
+    let linear_tex = make("linear2x1", 1);
+    let mut ui = UiDrawData { width: W, height: H, ..Default::default() };
+    let mut uv_quad = |x: f32, y: f32, w: f32, h: f32, texture: Arc<Texture>| {
+        let first = ui.vertices.len() as u32;
+        let (x1, y1) = (x + w, y + h);
+        ui.vertices.extend([
+            UiVertex { pos: [x, y], uv: [0.0, 0.0], color: WHITE },
+            UiVertex { pos: [x1, y], uv: [1.0, 0.0], color: WHITE },
+            UiVertex { pos: [x1, y1], uv: [1.0, 1.0], color: WHITE },
+            UiVertex { pos: [x, y], uv: [0.0, 0.0], color: WHITE },
+            UiVertex { pos: [x1, y1], uv: [1.0, 1.0], color: WHITE },
+            UiVertex { pos: [x, y1], uv: [0.0, 1.0], color: WHITE },
+        ]);
+        ui.batches.push(UiBatch { first, count: 6, texture: Some(texture), view: None, clip: None });
+    };
+    let point_tex2 = make("point2x1_b", 0);
+    uv_quad(0.0, 0.0, 40.0, 40.0, point_tex);
+    uv_quad(80.0, 0.0, 40.0, 40.0, point_tex2);
+    uv_quad(40.0, 0.0, 40.0, 40.0, linear_tex);
+
+    let before = r.stats().draw_calls;
+    r.draw_ui(&ui, &rt);
+    assert_eq!(r.stats().draw_calls - before, 2, "consecutive point quads batch into 1 draw, linear splits into 2nd");
+
+    let px = r.readback_rgba(&rt).unwrap();
+    let r_at = |x: u32, y: u32| px[((y * W + x) * 4) as usize];
+    // Point-filtered quad (x = 0..40): sharp black/white edge at x = 20, no grey bleed.
+    assert!(r_at(18, 20) <= 2, "point left of edge should be black, got {}", r_at(18, 20));
+    assert!(r_at(21, 20) >= 253, "point right of edge should be white, got {}", r_at(21, 20));
+    // Bilinear-filtered quad (x = 40..80): smooth grey transition across x = 60.
+    let bl_left = r_at(58, 20);
+    let bl_right = r_at(61, 20);
+    assert!(
+        (20..=235).contains(&bl_left) && (20..=235).contains(&bl_right),
+        "bilinear edge should blend, got left={bl_left} right={bl_right}"
+    );
+}
