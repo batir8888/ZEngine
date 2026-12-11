@@ -76,13 +76,14 @@ impl Tile {
             if mip.len() < bw * bh * block_bytes {
                 return None;
             }
+            // Decode the selected mip once in a single FFI call instead of decoding every 4x4 block 16 times.
+            let decoded_mip = zengine_basisu::decode_bc_image(bc, mip, mw, mh)?;
             for y in 0..th {
+                let py = (y * 2 + 1) * mh / (th * 2);
                 for x in 0..tw {
-                    let (px, py) = ((x * 2 + 1) * mw / (tw * 2), (y * 2 + 1) * mh / (th * 2));
-                    let block = &mip[(py / 4 * bw + px / 4) * block_bytes..][..block_bytes];
-                    let decoded = zengine_basisu::decode_bc_block(bc, block)?;
-                    let k = ((py % 4) * 4 + (px % 4)) * 4;
-                    let [r, g, b, a] = [decoded[k], decoded[k + 1], decoded[k + 2], decoded[k + 3]];
+                    let px = (x * 2 + 1) * mw / (tw * 2);
+                    let k = (py * mw + px) * 4;
+                    let [r, g, b, a] = [decoded_mip[k], decoded_mip[k + 1], decoded_mip[k + 2], decoded_mip[k + 3]];
                     texels.push([colour(r), colour(g), colour(b), a as f32 / 255.0]);
                 }
             }

@@ -356,10 +356,31 @@ fn u32s(b: &[u8]) -> Vec<u32> {
 /// Half floats, all the low bytes and then all the high bytes (deflate packs that far better than interleaved). The
 /// renderer uploads lightmaps as half floats, so this loses nothing it shows.
 fn planar_halfs(v: impl Iterator<Item = f32>) -> Vec<u8> {
-    let h: Vec<u16> = v.map(zengine_math::f16_bits).collect();
-    let mut out = Vec::with_capacity(h.len() * 2);
-    out.extend(h.iter().map(|&x| x as u8));
-    out.extend(h.iter().map(|&x| (x >> 8) as u8));
+    let (hint, _) = v.size_hint();
+    let mut lo = Vec::with_capacity(hint);
+    let mut hi = Vec::with_capacity(hint);
+    for f in v {
+        let bits = zengine_math::f16_bits(f);
+        lo.push(bits as u8);
+        hi.push((bits >> 8) as u8);
+    }
+    lo.extend_from_slice(&hi);
+    lo
+}
+
+fn from_planar_halfs_rgb(b: &[u8]) -> Vec<[f32; 3]> {
+    let n = b.len() / 2;
+    let (lo, hi) = b.split_at(n);
+    let count = n / 3;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let k = i * 3;
+        out.push([
+            zengine_math::f32_from_f16(u16::from_le_bytes([lo[k], hi[k]])),
+            zengine_math::f32_from_f16(u16::from_le_bytes([lo[k + 1], hi[k + 1]])),
+            zengine_math::f32_from_f16(u16::from_le_bytes([lo[k + 2], hi[k + 2]])),
+        ]);
+    }
     out
 }
 
@@ -482,7 +503,7 @@ impl LightingData {
                         if raw.len() as u64 != n * 2 {
                             return None;
                         }
-                        lm.texels = from_planar_halfs(&raw).as_chunks::<3>().0.to_vec();
+                        lm.texels = from_planar_halfs_rgb(&raw);
                     }
                     1 => {
                         if raw.len() as u64 != bc6h_bytes {

@@ -328,6 +328,18 @@ float3 LightFrom(Light l, float3 p, float3 n, float3 origin, float3 toSun) {
 
 // Light `l` arriving at `p` (normal `n`), shadowed: sized lights average `samples` points or directions of the light.
 float3 LightAt(Light l, float3 p, float3 n, uint samples) {
+    // Early range/backface culling before entering the multi-sample loop.
+    if (l.kind != 0) {
+        float3 delta = p - l.position;
+        float ext = (l.kind >= 3) ? max(l.area.x, l.area.y) * 0.5 : l.size;
+        float maxR = l.range + ext;
+        if (dot(delta, delta) >= maxR * maxR) {
+            return 0.0;
+        }
+        if (l.kind >= 3 && dot(delta, l.direction) <= 0.0) {
+            return 0.0;
+        }
+    }
     if (l.kind < 3 && l.size <= 0.0) {
         return LightFrom(l, p, n, l.position, -l.direction);
     }

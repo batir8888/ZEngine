@@ -227,9 +227,11 @@ pub fn layout(targets: &[LightmapTarget], texels_per_unit: f32, max_size: u32) -
             }
         }
     }
+    let target_by_obj: zengine_core::FastMap<ObjectId, usize> =
+        targets.iter().enumerate().map(|(i, t)| (t.object, i)).collect();
     let mut texels = Vec::new();
     for e in &entries {
-        let t = targets.iter().find(|t| t.object == e.object).expect("target");
+        let t = &targets[target_by_obj[&e.object]];
         rasterize(t, &unwraps[&t.mesh_ref], e, sizes[e.atlas as usize], &mut texels);
     }
     LightmapLayout { sizes, entries, unwraps, texels }
@@ -238,7 +240,8 @@ pub fn layout(targets: &[LightmapTarget], texels_per_unit: f32, max_size: u32) -
 /// The texels of renderer `t` in its rectangle: pixel centres inside its triangles (in lightmap UVs).
 fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2], out: &mut Vec<Texel>) {
     let normal_m = t.world.inverse().transposed();
-    let mut covered: HashMap<(u32, u32), ()> = HashMap::new();
+    let (aw, ah) = (size[0] as usize, size[1] as usize);
+    let mut covered = vec![0u64; (aw * ah).div_ceil(64)];
     let so = e.scale_offset;
     let to_px = |uv: Vec2| Vec2::new((uv.x * so[0] + so[2]) * size[0] as f32, (uv.y * so[1] + so[3]) * size[1] as f32);
     for tri in uw.indices.as_chunks::<3>().0 {
@@ -262,10 +265,15 @@ fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2],
                 let w1 = ((c.x - px[0].x) * (px[2].y - px[0].y) - (px[2].x - px[0].x) * (c.y - px[0].y)) / d;
                 let w2 = ((px[1].x - px[0].x) * (c.y - px[0].y) - (c.x - px[0].x) * (px[1].y - px[0].y)) / d;
                 let w0 = 1.0 - w1 - w2;
-                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 || covered.contains_key(&(x, y)) {
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
                 }
-                covered.insert((x, y), ());
+                let bit = y as usize * aw + x as usize;
+                let mask = 1u64 << (bit & 63);
+                if covered[bit >> 6] & mask != 0 {
+                    continue;
+                }
+                covered[bit >> 6] |= mask;
                 let mut n = (wn[0] * w0 + wn[1] * w1 + wn[2] * w2).normalize();
                 if !n.x.is_finite() || n.length() < 0.5 {
                     n = geo.normalize();
@@ -288,23 +296,75 @@ fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2],
 pub fn smooth(size: [u32; 2], light: &mut [[f32; 3]], valid: &[bool], points: &[Option<(Vec3, Vec3, f32)>]) {
     let (w, h) = (size[0] as i32, size[1] as i32);
     let src = light.to_vec();
-    for y in 0..h {
+    // Precompute the constant 5x5 spatial Gaussian kernel `exp(-(dx^2 + dy^2) / 4.5)`.
+    let mut wd_lut = [[0.0f32; 5]; 5];
+    for dy in -2i32..=2 {
+        for dx in -2i32..=2 {
+            wd_lut[(dy + 2) as usize][(dx + 2) as usize] = (-((dx * dx + dy * dy) as f32) / 4.5).exp();
+        }
+    }
+    let wu = w as usize;
+    let hu = h as usize;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(hu / 16).max(1);
+    if threads <= 1 {
+        smooth_rows(0, hu, w, h, &wd_lut, &src, valid, points, light);
+    } else {
+        let rows_per = hu.div_ceil(threads);
+        std::thread::scope(|scope| {
+            for (ti, chunk) in light.chunks_mut(rows_per * wu).enumerate() {
+                let y0 = ti * rows_per;
+                let y1 = (y0 + chunk.len() / wu).min(hu);
+                let src_ref = &src;
+                let wd_ref = &wd_lut;
+                scope.spawn(move || {
+                    smooth_rows(y0, y1, w, h, wd_ref, src_ref, valid, points, chunk);
+                });
+            }
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn smooth_rows(
+    y0: usize,
+    y1: usize,
+    w: i32,
+    h: i32,
+    wd_lut: &[[f32; 5]; 5],
+    src: &[[f32; 3]],
+    valid: &[bool],
+    points: &[Option<(Vec3, Vec3, f32)>],
+    out: &mut [[f32; 3]],
+) {
+    let wu = w as usize;
+    for yu in y0..y1 {
+        let y = yu as i32;
+        let row = &mut out[(yu - y0) * wu..(yu - y0 + 1) * wu];
         for x in 0..w {
             let i = (y * w + x) as usize;
             let Some((p, n, s)) = points[i].filter(|_| valid[i]) else { continue };
+            let denom = 2.0 * s.max(1e-4);
+            let inv_denom2 = 1.0 / (denom * denom);
             let mut acc = [0.0f32; 3];
             let mut wsum = 0.0;
             for dy in -2..=2 {
+                let qy = y + dy;
+                if qy < 0 || qy >= h {
+                    continue;
+                }
+                let wd_row = &wd_lut[(dy + 2) as usize];
+                let qy_base = (qy * w) as usize;
                 for dx in -2..=2 {
-                    let (qx, qy) = (x + dx, y + dy);
-                    if qx < 0 || qy < 0 || qx >= w || qy >= h {
+                    let qx = x + dx;
+                    if qx < 0 || qx >= w {
                         continue;
                     }
-                    let j = (qy * w + qx) as usize;
+                    let j = qy_base + qx as usize;
                     let Some((q, m, _)) = points[j].filter(|_| valid[j]) else { continue };
-                    let wd = (-((dx * dx + dy * dy) as f32) / 4.5).exp();
+                    let wd = wd_row[(dx + 2) as usize];
                     let wn = n.dot(m).max(0.0).powi(8);
-                    let wp = (-((q - p).length() / (2.0 * s.max(1e-4))).powi(2)).exp();
+                    let diff = q - p;
+                    let wp = (-(diff.dot(diff) * inv_denom2)).exp();
                     let wgt = wd * wn * wp;
                     for k in 0..3 {
                         acc[k] += src[j][k] * wgt;
@@ -313,7 +373,8 @@ pub fn smooth(size: [u32; 2], light: &mut [[f32; 3]], valid: &[bool], points: &[
                 }
             }
             if wsum > 0.0 {
-                light[i] = acc.map(|v| v / wsum);
+                let inv_w = 1.0 / wsum;
+                row[x as usize] = [acc[0] * inv_w, acc[1] * inv_w, acc[2] * inv_w];
             }
         }
     }
@@ -323,34 +384,75 @@ pub fn smooth(size: [u32; 2], light: &mut [[f32; 3]], valid: &[bool], points: &[
 /// edges never reads black.
 pub fn dilate(size: [u32; 2], light: &mut [[f32; 3]], valid: &mut [bool]) {
     let (w, h) = (size[0] as i32, size[1] as i32);
+    let wu = w as usize;
+    let hu = h as usize;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(hu / 32).max(1);
+    let mut scratch_light = light.to_vec();
+    let mut scratch_valid = valid.to_vec();
     for _ in 0..3 {
-        let cur = light.to_vec();
-        let was = valid.to_vec();
-        for y in 0..h {
-            for x in 0..w {
-                let i = (y * w + x) as usize;
-                if was[i] {
+        scratch_light.copy_from_slice(light);
+        scratch_valid.copy_from_slice(valid);
+        let cur: &[[f32; 3]] = &scratch_light;
+        let was: &[bool] = &scratch_valid;
+        if threads <= 1 {
+            dilate_rows(0, hu, w, h, cur, was, light, valid);
+        } else {
+            let rows_per = hu.div_ceil(threads);
+            std::thread::scope(|scope| {
+                for (ti, (lchunk, vchunk)) in
+                    light.chunks_mut(rows_per * wu).zip(valid.chunks_mut(rows_per * wu)).enumerate()
+                {
+                    let y0 = ti * rows_per;
+                    let y1 = (y0 + lchunk.len() / wu).min(hu);
+                    scope.spawn(move || {
+                        dilate_rows(y0, y1, w, h, cur, was, lchunk, vchunk);
+                    });
+                }
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dilate_rows(
+    y0: usize,
+    y1: usize,
+    w: i32,
+    h: i32,
+    cur: &[[f32; 3]],
+    was: &[bool],
+    light_out: &mut [[f32; 3]],
+    valid_out: &mut [bool],
+) {
+    let wu = w as usize;
+    for yu in y0..y1 {
+        let y = yu as i32;
+        let lrow = &mut light_out[(yu - y0) * wu..(yu - y0 + 1) * wu];
+        let vrow = &mut valid_out[(yu - y0) * wu..(yu - y0 + 1) * wu];
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            if was[i] {
+                continue;
+            }
+            let mut acc = [0.0f32; 3];
+            let mut n = 0;
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
+                let (qx, qy) = (x + dx, y + dy);
+                if qx < 0 || qy < 0 || qx >= w || qy >= h {
                     continue;
                 }
-                let mut acc = [0.0f32; 3];
-                let mut n = 0;
-                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (-1, 1), (1, -1)] {
-                    let (qx, qy) = (x + dx, y + dy);
-                    if qx < 0 || qy < 0 || qx >= w || qy >= h {
-                        continue;
+                let j = (qy * w + qx) as usize;
+                if was[j] {
+                    for k in 0..3 {
+                        acc[k] += cur[j][k];
                     }
-                    let j = (qy * w + qx) as usize;
-                    if was[j] {
-                        for k in 0..3 {
-                            acc[k] += cur[j][k];
-                        }
-                        n += 1;
-                    }
+                    n += 1;
                 }
-                if n > 0 {
-                    light[i] = acc.map(|v| v / n as f32);
-                    valid[i] = true;
-                }
+            }
+            if n > 0 {
+                let inv = 1.0 / n as f32;
+                lrow[x as usize] = [acc[0] * inv, acc[1] * inv, acc[2] * inv];
+                vrow[x as usize] = true;
             }
         }
     }

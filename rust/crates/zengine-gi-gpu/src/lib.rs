@@ -545,8 +545,13 @@ macro_rules! own_baker {
                     list.copy_buffer(&r.output.buffer, 0, &r.staging, 0, bytes);
                     self.device.submit(list)?;
                     let data = self.device.read_buffer_start(&r.staging, bytes)?;
-                    let out: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(&data);
-                    read(&out);
+                    match bytemuck::try_cast_slice::<u8, [f32; 4]>(&data) {
+                        Ok(slice) => read(slice),
+                        Err(_) => {
+                            let out: Vec<[f32; 4]> = bytemuck::pod_collect_to_vec(&data);
+                            read(&out);
+                        }
+                    }
                     Ok(())
                 }
             }

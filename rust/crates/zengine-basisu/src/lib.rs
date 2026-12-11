@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn zb_ktx2_transcode(t: *mut c_void, level: u32, format: u32, out: *mut u8, out_size: u32) -> u32;
     fn zb_unpack_bc_block(format: u32, block: *const u8, out_rgba: *mut u8) -> u32;
     fn zb_unpack_block(format: u32, block: *const u8, out_rgba: *mut u8) -> u32;
+    fn zb_unpack_image(format: u32, blocks: *const u8, width: u32, height: u32, stride: u32, out_rgba: *mut u8) -> u32;
 }
 
 /// What a Basis texture is transcoded to (basisu's `transcoder_texture_format` values).
@@ -111,20 +112,16 @@ pub fn decode_bc_image(format: BcFormat, blocks: &[u8], width: usize, height: us
     if blocks.len() < bx.checked_mul(by)?.checked_mul(stride)? {
         return None;
     }
-    let mut rgba = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
-    for y in 0..by {
-        for x in 0..bx {
-            let off = (y * bx + x) * stride;
-            let px = decode_bc_block(format, &blocks[off..off + stride])?;
-            let rows = (height - y * 4).min(4);
-            let cols = (width - x * 4).min(4);
-            for j in 0..rows {
-                let dst = ((y * 4 + j) * width + x * 4) * 4;
-                let src = j * 16;
-                rgba[dst..dst + cols * 4].copy_from_slice(&px[src..src + cols * 4]);
-            }
-        }
+    let total = width.checked_mul(height)?.checked_mul(4)?;
+    let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    let mut rgba = Vec::with_capacity(total);
+    // SAFETY: `zb_unpack_image` writes all `width * height * 4` RGBA8 bytes when it returns non-zero.
+    let ok = unsafe { zb_unpack_image(format as u32, blocks.as_ptr(), w, h, stride as u32, rgba.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
     }
+    // SAFETY: every byte in `0..total` was initialized by `zb_unpack_image`.
+    unsafe { rgba.set_len(total) };
     Some(rgba)
 }
 
@@ -173,20 +170,16 @@ pub fn decode_image(format: BlockFormat, blocks: &[u8], width: usize, height: us
     if blocks.len() < bx.checked_mul(by)?.checked_mul(stride)? {
         return None;
     }
-    let mut rgba = vec![0u8; width.checked_mul(height)?.checked_mul(4)?];
-    for y in 0..by {
-        for x in 0..bx {
-            let off = (y * bx + x) * stride;
-            let px = decode_block(format, &blocks[off..off + stride])?;
-            let rows = (height - y * 4).min(4);
-            let cols = (width - x * 4).min(4);
-            for j in 0..rows {
-                let dst = ((y * 4 + j) * width + x * 4) * 4;
-                let src = j * 16;
-                rgba[dst..dst + cols * 4].copy_from_slice(&px[src..src + cols * 4]);
-            }
-        }
+    let total = width.checked_mul(height)?.checked_mul(4)?;
+    let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
+    let mut rgba = Vec::with_capacity(total);
+    // SAFETY: `zb_unpack_image` writes all `width * height * 4` RGBA8 bytes when it returns non-zero.
+    let ok = unsafe { zb_unpack_image(format as u32, blocks.as_ptr(), w, h, stride as u32, rgba.as_mut_ptr()) };
+    if ok == 0 {
+        return None;
     }
+    // SAFETY: every byte in `0..total` was initialized by `zb_unpack_image`.
+    unsafe { rgba.set_len(total) };
     Some(rgba)
 }
 
@@ -232,8 +225,13 @@ impl<'a> Ktx2<'a> {
             if size == 0 {
                 return None;
             }
-            let mut out = vec![0u8; size as usize];
-            (zb_ktx2_transcode(self.handle, level, target as u32, out.as_mut_ptr(), size) != 0).then_some(out)
+            let mut out = Vec::with_capacity(size as usize);
+            if zb_ktx2_transcode(self.handle, level, target as u32, out.as_mut_ptr(), size) != 0 {
+                out.set_len(size as usize);
+                Some(out)
+            } else {
+                None
+            }
         }
     }
 }
