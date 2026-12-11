@@ -839,7 +839,8 @@ impl Scene {
         if self.objects.contains_key(&id) {
             self.record_subtree_before(id);
             let mut removed = Vec::new();
-            self.unlink(id, &mut removed, false);
+            let mut seen = FastSet::default();
+            self.unlink(id, &mut removed, &mut seen, false, true);
             self.free_unlinked(&removed);
         }
     }
@@ -851,21 +852,29 @@ impl Scene {
                 self.record_subtree_before(id);
             }
         }
-        let mut removed = Vec::new();
+        let mut removed = Vec::with_capacity(ids.len());
+        let mut seen = FastSet::default();
         for id in ids {
-            if self.objects.contains_key(&id) && !removed.contains(&id) {
-                self.unlink(id, &mut removed, false);
+            if self.objects.contains_key(&id) && !seen.contains(&id) {
+                self.unlink(id, &mut removed, &mut seen, false, true);
             }
         }
         self.free_unlinked(&removed);
     }
 
     /// Detaches `id` and its subtree (children first, listeners notified) and appends them to `out`.
-    fn unlink(&mut self, id: ObjectId, out: &mut Vec<ObjectId>, clearing: bool) {
+    fn unlink(
+        &mut self,
+        id: ObjectId,
+        out: &mut Vec<ObjectId>,
+        seen: &mut FastSet<ObjectId>,
+        clearing: bool,
+        detach_parent: bool,
+    ) {
         let kids = self.objects[&id].children.clone();
         for k in kids {
-            if self.objects.contains_key(&k) && !out.contains(&k) {
-                self.unlink(k, out, clearing);
+            if self.objects.contains_key(&k) && !seen.contains(&k) {
+                self.unlink(k, out, seen, clearing, false);
             }
         }
         if self.listener.is_some() {
@@ -879,16 +888,19 @@ impl Scene {
                 l.on_object_destroying(s, id);
             });
         }
-        let parent = self.tf.parent_owner(self.objects[&id].slot);
-        match parent {
-            Some(p) => {
-                if let Some(pg) = self.objects.get_mut(&p) {
-                    pg.children.retain(|&c| c != id);
+        if detach_parent {
+            let parent = self.tf.parent_owner(self.objects[&id].slot);
+            match parent {
+                Some(p) => {
+                    if let Some(pg) = self.objects.get_mut(&p) {
+                        pg.children.retain(|&c| c != id);
+                    }
                 }
+                None if !clearing => self.roots.retain(|&r| r != id),
+                None => {}
             }
-            None if !clearing => self.roots.retain(|&r| r != id),
-            None => {}
         }
+        seen.insert(id);
         out.push(id);
     }
 
@@ -929,8 +941,11 @@ impl Scene {
         self.record_all_before();
         let roots = std::mem::take(&mut self.roots);
         let mut removed = Vec::with_capacity(self.order.len());
+        let mut seen = FastSet::default();
         for r in roots {
-            self.unlink(r, &mut removed, true);
+            if self.objects.contains_key(&r) && !seen.contains(&r) {
+                self.unlink(r, &mut removed, &mut seen, true, false);
+            }
         }
         self.free_unlinked(&removed);
         self.pending_destroy.clear();
@@ -981,11 +996,7 @@ impl Scene {
             .copied()
             .filter(|id| self.objects.get(id).is_some_and(|g| g.scene_handle == handle))
             .collect();
-        for id in targets {
-            if self.is_alive(id) {
-                self.destroy_immediate(id);
-            }
-        }
+        self.destroy_roots_batch(&targets);
     }
 
     /// Immediately destroys all root subtrees except persistent (`DontDestroyOnLoad`) objects.
@@ -996,11 +1007,27 @@ impl Scene {
             .copied()
             .filter(|id| self.objects.get(id).is_some_and(|g| g.scene_handle != DONT_DESTROY_SCENE))
             .collect();
-        for id in targets {
-            if self.is_alive(id) {
-                self.destroy_immediate(id);
+        self.destroy_roots_batch(&targets);
+    }
+
+    fn destroy_roots_batch(&mut self, targets: &[ObjectId]) {
+        if targets.is_empty() {
+            return;
+        }
+        for &id in targets {
+            if self.objects.contains_key(&id) {
+                self.record_subtree_before(id);
             }
         }
+        let mut removed = Vec::with_capacity(targets.len());
+        let mut seen = FastSet::default();
+        for &id in targets {
+            if self.objects.contains_key(&id) && !seen.contains(&id) {
+                self.unlink(id, &mut removed, &mut seen, true, false);
+            }
+        }
+        self.roots.retain(|r| !seen.contains(r));
+        self.free_unlinked(&removed);
     }
 
     // ------------------------------------------------------------------ components
@@ -1122,6 +1149,17 @@ impl Scene {
             self.note_change(ty, id);
         }
         Some(self.columns[s.col as usize].entry_mut(s.row as usize))
+    }
+
+    /// Read-only `describe` access to a component without triggering change logs or play-mode snapshots.
+    /// Caller must NOT mutate the component through the reference.
+    pub fn inspect_component_untracked<R>(
+        &mut self,
+        id: ObjectId,
+        f: impl FnOnce(&mut ComponentEntry) -> R,
+    ) -> Option<R> {
+        let s = *self.components.get(&id)?;
+        Some(f(self.columns[s.col as usize].entry_mut(s.row as usize)))
     }
     /// The owner of a component or Transform id.
     pub fn component_owner(&self, id: ObjectId) -> Option<ObjectId> {
@@ -1456,10 +1494,23 @@ impl Scene {
             Some(p) => self.record_before(p),
             None => self.record_roots_before(),
         }
-        let world = self.local_to_world(go);
+        let world = keep_world.then(|| self.local_to_world(go));
         match old_parent {
-            Some(p) => self.objects.get_mut(&p).expect("parent alive").children.retain(|&c| c != go),
-            None => self.roots.retain(|&r| r != go),
+            Some(p) => {
+                let ch = &mut self.objects.get_mut(&p).expect("parent alive").children;
+                if ch.last() == Some(&go) {
+                    ch.pop();
+                } else {
+                    ch.retain(|&c| c != go);
+                }
+            }
+            None => {
+                if self.roots.last() == Some(&go) {
+                    self.roots.pop();
+                } else {
+                    self.roots.retain(|&r| r != go);
+                }
+            }
         }
         let slot = self.slot(go) as usize;
         self.tf.parent[slot] = new_parent.map_or(NO_SLOT, |p| self.slot(p));
@@ -1469,7 +1520,7 @@ impl Scene {
         };
         let at = index.filter(|&i| i <= list.len()).unwrap_or(list.len());
         list.insert(at, go);
-        if keep_world {
+        if let Some(world) = world {
             let local = match new_parent {
                 Some(p) => world * self.local_to_world(p).inverse(),
                 None => world,

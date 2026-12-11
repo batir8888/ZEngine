@@ -24,8 +24,8 @@ enum PropKind {
 }
 
 /// Reads or writes one named property of a component through its `describe` method (C++ `PropAccess`).
-struct PropAccess {
-    target: String,
+struct PropAccess<'a> {
+    target: &'a str,
     kind: PropKind,
     set: bool,
     found: bool,
@@ -36,19 +36,9 @@ struct PropAccess {
     s: String,
 }
 
-impl PropAccess {
-    fn new(name: &str, kind: PropKind, set: bool) -> Self {
-        Self {
-            target: name.to_owned(),
-            kind,
-            set,
-            found: false,
-            f: 0.0,
-            i: 0,
-            v: Vec3::ZERO,
-            c: Color::WHITE,
-            s: String::new(),
-        }
+impl<'a> PropAccess<'a> {
+    fn new(name: &'a str, kind: PropKind, set: bool) -> Self {
+        Self { target: name, kind, set, found: false, f: 0.0, i: 0, v: Vec3::ZERO, c: Color::WHITE, s: String::new() }
     }
 
     /// Ints and bools are interchangeable; every other kind must match exactly.
@@ -65,7 +55,7 @@ impl PropAccess {
     }
 }
 
-impl Archive for PropAccess {
+impl Archive for PropAccess<'_> {
     fn reading(&self) -> bool {
         self.set
     }
@@ -134,10 +124,14 @@ impl Archive for PropAccess {
 }
 
 /// Runs the access on component (or Transform) `id`; false when there is no such component.
-fn access(e: &Engine, id: ObjectId, a: &mut PropAccess) -> bool {
+fn access(e: &Engine, id: ObjectId, a: &mut PropAccess<'_>) -> bool {
     let mut scene = e.scene().borrow_mut();
-    if let Some(entry) = scene.component_mut(id) {
-        entry.data.describe(a);
+    if a.set {
+        if let Some(entry) = scene.component_mut(id) {
+            entry.data.describe(a);
+            return true;
+        }
+    } else if scene.inspect_component_untracked(id, |entry| entry.data.describe(a)).is_some() {
         return true;
     }
     let Some(owner) = scene.component_owner(id) else { return false };
@@ -151,16 +145,25 @@ fn access(e: &Engine, id: ObjectId, a: &mut PropAccess) -> bool {
     true
 }
 
+/// Borrowed UTF-8 slice of a NUL-terminated C string without heap allocation (empty on null/invalid UTF-8).
+unsafe fn cstr_borrowed<'a>(p: *const c_char) -> &'a str {
+    if p.is_null() {
+        return "";
+    }
+    // SAFETY: caller guarantees NUL-terminated C string valid for `'a`.
+    unsafe { std::ffi::CStr::from_ptr(p) }.to_str().unwrap_or("")
+}
+
 /// Get: the filled access when the component exists (`found` tells whether the property does).
-fn get(e: &Engine, id: ObjectId, name: *const c_char, kind: PropKind) -> Option<PropAccess> {
+fn get<'a>(e: &Engine, id: ObjectId, name: *const c_char, kind: PropKind) -> Option<PropAccess<'a>> {
     // SAFETY: NUL-terminated property name.
-    let mut a = PropAccess::new(&unsafe { text(name) }, kind, false);
+    let mut a = PropAccess::new(unsafe { cstr_borrowed(name) }, kind, false);
     access(e, id, &mut a).then_some(a)
 }
 
-fn set(e: &Engine, id: ObjectId, name: *const c_char, kind: PropKind, fill: impl FnOnce(&mut PropAccess)) -> i32 {
+fn set(e: &Engine, id: ObjectId, name: *const c_char, kind: PropKind, fill: impl FnOnce(&mut PropAccess<'_>)) -> i32 {
     // SAFETY: NUL-terminated property name.
-    let mut a = PropAccess::new(&unsafe { text(name) }, kind, true);
+    let mut a = PropAccess::new(unsafe { cstr_borrowed(name) }, kind, true);
     fill(&mut a);
     (access(e, id, &mut a) && a.found) as i32
 }
@@ -409,11 +412,9 @@ unsafe extern "C" fn go_instantiate(id: u32, parent: u32) -> u32 {
             if !s.is_alive(id) {
                 return 0;
             }
-            let doc = SceneSerializer::save_subtree(&mut s, id, true);
             let p = alive(&s, parent);
             let world = s.local_to_world(id);
-            let roots = SceneSerializer::instantiate(&mut s, &doc, p);
-            let Some(&clone) = roots.first() else { return 0 };
+            let Some(clone) = SceneSerializer::clone_subtree(&mut s, id, p, true) else { return 0 };
             if p.is_none() {
                 let (t, q, sc) = world.decompose();
                 let mut tr = s.transform_mut(clone);

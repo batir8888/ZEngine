@@ -8,10 +8,10 @@ use std::collections::HashMap;
 
 use serde_json::Map;
 use zengine_core::{Json, NULL_ID, ObjectId, log_warn};
-use zengine_math::Color;
+use zengine_math::{Color, Quat, Vec3};
 
 use crate::components::ScriptComponent;
-use crate::{JsonReader, JsonWriter, Scene, SceneSettings, Transform};
+use crate::{Archive, JsonReader, JsonWriter, PropInfo, Scene, SceneSettings, Transform};
 
 pub struct SceneSerializer;
 
@@ -158,6 +158,141 @@ impl SceneSerializer {
         doc.insert("version".into(), Self::VERSION.into());
         doc.insert("objects".into(), Json::Array(objects));
         Json::Object(doc)
+    }
+
+    /// Clones `root` and its entire subtree directly in memory (without `serde_json::Value` DOM round-trip),
+    /// attaching the cloned root under `parent`. Internal object references are remapped to the cloned objects;
+    /// external references are kept.
+    pub fn clone_subtree(
+        scene: &mut Scene,
+        root: ObjectId,
+        parent: Option<ObjectId>,
+        prefab_links: bool,
+    ) -> Option<ObjectId> {
+        if !scene.is_alive(root) {
+            return None;
+        }
+        let mut order: Vec<(ObjectId, ObjectId)> = Vec::new();
+        fn collect(scene: &Scene, go: ObjectId, parent_src: ObjectId, out: &mut Vec<(ObjectId, ObjectId)>) {
+            out.push((go, parent_src));
+            if let Some(g) = scene.get(go) {
+                for &c in g.children() {
+                    if scene.is_alive(c) {
+                        collect(scene, c, go, out);
+                    }
+                }
+            }
+        }
+        collect(scene, root, NULL_ID, &mut order);
+
+        let mut created: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(order.len());
+        let mut scripts = Vec::new();
+        let mut all_components = Vec::new();
+        let mut copy_buf = CopyArchive::default();
+
+        // Pass 1: create objects and copy transforms + components in-memory.
+        for &(src, _) in &order {
+            let (name, active, tag, layer, static_flags, prefab_meta, comp_ids, tf_copy) = {
+                let g = scene.get(src).expect("live");
+                let pm = if prefab_links && !g.prefab_asset.is_empty() {
+                    Some((
+                        g.prefab_asset.clone(),
+                        g.prefab_source,
+                        g.prefab_root,
+                        g.prefab_overrides.clone(),
+                        g.prefab_removed.clone(),
+                    ))
+                } else {
+                    None
+                };
+                let tr = *scene.transform(src);
+                (
+                    g.name.clone(),
+                    g.active_self(),
+                    g.tag.clone(),
+                    g.layer,
+                    g.static_flags,
+                    pm,
+                    g.components().to_vec(),
+                    (tr.local_position, tr.local_rotation, tr.local_scale),
+                )
+            };
+            let dst = scene.create_with_id(&name, NULL_ID);
+            if !active {
+                scene.set_active(dst, false);
+            }
+            {
+                let g = scene.get_mut(dst).expect("just created");
+                g.tag = tag;
+                g.layer = layer;
+                g.static_flags = static_flags;
+                if let Some((asset, source, is_root, overrides, removed)) = prefab_meta {
+                    g.prefab_asset = asset;
+                    g.prefab_source = source;
+                    g.prefab_root = is_root;
+                    g.prefab_overrides = overrides;
+                    g.prefab_removed = removed;
+                }
+            }
+            {
+                let mut tr = scene.transform_mut(dst);
+                tr.local_position = tf_copy.0;
+                tr.local_rotation = tf_copy.1;
+                tr.local_scale = tf_copy.2;
+            }
+            created.insert(src, dst);
+
+            for src_cid in comp_ids {
+                copy_buf.reset_write();
+                let Some((ty, enabled)) = scene.inspect_component_untracked(src_cid, |e| {
+                    let ty = e.data.type_name();
+                    let en = e.enabled;
+                    e.data.describe(&mut copy_buf);
+                    (ty, en)
+                }) else {
+                    continue;
+                };
+                let Some(dst_cid) = scene.add_component(dst, ty) else { continue };
+                copy_buf.reset_read();
+                let e = scene.component_mut(dst_cid).expect("just added");
+                e.enabled = enabled;
+                e.data.describe(&mut copy_buf);
+                if e.data.is::<ScriptComponent>() {
+                    scripts.push(dst_cid);
+                }
+                all_components.push(dst_cid);
+            }
+        }
+
+        // Pass 2: parent links.
+        for &(src, src_parent) in &order {
+            let dst = created[&src];
+            if src_parent != NULL_ID {
+                let dst_parent = created[&src_parent];
+                scene.set_parent(dst, Some(dst_parent), false, None);
+            } else if parent.is_some() {
+                scene.set_parent(dst, parent, false, None);
+            }
+        }
+
+        // Pass 3: remap internal object references.
+        for cid in scripts {
+            if let Some(sc) = scene.get_as_mut::<ScriptComponent>(cid) {
+                Self::remap_refs(&mut sc.fields, &created, false);
+            }
+        }
+        let translate = |old: ObjectId| -> ObjectId {
+            if old == 0 {
+                return 0;
+            }
+            created.get(&old).copied().unwrap_or(old)
+        };
+        for cid in all_components {
+            if let Some(e) = scene.component_mut(cid) {
+                e.data.remap_object_refs(&translate);
+            }
+        }
+        created.get(&root).copied()
     }
 
     /// A single object subtree (duplicate, copy/paste, script Instantiate). Prefab links are kept on request.
@@ -403,4 +538,127 @@ pub fn describe_to_json(c: &mut dyn crate::Component) -> Map<String, Json> {
     let mut props = Map::new();
     c.describe(&mut JsonWriter::new(&mut props));
     props
+}
+
+enum CopyVal {
+    Bool(bool),
+    Int(i32),
+    Float(f32),
+    Text(String),
+    Vec3(Vec3),
+    Quat(Quat),
+    Color(Color),
+    Raw(Json),
+}
+
+/// Flat in-memory `Archive` for fast component cloning without `serde_json::Map` DOM overhead.
+#[derive(Default)]
+struct CopyArchive {
+    vals: Vec<CopyVal>,
+    cursor: usize,
+    reading: bool,
+}
+
+impl CopyArchive {
+    fn reset_write(&mut self) {
+        self.vals.clear();
+        self.cursor = 0;
+        self.reading = false;
+    }
+    fn reset_read(&mut self) {
+        self.cursor = 0;
+        self.reading = true;
+    }
+}
+
+impl Archive for CopyArchive {
+    fn reading(&self) -> bool {
+        self.reading
+    }
+    fn bool(&mut self, _p: &PropInfo, x: &mut bool) {
+        if self.reading {
+            if let Some(CopyVal::Bool(v)) = self.vals.get(self.cursor) {
+                *x = *v;
+            }
+            self.cursor += 1;
+        } else {
+            self.vals.push(CopyVal::Bool(*x));
+        }
+    }
+    fn int(&mut self, _p: &PropInfo, x: &mut i32) {
+        if self.reading {
+            if let Some(CopyVal::Int(v)) = self.vals.get(self.cursor) {
+                *x = *v;
+            }
+            self.cursor += 1;
+        } else {
+            self.vals.push(CopyVal::Int(*x));
+        }
+    }
+    fn float(&mut self, _p: &PropInfo, x: &mut f32) {
+        if self.reading {
+            if let Some(CopyVal::Float(v)) = self.vals.get(self.cursor) {
+                *x = *v;
+            }
+            self.cursor += 1;
+        } else {
+            self.vals.push(CopyVal::Float(*x));
+        }
+    }
+    fn text(&mut self, _p: &PropInfo, x: &mut String) {
+        if self.reading {
+            if let Some(CopyVal::Text(v)) = self.vals.get_mut(self.cursor) {
+                *x = std::mem::take(v);
+            }
+            self.cursor += 1;
+        } else {
+            self.vals.push(CopyVal::Text(x.clone()));
+        }
+    }
+    fn vector(&mut self, _p: &PropInfo, x: &mut Vec3) {
+        if self.reading {
+            if let Some(CopyVal::Vec3(v)) = self.vals.get(self.cursor) {
+                *x = *v;
+            }
+            self.cursor += 1;
+        } else {
+            self.vals.push(CopyVal::Vec3(*x));
+        }
+    }
+    fn rotation(&mut self, _p: &PropInfo, x: &mut Quat) {
+        if self.reading {
+            if let Some(CopyVal::Quat(v)) = self.vals.get(self.cursor) {
+                *x = *v;
+            }
+            self.cursor += 1;
+        } else {
+            self.vals.push(CopyVal::Quat(*x));
+        }
+    }
+    fn colour(&mut self, _p: &PropInfo, x: &mut Color) {
+        if self.reading {
+            if let Some(CopyVal::Color(v)) = self.vals.get(self.cursor) {
+                *x = *v;
+            }
+            self.cursor += 1;
+        } else {
+            self.vals.push(CopyVal::Color(*x));
+        }
+    }
+    fn choice(&mut self, p: &PropInfo, x: &mut i32, _names: &[&str]) {
+        self.int(p, x);
+    }
+    fn asset_ref(&mut self, p: &PropInfo, x: &mut String) {
+        self.text(p, x);
+    }
+    fn raw(&mut self, _p: &PropInfo, x: &mut Json) {
+        if self.reading {
+            if let Some(CopyVal::Raw(v)) = self.vals.get_mut(self.cursor) {
+                *x = std::mem::take(v);
+            }
+            self.cursor += 1;
+        } else {
+            self.vals.push(CopyVal::Raw(x.clone()));
+        }
+    }
 }

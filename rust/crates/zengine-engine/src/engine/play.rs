@@ -93,12 +93,12 @@ impl Engine {
             log_error!("All compiler errors have to be fixed before you can enter Play Mode.");
             return false;
         }
-        {
+        if self.is_editor() {
             let mut s = self.scene.borrow_mut();
             s.begin_recording();
             *self.snapshot_scene_path.borrow_mut() = s.path.clone();
+            self.play_recording.set(true);
         }
-        self.play_recording.set(true);
         self.time.set(0.0);
         self.unscaled_time.set(0.0);
         self.fixed_time.set(0.0);
@@ -521,34 +521,34 @@ impl Engine {
             }
         }
         {
-            let _p = profile!("Particles");
             let mut scene = self.scene.borrow_mut();
-            let wind = WindZone::collect(&scene);
-            let gravity = self.physics.borrow().gravity;
-            let active: Vec<(usize, EmitterTransform)> = scene
-                .entries::<ParticleSystem>()
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.enabled && scene.active_in_hierarchy(e.owner))
-                .map(|(idx, e)| (idx, EmitterTransform::of(&scene, e.owner)))
-                .collect();
-            if active.len() >= 2 && !cfg!(target_os = "emscripten") {
-                let entries = scene.entries_mut::<ParticleSystem>();
-                let jobs: Vec<(usize, std::sync::Mutex<ParticleSystem>, EmitterTransform)> = active
-                    .into_iter()
-                    .map(|(idx, emitter)| (idx, std::sync::Mutex::new(std::mem::take(&mut entries[idx].data)), emitter))
+            if !scene.entries::<ParticleSystem>().is_empty() {
+                let _p = profile!("Particles");
+                let wind = WindZone::collect(&scene);
+                let gravity = self.physics.borrow().gravity;
+                let active: Vec<(usize, EmitterTransform)> = scene
+                    .entries::<ParticleSystem>()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.enabled && scene.active_in_hierarchy(e.owner))
+                    .map(|(idx, e)| (idx, EmitterTransform::of(&scene, e.owner)))
                     .collect();
-                zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
-                    let mut ps = jobs[i].1.lock().unwrap_or_else(|e| e.into_inner());
-                    ps.simulate(dt, gravity, Some(&wind), Some(&jobs[i].2));
-                });
-                for (idx, ps, _) in jobs {
-                    entries[idx].data = ps.into_inner().unwrap_or_else(|e| e.into_inner());
-                }
-            } else if !active.is_empty() {
-                let entries = scene.entries_mut::<ParticleSystem>();
-                for (idx, emitter) in active {
-                    entries[idx].data.simulate(dt, gravity, Some(&wind), Some(&emitter));
+                if active.len() >= 2 && !cfg!(target_os = "emscripten") {
+                    let entries = scene.entries_mut::<ParticleSystem>();
+                    // SAFETY: every index in `active` is distinct (produced by `enumerate()`), so parallel workers
+                    // access strictly disjoint elements of `entries`.
+                    let base = entries.as_mut_ptr() as usize;
+                    zengine_platform::JobSystem::get().parallel_for(active.len(), |i| {
+                        let (idx, emitter) = active[i];
+                        let entry =
+                            unsafe { &mut *(base as *mut zengine_scene::ComponentEntry<ParticleSystem>).add(idx) };
+                        entry.data.simulate(dt, gravity, Some(&wind), Some(&emitter));
+                    });
+                } else if !active.is_empty() {
+                    let entries = scene.entries_mut::<ParticleSystem>();
+                    for (idx, emitter) in active {
+                        entries[idx].data.simulate(dt, gravity, Some(&wind), Some(&emitter));
+                    }
                 }
             }
         }

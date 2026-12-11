@@ -5,9 +5,9 @@
 //! a layer moves its tiles. A Tilemap stores cells (x, y) -> tile asset + per-cell flip / rotation / tint.
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
-use zengine_core::{Json, ObjectId};
+use zengine_core::{FastMap, Json, ObjectId};
 use zengine_math::{Color, Vec2, Vec3};
 
 use super::physics2d::{COLLIDER2D_FAMILY, Collider2DBase};
@@ -152,7 +152,7 @@ pub struct Tilemap {
     pub tile_anchor: Vec3,
     pub animation_frame_rate: f32,
     tiles: Vec<String>,
-    cells: HashMap<i64, TileCell>,
+    cells: FastMap<i64, TileCell>,
     revision: u64,
     /// Serialized cells (rebuilt when the revision changes).
     cells_json: (u64, Json, Json, Json),
@@ -167,7 +167,7 @@ impl Default for Tilemap {
             tile_anchor: Vec3::new(0.5, 0.5, 0.0),
             animation_frame_rate: 1.0,
             tiles: Vec::new(),
-            cells: HashMap::new(),
+            cells: FastMap::default(),
             revision: 1,
             cells_json: (0, Json::Null, Json::Null, Json::Null),
             resolve_cache: None,
@@ -264,7 +264,7 @@ impl Tilemap {
         self.revision += 1;
     }
 
-    pub fn cells(&self) -> &HashMap<i64, TileCell> {
+    pub fn cells(&self) -> &FastMap<i64, TileCell> {
         &self.cells
     }
 

@@ -82,10 +82,12 @@ impl JobSystem {
             (0..count).for_each(f);
             return;
         }
-        // Every participant takes the next index until none is left.
+        // Every participant takes chunks until none is left.
         let helpers = self.workers.min(count - 1);
+        let participants = helpers + 1;
+        let chunk = (count / (participants * 4)).max(1);
         let shared = Arc::new(Shared {
-            next: AtomicUsize::new(0),
+            next: CacheAligned(AtomicUsize::new(0)),
             running: Mutex::new(helpers),
             done: Condvar::new(),
             panicked: Mutex::new(None),
@@ -96,26 +98,30 @@ impl JobSystem {
         let f_ptr = SyncPtr(unsafe {
             std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f_dyn)
         });
-        for _ in 0..helpers {
-            let s = shared.clone();
-            self.submit(move || {
-                let fp = f_ptr;
-                // SAFETY: see above.
-                let f = unsafe { &*fp.0 };
-                if let Err(p) = catch_unwind(AssertUnwindSafe(|| work(f, &s.next, count))) {
-                    s.next.store(count, Ordering::Relaxed);
-                    *lock(&s.panicked) = Some(p);
-                }
-                let mut r = lock(&s.running);
-                *r -= 1;
-                if *r == 0 {
-                    s.done.notify_all();
-                }
-            });
+        {
+            let mut jobs = lock(&self.queue.jobs);
+            for _ in 0..helpers {
+                let s = shared.clone();
+                jobs.push_back(Box::new(move || {
+                    let fp = f_ptr;
+                    // SAFETY: see above.
+                    let f = unsafe { &*fp.0 };
+                    if let Err(p) = catch_unwind(AssertUnwindSafe(|| work(f, &s.next.0, count, chunk))) {
+                        s.next.0.store(count, Ordering::Relaxed);
+                        *lock(&s.panicked) = Some(p);
+                    }
+                    let mut r = lock(&s.running);
+                    *r -= 1;
+                    if *r == 0 {
+                        s.done.notify_all();
+                    }
+                }));
+            }
         }
-        let mine = catch_unwind(AssertUnwindSafe(|| work(&f, &shared.next, count)));
+        self.queue.wake.notify_all();
+        let mine = catch_unwind(AssertUnwindSafe(|| work(&f, &shared.next.0, count, chunk)));
         if mine.is_err() {
-            shared.next.store(count, Ordering::Relaxed);
+            shared.next.0.store(count, Ordering::Relaxed);
         }
         let mut r = lock(&shared.running);
         while *r > 0 {
@@ -131,8 +137,11 @@ impl JobSystem {
     }
 }
 
+#[repr(align(64))]
+struct CacheAligned<T>(T);
+
 struct Shared {
-    next: AtomicUsize,
+    next: CacheAligned<AtomicUsize>,
     running: Mutex<usize>,
     done: Condvar,
     panicked: Mutex<Option<Box<dyn Any + Send>>>,
@@ -143,13 +152,16 @@ struct SyncPtr(*const (dyn Fn(usize) + Sync + 'static));
 // SAFETY: the pointee is `Sync`, so using it from several threads is sound.
 unsafe impl Send for SyncPtr {}
 
-fn work(f: &(dyn Fn(usize) + Sync), next: &AtomicUsize, count: usize) {
+fn work(f: &(dyn Fn(usize) + Sync), next: &AtomicUsize, count: usize, chunk: usize) {
     loop {
-        let i = next.fetch_add(1, Ordering::Relaxed);
-        if i >= count {
+        let start = next.fetch_add(chunk, Ordering::Relaxed);
+        if start >= count {
             break;
         }
-        f(i);
+        let end = (start + chunk).min(count);
+        for i in start..end {
+            f(i);
+        }
     }
 }
 

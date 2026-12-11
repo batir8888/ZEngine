@@ -8,10 +8,11 @@
 //! Profiler window can show a call tree with self times. Tracks also count their calls per frame.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
+
+use zengine_core::FastMap;
 
 pub const HISTORY: usize = 240;
 
@@ -34,11 +35,13 @@ pub struct Track {
     pub accum_calls: u32,
     /// Frames recorded since the track appeared or the last reset.
     samples: usize,
+    /// Running sum of `history` values for O(1) average updates.
+    history_sum: f64,
 }
 
 #[derive(Default)]
 pub struct Profiler {
-    index: HashMap<&'static str, usize>,
+    index: FastMap<&'static str, usize>,
     /// Stable order of first use.
     tracks: Vec<Track>,
     write_index: usize,
@@ -77,6 +80,7 @@ impl Profiler {
                 accum: 0.0,
                 accum_calls: 0,
                 samples: 0,
+                history_sum: 0.0,
             });
             self.tracks.len() - 1
         });
@@ -89,6 +93,7 @@ impl Profiler {
     pub fn next_frame(&mut self) {
         for t in &mut self.tracks {
             let v = t.accum as f32;
+            let old = t.history[self.write_index];
             t.history[self.write_index] = v;
             t.calls[self.write_index] = t.accum_calls;
             t.last = v;
@@ -96,10 +101,18 @@ impl Profiler {
             t.accum = 0.0;
             t.accum_calls = 0;
             t.samples = (t.samples + 1).min(HISTORY);
-            // Average and peak over the visible history (slots older than the track hold zeros).
-            let sum: f64 = t.history.iter().map(|&h| h as f64).sum();
-            t.average = (sum / t.samples as f64) as f32;
-            t.peak = t.history.iter().copied().fold(0.0, f32::max);
+            // Maintain running sum in O(1); resync periodically when ring wraps to prevent float drift.
+            if self.write_index == 0 {
+                t.history_sum = t.history.iter().map(|&h| h as f64).sum();
+            } else {
+                t.history_sum = (t.history_sum - old as f64 + v as f64).max(0.0);
+            }
+            t.average = (t.history_sum / t.samples as f64) as f32;
+            if v >= t.peak {
+                t.peak = v;
+            } else if old >= t.peak {
+                t.peak = t.history.iter().copied().fold(0.0, f32::max);
+            }
         }
         self.write_index = (self.write_index + 1) % HISTORY;
         self.frames += 1;
@@ -146,6 +159,7 @@ impl Profiler {
             t.average = 0.0;
             t.peak = 0.0;
             t.samples = 0;
+            t.history_sum = 0.0;
         }
         self.frames = 0;
     }
