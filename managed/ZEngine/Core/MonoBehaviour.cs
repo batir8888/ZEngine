@@ -16,6 +16,7 @@ namespace ZEngine
             if (instance == null) throw new InvalidOperationException("StartCoroutine called on a script that is not running");
             var co = new Coroutine(routine);
             instance.Coroutines.Add(co);
+            ScriptHost.RegisterCoroutineHost(instance);
             return co;
         }
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using ZEngine.Collections;
 using ZEngine.Jobs;
@@ -202,26 +203,77 @@ namespace ZEngine.Entities
         bool AccessReadOnly { get; }
     }
 
-    // The component lookups and handles among the fields of a job struct (found once per job type).
+    // The component lookups and handles among the fields of a job struct (compiled once per job type, zero boxing).
     internal static class JobComponentAccess<TJob> where TJob : struct
     {
-        static readonly FieldInfo[] s_fields = Find();
+        delegate void Collector(ref TJob job, ref QueryBuilderState q);
+        static readonly Collector? s_collect = Build();
 
-        static FieldInfo[] Find()
+        static Collector? Build()
         {
-            var list = new List<FieldInfo>();
+            var fields = new List<FieldInfo>();
             foreach (FieldInfo f in typeof(TJob).GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
-                if (typeof(IComponentAccess).IsAssignableFrom(f.FieldType)) list.Add(f);
-            return list.ToArray();
+                if (typeof(IComponentAccess).IsAssignableFrom(f.FieldType)) fields.Add(f);
+            if (fields.Count == 0) return null;
+
+            MethodInfo getTypeIndex = typeof(IComponentAccess).GetProperty(nameof(IComponentAccess.AccessTypeIndex))!.GetGetMethod()!;
+            MethodInfo getReadOnly = typeof(IComponentAccess).GetProperty(nameof(IComponentAccess.AccessReadOnly))!.GetGetMethod()!;
+            MethodInfo addAll = typeof(QueryBuilderState).GetMethod(nameof(QueryBuilderState.AddAll), BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)!;
+
+            var dm = new DynamicMethod(
+                "CollectAccess_" + typeof(TJob).Name,
+                typeof(void),
+                new[] { typeof(TJob).MakeByRefType(), typeof(QueryBuilderState).MakeByRefType() },
+                typeof(JobComponentAccess<TJob>),
+                skipVisibility: true);
+            ILGenerator il = dm.GetILGenerator();
+            LocalBuilder typeIdx = il.DeclareLocal(typeof(int));
+            foreach (FieldInfo f in fields)
+            {
+                Label skip = il.DefineLabel();
+                if (f.FieldType.IsValueType)
+                {
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldflda, f);
+                    il.Emit(OpCodes.Constrained, f.FieldType);
+                    il.Emit(OpCodes.Callvirt, getTypeIndex);
+                }
+                else
+                {
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldfld, f);
+                    il.Emit(OpCodes.Brfalse, skip);
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldfld, f);
+                    il.Emit(OpCodes.Callvirt, getTypeIndex);
+                }
+                il.Emit(OpCodes.Stloc, typeIdx);
+                il.Emit(OpCodes.Ldloc, typeIdx);
+                il.Emit(OpCodes.Brfalse, skip);
+
+                il.Emit(OpCodes.Ldarg_1);
+                il.Emit(OpCodes.Ldloc, typeIdx);
+                if (f.FieldType.IsValueType)
+                {
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldflda, f);
+                    il.Emit(OpCodes.Constrained, f.FieldType);
+                    il.Emit(OpCodes.Callvirt, getReadOnly);
+                }
+                else
+                {
+                    il.Emit(OpCodes.Ldarg_0);
+                    il.Emit(OpCodes.Ldfld, f);
+                    il.Emit(OpCodes.Callvirt, getReadOnly);
+                }
+                il.Emit(OpCodes.Call, addAll);
+                il.MarkLabel(skip);
+            }
+            il.Emit(OpCodes.Ret);
+            return (Collector)dm.CreateDelegate(typeof(Collector));
         }
 
-        internal static void Collect(ref TJob job, ref QueryBuilderState q)
-        {
-            if (s_fields.Length == 0) return;
-            object boxed = job;
-            foreach (FieldInfo f in s_fields)
-                if (f.GetValue(boxed) is IComponentAccess a && a.AccessTypeIndex != 0) q.AddAll(a.AccessTypeIndex, a.AccessReadOnly);
-        }
+        internal static void Collect(ref TJob job, ref QueryBuilderState q) => s_collect?.Invoke(ref job, ref q);
     }
 
     internal static unsafe class EntityJobs
@@ -326,10 +378,13 @@ namespace ZEngine.Entities
                 after => JobScheduler.Schedule<JobChunkData<T>, JobChunkRunner<T>>(ref data, count, 1, parallel, after));
         }
 
+        [ThreadStatic] static List<nint>? t_chunkScratch;
+
         // The query's chunks as they are now (structural changes complete the job before they move anything).
         internal static NativeArray<EntityJobChunk> CollectChunks(EntityQueryData q, ChangeFilter filter)
         {
-            var list = new List<nint>();
+            List<nint> list = t_chunkScratch ??= new List<nint>(32);
+            list.Clear();
             var it = new ChunkIterator(q, filter, false);
             while (it.Next(out Chunk* c))
                 if (c->Count > 0) list.Add((nint)c);
