@@ -328,9 +328,11 @@ fn slot(parent: Element, next: &mut usize, op: i32, key: &str, make: &dyn Fn() -
     let mut e = None;
     if *next < parent.child_count() {
         let c = parent.child_at(*next);
-        let j = c.user_json();
-        if j.get("op").and_then(|v| v.as_i64()) == Some(op as i64) && j.get("key").and_then(|v| v.as_str()) == Some(key)
-        {
+        let matches = c.read_user_json(|j| {
+            j.get("op").and_then(|v| v.as_i64()) == Some(op as i64)
+                && j.get("key").and_then(|v| v.as_str()) == Some(key)
+        });
+        if matches {
             e = Some(c);
         } else {
             trim_from(parent, *next);
@@ -383,8 +385,12 @@ pub fn take(op: i32, key: &str, make: &dyn Fn() -> Owned) -> Option<Element> {
                 if let Some(l) = f.line {
                     trim_from(l, f.line_next);
                 }
-                let k = format!("{}", indent as f64);
-                let (l, _) = slot(f.parent, &mut f.next, -100, &k, &|| {
+                let indent_key: std::borrow::Cow<'static, str> = if indent == 0.0 {
+                    std::borrow::Cow::Borrowed("0")
+                } else {
+                    std::borrow::Cow::Owned(format!("{}", indent as f64))
+                };
+                let (l, _) = slot(f.parent, &mut f.next, -100, &indent_key, &|| {
                     let l = VisualElement::new();
                     l.add_class("imtk-line");
                     if indent > 0.0 {

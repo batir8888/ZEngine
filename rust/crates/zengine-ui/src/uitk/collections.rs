@@ -927,6 +927,11 @@ impl Handle<TreeView> {
     pub fn rows(self) -> Vec<TreeRow> {
         self.kind().rows.borrow().clone()
     }
+    pub fn with_rows<R>(self, f: impl FnOnce(&[TreeRow]) -> R) -> R {
+        let k = self.kind();
+        let r = k.rows.borrow();
+        f(&r)
+    }
     pub fn is_expanded(self, id: u64) -> bool {
         let k = self.kind();
         k.expanded_by_default.get() != k.toggled.borrow().contains(&id)

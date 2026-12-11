@@ -530,25 +530,26 @@ impl EditorApp {
             let count = (sv.viewport().layout().h / row_h).ceil() as usize + 1;
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (first, count, self.hierarchy_uitk.shared.borrow().hovered_row).hash(&mut h);
-            let rows = tree.rows();
             let scene = self.scene();
-            for r in rows.iter().skip(first).take(count) {
-                r.id.hash(&mut h);
-                if decode_row(r.id).is_some() {
-                    continue;
+            tree.with_rows(|rows| {
+                for r in rows.iter().skip(first).take(count) {
+                    r.id.hash(&mut h);
+                    if decode_row(r.id).is_some() {
+                        continue;
+                    }
+                    let id = r.id as ObjectId;
+                    if let Some(g) = scene.get(id) {
+                        g.name.hash(&mut h);
+                        (
+                            scene.active_in_hierarchy(id),
+                            prefab::is_instance(&scene, id),
+                            self.scene_hidden.contains(&id),
+                            self.scene_pick_locked.contains(&id),
+                        )
+                            .hash(&mut h);
+                    }
                 }
-                let id = r.id as ObjectId;
-                if let Some(g) = scene.get(id) {
-                    g.name.hash(&mut h);
-                    (
-                        scene.active_in_hierarchy(id),
-                        prefab::is_instance(&scene, id),
-                        self.scene_hidden.contains(&id),
-                        self.scene_pick_locked.contains(&id),
-                    )
-                        .hash(&mut h);
-                }
-            }
+            });
             drop(scene);
             let sig = h.finish();
             if sig != self.hierarchy_uitk.rows_sig {
@@ -579,10 +580,30 @@ impl EditorApp {
             }
             self.hierarchy_uitk.shared.borrow_mut().last_selection = want;
         }
-        let order: Vec<ObjectId> =
-            tree.rows().iter().filter(|r| decode_row(r.id).is_none()).map(|r| r.id as ObjectId).collect();
-        self.hierarchy_order_prev = order.clone();
-        self.hierarchy_order = order;
+        let order_changed = tree.with_rows(|rows| {
+            let mut n = 0usize;
+            for r in rows {
+                if decode_row(r.id).is_none() {
+                    if self.hierarchy_order.get(n).copied() != Some(r.id as ObjectId) {
+                        return true;
+                    }
+                    n += 1;
+                }
+            }
+            n != self.hierarchy_order.len()
+        });
+        if order_changed {
+            self.hierarchy_order_prev.clear();
+            self.hierarchy_order_prev.extend_from_slice(&self.hierarchy_order);
+            self.hierarchy_order.clear();
+            tree.with_rows(|rows| {
+                self.hierarchy_order
+                    .extend(rows.iter().filter(|r| decode_row(r.id).is_none()).map(|r| r.id as ObjectId));
+            });
+            if self.hierarchy_order_prev.is_empty() {
+                self.hierarchy_order_prev.extend_from_slice(&self.hierarchy_order);
+            }
+        }
 
         // Rename in place: a text field over the row (F2, context menu "Rename").
         if self.renaming_object != 0 && self.hierarchy_uitk.renaming != self.renaming_object {

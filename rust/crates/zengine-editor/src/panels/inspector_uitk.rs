@@ -1058,23 +1058,26 @@ impl EditorApp {
         if rebuilt || go != st.overrides_go || frame - st.overrides_frame >= 10 || frame < st.overrides_frame {
             self.inspector_uitk.overrides_frame = frame;
             self.inspector_uitk.overrides_go = go;
-            let overrides = {
+            let (is_prefab, overrides) = {
                 let mut db = self.engine.db().borrow_mut();
                 let mut scene = self.engine.scene().borrow_mut();
                 if prefab::is_instance(&scene, go) {
-                    prefab::overrides(&mut db, &mut scene, go)
+                    (true, prefab::overrides(&mut db, &mut scene, go))
                 } else {
-                    HashSet::new()
+                    (false, HashSet::new())
                 }
             };
-            root.visit(&mut |e| {
-                if let Some(o) = e.user_value("override").and_then(|v| v.as_str().map(str::to_string)) {
-                    let on = overrides.contains(&o);
-                    if e.has_class("zengine-field--overridden") != on {
+            if is_prefab || !self.inspector_uitk.overrides.is_empty() {
+                root.visit(&mut |e| {
+                    let on_opt =
+                        e.read_user_json(|j| j.get("override").and_then(|v| v.as_str()).map(|o| overrides.contains(o)));
+                    if let Some(on) = on_opt
+                        && e.has_class("zengine-field--overridden") != on
+                    {
                         e.enable_class("zengine-field--overridden", on);
                     }
-                }
-            });
+                });
+            }
             self.inspector_uitk.overrides = overrides;
         }
         if rebuilt || self.inspector_uitk.filter != self.inspector_uitk.filter_applied {

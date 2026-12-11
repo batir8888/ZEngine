@@ -520,49 +520,8 @@ fn measure_text_size(tx: &UIText, db: &AssetDatabase, max_w: f32) -> Vec2 {
     if let Some(last) = lines_w.last_mut() {
         *last = (*last).max(pen);
     }
+    let line_count = lines_w.len();
     let w = lines_w.into_iter().fold(0.0f32, f32::max);
-    let h = atlas.line_height * k * (tx.text.lines().count().max(1) as f32).max(1.0);
-    // Use actual wrapped line count from pen wraps.
-    let line_count = {
-        let mut count = 1usize;
-        let mut p = 0.0f32;
-        let mut pr = 0u32;
-        for tok in &tokens {
-            match tok {
-                RichToken::Newline => {
-                    count += 1;
-                    p = 0.0;
-                    pr = 0;
-                }
-                RichToken::Glyph { cp, size_scale, .. } => {
-                    if let Some(gi) = atlas.glyph(*cp) {
-                        let sk = k * *size_scale;
-                        let adv = gi.advance * sk;
-                        if pr != 0 {
-                            p += atlas.kerning(pr, *cp) * sk;
-                        }
-                        if p + adv > limit && p > 0.0 {
-                            count += 1;
-                            p = 0.0;
-                        }
-                        p += adv;
-                        pr = *cp;
-                    }
-                }
-                RichToken::Sprite { size_scale, .. } => {
-                    let sz = atlas.line_height * k * *size_scale * 0.9;
-                    if p + sz > limit && p > 0.0 {
-                        count += 1;
-                        p = 0.0;
-                    }
-                    p += sz;
-                    pr = 0;
-                }
-            }
-        }
-        count
-    };
-    let _ = h;
     Vec2::new(w, atlas.line_height * k * line_count as f32)
 }
 
@@ -1628,6 +1587,10 @@ impl UiSystem {
                 sl.value = next;
                 self.events.push(UiEvent { component: sid, kind: UiEventKind::ValueChanged, value: next });
             }
+            return;
+        }
+
+        if !inp.tab_next && !inp.tab_prev && inp.nav_x == 0 && inp.nav_y == 0 && !inp.submit {
             return;
         }
 
