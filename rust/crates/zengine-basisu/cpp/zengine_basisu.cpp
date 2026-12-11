@@ -248,22 +248,20 @@ uint32_t zb_ktx2_transcode(void* t, uint32_t level, uint32_t format, uint8_t* ou
 // Unpacks one 4x4 block of BC1 (1), BC3 (3), BC4 (4), BC5 (5) or BC7 (7) into 16 RGBA8 pixels (64 bytes).
 // For BC5, B holds reconstructed tangent-space Z so RGBA8 fallbacks work with both RG and RGB normal readers.
 // Returns 1 on success, 0 on unknown format.
-uint32_t zb_unpack_bc_block(uint32_t format, const uint8_t* block, uint8_t* out_rgba) {
-    zb_transcoder_init();
-    basist::color_rgba pixels[16];
+static inline uint32_t unpack_block_inner(uint32_t format, const uint8_t* block, basist::color_rgba pixels[16]) {
     switch (format) {
         case 1:
             basist::bcu::unpack_bc1(block, pixels, true, false);
-            break;
+            return 1;
         case 3:
             basist::bcu::unpack_bc3(block, pixels);
-            break;
+            return 1;
         case 4:
             for (int i = 0; i < 16; i++) {
                 pixels[i].set(0, 0, 0, 255);
             }
             basist::bcu::unpack_bc4(block, &pixels[0].r, sizeof(basist::color_rgba));
-            break;
+            return 1;
         case 5:
             for (int i = 0; i < 16; i++) {
                 pixels[i].set(128, 128, 255, 255);
@@ -278,15 +276,34 @@ uint32_t zb_unpack_bc_block(uint32_t format, const uint8_t* block, uint8_t* out_
                 pixels[i].b = static_cast<uint8_t>(b < 0 ? 0 : (b > 255 ? 255 : b));
                 pixels[i].a = 255;
             }
-            break;
+            return 1;
         case 7:
-            if (!basist::bc7u::unpack_bc7(block, pixels)) {
+            return basist::bc7u::unpack_bc7(block, pixels) ? 1 : 0;
+        case 10:
+            unpack_etc2_rgb_block(block, pixels);
+            return 1;
+        case 11:
+            unpack_etc2_rgb_block(block + 8, pixels);
+            unpack_eac_alpha_block(block, pixels);
+            return 1;
+        case 12: {
+            astc_helpers::log_astc_block log_blk;
+            if (!astc_helpers::unpack_block(block, log_blk, 4, 4) ||
+                !astc_helpers::decode_block(log_blk, pixels, 4, 4, astc_helpers::cDecodeModeLDR8)) {
                 return 0;
             }
-            break;
+            return 1;
+        }
         default:
             return 0;
     }
+}
+
+uint32_t zb_unpack_bc_block(uint32_t format, const uint8_t* block, uint8_t* out_rgba) {
+    if (format > 7u) return 0;
+    zb_transcoder_init();
+    basist::color_rgba pixels[16];
+    if (!unpack_block_inner(format, block, pixels)) return 0;
     std::memcpy(out_rgba, pixels, 64);
     return 1;
 }
@@ -294,31 +311,32 @@ uint32_t zb_unpack_bc_block(uint32_t format, const uint8_t* block, uint8_t* out_
 // Unpacks one 4x4 compressed block of `format`: BC1/3/4/5/7, Etc2Rgb (10), Etc2Rgba (11) or Astc4x4 (12)
 // into 16 RGBA8 pixels (64 bytes). Returns 1 on success, 0 on error or unknown format.
 uint32_t zb_unpack_block(uint32_t format, const uint8_t* block, uint8_t* out_rgba) {
-    if (format <= 7u) {
-        return zb_unpack_bc_block(format, block, out_rgba);
-    }
     zb_transcoder_init();
     basist::color_rgba pixels[16];
-    switch (format) {
-        case 10:
-            unpack_etc2_rgb_block(block, pixels);
-            break;
-        case 11:
-            unpack_etc2_rgb_block(block + 8, pixels);
-            unpack_eac_alpha_block(block, pixels);
-            break;
-        case 12: {
-            astc_helpers::log_astc_block log_blk;
-            if (!astc_helpers::unpack_block(block, log_blk, 4, 4) ||
-                !astc_helpers::decode_block(log_blk, pixels, 4, 4, astc_helpers::cDecodeModeLDR8)) {
-                return 0;
-            }
-            break;
-        }
-        default:
-            return 0;
-    }
+    if (!unpack_block_inner(format, block, pixels)) return 0;
     std::memcpy(out_rgba, pixels, 64);
+    return 1;
+}
+
+// Unpacks an entire `width x height` image of 4x4 blocks in a single FFI call (one init, direct row writes).
+uint32_t zb_unpack_image(uint32_t format, const uint8_t* blocks, uint32_t width, uint32_t height, uint32_t stride,
+                         uint8_t* out_rgba) {
+    zb_transcoder_init();
+    const uint32_t bx = (width + 3) / 4;
+    const uint32_t by = (height + 3) / 4;
+    basist::color_rgba pixels[16];
+    for (uint32_t y = 0; y < by; y++) {
+        const uint32_t rows = (height - y * 4 < 4) ? (height - y * 4) : 4;
+        for (uint32_t x = 0; x < bx; x++) {
+            const uint8_t* blk = blocks + (size_t(y) * bx + x) * stride;
+            if (!unpack_block_inner(format, blk, pixels)) return 0;
+            const uint32_t cols = (width - x * 4 < 4) ? (width - x * 4) : 4;
+            for (uint32_t j = 0; j < rows; j++) {
+                uint8_t* dst = out_rgba + (size_t(y * 4 + j) * width + x * 4) * 4;
+                std::memcpy(dst, &pixels[j * 4], size_t(cols) * 4);
+            }
+        }
+    }
     return 1;
 }
 

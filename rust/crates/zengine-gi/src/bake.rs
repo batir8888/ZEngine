@@ -351,14 +351,19 @@ fn run(shared: &Shared) {
         if complete && let Some(l) = lightmaps.as_mut() {
             complete = trace_texels(shared, l, pass, &progress);
         }
-        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        if complete {
-            s.pass = pass + 1;
+        let finished = if complete {
             let mut data = LightingData { probe_grids: grids.iter().map(finish_grid).collect(), ..Default::default() };
             if let Some(l) = &lightmaps {
                 finish_lightmaps(l, &mut data);
             }
-            s.result = Some((s.pass, Arc::new(data)));
+            Some(Arc::new(data))
+        } else {
+            None
+        };
+        let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(data) = finished {
+            s.pass = pass + 1;
+            s.result = Some((s.pass, data));
         }
         // Cancelled mid-pass: the partial pass was dropped (a resume traces it again).
         s.grids = grids;

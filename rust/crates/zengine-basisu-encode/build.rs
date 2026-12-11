@@ -47,6 +47,12 @@ fn main() {
             }
         }
     }
+    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64") {
+        build.define("BASISU_SUPPORT_SSE", "1");
+        if !compiler.is_like_msvc() {
+            build.flag("-msse4.1");
+        }
+    }
     for d in OFF {
         build.define(d, "0");
     }

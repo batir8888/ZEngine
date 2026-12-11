@@ -137,10 +137,11 @@ impl SkyImage {
     pub fn atmosphere(to_sun: Vec3, sun: Rgb) -> SkyImage {
         let (w, h) = (SKY_WIDTH as usize, SKY_HEIGHT as usize);
         let to_sun = to_sun.normalize();
+        let sun_lit = sun_transmittance(to_sun);
         let mut pixels = Vec::with_capacity(w * h);
         for y in 0..h {
             for x in 0..w {
-                pixels.push(scattered(direction(x, y, w, h), to_sun, sun));
+                pixels.push(scattered(direction(x, y, w, h), to_sun, sun, sun_lit));
             }
         }
         SkyImage::new(pixels, w, h, true)
@@ -262,7 +263,7 @@ pub fn sun_transmittance(to_sun: Vec3) -> Rgb {
 }
 
 /// What the air sends towards the viewer from `dir` under a sun (and, under the horizon, what the ground reflects).
-fn scattered(dir: Vec3, to_sun: Vec3, sun: Rgb) -> Rgb {
+fn scattered(dir: Vec3, to_sun: Vec3, sun: Rgb, sun_lit: Rgb) -> Rgb {
     const STEPS: u32 = 12;
     let r = EARTH + VIEWER;
     let mu = dir.y as f64;
@@ -316,11 +317,10 @@ fn scattered(dir: Vec3, to_sun: Vec3, sun: Rgb) -> Rgb {
     }
     if ground.is_some() {
         let view = extinction(air, haze, air).map(|e| (-e).exp());
-        let lit = sun_transmittance(to_sun);
         for c in 0..3 {
             // The sun and the sky above on the ground, through the air between it and the viewer.
             let sky = 0.2 * sun[c] * to_sun.y.max(0.0).sqrt();
-            out[c] += GROUND[c] * (sun[c] * lit[c] * to_sun.y.max(0.0) + sky) * view[c];
+            out[c] += GROUND[c] * (sun[c] * sun_lit[c] * to_sun.y.max(0.0) + sky) * view[c];
         }
     }
     out

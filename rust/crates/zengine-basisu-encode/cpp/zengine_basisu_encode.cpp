@@ -7,9 +7,12 @@
 #include "../../zengine-basisu/basis_universal/encoder/basisu_gpu_texture.h"
 #include "../../zengine-basisu/basis_universal/encoder/basisu_uastc_hdr_4x4_enc.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 extern "C" {
@@ -33,7 +36,7 @@ void* zb_encode_etc1s(const uint8_t* const* levels, const uint32_t* widths, cons
         images[i].resize(widths[i], heights[i]);
         std::memcpy(images[i].get_ptr(), levels[i], size_t(widths[i]) * heights[i] * 4);
     }
-    uint32_t flags = basisu::cFlagKTX2 | (srgb ? basisu::cFlagSRGB : 0);
+    uint32_t flags = basisu::cFlagKTX2 | basisu::cFlagThreaded | (srgb ? basisu::cFlagSRGB : 0);
     basisu::image_stats stats;
     return basisu::basis_compress_internal(basist::basis_tex_format::cETC1S, &images, nullptr, flags, 0.0f, size,
                                            &stats, quality, effort);
@@ -49,7 +52,7 @@ void* zb_encode_uastc(const uint8_t* const* levels, const uint32_t* widths, cons
         images[i].resize(widths[i], heights[i]);
         std::memcpy(images[i].get_ptr(), levels[i], size_t(widths[i]) * heights[i] * 4);
     }
-    uint32_t flags = basisu::cFlagKTX2 | (srgb ? basisu::cFlagSRGB : 0) |
+    uint32_t flags = basisu::cFlagKTX2 | basisu::cFlagThreaded | (srgb ? basisu::cFlagSRGB : 0) |
                      (pack_level & basisu::cPackUASTCLevelMask);
     basisu::image_stats stats;
     return basisu::basis_compress_internal(basist::basis_tex_format::cUASTC_LDR_4x4, &images, nullptr, flags,
@@ -108,8 +111,29 @@ uint32_t zb_encode_bc(uint32_t format, const uint8_t* rgba, uint32_t width, uint
             } else {
                 bc7e_scalar::bc7e_compress_block_params_init_basic(&p, perceptual);
             }
-            bc7e_scalar::bc7e_compress_blocks(num_blocks, reinterpret_cast<uint64_t*>(out_blocks),
-                                              reinterpret_cast<const uint32_t*>(pixels.data()), &p);
+            const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+            const unsigned threads = (num_blocks >= 512 && hw > 1) ? std::min(hw, num_blocks / 256) : 1;
+            if (threads <= 1) {
+                bc7e_scalar::bc7e_compress_blocks(num_blocks, reinterpret_cast<uint64_t*>(out_blocks),
+                                                  reinterpret_cast<const uint32_t*>(pixels.data()), &p);
+            } else {
+                std::vector<std::thread> pool;
+                pool.reserve(threads - 1);
+                auto run_range = [&](uint32_t start, uint32_t count) {
+                    bc7e_scalar::bc7e_compress_blocks(
+                        count, reinterpret_cast<uint64_t*>(out_blocks + size_t(start) * 16),
+                        reinterpret_cast<const uint32_t*>(pixels.data() + size_t(start) * 16), &p);
+                };
+                const uint32_t per = (num_blocks + threads - 1) / threads;
+                for (unsigned t = 1; t < threads; t++) {
+                    uint32_t s = t * per;
+                    if (s >= num_blocks) break;
+                    uint32_t c = std::min(per, num_blocks - s);
+                    pool.emplace_back(run_range, s, c);
+                }
+                run_range(0, std::min(per, num_blocks));
+                for (auto& th : pool) th.join();
+            }
             return 1;
         }
         default:
@@ -131,8 +155,7 @@ uint32_t zb_encode_bc6h(const float* rgb_f32, uint32_t width, uint32_t height, i
 
     const uint32_t bx = (width + 3) / 4;
     const uint32_t by = (height + 3) / 4;
-    basisu::vector<basisu::astc_hdr_4x4_pack_results> all_results;
-    all_results.reserve(64);
+    const uint32_t num_blocks = bx * by;
 
     auto sanitize = [](float v) -> float {
         if (!std::isfinite(v) || v <= 0.0f) return 0.0f;
@@ -140,44 +163,69 @@ uint32_t zb_encode_bc6h(const float* rgb_f32, uint32_t width, uint32_t height, i
         return v;
     };
 
-    for (uint32_t y = 0; y < by; y++) {
-        for (uint32_t x = 0; x < bx; x++) {
-            float rgb_pixels[16 * 3];
-            basist::half_float half_pixels[16 * 3];
-            for (uint32_t j = 0; j < 4; j++) {
-                uint32_t sy = y * 4 + j;
-                if (sy >= height) sy = height - 1;
-                for (uint32_t i = 0; i < 4; i++) {
-                    uint32_t sx = x * 4 + i;
-                    if (sx >= width) sx = width - 1;
-                    const float* s = rgb_f32 + (size_t(sy) * width + sx) * 3;
-                    const uint32_t k = (j * 4 + i) * 3;
-                    for (uint32_t c = 0; c < 3; c++) {
-                        float v = sanitize(s[c]);
-                        rgb_pixels[k + c] = v;
-                        half_pixels[k + c] = basisu::float_to_half_non_neg_no_nan_inf(v);
+    std::atomic<bool> failed{false};
+    auto encode_rows = [&](uint32_t y0, uint32_t y1) {
+        basisu::vector<basisu::astc_hdr_4x4_pack_results> all_results;
+        all_results.reserve(64);
+        for (uint32_t y = y0; y < y1 && !failed.load(std::memory_order_relaxed); y++) {
+            for (uint32_t x = 0; x < bx; x++) {
+                float rgb_pixels[16 * 3];
+                basist::half_float half_pixels[16 * 3];
+                for (uint32_t j = 0; j < 4; j++) {
+                    uint32_t sy = y * 4 + j;
+                    if (sy >= height) sy = height - 1;
+                    for (uint32_t i = 0; i < 4; i++) {
+                        uint32_t sx = x * 4 + i;
+                        if (sx >= width) sx = width - 1;
+                        const float* s = rgb_f32 + (size_t(sy) * width + sx) * 3;
+                        const uint32_t k = (j * 4 + i) * 3;
+                        for (uint32_t c = 0; c < 3; c++) {
+                            float v = sanitize(s[c]);
+                            rgb_pixels[k + c] = v;
+                            half_pixels[k + c] = basisu::float_to_half_non_neg_no_nan_inf(v);
+                        }
                     }
                 }
-            }
-            all_results.resize(0);
-            if (!basisu::astc_hdr_4x4_enc_block(rgb_pixels, half_pixels, opts, all_results) || all_results.empty()) {
-                return 0;
-            }
-            double best_err = 1e+30;
-            size_t best_idx = 0;
-            for (size_t i = 0; i < all_results.size(); i++) {
-                basist::half_float unpacked[16 * 3];
-                basisu::unpack_bc6h(&all_results[i].m_bc6h_block, unpacked, false);
-                double err = basisu::compute_block_error(16, half_pixels, unpacked, opts);
-                if (i == 0 || err < best_err) {
-                    best_err = err;
-                    best_idx = i;
+                all_results.resize(0);
+                if (!basisu::astc_hdr_4x4_enc_block(rgb_pixels, half_pixels, opts, all_results) ||
+                    all_results.empty()) {
+                    failed.store(true, std::memory_order_relaxed);
+                    return;
                 }
+                double best_err = 1e+30;
+                size_t best_idx = 0;
+                for (size_t i = 0; i < all_results.size(); i++) {
+                    basist::half_float unpacked[16 * 3];
+                    basisu::unpack_bc6h(&all_results[i].m_bc6h_block, unpacked, false);
+                    double err = basisu::compute_block_error(16, half_pixels, unpacked, opts);
+                    if (i == 0 || err < best_err) {
+                        best_err = err;
+                        best_idx = i;
+                    }
+                }
+                std::memcpy(out_blocks + (size_t(y) * bx + x) * 16, &all_results[best_idx].m_bc6h_block, 16);
             }
-            std::memcpy(out_blocks + (size_t(y) * bx + x) * 16, &all_results[best_idx].m_bc6h_block, 16);
         }
+    };
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned threads = (num_blocks >= 256 && by >= 4 && hw > 1) ? std::min(hw, by) : 1;
+    if (threads <= 1) {
+        encode_rows(0, by);
+    } else {
+        std::vector<std::thread> pool;
+        pool.reserve(threads - 1);
+        const uint32_t per = (by + threads - 1) / threads;
+        for (unsigned t = 1; t < threads; t++) {
+            uint32_t y0 = t * per;
+            if (y0 >= by) break;
+            uint32_t y1 = std::min(by, y0 + per);
+            pool.emplace_back(encode_rows, y0, y1);
+        }
+        encode_rows(0, std::min(per, by));
+        for (auto& th : pool) th.join();
     }
-    return 1;
+    return failed.load(std::memory_order_relaxed) ? 0 : 1;
 }
 
 void zb_free(void* p) { basisu::basis_free_data(p); }

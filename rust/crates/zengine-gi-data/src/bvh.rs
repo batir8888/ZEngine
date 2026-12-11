@@ -104,63 +104,76 @@ impl Bvh {
         if count <= LEAF {
             return;
         }
-        // Binned SAH over the longest centroid axis.
+        // Binned SAH across all 3 axes using O(BINS) prefix/suffix scans.
         let ext = cb.max - cb.min;
-        let axis = if ext.x >= ext.y && ext.x >= ext.z {
-            0
-        } else if ext.y >= ext.z {
-            1
-        } else {
-            2
-        };
-        if ext[axis] <= 1e-9 {
-            return;
-        }
-        let bin_of = |c: Vec3| (((c[axis] - cb.min[axis]) / ext[axis] * BINS as f32) as usize).min(BINS - 1);
-        let mut bin_box = [Aabb::default(); BINS];
-        let mut bin_count = [0usize; BINS];
-        for &i in &self.order[range.clone()] {
-            let b = bin_of(centroids[i as usize]);
-            bin_box[b].encapsulate(&boxes[i as usize]);
-            bin_count[b] += 1;
-        }
-        let mut best = (f32::MAX, 0usize);
-        for s in 1..BINS {
-            let (mut lb, mut rb) = (Aabb::default(), Aabb::default());
-            let (mut lc, mut rc) = (0, 0);
-            for b in 0..s {
+        let mut best_cost = f32::MAX;
+        let mut best_axis = 0usize;
+        let mut best_split = 0usize;
+        for axis in 0..3 {
+            if ext[axis] <= 1e-9 {
+                continue;
+            }
+            let scale = BINS as f32 / ext[axis];
+            let min_a = cb.min[axis];
+            let mut bin_box = [Aabb::default(); BINS];
+            let mut bin_count = [0usize; BINS];
+            for &i in &self.order[range.clone()] {
+                let b = (((centroids[i as usize][axis] - min_a) * scale) as usize).min(BINS - 1);
+                bin_box[b].encapsulate(&boxes[i as usize]);
+                bin_count[b] += 1;
+            }
+            let mut left_area = [0.0f32; BINS];
+            let mut left_cnt = [0usize; BINS];
+            let mut lb = Aabb::default();
+            let mut lc = 0usize;
+            for b in 0..BINS - 1 {
                 if bin_count[b] > 0 {
                     lb.encapsulate(&bin_box[b]);
                     lc += bin_count[b];
                 }
+                left_area[b] = area(&lb);
+                left_cnt[b] = lc;
             }
-            for b in s..BINS {
+            let mut rb = Aabb::default();
+            let mut rc = 0usize;
+            for b in (1..BINS).rev() {
                 if bin_count[b] > 0 {
                     rb.encapsulate(&bin_box[b]);
                     rc += bin_count[b];
                 }
+                let l_cnt = left_cnt[b - 1];
+                if l_cnt > 0 && rc > 0 {
+                    let cost = left_area[b - 1] * l_cnt as f32 + area(&rb) * rc as f32;
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_axis = axis;
+                        best_split = b;
+                    }
+                }
             }
-            if lc == 0 || rc == 0 {
-                continue;
-            }
-            let cost = area(&lb) * lc as f32 + area(&rb) * rc as f32;
-            if cost < best.0 {
-                best = (cost, s);
-            }
+        }
+        if best_split == 0 {
+            return;
         }
         // A large triangle among small ones (a floor and what stands on it) makes every split look useless: both sides
         // are as wide as the node. Rays would then test all its triangles, so only small nodes may stay whole.
-        if count <= MOST_UNSPLIT && best.0 >= area(&bounds) * count as f32 {
+        if count <= MOST_UNSPLIT && best_cost >= area(&bounds) * count as f32 {
             return; // splitting does not pay
         }
         // Partition the range: bins below the split first.
+        let scale = BINS as f32 / ext[best_axis];
+        let min_a = cb.min[best_axis];
         let slice = &mut self.order[range];
         let mut mid = 0;
         for k in 0..slice.len() {
-            if bin_of(centroids[slice[k] as usize]) < best.1 {
+            let b = (((centroids[slice[k] as usize][best_axis] - min_a) * scale) as usize).min(BINS - 1);
+            if b < best_split {
                 slice.swap(k, mid);
                 mid += 1;
             }
+        }
+        if mid == 0 || mid == count {
+            return;
         }
         let left = self.nodes.len();
         self.nodes.push(Node { bounds: Aabb::default(), first: first as u32, count: mid as u32 });
@@ -221,14 +234,19 @@ impl Bvh {
             return;
         }
         let inv = Vec3::new(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
-        let mut stack = [0u32; 64];
+        let Some(root_t) = slab_t(&self.nodes[0].bounds, origin, inv, max_t) else {
+            return;
+        };
+        let mut stack = [(0u32, 0.0f32); 64];
+        stack[0] = (0, root_t);
         let mut sp = 1;
         while sp > 0 {
             sp -= 1;
-            let n = &self.nodes[stack[sp] as usize];
-            if !slab(&n.bounds, origin, inv, max_t) {
+            let (idx, t_near) = stack[sp];
+            if t_near >= max_t {
                 continue;
             }
+            let n = &self.nodes[idx as usize];
             if n.count > 0 {
                 for &i in &self.order[n.first as usize..(n.first + n.count) as usize] {
                     if let Some((t, u, v)) = intersect(&self.tris[i as usize], origin, dir)
@@ -242,16 +260,39 @@ impl Bvh {
                     }
                 }
             } else if sp + 2 <= stack.len() {
-                stack[sp] = n.first;
-                stack[sp + 1] = n.first + 1;
-                sp += 2;
+                let l = n.first;
+                let r = l + 1;
+                let tl = slab_t(&self.nodes[l as usize].bounds, origin, inv, max_t);
+                let tr = slab_t(&self.nodes[r as usize].bounds, origin, inv, max_t);
+                match (tl, tr) {
+                    (Some(a), Some(b)) => {
+                        if a <= b {
+                            stack[sp] = (r, b);
+                            stack[sp + 1] = (l, a);
+                        } else {
+                            stack[sp] = (l, a);
+                            stack[sp + 1] = (r, b);
+                        }
+                        sp += 2;
+                    }
+                    (Some(a), None) => {
+                        stack[sp] = (l, a);
+                        sp += 1;
+                    }
+                    (None, Some(b)) => {
+                        stack[sp] = (r, b);
+                        sp += 1;
+                    }
+                    (None, None) => {}
+                }
             }
         }
     }
 }
 
-/// Ray / box test (slabs) within `max_t`.
-pub fn slab(b: &Aabb, o: Vec3, inv: Vec3, max_t: f32) -> bool {
+/// Ray / box test returning entry distance `t_near` when hit within `max_t`.
+#[inline]
+fn slab_t(b: &Aabb, o: Vec3, inv: Vec3, max_t: f32) -> Option<f32> {
     let (mut t0, mut t1) = (0.0f32, max_t);
     for a in 0..3 {
         let (near, far) = ((b.min[a] - o[a]) * inv[a], (b.max[a] - o[a]) * inv[a]);
@@ -259,10 +300,15 @@ pub fn slab(b: &Aabb, o: Vec3, inv: Vec3, max_t: f32) -> bool {
         t0 = t0.max(lo);
         t1 = t1.min(hi);
         if t0 > t1 {
-            return false;
+            return None;
         }
     }
-    true
+    Some(t0)
+}
+
+/// Ray / box test (slabs) within `max_t`.
+pub fn slab(b: &Aabb, o: Vec3, inv: Vec3, max_t: f32) -> bool {
+    slab_t(b, o, inv, max_t).is_some()
 }
 
 /// Möller-Trumbore, both faces: (t, u, v).
