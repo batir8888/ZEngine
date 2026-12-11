@@ -469,6 +469,10 @@ namespace ZEngine.Timeline
             return d;
         }
 
+        static readonly HashSet<uint> s_alive = new();
+        static readonly List<uint> s_gone = new();
+        static readonly List<DirectorRuntime> s_iter = new();
+
         internal static void Update(float dt)
         {
             int frame = Time.frameCount;
@@ -476,28 +480,44 @@ namespace ZEngine.Timeline
             {
                 s_lastScanFrame = frame;
                 string list = Native.ServiceStringLarge("timeline.directors");
-                if (list == s_lastDirectorList && list.Length == 0 && s_directors.Count == 0) return;   // no timelines
-                s_lastDirectorList = list;
-                var alive = new HashSet<uint>();
-                foreach (string s in list.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+                if (list != s_lastDirectorList)
                 {
-                    uint id = uint.Parse(s, CultureInfo.InvariantCulture);
-                    alive.Add(id);
-                    if (!s_directors.ContainsKey(id) && Create(id, true) is { } d)
+                    s_lastDirectorList = list;
+                    s_alive.Clear();
+                    ReadOnlySpan<char> span = list.AsSpan();
+                    int pos = 0;
+                    while (pos < span.Length)
                     {
-                        s_directors[id] = d;
-                        if (d.playing) d.Evaluate(false);
+                        while (pos < span.Length && span[pos] == ' ') pos++;
+                        int start = pos;
+                        while (pos < span.Length && span[pos] != ' ') pos++;
+                        if (pos > start && uint.TryParse(span.Slice(start, pos - start), NumberStyles.Integer, CultureInfo.InvariantCulture, out uint id))
+                        {
+                            s_alive.Add(id);
+                            if (!s_directors.ContainsKey(id) && Create(id, true) is { } d)
+                            {
+                                s_directors[id] = d;
+                                if (d.playing) d.Evaluate(false);
+                            }
+                        }
                     }
-                }
-                foreach (uint gone in s_directors.Keys.Where(k => !alive.Contains(k)).ToList())
-                {
-                    s_directors[gone].Teardown();
-                    s_directors.Remove(gone);
+                    s_gone.Clear();
+                    foreach (uint k in s_directors.Keys)
+                        if (!s_alive.Contains(k)) s_gone.Add(k);
+                    for (int i = 0; i < s_gone.Count; i++)
+                    {
+                        uint gone = s_gone[i];
+                        s_directors[gone].Teardown();
+                        s_directors.Remove(gone);
+                    }
                 }
             }
             if (s_directors.Count == 0) return;
-            foreach (DirectorRuntime d in s_directors.Values.ToList())
+            s_iter.Clear();
+            foreach (DirectorRuntime d in s_directors.Values) s_iter.Add(d);
+            for (int i = 0; i < s_iter.Count; i++)
             {
+                DirectorRuntime d = s_iter[i];
                 if (!d.playing || d.paused || d.mode == DirectorUpdateMode.Manual || d.asset == null) continue;
                 double step = d.mode == DirectorUpdateMode.UnscaledGameTime ? Time.unscaledDeltaTime : dt;
                 d.time += step;

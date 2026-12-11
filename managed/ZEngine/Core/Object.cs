@@ -109,7 +109,7 @@ namespace ZEngine
             foreach (GameObject go in GameObject.All())
             {
                 if (!includeInactive && !go.activeInHierarchy) continue;
-                into.AddRange(go.GetComponents<T>());
+                go.CollectComponents(into);
             }
         }
 
@@ -126,9 +126,14 @@ namespace ZEngine
 
         public static T? FindFirstObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Component
         {
-            var list = new List<T>();
-            Gather(list, findObjectsInactive == FindObjectsInactive.Include);
-            return list.Count > 0 ? list[0] : null;
+            bool includeInactive = findObjectsInactive == FindObjectsInactive.Include;
+            foreach (GameObject go in GameObject.All())
+            {
+                if (!includeInactive && !go.activeInHierarchy) continue;
+                T? found = go.GetComponent<T>();
+                if (found != null) return found;
+            }
+            return null;
         }
 
         public static T? FindAnyObjectByType<T>() where T : Component => FindFirstObjectByType<T>(FindObjectsInactive.Exclude);

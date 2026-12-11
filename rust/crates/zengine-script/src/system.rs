@@ -656,16 +656,21 @@ impl ScriptSystem {
     /// when the managed code has no direct entry point (use the "editorTick" command then).
     pub fn editor_tick(&self, flags: i32) -> Option<Json> {
         let f = self.managed_api()?.editor_tick?;
-        let mut buf = vec![0u8; 8192];
+        let mut buf = self.call_buffer.take();
+        if buf.len() < 8192 {
+            buf.resize(8192, 0);
+        }
         // SAFETY: the reply buffer holds `len` bytes.
         let n = unsafe { f(flags, buf.as_mut_ptr().cast(), buf.len() as i32) };
-        Some(if n <= 0 {
-            Json::Null
+        let res = if n <= 0 {
+            Some(Json::Null)
         } else if (n as usize) < buf.len() {
-            parse(&buf[..n as usize])
+            Some(parse(&buf[..n as usize]))
         } else {
-            self.call(&json!({"cmd": "fetch"})) // the reply did not fit
-        })
+            None
+        };
+        self.call_buffer.set(buf);
+        Some(res.unwrap_or_else(|| self.call(&json!({"cmd": "fetch"}))))
     }
 
     /// An animation event on the scripts of `go` (`ManagedApi::animation_event`, JSON fallback for older managed
@@ -1023,6 +1028,12 @@ impl ScriptSystem {
         if self.playing() {
             return;
         }
+        {
+            let st = self.st.borrow();
+            if st.edit_instances.is_empty() && !st.type_info.values().any(|t| t.execute_always) {
+                return;
+            }
+        }
         self.reset_stale(scene);
         // Instances whose component vanished (deleted object, scene change) or whose class no longer runs in edit mode.
         let instances: Vec<(ObjectId, EditInstance)> =
@@ -1260,12 +1271,13 @@ impl ScriptSystem {
     /// Awake (once, when the object is active, even if the script is disabled), then the OnEnable/OnDisable
     /// transition for the component's current state. Instances on inactive objects wait here until activation.
     fn awake_and_enable(&self, scene: &RefCell<Scene>, api: &ManagedApi, id: ObjectId) {
-        let Some(s) = snap(scene, id).filter(|s| s.created) else { return };
+        let Some(mut s) = snap(scene, id).filter(|s| s.created) else { return };
         if !s.awoken && s.object_active {
             with_sc(scene, id, |sc| sc.awoken = true);
             invoke(api, s.handle, ScriptMessage::Awake);
+            let Some(refreshed) = snap(scene, id).filter(|s| s.created) else { return };
+            s = refreshed;
         }
-        let Some(s) = snap(scene, id).filter(|s| s.created) else { return };
         if s.active && s.awoken && !s.enabled_called {
             with_sc(scene, id, |sc| sc.enabled_called = true);
             invoke(api, s.handle, ScriptMessage::OnEnable);
@@ -1322,9 +1334,30 @@ impl ScriptSystem {
             return;
         }
         let Some(api) = self.managed_api() else { return };
+        // Single-pass steady-state check: in most frames all scripts are already created, awoken, enabled and started.
+        let after_scene_load = self.st.borrow().after_scene_load_pending;
+        let list = self.ordered_scripts(scene);
+        if !after_scene_load {
+            let s = scene.borrow();
+            let any_pending = list.iter().any(|&id| {
+                let Some(e) = s.component(id) else { return false };
+                let Some(sc) = e.data.downcast_ref::<ScriptComponent>() else { return false };
+                if !sc.created {
+                    return !sc.failed;
+                }
+                let obj_active = s.active_in_hierarchy(e.owner);
+                let active = e.enabled && obj_active;
+                (!sc.awoken && obj_active)
+                    || (active && sc.awoken && !sc.enabled_called)
+                    || (!active && sc.enabled_called)
+                    || (!sc.started && active)
+            });
+            if !any_pending {
+                return;
+            }
+        }
         // Pass 0: create managed instances, so that Awake can resolve sibling scripts. Scripts on inactive objects
         // and disabled scripts get one too (GetComponent finds them, as in Unity); their messages wait.
-        let list = self.ordered_scripts(scene);
         for &id in list.iter() {
             if snap(scene, id).is_some_and(|s| !s.created) {
                 self.create_instance(scene, id);
@@ -1405,10 +1438,9 @@ impl ScriptSystem {
         }
         let Some(api) = self.managed_api() else { return };
         let bit = 1i32 << msg as i32;
-        let check_mask = msg != ScriptMessage::Update;
         for &id in self.ordered_scripts(scene).iter() {
             if let Some(s) = snap(scene, id)
-                && (!check_mask || s.mask & bit != 0)
+                && (s.mask & bit != 0)
                 && s.created
                 && s.started
                 && s.active
@@ -1472,6 +1504,7 @@ impl ScriptSystem {
             return;
         }
         let Some(f) = self.managed_api().and_then(|a| a.invoke_collision) else { return };
+        let mut comps: Vec<ObjectId> = Vec::new();
         for e in events {
             let msg = match (e.kind, e.is_2d) {
                 (PhysicsMessage::CollisionEnter, false) => 0,
@@ -1487,13 +1520,24 @@ impl ScriptSystem {
                 (PhysicsMessage::CollisionStay, true) => 10,
                 (PhysicsMessage::TriggerStay, true) => 11,
             };
+            let phys_bit = 1i32 << (8 + msg);
             for side in 0..2 {
                 let (me, other) = if side == 0 { (e.a, e.b) } else { (e.b, e.a) };
-                let comps: Vec<ObjectId> = {
+                comps.clear();
+                {
                     let s = scene.borrow();
                     let Some(go) = s.get(me) else { continue };
-                    go.components().iter().copied().filter(|&c| s.get_as::<ScriptComponent>(c).is_some()).collect()
-                };
+                    for &c in go.components() {
+                        if let Some(sc) = s.get_as::<ScriptComponent>(c)
+                            && (sc.message_mask & phys_bit != 0)
+                        {
+                            comps.push(c);
+                        }
+                    }
+                }
+                if comps.is_empty() {
+                    continue;
+                }
                 let sign = if side == 0 { 1.0 } else { -1.0 };
                 let data = [
                     e.normal.x * sign,
@@ -1506,12 +1550,13 @@ impl ScriptSystem {
                     e.relative_velocity.y * sign,
                     e.relative_velocity.z * sign,
                 ];
-                for cid in comps {
+                for &cid in &comps {
                     if let Some(s) = snap(scene, cid)
                         && s.created
                         && s.awoken
                         && s.handle != 0
                         && s.enabled
+                        && (s.mask & phys_bit != 0)
                     {
                         // SAFETY: managed entry point; `data` holds 9 floats.
                         unsafe { f(s.handle, msg, other, data.as_ptr()) };

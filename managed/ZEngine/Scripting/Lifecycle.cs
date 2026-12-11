@@ -101,11 +101,17 @@ namespace ZEngine
                     Jobs.JobsRuntime.OnFrame();
                     Rendering.AsyncGPUReadback.Update();
                     InputSystem.InputSystem.Update();
+                    Networking.WebRequestPump.Pump();
+                    UIElements.UITK.Pump();
                     Entities.EntitiesRuntime.Update(phase, dt);
                     break;
                 case 1:
                     Timeline.TimelineRuntime.Update(dt);
                     Playables.PlayableGraphRegistry.Update(dt);
+                    break;
+                case 3:
+                    ScriptHost.StepAllCoroutinesAndScheduled();
+                    Entities.EntitiesRuntime.Update(phase, dt);
                     break;
                 default:
                     Entities.EntitiesRuntime.Update(phase, dt);

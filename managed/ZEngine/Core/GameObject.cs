@@ -103,7 +103,7 @@ namespace ZEngine
         {
             get
             {
-                if (_transform == null || !_transform.Exists)
+                if (ReferenceEquals(_transform, null))
                     _transform = (Transform?)Component.FromId(Native.Api.GoComponentAt(id, 0))!;
                 return _transform;
             }
@@ -193,11 +193,20 @@ namespace ZEngine
             return list.ToArray();
         }
 
+        internal void CollectComponents<T>(List<T> into) where T : Component
+        {
+            int n = Native.Api.GoComponentCount(id);
+            for (int i = 0; i < n; i++)
+                if (Component.FromId(Native.Api.GoComponentAt(id, i)) is T t) into.Add(t);
+        }
+
         static void CollectInChildren<T>(Transform tr, bool includeInactive, List<T> into) where T : Component
         {
-            if (!includeInactive && !tr.gameObject.activeSelf) return;
-            into.AddRange(tr.gameObject.GetComponents<T>());
-            for (int i = 0; i < tr.childCount; i++) CollectInChildren(tr.GetChild(i), includeInactive, into);
+            GameObject go = tr.gameObject;
+            if (!includeInactive && !go.activeSelf) return;
+            go.CollectComponents(into);
+            int children = tr.childCount;
+            for (int i = 0; i < children; i++) CollectInChildren(tr.GetChild(i), includeInactive, into);
         }
 
         // Components of this object and its ancestors, nearest first.
@@ -206,22 +215,42 @@ namespace ZEngine
             var list = new List<T>();
             for (Transform? t = transform; t != null; t = t.parent)
             {
-                if (!includeInactive && !t.gameObject.activeSelf) continue;
-                list.AddRange(t.gameObject.GetComponents<T>());
+                GameObject go = t.gameObject;
+                if (!includeInactive && !go.activeSelf) continue;
+                go.CollectComponents(list);
             }
             return list.ToArray();
         }
 
         public T? GetComponentInChildren<T>(bool includeInactive) where T : Component
         {
-            T[] all = GetComponentsInChildren<T>(includeInactive);
-            return all.Length > 0 ? all[0] : null;
+            if (includeInactive || activeSelf)
+            {
+                T? self = GetComponent<T>();
+                if (self != null) return self;
+            }
+            Transform tr = transform;
+            int children = tr.childCount;
+            for (int i = 0; i < children; i++)
+            {
+                Transform child = tr.GetChild(i);
+                if (!includeInactive && !child.gameObject.activeSelf) continue;
+                T? c = child.gameObject.GetComponentInChildren<T>(includeInactive);
+                if (c != null) return c;
+            }
+            return null;
         }
 
         public T? GetComponentInParent<T>(bool includeInactive) where T : Component
         {
-            T[] all = GetComponentsInParent<T>(includeInactive);
-            return all.Length > 0 ? all[0] : null;
+            for (Transform? t = transform; t != null; t = t.parent)
+            {
+                GameObject go = t.gameObject;
+                if (!includeInactive && !go.activeSelf) continue;
+                T? c = go.GetComponent<T>();
+                if (c != null) return c;
+            }
+            return null;
         }
 
         public Component? GetComponentInChildren(Type type, bool includeInactive = false)

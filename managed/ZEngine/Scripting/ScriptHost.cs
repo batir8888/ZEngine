@@ -61,6 +61,13 @@ namespace ZEngine
             public List<FieldDesc>? Fields;
             public readonly Dictionary<string, MethodInfo?> Methods = new();
             public string? DescribeJson;
+            public bool LifecycleResolved;
+            public Type[]? RequiredComponents;
+            public MethodInfo? M_Awake, M_OnEnable, M_Start, M_Update, M_LateUpdate, M_FixedUpdate, M_OnDisable, M_OnDestroy;
+            public MethodInfo? M_OnCollisionEnter, M_OnCollisionStay, M_OnCollisionExit;
+            public MethodInfo? M_OnTriggerEnter, M_OnTriggerStay, M_OnTriggerExit;
+            public MethodInfo? M_OnCollisionEnter2D, M_OnCollisionStay2D, M_OnCollisionExit2D;
+            public MethodInfo? M_OnTriggerEnter2D, M_OnTriggerStay2D, M_OnTriggerExit2D;
         }
 
         static ScriptLoadContext? s_alc;
@@ -108,6 +115,36 @@ namespace ZEngine
         }
         static readonly List<(ScriptInstance inst, FieldDesc field, JsonElement value)> s_pendingRefs = new();
         static readonly List<(Object obj, float time)> s_scheduled = new();
+        static readonly List<ScriptInstance> s_coroutineHosts = new();
+        static readonly HashSet<ScriptInstance> s_coroutineHostSet = new();
+
+        internal static void RegisterCoroutineHost(ScriptInstance inst)
+        {
+            if (s_coroutineHostSet.Add(inst)) s_coroutineHosts.Add(inst);
+        }
+
+        internal static void StepAllCoroutinesAndScheduled()
+        {
+            if (s_pendingRefs.Count > 0) ResolvePendingRefs();
+            for (int i = s_coroutineHosts.Count - 1; i >= 0; i--)
+            {
+                ScriptInstance inst = s_coroutineHosts[i];
+                if (inst.Destroyed || inst.Coroutines.Count == 0)
+                {
+                    s_coroutineHostSet.Remove(inst);
+                    s_coroutineHosts.RemoveAt(i);
+                    continue;
+                }
+                try { StepCoroutines(inst); }
+                catch (Exception e) { Debug.ReportException(e); }
+                if (inst.Destroyed || inst.Coroutines.Count == 0)
+                {
+                    s_coroutineHostSet.Remove(inst);
+                    s_coroutineHosts.RemoveAt(i);
+                }
+            }
+            if (s_scheduled.Count > 0) ProcessScheduled();
+        }
 
         // ------------------------------------------------------------------ queries
         // Calls `method` on every script of the object (instance methods of any visibility; with no parameter or one
@@ -318,6 +355,8 @@ namespace ZEngine
             s_images.Clear();
             s_pendingRefs.Clear();
             s_scheduled.Clear();
+            s_coroutineHosts.Clear();
+            s_coroutineHostSet.Clear();
             foreach (ScriptInstance i in s_byComp.Values) i.Destroyed = true;
             s_byComp.Clear();
             s_byGo.Clear();
@@ -345,40 +384,66 @@ namespace ZEngine
             return found;
         }
 
-        static Action<T>? BindArg<T>(ScriptType st, MonoBehaviour target, string name)
+        static MethodInfo? FindArgMethod(Type type, string name, Type argType)
         {
-            string key = name + "(" + typeof(T).Name + ")";
-            if (!st.Methods.TryGetValue(key, out MethodInfo? m))
+            for (Type? t = type; t != null && t != typeof(MonoBehaviour); t = t.BaseType)
             {
-                m = null;
-                for (Type? t = st.Type; t != null && t != typeof(MonoBehaviour); t = t.BaseType)
-                {
-                    m = t.GetMethod(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
-                                    null, new[] { typeof(T) }, null);
-                    if (m != null) break;
-                }
-                st.Methods[key] = m;
+                MethodInfo? m = t.GetMethod(name, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly,
+                                            null, new[] { argType }, null);
+                if (m != null) return m.ReturnType == typeof(void) ? m : null;
             }
-            if (m == null || m.ReturnType != typeof(void)) return null;
-            return (Action<T>)Delegate.CreateDelegate(typeof(Action<T>), target, m);
+            return null;
         }
 
-        static Action? Bind(ScriptType st, MonoBehaviour target, string name)
+        static void ResolveLifecycle(ScriptType st)
         {
-            MethodInfo? m = FindMethod(st, name);
+            if (st.LifecycleResolved) return;
+            st.M_Awake = FindMethod(st, "Awake");
+            st.M_OnEnable = FindMethod(st, "OnEnable");
+            st.M_Start = FindMethod(st, "Start");
+            st.M_Update = FindMethod(st, "Update");
+            st.M_LateUpdate = FindMethod(st, "LateUpdate");
+            st.M_FixedUpdate = FindMethod(st, "FixedUpdate");
+            st.M_OnDisable = FindMethod(st, "OnDisable");
+            st.M_OnDestroy = FindMethod(st, "OnDestroy");
+            st.M_OnCollisionEnter = FindArgMethod(st.Type, "OnCollisionEnter", typeof(Collision));
+            st.M_OnCollisionStay = FindArgMethod(st.Type, "OnCollisionStay", typeof(Collision));
+            st.M_OnCollisionExit = FindArgMethod(st.Type, "OnCollisionExit", typeof(Collision));
+            st.M_OnTriggerEnter = FindArgMethod(st.Type, "OnTriggerEnter", typeof(Collider));
+            st.M_OnTriggerStay = FindArgMethod(st.Type, "OnTriggerStay", typeof(Collider));
+            st.M_OnTriggerExit = FindArgMethod(st.Type, "OnTriggerExit", typeof(Collider));
+            st.M_OnCollisionEnter2D = FindArgMethod(st.Type, "OnCollisionEnter2D", typeof(Collision2D));
+            st.M_OnCollisionStay2D = FindArgMethod(st.Type, "OnCollisionStay2D", typeof(Collision2D));
+            st.M_OnCollisionExit2D = FindArgMethod(st.Type, "OnCollisionExit2D", typeof(Collision2D));
+            st.M_OnTriggerEnter2D = FindArgMethod(st.Type, "OnTriggerEnter2D", typeof(Collider2D));
+            st.M_OnTriggerStay2D = FindArgMethod(st.Type, "OnTriggerStay2D", typeof(Collider2D));
+            st.M_OnTriggerExit2D = FindArgMethod(st.Type, "OnTriggerExit2D", typeof(Collider2D));
+            var attrs = (RequireComponentAttribute[])Attribute.GetCustomAttributes(st.Type, typeof(RequireComponentAttribute), true);
+            if (attrs.Length > 0)
+            {
+                var reqs = new List<Type>();
+                foreach (RequireComponentAttribute a in attrs) reqs.AddRange(a.types);
+                st.RequiredComponents = reqs.ToArray();
+            }
+            st.LifecycleResolved = true;
+        }
+
+        static Action<T>? BindResolved<T>(MethodInfo? m, MonoBehaviour target)
+            => m == null ? null : (Action<T>)Delegate.CreateDelegate(typeof(Action<T>), target, m);
+
+        static Action? BindResolved(MethodInfo? m, MonoBehaviour target)
+        {
             if (m == null) return null;
             if (m.ReturnType == typeof(void)) return (Action)Delegate.CreateDelegate(typeof(Action), target, m);
             if (m.ReturnType == typeof(System.Collections.IEnumerator))
-            {
-                // "IEnumerator Start()" — runs as a coroutine, like in other engines.
                 return () => target.StartCoroutine((System.Collections.IEnumerator)m.Invoke(target, null)!);
-            }
             return null;
         }
 
         internal static nint CreateScript(uint goId, uint compId, string typeName)
         {
             if (!s_types.TryGetValue(typeName, out ScriptType? st)) return 0;
+            ResolveLifecycle(st);
             MonoBehaviour mb;
             try
             {
@@ -391,29 +456,29 @@ namespace ZEngine
             }
             mb.id = compId;
             mb.goId = goId;
-            EnsureRequiredComponents(st.Type, goId);
+            if (st.RequiredComponents != null) EnsureRequiredComponents(st.RequiredComponents, goId);
             var inst = new ScriptInstance { Target = mb };
             mb.instance = inst;
-            inst.Awake = Bind(st, mb, "Awake");
-            inst.OnEnable = Bind(st, mb, "OnEnable");
-            inst.Start = Bind(st, mb, "Start");
-            inst.Update = Bind(st, mb, "Update");
-            inst.LateUpdate = Bind(st, mb, "LateUpdate");
-            inst.FixedUpdate = Bind(st, mb, "FixedUpdate");
-            inst.OnDisable = Bind(st, mb, "OnDisable");
-            inst.OnDestroy = Bind(st, mb, "OnDestroy");
-            inst.OnCollisionEnter = BindArg<Collision>(st, mb, "OnCollisionEnter");
-            inst.OnCollisionStay = BindArg<Collision>(st, mb, "OnCollisionStay");
-            inst.OnCollisionExit = BindArg<Collision>(st, mb, "OnCollisionExit");
-            inst.OnTriggerEnter = BindArg<Collider>(st, mb, "OnTriggerEnter");
-            inst.OnTriggerStay = BindArg<Collider>(st, mb, "OnTriggerStay");
-            inst.OnTriggerExit = BindArg<Collider>(st, mb, "OnTriggerExit");
-            inst.OnCollisionEnter2D = BindArg<Collision2D>(st, mb, "OnCollisionEnter2D");
-            inst.OnCollisionStay2D = BindArg<Collision2D>(st, mb, "OnCollisionStay2D");
-            inst.OnCollisionExit2D = BindArg<Collision2D>(st, mb, "OnCollisionExit2D");
-            inst.OnTriggerEnter2D = BindArg<Collider2D>(st, mb, "OnTriggerEnter2D");
-            inst.OnTriggerStay2D = BindArg<Collider2D>(st, mb, "OnTriggerStay2D");
-            inst.OnTriggerExit2D = BindArg<Collider2D>(st, mb, "OnTriggerExit2D");
+            inst.Awake = BindResolved(st.M_Awake, mb);
+            inst.OnEnable = BindResolved(st.M_OnEnable, mb);
+            inst.Start = BindResolved(st.M_Start, mb);
+            inst.Update = BindResolved(st.M_Update, mb);
+            inst.LateUpdate = BindResolved(st.M_LateUpdate, mb);
+            inst.FixedUpdate = BindResolved(st.M_FixedUpdate, mb);
+            inst.OnDisable = BindResolved(st.M_OnDisable, mb);
+            inst.OnDestroy = BindResolved(st.M_OnDestroy, mb);
+            inst.OnCollisionEnter = BindResolved<Collision>(st.M_OnCollisionEnter, mb);
+            inst.OnCollisionStay = BindResolved<Collision>(st.M_OnCollisionStay, mb);
+            inst.OnCollisionExit = BindResolved<Collision>(st.M_OnCollisionExit, mb);
+            inst.OnTriggerEnter = BindResolved<Collider>(st.M_OnTriggerEnter, mb);
+            inst.OnTriggerStay = BindResolved<Collider>(st.M_OnTriggerStay, mb);
+            inst.OnTriggerExit = BindResolved<Collider>(st.M_OnTriggerExit, mb);
+            inst.OnCollisionEnter2D = BindResolved<Collision2D>(st.M_OnCollisionEnter2D, mb);
+            inst.OnCollisionStay2D = BindResolved<Collision2D>(st.M_OnCollisionStay2D, mb);
+            inst.OnCollisionExit2D = BindResolved<Collision2D>(st.M_OnCollisionExit2D, mb);
+            inst.OnTriggerEnter2D = BindResolved<Collider2D>(st.M_OnTriggerEnter2D, mb);
+            inst.OnTriggerStay2D = BindResolved<Collider2D>(st.M_OnTriggerStay2D, mb);
+            inst.OnTriggerExit2D = BindResolved<Collider2D>(st.M_OnTriggerExit2D, mb);
             if (s_byComp.TryGetValue(compId, out ScriptInstance? previous)) UnindexByObject(previous);
             s_byComp[compId] = inst;
             IndexByObject(inst);
@@ -422,17 +487,14 @@ namespace ZEngine
         }
 
         // [RequireComponent(typeof(X))] adds the missing components when a script is created.
-        static void EnsureRequiredComponents(Type scriptType, uint goId)
+        static void EnsureRequiredComponents(Type[] required, uint goId)
         {
             try
             {
-                var attrs = (RequireComponentAttribute[])Attribute.GetCustomAttributes(scriptType, typeof(RequireComponentAttribute), true);
-                if (attrs.Length == 0) return;
                 GameObject? go = GameObject.FromId(goId);
                 if (go == null) return;
-                foreach (RequireComponentAttribute a in attrs)
-                    foreach (Type t in a.types)
-                        if (go.GetComponent(t) == null) go.AddComponent(t);
+                for (int i = 0; i < required.Length; i++)
+                    if (go.GetComponent(required[i]) == null) go.AddComponent(required[i]);
             }
             catch (Exception e)
             {
@@ -443,20 +505,32 @@ namespace ZEngine
         static ScriptInstance? Resolve(nint handle)
             => handle == 0 ? null : GCHandle.FromIntPtr(handle).Target as ScriptInstance;
 
-        // ScriptMessage bits the instance's class implements; Update (3) is always set (coroutines and scheduled calls
-        // run with it).
+        // ScriptMessage bits (0..7) and physics collision/trigger bits (8..19) the instance's class implements.
         internal static int MessageMask(nint handle)
         {
             ScriptInstance? inst = Resolve(handle);
             if (inst == null) return ~0;
-            int mask = 1 << 3;
+            int mask = 0;
             if (inst.Awake != null) mask |= 1 << 0;
             if (inst.OnEnable != null) mask |= 1 << 1;
             if (inst.Start != null) mask |= 1 << 2;
+            if (inst.Update != null) mask |= 1 << 3;
             if (inst.LateUpdate != null) mask |= 1 << 4;
             if (inst.FixedUpdate != null) mask |= 1 << 5;
             if (inst.OnDisable != null) mask |= 1 << 6;
             if (inst.OnDestroy != null) mask |= 1 << 7;
+            if (inst.OnCollisionEnter != null) mask |= 1 << 8;
+            if (inst.OnCollisionExit != null) mask |= 1 << 9;
+            if (inst.OnTriggerEnter != null) mask |= 1 << 10;
+            if (inst.OnTriggerExit != null) mask |= 1 << 11;
+            if (inst.OnCollisionEnter2D != null) mask |= 1 << 12;
+            if (inst.OnCollisionExit2D != null) mask |= 1 << 13;
+            if (inst.OnTriggerEnter2D != null) mask |= 1 << 14;
+            if (inst.OnTriggerExit2D != null) mask |= 1 << 15;
+            if (inst.OnCollisionStay != null) mask |= 1 << 16;
+            if (inst.OnTriggerStay != null) mask |= 1 << 17;
+            if (inst.OnCollisionStay2D != null) mask |= 1 << 18;
+            if (inst.OnTriggerStay2D != null) mask |= 1 << 19;
             return mask;
         }
 
@@ -472,13 +546,7 @@ namespace ZEngine
                     case 0: inst.Awake?.Invoke(); break;
                     case 1: inst.OnEnable?.Invoke(); break;
                     case 2: inst.Start?.Invoke(); break;
-                    case 3:
-                        Networking.WebRequestPump.Pump();
-                        UIElements.UITK.Pump();
-                        inst.Update?.Invoke();
-                        if (inst.Coroutines.Count > 0) StepCoroutines(inst);
-                        if (s_scheduled.Count > 0) ProcessScheduled();
-                        break;
+                    case 3: inst.Update?.Invoke(); break;
                     case 4: inst.LateUpdate?.Invoke(); break;
                     case 5: inst.FixedUpdate?.Invoke(); break;
                     case 6: inst.OnDisable?.Invoke(); break;
@@ -497,34 +565,22 @@ namespace ZEngine
         {
             ScriptInstance? inst = Resolve(handle);
             if (inst == null || inst.Destroyed) return 0;
-            GameObject? other = GameObject.FromId(otherGo);
-            if (other == null) return 0;
             try
             {
                 switch (kind)
                 {
-                    case 0: inst.OnCollisionEnter?.Invoke(new Collision(other, data)); break;
-                    case 1: inst.OnCollisionExit?.Invoke(new Collision(other, data)); break;
-                    case 2:
-                        {
-                            Collider? c = other.GetComponent<Collider>();
-                            if (c != null) inst.OnTriggerEnter?.Invoke(c);
-                            break;
-                        }
-                    case 3:
-                        {
-                            Collider? c = other.GetComponent<Collider>();
-                            if (c != null) inst.OnTriggerExit?.Invoke(c);
-                            break;
-                        }
-                    case 4: inst.OnCollisionEnter2D?.Invoke(new Collision2D(other, data)); break;
-                    case 5: inst.OnCollisionExit2D?.Invoke(new Collision2D(other, data)); break;
-                    case 6: if (other.GetComponent<Collider2D>() is { } c6) inst.OnTriggerEnter2D?.Invoke(c6); break;
-                    case 7: if (other.GetComponent<Collider2D>() is { } c7) inst.OnTriggerExit2D?.Invoke(c7); break;
-                    case 8: inst.OnCollisionStay?.Invoke(new Collision(other, data)); break;
-                    case 9: if (other.GetComponent<Collider>() is { } c9) inst.OnTriggerStay?.Invoke(c9); break;
-                    case 10: inst.OnCollisionStay2D?.Invoke(new Collision2D(other, data)); break;
-                    case 11: if (other.GetComponent<Collider2D>() is { } c11) inst.OnTriggerStay2D?.Invoke(c11); break;
+                    case 0: if (inst.OnCollisionEnter != null && GameObject.FromId(otherGo) is { } o0) inst.OnCollisionEnter(new Collision(o0, data)); break;
+                    case 1: if (inst.OnCollisionExit != null && GameObject.FromId(otherGo) is { } o1) inst.OnCollisionExit(new Collision(o1, data)); break;
+                    case 2: if (inst.OnTriggerEnter != null && GameObject.FromId(otherGo)?.GetComponent<Collider>() is { } c2) inst.OnTriggerEnter(c2); break;
+                    case 3: if (inst.OnTriggerExit != null && GameObject.FromId(otherGo)?.GetComponent<Collider>() is { } c3) inst.OnTriggerExit(c3); break;
+                    case 4: if (inst.OnCollisionEnter2D != null && GameObject.FromId(otherGo) is { } o4) inst.OnCollisionEnter2D(new Collision2D(o4, data)); break;
+                    case 5: if (inst.OnCollisionExit2D != null && GameObject.FromId(otherGo) is { } o5) inst.OnCollisionExit2D(new Collision2D(o5, data)); break;
+                    case 6: if (inst.OnTriggerEnter2D != null && GameObject.FromId(otherGo)?.GetComponent<Collider2D>() is { } c6) inst.OnTriggerEnter2D(c6); break;
+                    case 7: if (inst.OnTriggerExit2D != null && GameObject.FromId(otherGo)?.GetComponent<Collider2D>() is { } c7) inst.OnTriggerExit2D(c7); break;
+                    case 8: if (inst.OnCollisionStay != null && GameObject.FromId(otherGo) is { } o8) inst.OnCollisionStay(new Collision(o8, data)); break;
+                    case 9: if (inst.OnTriggerStay != null && GameObject.FromId(otherGo)?.GetComponent<Collider>() is { } c9) inst.OnTriggerStay(c9); break;
+                    case 10: if (inst.OnCollisionStay2D != null && GameObject.FromId(otherGo) is { } o10) inst.OnCollisionStay2D(new Collision2D(o10, data)); break;
+                    case 11: if (inst.OnTriggerStay2D != null && GameObject.FromId(otherGo)?.GetComponent<Collider2D>() is { } c11) inst.OnTriggerStay2D(c11); break;
                 }
                 return 0;
             }

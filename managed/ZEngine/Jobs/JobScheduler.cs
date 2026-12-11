@@ -262,6 +262,14 @@ namespace ZEngine.Jobs
                 throw new InvalidOperationException($"{what} can only be called from the main thread, not from a job.");
         }
 
+        static class CachedName<T>
+        {
+            public static readonly string Value = NameOf(typeof(T));
+        }
+
+        static readonly Stack<JobData> s_traversalStack = new();
+        static readonly List<JobData> s_combineDeps = new();
+
         static string NameOf(Type t)
         {
             string n = t.FullName ?? t.Name;
@@ -280,7 +288,7 @@ namespace ZEngine.Jobs
             var job = new RangeJob<T, R>
             {
                 Data = data, Length = length, BatchSize = Math.Max(1, batchSize), Parallel = parallel,
-                Burst = JobReflection<T>.Burst != null, Name = NameOf(typeof(T)),
+                Burst = JobReflection<T>.Burst != null, Name = CachedName<T>.Value,
             };
             return Submit(job, ref job.Data, parallel, dependsOn, default);
         }
@@ -294,7 +302,7 @@ namespace ZEngine.Jobs
             var job = new RangeJob<T, DeferRunner<T>>
             {
                 Data = data, DeferredLength = length, BatchSize = Math.Max(1, batchSize), Parallel = true,
-                Burst = JobReflection<T>.Burst != null, Name = NameOf(typeof(T)),
+                Burst = JobReflection<T>.Burst != null, Name = CachedName<T>.Value,
             };
             return Submit(job, ref job.Data, true, dependsOn, listSafety);
         }
@@ -337,7 +345,7 @@ namespace ZEngine.Jobs
             if (AtomicSafetyHandle.s_enabled)
             {
                 bool unchecked_ = burst && (JobReflection<T>.Burst!.DisableSafetyChecks || !BurstCompiler.Options.EnableBurstSafetyChecks);
-                var probe = new CombinedJob { Name = NameOf(typeof(T)) };
+                var probe = new CombinedJob { Name = CachedName<T>.Value };
                 var v = new JobSafetyVisitor(probe, JobReflection<T>.Containers, false, unchecked_);
                 lock (s_lock) JobReflection<T>.Visit(ref copy, v);
                 flags = v.PatchOnly();
@@ -369,11 +377,11 @@ namespace ZEngine.Jobs
             CheckMainThread("JobHandle.CombineDependencies");
             lock (s_lock)
             {
-                var deps = new List<JobData>();
+                s_combineDeps.Clear();
                 foreach (JobHandle h in handles)
-                    if (Resolve(h) is { } d && !deps.Contains(d)) deps.Add(d);
-                if (deps.Count == 0) return default;
-                var job = new CombinedJob { Name = "CombineDependencies", Deps = deps.ToArray() };
+                    if (Resolve(h) is { } d && !s_combineDeps.Contains(d)) s_combineDeps.Add(d);
+                if (s_combineDeps.Count == 0) return default;
+                var job = new CombinedJob { Name = "CombineDependencies", Deps = s_combineDeps.ToArray() };
                 AllocSlot(job);
                 Link(job);
                 return new JobHandle(job.Slot, s_versions[job.Slot]);
@@ -454,15 +462,15 @@ namespace ZEngine.Jobs
         {
             if (target.Released) return true;
             int stamp = ++s_visitStamp;
-            var stack = new Stack<JobData>();
-            foreach (JobData d in job.Deps) stack.Push(d);
-            while (stack.Count > 0)
+            s_traversalStack.Clear();
+            foreach (JobData d in job.Deps) s_traversalStack.Push(d);
+            while (s_traversalStack.Count > 0)
             {
-                JobData d = stack.Pop();
-                if (d == target) return true;
+                JobData d = s_traversalStack.Pop();
+                if (d == target) { s_traversalStack.Clear(); return true; }
                 if (d.VisitStamp == stamp || d.Released) continue;
                 d.VisitStamp = stamp;
-                foreach (JobData x in d.Deps) stack.Push(x);
+                foreach (JobData x in d.Deps) s_traversalStack.Push(x);
             }
             return false;
         }
@@ -575,14 +583,14 @@ namespace ZEngine.Jobs
         // The job and everything it depended on give their containers back; errors are logged.
         static void Release(JobData job)
         {
-            var stack = new Stack<JobData>();
-            stack.Push(job);
-            while (stack.Count > 0)
+            s_traversalStack.Clear();
+            s_traversalStack.Push(job);
+            while (s_traversalStack.Count > 0)
             {
-                JobData j = stack.Pop();
+                JobData j = s_traversalStack.Pop();
                 if (j.Released) continue;
                 j.Released = true;
-                foreach (JobData d in j.Deps) stack.Push(d);
+                foreach (JobData d in j.Deps) s_traversalStack.Push(d);
                 j.Deps = Array.Empty<JobData>();
                 ReleaseAccesses(j);
                 try { j.OnRelease(); }
