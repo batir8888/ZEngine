@@ -537,6 +537,7 @@ fn ui1_expand_groups_layouts_masks_scroll_rich_text_nav_and_pointer() {
 fn rect_and_screen_to_local() {
     use zengine_scene::components::{Camera, CanvasRenderMode};
 
+    register_builtin_components();
     let mut scene = Scene::new();
     let db = AssetDatabase::new();
 
