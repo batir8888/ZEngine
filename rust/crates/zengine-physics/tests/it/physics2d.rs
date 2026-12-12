@@ -596,6 +596,7 @@ fn stay_events_casts_bounds_closest_point_ignore_and_constraints() {
 
 #[test]
 fn collider_exclude_and_include_layers() {
+    register_builtin_components();
     let mut s = Scene::new();
 
     // Layer 1 = ship hull (dynamic boxes), Layer 2 = walls/floors.

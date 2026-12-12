@@ -556,13 +556,13 @@ fn physics2d_json_matches_cpp_layout() {
     let j = write(&mut BoxCollider2D::default());
     assert_eq!(
         j.to_string(),
-        r#"{"offset":[0.0,0.0,0.0],"isTrigger":false,"usedByEffector":false,"usedByComposite":false,"friction":0.4000000059604645,"bounciness":0.0,"size":[1.0,1.0,0.0],"edgeRadius":0.0}"#
+        r#"{"offset":[0.0,0.0,0.0],"isTrigger":false,"usedByEffector":false,"usedByComposite":false,"friction":0.4000000059604645,"bounciness":0.0,"includeLayers":0,"excludeLayers":0,"size":[1.0,1.0,0.0],"edgeRadius":0.0}"#
     );
     let j = write(&mut PolygonCollider2D::default());
     assert_eq!(j["points"].to_string(), "[[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]");
     let j = write(&mut EdgeCollider2D::default());
     let keys: Vec<&str> = j.as_object().expect("object").keys().map(String::as_str).collect();
-    assert_eq!(&keys[6..], &["points", "edgeRadius"]);
+    assert_eq!(&keys[6..], &["includeLayers", "excludeLayers", "points", "edgeRadius"]);
     assert_eq!(j["points"].to_string(), "[[-1.0,0.0],[1.0,0.0]]");
     let j = write(&mut HingeJoint2D::default());
     let keys: Vec<&str> = j.as_object().expect("object").keys().map(String::as_str).collect();

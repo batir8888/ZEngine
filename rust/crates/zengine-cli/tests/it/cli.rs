@@ -128,7 +128,7 @@ fn project_lifecycle() {
     let bad_profile = r#"{"target":"windows"}"#;
     let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "buildProfiles.0", bad_profile]);
     assert_eq!(code, 10, "a profile without name is rejected: {env}");
-    let profile = r#"{"name":"Release Win","target":"windows","scriptingBackend":"coreclr","developmentBuild":false,"serverBuild":false,"scriptingDefines":"","output":"","overrideScenes":false,"scenes":[]}"#;
+    let profile = r#"{"name":"Release Win","target":"windows","scriptingBackend":"coreclr","developmentBuild":false,"serverBuild":false,"webMultithreading":false,"scriptingDefines":"","output":"","overrideScenes":false,"scenes":[]}"#;
     let (code, env) = zengine(&["-p", &p(&root), "project", "settings", "set", "buildProfiles.0", profile]);
     assert_eq!(code, 0, "{env}");
     let (code, env) =

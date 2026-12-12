@@ -289,7 +289,7 @@ fn managed_service_names_have_rust_handlers() {
             rust_src.push('\n');
         }
     }
-    let ed_script = manifest.join("../zengine-editor/src/panels/editor_scripting.rs");
+    let ed_script = manifest.join("../zengine-editor-scripting/src/editor_scripting.rs");
     if ed_script.is_file() {
         rust_src.push_str(&std::fs::read_to_string(ed_script).unwrap());
     }
