@@ -399,9 +399,33 @@ impl Component for MeshRenderer {
     }
 }
 
+/// Per-primitive overrides. The first material lives on the renderer for compatibility with single meshes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubMeshSlot {
+    pub material: String,
+    pub tint: Color,
+    pub visible: bool,
+}
+
+impl Default for SubMeshSlot {
+    fn default() -> Self {
+        Self { material: String::new(), tint: Color::WHITE, visible: true }
+    }
+}
+
+impl SubMeshSlot {
+    fn describe(&mut self, ar: &mut dyn Archive) {
+        ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
+        ar.colour(&p("tint"), &mut self.tint);
+        ar.bool(&p("visible"), &mut self.visible);
+    }
+}
+
 /// Renders a mesh deformed by a set of bone objects (skeletal animation).
 #[derive(Clone, Debug)]
 pub struct SkinnedMeshRenderer {
+    /// In primitive order. Absent slots are visible, with white tint and the renderer's material.
+    pub sub_meshes: Vec<SubMeshSlot>,
     pub mesh: String,
     pub material: String,
     pub tint: Color,
@@ -422,6 +446,7 @@ pub struct SkinnedMeshRenderer {
 impl Default for SkinnedMeshRenderer {
     fn default() -> Self {
         Self {
+            sub_meshes: Vec::new(),
             mesh: String::new(),
             material: "builtin:Default".into(),
             tint: Color::rgba(1.0, 1.0, 1.0, 1.0),
@@ -436,6 +461,33 @@ impl Default for SkinnedMeshRenderer {
 }
 
 impl SkinnedMeshRenderer {
+    pub fn sub_mesh_mut(&mut self, index: usize) -> &mut SubMeshSlot {
+        if index >= self.sub_meshes.len() {
+            self.sub_meshes.resize_with(index + 1, SubMeshSlot::default);
+        }
+        &mut self.sub_meshes[index]
+    }
+
+    pub fn sub_mesh_visible(&self, index: usize) -> bool {
+        self.sub_meshes.get(index).is_none_or(|s| s.visible)
+    }
+
+    pub fn sub_mesh_material(&self, index: usize) -> &str {
+        match self.sub_meshes.get(index) {
+            Some(s) if index != 0 => &s.material,
+            _ => &self.material,
+        }
+    }
+
+    pub fn sub_mesh_tint(&self, index: usize) -> Color {
+        self.sub_meshes.get(index).map_or(Color::WHITE, |s| s.tint)
+    }
+
+    pub fn draw_tint(&self, index: usize) -> Color {
+        let (a, b) = (self.tint, self.sub_mesh_tint(index));
+        Color::rgba(a.r * b.r, a.g * b.g, a.b * b.b, a.a * b.a)
+    }
+
     /// The script's deformer if it applies to the renderer's mesh, one of `vertex_count` vertices.
     pub fn deformer_of(&self, vertex_count: usize) -> Option<&VertexDeformer> {
         self.deformer.as_deref().filter(|d| d.applies_to(&self.mesh, vertex_count))
@@ -466,6 +518,32 @@ impl Component for SkinnedMeshRenderer {
         ar.colour(&p("tint"), &mut self.tint);
         ar.bool(&p("castShadows"), &mut self.cast_shadows);
         ar.bool(&p("receiveShadows"), &mut self.receive_shadows);
+        let slots = p("subMeshes").hidden();
+        if ar.reading() {
+            let mut json = Json::Null;
+            ar.raw(&slots, &mut json);
+            if let Some(items) = json.as_array() {
+                self.sub_meshes = items
+                    .iter()
+                    .map(|item| {
+                        let mut slot = SubMeshSlot::default();
+                        slot.describe(&mut crate::JsonReader::new(item));
+                        slot
+                    })
+                    .collect();
+            }
+        } else if !self.sub_meshes.is_empty() {
+            let mut items = self
+                .sub_meshes
+                .iter_mut()
+                .map(|slot| {
+                    let mut item = Map::new();
+                    slot.describe(&mut crate::JsonWriter::new(&mut item));
+                    Json::Object(item)
+                })
+                .collect();
+            ar.raw(&slots, &mut items);
+        }
         ar.raw(&p("bones").hidden(), &mut self.bones);
         if ar.reading() && !self.bones.is_array() {
             self.bones = Json::Array(Vec::new());

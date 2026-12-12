@@ -446,16 +446,17 @@ namespace ZEngine
         // sign or size works. Instantiating a model sets the weights of its file. They go through one direct function
         // (NativeApi.BlendShapes): scripts set them every frame; set in Update or LateUpdate, they show the same frame.
         public int blendShapeCount => Shapes(0, 0, null, 0);
-        public string GetBlendShapeName(int index)
+        public string GetBlendShapeName(int index) => ReadString(1, index);
+        string ReadString(int op, int index)
         {
             byte* buf = stackalloc byte[256];
-            int n = Native.Api.BlendShapes(id, 1, index, null, 0, buf, 256);
+            int n = Native.Api.BlendShapes(id, op, index, null, 0, buf, 256);
             if (n < 0) throw new ArgumentOutOfRangeException(nameof(index));
             if (n < 256) return Native.FromUtf8(buf);
             byte[] big = new byte[n + 1];
             fixed (byte* b = big)
             {
-                Native.Api.BlendShapes(id, 1, index, null, 0, b, big.Length);
+                Native.Api.BlendShapes(id, op, index, null, 0, b, big.Length);
                 return Native.FromUtf8(b);
             }
         }
@@ -486,6 +487,32 @@ namespace ZEngine
         }
 
         int Shapes(int op, int index, float* values, int count) => Native.Api.BlendShapes(id, op, index, values, count, null, 0);
+
+        // Slots follow glTF primitive order. Visibility never changes vertex indices, bones or morph weights.
+        // Slot zero uses Renderer.material. Each slot's color multiplies Renderer.color and the material color.
+        public int subMeshCount => Math.Max(0, Shapes(5, 0, null, 0));
+        public bool GetSubMeshVisible(int index) => Slot(6, index) != 0;
+        public void SetSubMeshVisible(int index, bool visible) => Slot(7, index, null, visible ? 1 : 0);
+        public string GetSubMeshMaterial(int index) => ReadString(8, index);
+        public void SetSubMeshMaterial(int index, string material)
+        {
+            fixed (byte* name = Native.Id(material))
+                if (Native.Api.BlendShapes(id, 9, index, null, 0, name, 0) < 0)
+                    throw new ArgumentOutOfRangeException(nameof(index));
+        }
+        public Color GetSubMeshColor(int index)
+        {
+            Color color = default;
+            Slot(10, index, (float*)&color, 4);
+            return color;
+        }
+        public void SetSubMeshColor(int index, Color color) => Slot(11, index, (float*)&color, 4);
+
+        int Slot(int op, int index, float* values = null, int count = 0)
+        {
+            int result = Shapes(op, index, values, count);
+            return result < 0 ? throw new ArgumentOutOfRangeException(nameof(index)) : result;
+        }
 
         // The renderer's mesh as imported (no blend shapes, deformer or bones), in mesh space: what a deformer is
         // bound to. The importer's order and axes, not the model file's.

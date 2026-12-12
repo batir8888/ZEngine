@@ -276,7 +276,8 @@ pub struct NativeApi {
     /// The blend shapes of a SkinnedMeshRenderer (component id). `op` 0: their count; 1: the name of shape `index`
     /// into `name` (`cap` bytes), its length; 2: the index of the NUL-terminated `name`, -1 without one; 3: the weights
     /// from `index` into `values` (at most `count`), how many; 4: sets `count` weights from `index`, how many. -1 for
-    /// other components or shapes out of range.
+    /// other components or indices out of range. Submeshes: 5 count, 6/7 get/set visibility (return value / count),
+    /// 8/9 get/set material (name), 10/11 get/set tint (four floats in values).
     pub blend_shapes: Option<
         unsafe extern "C" fn(
             comp: u32,

@@ -372,11 +372,12 @@ fn shadow_pass<B: OwnBackend>(
                 list.set_vertex_buffer(1, mesh.skin.as_ref().ok_or("a skinned mesh without skin data")?, 0);
                 list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
                 for c in same {
-                    let pose = draws[c.draw as usize].r.skin.as_ref().ok_or("a skinned caster without bones")?;
+                    let r = draws[c.draw as usize].r;
+                    let pose = r.skin.as_ref().ok_or("a skinned caster without bones")?;
                     let (vb, offset) = pose.vertices(mesh);
                     list.set_vertex_buffer(0, vb, offset);
                     list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
-                    list.draw_indexed(mesh.indices, 1, 0, 0, 0);
+                    list.draw_indexed(r.index_count, 1, r.first_index, 0, 0);
                 }
                 continue;
             }
@@ -587,7 +588,7 @@ fn shadow_pass<B: OwnBackend>(
         }
         for p in &run.material.passes {
             list.set_pipeline(pipelines.get(device, &p.program.program, &p.key)?);
-            list.draw_indexed(mesh.indices, same.len() as u32, 0, 0, 0);
+            list.draw_indexed(r0.index_count, same.len() as u32, r0.first_index, 0, 0);
         }
     }
     Ok(())
@@ -707,7 +708,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
                 capture.record(|| {
                     let r = draws[c.draw as usize].r;
                     let name = world.name_of(r.go);
-                    let (triangles, vertices) = ((r.mesh.indices.len() / 3) as i32, r.mesh.vertices.len() as i32);
+                    let (triangles, vertices) = ((r.index_count / 3) as i32, r.mesh.vertices.len() as i32);
                     crate::capture::shadow_event(name, &r.mesh.name, triangles, vertices)
                 })
             };

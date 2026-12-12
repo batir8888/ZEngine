@@ -11,6 +11,7 @@ use zengine_scene::SceneSettings;
 pub(super) fn object_event(
     name: &str,
     mesh: &Mesh,
+    index_count: u32,
     mat: &Material,
     shader: Option<&ShaderAsset>,
     skinned: bool,
@@ -56,7 +57,7 @@ pub(super) fn object_event(
         blend: blend.into(),
         depth: depth.into(),
         raster,
-        triangles: (mesh.indices.len() / 3) as i32,
+        triangles: (index_count / 3) as i32,
         vertices: mesh.vertices.len() as i32,
     }
 }
@@ -625,8 +626,8 @@ pub(super) fn draw_source(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectI
         if mesh.bind_poses.is_empty() {
             return None;
         }
-        let mat = db.load_material(&sm.material);
-        (DrawKind::Skinned(sid), mesh, mat, sm.tint, sm.cast_shadows, sm.receive_shadows)
+        // The draw list resolves each visible primitive's material and tint separately.
+        (DrawKind::Skinned(sid), mesh, None, sm.tint, sm.cast_shadows, sm.receive_shadows)
     } else if let Some(tid) = scene.find_component::<Terrain>(go)
         && enabled(scene, tid)
     {

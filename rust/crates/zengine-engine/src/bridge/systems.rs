@@ -3,7 +3,7 @@
 
 use std::ffi::{c_char, c_void};
 
-use zengine_math::Vec3;
+use zengine_math::{Color, Vec3};
 use zengine_scene::components::{
     Animator, Cloth, EmitterTransform, ParticleSystem, SkinnedMeshRenderer, VertexDeformer,
 };
@@ -248,8 +248,48 @@ unsafe extern "C" fn blend_shapes(
 ) -> i32 {
     bridge("blend_shapes", -1, |e| {
         let mut scene = e.scene().borrow_mut();
-        let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
-        let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else { return if op == 0 { 0 } else { -1 } };
+        let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(comp) else { return -1 };
+        let Some(mesh) = e.db().borrow_mut().load_mesh(&sm.mesh) else {
+            return if matches!(op, 0 | 5) { 0 } else { -1 };
+        };
+        if op == 5 {
+            return mesh.sub_mesh_count() as i32;
+        }
+        if op >= 6 {
+            let Ok(i) = usize::try_from(index) else { return -1 };
+            if i >= mesh.sub_mesh_count() {
+                return -1;
+            }
+            return match op {
+                6 => i32::from(sm.sub_mesh_visible(i)),
+                7 => {
+                    scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found").sub_mesh_mut(i).visible = count != 0;
+                    1
+                }
+                // SAFETY: the caller provides cap bytes for the result, or a NUL-terminated input.
+                8 => unsafe { copy_str(sm.sub_mesh_material(i), name, cap) },
+                9 if !name.is_null() => {
+                    let sm = scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found");
+                    let dest = if i == 0 { &mut sm.material } else { &mut sm.sub_mesh_mut(i).material };
+                    *dest = unsafe { text(name) };
+                    1
+                }
+                10 if !values.is_null() && count == 4 => {
+                    let c = sm.sub_mesh_tint(i);
+                    // SAFETY: four output floats.
+                    unsafe { write(values, &[c.r, c.g, c.b, c.a]) };
+                    1
+                }
+                11 if !values.is_null() && count == 4 => {
+                    // SAFETY: four input floats.
+                    let [r, g, b, a] = unsafe { values.cast::<[f32; 4]>().read() };
+                    scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found").sub_mesh_mut(i).tint =
+                        Color::rgba(r, g, b, a);
+                    1
+                }
+                _ => -1,
+            };
+        }
         let shapes = &mesh.blend_shapes;
         let at = usize::try_from(index).ok().filter(|&i| i < shapes.len() || op == 0 || op == 2);
         let n = usize::try_from(count).unwrap_or(0);
@@ -270,6 +310,7 @@ unsafe extern "C" fn blend_shapes(
                 n as i32
             }
             (4, Some(i)) if !values.is_null() => {
+                let sm = scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found");
                 let n = n.min(shapes.len() - i);
                 if sm.blend_shape_weights.len() < i + n {
                     sm.blend_shape_weights.resize(i + n, 0.0);

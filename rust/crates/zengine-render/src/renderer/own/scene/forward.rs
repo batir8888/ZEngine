@@ -168,7 +168,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         .chain(transparent)
         .map(|it| {
             let r = draws[it.rec].r;
-            (r.gpu.indices / 3) as u64 * r.instances.as_ref().map_or(1, |c| c.count as u64)
+            (r.index_count / 3) as u64 * r.instances.as_ref().map_or(1, |c| c.count as u64)
         })
         .sum();
     let capturing = capture.capturing;
@@ -196,8 +196,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             && !culled.iter().any(|x| x.0 == c.batch)
         {
             let buffers = match occluding.as_mut().filter(|_| i < unculled_item) {
-                Some(v) => v.batch(device, list, cull, r, r.gpu.indices, view_proj)?,
-                None => cull.cull(list, device, r, r.gpu.indices, view_proj)?,
+                Some(v) => v.batch(device, list, cull, r, r.index_count, view_proj)?,
+                None => cull.cull(list, device, r, r.index_count, view_proj)?,
             };
             culled.push((c.batch, buffers));
         }
@@ -361,7 +361,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     let chunks = run.iter().map(|it| {
                         let d = &draws[it.rec];
                         let count = d.r.instances.as_ref().expect("a chunk").count;
-                        gather.add_object(d.slot as usize, d.r, count, r.gpu.indices, false).map(|i| i.0)
+                        gather.add_object(d.slot as usize, d.r, count, r.index_count, false).map(|i| i.0)
                     });
                     return Culling::Chunks(chunks.collect());
                 }
@@ -369,7 +369,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 let recs = run.iter().map(|it| {
                     (draws[it.rec].slot as usize, draws[it.rec].r, if bindless { item_mat_id(it) } else { None })
                 });
-                let indices = lightmap.as_ref().map_or(r.gpu.indices, |lm| lm.mesh.mesh.indices);
+                let indices = lightmap.as_ref().map_or(r.index_count, |lm| lm.mesh.mesh.indices);
                 let geometry = if pooled[k] { (r.gpu.first_index, r.gpu.first_vertex as i32) } else { (0, 0) };
                 match gather.add_run(recs, indices, geometry, transparent, bindless) {
                     Some((offset, step, stream)) => Culling::Indirect(offset, step, stream),
@@ -707,6 +707,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 let ev = frame::object_event(
                     name,
                     &r.mesh,
+                    r.index_count,
                     run[0].mat,
                     shader,
                     skinned,
@@ -731,7 +732,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let d = &draws[it.rec];
             let lightmap = if overlay { None } else { lightmapped[k].as_ref() };
             let r = d.r;
-            let tris = (r.gpu.indices / 3) as i32;
+            let tris = (r.index_count / 3) as i32;
             let mesh: &OwnMesh<B> = lightmap.map_or(&*r.gpu, |lm| &lm.mesh.mesh);
             // A custom shader's passes are draws of their own.
             let passes = custom.map_or(1, |c| c.material.passes.len() as i32);
@@ -983,7 +984,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     list.set_stencil_reference(p.stencil);
                     match indirect {
                         Some((view, offset)) => list.draw_indexed_indirect(view.args(), offset),
-                        None => list.draw_indexed(mesh.indices, n, 0, 0, 0),
+                        None => list.draw_indexed(r.index_count, n, r.first_index, 0, 0),
                     }
                 }
                 if plan.is_none() {
@@ -1188,7 +1189,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
                     }
                     let n = run.len() as i32;
-                    list.draw_indexed(mesh.indices, n as u32, 0, 0, 0);
+                    list.draw_indexed(lightmap.map_or(r.index_count, |_| mesh.indices), n as u32, r.first_index, 0, 0);
                     if plan.is_none() {
                         stats.draw_calls += 1;
                         stats.objects += n;

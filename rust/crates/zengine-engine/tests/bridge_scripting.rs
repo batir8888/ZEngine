@@ -1311,6 +1311,17 @@ public class ShapeProbe : MonoBehaviour
     {
         if (++frame != 2) return;
         var s = GetComponent<SkinnedMeshRenderer>();
+        bool slots = s.subMeshCount == 2 && s.GetSubMeshVisible(0) && s.GetSubMeshVisible(1)
+                     && s.GetSubMeshColor(0) == Color.white && s.GetSubMeshMaterial(0) == s.material;
+        s.SetSubMeshMaterial(1, "builtin:Unlit");
+        s.SetSubMeshVisible(0, false);
+        s.SetSubMeshColor(1, Color.cyan);
+        bool invalid = false;
+        try { s.SetSubMeshVisible(2, false); } catch (ArgumentOutOfRangeException) { invalid = true; }
+        if (slots && invalid && !s.GetSubMeshVisible(0) && s.GetSubMeshVisible(1)
+            && s.GetSubMeshMaterial(1) == "builtin:Unlit" && s.material != "builtin:Unlit"
+            && s.GetSubMeshColor(0) == Color.white && s.GetSubMeshColor(1) == Color.cyan)
+            new GameObject("SlotsOK");
         int blink = s.GetBlendShapeIndex("Blink");
         bool before = s.GetBlendShapeWeight(0) == 0.25f;
         s.SetBlendShapeWeight(blink, -0.5f);
@@ -1332,13 +1343,13 @@ public class ShapeProbe : MonoBehaviour
         var normals = new float3[3];
         var indices = new int[8];
         int read = s.GetVertices(positions);
-        bool mesh = s.vertexCount == 3 && s.indexCount == 3 && read == 3 && s.GetNormals(normals) == 3
-                    && s.GetTriangles(indices) == 3 && s.GetVertices(positions.AsSpan(0, 1), 2) == 1
-                    && s.GetVertices(positions, 3) == 0 && s.GetVertices(positions, -1) == 0
+        bool mesh = s.vertexCount == 6 && s.indexCount == 6 && read == 4 && s.GetNormals(normals) == 3
+                    && s.GetTriangles(indices) == 6 && s.GetVertices(positions.AsSpan(0, 1), 2) == 1
+                    && s.GetVertices(positions, 6) == 0 && s.GetVertices(positions, -1) == 0
                     && math.abs(math.length(normals[0]) - 1f) < 1e-3f && indices[0] + indices[1] + indices[2] == 3;
         bool unbound = s.deformerNodeCount == 0 && s.SetDeformerOffsets(new float3[1]) == 0;
         bool refused = false, uneven = false, nan = false, negative = false, lengths = false;
-        try { s.SetDeformer(1, new[] { 3 }, new[] { 0 }, new[] { 1f }); } catch (ArgumentException) { refused = true; }
+        try { s.SetDeformer(1, new[] { 6 }, new[] { 0 }, new[] { 1f }); } catch (ArgumentException) { refused = true; }
         try { s.SetDeformer(1, new[] { 0 }, new[] { 0, 0 }, new[] { 1f }); } catch (ArgumentException) { uneven = true; }
         s.SetDeformer(2, new[] { 0, 1, 1 }, new[] { 0, 0, 1 }, new[] { 1f, 0.5f, 0.5f });
         int set = s.SetDeformerOffsets(new[] { new float3(0, 1, 0), new float3(0, 0, 1), new float3(9, 9, 9) });
@@ -1377,7 +1388,7 @@ fn blend_shapes(e: &Engine, root: &Path) {
     std::fs::write(root.join("Assets/Shapes/Face.bin"), &bin).unwrap();
     let view = |o: usize, len: usize| json!({"buffer": 0, "byteOffset": o, "byteLength": len});
     let acc = |v: usize, ct: u32, ty: &str| json!({"bufferView": v, "componentType": ct, "count": 3, "type": ty});
-    let gltf = json!({
+    let mut gltf = json!({
         "asset": {"version": "2.0"},
         "buffers": [{"byteLength": bin.len(), "uri": "Face.bin"}],
         "bufferViews": [view(0, 36), view(36, 12), view(48, 48), view(96, 36), view(132, 36)],
@@ -1391,6 +1402,8 @@ fn blend_shapes(e: &Engine, root: &Path) {
         "scenes": [{"nodes": [0, 1]}],
         "scene": 0,
     });
+    let part = gltf["meshes"][0]["primitives"][0].clone();
+    gltf["meshes"][0]["primitives"].as_array_mut().unwrap().push(part);
     write(&root.join("Assets/Shapes/Face.gltf"), &gltf.to_string());
     write(&root.join("Assets/Scripts/ShapeProbe.cs"), SHAPE_PROBE_CS);
     rebuild(e);
@@ -1413,6 +1426,7 @@ fn blend_shapes(e: &Engine, root: &Path) {
     assert_eq!(weights(), [0.25, 0.0], "the file's weights");
     assert!(e.enter_play());
     tick(e, 3, DT);
+    assert!(has(e, "SlotsOK"), "independent submesh slots");
     let n = "Shapes:2:Blink:1:-1:True:True:2:2:True:True:True";
     assert!(has(e, n), "{n} missing: {:?}", names(e).iter().filter(|x| x.starts_with("Shapes")).collect::<Vec<_>>());
     assert_eq!(weights(), [0.75, 2.0]);

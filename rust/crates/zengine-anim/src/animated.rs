@@ -328,6 +328,18 @@ pub fn collect_animatable(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableProp
     out
 }
 
+/// Older scenes store one renderer per primitive directly below the animated mesh node.
+/// Follow only the generated MeshName_i / #mN.i pairs when the node itself has no renderer.
+fn legacy_skin_parts(scene: &Scene, go: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
+    scene.get(go).into_iter().flat_map(|g| g.children().iter().copied()).filter(|&child| {
+        let Some(skin) = scene.get_component::<SkinnedMeshRenderer>(child) else { return false };
+        let Some((mesh, part)) = skin.mesh.rsplit_once("#m").and_then(|(_, s)| s.split_once('.')) else { return false };
+        mesh.parse::<usize>().is_ok()
+            && part.parse::<usize>().is_ok()
+            && scene.get(child).and_then(|g| g.name.rsplit_once('_')).is_some_and(|(_, i)| i == part)
+    })
+}
+
 /// Reads one animated property of `go`; `None` when it does not exist.
 pub fn read_animated(scene: &mut Scene, go: ObjectId, component: &str, property: &str) -> Option<f32> {
     if component == "GameObject" {
@@ -339,6 +351,7 @@ pub fn read_animated(scene: &mut Scene, go: ObjectId, component: &str, property:
     {
         return scene
             .get_component::<SkinnedMeshRenderer>(go)
+            .or_else(|| scene.get_component::<SkinnedMeshRenderer>(legacy_skin_parts(scene, go).next()?))
             .map(|s| s.blend_shape_weights.get(idx).copied().unwrap_or(0.0));
     }
     let (base, sub) = split_property(property);
@@ -372,12 +385,21 @@ pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property
     if component == "SkinnedMeshRenderer"
         && let Some(idx) = blend_shape_index(property)
     {
-        let Some(smr) = scene.get_component_mut::<SkinnedMeshRenderer>(go) else { return false };
-        if idx >= smr.blend_shape_weights.len() {
-            smr.blend_shape_weights.resize(idx + 1, 0.0);
+        let set = |smr: &mut SkinnedMeshRenderer| {
+            if idx >= smr.blend_shape_weights.len() {
+                smr.blend_shape_weights.resize(idx + 1, 0.0);
+            }
+            smr.blend_shape_weights[idx] = value;
+        };
+        if let Some(smr) = scene.get_component_mut::<SkinnedMeshRenderer>(go) {
+            set(smr);
+            return true;
         }
-        smr.blend_shape_weights[idx] = value;
-        return true;
+        let parts: Vec<_> = legacy_skin_parts(scene, go).collect();
+        for &child in &parts {
+            set(scene.get_component_mut::<SkinnedMeshRenderer>(child).expect("found"));
+        }
+        return !parts.is_empty();
     }
     let (base, sub) = split_property(property);
     if component == Transform::TYPE_NAME {

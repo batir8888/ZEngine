@@ -53,7 +53,7 @@ pub use probes::{PROBE_REFRESH_NAMES, ProbeRefresh, ProbeVolume, ReflectionProbe
 pub use rendering::{
     CAMERA_ANTIALIASING_NAMES, CAMERA_CLEAR_NAMES, Camera, CameraClear, GATE_FIT_NAMES, GateFit, LIGHTMAPPING_NAMES,
     Light, LightType, LodGroup, MeshRenderer, SkinnedMeshRenderer, SortingGroup, SpriteDrawMode, SpriteRenderer,
-    camera_view, focal_length_to_fov, fov_to_focal_length,
+    SubMeshSlot, camera_view, focal_length_to_fov, fov_to_focal_length,
 };
 pub use script::ScriptComponent;
 pub use terrain::{HeightmapImage, Terrain, TerrainGeometry};

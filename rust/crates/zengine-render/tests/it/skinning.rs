@@ -20,7 +20,7 @@ impl SubAssetProvider for Stub {
     fn handles(&self, _: &AssetDatabase, guid: &str) -> bool {
         guid == MODEL
     }
-    fn mesh(&mut self, _: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Mesh>> {
+    fn mesh(&mut self, _: &mut AssetDatabase, _: &str, sub: &str) -> Option<Arc<Mesh>> {
         let v = |x: f32, y: f32| Vertex {
             position: Vec3::new(x, y, 0.0),
             normal: Vec3::new(0.0, 0.0, -1.0),
@@ -44,6 +44,9 @@ impl SubAssetProvider for Stub {
             bind_poses: vec![Mat4::IDENTITY, Mat4::IDENTITY],
             ..Default::default()
         };
+        if sub == "m0" {
+            m.sub_meshes = vec![0..6, 6..12];
+        }
         m.recalculate_bounds();
         Some(Arc::new(m))
     }
@@ -58,6 +61,60 @@ impl SubAssetProvider for Stub {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
+}
+
+#[test]
+fn skinned_slots_reuse_one_pose_and_only_draw_visible_ranges() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(Stub)));
+    let mut scene = Scene::new();
+    let left = scene.create("Left", None);
+    let right = scene.create("Right", None);
+    let strip = scene.create("Strip", None);
+    let id = scene.add_component(strip, "SkinnedMeshRenderer").unwrap();
+    let s = scene.get_as_mut::<SkinnedMeshRenderer>(id).unwrap();
+    s.mesh = format!("{MODEL}#m0");
+    s.bones = json!([{"$ref": left}, {"$ref": right}]);
+    s.material = "builtin:Unlit".into();
+    s.sub_mesh_mut(0).tint = Color::rgb(1.0, 0.0, 0.0);
+    s.sub_mesh_mut(1).material = "builtin:Unlit".into();
+    s.sub_mesh_mut(1).tint = Color::rgb(0.0, 1.0, 0.0);
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    let mut check = |scene: &mut Scene, expected| {
+        r.render_scene(&mut db, scene, &vp, &mut rt);
+        let px = r.readback_rgba(&rt).unwrap();
+        let sample = |x: usize, y: usize| {
+            let at = (y * 64 + x) * 4;
+            [px[at] > 100, px[at + 1] > 100]
+        };
+        assert_eq!([sample(20, 32), sample(44, 32), sample(44, 14)], expected);
+    };
+    let (red, green, black) = ([true, false], [false, true], [false, false]);
+    check(&mut scene, [red, green, black]);
+    scene.get_as_mut::<SkinnedMeshRenderer>(id).unwrap().sub_mesh_mut(0).visible = false;
+    scene.transform_mut(right).local_position = Vec3::new(0.0, 1.2, 0.0);
+    check(&mut scene, [black, black, green]);
+    scene.get_as_mut::<SkinnedMeshRenderer>(id).unwrap().sub_mesh_mut(1).visible = false;
+    check(&mut scene, [black, black, black]);
+    let s = scene.get_as_mut::<SkinnedMeshRenderer>(id).unwrap();
+    s.sub_mesh_mut(0).visible = true;
+    s.sub_mesh_mut(1).visible = true;
+    check(&mut scene, [red, black, green]);
 }
 
 #[test]
