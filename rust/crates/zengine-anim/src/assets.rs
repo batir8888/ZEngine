@@ -108,10 +108,13 @@ impl SubAssetProvider for AnimAssets {
         is_model_guid(db, guid)
     }
 
-    /// `"m<mesh>.<primitive>"`.
+    /// `"m<mesh>.<primitive>"` or the whole skinned mesh `"m<mesh>"`.
     fn mesh(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Mesh>> {
         let model = self.model(db, guid)?;
-        let (mi, pi) = sub.strip_prefix('m')?.split_once('.')?;
+        let sub = sub.strip_prefix('m')?;
+        let Some((mi, pi)) = sub.split_once('.') else {
+            return model.meshes.get(sub.parse::<usize>().ok()?)?.combined_skin().map(Arc::new);
+        };
         let (mi, pi): (usize, usize) = (mi.parse().ok()?, pi.parse().ok()?);
         model.meshes.get(mi)?.primitives.get(pi)?.mesh.clone()
     }

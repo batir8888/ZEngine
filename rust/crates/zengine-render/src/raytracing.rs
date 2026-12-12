@@ -109,7 +109,14 @@ fn skin_on_cpu(scene: &Scene, mesh: &Mesh, bones: &[ObjectId], renderer: &Skinne
             Vertex { position: p, ..*v }
         })
         .collect();
-    Mesh { name: mesh.name.clone(), vertices, indices: mesh.indices.clone(), ..Default::default() }
+    let indices = (0..mesh.sub_mesh_count())
+        .filter(|&i| renderer.sub_mesh_visible(i))
+        .flat_map(|i| {
+            let range = mesh.sub_mesh_indices(i);
+            mesh.indices[range.start as usize..range.end as usize].iter().copied()
+        })
+        .collect();
+    Mesh { name: mesh.name.clone(), vertices, indices, ..Default::default() }
 }
 
 /// What `go`'s first enabled renderer traces: (mesh, world). A skinned mesh is posed on the CPU into world space
@@ -156,7 +163,8 @@ fn renderer_geometry(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) ->
         };
         let bones: Vec<ObjectId> =
             sm.bones.as_array().map_or_else(Vec::new, |a| a.iter().map(|b| ref_id(b).unwrap_or(0)).collect());
-        return Some((Arc::new(skin_on_cpu(scene, &mesh, &bones, sm)), Mat4::IDENTITY));
+        let posed = skin_on_cpu(scene, &mesh, &bones, sm);
+        return Some((Arc::new(posed), Mat4::IDENTITY));
     }
     if let Some(id) = scene.find_component::<Terrain>(go)
         && enabled(scene, id)
@@ -198,6 +206,9 @@ impl<T, B> RtasSet<T, B> {
             return -1;
         }
         let Some((mesh, world)) = renderer_geometry(db, scene, go) else { return -1 };
+        if mesh.indices.is_empty() {
+            return -1;
+        }
         let Some(r) = self.rtas.get_mut(&rtas) else { return -1 };
         let handle = r.next_handle;
         r.next_handle += 1;
@@ -265,7 +276,13 @@ impl<T, B> RtasSet<T, B> {
     pub fn instances(&self, db: &mut AssetDatabase, scene: &mut Scene, rtas: i32) -> Option<Vec<BuildInstance>> {
         let r = self.rtas.get(&rtas)?;
         if !r.automatic {
-            return Some(r.instances.values().map(|i| (i.mesh.clone(), i.world, i.mask, i.id)).collect());
+            return Some(
+                r.instances
+                    .values()
+                    .filter(|i| !i.mesh.indices.is_empty())
+                    .map(|i| (i.mesh.clone(), i.world, i.mask, i.id))
+                    .collect(),
+            );
         }
         scene.update_world_matrices();
         let mut objects: Vec<(u64, ObjectId)> = Vec::new();
@@ -287,7 +304,9 @@ impl<T, B> RtasSet<T, B> {
             if !on_layer || !scene.active_in_hierarchy(go) {
                 continue;
             }
-            if let Some((mesh, world)) = renderer_geometry(db, scene, go) {
+            if let Some((mesh, world)) = renderer_geometry(db, scene, go)
+                && !mesh.indices.is_empty()
+            {
                 out.push((mesh, world, 0xFF, INSTANCE_ID_INDEX));
             }
         }

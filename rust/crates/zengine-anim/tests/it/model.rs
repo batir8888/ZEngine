@@ -530,6 +530,12 @@ fn gltf_morph_weight_animations_import_and_play() {
             "channels": [{"sampler": 0, "target": {"node": 3, "path": "weights"}}]
         }
     ]);
+    // A second primitive shares the same targets but uses the primary UVs and another material.
+    let mut second = j["meshes"][0]["primitives"][0].clone();
+    second["attributes"].as_object_mut().unwrap().remove("TEXCOORD_1");
+    second["material"] = json!(1);
+    j["materials"].as_array_mut().unwrap().push(json!({"name":"Trim"}));
+    j["meshes"][0]["primitives"].as_array_mut().unwrap().push(second);
     files::write_text_file(root.join("Assets/morph_anim.gltf"), &j.to_string()).unwrap();
     db.refresh();
     let r = db.find_by_path("Assets/morph_anim.gltf").unwrap().guid.to_string();
@@ -545,6 +551,31 @@ fn gltf_morph_weight_animations_import_and_play() {
     let mut scene = Scene::new();
     let container = instantiate_model(&mut db, &mut scene, &r, None).expect("instance");
     let body = find_named(&scene, "Body").expect("Body");
+    assert_eq!(scene.first_of_each::<SkinnedMeshRenderer>().len(), 1);
+    assert_eq!(scene.objects().len(), 5, "container and four original nodes");
+    let renderer = scene.get_component::<SkinnedMeshRenderer>(body).unwrap();
+    assert_eq!(renderer.mesh, format!("{r}#m0"));
+    assert_eq!(renderer.sub_mesh_material(0), format!("{r}#mat0"));
+    assert_eq!(renderer.sub_mesh_material(1), format!("{r}#mat1"));
+    let mesh = db.load_mesh(&renderer.mesh).unwrap();
+    let part = db.load_mesh(&format!("{r}#m0.1")).expect("old primitive references still work");
+    assert_eq!(mesh.sub_meshes, [0..6, 6..12]);
+    assert_eq!(mesh.vertices.len(), part.vertices.len() * 2);
+    assert_eq!(mesh.skin.len(), mesh.vertices.len());
+    assert_eq!(mesh.uv1.len(), mesh.vertices.len());
+    for (i, v) in part.vertices.iter().enumerate() {
+        assert_eq!(mesh.uv1[part.vertices.len() + i], v.uv);
+    }
+    for (i, shape) in part.blend_shapes.iter().enumerate() {
+        let combined = &mesh.blend_shapes[i];
+        assert_eq!(combined.vertices.len(), 2 * shape.vertices.len());
+        assert_eq!(combined.positions, shape.positions.repeat(2));
+        assert_eq!(combined.normals, shape.normals.repeat(2));
+        for (&a, &b) in combined.vertices[shape.vertices.len()..].iter().zip(&shape.vertices) {
+            assert_eq!(a, b + part.vertices.len() as u32);
+        }
+    }
+    assert_eq!(cubic.bindings.len(), 2, "one animation track per target");
     let props = collect_animatable(&mut scene, body);
     assert!(
         props.iter().any(|p| p.component == "SkinnedMeshRenderer" && p.property == "blendShape.0")
@@ -562,5 +593,24 @@ fn gltf_morph_weight_animations_import_and_play() {
         "weights at t=0.5: {:?}",
         smr.blend_shape_weights
     );
-    let _ = container;
+    let smr = scene.get_component_mut::<SkinnedMeshRenderer>(body).unwrap();
+    smr.sub_mesh_mut(0).visible = false;
+    smr.sub_mesh_mut(1).tint = zengine_math::Color::rgb(0.9, 0.3, 0.2);
+    let slots = smr.sub_meshes.clone();
+    let doc = zengine_scene::SceneSerializer::save(&mut scene);
+    let mut loaded = Scene::new();
+    assert!(zengine_scene::SceneSerializer::load(&mut loaded, &doc));
+    let restored = loaded.get_component::<SkinnedMeshRenderer>(find_named(&loaded, "Body").unwrap()).unwrap();
+    assert_eq!(restored.sub_meshes, slots);
+
+    // Reimported clips also drive instances saved with the old primitive children.
+    scene.remove_component(scene.find_component::<SkinnedMeshRenderer>(body).unwrap());
+    for i in 0..2 {
+        let part = scene.create(&format!("Strip_{i}"), Some(body));
+        scene.add(part, SkinnedMeshRenderer { mesh: format!("{r}#m0.{i}"), ..Default::default() });
+    }
+    sample(&mut scene, container, &cubic, 0.0);
+    for (_, skin) in scene.iter::<SkinnedMeshRenderer>() {
+        assert_eq!(skin.blend_shape_weights, [0.2, 0.8]);
+    }
 }

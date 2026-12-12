@@ -27,6 +27,8 @@ pub struct Mesh {
     pub name: String,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    /// Disjoint ranges in the shared index buffer, in model primitive order. Empty for single meshes.
+    pub sub_meshes: Vec<std::ops::Range<u32>>,
     pub bounds: Aabb,
     /// Empty for rigid meshes.
     pub skin: Vec<SkinWeight>,
@@ -53,6 +55,14 @@ pub struct BlendShape {
 }
 
 impl Mesh {
+    pub fn sub_mesh_count(&self) -> usize {
+        self.sub_meshes.len().max(1)
+    }
+
+    pub fn sub_mesh_indices(&self, index: usize) -> std::ops::Range<u32> {
+        self.sub_meshes.get(index).cloned().unwrap_or(0..self.indices.len() as u32)
+    }
+
     pub fn is_skinned(&self) -> bool {
         !self.skin.is_empty()
     }

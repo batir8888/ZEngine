@@ -161,7 +161,9 @@ impl Engine {
         let mats: Vec<String> = scene
             .iter::<MeshRenderer>()
             .map(|(_, m)| m.material.clone())
-            .chain(scene.iter::<SkinnedMeshRenderer>().map(|(_, m)| m.material.clone()))
+            .chain(scene.iter::<SkinnedMeshRenderer>().flat_map(|(_, m)| {
+                std::iter::once(m.material.clone()).chain(m.sub_meshes.iter().skip(1).map(|s| s.material.clone()))
+            }))
             .collect();
         for m in &mats {
             add_material(&mut db, m, &mut refs);

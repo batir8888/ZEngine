@@ -162,7 +162,7 @@ namespace ZEngine.Interop
         // NavMeshAgent state (component id): 18 floats
         public delegate* unmanaged[Cdecl]<uint, float*, int> NavAgentState;
         public delegate* unmanaged[Cdecl]<uint, int, byte*, float, float*, int> AnimParam;
-        // SkinnedMeshRenderer blend shapes (component id, op, index, values, count, name, cap)
+        // SkinnedMeshRenderer blend shapes and submeshes (component id, op, index, values, count, name, cap)
         public delegate* unmanaged[Cdecl]<uint, int, int, float*, int, byte*, int, int> BlendShapes;
         // Moved ECS instances: (batch, first, count) ranges, their matrices; 0 when a range is not in the batches
         public delegate* unmanaged[Cdecl]<int*, int, float*, int> MoveInstances;

@@ -157,7 +157,7 @@ impl Gather {
             self.plain += count;
             (0, DRAWN, None)
         } else {
-            let (draw, records) = self.add_draw(index_count, (0, 0), 0);
+            let (draw, records) = self.add_draw(index_count, (r.first_index, 0), 0);
             let step = if transparent { Step::One } else { Step::Late };
             (draw, 0, Some((records + RECORD, step)))
         };

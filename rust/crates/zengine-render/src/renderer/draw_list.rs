@@ -41,6 +41,9 @@ pub(super) struct Rec<G: DrawGpu> {
     pub(super) slot: u32,
     pub(super) mesh: Arc<Mesh>,
     pub(super) gpu: G::Mesh,
+    /// Relative to the mesh in the pool. Skinned primitives share the buffers and pose.
+    pub(super) first_index: u32,
+    pub(super) index_count: u32,
     /// None: default material.
     pub(super) mat: Option<Arc<Material>>,
     /// World space (invalid: unknown, never culled).
@@ -111,8 +114,8 @@ pub(super) struct List<G: DrawGpu> {
     free: Vec<usize>,
     /// Live slots by creation order of their objects.
     order: Vec<u32>,
-    /// Object -> slot.
-    index: FastMap<ObjectId, usize>,
+    /// Object -> live slots in primitive order. Only skinned objects can have more than one.
+    index: FastMap<ObjectId, SmallVec<[usize; 1]>>,
     /// Gather count of the last use (lists of other scenes are dropped when unused for a while).
     last_used: u64,
     /// Records of the scene's instance batches ([`Scene::instances`]) come after the renderers' slots, from `tail` on,
@@ -244,7 +247,10 @@ impl<G: DrawGpu> List<G> {
     pub(super) fn deformed(&mut self) -> Vec<(usize, DrawKind)> {
         let full = |list: &Self| -> Vec<u32> {
             let recs = &list.recs;
-            let deformed = |i: &&u32| recs[**i as usize].as_ref().is_some_and(|r| r.kind != DrawKind::Mesh);
+            let deformed = |i: &&u32| {
+                let slot = **i as usize;
+                recs[slot].as_ref().is_some_and(|r| r.kind != DrawKind::Mesh && list.index[&r.go][0] == slot)
+            };
             list.order.iter().filter(deformed).copied().collect()
         };
         if self.deformed_at != self.structure {
@@ -299,8 +305,8 @@ impl<G: DrawGpu> List<G> {
     }
     /// Stores a record in a free slot (or a new one); listing it in `order` is the caller's.
     fn alloc(&mut self, r: Rec<G>, seq: u64) -> usize {
-        let (go, b) = (r.go, r.bounds);
-        let i = match self.free.pop() {
+        let b = r.bounds;
+        match self.free.pop() {
             Some(i) => {
                 self.recs[i] = Some(r);
                 self.seqs[i] = seq;
@@ -314,16 +320,14 @@ impl<G: DrawGpu> List<G> {
                 self.bounds.push(&b);
                 self.recs.len() - 1
             }
-        };
-        self.index.insert(go, i);
-        i
+        }
     }
     /// Lists the slots `added` in `order`, keeping it in creation order.
     fn insert_ordered(&mut self, mut added: Vec<u32>) {
         if added.is_empty() {
             return;
         }
-        added.sort_unstable_by_key(|&i| self.seq(i));
+        added.sort_by_key(|&i| self.seq(i));
         if self.order.last().is_none_or(|&l| self.seq(l) < self.seq(added[0])) {
             self.order.extend(added); // new objects: they come last
             return;
@@ -332,7 +336,7 @@ impl<G: DrawGpu> List<G> {
         let mut merged = Vec::with_capacity(old.len() + added.len());
         let (mut a, mut b) = (0, 0);
         while a < old.len() && b < added.len() {
-            if self.seq(old[a]) < self.seq(added[b]) {
+            if self.seq(old[a]) <= self.seq(added[b]) {
                 merged.push(old[a]);
                 a += 1;
             } else {
@@ -512,9 +516,9 @@ impl<G: DrawGpu> List<G> {
             match scene.changes_since::<GameObject>(since) {
                 Some(changes) => {
                     for &(_, go) in changes {
-                        if let Some(&i) = list.index.get(&go) {
+                        for &i in list.index.get(&go).into_iter().flatten() {
                             let (layer, flags) = scene.get(go).map_or((0, 0), |g| (g.layer, g.static_flags));
-                            let r = list.rec_mut(i);
+                            let r = list.recs[i].as_mut().expect("live record");
                             (r.layer, r.static_flags) = (layer, flags);
                         }
                     }
@@ -539,7 +543,7 @@ impl<G: DrawGpu> List<G> {
             match scene.changes_since::<Transform>(since) {
                 Some(changes) => {
                     for &(_, go) in changes {
-                        if let Some(&i) = list.index.get(&go) {
+                        if let Some(&i) = list.index.get(&go).and_then(|slots| slots.first()) {
                             place(list, i);
                         }
                     }
@@ -578,24 +582,26 @@ impl<G: DrawGpu> List<G> {
         touched.dedup();
         let (mut freed, mut added) = (Vec::new(), Vec::new());
         for go in touched {
-            let rec = Self::draw_rec(db, scene, go, gpu_mesh);
-            let list = &mut *self;
-            match (list.index.get(&go).copied(), rec) {
-                (Some(i), Some(r)) => {
-                    let b = r.bounds;
-                    list.recs[i] = Some(r);
-                    list.bounds.set(i, &b);
+            let seq = scene.get(go).map_or(0, |g| g.creation_index());
+            let mut slots = self.index.remove(&go).unwrap_or_default();
+            let mut used = 0;
+            Self::draw_recs(db, scene, go, gpu_mesh, |r| {
+                if let Some(&i) = slots.get(used) {
+                    self.bounds.set(i, &r.bounds);
+                    self.recs[i] = Some(r);
+                } else {
+                    let i = self.alloc(r, seq);
+                    slots.push(i);
+                    added.push(i as u32);
                 }
-                (Some(i), None) => {
-                    list.recs[i] = None;
-                    list.index.remove(&go);
-                    freed.push(i);
-                }
-                (None, Some(r)) => {
-                    let seq = scene.get(go).map_or(0, |g| g.creation_index());
-                    added.push(list.alloc(r, seq) as u32);
-                }
-                (None, None) => {}
+                used += 1;
+            });
+            for i in slots.drain(used..) {
+                self.recs[i] = None;
+                freed.push(i);
+            }
+            if !slots.is_empty() {
+                self.index.insert(go, slots);
             }
         }
         let list = self;
@@ -627,27 +633,32 @@ impl<G: DrawGpu> List<G> {
         scene.update_world_matrices();
         self.clear();
         for (seq, go) in objects {
-            if let Some(r) = Self::draw_rec(db, scene, go, gpu_mesh) {
+            Self::draw_recs(db, scene, go, gpu_mesh, |r| {
                 let i = self.alloc(r, seq);
+                self.index.entry(go).or_default().push(i);
                 self.order.push(i as u32);
-            }
+            });
         }
     }
 
-    /// The record of `go`'s renderer (the first enabled of MeshRenderer, SkinnedMeshRenderer, Terrain), if it
+    /// The records of `go`'s renderer (the first enabled of MeshRenderer, SkinnedMeshRenderer, Terrain), if it
     /// draws. Skinned records get their palette and bounds per frame ((`pose_skinned` of the backends)).
-    fn draw_rec(
+    fn draw_recs(
         db: &mut AssetDatabase,
         scene: &mut Scene,
         go: ObjectId,
         gpu_mesh: &mut GpuMeshOf<G>,
-    ) -> Option<Rec<G>> {
-        let DrawSource { kind, layer, slot, mesh, mat, tint, cast, receive, block, keywords, bones } =
-            frame::draw_source(db, scene, go)?;
-        let gpu = gpu_mesh(&mesh)?;
+        mut emit: impl FnMut(Rec<G>),
+    ) {
+        let Some(DrawSource { kind, layer, slot, mesh, mat, tint, cast, receive, block, keywords, bones }) =
+            frame::draw_source(db, scene, go)
+        else {
+            return;
+        };
+        let Some(gpu) = gpu_mesh(&mesh) else { return };
         let skinned = matches!(kind, DrawKind::Skinned(_));
         if skinned && !G::deformable(&gpu) {
-            return None; // mesh without skin data cannot be deformed
+            return; // mesh without skin data cannot be deformed
         }
         let (world, normal, bounds) = if skinned {
             (Mat4::IDENTITY, Mat4::IDENTITY, Aabb::default()) // vertices are skinned into world space
@@ -655,7 +666,9 @@ impl<G: DrawGpu> List<G> {
             let world = scene.world_at_slot(slot);
             (world, scene.normal_at_slot(slot), mesh_bounds(&mesh, &world))
         };
-        Some(Rec {
+        let mut rec = Rec {
+            first_index: 0,
+            index_count: mesh.indices.len() as u32,
             go,
             kind,
             layer,
@@ -676,7 +689,35 @@ impl<G: DrawGpu> List<G> {
             skin: None,
             deformed_vertices: None,
             instances: None,
-        })
+        };
+        let DrawKind::Skinned(sid) = kind else {
+            emit(rec);
+            return;
+        };
+        let sm = scene.get_as::<SkinnedMeshRenderer>(sid).expect("found");
+        for i in 0..rec.mesh.sub_mesh_count() {
+            if !sm.sub_mesh_visible(i) {
+                continue;
+            }
+            let range = rec.mesh.sub_mesh_indices(i);
+            let mat = db.load_material(sm.sub_mesh_material(i));
+            emit(Rec {
+                first_index: range.start,
+                index_count: range.end - range.start,
+                cast_shadows: cast && !mat.as_ref().is_some_and(|m| m.blend_mode == 2),
+                mat,
+                tint: sm.draw_tint(i),
+                bones: std::mem::take(&mut rec.bones),
+                mesh: rec.mesh.clone(),
+                gpu: rec.gpu.clone(),
+                block: None,
+                keywords: Vec::new(),
+                skin: None,
+                deformed_vertices: None,
+                instances: None,
+                ..rec
+            });
+        }
     }
 }
 
@@ -749,6 +790,8 @@ impl<G: DrawGpu> List<G> {
                     let bounds = chunk_bounds[k];
                     list.recs.push(Some(Rec {
                         go: 0,
+                        first_index: 0,
+                        index_count: mesh.indices.len() as u32,
                         kind: DrawKind::Mesh,
                         layer: b.layer,
                         static_flags: 0,
@@ -792,6 +835,8 @@ impl<G: DrawGpu> List<G> {
                 let bounds = mesh_bounds(&mesh, w);
                 list.recs.push(Some(Rec {
                     go: 0,
+                    first_index: 0,
+                    index_count: mesh.indices.len() as u32,
                     kind: DrawKind::Mesh,
                     layer: b.layer,
                     static_flags: 0,
@@ -971,8 +1016,12 @@ impl<G: DrawGpu> List<G> {
 
     /// Skinned record `i` posed for this frame: its bone palette on the GPU and the bounds around its bones.
     pub(super) fn posed(&mut self, i: usize, skin: G::Skin, bounds: Aabb) {
-        self.rec_mut(i).skin = Some(skin);
-        self.set_bounds(i, bounds);
+        for &slot in &self.index[&self[i].go] {
+            let r = self.recs[slot].as_mut().expect("live record");
+            r.skin = Some(skin.clone());
+            r.bounds = bounds;
+            self.bounds.set(slot, &bounds);
+        }
     }
 
     /// Deformed MeshRenderer record `i` updated for this frame: its GPU vertex buffer and padded world bounds.
@@ -1010,6 +1059,7 @@ impl<G: DrawGpu> List<G> {
             self.restructure();
             let Some(gpu) = gpu_mesh(&mesh) else { return false };
             let r = self.rec_mut(i);
+            r.index_count = mesh.indices.len() as u32;
             r.mesh = mesh;
             r.gpu = gpu;
         }

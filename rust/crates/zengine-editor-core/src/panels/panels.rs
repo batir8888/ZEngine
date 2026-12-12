@@ -136,6 +136,10 @@ pub fn asset_display_name(db: &mut AssetDatabase, r: &str) -> String {
                 }
             } else if sub.starts_with("tex") {
                 return format!("{model}/{sub}");
+            } else if let Some(i) = sub.strip_prefix('m').and_then(|n| n.parse::<usize>().ok())
+                && let Some(mesh) = m.meshes.get(i).filter(|m| m.shared_skin())
+            {
+                return format!("{model}/{}", mesh.name);
             } else if sub.len() > 1
                 && let Some(rest) = sub.strip_prefix('m')
                 && let Some((a, b)) = rest.split_once('.')
@@ -178,6 +182,9 @@ pub fn asset_picker_entries(db: &mut AssetDatabase, t: &str) -> Vec<(String, Str
             match want {
                 AssetType::Mesh => {
                     for (i, mesh) in m.meshes.iter().enumerate() {
+                        if mesh.shared_skin() {
+                            out.push((format!("{base}/{}", mesh.name), format!("{g}#m{i}")));
+                        }
                         for j in 0..mesh.primitives.len() {
                             let suffix = if mesh.primitives.len() > 1 { format!(".{j}") } else { String::new() };
                             out.push((format!("{base}/{}{suffix}", mesh.name), format!("{g}#m{i}.{j}")));

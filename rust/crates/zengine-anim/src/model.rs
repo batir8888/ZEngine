@@ -2,7 +2,7 @@
 //! materials, textures and animation clips; model import settings; instantiation into a scene.
 //!
 //! Sub-assets of a model are addressed with references of the form `"<model guid>#<kind><index>"`:
-//!   `#m<mesh>.<primitive>` mesh primitive, `#mat<i>` material, `#tex<i>` texture, `#anim<i>` animation clip.
+//!   `#m<mesh>.<primitive>` mesh primitive, `#m<mesh>` combined skinned mesh, `#mat<i>` material, `#tex<i>` texture, `#anim<i>` animation clip.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::{Deref, DerefMut};
@@ -66,6 +66,59 @@ pub struct ModelPrimitive {
 pub struct ModelMesh {
     pub name: String,
     pub primitives: Vec<ModelPrimitive>,
+}
+
+impl ModelMesh {
+    /// Keep the old per-primitive objects for rigid meshes and mixed or incomplete skins.
+    pub fn shared_skin(&self) -> bool {
+        self.primitives.len() > 1 && self.primitives.iter().all(|p| p.mesh.as_ref().is_some_and(|m| m.is_skinned()))
+    }
+
+    /// Concatenate after import settings (including welding). Each original primitive keeps a contiguous
+    /// range. Bones and morph weights address the whole glTF mesh, sparse morph deltas address its vertices.
+    pub(crate) fn combined_skin(&self) -> Option<Mesh> {
+        if !self.shared_skin() {
+            return None;
+        }
+        let first = self.primitives.first()?.mesh.as_ref()?;
+        let mut mesh = Mesh { name: self.name.clone(), bind_poses: first.bind_poses.clone(), ..Default::default() };
+        let uv1 = self.primitives.iter().any(|p| p.mesh.as_ref().is_some_and(|m| !m.uv1.is_empty()));
+        for p in &self.primitives {
+            let part = p.mesh.as_ref()?;
+            let base = u32::try_from(mesh.vertices.len()).ok()?;
+            let start = u32::try_from(mesh.indices.len()).ok()?;
+            mesh.vertices.extend_from_slice(&part.vertices);
+            mesh.skin.extend_from_slice(&part.skin);
+            mesh.indices.extend(part.indices.iter().map(|&i| base + i));
+            mesh.sub_meshes.push(start..u32::try_from(mesh.indices.len()).ok()?);
+            if uv1 {
+                if part.uv1.len() == part.vertices.len() {
+                    mesh.uv1.extend_from_slice(&part.uv1);
+                } else {
+                    mesh.uv1.extend(part.vertices.iter().map(|v| v.uv));
+                }
+            }
+            for (i, src) in part.blend_shapes.iter().enumerate() {
+                if i == mesh.blend_shapes.len() {
+                    mesh.blend_shapes.push(BlendShape {
+                        name: src.name.clone(),
+                        default_weight: src.default_weight,
+                        ..Default::default()
+                    });
+                }
+                let dst = &mut mesh.blend_shapes[i];
+                if !src.normals.is_empty() || !dst.normals.is_empty() {
+                    dst.normals.resize(dst.vertices.len(), Vec3::ZERO);
+                    dst.normals.extend_from_slice(&src.normals);
+                    dst.normals.resize(dst.vertices.len() + src.vertices.len(), Vec3::ZERO);
+                }
+                dst.vertices.extend(src.vertices.iter().map(|&v| base + v));
+                dst.positions.extend_from_slice(&src.positions);
+            }
+        }
+        mesh.recalculate_bounds();
+        Some(mesh)
+    }
 }
 
 /// Animation clips of a model by index (`"#anim<i>"`). Clips left out by the import settings are empty slots so the
@@ -784,12 +837,20 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
                             let base = if cubic { (k * 3 + 1) * n_weights } else { k * n_weights };
                             values.get(base + w).copied().unwrap_or(0.0)
                         };
+                        let combined = mesh.shared_skin() && model.nodes[node].skin.is_some();
                         for (pi, prim) in mesh.primitives.iter().enumerate() {
-                            let shapes = prim.mesh.as_ref().map_or(0, |m| m.blend_shapes.len());
+                            if combined && pi > 0 {
+                                break;
+                            }
+                            let shapes = if combined {
+                                n_weights
+                            } else {
+                                prim.mesh.as_ref().map_or(0, |m| m.blend_shapes.len())
+                            };
                             if shapes == 0 {
                                 continue;
                             }
-                            let target_path = if mesh.primitives.len() > 1 {
+                            let target_path = if !combined && mesh.primitives.len() > 1 {
                                 if node_path.is_empty() {
                                     format!("{}_{pi}", mesh.name)
                                 } else {
@@ -1310,12 +1371,22 @@ pub fn instantiate_model(
     for (ni, n) in model.nodes.iter().enumerate() {
         let Some(go) = node_objects[ni] else { continue };
         let Some((mi, mesh)) = n.mesh.and_then(|mi| Some((mi, model.meshes.get(mi)?))) else { continue };
+        let skin = n.skin.and_then(|s| model.skins.get(s));
+        let combined = skin.is_some() && mesh.shared_skin();
+        let material = |p: &ModelPrimitive| {
+            p.material.map_or_else(|| "builtin:Default".to_owned(), |m| format!("{model_ref}#mat{m}"))
+        };
         for (pi, prim) in mesh.primitives.iter().enumerate() {
-            let target =
-                if mesh.primitives.len() > 1 { scene.create(&format!("{}_{pi}", mesh.name), Some(go)) } else { go };
-            let mesh_ref = format!("{model_ref}#m{mi}.{pi}");
-            let mat_ref = prim.material.map_or_else(|| "builtin:Default".to_owned(), |m| format!("{model_ref}#mat{m}"));
-            let skin = n.skin.and_then(|s| model.skins.get(s));
+            if combined && pi > 0 {
+                break;
+            }
+            let target = if !combined && mesh.primitives.len() > 1 {
+                scene.create(&format!("{}_{pi}", mesh.name), Some(go))
+            } else {
+                go
+            };
+            let mesh_ref = if combined { format!("{model_ref}#m{mi}") } else { format!("{model_ref}#m{mi}.{pi}") };
+            let mat_ref = material(prim);
             if let Some(skin) = skin
                 && prim.mesh.as_ref().is_some_and(|m| m.is_skinned())
             {
@@ -1330,19 +1401,29 @@ pub fn instantiate_model(
                     })
                     .collect();
                 // The node's morph weights, else the file's weights of the mesh; none when it has no blend shapes.
-                let shapes = prim.mesh.as_ref().map_or(&[][..], |m| m.blend_shapes.as_slice());
+                let source = if combined {
+                    mesh.primitives.iter().filter_map(|p| p.mesh.as_ref()).max_by_key(|m| m.blend_shapes.len())
+                } else {
+                    prim.mesh.as_ref()
+                };
+                let shapes = source.map_or(&[][..], |m| m.blend_shapes.as_slice());
                 let blend_shape_weights = if n.weights.len() == shapes.len() {
                     n.weights.clone()
                 } else {
                     shapes.iter().map(|b| b.default_weight).collect()
                 };
-                let smr = SkinnedMeshRenderer {
+                let mut smr = SkinnedMeshRenderer {
                     mesh: mesh_ref,
                     material: mat_ref,
                     bones: Json::Array(bones),
                     blend_shape_weights,
                     ..Default::default()
                 };
+                if combined {
+                    for (i, p) in mesh.primitives.iter().enumerate().skip(1) {
+                        smr.sub_mesh_mut(i).material = material(p);
+                    }
+                }
                 scene.add(target, smr);
             } else {
                 scene.add(target, MeshRenderer { mesh: mesh_ref.clone(), material: mat_ref, ..Default::default() });

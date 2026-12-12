@@ -346,8 +346,11 @@ fn info(ws: &mut Workspace, input: &str) -> CliResult<Report> {
                     .iter()
                     .enumerate()
                     .flat_map(|(i, mesh)| {
-                        (0..mesh.primitives.len())
-                            .map(move |j| json!({"ref": format!("{g}#m{i}.{j}"), "name": mesh.name}))
+                        let whole = mesh.shared_skin().then(|| json!({"ref": format!("{g}#m{i}"), "name": mesh.name}));
+                        whole.into_iter().chain(
+                            (0..mesh.primitives.len())
+                                .map(move |j| json!({"ref": format!("{g}#m{i}.{j}"), "name": mesh.name})),
+                        )
                     })
                     .collect();
                 let materials: Vec<Json> = model

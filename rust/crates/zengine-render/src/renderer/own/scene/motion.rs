@@ -118,7 +118,7 @@ pub(super) fn motion<B: OwnBackend>(
         list.set_pipeline(pipelines.get(device, program, &key)?);
         list.set_vertex_buffer(0, vertices.0, vertices.1);
         list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
-        list.draw_indexed(mesh.indices, count, 0, 0, 0);
+        list.draw_indexed(r.index_count, count, r.first_index, 0, 0);
     }
     h.objects = current;
     if h.batch_version != world.instances_version {

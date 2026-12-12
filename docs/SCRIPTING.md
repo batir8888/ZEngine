@@ -2079,6 +2079,25 @@ public class Jumper : MonoBehaviour
   автоматически; двойной клик (или
   «Instantiate», перетаскивание в Scene/Hierarchy) создаёт иерархию объектов с мешами, материалами, костями
   (`SkinnedMeshRenderer`) и `Animator` с первой анимацией. Подресурсы доступны в пикерах (`Модель/Меш`).
+* **Подмеши и материалы.** У узла glTF с несколькими примитивами одной скелетной сетки один
+  `SkinnedMeshRenderer`. Слоты идут в порядке импортированных примитивов, от нуля до `subMeshCount - 1`.
+  `GetSubMeshVisible(i)` и `SetSubMeshVisible(i, visible)` управляют видимостью, включая тени.
+  `GetSubMeshMaterial(i)` и `SetSubMeshMaterial(i, material)` читают и меняют ссылку на материал.
+  Слот 0 использует `renderer.material`. Цвет слота (`GetSubMeshColor`, `SetSubMeshColor`) умножается
+  на `renderer.color` и цвет материала. Исходный цвет слота белый. Индекс вне диапазона вызывает
+  `ArgumentOutOfRangeException`.
+
+  ```csharp
+  // The clothing data supplies the covered skin slots and the fabric slot.
+  foreach (int i in coveredSkinSlots)
+      body.SetSubMeshVisible(i, !shirt.enabled);
+  shirt.SetSubMeshColor(fabricSlot, new Color(0.12f, 0.35f, 0.85f));
+  ```
+
+  Кости, веса морфов и деформер общие для всех слотов. Скрытие сохраняет нумерацию вершин и треугольников.
+  Ссылка на общую сетку имеет вид `<guid>#m0`. Ссылки на отдельные примитивы вида `<guid>#m0.1` продолжают
+  работать. Сохранённые экземпляры остаются с прежней иерархией. Чтобы перейти на слоты, добавьте модель
+  в сцену заново и перенесите обращения к дочерним рендерам на соответствующие индексы.
 * **Морфы** (blend shapes, цели морфинга glTF): у `SkinnedMeshRenderer` свои веса у каждого экземпляра —
   `blendShapeCount`, `GetBlendShapeName(i)`, `GetBlendShapeIndex("Икры")` (−1, если такой нет),
   `GetBlendShapeWeight(i)`, `SetBlendShapeWeight(i, w)` и пачкой `SetBlendShapeWeights(span, start)` /
