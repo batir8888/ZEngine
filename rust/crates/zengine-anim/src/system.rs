@@ -1114,7 +1114,7 @@ impl AnimationSystem {
         self.eval.trim();
         let (mut ids, mut seen) = (std::mem::take(&mut self.ids), std::mem::take(&mut self.seen));
         ids.clear();
-        ids.extend_from_slice(scene.view::<Animator>());
+        ids.extend_from_slice(&scene.view::<Animator>());
         seen.clear();
         let mut active: Vec<(ObjectId, ObjectId)> = Vec::new();
         for &id in &ids {

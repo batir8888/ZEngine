@@ -1,10 +1,23 @@
-//! Dense per-type component storage: one [`TypedColumn<T>`] (a plain `Vec` of entries) per component type.
+//! Dense per-type component storage: one [`TypedColumn<T>`] per component type.
+//!
+//! Entries live in a dense `Vec` with O(1) append and swap-remove so `Scene::remove_component` and adding a
+//! component to an older object never shift the column or reindex every row. Object order (owner creation order,
+//! then position on the owner) is maintained in a `BTreeMap` in O(log n). When rows are already appended in object
+//! order (the common scene-load case), `entries` iterates the dense slice directly with zero indirection.
 
 use std::any::Any;
+use std::cell::{Ref, RefCell};
+use std::collections::BTreeMap;
+use std::collections::btree_map;
+use std::fmt;
+use std::ops::Deref;
 
 use zengine_core::ObjectId;
 
 use crate::Component;
+
+/// Object-order key for a component: `(owner.creation_index, monotonic order within owner)`.
+pub type OrderKey = (u64, u64);
 
 /// A component and its bookkeeping. Stored inline in its type's column; handed out as
 /// `ComponentEntry<dyn Component>` (the default), so `entry.data` is the type-erased component.
@@ -15,42 +28,198 @@ pub struct ComponentEntry<C: ?Sized = dyn Component> {
     pub data: C,
 }
 
-/// Type-erased access to a column. Rows are kept in object order (owner creation order, then position in
-/// the owner), so a column is also the type's view.
+/// Borrowed slice of component ids in object order returned by [`crate::Scene::view`].
+pub struct ComponentView<'a>(ComponentViewInner<'a>);
+
+enum ComponentViewInner<'a> {
+    Empty,
+    Borrowed(Ref<'a, [ObjectId]>),
+}
+
+impl<'a> ComponentView<'a> {
+    pub(crate) fn empty() -> Self {
+        Self(ComponentViewInner::Empty)
+    }
+    pub(crate) fn borrowed(r: Ref<'a, [ObjectId]>) -> Self {
+        Self(ComponentViewInner::Borrowed(r))
+    }
+}
+
+impl Deref for ComponentView<'_> {
+    type Target = [ObjectId];
+    fn deref(&self) -> &[ObjectId] {
+        match &self.0 {
+            ComponentViewInner::Empty => &[],
+            ComponentViewInner::Borrowed(r) => r,
+        }
+    }
+}
+
+impl AsRef<[ObjectId]> for ComponentView<'_> {
+    fn as_ref(&self) -> &[ObjectId] {
+        self
+    }
+}
+
+impl fmt::Debug for ComponentView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        <[ObjectId] as fmt::Debug>::fmt(self, f)
+    }
+}
+
+impl PartialEq<[ObjectId]> for ComponentView<'_> {
+    fn eq(&self, other: &[ObjectId]) -> bool {
+        &**self == other
+    }
+}
+
+impl PartialEq<&[ObjectId]> for ComponentView<'_> {
+    fn eq(&self, other: &&[ObjectId]) -> bool {
+        &**self == *other
+    }
+}
+
+impl<const N: usize> PartialEq<[ObjectId; N]> for ComponentView<'_> {
+    fn eq(&self, other: &[ObjectId; N]) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<ObjectId>> for ComponentView<'_> {
+    fn eq(&self, other: &Vec<ObjectId>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+/// Iterator over a column's [`ComponentEntry<T>`]s in object order returned by [`crate::Scene::entries`].
+pub struct Entries<'a, T> {
+    inner: EntriesInner<'a, T>,
+}
+
+enum EntriesInner<'a, T> {
+    Slice(std::slice::Iter<'a, ComponentEntry<T>>),
+    Ordered { entries: &'a [ComponentEntry<T>], iter: btree_map::Values<'a, OrderKey, u32> },
+}
+
+impl<T> Clone for Entries<'_, T> {
+    fn clone(&self) -> Self {
+        match &self.inner {
+            EntriesInner::Slice(it) => Self { inner: EntriesInner::Slice(it.clone()) },
+            EntriesInner::Ordered { entries, iter } => {
+                Self { inner: EntriesInner::Ordered { entries, iter: iter.clone() } }
+            }
+        }
+    }
+}
+
+impl<'a, T> Entries<'a, T> {
+    pub(crate) fn empty() -> Self {
+        Self { inner: EntriesInner::Slice([].iter()) }
+    }
+    pub(crate) fn slice(entries: &'a [ComponentEntry<T>]) -> Self {
+        Self { inner: EntriesInner::Slice(entries.iter()) }
+    }
+    pub(crate) fn ordered(entries: &'a [ComponentEntry<T>], order: &'a BTreeMap<OrderKey, u32>) -> Self {
+        Self { inner: EntriesInner::Ordered { entries, iter: order.values() } }
+    }
+    pub fn len(&self) -> usize {
+        match &self.inner {
+            EntriesInner::Slice(it) => it.len(),
+            EntriesInner::Ordered { iter, .. } => iter.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn iter(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl<'a, T> Iterator for Entries<'a, T> {
+    type Item = &'a ComponentEntry<T>;
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            EntriesInner::Slice(it) => it.next(),
+            EntriesInner::Ordered { entries, iter } => iter.next().map(|&row| &entries[row as usize]),
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.len();
+        (n, Some(n))
+    }
+}
+
+impl<T> DoubleEndedIterator for Entries<'_, T> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            EntriesInner::Slice(it) => it.next_back(),
+            EntriesInner::Ordered { entries, iter } => iter.next_back().map(|&row| &entries[row as usize]),
+        }
+    }
+}
+
+impl<T> ExactSizeIterator for Entries<'_, T> {
+    fn len(&self) -> usize {
+        Entries::len(self)
+    }
+}
+
+/// Type-erased access to a column.
 #[doc(hidden)]
 pub trait Column: Any {
-    fn ids(&self) -> &[ObjectId];
-    /// Owner creation order (`GameObject::creation_index`) per row.
-    fn seqs(&self) -> &[u64];
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
     fn entry(&self, row: usize) -> &ComponentEntry;
     fn entry_mut(&mut self, row: usize) -> &mut ComponentEntry;
-    fn remove(&mut self, row: usize);
-    /// Keeps the rows for which `keep` returns true, in order.
+    fn for_each_id(&self, f: &mut dyn FnMut(ObjectId));
+    /// Swap-removes `row` in O(log n). Returns the `ObjectId` that was moved into `row`, if any.
+    fn swap_remove(&mut self, row: usize) -> Option<ObjectId>;
+    /// Updates the order key of `row` in O(log n) (used when components on an owner are reordered).
+    fn set_key(&mut self, row: usize, new_key: OrderKey);
+    /// Keeps the rows for which `keep` returns true and rebuilds the order index.
     fn retain(&mut self, keep: &mut dyn FnMut(ObjectId) -> bool);
-    /// Reorders rows so that new row `i` is old row `order[i]`.
-    fn permute(&mut self, order: &[usize]);
+    /// Returns the component ids in object order, rebuilding the cached slice only when this column changed.
+    fn ordered_ids(&self) -> Ref<'_, [ObjectId]>;
+    /// Reorders physical `entries` to match object order if currently unordered. Returns `true` if rows moved.
+    fn sync_order(&mut self) -> bool;
+    /// Invokes `f(id, row)` for every row in physical storage (for reindexing after `retain` or `sync_order`).
+    fn for_each_row(&self, f: &mut dyn FnMut(ObjectId, u32));
     fn as_any(&self) -> &dyn Any;
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
 pub(crate) struct TypedColumn<T> {
-    pub ids: Vec<ObjectId>,
-    pub seqs: Vec<u64>,
     pub entries: Vec<ComponentEntry<T>>,
+    pub keys: Vec<OrderKey>,
+    pub order: BTreeMap<OrderKey, u32>,
+    pub entries_ordered: bool,
+    pub version: u64,
+    pub view_cache: RefCell<(u64, Vec<ObjectId>)>,
 }
 
 impl<T> TypedColumn<T> {
     fn new() -> Self {
-        Self { ids: Vec::new(), seqs: Vec::new(), entries: Vec::new() }
+        Self {
+            entries: Vec::new(),
+            keys: Vec::new(),
+            order: BTreeMap::new(),
+            entries_ordered: true,
+            version: 0,
+            view_cache: RefCell::new((0, Vec::new())),
+        }
+    }
+
+    pub fn entries_iter(&self) -> Entries<'_, T> {
+        if self.entries_ordered { Entries::slice(&self.entries) } else { Entries::ordered(&self.entries, &self.order) }
     }
 }
 
 impl<T: Component> Column for TypedColumn<T> {
-    fn ids(&self) -> &[ObjectId] {
-        &self.ids
-    }
-    fn seqs(&self) -> &[u64] {
-        &self.seqs
+    fn len(&self) -> usize {
+        self.entries.len()
     }
     fn entry(&self, row: usize) -> &ComponentEntry {
         &self.entries[row]
@@ -58,30 +227,96 @@ impl<T: Component> Column for TypedColumn<T> {
     fn entry_mut(&mut self, row: usize) -> &mut ComponentEntry {
         &mut self.entries[row]
     }
-    fn remove(&mut self, row: usize) {
-        self.ids.remove(row);
-        self.seqs.remove(row);
-        self.entries.remove(row);
+    fn for_each_id(&self, f: &mut dyn FnMut(ObjectId)) {
+        for e in &self.entries {
+            f(e.id);
+        }
+    }
+    fn swap_remove(&mut self, row: usize) -> Option<ObjectId> {
+        let removed_key = self.keys.swap_remove(row);
+        self.entries.swap_remove(row);
+        self.order.remove(&removed_key);
+        self.version = self.version.wrapping_add(1);
+        if row < self.entries.len() {
+            let moved_key = self.keys[row];
+            let moved_id = self.entries[row].id;
+            if let Some(slot) = self.order.get_mut(&moved_key) {
+                *slot = row as u32;
+            }
+            self.entries_ordered = false;
+            Some(moved_id)
+        } else {
+            None
+        }
+    }
+    fn set_key(&mut self, row: usize, new_key: OrderKey) {
+        let old_key = self.keys[row];
+        if old_key == new_key {
+            return;
+        }
+        self.order.remove(&old_key);
+        self.keys[row] = new_key;
+        self.order.insert(new_key, row as u32);
+        self.entries_ordered = false;
+        self.version = self.version.wrapping_add(1);
     }
     fn retain(&mut self, keep: &mut dyn FnMut(ObjectId) -> bool) {
         let mut kept = 0;
-        for r in 0..self.ids.len() {
-            if keep(self.ids[r]) {
-                self.ids.swap(kept, r);
-                self.seqs.swap(kept, r);
-                self.entries.swap(kept, r);
+        for r in 0..self.entries.len() {
+            if keep(self.entries[r].id) {
+                if kept != r {
+                    self.entries.swap(kept, r);
+                    self.keys.swap(kept, r);
+                }
                 kept += 1;
             }
         }
-        self.ids.truncate(kept);
-        self.seqs.truncate(kept);
         self.entries.truncate(kept);
+        self.keys.truncate(kept);
+        self.order.clear();
+        for (row, &key) in self.keys.iter().enumerate() {
+            self.order.insert(key, row as u32);
+        }
+        self.version = self.version.wrapping_add(1);
     }
-    fn permute(&mut self, order: &[usize]) {
-        let mut slots: Vec<Option<ComponentEntry<T>>> = self.entries.drain(..).map(Some).collect();
-        self.entries = order.iter().map(|&i| slots[i].take().expect("permutation")).collect();
-        self.ids = order.iter().map(|&i| self.ids[i]).collect();
-        self.seqs = order.iter().map(|&i| self.seqs[i]).collect();
+    fn ordered_ids(&self) -> Ref<'_, [ObjectId]> {
+        {
+            let mut cache = self.view_cache.borrow_mut();
+            if cache.0 != self.version || (self.version == 0 && cache.1.len() != self.entries.len()) {
+                cache.1.clear();
+                cache.1.reserve(self.entries.len());
+                if self.entries_ordered {
+                    cache.1.extend(self.entries.iter().map(|e| e.id));
+                } else {
+                    cache.1.extend(self.order.values().map(|&row| self.entries[row as usize].id));
+                }
+                cache.0 = self.version;
+            }
+        }
+        Ref::map(self.view_cache.borrow(), |c| c.1.as_slice())
+    }
+    fn sync_order(&mut self) -> bool {
+        if self.entries_ordered {
+            return false;
+        }
+        let n = self.entries.len();
+        let mut old_entries: Vec<Option<ComponentEntry<T>>> = self.entries.drain(..).map(Some).collect();
+        let old_keys = std::mem::take(&mut self.keys);
+        self.entries.reserve(n);
+        self.keys.reserve(n);
+        for (new_row, row_slot) in self.order.values_mut().enumerate() {
+            let old_row = *row_slot as usize;
+            self.entries.push(old_entries[old_row].take().expect("order permutation"));
+            self.keys.push(old_keys[old_row]);
+            *row_slot = new_row as u32;
+        }
+        self.entries_ordered = true;
+        true
+    }
+    fn for_each_row(&self, f: &mut dyn FnMut(ObjectId, u32)) {
+        for (row, e) in self.entries.iter().enumerate() {
+            f(e.id, row as u32);
+        }
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -95,8 +330,8 @@ impl<T: Component> Column for TypedColumn<T> {
 #[doc(hidden)]
 pub trait ComponentStorage {
     fn new_column(&self) -> Box<dyn Column>;
-    /// Inserts at `row`; `col` must be this type's column.
-    fn insert_into(self: Box<Self>, col: &mut dyn Column, row: usize, id: ObjectId, owner: ObjectId, seq: u64);
+    /// Appends the component into `col` in O(log n) and returns its physical row index.
+    fn push_into(self: Box<Self>, col: &mut dyn Column, id: ObjectId, owner: ObjectId, key: OrderKey) -> u32;
     /// Replaces the component data at `row` in-place (O(1), keeping id, owner, and column order).
     fn replace_at(self: Box<Self>, col: &mut dyn Column, row: usize);
 }
@@ -105,11 +340,17 @@ impl<T: Component> ComponentStorage for T {
     fn new_column(&self) -> Box<dyn Column> {
         Box::new(TypedColumn::<T>::new())
     }
-    fn insert_into(self: Box<Self>, col: &mut dyn Column, row: usize, id: ObjectId, owner: ObjectId, seq: u64) {
+    fn push_into(self: Box<Self>, col: &mut dyn Column, id: ObjectId, owner: ObjectId, key: OrderKey) -> u32 {
         let col = col.as_any_mut().downcast_mut::<TypedColumn<T>>().expect("column of the component's type");
-        col.ids.insert(row, id);
-        col.seqs.insert(row, seq);
-        col.entries.insert(row, ComponentEntry { id, owner, enabled: true, data: *self });
+        let row = col.entries.len() as u32;
+        if col.entries_ordered && col.order.last_key_value().is_some_and(|(&last, _)| key < last) {
+            col.entries_ordered = false;
+        }
+        col.entries.push(ComponentEntry { id, owner, enabled: true, data: *self });
+        col.keys.push(key);
+        col.order.insert(key, row);
+        col.version = col.version.wrapping_add(1);
+        row
     }
     fn replace_at(self: Box<Self>, col: &mut dyn Column, row: usize) {
         let col = col.as_any_mut().downcast_mut::<TypedColumn<T>>().expect("column of the component's type");

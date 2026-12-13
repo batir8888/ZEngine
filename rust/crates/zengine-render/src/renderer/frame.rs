@@ -404,18 +404,15 @@ pub(super) fn light_grid(
     f: &mut FrameCb,
 ) {
     shadow_rows(local_vp, light_rows, f);
-    let spheres: Vec<(u32, Vec3, f32)> = lights
+    let cluster_lights: Vec<light_clusters::ClusterLight> = lights
         .iter()
         .enumerate()
         .skip(directional)
-        .map(|(i, l)| {
-            let (c, r) = light_clusters::reach(l);
-            (i as u32, c, r)
-        })
+        .map(|(i, l)| light_clusters::ClusterLight::from_light(i as u32, l))
         .collect();
-    let [first, per_doubling] = grid.build(&spheres, &vp.view, &vp.proj);
+    let [first, per_doubling] = grid.build(&cluster_lights, &vp.view, &vp.proj);
     (f.light_grid[0], f.light_grid[1]) = (first, per_doubling);
-    f.light_grid[2] = spheres.len() as f32;
+    f.light_grid[2] = cluster_lights.len() as f32;
 }
 
 /// A mesh draw of the main pass.
@@ -606,7 +603,9 @@ pub(super) fn draw_source(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectI
         }
         keywords = mr.keywords.clone();
         let mesh = db.load_mesh(&mr.mesh);
-        let kind = if mr.deformer.is_some() || mr.cloth_deformer.is_some() {
+        let has_morphs =
+            !mr.blend_shape_weights.is_empty() && mesh.as_ref().is_some_and(|m| !m.blend_shapes.is_empty());
+        let kind = if mr.deformer.is_some() || mr.cloth_deformer.is_some() || has_morphs {
             DrawKind::DeformedMesh(mid)
         } else {
             DrawKind::Mesh

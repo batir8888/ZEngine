@@ -407,3 +407,139 @@ fn adding_walls_after_settle_rebuilds_bvh_and_darkens_floor() {
     let dark = settled_mean(&mut r, &mut db, &mut s, &vp, &mut rt);
     assert!(dark[1] < open[1] * 0.65, "enclosing the yard via async BVH should darken floor: {dark:?} vs {open:?}");
 }
+
+#[test]
+fn no_bright_pixels_at_wall_floor_junction() {
+    // Regression for L-3: camera inside a dark room aimed directly at the wall-floor junction (where the floor
+    // extends under the sunlit exterior wall) must not produce isolated bright pixels along the seam.
+    let _alone = alone();
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let mut s = closed_room();
+    let eye = Vec3::new(-1.5, 1.2, 0.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::new(-4.6, 0.0, 0.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 200.0),
+        draw_debug_lines: false,
+        auto_lighting: true,
+        gi_view: 1,
+        ..Default::default()
+    };
+    let _ = settled_mean(&mut r, &mut db, &mut s, &vp, &mut rt);
+    let px = r.readback_rgba(&rt).unwrap();
+    let mut vals: Vec<u8> = px.as_chunks::<4>().0.iter().map(|p| p[0].max(p[1]).max(p[2])).collect();
+    vals.sort_unstable();
+    let median_px = vals[vals.len() / 2];
+    let max_px = *vals.last().unwrap_or(&0);
+    assert!(
+        max_px < 60 && max_px <= median_px.saturating_add(25),
+        "isolated bright pixel at wall-floor junction: max={max_px}, median={median_px}"
+    );
+}
+
+#[test]
+fn radiance_cascades_reference_scene_matches_baked_gi() {
+    // Reference Cornell-like room with a sunlit window and a red bounce wall: compares real-time L-3 Radiance
+    // Cascades against baked ground-truth GI probes (`zengine_gi::BakeJob`).
+    use zengine_gi::{BakeJob, BakeSettings, VolumeSpec};
+    use zengine_math::Aabb;
+    use zengine_scene::static_flags;
+
+    let _alone = alone();
+    let Some(mut r) = renderer() else { return };
+    let mut db = database();
+    db.register_transient_material(
+        "test:red",
+        Some(Arc::new(Material { color: Color::rgba(0.85, 0.1, 0.08, 1.0), roughness: 0.9, ..Default::default() })),
+    );
+
+    let build_ref_scene = || {
+        let mut s = room_with_a_window();
+        // Paint the left wall red where sunlight enters so indirect light carries a distinct warm bounce.
+        let red_wall = s.create("RedWall", None);
+        {
+            let mut t = s.transform_mut(red_wall);
+            t.local_position = Vec3::new(-4.5, 2.0, 0.0);
+            t.local_scale = Vec3::new(0.2, 4.0, 9.0);
+        }
+        let id = s.add_component(red_wall, "MeshRenderer").unwrap();
+        let mr = s.get_as_mut::<MeshRenderer>(id).unwrap();
+        mr.mesh = "builtin:Cube".into();
+        mr.material = "test:red".into();
+        for go in s.objects().to_vec() {
+            if let Some(obj) = s.get_mut(go) {
+                obj.static_flags = static_flags::CONTRIBUTE_GI;
+            }
+        }
+        s
+    };
+
+    let eye = Vec3::new(2.5, 2.0, -2.5);
+    let target = Vec3::new(-3.5, 1.5, 1.5);
+    let mut rt = r.create_render_target(SIZE, SIZE);
+
+    // 1. Real-time L-3 Radiance Cascades.
+    let mut s_rt = build_ref_scene();
+    let vp_rt = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, target, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 200.0),
+        draw_debug_lines: false,
+        auto_lighting: true,
+        gi_view: 1,
+        ..Default::default()
+    };
+    let rt_mean = settled_mean(&mut r, &mut db, &mut s_rt, &vp_rt, &mut rt);
+
+    // 2. Baked ground-truth probes via zengine-gi.
+    let mut s_baked = build_ref_scene();
+    let dir = tempfile::tempdir().unwrap();
+    let lighting_path = dir.path().join("Assets/ref.lighting");
+    std::fs::create_dir_all(lighting_path.parent().unwrap()).unwrap();
+    db.set_project_root(dir.path());
+    let vols = vec![VolumeSpec {
+        object: 0,
+        bounds: Aabb { min: Vec3::new(-5.0, 0.0, -5.0), max: Vec3::new(5.0, 4.5, 5.0) },
+        spacing: 1.0,
+    }];
+    let settings =
+        BakeSettings { probe_samples: 128, lightmap_samples: 0, bounces: 2, passes: 1, ..Default::default() };
+    let mut job = BakeJob::start(
+        zengine_gi::BakeScene::from_scene(&mut db, &s_baked),
+        &vols,
+        &[],
+        settings,
+        zengine_gi_gpu::tracer(),
+    );
+    job.wait();
+    let data = job.take_result().expect("bake finishes");
+    std::fs::write(&lighting_path, data.to_packed()).unwrap();
+    db.refresh();
+    s_baked.settings.lighting_data = db.ref_from_path("Assets/ref.lighting");
+    let vp_baked = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, target, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 200.0),
+        draw_debug_lines: false,
+        auto_lighting: false,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut s_baked, &vp_baked, &mut rt);
+    let px = r.readback_rgba(&rt).unwrap();
+    let mut baked_mean = [0.0f32; 3];
+    for p in px.as_chunks::<4>().0 {
+        for c in 0..3 {
+            baked_mean[c] += p[c] as f32 / 255.0;
+        }
+    }
+    baked_mean = baked_mean.map(|v| v / (SIZE * SIZE) as f32);
+
+    // Both real-time L-3 and baked GI must capture the red bounce (red > blue) and stay in the same ballpark.
+    assert!(rt_mean[0] > rt_mean[2] * 1.15, "L-3 missed red bounce: rt={rt_mean:?}, baked={baked_mean:?}");
+    assert!(baked_mean[0] > baked_mean[2] * 1.15, "baked missed red bounce: baked={baked_mean:?}");
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let ratio = luma(rt_mean) / luma(baked_mean).max(1e-3);
+    assert!((0.35..=2.8).contains(&ratio), "L-3 vs baked GI brightness diverged: rt={rt_mean:?}, baked={baked_mean:?}");
+}

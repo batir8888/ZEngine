@@ -40,23 +40,21 @@ pub(super) fn on_gpu<B: OwnBackend>(r: &Rec<OwnDraws<B>>) -> bool {
         && !crate::program::no_compute()
 }
 
-/// The big batches among the chunks of a shadow map (`slots`) that the map sees enough of to cull them on the GPU: a
-/// chunk of each.
+/// The big batches among the chunks of a shadow map (`slots`): every batch whose instances are uploaded as raw
+/// world matrices ([`on_gpu`]) goes through GPU culling so its normal/world stream is expanded for drawing.
 pub(super) fn big_in_view<B: OwnBackend>(
     draw_list: &DrawList<B>,
     slots: impl Iterator<Item = usize>,
 ) -> SmallVec<[(u32, usize); 4]> {
-    // Batch, a chunk, instances of its chunks in view.
-    let mut big: SmallVec<[(u32, usize, u32); 4]> = SmallVec::new();
+    let mut big: SmallVec<[(u32, usize); 4]> = SmallVec::new();
     for slot in slots {
         let r = &draw_list[slot];
         let Some(c) = r.instances.as_ref().filter(|_| on_gpu(r)) else { continue };
-        match big.iter_mut().find(|b| b.0 == c.batch) {
-            Some(b) => b.2 += c.count,
-            None => big.push((c.batch, slot, c.count)),
+        if !big.iter().any(|b| b.0 == c.batch) {
+            big.push((c.batch, slot));
         }
     }
-    big.into_iter().filter(|b| b.2 >= MIN_INSTANCES).map(|b| (b.0, b.1)).collect()
+    big
 }
 
 impl<B: OwnBackend> InstanceCull<B> {
@@ -69,8 +67,10 @@ impl<B: OwnBackend> InstanceCull<B> {
             self.batches.resize_with(batch + 1, || None);
         }
         let input = &range.buffer;
-        if self.batches[batch].as_ref().is_none_or(|c| !Arc::ptr_eq(&c.input, input)) {
-            let visible = device.create_buffer(input.size(), BufferUsage::VERTEX | BufferUsage::STORAGE)?;
+        let visible_size = (range.total as u64 * std::mem::size_of::<InstanceData>() as u64).next_power_of_two();
+        if self.batches[batch].as_ref().is_none_or(|c| !Arc::ptr_eq(&c.input, input) || c.visible.size() < visible_size)
+        {
+            let visible = device.create_buffer(visible_size, BufferUsage::VERTEX | BufferUsage::STORAGE)?;
             let args = device.create_buffer(40, BufferUsage::INDIRECT | BufferUsage::STORAGE)?;
             self.batches[batch] =
                 Some(CullBatch { input: input.clone(), visible: Arc::new(visible), args: Arc::new(args) });
@@ -116,9 +116,12 @@ impl<B: OwnBackend> InstanceCull<B> {
         list.write_buffer(&args, 0, bytemuck::cast_slice(&[indices, 0, 0, 0, 0]))?;
         list.set_pipeline(self.pipeline.as_ref().expect("made"));
         list.set_constants(0, bytemuck::bytes_of(&params))?;
+        let world_stride = std::mem::size_of::<[f32; 16]>();
+        let world_range =
+            BufferRange { offset: 0, size: (range.total as usize * world_stride) as u64, stride: world_stride as u32 };
         let stride = std::mem::size_of::<InstanceData>();
         let instances = BufferRange { offset: 0, size: (range.total as usize * stride) as u64, stride: stride as u32 };
-        list.set_resources(&[Bind::Buffer(input, instances)])?;
+        list.set_resources(&[Bind::Buffer(input, world_range)])?;
         let all = BufferRange { offset: 0, size: args.size(), stride: 0 };
         list.set_storage(&[Bind::Buffer(&visible, instances), Bind::Buffer(&args, all)])?;
         list.dispatch(range.total.div_ceil(WORKGROUP), 1, 1);

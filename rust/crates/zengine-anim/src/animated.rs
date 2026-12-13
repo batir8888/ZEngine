@@ -3,7 +3,7 @@
 
 use zengine_core::{Json, ObjectId};
 use zengine_math::{Color, Quat, Vec3};
-use zengine_scene::components::SkinnedMeshRenderer;
+use zengine_scene::components::{MeshRenderer, SkinnedMeshRenderer};
 use zengine_scene::{Archive, PropInfo, Scene, Transform};
 
 fn blend_shape_index(property: &str) -> Option<usize> {
@@ -316,6 +316,16 @@ pub fn collect_animatable(scene: &mut Scene, go: ObjectId) -> Vec<AnimatableProp
                     value: w,
                 });
             }
+        } else if ty == "MeshRenderer"
+            && let Some(mr) = entry.data.downcast_ref::<MeshRenderer>()
+        {
+            for (i, &w) in mr.blend_shape_weights.iter().enumerate() {
+                out.push(AnimatableProperty {
+                    component: ty.to_owned(),
+                    property: format!("blendShape.{i}"),
+                    value: w,
+                });
+            }
         }
         let mut lister = PropertyLister { out: &mut out, component: ty.to_owned() };
         entry.data.describe(&mut lister);
@@ -353,6 +363,11 @@ pub fn read_animated(scene: &mut Scene, go: ObjectId, component: &str, property:
             .get_component::<SkinnedMeshRenderer>(go)
             .or_else(|| scene.get_component::<SkinnedMeshRenderer>(legacy_skin_parts(scene, go).next()?))
             .map(|s| s.blend_shape_weights.get(idx).copied().unwrap_or(0.0));
+    }
+    if component == "MeshRenderer"
+        && let Some(idx) = blend_shape_index(property)
+    {
+        return scene.get_component::<MeshRenderer>(go).map(|m| m.blend_shape_weights.get(idx).copied().unwrap_or(0.0));
     }
     let (base, sub) = split_property(property);
     if component == Transform::TYPE_NAME {
@@ -400,6 +415,18 @@ pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property
             set(scene.get_component_mut::<SkinnedMeshRenderer>(child).expect("found"));
         }
         return !parts.is_empty();
+    }
+    if component == "MeshRenderer"
+        && let Some(idx) = blend_shape_index(property)
+    {
+        if let Some(mr) = scene.get_component_mut::<MeshRenderer>(go) {
+            if idx >= mr.blend_shape_weights.len() {
+                mr.blend_shape_weights.resize(idx + 1, 0.0);
+            }
+            mr.blend_shape_weights[idx] = value;
+            return true;
+        }
+        return false;
     }
     let (base, sub) = split_property(property);
     if component == Transform::TYPE_NAME {

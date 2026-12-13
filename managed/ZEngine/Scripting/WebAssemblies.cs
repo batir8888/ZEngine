@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection.Metadata;
+using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
 using System.Text.Json;
 
@@ -11,12 +12,13 @@ namespace ZEngine
     // Web builds with scripts (the "webAssemblies" host command): the .NET player's _framework/ holds every assembly of
     // the base library (none is trimmed: scripts compile after the player), and the browser downloads all the boot
     // config lists. This finds the ones a game can reach: the closure of the assembly references of its script
-    // assemblies and of the player's roots (its main assembly, the core assemblies). The build leaves the others out.
-    // Reflection by name (Type.GetType("..., System.Xml")) into an assembly nothing references is not seen.
+    // assemblies, string-literal assembly references used by reflection (Type.GetType / Assembly.Load /
+    // Activator.CreateInstance), explicit roots (including Assets/link.xml), and the player's roots.
     internal static class WebAssemblies
     {
         // {"framework": the player's _framework/ (webcil .wasm), "scripts": the player's script assemblies (.dll),
-        //  "roots": assembly names} -> {"drop": [file names in framework], "assemblies": n} | {"error": ...}
+        //  "roots": assembly names} ->
+        // {"drop": [file names in framework], "assemblies": n, "reflectionPreserved": [...], "warnings": [...]} | {"error": ...}
         internal static string Find(JsonElement root)
         {
             string framework = root.GetProperty("framework").GetString() ?? "";
@@ -35,13 +37,14 @@ namespace ZEngine
                 }
                 var queue = new Queue<string>();
                 foreach (JsonElement r in root.GetProperty("roots").EnumerateArray()) queue.Enqueue(r.GetString() ?? "");
+                var reflectionPreserved = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+                var warnings = new List<string>();
                 if (Directory.Exists(scripts))
                     foreach (string f in Directory.GetFiles(scripts, "*.dll"))
                     {
                         using var pe = new PEReader(File.OpenRead(f));
                         MetadataReader md = pe.GetMetadataReader();
-                        foreach (AssemblyReferenceHandle h in md.AssemblyReferences)
-                            queue.Enqueue(md.GetString(md.GetAssemblyReference(h).Name));
+                        ScanScriptAssembly(md, files, queue, reflectionPreserved, warnings, Path.GetFileName(f));
                     }
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 while (queue.Count > 0)
@@ -54,12 +57,131 @@ namespace ZEngine
                 foreach (var (name, file) in files)
                     if (!seen.Contains(name)) drop.Add(file);
                 drop.Sort(StringComparer.Ordinal);
-                return JsonSerializer.Serialize(new Dictionary<string, object> { ["drop"] = drop, ["assemblies"] = files.Count });
+                return JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["drop"] = drop,
+                    ["assemblies"] = files.Count,
+                    ["reflectionPreserved"] = new List<string>(reflectionPreserved),
+                    ["warnings"] = warnings,
+                });
             }
             catch (Exception e)
             {
                 return "{\"error\":" + JsonSerializer.Serialize(e.Message) + "}";
             }
+        }
+
+        // Walks one script DLL's metadata: enqueues direct AssemblyRefs, scans #US string literals for
+        // assembly-qualified type names and (when dynamic reflection APIs are called) direct framework assembly names,
+        // and records a build warning when dynamic reflection APIs are invoked.
+        internal static void ScanScriptAssembly(
+            MetadataReader md,
+            IReadOnlyDictionary<string, string> frameworkFiles,
+            Queue<string> queue,
+            ISet<string> reflectionPreserved,
+            List<string> warnings,
+            string fileName)
+        {
+            foreach (AssemblyReferenceHandle h in md.AssemblyReferences)
+                queue.Enqueue(md.GetString(md.GetAssemblyReference(h).Name));
+
+            var dynamicCalls = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (MemberReferenceHandle h in md.MemberReferences)
+            {
+                MemberReference mr = md.GetMemberReference(h);
+                if (mr.Parent.Kind != HandleKind.TypeReference) continue;
+                TypeReference tr = md.GetTypeReference((TypeReferenceHandle)mr.Parent);
+                string ns = md.GetString(tr.Namespace);
+                string typeName = md.GetString(tr.Name);
+                string method = md.GetString(mr.Name);
+                if (IsDynamicReflectionCall(ns, typeName, method))
+                    dynamicCalls.Add($"{ns}.{typeName}.{method}");
+            }
+
+            var foundInThis = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool hasDynamic = dynamicCalls.Count > 0;
+            UserStringHandle us = MetadataTokens.UserStringHandle(1);
+            int heapSize = md.GetHeapSize(HeapIndex.UserString);
+            while (!us.IsNil && MetadataTokens.GetHeapOffset(us) < heapSize)
+            {
+                string literal = md.GetUserString(us);
+                if (!string.IsNullOrWhiteSpace(literal))
+                {
+                    if (hasDynamic && frameworkFiles.ContainsKey(literal.Trim()))
+                    {
+                        string trimmed = literal.Trim();
+                        queue.Enqueue(trimmed);
+                        reflectionPreserved.Add(trimmed);
+                        foundInThis.Add(trimmed);
+                    }
+                    foreach (string candidate in ExtractAssemblyCandidates(literal))
+                    {
+                        if (frameworkFiles.ContainsKey(candidate))
+                        {
+                            queue.Enqueue(candidate);
+                            reflectionPreserved.Add(candidate);
+                            foundInThis.Add(candidate);
+                        }
+                    }
+                }
+                us = md.GetNextHandle(us);
+            }
+
+            if (hasDynamic)
+            {
+                string calls = string.Join(", ", dynamicCalls);
+                string kept = foundInThis.Count > 0 ? $" (preserved literals: {string.Join(", ", foundInThis)})" : "";
+                warnings.Add(
+                    $"{fileName}: calls dynamic reflection ({calls}){kept}; if any target assembly is built dynamically at runtime, list it in Assets/link.xml");
+            }
+        }
+
+        static bool IsDynamicReflectionCall(string ns, string typeName, string method)
+        {
+            if (ns == "System" && typeName == "Type" && method == "GetType") return true;
+            if (ns == "System" && typeName == "Activator" && method == "CreateInstance") return true;
+            if (ns == "System.Reflection" && typeName == "Assembly" &&
+                (method == "Load" || method == "LoadFrom" || method == "LoadWithPartialName")) return true;
+            if (ns == "System.Reflection" && typeName == "AssemblyName" && method == ".ctor") return true;
+            return false;
+        }
+
+        // Extracts potential assembly names from assembly-qualified type names, e.g.
+        // "System.Xml.XmlDocument, System.Xml, Version=..." or generic
+        // "System.Collections.Generic.List`1[[My.T, System.Net.Http]], System.Private.CoreLib".
+        internal static IEnumerable<string> ExtractAssemblyCandidates(string literal)
+        {
+            if (literal.IndexOf(',') < 0) yield break;
+            int idx = 0;
+            while ((idx = literal.IndexOf(',', idx)) >= 0)
+            {
+                idx++;
+                while (idx < literal.Length && literal[idx] == ' ') idx++;
+                int start = idx;
+                while (idx < literal.Length)
+                {
+                    char c = literal[idx];
+                    if (c == ',' || c == ']' || c == '[' || c == '=' || char.IsWhiteSpace(c)) break;
+                    idx++;
+                }
+                if (idx > start)
+                {
+                    string token = literal.Substring(start, idx - start);
+                    // Skip assembly attributes like Version=..., Culture=..., PublicKeyToken=...
+                    if (idx < literal.Length && literal[idx] == '=') continue;
+                    if (token.Length >= 2 && IsAssemblyNameToken(token))
+                        yield return token;
+                }
+            }
+        }
+
+        static bool IsAssemblyNameToken(string token)
+        {
+            foreach (char c in token)
+            {
+                if (!(char.IsLetterOrDigit(c) || c == '.' || c == '_' || c == '-')) return false;
+            }
+            return char.IsLetter(token[0]) || token[0] == '_';
         }
 
         static unsafe (string, List<string>) References(byte[] metadata)

@@ -130,6 +130,8 @@ pub(super) struct List<G: DrawGpu> {
     tail_plain: Vec<(usize, usize)>,
     moved: Vec<(usize, u32, std::ops::Range<usize>)>,
     moved_data: Vec<InstanceData>,
+    moved_world: Vec<(usize, u32, std::ops::Range<usize>)>,
+    moved_world_data: Vec<[f32; 16]>,
     /// GPU instance data of the chunked batches, by batch (kept across versions, grown when too small); scratch:
     /// a chunk's instance data on its way there, the chunks' bounds.
     instance_buffers: Vec<G::Instances>,
@@ -166,6 +168,8 @@ impl<G: DrawGpu> Default for List<G> {
             tail_plain: Vec::new(),
             moved: Vec::new(),
             moved_data: Vec::new(),
+            moved_world: Vec::new(),
+            moved_world_data: Vec::new(),
             instance_buffers: Vec::new(),
             instance_scratch: Vec::new(),
             chunk_bounds: Vec::new(),
@@ -192,6 +196,8 @@ pub(super) struct InstanceRange<B> {
     pub count: u32,
     /// Instances of the whole batch.
     pub total: u32,
+    /// True when the batch buffer stores raw 64-byte world matrices expanded to `InstanceData` on the GPU.
+    pub raw_world: bool,
     /// The scene's stamp of the chunk's last move ([`Scene::instance_stamps`]; 0: as the batches were set).
     pub stamp: u64,
 }
@@ -205,6 +211,11 @@ impl<G: DrawGpu> List<G> {
     pub(super) fn moved_instances(&self) -> impl Iterator<Item = (&G::Instances, u32, &[InstanceData])> {
         (self.moved.iter())
             .map(|(k, first, range)| (&self.instance_buffers[*k], *first, &self.moved_data[range.clone()]))
+    }
+    /// Raw world matrices of big GPU-culled chunks moved by the last [`List::update_tail`]: into buffer, at instance.
+    pub(super) fn moved_world_instances(&self) -> impl Iterator<Item = (&G::Instances, u32, &[[f32; 16]])> {
+        (self.moved_world.iter())
+            .map(|(k, first, range)| (&self.instance_buffers[*k], *first, &self.moved_world_data[range.clone()]))
     }
     /// World bounds of every slot, by slot.
     pub(super) fn bounds(&self) -> &AabbSoa {
@@ -369,6 +380,106 @@ pub(super) fn mesh_bounds(mesh: &Mesh, world: &Mat4) -> Aabb {
 /// bounded by `mesh` (see [`ChunkUpload`]).
 /// Minimum number of 256-instance chunks to fan out across worker threads (4096 instances).
 const PARALLEL_CHUNKS: usize = 16;
+
+/// Whether a chunked batch of `total` instances with `mesh` bounds is culled and expanded to `InstanceData` on the GPU.
+pub(super) fn is_gpu_batch(total: usize, mesh: &Aabb) -> bool {
+    total >= super::instance_cull::MIN_INSTANCES as usize && mesh.is_valid() && !crate::program::no_compute()
+}
+
+/// Fast conservative world AABB for a chunk of matrices (used for big GPU-culled batches where the GPU computes
+/// exact per-instance bounds and normal matrices).
+fn chunk_bounds_fast(ws: &[Mat4], mesh: &Aabb) -> Aabb {
+    if !mesh.is_valid() || ws.is_empty() {
+        return Aabb::default();
+    }
+    let c = mesh.center();
+    let r = mesh.extents().length();
+    let centered = c.x == 0.0 && c.y == 0.0 && c.z == 0.0;
+    let (mut min_x, mut min_y, mut min_z) = (f32::INFINITY, f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y, mut max_z) = (f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut max_s2 = 0.0f32;
+    for w in ws {
+        let m = &w.m;
+        let (cx, cy, cz) = if centered {
+            (m[3][0], m[3][1], m[3][2])
+        } else {
+            (
+                c.x * m[0][0] + c.y * m[1][0] + c.z * m[2][0] + m[3][0],
+                c.x * m[0][1] + c.y * m[1][1] + c.z * m[2][1] + m[3][1],
+                c.x * m[0][2] + c.y * m[1][2] + c.z * m[2][2] + m[3][2],
+            )
+        };
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        min_z = min_z.min(cz);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+        max_z = max_z.max(cz);
+        let s0 = m[0][0] * m[0][0] + m[0][1] * m[0][1] + m[0][2] * m[0][2];
+        let s1 = m[1][0] * m[1][0] + m[1][1] * m[1][1] + m[1][2] * m[1][2];
+        let s2 = m[2][0] * m[2][0] + m[2][1] * m[2][1] + m[2][2] * m[2][2];
+        max_s2 = max_s2.max(s0).max(s1).max(s2);
+    }
+    let pad = r * max_s2.sqrt();
+    Aabb {
+        min: Vec3::new(min_x - pad, min_y - pad, min_z - pad),
+        max: Vec3::new(max_x + pad, max_y + pad, max_z + pad),
+    }
+}
+
+/// Raw world matrices of `matrices` into `worlds` (64 B each, normal matrices computed on the GPU) and fast
+/// conservative world bounds of each chunk into `bounds`.
+pub(super) fn chunk_worlds(matrices: &[Mat4], mesh: &Aabb, worlds: &mut Vec<[f32; 16]>, bounds: &mut Vec<Aabb>) {
+    worlds.clear();
+    worlds.reserve(matrices.len());
+    bounds.clear();
+    let n_chunks = matrices.len().div_ceil(CHUNK_INSTANCES);
+    bounds.reserve(n_chunks);
+    let jobs = zengine_platform::JobSystem::get();
+    let runs = if n_chunks >= PARALLEL_CHUNKS { (jobs.worker_count() + 1).min(n_chunks / 4).max(1) } else { 1 };
+    if runs > 1 {
+        worlds.resize(matrices.len(), [0.0; 16]);
+        bounds.resize(n_chunks, Aabb::default());
+        let mut world_slices: Vec<std::sync::Mutex<&mut [[f32; 16]]>> = Vec::with_capacity(runs);
+        let mut bound_slices: Vec<std::sync::Mutex<&mut [Aabb]>> = Vec::with_capacity(runs);
+        let (mut w_rest, mut b_rest) = (worlds.as_mut_slice(), bounds.as_mut_slice());
+        let mut prev_c = 0usize;
+        for r in 0..runs {
+            let c1 = n_chunks * (r + 1) / runs;
+            let dc = c1 - prev_c;
+            let dn = ((c1 * CHUNK_INSTANCES).min(matrices.len())) - prev_c * CHUNK_INSTANCES;
+            let (w_head, w_tail) = w_rest.split_at_mut(dn);
+            let (b_head, b_tail) = b_rest.split_at_mut(dc);
+            world_slices.push(std::sync::Mutex::new(w_head));
+            bound_slices.push(std::sync::Mutex::new(b_head));
+            w_rest = w_tail;
+            b_rest = b_tail;
+            prev_c = c1;
+        }
+        jobs.parallel_for(runs, |r| {
+            let c0 = n_chunks * r / runs;
+            let c1 = n_chunks * (r + 1) / runs;
+            let first = c0 * CHUNK_INSTANCES;
+            let last = (c1 * CHUNK_INSTANCES).min(matrices.len());
+            let mut w_out = world_slices[r].lock().unwrap_or_else(|e| e.into_inner());
+            let mut b_out = bound_slices[r].lock().unwrap_or_else(|e| e.into_inner());
+            for (ci, ws) in matrices[first..last].chunks(CHUNK_INSTANCES).enumerate() {
+                let dst = &mut w_out[ci * CHUNK_INSTANCES..ci * CHUNK_INSTANCES + ws.len()];
+                for (slot, w) in dst.iter_mut().zip(ws) {
+                    *slot = cb::mat(w);
+                }
+                b_out[ci] = chunk_bounds_fast(ws, mesh);
+            }
+        });
+        return;
+    }
+    for ws in matrices.chunks(CHUNK_INSTANCES) {
+        for w in ws {
+            worlds.push(cb::mat(w));
+        }
+        bounds.push(chunk_bounds_fast(ws, mesh));
+    }
+}
 
 pub(super) fn chunk_instances(matrices: &[Mat4], mesh: &Aabb, data: &mut Vec<InstanceData>, bounds: &mut Vec<Aabb>) {
     data.clear();
@@ -760,6 +871,7 @@ impl<G: DrawGpu> List<G> {
         mut chunks: Option<&mut ChunkUpload<G>>,
     ) {
         self.moved.clear();
+        self.moved_world.clear();
         if self.tail_version == scene.instances_version() {
             if self.tail_moved != scene.instances_moved() {
                 self.move_tail(scene);
@@ -818,6 +930,7 @@ impl<G: DrawGpu> List<G> {
                             first: (k * CHUNK_INSTANCES) as u32,
                             count: ws.len() as u32,
                             total: b.matrices.len() as u32,
+                            raw_world: is_gpu_batch(b.matrices.len(), &mesh.bounds),
                             stamp: scene.instance_stamps(source).get(k).copied().unwrap_or(0),
                         }),
                     }));
@@ -872,9 +985,11 @@ impl<G: DrawGpu> List<G> {
     fn move_tail(&mut self, scene: &Scene) {
         let since = std::mem::replace(&mut self.tail_moved, scene.instances_moved());
         self.moved_data.clear();
+        self.moved_world_data.clear();
         let batches = scene.instances();
         // Collect moved chunk descriptors first so large moves (e.g. Entities100kAll) can run on worker threads.
-        let mut dirty: Vec<(usize, usize, u32, u32, u32, u64, Aabb)> = Vec::new();
+        let mut dirty_full: Vec<(usize, usize, u32, u32, u32, u64, Aabb)> = Vec::new();
+        let mut dirty_world: Vec<(usize, usize, u32, u32, u32, u64, Aabb)> = Vec::new();
         for (i, slot) in self.recs.iter().enumerate().skip(self.tail) {
             let Some(r) = slot.as_ref() else { continue };
             let Some(c) = r.instances.as_ref() else { continue };
@@ -882,9 +997,86 @@ impl<G: DrawGpu> List<G> {
             if stamp <= since {
                 continue;
             }
-            dirty.push((i, c.source, c.batch, c.first, c.count, stamp, r.mesh.bounds));
+            let item = (i, c.source, c.batch, c.first, c.count, stamp, r.mesh.bounds);
+            if c.raw_world {
+                dirty_world.push(item);
+            } else {
+                dirty_full.push(item);
+            }
         }
         let jobs = zengine_platform::JobSystem::get();
+        // Big GPU-culled batches: upload raw 64 B world matrices + fast conservative chunk bounds.
+        if !dirty_world.is_empty() {
+            let runs = if dirty_world.len() >= PARALLEL_CHUNKS {
+                (jobs.worker_count() + 1).min(dirty_world.len() / 4).max(1)
+            } else {
+                1
+            };
+            if runs > 1 {
+                let total: usize = dirty_world.iter().map(|d| d.4 as usize).sum();
+                self.moved_world_data.resize(total, [0.0; 16]);
+                let mut out_bounds = vec![Aabb::default(); dirty_world.len()];
+                let mut world_slices: Vec<std::sync::Mutex<&mut [[f32; 16]]>> = Vec::with_capacity(runs);
+                let mut bound_slices: Vec<std::sync::Mutex<&mut [Aabb]>> = Vec::with_capacity(runs);
+                let (mut w_rest, mut b_rest) = (self.moved_world_data.as_mut_slice(), out_bounds.as_mut_slice());
+                for r in 0..runs {
+                    let d0 = dirty_world.len() * r / runs;
+                    let d1 = dirty_world.len() * (r + 1) / runs;
+                    let dn: usize = dirty_world[d0..d1].iter().map(|d| d.4 as usize).sum();
+                    let (w_head, w_tail) = w_rest.split_at_mut(dn);
+                    let (b_head, b_tail) = b_rest.split_at_mut(d1 - d0);
+                    world_slices.push(std::sync::Mutex::new(w_head));
+                    bound_slices.push(std::sync::Mutex::new(b_head));
+                    w_rest = w_tail;
+                    b_rest = b_tail;
+                }
+                jobs.parallel_for(runs, |r| {
+                    let d0 = dirty_world.len() * r / runs;
+                    let d1 = dirty_world.len() * (r + 1) / runs;
+                    let mut w_out = world_slices[r].lock().unwrap_or_else(|e| e.into_inner());
+                    let mut b_out = bound_slices[r].lock().unwrap_or_else(|e| e.into_inner());
+                    let mut pos = 0usize;
+                    for (ci, &(_, source, _, first, count, _, mesh_b)) in dirty_world[d0..d1].iter().enumerate() {
+                        let first = first as usize;
+                        let count = count as usize;
+                        let ws = &batches[source].matrices[first..first + count];
+                        for (slot, w) in w_out[pos..pos + count].iter_mut().zip(ws) {
+                            *slot = cb::mat(w);
+                        }
+                        b_out[ci] = chunk_bounds_fast(ws, &mesh_b);
+                        pos += count;
+                    }
+                });
+                let mut offset = 0usize;
+                for (&(i, _, batch, first, count, stamp, _), bounds) in dirty_world.iter().zip(out_bounds) {
+                    let r = self.recs[i].as_mut().expect("live");
+                    r.instances.as_mut().expect("chunk").stamp = stamp;
+                    r.bounds = bounds;
+                    r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
+                    self.bounds.set(i, &bounds);
+                    let end = offset + count as usize;
+                    self.moved_world.push((batch as usize, first, offset..end));
+                    offset = end;
+                }
+            } else {
+                for &(i, source, batch, first, count, stamp, mesh_b) in &dirty_world {
+                    let (first_u, at) = (first as usize, self.moved_world_data.len());
+                    let ws = &batches[source].matrices[first_u..first_u + count as usize];
+                    for w in ws {
+                        self.moved_world_data.push(cb::mat(w));
+                    }
+                    let bounds = chunk_bounds_fast(ws, &mesh_b);
+                    let r = self.recs[i].as_mut().expect("live");
+                    r.instances.as_mut().expect("chunk").stamp = stamp;
+                    r.bounds = bounds;
+                    r.world = Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO });
+                    self.bounds.set(i, &bounds);
+                    self.moved_world.push((batch as usize, first, at..self.moved_world_data.len()));
+                }
+            }
+        }
+        // Small / non-compute chunked batches: upload full 112 B InstanceData.
+        let dirty = dirty_full;
         let runs =
             if dirty.len() >= PARALLEL_CHUNKS { (jobs.worker_count() + 1).min(dirty.len() / 4).max(1) } else { 1 };
         if runs > 1 {

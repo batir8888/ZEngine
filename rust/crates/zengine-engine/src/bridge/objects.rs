@@ -121,6 +121,9 @@ impl Archive for PropAccess<'_> {
         self.text(p, x);
     }
     fn raw(&mut self, _p: &PropInfo, _x: &mut zengine_core::Json) {}
+    fn wants_raw(&self) -> bool {
+        false
+    }
 }
 
 /// Runs the access on component (or Transform) `id`; false when there is no such component.

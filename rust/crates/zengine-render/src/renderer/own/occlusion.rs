@@ -381,8 +381,11 @@ impl<B: OwnBackend> ViewCulling<B> {
         let hi_z: &B::View = &self.hi_z.all;
         for q in &self.queued {
             list.set_constants(0, bytemuck::bytes_of(&q.params))?;
+            let world_stride = std::mem::size_of::<[f32; 16]>();
+            let worlds =
+                BufferRange { offset: 0, size: q.count as u64 * world_stride as u64, stride: world_stride as u32 };
             let instances = BufferRange { offset: 0, size: q.count as u64 * INSTANCE as u64, stride: INSTANCE as u32 };
-            list.set_resources(&[Bind::Buffer(&q.input, instances), Bind::Texture(hi_z)])?;
+            list.set_resources(&[Bind::Buffer(&q.input, worlds), Bind::Texture(hi_z)])?;
             list.set_storage(&[
                 Bind::Buffer(&q.visible, instances),
                 Bind::Buffer(&q.args, all::<B>(&q.args, 0)),

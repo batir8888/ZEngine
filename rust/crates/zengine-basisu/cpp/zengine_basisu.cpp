@@ -198,6 +198,13 @@ void unpack_eac_alpha_block(const uint8_t* block, basist::color_rgba* out) {
     }
 }
 
+struct ReusableTranscoder {
+    basist::ktx2_transcoder transcoder;
+    bool in_use = false;
+};
+
+thread_local ReusableTranscoder g_tls_transcoder;
+
 }  // namespace
 
 extern "C" {
@@ -208,12 +215,26 @@ void zb_transcoder_init() {
 }
 
 // Opens a KTX2 file held in `data` (which must outlive the handle) and starts transcoding. Null when it is not a
-// KTX2 file the transcoder reads.
+// KTX2 file the transcoder reads. Reuses a thread-local transcoder instance when uncontended to avoid repeated
+// heap allocations across textures during startup.
 void* zb_ktx2_open(const uint8_t* data, uint32_t len, uint32_t* width, uint32_t* height, uint32_t* levels,
                    uint32_t* alpha, uint32_t* is_uastc) {
-    auto* t = new basist::ktx2_transcoder();
+    basist::ktx2_transcoder* t = nullptr;
+    bool borrowed = false;
+    if (!g_tls_transcoder.in_use) {
+        g_tls_transcoder.in_use = true;
+        t = &g_tls_transcoder.transcoder;
+        borrowed = true;
+    } else {
+        t = new basist::ktx2_transcoder();
+    }
     if (!t->init(data, len) || !t->start_transcoding()) {
-        delete t;
+        if (borrowed) {
+            t->clear();
+            g_tls_transcoder.in_use = false;
+        } else {
+            delete t;
+        }
         return nullptr;
     }
     *width = t->get_width();
@@ -224,7 +245,14 @@ void* zb_ktx2_open(const uint8_t* data, uint32_t len, uint32_t* width, uint32_t*
     return t;
 }
 
-void zb_ktx2_close(void* t) { delete static_cast<basist::ktx2_transcoder*>(t); }
+void zb_ktx2_close(void* ptr) {
+    auto* t = static_cast<basist::ktx2_transcoder*>(ptr);
+    if (t == &g_tls_transcoder.transcoder) {
+        g_tls_transcoder.in_use = false;
+    } else {
+        delete t;
+    }
+}
 
 // Bytes level `level` takes in transcoder format `format`, or 0 when the level does not exist.
 uint32_t zb_ktx2_level_size(void* t, uint32_t level, uint32_t format) {
@@ -238,11 +266,16 @@ uint32_t zb_ktx2_level_size(void* t, uint32_t level, uint32_t format) {
 
 // Transcodes level `level` into `out` (`zb_ktx2_level_size` bytes). Zero on failure.
 uint32_t zb_ktx2_transcode(void* t, uint32_t level, uint32_t format, uint8_t* out, uint32_t out_size) {
+    auto* kt = static_cast<basist::ktx2_transcoder*>(t);
     auto fmt = static_cast<basist::transcoder_texture_format>(format);
     uint32_t units = basist::basis_transcoder_format_is_uncompressed(fmt)
                          ? out_size / basist::basis_get_uncompressed_bytes_per_pixel(fmt)
                          : out_size / basist::basis_get_bytes_per_block_or_pixel(fmt);
-    return static_cast<basist::ktx2_transcoder*>(t)->transcode_image_level(level, 0, 0, out, units, fmt) ? 1 : 0;
+    // Skip ETC1S -> BC7 neighbor chroma filtering pass to avoid per-mip scratch allocations and speed up web load.
+    const uint32_t flags = (!kt->is_uastc() && fmt == basist::transcoder_texture_format::cTFBC7_RGBA)
+                               ? basist::cDecodeFlagsNoETC1SChromaFiltering
+                               : 0;
+    return kt->transcode_image_level(level, 0, 0, out, units, fmt, flags) ? 1 : 0;
 }
 
 // Unpacks one 4x4 block of BC1 (1), BC3 (3), BC4 (4), BC5 (5) or BC7 (7) into 16 RGBA8 pixels (64 bytes).

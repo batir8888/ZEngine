@@ -92,6 +92,11 @@ pub trait Archive {
     fn asset_ref(&mut self, p: &PropInfo, v: &mut String);
     /// Free-form JSON (script fields).
     fn raw(&mut self, p: &PropInfo, v: &mut Json);
+    /// Whether this archive inspects raw JSON properties (e.g. serializers). Scalar property bridges override this to
+    /// `false` so `describe()` skips building temporary `Json` trees.
+    fn wants_raw(&self) -> bool {
+        true
+    }
 
     /// Reference to another scene object. Archives that do not care treat it as a plain integer id.
     fn object_ref(&mut self, p: &PropInfo, v: &mut ObjectId) {
@@ -102,6 +107,9 @@ pub trait Archive {
 
     /// A list of references to scene objects. Archives that do not care keep it as raw JSON `[{"$ref": id}, ...]`.
     fn object_refs(&mut self, p: &PropInfo, v: &mut Vec<ObjectId>) {
+        if !self.wants_raw() {
+            return;
+        }
         let mut j = Json::Array(v.iter().map(|&id| serde_json::json!({"$ref": id})).collect());
         self.raw(p, &mut j);
         if self.reading()

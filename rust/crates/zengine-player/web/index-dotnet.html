@@ -66,6 +66,19 @@
   const versioned = (name) => `${name}?v=${BUILD}`;
   const store = (globalThis.caches ? caches.open(`zengine ${new URL('.', location.href).pathname}`) : Promise.reject(new Error('no Cache API')))
     .catch((e) => { console.warn(`Cache: ${e.message ?? e}; the game downloads every time`); return null; });
+  // Start evicting files from previous builds upfront so updates do not temporarily double storage quota.
+  const evicted = dropOtherBuilds().catch(() => {});
+
+  // Stores a cloned response in Cache API after old builds have been evicted; degrades gracefully on QuotaExceededError.
+  async function cachePut(cache, key, name, clone) {
+    try {
+      await evicted;
+      await cache.put(key, clone);
+    } catch (e) {
+      const reason = e?.name === 'QuotaExceededError' ? 'storage quota exceeded' : (e.message ?? e);
+      console.warn(`Cache: ${name} was not kept (${reason})`);
+    }
+  }
 
   // The response for the file `name` of this build: from the page's cache, else `download()` (what it gives is kept
   // for the next time; a download that fails or stops halfway is not).
@@ -75,15 +88,15 @@
     const hit = cache && await cache.match(key).catch(() => undefined);
     if (hit) return hit;
     const response = await download();
-    cache?.put(key, response.clone()).catch((e) => console.warn(`Cache: ${name} was not kept (${e.message ?? e})`));
+    if (cache) cachePut(cache, key, name, response.clone());
     return response;
   }
 
-  // Once the game runs: the files of other builds leave the cache.
+  // Removes files belonging to other builds from this page's cache.
   async function dropOtherBuilds() {
     const cache = await store;
-    for (const request of await cache?.keys() ?? []) {
-      if (new URL(request.url).searchParams.get('v') !== BUILD) await cache.delete(request);
+    for (const request of await cache?.keys().catch(() => []) ?? []) {
+      if (new URL(request.url).searchParams.get('v') !== BUILD) await cache.delete(request).catch(() => {});
     }
   }
 
@@ -139,18 +152,22 @@
     if (new TextDecoder().decode(await read(8)) !== 'ZENGPAK2') throw new Error(`${url} is not a package of this player`);
     const length = await read(4);
     const index = JSON.parse(new TextDecoder().decode(await read(new DataView(length.buffer, length.byteOffset, 4).getUint32(0, true))));
-    const inflating = [];
+    const inflating = new Set();
+    const MAX_INFLATE = 8;
     for (const file of index) {
       const stored = await read(file.packed ?? file.size);
       if (file.packed === undefined) {
         put(file.path, stored);
         continue;
       }
+      if (inflating.size >= MAX_INFLATE) await Promise.race(inflating);
       const stream = new Blob([stored]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-      inflating.push(new Response(stream).arrayBuffer().then((data) => {
+      let wrapped;
+      wrapped = new Response(stream).arrayBuffer().then((data) => {
         if (data.byteLength !== file.size) throw new Error(`${url}: ${file.path} is damaged`);
         put(file.path, new Uint8Array(data));
-      }));
+      }).finally(() => inflating.delete(wrapped));
+      inflating.add(wrapped);
     }
     await Promise.all(inflating);
   }

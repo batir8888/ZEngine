@@ -234,7 +234,7 @@ impl<B: OwnBackend> State<B> {
         let depth = effects.depth.clone();
         let mut live = FastSet::default();
         let mut work: Vec<(ObjectId, EffectStep)> = Vec::new();
-        for &cid in scene.view::<VisualEffect>() {
+        for &cid in scene.view::<VisualEffect>().iter() {
             let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
             let Some(ve) = e.data.downcast_ref::<VisualEffect>() else { continue };
             if !e.enabled || !scene.active_in_hierarchy(go) || ve.visual_effect_asset.is_empty() {

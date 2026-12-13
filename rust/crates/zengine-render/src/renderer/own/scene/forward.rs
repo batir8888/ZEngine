@@ -209,6 +209,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     let item_mat_id = |it: &Item| -> Option<u32> {
         programs.inst_bindless.and(material_ids).and_then(|ids| ids.get(&(Arc::as_ptr(it.mat) as usize)).copied())
     };
+    let uses_uv1 = |it: &Item| {
+        let r = draws[it.rec].r;
+        r.skin.is_none() && r.gpu.uv1.is_some() && it.mat.uv1_maps != 0
+    };
     let same = |a: &Item, b: &Item| {
         let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
         match (&ra.instances, &rb.instances) {
@@ -240,6 +244,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             && !lod_fade.contains_key(&rb.go)
             && !lightmaps.is_lightmapped(ra.go)
             && !lightmaps.is_lightmapped(rb.go)
+            && !uses_uv1(a)
+            && !uses_uv1(b)
     };
     let opaque_runs: Vec<&[Item]> = if overdraw { opaque.chunks(1).collect() } else { opaque.chunk_by(same).collect() };
     // The run that starts at `unculled_item` (shaders that end the culling are never in the middle of one).
@@ -331,6 +337,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 && r.deformed_vertices.is_none()
                 && lightmap.is_none()
                 && custom.is_none()
+                && !uses_uv1(&run[0])
                 && r.gpu.page != NO_PAGE
         })
         .collect();
@@ -1033,7 +1040,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let rebind = bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass))
                 || bound_lm_atlas != lm_atlas_ptr;
             let pose = r.skin.as_ref().filter(|_| lightmap.is_none());
-            let kind = if lightmap.is_some() {
+            let use_uv1 = lightmap.is_none() && pose.is_none() && mesh.uv1.is_some() && it.mat.uv1_maps != 0;
+            let kind = if lightmap.is_some() || use_uv1 {
                 2
             } else if pose.is_some() {
                 3
@@ -1093,7 +1101,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let (fade, invert) =
                 if instanced { (1.0, false) } else { lod_fade.get(&r.go).copied().unwrap_or((1.0, false)) };
             let st = lightmap.map(|lm| lm.scale_offset);
-            let o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, st);
+            let mut o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, st);
+            if use_uv1 {
+                o.lightmap_st = [1.0, 1.0, 0.0, 0.0];
+            }
             list.set_constants(1, bytemuck::bytes_of(&o))?;
             if pool {
                 // The first of pooled runs: its state is bound, its draw waits for the next runs.
@@ -1124,6 +1135,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             }
             if let Some(lm) = lightmap {
                 list.set_vertex_buffer(1, &lm.mesh.uv2, lm.mesh.uv2_offset());
+            } else if use_uv1 {
+                list.set_vertex_buffer(1, mesh.uv1.as_ref().expect("uv1 buffer"), 0);
             }
             if let Some(pose) = pose {
                 // Vertices skinned into world space: the bone palette and the joints and weights.

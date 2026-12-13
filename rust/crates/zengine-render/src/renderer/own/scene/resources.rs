@@ -25,6 +25,8 @@ pub(in crate::renderer) struct OwnMesh<B: OwnBackend> {
     pub(in super::super) indices: u32,
     pub(super) skin: Option<B::Buffer>,
     pub(super) skin_joints: u32,
+    /// Second UV set (`TEXCOORD_1`) for non-skinned meshes when not lightmapped.
+    pub(super) uv1: Option<B::Buffer>,
     pub(super) _slot: Option<mesh_pool::Slot<B>>,
 }
 
@@ -251,8 +253,9 @@ impl<B: OwnBackend> Morphs<B> {
         Some((buffer, m.version))
     }
 
-    /// The vertices of non-skinned mesh renderer `mid` with its deformers applied to `mesh`, queued in `writes`
-    /// when they change; None when nothing moves or without memory for them (returns buffer, version, and reach).
+    /// The vertices of non-skinned mesh renderer `mid` with its blend shapes and deformers applied to `mesh`, queued
+    /// in `writes` when they change; None when nothing moves or without memory for them (returns buffer, version, and
+    /// reach).
     pub(super) fn of_mesh(
         &mut self,
         device: &B::Device,
@@ -261,6 +264,8 @@ impl<B: OwnBackend> Morphs<B> {
         mesh: &Arc<zengine_assets::Mesh>,
     ) -> Option<DeformedMesh<B>> {
         let renderer = scene.get_as::<MeshRenderer>(mid)?;
+        let weights = &renderer.blend_shape_weights;
+        let weights = &weights[..weights.len().min(mesh.blend_shapes.len())];
         let moving = || renderer.deformers_of(mesh.vertices.len()).filter(|d| !d.is_rest());
         let mut versions = [0u64; 2];
         let mut reach = 0.0f32;
@@ -268,13 +273,26 @@ impl<B: OwnBackend> Morphs<B> {
             *v = d.version();
             reach += d.reach();
         }
-        if versions[0] == 0 {
+        let has_weights = weights.iter().any(|&w| w != 0.0);
+        if versions[0] == 0 && !has_weights {
             return None;
+        }
+        if has_weights {
+            for (shape, &w) in mesh.blend_shapes.iter().zip(weights) {
+                if w == 0.0 {
+                    continue;
+                }
+                let mut max_d2 = 0.0f32;
+                for &d in &shape.positions {
+                    max_d2 = max_d2.max(d.dot(d));
+                }
+                reach += max_d2.sqrt() * w.abs();
+            }
         }
         let m = self.of.entry((scene.uid(), mid)).or_default();
         m.used = self.update;
         let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
-        let same = m.mesh == key && m.weights.is_empty() && m.deformers == versions;
+        let same = m.mesh == key && m.weights == weights && m.deformers == versions;
         if let Some(b) = m.buffers[m.slot].as_ref().filter(|_| same) {
             return Some(((b.clone(), m.version), reach));
         }
@@ -283,12 +301,12 @@ impl<B: OwnBackend> Morphs<B> {
         if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
             m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
         }
-        mesh.deformed_vertices(&[], moving(), &mut self.vertices);
+        mesh.deformed_vertices(weights, moving(), &mut self.vertices);
         let buffer = m.buffers[m.slot].clone().expect("made");
         self.next_version += 1;
         m.version = self.next_version;
         self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
-        (m.mesh, m.weights, m.deformers) = (key, Vec::new(), versions);
+        (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
         Some(((buffer, m.version), reach))
     }
 }
@@ -406,6 +424,7 @@ impl<B: OwnBackend> OwnLightmaps<'_, B> {
             indices: indices.len() as u32,
             skin: None,
             skin_joints: 0,
+            uv1: None,
             _slot: Some(placed.slot),
         };
         Ok(OwnLightmapMesh { mesh, uv2: uv2_buf })
@@ -446,6 +465,15 @@ pub(in super::super) fn upload_mesh<B: OwnBackend>(
         }
         None => (None, 0),
     };
+    let uv1 = if skin.is_none() && mesh.uv1.len() == mesh.vertices.len() {
+        let raw: Vec<[f32; 2]> = mesh.uv1.iter().map(|u| [u.x, u.y]).collect();
+        let bytes: &[u8] = bytemuck::cast_slice(&raw);
+        let buf = device.create_buffer(bytes.len() as u64, BufferUsage::VERTEX)?;
+        list.write_buffer(&buf, 0, bytes)?;
+        Some(buf)
+    } else {
+        None
+    };
     Ok(Some(OwnMesh {
         id: resources::next_id(),
         vb: placed.vb,
@@ -456,6 +484,7 @@ pub(in super::super) fn upload_mesh<B: OwnBackend>(
         indices: mesh.indices.len() as u32,
         skin,
         skin_joints,
+        uv1,
         _slot: Some(placed.slot),
     }))
 }

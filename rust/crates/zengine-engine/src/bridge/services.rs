@@ -4,7 +4,8 @@
 //! except the long replies (script fields, editor services, touches, asset text, timeline data, ...) which return
 //! the string length + 1 so that callers can retry with a bigger buffer.
 
-use std::ffi::c_char;
+use std::borrow::Cow;
+use std::ffi::{CStr, c_char};
 use std::path::Path;
 
 use serde_json::json;
@@ -13,7 +14,7 @@ use zengine_platform::input::{self, TouchPhase};
 use zengine_scene::components::{PlayableDirector, ScriptComponent};
 use zengine_script::NativeApi;
 
-use super::{atoi, bridge, copy_out, copy_str, editor_hooks, id_of, text, uitk, world};
+use super::{atoi, bridge, copy_out, copy_str, editor_hooks, id_of, uitk, world};
 use crate::{Engine, PlayState};
 
 /// Where an `engine_call` answer goes.
@@ -50,6 +51,15 @@ impl Reply {
     }
 }
 
+/// Zero-allocation borrow of a NUL-terminated UTF-8 C string (falls back to owned lossy copy only for invalid UTF-8).
+unsafe fn cstr_cow<'a>(p: *const c_char) -> Cow<'a, str> {
+    if p.is_null() {
+        return Cow::Borrowed("");
+    }
+    // SAFETY: caller guarantees `p` is a valid NUL-terminated string.
+    unsafe { CStr::from_ptr(p) }.to_string_lossy()
+}
+
 unsafe extern "C" fn engine_call(
     service: *const c_char,
     a1: *const c_char,
@@ -64,7 +74,7 @@ unsafe extern "C" fn engine_call(
             return 0;
         }
         // SAFETY: NUL-terminated service name and arguments (or null).
-        let (s, k, v) = unsafe { (text(service), text(a1), text(a2)) };
+        let (s, k, v) = unsafe { (cstr_cow(service), cstr_cow(a1), cstr_cow(a2)) };
         let r = Reply { result, sbuf, scap };
         call(e, &s, &k, &v, f, &r)
     })

@@ -756,6 +756,8 @@ pub enum VertexKind {
     MeshInstanced,
     /// Positions plus six instance attributes: two affine transforms as three columns apiece.
     MotionInstanced,
+    /// Current positions, two affine transforms per instance, and previous positions for deformed non-skinned meshes.
+    MotionDeformed,
     /// Positions, joint indices, weights, and previous positions for motion (no normals or UVs).
     MotionSkinned,
     /// [`VertexKind::MeshMapped`] plus the per-instance stream, read at the given locations.
@@ -801,6 +803,14 @@ impl VertexKind {
             VertexKind::MotionInstanced => {
                 let columns: Vec<_> = (1..=6).map(|location| (location, Float32x4)).collect();
                 vec![vertex(32, packed(&[(0, Float32x3)])), stream(96, true, packed(&columns))]
+            }
+            VertexKind::MotionDeformed => {
+                let columns: Vec<_> = (1..=6).map(|location| (location, Float32x4)).collect();
+                vec![
+                    vertex(32, packed(&[(0, Float32x3)])),
+                    stream(96, true, packed(&columns)),
+                    vertex(32, packed(&[(7, Float32x3)])),
+                ]
             }
             VertexKind::MotionSkinned => {
                 let skin = packed(&[(1, Uint8x4), (2, Float32x4)]);

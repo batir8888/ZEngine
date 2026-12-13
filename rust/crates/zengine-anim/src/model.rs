@@ -859,9 +859,16 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
                             } else {
                                 node_path.clone()
                             };
+                            let comp = if combined
+                                || (model.nodes[node].skin.is_some()
+                                    && prim.mesh.as_ref().is_some_and(|m| m.is_skinned()))
+                            {
+                                "SkinnedMeshRenderer"
+                            } else {
+                                "MeshRenderer"
+                            };
                             for w in 0..shapes {
-                                let b =
-                                    clip.get_or_add(&target_path, "SkinnedMeshRenderer", &format!("blendShape.{w}"));
+                                let b = clip.get_or_add(&target_path, comp, &format!("blendShape.{w}"));
                                 b.curve.keys = (0..times.len())
                                     .map(|k| Keyframe { time: times[k], value: weight_at(k, w), mode })
                                     .collect();
@@ -1426,7 +1433,23 @@ pub fn instantiate_model(
                 }
                 scene.add(target, smr);
             } else {
-                scene.add(target, MeshRenderer { mesh: mesh_ref.clone(), material: mat_ref, ..Default::default() });
+                let shapes = prim.mesh.as_ref().map_or(&[][..], |m| m.blend_shapes.as_slice());
+                let blend_shape_weights = if shapes.is_empty() {
+                    Vec::new()
+                } else if n.weights.len() == shapes.len() {
+                    n.weights.clone()
+                } else {
+                    shapes.iter().map(|b| b.default_weight).collect()
+                };
+                scene.add(
+                    target,
+                    MeshRenderer {
+                        mesh: mesh_ref.clone(),
+                        material: mat_ref,
+                        blend_shape_weights,
+                        ..Default::default()
+                    },
+                );
                 if settings.generate_colliders {
                     scene.add(target, MeshCollider { mesh: mesh_ref, convex: false, ..Default::default() });
                 }

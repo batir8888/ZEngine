@@ -48,6 +48,7 @@ pub(super) fn motion<B: OwnBackend>(
         let id = (r.go, if r.go == 0 { draw.slot } else { 0 });
         let old = h.objects.get(&id).filter(|entry| entry.0 == mesh.id);
         data.clear();
+        let mut deformed_prev: Option<(&B::Buffer, u64)> = None;
         let skin = if let Some(chunk) = &r.instances {
             let batch = &world.instances[chunk.source];
             // New batches, or the same with this chunk moved since the last frame.
@@ -70,7 +71,7 @@ pub(super) fn motion<B: OwnBackend>(
                     mesh.id,
                     r.world,
                     r.skin.as_ref().map(|p| p.palette.clone()),
-                    r.skin.as_ref().and_then(|p| p.vertices.clone()),
+                    r.skin.as_ref().and_then(|p| p.vertices.clone()).or_else(|| r.deformed_vertices.clone()),
                 ),
             );
             if let Some(pose) = &r.skin {
@@ -83,10 +84,19 @@ pub(super) fn motion<B: OwnBackend>(
                     (pal_changed || verts_changed).then_some((pose, prev_pal, prev_verts.as_ref()))
                 })
             } else {
-                if let Some((_, previous, _, _)) = old
-                    && *previous != r.world
-                {
-                    data.push(instance(&r.world, previous));
+                if let Some((_, previous, _, prev_verts)) = old {
+                    let curr_ver = r.deformed_vertices.as_ref().map_or(0, |d| d.1);
+                    let prev_ver = prev_verts.as_ref().map_or(0, |d| d.1);
+                    let verts_changed = curr_ver != prev_ver;
+                    if verts_changed {
+                        data.push(instance(&r.world, previous));
+                        deformed_prev = Some(match prev_verts {
+                            Some((b, _)) => (b.as_ref(), 0),
+                            None => (&*mesh.vb, mesh.vb_offset()),
+                        });
+                    } else if *previous != r.world {
+                        data.push(instance(&r.world, previous));
+                    }
                 }
                 None
             }
@@ -104,6 +114,10 @@ pub(super) fn motion<B: OwnBackend>(
             list.set_vertex_buffer(1, mesh.skin.as_ref().expect("skinned mesh"), 0);
             list.set_vertex_buffer(2, prev.0, prev.1);
             (&shaders.skin, VertexKind::MotionSkinned, 1)
+        } else if let Some((prev_buf, prev_off)) = deformed_prev {
+            list.set_vertex_data(1, bytemuck::cast_slice(&data))?;
+            list.set_vertex_buffer(2, prev_buf, prev_off);
+            (&shaders.deformed, VertexKind::MotionDeformed, 1)
         } else if !data.is_empty() {
             list.set_vertex_data(1, bytemuck::cast_slice(&data))?;
             (&shaders.rigid, VertexKind::MotionInstanced, data.len() as u32)

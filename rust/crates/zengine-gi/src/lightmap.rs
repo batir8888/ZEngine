@@ -291,9 +291,66 @@ fn rasterize(t: &LightmapTarget, uw: &Unwrap, e: &LightmapEntry, size: [u32; 2],
     }
 }
 
-/// Edge-aware smoothing of a lightmap's bounced light (5x5, by distance, normal and position). `light` / `valid`
-/// are row-major `size`; `points` has the position, normal and texel size of each covered texel.
+/// Edge-aware 3x3 firefly rejection: clamps isolated single-texel Monte Carlo spikes that exceed the local
+/// same-surface median by more than 4x (plus 0.5 floor), while preserving real bright patches (e.g. a lamp near
+/// a ceiling where neighboring texels are also bright).
+fn despike_fireflies(size: [u32; 2], light: &mut [[f32; 3]], valid: &[bool], points: &[Option<(Vec3, Vec3, f32)>]) {
+    let (w, h) = (size[0] as i32, size[1] as i32);
+    let src = light.to_vec();
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let mut nbrs = [0.0f32; 8];
+    for y in 0..h {
+        let row = (y * w) as usize;
+        for x in 0..w {
+            let i = row + x as usize;
+            let Some((p, n, s)) = points[i].filter(|_| valid[i]) else { continue };
+            let self_l = luma(src[i]);
+            if self_l <= 0.5 {
+                continue;
+            }
+            let max_dist2 = (4.0 * s.max(1e-4)).powi(2);
+            let mut count = 0usize;
+            for dy in -1..=1 {
+                let qy = y + dy;
+                if qy < 0 || qy >= h {
+                    continue;
+                }
+                let qrow = (qy * w) as usize;
+                for dx in -1..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let qx = x + dx;
+                    if qx < 0 || qx >= w {
+                        continue;
+                    }
+                    let j = qrow + qx as usize;
+                    let Some((q, m, _)) = points[j].filter(|_| valid[j]) else { continue };
+                    let d = q - p;
+                    if n.dot(m) > 0.7 && d.dot(d) <= max_dist2 {
+                        nbrs[count] = luma(src[j]);
+                        count += 1;
+                    }
+                }
+            }
+            if count >= 4 {
+                let slice = &mut nbrs[..count];
+                slice.sort_by(f32::total_cmp);
+                let med = slice[count / 2];
+                let cap = (med * 4.0).max(med + 0.5);
+                if self_l > cap {
+                    let scale = cap / self_l;
+                    light[i] = [src[i][0] * scale, src[i][1] * scale, src[i][2] * scale];
+                }
+            }
+        }
+    }
+}
+
+/// Edge-aware smoothing of a lightmap's bounced light (firefly despike + 5x5 by distance, normal and position).
+/// `light` / `valid` are row-major `size`; `points` has the position, normal and texel size of each covered texel.
 pub fn smooth(size: [u32; 2], light: &mut [[f32; 3]], valid: &[bool], points: &[Option<(Vec3, Vec3, f32)>]) {
+    despike_fireflies(size, light, valid, points);
     let (w, h) = (size[0] as i32, size[1] as i32);
     let src = light.to_vec();
     // Precompute the constant 5x5 spatial Gaussian kernel `exp(-(dx^2 + dy^2) / 4.5)`.
@@ -455,5 +512,46 @@ fn dilate_rows(
                 vrow[x as usize] = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smooth_removes_isolated_fireflies_and_keeps_bright_spots() {
+        let size = [9u32, 9u32];
+        let n = (size[0] * size[1]) as usize;
+        let valid = vec![true; n];
+        let points: Vec<Option<(Vec3, Vec3, f32)>> = (0..n)
+            .map(|i| {
+                let x = (i % 9) as f32 * 0.1;
+                let y = (i / 9) as f32 * 0.1;
+                Some((Vec3::new(x, 0.0, y), Vec3::UP, 0.1))
+            })
+            .collect();
+
+        // 1. Single-texel firefly of 100.0 on a 0.5 flat surface is clamped before 5x5 smoothing.
+        let mut firefly = vec![[0.5f32; 3]; n];
+        firefly[4 * 9 + 4] = [100.0, 100.0, 100.0];
+        smooth(size, &mut firefly, &valid, &points);
+        assert!(firefly[4 * 9 + 4][0] < 1.2, "isolated firefly was not suppressed: {}", firefly[4 * 9 + 4][0]);
+
+        // 2. Real 3x3 bright lamp patch (10.0) is left completely untouched by despike_fireflies (median is 10.0).
+        let mut patch = vec![[0.5f32; 3]; n];
+        for y in 3..=5 {
+            for x in 3..=5 {
+                patch[y * 9 + x] = [10.0, 10.0, 10.0];
+            }
+        }
+        despike_fireflies(size, &mut patch, &valid, &points);
+        assert!((patch[4 * 9 + 4][0] - 10.0).abs() < 1e-5, "real bright spot was clamped: {}", patch[4 * 9 + 4][0]);
+        smooth(size, &mut patch, &valid, &points);
+        assert!(
+            patch[4 * 9 + 4][0] > 5.0,
+            "real bright spot dimmed too much after 5x5 smooth: {}",
+            patch[4 * 9 + 4][0]
+        );
     }
 }

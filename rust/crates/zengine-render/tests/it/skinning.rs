@@ -365,8 +365,12 @@ impl SubAssetProvider for MorphStub {
     fn handles(&self, _: &AssetDatabase, guid: &str) -> bool {
         guid == MORPHED
     }
-    fn mesh(&mut self, db: &mut AssetDatabase, _: &str, _: &str) -> Option<Arc<Mesh>> {
+    fn mesh(&mut self, db: &mut AssetDatabase, _: &str, sub: &str) -> Option<Arc<Mesh>> {
         let mut m = (*Stub.mesh(db, MODEL, "m0.0")?).clone();
+        if sub == "plain" {
+            m.skin.clear();
+            m.bind_poses.clear();
+        }
         for v in &mut m.vertices {
             v.uv = Vec2::new(0.25, 0.5);
         }
@@ -984,4 +988,111 @@ fn mesh_renderer_cloth_deformer_shifts_rendered_pixels() {
     scene.get_as_mut::<MeshRenderer>(mr).unwrap().cloth_deformer = None;
     let rest = frame(&mut r, &mut scene, eye);
     assert!(rest(44, 32) > 150 && rest(44, 14) < 30, "cleared deformer returns to rest");
+}
+
+#[test]
+fn mesh_renderer_blend_shapes_morph_and_write_motion_vectors() {
+    use zengine_render::Antialiasing;
+
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(MorphStub)));
+    db.register_transient_material(
+        "test:unlit_white",
+        Some(Arc::new(Material { shader: "Unlit".into(), ..Default::default() })),
+    );
+    let mut scene = Scene::new();
+    let go = scene.create("MorphedMesh", None);
+    let mr = scene
+        .add(
+            go,
+            MeshRenderer {
+                mesh: format!("{MORPHED}#m0.0"),
+                material: "test:unlit_white".into(),
+                blend_shape_weights: vec![1.0],
+                ..MeshRenderer::default()
+            },
+        )
+        .unwrap();
+
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        antialiasing: Antialiasing::Taa { sharpness: 0.0 },
+        history: 1,
+        ..Default::default()
+    };
+    let red = |px: &[u8], x: usize, y: usize| px[(y * 64 + x) * 4];
+
+    // Render morphed pose (right half lifted to y = 14) for two frames to establish TAA history.
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px_morph = r.readback_rgba(&rt).unwrap();
+    assert!(red(&px_morph, 20, 32) > 150, "left half stays at rest");
+    assert!(red(&px_morph, 44, 14) > 150, "morphed MeshRenderer drawn lifted: {}", red(&px_morph, 44, 14));
+    assert!(red(&px_morph, 44, 32) < 30, "rest region dark while morphed");
+
+    // Snap back to rest pose: VSDeformedMotion must write motion vectors so TAA does not leave ghosting at (44, 14).
+    scene.get_as_mut::<MeshRenderer>(mr).unwrap().blend_shape_weights = vec![0.0];
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px_rest = r.readback_rgba(&rt).unwrap();
+    assert!(red(&px_rest, 44, 14) < 30, "morphed-to-rest cleared cleanly without ghosting: {}", red(&px_rest, 44, 14));
+    assert!(red(&px_rest, 44, 32) > 150, "rest pose bright: {}", red(&px_rest, 44, 32));
+}
+
+#[test]
+fn mesh_renderer_uses_second_uv_set_for_material_maps() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let mut db = AssetDatabase::new();
+    db.set_provider(Some(Box::new(MorphStub)));
+    let mut scene = Scene::new();
+    let go = scene.create("PlainUv1", None);
+    let mr = scene
+        .add(
+            go,
+            MeshRenderer {
+                mesh: format!("{MORPHED}#plain"),
+                material: format!("{MORPHED}#mat1"),
+                ..MeshRenderer::default()
+            },
+        )
+        .unwrap();
+
+    let mut rt = r.create_render_target(64, 64);
+    let eye = Vec3::new(0.0, 0.0, -3.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 100.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    let red = |px: &[u8], x: usize, y: usize| px[(y * 64 + x) * 4];
+
+    // Material mat1 samples albedo from UV1 (bright texel).
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px_uv1 = r.readback_rgba(&rt).unwrap();
+    assert!(red(&px_uv1, 20, 32) > 150, "non-skinned MeshRenderer reads UV1 bright texel: {}", red(&px_uv1, 20, 32));
+
+    // Material mat0 samples albedo from UV0 (dark texel).
+    scene.get_as_mut::<MeshRenderer>(mr).unwrap().material = format!("{MORPHED}#mat0");
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    let px_uv0 = r.readback_rgba(&rt).unwrap();
+    assert!(red(&px_uv0, 20, 32) < 30, "non-skinned MeshRenderer reads UV0 dark texel: {}", red(&px_uv0, 20, 32));
 }
