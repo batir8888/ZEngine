@@ -84,5 +84,6 @@ fn precomputed_shader_hashes_match_sources() {
     assert_eq!(h::CULLING_INSTANCE_HASH, hash_for("CSInstanceCull"));
     assert_eq!(h::CULLING_ITEMS_HASH, hash_for("CSOcclusionItemsEarly"));
     assert_eq!(h::CULLING_INSTANCES_HASH, hash_for("CSOcclusionBatchEarly"));
+    assert_eq!(h::MORPH_HASH, hash_for("CSMorph"));
     assert_eq!(h::RADIANCE_CASCADES_HASH, source_hash(&cascade_kernels().next().unwrap().0));
 }

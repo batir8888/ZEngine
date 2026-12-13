@@ -285,3 +285,100 @@ ENDHLSL
     let set = value(&Material { shader_properties: json!({"_N": 7}), ..Default::default() });
     assert_eq!(set[0].to_bits(), 7);
 }
+
+/// Custom shaders can use `ZEngineDetailMask`, `ZEngineApplyDetailAlbedo` and `ZEngineApplyDetailNormal` from
+/// `ZEngine.hlsl` directly without duplicating Standard's detail-map math.
+#[test]
+fn custom_shader_detail_helpers_modulate_albedo_and_normal() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let src = r#"Shader "Test/CustomDetail"
+Properties {
+    _DetailMask ("Mask", 2D) = "white" {}
+    _DetailAlbedoMap ("Detail Albedo", 2D) = "white" {}
+    _DetailNormalMap ("Detail Normal", 2D) = "bump" {}
+    _DetailNormalMapScale ("Detail Scale", Range(0, 2)) = 1
+    _MaskAmount ("Mask Amount", Range(0, 1)) = 1
+}
+Cull Off
+HLSLPROGRAM
+#pragma vertex vert
+#pragma fragment frag
+#include "ZEngine.hlsl"
+struct V2F { float4 pos : SV_POSITION; float3 wpos : TEXCOORD0; float3 nrm : TEXCOORD1; float2 uv : TEXCOORD2; };
+V2F vert(ZEngineAttributes v) {
+    V2F o;
+    o.wpos = ZEngineObjectToWorld(v.positionOS);
+    o.pos = ZEngineWorldToClip(o.wpos);
+    o.nrm = ZEngineObjectToWorldNormal(v.normalOS);
+    o.uv = v.uv;
+    return o;
+}
+float4 frag(V2F i) : SV_Target {
+    float mask = ZEngineDetailMask(_DetailMask.Sample(sampler_DetailMask, i.uv)) * _MaskAmount;
+    float3 baseAlbedo = float3(0.4, 0.4, 0.4);
+    float3 detail = _DetailAlbedoMap.Sample(sampler_DetailAlbedoMap, i.uv).rgb;
+    float3 albedo = ZEngineApplyDetailAlbedo(baseAlbedo, detail, mask);
+    float3 N = ZEngineApplyDetailNormal(
+        normalize(i.nrm),
+        i.wpos,
+        i.uv,
+        _DetailNormalMap.Sample(sampler_DetailNormalMap, i.uv),
+        _DetailNormalMapScale,
+        mask
+    );
+    float ndl = saturate(dot(N, normalize(float3(0.0, 0.0, -1.0))));
+    return float4(albedo * (0.2 + 0.8 * ndl), 1.0);
+}
+ENDHLSL
+"#;
+    write(root, "Assets/Shaders/CustomDetail.shader", src);
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    db.refresh();
+    let sref = db.ref_from_path("Assets/Shaders/CustomDetail.shader");
+
+    let mut scene = Scene::new();
+    let o = scene.create("Quad", None);
+    let mat_masked = material(
+        &mut db,
+        root,
+        "DetailOff",
+        &Material { shader: sref.clone(), shader_properties: json!({"_MaskAmount": 0.0}), ..Default::default() },
+    );
+    let mat_full = material(
+        &mut db,
+        root,
+        "DetailOn",
+        &Material { shader: sref, shader_properties: json!({"_MaskAmount": 1.0}), ..Default::default() },
+    );
+    let mr = scene.add(o, MeshRenderer { material: mat_masked, ..Default::default() }).unwrap();
+    let mut rt = r.create_render_target(32, 32);
+    let eye = Vec3::new(0.0, 0.0, -2.5);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(45.0 * DEG2RAD, 1.0, 0.1, 20.0),
+        use_skybox: false,
+        clear_color: Color::rgba(0.0, 0.0, 0.0, 1.0),
+        ..Default::default()
+    };
+    let mut render_center = |r: &mut Renderer, db: &mut AssetDatabase, scene: &mut Scene| -> [u8; 4] {
+        r.render_scene(db, scene, &vp, &mut rt);
+        let rgba = r.readback_rgba(&rt).unwrap();
+        let i = (16 * 32 + 16) * 4;
+        [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+    };
+    let off = render_center(&mut r, &mut db, &mut scene);
+    assert_eq!(r.shader_error("Assets/Shaders/CustomDetail.shader"), "");
+    scene.get_as_mut::<MeshRenderer>(mr).unwrap().material = mat_full;
+    let on = render_center(&mut r, &mut db, &mut scene);
+    // Default white detail texture * 2x boosts linear albedo from 0.4 to 0.8 when mask = 1.
+    assert!(on[0] > off[0] + 30, "detail albedo helper should brighten pixel: on={on:?} off={off:?}");
+}

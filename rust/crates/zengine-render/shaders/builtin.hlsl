@@ -239,14 +239,13 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     }
     float detailMask = 1.0;
     if (mMisc2.w > 0.5 && (mMisc3.z > 0.5 || mMisc5.w > 0.5)) {
-        float4 dm = ZE_SAMPLE(detailMaskTex, bm.tex1.w, ZE_UV(1u));
-        detailMask = dm.r * dm.a;
+        detailMask = ZEngineDetailMask(ZE_SAMPLE(detailMaskTex, bm.tex1.w, ZE_UV(1u)));
     }
     if (mMisc3.z > 0.5) {   // the detail normal tilts the surface again, in the frame of its own coordinates
         float2 duv = ZE_UV(32u);
-        float3 dn = ZEngineUnpackNormal(ZE_SAMPLE(detailNormalTex, bm.tex1.z, duv));
-        dn.xy *= mMisc3.w * detailMask;
-        N = PerturbNormal(N, i.wpos, duv, dn);
+        N = ZEngineApplyDetailNormal(
+            N, i.wpos, duv, ZE_SAMPLE(detailNormalTex, bm.tex1.z, duv), mMisc3.w, detailMask
+        );
     }
     float3 V = normalize(cameraPos.xyz - i.wpos);
     float3 albedo = ToLinear(mColor.rgb * tint.rgb);
@@ -256,7 +255,11 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
         albedo *= t.rgb;
         alpha *= t.a;
     }
-    if (mMisc5.w > 0.5) albedo *= lerp(float3(1.0, 1.0, 1.0), ZE_SAMPLE(detailAlbedoTex, bm.tex1.y, ZE_UV(32u)).rgb * 2.0, detailMask);
+    if (mMisc5.w > 0.5) {
+        albedo = ZEngineApplyDetailAlbedo(
+            albedo, ZE_SAMPLE(detailAlbedoTex, bm.tex1.y, ZE_UV(32u)).rgb, detailMask
+        );
+    }
     if (mMisc2.x > 0.5 && mMisc2.x < 1.5) clip(alpha - mMisc2.y);
     float outAlpha = mMisc2.x > 1.5 ? saturate(alpha) : 1.0;
     float3 em = ToLinear(mEmission.rgb);
@@ -487,6 +490,22 @@ MotionVertex VSSkinMotion(MotionSkin i) {
 float4 PSMotion(MotionVertex i) : SV_Target {
     return float4(MotionUV(i.previous) - MotionUV(i.current),0,1);
 }
+struct SpriteMotionIn { float3 pos : POSITION; float3 prevPos : POSITION1; float2 uv : TEXCOORD0; };
+struct SpriteMotionOut { float4 pos : SV_POSITION; float4 current : TEXCOORD0; float4 previous : TEXCOORD1; float2 uv : TEXCOORD2; };
+SpriteMotionOut VSSpriteMotion(SpriteMotionIn i) {
+    SpriteMotionOut o;
+    float4 now = float4(i.pos, 1.0);
+    float4 last = float4(i.prevPos, 1.0);
+    o.pos = mul(now, viewProj);
+    o.current = mul(now, pViewProj);
+    o.previous = mul(last, pPrevViewProj);
+    o.uv = i.uv;
+    return o;
+}
+float4 PSSpriteMotion(SpriteMotionOut i) : SV_Target {
+    if (albedoTex.Sample(samLinear, i.uv).a < 0.1) discard;
+    return float4(MotionUV(i.previous) - MotionUV(i.current), 0, 1);
+}
 SamplerState samPostLin : register(s2);
 float4 PSBright(FsOut i) : SV_Target {
     float3 c = hdrTex.Sample(samPostLin, i.uv).rgb;
@@ -517,11 +536,12 @@ float4 PSDecode(FsOut i) : SV_Target {
     float3 c = saturate(hdrTex.Sample(samPostLin, i.uv).rgb);
     return float4(c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4), 1.0);
 }
-// SMAA 1x (Jimenez, Echevarria, Sousa, Gutierrez, "Enhanced Subpixel Morphological Antialiasing", 2012): the edges
-// of the image, how much of each pixel the line through such an edge covers, and the blend of neighbours by that.
-// The areas are computed here instead of read from SMAA's lookup textures, and diagonal patterns are left out (as in
-// its Medium preset). Every read is a Load: no derivatives. p0.x: the image reads decoded; p2: its size and a texel.
+// SMAA 1x High (Jimenez, Echevarria, Sousa, Gutierrez, "Enhanced Subpixel Morphological Antialiasing", 2012):
+// edges of the image, orthogonal + diagonal pattern coverage (computed analytically without LUT textures, plus
+// 1-pixel high-contrast texture preservation), and linear-light neighbour blend. Every read is a Load: no derivatives.
+// p0.x: the image reads decoded; p2: its size and a texel.
 static const int SMAA_STEPS = 32;
+static const int SMAA_DIAG_STEPS = 16;
 bool SmaaInside(int2 p) { return p.x >= 0 && p.y >= 0 && p.x < int(p2.x) && p.y < int(p2.y); }
 float SmaaLuma(int2 p) {
     float3 c = hdrTex.Load(int3(clamp(p, int2(0, 0), int2(p2.xy) - 1), 0)).rgb;
@@ -562,6 +582,67 @@ float2 SmaaPiece(float a, float b, float ya, float yb, float x0) {
     float area = height * (to - from);
     return float2(max(area, 0.0), max(-area, 0.0));
 }
+// Diagonal staircase search starting from `p` along `dir` = (+-1, +-1): counts steps where consecutive top/left edges
+// form a 45-degree diagonal, returning (steps, end_edge_present).
+float2 SmaaSearchDiag(int2 p, int2 dir, out float2 endEdge) {
+    endEdge = float2(0.0, 0.0);
+    int steps = 0;
+    int2 q = p;
+    [loop] for (int k = 0; k < SMAA_DIAG_STEPS; k++) {
+        q += dir;
+        float2 e = SmaaEdge(q);
+        // A diagonal step continues when both horizontal and vertical edges meet at this corner.
+        if (e.x < 0.5 || e.y < 0.5) {
+            endEdge = e;
+            break;
+        }
+        steps++;
+    }
+    return float2(float(steps), endEdge.x + endEdge.y > 0.5 ? 1.0 : 0.0);
+}
+// Analytical diagonal blending weights for a pixel on a 45-degree staircase (top edge `e.g` paired with left edge `e.r`
+// or right neighbour's left edge). Returns zero when no diagonal of length >= 2 is present.
+float2 SmaaDiagWeights(int2 p, float2 e) {
+    float2 weights = float2(0.0, 0.0);
+    // Pattern 1: '\' diagonal (top-left to bottom-right), requires left edge at p or (p + (1, 1)).
+    bool hasRight = SmaaEdge(p + int2(1, 0)).r > 0.5;
+    if (e.r > 0.5 || SmaaEdge(p + int2(0, -1)).r > 0.5) {
+        float2 endA, endB;
+        float2 d1 = SmaaSearchDiag(p, int2(-1, -1), endA);
+        float2 d2 = SmaaSearchDiag(p, int2(1, 1), endB);
+        float total = d1.x + d2.x + 1.0;
+        if (total >= 2.0) {
+            float h1 = (endA.y > 0.5 && endA.x < 0.5) ? 0.5 : ((endA.x > 0.5 && endA.y < 0.5) ? -0.5 : 0.0);
+            float h2 = (endB.x > 0.5 && endB.y < 0.5) ? 0.5 : ((endB.y > 0.5 && endB.x < 0.5) ? -0.5 : 0.0);
+            if (h1 == 0.0 && h2 == 0.0) {
+                h1 = 0.5;
+                h2 = -0.5;
+            }
+            weights = SmaaPiece(0.0, total * 0.5, h1, 0.0, d1.x) +
+                      SmaaPiece(total * 0.5, total, 0.0, h2, d1.x);
+            return weights;
+        }
+    }
+    // Pattern 2: '/' diagonal (bottom-left to top-right), requires right edge at p + (1, 0).
+    if (hasRight || SmaaEdge(p + int2(1, -1)).r > 0.5) {
+        float2 endA, endB;
+        float2 d1 = SmaaSearchDiag(p, int2(-1, 1), endA);
+        float2 d2 = SmaaSearchDiag(p, int2(1, -1), endB);
+        float total = d1.x + d2.x + 1.0;
+        if (total >= 2.0) {
+            float h1 = (endA.x > 0.5 && endA.y < 0.5) ? 0.5 : ((endA.y > 0.5 && endA.x < 0.5) ? -0.5 : 0.0);
+            float h2 = (endB.y > 0.5 && endB.x < 0.5) ? 0.5 : ((endB.x > 0.5 && endB.y < 0.5) ? -0.5 : 0.0);
+            if (h1 == 0.0 && h2 == 0.0) {
+                h1 = -0.5;
+                h2 = 0.5;
+            }
+            weights = SmaaPiece(0.0, total * 0.5, h1, 0.0, d1.x) +
+                      SmaaPiece(total * 0.5, total, 0.0, h2, d1.x);
+            return weights;
+        }
+    }
+    return weights;
+}
 // The line through the edge on pixel p's side towards `across`, running `along`; lineMask picks the edge's channel.
 // Returns x: how much of p blends with the pixel across, y: how much that pixel blends with p.
 float2 SmaaArea(int2 p, int2 along, int2 across, float2 lineMask) {
@@ -569,17 +650,22 @@ float2 SmaaArea(int2 p, int2 along, int2 across, float2 lineMask) {
     // To both ends: where an edge crosses the line, or the line stops.
     int before = 0;
     float2 c1 = SmaaCrossing(p, across, crossMask);
-    [loop] for (int k = 0; k < SMAA_STEPS; k++) {
+    [loop] for (int k1 = 0; k1 < SMAA_STEPS; k1++) {
         if (c1.x + c1.y > 0.0 || dot(SmaaEdge(p - along * (before + 1)), lineMask) < 0.5) break;
         before++;
         c1 = SmaaCrossing(p - along * before, across, crossMask);
     }
     int after = 0;
     float2 c2 = SmaaCrossing(p + along, across, crossMask);
-    [loop] for (int k = 0; k < SMAA_STEPS; k++) {
+    [loop] for (int k2 = 0; k2 < SMAA_STEPS; k2++) {
         if (c2.x + c2.y > 0.0 || dot(SmaaEdge(p + along * (after + 1)), lineMask) < 0.5) break;
         after++;
         c2 = SmaaCrossing(p + along * (after + 1), across, crossMask);
+    }
+    // Preserve fine high-contrast 1x1 checkerboard/texture detail: an isolated 1-pixel edge boxed in on all four sides
+    // (both crossing pairs present at both ends) is texture contrast rather than a geometric staircase.
+    if (before == 0 && after == 0 && c1.x > 0.5 && c1.y > 0.5 && c2.x > 0.5 && c2.y > 0.5) {
+        return float2(0.0, 0.0);
     }
     // The line leaves an end half a pixel towards the side its crossing edge is on; edges on both sides take the side
     // opposite to the other end's.
@@ -602,12 +688,29 @@ float2 SmaaArea(int2 p, int2 along, int2 across, float2 lineMask) {
               rounding.y * dot(SmaaEdge(last + across * 2), crossMask);
     return area * saturate(keep);
 }
+// True when pixel `p` is part of a 2D high-contrast 1x1 checkerboard/texture grid (both edges active here and on at
+// least two orthogonal neighbours), which never occurs on 1D geometric edges or even 1-pixel diagonal lines.
+bool SmaaIsChecker(int2 p, float2 e) {
+    if (e.r < 0.5 || e.g < 0.5) return false;
+    int full = 0;
+    float2 n0 = SmaaEdge(p + int2(1, 0));  if (n0.r > 0.5 && n0.g > 0.5) full++;
+    float2 n1 = SmaaEdge(p + int2(-1, 0)); if (n1.r > 0.5 && n1.g > 0.5) full++;
+    float2 n2 = SmaaEdge(p + int2(0, 1));  if (n2.r > 0.5 && n2.g > 0.5) full++;
+    float2 n3 = SmaaEdge(p + int2(0, -1)); if (n3.r > 0.5 && n3.g > 0.5) full++;
+    return full >= 2;
+}
 // rg: across the pixel's top edge (it takes the pixel above, the pixel above takes it); ba: across its left edge.
 float4 PSSmaaWeights(FsOut i) : SV_Target {
     int2 p = int2(i.pos.xy);
     float2 e = SmaaEdge(p);
     float4 w = float4(0.0, 0.0, 0.0, 0.0);
-    if (e.g > 0.5) w.rg = SmaaArea(p, int2(1, 0), int2(0, -1), float2(0.0, 1.0));
+    if (SmaaIsChecker(p, e)) return w;
+    if (e.g > 0.5) {
+        w.rg = SmaaDiagWeights(p, e);
+        if (w.r + w.g < 1e-5) {
+            w.rg = SmaaArea(p, int2(1, 0), int2(0, -1), float2(0.0, 1.0));
+        }
+    }
     if (e.r > 0.5) w.ba = SmaaArea(p, int2(0, 1), int2(-1, 0), float2(1.0, 0.0));
     return w;
 }

@@ -360,6 +360,10 @@ impl ShaderPass {
         ieq(&self.light_mode, "ShadowCaster")
     }
 
+    pub fn is_motion_vectors(&self) -> bool {
+        ieq(&self.light_mode, "MotionVectors")
+    }
+
     /// Active keywords of this pass for the enabled ones: per set, the first enabled one (or the set's default).
     pub fn resolve_keywords(&self, enabled: &BTreeSet<String>) -> Vec<String> {
         resolve_sets(&self.keyword_sets, enabled)
@@ -1093,6 +1097,11 @@ impl ShaderAsset {
     /// The ShadowCaster pass and its index.
     pub fn shadow_caster(&self) -> Option<(usize, &ShaderPass)> {
         self.passes.iter().enumerate().find(|(_, p)| p.is_shadow_caster())
+    }
+
+    /// Optional MotionVectors pass for shaders with procedural vertex displacement.
+    pub fn motion_vectors(&self) -> Option<(usize, &ShaderPass)> {
+        self.passes.iter().enumerate().find(|(_, p)| p.is_motion_vectors())
     }
 
     /// Every keyword that selects a variant.

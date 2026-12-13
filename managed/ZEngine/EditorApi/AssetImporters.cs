@@ -305,6 +305,8 @@ namespace ZEngineEditor.AssetImporters
                             j["normals"] = new JsonArray(m.normals.SelectMany(v => new[] { v.x, v.y, v.z }).Select(f => (JsonNode?)JsonValue.Create(f)).ToArray());
                         if (m.uv.Length == m.vertices.Length && m.uv.Length > 0)
                             j["uvs"] = new JsonArray(m.uv.SelectMany(v => new[] { v.x, v.y }).Select(f => (JsonNode?)JsonValue.Create(f)).ToArray());
+                        if (m.uv2.Length == m.vertices.Length && m.uv2.Length > 0)
+                            j["uv1s"] = new JsonArray(m.uv2.SelectMany(v => new[] { v.x, v.y }).Select(f => (JsonNode?)JsonValue.Create(f)).ToArray());
                         File.WriteAllText(Path.Combine(ctx.outDir, file), j.ToJsonString());
                         entry["kind"] = "mesh";
                         entry["file"] = file;

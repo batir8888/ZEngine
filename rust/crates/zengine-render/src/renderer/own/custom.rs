@@ -265,6 +265,37 @@ impl<B: OwnBackend> Context<'_, B> {
         Ok(texture)
     }
 
+    /// Compiles and caches the optional `Tags { "LightMode" = "MotionVectors" }` pass of `s`, defining
+    /// `ZENGINE_MOTION_PASS` so `ZEngineMotionCB` (`b3`) and `ZEngineMotionVector()` are available.
+    pub(super) fn motion_pass(
+        &mut self,
+        s: &ShaderAsset,
+        mat: &Material,
+        keywords: &[String],
+        skinned: bool,
+    ) -> Option<(Arc<CustomProgram>, PipelineKey)> {
+        let (pass_idx, _) = s.motion_vectors()?;
+        let mut active = custom::active_keywords(s, pass_idx, mat, keywords);
+        active.push("ZENGINE_MOTION_PASS".to_owned());
+        if skinned {
+            active.push(custom::SKINNED.to_owned());
+        }
+        let stamp = self.shaders.stamp(self.db, &mat.shader);
+        let key = custom::variant_key(&mat.shader, stamp, pass_idx, &active);
+        let (programs, errors, db) = (&mut self.customs.programs, &mut *self.errors, &*self.db);
+        let cp = custom_material::cached_program(programs, errors, key, s, &active, || {
+            build::<B>(db, s, pass_idx, &active)
+        })?;
+        let skin = cp.skin.filter(|_| skinned);
+        let vertex = custom_material::vertex_kind(cp.inputs, None, None, skin);
+        let mut pkey = PipelineKey::with_id(cp.program.id, vertex, Some(HDR_FORMAT), Some(DEPTH_FORMAT));
+        pkey.depth_mode = DepthMode::Compare(rhi::Compare::LessEqual, false);
+        if mat.double_sided {
+            pkey.cull = rhi::Cull::None;
+        }
+        Some((cp, pkey))
+    }
+
     /// `targets`: of the main pass (None: a shadow map).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn material(

@@ -1,13 +1,51 @@
 //! Motion vector pass for temporal anti-aliasing / FSR 3.1.
 
+use std::collections::HashMap;
+
+use super::super::custom::{Context as CustomContext, Customs};
+use super::super::virtual_textures::VirtualTextures;
 use super::super::*;
 use super::items::Draw;
-use crate::renderer::frame::Item;
-use crate::renderer::world::RenderWorld;
+use crate::renderer::frame::{self, Item};
+use crate::renderer::world::{RenderWorld, World2dKind};
 use crate::rhi::Compare;
 
-/// Depth supplies camera motion. Replay only meshes whose vertices moved against the final opaque depth,
-/// including the original instances of GPU-culled chunks and the previous pose of each skinned mesh.
+/// Resources for custom `LightMode = MotionVectors` passes and 2D sprite motion vectors.
+pub(super) struct MotionExtras<'a, B: OwnBackend> {
+    pub(super) db: &'a mut AssetDatabase,
+    pub(super) textures: &'a mut Textures,
+    pub(super) shaders: &'a mut ShaderLibrary,
+    pub(super) shader_errors: &'a mut HashMap<String, String>,
+    pub(super) customs: &'a mut Customs<B>,
+    pub(super) samplers: &'a mut super::resources::TextureSamplers<B>,
+    pub(super) virtual_textures: &'a mut VirtualTextures<B>,
+    pub(super) white: &'a View,
+    pub(super) linear: B::Sampler,
+    pub(super) point: B::Sampler,
+    pub(super) clamped: B::Sampler,
+    pub(super) culling_mask: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CustomMotionCb {
+    vp: [f32; 16],
+    prev_vp: [f32; 16],
+    prev_world: [f32; 16],
+    params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SpriteMotionVertex {
+    pos: [f32; 3],
+    prev_pos: [f32; 3],
+    uv: [f32; 2],
+}
+
+/// Depth supplies camera motion. Replay meshes whose vertices moved against the final opaque depth,
+/// including GPU-culled instance chunks, skinned/morphed/deformed meshes, custom `LightMode = MotionVectors`
+/// shaders (for procedural vertex displacement), and moving 2D sprites.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn motion<B: OwnBackend>(
     list: &mut B::CommandList,
@@ -23,6 +61,7 @@ pub(super) fn motion<B: OwnBackend>(
     depth: &B::View,
     sampled: &B::View,
     sampler: B::Sampler,
+    extras: &mut MotionExtras<'_, B>,
 ) -> Result<crate::cb::PostCb, String> {
     let mut cb = crate::cb::PostCb::zeroed();
     let jittered = Mat4 { m: bytemuck::cast(frame.view_proj) };
@@ -36,6 +75,10 @@ pub(super) fn motion<B: OwnBackend>(
     list.set_constants(0, bytemuck::bytes_of(frame))?;
     let mut current = FastMap::with_capacity_and_hasher(h.objects.len(), Default::default());
     let mut data: Vec<[[f32; 4]; 6]> = Vec::new();
+    let now_time = frame.time_params[1];
+    let prev_time = if h.frame == 0 { now_time } else { h.prev_time };
+    let dt = (now_time - prev_time).max(0.0);
+    let mut custom_cb_bound = false;
     let instance = |now: &Mat4, last: &Mat4| {
         let a = now.transposed().m;
         let b = last.transposed().m;
@@ -47,6 +90,86 @@ pub(super) fn motion<B: OwnBackend>(
         let mesh = &r.gpu;
         let id = (r.go, if r.go == 0 { draw.slot } else { 0 });
         let old = h.objects.get(&id).filter(|entry| entry.0 == mesh.id);
+        // Custom shaders with an explicit `Tags { "LightMode" = "MotionVectors" }` pass handle their own procedural
+        // vertex displacement (wind, waves, etc.) directly.
+        if r.instances.is_none()
+            && let Some(shader_asset) = item.shader.as_ref().filter(|s| s.motion_vectors().is_some())
+        {
+            let prev_world = old.map_or(r.world, |(_, w, _, _)| *w);
+            current.insert(
+                id,
+                (
+                    mesh.id,
+                    r.world,
+                    r.skin.as_ref().map(|p| p.palette.clone()),
+                    r.skin.as_ref().and_then(|p| p.vertices.clone()).or_else(|| r.deformed_vertices.clone()),
+                ),
+            );
+            let mut cx = CustomContext {
+                device,
+                db: extras.db,
+                shaders: extras.shaders,
+                errors: extras.shader_errors,
+                textures: extras.textures,
+                customs: extras.customs,
+                samplers: extras.samplers,
+                linear: extras.linear,
+                list,
+                virtual_textures: extras.virtual_textures,
+            };
+            if let Some((cp, pkey)) = cx.motion_pass(shader_asset, draw.mat, &r.keywords, r.skin.is_some()) {
+                let (mut props, names) = crate::custom::property_values(shader_asset, draw.mat, r.block.as_ref());
+                let tex_binds = cx.property_textures(shader_asset, &names, &mut props)?;
+                let obj = frame::object_cb(false, &r.world, &r.normal, r.tint, (1.0, false), r.receive_shadows, None);
+                let mcb = CustomMotionCb {
+                    vp: crate::cb::mat(&vp),
+                    prev_vp: crate::cb::mat(&h.prev_vp),
+                    prev_world: crate::cb::mat(&prev_world),
+                    params: [prev_time, dt, 0.0, 0.0],
+                };
+                list.set_pipeline(pipelines.get(device, &cp.program, &pkey)?);
+                list.set_constants(1, bytemuck::bytes_of(&obj))?;
+                if !props.is_empty() {
+                    list.set_constants(2, bytemuck::cast_slice(&props))?;
+                }
+                list.set_constants(3, bytemuck::bytes_of(&mcb))?;
+                custom_cb_bound = true;
+                if !tex_binds.is_empty() {
+                    let mut binds: [OwnBind<'_, B>; super::resources::MESH_SRVS] =
+                        [Bind::None; super::resources::MESH_SRVS];
+                    let mut samplers = [extras.linear; super::resources::CUSTOM_SAMPLERS];
+                    for (reg, view, samp) in &tex_binds {
+                        if let Some(v) = view.as_own::<B>()
+                            && (*reg as usize) < binds.len()
+                        {
+                            binds[*reg as usize] = Bind::Texture(v);
+                        }
+                        if (*reg as usize) < samplers.len() {
+                            samplers[*reg as usize] = *samp;
+                        }
+                    }
+                    list.set_samplers(&samplers)?;
+                    list.set_resources(&binds)?;
+                }
+                let vertices = if let Some(p) = &r.skin {
+                    p.vertices(mesh)
+                } else if let Some((b, _)) = &r.deformed_vertices {
+                    (b.as_ref(), 0)
+                } else {
+                    (&*mesh.vb, mesh.vb_offset())
+                };
+                list.set_vertex_buffer(0, vertices.0, vertices.1);
+                if let Some(p) = &r.skin {
+                    list.set_constants(4, bytemuck::cast_slice(&p.palette))?;
+                    if let Some(skin_buf) = &mesh.skin {
+                        list.set_vertex_buffer(1, skin_buf, 0);
+                    }
+                }
+                list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
+                list.draw_indexed(r.index_count, 1, r.first_index, 0, 0);
+                continue;
+            }
+        }
         data.clear();
         let mut deformed_prev: Option<(&B::Buffer, u64)> = None;
         let skin = if let Some(chunk) = &r.instances {
@@ -124,6 +247,10 @@ pub(super) fn motion<B: OwnBackend>(
         } else {
             continue;
         };
+        if custom_cb_bound {
+            list.set_constants(3, bytemuck::bytes_of(&cb))?;
+            custom_cb_bound = false;
+        }
         let mut key = PipelineKey::with_id(program.id, vertex, Some(HDR_FORMAT), Some(DEPTH_FORMAT));
         key.depth_mode = DepthMode::Compare(Compare::Equal, false);
         if draw.mat.double_sided {
@@ -134,7 +261,82 @@ pub(super) fn motion<B: OwnBackend>(
         list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
         list.draw_indexed(r.index_count, count, r.first_index, 0, 0);
     }
+
+    // Moving 2D sprites: depth-tested against opaque 3D geometry and alpha-tested against the sprite texture so
+    // moving sprites do not ghost under FSR 3.1 / TAA without clobbering background motion on transparent borders.
+    let mut curr_sprites = FastMap::with_capacity_and_hasher(h.sprites.len(), Default::default());
+    let mut sprite_pipe_bound = false;
+    for item in &world.items_2d {
+        let World2dKind::Sprite(sp) = &item.kind else { continue };
+        if ((extras.culling_mask >> (item.layer & 31)) & 1) == 0 {
+            continue;
+        }
+        curr_sprites.insert(item.go, item.world);
+        let Some(&prev_world) = h.sprites.get(&item.go) else { continue };
+        if prev_world == item.world {
+            continue;
+        }
+        let mut tex = if sp.sprite.is_empty() { None } else { extras.db.load_texture(&sp.sprite) };
+        if tex.is_none()
+            && !sp.material.is_empty()
+            && let Some(mat) = extras.db.load_material(&sp.material)
+            && !mat.albedo_map.is_empty()
+        {
+            tex = extras.db.load_texture(&mat.albedo_map);
+        }
+        let metrics = zengine_assets::resolve_sprite_metrics(tex.as_deref(), sp);
+        let [x0, y0, x1, y1] = metrics.local_rect;
+        let [mut u0, mut v0, mut u1, mut v1] = metrics.uv;
+        if sp.flip_x {
+            std::mem::swap(&mut u0, &mut u1);
+        }
+        if sp.flip_y {
+            std::mem::swap(&mut v0, &mut v1);
+        }
+        let local = [
+            (Vec3::new(x0, y1, 0.0), [u0, v0]),
+            (Vec3::new(x1, y1, 0.0), [u1, v0]),
+            (Vec3::new(x1, y0, 0.0), [u1, v1]),
+            (Vec3::new(x0, y0, 0.0), [u0, v1]),
+        ];
+        let vtx = |idx: usize| {
+            let (p, uv) = local[idx];
+            let now = item.world.transform_point(p);
+            let prev = prev_world.transform_point(p);
+            SpriteMotionVertex { pos: [now.x, now.y, now.z], prev_pos: [prev.x, prev.y, prev.z], uv }
+        };
+        let quad = [vtx(0), vtx(1), vtx(2), vtx(0), vtx(2), vtx(3)];
+        let view = match &tex {
+            Some(t) => upload::<B>(device, extras.textures, t)?.map(|(v, _)| v),
+            None => None,
+        };
+        let tex_view = view.as_ref().unwrap_or(extras.white).as_own::<B>().ok_or("a texture of another renderer")?;
+        if custom_cb_bound {
+            list.set_constants(3, bytemuck::bytes_of(&cb))?;
+            custom_cb_bound = false;
+        }
+        if !sprite_pipe_bound {
+            let mut key =
+                PipelineKey::with_id(shaders.sprite.id, VertexKind::SpriteMotion, Some(HDR_FORMAT), Some(DEPTH_FORMAT));
+            key.depth_mode = DepthMode::Test;
+            key.cull = rhi::Cull::None;
+            list.set_pipeline(pipelines.get(device, &shaders.sprite, &key)?);
+            sprite_pipe_bound = true;
+        }
+        let samp = if sp.point_filter || tex.as_ref().is_some_and(|t| t.filter_mode == 0) {
+            extras.point
+        } else {
+            extras.clamped
+        };
+        list.set_samplers(&[samp, samp, samp])?;
+        list.set_resources(&[Bind::Texture(tex_view)])?;
+        list.set_vertex_data(0, bytemuck::cast_slice(&quad))?;
+        list.draw(6, 1);
+    }
+
     h.objects = current;
+    h.sprites = curr_sprites;
+    h.prev_time = now_time;
     if h.batch_version != world.instances_version {
         h.batches = world.instances.iter().map(|b| (*b.matrices).clone()).collect();
         h.batch_version = world.instances_version;
