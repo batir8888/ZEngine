@@ -142,7 +142,23 @@ const COMMON: &str = r#"
 .unity-base-dropdown__shortcut { padding: 0 0 0 24px; white-space: nowrap; color: #9A9AA4; -unity-text-align: middle-right; }
 .unity-base-dropdown__arrow { width: 12px; height: 12px; margin-left: 6px; color: var(--text); flex-shrink: 0; }
 .unity-base-dropdown__separator { height: 1px; margin: 3px 0; background-color: var(--border); }
-.unity-color-picker { padding: 4px; }
+.unity-panel .unity-base-dropdown.unity-color-picker { padding: 10px; }
+.unity-color-picker__hue { height: 14px; margin: 10px 0 7px; }
+.unity-color-picker .unity-base-field { margin: 1px 0; }
+.unity-color-picker .unity-base-field__label { width: 18px; min-width: 18px; padding: 0; }
+.unity-color-picker .unity-base-slider__tracker { left: 5px; right: 5px; top: 4px; height: 10px; }
+.unity-color-picker .unity-base-slider__fill { display: none; }
+.unity-color-picker .unity-base-slider__dragger {
+    width: 10px; height: 16px; top: 1px; border-radius: 3px; background-color: white;
+}
+.unity-color-picker .unity-base-slider__text-field { margin: 0 0 0 8px; width: 58px; }
+.unity-color-picker__footer { flex-direction: row; align-items: center; margin-top: 7px; }
+.unity-color-picker__original, .unity-color-picker__current { flex-grow: 1; flex-basis: 0; height: 22px; }
+.unity-color-picker__original.unity-button { margin: 0 2px 0 0; padding: 0; border-width: 0; cursor: link; }
+.unity-color-picker .unity-slider:focus .unity-base-slider__dragger { border-color: var(--focus); border-width: 2px; }
+.unity-color-picker__hex.unity-text-field { width: 126px; margin-left: 12px; }
+.unity-color-picker__hex .unity-base-field__label { width: 30px; min-width: 30px; }
+.unity-color-picker__hex .unity-text-input { min-height: 22px; }
 
 .unity-radio-button-group__container { flex-direction: row; flex-wrap: wrap; }
 .unity-radio-button { flex-direction: row; align-items: center; margin-right: 10px; }
@@ -161,6 +177,8 @@ const COMMON: &str = r#"
     background-color: var(--input); border-width: 1px; border-color: var(--input-border); border-radius: 3px; padding: 2px;
 }
 .unity-color-field__color { flex-grow: 1; height: 14px; }
+.unity-color-field__input:hover { border-color: var(--input-hover); }
+.unity-color-field:focus .unity-color-field__input { border-color: var(--focus); }
 
 .unity-help-box {
     flex-direction: row; align-items: center; background-color: var(--box); border-width: 1px; border-color: var(--border);

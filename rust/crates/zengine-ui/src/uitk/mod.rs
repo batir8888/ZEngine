@@ -12,6 +12,7 @@
 //! ...); the C++ public fields of controls are `Cell` / `RefCell` fields of the kind (`h.kind().field`).
 
 mod collections;
+mod color_picker;
 mod controls;
 mod element;
 mod events;

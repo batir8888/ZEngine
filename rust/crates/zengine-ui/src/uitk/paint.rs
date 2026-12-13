@@ -760,6 +760,32 @@ impl<'a> Painter<'a> {
         self.clipped_out(b)
     }
 
+    /// Two-stop gradient in local coordinates, using the same untextured batch as solid fills.
+    pub(super) fn gradient_rect(&mut self, r: Rect, mut start: Color, mut end: Color, vertical: bool) {
+        if r.w <= 0.0 || r.h <= 0.0 || self.culled(r) {
+            return;
+        }
+        start.a *= self.opacity;
+        end.a *= self.opacity;
+        self.rect_quad(r, if vertical { [start, start, end, end] } else { [start, end, end, start] });
+    }
+
+    fn rect_quad(&mut self, r: Rect, colors: [Color; 4]) {
+        self.emit(None);
+        let base = self.dl.vertices.len() as u32;
+        let corners = [
+            Vec2::new(r.x, r.y),
+            Vec2::new(r.right(), r.y),
+            Vec2::new(r.right(), r.bottom()),
+            Vec2::new(r.x, r.bottom()),
+        ];
+        for (p, c) in corners.into_iter().zip(colors) {
+            push_vertex(self.dl, self.transform.apply(p), 0.0, 0.0, c);
+        }
+        self.dl.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        self.finish();
+    }
+
     /// A rectangle, rounded when `radii` (top-left, top-right, bottom-right, bottom-left) are given.
     pub fn fill_rect(&mut self, r: Rect, c: Color, radii: Option<&[f32; 4]>) {
         let mut c = c;
@@ -770,19 +796,7 @@ impl<'a> Painter<'a> {
         let round = radii.is_some_and(|rd| rd.iter().any(|&x| x > 0.0));
         // A square box along the pixel grid stays a hard quad; rounded or rotated ones are anti-aliased.
         if !round && self.transform.b == 0.0 && self.transform.c == 0.0 {
-            self.emit(None);
-            let base = self.dl.vertices.len() as u32;
-            for p in [
-                Vec2::new(r.x, r.y),
-                Vec2::new(r.right(), r.y),
-                Vec2::new(r.right(), r.bottom()),
-                Vec2::new(r.x, r.bottom()),
-            ] {
-                let tp = self.transform.apply(p);
-                push_vertex(self.dl, tp, 0.0, 0.0, c);
-            }
-            self.dl.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-            self.finish();
+            self.rect_quad(r, [c; 4]);
             return;
         }
         let radii = radii.copied().unwrap_or_default();
