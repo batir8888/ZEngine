@@ -2674,30 +2674,9 @@ impl ColorField {
         swatch.add_class("unity-color-field__color");
         let h = o.handle();
         swatch.set_generate_visual_content(move |p, r| {
-            // Checkerboard under translucent colours, opaque colour on top, alpha bar along the bottom.
-            let (v, show_alpha) = {
-                let k = h.kind();
-                (k.value.get(), k.show_alpha.get())
-            };
-            if v.a < 1.0 {
-                let s = 4.0;
-                let mut y = 0.0;
-                while y < r.h {
-                    let mut x = 0.0;
-                    while x < r.w {
-                        if ((x / s) as i32 + (y / s) as i32) % 2 != 0 {
-                            p.fill_rect(
-                                Rect::new(x, y, s.min(r.w - x), s.min(r.h - y)),
-                                Color::rgba(0.6, 0.6, 0.6, 1.0),
-                                None,
-                            );
-                        }
-                        x += s;
-                    }
-                    y += s;
-                }
-            }
-            p.fill_rect(Rect::new(0.0, 0.0, r.w, r.h), v, None);
+            let v = h.value();
+            let show_alpha = h.kind().show_alpha.get();
+            super::color_picker::swatch(p, r, v, show_alpha);
             if show_alpha {
                 p.fill_rect(Rect::new(0.0, r.h - 2.0, r.w, 2.0), Color::rgba(0.0, 0.0, 0.0, 1.0), None);
                 p.fill_rect(Rect::new(0.0, r.h - 2.0, r.w * v.a, 2.0), Color::rgba(1.0, 1.0, 1.0, 1.0), None);
@@ -2734,39 +2713,14 @@ impl Kind for ColorField {
     }
     fn handle_event(&self, e: Element, ev: &mut Event) {
         let input = self.field.input_element.get();
-        if ev.current_target != Some(e) || ev.ty != EventType::PointerDown || ev.button != 0 || !is_in(input, ev.target)
-        {
+        let pointer = ev.ty == EventType::PointerDown && ev.button == 0 && is_in(input, ev.target);
+        let keyboard = ev.ty == EventType::KeyDown && e.has_focus() && matches!(ev.key, Key::Enter | Key::Space);
+        if ev.current_target != Some(e) || !(pointer || keyboard) {
             return;
         }
         let Some(panel) = e.panel() else { return };
-        // Popup with RGBA sliders.
-        let h = e.cast::<ColorField>();
-        let wb = input.world_bound();
-        let menu = show_menu(&panel, Vec2::new(wb.x, wb.bottom() + 1.0), Vec::new(), wb.w.max(220.0));
-        menu.add_class("unity-color-picker");
-        let n = if self.show_alpha.get() { 4 } else { 3 };
-        for (i, name) in ["R", "G", "B", "A"].iter().take(n).enumerate() {
-            let s = Slider::new(name, 0.0, 1.0);
-            s.show_input_field(true);
-            let v = self.value.get();
-            s.set_value([v.r, v.g, v.b, v.a][i], false);
-            let raw = s.handle();
-            s.register_callback(EventType::Change, move |ev| {
-                if ev.target != Some(raw.el()) {
-                    return;
-                }
-                ev.stop_propagation();
-                let mut c = h.value();
-                match i {
-                    0 => c.r = raw.value(),
-                    1 => c.g = raw.value(),
-                    2 => c.b = raw.value(),
-                    _ => c.a = raw.value(),
-                }
-                h.set_value(c, true);
-            });
-            menu.hierarchy_add(s);
-        }
+        super::color_picker::open(&panel, e.cast::<ColorField>(), input.world_bound());
+        ev.prevent_default();
         ev.stop_propagation();
     }
 }

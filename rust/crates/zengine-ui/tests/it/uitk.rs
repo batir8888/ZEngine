@@ -705,6 +705,152 @@ fn tree_view() {
     c.finish();
 }
 
+fn picker_panel(theme: &str, alpha: bool, value: Color) -> (Panel, Handle<ColorField>) {
+    let _font = Checks::new();
+    let panel = Panel::new(theme == "dark");
+    panel.set_size(322.0, 400.0);
+    panel.add_theme_sheet(default_theme(theme));
+    let field = panel.root().add(ColorField::new("Tint"));
+    field.set_value(value, false);
+    field.kind().show_alpha.set(alpha);
+    panel.update(0.0);
+    (panel, field)
+}
+
+fn picker_click(panel: &Panel, e: Element, x: f32, y: f32) {
+    let r = e.world_bound();
+    let at = v2(r.x + x * r.w, r.y + y * r.h);
+    panel.pointer_down(at, 0, 1, 0);
+    panel.pointer_up(at, 0, 0);
+    panel.update(0.0);
+}
+
+#[test]
+fn color_picker_drag_and_restore() {
+    let original = rgba(0.5, 0.5, 0.5, 0.25);
+    let (panel, field) = picker_panel("dark", true, original);
+    let changes = Rc::new(Cell::new(0));
+    let count = changes.clone();
+    field.register_callback(EventType::Change, move |_| count.set(count.get() + 1));
+    picker_click(&panel, field.swatch(), 0.5, 0.5);
+    let part = |class| panel.overlay().q("", class, "").unwrap();
+    let sv = part("unity-color-picker__sv");
+    let hue = part("unity-color-picker__hue");
+    let hex = part("unity-color-picker__hex").cast::<TextField>();
+    let sliders = panel.overlay().query("", "unity-slider", "");
+    assert_eq!(sliders.len(), 4);
+    assert!(sv.world_bound().w > 200.0 && sv.world_bound().h > 100.0);
+    picker_click(&panel, hue, 1.0 / 3.0, 0.5);
+    assert_eq!(changes.get(), 0, "hue alone does not change grey");
+    picker_click(&panel, sv, 0.75, 0.5);
+    assert_eq!(changes.get(), 1);
+    assert!(same_color(field.value(), rgba(0.125, 0.5, 0.125, 0.25)));
+    assert_eq!(hex.value(), "#20802040");
+    assert!(near(sliders[0].cast::<Slider>().value(), 0.125, 1e-5));
+
+    let r = sv.world_bound();
+    panel.pointer_down(v2(r.x + 5.0, r.y + 5.0), 0, 1, 0);
+    assert_eq!(panel.pointer_capture(), Some(sv));
+    panel.pointer_move(v2(r.right() + 12.0, r.bottom() + 12.0), 0);
+    assert!(same_color(field.value(), rgba(0.0, 0.0, 0.0, 0.25)));
+    let end = v2(r.right() + 12.0, r.y - 12.0);
+    panel.pointer_move(end, 0);
+    panel.pointer_up(end, 0, 0);
+    assert!(panel.pointer_capture().is_none());
+    assert!(same_color(field.value(), rgba(0.0, 1.0, 0.0, 0.25)));
+    sliders[3].cast::<Slider>().set_value(1.0, true);
+    assert_eq!(hex.value(), "#00FF00FF");
+    picker_click(&panel, part("unity-color-picker__original"), 0.5, 0.5);
+    assert_eq!(field.value(), original);
+    assert_eq!(hex.value(), "#80808040");
+}
+
+#[test]
+fn color_picker_keyboard_and_hex() {
+    for alpha in [false, true] {
+        let (panel, field) = picker_panel("light", alpha, rgba(1.0, 0.0, 0.0, 0.4));
+        panel.set_size(240.0, 270.0);
+        panel.update(0.0);
+        field.focus();
+        panel.key_down(Key::Space, 0);
+        panel.update(0.0);
+        let menu = panel.overlay().q("", "unity-color-picker", "").unwrap();
+        let r = menu.world_bound();
+        assert!(r.right() <= 240.0 && r.bottom() <= 270.0, "{r:?}");
+        assert_eq!(menu.query("", "unity-slider", "").len(), if alpha { 4 } else { 3 });
+        panel.key_down(Key::Left, 0);
+        assert!(near(field.value().g, 0.01, 1e-5));
+        panel.key_down(Key::Tab, modifiers::SHIFT);
+        let hex = menu.q("", "unity-color-picker__hex", "").unwrap().cast::<TextField>();
+        assert!(hex.input().has_focus());
+        let type_hex = |s: &str| {
+            panel.key_down(Key::A, modifiers::CTRL);
+            for ch in s.chars() {
+                panel.text_input(ch as u32);
+            }
+            panel.key_down(Key::Enter, 0);
+        };
+        type_hex("0cf");
+        assert!(same_color(field.value(), rgba(0.0, 0.8, 1.0, 0.4)));
+        type_hex("#ff008880");
+        assert!(same_color(field.value(), rgba(1.0, 0.0, 0.533, if alpha { 0.502 } else { 0.4 })));
+        type_hex("#xyz");
+        assert_eq!(hex.value(), if alpha { "#FF008880" } else { "#FF0088" });
+        let saved = field.value();
+        panel.key_down(Key::A, modifiers::CTRL);
+        for ch in "000".chars() {
+            panel.text_input(ch as u32);
+        }
+        panel.key_down(Key::Escape, 0);
+        assert_eq!(field.value(), saved);
+        panel.update(0.0);
+        assert_eq!(panel.overlay().child_count(), 0);
+        assert!(field.has_focus());
+    }
+}
+
+#[test]
+fn color_picker_gradients_and_transparency() {
+    let mut renderer = match zengine_render::Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("renderer unavailable, skipping: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    for (theme, alpha) in [("dark", true), ("light", false)] {
+        let (panel, field) = picker_panel(theme, alpha, rgba(0.95, 0.52, 0.23, 1.0));
+        panel.popup_area.set(Rect::new(20.0, 0.0, 282.0, 400.0));
+        panel.root().set_style("background-color", "var(--window)");
+        panel.root().set_style("padding", "17px");
+        panel.update(0.0);
+        picker_click(&panel, field.swatch(), 0.5, 0.5);
+        let part = |class| panel.overlay().q("", class, "").unwrap();
+        let hex = part("unity-color-picker__hex").cast::<TextField>();
+        hex.set_value("#3296EFC0", true);
+        panel.update(0.0);
+        let mut dl = DrawList::default();
+        panel.paint(&mut dl);
+        let (w, h) = (322, 400);
+        renderer.resize_backbuffer(w, h);
+        renderer.begin_backbuffer([0.15, 0.15, 0.15, 1.0]);
+        renderer.draw_ui_gamma(&dl.to_ui_draw_data(w, h, false));
+        let mut back = renderer.create_render_target(1, 1);
+        std::mem::swap(renderer.backbuffer(), &mut back);
+        let pixels = renderer.readback_rgba(&back).unwrap();
+        let red = |x: f32, y: f32| pixels[(y as usize * w as usize + x as usize) * 4];
+        let sv = part("unity-color-picker__sv").world_bound();
+        assert!(red(sv.x + 2.0, sv.y + 2.0) > 240);
+        assert!(red(sv.right() - 2.0, sv.y + 2.0) < 10);
+        assert!(red(sv.x + 2.0, sv.bottom() - 2.0) < 10);
+        let r = part("unity-color-picker__current").world_bound();
+        let x = r.x + 12.0;
+        let y = r.y + 2.0;
+        // The checker alternates in both directions and is hidden on RGB-only fields.
+        assert_eq!(red(x, y) != red(x + 5.0, y), alpha);
+        assert_eq!(red(x, y) != red(x, y + 5.0), alpha);
+        assert_eq!(red(x, y), red(x + 5.0, y + 5.0));
+    }
+}
+
 /// Menus: submenus open on hover, keyboard navigation, shortcut column, close callback.
 #[test]
 fn menus() {
