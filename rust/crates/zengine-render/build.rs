@@ -57,6 +57,7 @@ fn main() {
         "shaders/instance_cull.hlsl",
         "shaders/occlusion_items.hlsl",
         "shaders/occlusion_instances.hlsl",
+        "shaders/morph.hlsl",
         "shaders/radiance_cascades.hlsl",
     ] {
         println!("cargo:rerun-if-changed={file}");
@@ -94,6 +95,7 @@ fn main() {
     let culling_instance_hash = fnv1a_source_hash(&read("shaders/instance_cull.hlsl"));
     let culling_items_hash = fnv1a_source_hash(&format!("{test}\n{}", read("shaders/occlusion_items.hlsl")));
     let culling_instances_hash = fnv1a_source_hash(&format!("{test}\n{}", read("shaders/occlusion_instances.hlsl")));
+    let morph_hash = fnv1a_source_hash(&read("shaders/morph.hlsl"));
     let rc_src = format!(
         "#define CASCADES 5\n#define NX 32\n#define NY 16\n#define NZ 32\n#define PROBES 16384\n#define BOXES 8\n{}",
         read("shaders/radiance_cascades.hlsl")
@@ -107,6 +109,7 @@ fn main() {
          pub const CULLING_INSTANCE_HASH: u64 = 0x{culling_instance_hash:016x};\n\
          pub const CULLING_ITEMS_HASH: u64 = 0x{culling_items_hash:016x};\n\
          pub const CULLING_INSTANCES_HASH: u64 = 0x{culling_instances_hash:016x};\n\
+         pub const MORPH_HASH: u64 = 0x{morph_hash:016x};\n\
          pub const RADIANCE_CASCADES_HASH: u64 = 0x{radiance_cascades_hash:016x};\n",
         fsr3_hashes.iter().map(|h| format!("    0x{h:016x},")).collect::<Vec<_>>().join("\n")
     );

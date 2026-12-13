@@ -516,15 +516,16 @@ pub const BUILTIN_BINDLESS_STAGES: [(&str, Stage); 6] = [
     ("PSShadowCutout", Stage::Fragment),
 ];
 
-/// The compute kernels of GPU culling ([`occlusion`], [`instance_cull`]): HLSL sources and their entry points,
-/// compiled without defines when first used (and precompiled by builds).
+/// The compute kernels of GPU culling and morphing ([`occlusion`], [`instance_cull`], `CSMorph`): HLSL sources and
+/// their entry points, compiled without defines when first used (and precompiled by builds).
 #[cfg(not(target_os = "emscripten"))]
-pub fn culling_kernels() -> [(String, &'static str); 7] {
+pub fn culling_kernels() -> [(String, &'static str); 8] {
     let test = include_str!("../shaders/occlusion_test.hlsl");
     let hi_z = include_str!("../shaders/hi_z.hlsl");
     let cull = include_str!("../shaders/instance_cull.hlsl");
     let items = format!("{test}\n{}", include_str!("../shaders/occlusion_items.hlsl"));
     let instances = format!("{test}\n{}", include_str!("../shaders/occlusion_instances.hlsl"));
+    let morph = include_str!("../shaders/morph.hlsl");
     [
         (hi_z.to_owned(), "CSHiZFromDepth"),
         (hi_z.to_owned(), "CSHiZDownsample"),
@@ -533,6 +534,7 @@ pub fn culling_kernels() -> [(String, &'static str); 7] {
         (items, "CSOcclusionItemsLate"),
         (instances.clone(), "CSOcclusionBatchEarly"),
         (instances, "CSOcclusionBatchLate"),
+        (morph.to_owned(), "CSMorph"),
     ]
 }
 

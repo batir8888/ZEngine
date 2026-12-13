@@ -193,26 +193,176 @@ impl<B: OwnBackend> Default for Morph<B> {
 /// Deformed non-skinned vertex buffer, version, and max displacement reach in mesh space.
 pub(super) type DeformedMesh<B> = ((Arc<<B as OwnBackend>::Buffer>, u64), f32);
 
-/// The vertices of the skinned renderers that draw their own, by scene and object, the count of updates and the
-/// vertices to write this update.
+/// Maximum blend shapes evaluated in one `CSMorph` dispatch (matches `float4 weights[16]` in `morph.hlsl`).
+const MAX_GPU_MORPH_SHAPES: usize = 64;
+/// Maximum dense delta entries (`vertices * shapes`, 32 B each -> <= 32 MiB) cached per mesh on the GPU.
+const MAX_GPU_MORPH_ENTRIES: usize = 1_000_000;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct MorphParams {
+    vertex_count: u32,
+    shape_count: u32,
+    _pad: [u32; 2],
+    weights: [f32; MAX_GPU_MORPH_SHAPES],
+}
+
+/// Static base vertices and dense blend-shape deltas uploaded once per morphed mesh for `CSMorph`.
+struct GpuMorphMesh<B: OwnBackend> {
+    base: Arc<B::Buffer>,
+    deltas: Arc<B::Buffer>,
+    vertex_count: u32,
+    shape_count: u32,
+    used: u64,
+}
+
+/// One pending `CSMorph` compute dispatch for the current scene sync.
+struct GpuMorphDispatch<B: OwnBackend> {
+    base: Arc<B::Buffer>,
+    deltas: Arc<B::Buffer>,
+    out: Arc<B::Buffer>,
+    params: MorphParams,
+}
+
+/// The vertices of the skinned and morphed renderers that draw their own, by scene and object, the count of updates,
+/// CPU vertex uploads, and GPU `CSMorph` dispatches queued for this update.
 pub(super) struct Morphs<B: OwnBackend> {
     pub(super) of: FastMap<(u64, ObjectId), Morph<B>>,
     pub(super) update: u64,
     next_version: u64,
     vertices: Vec<zengine_assets::Vertex>,
     pub(super) writes: Vec<(Arc<B::Buffer>, Vec<u8>)>,
+    pipeline: Option<B::Pipeline>,
+    gpu_meshes: FastMap<(usize, usize), GpuMorphMesh<B>>,
+    dispatches: Vec<GpuMorphDispatch<B>>,
 }
 
 impl<B: OwnBackend> Default for Morphs<B> {
     fn default() -> Self {
-        Self { of: FastMap::default(), update: 0, next_version: 0, vertices: Vec::new(), writes: Vec::new() }
+        Self {
+            of: FastMap::default(),
+            update: 0,
+            next_version: 0,
+            vertices: Vec::new(),
+            writes: Vec::new(),
+            pipeline: None,
+            gpu_meshes: FastMap::default(),
+            dispatches: Vec::new(),
+        }
     }
 }
 
 impl<B: OwnBackend> Morphs<B> {
-    /// The vertices of skinned renderer `sid` with its blend shape weights and its deformers applied to `mesh` (on
-    /// the CPU before the GPU skinning), queued in `writes` when they change; None when neither moves anything or
-    /// without memory for them (the mesh's own vertices).
+    fn can_gpu_morph(mesh: &zengine_assets::Mesh, weights: &[f32], has_deformer: bool) -> bool {
+        !has_deformer
+            && !crate::program::no_compute()
+            && !weights.is_empty()
+            && !mesh.vertices.is_empty()
+            && mesh.blend_shapes.len() <= MAX_GPU_MORPH_SHAPES
+            && mesh.vertices.len().saturating_mul(mesh.blend_shapes.len()) <= MAX_GPU_MORPH_ENTRIES
+    }
+
+    fn ensure_gpu_mesh(&mut self, device: &B::Device, mesh: &Arc<zengine_assets::Mesh>) -> Option<&GpuMorphMesh<B>> {
+        let key = (Arc::as_ptr(mesh) as usize, mesh.vertices.len());
+        if self.gpu_meshes.contains_key(&key) {
+            let entry = self.gpu_meshes.get_mut(&key)?;
+            entry.used = self.update;
+            return Some(entry);
+        }
+        let vcount = mesh.vertices.len();
+        let scount = mesh.blend_shapes.len();
+        let base_bytes = resources::vertex_bytes(&mesh.vertices);
+        let base = Arc::new(device.create_buffer(base_bytes.len() as u64, BufferUsage::READ).ok()?);
+        self.writes.push((base.clone(), base_bytes));
+        // Dense pairs of float4s: (dpos.xyz, 0), (dnrm.xyz, 0) per (shape, vertex).
+        let mut delta_f4 = vec![[0.0f32; 4]; scount * vcount * 2];
+        for (si, shape) in mesh.blend_shapes.iter().enumerate() {
+            let base_idx = si * vcount;
+            for (k, &vi) in shape.vertices.iter().enumerate() {
+                let vi = vi as usize;
+                if vi >= vcount {
+                    continue;
+                }
+                let dst = (base_idx + vi) * 2;
+                if let Some(&dp) = shape.positions.get(k) {
+                    delta_f4[dst] = [dp.x, dp.y, dp.z, 0.0];
+                }
+                if let Some(&dn) = shape.normals.get(k) {
+                    delta_f4[dst + 1] = [dn.x, dn.y, dn.z, 0.0];
+                }
+            }
+        }
+        let delta_bytes: Vec<u8> = bytemuck::cast_slice(&delta_f4).to_vec();
+        let deltas = Arc::new(device.create_buffer(delta_bytes.len().max(32) as u64, BufferUsage::READ).ok()?);
+        self.writes.push((deltas.clone(), delta_bytes));
+        let entry =
+            GpuMorphMesh { base, deltas, vertex_count: vcount as u32, shape_count: scount as u32, used: self.update };
+        Some(self.gpu_meshes.entry(key).or_insert(entry))
+    }
+
+    fn queue_gpu_morph(
+        &mut self,
+        device: &B::Device,
+        mesh: &Arc<zengine_assets::Mesh>,
+        weights: &[f32],
+        out: Arc<B::Buffer>,
+    ) -> bool {
+        let Some(gpu) = self.ensure_gpu_mesh(device, mesh) else {
+            return false;
+        };
+        let (base, deltas, vertex_count, shape_count) =
+            (gpu.base.clone(), gpu.deltas.clone(), gpu.vertex_count, gpu.shape_count);
+        let mut params = MorphParams {
+            vertex_count,
+            shape_count: (weights.len() as u32).min(shape_count),
+            _pad: [0; 2],
+            weights: [0.0; MAX_GPU_MORPH_SHAPES],
+        };
+        for (dst, &w) in params.weights.iter_mut().zip(weights) {
+            *dst = w;
+        }
+        self.dispatches.push(GpuMorphDispatch { base, deltas, out, params });
+        true
+    }
+
+    /// Uploads any queued CPU vertex/delta buffers and dispatches queued GPU `CSMorph` kernels on `list`.
+    pub(super) fn flush(&mut self, device: &B::Device, list: &mut B::CommandList) -> Result<(), String> {
+        let update = self.update;
+        self.gpu_meshes.retain(|_, m| m.used == update);
+        for (buffer, bytes) in self.writes.drain(..) {
+            list.write_buffer(&buffer, 0, &bytes)?;
+        }
+        if self.dispatches.is_empty() {
+            return Ok(());
+        }
+        if self.pipeline.is_none() {
+            #[cfg(target_os = "emscripten")]
+            let (code, _) =
+                B::compile_stage_hashed(crate::program::shader_hashes::MORPH_HASH, "CSMorph", Stage::Compute, &[])?;
+            #[cfg(not(target_os = "emscripten"))]
+            let (code, _) = {
+                let (source, entry) = culling_kernels().into_iter().find(|k| k.1 == "CSMorph").expect("CSMorph kernel");
+                B::compile_stage(&source, entry, Stage::Compute, &[])?
+            };
+            self.pipeline = Some(device.create_compute_pipeline(&code)?);
+        }
+        let pipe = self.pipeline.as_ref().expect("made");
+        list.set_pipeline(pipe);
+        for d in self.dispatches.drain(..) {
+            let v_bytes = d.params.vertex_count as u64 * mesh_pool::VERTEX_BYTES;
+            let base_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
+            let delta_range = BufferRange { offset: 0, size: d.deltas.size(), stride: 16 };
+            let out_range = BufferRange { offset: 0, size: v_bytes, stride: 16 };
+            list.set_constants(0, bytemuck::bytes_of(&d.params))?;
+            list.set_resources(&[Bind::Buffer(&d.base, base_range), Bind::Buffer(&d.deltas, delta_range)])?;
+            list.set_storage(&[Bind::Buffer(&d.out, out_range)])?;
+            list.dispatch(d.params.vertex_count.div_ceil(64), 1, 1);
+        }
+        Ok(())
+    }
+
+    /// The vertices of skinned renderer `sid` with its blend shape weights and its deformers applied to `mesh` (via
+    /// GPU `CSMorph` for pure blend shapes when compute is available, else on the CPU before GPU skinning).
     pub(super) fn of(
         &mut self,
         device: &B::Device,
@@ -239,18 +389,27 @@ impl<B: OwnBackend> Morphs<B> {
             return Some((b.clone(), m.version));
         }
         let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
+        let use_gpu = Self::can_gpu_morph(mesh, weights, versions[0] != 0);
+        let usage = if !crate::program::no_compute() {
+            BufferUsage::VERTEX | BufferUsage::STORAGE
+        } else {
+            BufferUsage::VERTEX
+        };
         m.slot = (m.slot + 1) % m.buffers.len();
         if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
             // Leave any previous buffer still held by temporal history untouched.
-            m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
+            m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, usage).ok()?));
         }
-        mesh.deformed_vertices(weights, moving(), &mut self.vertices);
         let buffer = m.buffers[m.slot].clone().expect("made");
         self.next_version += 1;
         m.version = self.next_version;
-        self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
         (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
-        Some((buffer, m.version))
+        let ver = m.version;
+        if !(use_gpu && self.queue_gpu_morph(device, mesh, weights, buffer.clone())) {
+            mesh.deformed_vertices(weights, moving(), &mut self.vertices);
+            self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
+        }
+        Some((buffer, ver))
     }
 
     /// The vertices of non-skinned mesh renderer `mid` with its blend shapes and deformers applied to `mesh`, queued
@@ -297,17 +456,26 @@ impl<B: OwnBackend> Morphs<B> {
             return Some(((b.clone(), m.version), reach));
         }
         let size = mesh.vertices.len() as u64 * mesh_pool::VERTEX_BYTES;
+        let use_gpu = Self::can_gpu_morph(mesh, weights, versions[0] != 0);
+        let usage = if !crate::program::no_compute() {
+            BufferUsage::VERTEX | BufferUsage::STORAGE
+        } else {
+            BufferUsage::VERTEX
+        };
         m.slot = (m.slot + 1) % m.buffers.len();
         if m.buffers[m.slot].as_ref().is_none_or(|b| b.size() < size || Arc::strong_count(b) > 1) {
-            m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, BufferUsage::VERTEX).ok()?));
+            m.buffers[m.slot] = Some(Arc::new(device.create_buffer(size, usage).ok()?));
         }
-        mesh.deformed_vertices(weights, moving(), &mut self.vertices);
         let buffer = m.buffers[m.slot].clone().expect("made");
         self.next_version += 1;
         m.version = self.next_version;
-        self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
         (m.mesh, m.weights, m.deformers) = (key, weights.to_vec(), versions);
-        Some(((buffer, m.version), reach))
+        let ver = m.version;
+        if !(use_gpu && self.queue_gpu_morph(device, mesh, weights, buffer.clone())) {
+            mesh.deformed_vertices(weights, moving(), &mut self.vertices);
+            self.writes.push((buffer.clone(), resources::vertex_bytes(&self.vertices)));
+        }
+        Some(((buffer, ver), reach))
     }
 }
 

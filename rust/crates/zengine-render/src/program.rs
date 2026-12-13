@@ -760,6 +760,8 @@ pub enum VertexKind {
     MotionDeformed,
     /// Positions, joint indices, weights, and previous positions for motion (no normals or UVs).
     MotionSkinned,
+    /// World current position, previous position, and UV for 2D sprite motion vectors.
+    SpriteMotion,
     /// [`VertexKind::MeshMapped`] plus the per-instance stream, read at the given locations.
     MeshMappedInstanced([u8; 3], [u8; 7]),
     /// Mesh vertices plus a second stream of joint indices (u8 x4), weights and the second UV set.
@@ -819,6 +821,9 @@ impl VertexKind {
                     vertex(crate::resources::SKIN_STRIDE, skin),
                     vertex(32, packed(&[(3, Float32x3)])),
                 ]
+            }
+            VertexKind::SpriteMotion => {
+                vec![vertex(32, packed(&[(0, Float32x3), (1, Float32x3), (2, Float32x2)]))]
             }
             VertexKind::MeshMappedInstanced(loc, inst) => {
                 vec![vertex(32, mapped(loc)), stream(112, true, mapped_instance_attributes(inst))]

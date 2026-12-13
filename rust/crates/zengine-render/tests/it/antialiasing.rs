@@ -250,3 +250,219 @@ fn split_screen_viewports_keep_independent_taa_histories() {
         "split-screen right TAA should converge independently: {e_taa_right} vs {e_hard_right}"
     );
 }
+
+#[test]
+fn smaa_preserves_fine_high_contrast_checkerboard() {
+    use zengine_assets::Texture;
+
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    // 1x1 pixel high-contrast checkerboard texture covering the full viewport.
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let v = if (x + y) % 2 == 0 { 255u8 } else { 0u8 };
+            rgba.extend_from_slice(&[v, v, v, 255]);
+        }
+    }
+    let tex = Texture { width: SIZE as i32, height: SIZE as i32, filter_mode: 0, rgba, ..Default::default() };
+    db.register_transient_texture("test:checker", Some(Arc::new(tex)));
+    let mat = Material {
+        name: "checker".into(),
+        shader: "Unlit".into(),
+        color: Color::WHITE,
+        albedo_map: "test:checker".into(),
+        ..Default::default()
+    };
+    db.register_transient_material("test:checker_mat", Some(Arc::new(mat)));
+
+    let mut s = Scene::new();
+    let go = s.create("Quad", None);
+    s.transform_mut(go).local_scale = Vec3::new(10.0, 10.0, 1.0);
+    let id = s.add_component(go, "MeshRenderer").unwrap();
+    let mr = s.get_as_mut::<MeshRenderer>(id).unwrap();
+    mr.mesh = "builtin:Quad".into();
+    mr.material = "test:checker_mat".into();
+
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let vp_off = ViewParams {
+        camera_pos: Vec3::new(0.0, 0.0, -5.0),
+        view: Mat4::look_at_lh(Vec3::new(0.0, 0.0, -5.0), Vec3::ZERO, Vec3::UP),
+        proj: Mat4::ortho_lh(10.0, 10.0, 0.1, 20.0),
+        use_skybox: false,
+        draw_debug_lines: false,
+        antialiasing: Antialiasing::Off,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut s, &vp_off, &mut rt);
+    let off = grey(&r, &rt);
+    let vp_smaa = ViewParams { antialiasing: Antialiasing::Smaa, ..vp_off };
+    r.render_scene(&mut db, &mut s, &vp_smaa, &mut rt);
+    let smaa = grey(&r, &rt);
+
+    // Interior pixels of the 1x1 checkerboard must keep full contrast (not washed out to grey).
+    let mut max_diff = 0.0f32;
+    for y in 4..(SIZE - 4) {
+        for x in 4..(SIZE - 4) {
+            let i = (y * SIZE + x) as usize;
+            max_diff = max_diff.max((smaa[i] - off[i]).abs());
+        }
+    }
+    assert!(max_diff < 5.0, "SMAA blurred 1x1 checkerboard texture: max diff = {max_diff}");
+}
+
+#[test]
+fn moving_sprite_writes_motion_vectors_without_taa_ghosting() {
+    use zengine_scene::components::SpriteRenderer;
+
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = Scene::new();
+    let go = s.create("Sprite", None);
+    s.transform_mut(go).local_position = Vec3::new(-1.5, 0.0, 0.0);
+    s.transform_mut(go).local_scale = Vec3::new(1.5, 1.5, 1.0);
+    s.add(go, SpriteRenderer { color: Color::WHITE, unlit: true, ..SpriteRenderer::default() });
+
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let vp = ViewParams {
+        camera_pos: Vec3::new(0.0, 0.0, -5.0),
+        view: Mat4::look_at_lh(Vec3::new(0.0, 0.0, -5.0), Vec3::ZERO, Vec3::UP),
+        proj: Mat4::ortho_lh(6.0, 6.0, 0.1, 20.0),
+        clear_color: Color::BLACK,
+        use_skybox: false,
+        draw_debug_lines: false,
+        antialiasing: Antialiasing::Taa { sharpness: 0.0 },
+        history: 77,
+        ..Default::default()
+    };
+    let at = |px: &[f32], x: u32, y: u32| px[(y * SIZE + x) as usize];
+
+    // Establish TAA history with the sprite on the left half.
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let before = grey(&r, &rt);
+    assert!(at(&before, SIZE / 4, SIZE / 2) > 180.0, "sprite visible on left");
+
+    // Move sprite to the right half: sprite motion vectors prevent heavy ghosting on the vacated left side.
+    s.transform_mut(go).local_position = Vec3::new(1.5, 0.0, 0.0);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let after = grey(&r, &rt);
+    assert!(at(&after, 3 * SIZE / 4, SIZE / 2) > 180.0, "sprite visible at new position");
+    assert!(
+        at(&after, SIZE / 4, SIZE / 2) < 40.0,
+        "old sprite position cleared cleanly: {}",
+        at(&after, SIZE / 4, SIZE / 2)
+    );
+}
+
+#[test]
+fn custom_shader_motion_vectors_pass_eliminates_taa_ghosting() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let shader_path = dir.path().join("Assets/Displace.shader");
+    std::fs::create_dir_all(shader_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &shader_path,
+        r#"Shader "Custom/Displace" {
+    Properties {
+        _Shift ("Shift", Float) = 0.0
+        _PrevShift ("PrevShift", Float) = 0.0
+    }
+    SubShader {
+        Pass {
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                float3 wp = ZEngineObjectToWorld(v.positionOS + float3(_Shift, 0.0, 0.0));
+                o.pos = ZEngineWorldToClip(wp);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target { return float4(1.0, 1.0, 1.0, 1.0); }
+            ENDHLSL
+        }
+        Pass {
+            Tags { "LightMode" = "MotionVectors" }
+            HLSLPROGRAM
+            #include "ZEngine.hlsl"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct V2F { float4 pos : SV_POSITION; float3 wpNow : TEXCOORD0; float3 wpPrev : TEXCOORD1; };
+            V2F vert(ZEngineAttributes v) {
+                V2F o;
+                o.wpNow = mul(float4(v.positionOS + float3(_Shift, 0.0, 0.0), 1.0), world).xyz;
+                o.wpPrev = mul(float4(v.positionOS + float3(_PrevShift, 0.0, 0.0), 1.0), zenginePrevWorld).xyz;
+                o.pos = ZEngineWorldToClip(o.wpNow);
+                return o;
+            }
+            float4 frag(V2F i) : SV_Target {
+                return float4(ZEngineMotionVector(i.wpNow, i.wpPrev), 0.0, 1.0);
+            }
+            ENDHLSL
+        }
+    }
+}"#,
+    )
+    .unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(dir.path());
+    db.refresh();
+    let shader_ref = db.ref_from_path("Assets/Displace.shader");
+    let mut mat = Material {
+        shader: shader_ref,
+        shader_properties: serde_json::json!({ "_Shift": -1.0, "_PrevShift": -1.0 }),
+        ..Default::default()
+    };
+    db.register_transient_material("test:displace", Some(Arc::new(mat.clone())));
+
+    let mut s = Scene::new();
+    let go = s.create("Quad", None);
+    s.transform_mut(go).local_scale = Vec3::new(1.5, 1.5, 1.5);
+    s.add(
+        go,
+        MeshRenderer { mesh: "builtin:Cube".into(), material: "test:displace".into(), ..MeshRenderer::default() },
+    );
+
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let vp = ViewParams {
+        camera_pos: Vec3::new(0.0, 0.0, -5.0),
+        view: Mat4::look_at_lh(Vec3::new(0.0, 0.0, -5.0), Vec3::ZERO, Vec3::UP),
+        proj: Mat4::ortho_lh(6.0, 6.0, 0.1, 20.0),
+        clear_color: Color::BLACK,
+        use_skybox: false,
+        draw_debug_lines: false,
+        antialiasing: Antialiasing::Taa { sharpness: 0.0 },
+        history: 88,
+        ..Default::default()
+    };
+    let at = |px: &[f32], x: u32, y: u32| px[(y * SIZE + x) as usize];
+
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let before = grey(&r, &rt);
+    assert!(
+        at(&before, SIZE / 4, SIZE / 2) > 180.0,
+        "displaced mesh on left: {}, err={}",
+        at(&before, SIZE / 4, SIZE / 2),
+        r.shader_error("Assets/Displace.shader")
+    );
+
+    // Procedurally shift vertex displacement to +1.0 (object transform stays static at origin).
+    mat.shader_properties = serde_json::json!({ "_Shift": 1.0, "_PrevShift": -1.0 });
+    db.register_transient_material("test:displace", Some(Arc::new(mat)));
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let after = grey(&r, &rt);
+    assert!(at(&after, 3 * SIZE / 4, SIZE / 2) > 180.0, "displaced mesh moved to right");
+    assert!(
+        at(&after, SIZE / 4, SIZE / 2) < 40.0,
+        "custom MotionVectors pass cleared old displaced position: {}",
+        at(&after, SIZE / 4, SIZE / 2)
+    );
+    assert_eq!(r.shader_error("Assets/Displace.shader"), "");
+}

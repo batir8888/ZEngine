@@ -614,3 +614,67 @@ fn gltf_morph_weight_animations_import_and_play() {
         assert_eq!(skin.blend_shape_weights, [0.2, 0.8]);
     }
 }
+
+/// Detail maps import from glTF material `extensions.KHR_materials_detail` (with `KHR_texture_transform` tiling
+/// and `texCoord: 1`) as well as `extras` (`detailMask`, `detailAlbedoMap`, `detailNormalMap`, `detailNormalScale`,
+/// `detailTiling`).
+#[test]
+fn gltf_detail_maps_import_from_extensions_and_extras() {
+    register_builtin_components();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    install(&mut db);
+
+    let mut j: Json = serde_json::from_str(&morph_gltf()).unwrap();
+    let png_path = root.join("Assets/detail_px.png");
+    assert!(zengine_assets::save_png(&png_path, 1, 1, &[128, 128, 255, 255]));
+    let png = std::fs::read(&png_path).unwrap();
+    j["images"] = json!([{"mimeType": "image/png", "uri": format!("data:image/png;base64,{}", base64(&png))}]);
+    j["textures"] = json!([{"source": 0}]);
+    // Material 0 uses KHR_materials_detail with UV1 and KHR_texture_transform scale.
+    j["materials"][0]["extensions"] = json!({
+        "KHR_materials_detail": {
+            "detailMaskTexture": { "index": 0 },
+            "detailAlbedoTexture": {
+                "index": 0,
+                "texCoord": 1,
+                "extensions": { "KHR_texture_transform": { "scale": [4.0, 6.0] } }
+            },
+            "detailNormalTexture": { "index": 0, "texCoord": 1, "scale": 0.65 }
+        }
+    });
+    // Material 1 uses extras convention.
+    j["materials"].as_array_mut().unwrap().push(json!({
+        "name": "ExtrasDetail",
+        "extras": {
+            "detailMask": { "index": 0 },
+            "detailAlbedoMap": { "index": 0 },
+            "detailNormalMap": { "index": 0 },
+            "detailNormalScale": 0.35,
+            "detailTiling": [3.0, 5.0],
+            "detailUv": 1
+        }
+    }));
+    files::write_text_file(root.join("Assets/detail.gltf"), &j.to_string()).unwrap();
+    db.refresh();
+    let r = db.find_by_path("Assets/detail.gltf").unwrap().guid.to_string();
+
+    let m0 = db.load_material(&format!("{r}#mat0")).expect("mat0");
+    assert_eq!(m0.detail_mask, format!("{r}#tex0"));
+    assert_eq!(m0.detail_albedo_map, format!("{r}#tex0"));
+    assert_eq!(m0.detail_normal_map, format!("{r}#tex0"));
+    assert!(near(m0.detail_normal_scale, 0.65, 1e-5));
+    assert!(near(m0.detail_tiling.x, 4.0, 1e-5) && near(m0.detail_tiling.y, 6.0, 1e-5));
+    assert_ne!(m0.uv1_maps & zengine_assets::Material::UV1_DETAIL, 0);
+
+    let m1 = db.load_material(&format!("{r}#mat1")).expect("mat1");
+    assert_eq!(m1.detail_mask, format!("{r}#tex0"));
+    assert_eq!(m1.detail_albedo_map, format!("{r}#tex0"));
+    assert_eq!(m1.detail_normal_map, format!("{r}#tex0"));
+    assert!(near(m1.detail_normal_scale, 0.35, 1e-5));
+    assert!(near(m1.detail_tiling.x, 3.0, 1e-5) && near(m1.detail_tiling.y, 5.0, 1e-5));
+    assert_ne!(m1.uv1_maps & zengine_assets::Material::UV1_DETAIL, 0);
+}

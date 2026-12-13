@@ -1446,6 +1446,7 @@ impl AssetDatabase {
         let pos = floats("positions").unwrap_or_default();
         let nrm = floats("normals");
         let uv = floats("uvs");
+        let uv1 = floats("uv1s");
         let n = pos.len() / 3;
         let mut mesh =
             Mesh { name: j.get("name").and_then(Json::as_str).unwrap_or(id).to_owned(), ..Default::default() };
@@ -1464,6 +1465,9 @@ impl AssetDatabase {
                 v
             })
             .collect();
+        if let Some(t1) = uv1.as_ref().filter(|t1| t1.len() >= n * 2 && n > 0) {
+            mesh.uv1 = (0..n).map(|i| zengine_math::Vec2::new(t1[i * 2], t1[i * 2 + 1])).collect();
+        }
         mesh.indices = j
             .get("indices")
             .and_then(Json::as_array)

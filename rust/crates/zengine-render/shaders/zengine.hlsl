@@ -131,6 +131,23 @@ static float2 zengineLightmapCoord = 0;
 #define ZENGINE_TRANSFER_LIGHTMAP(v, o)
 #define ZENGINE_SETUP_LIGHTMAP(i)
 #endif
+// Available in custom `Tags { "LightMode" = "MotionVectors" }` passes for procedural vertex displacement.
+#ifdef ZENGINE_MOTION_PASS
+cbuffer ZEngineMotionCB : register(b3) {
+    row_major float4x4 zengineMotionVP;
+    row_major float4x4 zengineMotionPrevVP;
+    row_major float4x4 zenginePrevWorld;
+    float4 zengineMotionParams; // x: prevTime, y: deltaTime
+};
+float2 ZEngineMotionVector(float3 worldPosNow, float3 worldPosPrev) {
+    float4 c = mul(float4(worldPosNow, 1.0), zengineMotionVP);
+    float4 p = mul(float4(worldPosPrev, 1.0), zengineMotionPrevVP);
+    float2 cu = c.xy / max(c.w, 1e-5) * float2(0.5, -0.5);
+    float2 pu = p.xy / max(p.w, 1e-5) * float2(0.5, -0.5);
+    return pu - cu;
+}
+#endif
+
 cbuffer BoneCB : register(b4) {
     row_major float4x4 bones[256];
 };
@@ -248,6 +265,24 @@ float3 PerturbNormal(float3 N, float3 p, float2 uv, float3 tn) {
     float invmax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
     // Image rows run top-down (v grows downwards) while normal maps use +Y up (OpenGL convention), so flip B.
     return normalize(T * invmax * tn.x - B * invmax * tn.y + N * tn.z);
+}
+
+// Detail map helpers (shared by Standard and custom shaders).
+// Combines red and alpha so both greyscale masks and alpha-only masks work.
+float ZEngineDetailMask(float4 maskSample) { return maskSample.r * maskSample.a; }
+
+// Detail albedo is neutral at 0.5 linear (multiplied by 2x), blended by `mask` in [0, 1].
+float3 ZEngineApplyDetailAlbedo(float3 albedo, float3 detailLinear, float mask) {
+    return albedo * lerp(float3(1.0, 1.0, 1.0), detailLinear * 2.0, saturate(mask));
+}
+
+// Applies a tangent-space detail normal map on top of world-space normal `N` in the frame of `detailUv`.
+float3 ZEngineApplyDetailNormal(
+    float3 N, float3 wpos, float2 detailUv, float4 detailNormalSample, float scale, float mask
+) {
+    float3 dn = ZEngineUnpackNormal(detailNormalSample);
+    dn.xy *= scale * saturate(mask);
+    return PerturbNormal(N, wpos, detailUv, dn);
 }
 
 float FogFactor(float dist) {

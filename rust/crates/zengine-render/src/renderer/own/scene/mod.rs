@@ -501,9 +501,7 @@ impl<B: OwnBackend> State<B> {
             let at = first as u64 * std::mem::size_of::<[f32; 16]>() as u64;
             list.write_buffer(buffer, at, bytemuck::cast_slice(worlds))?;
         }
-        for (buffer, bytes) in pass.morphs.writes.drain(..) {
-            list.write_buffer(&buffer, 0, &bytes)?;
-        }
+        pass.morphs.flush(device, list)?;
         if let Some(e) = upload_failed {
             draw_list.invalidate();
             return Err(e);
@@ -1235,6 +1233,20 @@ impl<B: OwnBackend> State<B> {
             if let Some((history, dst, original)) = temporal_frame.take() {
                 let programs = temporal_programs.as_ref().expect("temporal pipelines");
                 let original_vp = original.view * original.proj;
+                let mut motion_extras = motion::MotionExtras {
+                    db,
+                    textures,
+                    shaders,
+                    shader_errors,
+                    customs: customs_state,
+                    samplers: &mut pass.by_texture,
+                    virtual_textures,
+                    white: &pass.white,
+                    linear: pass.linear,
+                    point: pass.point,
+                    clamped: pass.clamped,
+                    culling_mask: vp.culling_mask,
+                };
                 let mut cb = motion::motion(
                     &mut list,
                     device,
@@ -1249,6 +1261,7 @@ impl<B: OwnBackend> State<B> {
                     &depth,
                     &depth_sampled,
                     pass.clamped,
+                    &mut motion_extras,
                 )?;
                 let corrected = match gbuffer.as_deref().zip(gi.as_ref()) {
                     Some((g, inputs)) => {

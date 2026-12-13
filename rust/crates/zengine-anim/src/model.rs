@@ -651,6 +651,41 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
         if let Some(t) = tex_ref(mj.get("emissiveTexture")) {
             m.emission_map = t;
         }
+        // Detail maps from extensions (`KHR_materials_detail`, `ZENGINE_materials_detail`) or `extras`.
+        let detail_src = mj
+            .get("extensions")
+            .and_then(|x| x.get("KHR_materials_detail").or_else(|| x.get("ZENGINE_materials_detail")))
+            .or_else(|| mj.get("extras"));
+        if let Some(d) = detail_src {
+            let pick = |a: &str, b: &str| d.get(a).or_else(|| d.get(b));
+            let mask_slot = pick("detailMaskTexture", "detailMask");
+            let albedo_slot = pick("detailAlbedoTexture", "detailAlbedoMap");
+            let normal_slot = pick("detailNormalTexture", "detailNormalMap");
+            if let Some(t) = tex_ref(mask_slot) {
+                m.detail_mask = t;
+            }
+            if let Some(t) = tex_ref(albedo_slot) {
+                m.detail_albedo_map = t;
+            }
+            if let Some(t) = tex_ref(normal_slot) {
+                m.detail_normal_map = t;
+                m.detail_normal_scale = normal_slot
+                    .and_then(|s| s.get("scale").and_then(Json::as_f64))
+                    .map_or_else(|| float(d, "detailNormalScale", 1.0), |v| v as f32);
+            }
+            if albedo_slot.is_some_and(|s| int(s, "texCoord", 0) == 1)
+                || normal_slot.is_some_and(|s| int(s, "texCoord", 0) == 1)
+                || int(d, "detailUv", 0) == 1
+            {
+                m.uv1_maps |= Material::UV1_DETAIL;
+            }
+            let khr_scale = albedo_slot.or(normal_slot).and_then(|s| {
+                s.get("extensions").and_then(|x| x.get("KHR_texture_transform")).and_then(|tt| floats(tt, "scale", 2))
+            });
+            if let Some(sc) = floats(d, "detailTiling", 2).or(khr_scale) {
+                m.detail_tiling = Vec2::new(sc[0], sc[1]);
+            }
+        }
         m.double_sided = get_bool(obj(mj), "doubleSided", false);
         match get_str(obj(mj), "alphaMode", "OPAQUE").as_str() {
             "MASK" => {

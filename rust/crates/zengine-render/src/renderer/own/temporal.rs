@@ -28,6 +28,7 @@ pub(super) struct Programs<B: OwnBackend> {
     pub(super) rigid: Program,
     pub(super) deformed: Program,
     pub(super) skin: Program,
+    pub(super) sprite: Program,
     pub(super) copy: Program,
     pub(super) depth: Program,
 }
@@ -58,6 +59,7 @@ impl<B: OwnBackend> Programs<B> {
             rigid: builtin_program::<B>("VSMotion", Some("PSMotion"))?,
             deformed: builtin_program::<B>("VSDeformedMotion", Some("PSMotion"))?,
             skin: builtin_program::<B>("VSSkinMotion", Some("PSMotion"))?,
+            sprite: builtin_program::<B>("VSSpriteMotion", Some("PSSpriteMotion"))?,
             depth: builtin_program::<B>("VSFull", Some("PSDisplayDepth"))?,
             copy: builtin_program::<B>("VSFull", Some("PSCopy"))?,
         })
@@ -108,6 +110,10 @@ pub(super) struct History<B: OwnBackend> {
     pub(super) sharpness: f32,
     last: std::time::Instant,
     pub(super) objects: FastMap<(ObjectId, u32), PreviousObject<B>>,
+    /// Previous world matrices of 2D sprites for sprite motion vectors.
+    pub(super) sprites: FastMap<ObjectId, Mat4>,
+    /// Scene time (`frame.time_params[1]`) of the previous frame for procedural shader motion passes.
+    pub(super) prev_time: f32,
     pub(super) batch_version: u64,
     /// The latest move of the batches' instances `batches` hold ([`Scene::instances_moved`]).
     pub(super) batch_moved: u64,
@@ -166,6 +172,8 @@ impl<B: OwnBackend> History<B> {
             sharpness: 0.0,
             last: std::time::Instant::now(),
             objects: Default::default(),
+            sprites: Default::default(),
+            prev_time: 0.0,
             batch_version: 0,
             batch_moved: 0,
             batches: Vec::new(),

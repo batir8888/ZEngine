@@ -35,7 +35,9 @@ namespace ZEngine
         public float3[] vertices = Array.Empty<float3>();
         public float3[] normals = Array.Empty<float3>();
         public float2[] uv = Array.Empty<float2>();
+        public float2[] uv2 = Array.Empty<float2>();
         public int[] triangles = Array.Empty<int>();
+        public Bounds bounds;
         public int vertexCount => vertices.Length;
 
         public void Clear()
@@ -43,12 +45,18 @@ namespace ZEngine
             vertices = Array.Empty<float3>();
             normals = Array.Empty<float3>();
             uv = Array.Empty<float2>();
+            uv2 = Array.Empty<float2>();
             triangles = Array.Empty<int>();
+            bounds = default;
         }
 
         public void SetVertices(List<float3> v) => vertices = v.ToArray();
         public void SetNormals(List<float3> n) => normals = n.ToArray();
-        public void SetUVs(int channel, List<float2> u) { if (channel == 0) uv = u.ToArray(); }
+        public void SetUVs(int channel, List<float2> u)
+        {
+            if (channel == 0) uv = u.ToArray();
+            else if (channel == 1) uv2 = u.ToArray();
+        }
         public void SetTriangles(int[] t, int submesh) => triangles = t;
         public void SetTriangles(List<int> t, int submesh) => triangles = t.ToArray();
 
@@ -67,7 +75,21 @@ namespace ZEngine
             normals = n;
         }
 
-        public void RecalculateBounds() { }
+        public void RecalculateBounds()
+        {
+            if (vertices.Length == 0)
+            {
+                bounds = default;
+                return;
+            }
+            float3 min = vertices[0], max = vertices[0];
+            for (int i = 1; i < vertices.Length; i++)
+            {
+                min = math.min(min, vertices[i]);
+                max = math.max(max, vertices[i]);
+            }
+            bounds = new Bounds((min + max) * 0.5f, max - min);
+        }
     }
 
     // Base of textures. The statics are the renderer's texture memory in bytes and its mipmap streaming counters
