@@ -30,7 +30,7 @@ const GCC_ONLY_FLAGS: &[&str] = &["-Wno-stringop-overflow", "-Wno-class-memacces
 
 fn main() {
     let mut build = cc::Build::new();
-    build.cpp(true).std("c++17").warnings(false).opt_level(3);
+    build.cpp(true).std("c++17").warnings(false).opt_level(3).define("NDEBUG", None);
     let compiler = build.get_compiler();
     if compiler.is_like_msvc() {
         build.flag("/EHsc").flag("/bigobj");
@@ -49,6 +49,8 @@ fn main() {
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("emscripten") {
         build.flag("-msimd128");
+        // WebAssembly natively supports unaligned loads/stores; basisu's default disables them for legacy asm.js.
+        build.define("BASISD_USE_UNALIGNED_WORD_READS", "1");
     }
     build.file("cpp/zengine_basisu.cpp");
     build.file("basis_universal/transcoder/basisu_transcoder.cpp");

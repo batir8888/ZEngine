@@ -221,7 +221,7 @@ impl RenderWorld {
 
         // 4. ProbeVolume normal biases for baked GI.
         self.probe_biases.clear();
-        for &cid in scene.view::<ProbeVolume>() {
+        for &cid in scene.view::<ProbeVolume>().iter() {
             if let (Some(go), Some(v)) = (scene.component_owner(cid), scene.get_as::<ProbeVolume>(cid)) {
                 self.probe_biases.insert(go, v.normal_bias);
             }
@@ -229,7 +229,7 @@ impl RenderWorld {
 
         // 5. Reflection probes.
         self.reflection_probes.clear();
-        for &cid in scene.view::<ReflectionProbe>() {
+        for &cid in scene.view::<ReflectionProbe>().iter() {
             let Some(go) = scene.component_owner(cid) else { continue };
             let Some(e) = scene.component(cid) else { continue };
             if !e.enabled || !scene.active_in_hierarchy(go) {
@@ -251,7 +251,7 @@ impl RenderWorld {
 
         // 8. Particle systems.
         self.particles.clear();
-        for &cid in scene.view::<ParticleSystem>() {
+        for &cid in scene.view::<ParticleSystem>().iter() {
             let Some(go) = scene.component_owner(cid) else { continue };
             if !scene.component(cid).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
                 continue;
@@ -271,7 +271,7 @@ impl RenderWorld {
 
         // 9. Visual effects.
         self.effects.clear();
-        for &cid in scene.view::<VisualEffect>() {
+        for &cid in scene.view::<VisualEffect>().iter() {
             let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
             if !e.enabled || !scene.active_in_hierarchy(go) {
                 continue;
@@ -536,7 +536,7 @@ impl RenderWorld {
         }
 
         // 2D lights & shadow casters (only if any 2D items exist or any Light2D exists).
-        for &cid in scene.view::<Light2D>() {
+        for &cid in scene.view::<Light2D>().iter() {
             let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
             let Some(l) = e.data.downcast_ref::<Light2D>() else { continue };
             if !e.enabled || !scene.active_in_hierarchy(go) {
@@ -549,7 +549,7 @@ impl RenderWorld {
             });
         }
         if !self.lights_2d.is_empty() {
-            for &cid in scene.view::<ShadowCaster2D>() {
+            for &cid in scene.view::<ShadowCaster2D>().iter() {
                 let (Some(go), Some(e)) = (scene.component_owner(cid), scene.component(cid)) else { continue };
                 let Some(sc) = e.data.downcast_ref::<ShadowCaster2D>() else { continue };
                 if !e.enabled || !sc.casts_shadows || !scene.active_in_hierarchy(go) {

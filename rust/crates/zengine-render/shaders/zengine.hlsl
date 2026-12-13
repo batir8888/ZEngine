@@ -378,8 +378,8 @@ float SoftLocal(int slice, float2 uv, float z, float4 soft, float3 wpos) {
     return sum / 16.0;
 }
 
-// Shadow of a spot or point light k (1 = lit). L points from the surface to the light.
-float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
+// Shadow of a spot or point light k (1 = lit). L points from the surface to the light; `ndl = saturate(dot(N, L))`.
+float ZEngineLocalShadowNdl(int k, float3 wpos, float3 N, float3 L, float dist, float ndl) {
 #ifdef ZENGINE_NO_SHADOW_MAPS   // as above
     return 1.0;
 #else
@@ -387,7 +387,6 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
     if (ls.x < -0.5) return 1.0;
     int slice = (int)(ls.x + 0.5) + (ls.w > 1.5 ? ZEngineCubeFace(wpos - ZENGINE_LIGHT_POS(k).xyz) : 0);
     float texel = dist * ls.z;
-    float ndl = saturate(dot(N, L));
     float3 p = wpos + N * (texel * (1.0 + 2.0 * (1.0 - ndl))) + L * (texel * 0.5);
     int row = (int)lightGrid.w + slice * 4;
     float4 c = p.x * zengineLightData[row] + p.y * zengineLightData[row + 1] + p.z * zengineLightData[row + 2]
@@ -412,6 +411,10 @@ float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
     return lerp(1.0, sum, ls.y);
 #endif
 #endif
+}
+
+float ZEngineLocalShadow(int k, float3 wpos, float3 N, float3 L, float dist) {
+    return ZEngineLocalShadowNdl(k, wpos, N, L, dist, saturate(dot(N, L)));
 }
 
 // Calls F(i) for the lights 0..count-1 of the frame. WebGL: once per light slot with a literal index, so that the
@@ -446,16 +449,22 @@ uint ZEngineLightCell(float3 wpos) {
 #endif
 
 // ZEngineLightRadiance; `facing`: the caller has no use for light from behind the surface, whose shadow is skipped.
-float3 ZEngineLightRadianceTo(int k, float3 N, float3 wpos, bool facing, out float3 L) {
+// Also outputs `NdL = saturate(dot(N, L))` so callers and local shadows avoid recomputing the dot product.
+float3 ZEngineLightRadianceNdl(int k, float3 N, float3 wpos, bool facing, out float3 L, out float NdL) {
     float4 lc = ZENGINE_LIGHT_COLOR(k);
     float type = lc.w;
     float att = 1.0, s = 1.0;
     bool receive = lodFade.z < 0.5;   // lodFade.z = 1: the renderer does not receive shadows
     if (type < 0.5) {
         L = normalize(ZENGINE_LIGHT_POS(k).xyz);
+        float ndlRaw = dot(N, L);
 #ifndef ZENGINE_GLES
-        if (facing && dot(N, L) <= 0.0) return 0;
+        if (facing && ndlRaw <= 0.0) {
+            NdL = 0.0;
+            return 0;
+        }
 #endif
+        NdL = saturate(ndlRaw);
         if (k == 0 && params.y > 0.5 && receive) s = lerp(1.0, SampleShadow(wpos, N), lightShadow[0].y);   // y: strength
     } else {
         float4 lp = ZENGINE_LIGHT_POS(k);
@@ -466,15 +475,21 @@ float3 ZEngineLightRadianceTo(int k, float3 N, float3 wpos, bool facing, out flo
 #ifndef ZENGINE_GLES
         if (d2 >= r2) {
             L = float3(0.0, 1.0, 0.0);
+            NdL = 0.0;
             return 0;
         }
-        if (facing && dot(N, d) <= 0.0) {
+#endif
+        float ndRaw = dot(N, d);
+#ifndef ZENGINE_GLES
+        if (facing && ndRaw <= 0.0) {
             L = float3(0.0, 1.0, 0.0);
+            NdL = 0.0;
             return 0;
         }
 #endif
         float invDist = rsqrt(max(d2, 1e-8));
         L = d * invDist;
+        NdL = saturate(ndRaw * invDist);
         float dist = d2 * invDist;
         float4 cone = ZENGINE_LIGHT_CONE(k);
         if (type > 1.5) {
@@ -492,9 +507,14 @@ float3 ZEngineLightRadianceTo(int k, float3 N, float3 wpos, bool facing, out flo
             float w = saturate(1.0 - dist / r);
             att *= w * w;
         }
-        if (att > 0.0 && receive) s = ZEngineLocalShadow(k, wpos, N, L, dist);
+        if (att > 0.0 && receive) s = ZEngineLocalShadowNdl(k, wpos, N, L, dist, NdL);
     }
     return lc.rgb * (att * s);
+}
+
+float3 ZEngineLightRadianceTo(int k, float3 N, float3 wpos, bool facing, out float3 L) {
+    float ndl;
+    return ZEngineLightRadianceNdl(k, N, wpos, facing, L, ndl);
 }
 
 // Direction towards light k and the radiance reaching a point (colour * intensity * attenuation * shadow).
@@ -539,7 +559,19 @@ void ZEngineAddGrid(int k, float3 N, float3 wpos, inout float open, inout float4
     float w = saturate(1.0 + min(inside.x, min(inside.y, inside.z)) / max(giMin[k].w, 1e-3)) * open;
     if (w > 0.0) {
         float3 size = max(giMax[k].xyz - giMin[k].xyz, 1e-4);
-        float3 q = saturate((wpos + N * giBias[k].xyz - giMin[k].xyz) / size);
+        float3 samplePos = wpos + N * giBias[k].xyz;
+#ifndef ZENGINE_NO_REALTIME_PROBES
+        if (giFirst[k].w > 0.5) {
+            // Pull slightly towards the camera so pixels on a wall-floor junction (where N is parallel to the wall)
+            // stay on the camera's side of the cell's wall plane instead of snapping to the lit exterior.
+            float3 toCam = cameraPos.xyz - wpos;
+            float camLen = length(toCam);
+            if (camLen > 1e-4) {
+                samplePos += (toCam / camLen) * (giMin[k].w * 0.05);
+            }
+        }
+#endif
+        float3 q = saturate((samplePos - giMin[k].xyz) / size);
 #ifndef ZENGINE_NO_REALTIME_PROBES
         if (giFirst[k].w > 0.5) {
             // Real-time grids know where walls cross their cells: light comes from this side of them only.
@@ -684,8 +716,8 @@ float3 ZEngineEnvBRDF(float3 F0, float roughness, float NdV) {
 void ZEngineAddPBRLightFast(int i, float3 N, float3 V, float3 wpos, float a2, float a2Minus1, float k, float invK,
                             float ndvTerm, float3 F0, inout float3 diffuse, inout float3 spec) {
     float3 L;
-    float3 radiance = ZEngineLightRadianceTo(i, N, wpos, true, L);
-    float NdL = saturate(dot(N, L));
+    float NdL;
+    float3 radiance = ZEngineLightRadianceNdl(i, N, wpos, true, L, NdL);
 #ifndef ZENGINE_GLES
     if (!any(radiance > 0.0) || NdL <= 0.0) return;
 #endif

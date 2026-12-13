@@ -7,7 +7,7 @@ use zengine_core::{FastMap, FastSet, NULL_ID, ObjectId, log_warn};
 use zengine_math::{Color, Mat4, Quat, Vec3};
 
 use crate::delta::{ChangeRecorder, SceneDelta, apply_records, capture_object, resolve_wanted_id};
-use crate::storage::{Column, ComponentEntry, TypedColumn};
+use crate::storage::{Column, ComponentEntry, ComponentView, Entries, TypedColumn};
 use crate::transform::{NO_SLOT, TransformRef, Transforms};
 use crate::{Component, ComponentRegistry, JsonWriter, Transform};
 
@@ -239,6 +239,7 @@ pub struct Scene {
     uid: u64,
     next_id: ObjectId,
     next_seq: u64,
+    next_comp_order: u64,
     listener: Option<Box<dyn SceneListener>>,
     /// Scratch for [`Scene::mark_dirty`].
     dirty_stack: Vec<ObjectId>,
@@ -308,6 +309,7 @@ impl Scene {
             uid: NEXT_SCENE_UID.fetch_add(1, Ordering::Relaxed),
             next_id: 1,
             next_seq: 1,
+            next_comp_order: 1,
             listener: None,
             dirty_stack: Vec::new(),
             instances: Vec::new(),
@@ -911,25 +913,41 @@ impl Scene {
         let gone: FastSet<ObjectId> = removed.iter().copied().collect();
         self.order.retain(|id| !gone.contains(id));
         self.pending_destroy.retain(|id| !gone.contains(id));
-        let mut dead: FastSet<ObjectId> = FastSet::default();
-        let mut cols: Vec<u32> = Vec::new();
-        for id in removed {
-            let Some(go) = self.objects.remove(id) else { continue };
-            self.transforms.remove(&self.tf.id[go.slot as usize]);
-            self.tf.release(go.slot);
-            for c in go.components {
-                if let Some(s) = self.components.remove(&c) {
-                    dead.insert(c);
-                    if !cols.contains(&s.col) {
-                        cols.push(s.col);
+        if removed.len() <= 32 {
+            for id in removed {
+                let Some(go) = self.objects.remove(id) else { continue };
+                self.transforms.remove(&self.tf.id[go.slot as usize]);
+                self.tf.release(go.slot);
+                for c in go.components {
+                    if let Some(s) = self.components.remove(&c)
+                        && let Some(moved) = self.columns[s.col as usize].swap_remove(s.row as usize)
+                        && let Some(ms) = self.components.get_mut(&moved)
+                    {
+                        ms.row = s.row;
                     }
                 }
             }
-        }
-        // One compaction pass per affected column.
-        for col in cols {
-            self.columns[col as usize].retain(&mut |c| !dead.contains(&c));
-            self.reindex(col, 0);
+        } else {
+            let mut dead: FastSet<ObjectId> = FastSet::default();
+            let mut cols: Vec<u32> = Vec::new();
+            for id in removed {
+                let Some(go) = self.objects.remove(id) else { continue };
+                self.transforms.remove(&self.tf.id[go.slot as usize]);
+                self.tf.release(go.slot);
+                for c in go.components {
+                    if let Some(s) = self.components.remove(&c) {
+                        dead.insert(c);
+                        if !cols.contains(&s.col) {
+                            cols.push(s.col);
+                        }
+                    }
+                }
+            }
+            // One compaction pass per affected column.
+            for col in cols {
+                self.columns[col as usize].retain(&mut |c| !dead.contains(&c));
+                self.reindex_column(col);
+            }
         }
         for &id in removed {
             self.note_change(TypeId::of::<StructureChange>(), id);
@@ -1083,11 +1101,10 @@ impl Scene {
             }
         };
         let column = self.columns[col as usize].as_mut();
-        // New objects append; a component added to an older object goes after that object's earlier ones.
-        let row = column.seqs().partition_point(|&s| s <= seq);
-        data.insert_into(column, row, id, go, seq);
-        self.components.insert(id, Slot { col, row: row as u32 });
-        self.reindex(col, row + 1);
+        let comp_order = self.next_comp_order;
+        self.next_comp_order += 1;
+        let row = data.push_into(column, id, go, (seq, comp_order));
+        self.components.insert(id, Slot { col, row });
         self.objects.get_mut(&go).expect("checked").components.push(id);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), go);
@@ -1105,8 +1122,11 @@ impl Scene {
         self.notify(|l, s| l.on_component_removing(s, id));
         let Some(slot) = self.components.remove(&id) else { return };
         let owner = self.columns[slot.col as usize].entry(slot.row as usize).owner;
-        self.columns[slot.col as usize].remove(slot.row as usize);
-        self.reindex(slot.col, slot.row as usize);
+        if let Some(moved) = self.columns[slot.col as usize].swap_remove(slot.row as usize)
+            && let Some(ms) = self.components.get_mut(&moved)
+        {
+            ms.row = slot.row;
+        }
         self.objects.get_mut(&owner).expect("owner alive").components.retain(|&c| c != id);
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), owner);
@@ -1126,9 +1146,38 @@ impl Scene {
             (i, j as usize)
         };
         self.record_before(owner);
-        self.objects.get_mut(&owner).expect("owner alive").components.swap(i, j);
-        // The order of same-typed components of this object may have changed.
-        self.sort_column(slot.col);
+        let owner_obj = self.objects.get_mut(&owner).expect("owner alive");
+        owner_obj.components.swap(i, j);
+        let owner_seq = owner_obj.seq;
+        // Reassign monotonic keys for this owner's components in the affected column(s) in O(k log n).
+        let same_col_rows: Vec<(u32, usize)> = owner_obj
+            .components
+            .iter()
+            .filter_map(|&cid| {
+                let s = self.components.get(&cid)?;
+                (s.col == slot.col).then_some((s.col, s.row as usize))
+            })
+            .collect();
+        let other_id = owner_obj.components[i];
+        let other_col = self.components.get(&other_id).map(|s| s.col);
+        let other_col_rows: Vec<(u32, usize)> = if other_col.is_some_and(|c| c != slot.col) {
+            let oc = other_col.unwrap();
+            owner_obj
+                .components
+                .iter()
+                .filter_map(|&cid| {
+                    let s = self.components.get(&cid)?;
+                    (s.col == oc).then_some((s.col, s.row as usize))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (col, row) in same_col_rows.into_iter().chain(other_col_rows) {
+            let k = self.next_comp_order;
+            self.next_comp_order += 1;
+            self.columns[col as usize].set_key(row, (owner_seq, k));
+        }
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), owner);
         true
@@ -1206,57 +1255,40 @@ impl Scene {
         let c = *self.column_of.get(&TypeId::of::<T>())?;
         self.columns[c as usize].as_any().downcast_ref()
     }
-    fn column_mut<T: Component>(&mut self) -> Option<&mut TypedColumn<T>> {
-        let c = *self.column_of.get(&TypeId::of::<T>())?;
-        self.columns[c as usize].as_any_mut().downcast_mut()
-    }
 
-    /// Points the slots of `col`'s rows from `from` on at their current rows.
-    fn reindex(&mut self, col: u32, from: usize) {
-        let ids = self.columns[col as usize].ids();
-        for (row, id) in ids.iter().enumerate().skip(from) {
-            if let Some(s) = self.components.get_mut(id) {
-                s.row = row as u32;
+    /// Points the slots of every row in `col` at its current physical row.
+    fn reindex_column(&mut self, col: u32) {
+        let components = &mut self.components;
+        self.columns[col as usize].for_each_row(&mut |id, row| {
+            if let Some(s) = components.get_mut(&id) {
+                s.row = row;
             }
-        }
+        });
     }
 
-    /// Restores object order in `col` after an object's component list was reordered.
-    fn sort_column(&mut self, col: u32) {
-        let column = &self.columns[col as usize];
-        let key = |row: usize| {
-            let e = column.entry(row);
-            let pos = self.objects[&e.owner].components.iter().position(|&x| x == e.id).unwrap_or(0);
-            (column.seqs()[row], pos)
-        };
-        let mut order: Vec<usize> = (0..column.ids().len()).collect();
-        order.sort_by_key(|&r| key(r));
-        if order.iter().enumerate().any(|(i, &r)| i != r) {
-            self.columns[col as usize].permute(&order);
-            self.reindex(col, 0);
-        }
+    /// Every component of exact type `T` with its bookkeeping, in object order.
+    pub fn entries<T: Component>(&self) -> Entries<'_, T> {
+        self.column::<T>().map_or_else(Entries::empty, TypedColumn::entries_iter)
     }
-
-    /// The owner's [`GameObject::creation_index`] of every entry in [`Scene::entries`] (same order, ascending): lets
-    /// callers merge the arrays of several types in object order without looking the owners up.
-    pub fn entry_seqs<T: Component>(&self) -> &[u64] {
-        self.column::<T>().map_or(&[], |c| &c.seqs)
-    }
-
-    /// Every component of exact type `T` with its bookkeeping, contiguous and in object order.
-    pub fn entries<T: Component>(&self) -> &[ComponentEntry<T>] {
-        self.column::<T>().map_or(&[], |c| &c.entries)
-    }
-    /// Mutable [`Scene::entries`]; the set and order of components cannot change through it.
+    /// Mutable [`Scene::entries`] in object order; the set and order of components cannot change through it.
     pub fn entries_mut<T: Component>(&mut self) -> &mut [ComponentEntry<T>] {
         self.record_all_of_type_before::<T>();
         self.note_all_changed(TypeId::of::<T>());
-        self.column_mut::<T>().map_or(&mut [], |c| &mut c.entries)
+        let Some(&c) = self.column_of.get(&TypeId::of::<T>()) else {
+            return &mut [];
+        };
+        if self.columns[c as usize].sync_order() {
+            self.reindex_column(c);
+        }
+        self.columns[c as usize].as_any_mut().downcast_mut::<TypedColumn<T>>().map_or(&mut [], |col| &mut col.entries)
     }
 
     /// Ids of every component of exact type `T` in object order.
-    pub fn view<T: Component>(&self) -> &[ObjectId] {
-        self.column::<T>().map_or(&[], |c| &c.ids)
+    pub fn view<T: Component>(&self) -> ComponentView<'_> {
+        let Some(&c) = self.column_of.get(&TypeId::of::<T>()) else {
+            return ComponentView::empty();
+        };
+        ComponentView::borrowed(self.columns[c as usize].ordered_ids())
     }
 
     /// `(object, component)` for every object with a `T`, its first one (what [`Scene::find_component`] returns), in
@@ -1274,7 +1306,7 @@ impl Scene {
 
     /// Every component of type `T` with its id, in object order.
     pub fn iter<T: Component>(&self) -> impl Iterator<Item = (ObjectId, &T)> + '_ {
-        self.entries::<T>().iter().map(|e| (e.id, &e.data))
+        self.entries::<T>().map(|e| (e.id, &e.data))
     }
 
     /// Ids of every component whose [`Component::family`] is `family` ("Collider", "Joint", ...), in object order.
@@ -1283,12 +1315,12 @@ impl Scene {
             let mut fams = self.families.borrow_mut();
             let fresh = fams.get(family).is_some_and(|(ver, _)| *ver == self.structure_version);
             if !fresh {
-                let mut items: Vec<ObjectId> = self
-                    .columns
-                    .iter()
-                    .filter(|c| !c.ids().is_empty() && c.entry(0).data.family() == Some(family))
-                    .flat_map(|c| c.ids().iter().copied())
-                    .collect();
+                let mut items: Vec<ObjectId> = Vec::new();
+                for c in &self.columns {
+                    if !c.is_empty() && c.entry(0).data.family() == Some(family) {
+                        c.for_each_id(&mut |id| items.push(id));
+                    }
+                }
                 items.sort_by_key(|c| self.component_order_key(*c));
                 fams.insert(family, (self.structure_version, items));
             }

@@ -127,6 +127,8 @@ pub(super) struct ScenePass<B: OwnBackend> {
     cull: InstanceCull<B>,
     /// Instance data of entity batches once written, kept for the next uploads (they are large).
     spare_instances: Vec<Vec<InstanceData>>,
+    /// Raw world matrices of big GPU-culled entity batches, kept for reuse across uploads.
+    spare_worlds: Vec<Vec<[f32; 16]>>,
     /// Orders of the draw list's records kept across frames.
     orders: ListOrders,
     /// Vertices of skinned renderers with blend shapes or a deformer.
@@ -218,6 +220,7 @@ impl<B: OwnBackend> ScenePass<B> {
             history: FastMap::default(),
             cull: InstanceCull::default(),
             spare_instances: Vec::new(),
+            spare_worlds: Vec::new(),
             orders: ListOrders::default(),
             morphs: Morphs::default(),
             bundles: forward::BundleCache::default(),
@@ -446,16 +449,21 @@ impl<B: OwnBackend> State<B> {
         lap("CPU.Items.Deformed", &mut stage);
 
         // Entities: batches of built-in opaque materials in chunks of instances, their instance data in a buffer per
-        // batch (written below by `list`), the others a record per instance.
+        // batch (written below by `list`), the others a record per instance. Big GPU-culled batches upload raw 64 B
+        // world matrices and compute normal matrices on the GPU inside CSInstanceCull / CSOcclusionBatch*.
         let mut written: Vec<(Arc<B::Buffer>, Vec<InstanceData>)> = Vec::new();
+        let mut written_worlds = Vec::new();
         let spare = &mut pass.spare_instances;
+        let spare_w = &mut pass.spare_worlds;
         let mut upload_chunks = |buffers: &mut Vec<Arc<B::Buffer>>,
                                  data: &mut Vec<InstanceData>,
                                  k: usize,
                                  matrices: &[Mat4],
                                  mesh: &Aabb,
                                  bounds: &mut Vec<Aabb>| {
-            let size = (matrices.len() * std::mem::size_of::<InstanceData>()) as u64;
+            let gpu_batch = draw_list::is_gpu_batch(matrices.len(), mesh);
+            let stride = if gpu_batch { std::mem::size_of::<[f32; 16]>() } else { std::mem::size_of::<InstanceData>() };
+            let size = (matrices.len() * stride) as u64;
             if buffers.get(k).is_none_or(|b| b.size() < size) {
                 let usage = BufferUsage::VERTEX | BufferUsage::READ;
                 let buffer = Arc::new(device.create_buffer(size.next_power_of_two(), usage).ok()?);
@@ -464,8 +472,14 @@ impl<B: OwnBackend> State<B> {
                     None => buffers.push(buffer),
                 }
             }
-            draw_list::chunk_instances(matrices, mesh, data, bounds);
-            written.push((buffers[k].clone(), std::mem::replace(data, spare.pop().unwrap_or_default())));
+            if gpu_batch {
+                let mut worlds = spare_w.pop().unwrap_or_default();
+                draw_list::chunk_worlds(matrices, mesh, &mut worlds, bounds);
+                written_worlds.push((buffers[k].clone(), worlds));
+            } else {
+                draw_list::chunk_instances(matrices, mesh, data, bounds);
+                written.push((buffers[k].clone(), std::mem::replace(data, spare.pop().unwrap_or_default())));
+            }
             Some(buffers[k].clone())
         };
         draw_list.update_tail(db, scene, &mut gpu_mesh, Some(&mut upload_chunks));
@@ -474,9 +488,18 @@ impl<B: OwnBackend> State<B> {
             data.clear();
             pass.spare_instances.push(data);
         }
+        for (buffer, mut worlds) in written_worlds {
+            list.write_buffer(&buffer, 0, bytemuck::cast_slice(&worlds))?;
+            worlds.clear();
+            pass.spare_worlds.push(worlds);
+        }
         for (buffer, first, data) in draw_list.moved_instances() {
             let at = first as u64 * std::mem::size_of::<InstanceData>() as u64;
             list.write_buffer(buffer, at, bytemuck::cast_slice(data))?;
+        }
+        for (buffer, first, worlds) in draw_list.moved_world_instances() {
+            let at = first as u64 * std::mem::size_of::<[f32; 16]>() as u64;
+            list.write_buffer(buffer, at, bytemuck::cast_slice(worlds))?;
         }
         for (buffer, bytes) in pass.morphs.writes.drain(..) {
             list.write_buffer(&buffer, 0, &bytes)?;

@@ -578,7 +578,7 @@ impl ClothSystem {
     pub fn update(&mut self, db: &mut AssetDatabase, scene: &mut Scene, env: &Environment, dt: f32) {
         self.updates += 1;
         let mut list: Vec<(u32, ObjectId, ObjectId)> = Vec::new();
-        for &id in scene.view::<Cloth>() {
+        for &id in scene.view::<Cloth>().iter() {
             let Some(entry) = scene.component(id) else { continue };
             if !entry.enabled || !scene.active_in_hierarchy(entry.owner) {
                 continue;

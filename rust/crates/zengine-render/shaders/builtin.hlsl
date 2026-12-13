@@ -463,6 +463,18 @@ MotionVertex VSMotion(MotionInstance i) {
     return ProjectMotion(float4(dot(p,i.w0),dot(p,i.w1),dot(p,i.w2),1),
                          float4(dot(p,i.p0),dot(p,i.p1),dot(p,i.p2),1));
 }
+struct MotionDeformed {
+    float3 pos : POSITION;
+    float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2;
+    float4 p0 : PREVWORLD0; float4 p1 : PREVWORLD1; float4 p2 : PREVWORLD2;
+    float3 prevPos : POSITION1;
+};
+MotionVertex VSDeformedMotion(MotionDeformed i) {
+    float4 np = float4(i.pos, 1);
+    float4 pp = float4(i.prevPos, 1);
+    return ProjectMotion(float4(dot(np,i.w0),dot(np,i.w1),dot(np,i.w2),1),
+                         float4(dot(pp,i.p0),dot(pp,i.p1),dot(pp,i.p2),1));
+}
 cbuffer PreviousSkin : register(b6) { row_major float4x4 oldBones[256]; };
 struct MotionSkin { float3 pos : POSITION; uint4 joints : BLENDINDICES; float4 weights : BLENDWEIGHT; float3 prevPos : POSITION1; };
 MotionVertex VSSkinMotion(MotionSkin i) {

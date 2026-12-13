@@ -518,6 +518,7 @@ fn finish_grid(g: &GridSums) -> ProbeGrid {
         valid.push(p.rays > 0 && (p.back as f32) < 0.25 * p.rays as f32);
     }
     let c = grid.counts;
+    let orig_valid = valid.clone();
     for _ in 0..8 {
         let mut changed = false;
         for k in 0..c[2] {
@@ -554,5 +555,92 @@ fn finish_grid(g: &GridSums) -> ProbeGrid {
             break;
         }
     }
+    // Gentle luma-aware spatial smoothing across originally valid probes to suppress Monte Carlo ripple on ceilings
+    // (visible at normalBias 0.5) without leaking light across walls or sharp lighting boundaries.
+    let src = grid.probes.clone();
+    let dc_luma = |p: &[f32; 12]| 0.2126 * p[0].max(0.0) + 0.7152 * p[4].max(0.0) + 0.0722 * p[8].max(0.0);
+    for k in 0..c[2] {
+        for j in 0..c[1] {
+            for i in 0..c[0] {
+                let at = grid.index(i, j, k);
+                if !orig_valid[at] {
+                    continue;
+                }
+                let lc = dc_luma(&src[at]);
+                let mut acc = src[at];
+                let mut wsum = 1.0f32;
+                for (di, dj, dk) in [(-1i32, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1)] {
+                    let (x, y, z) = (i as i32 + di, j as i32 + dj, k as i32 + dk);
+                    if x < 0 || y < 0 || z < 0 || x >= c[0] as i32 || y >= c[1] as i32 || z >= c[2] as i32 {
+                        continue;
+                    }
+                    let o = grid.index(x as u32, y as u32, z as u32);
+                    if !orig_valid[o] {
+                        continue;
+                    }
+                    let ln = dc_luma(&src[o]);
+                    let diff = (ln - lc).abs() / (ln.max(lc) + 0.05);
+                    let wn = 0.15 * (-8.0 * diff * diff).exp();
+                    for (a, &v) in acc.iter_mut().zip(&src[o]) {
+                        *a += v * wn;
+                    }
+                    wsum += wn;
+                }
+                let inv = 1.0 / wsum;
+                grid.probes[at] = acc.map(|v| v * inv);
+            }
+        }
+    }
     grid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finish_grid_smooths_probe_noise_without_leaking_across_contrast() {
+        let grid = ProbeGrid {
+            object: 0,
+            bounds: Aabb { min: Vec3::ZERO, max: Vec3::new(3.0, 0.0, 0.0) },
+            counts: [4, 1, 1],
+            probes: vec![[0.0; 12]; 4],
+        };
+        let sums = GridSums {
+            grid,
+            probes: vec![
+                // Two dark indoor probes with Monte Carlo ripple (0.08 vs 0.12) and two bright outdoor probes (2.0).
+                ProbeSum {
+                    sum: [0.08, 0.0, 0.0, 0.0, 0.08, 0.0, 0.0, 0.0, 0.08, 0.0, 0.0, 0.0],
+                    direct: [0.0; 12],
+                    rays: 1,
+                    back: 0,
+                },
+                ProbeSum {
+                    sum: [0.12, 0.0, 0.0, 0.0, 0.12, 0.0, 0.0, 0.0, 0.12, 0.0, 0.0, 0.0],
+                    direct: [0.0; 12],
+                    rays: 1,
+                    back: 0,
+                },
+                ProbeSum {
+                    sum: [2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+                    direct: [0.0; 12],
+                    rays: 1,
+                    back: 0,
+                },
+                ProbeSum {
+                    sum: [2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0],
+                    direct: [0.0; 12],
+                    rays: 1,
+                    back: 0,
+                },
+            ],
+        };
+        let out = finish_grid(&sums);
+        // Ripple between indoor probes 0 and 1 is reduced.
+        let spread = (out.probes[1][0] - out.probes[0][0]).abs();
+        assert!(spread < 0.036, "expected smoothing of similar neighbors, spread = {spread}");
+        // Bright outdoor probe 2 must not leak strongly into dark indoor probe 1 (high contrast -> tiny weight).
+        assert!(out.probes[1][0] < 0.13, "bright neighbor leaked into dark probe: {}", out.probes[1][0]);
+    }
 }

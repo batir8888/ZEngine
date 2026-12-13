@@ -1,0 +1,83 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Xunit;
+
+namespace ZEngine.Tests
+{
+    public class WebAssembliesTests
+    {
+        [Fact]
+        public void ExtractAssemblyCandidates_ParsesQualifiedAndGenericNames()
+        {
+            var simple = WebAssemblies.ExtractAssemblyCandidates("System.Xml.XmlDocument, System.Xml").ToList();
+            Assert.Equal(new[] { "System.Xml" }, simple);
+
+            var full = WebAssemblies.ExtractAssemblyCandidates(
+                "System.Xml.XmlDocument, System.Xml.ReaderWriter, Version=11.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a").ToList();
+            Assert.Equal(new[] { "System.Xml.ReaderWriter" }, full);
+
+            var generic = WebAssemblies.ExtractAssemblyCandidates(
+                "System.Collections.Generic.List`1[[Foo.Bar, System.Net.Http]], System.Private.CoreLib").ToList();
+            Assert.Contains("System.Net.Http", generic);
+            Assert.Contains("System.Private.CoreLib", generic);
+
+            Assert.Empty(WebAssemblies.ExtractAssemblyCandidates("plain string without comma"));
+        }
+
+        [Fact]
+        public void ScanScriptAssembly_PreservesReflectionTargetsAndEmitsWarning()
+        {
+            string code = @"
+using System;
+using System.Reflection;
+public static class Loader {
+    public static Type? A() => Type.GetType(""System.Xml.XmlDocument, System.Xml"");
+    public static Assembly B() => Assembly.Load(""System.Net.Http"");
+}";
+            var tree = CSharpSyntaxTree.ParseText(code);
+            string coreDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+            var refs = new List<MetadataReference>
+            {
+                MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+                MetadataReference.CreateFromFile(Path.Combine(coreDir, "System.Runtime.dll")),
+            };
+            var comp = CSharpCompilation.Create(
+                "TestScript",
+                new[] { tree },
+                refs,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            using var ms = new MemoryStream();
+            var emit = comp.Emit(ms);
+            Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+            ms.Position = 0;
+
+            var framework = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["System.Xml"] = "System.Xml.wasm",
+                ["System.Net.Http"] = "System.Net.Http.wasm",
+                ["System.Unused"] = "System.Unused.wasm",
+            };
+            var queue = new Queue<string>();
+            var preserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var warnings = new List<string>();
+
+            using var pe = new PEReader(ms);
+            WebAssemblies.ScanScriptAssembly(pe.GetMetadataReader(), framework, queue, preserved, warnings, "TestScript.dll");
+
+            Assert.Contains("System.Xml", preserved);
+            Assert.Contains("System.Net.Http", preserved);
+            Assert.DoesNotContain("System.Unused", preserved);
+            Assert.Single(warnings);
+            Assert.Contains("System.Type.GetType", warnings[0]);
+            Assert.Contains("System.Reflection.Assembly.Load", warnings[0]);
+            Assert.Contains("Assets/link.xml", warnings[0]);
+        }
+    }
+}

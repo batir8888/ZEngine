@@ -245,6 +245,40 @@ fn dense_storage_keeps_lookups_in_step() {
 }
 
 #[test]
+fn large_column_adds_to_old_objects_and_removals_stay_ordered() {
+    // Regression for O(log n) remove_component and adding components to old objects: previously O(n) per edit
+    // (quadratic on large batches).
+    const N: usize = 5_000;
+    let mut scene = Scene::new();
+    let gos: Vec<ObjectId> = (0..N).map(|i| scene.create(&format!("G{i}"), None)).collect();
+    let mut ids = Vec::with_capacity(N);
+    // Add in reverse object order so every insert targets an older object.
+    for (i, &g) in gos.iter().enumerate().rev() {
+        ids.push((i, scene.add(g, TLight { intensity: i as f32 }).unwrap()));
+    }
+    ids.reverse();
+    // Remove every even-indexed component from the front half.
+    for &(i, cid) in ids.iter().take(N / 2).step_by(2) {
+        let _ = i;
+        scene.remove_component(cid);
+    }
+    let expected: Vec<ObjectId> = ids.iter().filter(|&&(i, _)| i >= N / 2 || i % 2 == 1).map(|&(_, cid)| cid).collect();
+    assert_eq!(scene.view::<TLight>(), expected);
+    assert_eq!(scene.entries::<TLight>().len(), expected.len());
+    for (entry, &cid) in scene.entries::<TLight>().zip(&expected) {
+        assert_eq!(entry.id, cid);
+        assert_eq!(scene.get_as::<TLight>(cid).unwrap().intensity, entry.data.intensity);
+    }
+    // entries_mut must align physical storage to object order so indices match entries().
+    let intensities_before: Vec<f32> = scene.entries::<TLight>().map(|e| e.data.intensity).collect();
+    let entries_mut = scene.entries_mut::<TLight>();
+    assert_eq!(entries_mut.len(), intensities_before.len());
+    for (e, &v) in entries_mut.iter().zip(&intensities_before) {
+        assert_eq!(e.data.intensity, v);
+    }
+}
+
+#[test]
 fn reparenting_keeps_world_pose_and_rejects_cycles() {
     let mut scene = Scene::new();
     let a = scene.create("A", None);

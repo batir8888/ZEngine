@@ -23,22 +23,22 @@
 | wgpu и naga | решено: ушли | Windows: свои D3D12 и Vulkan; Linux: свой Vulkan; веб: свои WebGPU и WebGL 2 (`glow`). wgpu нет; `naga` вынесен в `zengine-shader-web` (только редактор, в плеерах и `zengine-render` нет) |
 | Rapier | отложено | Остаётся; вернуться, если физика станет узким местом на больших островах тел |
 | Модель пользователя Unity | открыто | Рекомендация — оставить GameObject/Component/Inspector/префабы/MonoBehaviour, не копируя внутренности |
-| Entities, Jobs, Burst, Collections (~13,7 тыс. строк C#) | решено: развивать | Частичные обновления отрисовки сделаны (A-6); перенос данных в Rust — только по согласованному плану |
+| Entities, Jobs, Burst, Collections (~13,7 тыс. строк C#) | решено: развивать | Частичные обновления и GPU-нормали инстансов сделаны (A-6); перенос данных в Rust — только по согласованному плану |
 
 ## Архитектура
 
 ### A-2. Мост C# ↔ движок по строкам
 
-Статус: открыто. На прямые функции `NativeApi` переведены Transform, 3D/2D физика (`Rb*`, `Rb2d*`, `Phys2dQuery`), навигация (`NavAgentState`, `NavQuery`, `NavAgentOp`, `NavArea`), аудиомикшер и громкость (`AudioMixer`), частые геттеры времени и статуса (`TimeExtra`, `AppFlags`) и параметры аниматора (`AnimParam`).
+Статус: открыто. На прямые функции `NativeApi` переведены Transform, 3D/2D физика (`Rb*`, `Rb2d*`, `Phys2dQuery`), навигация (`NavAgentState`, `NavQuery`, `NavAgentOp`, `NavArea`), аудиомикшер и громкость (`AudioMixer`), частые геттеры времени и статуса (`TimeExtra`, `AppFlags`) и параметры аниматора (`AnimParam`). В `engine_call` (`bridge/services.rs`) убраны лишние аллокации `String` (`cstr_cow`), а в `PropAccess` (`bridge/objects.rs` / `Archive::wants_raw`) пропущена сборка временных `Json::Array` в `object_refs`.
 
-- Осталось ~636 вызовов `Native.Get*/Set*` по имени свойства (`bridge/objects.rs`, 0,27–0,47 мкс) и 188 вызовов `Native.Service*` с текстом/JSON (`bridge/services.rs`, 2–3 мкс — в основном редактор, UI Toolkit, тайлмапы, редкие настройки и ассеты).
+- Осталось ~636 вызовов `Native.Get*/Set*` по имени свойства (`bridge/objects.rs`) и 188 вызовов `Native.Service*` с текстом/JSON (`bridge/services.rs` — в основном редактор, UI Toolkit, тайлмапы, редкие настройки и ассеты).
 - Дальше: переводить оставшиеся сервисы и числовые индексы свойств только если профилировщик игр покажет упор в них.
 
 ### A-6. Два мира объектов
 
-Статус: решено (развивать). Частичные обновления матриц (`move_instances` по чанкам 256 экземпляров в `EntitiesGraphicsSystem` → `Scene::move_instances` → `draw_list::List::update_tail`) ускорили `Entities100kFew` (1 % движущихся) с 16,6 → 13,9 мс (`CPU.Items.Tail` ~0,08–0,10 мс), а параллельный расчёт чанков (`draw_list::chunk_instances` и `move_tail` на `JobSystem`, 2026-12-03) ускорил `Entities100kAll` с 16,8 → 14,2 мс.
+Статус: решено (развивать). Частичные обновления матриц (`move_instances` по чанкам 256 экземпляров в `EntitiesGraphicsSystem` → `Scene::move_instances` → `draw_list::List::update_tail`), параллельный расчёт чанков (`JobSystem`), загрузка сырых 64-байтных мировых матриц с расчётом нормалей на GPU (`CSInstanceCull`, `CSOcclusionBatchEarly`/`Late`) и быстрые консервативные чанковые границы (`chunk_bounds_fast`) сделаны.
 
-- Осталось: дальнейшее ускорение загрузки 100 тыс. движущихся экземпляров (расчёт нормалей/границ на GPU); перенос данных сущностей в Rust — только по согласованному плану.
+- Осталось: перенос данных сущностей в Rust — только по согласованному плану.
 
 ## Графика
 
@@ -58,42 +58,28 @@
 
 ### B-3. Обрезка `_framework` в веб-сборках с C#
 
-Статус: открыто. Обрезка неиспользуемых сборок по графу ссылок (`webAssemblies`) сделана (53 из 183 сборок, `_framework` 16,4 → 13,4 МБ).
+Статус: открыто. Обрезка неиспользуемых сборок по графу ссылок (`webAssemblies`), статическое сканирование `#US` / `MemberReferences` на `Type.GetType` / `Assembly.Load*` / `Activator.CreateInstance` с предупреждениями сборки и поддержка `Assets/link.xml` сделаны (53 из 183 сборок, `_framework` 16,4 → 13,4 МБ).
 
-- Осталось: динамическое отражение по имени (`Type.GetType`, `Assembly.Load`) не отслеживается; обрезка по членам (ILLink) потребует возить IL-сборки и конвертер в webcil.
+- Осталось: обрезка по членам (ILLink) потребует возить IL-сборки и конвертер в webcil.
 
 ### B-4. FPS веб-сборок
 
-Статус: открыто. Сделаны: динамическое разрешение (`dynamic_resolution.rs`, включая десктоп D3D12/Vulkan и WebGPU `timestamp-query`), WASM SIMD128 (`zengine-math`, `zengine-basisu`, `ZEngine.Web`), пул `UploadPool` + межкадровые кэши bind groups + прямой present в canvas + `WGPURenderBundle` (`webgpu.rs`, `forward.rs`), `VSMeshLMInst` для WebGPU, оптимизация горячего пути `webgl.rs` (кэш FBO, без лишних аллокаций и клонов `Arc`), `mimalloc`, опция `Enable Multithreading` (`web-mt`, COOP/COEP, `jobs.rs`), оптимизация шейдера локального света (`zengine.hlsl`) и `light_clusters.rs`, отключение SSRTGI и 1-tap выборка теней (`ZENGINE_SHADOW_1TAP`) в вебе (замеры в [bench-log/2026-11.md](bench-log/2026-11.md) и [bench-log/2026-12.md](bench-log/2026-12.md)).
+Статус: открыто. Сделаны: динамическое разрешение (`dynamic_resolution.rs`, включая десктоп D3D12/Vulkan и WebGPU `timestamp-query`), WASM SIMD128 (`zengine-math`, `zengine-basisu`, `ZEngine.Web`), пул `UploadPool` + межкадровые кэши bind groups + прямой present в canvas + `WGPURenderBundle` (`webgpu.rs`, `forward.rs`), `VSMeshLMInst` для WebGPU, оптимизация горячего пути `webgl.rs` (кэш FBO, без лишних аллокаций и клонов `Arc`), `mimalloc`, опция `Enable Multithreading` (`web-mt`, COOP/COEP, `jobs.rs`), точное отсечение ламп по view-space AABB ячейки и конусам прожекторов (`light_clusters.rs`), исключение повторного `dot(N, L)` (`zengine.hlsl`), отключение SSRTGI и 1-tap выборка теней (`ZENGINE_SHADOW_1TAP`) в вебе (замеры в [bench-log/2026-11.md](bench-log/2026-11.md) и [bench-log/2026-12.md](bench-log/2026-12.md)).
 
-- Осталось: `scripts/player-web.cmd` собирает оба варианта (`players/web` и `players/web-mt`) с автоустановкой nightly Rust (`rust-src`) и `.NET` `wasm-experimental`; на Intel UHD тяжёлые кадры всё ещё упираются в перекрывающиеся локальные лампы.
+- Осталось: перепроверить тяжёлые кадры с перекрывающимися локальными лампами на реальном Intel UHD после улучшений `light_clusters.rs`.
 
 ### B-6. Кэш веб-сборки между загрузками страницы
 
-Статус: открыто. Cache API по хэшу версии сборки (`{{BUILD_VERSION}}`), быстрый `Halfs::rgb9e5_bytes` и компактный формат рефлексии `.refl` взамен полного листинга DXC в `.dxil` для веб-сборок (`Outputs::WEBGPU` / `Outputs::WEBGL`) сделаны.
+Статус: открыто. Сделаны: Cache API по хэшу версии сборки (`{{BUILD_VERSION}}`) с очисткой старых сборок при старте, обработкой `QuotaExceededError` и ограничением параллелизма декомпрессии `loadPak`; быстрый `Halfs::rgb9e5_bytes`; компактный формат рефлексии `.refl` для веб-сборок; ускорение транскодирования Basis (`NDEBUG`, `BASISD_USE_UNALIGNED_WORD_READS=1` для Wasm32, thread-local `ktx2_transcoder`, быстрый ETC1S → BC7 без chroma filtering, zero-copy чтение KTX2 в `import.rs`).
 
-- Осталось: ускорение однопоточного транскодирования Basis в вебе (~0,64 с на Norilsk); проверка Firefox/Safari и квот хранилища.
+- Осталось: ручная проверка в Firefox и Safari на реальных устройствах.
 
 ## Долг
 
-- **Векторы движения (FSR 3.1 / TAA):** матрицы, кости, морфы (`blend_shape_weights`) и деформер вершин (`Morphs::of` / Mesh Cloth) пишут векторы движения через `VSSkinMotion`; процедурная деформация в шейдере, смещения вершин пользовательских шейдеров и 2D-спрайты motion vectors не пишут (возможен шлейф).
-- **Морфы и деформер вершин (`Morphs::of`):** считаются на CPU (при смене весов/узлов перезаливается весь VB; при отсутствии явных нормалей деформер пересчитывает их поворотом по поверхности; анимации весов из glTF импортируются на `SkinnedMeshRenderer`; `MeshRenderer` без скелета морфов не имеет; `ZEngine.Mesh` пока только для `ScriptedImporter`).
-- **Второй UV и Detail maps:** второй UV только у skinned-мешей (`MeshRenderer`/лайтмапы делят слот `uv2`, `TEXCOORD_2+` не импортируются); Detail maps только у встроенного Standard (с `detailMask`, без импорта из glTF).
+- **Векторы движения (FSR 3.1 / TAA):** матрицы, кости, морфы (`blend_shape_weights`) и деформеры вершин (`Morphs::of` / `Morphs::of_mesh` / Mesh Cloth) пишут векторы движения через `VSSkinMotion` и `VSDeformedMotion`; процедурная деформация в пользовательских шейдерах и 2D-спрайты motion vectors не пишут (возможен шлейф).
+- **Морфы и деформер вершин (`Morphs::of` / `Morphs::of_mesh`):** считаются на CPU (при смене весов/узлов перезаливается весь VB; при отсутствии явных нормалей деформер пересчитывает их поворотом по поверхности; морфы и анимации весов из glTF работают на `SkinnedMeshRenderer` и `MeshRenderer`; `ZEngine.Mesh` пока только для `ScriptedImporter`).
+- **Второй UV и Detail maps:** второй UV (`uv1`) работает у `SkinnedMeshRenderer` и у не-скинненых `MeshRenderer` без лайтмапов (`MeshRenderer` с лайтмапами делит слот `uv2`, `TEXCOORD_2+` не импортируются); Detail maps только у встроенного Standard (с `detailMask`, без импорта из glTF).
 - **Сглаживание (Auto = SMAA 1x, FXAA, TAA = FSR 3.1 scale 1):** SMAA уровня Medium (без диагоналей и таблиц AreaTex/SearchTex, размывает мелкую контрастную текстуру); своего дешёвого TAA нет; split-screen камеры с неполным viewport имеют раздельную историю в `viewport_rts`, но камеры поверх чужого кадра или в текстуру используют SMAA; сглаживание идёт после каждой камеры; MSAA нет.
-- **Сцена:** `Scene::remove_component` и добавление компонента старому объекту — O(n) по колонке типа (`zengine-scene/src/storage.rs`).
 - **Хвосты своих бэкендов (D3D12 / Vulkan / WebGPU / WebGL 2):**
-  - Vulkan: ~110–130 МБ лишнего RSS драйвера NVIDIA; барьеры после сборки AS не доказываются слоем syncval.
+  - Vulkan: shared-блоки растут адаптивно (`16→32→64 MiB` device-local, `4→8 MiB` host-visible), `DEVICE_ADDRESS` включается только для буферов, `build_accel` синхронизирует все шейдерные стадии; барьеры после сборки AS всё ещё не доказываются слоем Khronos syncval.
   - WebGL 2: без compute/теней/зондов, линковка освещённой программы 5–7 с.
-
-## Освещение
-
-### L-3. Зонды реального времени на каскадах излучения
-
-Статус: открыто (`renderer/own/radiance_cascades.rs`, `shaders/radiance_cascades.hlsl`, `renderer/rc_scene.rs`).
-
-- Сделано: буферы `CSTrace` сведены к 8 storage-буферам (совместимость с WebGPU — `top` в `nodes`, `sky` в `texels`, `stamps` и `walls` в `light`); бюджет лучей `adapt_ray_budget` динамически масштабируется от `RAYS_PER_FRAME` по таймеру `GPU.Probes`; асинхронная сборка CPU BVH на рабочем потоке при обновлении сцены (`SceneRays::pending`) и пространственное сглаживание между открытыми соседними зондами с учётом стен (`CSTexels`).
-- Осталось: нет эталонной сцены для подбора направлений; одиночные яркие пиксели на стыках стен с полом.
-
-### Не подтверждено
-
-- Яркие точки в Hall/Bedroom SnowLevel после запекания и волны на потолке от зондов при `normalBias` 0,5.

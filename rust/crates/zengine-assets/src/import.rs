@@ -673,9 +673,16 @@ pub fn transcode_basis(tex: &mut Texture, families: u8) -> bool {
     if !tex.format.is_basis() || tex.mips.len() != 1 {
         return false;
     }
-    let basis_format = tex.format;
     let file = std::mem::take(&mut tex.mips).pop().unwrap_or_default();
-    let Some(k) = zengine_basisu::Ktx2::open(&file) else { return false };
+    transcode_basis_bytes(tex, &file, families)
+}
+
+fn transcode_basis_bytes(tex: &mut Texture, file: &[u8], families: u8) -> bool {
+    let basis_format = tex.format;
+    if !basis_format.is_basis() {
+        return false;
+    }
+    let Some(k) = zengine_basisu::Ktx2::open(file) else { return false };
     if (k.width as i32, k.height as i32) != (tex.width, tex.height) || k.levels == 0 {
         return false;
     }
@@ -811,6 +818,23 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
     };
     let levels = u32_at(64);
     let mut off = TEXTURE_HEADER;
+    let families = gpu_compression();
+    if tex.format.is_basis() && levels == 1 {
+        if off + 8 > d.len() {
+            return false;
+        }
+        let size = u64_at(off) as usize;
+        off += 8;
+        if off + size > d.len() {
+            return false;
+        }
+        if !transcode_basis_bytes(&mut tex, &d[off..off + size], families) {
+            job.error = "the texture cache does not decode".into();
+            return false;
+        }
+        job.tex = Some(tex);
+        return true;
+    }
     for _ in 0..levels {
         if off + 8 > d.len() {
             return false;
@@ -828,7 +852,6 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
             tex.mips.push(level);
         }
     }
-    let families = gpu_compression();
     let usable = match tex.format {
         f if f.is_basis() => transcode_basis(&mut tex, families),
         TextureFormat::Bc1 | TextureFormat::Bc3 if families & GPU_BC == 0 => decode_bc(&mut tex),

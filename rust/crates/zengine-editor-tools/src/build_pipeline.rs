@@ -125,6 +125,62 @@ fn web_boot_roots(js: &str) -> Option<Vec<String>> {
     Some(roots)
 }
 
+/// Parses an optional `Assets/link.xml` (`<linker><assembly fullname="System.Xml" .../></linker>`) to preserve
+/// assemblies loaded dynamically via reflection in trimmed web builds.
+fn parse_link_xml(xml: &str) -> Vec<String> {
+    // Strip XML comments before scanning `<assembly ...>` tags.
+    let mut clean = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(c0) = rest.find("<!--") {
+        clean.push_str(&rest[..c0]);
+        match rest[c0 + 4..].find("-->") {
+            Some(c1) => rest = &rest[c0 + 4 + c1 + 3..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    clean.push_str(rest);
+
+    let mut out = Vec::new();
+    let mut s = clean.as_str();
+    while let Some(lt) = s.find('<') {
+        s = &s[lt + 1..];
+        let Some(gt) = s.find('>') else { break };
+        let tag = s[..gt].trim();
+        s = &s[gt + 1..];
+        if !tag.starts_with("assembly")
+            || tag.as_bytes().get(8).is_some_and(|b| !b.is_ascii_whitespace() && *b != b'/' && *b != b'>')
+        {
+            continue;
+        }
+        let attrs = &tag[8..];
+        for key in ["fullname", "name"] {
+            if let Some(pos) = attrs.find(key) {
+                let after = attrs[pos + key.len()..].trim_start();
+                let Some(after) = after.strip_prefix('=') else { continue };
+                let after = after.trim_start();
+                let (quote, after) = match after.as_bytes().first().copied() {
+                    Some(b'"') => ('"', &after[1..]),
+                    Some(b'\'') => ('\'', &after[1..]),
+                    _ => continue,
+                };
+                let Some(end) = after.find(quote) else { continue };
+                let raw = &after[..end];
+                let simple = raw.split(',').next().unwrap_or("").trim();
+                let simple =
+                    simple.strip_suffix(".dll").or_else(|| simple.strip_suffix(".wasm")).unwrap_or(simple).trim();
+                if !simple.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(simple)) {
+                    out.push(simple.to_owned());
+                }
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// `dotnet.js` with its boot config no longer listing the assemblies `drop` (file names).
 fn web_boot_without(js: &str, drop: &HashSet<String>) -> Option<String> {
     let (start, end, mut config) = web_boot_config(js)?;
@@ -1701,11 +1757,31 @@ impl BuildPipelineExt for EditorApp {
                 // dotnet.js no longer lists them (the runtime downloads every assembly it lists).
                 let mut boot = src.join("dotnet.js");
                 let js = std::fs::read_to_string(&boot).unwrap_or_default();
-                if let Some(roots) = web_boot_roots(&js) {
+                if let Some(mut roots) = web_boot_roots(&js) {
+                    let link_xml = self.project_root.join("Assets").join("link.xml");
+                    if let Ok(xml) = std::fs::read_to_string(&link_xml) {
+                        let extra = parse_link_xml(&xml);
+                        if !extra.is_empty() {
+                            log_info!("Build: preserving {} assembly(ies) from Assets/link.xml", extra.len());
+                            roots.extend(extra);
+                        }
+                    }
                     let scripts = out_dir.join("Library").join("ScriptAssemblies");
                     let cmd = json!({"cmd": "webAssemblies", "framework": src.to_string_lossy(),
                         "scripts": scripts.to_string_lossy(), "roots": roots});
                     let reply = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
+                    if let Some(preserved) = reply.get("reflectionPreserved").and_then(Json::as_array)
+                        && !preserved.is_empty()
+                    {
+                        let list: Vec<&str> = preserved.iter().filter_map(Json::as_str).collect();
+                        log_info!("Build: preserved reflection-referenced assemblies: {}", list.join(", "));
+                    }
+                    if let Some(warns) = reply.get("warnings").and_then(Json::as_array) {
+                        for w in warns.iter().filter_map(Json::as_str) {
+                            log_warn!("Build: {w}");
+                            r.warnings.push(w.to_owned());
+                        }
+                    }
                     let drop: HashSet<String> = reply
                         .get("drop")
                         .and_then(Json::as_array)
@@ -1955,4 +2031,22 @@ pub fn build_from_dialog(app: &mut EditorApp) {
 }
 pub fn draw_build_window(app: &mut EditorApp) {
     <EditorApp as BuildPipelineExt>::draw_build_window(app);
+}
+
+#[cfg(test)]
+mod link_xml_tests {
+    use super::parse_link_xml;
+
+    #[test]
+    fn parse_link_xml_extracts_assemblies_and_skips_comments() {
+        let xml = r#"
+<linker>
+  <!-- <assembly fullname="Ignored.Commented" /> -->
+  <assembly fullname="System.Xml" preserve="all" />
+  <assembly fullname="System.Net.Http.dll, Version=11.0.0.0, Culture=neutral" />
+  <assembly name='System.Text.RegularExpressions.wasm'/>
+  <assembly fullname="system.xml" />
+</linker>"#;
+        assert_eq!(parse_link_xml(xml), vec!["System.Xml", "System.Net.Http", "System.Text.RegularExpressions"]);
+    }
 }

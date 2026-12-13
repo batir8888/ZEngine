@@ -186,7 +186,8 @@ fn rebuild_chunk(m: &MapView<'_>, db: &mut AssetDatabase, resolved: &HashMap<i64
 /// Brings the resolved cells of every drawn tilemap up to date (and notices changed tile files): the renderer's world
 /// update, before views read them through [`append_tilemap`] with `&Scene`.
 pub(crate) fn resolve_tilemaps(db: &AssetDatabase, scene: &mut Scene) {
-    for i in 0..scene.view::<TilemapRenderer>().len() {
+    let count = scene.view::<TilemapRenderer>().len();
+    for i in 0..count {
         let tr = scene.view::<TilemapRenderer>()[i];
         let Some(map_id) = scene.component_owner(tr).and_then(|go| scene.find_component::<Tilemap>(go)) else {
             continue;

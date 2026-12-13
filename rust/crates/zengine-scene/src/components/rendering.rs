@@ -347,6 +347,8 @@ pub struct MeshRenderer {
     pub property_block: Json,
     /// Runtime extra shader keywords; not saved.
     pub keywords: Vec<String>,
+    /// Weights of the mesh's blend shapes by index (any sign or size; missing ones count as 0).
+    pub blend_shape_weights: Vec<f32>,
     /// The deformer a script bound; not stored in scenes.
     pub deformer: Option<Box<VertexDeformer>>,
     /// What a running mesh `Cloth` adds on top of the script's deformer; not stored in scenes.
@@ -365,6 +367,7 @@ impl Default for MeshRenderer {
             lightmap_scale: 1.0,
             property_block: Json::Object(Map::new()),
             keywords: Vec::new(),
+            blend_shape_weights: Vec::new(),
             deformer: None,
             cloth_deformer: None,
         }
@@ -396,6 +399,17 @@ impl Component for MeshRenderer {
         ar.bool(&p("castShadows"), &mut self.cast_shadows);
         ar.bool(&p("receiveShadows"), &mut self.receive_shadows);
         ar.float(&p_range("scaleInLightmap", 0.0, 10.0), &mut self.lightmap_scale);
+        // Written only when there are any, so meshes without blend shapes keep their scene text.
+        if ar.wants_raw() && (ar.reading() || !self.blend_shape_weights.is_empty()) {
+            let mut weights = if ar.reading() { Json::Null } else { Json::from(self.blend_shape_weights.clone()) };
+            ar.raw(&p("blendShapeWeights").hidden(), &mut weights);
+            if ar.reading() {
+                self.blend_shape_weights = weights
+                    .as_array()
+                    .map(|a| a.iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect())
+                    .unwrap_or_default();
+            }
+        }
     }
 }
 
@@ -549,15 +563,15 @@ impl Component for SkinnedMeshRenderer {
             self.bones = Json::Array(Vec::new());
         }
         // Written only when there are any, so meshes without blend shapes keep their scene text.
-        let mut weights = Json::from(self.blend_shape_weights.clone());
-        if ar.reading() || !self.blend_shape_weights.is_empty() {
+        if ar.wants_raw() && (ar.reading() || !self.blend_shape_weights.is_empty()) {
+            let mut weights = if ar.reading() { Json::Null } else { Json::from(self.blend_shape_weights.clone()) };
             ar.raw(&p("blendShapeWeights").hidden(), &mut weights);
-        }
-        if ar.reading() {
-            self.blend_shape_weights = weights
-                .as_array()
-                .map(|a| a.iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect())
-                .unwrap_or_default();
+            if ar.reading() {
+                self.blend_shape_weights = weights
+                    .as_array()
+                    .map(|a| a.iter().map(|w| w.as_f64().unwrap_or(0.0) as f32).collect())
+                    .unwrap_or_default();
+            }
         }
     }
     fn remap_object_refs(&mut self, map: &dyn Fn(ObjectId) -> ObjectId) {

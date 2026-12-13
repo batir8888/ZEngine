@@ -33,6 +33,8 @@ struct Block {
     memory_type: u32,
     /// Buffers (false: images).
     linear: bool,
+    /// Dedicated block for one large resource (not sub-allocated to others).
+    dedicated: bool,
     mapped: *mut u8,
     /// Free ranges (offset, size) by offset, never adjacent.
     free: Vec<(u64, u64)>,
@@ -80,24 +82,41 @@ impl Allocator {
             .ok_or_else(|| format!("Vulkan: no memory type with {flags:?}"))?;
         let (size, align) = (requirements.size.max(1), requirements.alignment.max(1));
         let host = self.types[memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
-        let shared = if host { HOST_BLOCK } else { BLOCK };
+        let max_shared = if host { HOST_BLOCK } else { BLOCK };
         let mut blocks = self.blocks.lock().unwrap();
-        if size < shared / 2 {
+        let mut existing_shared = 0usize;
+        if size < max_shared / 2 {
             for (index, block) in blocks.iter_mut().enumerate() {
                 let Some(block) = block else { continue };
-                if block.memory_type == memory_type
-                    && block.linear == linear
-                    && block.size == shared
-                    && let Some(offset) = take(&mut block.free, size, align)
-                {
-                    return Ok(allocation(block, index, offset, size));
+                if block.memory_type == memory_type && block.linear == linear && !block.dedicated {
+                    existing_shared += 1;
+                    if let Some(offset) = take(&mut block.free, size, align) {
+                        return Ok(allocation(block, index, offset, size));
+                    }
                 }
             }
         }
-        let block_size = if size < shared / 2 { shared } else { size };
+        // Grow shared blocks geometrically (16 -> 32 -> 64 MiB device-local; 4 -> 8 MiB host-visible) to avoid
+        // committing hundreds of MiB of mostly-empty 64 MiB blocks on small/medium scenes.
+        let dedicated = size >= max_shared / 2;
+        let block_size = if dedicated {
+            size
+        } else {
+            let step = if host {
+                if existing_shared == 0 { 4 << 20 } else { HOST_BLOCK }
+            } else {
+                match existing_shared {
+                    0 => 16 << 20,
+                    1 => 32 << 20,
+                    _ => BLOCK,
+                }
+            };
+            step.max((size * 2).next_power_of_two()).min(max_shared)
+        };
         let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
         let mut info = vk::MemoryAllocateInfo::default().allocation_size(block_size).memory_type_index(memory_type);
-        if self.addresses {
+        // Only linear buffer allocations need device addresses (ray-tracing acceleration structure inputs / scratch).
+        if self.addresses && linear {
             info = info.push_next(&mut flags);
         }
         // SAFETY: plain allocation; the memory is freed when its last range is.
@@ -119,7 +138,8 @@ impl Allocator {
         if self.types[memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
             self.device_local.fetch_add(block_size, Ordering::Relaxed);
         }
-        let mut block = Block { memory, size: block_size, memory_type, linear, mapped, free: vec![(0, block_size)] };
+        let mut block =
+            Block { memory, size: block_size, memory_type, linear, dedicated, mapped, free: vec![(0, block_size)] };
         let offset = take(&mut block.free, size, align).expect("a new block holds its first allocation");
         let index = blocks.iter().position(Option::is_none).unwrap_or_else(|| {
             blocks.push(None);

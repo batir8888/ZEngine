@@ -1216,11 +1216,9 @@ fn f32s(v: &[f32]) -> Vec<u8> {
     bytes(v)
 }
 
-/// An instance of `instance_cull.hlsl` (cb.rs: InstanceData): identity rotation at `x`.
-fn instance_at(x: f32) -> Vec<f32> {
-    let mut v = vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, 0.0, 0.0, 1.0];
-    v.extend([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-    v
+/// A raw world matrix input to `instance_cull.hlsl` (64 B): scale `(sx, sy, sz)` at `x`.
+fn world_at(x: f32, sx: f32, sy: f32, sz: f32) -> [f32; 16] {
+    [sx, 0.0, 0.0, 0.0, 0.0, sy, 0.0, 0.0, 0.0, 0.0, sz, 0.0, x, 0.0, 0.0, 1.0]
 }
 
 /// The culling kernels of the renderer (`culling_kernels`) as DXIL on the engine's D3D12 backend: each fits the root
@@ -1257,11 +1255,15 @@ fn culling_kernels_run_on_d3d12() {
     params.extend(f32s(&[0.0, 0.0, 0.0, 1.0].repeat(4)));
     params.extend(f32s(&[0.0, 0.0, 0.0, 1.0]));
     params.extend(u32s(&[xs.len() as u32, 0, 0, 0]));
-    let instances: Vec<f32> = xs.iter().flat_map(|&x| instance_at(x)).collect();
-    let input = device.create_buffer(instances.len() as u64 * 4, BufferUsage::READ).unwrap();
-    let visible = device.create_buffer(instances.len() as u64 * 4, BufferUsage::STORAGE).unwrap();
+    let worlds: Vec<f32> = xs
+        .iter()
+        .flat_map(|&x| if x == 0.0 { world_at(x, 2.0, 0.5, 4.0) } else { world_at(x, 1.0, 1.0, 1.0) })
+        .collect();
+    let input = device.create_buffer(worlds.len() as u64 * 4, BufferUsage::READ).unwrap();
+    let visible_bytes = xs.len() as u64 * 112;
+    let visible = device.create_buffer(visible_bytes, BufferUsage::STORAGE).unwrap();
     let args = device.create_buffer(20, BufferUsage::STORAGE | BufferUsage::INDIRECT).unwrap();
-    let visible_back = device.create_buffer(instances.len() as u64 * 4, BufferUsage::MAP_READ).unwrap();
+    let visible_back = device.create_buffer(visible_bytes, BufferUsage::MAP_READ).unwrap();
     let args_back = device.create_buffer(20, BufferUsage::MAP_READ).unwrap();
 
     // The depth pyramid of a 4 x 4 depth image: 2 x 2, then 1 x 1.
@@ -1278,12 +1280,12 @@ fn culling_kernels_run_on_d3d12() {
     let (level0, level1) = (level(0), level(1));
 
     let mut list = device.command_list().unwrap();
-    list.write_buffer(&input, 0, &f32s(&instances)).unwrap();
+    list.write_buffer(&input, 0, &f32s(&worlds)).unwrap();
     list.write_buffer(&args, 0, &u32s(&[36, 0, 0, 0, 0])).unwrap();
     list.write_texture(&depth_image, 0, 0, &f32s(&depth)).unwrap();
     list.set_pipeline(&pipelines["CSInstanceCull"]);
     list.set_constants(0, &params).unwrap();
-    list.set_resources(&[Bind::Buffer(&input, BufferRange { offset: 0, size: input.size, stride: 112 })]).unwrap();
+    list.set_resources(&[Bind::Buffer(&input, BufferRange { offset: 0, size: input.size, stride: 64 })]).unwrap();
     list.set_storage(&[
         Bind::Buffer(&visible, BufferRange { offset: 0, size: visible.size, stride: 112 }),
         Bind::Buffer(&args, BufferRange { offset: 0, size: 20, stride: 0 }),
@@ -1310,6 +1312,11 @@ fn culling_kernels_run_on_d3d12() {
     let mut kept: Vec<f32> = out.chunks(28).take(4).map(|inst| inst[12]).collect();
     kept.sort_by(f32::total_cmp);
     assert_eq!(kept, [-14.5, -10.0, 0.0, 10.0]);
+    // Verify GPU-computed inverse-transpose normal matrix for the scaled instance at x = 0 (scale 2, 0.5, 4).
+    let scaled = out.chunks(28).take(4).find(|inst| inst[12] == 0.0).expect("x=0 kept");
+    assert!((scaled[16] - 0.5).abs() < 1e-5, "n0.x = {}", scaled[16]);
+    assert!((scaled[21] - 2.0).abs() < 1e-5, "n1.y = {}", scaled[21]);
+    assert!((scaled[26] - 0.25).abs() < 1e-5, "n2.z = {}", scaled[26]);
 
     // Level 0: the farthest of each 2 x 2 block; texel (0, 1) holds the 1.5 times deeper pixel 13 (x 1, y 3).
     assert_eq!(floats(device.read_back(&level0).unwrap()), [0.5, 0.3, 0.75, 0.3]);

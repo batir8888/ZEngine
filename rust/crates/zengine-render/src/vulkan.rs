@@ -4089,7 +4089,10 @@ impl CommandList {
             i.device.cmd_pipeline_barrier(
                 self.buffer,
                 build_stage,
-                build_stage | vk::PipelineStageFlags::COMPUTE_SHADER,
+                build_stage
+                    | vk::PipelineStageFlags::COMPUTE_SHADER
+                    | vk::PipelineStageFlags::VERTEX_SHADER
+                    | vk::PipelineStageFlags::FRAGMENT_SHADER,
                 vk::DependencyFlags::empty(),
                 &[barrier],
                 &[],
