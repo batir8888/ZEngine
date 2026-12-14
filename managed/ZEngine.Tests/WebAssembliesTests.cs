@@ -79,5 +79,31 @@ public static class Loader {
             Assert.Contains("System.Reflection.Assembly.Load", warnings[0]);
             Assert.Contains("Assets/link.xml", warnings[0]);
         }
+
+        [Fact]
+        public void Find_TrimsDesktopCoreClrFrameworkAssemblies()
+        {
+            string frameworkDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+            string managedDir = Path.GetDirectoryName(typeof(WebAssemblies).Assembly.Location)!;
+            string req = System.Text.Json.JsonSerializer.Serialize(new Dictionary<string, object>
+            {
+                ["format"] = "dll",
+                ["framework"] = frameworkDir,
+                ["managed"] = managedDir,
+                ["scripts"] = "",
+                ["roots"] = new[] { "System.Private.CoreLib" },
+            });
+            using var doc = System.Text.Json.JsonDocument.Parse(WebAssemblies.Find(
+                System.Text.Json.JsonDocument.Parse(req).RootElement));
+            var root = doc.RootElement;
+            Assert.False(root.TryGetProperty("error", out _), root.GetRawText());
+            int total = root.GetProperty("assemblies").GetInt32();
+            var drop = root.GetProperty("drop").EnumerateArray().Select(e => e.GetString()!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Assert.True(total > 100, $"Expected >100 managed assemblies in {frameworkDir}, got {total}");
+            Assert.True(drop.Count > 30, $"Expected >30 dropped assemblies, got {drop.Count} of {total}");
+            Assert.DoesNotContain("System.Private.CoreLib.dll", drop);
+            Assert.DoesNotContain("System.Text.Json.dll", drop);
+            Assert.Contains("Microsoft.VisualBasic.Core.dll", drop);
+        }
     }
 }

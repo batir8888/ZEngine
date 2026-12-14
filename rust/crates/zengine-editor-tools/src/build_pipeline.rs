@@ -181,6 +181,29 @@ fn parse_link_xml(xml: &str) -> Vec<String> {
     out
 }
 
+/// `Microsoft.NETCore.App.deps.json` with the dropped framework assemblies removed from every target's `runtime` map.
+fn dotnet_deps_without(json_text: &str, drop: &HashSet<String>) -> Option<String> {
+    let mut doc: Json = serde_json::from_str(json_text).ok()?;
+    let targets = doc.get_mut("targets")?.as_object_mut()?;
+    let mut removed = false;
+    for (_, pkgs) in targets.iter_mut() {
+        let Some(pkgs) = pkgs.as_object_mut() else { continue };
+        for (_, pkg) in pkgs.iter_mut() {
+            if let Some(runtime) = pkg.get_mut("runtime").and_then(Json::as_object_mut) {
+                let before = runtime.len();
+                runtime.retain(|k, _| !drop.contains(k));
+                if runtime.len() != before {
+                    removed = true;
+                }
+            }
+        }
+    }
+    if !removed {
+        return None;
+    }
+    serde_json::to_string_pretty(&doc).ok()
+}
+
 /// `dotnet.js` with its boot config no longer listing the assemblies `drop` (file names).
 fn web_boot_without(js: &str, drop: &HashSet<String>) -> Option<String> {
     let (start, end, mut config) = web_boot_config(js)?;
@@ -567,6 +590,189 @@ fn lexical_normal(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Stages a compressed copy of `src` at `staged` (incrementally, by mtime) when `compress` shrinks it.
+/// Returns `staged` if compressed, otherwise `src`.
+fn stage_compressed(src: &Path, staged: &Path, compress: fn(&[u8]) -> Option<Vec<u8>>) -> PathBuf {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(s), Some(t)) = (modified(src), modified(staged))
+        && t >= s
+    {
+        return staged.to_path_buf();
+    }
+    if let Ok(bytes) = std::fs::read(src)
+        && let Some(packed) = compress(&bytes)
+        && staged.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
+        && std::fs::write(staged, packed).is_ok()
+    {
+        return staged.to_path_buf();
+    }
+    let _ = std::fs::remove_file(staged);
+    src.to_path_buf()
+}
+
+/// External `.bin` buffer URIs referenced by a `.gltf` JSON file.
+fn gltf_external_buffers(file: &Path) -> Vec<PathBuf> {
+    if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("gltf")) {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
+    let Ok(doc) = serde_json::from_str::<Json>(&text) else { return Vec::new() };
+    let base = file.parent().map(Path::to_owned).unwrap_or_default();
+    doc.get("buffers")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("uri").and_then(Json::as_str))
+        .filter(|uri| !uri.starts_with("data:"))
+        .map(|uri| base.join(uri.replace("%20", " ")))
+        .collect()
+}
+
+/// Scans `text` for 32-hex GUIDs and `Assets/...` / `Packages/...` asset paths that exist in `db`.
+fn collect_text_asset_refs(text: &str, db: &zengine_assets::AssetDatabase, out: &mut Vec<String>) {
+    let b = text.as_bytes();
+    // 32-hex GUIDs (not preceded/followed by another hex digit).
+    let mut i = 0;
+    while i + 32 <= b.len() {
+        if b[i].is_ascii_hexdigit() && (i == 0 || !b[i - 1].is_ascii_hexdigit()) {
+            let mut j = i;
+            while j < b.len() && b[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - i == 32
+                && let Some(rec) = db.find_by_guid(zengine_core::Guid::parse(&text[i..j]))
+            {
+                out.push(rec.path.clone());
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    // Project-relative paths ("Assets/..." or "Packages/...").
+    for prefix in ["Assets/", "Packages/"] {
+        let mut rest = text;
+        while let Some(pos) = rest.find(prefix) {
+            let tail = &rest[pos..];
+            let end = tail.find(['"', '\'', '\n', '\r', '\t', ')', ']', '>', ',', ';']).unwrap_or(tail.len());
+            let cand = tail[..end].trim_end().replace('\\', "/");
+            if db.find_by_path(&cand).is_some() {
+                out.push(cand);
+            }
+            rest = &tail[prefix.len()..];
+        }
+    }
+}
+
+/// Assets reachable from build scenes, ProjectSettings, Resources/, StreamingAssets/ and shaders.
+struct BuildAssetSet {
+    /// Reachable asset paths (whose GUID records and `Library/Imported/<guid>/` caches are needed).
+    paths: HashSet<String>,
+    /// GUIDs of `paths`.
+    guids: HashSet<String>,
+    /// External files loaded from disk by reachable models (glTF images/buffers, FBX textures).
+    /// Shipped as raw files; their `Library/Imported/<guid>/` is skipped unless also in `guids`.
+    model_external_paths: HashSet<String>,
+    /// Exact relative file paths allowed under `Assets/` and `Packages/` (assets, model externals, `.meta`s).
+    allowed_files: HashSet<String>,
+}
+
+fn is_always_included_asset(rel: &str) -> bool {
+    if rel == "Assets/link.xml"
+        || rel.starts_with("Assets/Resources/")
+        || rel.contains("/Resources/")
+        || rel.starts_with("Assets/StreamingAssets/")
+    {
+        return true;
+    }
+    let lower = rel.to_ascii_lowercase();
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("shader" | "hlsl" | "cginc" | "shadergraph" | "compute" | "vfx")
+    )
+}
+
+fn collect_build_assets(
+    db: &mut zengine_assets::AssetDatabase,
+    root: &Path,
+    scenes: &[String],
+    settings_json: &str,
+) -> BuildAssetSet {
+    let mut queue: Vec<String> = Vec::new();
+    for s in scenes {
+        queue.push(s.replace('\\', "/"));
+    }
+    collect_text_asset_refs(settings_json, db, &mut queue);
+    let always: Vec<String> =
+        db.all().iter().filter(|r| !r.is_folder && is_always_included_asset(&r.path)).map(|r| r.path.clone()).collect();
+    queue.extend(always);
+
+    let mut paths: HashSet<String> = HashSet::new();
+    let mut guids: HashSet<String> = HashSet::new();
+    let mut model_external_paths: HashSet<String> = HashSet::new();
+
+    while let Some(path) = queue.pop() {
+        if !paths.insert(path.clone()) {
+            continue;
+        }
+        let Some(rec) = db.find_by_path(&path).cloned() else { continue };
+        guids.insert(rec.guid.to_string());
+        for g in db.referenced_guids(&path) {
+            if let Some(dep) = db.find_by_guid(zengine_core::Guid::parse(&g)).map(|r| r.path.clone())
+                && !paths.contains(&dep)
+            {
+                queue.push(dep);
+            }
+        }
+        let abs = db.absolute_path(&path);
+        let ext = abs.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        if (rec.asset_type.is_textual()
+            || matches!(ext.as_str(), "shader" | "hlsl" | "cginc" | "shadergraph" | "compute" | "vfx" | "uxml" | "uss"))
+            && let Ok(text) = zengine_core::files::read_text_file(&abs)
+        {
+            let mut extra = Vec::new();
+            collect_text_asset_refs(&text, db, &mut extra);
+            for dep in extra {
+                if !paths.contains(&dep) {
+                    queue.push(dep);
+                }
+            }
+        }
+        if rec.asset_type == AssetType::Model {
+            for ext_path in zengine_anim::model_external_images(&abs).into_iter().chain(gltf_external_buffers(&abs)) {
+                let norm = lexical_normal(&ext_path);
+                if let Ok(rel) = norm.strip_prefix(root) {
+                    model_external_paths.insert(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+
+    // Build exact allowed file set (files + their `.meta` + ancestor folder `.meta`s + used package.json).
+    let mut allowed_files: HashSet<String> = HashSet::new();
+    let mut used_packages: HashSet<String> = HashSet::new();
+    for p in paths.iter().chain(&model_external_paths) {
+        allowed_files.insert(p.clone());
+        allowed_files.insert(format!("{p}.meta"));
+        let mut cur = p.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            allowed_files.insert(format!("{parent}.meta"));
+            cur = parent;
+        }
+        if let Some(rest) = p.strip_prefix("Packages/")
+            && let Some((pkg, _)) = rest.split_once('/')
+        {
+            used_packages.insert(pkg.to_owned());
+        }
+    }
+    for pkg in used_packages {
+        allowed_files.insert(format!("Packages/{pkg}/package.json"));
+        allowed_files.insert(format!("Packages/{pkg}/package.json.meta"));
+    }
+
+    BuildAssetSet { paths, guids, model_external_paths, allowed_files }
 }
 
 fn rel_path(p: &Path, base: &Path) -> String {
@@ -1239,20 +1445,8 @@ impl BuildPipelineExt for EditorApp {
                 }
             }
         }
-        // The .NET runtime goes along in dotnet/: the managed layer is framework-dependent, and players should not
-        // have to install .NET for the scripts to run.
-        match &support.dotnet {
-            _ if aot || web => {}
-            Ok(files) => {
-                for (i, (f, rel)) in files.iter().enumerate() {
-                    progress!("Copy engine", 0.3 + 0.7 * i as f32 / files.len() as f32, rel);
-                    put(&mut r, f, &format!("dotnet/{rel}"));
-                }
-            }
-            Err(err) => r.warnings.push(format!(
-                "The .NET runtime was not bundled ({err}); players will need .NET 11 installed for C# scripts"
-            )),
-        }
+        // The .NET runtime is copied after player scripts compile (so CoreCLR builds can trim unused framework
+        // assemblies against both ZEngine.dll and the compiled player script assemblies).
         if !server {
             let fonts = self.build_fonts();
             if !fonts.iter().any(|(_, rel)| rel == "fonts/DefaultFont.ttf") {
@@ -1268,14 +1462,41 @@ impl BuildPipelineExt for EditorApp {
         }
         step(&mut r, "Copy engine", &mut step_start);
 
-        // ---- texture import cache: every texture decoded (and compressed) now, so the player loads ready data ----
+        // ---- build asset dependency graph (scenes, ProjectSettings, Resources/, StreamingAssets/, shaders) ----
+        let settings_text = if profile.override_scenes {
+            let mut ps = e.settings().clone();
+            ps.build_scenes = profile.scenes.clone();
+            if let Some(first) = r.scenes.first() {
+                ps.start_scene = first.clone();
+            }
+            zengine_editor_core::json_dump(&ps.to_json(), 2)
+        } else {
+            zengine_core::files::read_text_file(self.project_root.join("ProjectSettings").join("ProjectSettings.json"))
+                .unwrap_or_default()
+        };
+        let reachable = {
+            let mut db = self.db();
+            collect_build_assets(&mut db, &self.project_root, &r.scenes, &settings_text)
+        };
+        log_info!(
+            "Build: {} reachable asset(s) (+{} model external file(s)) from {} scene(s)",
+            reachable.paths.len(),
+            reachable.model_external_paths.len(),
+            r.scenes.len()
+        );
+
+        // ---- texture import cache: reachable textures decoded (and compressed) now, so the player loads ready data ----
         // (web builds: the files that go in place of the BC ones, by the path of the import cache they replace)
         let mut web_textures: BTreeMap<String, PathBuf> = BTreeMap::new();
         if !server {
             progress!("Import textures", 0.0, "");
             let mut db = self.db();
-            let textures: Vec<String> =
-                db.all().iter().filter(|x| x.asset_type == AssetType::Texture).map(|x| x.guid.to_string()).collect();
+            let textures: Vec<String> = db
+                .all()
+                .iter()
+                .filter(|x| x.asset_type == AssetType::Texture && reachable.guids.contains(&x.guid.to_string()))
+                .map(|x| x.guid.to_string())
+                .collect();
             let decoded = db.import_textures(&textures, false);
             drop(db);
             if decoded > 0 {
@@ -1362,11 +1583,20 @@ impl BuildPipelineExt for EditorApp {
             // of shader_feature keywords no material enables are stripped)
             // (web builds: WebGPU's, which are those of the other platforms, and WebGL 2's, without compute kernels
             // and visual effects, which need compute)
-            let staging =
-                self.project_root.join("Library").join(if web { "ShaderVariantsWeb" } else { "ShaderVariants" });
+            let staging = self.project_root.join("Library").join(if web {
+                "ShaderVariantsWeb"
+            } else if target == Target::Linux {
+                "ShaderVariantsLinux"
+            } else {
+                "ShaderVariants"
+            });
             let mut db = self.db();
-            let assets: Vec<(String, AssetType)> =
-                db.all().iter().map(|x| (x.guid.to_string(), x.asset_type)).collect();
+            let assets: Vec<(String, AssetType)> = db
+                .all()
+                .iter()
+                .filter(|x| reachable.guids.contains(&x.guid.to_string()))
+                .map(|x| (x.guid.to_string(), x.asset_type))
+                .collect();
             let (mut materials, mut shader_refs) = (Vec::new(), Vec::new());
             let (mut compute, mut effects) = (Vec::new(), Vec::new());
             for (guid, ty) in assets {
@@ -1383,9 +1613,15 @@ impl BuildPipelineExt for EditorApp {
                     _ => {}
                 }
             }
-            // The own backends reflect DXC's listing of the DXIL: Vulkan on Linux and WebGPU in browsers too, which
-            // runs the WGSL translated here.
-            let outputs = if web { Outputs::WEBGPU } else { Outputs::DESKTOP };
+            // Windows ships SPIR-V + DXIL (D3D12 + Vulkan); Linux ships SPIR-V + compact `.refl` (Vulkan only, no DXIL);
+            // Web ships WGSL + GLSL + `.refl`.
+            let outputs = if web {
+                Outputs::WEBGPU
+            } else if target == Target::Linux {
+                Outputs::LINUX
+            } else {
+                Outputs::DESKTOP
+            };
             let mut shaders = zengine_shader_web::precompile_with(
                 &mut db,
                 &staging,
@@ -1420,9 +1656,32 @@ impl BuildPipelineExt for EditorApp {
                     let _ = std::fs::remove_file(f);
                 }
             }
-            for f in &shaders.files {
-                let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                put(&mut r, f, &format!("Library/ShaderCache/{name}"));
+            // Desktop builds ship raw-deflated shader stages (`ZFLZ`) staged incrementally in Library/BuildShaders/.
+            // Web builds pack everything into deflated game.pak, so per-file compression is skipped there.
+            let shader_sources: Vec<PathBuf> = if !web {
+                let comp_dir = self.project_root.join("Library").join("BuildShaders").join(target.rid());
+                let out_paths: Vec<std::sync::Mutex<PathBuf>> =
+                    shaders.files.iter().map(|f| std::sync::Mutex::new(f.clone())).collect();
+                zengine_platform::JobSystem::get().parallel_for(shaders.files.len(), |i| {
+                    let f = &shaders.files[i];
+                    let ext = f.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+                    if matches!(ext.as_str(), "spv" | "dxil" | "refl" | "rtspv" | "txt") {
+                        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        let staged = stage_compressed(
+                            f,
+                            &comp_dir.join(name),
+                            zengine_render::program::compress_shader_cache_bytes,
+                        );
+                        *out_paths[i].lock().unwrap_or_else(|e| e.into_inner()) = staged;
+                    }
+                });
+                out_paths.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+            } else {
+                shaders.files.clone()
+            };
+            for (orig, src) in shaders.files.iter().zip(&shader_sources) {
+                let name = orig.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                put(&mut r, src, &format!("Library/ShaderCache/{name}"));
             }
             let note = if development { "" } else { " (a release build has no shader compiler: not drawn)" };
             r.warnings.extend(shaders.errors.iter().map(|e| format!("Shader{note}: {e}")));
@@ -1442,7 +1701,11 @@ impl BuildPipelineExt for EditorApp {
             let objs: Vec<String> = db
                 .all()
                 .iter()
-                .filter(|x| x.asset_type == AssetType::Mesh && x.path.to_ascii_lowercase().ends_with(".obj"))
+                .filter(|x| {
+                    x.asset_type == AssetType::Mesh
+                        && x.path.to_ascii_lowercase().ends_with(".obj")
+                        && reachable.guids.contains(&x.guid.to_string())
+                })
                 .map(|x| x.guid.to_string())
                 .collect();
             for g in &objs {
@@ -1450,32 +1713,22 @@ impl BuildPipelineExt for EditorApp {
             }
         }
 
-        // ---- sources left out: textures and OBJ meshes go as their import cache alone when it is up to date (the
-        // player reads it without the source; CacheOnlyAssets.json gives its asset database their records), and the
-        // import cache goes only for assets the project still has (it keeps the cache of deleted ones) ----
-        let (cache_only, live) = {
+        // ---- sources left out: reachable textures and OBJ meshes go as their import cache alone when up to date
+        // (CacheOnlyAssets.json gives the player's asset database their records). External images of reachable models
+        // stay as raw files and skip `Library/Imported/<guid>/` unless also referenced by GUID. ----
+        let cache_only: BTreeMap<String, String> = {
             let db = self.db();
-            let live: HashSet<String> = db.all().iter().map(|x| x.guid.to_string()).collect();
-            // Images a model loads as plain files (glTF URIs, FBX textures it does not embed) go as they are.
-            let model_images: HashSet<PathBuf> = db
-                .all()
+            db.all()
                 .iter()
-                .filter(|x| x.asset_type == AssetType::Model)
-                .flat_map(|x| zengine_anim::model_external_images(&db.absolute_path(&x.path)))
-                .map(|p| lexical_normal(&p))
-                .collect();
-            let cache_only: BTreeMap<String, String> = db
-                .all()
-                .iter()
+                .filter(|x| reachable.guids.contains(&x.guid.to_string()))
                 .filter(|x| !(server && x.asset_type == AssetType::Texture)) // servers ship no textures
-                .filter(|x| !model_images.contains(&lexical_normal(&db.absolute_path(&x.path))))
+                .filter(|x| !reachable.model_external_paths.contains(&x.path))
                 .filter(|x| db.current_import_cache(x).is_some())
                 .map(|x| (x.path.clone(), x.guid.to_string()))
-                .collect();
-            (cache_only, live)
+                .collect()
         };
 
-        // ---- content (everything under Assets but script sources, assembly definitions and the sources above) ----
+        // ---- content (reachable files under Assets, excluding script sources and cache_only sources) ----
         progress!("Copy content", 0.0, "");
         let root = self.project_root.clone();
         let is_script = |p: &Path| matches!(inner_ext(p).as_str(), ".cs" | ".asmdef" | ".asmref");
@@ -1486,7 +1739,7 @@ impl BuildPipelineExt for EditorApp {
                 continue;
             }
             let rel = rel_path(f, &root);
-            if cache_only.contains_key(&rel) {
+            if !reachable.allowed_files.contains(&rel) || cache_only.contains_key(&rel) {
                 continue;
             }
             progress!("Copy content", 0.6 * i as f32 / n, &rel);
@@ -1502,7 +1755,7 @@ impl BuildPipelineExt for EditorApp {
         if root.join("Assets.meta").is_file() {
             put(&mut r, &root.join("Assets.meta"), "Assets.meta");
         }
-        // Package contents go to Packages/<name>/ (the player finds them there through their package.json).
+        // Package contents go to Packages/<name>/ (only reachable files and their package.json).
         for (name, dir) in zengine_project::PackageManager::read_mounts(&root) {
             progress!("Copy content", 0.6, &format!("Packages/{name}"));
             let (files, err) = walk_files(&dir);
@@ -1512,7 +1765,11 @@ impl BuildPipelineExt for EditorApp {
                     continue; // Samples~, .git, ...
                 }
                 let rel = format!("Packages/{name}/{rel}");
-                if is_script(&f) || server_skips(&f) || cache_only.contains_key(&rel) {
+                if is_script(&f)
+                    || server_skips(&f)
+                    || !reachable.allowed_files.contains(&rel)
+                    || cache_only.contains_key(&rel)
+                {
                     continue;
                 }
                 put(&mut r, &packed_lighting(&f, &root, &rel, !web).unwrap_or(f), &rel);
@@ -1530,35 +1787,53 @@ impl BuildPipelineExt for EditorApp {
             put(&mut r, &index, zengine_assets::CACHE_ONLY_ASSETS);
             log_info!("Build: {} source file(s) left out, their import cache goes instead", cache_only.len());
         }
-        // Artifacts of imported assets (texture cache, ScriptedImporter output): the player loads them as they are.
+        // Artifacts of reachable imported assets (texture/mesh cache, ScriptedImporter output).
+        // Desktop builds ship raw-deflated `PTXZ`/`PMSZ` caches staged incrementally in Library/BuildImported/deflate/.
         let (files, err) = walk_files(&root.join("Library").join("Imported"));
-        let n = files.len().max(1) as f32;
-        for (i, f) in files.iter().enumerate() {
-            if server && f.file_name().is_some_and(|n| n == "texture.ptex") {
-                continue; // servers draw nothing
-            }
-            let rel = rel_path(f, &root);
-            if rel.split('/').nth(2).is_none_or(|guid| !live.contains(guid)) {
-                continue; // the cache of an asset that was deleted or got another GUID
-            }
-            progress!("Copy content", 0.8 + 0.2 * i as f32 / n, &rel);
-            put(&mut r, web_textures.get(&rel).unwrap_or(f), &rel);
+        let imported_items: Vec<(PathBuf, String)> = files
+            .into_iter()
+            .filter(|f| !(server && f.file_name().is_some_and(|n| n == "texture.ptex")))
+            .filter_map(|f| {
+                let rel = rel_path(&f, &root);
+                let guid = rel.split('/').nth(2)?;
+                reachable.guids.contains(guid).then_some((f, rel))
+            })
+            .collect();
+        let imported_sources: Vec<PathBuf> = if !web {
+            let comp_dir = root.join("Library").join("BuildImported").join("deflate");
+            let out_paths: Vec<std::sync::Mutex<PathBuf>> =
+                imported_items.iter().map(|(f, _)| std::sync::Mutex::new(f.clone())).collect();
+            zengine_platform::JobSystem::get().parallel_for(imported_items.len(), |i| {
+                let (f, rel) = &imported_items[i];
+                let compress: Option<fn(&[u8]) -> Option<Vec<u8>>> = match f.file_name().and_then(|n| n.to_str()) {
+                    Some("texture.ptex") => Some(zengine_assets::import::compress_texture_cache),
+                    Some("mesh.pmesh") => Some(zengine_assets::import::compress_mesh_cache),
+                    _ => None,
+                };
+                if let Some(compress) = compress {
+                    let sub = rel.strip_prefix("Library/Imported/").unwrap_or(rel);
+                    let staged = stage_compressed(f, &comp_dir.join(sub), compress);
+                    *out_paths[i].lock().unwrap_or_else(|e| e.into_inner()) = staged;
+                }
+            });
+            out_paths.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+        } else {
+            imported_items.iter().map(|(f, rel)| web_textures.get(rel).cloned().unwrap_or_else(|| f.clone())).collect()
+        };
+        let n = imported_items.len().max(1) as f32;
+        for (i, ((_, rel), src)) in imported_items.iter().zip(&imported_sources).enumerate() {
+            progress!("Copy content", 0.8 + 0.2 * i as f32 / n, rel);
+            put(&mut r, src, rel);
         }
         if let Some(err) = err {
             copy_ok = false;
             r.warnings.push(format!("Imported-asset copy aborted: {err}"));
         }
         if profile.override_scenes {
-            let mut ps = e.settings().clone();
-            ps.build_scenes = profile.scenes.clone();
-            if let Some(first) = r.scenes.first() {
-                ps.start_scene = first.clone();
-            }
-            let text = zengine_editor_core::json_dump(&ps.to_json(), 2);
             let staged = root.join("Library").join("BuildProjectSettings.json");
-            let unchanged = zengine_core::files::read_text_file(&staged).is_ok_and(|cur| cur == text);
+            let unchanged = zengine_core::files::read_text_file(&staged).is_ok_and(|cur| cur == settings_text);
             if !unchanged {
-                let _ = zengine_core::files::write_text_file(&staged, &text);
+                let _ = zengine_core::files::write_text_file(&staged, &settings_text);
             }
             put(&mut r, &staged, "ProjectSettings/ProjectSettings.json");
         } else {
@@ -1637,6 +1912,94 @@ impl BuildPipelineExt for EditorApp {
             }
         }
         step(&mut r, "Compile player scripts", &mut step_start);
+
+        // ---- .NET runtime (CoreCLR desktop builds): trim unused framework assemblies via `webAssemblies` ----
+        match &support.dotnet {
+            _ if aot || web => {}
+            Ok(files) => {
+                let fw_dir = files
+                    .iter()
+                    .find(|(_, rel)| rel.starts_with("shared/") && rel.ends_with("/System.Private.CoreLib.dll"))
+                    .and_then(|(f, _)| f.parent().map(Path::to_path_buf));
+                let mut drop_dlls: HashSet<String> = HashSet::new();
+                if let Some(fw_dir) = &fw_dir
+                    && e.scripts().ready()
+                {
+                    let mut roots = vec!["System.Private.CoreLib".to_owned()];
+                    let link_xml = self.project_root.join("Assets").join("link.xml");
+                    if let Ok(xml) = std::fs::read_to_string(&link_xml) {
+                        let extra = parse_link_xml(&xml);
+                        if !extra.is_empty() {
+                            log_info!("Build: preserving {} assembly(ies) from Assets/link.xml", extra.len());
+                            roots.extend(extra);
+                        }
+                    }
+                    let scripts_dir = out_dir.join("Library").join("ScriptAssemblies");
+                    let cmd = json!({
+                        "cmd": "webAssemblies",
+                        "format": "dll",
+                        "framework": fw_dir.to_string_lossy(),
+                        "managed": support.managed.to_string_lossy(),
+                        "scripts": scripts_dir.to_string_lossy(),
+                        "roots": roots
+                    });
+                    let reply = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
+                    if let Some(preserved) = reply.get("reflectionPreserved").and_then(Json::as_array)
+                        && !preserved.is_empty()
+                    {
+                        let list: Vec<&str> = preserved.iter().filter_map(Json::as_str).collect();
+                        log_info!("Build: preserved reflection-referenced assemblies: {}", list.join(", "));
+                    }
+                    if let Some(warns) = reply.get("warnings").and_then(Json::as_array) {
+                        for w in warns.iter().filter_map(Json::as_str) {
+                            log_warn!("Build: {w}");
+                            r.warnings.push(w.to_owned());
+                        }
+                    }
+                    if let Some(arr) = reply.get("drop").and_then(Json::as_array) {
+                        drop_dlls = arr.iter().filter_map(Json::as_str).map(str::to_owned).collect();
+                        if !drop_dlls.is_empty() {
+                            let total = reply.get("assemblies").and_then(Json::as_u64).unwrap_or(0);
+                            let kept = total.saturating_sub(drop_dlls.len() as u64);
+                            log_info!("Build: desktop CoreCLR runtime takes {kept} of its {total} managed assemblies");
+                        }
+                    }
+                }
+                let deps_stage_dir = root.join("Library").join("BuildDotnet").join(target.rid());
+                for (f, rel) in files {
+                    let file_name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if rel.starts_with("shared/") && drop_dlls.contains(&file_name) {
+                        continue;
+                    }
+                    if !drop_dlls.is_empty()
+                        && rel.starts_with("shared/")
+                        && file_name.ends_with(".deps.json")
+                        && let Ok(text) = std::fs::read_to_string(f)
+                        && let Some(trimmed) = dotnet_deps_without(&text, &drop_dlls)
+                    {
+                        let staged = deps_stage_dir.join(&file_name);
+                        let current = std::fs::read_to_string(&staged).is_ok_and(|t| t == trimmed);
+                        if current
+                            || (std::fs::create_dir_all(&deps_stage_dir).is_ok()
+                                && std::fs::write(&staged, &trimmed).is_ok())
+                        {
+                            let dst_rel = format!("dotnet/{rel}");
+                            if sync_file(&staged, &out_dir.join(&dst_rel), &mut r) {
+                                written.insert(dst_rel);
+                            }
+                            continue;
+                        }
+                    }
+                    let dst_rel = format!("dotnet/{rel}");
+                    if sync_file(f, &out_dir.join(&dst_rel), &mut r) {
+                        written.insert(dst_rel);
+                    }
+                }
+            }
+            Err(err) => r.warnings.push(format!(
+                "The .NET runtime was not bundled ({err}); players will need .NET 11 installed for C# scripts"
+            )),
+        }
 
         // ---- NativeAOT: ZEngine and the script assemblies compiled into managed/GameAssembly.dll|.so ----
         if aot && !web {
@@ -2035,7 +2398,9 @@ pub fn draw_build_window(app: &mut EditorApp) {
 
 #[cfg(test)]
 mod link_xml_tests {
-    use super::parse_link_xml;
+    use std::collections::HashSet;
+
+    use super::{dotnet_deps_without, parse_link_xml};
 
     #[test]
     fn parse_link_xml_extracts_assemblies_and_skips_comments() {
@@ -2048,5 +2413,43 @@ mod link_xml_tests {
   <assembly fullname="system.xml" />
 </linker>"#;
         assert_eq!(parse_link_xml(xml), vec!["System.Xml", "System.Net.Http", "System.Text.RegularExpressions"]);
+    }
+
+    #[test]
+    fn dotnet_deps_without_removes_dropped_runtime_dlls_only() {
+        let deps = r#"{
+  "targets": {
+    ".NETCoreApp,Version=v11.0/win-x64": {
+      "Microsoft.NETCore.App.Runtime.win-x64/11.0.0": {
+        "runtime": {
+          "System.Private.CoreLib.dll": { "assemblyVersion": "11.0.0.0" },
+          "Microsoft.VisualBasic.dll": { "assemblyVersion": "10.0.0.0" },
+          "System.Xml.dll": { "assemblyVersion": "4.0.0.0" }
+        },
+        "native": {
+          "coreclr.dll": { "fileVersion": "11.0.0.0" }
+        }
+      }
+    }
+  }
+}"#;
+        let drop: HashSet<String> = ["Microsoft.VisualBasic.dll".into(), "System.Xml.dll".into()].into();
+        let trimmed = dotnet_deps_without(deps, &drop).expect("should trim");
+        let parsed: serde_json::Value = serde_json::from_str(&trimmed).unwrap();
+        let rt = parsed
+            .pointer(
+                "/targets/.NETCoreApp,Version=v11.0~1win-x64/Microsoft.NETCore.App.Runtime.win-x64~111.0.0/runtime",
+            )
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert_eq!(rt.len(), 1);
+        assert!(rt.contains_key("System.Private.CoreLib.dll"));
+        let nat = parsed
+            .pointer("/targets/.NETCoreApp,Version=v11.0~1win-x64/Microsoft.NETCore.App.Runtime.win-x64~111.0.0/native")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert!(nat.contains_key("coreclr.dll"));
     }
 }

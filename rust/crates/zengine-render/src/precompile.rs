@@ -121,8 +121,10 @@ pub struct Outputs {
 }
 
 impl Outputs {
-    /// Desktop builds: SPIR-V and DXIL.
+    /// Windows desktop builds (D3D12 + Vulkan): SPIR-V and DXIL.
     pub const DESKTOP: Outputs = Outputs { spirv: true, dxil: true, reflect: false, wgsl: false, glsl: false };
+    /// Linux desktop builds (Vulkan only): SPIR-V with compact `.refl` reflection metadata, no DXIL.
+    pub const LINUX: Outputs = Outputs { spirv: true, dxil: false, reflect: true, wgsl: false, glsl: false };
     /// Web builds on WebGPU: WGSL with compact `.refl` reflection metadata.
     pub const WEBGPU: Outputs = Outputs { spirv: false, dxil: false, reflect: true, wgsl: true, glsl: false };
     /// Web builds on WebGL 2: GLSL with compact `.refl` reflection metadata of the graphics stages.
@@ -349,10 +351,18 @@ pub fn precompile_with_translators(
         if let Ok(source) = kernel_source(db, &c)
             && crate::passthrough::uses_ray_queries(&source)
         {
-            // Ray query kernels: their SPIR-V (Vulkan) and DXIL (DX12) as the device takes them.
+            // Ray query kernels: their SPIR-V (Vulkan) and DXIL (DX12) as the target platform takes them.
             let defines: Vec<String> = KERNEL_DEFINES.map(str::to_owned).into();
             for k in &c.kernels {
-                match crate::passthrough::precompile(dir, &source, k, &defines) {
+                match crate::passthrough::precompile_with(
+                    dir,
+                    &source,
+                    k,
+                    &defines,
+                    outputs.spirv,
+                    outputs.dxil,
+                    outputs.reflect,
+                ) {
                     Ok(files) => report.files.extend(files),
                     Err(e) => report.errors.push(format!("{}: kernel {k}: {e}", c.path)),
                 }

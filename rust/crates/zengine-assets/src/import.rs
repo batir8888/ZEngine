@@ -142,49 +142,90 @@ fn read_head(file: &Path, n: usize) -> Option<Vec<u8>> {
     Some(head)
 }
 
+/// Raw-deflate compresses `payload` and returns it if it saves at least 10% over the original size.
+fn deflate_if_smaller(payload: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    if payload.len() < 256 {
+        return None;
+    }
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(payload).ok()?;
+    let packed = z.finish().ok()?;
+    (packed.len() * 10 <= payload.len() * 9).then_some(packed)
+}
+
+fn inflate_raw(data: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::DeflateDecoder::new(data).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
 /// Whether the mesh cache `file` was made from the source whose [`source_stamp`] is `stamp` (header only).
 pub fn mesh_cache_current(file: &Path, stamp: u64) -> bool {
     read_head(file, MESH_HEADER).is_some_and(|d| {
         d.len() == MESH_HEADER
-            && &d[0..4] == b"PMSH"
+            && (&d[0..4] == b"PMSH" || &d[0..4] == b"PMSZ")
             && u32::from_le_bytes(rd(&d, 4)) == MESH_CACHE_VERSION
             && u64::from_le_bytes(rd(&d, 8)) == stamp
     })
+}
+
+/// Compresses an uncompressed `PMSH` mesh cache into `PMSZ` (raw-deflated payload) when it shrinks by at least 10%.
+pub fn compress_mesh_cache(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() <= MESH_HEADER || &bytes[0..4] != b"PMSH" {
+        return None;
+    }
+    let packed = deflate_if_smaller(&bytes[MESH_HEADER..])?;
+    let mut out = Vec::with_capacity(MESH_HEADER + packed.len());
+    out.extend_from_slice(b"PMSZ");
+    out.extend_from_slice(&bytes[4..MESH_HEADER]);
+    out.extend_from_slice(&packed);
+    Some(out)
 }
 
 /// The cached mesh made from the source whose [`source_stamp`] is `stamp`. A `stamp` of 0 (no source file: a
 /// player build ships the cache in its place) takes the cache whatever it was made from.
 pub fn read_mesh_cache(file: &Path, stamp: u64, name: &str) -> Option<Mesh> {
     let d = files::read_binary_file(file).ok()?;
-    if d.len() < MESH_HEADER || &d[0..4] != b"PMSH" {
+    if d.len() < MESH_HEADER || (&d[0..4] != b"PMSH" && &d[0..4] != b"PMSZ") {
         return None;
     }
+    let compressed = &d[0..4] == b"PMSZ";
     let version = u32::from_le_bytes(rd(&d, 4));
     let st = u64::from_le_bytes(rd(&d, 8));
     let nv = u64::from_le_bytes(rd(&d, 16)) as usize;
     let ni = u64::from_le_bytes(rd(&d, 24)) as usize;
-    if version != MESH_CACHE_VERSION
-        || (stamp != 0 && st != stamp)
-        || d.len() != MESH_HEADER + nv * VERTEX_BYTES + ni * 4
-    {
+    if version != MESH_CACHE_VERSION || (stamp != 0 && st != stamp) {
         return None;
     }
-    let f = |off: usize| f32::from_le_bytes(rd(&d, off));
+    let expected = nv.checked_mul(VERTEX_BYTES)?.checked_add(ni.checked_mul(4)?)?;
+    let inflated;
+    let body: &[u8] = if compressed {
+        inflated = inflate_raw(&d[MESH_HEADER..])?;
+        &inflated
+    } else {
+        &d[MESH_HEADER..]
+    };
+    if body.len() != expected {
+        return None;
+    }
+    let f = |buf: &[u8], off: usize| f32::from_le_bytes(rd(buf, off));
     let mut m = Mesh { name: name.to_owned(), ..Default::default() };
-    m.bounds.min = Vec3::new(f(32), f(36), f(40));
-    m.bounds.max = Vec3::new(f(44), f(48), f(52));
+    m.bounds.min = Vec3::new(f(&d, 32), f(&d, 36), f(&d, 40));
+    m.bounds.max = Vec3::new(f(&d, 44), f(&d, 48), f(&d, 52));
     m.vertices = (0..nv)
         .map(|i| {
-            let o = MESH_HEADER + i * VERTEX_BYTES;
+            let o = i * VERTEX_BYTES;
             Vertex {
-                position: Vec3::new(f(o), f(o + 4), f(o + 8)),
-                normal: Vec3::new(f(o + 12), f(o + 16), f(o + 20)),
-                uv: Vec2::new(f(o + 24), f(o + 28)),
+                position: Vec3::new(f(body, o), f(body, o + 4), f(body, o + 8)),
+                normal: Vec3::new(f(body, o + 12), f(body, o + 16), f(body, o + 20)),
+                uv: Vec2::new(f(body, o + 24), f(body, o + 28)),
             }
         })
         .collect();
-    let base = MESH_HEADER + nv * VERTEX_BYTES;
-    m.indices = (0..ni).map(|i| u32::from_le_bytes(rd(&d, base + i * 4))).collect();
+    let base = nv * VERTEX_BYTES;
+    m.indices = (0..ni).map(|i| u32::from_le_bytes(rd(body, base + i * 4))).collect();
     Some(m)
 }
 
@@ -766,7 +807,7 @@ const TEXTURE_HEADER: usize = 72;
 pub fn texture_cache_current(file: &Path, stamp: u64, settings: u64) -> bool {
     read_head(file, TEXTURE_HEADER).is_some_and(|d| {
         d.len() == TEXTURE_HEADER
-            && &d[0..4] == b"PTEX"
+            && (&d[0..4] == b"PTEX" || &d[0..4] == b"PTXZ")
             && u32::from_le_bytes(rd(&d, 4)) == TEXTURE_CACHE_VERSION
             && u64::from_le_bytes(rd(&d, 8)) == stamp
             && u64::from_le_bytes(rd(&d, 16)) == settings
@@ -776,8 +817,25 @@ pub fn texture_cache_current(file: &Path, stamp: u64, settings: u64) -> bool {
 /// The format of the texture cache `file` (header only); None when it is not one.
 pub fn texture_cache_format(file: &Path) -> Option<TextureFormat> {
     let d = read_head(file, TEXTURE_HEADER)?;
-    (d.len() == TEXTURE_HEADER && &d[0..4] == b"PTEX" && u32::from_le_bytes(rd(&d, 4)) == TEXTURE_CACHE_VERSION)
+    (d.len() == TEXTURE_HEADER
+        && (&d[0..4] == b"PTEX" || &d[0..4] == b"PTXZ")
+        && u32::from_le_bytes(rd(&d, 4)) == TEXTURE_CACHE_VERSION)
         .then(|| TextureFormat::from_i32(i32::from_le_bytes(rd(&d, 40))))
+}
+
+/// Compresses an uncompressed `PTEX` texture cache into `PTXZ` (raw-deflated mip payload) when it shrinks by at least
+/// 10%. Preserves the 72-byte header intact so header-only queries (`texture_cache_format`, `texture_cache_current`)
+/// work without decompressing.
+pub fn compress_texture_cache(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() <= TEXTURE_HEADER || &bytes[0..4] != b"PTEX" {
+        return None;
+    }
+    let packed = deflate_if_smaller(&bytes[TEXTURE_HEADER..])?;
+    let mut out = Vec::with_capacity(TEXTURE_HEADER + packed.len());
+    out.extend_from_slice(b"PTXZ");
+    out.extend_from_slice(&bytes[4..TEXTURE_HEADER]);
+    out.extend_from_slice(&packed);
+    Some(out)
 }
 
 /// Fills `job.tex` from its cache when that was made from the source whose [`source_stamp`] is `stamp` with the
@@ -789,9 +847,10 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
         return false;
     }
     let Ok(d) = files::read_binary_file(&job.cache) else { return false };
-    if d.len() < TEXTURE_HEADER || &d[0..4] != b"PTEX" {
+    if d.len() < TEXTURE_HEADER || (&d[0..4] != b"PTEX" && &d[0..4] != b"PTXZ") {
         return false;
     }
+    let compressed = &d[0..4] == b"PTXZ";
     let u32_at = |o: usize| u32::from_le_bytes(rd(&d, o));
     let i32_at = |o: usize| i32::from_le_bytes(rd(&d, o));
     let u64_at = |o: usize| u64::from_le_bytes(rd(&d, o));
@@ -817,18 +876,27 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
         ..Default::default()
     };
     let levels = u32_at(64);
-    let mut off = TEXTURE_HEADER;
+    let inflated;
+    let body: &[u8] = if compressed {
+        let Some(v) = inflate_raw(&d[TEXTURE_HEADER..]) else { return false };
+        inflated = v;
+        &inflated
+    } else {
+        &d[TEXTURE_HEADER..]
+    };
+    let body_u64 = |o: usize| u64::from_le_bytes(rd(body, o));
+    let mut off = 0usize;
     let families = gpu_compression();
     if tex.format.is_basis() && levels == 1 {
-        if off + 8 > d.len() {
+        if off + 8 > body.len() {
             return false;
         }
-        let size = u64_at(off) as usize;
+        let size = body_u64(off) as usize;
         off += 8;
-        if off + size > d.len() {
+        if off + size > body.len() {
             return false;
         }
-        if !transcode_basis_bytes(&mut tex, &d[off..off + size], families) {
+        if !transcode_basis_bytes(&mut tex, &body[off..off + size], families) {
             job.error = "the texture cache does not decode".into();
             return false;
         }
@@ -836,15 +904,15 @@ pub fn read_texture_cache(job: &mut TextureJob, stamp: u64, settings: u64) -> bo
         return true;
     }
     for _ in 0..levels {
-        if off + 8 > d.len() {
+        if off + 8 > body.len() {
             return false;
         }
-        let size = u64_at(off) as usize;
+        let size = body_u64(off) as usize;
         off += 8;
-        if off + size > d.len() {
+        if off + size > body.len() {
             return false;
         }
-        let level = d[off..off + size].to_vec();
+        let level = body[off..off + size].to_vec();
         off += size;
         if tex.format == TextureFormat::Rgba8 {
             tex.rgba = level;
@@ -920,4 +988,65 @@ pub fn run_texture_job(job: &mut TextureJob) -> bool {
 /// Writes an RGBA8 image as PNG.
 pub fn save_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> bool {
     image::save_buffer(path, rgba, width, height, image::ExtendedColorType::Rgba8).is_ok()
+}
+
+#[cfg(test)]
+mod compressed_cache_tests {
+    use super::*;
+
+    #[test]
+    fn texture_and_mesh_cache_deflate_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        // Texture PTEX -> PTXZ roundtrip.
+        let mut tex = Texture {
+            name: "T".into(),
+            width: 32,
+            height: 32,
+            source_width: 32,
+            source_height: 32,
+            format: TextureFormat::Rgba8,
+            rgba: vec![42u8; 32 * 32 * 4],
+            ..Default::default()
+        };
+        let raw = texture_cache_bytes(&tex, 1234, 5678);
+        let packed = compress_texture_cache(&raw).expect("uniform RGBA8 should compress");
+        assert_eq!(&packed[0..4], b"PTXZ");
+        assert!(packed.len() < raw.len() / 2);
+        let ptex = dir.path().join("texture.ptex");
+        std::fs::write(&ptex, &packed).unwrap();
+        assert!(texture_cache_current(&ptex, 1234, 5678));
+        assert_eq!(texture_cache_format(&ptex), Some(TextureFormat::Rgba8));
+        let mut job = TextureJob {
+            name: "T".into(),
+            cache: ptex,
+            settings: TextureImportSettings::default(),
+            ..Default::default()
+        };
+        assert!(read_texture_cache(&mut job, 0, 0));
+        let back = job.tex.unwrap();
+        assert_eq!(back.rgba, tex.rgba);
+        tex.rgba.clear();
+
+        // Mesh PMSH -> PMSZ roundtrip.
+        let mut mesh = Mesh { name: "M".into(), ..Default::default() };
+        for i in 0..64u32 {
+            mesh.vertices.push(Vertex {
+                position: Vec3::new(i as f32, 0.0, 0.0),
+                normal: Vec3::new(0.0, 1.0, 0.0),
+                uv: Vec2::new(0.0, 0.0),
+            });
+            mesh.indices.push(i);
+        }
+        let pmesh = dir.path().join("mesh.pmesh");
+        write_mesh_cache(&pmesh, 999, &mesh);
+        let raw_mesh = std::fs::read(&pmesh).unwrap();
+        let packed_mesh = compress_mesh_cache(&raw_mesh).expect("mesh should compress");
+        assert_eq!(&packed_mesh[0..4], b"PMSZ");
+        assert!(packed_mesh.len() < raw_mesh.len());
+        std::fs::write(&pmesh, &packed_mesh).unwrap();
+        assert!(mesh_cache_current(&pmesh, 999));
+        let back_mesh = read_mesh_cache(&pmesh, 0, "M").unwrap();
+        assert_eq!(back_mesh.vertices.len(), 64);
+        assert_eq!(back_mesh.indices, mesh.indices);
+    }
 }

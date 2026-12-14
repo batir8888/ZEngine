@@ -15,6 +15,7 @@ zengine-assets.workspace = true
 zengine-tilemap.workspace = true
 zengine-gi-data.workspace = true
 serde_json.workspace = true
+flate2.workspace = true
 smallvec.workspace = true
 rustc-hash.workspace = true
 bytemuck = { version = "1", features = ["derive", "min_const_generics"] }

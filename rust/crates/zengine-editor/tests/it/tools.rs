@@ -494,6 +494,17 @@ fn player_build_copies_the_game_incrementally() {
     assert_eq!(app.build_pipeline.last_build.platform, other.platform());
     assert!(app.build_pipeline.last_build_exe.as_os_str().is_empty(), "a build for another OS does not run here");
     if other == Target::Linux {
+        // Linux builds ship SPIR-V + compact `.refl` (no DXIL), raw-deflated with ZFLZ where smaller.
+        let linux_shaders: Vec<String> = std::fs::read_dir(other_out.join("Library").join("ShaderCache"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !linux_shaders.iter().any(|n| n.ends_with(".dxil")),
+            "Linux build must not ship DXIL: {linux_shaders:?}"
+        );
+        assert!(linux_shaders.iter().any(|n| n.ends_with(".spv")), "Linux build must ship SPIR-V");
+        assert!(linux_shaders.iter().any(|n| n.ends_with(".refl")), "Linux build must ship .refl");
         // Built on Windows: a tar.gz keeps the executable bit of the player.
         let archive = dir.path().join("OtherOut.tar.gz");
         let gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());
@@ -530,6 +541,11 @@ fn player_build_copies_the_game_incrementally() {
     s.compression = 1;
     assert!(app.db().set_texture_import_settings("Assets/Web.png", &s));
     let web_tex = app.db().ref_from_path("Assets/Web.png");
+    // Reference Assets/Web.png from the build scene so asset pruning includes it.
+    let start_abs = app.project_root.join(&start);
+    let start_orig = std::fs::read_to_string(&start_abs).unwrap_or_else(|_| "{}".into());
+    std::fs::write(&start_abs, format!("{{\"webTex\":\"{web_tex}\"}}")).unwrap();
+    app.db().refresh();
     let web_ptex = format!("Library/Imported/{web_tex}/texture.ptex");
     let format_of = |ptex: &[u8]| i32::from_le_bytes(ptex[40..44].try_into().unwrap());
     let web_out = dir.path().join("WebOut");
@@ -624,6 +640,7 @@ fn player_build_copies_the_game_incrementally() {
     assert!(version.len() == 16 && version.chars().all(|c| c.is_ascii_hexdigit()), "{version:?}");
     assert!(get("/../Cargo.toml").starts_with("HTTP/1.1 403"));
     assert!(get("/nope.js").starts_with("HTTP/1.1 404"));
+    let _ = std::fs::write(&start_abs, start_orig);
     app.shutdown();
 }
 
@@ -664,10 +681,27 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
         ..Default::default()
     };
     std::fs::write(root.join("Assets/Main.lighting"), lighting.to_json().to_string()).unwrap();
+    assert!(zengine_assets::save_png(&root.join("Assets/Unused.png"), 16, 16, &px));
     app.db().refresh();
     let wall = app.db().ref_from_path("Assets/Wall.png");
+    let bad = app.db().ref_from_path("Assets/Bad.png");
     let tri = app.db().ref_from_path("Assets/Tri.obj");
+    let hero_ref = app.db().ref_from_path("Assets/Models/Hero.gltf");
+    let face_paint = app.db().ref_from_path("Assets/Tex/Face Paint.png");
+    let main_light = app.db().ref_from_path("Assets/Main.lighting");
+    let unused = app.db().ref_from_path("Assets/Unused.png");
     let start = app.engine.settings().start_scene.clone();
+    // Reference the scene's assets (NOT Face Paint.png directly — Hero.gltf pulls it as an external image;
+    // NOT Unused.png — it must be pruned).
+    std::fs::write(
+        root.join(&start),
+        serde_json::json!({
+            "refs": [wall, bad, tri, hero_ref, main_light]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    app.db().refresh();
     app.engine.settings_mut().build_scenes = vec![zengine_engine::BuildScene { path: start, enabled: true }];
 
     let out = dir.path().join("Out");
@@ -675,10 +709,16 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     assert!(ok, "{msg}");
     assert!(!out.join("Assets/Wall.png").exists() && out.join("Assets/Wall.png.meta").is_file());
     assert!(out.join(format!("Library/Imported/{wall}/texture.ptex")).is_file());
+    assert!(!out.join("Assets/Unused.png").exists() && !out.join("Assets/Unused.png.meta").exists());
+    assert!(!out.join(format!("Library/Imported/{unused}/texture.ptex")).exists());
     assert!(!out.join("Assets/Tri.obj").exists() && out.join("Assets/Tri.obj.meta").is_file());
     assert!(out.join(format!("Library/Imported/{tri}/mesh.pmesh")).is_file());
     assert!(out.join("Assets/Bad.png").is_file(), "no cache: the source goes");
     assert!(out.join("Assets/Tex/Face Paint.png").is_file(), "a glTF image goes as it is");
+    assert!(
+        !out.join(format!("Library/Imported/{face_paint}/texture.ptex")).exists(),
+        "model-only external image must not duplicate its texture.ptex in Library/Imported"
+    );
     let hero = zengine_anim::load_gltf(&out.join("Assets/Models/Hero.gltf"), "G").expect("model in the build");
     assert!(hero.textures[0].as_ref().is_some_and(|t| t.width == 16), "the model finds its image in the build");
     assert!(!out.join("Library/Imported/0123456789abcdef0123456789abcdef").exists());

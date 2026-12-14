@@ -4002,6 +4002,7 @@ dependencies = [
 name = "zengine-assets"
 version = "0.6.0"
 dependencies = [
+ "flate2",
  "image",
  "serde",
  "serde_json",
@@ -4485,6 +4486,7 @@ version = "0.6.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "flate2",
  "glow",
  "image",
  "naga",
