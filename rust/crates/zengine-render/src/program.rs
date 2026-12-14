@@ -255,8 +255,43 @@ fn cache_name(source: &str, entry: &str, stage: Stage, defines: &[String], refle
     format!("{key:016x}.spv")
 }
 
-fn read_spirv(file: &Path) -> Option<Vec<u32>> {
+/// Prefix of a raw-deflated shipped shader cache file (`.spv`, `.dxil`, `.refl`, `.rtspv`, `.dxil.txt`).
+pub const SHADER_ZLIB_MAGIC: &[u8; 4] = b"ZFLZ";
+
+/// Reads a shader cache file, inflating it transparently when prefixed with [`SHADER_ZLIB_MAGIC`].
+pub(crate) fn read_cache_file(file: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
     let bytes = std::fs::read(file).ok()?;
+    if let Some(rest) = bytes.strip_prefix(SHADER_ZLIB_MAGIC) {
+        let mut out = Vec::new();
+        flate2::read::DeflateDecoder::new(rest).read_to_end(&mut out).ok()?;
+        Some(out)
+    } else {
+        Some(bytes)
+    }
+}
+
+/// Raw-deflate compresses a shader cache file with [`SHADER_ZLIB_MAGIC`] when it saves at least 10%.
+pub fn compress_shader_cache_bytes(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::io::Write;
+    if bytes.len() < 256 || bytes.starts_with(SHADER_ZLIB_MAGIC) {
+        return None;
+    }
+    let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(bytes).ok()?;
+    let packed = z.finish().ok()?;
+    if (SHADER_ZLIB_MAGIC.len() + packed.len()) * 10 <= bytes.len() * 9 {
+        let mut out = Vec::with_capacity(SHADER_ZLIB_MAGIC.len() + packed.len());
+        out.extend_from_slice(SHADER_ZLIB_MAGIC);
+        out.extend_from_slice(&packed);
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn read_spirv(file: &Path) -> Option<Vec<u32>> {
+    let bytes = read_cache_file(file)?;
     if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
         return None;
     }
@@ -426,7 +461,7 @@ fn dxil_cache_name_hashed(source_hash: u64, entry: &str, stage: Stage, defines: 
 /// A cached DXIL file: the lengths of the code and the listing (`u32` each), the code (a DXBC container), DXC's
 /// listing. A file of another length is broken.
 fn read_dxil(file: &Path) -> Option<(Vec<u8>, String)> {
-    let bytes = std::fs::read(file).ok()?;
+    let bytes = read_cache_file(file)?;
     let (lens, rest) = bytes.split_first_chunk::<8>()?;
     let code_len = u32::from_le_bytes([lens[0], lens[1], lens[2], lens[3]]) as usize;
     let listing_len = u32::from_le_bytes([lens[4], lens[5], lens[6], lens[7]]) as usize;
@@ -594,7 +629,8 @@ pub fn shipped_reflection_hashed(
 
 fn lookup_reflect_cache(name: &str) -> Option<String> {
     shipped_caches().iter().find_map(|d| {
-        let text = std::fs::read_to_string(d.join(name)).ok()?;
+        let bytes = read_cache_file(&d.join(name))?;
+        let text = String::from_utf8(bytes).ok()?;
         text.starts_with(crate::dxil_reflect::PREBUILT_MAGIC).then_some(text)
     })
 }

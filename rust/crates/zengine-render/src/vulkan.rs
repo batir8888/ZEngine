@@ -90,7 +90,7 @@ pub fn compile_stage(
     defines: &[String],
 ) -> Result<(Vec<u8>, String), String> {
     let mut words = crate::program::compile_cached(source, entry, stage, defines)?;
-    let (_, listing) = crate::program::compile_dxil_cached(source, entry, stage, defines)?;
+    let listing = crate::program::shipped_reflection(source, entry, stage, defines)?;
     // The registers DXIL has: resources declared without one, or with a `[[vk::binding]]` for wgpu's layouts, are
     // numbered otherwise in SPIR-V, and the renderer binds by what the listing says.
     spirv::bind_by_registers(&mut words, &crate::passthrough::dxil_registers(&listing)?);
@@ -111,7 +111,7 @@ pub fn compile_stage_hashed(
 /// DXC's listing of the same kernel as DXIL, bound where its registers say, as [`compile_stage`] does.
 pub fn compile_ray_kernel(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, String), String> {
     let mut words = crate::passthrough::spirv(source, entry, defines)?;
-    let (_, listing) = crate::passthrough::dxil(source, entry, defines)?;
+    let listing = crate::passthrough::dxil_listing(source, entry, defines)?;
     spirv::bind_by_registers(&mut words, &crate::passthrough::dxil_registers(&listing)?);
     Ok((spirv_bytes(&words), listing))
 }

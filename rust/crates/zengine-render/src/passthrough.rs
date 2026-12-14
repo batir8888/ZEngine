@@ -235,6 +235,9 @@ pub fn reflect_spirv(words: &[u32], entry: &str) -> Result<Reflection, String> {
 /// The registers of a DXIL module's resources from DXC's listing ("Resource Bindings"): name -> (class, register),
 /// class `b`, `t`, `u` or `s`; resources outside space 0 are errors.
 pub fn dxil_registers(listing: &str) -> Result<BTreeMap<String, (char, u32)>, String> {
+    if let Some(res) = crate::dxil_reflect::prebuilt_registers(listing) {
+        return res;
+    }
     let mut out = BTreeMap::new();
     let mut inside = false;
     for line in listing.lines() {
@@ -280,7 +283,7 @@ fn cache_file(source: &str, entry: &str, defines: &[String], kind: &str) -> Stri
 /// A compiled file from the shipped caches, the user's cache, or `compile` (then cached).
 fn cached_file(name: &str, compile: impl FnOnce() -> Result<Vec<u8>, String>) -> Result<Vec<u8>, String> {
     for dir in crate::program::shipped_caches() {
-        if let Ok(b) = std::fs::read(dir.join(name)) {
+        if let Some(b) = crate::program::read_cache_file(&dir.join(name)) {
             return Ok(b);
         }
     }
@@ -321,6 +324,17 @@ pub fn dxil(source: &str, entry: &str, defines: &[String]) -> Result<(Vec<u8>, S
     Ok((code, String::from_utf8_lossy(&text).into_owned()))
 }
 
+/// The kernel's DXC listing alone (from shipped `dxil.txt` when present, avoiding a `.dxil` dependency on Vulkan).
+pub fn dxil_listing(source: &str, entry: &str, defines: &[String]) -> Result<String, String> {
+    let name = cache_file(source, entry, defines, "dxil.txt");
+    for dir in crate::program::shipped_caches() {
+        if let Some(b) = crate::program::read_cache_file(&dir.join(&name)) {
+            return Ok(String::from_utf8_lossy(&b).into_owned());
+        }
+    }
+    Ok(dxil(source, entry, defines)?.1)
+}
+
 /// Writes the SPIR-V and DXIL of a kernel into a build's shader cache `dir`.
 pub fn precompile(
     dir: &Path,
@@ -328,18 +342,39 @@ pub fn precompile(
     entry: &str,
     defines: &[String],
 ) -> Result<Vec<std::path::PathBuf>, String> {
+    precompile_with(dir, source, entry, defines, true, true, false)
+}
+
+/// Writes the requested platform outputs (`spirv`, `dxil`, `reflect`) of a ray query kernel into `dir`.
+pub fn precompile_with(
+    dir: &Path,
+    source: &str,
+    entry: &str,
+    defines: &[String],
+    want_spirv: bool,
+    want_dxil: bool,
+    want_reflect: bool,
+) -> Result<Vec<std::path::PathBuf>, String> {
     let mut files = Vec::new();
-    let words = spirv(source, entry, defines)?;
-    let (code, listing) = dxil(source, entry, defines)?;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    for (kind, bytes) in [
-        ("rtspv", words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>()),
-        ("dxil", code),
-        ("dxil.txt", listing.into_bytes()),
-    ] {
-        let file = dir.join(cache_file(source, entry, defines, kind));
-        std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
-        files.push(file);
+    let mut writes: Vec<(&str, Vec<u8>)> = Vec::new();
+    if want_spirv {
+        let words = spirv(source, entry, defines)?;
+        writes.push(("rtspv", words.iter().flat_map(|w| w.to_le_bytes()).collect()));
+    }
+    if want_dxil || want_reflect {
+        let (code, listing) = dxil(source, entry, defines)?;
+        if want_dxil {
+            writes.push(("dxil", code));
+        }
+        writes.push(("dxil.txt", listing.into_bytes()));
+    }
+    if !writes.is_empty() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        for (kind, bytes) in writes {
+            let file = dir.join(cache_file(source, entry, defines, kind));
+            std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+            files.push(file);
+        }
     }
     Ok(files)
 }

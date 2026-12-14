@@ -180,6 +180,31 @@ fn parse_prebuilt(text: &str) -> Option<Result<PrebuiltReflection, String>> {
 /// A member of a constant buffer or struct: name, offset in the buffer, size in bytes.
 type Member = (String, usize, usize);
 
+/// Resource register map (`name -> (class, register)`).
+pub type RegisterMap = BTreeMap<String, (char, u32)>;
+
+/// Resource register map (`name -> (class, register)`) from a prebuilt `.refl` listing, or `None` for raw DXC text.
+pub fn prebuilt_registers(listing: &str) -> Option<Result<RegisterMap, String>> {
+    let parsed = parse_prebuilt(listing)?;
+    Some(parsed.map(|p| {
+        let mut out = BTreeMap::new();
+        for (bind, name, kind) in p.reflection.resources {
+            let (class, base) = match kind {
+                BindKind::Uniform { .. } => ('b', CB_BASE),
+                BindKind::Sampler { .. } => ('s', SAMPLER_BASE),
+                BindKind::Storage { read_only: false } => ('u', UAV_BASE),
+                BindKind::Texture { .. } | BindKind::AccelerationStructure | BindKind::Storage { read_only: true } => {
+                    ('t', SRV_BASE)
+                }
+            };
+            if let Some(reg) = bind.checked_sub(base) {
+                out.insert(name, (class, reg));
+            }
+        }
+        out
+    }))
+}
+
 /// The bindings (engine binding numbers, see `dxc.rs`), cbuffer members and thread group size of DXC's listing.
 pub fn reflect(listing: &str) -> Result<Reflection, String> {
     if let Some(prebuilt) = parse_prebuilt(listing) {
@@ -512,5 +537,45 @@ mod tests {
         assert_eq!(input_semantics(listing).unwrap(), want);
         assert!(input_semantics("; Input signature:\n; ---\n; X 0\n").is_err());
         assert!(input_semantics("no signature").unwrap().is_empty());
+    }
+
+    #[test]
+    fn prebuilt_registers_and_shader_compression_roundtrip() {
+        let listing = "\
+; Buffer Definitions:\n\
+;\n\
+; cbuffer FrameCB\n\
+; {\n\
+;   struct FrameCB\n\
+;   {\n\
+;     float4 color; // Offset: 0\n\
+;   } FrameCB; // Offset: 0 Size: 16\n\
+; }\n\
+;\n\
+; Resource Bindings:\n\
+;\n\
+; Name Type Format Dim ID HLSL Bind Count\n\
+; ---- ---- ------ --- -- --------- -----\n\
+; FrameCB cbuffer NA NA CB0 cb0 1\n\
+; MainTex texture f32 2d T0 t2 1\n\
+; MainSamp sampler NA NA S0 s1 1\n\
+; OutBuf UAV u32 r/w U0 u3 1\n\
+;\n";
+        let packed = pack_listing(listing).unwrap();
+        assert!(packed.starts_with(PREBUILT_MAGIC));
+        let regs = crate::passthrough::dxil_registers(&packed).unwrap();
+        assert_eq!(regs.get("FrameCB"), Some(&('b', 0)));
+        assert_eq!(regs.get("MainTex"), Some(&('t', 2)));
+        assert_eq!(regs.get("MainSamp"), Some(&('s', 1)));
+        assert_eq!(regs.get("OutBuf"), Some(&('u', 3)));
+
+        let dir = tempfile::tempdir().unwrap();
+        let big = packed.repeat(4);
+        let z = crate::program::compress_shader_cache_bytes(big.as_bytes()).expect("should compress");
+        assert!(z.starts_with(crate::program::SHADER_ZLIB_MAGIC));
+        assert!(z.len() < big.len());
+        let f = dir.path().join("test.refl");
+        std::fs::write(&f, &z).unwrap();
+        assert_eq!(crate::program::read_cache_file(&f).unwrap(), big.as_bytes());
     }
 }

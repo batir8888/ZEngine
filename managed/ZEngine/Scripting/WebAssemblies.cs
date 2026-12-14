@@ -16,30 +16,72 @@ namespace ZEngine
     // Activator.CreateInstance), explicit roots (including Assets/link.xml), and the player's roots.
     internal static class WebAssemblies
     {
-        // {"framework": the player's _framework/ (webcil .wasm), "scripts": the player's script assemblies (.dll),
-        //  "roots": assembly names} ->
+        // {"framework": _framework/ (webcil .wasm) or shared/Microsoft.NETCore.App/<ver> (PE .dll),
+        //  "managed": optional managed/ folder (ZEngine.dll etc., excluding Roslyn),
+        //  "scripts": the player's script assemblies (.dll),
+        //  "roots": assembly names,
+        //  "format": optional "wasm" | "dll" (default: "wasm")} ->
         // {"drop": [file names in framework], "assemblies": n, "reflectionPreserved": [...], "warnings": [...]} | {"error": ...}
         internal static string Find(JsonElement root)
         {
             string framework = root.GetProperty("framework").GetString() ?? "";
-            string scripts = root.GetProperty("scripts").GetString() ?? "";
+            string scripts = root.TryGetProperty("scripts", out var sp) ? (sp.GetString() ?? "") : "";
+            string managed = root.TryGetProperty("managed", out var mp) ? (mp.GetString() ?? "") : "";
+            string format = root.TryGetProperty("format", out var fp) ? (fp.GetString() ?? "wasm") : "wasm";
             try
             {
                 var files = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // assembly -> file name
                 var refs = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-                foreach (string f in Directory.GetFiles(framework, "*.wasm"))
+                if (string.Equals(format, "dll", StringComparison.OrdinalIgnoreCase))
                 {
-                    byte[]? metadata = WebcilMetadata(File.ReadAllBytes(f));
-                    if (metadata == null) continue;   // dotnet.native.wasm and other modules
-                    var (name, list) = References(metadata);
-                    files[name] = Path.GetFileName(f);
-                    refs[name] = list;
+                    foreach (string f in Directory.GetFiles(framework, "*.dll"))
+                    {
+                        try
+                        {
+                            using var pe = new PEReader(File.OpenRead(f));
+                            if (!pe.HasMetadata) continue;   // native DLL (coreclr.dll, clrjit.dll, ...)
+                            MetadataReader md = pe.GetMetadataReader();
+                            if (!md.IsAssembly) continue;
+                            var list = new List<string>();
+                            foreach (AssemblyReferenceHandle h in md.AssemblyReferences)
+                                list.Add(md.GetString(md.GetAssemblyReference(h).Name));
+                            string name = md.GetString(md.GetAssemblyDefinition().Name);
+                            files[name] = Path.GetFileName(f);
+                            refs[name] = list;
+                        }
+                        catch (BadImageFormatException) { }
+                    }
+                }
+                else
+                {
+                    foreach (string f in Directory.GetFiles(framework, "*.wasm"))
+                    {
+                        byte[]? metadata = WebcilMetadata(File.ReadAllBytes(f));
+                        if (metadata == null) continue;   // dotnet.native.wasm and other modules
+                        var (name, list) = References(metadata);
+                        files[name] = Path.GetFileName(f);
+                        refs[name] = list;
+                    }
                 }
                 var queue = new Queue<string>();
                 foreach (JsonElement r in root.GetProperty("roots").EnumerateArray()) queue.Enqueue(r.GetString() ?? "");
                 var reflectionPreserved = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
                 var warnings = new List<string>();
-                if (Directory.Exists(scripts))
+                if (!string.IsNullOrEmpty(managed) && Directory.Exists(managed))
+                    foreach (string f in Directory.GetFiles(managed, "*.dll"))
+                    {
+                        string fileName = Path.GetFileName(f);
+                        if (fileName.StartsWith("Microsoft.CodeAnalysis", StringComparison.OrdinalIgnoreCase)) continue;
+                        try
+                        {
+                            using var pe = new PEReader(File.OpenRead(f));
+                            if (!pe.HasMetadata) continue;
+                            MetadataReader md = pe.GetMetadataReader();
+                            ScanScriptAssembly(md, files, queue, reflectionPreserved, warnings, fileName);
+                        }
+                        catch (BadImageFormatException) { }
+                    }
+                if (!string.IsNullOrEmpty(scripts) && Directory.Exists(scripts))
                     foreach (string f in Directory.GetFiles(scripts, "*.dll"))
                     {
                         using var pe = new PEReader(File.OpenRead(f));
