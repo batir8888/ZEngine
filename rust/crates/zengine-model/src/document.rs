@@ -36,6 +36,10 @@ pub enum PartRole {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Modifier {
+    Multires {
+        #[serde(flatten)]
+        stack: crate::multires::Stack,
+    },
     Mirror {
         #[serde(default = "default_axis_x")]
         axis: Axis,
@@ -142,6 +146,8 @@ pub struct ModelMaterial {
     pub metallic_roughness_texture: Option<TextureSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occlusion_texture: Option<TextureSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_texture: Option<TextureSlot>,
 }
 
 impl Default for ModelMaterial {
@@ -157,6 +163,7 @@ impl Default for ModelMaterial {
             normal_texture: None,
             metallic_roughness_texture: None,
             occlusion_texture: None,
+            height_texture: None,
         }
     }
 }
@@ -650,6 +657,7 @@ impl WireDocument {
     fn from_doc(doc: &ModelDocument) -> Result<Self> {
         let mut parts = Vec::with_capacity(doc.parts.len());
         for p in &doc.parts {
+            crate::multires::validate_part(p)?;
             let wm = WireMesh::from_bmesh(&p.mesh);
             let (mesh, mesh_deflate_base64) = if wm.verts.len() > 8192 {
                 let raw = serde_json::to_vec(&wm).map_err(|e| ModelError::io(e.to_string()))?;
@@ -739,6 +747,9 @@ impl WireDocument {
             })
             .collect();
         let materials = if self.materials.is_empty() { vec![ModelMaterial::default()] } else { self.materials };
+        for part in &parts {
+            crate::multires::validate_part(part)?;
+        }
         // Dedup check not needed; return document.
         let _ = BTreeSet::<String>::new();
         Ok(ModelDocument {

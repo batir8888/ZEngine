@@ -117,6 +117,59 @@ zengine -p C:\Games\Demo model sheet Assets/Newt.zmodel newt.png --mode color --
 
 Покраска требует UV без перекрытий в диапазоне 0–1. Координаты мазка вычисляются в 3D с обеих сторон UV-шва. Карта квадратная, `size` от 16 до 4096, `padding` от 0 до 32 пикселей. Без `base` сохраняется имеющаяся встроенная RGB-карта того же размера, новая начинается с белого. Явный `base:[r,g,b]` создаёт фон заново. Для общего материала создаётся копия. В следующем шаге укажите индекс из `details.material`. Слои редактируются в рецепте с пересборкой. В материал и GLB попадает итоговая PNG.
 
+### Расстояние вдоль поверхности
+
+Для кисти `relief` и каждого мазка в `paint` есть параметр `distance`. По умолчанию `spatial` измеряет расстояние в пространстве детали. Это полезно, например, для сквозной окраски. Для губ, век, одежды и соседних складок выбирайте `surface`. Режим работает с любым каналом покраски и с рельефом на любом уровне детализации.
+
+Движок проецирует отсчёты мазка на ближайшую поверхность в пределах радиуса и ищет кратчайшие пути по смежным граням. Для этого он использует вершины и дополнительные точки перехода на рёбрах. На соседней грани при покраске дополнительно рассчитывается путь через общее ребро. Разрывы UV этому не мешают. Расстояние приближённое, на редких сетках точность зависит от формы полигонов. Маски и фильтр `facing` по-прежнему ограничивают результат. Каждый отсчёт проецируется независимо. На крутом повороте снимайте достаточно точек через `--pick`, чтобы линия между ними не проходила через другую складку.
+
+В [сравнении на лентах](modeling/folds.json) обе ленты окрашены одинаковым мазком сверху. При просмотре снизу красный след остаётся только на левой ленте с `spatial`. Проверка сборки отмечает две специально разнесённые детали предупреждениями `floating`.
+
+### Скульптинг на нескольких уровнях
+
+Операция `multires` добавляет в начало стека модификаторов уровни Catmull–Clark. Уровень 0 — исходная сетка. На последующих уровнях сохраняются смещения вершин относительно локальной касательной, второй касательной и нормали. При изменении крупной формы и повороте основы мелкие детали следуют за поверхностью. Для каждой детали можно создать от 1 до 6 уровней при лимите 2 млн итоговых граней. Изменять количество уровней можно в сторону увеличения.
+
+```json
+[
+  {"op":"multires","levels":3},
+  {"op":"multires","level":3,"sculpt":{"brush":"relief","distance":"surface","points":[[0,0,-0.5]],"height":0.012,"radius":0.06}},
+  {"op":"multires","level":0,"sculpt":{"brush":"grab","center":[0,0,-0.5],"offset":[0,0.07,0],"radius":0.5}}
+]
+```
+
+- В `multires.sculpt` без `level` редактируется самый детальный уровень. Отдельная операция `sculpt` редактирует основу. Создавайте морфы на уровне 0. Для удаления смещений только с уровня 2 выполните `{"op":"multires","level":2,"clear_level":true}`.
+- Листы `model sheet --level N` показывают указанный уровень. `--raw` отключает сразу все модификаторы. В `model describe` поле `detailVertices` содержит число вершин с сохранёнными смещениями от уровня 1 до последнего.
+- Перед операциями, меняющими топологию основы, сохраните копию исходника и примените `apply_modifiers`. Это объединит уровни в одну сетку. При экспорте GLB движок вычисляет самый детальный уровень и оставляет исходный `.zmodel` редактируемым.
+
+### Карты материала и перенос высоты в геометрию
+
+Поле `channel` операции `paint` определяет, куда записывать результат. У каждого канала независимые слои в рецепте. По умолчанию используется самый детальный уровень скульптуры до остальных модификаторов. Если точки взяты с основы, укажите `level:0`. Для продолжения покраски сохраняйте тот же размер карты.
+
+| Канал | Значение мазка | Хранение |
+|---|---|---|
+| `albedo` | `color:[r,g,b]` в sRGB, 0–255 | Базовый цвет |
+| `normal` | `normal:[x,y,z]` в касательном пространстве, z ≥ 0, либо RGB `color` | Нормализованный вектор в RGB, нейтральный фон [128,128,255] |
+| `roughness` | `value` от 0 до 1, от гладкой до матовой поверхности | Канал G в metallic-roughness. R и B сохраняются, прежний множитель шероховатости учитывается в G |
+| `height` | `value` от 0 до 1, нейтральное значение 0.5 | Одноканальные данные в серой RGB-карте. При экспорте GLB индекс текстуры записан в `material.extras.zengineHeightTexture.index` |
+
+Укажите `base_value` для нового фона скалярной карты. Без него операция продолжит текущую карту. Команда `{"op":"displace","material":0,"level":3,"strength":0.04,"midlevel":0.5}` сдвигает вершины вдоль нормалей на разность между высотой и нейтральным уровнем, умноженную на `strength`. Отсчёты на UV-швах усредняются. Высота и нейтральный уровень квантованы до 8 бит. Смещение применяется один раз за операцию, повторные операции суммируются. Для воспроизведения рельефа в сторонних программах используйте `displace` до экспорта GLB. Само поле `extras` не включает смещение в других рендерах.
+
+В [примере медальона](modeling/medallion.json) растительный орнамент нанесён на четыре карты. После переноса высоты на уровень 4 изменены общая выпуклость на уровне 1 и силуэт на уровне 0. Уровни можно сравнить в режиме `clay` без влияния текстур. Запустите команды из корня репозитория в PowerShell, указав путь к своему проекту.
+
+```powershell
+zengine -p C:\Games\Demo model build docs/modeling/medallion.json Assets/Medallion.zmodel --check --json
+zengine -p C:\Games\Demo model sheet Assets/Medallion.zmodel base.png --level 0 --mode clay --no-wireframe
+zengine -p C:\Games\Demo model sheet Assets/Medallion.zmodel detail.png --level 4 --mode clay --no-wireframe
+zengine -p C:\Games\Demo model sheet Assets/Medallion.zmodel result.png --mode color --no-wireframe
+zengine -p C:\Games\Demo model sheet Assets/Medallion.zmodel normals.png --mode normal_map --no-wireframe
+zengine -p C:\Games\Demo model export Assets/Medallion.zmodel roughness.png --map roughness --material 0
+zengine -p C:\Games\Demo model export Assets/Medallion.zmodel height.png --map height
+zengine -p C:\Games\Demo model export Assets/Medallion.zmodel normal.png --map normal
+zengine -p C:\Games\Demo model export Assets/Medallion.zmodel Medallion.glb
+```
+
+Для просмотра на поверхности используйте `--mode normal_map`, `--mode roughness` и `--mode height`. Режим `normals` остаётся диагностикой геометрии. Экспорт через `--map` даёт саму текстуру PNG без освещения и интерфейса. Шероховатость экспортируется в оттенках серого.
+
 ## Работа из C# (`ZEngine.Modeling`)
 
 ```csharp
@@ -143,4 +196,20 @@ newt.Paint([new { name = "Cheeks", strokes = new[] {
 using var preview = newt.RenderSheet("Temp/cheeks.png",
     new { mode = "color", wireframe = false, picks = new[] { new[] { 256, 256 } } });
 newt.Save("Assets/NewtPainted.zmodel");
+```
+
+В этом примере карта высоты поднимает рельеф на втором уровне, а кисть `grab` меняет основу.
+
+```csharp
+using var model = ModelSession.Create("SurfaceSample",
+    new { kind = "plane", width = 2, depth = 2, segs_x = 4, segs_z = 4 });
+model.Multires(levels: 2);
+model.PaintMap("height", [new { strokes = new[] {
+    new { value = 1f, points = new[] { new[] { 0f, 0f, 0f } }, radius = 0.4f, distance = "surface" }
+} }], size: 128);
+model.Displace(0.25f, level: 2);
+model.Multires(level: 0, sculpt: new { brush = "grab", center = new[] { 0, 0, 0 },
+    radius = 1f, offset = new[] { 0f, 0.12f, 0f } });
+model.Save("Assets/SurfaceSample.zmodel");
+using var map = ModelTools.ExportMap("Assets/SurfaceSample.zmodel", "Temp/SampleHeight.png", "height");
 ```

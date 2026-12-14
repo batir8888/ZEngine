@@ -23,6 +23,10 @@ pub enum SheetMode {
     Clay,
     /// Studio lighting with material colours and embedded albedo maps.
     Color,
+    /// Unlit tangent-space normal map, packed roughness channel or scalar height.
+    NormalMap,
+    Roughness,
+    Height,
     /// High-contrast hidden-line polygonal wireframe on light background.
     Wireframe,
     /// World-space surface normals (instantly exposes inverted faces).
@@ -53,6 +57,9 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SheetOpts {
+    /// Inspect a multires level without touching the stored layers or export resolution.
+    #[serde(default)]
+    pub level: Option<usize>,
     /// Absolute pixel coordinates in the output PNG. The origin is at top left.
     #[serde(default)]
     pub picks: Vec<[u32; 2]>,
@@ -89,6 +96,7 @@ pub struct SheetOpts {
 impl Default for SheetOpts {
     fn default() -> Self {
         Self {
+            level: None,
             picks: Vec::new(),
             views: default_views(),
             tile_size: default_tile_size(),
@@ -157,7 +165,28 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
         if !part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly) {
             continue;
         }
-        let eval = doc.world_mesh(part, opts.evaluated);
+        let mut preview;
+        let source = if let Some(level) = opts.level
+            && crate::multires::stack(part).is_some()
+        {
+            if !opts.evaluated {
+                return Err(ModelError::invalid("level is incompatible with raw preview"));
+            }
+            preview = part.clone();
+            if let crate::Modifier::Multires { stack } = &mut preview.modifiers[0] {
+                if level > stack.layers.len() {
+                    return Err(ModelError::invalid("preview level out of range"));
+                }
+                stack.layers.truncate(level);
+                if level == 0 {
+                    preview.modifiers.remove(0);
+                }
+            }
+            &preview
+        } else {
+            part
+        };
+        let eval = doc.world_mesh(source, opts.evaluated);
         if !opts.picks.is_empty() {
             owners.extend(eval.face_ids().map(|fid| (index, fid)));
         }
@@ -166,20 +195,30 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
     apply_morphs_and_pose(&mut combined, &doc.skeleton, &opts.morph_weights, &opts.pose);
     let weight_bone_idx = opts.weight_bone.as_deref().and_then(|n| doc.skeleton.find_bone(n));
     let mut palette = Vec::new();
-    if opts.mode == SheetMode::Color {
+    if matches!(opts.mode, SheetMode::Color | SheetMode::NormalMap | SheetMode::Height | SheetMode::Roughness) {
         let mut images = BTreeMap::new();
-        for mat in &doc.materials {
-            let image = if let Some(TextureSlot::Embedded(i)) = mat.albedo_texture {
+        let mut load = |slot: &Option<TextureSlot>| -> Result<Atlas> {
+            if let Some(TextureSlot::Embedded(i)) = *slot {
                 if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(i) {
-                    let tex = doc.textures.get(i).ok_or_else(|| ModelError::invalid("missing embedded albedo"))?;
+                    let tex = doc.textures.get(i).ok_or_else(|| ModelError::invalid("missing embedded texture"))?;
                     let img = image::load_from_memory(&tex.png_bytes).map_err(|e| ModelError::io(e.to_string()))?;
                     entry.insert(std::sync::Arc::new(img.to_rgb8()));
                 }
-                Some(images[&i].clone())
+                Ok(Some(images[&i].clone()))
             } else {
-                None
-            };
-            palette.push(Swatch { base: mat.base_color, image, roughness: mat.roughness, emissive: mat.emissive });
+                Ok(None)
+            }
+        };
+        for mat in &doc.materials {
+            palette.push(Swatch {
+                base: mat.base_color,
+                image: load(&mat.albedo_texture)?,
+                roughness: mat.roughness,
+                emissive: mat.emissive,
+                normal: load(&mat.normal_texture)?,
+                packed: load(&mat.metallic_roughness_texture)?,
+                height: load(&mat.height_texture)?,
+            });
         }
     }
     let mut report = render_sheet(&combined, opts, weight_bone_idx, out_png, palette)?;
@@ -444,20 +483,53 @@ struct RenderScene {
     edges: Vec<RenderEdge>,
 }
 
+type Atlas = Option<std::sync::Arc<RgbImage>>;
+
 struct Swatch {
     base: [f32; 4],
-    image: Option<std::sync::Arc<RgbImage>>,
+    image: Atlas,
+    normal: Atlas,
+    packed: Atlas,
+    height: Atlas,
     roughness: f32,
     emissive: [f32; 3],
 }
 
+fn sample_map(img: &Atlas, uv: Vec2, default: [u8; 3]) -> [u8; 3] {
+    img.as_ref().map_or(default, |img| {
+        let texel = |a: f32, size: u32| ((a.rem_euclid(1.0) * size as f32) as u32).min(size - 1);
+        img.get_pixel(texel(uv.x, img.width()), texel(uv.y, img.height())).0
+    })
+}
+
 impl Swatch {
+    fn mapped_normal(&self, tri: &RenderTri, uv: Vec2, n: Vec3) -> Vec3 {
+        if self.normal.is_none() {
+            return n;
+        }
+        let [a, b, c] = tri.uv;
+        let du = b - a;
+        let dv = c - a;
+        let det = du.x * dv.y - du.y * dv.x;
+        if det.abs() < 1e-12 {
+            return n;
+        }
+        let [a, b, c] = tri.p;
+        let tangent = ((b - a) * dv.y - (c - a) * du.y) / det;
+        let tangent = (tangent - n * tangent.dot(n)).normalize();
+        let bitangent = n.cross(tangent) * det.signum();
+        let [x, y, z] = sample_map(&self.normal, uv, [128, 128, 255]).map(|v| v as f32 / 127.5 - 1.0);
+        (tangent * x + bitangent * y + n * z).normalize()
+    }
+
+    fn rough(&self, uv: Vec2) -> f32 {
+        (self.roughness * sample_map(&self.packed, uv, [255; 3])[1] as f32 / 255.0).clamp(0.0, 1.0)
+    }
+
     fn shade(&self, uv: Vec2, light: f32, gloss: f32) -> Rgb<u8> {
-        let rgb = self.image.as_ref().map_or([255; 3], |img| {
-            let texel = |a: f32, size: u32| ((a.rem_euclid(1.0) * size as f32) as u32).min(size - 1);
-            img.get_pixel(texel(uv.x, img.width()), texel(uv.y, img.height())).0
-        });
-        let spec = gloss.powf(8.0 + 96.0 * (1.0 - self.roughness.clamp(0.0, 1.0))) * 0.16;
+        let rgb = sample_map(&self.image, uv, [255; 3]);
+        let roughness = self.rough(uv);
+        let spec = gloss.powf(8.0 + 96.0 * (1.0 - roughness)) * (0.32 - 0.28 * roughness);
         let channel = |i: usize| {
             let linear = (rgb[i] as f32 / 255.0).powf(2.2) * self.base[i];
             (linear * light + spec + self.emissive[i]).max(0.0).powf(1.0 / 2.2)
@@ -720,23 +792,27 @@ fn render_tile(
                         uv: [uv.x, uv.y],
                     });
                 }
+                let swatch = scene.palette.get(tri.material as usize);
                 let color = if tri.highlighted {
                     let ndl = n.dot(key_dir).abs().max(0.25);
                     rgb_f(0.92 * ndl + 0.08, 0.16 * ndl, 0.16 * ndl)
                 } else {
                     match mode {
                         SheetMode::Wireframe => Rgb([232, 236, 242]),
+                        SheetMode::NormalMap => {
+                            Rgb(swatch.map_or([128, 128, 255], |s| sample_map(&s.normal, uv, [128, 128, 255])))
+                        }
+                        SheetMode::Height => Rgb(swatch.map_or([128; 3], |s| sample_map(&s.height, uv, [128; 3]))),
+                        SheetMode::Roughness => Rgb([swatch.map_or(128, |s| (s.rough(uv) * 255.0).round() as u8); 3]),
                         SheetMode::Color => {
+                            let n = swatch.map_or(n, |s| s.mapped_normal(tri, uv, n));
                             let sn = if n.dot(cam.forward) > 0.0 { -n } else { n };
                             let light = 0.27
                                 + 0.68 * sn.dot(key_dir).max(0.0)
                                 + 0.22 * sn.dot(fill_dir).max(0.0)
                                 + 0.22 * sn.dot(rim_dir).max(0.0);
                             let gloss = sn.dot((key_dir - cam.forward).normalize()).max(0.0);
-                            scene
-                                .palette
-                                .get(tri.material as usize)
-                                .map_or_else(|| rgb_f(light, light, light), |s| s.shade(uv, light, gloss))
+                            swatch.map_or_else(|| rgb_f(light, light, light), |s| s.shade(uv, light, gloss))
                         }
                         SheetMode::Clay => {
                             let is_back = n.dot(-cam.forward) < 0.0;

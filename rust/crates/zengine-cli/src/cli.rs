@@ -1767,9 +1767,12 @@ pub enum ModelCmd {
     Sheet {
         model: String,
         out: PathBuf,
-        /// clay | color | wireframe | normals | uv_checker | weights | pbr
+        /// clay | color | normal_map | height | roughness | wireframe | normals | uv_checker | weights | pbr
         #[arg(long)]
         mode: Option<String>,
+        /// Preview a multires level (0 = base cage, default = finest)
+        #[arg(long, conflicts_with = "raw")]
+        level: Option<usize>,
         #[arg(long)]
         tile_size: Option<u32>,
         /// View names (repeatable: front, side, top, persp, back, left, bottom, persp_back)
@@ -1806,6 +1809,12 @@ pub enum ModelCmd {
     Export {
         model: String,
         out: PathBuf,
+        /// Export a PNG map instead of the model (albedo, normal, roughness, height)
+        #[arg(long)]
+        map: Option<String>,
+        /// Source material slot for --map (default 0)
+        #[arg(long, requires = "map")]
+        material: Option<u16>,
         #[command(flatten)]
         w: DryRun,
     },

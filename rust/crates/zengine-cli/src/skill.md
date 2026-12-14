@@ -140,6 +140,17 @@ All brush coordinates are part-local in metres. Use these operations with `model
 - Paint on unique UVs: `{"op":"paint","material":0,"size":512,"layers":[{"name":"Blush","opacity":0.6,"strokes":[{"color":[255,96,64],"points":[[0.15,0,-0.25]],"radius":0.12,"symmetry":"x"}]}]}`.
   Material colour multiplies the atlas. Shared materials are copied, so reuse the returned material index.
   Check `color` and `uv_checker` before exporting. Full recipes: `docs/modeling/camera.json` and `docs/modeling/newt.json`.
+- Allocate a multires cage with `{"op":"multires","levels":3}`. Add detail with
+  `{"op":"multires","level":3,"sculpt":{"brush":"relief","points":[[0,0,-0.5]],"radius":0.08,"height":0.02,"distance":"surface"}}`.
+  Edit `level:0` or use ordinary sculpt for the coarse shape. Inspect with `model sheet ... --level 0` through the finest level.
+  Detail is attached to subdivided surface frames. Apply modifiers before changing cage topology. `clear_level:true` clears one detail layer.
+- For nearby folds use `"distance":"surface"` on relief brushes and individual paint strokes. Use points from the same
+  displayed level on the intended surface. Paths follow face adjacency across UV seams. Use closely spaced points on sharp bends.
+- Paint `channel:"normal"` with stroke `normal:[x,y,z]` in tangent space. Paint `"roughness"` or `"height"` with
+  `value:0..1` and optional scalar background `base_value`. Use `model sheet --mode normal_map|roughness|height`,
+  `model export Hero.zmodel map.png --map normal|roughness|height --material 0`, or
+  `{"op":"displace","material":0,"strength":0.04,"level":3}` to convert a height map to actual relief.
+  See `docs/modeling/medallion.json` and `docs/modeling/folds.json` for complete examples.
 
 ## Performance
 

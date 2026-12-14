@@ -190,7 +190,7 @@ pub fn apply_sculpt(mesh: &mut BMesh, op: &SculptOp) -> Result<usize> {
             crate::warp::warp(mesh, controls, *radius, *symmetry, mask.as_ref(), morph.as_deref())
         }
         SculptOp::Relief { path, height, mask_tag } => {
-            path.validate()?;
+            let footprint = crate::stroke::Footprint::new(path, mesh, &mut None, false)?;
             if !height.is_finite() {
                 return Err(ModelError::invalid("relief height must be finite"));
             }
@@ -206,7 +206,7 @@ pub fn apply_sculpt(mesh: &mut BMesh, op: &SculptOp) -> Result<usize> {
                     continue;
                 }
                 let normal = mesh.vert_normal(id);
-                let amount = path.sample(mesh.pos(id), normal) * height;
+                let amount = footprint.vertex(id, mesh.pos(id), normal) * height;
                 if amount != 0.0 && normal != Vec3::ZERO {
                     displacements.push((id, normal * amount));
                 }

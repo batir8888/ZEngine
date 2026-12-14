@@ -299,6 +299,23 @@ pub enum RecipeStep {
         #[serde(flatten)]
         sculpt: SculptOp,
     },
+    Multires {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(flatten)]
+        edit: crate::multires::Edit,
+    },
+    Displace {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(default)]
+        material: u16,
+        strength: f32,
+        #[serde(default = "default_half")]
+        midlevel: f32,
+        #[serde(default)]
+        level: Option<usize>,
+    },
     Paint {
         #[serde(default)]
         part: Option<String>,
@@ -417,6 +434,32 @@ pub fn execute_recipe(recipe: &Recipe) -> Result<(ModelDocument, Vec<StepReport>
 }
 
 pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) -> Result<StepReport> {
+    // A detail index is meaningful only on the original cage topology.
+    match step {
+        RecipeStep::Extrude { part, .. }
+        | RecipeStep::ExtrudeAlong { part, .. }
+        | RecipeStep::Inset { part, .. }
+        | RecipeStep::Bevel { part, .. }
+        | RecipeStep::LoopCut { part, .. }
+        | RecipeStep::Slice { part, .. }
+        | RecipeStep::BridgeFaces { part, .. }
+        | RecipeStep::CapHole { part, .. }
+        | RecipeStep::Spin { part, .. }
+        | RecipeStep::Subdivide { part, .. }
+        | RecipeStep::DeleteFaces { part, .. }
+        | RecipeStep::DissolveEdges { part, .. }
+        | RecipeStep::MergeByDistance { part, .. }
+        | RecipeStep::Halve { part, .. }
+        | RecipeStep::RecalcNormals { part }
+            if crate::multires::stack(doc.part_or_default(part.as_deref())?).is_some() =>
+        {
+            return Err(ModelError::topology("apply multires before changing cage topology"));
+        }
+        RecipeStep::AddModifier { modifier: Modifier::Multires { .. }, .. } => {
+            return Err(ModelError::invalid("use the multires operation to allocate detail levels"));
+        }
+        _ => {}
+    }
     let mut details = BTreeMap::new();
     let op_name = match step {
         RecipeStep::NewPart { name, primitive, role, parent, position, rotation_deg, scale } => {
@@ -711,6 +754,19 @@ pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) ->
             let moved = sculpt::apply_sculpt(&mut p.mesh, sculpt)?;
             details.insert("moved".into(), moved);
             "sculpt"
+        }
+        RecipeStep::Multires { part, edit } => {
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            let (count, level, moved) = crate::multires::apply(p, edit)?;
+            details.insert("levels".into(), count);
+            details.insert("level".into(), level);
+            details.insert("moved".into(), moved);
+            "multires"
+        }
+        RecipeStep::Displace { part, material, strength, midlevel, level } => {
+            let moved = crate::paint::displace(doc, part.as_deref(), *material, *strength, *midlevel, *level)?;
+            details.insert("moved".into(), moved);
+            "displace"
         }
         RecipeStep::Paint { part, paint } => {
             let result = crate::paint::paint(doc, part.as_deref(), paint)?;

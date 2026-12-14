@@ -809,8 +809,14 @@ pub const METHODS: &[Method] = &[
         "model.export",
         Assets,
         true,
-        "Export an evaluated .zmodel into a standard glTF 2.0 binary (.glb)",
-        [req("model", "string", "Source .zmodel path or GUID"), req("out", "string", "Output .glb path"), DRY,]
+        "Export an evaluated .zmodel into GLB or one embedded material map into PNG",
+        [
+            req("model", "string", "Source .zmodel path or GUID"),
+            req("out", "string", "Output GLB or PNG path"),
+            opt("map", "string", "albedo, normal, roughness or height"),
+            opt("material", "integer", "Material slot, default 0"),
+            DRY,
+        ]
     ),
     m!(
         "model.pbr_sheet",

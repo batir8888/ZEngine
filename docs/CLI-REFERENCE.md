@@ -1302,7 +1302,8 @@ mode: offline · control-server method `model.sheet`
 |---|---|---|
 | `<MODEL>` | required |  |
 | `<OUT>` | required |  |
-| `--mode <MODE>` |  | clay \| color \| wireframe \| normals \| uv_checker \| weights \| pbr |
+| `--mode <MODE>` |  | clay \| color \| normal_map \| height \| roughness \| wireframe \| normals \| uv_checker \| weights \| pbr |
+| `--level <LEVEL>` |  | Preview a multires level (0 = base cage, default = finest) |
 | `--tile-size <TILE_SIZE>` |  |  |
 | `--view <VIEWS> …` |  | View names (repeatable: front, side, top, persp, back, left, bottom, persp_back) |
 | `--pick <PICKS> …` |  | Sample a CPU sheet pixel x,y (repeatable, absolute PNG coordinates from top left) |
@@ -1339,6 +1340,8 @@ mode: offline · writes the project · control-server method `model.export`
 |---|---|---|
 | `<MODEL>` | required |  |
 | `<OUT>` | required |  |
+| `--map <MAP>` |  | Export a PNG map instead of the model (albedo, normal, roughness, height) |
+| `--material <MATERIAL>` |  | Source material slot for --map (default 0) |
 | `--dry-run` |  | Only report what would change; nothing is written |
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
