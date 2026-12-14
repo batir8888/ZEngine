@@ -51,6 +51,10 @@ NS_PREFIX = OrderedDict([
     ('ZEngine.Rendering', 'Rendering-'),
     ('ZEngine.Rendering.Universal', 'Rendering-'),
     ('ZEngine.VFX', 'VFX-'),
+    ('ZEngine.Entities', 'Entities-'),
+    ('ZEngine.Transforms', 'Transforms-'),
+    ('ZEngine.Modeling', 'Modeling-'),
+    ('ZEngine.Serialization', 'Serialization-'),
     ('ZEngineEditor', 'Editor-'),
     ('ZEngineEditor.AssetImporters', 'Editor-'),
     ('ZEngineEditor.EditorTools', 'Editor-'),
@@ -81,6 +85,10 @@ NS_TITLE = {
     'ZEngine.Rendering': ('ZEngine.Rendering', 'Конвейер рендера и его настройки.'),
     'ZEngine.Rendering.Universal': ('ZEngine.Rendering.Universal', 'Компоненты универсального конвейера рендера.'),
     'ZEngine.VFX': ('ZEngine.VFX', 'Графы визуальных эффектов (VisualEffect).'),
+    'ZEngine.Entities': ('ZEngine.Entities', 'ECS (Entity Component System): World, EntityManager, SystemBase, ISystem, запросы и буферы команд.'),
+    'ZEngine.Transforms': ('ZEngine.Transforms', 'ECS-компоненты трансформаций: LocalTransform, LocalToWorld, Parent.'),
+    'ZEngine.Modeling': ('ZEngine.Modeling', 'Программное моделирование, сессии правки сеток и рендер листов видов (ModelSession, ModelTools).'),
+    'ZEngine.Serialization': ('ZEngine.Serialization', 'Атрибуты совместимости сериализации (FormerlySerializedAsAttribute).'),
     'ZEngineEditor': ('ZEngineEditor', 'API расширения редактора: окна, Inspector, SerializedObject, Handles, Undo, Selection.'),
     'ZEngineEditor.AssetImporters': ('ZEngineEditor.AssetImporters', 'Импорт ассетов: ScriptedImporter, AssetPostprocessor, настройки импортёров.'),
     'ZEngineEditor.EditorTools': ('ZEngineEditor.EditorTools', 'Инструменты сцены (EditorTool).'),
@@ -90,10 +98,14 @@ NS_TITLE = {
 SECTION_OF_NS = [
     ('Runtime', ['ZEngine', 'ZEngine.UI', 'ZEngine.UIElements', 'ZEngine.AI', 'ZEngine.Tilemaps',
                  'ZEngine.InputSystem', 'ZEngine.Networking', 'ZEngine.Playables', 'ZEngine.Animations',
-                 'ZEngine.Audio', 'ZEngine.Timeline', 'ZEngine.Rendering', 'ZEngine.Rendering.Universal', 'ZEngine.VFX']),
-    ('Задания, Burst и коллекции', ['ZEngine.Jobs', 'ZEngine.Jobs.LowLevel.Unsafe', 'ZEngine.Collections',
-                                   'ZEngine.Collections.LowLevel.Unsafe', 'ZEngine.Burst', 'ZEngine.Burst.CompilerServices']),
-    ('Инструменты и жизненный цикл', ['ZEngine.Scripting.LifecycleManagement', 'ZEngine.Testing', 'ZEngine.Build']),
+                 'ZEngine.Audio', 'ZEngine.Timeline', 'ZEngine.Rendering', 'ZEngine.Rendering.Universal',
+                 'ZEngine.VFX', 'ZEngine.Serialization']),
+    ('ECS, задания, Burst и коллекции', ['ZEngine.Entities', 'ZEngine.Transforms', 'ZEngine.Jobs',
+                                         'ZEngine.Jobs.LowLevel.Unsafe', 'ZEngine.Collections',
+                                         'ZEngine.Collections.LowLevel.Unsafe', 'ZEngine.Burst',
+                                         'ZEngine.Burst.CompilerServices']),
+    ('Инструменты и жизненный цикл', ['ZEngine.Modeling', 'ZEngine.Scripting.LifecycleManagement',
+                                      'ZEngine.Testing', 'ZEngine.Build']),
     ('Редактор', ['ZEngineEditor', 'ZEngineEditor.AssetImporters', 'ZEngineEditor.EditorTools', 'ZEngineEditor.Overlays']),
 ]
 
@@ -171,7 +183,7 @@ def type_md(tstr, ctx_ns):
         if ref is not None:
             suffix = m.group(2)
             return link(ref['slug'], m.group(1)) + ('`' + suffix + '`' if suffix else '')
-    return '`' + tstr.replace('|', '\|') + '`'
+    return '`' + tstr.replace('|', '\\|') + '`'
 
 
 def esc_cell(s):
@@ -190,27 +202,38 @@ def cat(title, names):
     CATS[title] = set(names)
 
 
-cat('Основа', ['Object', 'GameObject', 'Component', 'Behaviour', 'MonoBehaviour', 'Transform', 'AssetObject', 'Scene', 'SceneManager',
-           'TextAsset', 'Space', 'PrimitiveType', 'FindObjectsInactive', 'FindObjectsSortMode'])
-cat('Корутины и асинхронные операции', ['Coroutine', 'YieldInstruction', 'WaitForSeconds', 'WaitForEndOfFrame', 'WaitForFixedUpdate',
-                                          'WaitUntil', 'WaitWhile', 'AsyncOperation'])
-cat('Приложение и система', ['Application', 'Time', 'Debug', 'Screen', 'Cursor', 'CursorLockMode', 'PlayerPrefs', 'SystemInfo',
-                             'QualitySettings', 'RuntimeInitializeLoadType'])
-cat('Ввод', ['Input', 'KeyCode', 'Gamepad', 'GamepadButton', 'Pen', 'Touch', 'TouchPhase', 'TouchType'])
-cat('Математика и геометрия', ['Vector2', 'Vector3', 'Vector4', 'Vector2Int', 'Vector3Int', 'Quaternion', 'Matrix4x4', 'Mathf', 'Color',
-                               'Color32', 'Rect', 'Bounds', 'BoundsInt', 'Plane', 'Ray', 'Pose', 'LayerMask', 'Random'])
-cat('Физика 3D', ['Rigidbody', 'Collider', 'BoxCollider', 'SphereCollider', 'CapsuleCollider', 'MeshCollider', 'CharacterController',
-              'Joint', 'FixedJoint', 'HingeJoint', 'SpringJoint', 'Physics', 'RaycastHit', 'RaycastCommand', 'Collision', 'ContactPoint',
-              'ForceMode', 'RigidbodyConstraints', 'QueryTriggerInteraction', 'CollisionFlags'])
+cat('Основа', ['Object', 'GameObject', 'Component', 'Behaviour', 'MonoBehaviour', 'Transform', 'AssetObject',
+           'ScriptableObject', 'Resources', 'Scene', 'SceneManager', 'SceneLoadOperation', 'SceneReference',
+           'LoadSceneMode', 'EntityId', 'TextAsset', 'Space', 'PrimitiveType', 'FindObjectsInactive', 'FindObjectsSortMode'])
+cat('Корутины и асинхронные операции', ['Coroutine', 'YieldInstruction', 'WaitForSeconds', 'WaitForSecondsRealtime',
+                                          'WaitForEndOfFrame', 'WaitForFixedUpdate', 'WaitUntil', 'WaitWhile', 'AsyncOperation'])
+cat('Приложение и система', ['Application', 'Time', 'Debug', 'Screen', 'ScreenCapture', 'Cursor', 'CursorLockMode',
+                             'CursorMode', 'PlayerPrefs', 'SystemInfo', 'QualitySettings', 'RuntimeInitializeLoadType'])
+cat('Ввод', ['Input', 'KeyCode', 'Gamepad', 'GamepadButton', 'GamepadType', 'Pen', 'Touch', 'TouchPhase', 'TouchType'])
+MATH_RE = re.compile(r'^(bool|int|uint|float|double|half)[234](x[234])?$')
+cat('Математика и геометрия', [t['name'] for t in types if t['namespace'] == 'ZEngine' and
+                               (MATH_RE.match(t['name']) or t['name'] in (
+                                   'half', 'quaternion', 'math', 'noise', 'Color', 'Color32',
+                                   'Rect', 'Bounds', 'BoundsInt', 'Plane', 'Ray', 'Pose', 'LayerMask', 'Random'))])
+cat('Физика 3D и ткань', ['Rigidbody', 'Collider', 'BoxCollider', 'SphereCollider', 'CapsuleCollider', 'MeshCollider',
+                          'CharacterController', 'Joint', 'FixedJoint', 'HingeJoint', 'SpringJoint', 'Physics',
+                          'RaycastHit', 'RaycastCommand', 'Collision', 'ContactPoint', 'ForceMode',
+                          'RigidbodyConstraints', 'QueryTriggerInteraction', 'CollisionFlags'] +
+                         [t['name'] for t in types if t['namespace'] == 'ZEngine' and t['name'].startswith('Cloth')])
 cat('Физика 2D', [t['name'] for t in types if t['namespace'] == 'ZEngine' and
               (t['name'].endswith('2D') or t['name'] in ('Physics2D',))])
-cat('Графика', ['Camera', 'Light', 'LightType', 'MeshRenderer', 'Material', 'MaterialPropertyBlock', 'Mesh', 'Texture2D', 'FilterMode',
-            'TextureWrapMode', 'Shader', 'ComputeShader', 'ComputeBuffer', 'ParticleSystem', 'Gizmos', 'GUI', 'GUILayout',
-            'GUILayoutOption', 'GUIContent'])
-cat('Звук', ['AudioSource', 'AudioListener', 'AudioMixer', 'AudioReverbZone', 'AudioRolloffMode'])
+cat('Графика', ['Camera', 'CameraClearFlags', 'AntiAliasingMode', 'Light', 'LightType', 'LightmapBakeType',
+            'ReflectionProbe', 'ReflectionProbeRefresh', 'MeshRenderer', 'SkinnedMeshRenderer', 'SpriteRenderer',
+            'Sprite', 'SpriteDrawMode', 'Material', 'MaterialPropertyBlock', 'Mesh', 'Texture', 'Texture2D',
+            'RenderTexture', 'FilterMode', 'TextureWrapMode', 'Shader', 'ComputeShader', 'ComputeBuffer',
+            'Graphics', 'Font', 'ParticleSystem', 'Gizmos', 'GUI', 'GUILayout', 'GUILayoutOption', 'GUIContent'])
+cat('Звук', ['AudioSource', 'AudioClip', 'AudioListener', 'AudioMixer', 'AudioReverbZone', 'AudioRolloffMode'])
 cat('Анимация', ['Animator', 'AnimationClip', 'AnimationEvent'])
 cat('Сетка и тайлы', ['Grid', 'GridLayout', 'Tile', 'TileBase', 'TileKind'])
-cat('Атрибуты', [t['name'] for t in types if t['namespace'] == 'ZEngine' and t['name'].endswith('Attribute')])
+cat('Атрибуты и инспектор', [t['name'] for t in types if t['namespace'] == 'ZEngine' and
+                             (t['name'].endswith('Attribute') or t['name'] in (
+                                 'ButtonSizes', 'InfoMessageType', 'IValueDropdownItem',
+                                 'ValueDropdownItem<T>', 'ValueDropdownList<T>'))])
 
 
 def category_of(t):
@@ -638,7 +661,7 @@ def expand_links(text, ctx_ns='ZEngine'):
     parts = re.split(r'(```.*?```)', text, flags=re.S)
     for i in range(0, len(parts), 2):
         def rep(m):
-            target, _, label = m.group(1).replace('\|', '|').partition('|')
+            target, _, label = m.group(1).replace('\\|', '|').partition('|')
             target = target.strip()
             if target in by_slug:
                 return link(target, label or by_slug[target]['name'])

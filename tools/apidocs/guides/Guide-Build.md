@@ -4,7 +4,8 @@
 Development Build (символ `DEVELOPMENT_BUILD`), папка вывода. Повторная сборка копирует только изменённые файлы.
 Отчёт показывает размер по категориям и файлам и время этапов; **Build And Run** (`Ctrl+B`) запускает плеер.
 
-* Платформа одна — Windows x64; скрипты исполняются на CoreCLR (JIT).
+* Платформы: **Windows x64** (Direct3D 12, Vulkan), **Linux x86_64** (Vulkan) и **Web** (WebGPU, WebGL 2).
+* Бэкенды скриптов: **CoreCLR** (JIT, кросс-сборка на Windows и Linux), **NativeAOT** (машинный код без рантайма .NET, на целевой ОС) и **интерпретатор Mono** (веб-сборки, 1 или много потоков).
 * **Dedicated Server Build** — плеер без окна, графики и звука; в скриптах доступны `ZENGINE_SERVER` и
   `Application.isBatchMode`.
 * Сцены с тегом `EditorOnly` и editor-only сборки в игру не попадают.
@@ -42,6 +43,7 @@ class StampVersion : IPreprocessBuildWithReport, IPostprocessBuildWithReport
 
 | Команда | Что делает |
 |---|---|
+| `zengine -p <папка> build --profile <имя>` | Сборка по профилю (`--target windows\|linux\|web`, `--backend coreclr\|aot`) |
 | `zengine-editor --project <папка> --build` | Сборка без окна |
 | `zengine-editor --project <папка> --execute-method Namespace.Class.Method` | Вызвать статический метод; код выхода — из `EditorApplication.Exit` |
 | `zengine-editor --project <папка> --run-tests` | Тесты ([[Guide-Testing\|руководство]]) |
