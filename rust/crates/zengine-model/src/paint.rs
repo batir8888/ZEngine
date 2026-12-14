@@ -194,7 +194,13 @@ fn cross(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
 }
 
-fn raster(mesh: &BMesh, faces: &[FaceId], opts: &Paint, img: &mut RgbImage) -> Result<usize> {
+fn raster(
+    mesh: &BMesh,
+    faces: &[FaceId],
+    opts: &Paint,
+    img: &mut RgbImage,
+    projector: Option<&crate::screen::Projector>,
+) -> Result<usize> {
     let mut bvh = None;
     let mut prepared = Vec::new();
     for layer in &opts.layers {
@@ -257,13 +263,23 @@ fn raster(mesh: &BMesh, faces: &[FaceId], opts: &Paint, img: &mut RgbImage) -> R
                     mask[idx] = true;
                     let point = p[0] * u + p[1] * v + p[2] * w;
                     let sn = (n[0] * u + n[1] * v + n[2] * w).normalize();
-                    let texel = Texel { face: fid, p: point, n: sn };
+                    let (sample, alpha) = if let Some(camera) = projector {
+                        let Some(pixel) = camera.project(point) else { continue };
+                        pixel
+                    } else {
+                        (point, 1.)
+                    };
+                    let texel = Texel { face: fid, p: sample, n: sn };
                     let mut rgb = img.get_pixel(x, y).0.map(|c| c as f32 / 255.0);
+                    let original = rgb;
                     let mut touched = false;
                     for layer in &layers {
                         touched |= layer.composite(&texel, &mut rgb);
                     }
                     if touched {
+                        for (c, b) in rgb.iter_mut().zip(original) {
+                            *c = b + (*c - b) * alpha
+                        }
                         img.put_pixel(x, y, Rgb(opts.channel.encode(rgb)));
                         count += 1;
                     }
@@ -286,6 +302,30 @@ fn raster(mesh: &BMesh, faces: &[FaceId], opts: &Paint, img: &mut RgbImage) -> R
 }
 
 pub fn paint(doc: &mut ModelDocument, part: Option<&str>, opts: &Paint) -> Result<PaintReport> {
+    paint_inner(doc, part, opts, None)
+}
+
+pub fn project(doc: &mut ModelDocument, part: &str, opts: &Paint, frame: &crate::screen::Frame) -> Result<PaintReport> {
+    if opts.level.unwrap_or(0) != 0 {
+        return Err(ModelError::invalid("project onto the base cage with level 0"));
+    }
+    for l in &opts.layers {
+        for stroke in &l.strokes {
+            crate::screen::check_path(&stroke.path)?
+        }
+    }
+    let projector = frame.prepare(doc, part)?;
+    let mut opts = opts.clone();
+    opts.level = Some(0);
+    paint_inner(doc, Some(part), &opts, Some(&projector))
+}
+
+fn paint_inner(
+    doc: &mut ModelDocument,
+    part: Option<&str>,
+    opts: &Paint,
+    projector: Option<&crate::screen::Projector>,
+) -> Result<PaintReport> {
     if !(16..=4096).contains(&opts.size) || opts.padding > 32 {
         return Err(ModelError::invalid("paint size must be 16..4096 and padding 0..32"));
     }
@@ -365,7 +405,7 @@ pub fn paint(doc: &mut ModelDocument, part: Option<&str>, opts: &Paint) -> Resul
             pixel[1] = scalar.unwrap_or_else(|| (pixel[1] as f32 * mat.roughness).round() as u8);
         }
     }
-    let painted_texels = raster(mesh, &faces, opts, &mut img)?;
+    let painted_texels = raster(mesh, &faces, opts, &mut img, projector)?;
     if let Some(original) = packed {
         for (dst, src) in img.pixels_mut().zip(original.pixels()) {
             dst[0] = src[0];

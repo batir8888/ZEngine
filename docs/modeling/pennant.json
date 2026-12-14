@@ -1,0 +1,26 @@
+{
+  "name": "Pennant",
+  "materials": [{"name":"Fabric","base_color":[1,1,1,1],"double_sided":true,"roughness":0.7},{"name":"Brass","base_color":[0.88,0.5,0.18,1],"metallic":0.77,"roughness":0.29}],
+  "steps": [
+    {"op":"patch","name":"Silk","material":0,"resolution":[38,46],"controls":[[[-0.61,0.71,0],[-0.41,0.7,-0.16],[-0.22,0.72,0.14],[0,0.7,-0.1],[0.22,0.72,0.14],[0.41,0.7,-0.16],[0.61,0.71,0]],[[-0.64,0.13,-0.18],[-0.47,0.14,0.54],[-0.23,0.12,-0.8250000000000001],[0,0.15,0.855],[0.21,0.14,-0.885],[0.5,0.1,0.5700000000000001],[0.65,0.12,-0.27]],[[-0.62,-0.441,0],[-0.46,-0.493,-0.44],[-0.33,-0.64,0.32],[0,-0.83,-0.3],[0.33,-0.64,0.32],[0.46,-0.493,-0.44],[0.62,-0.441,0]]]},
+    {"op":"screen_edit","part":"Silk","frame":{"view":"front","tile_size":512,"focus":[[-1,-1,-1],[1,1,1]]},"stroke":{"points":[[178,226,0],[205,329,0]],"radius":35},"depth":-0.04,"tag":"crease"},
+    {"op":"sculpt","part":"Silk","brush":"shape","kind":"clay_strips","strength":0.09,"points":[[0.31,0.53,0],[0.19,-0.4,-0.01]],"radius":0.15,"lock_boundary":true},
+    {"op":"drape","part":"Silk","pins":["start"],"fabric":"velvet","frames":32,"iterations":7,"gravity":[0,-9.81,1.3],"damping":0.06},
+    {"op":"project_paint","part":"Silk","frame":{"view":"front","tile_size":512,"focus":[[-1,-1,-1],[1,1,1]]},"paint":{"material":0,"size":512,"base":[19,74,89],"layers":[{"name":"Gold","strokes":[{"points":[[256,159,0],[308,249,0],[256,339,0],[204,249,0],[256,159,0]],"radius":2.8,"hardness":0.75,"color":[245,193,101]},{"points":[[256,184,0],[280,249,0],[256,314,0],[232,249,0],[256,184,0]],"radius":2,"hardness":0.85,"color":[245,193,101]},{"points":[[190,249,0],[256,221,0],[322,249,0],[256,277,0],[190,249,0]],"radius":2,"hardness":0.85,"color":[245,193,101]},{"points":[[256,249,0]],"radius":13,"hardness":0.92,"color":[255,216,143]},{"points":[[256,143,0]],"radius":5,"hardness":1,"color":[249,174,77]},{"points":[[256,355,0]],"radius":5,"hardness":1,"color":[249,174,77]},{"points":[[175,249,0]],"radius":5,"hardness":1,"color":[249,174,77]},{"points":[[337,249,0]],"radius":5,"hardness":1,"color":[249,174,77]},{"points":[[144.39999999999998,97,0],[144.39999999999998,361,0],[168.57999999999998,373,0],[256,391,0]],"radius":1.15,"color":[224,167,84],"hardness":0.8},{"points":[[136,97,0],[136,361,0],[162,373,0],[256,398,0]],"radius":2.3,"color":[224,167,84],"hardness":0.8},{"points":[[367.6,97,0],[367.6,361,0],[343.42,373,0],[256,391,0]],"radius":1.15,"color":[224,167,84],"hardness":0.8},{"points":[[376,97,0],[376,361,0],[350,373,0],[256,398,0]],"radius":2.3,"color":[224,167,84],"hardness":0.8}]}]}},
+    {"op":"bone_chain","names":["Yoke","Skirt","Train"],"points":[[0,0.72,0],[0,0.27,0],[0,-0.26,0],[0,-0.74,0]],"bind":"Silk"},
+    {"op":"smooth_weights","part":"Silk","iterations":3,"factor":0.35,"pins":["start"]},
+    {"op":"lathe","name":"Rod","profile":[[0.026,-0.78],[0.026,0.78]],"segments":18,"material":1,"caps":true},
+    {"op":"path_array","source":"Rod","name":"Rails","path":[[-0.73,0,0.03],[0.73,0,0.03]],"count":2,"hide_source":true},
+    {"op":"lathe","name":"Finial","profile":[[0.037,-0.09],[0.038,-0.05],[0.061,-0.03],[0.061,-0.016],[0.045,-0.012],[0.057,0.011],[0.048,0.043],[0.004,0.117]],"material":1,"segments":24,"caps":true,"sharp_deg":40},
+    {"op":"path_array","source":"Finial","name":"Crown","path":[[-0.73,0.8,0.03],[0.73,0.8,0.03]],"count":2,"hide_source":true},
+    {"op":"lathe","name":"Foot","profile":[[0.111,-0.051],[0.111,-0.024],[0.072,-0.021],[0.055,0.019],[0.043,0.089]],"material":1,"segments":24,"caps":true,"sharp_deg":36},
+    {"op":"path_array","source":"Foot","name":"Plinths","path":[[-0.73,-0.84,0.03],[0.73,-0.84,0.03]],"count":2,"hide_source":true},
+    {"op":"groom","name":"Rail","guides":[[[-0.76,0.71,0.027],[0.76,0.71,0.027]]],"radius":0.026,"flatness":1,"tip":1,"segments":16,"material":1},
+    {"op":"lathe","name":"Rivet","profile":[[0.017,-0.022],[0.019,0.01],[0.011,0.019]],"material":1,"segments":14,"caps":true},
+    {"op":"path_array","source":"Rivet","name":"Seam","path":[[-0.58,0.694,-0.057],[0.58,0.694,-0.057]],"count":13,"hide_source":true},
+    {"op":"groom","name":"Cords","guides":[[[-0.742,0.762,0.012],[-0.826,0.642,-0.033],[-0.877,0.492,-0.05],[-0.809,0.223,-0.045],[-0.823,0.087,-0.049]],[[0.742,0.762,0.012],[0.826,0.642,-0.033],[0.877,0.492,-0.05],[0.809,0.223,-0.045],[0.823,0.087,-0.049]]],"radius":0.0065,"count":4,"turns":5,"curl":0.019,"spread":0.012,"flatness":0.89,"material":1,"steps":14},
+    {"op":"groom","name":"Fringe","guides":[[[-0.823,0.092,-0.049],[-0.825,0.02,-0.049],[-0.822,-0.093,-0.059]],[[0.823,0.092,-0.049],[0.825,0.02,-0.049],[0.822,-0.093,-0.059]]],"count":26,"radius":0.006,"spread":0.029,"flatness":0.85,"tip":0.67,"turns":0.65,"curl":0.023,"clump":0.1,"material":1},
+    {"op":"lathe","name":"Bell","profile":[[0.041,-0.027],[0.04,-0.019],[0.028,0.002],[0.029,0.026],[0.014,0.042]],"material":1,"segments":22,"caps":true},
+    {"op":"path_array","source":"Bell","name":"Ties","path":[[-0.823,0.088,-0.049],[0.823,0.088,-0.049]],"count":2,"hide_source":true}
+  ]
+}
