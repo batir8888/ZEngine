@@ -436,14 +436,35 @@ pub fn cylinder(
         }
     }
 
-    cap_ring(&mut m, &rings[0], cap_bottom, Vec3::new(0.0, -1.0, 0.0), center + Vec3::new(0.0, -height * 0.5, 0.0))?;
-    cap_ring(
-        &mut m,
-        rings.last().unwrap(),
-        cap_top,
-        Vec3::new(0.0, 1.0, 0.0),
-        center + Vec3::new(0.0, height * 0.5, 0.0),
-    )?;
+    for pair in rings.windows(2) {
+        let edge = m.edge_between(pair[0][0], pair[1][0]).unwrap();
+        m.edge_mut(edge).unwrap().seam = true;
+    }
+    if cap_bottom != CapMode::Open || cap_top != CapMode::Open {
+        for id in m.face_ids().collect::<Vec<_>>() {
+            for l in &mut m.face_mut(id).unwrap().loops {
+                l.uv.y = 0.02 + 0.69 * l.uv.y;
+            }
+        }
+        // Keep both caps out of the side chart, independent of world radius.
+        for (ring, cap, dir, x, r) in
+            [(&rings[0], cap_bottom, -1., 0.25, radius_bottom), (rings.last().unwrap(), cap_top, 1., 0.75, radius_top)]
+        {
+            if cap == CapMode::Open {
+                continue;
+            }
+            let caps = cap_ring(&mut m, ring, cap, Vec3::UP * dir, center + Vec3::UP * (dir * height * 0.5))?;
+            for face in caps {
+                for l in &mut m.face_mut(face).unwrap().loops {
+                    l.uv = (l.uv - Vec2::new(0.5, 0.5)) * (0.115 / r.abs().max(1e-8)) + Vec2::new(x, 0.86);
+                }
+            }
+            for i in 0..ring.len() {
+                let edge = m.edge_between(ring[i], ring[(i + 1) % ring.len()]).unwrap();
+                m.edge_mut(edge).unwrap().seam = true;
+            }
+        }
+    }
     Ok(m)
 }
 

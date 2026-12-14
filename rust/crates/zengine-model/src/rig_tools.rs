@@ -1,11 +1,10 @@
 //! Authoring helper chains, weight diffusion and analytic two-link IK for pose previews.
 use crate::{
     ModelDocument, ModelError, Result, Skeleton, SkeletonBone,
-    surface_tools::{normalize, v, xyz},
+    surface_tools::{normalize, v},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use zengine_math::{Quat, Vec3};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Chain {
@@ -131,58 +130,17 @@ pub struct TwoBoneIk {
     pub target: [f32; 3],
     pub pole: [f32; 3],
 }
-fn align(a: Vec3, b: Vec3) -> Quat {
-    let (a, b) = (a.normalize(), b.normalize());
-    let c = a.cross(b);
-    if a.dot(b) < -0.999999 {
-        Quat::angle_axis(180., a.cross(if a.x.abs() < 0.9 { Vec3::RIGHT } else { Vec3::UP }))
-    } else {
-        Quat::new(c.x, c.y, c.z, 1. + a.dot(b)).normalized()
-    }
-}
 impl TwoBoneIk {
     pub fn solve(&self, skel: &Skeleton, pose: &mut BTreeMap<String, [f32; 3]>) -> Result<()> {
-        let a = skel.find_bone(&self.upper).ok_or_else(|| ModelError::not_found("IK upper bone missing"))?;
-        let b = skel.find_bone(&self.lower).ok_or_else(|| ModelError::not_found("IK lower bone missing"))?;
-        let upper = &skel.bones[a];
-        let lower = &skel.bones[b];
-        if lower.parent != Some(a) || b <= a {
-            return Err(ModelError::invalid("IK requires a direct parent and child in topological order"));
-        }
-        let mut ancestors = Vec::new();
-        let mut i = a;
-        while let Some(p) = skel.bones[i].parent {
-            if p >= i {
-                return Err(ModelError::invalid("invalid IK hierarchy"));
-            }
-            ancestors.push((p, i));
-            i = p
-        }
-        let mut rot = Quat::IDENTITY;
-        let mut origin = v(skel.bones[i].head);
-        for (p, child) in ancestors.into_iter().rev() {
-            let bone = &skel.bones[p];
-            rot = rot * Quat::euler(v(pose.get(&bone.name).copied().unwrap_or_default()));
-            origin += rot.rotate(v(skel.bones[child].head) - v(bone.head));
-        }
-        let d1 = v(lower.head) - v(upper.head);
-        let d2 = v(lower.tail) - v(lower.head);
-        let x = d1.length();
-        let y = d2.length();
-        let to = v(self.target) - origin;
-        let axis = to.normalize();
-        let pole = v(self.pole) - origin;
-        let side = (pole - axis * pole.dot(axis)).normalize();
-        if x.min(y) < 1e-6 || side == Vec3::ZERO || axis == Vec3::ZERO {
-            return Err(ModelError::invalid("IK needs nonzero bones, a target and a non-collinear pole"));
-        }
-        let length = to.length().clamp((x - y).abs().max(1e-6), x + y);
-        let along = (x * x - y * y + length * length) / (2. * length);
-        let elbow = axis * along + side * (x * x - along * along).max(0.).sqrt();
-        let local = align(d1, rot.inverse().rotate(elbow));
-        let end = align(d2, (rot * local).inverse().rotate(axis * length - elbow));
-        pose.insert(self.upper.clone(), xyz(local.to_euler()));
-        pose.insert(self.lower.clone(), xyz(end.to_euler()));
+        let ik = zengine_anim::character::TwoBone {
+            upper: self.upper.clone(),
+            lower: self.lower.clone(),
+            target: self.target,
+            pole: self.pole,
+        };
+        let mut state = crate::motion::Pose { pose: pose.clone(), ..Default::default() };
+        ik.solve(&crate::motion::joints(skel), &mut state, 1.).map_err(ModelError::invalid)?;
+        *pose = state.pose;
         Ok(())
     }
 }

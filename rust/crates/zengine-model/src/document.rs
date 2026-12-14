@@ -125,8 +125,32 @@ fn default_angle_60() -> f32 {
     60.0
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+fn cutoff() -> f32 {
+    0.5
+}
+fn full() -> f32 {
+    1.
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModelMaterial {
+    #[serde(default)]
+    pub alpha_mode: AlphaMode,
+    #[serde(default = "cutoff")]
+    pub alpha_cutoff: f32,
+    #[serde(default = "full")]
+    pub normal_scale: f32,
+    #[serde(default = "full")]
+    pub occlusion_strength: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<zengine_assets::ArtStyle>,
     pub name: String,
     #[serde(default = "default_white4")]
     pub base_color: [f32; 4],
@@ -148,12 +172,19 @@ pub struct ModelMaterial {
     pub occlusion_texture: Option<TextureSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height_texture: Option<TextureSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_texture: Option<TextureSlot>,
 }
 
 impl Default for ModelMaterial {
     fn default() -> Self {
         Self {
             name: "Default".to_owned(),
+            style: None,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            normal_scale: 1.,
+            occlusion_strength: 1.,
             base_color: default_white4(),
             metallic: 0.0,
             roughness: default_roughness(),
@@ -164,6 +195,7 @@ impl Default for ModelMaterial {
             metallic_roughness_texture: None,
             occlusion_texture: None,
             height_texture: None,
+            emissive_texture: None,
         }
     }
 }
@@ -278,6 +310,34 @@ impl ModelPart {
     }
 }
 
+/// Authoring data for generators that can be edited in a later operation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Designs {
+    pub stacks: BTreeMap<String, crate::hardware::Stack>,
+    pub sketches: BTreeMap<String, crate::sketch::Sketch>,
+    pub dynamics: zengine_anim::dynamics::Setup,
+    pub grooms: BTreeMap<String, crate::groom::Groom>,
+    pub anatomy: BTreeMap<String, crate::anatomy::Base>,
+    pub atlases: BTreeSet<String>,
+    pub lod_heights: BTreeMap<String, Vec<f32>>,
+    pub patterns: BTreeMap<String, crate::garment::Pattern>,
+    pub trims: BTreeMap<String, crate::trim::Trim>,
+}
+impl Designs {
+    fn is_empty(&self) -> bool {
+        self.stacks.is_empty()
+            && self.sketches.is_empty()
+            && self.dynamics.is_empty()
+            && self.anatomy.is_empty()
+            && self.grooms.is_empty()
+            && self.lod_heights.is_empty()
+            && self.atlases.is_empty()
+            && self.patterns.is_empty()
+            && self.trims.is_empty()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelDocument {
     pub version: u32,
@@ -287,6 +347,8 @@ pub struct ModelDocument {
     pub materials: Vec<ModelMaterial>,
     pub textures: Vec<EmbeddedTexture>,
     pub skeleton: Skeleton,
+    pub motion: crate::motion::Library,
+    pub designs: Designs,
     pub recipe: Option<Recipe>,
 }
 
@@ -300,6 +362,8 @@ impl Default for ModelDocument {
             materials: vec![ModelMaterial::default()],
             textures: Vec::new(),
             skeleton: Skeleton::default(),
+            motion: Default::default(),
+            designs: Default::default(),
             recipe: None,
         }
     }
@@ -340,7 +404,11 @@ impl ModelDocument {
     }
 
     pub(crate) fn world_mesh(&self, part: &ModelPart, evaluated: bool) -> BMesh {
-        let mut mesh = if evaluated { self.evaluate_part_mesh(part) } else { part.mesh.clone() };
+        let mesh = if evaluated { self.evaluate_part_mesh(part) } else { part.mesh.clone() };
+        self.mesh_in_model_space(part, mesh)
+    }
+
+    pub(crate) fn mesh_in_model_space(&self, part: &ModelPart, mut mesh: BMesh) -> BMesh {
         let (world, orientation) = self.world_transform(part);
         if world != Mat4::IDENTITY {
             for id in mesh.vert_ids().collect::<Vec<_>>() {
@@ -447,6 +515,10 @@ struct WireDocument {
     textures: Vec<WireTexture>,
     #[serde(default)]
     skeleton: Skeleton,
+    #[serde(default, skip_serializing_if = "crate::motion::Library::is_empty")]
+    motion: crate::motion::Library,
+    #[serde(default, skip_serializing_if = "Designs::is_empty")]
+    designs: Designs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recipe: Option<Recipe>,
 }
@@ -698,6 +770,8 @@ impl WireDocument {
             materials: doc.materials.clone(),
             textures,
             skeleton: doc.skeleton.clone(),
+            motion: doc.motion.clone(),
+            designs: doc.designs.clone(),
             recipe: doc.recipe.clone(),
         })
     }
@@ -760,6 +834,8 @@ impl WireDocument {
             materials,
             textures,
             skeleton: self.skeleton,
+            motion: self.motion,
+            designs: self.designs,
             recipe: self.recipe,
         })
     }

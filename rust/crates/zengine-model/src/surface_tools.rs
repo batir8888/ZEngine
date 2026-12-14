@@ -71,6 +71,13 @@ pub struct Patch {
     #[serde(default)]
     pub weights: Vec<Vec<f32>>,
     pub resolution: [usize; 2],
+    /// Inferred degree = knot count - control count - 1.
+    #[serde(default)]
+    pub knots_u: Vec<f32>,
+    #[serde(default)]
+    pub knots_v: Vec<f32>,
+    #[serde(default)]
+    pub guides: crate::retopo::Guides,
     /// Periodic uniform cubic B-spline in U for eyelids, lips and limbs.
     #[serde(default)]
     pub periodic: bool,
@@ -102,6 +109,43 @@ fn periodic_basis(cols: usize, i: usize, u: f32) -> f32 {
         0.
     }
 }
+fn validate_knots(k: &[f32], n: usize) -> Result<()> {
+    if k.is_empty() {
+        return Ok(());
+    }
+    if !(n + 2..=2 * n).contains(&k.len()) || k.iter().any(|x| !x.is_finite()) || k.windows(2).any(|p| p[1] < p[0]) {
+        return Err(ModelError::invalid("use non-decreasing NURBS knots with degree 1..n-1"));
+    }
+    let degree = k.len() - n - 1;
+    if k[degree] >= k[n] || k.windows(degree + 2).any(|p| p[0] == p[degree + 1]) {
+        return Err(ModelError::invalid("empty NURBS interval or excessive knot multiplicity"));
+    }
+    Ok(())
+}
+/// Iterative Cox-de Boor basis. Repeated knots contribute zero at zero-width spans.
+fn spline(k: &[f32], n: usize, x: f32) -> [f32; 16] {
+    let mut result = [0.; 16];
+    if k.is_empty() {
+        for (i, b) in result.iter_mut().take(n).enumerate() {
+            *b = basis(n - 1, i, x);
+        }
+        return result;
+    }
+    let d = k.len() - n - 1;
+    let u = k[d] + x * (k[n] - k[d]);
+    let span = if x >= 1. { n - 1 } else { k.partition_point(|&v| v <= u).saturating_sub(1).clamp(d, n - 1) };
+    result[span] = 1.;
+    for p in 1..=d {
+        for i in span - p..=span {
+            let a = k[i + p] - k[i];
+            let b = k[i + p + 1] - k[i + 1];
+            let left = if a > 0. { (u - k[i]) / a * result[i] } else { 0. };
+            let right = if i < span && b > 0. { (k[i + p + 1] - u) / b * result[i + 1] } else { 0. };
+            result[i] = left + right;
+        }
+    }
+    result
+}
 impl Patch {
     pub fn build(&self, doc: &mut ModelDocument) -> Result<usize> {
         let rows = self.controls.len();
@@ -118,14 +162,22 @@ impl Patch {
                 "expected rectangular 2..16 x 2..16 control net with matching positive weights",
             ));
         }
+        validate_knots(&self.knots_u, cols)?;
+        validate_knots(&self.knots_v, rows)?;
+        if self.periodic && !self.knots_u.is_empty() {
+            return Err(ModelError::invalid("periodic U uses uniform cubic knots"));
+        }
+        self.guides.validate()?;
         let mut mesh = grid(self.resolution, self.periodic, self.material, |u, t| {
+            let (u, t) = self.guides.parameter(u, t);
+            let by = spline(&self.knots_v, rows, t);
+            let bx = spline(&self.knots_u, cols, u);
             let mut p = Vec3::ZERO;
             let mut total = 0.;
             for (j, row) in self.controls.iter().enumerate() {
-                let by = basis(rows - 1, j, t);
                 for (i, &point) in row.iter().enumerate() {
-                    let bx = if self.periodic { periodic_basis(cols, i, u) } else { basis(cols - 1, i, u) };
-                    let b = by * bx * self.weights.get(j).map_or(1., |r| r[i]);
+                    let u_weight = if self.periodic { periodic_basis(cols, i, u) } else { bx[i] };
+                    let b = by[j] * u_weight * self.weights.get(j).map_or(1., |r| r[i]);
                     total += b;
                     p += v(point) * b;
                 }
@@ -135,9 +187,17 @@ impl Patch {
         if let Some(name) = &self.project {
             let source = doc.part_or_default(Some(name))?;
             let src = doc.world_mesh(source, true);
-            resample(&src, &mut mesh, Some(self.offset), self.transfer, self.transfer, self.max_distance)?;
-        } else if self.transfer || self.hide_source || self.offset != 0. || self.max_distance.is_some() {
-            return Err(ModelError::invalid("retopology needs project source"));
+            self.guides.project(&src, &mut mesh, self.offset, self.transfer, self.max_distance)?;
+        } else {
+            if self.transfer
+                || self.hide_source
+                || self.offset != 0.
+                || self.max_distance.is_some()
+                || self.guides.copy_uv
+            {
+                return Err(ModelError::invalid("retopology needs project source"));
+            }
+            self.guides.reflect(&mut mesh, None, false)?;
         }
         let count = insert(doc, &self.name, mesh)?;
         if self.hide_source {
@@ -147,7 +207,7 @@ impl Patch {
     }
 }
 
-fn resample(
+pub(crate) fn resample(
     src: &BMesh,
     dst: &mut BMesh,
     offset: Option<f32>,

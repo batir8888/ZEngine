@@ -16,10 +16,25 @@ type Layer = Vec<(u32, [f32; 3])>;
 pub struct Stack {
     topology: u64,
     pub layers: Vec<Layer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<Channel>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Channel {
+    pub name: String,
+    pub level: usize,
+    pub weight: f32,
+    deltas: Layer,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Edit {
+    /// Named, independent displacement channel at this subdivision level.
+    #[serde(default)]
+    pub layer: Option<String>,
+    #[serde(default)]
+    pub weight: Option<f32>,
     /// Allocate or extend the stack. Lower levels never truncate existing detail.
     #[serde(default)]
     pub levels: Option<usize>,
@@ -123,15 +138,28 @@ impl Stack {
         let mut edges = base.edge_count();
         let mut faces = base.face_count();
         let mut corners: usize = base.face_ids().map(|f| base.face(f).unwrap().verts.len()).sum();
-        for layer in &self.layers {
+        let mut keys = std::collections::BTreeSet::new();
+        if self.channels.iter().any(|c| {
+            c.name.is_empty()
+                || !(1..=self.layers.len()).contains(&c.level)
+                || !(-4.0..=4.0).contains(&c.weight)
+                || !keys.insert((c.level, c.name.as_str()))
+        }) {
+            return Err(ModelError::invalid("invalid multires channel"));
+        }
+        for (i, layer) in self.layers.iter().enumerate() {
             verts += edges + faces;
             edges = edges * 2 + corners;
             faces = corners;
             corners *= 4;
-            if layer.windows(2).any(|pair| pair[0].0 >= pair[1].0)
-                || layer.iter().any(|(id, d)| *id as usize >= verts || !d.iter().all(|v| v.is_finite()))
+            for data in
+                std::iter::once(layer).chain(self.channels.iter().filter(|c| c.level == i + 1).map(|c| &c.deltas))
             {
-                return Err(ModelError::invalid("invalid multires displacement"));
+                if data.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+                    || data.iter().any(|(id, d)| *id as usize >= verts || !d.iter().all(|v| v.is_finite()))
+                {
+                    return Err(ModelError::invalid("invalid multires displacement"));
+                }
             }
         }
         Ok(())
@@ -143,9 +171,25 @@ impl Stack {
             return Err(ModelError::invalid("multires level out of range"));
         }
         let mut mesh = base.clone();
-        for layer in &self.layers[..level] {
+        for (index, layer) in self.layers[..level].iter().enumerate() {
             mesh = catmull_clark_once(&mesh, true);
-            restore(&mut mesh, layer)?;
+            let mut active = self.channels.iter().filter(|c| c.level == index + 1 && c.weight != 0.).peekable();
+            if active.peek().is_none() {
+                restore(&mut mesh, layer)?;
+                continue;
+            }
+            // Add in a single unmodified tangent frame, never in the frame
+            // left behind by a preceding channel.
+            let mut sum = layer.iter().copied().collect::<std::collections::BTreeMap<_, _>>();
+            for channel in active {
+                for &(id, d) in &channel.deltas {
+                    let x = sum.entry(id).or_default();
+                    for k in 0..3 {
+                        x[k] += d[k] * channel.weight;
+                    }
+                }
+            }
+            restore(&mut mesh, &sum.into_iter().collect())?;
         }
         Ok(mesh)
     }
@@ -154,13 +198,15 @@ impl Stack {
         &mut self,
         base: &BMesh,
         level: usize,
+        channel: Option<usize>,
         edit: impl FnOnce(&mut BMesh) -> Result<usize>,
     ) -> Result<usize> {
         let parent = self.evaluate(base, level - 1)?;
         let reference = catmull_clark_once(&parent, true);
         drop(parent);
         let mut current = reference.clone();
-        restore(&mut current, &self.layers[level - 1])?;
+        let target = if let Some(i) = channel { &mut self.channels[i].deltas } else { &mut self.layers[level - 1] };
+        restore(&mut current, target)?;
         let moved = edit(&mut current)?;
         let mut layer = Layer::new();
         for id in current.vert_ids() {
@@ -172,7 +218,7 @@ impl Stack {
                 layer.push((id.0, frame(&reference, id)?.map(|axis| axis.dot(d))));
             }
         }
-        self.layers[level - 1] = layer;
+        *target = layer;
         Ok(moved)
     }
 }
@@ -195,7 +241,7 @@ pub(crate) fn edit_positions(
     if level > stack.layers.len() {
         return Err(ModelError::invalid("multires level out of range"));
     }
-    stack.edit_level(&part.mesh, level, edit)
+    stack.edit_level(&part.mesh, level, None, edit)
 }
 
 pub fn apply(part: &mut ModelPart, op: &Edit) -> Result<(usize, usize, usize)> {
@@ -209,14 +255,47 @@ pub fn apply(part: &mut ModelPart, op: &Edit) -> Result<(usize, usize, usize)> {
     if op.clear_level && (level == 0 || op.sculpt.is_some()) {
         return Err(ModelError::invalid("clear_level requires a detail level without a sculpt operation"));
     }
-    let mut next = previous.cloned().unwrap_or_else(|| Stack { topology: signature(&part.mesh), layers: Vec::new() });
+    let mut next = previous.cloned().unwrap_or_else(|| Stack {
+        topology: signature(&part.mesh),
+        layers: Vec::new(),
+        channels: Vec::new(),
+    });
     next.layers.resize_with(count, Layer::new);
     next.validate(&part.mesh)?;
+    if op.sculpt.as_ref().is_some_and(SculptOp::changes_topology) {
+        return Err(ModelError::topology("dynamic topology requires a mesh without multires"));
+    }
+    let channel = if let Some(name) = &op.layer {
+        if level == 0 || name.trim().is_empty() || op.weight.is_some_and(|x| !(-4.0..=4.0).contains(&x)) {
+            return Err(ModelError::invalid("use a non-empty layer at level >= 1 with weight in -4..4"));
+        }
+        let idx = if let Some(i) = next.channels.iter().position(|c| c.level == level && c.name == *name) {
+            i
+        } else {
+            if op.sculpt.is_none() {
+                return Err(ModelError::not_found("unknown multires layer"));
+            }
+            next.channels.push(Channel { name: name.clone(), level, weight: 1., deltas: Vec::new() });
+            next.channels.len() - 1
+        };
+        if let Some(weight) = op.weight {
+            next.channels[idx].weight = weight;
+        }
+        Some(idx)
+    } else {
+        if op.weight.is_some() {
+            return Err(ModelError::invalid("weight requires a named layer"));
+        }
+        None
+    };
     let moved = if op.clear_level {
-        let layer = &mut next.layers[level - 1];
-        let n = layer.len();
-        layer.clear();
-        n
+        if let Some(i) = channel {
+            next.channels.remove(i).deltas.len()
+        } else {
+            let count = next.channels.iter().filter(|c| c.level == level).map(|c| c.deltas.len()).sum::<usize>();
+            next.channels.retain(|c| c.level != level);
+            count + std::mem::take(&mut next.layers[level - 1]).len()
+        }
     } else if let Some(brush) = &op.sculpt {
         if level == 0 {
             edit_positions(part, 0, |m| apply_sculpt(m, brush))?
@@ -224,7 +303,7 @@ pub fn apply(part: &mut ModelPart, op: &Edit) -> Result<(usize, usize, usize)> {
             if matches!(brush, SculptOp::Warp { morph: Some(_), .. }) {
                 return Err(ModelError::invalid("create morph targets on the base cage (level 0)"));
             }
-            next.edit_level(&part.mesh, level, |m| apply_sculpt(m, brush))?
+            next.edit_level(&part.mesh, level, channel, |m| apply_sculpt(m, brush))?
         }
     } else {
         0

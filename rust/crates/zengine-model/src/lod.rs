@@ -2,15 +2,18 @@
 //! Preserves mesh boundaries, UV seams, sharp edges, material borders, skin weights, and prevents face flips.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 use zengine_core::FastMap;
 use zengine_math::{Vec2, Vec3};
 
-use crate::Result;
 use crate::bmesh::{BMesh, LoopData, VertId, triangulate_polygon_indices};
 use crate::document::{ModelDocument, ModelPart, PartRole};
+use crate::{
+    FaceId, ModelError, MorphTarget, Result,
+    motion::{self, Pose},
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DecimateOpts {
@@ -143,6 +146,11 @@ impl Quadric {
 #[derive(Clone, Debug)]
 struct QVert {
     pos: Vec3,
+    shapes: Vec<Vec3>,
+    poses: Vec<(Vec3, Quadric)>,
+    density: f32,
+    uv: Option<LoopData>,
+    split: bool,
     weights: Vec<(u16, f32)>,
     quadric: Quadric,
     alive: bool,
@@ -153,6 +161,7 @@ struct QVert {
 
 #[derive(Clone, Debug)]
 struct QTri {
+    face: FaceId,
     v: [usize; 3],
     uv: [Vec2; 3],
     uv1: [Vec2; 3],
@@ -186,12 +195,21 @@ impl PartialOrd for Candidate {
 impl Ord for Candidate {
     fn cmp(&self, other: &Self) -> Ordering {
         // Min-heap by cost
-        other.cost.total_cmp(&self.cost)
+        other.cost.total_cmp(&self.cost).then_with(|| other.a.cmp(&self.a)).then_with(|| other.b.cmp(&self.b))
     }
 }
 
 /// Simplifies `mesh` down to the target triangle budget using Garland-Heckbert QEM.
 pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
+    reduce(mesh, opts, &[], &BTreeSet::new(), &BTreeMap::new())
+}
+fn reduce(
+    mesh: &BMesh,
+    opts: &DecimateOpts,
+    poses: &[Vec<Vec3>],
+    fixed: &BTreeSet<VertId>,
+    densities: &BTreeMap<VertId, f32>,
+) -> BMesh {
     // 1. Extract indexed triangulated representation preserving UVs, materials, weights.
     let mut v_map: FastMap<VertId, usize> = FastMap::default();
     let mut verts: Vec<QVert> = Vec::with_capacity(mesh.vert_count());
@@ -204,7 +222,12 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
             weights: v.weights.clone(),
             quadric: Quadric::default(),
             alive: true,
-            locked: false,
+            locked: fixed.contains(&vid),
+            shapes: mesh.morphs.iter().map(|m| m.deltas.get(&vid).copied().unwrap_or_default()).collect(),
+            poses: poses.iter().map(|p| (p[vid.0 as usize], Quadric::default())).collect(),
+            density: densities.get(&vid).copied().unwrap_or(1.),
+            uv: None,
+            split: false,
             tris: Vec::new(),
             version: 0,
         });
@@ -214,6 +237,14 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
     for fid in mesh.face_ids() {
         let face = mesh.face(fid).unwrap();
         let fn_ = mesh.face_normal(fid);
+        for (&vid, &uv) in face.verts.iter().zip(&face.loops) {
+            let v = &mut verts[v_map[&vid]];
+            if v.uv.is_some_and(|x| x != uv) {
+                v.split = true;
+                v.locked |= opts.preserve_uv_seams;
+            }
+            v.uv = Some(uv);
+        }
         for [a, b, c] in triangulate_polygon_indices(mesh, &face.verts, fn_) {
             let ti = tris.len();
             let v_idx = [v_map[&face.verts[a]], v_map[&face.verts[b]], v_map[&face.verts[c]]];
@@ -221,6 +252,7 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
                 verts[vi].tris.push(ti);
             }
             tris.push(QTri {
+                face: fid,
                 v: v_idx,
                 uv: [face.loops[a].uv, face.loops[b].uv, face.loops[c].uv],
                 uv1: [face.loops[a].uv1, face.loops[b].uv1, face.loops[c].uv1],
@@ -252,6 +284,16 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
         for &vi in &tr.v {
             verts[vi].quadric = verts[vi].quadric.add(q);
         }
+        for k in 0..poses.len() {
+            let [a, b, c] = tr.v.map(|i| verts[i].poses[k].0);
+            let normal = (b - a).cross(c - a);
+            let n = normal.normalize();
+            let q =
+                Quadric::from_plane(n.x as f64, n.y as f64, n.z as f64, -n.dot(a) as f64, 0.5 * normal.length() as f64);
+            for &i in &tr.v {
+                verts[i].poses[k].1 = verts[i].poses[k].1.add(q);
+            }
+        }
     }
 
     // 3. Add high-weight boundary / seam / sharp preservation planes & collect unique edges.
@@ -282,6 +324,10 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
         } else {
             1.0
         };
+        if is_mat_border || opts.preserve_uv_seams && e.seam || opts.preserve_sharp && e.sharp {
+            verts[a].locked = true;
+            verts[b].locked = true;
+        }
         if penalty > 1.0 {
             let pa = verts[a].pos;
             let pb = verts[b].pos;
@@ -320,6 +366,7 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
     }
 
     // 5. Collapse lowest-cost valid edges until target triangle count is reached.
+    let mut parents = (0..verts.len()).collect::<Vec<_>>();
     let mut live_tris = init_tris;
     while live_tris > target
         && let Some(c) = heap.pop()
@@ -339,13 +386,41 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
         } else {
             c.pos
         };
-        if collapse_causes_flip(&verts, &tris, c.a, c.b, target_pos) {
+        if !link_condition(&verts, &tris, c.a, c.b) || collapse_causes_flip(&verts, &tris, c.a, c.b, target_pos, c.t) {
             continue;
         }
 
         // Collapse `b` into `a`.
         let new_q = verts[c.a].quadric.add(verts[c.b].quadric);
         let new_weights = blend_weights(&verts[c.a].weights, &verts[c.b].weights, c.t);
+        let (left, right) = verts.split_at_mut(c.b);
+        let (a, b) = (&mut left[c.a], &right[0]);
+        for (x, y) in a.shapes.iter_mut().zip(&b.shapes) {
+            *x = x.lerp(*y, c.t);
+        }
+        for ((x, q), (y, r)) in a.poses.iter_mut().zip(&b.poses) {
+            *x = x.lerp(*y, c.t);
+            *q = q.add(*r);
+        }
+        a.density = a.density.max(b.density);
+        if !a.split
+            && !b.split
+            && let (Some(x), Some(y)) = (a.uv, b.uv)
+        {
+            let uv = LoopData { uv: x.uv + (y.uv - x.uv) * c.t, uv1: x.uv1 + (y.uv1 - x.uv1) * c.t };
+            for &ti in a.tris.iter().chain(&b.tris) {
+                let t = &mut tris[ti];
+                for k in 0..3 {
+                    if t.v[k] == c.a || t.v[k] == c.b {
+                        t.uv[k] = uv.uv;
+                        t.uv1[k] = uv.uv1;
+                    }
+                }
+            }
+            a.uv = Some(uv);
+        }
+        a.split |= b.split;
+        parents[c.b] = c.a;
         verts[c.a].pos = target_pos;
         verts[c.a].quadric = new_q;
         verts[c.a].weights = new_weights;
@@ -391,10 +466,20 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
 
     // 6. Rebuild clean BMesh from surviving triangles.
     let mut out = BMesh::new();
+    out.morphs = mesh
+        .morphs
+        .iter()
+        .map(|m| MorphTarget { name: m.name.clone(), default_weight: m.default_weight, ..Default::default() })
+        .collect();
     let mut out_v: FastMap<usize, VertId> = FastMap::default();
     for (i, v) in verts.iter().enumerate() {
         if v.alive {
             let nv = out.add_vert_with_weights(v.pos, v.weights.clone());
+            for (m, &d) in out.morphs.iter_mut().zip(&v.shapes) {
+                if d.length() > 1e-8 {
+                    m.deltas.insert(nv, d);
+                }
+            }
             out_v.insert(i, nv);
         }
     }
@@ -411,7 +496,36 @@ pub fn decimate(mesh: &BMesh, opts: &DecimateOpts) -> BMesh {
             LoopData { uv: tr.uv[1], uv1: tr.uv1[1] },
             LoopData { uv: tr.uv[2], uv1: tr.uv1[2] },
         ];
-        let _ = out.add_face(&vs, Some(&ls), tr.material, tr.smooth);
+        if let Ok(fid) = out.add_face(&vs, Some(&ls), tr.material, tr.smooth) {
+            for name in mesh.tags_of_face(tr.face) {
+                out.tag_faces(&name, &[fid]);
+            }
+        }
+    }
+    let resolve = |v: VertId| {
+        let mut i = v_map[&v];
+        while i != parents[i] {
+            i = parents[i];
+        }
+        out_v[&i]
+    };
+    for (name, ids) in &mesh.vert_tags {
+        out.tag_verts(name, &ids.iter().copied().map(resolve).collect::<Vec<_>>());
+    }
+    for id in mesh.edge_ids() {
+        let src = mesh.edge(id).unwrap();
+        let [a, b] = src.verts.map(resolve);
+        if let Some(dst) = out.edge_between(a, b) {
+            let e = out.edge_mut(dst).unwrap();
+            e.sharp |= src.sharp;
+            e.seam |= src.seam;
+            e.crease = e.crease.max(src.crease);
+            for (name, tags) in &mesh.edge_tags {
+                if tags.contains(&id) {
+                    out.tag_edges(name, &[dst]);
+                }
+            }
+        }
     }
     out.cleanup_loose();
     out
@@ -422,30 +536,99 @@ fn make_candidate(verts: &[QVert], a: usize, b: usize) -> Option<Candidate> {
         return None;
     }
     let q = verts[a].quadric.add(verts[b].quadric);
-    let (pos, cost, t) = q.optimal_point(verts[a].pos, verts[b].pos);
+    let (x, y) = (&verts[a], &verts[b]);
+    let (mut pos, mut cost, mut t) = q.optimal_point(x.pos, y.pos);
+    if x.locked || y.locked {
+        t = if x.locked { 0. } else { 1. };
+        pos = if x.locked { x.pos } else { y.pos };
+        cost = q.eval(pos).max(0.);
+    }
+    // A flat rest patch can become a sharp eyelid or elbow. Optimise the
+    // worst posed error over the same interpolation parameter as the weights
+    // and shape deltas. A light edge-length term breaks flat-region ties.
+    let posed = |t: f32| {
+        x.poses
+            .iter()
+            .zip(&y.poses)
+            .map(|(&(p, qa), &(r, qb))| {
+                let motion = (r - p).length() - (y.pos - x.pos).length();
+                let q = qa.add(qb);
+                q.eval(p.lerp(r, t)).max(0.) + motion.powi(2) as f64 * (q.0[0] + q.0[4] + q.0[7]) * 0.125
+            })
+            .fold(0., f64::max)
+    };
+    if !x.poses.is_empty() {
+        pos = x.pos.lerp(y.pos, t);
+        cost = q.eval(pos).max(0.).max(posed(t));
+        if !x.locked && !y.locked {
+            for s in [0., 0.25, 0.5, 0.75, 1.] {
+                let p = x.pos.lerp(y.pos, s);
+                let error = q.eval(p).max(0.).max(posed(s));
+                if error < cost {
+                    cost = error;
+                    pos = p;
+                    t = s;
+                }
+            }
+        }
+    }
+    let edge = y.pos - x.pos;
+    cost = (cost + 1e-7 * edge.dot(edge) as f64) * (x.density.max(y.density) as f64).powi(2);
     Some(Candidate { cost, a, b, va: verts[a].version, vb: verts[b].version, pos, t })
 }
 
-fn collapse_causes_flip(verts: &[QVert], tris: &[QTri], a: usize, b: usize, new_pos: Vec3) -> bool {
+fn link_condition(verts: &[QVert], tris: &[QTri], a: usize, b: usize) -> bool {
+    let mut shared = Vec::new();
+    let mut around = Vec::new();
+    for &ti in &verts[a].tris {
+        let t = &tris[ti];
+        if !t.alive {
+            continue;
+        }
+        for &x in &t.v {
+            if x != a && x != b {
+                around.push(x);
+                if t.v.contains(&b) {
+                    shared.push(x);
+                }
+            }
+        }
+    }
+    if shared.is_empty() || shared.len() > 2 {
+        return false;
+    }
+    for &ti in &verts[b].tris {
+        let t = &tris[ti];
+        if t.alive && t.v.iter().any(|x| around.contains(x) && !shared.contains(x)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn collapse_causes_flip(verts: &[QVert], tris: &[QTri], a: usize, b: usize, new_pos: Vec3, t: f32) -> bool {
     for &vi in &[a, b] {
         for &ti in &verts[vi].tris {
             let tr = &tris[ti];
             if !tr.alive || (tr.v.contains(&a) && tr.v.contains(&b)) {
                 continue;
             }
-            let old_p = [verts[tr.v[0]].pos, verts[tr.v[1]].pos, verts[tr.v[2]].pos];
-            let old_n = (old_p[1] - old_p[0]).cross(old_p[2] - old_p[0]);
-            if old_n.length() < 1e-10 {
-                continue;
-            }
-            let new_p = [
-                if tr.v[0] == a || tr.v[0] == b { new_pos } else { old_p[0] },
-                if tr.v[1] == a || tr.v[1] == b { new_pos } else { old_p[1] },
-                if tr.v[2] == a || tr.v[2] == b { new_pos } else { old_p[2] },
-            ];
-            let new_n = (new_p[1] - new_p[0]).cross(new_p[2] - new_p[0]);
-            if new_n.length() < 1e-10 || old_n.normalize().dot(new_n.normalize()) < 0.2 {
-                return true;
+            for k in 0..=verts[a].poses.len() {
+                let old_p = tr.v.map(|i| if k == 0 { verts[i].pos } else { verts[i].poses[k - 1].0 });
+                let new_pos = if k == 0 { new_pos } else { verts[a].poses[k - 1].0.lerp(verts[b].poses[k - 1].0, t) };
+                let old_n = (old_p[1] - old_p[0]).cross(old_p[2] - old_p[0]);
+                if old_n.length() < 1e-10 {
+                    continue;
+                }
+                let new_p = [
+                    if tr.v[0] == a || tr.v[0] == b { new_pos } else { old_p[0] },
+                    if tr.v[1] == a || tr.v[1] == b { new_pos } else { old_p[1] },
+                    if tr.v[2] == a || tr.v[2] == b { new_pos } else { old_p[2] },
+                ];
+                let new_n = (new_p[1] - new_p[0]).cross(new_p[2] - new_p[0]);
+                if new_n.length() < 1e-10 || old_n.normalize().dot(new_n.normalize()) < 0.2 {
+                    return true;
+                }
             }
         }
     }
@@ -463,7 +646,7 @@ fn blend_weights(wa: &[(u16, f32)], wb: &[(u16, f32)], t: f32) -> Vec<(u16, f32)
     for &(bone, w) in wb {
         *map.entry(bone).or_insert(0.0) += w * t;
     }
-    map.into_iter().filter(|&(_, w)| w > 1e-5).collect()
+    crate::surface_tools::normalize(map)
 }
 
 /// Generates `Lod(1..=N)` parts in `doc` from `source_part` using the specified triangle ratios (e.g. `[0.5, 0.25, 0.1]`).
@@ -472,26 +655,207 @@ pub fn generate_lods(
     source_part: Option<&str>,
     ratios: &[f32],
 ) -> Result<Vec<(String, usize)>> {
-    let src = doc.part_or_default(source_part)?.clone();
-    let base_eval = doc.evaluate_part_mesh(&src);
-    // Remove existing LOD parts of this source.
-    let prefix = format!("{}_LOD", src.name);
-    doc.parts.retain(|p| !p.name.starts_with(&prefix));
+    let src = doc.part_or_default(source_part)?;
+    let op = Family { part: src.name.clone(), ratios: ratios.to_vec(), ..Default::default() };
+    Ok(op.generate(doc)?.into_iter().map(|l| (l.part, l.triangles)).collect())
+}
 
-    let mut summary = Vec::with_capacity(ratios.len());
-    for (i, &ratio) in ratios.iter().enumerate() {
-        let level = (i + 1) as u8;
-        let lod_mesh = decimate(&base_eval, &DecimateOpts { ratio, ..Default::default() });
-        let tris = lod_mesh.describe().estimated_tris;
-        let lod_name = format!("{prefix}{level}");
-        let mut part = ModelPart::new(lod_name.clone(), lod_mesh);
-        part.role = PartRole::Lod(level);
-        part.position = src.position;
-        part.rotation_deg = src.rotation_deg;
-        part.scale = src.scale;
-        part.visible = false;
-        doc.parts.push(part);
-        summary.push((lod_name, tris));
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Family {
+    pub part: String,
+    pub ratios: Vec<f32>,
+    pub heights: Vec<f32>,
+    pub poses: BTreeMap<String, Pose>,
+    /// Additional samples of named clips at the indicated times in seconds.
+    pub samples: BTreeMap<String, Vec<f32>>,
+    pub pins: Vec<String>,
+    pub density: BTreeMap<String, f32>,
+    pub lock_boundary: bool,
+    pub max_error: Option<f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct Deviation {
+    pub samples: usize,
+    pub mean: f32,
+    pub maximum: f32,
+    pub location: [f32; 3],
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Level {
+    pub part: String,
+    pub triangles: usize,
+    pub poses: BTreeMap<String, Deviation>,
+}
+
+/// Sample both directions, including triangle interiors so a chord through
+/// a bend is visible even if both endpoints lie on the source surface.
+pub fn deviation(a: &BMesh, b: &BMesh) -> Result<Deviation> {
+    let a = crate::bmesh_bvh::TriBvh::build(a);
+    let b = crate::bmesh_bvh::TriBvh::build(b);
+    if a.is_empty() || b.is_empty() {
+        return Err(ModelError::topology("deviation requires two surfaces"));
     }
-    Ok(summary)
+    let mut report = Deviation::default();
+    let mut sum = 0.0_f64;
+    for (src, dst) in [(&a, &b), (&b, &a)] {
+        for tr in &src.tris {
+            for p in
+                [tr.p0, tr.p1, tr.p2, tr.centroid, (tr.p0 + tr.p1) * 0.5, (tr.p1 + tr.p2) * 0.5, (tr.p2 + tr.p0) * 0.5]
+            {
+                let d = dst.closest_point(p).unwrap().dist_sq.sqrt();
+                if d > report.maximum {
+                    report.maximum = d;
+                    report.location = crate::surface_tools::xyz(p);
+                }
+                sum += d as f64;
+                report.samples += 1;
+            }
+        }
+    }
+    report.mean = (sum / report.samples as f64) as f32;
+    Ok(report)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Compare {
+    pub source: String,
+    pub target: String,
+    #[serde(default)]
+    pub poses: BTreeMap<String, Pose>,
+    #[serde(default)]
+    pub max_error: Option<f32>,
+}
+impl Compare {
+    pub fn run(&self, doc: &ModelDocument) -> Result<BTreeMap<String, Deviation>> {
+        let a = doc.world_mesh(doc.part_or_default(Some(&self.source))?, true);
+        let b = doc.world_mesh(doc.part_or_default(Some(&self.target))?, true);
+        measure(doc, &a, &b, &self.poses)
+    }
+}
+fn measure(
+    doc: &ModelDocument,
+    source: &BMesh,
+    target: &BMesh,
+    poses: &BTreeMap<String, Pose>,
+) -> Result<BTreeMap<String, Deviation>> {
+    let mut out = BTreeMap::new();
+    for (name, pose) in poses {
+        let state = motion::solve(doc, pose.clone())?;
+        let (mut a, mut b) = (source.clone(), target.clone());
+        motion::deform(&mut a, &doc.skeleton, &state);
+        motion::deform(&mut b, &doc.skeleton, &state);
+        out.insert(name.clone(), deviation(&a, &b)?);
+    }
+    out.insert("Rest".into(), deviation(source, target)?);
+    Ok(out)
+}
+
+impl Family {
+    pub fn generate(&self, doc: &mut ModelDocument) -> Result<Vec<Level>> {
+        let src = doc.part_or_default(Some(&self.part))?;
+        let n = self.ratios.len();
+        if !(1..=16).contains(&n)
+            || self.ratios.iter().any(|r| !(0.001..1.).contains(r))
+            || self.ratios.windows(2).any(|p| p[0] <= p[1])
+            || !self.heights.is_empty()
+                && (self.heights.len() != n + 1
+                    || self.heights.iter().any(|v| !(0.0..=1.).contains(v))
+                    || self.heights.windows(2).any(|p| p[0] <= p[1]))
+            || self.max_error.is_some_and(|x| x < 0. || !x.is_finite())
+            || !matches!(src.role, PartRole::Main | PartRole::Lowpoly)
+        {
+            return Err(ModelError::invalid(
+                "use 1..16 decreasing ratios in [0.001,1), and one decreasing screen height per level including the base",
+            ));
+        }
+        let base = doc.evaluate_part_mesh(src);
+        let world_base = doc.world_mesh(src, true);
+        let (world, sign) = doc.world_transform(src);
+        if sign == 0. || base.face_count() == 0 {
+            return Err(ModelError::invalid("need a nonempty LOD source with invertible transform"));
+        }
+        let inverse = world.inverse();
+        let mut poses = self.poses.clone();
+        for (name, times) in &self.samples {
+            let clip = doc.motion.clips.get(name).ok_or_else(|| ModelError::not_found("missing LOD clip"))?;
+            for &t in times {
+                if !(0.0..=clip.duration()).contains(&t) {
+                    return Err(ModelError::invalid("LOD sample outside clip"));
+                }
+                poses.insert(format!("{name}@{t}"), clip.sample(t)?);
+            }
+        }
+        if poses.len() > 64 || poses.len().saturating_mul(base.vert_count()) > 4_000_000 {
+            return Err(ModelError::invalid("LOD pose budget exceeded; use up to 64 poses and 4M vertex samples"));
+        }
+        let mut fixed = BTreeSet::new();
+        if self.lock_boundary {
+            fixed.extend(base.vert_ids().filter(|&v| base.is_boundary_vert(v)));
+        }
+        for name in &self.pins {
+            fixed.extend(base.vert_tags.get(name).ok_or_else(|| ModelError::selection("unknown LOD pin tag"))?);
+        }
+        let mut density = BTreeMap::<VertId, f32>::new();
+        for (name, &factor) in &self.density {
+            if !(0.01..=1000.).contains(&factor) {
+                return Err(ModelError::invalid("density must be in 0.01..1000"));
+            }
+            let ids = base.vert_tags.get(name).ok_or_else(|| ModelError::selection("unknown density tag"))?;
+            for &i in ids {
+                density.entry(i).and_modify(|x| *x = x.max(factor)).or_insert(factor);
+            }
+        }
+        let mut samples = Vec::new();
+        for pose in poses.values() {
+            let mut posed = world_base.clone();
+            motion::deform(&mut posed, &doc.skeleton, &motion::solve(doc, pose.clone())?);
+            let mut positions = vec![Vec3::ZERO; base.vert_slots()];
+            for id in posed.vert_ids() {
+                positions[id.0 as usize] = inverse.transform_point(posed.pos(id));
+            }
+            samples.push(positions);
+        }
+        let mut pending = Vec::new();
+        let mut report = Vec::new();
+        for (i, &ratio) in self.ratios.iter().enumerate() {
+            let name = format!("{}_LOD{}", self.part, i + 1);
+            if doc.part(&name).is_some_and(|p| p.role != PartRole::Lod((i + 1) as u8)) {
+                return Err(ModelError::invalid(format!("part '{name}' already exists")));
+            }
+            let mesh = reduce(&base, &DecimateOpts { ratio, ..Default::default() }, &samples, &fixed, &density);
+            let triangles = mesh.describe().estimated_tris;
+            let mut part = ModelPart::new(name.clone(), mesh);
+            part.role = PartRole::Lod((i + 1) as u8);
+            part.parent = src.parent.clone();
+            part.position = src.position;
+            part.rotation_deg = src.rotation_deg;
+            part.scale = src.scale;
+            part.visible = false;
+            let errors = if !poses.is_empty() || self.max_error.is_some() {
+                measure(doc, &world_base, &doc.world_mesh(&part, false), &poses)?
+            } else {
+                BTreeMap::new()
+            };
+            if let Some(limit) = self.max_error
+                && let Some((pose, d)) = errors.iter().find(|(_, d)| d.maximum > limit)
+            {
+                return Err(ModelError::selection(format!("{name} in '{pose}' exceeds {limit} m ({} m)", d.maximum)));
+            }
+            report.push(Level { part: name, triangles, poses: errors });
+            pending.push(part);
+        }
+        // Only replace generated members, never unrelated names such as
+        // "Coat_LODGuide" or another source mesh prefixed by this part.
+        doc.parts.retain(|p| !matches!(p.role,PartRole::Lod(i) if p.name==format!("{}_LOD{i}",self.part)));
+        doc.parts.extend(pending);
+        let heights = if self.heights.is_empty() {
+            (0..=n).map(|i| if i == n { 0. } else { 0.6 * 0.5f32.powi(i as i32) }).collect()
+        } else {
+            self.heights.clone()
+        };
+        doc.designs.lod_heights.insert(self.part.clone(), heights);
+        Ok(report)
+    }
 }

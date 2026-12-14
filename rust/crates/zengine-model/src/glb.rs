@@ -183,6 +183,13 @@ impl BinBuilder {
 
 /// Exports a `ModelDocument` into a glTF 2.0 binary (`.glb`) byte vector.
 pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
+    let slim;
+    let doc = if !doc.designs.atlases.is_empty() {
+        slim = crate::atlas::compact_export(doc)?;
+        &slim
+    } else {
+        doc
+    };
     let mut bin = BinBuilder::new();
 
     // 1. Embedded textures -> glTF images & textures
@@ -225,23 +232,46 @@ pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
             "pbrMetallicRoughness": pbr,
             "doubleSided": mat.double_sided,
         });
+        match mat.alpha_mode {
+            crate::document::AlphaMode::Opaque => {}
+            crate::document::AlphaMode::Blend => m["alphaMode"] = json!("BLEND"),
+            crate::document::AlphaMode::Mask => {
+                m["alphaMode"] = json!("MASK");
+                m["alphaCutoff"] = json!(mat.alpha_cutoff);
+            }
+        }
         if mat.emissive != [0.0, 0.0, 0.0] {
-            m["emissiveFactor"] = json!(mat.emissive);
+            let strength = mat.emissive.into_iter().fold(1., f32::max);
+            m["emissiveFactor"] = json!(mat.emissive.map(|x| (x / strength).clamp(0., 1.)));
+            if strength > 1. {
+                m["extensions"]["KHR_materials_emissive_strength"] = json!({"emissiveStrength":strength});
+            }
+        }
+        if let Some(TextureSlot::Embedded(idx)) = mat.emissive_texture
+            && idx < gltf_textures.len()
+        {
+            m["emissiveTexture"] = json!({"index":idx});
         }
         if let Some(TextureSlot::Embedded(idx)) = &mat.normal_texture
             && *idx < gltf_textures.len()
         {
-            m["normalTexture"] = json!({ "index": idx });
+            m["normalTexture"] = json!({ "index": idx,"scale":mat.normal_scale });
         }
         if let Some(TextureSlot::Embedded(idx)) = &mat.occlusion_texture
             && *idx < gltf_textures.len()
         {
-            m["occlusionTexture"] = json!({ "index": idx });
+            m["occlusionTexture"] = json!({ "index": idx,"strength":mat.occlusion_strength });
         }
         if let Some(TextureSlot::Embedded(idx)) = &mat.height_texture
             && *idx < gltf_textures.len()
         {
             m["extras"] = json!({"zengineHeightTexture": {"index":idx}});
+        }
+        if let Some(style) = mat.style {
+            if !style.valid() {
+                return Err(ModelError::invalid(format!("invalid art style on '{}'", mat.name)));
+            }
+            m["extras"]["ZENGINE_style"] = json!(style);
         }
         gltf_materials.push(m);
     }
@@ -296,16 +326,46 @@ pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
         }));
     }
 
-    // Export visible Main / Lowpoly parts.
+    // The base scene stays usable in readers without ZEngine LOD support.
+    // Lower levels are detached nodes; their common skeleton is a scene root.
     let bind_poses = doc.skeleton.bind_poses();
     let mut part_node_map: HashMap<String, usize> = HashMap::new();
     let mut part_parents: Vec<(usize, Option<String>)> = Vec::new();
 
-    for part in &doc.parts {
-        if !part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly) {
+    let mut families = std::collections::BTreeMap::new();
+    for (name, heights) in &doc.designs.lod_heights {
+        if !doc.part(name).is_some_and(|p| p.visible && matches!(p.role, PartRole::Main | PartRole::Lowpoly)) {
             continue;
         }
-        let eval = doc.evaluate_part_mesh(part);
+        if !(2..=17).contains(&heights.len())
+            || heights.windows(2).any(|p| p[0] <= p[1])
+            || heights.iter().any(|h| !(0.0..=1.).contains(h))
+        {
+            return Err(ModelError::invalid("invalid LOD thresholds"));
+        }
+        let mut names = vec![name.clone()];
+        for i in 1..heights.len() {
+            let lod = format!("{name}_LOD{i}");
+            let part = doc.part(&lod).ok_or_else(|| ModelError::not_found("generated LOD missing"))?;
+            if part.role != PartRole::Lod(i as u8) {
+                return Err(ModelError::invalid("unexpected LOD role"));
+            }
+            names.push(lod);
+        }
+        families.insert(name, (names, heights));
+    }
+    for part in &doc.parts {
+        let lower = matches!(part.role, PartRole::Lod(_))
+            && families.values().any(|(names, _)| names[1..].contains(&part.name));
+        if !lower && (!part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly)) {
+            continue;
+        }
+        let mut eval = doc.evaluate_part_mesh(part);
+        // The player skins into model space with one set of inverse binds
+        // for the whole family. A skinned mesh's node TRS is ignored by glTF.
+        if skin_index.is_some() && eval.vert_ids().any(|id| !eval.vert(id).unwrap().weights.is_empty()) {
+            eval = doc.mesh_in_model_space(part, eval);
+        }
         let sub_meshes = eval.to_render_meshes(&part.name, doc.auto_smooth_deg, &bind_poses);
         if sub_meshes.is_empty() {
             continue;
@@ -361,7 +421,9 @@ pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
         let ni = gltf_nodes.len();
         gltf_nodes.push(node);
         part_node_map.insert(part.name.clone(), ni);
-        part_parents.push((ni, part.parent.clone()));
+        if !lower {
+            part_parents.push((ni, part.parent.clone()));
+        }
     }
 
     // Wire part parent-child links.
@@ -379,6 +441,7 @@ pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
         gltf_nodes[pni]["children"] = json!(ch);
     }
 
+    let animations = animations(doc, &part_node_map, &gltf_nodes, &gltf_meshes, &mut bin)?;
     bin.align4();
     let bin_len = bin.bytes.len();
 
@@ -396,6 +459,34 @@ pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
         "bufferViews": bin.buffer_views,
         "accessors": bin.accessors,
     });
+    if doc.materials.iter().any(|m| m.emissive.iter().any(|&v| v > 1.)) {
+        root["extensionsUsed"] = json!(["KHR_materials_emissive_strength"]);
+    }
+    if !families.is_empty() {
+        let mut groups = Vec::new();
+        for (names, heights) in families.values() {
+            let nodes = names
+                .iter()
+                .map(|name| part_node_map.get(name).copied().ok_or_else(|| ModelError::selection("empty LOD mesh")))
+                .collect::<Result<Vec<_>>>()?;
+            groups.push(json!({"nodes":nodes,"heights":heights}));
+        }
+        root["extras"]["ZENGINE_lodGroups"] = json!(groups);
+    }
+    if !doc.designs.dynamics.is_empty() {
+        let names = part_node_map.keys().map(String::as_str).collect::<Vec<_>>();
+        let setup = crate::dynamics::compile(doc, &doc.designs.dynamics, &names)?;
+        root["extras"]["ZENGINE_dynamics"] = json!(setup);
+    }
+    if !animations.is_empty() {
+        root["animations"] = json!(animations);
+    }
+    if !doc.motion.rig.is_empty() {
+        let joints = crate::motion::joints(&doc.skeleton);
+        doc.motion.rig.validate(&joints).map_err(ModelError::invalid)?;
+        let character = crate::motion::Character { joints, rig: doc.motion.rig.clone() };
+        root["extras"]["ZENGINE_character"] = json!(character);
+    }
     if !gltf_skins.is_empty() {
         root["skins"] = json!(gltf_skins);
     }
@@ -437,6 +528,42 @@ pub fn export_glb_file(doc: &ModelDocument, path: &Path) -> Result<()> {
     std::fs::write(path, bytes).map_err(|e| ModelError::io(e.to_string()))
 }
 
+/// Accumulate a tangent frame after UV and normal splits. Reflection in X
+/// reverses the sign of the bitangent reconstructed from cross(N,T).
+fn tangents(mesh: &Mesh) -> Vec<[f32; 4]> {
+    let mut tangents = vec![Vec3::ZERO; mesh.vertices.len()];
+    let mut bitangents = tangents.clone();
+    for indices in mesh.indices.as_chunks::<3>().0 {
+        let [a, b, c] = indices.map(|i| mesh.vertices[i as usize]);
+        let (u, w) = (b.uv - a.uv, c.uv - a.uv);
+        let det = u.x * w.y - w.x * u.y;
+        if det.abs() < 1e-14 {
+            continue;
+        }
+        let (d, e) = (b.position - a.position, c.position - a.position);
+        for &id in indices {
+            tangents[id as usize] += (d * w.y - e * u.y) / det;
+            bitangents[id as usize] += (e * u.x - d * w.x) / det;
+        }
+    }
+    mesh.vertices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let n = v.normal.normalize();
+            let mut tangent = (tangents[i] - n * n.dot(tangents[i])).normalize();
+            if tangent == Vec3::ZERO {
+                tangent = n.cross(if n.x.abs() < 0.9 { Vec3::RIGHT } else { Vec3::UP }).normalize();
+            }
+            if tangent == Vec3::ZERO {
+                tangent = Vec3::RIGHT;
+            }
+            let w = if n.cross(tangent).dot(bitangents[i]) < 0. { 1. } else { -1. };
+            [-tangent.x, tangent.y, tangent.z, w]
+        })
+        .collect()
+}
+
 fn emit_primitive(bin: &mut BinBuilder, mesh: &Mesh, material_idx: usize) -> Value {
     let positions: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| flip_pos(v.position)).collect();
     let normals: Vec<[f32; 3]> = mesh.vertices.iter().map(|v| flip_pos(v.normal)).collect();
@@ -458,6 +585,7 @@ fn emit_primitive(bin: &mut BinBuilder, mesh: &Mesh, material_idx: usize) -> Val
     let mut attrs = json!({
         "POSITION": pos_acc,
         "NORMAL": nrm_acc,
+        "TANGENT":bin.push_vec4_f32(&tangents(mesh)),
         "TEXCOORD_0": uv0_acc,
     });
 
@@ -493,4 +621,87 @@ fn emit_primitive(bin: &mut BinBuilder, mesh: &Mesh, material_idx: usize) -> Val
         prim["targets"] = json!(targets);
     }
     prim
+}
+
+fn animation_data(bin: &mut BinBuilder, values: impl IntoIterator<Item = f32>, width: usize) -> usize {
+    let mut raw = Vec::new();
+    for x in values {
+        raw.extend_from_slice(&x.to_le_bytes());
+    }
+    let view = bin.push_raw(&raw, None);
+    let kind = match width {
+        3 => "VEC3",
+        4 => "VEC4",
+        _ => "SCALAR",
+    };
+    let i = bin.accessors.len();
+    bin.accessors.push(json!({"bufferView":view,"componentType":5126,"count":raw.len()/(4*width),"type":kind}));
+    i
+}
+
+fn animations(
+    doc: &ModelDocument,
+    parts: &HashMap<String, usize>,
+    nodes: &[Value],
+    meshes: &[Value],
+    bin: &mut BinBuilder,
+) -> Result<Vec<Value>> {
+    let mut animations = Vec::new();
+    for clip in doc.motion.clips.values() {
+        clip.validate(doc)?;
+        let times = animation_data(bin, clip.keys.iter().map(|k| k.time), 1);
+        bin.accessors[times]["min"] = json!([0.]);
+        bin.accessors[times]["max"] = json!([clip.duration()]);
+        let mut channels = Vec::new();
+        let mut samplers = Vec::new();
+        let mut add = |node: usize, path: &str, output: usize| {
+            let sampler = samplers.len();
+            samplers.push(json!({"input":times,"output":output,"interpolation":"LINEAR"}));
+            channels.push(json!({"sampler":sampler,"target":{"node":node,"path":path}}));
+        };
+        use crate::surface_tools::v;
+        for (i, bone) in doc.skeleton.bones.iter().enumerate() {
+            if clip.keys.iter().any(|k| k.state.pose.contains_key(&bone.name)) {
+                let mut last = [0., 0., 0., 1.];
+                let keys = clip.keys.iter().flat_map(|k| {
+                    let mut r = flip_rot(Quat::euler(v(k.state.pose.get(&bone.name).copied().unwrap_or_default())));
+                    if (0..4).map(|i| r[i] * last[i]).sum::<f32>() < 0. {
+                        r = r.map(|v| -v);
+                    }
+                    last = r;
+                    r
+                });
+                add(i, "rotation", animation_data(bin, keys, 4));
+            }
+            if clip.keys.iter().any(|k| k.state.translations.contains_key(&bone.name)) {
+                let rest = v(bone.head) - bone.parent.map_or(Vec3::ZERO, |j| v(doc.skeleton.bones[j].head));
+                let keys = clip.keys.iter().flat_map(|k| {
+                    flip_pos(rest + v(k.state.translations.get(&bone.name).copied().unwrap_or_default()))
+                });
+                add(i, "translation", animation_data(bin, keys, 3));
+            }
+        }
+        // Every LOD has its own weight channel with the same input time
+        // accessor. Keeping the clock on the common root preserves phase.
+        for p in &doc.parts {
+            let Some(&node) = parts.get(&p.name) else {
+                continue;
+            };
+            let mesh = nodes[node]["mesh"].as_u64().unwrap() as usize;
+            let Some(names) = meshes[mesh]["extras"]["targetNames"].as_array() else { continue };
+            let names = names.iter().filter_map(Value::as_str).collect::<Vec<_>>();
+            if !clip.keys.iter().any(|k| names.iter().any(|&name| k.state.morph_weights.contains_key(name))) {
+                continue;
+            }
+            let weights = clip.keys.iter().flat_map(|k| {
+                names.iter().map(move |&name| k.state.morph_weights.get(name).copied().unwrap_or_default())
+            });
+            add(node, "weights", animation_data(bin, weights, 1));
+        }
+        if channels.is_empty() {
+            return Err(ModelError::selection("clip has no exported channels"));
+        }
+        animations.push(json!({"name":clip.name,"channels":channels,"samplers":samplers}));
+    }
+    Ok(animations)
 }

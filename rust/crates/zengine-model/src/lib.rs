@@ -5,33 +5,51 @@
 //! Coordinate convention matches ZEngine everywhere: left-handed, Y-up, front faces wound clockwise
 //! when viewed from outside (`(v1 - v0).cross(v2 - v0)` points outward).
 
+pub mod anatomy;
+pub mod atlas;
 pub mod bake;
 pub mod bmesh;
 pub mod bmesh_bvh;
 pub mod boolean;
 pub mod check;
+pub mod collision;
+pub mod contour;
+pub mod detail;
 pub mod document;
 pub mod drape;
+pub mod dynamics;
+pub mod fiber;
+pub mod garment;
 pub mod glb;
 pub mod groom;
+pub mod hardware;
+pub mod import;
 pub mod lod;
 pub mod modifiers;
+pub mod motion;
 pub mod multires;
 pub mod ops;
 pub mod paint;
+mod pbr;
 pub mod primitives;
+pub mod profile;
 pub mod recipe;
 pub mod reference;
 pub mod remesh;
 pub mod render_sheet;
+pub mod retopo;
 pub mod rig;
 pub mod rig_tools;
+#[cfg(feature = "gpu-profile")]
+pub mod runtime_sheet;
 pub mod screen;
 pub mod sculpt;
 pub mod select;
+pub mod sketch;
 pub mod stroke;
 pub mod surface_tools;
 pub mod sweep;
+pub mod trim;
 pub mod uv;
 pub mod volume;
 pub mod warp;

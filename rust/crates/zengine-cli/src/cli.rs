@@ -1689,7 +1689,7 @@ pub enum ModelCmd {
         #[command(flatten)]
         w: DryRun,
     },
-    /// Bake highpoly -> lowpoly texture maps (normal, ao, curvature, height, thickness, material_id)
+    /// Bake highpoly -> lowpoly maps (albedo, normal, roughness, metallic, emissive, ao, curvature, height, thickness, material_id)
     Bake {
         model: String,
         #[arg(long)]
@@ -1715,7 +1715,7 @@ pub enum ModelCmd {
         ao_samples: i64,
         #[arg(long, default_value_t = 0.5)]
         ao_radius: f32,
-        /// Embed baked normal/AO maps inside the .zmodel / GLB material
+        /// Embed baked maps in the lowpoly material
         #[arg(long)]
         embed: bool,
         #[arg(long)]
@@ -1754,7 +1754,7 @@ pub enum ModelCmd {
         #[arg(long)]
         raw: bool,
     },
-    /// Run topology, contact (self-intersect, z-fighting, floating) and triangle budget validation
+    /// Check topology, contacts, animation, pose deviation, triangle budgets and per-LOD performance
     Check {
         model: String,
         #[arg(long)]
@@ -1809,7 +1809,7 @@ pub enum ModelCmd {
     Export {
         model: String,
         out: PathBuf,
-        /// Export a PNG map instead of the model (albedo, normal, roughness, height)
+        /// Export a PNG map (albedo, normal, roughness, metallic, occlusion, emissive, height)
         #[arg(long)]
         map: Option<String>,
         /// Source material slot for --map (default 0)

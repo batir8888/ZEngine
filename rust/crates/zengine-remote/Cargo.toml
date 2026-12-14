@@ -8,7 +8,7 @@ license.workspace = true
 
 [features]
 default = ["modeling"]
-modeling = ["dep:zengine-model"]
+modeling = ["dep:zengine-model", "zengine-model/gpu-profile"]
 
 [dependencies]
 serde_json.workspace = true

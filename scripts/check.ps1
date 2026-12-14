@@ -95,6 +95,8 @@ try {
                 $env:ZENGINE_VULKAN_STRICT = "1"
                 & cargo test -p zengine-render --test it -- --skip d3d12::
                 if ($LASTEXITCODE -ne 0) { throw "Vulkan render tests failed" }
+                & cargo test -p zengine-model --features gpu-profile --test it -- styles:: families:: dynamics::
+                if ($LASTEXITCODE -ne 0) { throw "Vulkan model tests failed" }
             } finally {
                 $env:ZENGINE_OWN_BACKEND = $prevBackend
                 $env:ZENGINE_VULKAN_DEBUG = $prevDebug

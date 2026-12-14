@@ -655,6 +655,8 @@ struct LayerRt {
 
 #[derive(Default)]
 struct Runtime {
+    character_ref: String,
+    character: Option<crate::character::Binding>,
     controller_ref: String,
     clip_ref: String,
     controller: Option<Arc<AnimatorController>>,
@@ -787,7 +789,17 @@ impl AnimationSystem {
     }
 
     fn rebuild(db: &mut AssetDatabase, rt: &mut Runtime, a: &Animator) {
-        *rt = Runtime { controller_ref: a.controller.clone(), clip_ref: a.clip.clone(), ..Default::default() };
+        *rt = Runtime {
+            controller_ref: a.controller.clone(),
+            clip_ref: a.clip.clone(),
+            character_ref: a.character.clone(),
+            ..Default::default()
+        };
+        if !a.character.is_empty()
+            && let Some(model) = crate::load_model(db, &a.character)
+        {
+            rt.character = crate::character::Binding::new(&model);
+        }
         if !a.controller.is_empty() {
             rt.controller = load_controller(db, &a.controller);
         }
@@ -830,6 +842,7 @@ impl AnimationSystem {
         let rt = runtimes.entry(id).or_default();
         if rt.controller_ref != a.controller
             || rt.clip_ref != a.clip
+            || rt.character_ref != a.character
             || (rt.controller.is_none() && (!a.controller.is_empty() || !a.clip.is_empty()))
         {
             Self::rebuild(db, rt, a);
@@ -1117,8 +1130,12 @@ impl AnimationSystem {
         ids.extend_from_slice(&scene.view::<Animator>());
         seen.clear();
         let mut active: Vec<(ObjectId, ObjectId)> = Vec::new();
+        let mut characters = Vec::new();
         for &id in &ids {
             seen.insert(id);
+            if let Some(binding) = self.runtimes.get_mut(&id).and_then(|rt| rt.character.as_mut()) {
+                binding.restore(scene);
+            }
             let Some(go) = scene.component_owner(id) else { continue };
             if !scene.component(id).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
                 continue;
@@ -1130,6 +1147,9 @@ impl AnimationSystem {
             let Some(rt) = Self::ensure_in(&mut self.runtimes, db, scene, id) else { continue };
             for li in 0..rt.layers.len() {
                 Self::advance_layer(&mut self.fired, go, rt, li, dt * speed);
+            }
+            if rt.character.is_some() {
+                characters.push((id, go));
             }
             active.push((id, go));
         }
@@ -1189,6 +1209,13 @@ impl AnimationSystem {
             });
             for scratch in &mut self.parallel_scratches[..jobs.len()] {
                 self.eval.write(scene, &scratch.result, &scratch.result_assets, &mut scratch.writes);
+            }
+        }
+        for (id, root) in characters {
+            if let Some(rt) = self.runtimes.get_mut(&id)
+                && let Some(binding) = rt.character.as_mut()
+            {
+                binding.apply(scene, root, &rt.values);
             }
         }
         if self.runtimes.len() > seen.len() {

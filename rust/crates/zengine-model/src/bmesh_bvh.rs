@@ -495,7 +495,7 @@ pub fn closest_point_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 
     }
 
     let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 && d1 > d3 {
         let v = d1 / (d1 - d3);
         return (a + ab * v, [1.0 - v, v, 0.0]);
     }
@@ -508,18 +508,20 @@ pub fn closest_point_on_tri(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f32; 
     }
 
     let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 && d2 > d6 {
         let w = d2 / (d2 - d6);
         return (a + ac * w, [1.0 - w, 0.0, w]);
     }
 
     let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+    if va <= 0.0 && d4 >= d3 && d5 >= d6 && (d4 > d3 || d5 > d6) {
         let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
         return (b + (c - b) * w, [0.0, 1.0 - w, w]);
     }
 
-    let denom = 1.0 / (va + vb + vc).max(1e-12);
+    // The denominator scales with length to the fourth power. A fixed
+    // tolerance here pulls submillimetre embroidery and eyelids towards A.
+    let denom = 1.0 / (va + vb + vc).max(f32::MIN_POSITIVE);
     let v = vb * denom;
     let w = vc * denom;
     let u = 1.0 - v - w;
@@ -530,17 +532,13 @@ pub fn barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> [f32; 3] {
     let v0 = b - a;
     let v1 = c - a;
     let v2 = p - a;
-    let d00 = v0.dot(v0);
-    let d01 = v0.dot(v1);
-    let d11 = v1.dot(v1);
-    let d20 = v2.dot(v0);
-    let d21 = v2.dot(v1);
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() < 1e-12 {
+    let normal = v0.cross(v1);
+    let denom = normal.dot(normal);
+    if denom < f32::MIN_POSITIVE {
         return [1.0 / 3.0; 3];
     }
-    let v = (d11 * d20 - d01 * d21) / denom;
-    let w = (d00 * d21 - d01 * d20) / denom;
+    let v = v2.cross(v1).dot(normal) / denom;
+    let w = v0.cross(v2).dot(normal) / denom;
     let u = 1.0 - v - w;
     [u, v, w]
 }

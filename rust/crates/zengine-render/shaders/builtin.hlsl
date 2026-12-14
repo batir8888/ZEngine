@@ -7,6 +7,10 @@ cbuffer MaterialCB : register(b2) {
     float4 misc3;           // x: has normal map, y: normal scale, z: has detail normal map, w: its scale
     float4 misc4;           // x: metallic, y: roughness, z: occlusion strength
     float4 misc5;           // x: has metallic/roughness map, y: has occlusion map, z: has emission map, w: has detail albedo
+    float4 artRamp;         // response, bands, softness, contour width
+    float4 artInk;          // linear ink, wrap
+    float4 artLobe;         // intensity, anisotropy, angle, flow uses UV1
+    float4 artSheen;        // specular colour, shift
 };
 Texture2D emissionTex : register(t19);   // colour (sRGB), multiplies the emission colour
 Texture2D detailAlbedoTex : register(t8);   // raw: twice its value multiplies the albedo (0.5 grey neutral)
@@ -22,6 +26,10 @@ struct ZEngineBindlessMaterial {
     float4 misc3;
     float4 misc4;
     float4 misc5;
+    float4 artRamp;
+    float4 artInk;
+    float4 artLobe;
+    float4 artSheen;
     uint4 tex0;   // x: albedo, y: normal, z: metalRough, w: occlusion
     uint4 tex1;   // x: emission, y: detailAlbedo, z: detailNormal, w: detailMask
 };
@@ -189,6 +197,101 @@ float2 MapUv(VSOut i, uint bit) {
     return MapUvWith(i, bit, misc2.z, tiling);
 }
 
+// Reconstruct the grain along a chart's U (or a user-rotated axis) from
+// deformed positions. Separate pattern coordinates survive UV0 repacking.
+float3 ZEngineGrain(float3 p, float3 N, float2 uv, float angle) {
+    float2 du = ddx(uv), dv = ddy(uv);
+    float det = du.x * dv.y - du.y * dv.x;
+    float2 along = float2(cos(angle), sin(angle));
+    float2 across = float2(-along.y, along.x);
+    float3 dx = ddx(p), dy = ddy(p);
+    float signUV = det < 0.0 ? -1.0 : 1.0;
+    float3 T = (dx * dot(dv, across) - dy * dot(du, across)) * signUV;
+    float3 B = (dy * dot(du, along) - dx * dot(dv, along)) * signUV;
+    T -= N * dot(N, T);
+    if (dot(T, T) < 1e-24)
+        return normalize(cross(N, abs(N.y) < 0.95 ? float3(0, 1, 0) : float3(1, 0, 0)));
+    // Share the chart's angular shear equally between warp and weft.
+    // Otherwise adjacent triangles on a curved chart rotate narrow glints
+    // in opposite directions, even across a smooth shading normal.
+    float3 U = normalize(T);
+    float3 W = cross(B, N);
+    W *= rsqrt(max(dot(W, W), 1e-24));
+    return normalize(U + (dot(W, U) < 0.0 ? -W : W));
+}
+
+void ZEngineArtLight(int index, float3 wpos, float3 N, float3 V, float3 T, float rough, float4 ramp,
+                     float4 ink, float4 lobe, float4 sheen, inout float3 diffuse, inout float3 spec) {
+    float3 L;
+    float3 radiance = ZEngineLightRadiance(index, N, wpos, L);
+    float facing = dot(L, N);
+    float amount = saturate(facing);
+    int kind = (int)ramp.x;
+    if (kind == 2) amount = saturate((facing + ink.w) / (1.0 + ink.w));
+    float bands = (kind == 1 && ramp.y < 1.5) ? 3.0 : ramp.y;
+    if (bands > 1.5) {
+        float e = max(ramp.z * 0.5, 0.001);
+        float level = amount * (bands - 1.0);
+        amount = (floor(level) + smoothstep(0.5 - e, 0.5 + e, frac(level))) / (bands - 1.0);
+    }
+    float3 tone = amount.xxx;
+    if (kind == 2) {
+        // Warm terminator and a soft transmitted rim for thin features.
+        tone += float3(0.55, 0.135, 0.06) * ink.w *
+                (amount * (1.0 - amount) + saturate(-facing) * saturate(-dot(L, V)) * 0.5);
+    }
+    diffuse += radiance * tone;
+    float3 H = L + V;
+    H *= rsqrt(max(dot(H, H), 1e-10));
+    float nh = saturate(dot(N, H));
+    float th = dot(T, H);
+    float bh = dot(cross(N, T), H);
+    float power = 2.0 / max(0.005, rough * rough);
+    float term = pow(max(nh, 1e-6), power);
+    if (kind == 4) {
+        // Two shifted cylindrical lobes, one narrower and warmer.
+        float shift = th + sheen.w * nh;
+        float hair = exp2(-power * (shift * shift * 3.5 + 0.24 * bh * bh));
+        float secondary = shift - 0.19 * nh;
+        hair += 0.34 * exp2(-power * (secondary * secondary * 5.0 + 0.5 * bh * bh));
+        term = lerp(term, hair, lobe.y);
+    } else if (kind == 5) {
+        // Anisotropic ellipse in the local warp/weft frame plus velvet grazing light.
+        float stretch = 1.0 + 8.0 * lobe.y;
+        term = exp2(-power * (th * th / stretch + bh * bh * stretch));
+        float rim = 1.0 - saturate(dot(N, V));
+        term += 0.3 * rim * rim * rim;
+    } else if (kind == 3) {
+        float glint = smoothstep(0.993, 0.999, nh);
+        term = glint * 2.0 + pow(max(nh, 1e-6), 48.0) * 0.33;
+    } else if (kind == 2) {
+        term *= 0.3;
+    } else {
+        term = smoothstep(0.55, 0.68, term);
+    }
+    spec += radiance * saturate(facing) * sheen.rgb * (term * lobe.x);
+}
+
+float3 ZEngineArt(VSOut i, float3 N, float3 albedo, float rough, float3 ambientLight,
+                  float4 ramp, float4 ink, float4 lobe, float4 sheen, out float3 indirect) {
+    float3 V = normalize(cameraPos.xyz - i.wpos);
+    float3 grain = ZEngineGrain(i.wpos, N, lobe.w > 0.5 ? i.uv2 : i.uv, lobe.z);
+    float3 diffuse = 0, spec = 0;
+    float3 wpos = i.wpos;
+    #define ZENGINE_ART_LIGHT(k) ZEngineArtLight(k, wpos, N, V, grain, rough, ramp, ink, lobe, sheen, diffuse, spec)
+    ZENGINE_EACH_LIGHT_AT(wpos, ZENGINE_ART_LIGHT)
+    #undef ZENGINE_ART_LIGHT
+    indirect = albedo * ambientLight;
+    float3 color = indirect + albedo * diffuse + spec;
+    // The squared view cosine is locally proportional to pixel distance
+    // from a curved silhouette. Use geometric normals, ignoring normal maps.
+    float nv = dot(normalize(i.nrm), V);
+    float dist = nv * nv / max(fwidth(nv * nv), 1e-5);
+    float edge = ramp.w > 0.0 ? 1.0 - smoothstep(ramp.w - 0.5, ramp.w + 0.5, dist) : 0.0;
+    indirect *= 1.0 - edge;
+    return lerp(color, ink.rgb, edge);
+}
+
 // The built-in material. `gbuf` (screen-space reflections): xy octahedral normal, z smoothness, w reflectance at
 // normal incidence; zero where nothing should reflect (unlit, draw modes). `indirect` (screen-space global
 // illumination): rgb the indirect light in the colour, a the share of reflections in it. `diffuse`: rgb what bounced
@@ -213,6 +316,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     float4 mMisc3 = bm.misc3;
     float4 mMisc4 = bm.misc4;
     float4 mMisc5 = bm.misc5;
+    float4 ramp = bm.artRamp, ink = bm.artInk, lobe = bm.artLobe, sheen = bm.artSheen;
     #define ZE_UV(bit) MapUvWith(i, bit, mMisc2.z, mTiling)
     #define ZE_SAMPLE(regTex, idx, uv) ZEngineSampleBindless(idx, uv, debugParams.w)
     #define ZE_DIMS(regTex, idx, w, h, levels) ZEngineBindlessDims(idx, w, h, levels)
@@ -225,6 +329,7 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
     float4 mMisc3 = misc3;
     float4 mMisc4 = misc4;
     float4 mMisc5 = misc5;
+    float4 ramp = artRamp, ink = artInk, lobe = artLobe, sheen = artSheen;
     #define ZE_UV(bit) MapUv(i, bit)
     #define ZE_SAMPLE(regTex, idx, uv) regTex.SampleBias(samLinear, uv, debugParams.w)
     #define ZE_DIMS(regTex, idx, w, h, levels) regTex.GetDimensions(0, w, h, levels)
@@ -312,8 +417,14 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
 #endif
     float3 indirectLight;
     float specShare;
-    float3 lit = ZEnginePBRParts(albedo, saturate(metallic), roughness, ao, mMisc.x, N, i.wpos, ambientLight,
-                                 indirectLight, specShare) + em;
+    float3 lit;
+    if (ramp.x > 0.5) {
+        lit = ZEngineArt(i, N, albedo, roughness, ambientLight * ao, ramp, ink, lobe, sheen, indirectLight) + em;
+        specShare = 0.0;
+    } else {
+        lit = ZEnginePBRParts(albedo, saturate(metallic), roughness, ao, mMisc.x, N, i.wpos, ambientLight,
+                              indirectLight, specShare) + em;
+    }
     float3 F0 = lerp((0.16 * mMisc.x).xxx, albedo, saturate(metallic));
     gbuf = float4(EncodeNormal(N), (1.0 - saturate(roughness)) * (1.0 - fog), dot(F0, 1.0 / 3.0));
     indirect = float4(indirectLight * (1.0 - fog), specShare);

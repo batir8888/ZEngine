@@ -1,9 +1,11 @@
 //! Align foreground bounds by height and centre, keeping aspect ratio. Only
 //! border-connected background is removed so white fabric survives a white paper scan.
+use crate::render_sheet::Camera;
 use crate::{ModelError, Result};
-use image::{DynamicImage, Rgb, RgbImage};
+use image::{DynamicImage, Rgb, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use zengine_math::Vec3;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comparison {
     #[serde(default)]
@@ -14,7 +16,61 @@ pub struct Comparison {
     pub tolerance: u8,
     #[serde(default)]
     pub alpha: bool,
+    /// Opacity of the aligned, foreground-only reference on the model tile.
+    #[serde(default)]
+    pub overlay: f32,
+    #[serde(default)]
+    pub regions: Vec<Region>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Region {
+    pub name: String,
+    /// Index into SheetOpts.views, NOT the view's display name.
+    pub view: usize,
+    /// [x,y,width,height] in model tile pixels.
+    pub rect: [u32; 4],
+    #[serde(default)]
+    pub landmarks: Vec<Landmark>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Landmark {
+    pub name: String,
+    /// Evaluated world-space point or a tracked vertex in the evaluated mesh.
+    #[serde(flatten)]
+    pub source: Location,
+    /// Pixel in the original reference crop.
+    pub target: [f32; 2],
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Location {
+    Vertex { part: String, vertex: usize },
+    World { world: [f32; 3] },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LandmarkScore {
+    pub name: String,
+    pub model: [f32; 2],
+    pub target: [f32; 2],
+    pub error_px: [f32; 2],
+    pub distance_px: f32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RegionScore {
+    pub name: String,
+    pub iou: Option<f32>,
+    pub extra: usize,
+    pub missing: usize,
+    /// Symmetric mean closest-point distance and Hausdorff distance on the tile.
+    pub contour_mean_px: Option<f32>,
+    pub contour_max_px: Option<f32>,
+    pub landmarks: Vec<LandmarkScore>,
+}
+
 fn threshold() -> u8 {
     16
 }
@@ -28,13 +84,16 @@ pub struct Score {
     pub model_bounds: [u32; 4],
     pub scale: f32,
     pub width_errors_px: [i32; 10],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<RegionScore>,
 }
 pub(crate) struct Mask {
     width: u32,
     bits: Vec<bool>,
+    colors: RgbaImage,
     bounds: [u32; 4],
 }
-fn bounds(bits: &[bool], w: u32) -> Result<[u32; 4]> {
+pub(crate) fn bounds(bits: &[bool], w: u32) -> Result<[u32; 4]> {
     let mut b = [u32::MAX, u32::MAX, 0, 0];
     for (i, &on) in bits.iter().enumerate() {
         if on {
@@ -49,6 +108,9 @@ fn bounds(bits: &[bool], w: u32) -> Result<[u32; 4]> {
 }
 impl Comparison {
     pub(crate) fn mask(&self, image: DynamicImage, index: usize) -> Result<Mask> {
+        if !(0.0..=1.0).contains(&self.overlay) {
+            return Err(ModelError::invalid("reference overlay must be in 0..1"));
+        }
         let [x, y, w, h] = self.crops.get(index).copied().unwrap_or([0, 0, image.width(), image.height()]);
         if w == 0
             || h == 0
@@ -95,7 +157,7 @@ impl Comparison {
                 }
             }
         }
-        Ok(Mask { width: w, bounds: bounds(&bits, w)?, bits })
+        Ok(Mask { width: w, bounds: bounds(&bits, w)?, colors: img, bits })
     }
 }
 impl Mask {
@@ -171,7 +233,189 @@ impl Mask {
                 reference_bounds: r,
                 model_bounds: m,
                 width_errors_px: widths,
+                regions: Vec::new(),
             },
         ))
+    }
+}
+
+impl Mask {
+    /// Keep a fixed registration while dragging, even if a gesture moves an extreme vertex.
+    pub(crate) fn overlay(&self, image: &mut RgbImage, m: [u32; 4], opacity: f32) -> Vec<bool> {
+        let [x0, y0, x1, y1] = self.bounds;
+        let scale = (m[3] - m[1]) as f32 / (y1 - y0) as f32;
+        let cx = (m[0] + m[2]) as f32 * 0.5;
+        let rx = (x0 + x1) as f32 * 0.5;
+        image
+            .enumerate_pixels_mut()
+            .map(|(x, y, p)| {
+                let i = ((x as f32 + 0.5 - cx) / scale + rx).floor() as i32;
+                let j = ((y as f32 + 0.5 - m[1] as f32) / scale).floor() as i32 + y0 as i32;
+                if !(x0 as i32..x1 as i32).contains(&i)
+                    || !(y0 as i32..y1 as i32).contains(&j)
+                    || !self.bits[(j as u32 * self.width + i as u32) as usize]
+                {
+                    return false;
+                }
+                if opacity > 0. {
+                    let col = self.colors.get_pixel(i as u32, j as u32);
+                    let a = opacity * col[3] as f32 / 255.;
+                    for c in 0..3 {
+                        p[c] = (p[c] as f32 * (1. - a) + col[c] as f32 * a).round() as u8;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+}
+
+/// A contour consists of foreground pixels with a 4-neighbour in the background.
+/// Find edges before clipping regions to avoid inventing contours at a crop boundary.
+pub(crate) fn outline(mask: &[bool], size: usize) -> Vec<bool> {
+    mask.iter()
+        .enumerate()
+        .map(|(i, &on)| {
+            on && (i < size
+                || i + size >= mask.len()
+                || i % size == 0
+                || i % size + 1 == size
+                || !mask[i - 1]
+                || !mask[i + 1]
+                || !mask[i - size]
+                || !mask[i + size])
+        })
+        .collect()
+}
+
+/// Exact Euclidean distance transform. The lower envelope of parabolas in each
+/// row/column avoids an all-pairs search even on large masks full of fine lace.
+pub(crate) fn distances(points: &[bool], size: usize) -> Vec<f32> {
+    let mut field = points.iter().map(|&on| if on { 0. } else { f32::INFINITY }).collect::<Vec<_>>();
+    let mut hull = Vec::<(usize, f32)>::with_capacity(size);
+    let mut line = vec![0.; size];
+    for (stride, step) in [(1, size), (size, 1)] {
+        for origin in (0..size).map(|i| i * step) {
+            hull.clear();
+            for i in 0..size {
+                let d = field[origin + i * stride];
+                line[i] = d;
+                if !d.is_finite() {
+                    continue;
+                }
+                let mut start = f32::NEG_INFINITY;
+                while let Some(&(j, left)) = hull.last() {
+                    let x = (d - line[j]) / (2. * (i - j) as f32) + 0.5 * (i + j) as f32;
+                    if x > left {
+                        start = x;
+                        break;
+                    }
+                    hull.pop();
+                }
+                hull.push((i, start));
+            }
+            if hull.is_empty() {
+                continue;
+            }
+            let mut k = 0;
+            for i in 0..size {
+                while k + 1 < hull.len() && hull[k + 1].1 <= i as f32 {
+                    k += 1;
+                }
+                let j = hull[k].0;
+                field[origin + i * stride] = line[j] + (i.abs_diff(j) as f32).powi(2);
+            }
+        }
+    }
+    for v in &mut field {
+        *v = v.sqrt();
+    }
+    field
+}
+
+impl Score {
+    pub(crate) fn measure_regions(
+        &mut self,
+        regions: impl Iterator<Item = Region>,
+        cam: &Camera,
+        model: &[f32],
+        reference: &[bool],
+        size: u32,
+        image: &mut RgbImage,
+    ) -> Result<()> {
+        let n = size as usize;
+        let a = outline(&model.iter().map(|z| z.is_finite()).collect::<Vec<_>>(), n);
+        let b = outline(reference, n);
+        let da = distances(&a, n);
+        let db = distances(&b, n);
+        for r in regions {
+            let [x, y, w, h] = r.rect;
+            if r.name.is_empty() || w == 0 || h == 0 || w > size.saturating_sub(x) || h > size.saturating_sub(y) {
+                return Err(ModelError::invalid("use a named, non-empty region inside the view tile"));
+            }
+            let (mut common, mut extra, mut missing) = (0, 0, 0);
+            let (mut total, mut max, mut count) = (0.0_f64, 0.0_f32, 0);
+            for j in y..y + h {
+                for i in x..x + w {
+                    let k = (j * size + i) as usize;
+                    match (model[k].is_finite(), reference[k]) {
+                        (true, true) => common += 1,
+                        (true, false) => extra += 1,
+                        (false, true) => missing += 1,
+                        _ => continue,
+                    }
+                    for (edge, d) in [(a[k], db[k]), (b[k], da[k])] {
+                        if edge && d.is_finite() {
+                            total += d as f64;
+                            max = max.max(d);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            let mut landmarks = Vec::new();
+            for mark in r.landmarks {
+                let Location::World { world: [px, py, pz] } = mark.source else {
+                    return Err(ModelError::invalid("a vertex landmark requires a model document"));
+                };
+                let [u, v, _] = cam
+                    .project(Vec3::new(px, py, pz), size as f32)
+                    .ok_or_else(|| ModelError::selection("landmark behind camera"))?;
+                let [rx, ry, r1, _] = self.reference_bounds;
+                let [mx, my, m1, _] = self.model_bounds;
+                let tx = (mark.target[0] - 0.5 * (rx + r1) as f32) * self.scale + 0.5 * (mx + m1) as f32;
+                let ty = (mark.target[1] - ry as f32) * self.scale + my as f32;
+                if ![tx, ty, u, v].iter().all(|v| v.is_finite()) {
+                    return Err(ModelError::invalid("invalid landmark"));
+                }
+                for (i, j, c) in [(u, v, [255, 175, 40]), (tx, ty, [28, 238, 200])] {
+                    for d in -3..=3 {
+                        for (x, y) in [(i as i64 + d, j as i64), (i as i64, j as i64 + d)] {
+                            if (0..size as i64).contains(&x) && (0..size as i64).contains(&y) {
+                                image.put_pixel(x as u32, y as u32, Rgb(c));
+                            }
+                        }
+                    }
+                }
+                landmarks.push(LandmarkScore {
+                    name: mark.name,
+                    model: [u, v],
+                    target: [tx, ty],
+                    error_px: [u - tx, v - ty],
+                    distance_px: (u - tx).hypot(v - ty),
+                });
+            }
+            let union = common + extra + missing;
+            self.regions.push(RegionScore {
+                name: r.name,
+                iou: (union > 0).then(|| common as f32 / union as f32),
+                extra,
+                missing,
+                contour_mean_px: (count > 0).then(|| (total / count as f64) as f32),
+                contour_max_px: (count > 0).then_some(max),
+                landmarks,
+            });
+        }
+        Ok(())
     }
 }

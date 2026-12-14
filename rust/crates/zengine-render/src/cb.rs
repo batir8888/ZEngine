@@ -103,6 +103,7 @@ pub struct MaterialCb {
     pub misc3: [f32; 4],
     pub misc4: [f32; 4],
     pub misc5: [f32; 4],
+    pub style: [[f32; 4]; 4],
 }
 
 /// Entry of the GPU material table (`t34`) for bindless built-in draws (`ZENGINE_BINDLESS`).
@@ -116,7 +117,7 @@ pub struct BindlessMaterial {
     pub tex1: [u32; 4],
 }
 
-const _: () = assert!(size_of::<BindlessMaterial>() == 160);
+const _: () = assert!(size_of::<BindlessMaterial>() == 224);
 
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]

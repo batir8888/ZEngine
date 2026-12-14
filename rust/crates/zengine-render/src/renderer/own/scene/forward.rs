@@ -211,7 +211,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     };
     let uses_uv1 = |it: &Item| {
         let r = draws[it.rec].r;
-        r.skin.is_none() && r.gpu.uv1.is_some() && it.mat.uv1_maps != 0
+        r.skin.is_none() && r.gpu.uv1.is_some() && (it.mat.uv1_maps != 0 || it.mat.style.is_some_and(|s| s.flow_uv1))
     };
     let same = |a: &Item, b: &Item| {
         let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
@@ -1040,7 +1040,10 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let rebind = bound_mat.is_none_or(|(m, t, _)| (m, t) != (mat_key, transparent_pass))
                 || bound_lm_atlas != lm_atlas_ptr;
             let pose = r.skin.as_ref().filter(|_| lightmap.is_none());
-            let use_uv1 = lightmap.is_none() && pose.is_none() && mesh.uv1.is_some() && it.mat.uv1_maps != 0;
+            let use_uv1 = lightmap.is_none()
+                && pose.is_none()
+                && mesh.uv1.is_some()
+                && (it.mat.uv1_maps != 0 || it.mat.style.is_some_and(|s| s.flow_uv1));
             let kind = if lightmap.is_some() || use_uv1 {
                 2
             } else if pose.is_some() {

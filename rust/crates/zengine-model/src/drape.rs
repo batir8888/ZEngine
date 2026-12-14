@@ -1,8 +1,10 @@
 //! Offline position-based cloth and static contact repair. Positions, clearance and
 //! acceleration are in world space. Only commit the solved positions after validation.
+use crate::collision::{self, Allow, Collider, Exclusions};
+use crate::render_sheet::{ViewSpec, resolve_view};
 use crate::{BMesh, ModelDocument, ModelError, Result, VertId, bmesh_bvh::TriBvh, surface_tools::v};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use zengine_math::Vec3;
 fn iterations() -> u32 {
     6
@@ -69,6 +71,11 @@ pub struct Contacts {
     pub iterations: u32,
     #[serde(default)]
     pub floor: Option<f32>,
+    #[serde(default)]
+    pub allow: Vec<Allow>,
+    /// Keep projected rim vertices fixed in these views.
+    #[serde(default)]
+    pub preserve: Vec<ViewSpec>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Drape {
@@ -93,6 +100,15 @@ pub struct Drape {
     pub sew: Vec<[String; 2]>,
     #[serde(default)]
     pub constraints: Option<[f32; 3]>,
+    #[serde(default)]
+    pub tension: Vec<Tension>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Tension {
+    #[serde(flatten)]
+    pub path: crate::stroke::BrushPath,
+    /// Multiplier of relaxed length at full brush strength.
+    pub length: f32,
 }
 struct Link(usize, usize, f32, f32);
 fn links(mesh: &BMesh, d: &Drape) -> Result<Vec<Link>> {
@@ -105,10 +121,28 @@ fn links(mesh: &BMesh, d: &Drape) -> Result<Vec<Link>> {
             "cloth constraints and damping in 0..1, dt in 1e-5..0.1, finite gravity required",
         ));
     }
+    let mut rest = vec![1.; mesh.vert_slots()];
+    let mut bvh = None;
+    for t in &d.tension {
+        if !(0.1..=3.).contains(&t.length) {
+            return Err(ModelError::invalid("tension length must be 0.1..3"));
+        }
+        let brush = crate::stroke::Footprint::new(&t.path, mesh, &mut bvh, false)?;
+        for id in mesh.vert_ids() {
+            let a = brush.vertex(id, mesh.pos(id), mesh.vert_normal(id));
+            let x = &mut rest[id.0 as usize];
+            *x += (t.length - *x) * a;
+        }
+    }
     let mut out = Vec::new();
     let mut link = |a: VertId, b: VertId, k: f32| {
         if k > 0. {
-            out.push(Link(a.0 as usize, b.0 as usize, (mesh.pos(a) - mesh.pos(b)).length(), k))
+            out.push(Link(
+                a.0 as usize,
+                b.0 as usize,
+                (mesh.pos(a) - mesh.pos(b)).length() * 0.5 * (rest[a.0 as usize] + rest[b.0 as usize]),
+                k,
+            ))
         }
     };
     for edge in mesh.edge_ids() {
@@ -174,46 +208,12 @@ fn constrain(p: &mut [Vec3], mobile: &[bool], Link(i, j, rest, k): Link) {
         p[j] -= correction
     }
 }
-fn self_contact(
-    m: &BMesh,
-    p: &mut [Vec3],
-    mobile: &[bool],
-    gap: f32,
-    skip: &BTreeSet<(usize, usize)>,
-) -> Result<usize> {
-    let mut cells = std::collections::HashMap::<[i32; 3], Vec<usize>>::new();
-    let mut count = 0;
-    for id in m.vert_ids() {
-        let i = id.0 as usize;
-        let key = [p[i].x, p[i].y, p[i].z].map(|x| (x / gap).floor() as i32);
-        for x in -1..=1 {
-            for y in -1..=1 {
-                for z in -1..=1 {
-                    let neighbour = [key[0].saturating_add(x), key[1].saturating_add(y), key[2].saturating_add(z)];
-                    if let Some(ids) = cells.get(&neighbour) {
-                        for &j in ids {
-                            if (p[i] - p[j]).length() < gap
-                                && !skip.contains(&(j, i))
-                                && m.edge_between(id, VertId(j as u32)).is_none()
-                            {
-                                constrain(p, mobile, Link(i, j, gap, 1.));
-                                count += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let bucket = cells.entry(key).or_default();
-        if bucket.len() > 2048 {
-            return Err(ModelError::invalid("self_gap too large for mesh density"));
-        }
-        bucket.push(i);
-    }
-    Ok(count)
-}
-fn correction(tree: &TriBvh, p: Vec3, opts: &Contacts) -> Option<Vec3> {
+fn correction(c: &Collider, mesh: &BMesh, id: VertId, p: Vec3, opts: &Contacts) -> Option<Vec3> {
+    let tree = &c.tree;
     let hit = tree.closest_point(p)?;
+    if c.rules.permits_vertex(mesh, id, hit.face) {
+        return None;
+    }
     let delta = p - hit.position;
     let dist = hit.dist_sq.sqrt();
     let normal = if hit.normal == Vec3::ZERO { hit.face_normal } else { hit.normal };
@@ -259,6 +259,14 @@ impl Contacts {
         if m.vert_count() as u64 * frames as u64 * self.iterations as u64 > 100_000_000 {
             return Err(ModelError::invalid("cloth solve exceeds 100M vertex iterations"));
         }
+        if self
+            .allow
+            .iter()
+            .any(|r| r.collider.as_ref().is_some_and(|s| s != &self.part && !self.colliders.contains(s)))
+        {
+            return Err(ModelError::invalid("unlisted collision exception target"));
+        }
+        let source = TriBvh::build(&m);
         let mut trees = Vec::new();
         for name in &self.colliders {
             if name == &self.part {
@@ -272,7 +280,11 @@ impl Contacts {
             if tree.is_empty() {
                 return Err(ModelError::invalid("empty collider"));
             }
-            trees.push(tree)
+            trees.push(Collider {
+                tree,
+                positions: collision::positions(&src),
+                rules: Exclusions::from_tags(&m, &src, name, &self.allow)?,
+            })
         }
         let mut mobile = vec![true; m.vert_slots()];
         for tag in &self.pins {
@@ -280,15 +292,54 @@ impl Contacts {
                 mobile[id.0 as usize] = false
             }
         }
-        let constraints = cloth.map(|c| links(&m, c)).transpose()?.unwrap_or_default();
+        let mut constraints = cloth.map(|c| links(&m, c)).transpose()?.unwrap_or_default();
+        if cloth.is_some()
+            && let Some(pattern) = doc.designs.patterns.get(&self.part)
+        {
+            for (a, b, tension) in pattern.stitches(&m)? {
+                if tension > 0. {
+                    constraints.push(Link(a.0 as usize, b.0 as usize, 0., tension));
+                }
+            }
+        }
         let skip = constraints.iter().filter(|l| l.2 == 0.).map(|l| (l.0.min(l.1), l.0.max(l.1))).collect();
+        let self_rules = if self.self_gap.is_some() {
+            Exclusions::from_tags(&m, &m, &self.part, &self.allow)?
+        } else {
+            Exclusions::default()
+        };
+        let mut rim = vec![None::<Vec3>; m.vert_slots()];
+        for view in &self.preserve {
+            let camera = resolve_view(view, &m.bounds());
+            for e in m.edge_ids() {
+                let [a, b] = m.edge(e).unwrap().verts;
+                let axis = if camera.ortho { camera.forward } else { (m.pos(a) - camera.eye).normalize() };
+                if let &[f, g] = m.edge_faces(e) {
+                    let x = m.face_normal(f).dot(axis);
+                    let y = m.face_normal(g).dot(axis);
+                    if x * y > 0. || x == 0. && y == 0. {
+                        continue;
+                    }
+                }
+                for v in [a, b] {
+                    let i = v.0 as usize;
+                    let dir = if camera.ortho { camera.forward } else { (m.pos(v) - camera.eye).normalize() };
+                    if rim[i].is_some_and(|n| n.dot(dir).abs() < 0.99999) {
+                        mobile[i] = false;
+                    }
+                    rim[i] = Some(dir);
+                }
+            }
+        }
         let mut p = vec![Vec3::ZERO; m.vert_slots()];
         for id in m.vert_ids() {
             p[id.0 as usize] = m.pos(id)
         }
         let mut old = p.clone();
         let mut count = 0;
+        let mut surface_corrections = 0;
         for _ in 0..frames {
+            let mut start = p.clone();
             if let Some(d) = cloth {
                 for i in 0..p.len() {
                     if mobile[i] {
@@ -302,7 +353,8 @@ impl Contacts {
                         if length > 1e-7 {
                             let dir = travel / length;
                             for tree in &trees {
-                                if let Some(hit) = tree.raycast(current, dir, 1e-7, best, None)
+                                if let Some(hit) = tree.tree.raycast(current, dir, 1e-7, best, None)
+                                    && !tree.rules.permits_vertex(&m, VertId(i as u32), hit.face)
                                     && (!self.open || hit.face_normal.dot(dir) < 0.)
                                 {
                                     let n =
@@ -322,7 +374,30 @@ impl Contacts {
                     constrain(&mut p, &mobile, Link(i, j, r, k))
                 }
                 if let Some(g) = self.self_gap {
-                    count += self_contact(&m, &mut p, &mobile, g, &skip)?
+                    surface_corrections += collision::Solve {
+                        source: &source,
+                        start: &start,
+                        mobile: &mobile,
+                        seams: &skip,
+                        rules: &self_rules,
+                        gap: g,
+                        open: false,
+                        external: None,
+                    }
+                    .project(&mut p)?;
+                }
+                for collider in &trees {
+                    surface_corrections += collision::Solve {
+                        source: &source,
+                        start: &start,
+                        mobile: &mobile,
+                        seams: &skip,
+                        rules: &collider.rules,
+                        gap: self.gap,
+                        open: self.open,
+                        external: Some(collider),
+                    }
+                    .project(&mut p)?;
                 }
                 for id in m.vert_ids() {
                     let i = id.0 as usize;
@@ -331,7 +406,7 @@ impl Contacts {
                     }
                     let mut normal = Vec3::ZERO;
                     for tree in &trees {
-                        if let Some(d) = correction(tree, p[i], self) {
+                        if let Some(d) = correction(tree, &m, id, p[i], self) {
                             p[i] += d;
                             normal += d.normalize();
                             count += 1
@@ -352,10 +427,15 @@ impl Contacts {
                         let tangential = velocity - n * velocity.dot(n);
                         old[i] = p[i] - tangential * (1. - d.friction) - n * velocity.dot(n).max(0.);
                     }
+                    if let Some(axis) = rim[i] {
+                        p[i] = m.pos(id) + axis * (p[i] - m.pos(id)).dot(axis);
+                    }
                     if !p[i].length().is_finite() {
                         return Err(ModelError::invalid("unstable solve"));
                     }
                 }
+                // The next projection can bring a different pair of features into contact.
+                start.clone_from(&p);
             }
         }
         let mut moved = 0;
@@ -363,7 +443,7 @@ impl Contacts {
         let dst = &mut doc.part_or_default_mut(Some(&self.part))?.mesh;
         for id in m.vert_ids() {
             let q = p[id.0 as usize];
-            if trees.iter().any(|tree| correction(tree, q, self).is_some_and(|d| d.length() > 1e-6))
+            if trees.iter().any(|tree| correction(tree, &m, id, q, self).is_some_and(|d| d.length() > 1e-6))
                 || self.floor.is_some_and(|f| q.y < f + self.gap - 1e-6)
             {
                 remaining += 1
@@ -375,7 +455,8 @@ impl Contacts {
         }
         Ok(BTreeMap::from([
             ("moved".into(), moved),
-            ("corrections".into(), count),
+            ("corrections".into(), count + surface_corrections),
+            ("surface_corrections".into(), surface_corrections),
             ("remaining_collider_vertices".into(), remaining),
             ("constraints".into(), constraints.len()),
         ]))

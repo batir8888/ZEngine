@@ -6,10 +6,18 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+gpu-profile = ["dep:zengine-render", "dep:zengine-scene", "dep:zengine-cloth", "dep:tempfile"]
+
 [dependencies]
+zengine-render = { workspace = true, optional = true }
+zengine-scene = { workspace = true, optional = true }
+zengine-cloth = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 zengine-core.workspace = true
 zengine-math.workspace = true
 zengine-assets.workspace = true
+zengine-anim.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rustc-hash.workspace = true
@@ -18,5 +26,7 @@ image.workspace = true
 flate2.workspace = true
 
 [dev-dependencies]
+zengine-cloth.workspace = true
+zengine-render.workspace = true
+zengine-scene.workspace = true
 tempfile.workspace = true
-zengine-anim.workspace = true

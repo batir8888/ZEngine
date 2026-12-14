@@ -21,7 +21,7 @@ zengine-physics.workspace = true
 zengine-anim.workspace = true
 zengine-audio.workspace = true
 zengine-cloth.workspace = true
-zengine-model.workspace = true
+zengine-model = { workspace = true, features = ["gpu-profile"] }
 zengine-nav.workspace = true
 zengine-tilemap.workspace = true
 zengine-ui.workspace = true

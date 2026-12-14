@@ -338,6 +338,9 @@ fn shadow_pass<B: OwnBackend>(
 ) -> Result<(), String> {
     list.clear_depth(view.target, 1.0, 0);
     list.set_targets(&[], Some(view.target));
+    // A compute morph or particle sort may have been the last dispatch.
+    // Bind b0 on the graphics bind point before choosing the first caster.
+    list.bind_for_draws();
     let mut frame = FrameCb::zeroed();
     frame.view_proj = cb::mat(view.view_proj);
     frame.time_params = time_params(cx.time);

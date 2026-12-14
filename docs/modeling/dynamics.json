@@ -1,0 +1,63 @@
+{
+  "name": "Turn",
+  "materials": [
+    {"name":"Indigo","style":{"kind":"fabric","highlight":0.25,"angle_deg":90,"contour":1.4},"base_color":[0.04,0.12,0.26,1],"double_sided":true},
+    {"name":"Porcelain","style":{"kind":"skin","bands":4,"wrap":0.45,"contour":1.2},"base_color":[0.75,0.64,0.52,1]},
+    {"name":"Satin","style":{"kind":"fabric","highlight":0.7,"anisotropy":0.85,"sheen":[1,0.34,0.16]},"base_color":[0.71,0.093,0.088,1],"double_sided":true},
+    {"name":"Chestnut","style":{"kind":"hair","highlight":0.5,"anisotropy":0.8,"shift":-0.09,"sheen":[1,0.61,0.37],"contour":1.2},"base_color":[0.16,0.048,0.021,1]}
+  ],
+  "steps": [
+    {"op":"anatomy","template":"body","name":"Form","resolution":72,"material":1},
+    {"op":"new_part","name":"Skirt","primitive":{"kind":"sweep","steps":3,"segments":24,"cap_start":"open","cap_end":"open",
+      "sections":[{"center":[0,1.116,0],"radii":[0.153,0.117],"tag":"belt"},
+        {"center":[0,0.935,0],"radii":[0.221,0.164]},{"center":[0,0.57,0],"radii":[0.322,0.273],"tag":"hem"}]}},
+    {"op":"new_part","name":"Bodice","primitive":{"kind":"sweep","steps":3,"segments":32,"cap_start":"open","cap_end":"open",
+      "sections":[{"center":[0,1.095,0],"radii":[0.15,0.116]},{"center":[0,1.264,-0.009],"radii":[0.195,0.135]},
+      {"center":[0,1.395,0],"radii":[0.211,0.125]},{"center":[0,1.484,0],"radii":[0.092,0.087]}]}},
+    {"op":"new_part","name":"Sash","primitive":{"kind":"sweep","segments":32,"cap_start":"open","cap_end":"open",
+      "sections":[{"center":[0,1.068,0],"radii":[0.178,0.139]},{"center":[0,1.135,0],"radii":[0.167,0.126]}]}},
+    {"op":"set_material","part":"Sash","faces":{},"material":2},
+    {"op":"new_part","name":"Crown","primitive":{"kind":"uv_sphere","radius":1,"rings":16,"segments":24},
+      "position":[0,1.66,0.008],"scale":[0.103,0.107,0.107]},
+    {"op":"set_material","part":"Crown","faces":{},"material":3},
+    {"op":"new_part","name":"Knot","primitive":{"kind":"uv_sphere","radius":1,"rings":10,"segments":16},
+      "position":[0,1.10,0.169],"scale":[0.038,0.042,0.036]},
+    {"op":"set_material","part":"Knot","faces":{},"material":2},
+    {"op":"patch","name":"Bow","material":2,"resolution":[24,4],
+      "knots_u":[0,0,0,0,0,0.5,0.5,0.5,0.5,1,1,1,1,1],
+      "controls":[
+        [[-0.017,1.117,0.145],[-0.118,1.16,0.116],[-0.184,1.207,0.154],[-0.135,1.161,0.236],[0,1.11,0.185],
+         [0.135,1.161,0.236],[0.184,1.207,0.154],[0.118,1.16,0.116],[0.017,1.117,0.145]],
+        [[-0.017,1.085,0.145],[-0.121,1.069,0.118],[-0.192,1.017,0.134],[-0.132,1.064,0.229],[0,1.087,0.177],
+         [0.132,1.064,0.229],[0.192,1.017,0.134],[0.121,1.069,0.118],[0.017,1.085,0.145]]]},
+    {"op":"patch","name":"Ribbon","material":2,"resolution":[3,9],"controls":[
+      [[-0.058,1.091,0.149],[-0.009,1.091,0.158]],[[-0.09,0.944,0.197],[-0.027,0.944,0.2]],
+      [[-0.17,0.677,0.285],[-0.083,0.708,0.298]]]},
+    {"op":"patch","name":"Streamer","material":2,"resolution":[3,9],"controls":[
+      [[0.009,1.088,0.158],[0.058,1.088,0.149]],[[0.01,0.952,0.231],[0.087,0.932,0.195]],
+      [[0.074,0.763,0.251],[0.161,0.714,0.229]]]},
+    {"op":"groom","name":"Curls","guides":[[[-0.046,1.704,0.057],[-0.08,1.498,0.127],[-0.064,1.217,0.182]],
+      [[0.046,1.704,0.057],[0.083,1.49,0.134],[0.085,1.288,0.179]]],
+      "steps":8,"segments":8,"radius":0.052,"flatness":0.65,"twist_deg":120,"tip":0.08,"curl":0.04,"turns":2,"material":3},
+    {"op":"landmark_rig","landmarks":{"hips":[0,0.95,0],"neck":[0,1.48,0],"crown":[0,1.73,0]},
+      "bones":[{"name":"Hips","from":"hips","to":"neck"},{"name":"Head","from":"neck","to":"crown"}],
+      "bind":["Skirt","Bodice","Sash","Knot","Crown","Bow","Ribbon","Streamer","Curls"]},
+    {"op":"landmark_rig","landmarks":{"l":[0.092,0.94,0],"r":[-0.092,0.94,0],"al":[0.112,0.07,0],"ar":[-0.112,0.07,0]},
+      "bones":[{"name":"Left","parent":"Hips","from":"l","to":"al"},{"name":"Right","parent":"Hips","from":"r","to":"ar"}],"bind":["Form"]},
+    {"op":"motion_clip","name":"Walk","keys":[{"time":0},
+      {"time":0.25,"pose":{"Left":[15,0,0],"Right":[-15,0,0]},"translations":{"Hips":[0,0.023,0]}},
+      {"time":0.5},{"time":0.75,"pose":{"Left":[-15,0,0],"Right":[15,0,0]},"translations":{"Hips":[0,0.023,0]}},{"time":1}]},
+    {"op":"dynamics","colliders":[
+      {"name":"LeftThigh","parent":"Left","center":[0,-0.202,0],"radius":0.089,"end_radius":0.067,"height":0.5},
+      {"name":"RightThigh","parent":"Right","center":[0,-0.202,0],"radius":0.089,"end_radius":0.067,"height":0.5},
+      {"name":"Back","parent":"Hips","center":[0,0.306,0],"radius":0.123,"height":0.42},
+      {"name":"Skull","parent":"Head","center":[0,0.151,-0.023],"radius":0.102}],
+      "layers":[
+        {"part":"Skirt","pins":["belt"],"colliders":["LeftThigh","RightThigh"],"self_collision":true,"max_distance":0.18},
+        {"part":"Bow","pins":["left","right"],"colliders":["Back","Skirt"],"bend":0.9,"max_distance":0.046},
+        {"part":"Ribbon","pins":["start"],"colliders":["Skirt","Bow"],"bend":0.14,"damping":0.24,"restoration_tip":0.11,"max_distance":0.15},
+        {"part":"Streamer","pins":["start"],"colliders":["Skirt","Bow","Ribbon"],"bend":0.16,"damping":0.29,"restoration_tip":0.14,"max_distance":0.14},
+        {"part":"Curls","pins":["roots"],"colliders":["Skull","Back","Bow"],"self_collision":true,"bend":0.84,"damping":0.21,"gravity":0.38,"restoration_tip":0.28,"max_distance":0.10}
+      ]}
+  ]
+}

@@ -720,7 +720,7 @@ pub const METHODS: &[Method] = &[
         "model.bake",
         Assets,
         true,
-        "Bake highpoly -> lowpoly texture maps (normal, ao, curvature, height, thickness, material_id)",
+        "Bake PBR and diagnostic maps from a highpoly source to a lowpoly surface",
         [
             req("model", "string", "Target .zmodel path or GUID"),
             req("lowPart", "string", "Lowpoly target part name (must have UVs)"),
@@ -728,7 +728,7 @@ pub const METHODS: &[Method] = &[
             opt(
                 "maps",
                 "array",
-                "Map kinds: normal, object_normal, ambient_occlusion, curvature, height, thickness, material_id"
+                "Maps: albedo, normal, roughness, metallic, emissive, object_normal, ambient_occlusion, curvature, height, thickness, material_id"
             ),
             opt("outDir", "string", "Directory to save baked PNGs + .meta files"),
             opt("stem", "string", "Output filename prefix"),
@@ -787,11 +787,11 @@ pub const METHODS: &[Method] = &[
         "model.check",
         Assets,
         false,
-        "Run topology, contact (self-intersect, z-fighting, floating) and budget validation on a .zmodel",
+        "Check topology, static and animated contacts, pose deviation, budgets and per-LOD performance",
         [
             req("model", "string", "Target .zmodel path or GUID"),
             opt("part", "string", "Check a single part instead of the whole assembly"),
-            opt("opts", "object", "CheckOpts JSON"),
+            opt("opts", "object", "CheckOpts JSON with optional assembly-wide motion, deviation and profile"),
         ]
     ),
     m!(
@@ -813,7 +813,7 @@ pub const METHODS: &[Method] = &[
         [
             req("model", "string", "Source .zmodel path or GUID"),
             req("out", "string", "Output GLB or PNG path"),
-            opt("map", "string", "albedo, normal, roughness or height"),
+            opt("map", "string", "albedo, normal, roughness, metallic, occlusion, emissive or height"),
             opt("material", "integer", "Material slot, default 0"),
             DRY,
         ]
@@ -822,11 +822,16 @@ pub const METHODS: &[Method] = &[
         "model.pbr_sheet",
         Editor,
         false,
-        "Render a 4-view GPU PBR contact sheet PNG using ZEngine's live renderer",
+        "Render one to eight views of a pose, animation or cloth simulation with the live GPU renderer",
         [
             req("model", "string", "Target .zmodel/.glb/.fbx path or GUID"),
             req("out", "string", "Output PNG path"),
             opt("tileSize", "integer", "Tile resolution in pixels (default: 512)"),
+            opt(
+                "opts",
+                "object",
+                "Sheet views, focus, pose, clip, time, controls, morph_weights, simulate and shadows"
+            ),
         ]
     ),
 ];

@@ -116,3 +116,67 @@ fn model_cli_end_to_end_recipe_uv_lod_sheet_glb_and_scene_instantiate() {
     assert!(tree_text.contains("MyCrate"), "instantiated .zmodel must appear in scene tree: {tree_text}");
     run_json(&proj, &["scene", "validate", "Assets/Scenes/Test.scene"]);
 }
+
+#[test]
+fn bake_export_maps_and_profile_default_model_lods() {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("Textures");
+    run_json(tmp.path(), &["project", "new", proj.to_str().unwrap(), "--empty"]);
+    let model = "Assets/Panel.zmodel";
+    let recipe = serde_json::json!({
+        "materials":[{"name":"Target"},{"name":"Source","metallic":0.75,"roughness":0.25,"emissive":[1,0,0]}],
+        "steps":[
+            {"op":"patch","name":"Panel","controls":[[[-1,1,0],[1,1,0]],[[-1,-1,0],[1,-1,0]]],"resolution":[10,10]},
+            {"op":"patch","name":"Source","material":1,"controls":[[[-1,1,-0.01],[1,1,-0.01]],[[-1,-1,-0.01],[1,-1,-0.01]]],"resolution":[10,10]}
+        ]
+    });
+    run_json(&proj, &["model", "build", &recipe.to_string(), model]);
+    let bake = run_json(
+        &proj,
+        &[
+            "model",
+            "bake",
+            model,
+            "--low",
+            "Panel",
+            "--high",
+            "Source",
+            "--size",
+            "32",
+            "--embed",
+            "--map",
+            "metallic",
+            "--map",
+            "roughness",
+            "--map",
+            "albedo",
+            "--map",
+            "emissive",
+        ],
+    );
+    assert_eq!(bake["data"]["report"]["texels_baked"], 1024);
+    for channel in ["metallic", "roughness", "albedo", "emissive"] {
+        let file = tmp.path().join(format!("{channel}.png"));
+        let result = run_json(&proj, &["model", "export", model, file.to_str().unwrap(), "--map", channel]);
+        assert_eq!(result["data"]["width"], 32);
+        assert!(file.is_file());
+    }
+    let changes = tmp.path().join("edit.json");
+    std::fs::write(&changes, r#"[{"op":"style","material":0,"style":{"kind":"fabric"}}]"#).unwrap();
+    run_json(&proj, &["model", "batch", model, &format!("@{}", changes.display())]);
+    let lods = run_json(&proj, &["model", "lod", model, "--part", "Panel"]);
+    assert_eq!(lods["data"]["lods"].as_array().unwrap().len(), 3);
+    let check = run_json(
+        &proj,
+        &[
+            "model",
+            "check",
+            model,
+            "--opts",
+            r#"{"closed":false,"expected_islands":null,"check_contacts":false,"profile":{"samples":2}}"#,
+        ],
+    );
+    let levels = check["data"]["profile"]["levels"].as_array().unwrap();
+    assert_eq!(levels.len(), 4);
+    assert!(levels[3]["indices"].as_u64().unwrap() < levels[0]["indices"].as_u64().unwrap());
+}

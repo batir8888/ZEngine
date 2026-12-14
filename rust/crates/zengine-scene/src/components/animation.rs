@@ -9,12 +9,14 @@ pub struct Animator {
     pub controller: String,
     /// Optional: plays a single clip when there is no controller.
     pub clip: String,
+    /// Model asset with optional pose, IK, twist and corrective controls.
+    pub character: String,
     pub speed: f32,
 }
 
 impl Default for Animator {
     fn default() -> Self {
-        Self { controller: String::new(), clip: String::new(), speed: 1.0 }
+        Self { controller: String::new(), clip: String::new(), character: String::new(), speed: 1.0 }
     }
 }
 
@@ -25,6 +27,7 @@ impl Component for Animator {
     fn describe(&mut self, ar: &mut dyn Archive) {
         ar.asset_ref(&p_asset("controller", "AnimatorController"), &mut self.controller);
         ar.asset_ref(&p_asset("clip", "AnimationClip"), &mut self.clip);
+        ar.asset_ref(&p_asset("character", "Model"), &mut self.character);
         ar.float(&p_range("speed", 0.0, 4.0), &mut self.speed);
     }
 }

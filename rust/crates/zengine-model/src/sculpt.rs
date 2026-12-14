@@ -16,6 +16,7 @@ use crate::{ModelError, Result};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "brush", rename_all = "snake_case")]
 pub enum SculptOp {
+    Detail(Box<crate::detail::Detail>),
     Shape {
         kind: ShapeKind,
         #[serde(flatten)]
@@ -209,9 +210,23 @@ pub enum ShapeKind {
     Layer,
 }
 
+impl SculptOp {
+    pub fn changes_topology(&self) -> bool {
+        matches!(self,Self::Detail(brush) if brush.max_edge.is_some())
+    }
+}
+
+pub fn sculpt_part(part: &mut crate::ModelPart, op: &SculptOp) -> Result<usize> {
+    if op.changes_topology() && crate::multires::stack(part).is_some() {
+        return Err(ModelError::topology("apply multires before dynamic topology"));
+    }
+    apply_sculpt(&mut part.mesh, op)
+}
+
 /// Applies a sculpt brush operation, returning the number of displaced vertices.
 pub fn apply_sculpt(mesh: &mut BMesh, op: &SculptOp) -> Result<usize> {
     match op {
+        SculptOp::Detail(brush) => brush.apply(mesh),
         SculptOp::Shape { kind, path, strength, direction, mask_tag, lock_boundary } => {
             if !strength.is_finite() || !v3(*direction).length().is_finite() {
                 return Err(ModelError::invalid("non-finite brush settings"));
