@@ -9,6 +9,7 @@
 
 **Разделы:** [возможности](#возможности) · [быстрый старт](#быстрый-старт) · [пример скрипта](#пример-скрипта) ·
 [командная строка](#командная-строка) · [платформы](#платформы) · [документация](#документация) ·
+[онлайн-вики C# API](https://gitflic.ru/project/batir2006/zengine/wiki) ·
 [структура репозитория](#структура-репозитория)
 
 > **Статус.** ZEngine реализуется по функциональному [ТЗ](docs/TZ.md) и покрывает ключевые подсистемы, но это не
@@ -35,14 +36,14 @@
 * Готовый свет без настройки: атмосфера, непрямой свет от зондов в реальном времени, отражения по экрану,
   автоэкспозиция (настройка проекта `autoLighting`).
 * Направленный, точечный и прожекторный свет, каскадные тени, зонды отражений, запекание lightmap на GPU или CPU.
-* Постобработка через объёмы, временной апскейл AMD FSR 3.1 и пространственный FSR 1, LOD-группы, стриминг мипов.
-* Шейдеры на HLSL и Shader Graph, GPU-частицы VFX Graph и CPU-система частиц.
+* Постобработка через объёмы (SSAO, SSR, TAA, SMAA, зерно плёнки и др.), временной апскейл AMD FSR 3.1 и пространственный FSR 1, LOD-группы, стриминг мипов, detail-карты.
+* GPU-морфинг (блендшейпы), многоматериальные скелетные меши, шейдеры на HLSL и Shader Graph, GPU-частицы VFX Graph и CPU-система частиц.
 * 2D: спрайты, тайлмапы, слои сортировки, свет `Light2D`.
 
 ### Игровые системы
 
-* **Физика:** Rapier 3D и 2D, слои, запросы, суставы, контроллер персонажа.
-* **Анимация:** клипы, Animator, Playables, Timeline, скелетная анимация из glTF и FBX.
+* **Физика:** Rapier 3D и 2D (со слоями и масками коллайдеров), запросы, суставы, контроллер персонажа, симуляция ткани (`Cloth`).
+* **Анимация:** клипы, Animator, Playables, Timeline, скелетная анимация и блендшейпы из glTF и FBX.
 * **UI:** Canvas, собственный UI Toolkit (UXML/USS), IMGUI для инструментов редактора.
 * **Звук:** 2D и 3D, микшер с эффектами и снапшотами, зоны реверберации.
 * **Мир:** Terrain, навигация NavMesh.
@@ -51,8 +52,8 @@
 ### Скрипты на C#
 
 * C# 15 на .NET 11 / CoreCLR, компиляция Roslyn прямо в редакторе, сборки `.asmdef`.
-* `MonoBehaviour`, корутины, события столкновений, сериализуемые поля в Inspector, `ScriptableObject`.
-* Математика в стиле Unity.Mathematics (`float3`, `quaternion`, `math`), задачи Jobs, Native-коллекции, ECS.
+* `MonoBehaviour`, корутины, события столкновений, сериализуемые поля и атрибуты Inspector, `ScriptableObject`.
+* Математика в стиле Unity.Mathematics (`float3`, `quaternion`, `math`), задачи Jobs, Native-коллекции, Burst и ECS (`ZEngine.Entities`).
 * Тесты: `[Test]`, `[TestCase]`, `[ZEngineTest]`, запуск из окна или командной строки с отчётом NUnit XML.
 
 ### Ассеты и сборка
@@ -148,9 +149,9 @@ zengine.exe commands                               rem список всех к�
 
 | Платформа | Графика | Скрипты в игре | Статус |
 |---|---|---|---|
-| Windows x64 | Direct3D 12 | CoreCLR, NativeAOT | основная: редактор и игры |
+| Windows x64 | Direct3D 12, Vulkan | CoreCLR, NativeAOT | основная: редактор и игры |
 | Linux x86_64 | Vulkan | CoreCLR, NativeAOT | работа Vulkan подтверждена на реальной машине |
-| Браузер | WebGL 2 | интерпретатор Mono | только игры, есть [ограничения](docs/BUILD.md#веб-сборки) |
+| Браузер | WebGPU, WebGL 2 | интерпретатор Mono (1 или много потоков) | только игры, есть [ограничения](docs/BUILD.md#веб-сборки) |
 
 Как собирать игры под другую ОС с любой из настольных систем, сказано в [docs/BUILD.md](docs/BUILD.md#сборка-игр-под-другую-ос-и-nativeaot).
 
@@ -169,9 +170,10 @@ zengine.exe commands                               rem список всех к�
 
 | Документ | О чём |
 |---|---|
+| [Онлайн-вики C# API](https://gitflic.ru/project/batir2006/zengine/wiki) | справочник по всем публичным типам `ZEngine.dll` и руководства по скриптингу |
 | [BUILD.md](docs/BUILD.md) | сборка на Windows и Linux, поставка, NativeAOT, веб, тесты, бенчмарки |
 | [SCRIPTING.md](docs/SCRIPTING.md) | справочник по скриптам на C# |
-| [MODELING.md](docs/MODELING.md) | построение, скульптинг и покраска моделей, рецепты для ИИ-агентов |
+| [MODELING.md](docs/MODELING.md), [MODELING-STUDIO.md](docs/MODELING-STUDIO.md), [MODELING-WORKFLOWS.md](docs/MODELING-WORKFLOWS.md) | построение, скульптинг, покраска, выкройки одежды и сценарии моделирования (M-1–M-30) |
 | [CLI.md](docs/CLI.md), [CLI-REFERENCE.md](docs/CLI-REFERENCE.md) | руководство по `zengine` и справочник команд |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | устройство движка и принятые решения |
 | [TZ.md](docs/TZ.md), [COVERAGE.md](docs/COVERAGE.md) | функциональное ТЗ и покрытие его требований |
@@ -184,11 +186,11 @@ zengine.exe commands                               rem список всех к�
 | Путь | Что там |
 |---|---|
 | `rust/crates/zengine-core`, `-math`, `-platform` | базовые типы, математика, окно, ввод, задачи |
-| `zengine-scene`, `-assets`, `-project` | сцены и компоненты, база ассетов и импорт, формат проекта |
-| `zengine-render`, `-gi`, `-ui`, `-anim` | рендер, глобальное освещение, UI, анимация |
-| `zengine-physics`, `-audio`, `-nav`, `-tilemap` | физика, звук, навигация, тайлмапы |
-| `zengine-script`, `-engine` | хостинг .NET, рантайм и мост C# ↔ движок |
-| `zengine-editor`, `-player`, `-cli`, `-remote` | редактор, плеер, CLI, сервер управления |
+| `zengine-scene`, `-assets`, `-project`, `-basisu`, `-basisu-encode` | сцены и компоненты, база ассетов, импорт и сжатие текстур, формат проекта |
+| `zengine-render`, `-shader-web`, `-gi`, `-gi-data`, `-gi-gpu`, `-ui`, `-anim` | рендер, трансляция шейдеров для веба, глобальное освещение, UI, анимация |
+| `zengine-physics`, `-cloth`, `-audio`, `-nav`, `-tilemap`, `-model` | физика, ткань, звук, навигация, тайлмапы, моделирование |
+| `zengine-script`, `-engine`, `-build` | хостинг .NET, рантайм, мост C# ↔ движок, сборка игр |
+| `zengine-editor` (`-core`, `-graphs`, `-scripting`, `-tools`, `-ui`), `-player`, `-cli`, `-remote` | редактор, плеер, CLI, сервер управления |
 | `zengine-bench` | генератор проекта для бенчмарков |
 | `managed/` | ZEngine.dll (API скриптов, загрузчик сборок, Roslyn) и хост .NET веб-плеера |
 | `packages/`, `assets/` | встроенные пакеты, шрифты, логотип и иконки |
