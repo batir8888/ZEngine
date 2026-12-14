@@ -16,6 +16,19 @@ use crate::{ModelError, Result};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "brush", rename_all = "snake_case")]
 pub enum SculptOp {
+    Shape {
+        kind: ShapeKind,
+        #[serde(flatten)]
+        path: crate::stroke::BrushPath,
+        #[serde(default = "default_one")]
+        strength: f32,
+        #[serde(default)]
+        direction: [f32; 3],
+        #[serde(default)]
+        mask_tag: Option<String>,
+        #[serde(default)]
+        lock_boundary: bool,
+    },
     /// Smoothly fit local landmarks and optionally store the deformation as a named blend shape.
     Warp {
         controls: Vec<crate::warp::Control>,
@@ -182,9 +195,98 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeKind {
+    Elastic,
+    SnakeHook,
+    Smear,
+    Boundary,
+    Pose,
+    SlideRelax,
+    DrawSharp,
+    ClayStrips,
+    Layer,
+}
+
 /// Applies a sculpt brush operation, returning the number of displaced vertices.
 pub fn apply_sculpt(mesh: &mut BMesh, op: &SculptOp) -> Result<usize> {
     match op {
+        SculptOp::Shape { kind, path, strength, direction, mask_tag, lock_boundary } => {
+            if !strength.is_finite() || !v3(*direction).length().is_finite() {
+                return Err(ModelError::invalid("non-finite brush settings"));
+            }
+            let footprint = crate::stroke::Footprint::new(path, mesh, &mut None, false)?;
+            let mask = resolve_mask(mesh, mask_tag.as_deref());
+            let center = v3(path.points[0]);
+            let mut deltas = Vec::new();
+            for id in mesh.vert_ids() {
+                if mask.as_ref().is_some_and(|s| !s.contains(&id)) || (*lock_boundary && mesh.is_boundary_vert(id)) {
+                    continue;
+                }
+                let p = mesh.pos(id);
+                let normal = mesh.vert_normal(id);
+                let w = footprint.vertex(id, p, normal);
+                if w <= 0. {
+                    continue;
+                }
+                let mut d = v3(*direction);
+                let mut pivot = center;
+                if let Some(axis) = path.symmetry
+                    && (axis.mirror(center) - p).length() < (center - p).length()
+                {
+                    d = axis.mirror(d);
+                    pivot = axis.mirror(center)
+                }
+                let tangent = |v: Vec3| v - normal * v.dot(normal);
+                let delta = match kind {
+                    ShapeKind::Elastic => d * (w * w * (3. - 2. * w)),
+                    ShapeKind::SnakeHook => d * w.sqrt(),
+                    ShapeKind::Smear => tangent(d) * w,
+                    ShapeKind::Boundary => {
+                        if mesh.is_boundary_vert(id) {
+                            d * w
+                        } else {
+                            continue;
+                        }
+                    }
+                    ShapeKind::Pose => {
+                        let r = d.length();
+                        if r < 1e-8 {
+                            continue;
+                        }
+                        zengine_math::Quat::angle_axis(r * w, d / r).rotate(p - pivot) - (p - pivot)
+                    }
+                    ShapeKind::SlideRelax => {
+                        let neighbors = mesh.vert_neighbors(id);
+                        if neighbors.is_empty() {
+                            continue;
+                        }
+                        let sum = neighbors.iter().fold(Vec3::ZERO, |a, &v| a + mesh.pos(v));
+                        tangent(sum / neighbors.len() as f32 - p) * w
+                    }
+                    ShapeKind::DrawSharp => normal * (w * w * w * path.radius),
+                    ShapeKind::ClayStrips => normal * (w * 4.).min(1.) * path.radius,
+                    ShapeKind::Layer => {
+                        let axis = d.normalize();
+                        if axis == Vec3::ZERO {
+                            return Err(ModelError::invalid("layer requires a nonzero offset"));
+                        }
+                        axis * ((d.length() - (p - pivot).dot(axis)).max(0.) * w)
+                    }
+                };
+                if delta != Vec3::ZERO {
+                    deltas.push((id, delta * *strength))
+                }
+            }
+            if deltas.is_empty() {
+                return Err(ModelError::selection("empty shape brush footprint or zero displacement"));
+            }
+            for &(id, d) in &deltas {
+                mesh.vert_mut(id).unwrap().pos += d
+            }
+            Ok(deltas.len())
+        }
         SculptOp::Warp { controls, radius, symmetry, mask_tag, morph } => {
             let mask = resolve_mask(mesh, mask_tag.as_deref());
             crate::warp::warp(mesh, controls, *radius, *symmetry, mask.as_ref(), morph.as_deref())

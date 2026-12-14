@@ -57,6 +57,10 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SheetOpts {
+    #[serde(default)]
+    pub ik: Vec<crate::rig_tools::TwoBoneIk>,
+    #[serde(default)]
+    pub compare: Option<crate::reference::Comparison>,
     /// Inspect a multires level without touching the stored layers or export resolution.
     #[serde(default)]
     pub level: Option<usize>,
@@ -96,6 +100,8 @@ pub struct SheetOpts {
 impl Default for SheetOpts {
     fn default() -> Self {
         Self {
+            ik: Vec::new(),
+            compare: None,
             level: None,
             picks: Vec::new(),
             views: default_views(),
@@ -128,6 +134,10 @@ fn default_tile_size() -> u32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SheetReport {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub solved_pose: BTreeMap<String, [f32; 3]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub comparisons: Vec<crate::reference::Score>,
     /// In request order. Background, reference tiles and out-of-bounds samples are null.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hits: Vec<Option<SurfaceHit>>,
@@ -192,7 +202,11 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
         }
         combined.append(&eval, 0);
     }
-    apply_morphs_and_pose(&mut combined, &doc.skeleton, &opts.morph_weights, &opts.pose);
+    let mut pose = opts.pose.clone();
+    for ik in &opts.ik {
+        ik.solve(&doc.skeleton, &mut pose)?
+    }
+    apply_morphs_and_pose(&mut combined, &doc.skeleton, &opts.morph_weights, &pose);
     let weight_bone_idx = opts.weight_bone.as_deref().and_then(|n| doc.skeleton.find_bone(n));
     let mut palette = Vec::new();
     if matches!(opts.mode, SheetMode::Color | SheetMode::NormalMap | SheetMode::Height | SheetMode::Roughness) {
@@ -222,13 +236,16 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
         }
     }
     let mut report = render_sheet(&combined, opts, weight_bone_idx, out_png, palette)?;
+    if !opts.ik.is_empty() {
+        report.solved_pose = pose.clone()
+    }
     for hit in report.hits.iter_mut().flatten() {
         let (index, fid) = owners[hit.face as usize];
         let part = &doc.parts[index];
         hit.part = Some(part.name.clone());
         hit.face = fid.0;
         let (world, orientation) = doc.world_transform(part);
-        if orientation == 0.0 || !opts.pose.is_empty() || !opts.morph_weights.is_empty() {
+        if orientation == 0.0 || !pose.is_empty() || !opts.morph_weights.is_empty() {
             hit.local = None;
             hit.local_normal = None;
         } else {
@@ -287,16 +304,34 @@ fn render_sheet(
 
     // Load optional reference images.
     let mut ref_tiles: Vec<(String, RgbImage)> = Vec::new();
+    let mut masks = Vec::new();
+    let mut comparisons = Vec::new();
+    if let Some(opts_cmp) = &opts.compare
+        && (opts.refs.len() != opts.views.len()
+            || opts.refs.is_empty()
+            || (!opts_cmp.crops.is_empty() && opts_cmp.crops.len() != opts.refs.len()))
+    {
+        return Err(ModelError::invalid("comparison requires one reference (and optional crop) per view"));
+    }
     for rp in &opts.refs {
         if let Ok(img) = image::open(rp) {
             let label = rp.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "ref".into());
+            if let Some(cmp) = &opts.compare {
+                masks.push(cmp.mask(img, masks.len())?);
+                ref_tiles.push((label, RgbImage::new(1, 1)));
+                continue;
+            }
             let resized = fit_image_in_tile(&img.to_rgb8(), tile);
             ref_tiles.push((label, resized));
+        } else if opts.compare.is_some() {
+            return Err(ModelError::io(format!("cannot load reference {}", rp.display())));
         }
     }
 
     let total_tiles = opts.views.len() + ref_tiles.len();
-    let cols = if total_tiles <= 1 {
+    let cols = if opts.compare.is_some() && opts.views.len() <= 4 {
+        opts.views.len()
+    } else if total_tiles <= 1 {
         1
     } else if total_tiles <= 4 {
         2
@@ -323,7 +358,12 @@ fn render_sheet(
                 samples.insert((y - gy) * tile + x - gx, None);
             }
         }
-        let tile_img = render_tile(&scene, &cam, tile, opts.mode, opts.wireframe, &mut samples);
+        let (tile_img, depth) = render_tile(&scene, &cam, tile, opts.mode, opts.wireframe, &mut samples);
+        if let Some(mask) = masks.get(idx) {
+            let (diff, score) = mask.compare(&depth, tile, &cam.label)?;
+            ref_tiles[idx] = (format!("IOU {:.1}%", score.iou * 100.), diff);
+            comparisons.push(score);
+        }
         for (i, &[x, y]) in opts.picks.iter().enumerate() {
             if (gx..gx + tile).contains(&x) && (gy..gy + tile).contains(&y) {
                 hits[i] = samples[&((y - gy) * tile + x - gx)].clone();
@@ -340,7 +380,15 @@ fn render_sheet(
         let gx = (idx % cols) as u32 * tile;
         let gy = (idx / cols) as u32 * tile;
         blit_tile(&mut sheet, ref_img, gx, gy);
-        draw_text(&mut sheet, gx + 10, gy + 10, &format!("REF: {label}"), 2, Rgb([255, 230, 120]));
+        if opts.compare.is_some() {
+            draw_text(&mut sheet, gx + 8, gy + 8, label, if tile >= 256 { 2 } else { 1 }, Rgb([255, 230, 120]));
+            if tile >= 256 {
+                draw_text(&mut sheet, gx + 8, gy + tile - 17, "EXTRA", 1, Rgb([253, 91, 79]));
+                draw_text(&mut sheet, gx + 51, gy + tile - 17, "MISSING", 1, Rgb([36, 190, 224]));
+            }
+        } else {
+            draw_text(&mut sheet, gx + 10, gy + 10, &format!("REF: {label}"), 2, Rgb([255, 230, 120]));
+        }
         draw_rect_outline(&mut sheet, gx, gy, tile, tile, Rgb([90, 80, 50]));
     }
 
@@ -369,6 +417,8 @@ fn render_sheet(
     sheet.save(out_png).map_err(|e| ModelError::io(e.to_string()))?;
 
     Ok(SheetReport {
+        solved_pose: BTreeMap::new(),
+        comparisons,
         hits,
         width: sheet_w,
         height: sheet_h,
@@ -608,22 +658,22 @@ fn pick_n(vn: Vec3, fn_: Vec3) -> Vec3 {
     if vn.length() > 1e-6 { vn } else { fn_ }
 }
 
-struct Camera {
-    label: String,
-    eye: Vec3,
-    target: Vec3,
-    right: Vec3,
-    up: Vec3,
-    forward: Vec3,
-    ortho: bool,
-    half_extent: f32,
-    fov_tan: f32,
+pub(crate) struct Camera {
+    pub(crate) label: String,
+    pub(crate) eye: Vec3,
+    pub(crate) target: Vec3,
+    pub(crate) right: Vec3,
+    pub(crate) up: Vec3,
+    pub(crate) forward: Vec3,
+    pub(crate) ortho: bool,
+    pub(crate) half_extent: f32,
+    pub(crate) fov_tan: f32,
 }
 
 impl Camera {
     /// Projects a world point into `(px, py, depth)` in pixel coordinates `[0..size]`, returning `None` if behind near plane.
     #[inline]
-    fn project(&self, p: Vec3, size: f32) -> Option<[f32; 3]> {
+    pub(crate) fn project(&self, p: Vec3, size: f32) -> Option<[f32; 3]> {
         let rel = p - self.eye;
         let z = rel.dot(self.forward);
         if !self.ortho && z <= 1e-4 {
@@ -643,7 +693,7 @@ impl Camera {
     }
 }
 
-fn resolve_view(spec: &ViewSpec, bb: &Aabb) -> Camera {
+pub(crate) fn resolve_view(spec: &ViewSpec, bb: &Aabb) -> Camera {
     let (label, az_deg, el_deg, ortho) = match spec {
         ViewSpec::Named(name) => match name.to_ascii_lowercase().as_str() {
             "front" => ("FRONT".to_owned(), 0.0f32, 0.0f32, true),
@@ -720,7 +770,7 @@ fn render_tile(
     mode: SheetMode,
     wireframe: bool,
     samples: &mut BTreeMap<u32, Option<SurfaceHit>>,
-) -> RgbImage {
+) -> (RgbImage, Vec<f32>) {
     let bg = match mode {
         SheetMode::Wireframe => Rgb([242, 244, 248]),
         _ => Rgb([42, 46, 54]),
@@ -888,7 +938,7 @@ fn render_tile(
         draw_scale_bar(&mut img, cam.half_extent * 2.0, size);
     }
     let _ = cam.target;
-    img
+    (img, zbuf)
 }
 
 #[inline]
@@ -1133,6 +1183,7 @@ fn glyph_5x7(c: char) -> [u8; 7] {
         '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
         '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
         ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        '%' => [0b11001, 0b11001, 0b00010, 0b00100, 0b01000, 0b10011, 0b10011],
         '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
         '/' => [0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b10000, 0b00000],
         _ => [0; 7],

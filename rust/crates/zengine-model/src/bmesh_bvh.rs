@@ -7,6 +7,7 @@ use crate::bmesh::{BMesh, FaceId, triangulate_polygon_indices};
 
 #[derive(Clone, Copy, Debug)]
 pub struct BvhTri {
+    pub vertices: [crate::VertId; 3],
     pub face: FaceId,
     pub material: u16,
     pub p0: Vec3,
@@ -93,6 +94,7 @@ impl TriBvh {
                 bounds.encapsulate_point(p1);
                 bounds.encapsulate_point(p2);
                 tris.push(BvhTri {
+                    vertices: [va, vb, vc],
                     face: fid,
                     material: face.material,
                     p0,

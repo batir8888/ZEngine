@@ -42,6 +42,34 @@ fn default_auto_smooth() -> f32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecipeStep {
+    ScreenEdit(crate::screen::Edit),
+    ProjectPaint {
+        part: String,
+        frame: crate::screen::Frame,
+        paint: Box<crate::paint::Paint>,
+    },
+    Groom(crate::groom::Groom),
+    PathArray(crate::groom::PathArray),
+    Patch(crate::surface_tools::Patch),
+    Lathe(crate::surface_tools::Lathe),
+    Separate(crate::drape::Contacts),
+    Drape(crate::drape::Drape),
+    BoneChain(crate::rig_tools::Chain),
+    SmoothWeights {
+        part: String,
+        iterations: u32,
+        factor: f32,
+        #[serde(default)]
+        pins: Vec<String>,
+    },
+    TransferSkin {
+        part: String,
+        source: String,
+        #[serde(default)]
+        morphs: bool,
+        #[serde(default)]
+        max_distance: Option<f32>,
+    },
     NewPart {
         name: String,
         primitive: PrimitiveSpec,
@@ -462,6 +490,54 @@ pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) ->
     }
     let mut details = BTreeMap::new();
     let op_name = match step {
+        RecipeStep::ScreenEdit(edit) => {
+            details.insert("selected".into(), edit.apply(doc)?);
+            "screen_edit"
+        }
+        RecipeStep::ProjectPaint { part, frame, paint } => {
+            let rep = crate::paint::project(doc, part, paint, frame)?;
+            details.insert("painted_texels".into(), rep.painted_texels);
+            details.insert("texture".into(), rep.texture);
+            details.insert("material".into(), rep.material);
+            "project_paint"
+        }
+        RecipeStep::Groom(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "groom"
+        }
+        RecipeStep::PathArray(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "path_array"
+        }
+        RecipeStep::Patch(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "patch"
+        }
+        RecipeStep::Lathe(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "lathe"
+        }
+        RecipeStep::Separate(op) => {
+            details = op.solve(doc, None)?;
+            "separate"
+        }
+        RecipeStep::Drape(op) => {
+            details = op.contacts.solve(doc, Some(op))?;
+            "drape"
+        }
+        RecipeStep::BoneChain(op) => {
+            details.insert("bones".into(), op.apply(doc)?);
+            "bone_chain"
+        }
+        RecipeStep::SmoothWeights { part, iterations, factor, pins } => {
+            details.insert("vertices".into(), crate::rig_tools::smooth(doc, part, *iterations, *factor, pins)?);
+            "smooth_weights"
+        }
+        RecipeStep::TransferSkin { source, part, morphs, max_distance } => {
+            details
+                .insert("vertices".into(), crate::surface_tools::transfer(doc, source, part, *morphs, *max_distance)?);
+            "transfer_skin"
+        }
         RecipeStep::NewPart { name, primitive, role, parent, position, rotation_deg, scale } => {
             let mesh = build_primitive(primitive)?;
             details.insert("verts".into(), mesh.vert_count());
