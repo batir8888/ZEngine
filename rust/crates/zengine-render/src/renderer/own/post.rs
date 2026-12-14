@@ -36,6 +36,8 @@ pub(super) struct PostTextures<B: OwnBackend> {
     gi_trace: [Option<PostTexture<B>>; 2],
     gi_filter: [Option<PostTexture<B>>; 2],
     gi_resolved: Option<PostTexture<B>>,
+    /// HDR scene after screen-space ambient occlusion and reflections (before TAA / bloom / DoF / tonemap).
+    lighting_resolved: Option<PostTexture<B>>,
     /// SMAA: the edges found and how neighbours blend across them.
     smaa_edges: Option<PostTexture<B>>,
     smaa_weights: Option<PostTexture<B>>,
@@ -59,6 +61,7 @@ impl<B: OwnBackend> Default for PostTextures<B> {
             gi_trace: [None, None],
             gi_filter: [None, None],
             gi_resolved: None,
+            lighting_resolved: None,
             smaa_edges: None,
             smaa_weights: None,
         }
@@ -86,6 +89,7 @@ pub(super) struct PostPass<B: OwnBackend> {
     easu: Program,
     rcas: Program,
     ssr: Program,
+    screen_lighting: Program,
     fxaa: Program,
     smaa_edges: Program,
     smaa_weights: Program,
@@ -209,6 +213,7 @@ impl<B: OwnBackend> PostPass<B> {
             easu: program("PSEasu")?,
             rcas: program("PSRcas")?,
             ssr: program("PSSsr")?,
+            screen_lighting: program("PSScreenLighting")?,
             fxaa: program("PSFxaa")?,
             smaa_edges: program("PSSmaaEdges")?,
             smaa_weights: program("PSSmaaWeights")?,
@@ -374,9 +379,11 @@ impl<B: OwnBackend> PostPass<B> {
         fs.pass(list, &self.copy, hdr, HDR_FORMAT, &PostCb::zeroed(), &[Some(source)])
     }
 
-    /// Post-processing of `hdr` (and the g-buffer when reflections or global illumination are on) into `rt`.
+    /// Screen-space lighting in HDR before temporal anti-aliasing and post-processing: global illumination (SSRTGI),
+    /// ambient occlusion (SSAO with depth-aware blur) and screen-space reflections (SSR). Returns `Some` when any of
+    /// those modified the HDR image.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run(
+    pub(super) fn screen_lighting(
         &mut self,
         list: &mut B::CommandList,
         device: &B::Device,
@@ -386,9 +393,12 @@ impl<B: OwnBackend> PostPass<B> {
         hdr: &B::View,
         gbuffer: Option<&B::View>,
         gi: Option<&GiInputs<'_, B>>,
-        material_uv_offset: [f32; 2],
-    ) -> Result<(), String> {
+        temporal: bool,
+    ) -> Result<Option<Arc<B::View>>, String> {
         self.time += 1.0 / 60.0;
+        if !vp.post.enabled {
+            return Ok(None);
+        }
         let corrected = match gbuffer.zip(gi) {
             Some((g, gi)) => Some(self.global_illumination(list, device, pipelines, vp, rt, hdr, g, gi)?),
             None => None,
@@ -398,9 +408,67 @@ impl<B: OwnBackend> PostPass<B> {
         let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
         let time = self.time;
         let t = &mut self.textures;
-        let params = |t: &PostTextures<B>, rt: &RenderTarget, flags, tx, ty, dx, dy| {
-            let ssr = vp.post.ssr && t.ssr.is_some();
-            frame::post_constants(vp, rt, flags, (tx, ty, dx, dy), time, ssr)
+        let none = (false, false, false);
+        let half = (rt.width / 2, rt.height / 2);
+        // Ambient occlusion (half resolution, depth-aware blur); global illumination has its own.
+        let ao = if vp.post.ssao && gi.is_none() {
+            let a = ensure::<B>(device, &mut t.ao_a, half.0, half.1)?;
+            let b = ensure::<B>(device, &mut t.ao_b, half.0, half.1)?;
+            let c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
+            fs.pass(list, &self.ssao, &a, HDR_FORMAT, &c, &[None, None, Some(&depth)])?;
+            let (tx, ty) = (1.0 / half.0.max(1) as f32, 1.0 / half.1.max(1) as f32);
+            let mut ch = frame::post_constants(vp, rt, none, (tx, ty, 1.0, 0.0), time, false);
+            ch.gi[14] = 1.0;
+            fs.pass(list, &self.blur, &b, HDR_FORMAT, &ch, &[Some(&a), None, Some(&depth)])?;
+            let mut cv = frame::post_constants(vp, rt, none, (tx, ty, 0.0, 1.0), time, false);
+            cv.gi[14] = 1.0;
+            fs.pass(list, &self.blur, &a, HDR_FORMAT, &cv, &[Some(&b), None, Some(&depth)])?;
+            Some(a)
+        } else {
+            None
+        };
+        // Screen-space reflections: traced in the native HDR/depth/g-buffer space so TAA/FSR3 smooths them too.
+        let ssr = match gbuffer.filter(|_| vp.post.ssr) {
+            Some(g) => {
+                let div = if vp.post.ssr_half { 2 } else { 1 };
+                let a = ensure::<B>(device, &mut t.ssr, rt.width / div, rt.height / div)?;
+                let mut c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
+                c.gi[14] = f32::from(u8::from(temporal));
+                fs.pass(list, &self.ssr, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth), None, None, Some(g)])?;
+                Some(a)
+            }
+            None => None,
+        };
+        if ao.is_none() && ssr.is_none() {
+            return Ok(corrected);
+        }
+        let lit = ensure::<B>(device, &mut t.lighting_resolved, rt.width, rt.height)?;
+        let c = frame::post_constants(vp, rt, (false, ao.is_some(), false), (0.0, 0.0, 0.0, 0.0), time, ssr.is_some());
+        let srcs = [Some(hdr), None, Some(&*depth), ao.as_deref(), None, ssr.as_deref()];
+        fs.pass(list, &self.screen_lighting, &lit, HDR_FORMAT, &c, &srcs)?;
+        Ok(Some(lit))
+    }
+
+    /// Post-processing of `hdr` (with screen-space lighting already applied) into `rt`: auto exposure, depth of field,
+    /// bloom, motion blur, tonemapping and colour grading. When `defer_grain` is set, film grain is left for the
+    /// spatial anti-aliasing pass so FXAA/SMAA do not blur it or mistake noise for edges.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run(
+        &mut self,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+        hdr: &B::View,
+        defer_grain: bool,
+    ) -> Result<(), String> {
+        let depth = rt.depth_view.as_own::<B>().ok_or("a target of another renderer")?.clone();
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
+        let time = self.time;
+        let t = &mut self.textures;
+        let params = |rt: &RenderTarget, flags, tx, ty, dx, dy| {
+            frame::post_constants(vp, rt, flags, (tx, ty, dx, dy), time, false)
         };
         let none = (false, false, false);
         if vp.post.auto_exposure {
@@ -418,7 +486,7 @@ impl<B: OwnBackend> PostPass<B> {
             let adapt =
                 history.last.map_or(1.0, |t| 1.0 - (-now.duration_since(t).as_secs_f32() * EXPOSURE_SPEED).exp());
             let write = 1 - history.current;
-            let c = params(t, rt, none, adapt, 0.0, 0.0, 0.0);
+            let c = params(rt, none, adapt, 0.0, 0.0, 0.0);
             let view = |v: &View| v.as_own::<B>().cloned().ok_or("a texture of another renderer");
             let (old, new) = (view(&history.textures[history.current])?, view(&history.textures[write])?);
             fs.pass(list, &self.exposure, &new, HDR_FORMAT, &c, &[Some(hdr), Some(&old)])?;
@@ -428,7 +496,6 @@ impl<B: OwnBackend> PostPass<B> {
         }
         let blur = |fs: &mut Fullscreen<'_, B>,
                     list: &mut B::CommandList,
-                    t: &PostTextures<B>,
                     (a, b): (&B::View, &B::View),
                     size: (u32, u32),
                     iterations: usize,
@@ -436,46 +503,23 @@ impl<B: OwnBackend> PostPass<B> {
          -> Result<(), String> {
             let (tx, ty) = (1.0 / size.0.max(1) as f32, 1.0 / size.1.max(1) as f32);
             for _ in 0..iterations {
-                let c = params(t, rt, flags, tx, ty, 1.0, 0.0);
+                let c = params(rt, flags, tx, ty, 1.0, 0.0);
                 fs.pass(list, &self.blur, b, HDR_FORMAT, &c, &[Some(a), None, Some(&depth)])?;
-                let c = params(t, rt, flags, tx, ty, 0.0, 1.0);
+                let c = params(rt, flags, tx, ty, 0.0, 1.0);
                 fs.pass(list, &self.blur, a, HDR_FORMAT, &c, &[Some(b), None, Some(&depth)])?;
             }
             Ok(())
         };
-        // Screen-space reflections: the reflected colour and its weight, blended in the composite.
-        let ssr = match gbuffer.filter(|_| vp.post.ssr) {
-            Some(g) => {
-                let div = if vp.post.ssr_half { 2 } else { 1 };
-                let a = ensure::<B>(device, &mut t.ssr, rt.width / div, rt.height / div)?;
-                let mut c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
-                c.gi[14..16].copy_from_slice(&material_uv_offset);
-                fs.pass(list, &self.ssr, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth), None, None, Some(g)])?;
-                Some(a)
-            }
-            None => None,
-        };
         let half = (rt.width / 2, rt.height / 2);
         let texel = (1.0 / rt.width as f32, 1.0 / rt.height as f32);
-        // Ambient occlusion (half resolution, blurred); global illumination has its own.
-        let ao = if vp.post.ssao && gi.is_none() {
-            let a = ensure::<B>(device, &mut t.ao_a, half.0, half.1)?;
-            let b = ensure::<B>(device, &mut t.ao_b, half.0, half.1)?;
-            let c = params(t, rt, none, 0.0, 0.0, 0.0, 0.0);
-            fs.pass(list, &self.ssao, &a, HDR_FORMAT, &c, &[None, None, Some(&depth)])?;
-            blur(&mut fs, list, t, (&a, &b), half, 1, none)?;
-            Some(a)
-        } else {
-            None
-        };
         // Depth of field: a blurred half-resolution copy of the image.
         let dof = if vp.post.dof {
             let a = ensure::<B>(device, &mut t.dof_a, half.0, half.1)?;
             let b = ensure::<B>(device, &mut t.dof_b, half.0, half.1)?;
-            let flags = (false, ao.is_some(), false);
-            let c = params(t, rt, flags, texel.0, texel.1, 0.0, 0.0);
+            let flags = (false, false, false);
+            let c = params(rt, flags, texel.0, texel.1, 0.0, 0.0);
             fs.pass(list, &self.blur, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth)])?; // downsample
-            blur(&mut fs, list, t, (&a, &b), half, 3, flags)?;
+            blur(&mut fs, list, (&a, &b), half, 3, flags)?;
             Some(a)
         } else {
             None
@@ -483,42 +527,41 @@ impl<B: OwnBackend> PostPass<B> {
         let bloom = if vp.post.bloom {
             let a = ensure::<B>(device, &mut t.bloom_a, half.0, half.1)?;
             let b = ensure::<B>(device, &mut t.bloom_b, half.0, half.1)?;
-            let flags = (false, ao.is_some(), dof.is_some());
-            let c = params(t, rt, flags, texel.0, texel.1, 0.0, 0.0);
+            let flags = (false, false, dof.is_some());
+            let c = params(rt, flags, texel.0, texel.1, 0.0, 0.0);
             fs.pass(list, &self.bright, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth)])?;
-            blur(&mut fs, list, t, (&a, &b), half, 2, flags)?;
+            blur(&mut fs, list, (&a, &b), half, 2, flags)?;
             Some(a)
         } else {
             None
         };
-        let c = params(t, rt, (bloom.is_some(), ao.is_some(), dof.is_some()), 0.0, 0.0, 0.0, 0.0);
+        let mut c = params(rt, (bloom.is_some(), false, dof.is_some()), 0.0, 0.0, 0.0, 0.0);
+        if defer_grain {
+            c.v[21] = 0.0;
+        }
         let target = rt.srgb_view.as_own::<B>().ok_or("a target of another renderer")?;
         let adapted = match rt.exposure.as_ref().filter(|_| vp.post.auto_exposure) {
             Some(e) => Some(e.textures[e.current].as_own::<B>().ok_or("a texture of another renderer")?),
             None => None,
         };
-        let srcs = [
-            Some(hdr),
-            bloom.as_deref(),
-            Some(&*depth),
-            ao.as_deref(),
-            dof.as_deref(),
-            ssr.as_deref(),
-            adapted.map(|v| &**v),
-        ];
+        let srcs = [Some(hdr), bloom.as_deref(), Some(&*depth), None, dof.as_deref(), None, adapted.map(|v| &**v)];
         fs.pass(list, &self.composite, target, COLOR_SRGB, &c, &srcs)
     }
 
-    /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it.
+    /// FXAA over the finished image of `rt`: copied to a scratch target, filtered back into it, with optional film
+    /// grain applied after edge filtering.
     pub(super) fn fxaa(
         &mut self,
         list: &mut B::CommandList,
         device: &B::Device,
         pipelines: &mut B::PipelineCache,
         rt: &RenderTarget,
+        grain: f32,
     ) -> Result<(), String> {
         let src = self.copy_for_aa(list, device, pipelines, rt)?;
-        let c = aa_constants(rt);
+        let mut c = aa_constants(rt);
+        c.v[21] = grain;
+        c.v[22] = self.time;
         let view = |v: &View| v.as_own::<B>().cloned().ok_or("a target of another renderer");
         let (from, to) = (view(&src.unorm_view)?, view(&rt.unorm_view)?);
         let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
@@ -528,13 +571,14 @@ impl<B: OwnBackend> PostPass<B> {
     }
 
     /// SMAA 1x over the finished image of `rt`: the edges of a copy, the share each neighbour takes across them, and
-    /// the blend of the copy back into `rt`, in linear light.
+    /// the blend of the copy back into `rt`, in linear light, with optional film grain applied after blending.
     pub(super) fn smaa(
         &mut self,
         list: &mut B::CommandList,
         device: &B::Device,
         pipelines: &mut B::PipelineCache,
         rt: &RenderTarget,
+        grain: f32,
     ) -> Result<(), String> {
         let src = self.copy_for_aa(list, device, pipelines, rt)?;
         let (w, h) = (rt.width, rt.height);
@@ -543,6 +587,8 @@ impl<B: OwnBackend> PostPass<B> {
         let mut c = aa_constants(rt);
         // WebGL 2 reads the linear view of an encoded image decoded; edges are found in encoded values.
         c.v[0] = f32::from(u8::from(src.unorm_view.decoded));
+        c.v[21] = grain;
+        c.v[22] = self.time;
         let view = |v: &View| v.as_own::<B>().cloned().ok_or("a target of another renderer");
         let (encoded, linear) = (view(&src.unorm_view)?, view(&src.srgb_view)?);
         let to = view(&rt.srgb_view)?;

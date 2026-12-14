@@ -960,10 +960,10 @@ impl<B: OwnBackend> State<B> {
         // illumination, which also needs the indirect light apart and what bounced light multiplies).
         let post_on = (vp.post.enabled || temporal) && !capture.stop_before_post(capture_view);
         let shaded = draw_mode == DrawMode::Shaded;
-        let gi_on = post_on && shaded && vp.post.ssrtgi;
+        let gi_on = vp.post.enabled && post_on && shaded && vp.post.ssrtgi;
         let (hdr, gbuffer, gi_targets) = match post.as_mut().filter(|_| post_on) {
             Some(p) => {
-                let (hdr, g, gi) = p.targets(device, rt, shaded && vp.post.ssr, gi_on)?;
+                let (hdr, g, gi) = p.targets(device, rt, vp.post.enabled && shaded && vp.post.ssr, gi_on)?;
                 if vp.keep_color {
                     p.copy_in(&mut list, device, pipelines, rt, &hdr)?;
                 }
@@ -1128,26 +1128,11 @@ impl<B: OwnBackend> State<B> {
             stats,
         )?;
         pass.particle_instances = particle_instances;
-        let lines_start = std::time::Instant::now();
-        if temporal_frame.is_none() {
-            overlays::draw_debug_lines::<B>(
-                &mut list,
-                device,
-                pipelines,
-                &pass.line,
-                lines,
-                vp.draw_debug_lines,
-                capture,
-                main_format,
-                (g_format, gi_on),
-            )?;
-        }
         if vp.particles {
             // Depth collisions of visual effects use what this view saw.
             effects.depth = Some((rt.depth_view.clone(), view_proj, rt.width, rt.height));
         }
         timers.end(&mut list, main_span);
-        cpu_track("CPU.Lines", lines_start);
 
         {
             let graph_key = (!cascades.is_empty() || slice_count > 0, sky.is_some(), post_on, !temporal && spatial_aa);
@@ -1263,16 +1248,21 @@ impl<B: OwnBackend> State<B> {
                     pass.clamped,
                     &mut motion_extras,
                 )?;
-                let corrected = match gbuffer.as_deref().zip(gi.as_ref()) {
-                    Some((g, inputs)) => {
-                        Some(p.global_illumination(&mut list, device, pipelines, vp, rt, hdr, g, inputs)?)
-                    }
-                    None => None,
-                };
+                let lit = p.screen_lighting(
+                    &mut list,
+                    device,
+                    pipelines,
+                    vp,
+                    rt,
+                    hdr,
+                    gbuffer.as_deref(),
+                    gi.as_ref(),
+                    true,
+                )?;
                 let output = history.resolve(
                     &mut list,
                     programs,
-                    corrected.as_deref().unwrap_or(hdr),
+                    lit.as_deref().unwrap_or(hdr),
                     hdr,
                     &depth_sampled,
                     &original.proj,
@@ -1294,29 +1284,18 @@ impl<B: OwnBackend> State<B> {
                 dst.has_prev = history.frame > 1;
                 history.prev_vp = original_vp;
                 if original.post.enabled {
-                    let mut post_view = original.clone();
-                    if gi.is_some() {
-                        post_view.post.ssao = false;
-                    }
-                    p.run(
-                        &mut list,
-                        device,
-                        pipelines,
-                        &post_view,
-                        dst,
-                        &output,
-                        gbuffer.as_deref(),
-                        None,
-                        [cb.v[0], cb.v[1]],
-                    )?;
+                    p.run(&mut list, device, pipelines, original, dst, &output, false)?;
                 } else {
                     let mut fs = super::post::Fullscreen::<B> { device, pipelines, sampler: pass.clamped };
                     fs.pass(&mut list, &programs.copy, &full, COLOR_SRGB, &cb, &[Some(&output)])?;
                 }
-                list.set_targets(&[&full], Some(&full_depth));
-                let mut stable = f;
-                stable.view_proj = crate::cb::mat(&original_vp);
-                list.set_constants(0, bytemuck::bytes_of(&stable))?;
+                let lines_start = std::time::Instant::now();
+                if vp.draw_debug_lines && !lines.is_empty() {
+                    list.set_targets(&[&full], Some(&full_depth));
+                    let mut stable = f;
+                    stable.view_proj = crate::cb::mat(&original_vp);
+                    list.set_constants(0, bytemuck::bytes_of(&stable))?;
+                }
                 overlays::draw_debug_lines::<B>(
                     &mut list,
                     device,
@@ -1328,6 +1307,7 @@ impl<B: OwnBackend> State<B> {
                     COLOR_SRGB,
                     (None, false),
                 )?;
+                cpu_track("CPU.Lines", lines_start);
                 after_post_target = CmdTarget {
                     color: full,
                     depth: Some(full_depth),
@@ -1336,8 +1316,38 @@ impl<B: OwnBackend> State<B> {
                     height: dst.height,
                 };
             } else {
-                p.run(&mut list, device, pipelines, vp, rt, hdr, gbuffer.as_deref(), gi.as_ref(), [0.0; 2])?;
+                let lit = p.screen_lighting(
+                    &mut list,
+                    device,
+                    pipelines,
+                    vp,
+                    rt,
+                    hdr,
+                    gbuffer.as_deref(),
+                    gi.as_ref(),
+                    false,
+                )?;
+                p.run(&mut list, device, pipelines, vp, rt, lit.as_deref().unwrap_or(hdr), spatial_aa)?;
             }
+        }
+        if !temporal {
+            let lines_start = std::time::Instant::now();
+            if vp.draw_debug_lines && !lines.is_empty() {
+                list.set_targets(&[&color], Some(&depth));
+                list.set_constants(0, bytemuck::bytes_of(&f))?;
+            }
+            overlays::draw_debug_lines::<B>(
+                &mut list,
+                device,
+                pipelines,
+                &pass.line,
+                lines,
+                vp.draw_debug_lines,
+                capture,
+                COLOR_SRGB,
+                (None, false),
+            )?;
+            cpu_track("CPU.Lines", lines_start);
         }
         if !vp.command_buffers.is_empty() {
             let copy_prog = &post.as_ref().expect("made").copy;
@@ -1375,11 +1385,12 @@ impl<B: OwnBackend> State<B> {
         }
         // A temporal frame is already smooth; temporal anti-aliasing that could not run falls back to SMAA.
         if !temporal {
+            let grain = if vp.post.enabled && keep_post { vp.post.grain } else { 0.0 };
             match vp.antialiasing {
                 Antialiasing::Off => {}
-                Antialiasing::Fxaa => post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt)?,
+                Antialiasing::Fxaa => post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt, grain)?,
                 Antialiasing::Smaa | Antialiasing::Taa { .. } => {
-                    post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt)?
+                    post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt, grain)?
                 }
             }
         }

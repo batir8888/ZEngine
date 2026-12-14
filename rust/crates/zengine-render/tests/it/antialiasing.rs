@@ -466,3 +466,52 @@ fn custom_shader_motion_vectors_pass_eliminates_taa_ghosting() {
     );
     assert_eq!(r.shader_error("Assets/Displace.shader"), "");
 }
+
+#[test]
+fn film_grain_survives_smaa_and_does_not_degrade_edge_aa() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mid = Material {
+        name: "mid".into(),
+        shader: "Unlit".into(),
+        color: Color::rgba(0.5, 0.5, 0.5, 1.0),
+        ..Default::default()
+    };
+    db.register_transient_material("test:mid", Some(Arc::new(mid)));
+    let mut s = Scene::new();
+    let go = s.create("Cube", None);
+    s.transform_mut(go).local_scale = Vec3::new(2.5, 2.5, 2.5);
+    let id = s.add_component(go, "MeshRenderer").unwrap();
+    s.get_as_mut::<MeshRenderer>(id).unwrap().material = "test:mid".into();
+
+    let make_vp = |aa: Antialiasing, grain: f32| {
+        let mut vp = view(27.0, aa);
+        vp.post.enabled = true;
+        vp.post.bloom = false;
+        vp.post.tonemap = 0;
+        vp.post.grain = grain;
+        vp
+    };
+    let mut draw = |aa: Antialiasing, grain: f32| {
+        let mut rt = r.create_render_target(SIZE, SIZE);
+        r.render_scene(&mut db, &mut s, &make_vp(aa, grain), &mut rt);
+        grey(&r, &rt)
+    };
+    let off_grain = draw(Antialiasing::Off, 0.8);
+    let smaa_grain = draw(Antialiasing::Smaa, 0.8);
+
+    // Measure grain variance inside the flat center of the cube: SMAA must not blur film grain away.
+    let center_std = |px: &[f32]| {
+        let vals: Vec<f32> = (48..80).flat_map(|y| (48..80).map(move |x| px[y * SIZE as usize + x])).collect();
+        let mean = vals.iter().sum::<f32>() / vals.len() as f32;
+        (vals.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / vals.len() as f32).sqrt()
+    };
+    let std_off = center_std(&off_grain);
+    let std_smaa = center_std(&smaa_grain);
+    assert!(std_off > 4.0, "expected visible grain in Off: std={std_off:.2}");
+    assert!(
+        std_smaa > std_off * 0.85,
+        "SMAA should preserve film grain (applied after AA): SMAA std={std_smaa:.2} vs Off std={std_off:.2}"
+    );
+}

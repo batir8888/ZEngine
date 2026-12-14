@@ -223,14 +223,15 @@ fn stop_before_post_processing_renders_into_the_target() {
     r.set_frame_capture(true, -1);
     let px = render(&mut r, &mut db, &mut s, &vp, &mut rt);
     let ev = r.frame_events().to_vec();
-    let post = ev.last().unwrap();
+    let post_idx = ev.iter().position(|e| e.pass == "PostProcess").expect("PostProcess event");
+    let post = &ev[post_idx];
     assert_eq!((post.pass.as_str(), post.name.as_str()), ("PostProcess", "tonemap, bloom"));
     assert!(lit(&px, LEFT.0, LEFT.1));
     // Stopping at the last draw before it: the frame skips the HDR target and shows the draws so far.
-    let before = ev.len() as i32 - 2;
+    let before = post_idx as i32 - 1;
     r.set_frame_capture(true, before);
     let px = render(&mut r, &mut db, &mut s, &vp, &mut rt);
-    assert_eq!(r.frame_events().last().unwrap().pass, "PostProcess");
+    assert_eq!(r.frame_events()[post_idx].pass, "PostProcess");
     assert!(lit(&px, LEFT.0, LEFT.1) && lit(&px, RIGHT.0, RIGHT.1));
 }
 
