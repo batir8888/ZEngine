@@ -54,7 +54,12 @@
 
 Статус: открыто. Основная оптимизация сделана (упакованные `.lighting`, deflate в `ZENGPAK2`, сжатые `.wasm.z`, BC7/BC5/BC4 на десктопе, ETC1S и UASTC + RDO KTX2 через `zengine-basisu-encode` с уровнями качества Low/Normal/High и RRRG-нормалями, отдельная настройка `webMaxSize` и единый UNIX-штамп `file_time` в кэше импорта; Norilsk `game.pak` 910 → 35 МБ).
 
-- Осталось: ETC2/ASTC не проверены на реальных мобильных устройствах.
+- Осталось:
+  - ETC2/ASTC не проверены на реальных мобильных устройствах.
+  - **Strip Linux-плеера в `[profile.dist]`** (`rust/Cargo.toml`): `dist` наследует `debug = "line-tables-only"` из `release` без `strip`, из-за чего DWARF и таблица символов вшиваются в ELF (`dist/players/linux-x64/zengine-player` = 118,9 МБ, из них 94,5 МБ — `.debug_*`/`.symtab`/`.strtab`, при 26,4 МБ у `zengine-player.exe`).
+  - **Шейдеры по платформе в десктопных билдах** (`zengine-editor-tools/src/build_pipeline.rs`, `run_build`; `zengine-render/src/precompile.rs`, `Outputs::DESKTOP`): сейчас для всех десктопных целей компилируются оба формата (`spirv: true, dxil: true`), из-за чего в Linux-билды попадают неиспользуемые DXIL-шейдеры.
+  - **Сжатие контента и текстур в десктопных билдах** (`zengine-editor-tools/src/build_pipeline.rs`; `zengine-assets/src/import.rs`, `texture_cache_bytes`): сейчас `Assets/`, сырые BC7/BC5/BC4/RGBA8 текстуры в `Library/Imported/*/texture.ptex` и `Library/ShaderCache/` копируются россыпью без упаковки/сжатия (аналог `game.pak` / zstd / deflate или суперсжатия текстур).
+  - **Обрезка неиспользуемых ассетов и `dotnet/` в десктопных билдах** (`zengine-editor-tools/src/build_pipeline.rs`, `zengine-script/src/runtime.rs`, `runtime_bundle_files` / `target_runtime_bundle_files`): копируется весь `Assets/` и весь `Library/Imported/` без графа зависимостей сцен (внешние текстуры моделей `model_images` дублируются в обеих папках), а при CoreCLR кладётся весь `Microsoft.NETCore.App` без обрезки (~82,5 МБ на Windows, ~80,3 МБ на Linux).
 
 ### B-3. Обрезка `_framework` в веб-сборках с C#
 
