@@ -102,6 +102,58 @@ fn unwrap_box(mesh: &mut BMesh) {
             mesh.edge_mut(eid).unwrap().seam = true;
         }
     }
+    split_box_overlaps(mesh);
+}
+
+/// A connected chart can still fold over itself, e.g. a paw below a belly with
+/// the same dominant normal. Grow from each seed until a projected triangle
+/// would cover another one in that chart, and cut only the separating edges.
+fn split_box_overlaps(mesh: &mut BMesh) {
+    let mut conflicts: FastMap<FaceId, Vec<FaceId>> = FastMap::default();
+    for chart in collect_seam_islands(mesh) {
+        let mut tris = Vec::new();
+        for id in chart {
+            let face = mesh.face(id).unwrap();
+            for ids in triangulate_polygon_indices(mesh, &face.verts, mesh.face_normal(id)) {
+                let uv = ids.map(|i| face.loops[i].uv);
+                tris.push((id, uv, uv_bounds(uv)));
+            }
+        }
+        for_overlaps(&mut tris, 1e-7, |a, b| {
+            conflicts.entry(a).or_default().push(b);
+            conflicts.entry(b).or_default().push(a);
+        });
+    }
+    if conflicts.is_empty() {
+        return;
+    }
+    let mut groups = vec![None; mesh.face_slots()];
+    for seed in mesh.face_ids() {
+        if groups[seed.0 as usize].is_some() {
+            continue;
+        }
+        let mut queue = VecDeque::from([seed]);
+        while let Some(id) = queue.pop_front() {
+            if groups[id.0 as usize].is_some()
+                || conflicts.get(&id).is_some_and(|ids| ids.iter().any(|f| groups[f.0 as usize] == Some(seed)))
+            {
+                continue;
+            }
+            groups[id.0 as usize] = Some(seed);
+            for edge in mesh.face_edges(id) {
+                if !mesh.edge(edge).unwrap().seam {
+                    queue.extend(mesh.edge_faces(edge).iter().copied());
+                }
+            }
+        }
+    }
+    for edge in mesh.edge_ids().collect::<Vec<_>>() {
+        if let [a, b] = mesh.edge_faces(edge)
+            && groups[a.0 as usize] != groups[b.0 as usize]
+        {
+            mesh.edge_mut(edge).unwrap().seam = true;
+        }
+    }
 }
 
 fn dominant_axis(n: Vec3) -> u8 {
@@ -733,7 +785,7 @@ pub fn check_uvs(mesh: &BMesh) -> UvReport {
     let mut total_uv_area = 0.0f32;
     let mut oob = 0usize;
     let mut zero_area = 0usize;
-    let mut uv_tris: Vec<(FaceId, [Vec2; 3], [f32; 4])> = Vec::new();
+    let mut uv_tris = Vec::new();
     let mut ratios: Vec<f32> = Vec::new();
 
     for fid in mesh.face_ids() {
@@ -757,37 +809,12 @@ pub fn check_uvs(mesh: &BMesh) -> UvReport {
         let n = mesh.face_normal(fid);
         for [a, b, c] in triangulate_polygon_indices(mesh, &face.verts, n) {
             let t = [face.loops[a].uv, face.loops[b].uv, face.loops[c].uv];
-            let mn_x = t[0].x.min(t[1].x).min(t[2].x);
-            let mn_y = t[0].y.min(t[1].y).min(t[2].y);
-            let mx_x = t[0].x.max(t[1].x).max(t[2].x);
-            let mx_y = t[0].y.max(t[1].y).max(t[2].y);
-            uv_tris.push((fid, t, [mn_x, mn_y, mx_x, mx_y]));
+            uv_tris.push((fid, t, uv_bounds(t)));
         }
     }
 
-    // Sweep-and-prune overlap detection along U (for meshes up to 25k tris): O(T log T) average instead of O(T^2).
     let mut overlapping_pairs = 0usize;
-    if uv_tris.len() <= 25_000 {
-        uv_tris.sort_by(|a, b| a.2[0].total_cmp(&b.2[0]));
-        for i in 0..uv_tris.len() {
-            let (fi, ti, bi) = uv_tris[i];
-            let max_x = bi[2] - 1e-5;
-            for &(fj, tj, bj) in &uv_tris[i + 1..] {
-                if bj[0] >= max_x {
-                    break;
-                }
-                if fi == fj {
-                    continue;
-                }
-                if bi[3] <= bj[1] + 1e-5 || bj[3] <= bi[1] + 1e-5 {
-                    continue;
-                }
-                if uv_tris_strictly_overlap(&ti, &tj) {
-                    overlapping_pairs += 1;
-                }
-            }
-        }
-    }
+    for_overlaps(&mut uv_tris, 1e-6, |_, _| overlapping_pairs += 1);
 
     let max_stretch = if ratios.len() >= 2 {
         ratios.sort_by(f32::total_cmp);
@@ -825,8 +852,30 @@ fn face_uv_area(mesh: &BMesh, fid: FaceId) -> f32 {
     0.5 * sum.abs()
 }
 
-fn uv_tris_strictly_overlap(a: &[Vec2; 3], b: &[Vec2; 3]) -> bool {
-    let eps = 1e-4f32;
+fn uv_bounds([a, b, c]: [Vec2; 3]) -> [f32; 4] {
+    [a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y), a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y)]
+}
+
+type UvTri = (FaceId, [Vec2; 3], [f32; 4]);
+
+fn for_overlaps(tris: &mut [UvTri], eps: f32, mut on_overlap: impl FnMut(FaceId, FaceId)) {
+    tris.sort_by(|a, b| a.2[0].total_cmp(&b.2[0]));
+    for (i, &(fi, ti, bi)) in tris.iter().enumerate() {
+        for &(fj, tj, bj) in &tris[i + 1..] {
+            if bj[0] >= bi[2] - eps {
+                break;
+            }
+            if fi == fj || bi[3] <= bj[1] + eps || bj[3] <= bi[1] + eps {
+                continue;
+            }
+            if uv_tris_strictly_overlap(&ti, &tj, eps) {
+                on_overlap(fi, fj);
+            }
+        }
+    }
+}
+
+fn uv_tris_strictly_overlap(a: &[Vec2; 3], b: &[Vec2; 3], eps: f32) -> bool {
     for poly in [a, b] {
         for i in 0..3 {
             let p0 = poly[i];

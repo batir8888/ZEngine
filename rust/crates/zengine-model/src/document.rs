@@ -311,6 +311,49 @@ impl ModelDocument {
         self.parts.iter_mut().find(|p| p.name == name)
     }
 
+    /// Same hierarchy as exported GLB nodes. Bound traversal even for malformed cyclic input.
+    pub(crate) fn world_transform(&self, part: &ModelPart) -> (Mat4, f32) {
+        let mut current = Some(part);
+        let mut world = Mat4::IDENTITY;
+        let mut orientation = 1.0;
+        for _ in 0..self.parts.len() {
+            let Some(p) = current else {
+                break;
+            };
+            world = world * Mat4::trs(p.position, p.rotation_quat(), p.scale);
+            let det = p.scale.x * p.scale.y * p.scale.z;
+            orientation *= if det == 0.0 { 0.0 } else { det.signum() };
+            current = p
+                .parent
+                .as_deref()
+                .and_then(|name| self.part(name))
+                .filter(|p| p.visible && matches!(p.role, PartRole::Main | PartRole::Lowpoly));
+        }
+        (world, orientation)
+    }
+
+    pub(crate) fn world_mesh(&self, part: &ModelPart, evaluated: bool) -> BMesh {
+        let mut mesh = if evaluated { self.evaluate_part_mesh(part) } else { part.mesh.clone() };
+        let (world, orientation) = self.world_transform(part);
+        if world != Mat4::IDENTITY {
+            for id in mesh.vert_ids().collect::<Vec<_>>() {
+                let v = mesh.vert_mut(id).unwrap();
+                v.pos = world.transform_point(v.pos);
+            }
+            for target in &mut mesh.morphs {
+                for d in target.deltas.values_mut() {
+                    *d = world.transform_dir(*d);
+                }
+            }
+            if orientation < 0.0 {
+                for f in mesh.face_ids().collect::<Vec<_>>() {
+                    mesh.flip_face(f);
+                }
+            }
+        }
+        mesh
+    }
+
     pub fn part_or_default(&self, name: Option<&str>) -> Result<&ModelPart> {
         match name {
             Some(n) => self.part(n).ok_or_else(|| ModelError::not_found(format!("part '{n}' not found"))),

@@ -76,6 +76,8 @@
 
 ## Долг
 
+- **Скульптинг и покраска** (`zengine-model/src/stroke.rs`, `paint.rs`): `BrushPath::sample` учитывает направление нормали и расстояние по прямой. Для близких складок с одинаковыми нормалями нужны маски по тегам. Возможное расширение — расстояние вдоль поверхности. Слои альбедо редактируются в рецепте, в материал записывается одна RGB-карта. Покраска шероховатости и нормалей пока недоступна.
+
 - **Морфы и деформер вершин (`Morphs::of` / `Morphs::of_mesh`):** чистые blend shapes (до 64 форм) считаются на GPU в compute-шейдере `CSMorph` без перезаливки VB; CPU-путь остался для `VertexDeformer` / `Cloth` (пересчитывает нормали поворотом по поверхности) и WebGL 2 без compute; морфы и анимации весов из glTF работают на `SkinnedMeshRenderer` и `MeshRenderer`; `ZEngine.Mesh` (с `uv2` и `RecalculateBounds()`) пока используется для `ScriptedImporter` (без runtime-создания GPU-мешей из C#).
 - **Второй UV и Detail maps:** второй UV (`uv1`) работает у `SkinnedMeshRenderer` и у не-скинненых `MeshRenderer` без лайтмапов; Detail maps работают в Standard, имеют хелперы в `ZEngine.hlsl` (`ZEngineDetailMask`, `ZEngineApplyDetailAlbedo`, `ZEngineApplyDetailNormal`) для пользовательских шейдеров и импортируются из glTF (`KHR_materials_detail` / `ZENGINE_materials_detail` / `extras`); осталось: `MeshRenderer` с лайтмапами делит слот `uv2`, `TEXCOORD_2+` не импортируются.
 - **Сглаживание (Auto = SMAA 1x, FXAA, TAA = FSR 3.1 scale 1):** SMAA поддерживает поиск диагоналей и защиту мелкой высококонтрастной шахматки (`SmaaDiagWeights`, `SmaaIsChecker`); осталось: своего дешёвого TAA нет, камеры поверх чужого кадра или в текстуру используют SMAA, сглаживание идёт после каждой камеры, MSAA нет.

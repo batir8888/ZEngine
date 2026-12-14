@@ -114,7 +114,7 @@ Artist workflow:
    `expect: N` so mis-selections fail loudly). Use `remesh` / `boolean` for organic sculpt bases and hard-surface
    blockouts.
 4. Inspect every milestone visually with `zengine model sheet Assets/Models/Hero.zmodel sheet.png --ref ref.png --json`
-   (modes: `clay`, `wireframe`, `normals`, `uv_checker`, `weights`, or `--mode pbr` in a live editor) and validate
+   (modes: `clay`, `color`, `wireframe`, `normals`, `uv_checker`, `weights`, or `--mode pbr` in a live editor) and validate
    topology & spatial contacts (`self_intersect`, `zfight`, `floating`, holes, normals, triangle budget) via
    `zengine model check Assets/Models/Hero.zmodel --json`.
 5. Game-ready finish: `model uv unwrap --method lscm`, `model bake --low Low --high High --map normal --map ambient_occlusion`,
@@ -122,6 +122,24 @@ Artist workflow:
    To edit an existing `.glb`/`.fbx` without losing rig, weights, UVs or blend shapes, import it with
    `zengine model from-asset Assets/Models/Char.glb Assets/Models/Char.zmodel --json`.
 6. From C# editor scripts or `zengine scripts eval`, use `ZEngine.Modeling.ModelSession` and `ModelTools`.
+
+For art direction, keep a JSON recipe under version control. Rebuild it to retune layers or silhouettes.
+All brush coordinates are part-local in metres. Use these operations with `model build`, `op` or `batch`:
+
+- Loft profiles with a `new_part` primitive like `{"kind":"sweep","segments":24,"steps":4,"sections":[{"center":[0,0,0],"radii":[0.2,0.1],"exponent":5,"tag":"grip"},{"center":[0,1,0],"radii":[0.08,0.08],"twist_deg":35}]}`.
+  The section tag selects its ring and outgoing band. End faces are tagged `cap_start` and `cap_end`.
+- Fuse organic volumes with `{"kind":"volume","resolution":80,"shapes":[{"shape":"ellipsoid","radii":[0.4,0.5,0.3]},{"shape":"limb","points":[[0.2,0.2,0,0.15],[0.65,0.35,0,0.07]],"blend":0.1,"symmetry":"x","tag":"ears"}]}`.
+  Use `box` with `size` and `rounding` or `mode:"subtract"` to carve. Unwrap before texture paint.
+- Use `model sheet Hero.zmodel preview.png --mode color --no-wireframe --raw --pick 256,210 --json`.
+  Repeat `--pick` to trace a line on the PNG. Read `data.report.hits` in order. Skip nulls.
+  Use `part`, `local` for the brush points and `local_normal` for `facing` to exclude opposite normals.
+- Relief example: `{"op":"sculpt","brush":"relief","points":[[0,0,-0.3],[0.1,0.1,-0.3]],"radius":0.08,"pressure":[1,0.1],"height":0.02,"facing":[0,0,-1]}`.
+  Use a negative height to incise. Use `radii` and `pressure` arrays of the same length as `points`.
+- Fit landmarks with `{"op":"sculpt","brush":"warp","radius":0.25,"morph":"Smile","symmetry":"x","controls":[{"from":[0.18,0.32,-1.2],"to":[0.21,0.39,-1.19]},{"from":[0,0.27,-1.2]}]}`.
+  Omit `to` to pin a point. Use `morph` to store a blend shape, omit it to edit the base mesh. Preview via sheet option `morph_weights`.
+- Paint on unique UVs: `{"op":"paint","material":0,"size":512,"layers":[{"name":"Blush","opacity":0.6,"strokes":[{"color":[255,96,64],"points":[[0.15,0,-0.25]],"radius":0.12,"symmetry":"x"}]}]}`.
+  Material colour multiplies the atlas. Shared materials are copied, so reuse the returned material index.
+  Check `color` and `uv_checker` before exporting. Full recipes: `docs/modeling/camera.json` and `docs/modeling/newt.json`.
 
 ## Performance
 

@@ -323,7 +323,7 @@ pub fn check_assembly(doc: &ModelDocument, opts: &CheckOpts) -> CheckReport {
         if !part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly) {
             continue;
         }
-        let eval = if opts.evaluated { doc.evaluate_part_mesh(part) } else { part.mesh.clone() };
+        let eval = doc.world_mesh(part, opts.evaluated);
         let sub_opts = CheckOpts { expected_islands: None, max_tris: None, ..opts.clone() };
         let rep = check_mesh(&eval, &sub_opts);
         for mut iss in rep.issues {

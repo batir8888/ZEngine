@@ -74,6 +74,25 @@ pub fn voxel_remesh_many(meshes: &[&BMesh], opts: &VoxelRemeshOpts) -> Result<BM
         bb.encapsulate_point(b.bounds().max);
     }
 
+    let mut out = extract_surface(bb, opts, |p| {
+        let mut d = bvhs[0].signed_distance(p);
+        for bvh in &bvhs[1..] {
+            let db = bvh.signed_distance(p);
+            d = if opts.smooth_union_k > 1e-6 { smooth_min(d, db, opts.smooth_union_k) } else { d.min(db) };
+        }
+        d
+    })?;
+    if opts.project_to_source && opts.smooth_union_k <= 1e-6 && bvhs.len() == 1 && out.vert_count() > 0 {
+        sculpt::shrinkwrap(
+            &mut out,
+            &bvhs[0],
+            &ShrinkwrapOpts { mode: ShrinkwrapMode::NearestSurface, offset: 0.0, blend: 0.85, mask_tag: None },
+        );
+    }
+    Ok(out)
+}
+
+pub(crate) fn extract_surface(bb: Aabb, opts: &VoxelRemeshOpts, distance: impl Fn(Vec3) -> f32) -> Result<BMesh> {
     let pad = opts.voxel_size * 2.5 + opts.smooth_union_k;
     let origin = bb.min - Vec3::ONE * pad;
     let extent = (bb.max + Vec3::ONE * pad) - origin;
@@ -95,16 +114,12 @@ pub fn voxel_remesh_many(meshes: &[&BMesh], opts: &VoxelRemeshOpts) -> Result<BM
         for y in 0..ny {
             for x in 0..nx {
                 let p = origin + Vec3::new(x as f32 * h, y as f32 * h, z as f32 * h);
-                let mut d = bvhs[0].signed_distance(p);
-                for bvh in &bvhs[1..] {
-                    let db = bvh.signed_distance(p);
-                    d = if opts.smooth_union_k > 1e-6 { smooth_min(d, db, opts.smooth_union_k) } else { d.min(db) };
-                }
-                sdf[x + y * stride_y + z * stride_z] = d;
+                sdf[x + y * stride_y + z * stride_z] = distance(p);
             }
         }
     }
 
+    resolve_saddles(&mut sdf, nx, ny, nz, h);
     let at = |x: usize, y: usize, z: usize| sdf[x + y * stride_y + z * stride_z];
 
     // 2. Surface Nets vertex placement: one vertex per active voxel cell straddling iso-level 0.
@@ -219,7 +234,7 @@ pub fn voxel_remesh_many(meshes: &[&BMesh], opts: &VoxelRemeshOpts) -> Result<BM
     out.cleanup_loose();
     ops::recalc_normals(&mut out);
 
-    // 4. Optional Taubin volume-preserving relaxation + shrinkwrap snap to input surface.
+    // 4. Optional Taubin volume-preserving relaxation.
     if opts.smooth_iterations > 0 && out.vert_count() > 0 {
         let _ = sculpt::apply_sculpt(
             &mut out,
@@ -235,19 +250,53 @@ pub fn voxel_remesh_many(meshes: &[&BMesh], opts: &VoxelRemeshOpts) -> Result<BM
             },
         );
     }
-    if opts.project_to_source && opts.smooth_union_k <= 1e-6 && bvhs.len() == 1 && out.vert_count() > 0 {
-        sculpt::shrinkwrap(
-            &mut out,
-            &bvhs[0],
-            &ShrinkwrapOpts { mode: ShrinkwrapMode::NearestSurface, offset: 0.0, blend: 0.85, mask_tag: None },
-        );
-    }
-
     Ok(out)
 }
 
+/// A checkerboard of signs on a grid face produces four quads sharing one dual edge.
+/// Close the sub-voxel gap at the exterior corner nearest the surface. Only exterior
+/// samples can change, so each point is edited at most once. Revisit only neighbouring
+/// faces when this introduces a new saddle earlier in the traversal.
+fn resolve_saddles(sdf: &mut [f32], nx: usize, ny: usize, nz: usize, h: f32) {
+    let planes = [(1, nx), (1, nx * ny), (nx, nx * ny)];
+    let mut changed = Vec::new();
+    let mut resolve = |i: usize, a: usize, b: usize, queue: &mut Vec<usize>| {
+        let diag = i + a + b;
+        if (sdf[i] < 0.0) != (sdf[diag] < 0.0)
+            || (sdf[i + a] < 0.0) != (sdf[i + b] < 0.0)
+            || (sdf[i] < 0.0) == (sdf[i + a] < 0.0)
+        {
+            return;
+        }
+        let (j, k) = if sdf[i] < 0.0 { (i + a, i + b) } else { (i, diag) };
+        let chosen = if sdf[j] < sdf[k] { j } else { k };
+        sdf[chosen] = -0.05 * h;
+        queue.push(chosen);
+    };
+    for z in 0..nz - 1 {
+        for y in 0..ny - 1 {
+            for x in 0..nx - 1 {
+                for (a, b) in planes {
+                    resolve(x + nx * (y + ny * z), a, b, &mut changed);
+                }
+            }
+        }
+    }
+    while let Some(index) = changed.pop() {
+        let (x, y, z) = (index % nx, (index / nx) % ny, index / (nx * ny));
+        if x == 0 || y == 0 || z == 0 || x + 1 == nx || y + 1 == ny || z + 1 == nz {
+            continue;
+        }
+        for (a, b) in planes {
+            for offset in [0, a, b, a + b] {
+                resolve(index - offset, a, b, &mut changed);
+            }
+        }
+    }
+}
+
 #[inline]
-fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
+pub(crate) fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
     let h = (k - (a - b).abs()).max(0.0) / k;
     a.min(b) - h * h * k * 0.25
 }

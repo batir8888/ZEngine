@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use zengine_math::{Aabb, DEG2RAD, Quat, Vec2, Vec3};
 
 use crate::bmesh::{BMesh, EdgeId, FaceId, triangulate_polygon_indices};
-use crate::document::{ModelDocument, PartRole};
+use crate::document::{ModelDocument, PartRole, TextureSlot};
 use crate::{ModelError, Result};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +21,8 @@ pub enum SheetMode {
     /// Studio 3-point shaded clay with polygonal wireframe overlay.
     #[default]
     Clay,
+    /// Studio lighting with material colours and embedded albedo maps.
+    Color,
     /// High-contrast hidden-line polygonal wireframe on light background.
     Wireframe,
     /// World-space surface normals (instantly exposes inverted faces).
@@ -51,6 +53,9 @@ fn default_true() -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SheetOpts {
+    /// Absolute pixel coordinates in the output PNG. The origin is at top left.
+    #[serde(default)]
+    pub picks: Vec<[u32; 2]>,
     #[serde(default = "default_views")]
     pub views: Vec<ViewSpec>,
     #[serde(default = "default_tile_size")]
@@ -84,6 +89,7 @@ pub struct SheetOpts {
 impl Default for SheetOpts {
     fn default() -> Self {
         Self {
+            picks: Vec::new(),
             views: default_views(),
             tile_size: default_tile_size(),
             mode: SheetMode::Clay,
@@ -114,6 +120,9 @@ fn default_tile_size() -> u32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SheetReport {
+    /// In request order. Background, reference tiles and out-of-bounds samples are null.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hits: Vec<Option<SurfaceHit>>,
     pub width: u32,
     pub height: u32,
     pub views: Vec<String>,
@@ -124,28 +133,73 @@ pub struct SheetReport {
     pub tris: usize,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SurfaceHit {
+    pub part: Option<String>,
+    pub face: u32,
+    pub material: u16,
+    pub world: [f32; 3],
+    pub normal: [f32; 3],
+    pub local: Option<[f32; 3]>,
+    pub local_normal: Option<[f32; 3]>,
+    pub uv: [f32; 2],
+}
+
+fn xyz(p: Vec3) -> [f32; 3] {
+    [p.x, p.y, p.z]
+}
+
 /// Renders a multi-view contact sheet of a `ModelDocument` and writes it to `out_png`.
 pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Path) -> Result<SheetReport> {
     let mut combined = BMesh::new();
-    for part in &doc.parts {
+    let mut owners = Vec::new();
+    for (index, part) in doc.parts.iter().enumerate() {
         if !part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly) {
             continue;
         }
-        let mut eval = if opts.evaluated { doc.evaluate_part_mesh(part) } else { part.mesh.clone() };
-        // Apply part transform into world space for multi-part assembly rendering.
-        if part.position != Vec3::ZERO || part.rotation_deg != Vec3::ZERO || part.scale != Vec3::ONE {
-            let q = part.rotation_quat();
-            for vid in eval.vert_ids().collect::<Vec<_>>() {
-                let p = eval.pos(vid);
-                let wp = q.rotate(p.mul_elem(part.scale)) + part.position;
-                eval.vert_mut(vid).unwrap().pos = wp;
-            }
+        let eval = doc.world_mesh(part, opts.evaluated);
+        if !opts.picks.is_empty() {
+            owners.extend(eval.face_ids().map(|fid| (index, fid)));
         }
         combined.append(&eval, 0);
     }
     apply_morphs_and_pose(&mut combined, &doc.skeleton, &opts.morph_weights, &opts.pose);
     let weight_bone_idx = opts.weight_bone.as_deref().and_then(|n| doc.skeleton.find_bone(n));
-    render_mesh_sheet(&combined, opts, weight_bone_idx, out_png)
+    let mut palette = Vec::new();
+    if opts.mode == SheetMode::Color {
+        let mut images = BTreeMap::new();
+        for mat in &doc.materials {
+            let image = if let Some(TextureSlot::Embedded(i)) = mat.albedo_texture {
+                if let std::collections::btree_map::Entry::Vacant(entry) = images.entry(i) {
+                    let tex = doc.textures.get(i).ok_or_else(|| ModelError::invalid("missing embedded albedo"))?;
+                    let img = image::load_from_memory(&tex.png_bytes).map_err(|e| ModelError::io(e.to_string()))?;
+                    entry.insert(std::sync::Arc::new(img.to_rgb8()));
+                }
+                Some(images[&i].clone())
+            } else {
+                None
+            };
+            palette.push(Swatch { base: mat.base_color, image, roughness: mat.roughness, emissive: mat.emissive });
+        }
+    }
+    let mut report = render_sheet(&combined, opts, weight_bone_idx, out_png, palette)?;
+    for hit in report.hits.iter_mut().flatten() {
+        let (index, fid) = owners[hit.face as usize];
+        let part = &doc.parts[index];
+        hit.part = Some(part.name.clone());
+        hit.face = fid.0;
+        let (world, orientation) = doc.world_transform(part);
+        if orientation == 0.0 || !opts.pose.is_empty() || !opts.morph_weights.is_empty() {
+            hit.local = None;
+            hit.local_normal = None;
+        } else {
+            let [x, y, z] = hit.world;
+            hit.local = Some(xyz(world.inverse().transform_point(Vec3::new(x, y, z))));
+            let [x, y, z] = hit.normal;
+            hit.local_normal = Some(xyz(world.transposed().transform_dir(Vec3::new(x, y, z)).normalize()));
+        }
+    }
+    Ok(report)
 }
 
 /// Renders a multi-view contact sheet of a single `BMesh` and writes it to `out_png`.
@@ -154,6 +208,16 @@ pub fn render_mesh_sheet(
     opts: &SheetOpts,
     weight_bone_idx: Option<usize>,
     out_png: &Path,
+) -> Result<SheetReport> {
+    render_sheet(mesh, opts, weight_bone_idx, out_png, Vec::new())
+}
+
+fn render_sheet(
+    mesh: &BMesh,
+    opts: &SheetOpts,
+    weight_bone_idx: Option<usize>,
+    out_png: &Path,
+    palette: Vec<Swatch>,
 ) -> Result<SheetReport> {
     let summary = mesh.describe();
     let tile = opts.tile_size.clamp(128, 2048);
@@ -171,7 +235,9 @@ pub fn render_mesh_sheet(
     }
 
     // Build scene triangles and polygonal wireframe edges once.
-    let scene = build_render_scene(mesh, &hl_faces, &hl_edges, weight_bone_idx);
+    let mut scene = build_render_scene(mesh, &hl_faces, &hl_edges, weight_bone_idx);
+    scene.palette = palette;
+    let mut hits = vec![None; opts.picks.len()];
     let focus_bb = if let Some((mn, mx)) = opts.focus {
         Aabb { min: Vec3::new(mn[0], mn[1], mn[2]), max: Vec3::new(mx[0], mx[1], mx[2]) }
     } else if mesh.vert_count() > 0 {
@@ -210,9 +276,20 @@ pub fn render_mesh_sheet(
     for (idx, vs) in opts.views.iter().enumerate() {
         let cam = resolve_view(vs, &focus_bb);
         view_labels.push(cam.label.clone());
-        let tile_img = render_tile(&scene, &cam, tile, opts.mode, opts.wireframe);
         let gx = (idx % cols) as u32 * tile;
         let gy = (idx / cols) as u32 * tile;
+        let mut samples = BTreeMap::new();
+        for &[x, y] in &opts.picks {
+            if (gx..gx + tile).contains(&x) && (gy..gy + tile).contains(&y) {
+                samples.insert((y - gy) * tile + x - gx, None);
+            }
+        }
+        let tile_img = render_tile(&scene, &cam, tile, opts.mode, opts.wireframe, &mut samples);
+        for (i, &[x, y]) in opts.picks.iter().enumerate() {
+            if (gx..gx + tile).contains(&x) && (gy..gy + tile).contains(&y) {
+                hits[i] = samples[&((y - gy) * tile + x - gx)].clone();
+            }
+        }
         blit_tile(&mut sheet, &tile_img, gx, gy);
         // Panel border
         draw_rect_outline(&mut sheet, gx, gy, tile, tile, Rgb([60, 64, 74]));
@@ -253,6 +330,7 @@ pub fn render_mesh_sheet(
     sheet.save(out_png).map_err(|e| ModelError::io(e.to_string()))?;
 
     Ok(SheetReport {
+        hits,
         width: sheet_w,
         height: sheet_h,
         views: view_labels,
@@ -342,6 +420,8 @@ fn apply_morphs_and_pose(
 // ------------------------------------------------------------------ scene data & software rasterizer
 
 struct RenderTri {
+    face: u32,
+    material: u16,
     p: [Vec3; 3],
     n: [Vec3; 3],
     uv: [Vec2; 3],
@@ -359,8 +439,31 @@ struct RenderEdge {
 }
 
 struct RenderScene {
+    palette: Vec<Swatch>,
     tris: Vec<RenderTri>,
     edges: Vec<RenderEdge>,
+}
+
+struct Swatch {
+    base: [f32; 4],
+    image: Option<std::sync::Arc<RgbImage>>,
+    roughness: f32,
+    emissive: [f32; 3],
+}
+
+impl Swatch {
+    fn shade(&self, uv: Vec2, light: f32, gloss: f32) -> Rgb<u8> {
+        let rgb = self.image.as_ref().map_or([255; 3], |img| {
+            let texel = |a: f32, size: u32| ((a.rem_euclid(1.0) * size as f32) as u32).min(size - 1);
+            img.get_pixel(texel(uv.x, img.width()), texel(uv.y, img.height())).0
+        });
+        let spec = gloss.powf(8.0 + 96.0 * (1.0 - self.roughness.clamp(0.0, 1.0))) * 0.16;
+        let channel = |i: usize| {
+            let linear = (rgb[i] as f32 / 255.0).powf(2.2) * self.base[i];
+            (linear * light + spec + self.emissive[i]).max(0.0).powf(1.0 / 2.2)
+        };
+        rgb_f(channel(0), channel(1), channel(2))
+    }
 }
 
 fn build_render_scene(
@@ -402,6 +505,8 @@ fn build_render_scene(
                 [fn_, fn_, fn_]
             };
             tris.push(RenderTri {
+                face: fid.0,
+                material: face.material,
                 p,
                 n,
                 uv: [face.loops[a].uv, face.loops[b].uv, face.loops[c].uv],
@@ -423,7 +528,7 @@ fn build_render_scene(
             sharp: e.sharp || e.crease > 0.01,
         });
     }
-    RenderScene { tris, edges }
+    RenderScene { tris, edges, palette: Vec::new() }
 }
 
 #[inline]
@@ -536,7 +641,14 @@ fn bbox_corners(bb: &Aabb) -> [Vec3; 8] {
     ]
 }
 
-fn render_tile(scene: &RenderScene, cam: &Camera, size: u32, mode: SheetMode, wireframe: bool) -> RgbImage {
+fn render_tile(
+    scene: &RenderScene,
+    cam: &Camera,
+    size: u32,
+    mode: SheetMode,
+    wireframe: bool,
+    samples: &mut BTreeMap<u32, Option<SurfaceHit>>,
+) -> RgbImage {
     let bg = match mode {
         SheetMode::Wireframe => Rgb([242, 244, 248]),
         _ => Rgb([42, 46, 54]),
@@ -578,7 +690,13 @@ fn render_tile(scene: &RenderScene, cam: &Camera, size: u32, mode: SheetMode, wi
                 if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
                     continue;
                 }
-                let depth = s0[2] * w0 + s1[2] * w1 + s2[2] * w2;
+                let (w0, w1, w2, depth) = if cam.ortho {
+                    (w0, w1, w2, s0[2] * w0 + s1[2] * w1 + s2[2] * w2)
+                } else {
+                    let (a, b, c) = (w0 / s0[2], w1 / s1[2], w2 / s2[2]);
+                    let z = (a + b + c).recip();
+                    (a * z, b * z, c * z, z)
+                };
                 let idx = (py as u32 * size + px as u32) as usize;
                 if depth >= zbuf[idx] {
                     continue;
@@ -586,12 +704,40 @@ fn render_tile(scene: &RenderScene, cam: &Camera, size: u32, mode: SheetMode, wi
                 zbuf[idx] = depth;
 
                 let n = (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize();
+                let uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
+                if !samples.is_empty()
+                    && let Some(slot) = samples.get_mut(&(idx as u32))
+                {
+                    let world = xyz(tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2);
+                    *slot = Some(SurfaceHit {
+                        part: None,
+                        face: tri.face,
+                        material: tri.material,
+                        world,
+                        normal: xyz(n),
+                        local: Some(world),
+                        local_normal: Some(xyz(n)),
+                        uv: [uv.x, uv.y],
+                    });
+                }
                 let color = if tri.highlighted {
                     let ndl = n.dot(key_dir).abs().max(0.25);
                     rgb_f(0.92 * ndl + 0.08, 0.16 * ndl, 0.16 * ndl)
                 } else {
                     match mode {
                         SheetMode::Wireframe => Rgb([232, 236, 242]),
+                        SheetMode::Color => {
+                            let sn = if n.dot(cam.forward) > 0.0 { -n } else { n };
+                            let light = 0.27
+                                + 0.68 * sn.dot(key_dir).max(0.0)
+                                + 0.22 * sn.dot(fill_dir).max(0.0)
+                                + 0.22 * sn.dot(rim_dir).max(0.0);
+                            let gloss = sn.dot((key_dir - cam.forward).normalize()).max(0.0);
+                            scene
+                                .palette
+                                .get(tri.material as usize)
+                                .map_or_else(|| rgb_f(light, light, light), |s| s.shade(uv, light, gloss))
+                        }
                         SheetMode::Clay => {
                             let is_back = n.dot(-cam.forward) < 0.0;
                             let sn = if is_back { -n } else { n };
@@ -610,7 +756,6 @@ fn render_tile(scene: &RenderScene, cam: &Camera, size: u32, mode: SheetMode, wi
                         }
                         SheetMode::Normals => rgb_f(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5),
                         SheetMode::UvChecker => {
-                            let uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
                             let cx = (uv.x * 8.0).floor() as i32;
                             let cy = (uv.y * 8.0).floor() as i32;
                             let check = (cx + cy) & 1 == 0;

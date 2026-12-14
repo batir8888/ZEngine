@@ -25,6 +25,14 @@ pub enum CapMode {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrimitiveSpec {
+    Sweep {
+        #[serde(flatten)]
+        path: crate::sweep::Sweep,
+    },
+    Volume {
+        #[serde(flatten)]
+        field: crate::volume::Volume,
+    },
     Cube {
         #[serde(default = "default_one3")]
         size: [f32; 3],
@@ -149,6 +157,8 @@ fn default_16() -> u32 {
 
 pub fn build_primitive(spec: &PrimitiveSpec) -> Result<BMesh> {
     match *spec {
+        PrimitiveSpec::Sweep { ref path } => path.build(),
+        PrimitiveSpec::Volume { ref field } => field.build(),
         PrimitiveSpec::Cube { size, center, subdivisions } => {
             Ok(cube(Vec3::new(size[0], size[1], size[2]), Vec3::new(center[0], center[1], center[2]), subdivisions))
         }

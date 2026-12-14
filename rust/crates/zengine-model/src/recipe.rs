@@ -299,6 +299,12 @@ pub enum RecipeStep {
         #[serde(flatten)]
         sculpt: SculptOp,
     },
+    Paint {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(flatten)]
+        paint: crate::paint::Paint,
+    },
     Shrinkwrap {
         #[serde(default)]
         part: Option<String>,
@@ -705,6 +711,13 @@ pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) ->
             let moved = sculpt::apply_sculpt(&mut p.mesh, sculpt)?;
             details.insert("moved".into(), moved);
             "sculpt"
+        }
+        RecipeStep::Paint { part, paint } => {
+            let result = crate::paint::paint(doc, part.as_deref(), paint)?;
+            details.insert("painted_texels".into(), result.painted_texels);
+            details.insert("texture".into(), result.texture);
+            details.insert("material".into(), result.material);
+            "paint"
         }
         RecipeStep::Shrinkwrap { part, target_part, opts } => {
             let target = doc

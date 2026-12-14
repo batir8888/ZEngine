@@ -16,6 +16,25 @@ use crate::{ModelError, Result};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "brush", rename_all = "snake_case")]
 pub enum SculptOp {
+    /// Smoothly fit local landmarks and optionally store the deformation as a named blend shape.
+    Warp {
+        controls: Vec<crate::warp::Control>,
+        radius: f32,
+        #[serde(default)]
+        symmetry: Option<Axis>,
+        #[serde(default)]
+        mask_tag: Option<String>,
+        #[serde(default)]
+        morph: Option<String>,
+    },
+    /// Continuous, pressure-sensitive raised or incised relief. Each vertex is displaced once.
+    Relief {
+        #[serde(flatten)]
+        path: crate::stroke::BrushPath,
+        height: f32,
+        #[serde(default)]
+        mask_tag: Option<String>,
+    },
     Grab {
         center: [f32; 3],
         radius: f32,
@@ -166,6 +185,37 @@ fn default_true() -> bool {
 /// Applies a sculpt brush operation, returning the number of displaced vertices.
 pub fn apply_sculpt(mesh: &mut BMesh, op: &SculptOp) -> Result<usize> {
     match op {
+        SculptOp::Warp { controls, radius, symmetry, mask_tag, morph } => {
+            let mask = resolve_mask(mesh, mask_tag.as_deref());
+            crate::warp::warp(mesh, controls, *radius, *symmetry, mask.as_ref(), morph.as_deref())
+        }
+        SculptOp::Relief { path, height, mask_tag } => {
+            path.validate()?;
+            if !height.is_finite() {
+                return Err(ModelError::invalid("relief height must be finite"));
+            }
+            let mask = resolve_mask(mesh, mask_tag.as_deref());
+            if mask.as_ref().is_some_and(BTreeSet::is_empty) {
+                return Err(ModelError::selection("empty relief mask"));
+            }
+            // Freeze positions and normals for the duration of a stroke. This avoids
+            // dependence on vertex iteration order and double hits across the mirror plane.
+            let mut displacements = Vec::new();
+            for id in mesh.vert_ids() {
+                if mask.as_ref().is_some_and(|set| !set.contains(&id)) {
+                    continue;
+                }
+                let normal = mesh.vert_normal(id);
+                let amount = path.sample(mesh.pos(id), normal) * height;
+                if amount != 0.0 && normal != Vec3::ZERO {
+                    displacements.push((id, normal * amount));
+                }
+            }
+            for &(id, delta) in &displacements {
+                mesh.vert_mut(id).unwrap().pos += delta;
+            }
+            Ok(displacements.len())
+        }
         SculptOp::Grab { center, radius, offset, falloff, symmetry, mask_tag } => {
             let c = v3(*center);
             let o = v3(*offset);
