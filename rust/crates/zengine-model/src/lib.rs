@@ -15,6 +15,7 @@ pub mod glb;
 pub mod lod;
 pub mod modifiers;
 pub mod ops;
+pub mod paint;
 pub mod primitives;
 pub mod recipe;
 pub mod remesh;
@@ -22,7 +23,11 @@ pub mod render_sheet;
 pub mod rig;
 pub mod sculpt;
 pub mod select;
+pub mod stroke;
+pub mod sweep;
 pub mod uv;
+pub mod volume;
+pub mod warp;
 
 use std::fmt;
 

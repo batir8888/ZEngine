@@ -198,8 +198,24 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             };
             ("model.check", json!({ "model": model, "part": part, "opts": oval }))
         }
-        ModelCmd::Sheet { model, out, mode, tile_size, views, highlight, refs, focus, no_wireframe, raw, opts } => {
+        ModelCmd::Sheet {
+            model,
+            out,
+            mode,
+            tile_size,
+            views,
+            picks,
+            highlight,
+            refs,
+            focus,
+            no_wireframe,
+            raw,
+            opts,
+        } => {
             if mode.as_deref() == Some("pbr") {
+                if !picks.is_empty() {
+                    return err(Kind::Usage, "--pick requires a CPU sheet mode");
+                }
                 return run_live(
                     g,
                     "model.pbr_sheet",
@@ -221,6 +237,19 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             }
             if !views.is_empty() {
                 m.insert("views".into(), json!(views));
+            }
+            if !picks.is_empty() {
+                let mut pixels = Vec::new();
+                for p in picks {
+                    let Some((x, y)) = p
+                        .split_once(',')
+                        .and_then(|(x, y)| Some((x.trim().parse::<u32>().ok()?, y.trim().parse::<u32>().ok()?)))
+                    else {
+                        return err(Kind::Usage, "--pick expects x,y in pixels");
+                    };
+                    pixels.push([x, y]);
+                }
+                m.insert("picks".into(), json!(pixels));
             }
             if !highlight.is_empty() {
                 m.insert("highlight".into(), json!(highlight));

@@ -1302,9 +1302,10 @@ mode: offline · control-server method `model.sheet`
 |---|---|---|
 | `<MODEL>` | required |  |
 | `<OUT>` | required |  |
-| `--mode <MODE>` |  | clay \| wireframe \| normals \| uv_checker \| weights \| pbr |
+| `--mode <MODE>` |  | clay \| color \| wireframe \| normals \| uv_checker \| weights \| pbr |
 | `--tile-size <TILE_SIZE>` |  |  |
 | `--view <VIEWS> …` |  | View names (repeatable: front, side, top, persp, back, left, bottom, persp_back) |
+| `--pick <PICKS> …` |  | Sample a CPU sheet pixel x,y (repeatable, absolute PNG coordinates from top left) |
 | `--highlight <HIGHLIGHT> …` |  | Highlight face/edge tags in red (repeatable) |
 | `--ref <REFS> …` |  | Tile external reference PNG/JPG alongside views (repeatable) |
 | `--focus <FOCUS>` |  | Close-up world bbox: x0,y0,z0,x1,y1,z1 |

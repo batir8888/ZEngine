@@ -26,6 +26,7 @@
 * Play/Pause/Step с откатом изменений при выходе, горячая перезагрузка скриптов.
 * Сцены и префабы в детерминированном текстовом JSON, удобном для VCS; вложенные префабы, варианты, переопределения.
 * Свои окна, инспекторы, меню и инструменты на C# в пространстве `ZEngineEditor`.
+* [Моделирование через CLI и C#](docs/MODELING.md) с построением по сечениям и объёмам, лепкой, покраской по поверхности и экспортом GLB.
 * Профайлеры CPU и памяти, Frame Debugger, Physics Debugger, Test Runner.
 
 ### Графика
@@ -170,6 +171,7 @@ zengine.exe commands                               rem список всех к�
 |---|---|
 | [BUILD.md](docs/BUILD.md) | сборка на Windows и Linux, поставка, NativeAOT, веб, тесты, бенчмарки |
 | [SCRIPTING.md](docs/SCRIPTING.md) | справочник по скриптам на C# |
+| [MODELING.md](docs/MODELING.md) | построение, скульптинг и покраска моделей, рецепты для ИИ-агентов |
 | [CLI.md](docs/CLI.md), [CLI-REFERENCE.md](docs/CLI-REFERENCE.md) | руководство по `zengine` и справочник команд |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | устройство движка и принятые решения |
 | [TZ.md](docs/TZ.md), [COVERAGE.md](docs/COVERAGE.md) | функциональное ТЗ и покрытие его требований |

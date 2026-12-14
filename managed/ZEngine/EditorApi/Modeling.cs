@@ -181,6 +181,10 @@ namespace ZEngine.Modeling
         public ModelSession Sculpt(object sculptOp, string? part = null)
             => Step(BuildSculptStep(sculptOp, part));
 
+        /// Paint an embedded albedo atlas in local space, with ordered brush layers.
+        public ModelSession Paint(object[] layers, int material = 0, int size = 512, string? part = null, int[]? baseColor = null)
+            => Step(new { op = "paint", part, material, size, layers, @base = baseColor });
+
         public ModelSession VoxelRemesh(float voxelSize = 0.05f, float smoothUnionK = 0f, string[]? mergeParts = null, string? part = null)
             => Step(new
             {

@@ -667,6 +667,9 @@ fn model_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut
                 };
                 match zengine_model::recipe::execute_step(doc, 0, &step) {
                     Ok(rep) => {
+                        if let Some(recipe) = &mut doc.recipe {
+                            recipe.steps.push(step);
+                        }
                         *r = 1.0;
                         *out = ok_json(serde_json::to_value(&rep).unwrap_or_default());
                     }

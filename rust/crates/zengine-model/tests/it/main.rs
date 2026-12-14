@@ -1,3 +1,4 @@
+mod art;
 mod check_sheet;
 mod core_ops;
 mod game_ready;

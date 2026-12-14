@@ -1767,7 +1767,7 @@ pub enum ModelCmd {
     Sheet {
         model: String,
         out: PathBuf,
-        /// clay | wireframe | normals | uv_checker | weights | pbr
+        /// clay | color | wireframe | normals | uv_checker | weights | pbr
         #[arg(long)]
         mode: Option<String>,
         #[arg(long)]
@@ -1775,6 +1775,9 @@ pub enum ModelCmd {
         /// View names (repeatable: front, side, top, persp, back, left, bottom, persp_back)
         #[arg(long = "view")]
         views: Vec<String>,
+        /// Sample a CPU sheet pixel x,y (repeatable, absolute PNG coordinates from top left)
+        #[arg(long = "pick")]
+        picks: Vec<String>,
         /// Highlight face/edge tags in red (repeatable)
         #[arg(long = "highlight")]
         highlight: Vec<String>,

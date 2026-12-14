@@ -396,6 +396,9 @@ fn op_sculpt(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let op: SculptOp = from_json(sval, "sculpt")?;
     let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
     let moved = sculpt::apply_sculpt(&mut part.mesh, &op).map_err(map_err)?;
+    if let Some(recipe) = &mut doc.recipe {
+        recipe.steps.push(RecipeStep::Sculpt { part: p.opt_str("part").map(str::to_owned), sculpt: op });
+    }
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(json!({ "moved": moved, "guid": guid, "dryRun": dry }), format!("Sculpt moved {moved} vertices")))
 }

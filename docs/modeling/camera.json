@@ -1,0 +1,83 @@
+{
+  "name": "Cove 35",
+  "materials": [
+    {"name":"Petrol enamel","base_color":[0.035,0.19,0.21,1],"roughness":0.32},
+    {"name":"Champagne trim","base_color":[0.88,0.61,0.30,1],"metallic":0.65,"roughness":0.24},
+    {"name":"Graphite","base_color":[0.018,0.034,0.05,1],"roughness":0.44},
+    {"name":"Front panel","base_color":[1,1,1,1]},
+    {"name":"Coated lens","base_color":[1,1,1,1],"roughness":0.14},
+    {"name":"Shutter","base_color":[0.92,0.21,0.08,1]}
+  ],
+  "steps": [
+    {"op":"new_part","name":"Body","scale":[0.06,0.06,0.06],"primitive":{"kind":"sweep","segments":48,"sections":[
+      {"center":[0,0,-0.36],"radii":[1.06,0.615],"exponent":5,"tag":"rim"},
+      {"center":[0,0,-0.34],"radii":[1.09,0.64],"exponent":5,"tag":"rim"},
+      {"center":[0,0,-0.30],"radii":[1.11,0.66],"exponent":5},
+      {"center":[0,0,-0.24],"radii":[1.12,0.67],"exponent":5},
+      {"center":[0,0,0.23],"radii":[1.12,0.67],"exponent":5,"tag":"trim"},
+      {"center":[0,0,0.26],"radii":[1.12,0.67],"exponent":5},
+      {"center":[0,0,0.31],"radii":[1.10,0.65],"exponent":5},
+      {"center":[0,0,0.34],"radii":[1.055,0.61],"exponent":5}
+    ]}},
+    {"op":"set_material","part":"Body","faces":{"tag":"rim"},"material":1},
+    {"op":"set_material","part":"Body","faces":{"tag":"trim"},"material":1},
+    {"op":"set_material","part":"Body","faces":{"tag":"cap_start"},"material":3},
+    {"op":"paint","part":"Body","material":3,"size":1024,"base":[25,99,105],"layers":[
+      {"name":"Enamel","strokes":[
+        {"points":[[-1.1,0.63,-0.36],[1.1,0.63,-0.36]],"radius":0.36,"color":[238,213,167],"hardness":0.99},
+        {"points":[[-1.1,0.23,-0.36],[1.1,0.23,-0.36]],"radius":0.011,"color":[242,179,93],"hardness":1}
+      ]},
+      {"name":"Finder and meter","strokes":[
+        {"points":[[0.61,0.44,-0.36],[0.83,0.44,-0.36]],"radius":0.137,"color":[174,120,67],"hardness":0.95},
+        {"points":[[0.61,0.44,-0.36],[0.83,0.44,-0.36]],"radius":0.108,"color":[16,36,53],"hardness":0.98},
+        {"points":[[0.68,0.47,-0.36],[0.80,0.47,-0.36]],"radius":0.038,"color":[78,149,163],"hardness":0.65},
+        {"points":[[-0.86,0.43,-0.36]],"radius":0.073,"color":[200,61,24],"hardness":0.93},
+        {"points":[[-0.58,0.43,-0.36],[-0.72,0.43,-0.36]],"radius":0.025,"color":[39,61,67],"hardness":1}
+      ]},
+      {"name":"Grip","blend":"multiply","opacity":0.75,"strokes":[
+        {"points":[[0.58,0.09,-0.36],[0.58,-0.39,-0.36]],"radius":0.034,"color":[98,108,140],"hardness":0.8},
+        {"points":[[0.69,0.09,-0.36],[0.69,-0.39,-0.36]],"radius":0.034,"color":[98,108,140],"hardness":0.8},
+        {"points":[[0.80,0.09,-0.36],[0.80,-0.39,-0.36]],"radius":0.034,"color":[98,108,140],"hardness":0.8},
+        {"points":[[0.91,0.09,-0.36],[0.91,-0.39,-0.36]],"radius":0.034,"color":[98,108,140],"hardness":0.8}
+      ]}
+    ]},
+    {"op":"new_part","name":"Optics","scale":[0.06,0.06,0.06],"position":[-0.0078,-0.0033,0],"primitive":{"kind":"sweep","segments":64,"sections":[
+      {"center":[0,0,-0.795],"radii":[0.27,0.27],"tag":"inside"},
+      {"center":[0,0,-0.79],"radii":[0.33,0.33],"tag":"gold"},
+      {"center":[0,0,-0.77],"radii":[0.35,0.35]},
+      {"center":[0,0,-0.76],"radii":[0.405,0.405]},
+      {"center":[0,0,-0.735],"radii":[0.435,0.435]},
+      {"center":[0,0,-0.67],"radii":[0.435,0.435],"tag":"gold"},
+      {"center":[0,0,-0.64],"radii":[0.435,0.435]},
+      {"center":[0,0,-0.56],"radii":[0.435,0.435]},
+      {"center":[0,0,-0.53],"radii":[0.46,0.46],"tag":"gold"},
+      {"center":[0,0,-0.51],"radii":[0.47,0.47]},
+      {"center":[0,0,-0.43],"radii":[0.47,0.47],"tag":"gold"},
+      {"center":[0,0,-0.40],"radii":[0.50,0.50],"tag":"gold"},
+      {"center":[0,0,-0.362],"radii":[0.50,0.50]}
+    ]}},
+    {"op":"set_material","part":"Optics","faces":{},"material":2},
+    {"op":"set_material","part":"Optics","faces":{"tag":"gold"},"material":1},
+    {"op":"set_material","part":"Optics","faces":{"tag":"cap_start"},"material":4},
+    {"op":"paint","part":"Optics","material":4,"size":512,"base":[13,39,62],"layers":[
+      {"name":"Iris","strokes":[
+        {"points":[[0,0,-0.795]],"radius":0.25,"color":[55,157,175],"hardness":0.62},
+        {"points":[[0,0,-0.795]],"radius":0.197,"color":[12,55,72],"hardness":0.92},
+        {"points":[[0,0,-0.795]],"radius":0.135,"color":[7,14,31],"hardness":0.97}
+      ]},
+      {"name":"Reflections","blend":"screen","strokes":[
+        {"points":[[0.08,0.129,-0.795]],"radius":0.052,"color":[219,249,245],"hardness":0.89},
+        {"points":[[-0.13,-0.10,-0.795]],"radius":0.023,"color":[131,208,223],"hardness":0.85}
+      ]}
+    ]},
+    {"op":"new_part","name":"Release","scale":[0.06,0.06,0.06],"position":[-0.0264,0.0402,0],"primitive":{"kind":"sweep","segments":32,"sections":[
+      {"center":[0,0,0],"radii":[0.147,0.147],"tag":"base"},
+      {"center":[0,0.045,0],"radii":[0.147,0.147],"tag":"base"},
+      {"center":[0,0.057,0],"radii":[0.125,0.125]},
+      {"center":[0,0.108,0],"radii":[0.118,0.118]},
+      {"center":[0,0.125,0],"radii":[0.102,0.102]}
+    ]}},
+    {"op":"set_material","part":"Release","faces":{},"material":5},
+    {"op":"set_material","part":"Release","faces":{"tag":"base"},"material":1}
+  ]
+}

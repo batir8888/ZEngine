@@ -459,7 +459,7 @@ fn compute_local_curvature(bvh: &TriBvh, pos: Vec3, normal: Vec3, step: f32) -> 
     (0.5 + avg * 0.8).clamp(0.0, 1.0)
 }
 
-fn dilate_image(img: &mut RgbImage, initial_mask: &[bool], passes: u32) {
+pub(crate) fn dilate_image(img: &mut RgbImage, initial_mask: &[bool], passes: u32) {
     let (w, h) = (img.width() as i32, img.height() as i32);
     let mut mask = initial_mask.to_vec();
     let mut next_mask = mask.clone();

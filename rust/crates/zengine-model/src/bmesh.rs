@@ -991,9 +991,9 @@ impl BMesh {
                         bs.positions.push(delta);
                     }
                 }
-                if !bs.vertices.is_empty() {
-                    mesh.blend_shapes.push(bs);
-                }
+                // Every GLB primitive of a part needs the same morph slots in the same order,
+                // including a zero delta when a facial edit does not touch this material.
+                mesh.blend_shapes.push(bs);
             }
 
             mesh.recalculate_bounds();
