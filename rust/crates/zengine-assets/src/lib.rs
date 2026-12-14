@@ -10,7 +10,9 @@ pub mod import;
 pub mod picking;
 pub mod prefab;
 pub mod primitives;
+mod style;
 mod types;
+pub use style::{ArtStyle, Shading};
 pub mod ui;
 
 pub use database::{

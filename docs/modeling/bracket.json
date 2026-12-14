@@ -1,0 +1,27 @@
+{
+  "name":"Bracket",
+  "materials":[
+    {"name":"Enamel","base_color":[0.11,0.28,0.45,1],"roughness":0.44},
+    {"name":"Steel","base_color":[0.55,0.58,0.63,1],"metallic":0.86,"roughness":0.34}
+  ],
+  "steps":[
+    {"op":"sketch","name":"Blank","points":[[-0.4,-0.23],[0.44,-0.21],[0.43,0.24],[-0.42,0.22],[0,0]],
+      "boundary":[0,1,2,3],"depth":"gauge","dimensions":{"gauge":0.068,"width":0.84,"height":0.46},
+      "constraints":[
+        {"kind":"fixed","point":0,"at":[-0.42,-0.23]},
+        {"kind":"distance","points":[0,1],"value":"width"},
+        {"kind":"horizontal","points":[0,1]},
+        {"kind":"perpendicular","a":[0,1],"b":[1,2]},
+        {"kind":"distance","points":[1,2],"value":"height"},
+        {"kind":"parallel","a":[0,1],"b":[3,2]},
+        {"kind":"vertical","points":[3,0]},
+        {"kind":"midpoint","line":[0,2],"point":4}
+      ]},
+    {"op":"new_part","name":"Punch","primitive":{"kind":"cylinder","radius":0.061,"height":0.25,"segments":16},"rotation_deg":[90,0,0]},
+    {"op":"boolean_stack","name":"Plate","base":"Blank","cutters":[
+      {"part":"Punch","mode":"difference","offset":[-0.248,0.017,0]},
+      {"part":"Punch","mode":"difference","offset":[0.248,0.017,0]}]},
+    {"op":"hardware","name":"Fastener","item":"screw","drive":"cross","material":1,"radius":0.049,"length":0.14,"position":[-0.248,0.017,0.088],"rotation_deg":[-90,0,0]},
+    {"op":"hardware","name":"Seat","item":"washer","material":1,"radius":0.105,"bore":0.055,"length":0.018,"position":[-0.248,0.017,-0.034],"rotation_deg":[-90,0,0]}
+  ]
+}

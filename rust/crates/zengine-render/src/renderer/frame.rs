@@ -525,6 +525,9 @@ pub(super) fn sort_items(opaque: &mut Vec<Item>, transparent: &mut Vec<Item>) {
 /// The constants of material `mat` but for those its textures set (which maps it has).
 pub(super) fn material_cb(mat: &Material) -> MaterialCb {
     let mut m = MaterialCb::zeroed();
+    if let Some(style) = mat.style {
+        m.style = style.uniforms();
+    }
     m.color = cb::color(mat.color);
     m.emission = cb::color(mat.emission);
     m.misc = [mat.specular, mat.shininess, if mat.shader == "Unlit" { 1.0 } else { 0.0 }, 0.0];

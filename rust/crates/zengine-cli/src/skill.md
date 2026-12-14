@@ -124,7 +124,7 @@ Artist workflow:
 6. From C# editor scripts or `zengine scripts eval`, use `ZEngine.Modeling.ModelSession` and `ModelTools`.
 
 For art direction, keep a JSON recipe under version control. Rebuild it to retune layers or silhouettes.
-All brush coordinates are part-local in metres. Use these operations with `model build`, `op` or `batch`:
+Surface brushes use part-local metres. Screen brushes use tile pixels with the origin at the top left. Use the same camera and focus to pick and edit.
 
 - Loft profiles with a `new_part` primitive like `{"kind":"sweep","segments":24,"steps":4,"sections":[{"center":[0,0,0],"radii":[0.2,0.1],"exponent":5,"tag":"grip"},{"center":[0,1,0],"radii":[0.08,0.08],"twist_deg":35}]}`.
   The section tag selects its ring and outgoing band. End faces are tagged `cap_start` and `cap_end`.
@@ -148,9 +148,23 @@ All brush coordinates are part-local in metres. Use these operations with `model
   displayed level on the intended surface. Paths follow face adjacency across UV seams. Use closely spaced points on sharp bends.
 - Paint `channel:"normal"` with stroke `normal:[x,y,z]` in tangent space. Paint `"roughness"` or `"height"` with
   `value:0..1` and optional scalar background `base_value`. Use `model sheet --mode normal_map|roughness|height`,
-  `model export Hero.zmodel map.png --map normal|roughness|height --material 0`, or
+  `model export Hero.zmodel map.png --map normal|roughness|metallic|height --material 0`, or
   `{"op":"displace","material":0,"strength":0.04,"level":3}` to convert a height map to actual relief.
   See `docs/modeling/medallion.json` and `docs/modeling/folds.json` for complete examples.
+
+For a worked character and garment pipeline, see `docs/MODELING-WORKFLOWS.md` and the recipes under `docs/modeling/`.
+
+- `portrait.json` builds an editable head, strand guides, painted expression targets, materials, animation and a LOD family.
+  For a blink, run `model sheet Hero.zmodel blink.png --view front --mode color --opts '{"clip":"Smile","time":0.25}'`.
+  Use `--mode pbr` in a running editor. `fit_landmarks` and `contour_drag` work across views with protected regions.
+- `atelier.json` joins pattern panels and adds trim. Use `alter_pattern` to rebuild dependent seams and trim after a resize.
+  `dynamics.json` binds cloth and curls. Use `model check --opts` with `motion` for clip contacts and `simulate:true` in a PBR sheet to advance cloth.
+- Use `feature_loops` and `stitch` for retopology, `landmark_rig` and `rig_controls` for joint and expression drivers,
+  and `pose_corrective` for volume or clearance. Validate `pose_lods` with the `deviation` option of `model check`.
+- Use `pbr_paint` for a multichannel stroke, `bake_material` with a separate cage for each layer, and `character_atlas`
+  to merge compatible surfaces. Check draw calls, repeated texture uploads and skinning with
+  `model check Hero.zmodel --opts '{"profile":{"gpu":true,"samples":7}}' --json`.
+- `bracket.json` combines a constrained sketch, an editable boolean stack and generated hardware.
 
 ## Performance
 

@@ -703,6 +703,31 @@ fn inset_region(mesh: &mut BMesh, faces: &[FaceId], thickness: f32, depth: f32) 
 /// Bevels selected manifold edges with `width` and `segments` (1 = flat chamfer, >=2 = rounded arc).
 /// `profile` controls convexity (0.5 = circular arc, <0.5 concave, >0.5 sharper).
 pub fn bevel_edges(mesh: &mut BMesh, edges: &[EdgeId], width: f32, segments: u32, profile: f32) -> Result<BevelResult> {
+    bevel_arcs(mesh, edges, width, segments, profile, &[])
+}
+
+/// Sample an explicit section in the basis of the two face offsets from
+/// the original corner. The first point is [1,0] and the last is [0,1].
+pub fn profile_bevel(mesh: &mut BMesh, edges: &[EdgeId], width: f32, samples: &[[f32; 2]]) -> Result<BevelResult> {
+    if !(2..=129).contains(&samples.len())
+        || !(width > 0. && width.is_finite())
+        || samples[0] != [1., 0.]
+        || samples[samples.len() - 1] != [0., 1.]
+        || samples.iter().flatten().any(|a| !(0.0..=1.).contains(a))
+        || samples.windows(2).any(|p| p[0][0] - p[0][1] <= p[1][0] - p[1][1])
+    {
+        return Err(ModelError::invalid("use a positive width and 2..129 ordered section samples from [1,0] to [0,1]"));
+    }
+    bevel_arcs(mesh, edges, width, (samples.len() - 1) as u32, 0.5, samples)
+}
+fn bevel_arcs(
+    mesh: &mut BMesh,
+    edges: &[EdgeId],
+    width: f32,
+    segments: u32,
+    profile: f32,
+    samples: &[[f32; 2]],
+) -> Result<BevelResult> {
     let segs = segments.max(1) as usize;
     let eset: BTreeSet<EdgeId> =
         edges.iter().copied().filter(|&e| mesh.edge(e).is_some() && mesh.edge_faces(e).len() == 2).collect();
@@ -891,8 +916,15 @@ pub fn bevel_edges(mesh: &mut BMesh, edges: &[EdgeId], width: f32, segments: u32
 
         for s in 1..segs {
             let t = s as f32 / segs as f32;
-            let pos_a = eval_bevel_arc(pa0, pa, pa1, t, prof_exp);
-            let pos_b = eval_bevel_arc(pb0, pb, pb1, t, prof_exp);
+            let section = |x: Vec3, corner: Vec3, y: Vec3| {
+                if let Some(&[a, b]) = samples.get(s) {
+                    corner + (x - corner) * a + (y - corner) * b
+                } else {
+                    eval_bevel_arc(x, corner, y, t, prof_exp)
+                }
+            };
+            let pos_a = section(pa0, pa, pa1);
+            let pos_b = section(pb0, pb, pb1);
             let va = mesh.add_interpolated_vert(&[(a0, 1.0 - t), (a1, t)]);
             mesh.vert_mut(va).unwrap().pos = pos_a;
             let vb = mesh.add_interpolated_vert(&[(b0, 1.0 - t), (b1, t)]);
@@ -1390,6 +1422,14 @@ pub fn subdivide_faces(mesh: &mut BMesh, faces: &[FaceId], cuts: u32) -> Result<
             }
         }
 
+        for (&edge, &id) in &edge_mid {
+            let [a, b] = mesh.edge(edge).unwrap().verts;
+            for set in mesh.vert_tags.values_mut() {
+                if set.contains(&a) && set.contains(&b) {
+                    set.insert(id);
+                }
+            }
+        }
         // Update unselected neighbor faces touching a split edge so no T-junctions are left behind.
         let mut neighbors = BTreeSet::new();
         for &e in edge_mid.keys() {
@@ -1445,6 +1485,11 @@ pub fn subdivide_faces(mesh: &mut BMesh, faces: &[FaceId], cuts: u32) -> Result<
             let inv = 1.0 / n as f32;
             let sources: Vec<(VertId, f32)> = face.verts.iter().map(|&v| (v, inv)).collect();
             let center_v = mesh.add_interpolated_vert(&sources);
+            for set in mesh.vert_tags.values_mut() {
+                if face.verts.iter().all(|v| set.contains(v)) {
+                    set.insert(center_v);
+                }
+            }
             let mut center_uv = Vec2::default();
             let mut center_uv1 = Vec2::default();
             for l in &face.loops {
@@ -1472,6 +1517,21 @@ pub fn subdivide_faces(mesh: &mut BMesh, faces: &[FaceId], cuts: u32) -> Result<
                     mesh.tag_faces(t, &[nf]);
                 }
                 next_faces.push(nf);
+            }
+        }
+        for (edge, id) in edge_mid {
+            let original = mesh.edge(edge).unwrap().clone();
+            for v in original.verts {
+                let child = mesh.edge_between(v, id).unwrap();
+                let flags = mesh.edge_mut(child).unwrap();
+                flags.sharp = original.sharp;
+                flags.seam = original.seam;
+                flags.crease = original.crease;
+                for set in mesh.edge_tags.values_mut() {
+                    if set.contains(&edge) {
+                        set.insert(child);
+                    }
+                }
             }
         }
         mesh.cleanup_loose();

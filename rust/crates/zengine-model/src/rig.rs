@@ -548,6 +548,21 @@ pub fn bmesh_from_render_meshes(primitives: &[(u16, &Mesh)], weld_eps: f32, reco
             out.edge_mut(eid).unwrap().sharp = true;
         }
     }
+    // An imported UV chart discontinuity is a real seam. Dissolving the
+    // diagonal would discard one of the two per-corner frames.
+    for e in out.edge_ids().collect::<Vec<_>>() {
+        let [a, b] = out.edge_faces(e) else { continue };
+        let corner = |f, i| {
+            let face = out.face(f).unwrap();
+            face.loops[face.verts.iter().position(|&id| id == i).unwrap()]
+        };
+        if out.edge(e).unwrap().verts.iter().any(|&i| {
+            let (l, r) = (corner(*a, i), corner(*b, i));
+            l.uv != r.uv || l.uv1 != r.uv1
+        }) {
+            out.edge_mut(e).unwrap().seam = true;
+        }
+    }
     if recover_quads {
         ops::quadrangulate_faces(&mut out, 10.0);
     }

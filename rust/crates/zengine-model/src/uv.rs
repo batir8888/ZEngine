@@ -331,7 +331,7 @@ fn split_island_by_normal(mesh: &mut BMesh, island: &[FaceId]) {
     }
 }
 
-fn collect_seam_islands(mesh: &BMesh) -> Vec<Vec<FaceId>> {
+pub(crate) fn collect_seam_islands(mesh: &BMesh) -> Vec<Vec<FaceId>> {
     let mut visited = BTreeSet::new();
     let mut islands = Vec::new();
     for fid in mesh.face_ids() {
@@ -754,7 +754,7 @@ pub fn pack_uvs(mesh: &mut BMesh, margin_px: u32, atlas_size: u32, normalize_tex
     }
 }
 
-fn try_shelf_pack(sizes: &[Vec2], side: f32, pad: f32) -> Option<Vec<Vec2>> {
+pub(crate) fn try_shelf_pack(sizes: &[Vec2], side: f32, pad: f32) -> Option<Vec<Vec2>> {
     let mut out = Vec::with_capacity(sizes.len());
     let mut cx = pad;
     let mut cy = pad;
@@ -836,7 +836,7 @@ pub fn check_uvs(mesh: &BMesh) -> UvReport {
     }
 }
 
-fn face_uv_area(mesh: &BMesh, fid: FaceId) -> f32 {
+pub(crate) fn face_uv_area(mesh: &BMesh, fid: FaceId) -> f32 {
     let Some(face) = mesh.face(fid) else { return 0.0 };
     let n = face.loops.len();
     if n < 3 {

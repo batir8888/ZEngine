@@ -857,6 +857,7 @@ impl Texture {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub name: String,
+    pub style: Option<crate::ArtStyle>,
     /// "Standard" (physically based, metallic/roughness), "Unlit", or the GUID of a .shader asset.
     pub shader: String,
     pub color: Color,
@@ -910,6 +911,7 @@ impl Default for Material {
         Self {
             name: String::new(),
             shader: "Standard".into(),
+            style: None,
             color: Color::WHITE,
             albedo_map: String::new(),
             normal_map: String::new(),
@@ -948,6 +950,20 @@ const UV1_MAP_NAMES: [&str; 6] =
     ["albedoMap", "normalMap", "metallicRoughnessMap", "occlusionMap", "emissionMap", "detailMaps"];
 
 impl Material {
+    // Material uniforms use the power curve in zengine.hlsl::ToLinear.
+    // glTF factors are already linear. Texture sampling has a separate sRGB
+    // transfer function. Leave alpha linear and preserve HDR emission.
+    const FACTOR_GAMMA: f32 = 2.2;
+
+    pub fn from_linear_factor(rgb: [f32; 3], alpha: f32) -> Color {
+        let [r, g, b] = rgb.map(|c| c.max(0.).powf(1. / Self::FACTOR_GAMMA));
+        Color::rgba(r, g, b, alpha)
+    }
+
+    pub fn linear_factor(color: Color) -> [f32; 3] {
+        [color.r, color.g, color.b].map(|c| c.max(0.).powf(Self::FACTOR_GAMMA))
+    }
+
     pub const UV1_ALBEDO: u32 = 1;
     pub const UV1_NORMAL: u32 = 2;
     pub const UV1_METALLIC_ROUGHNESS: u32 = 4;
@@ -1015,6 +1031,9 @@ impl Material {
         if !self.emission_map.is_empty() {
             j.insert("emissionMap".into(), self.emission_map.clone().into());
         }
+        if let Some(style) = self.style {
+            j.insert("style".into(), serde_json::json!(style));
+        }
         j.insert("specular".into(), self.specular.into());
         j.insert("shininess".into(), self.shininess.into());
         j.insert("metallic".into(), self.metallic.into());
@@ -1064,6 +1083,7 @@ impl Material {
             _ => d,
         };
         m.shader = o.get("shader").and_then(Json::as_str).unwrap_or("Standard").to_owned();
+        m.style = o.get("style").and_then(|v| serde_json::from_value(v.clone()).ok()).filter(crate::ArtStyle::valid);
         m.color = col("color", m.color);
         m.emission = col("emission", m.emission);
         m.emission_map = s("emissionMap");

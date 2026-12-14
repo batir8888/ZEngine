@@ -1210,7 +1210,7 @@ Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`,
 
 ### `zengine model bake`
 
-Bake highpoly -> lowpoly texture maps (normal, ao, curvature, height, thickness, material_id)
+Bake highpoly -> lowpoly maps (albedo, normal, roughness, metallic, emissive, ao, curvature, height, thickness, material_id)
 
 mode: offline · writes the project · control-server method `model.bake`
 
@@ -1228,7 +1228,7 @@ mode: offline · writes the project · control-server method `model.bake`
 | `--padding <PADDING>` | default 8 |  |
 | `--ao-samples <AO_SAMPLES>` | default 32 |  |
 | `--ao-radius <AO_RADIUS>` | default 0.5 |  |
-| `--embed` |  | Embed baked normal/AO maps inside the .zmodel / GLB material |
+| `--embed` |  | Embed baked maps in the lowpoly material |
 | `--no-meta` |  |  |
 | `--dry-run` |  | Only report what would change; nothing is written |
 
@@ -1280,7 +1280,7 @@ Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `UNREACHABLE`, `R
 
 ### `zengine model check`
 
-Run topology, contact (self-intersect, z-fighting, floating) and triangle budget validation
+Check topology, contacts, animation, pose deviation, triangle budgets and per-LOD performance
 
 mode: offline · control-server method `model.check`
 
@@ -1340,7 +1340,7 @@ mode: offline · writes the project · control-server method `model.export`
 |---|---|---|
 | `<MODEL>` | required |  |
 | `<OUT>` | required |  |
-| `--map <MAP>` |  | Export a PNG map instead of the model (albedo, normal, roughness, height) |
+| `--map <MAP>` |  | Export a PNG map (albedo, normal, roughness, metallic, occlusion, emissive, height) |
 | `--material <MATERIAL>` |  | Source material slot for --map (default 0) |
 | `--dry-run` |  | Only report what would change; nothing is written |
 

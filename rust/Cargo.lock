@@ -3986,6 +3986,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 name = "zengine-anim"
 version = "0.6.0"
 dependencies = [
+ "serde",
  "serde_json",
  "tempfile",
  "ufbx",
@@ -4002,6 +4003,7 @@ name = "zengine-assets"
 version = "0.6.0"
 dependencies = [
  "image",
+ "serde",
  "serde_json",
  "tempfile",
  "texpresso",
@@ -4368,8 +4370,11 @@ dependencies = [
  "tempfile",
  "zengine-anim",
  "zengine-assets",
+ "zengine-cloth",
  "zengine-core",
  "zengine-math",
+ "zengine-render",
+ "zengine-scene",
 ]
 
 [[package]]

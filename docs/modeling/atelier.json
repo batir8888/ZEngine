@@ -1,0 +1,33 @@
+{
+  "name": "Atelier",
+  "materials": [
+    { "name": "Marine", "style":{"kind":"fabric","flow_uv1":true,"highlight":0.42}, "base_color": [0.026, 0.075, 0.16, 1], "double_sided": true },
+    { "name": "Linen", "base_color": [0.98, 0.83, 0.58, 1], "double_sided": true },
+    { "name": "Brocade", "base_color": [0.48, 0.055, 0.12, 1], "double_sided": true },
+    { "name": "Gold", "base_color": [1.0, 0.51, 0.065, 1], "metallic": 0.7 }
+  ],
+  "steps": [
+    { "op": "pattern", "name": "Skirt", "subdivisions": 16,
+      "panels": [
+        { "name": "Front", "fiber_deg": 80, "outline": [[-0.58,-0.23],[0.58,-0.23],[0.35,0.27],[-0.35,0.27]], "allowance": 0.008 },
+        { "name": "Band", "position": [0,0,-0.002], "outline": [[-0.35,0.27],[0.35,0.27],[0.345,0.34],[-0.345,0.34]], "material": 2 }
+      ],
+      "seams": [{"a":["Front",2], "b":["Band",0], "tension":0.93}]
+    },
+    { "op":"trim", "name":"Frill", "kind":"ruffle", "edge":["Skirt","Front.0"],
+      "material":2, "width":0.12, "amplitude":0.029, "gather":1.3, "pitch":0.094,
+      "density":[0.9,1.3,1,1.3,0.9], "segments":14, "gap":0.006 },
+    { "op":"trim", "name":"Lace", "kind":"lace", "edge":["Frill","end"],
+      "material":1, "width":0.048, "pitch":0.069, "scallop":0.013, "gap":0.002 },
+    { "op":"trim", "name":"Hem", "kind":"cord", "edge":["Skirt","Front.0"],
+      "material":3, "radius":0.009, "flatness":0.65, "gap":0.007 },
+    { "op":"trim", "name":"Embroidery", "kind":"embroidery", "edge":["Skirt","Front.0"],
+      "material":3, "radius":0.0031, "gap":0.003, "pitch":0.065,
+      "motif":[[0.02,-0.03],[0.5,-0.056],[0.98,-0.03],[0.5,-0.017],[0.12,-0.028]] },
+    { "op":"trim", "name":"Belt", "kind":"braid", "path":[[-0.35,0.303,0],[0.35,0.303,0]],
+      "material":3, "width":0.03, "radius":0.0058, "pitch":0.145, "gap":0.003 },
+    { "op":"trim", "name":"Vine", "kind":"embroidery", "path":[[-0.38,0.19,0],[-0.17,0.071,0],[0,0.025,0],[0.17,0.071,0],[0.38,0.19,0]],
+      "material":1, "pitch":0.042, "radius":0.003, "gap":0.003,
+      "motif":[[0.03,0],[0.63,-0.019],[0.32,0],[0.64,0.018],[0.97,0]] }
+  ]
+}

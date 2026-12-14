@@ -32,6 +32,12 @@ pub struct CheckIssue {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckOpts {
+    #[serde(default)]
+    pub deviation: Option<crate::lod::Compare>,
+    #[serde(default)]
+    pub profile: Option<crate::profile::Profile>,
+    #[serde(default)]
+    pub motion: Option<crate::collision::Audit>,
     #[serde(default = "default_true")]
     pub evaluated: bool,
     #[serde(default = "default_true")]
@@ -53,6 +59,9 @@ pub struct CheckOpts {
 impl Default for CheckOpts {
     fn default() -> Self {
         Self {
+            motion: None,
+            profile: None,
+            deviation: None,
             evaluated: true,
             closed: true,
             expected_holes: 0,
@@ -77,6 +86,12 @@ fn default_gap() -> f32 {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<std::collections::BTreeMap<String, crate::lod::Deviation>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<crate::profile::Report>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contacts: Option<crate::collision::AuditReport>,
     pub passed: bool,
     pub summary: MeshSummary,
     pub issues: Vec<CheckIssue>,
@@ -106,7 +121,7 @@ pub fn check_mesh(mesh: &BMesh, opts: &CheckOpts) -> CheckReport {
             count: 0,
             locations: Vec::new(),
         });
-        return CheckReport { passed: false, summary, issues };
+        return CheckReport { passed: false, summary, issues, contacts: None, profile: None, deviation: None };
     }
 
     // 1. Non-manifold edges (> 2 incident faces)
@@ -309,7 +324,7 @@ pub fn check_mesh(mesh: &BMesh, opts: &CheckOpts) -> CheckReport {
     }
 
     let passed = issues.iter().all(|i| i.severity != Severity::Fail);
-    CheckReport { passed, summary, issues }
+    CheckReport { passed, summary, issues, contacts: None, profile: None, deviation: None }
 }
 
 /// Checks a multi-part `ModelDocument` assembly: checks each visible Main/Lowpoly part plus inter-part
@@ -437,8 +452,61 @@ pub fn check_assembly(doc: &ModelDocument, opts: &CheckOpts) -> CheckReport {
         }
     }
 
+    let contacts = opts.motion.as_ref().and_then(|audit| match audit.run(doc) {
+        Ok(report) => {
+            if report.total_events > 0 {
+                issues.push(CheckIssue {
+                    severity: Severity::Fail,
+                    code: "motion_contact".into(),
+                    count: report.total_events,
+                    message: format!(
+                        "{} contact interval(s), maximum depth {:.6} m",
+                        report.total_events, report.deepest
+                    ),
+                    locations: report.events.iter().take(8).map(|e| e.location).collect(),
+                });
+            }
+            Some(report)
+        }
+        Err(e) => {
+            issues.push(CheckIssue {
+                severity: Severity::Fail,
+                code: "invalid_motion_check".into(),
+                count: 1,
+                message: e.message,
+                locations: Vec::new(),
+            });
+            None
+        }
+    });
+    let mut invalid = |e: crate::ModelError| {
+        issues.push(CheckIssue {
+            severity: Severity::Fail,
+            code: "invalid_comparison".into(),
+            count: 1,
+            locations: Vec::new(),
+            message: e.to_string(),
+        })
+    };
+    let profile = opts.profile.as_ref().and_then(|p| p.measure(doc).map_err(&mut invalid).ok());
+    let deviation = opts.deviation.as_ref().and_then(|c| c.run(doc).map_err(&mut invalid).ok());
+    if let Some(results) = &deviation
+        && let Some(max) = opts.deviation.as_ref().and_then(|c| c.max_error)
+    {
+        for (name, d) in results {
+            if d.maximum > max {
+                issues.push(CheckIssue {
+                    severity: Severity::Fail,
+                    code: "lod_error".into(),
+                    count: 1,
+                    locations: vec![d.location],
+                    message: format!("LOD deviation in {name}: {:.6} m exceeds {max} m", d.maximum),
+                });
+            }
+        }
+    }
     let passed = issues.iter().all(|i| i.severity != Severity::Fail);
-    CheckReport { passed, summary, issues }
+    CheckReport { passed, summary, issues, contacts, profile, deviation }
 }
 
 /// Compares a modified mesh against a pre-edit `Snapshot` to guarantee no silent loss of

@@ -1,0 +1,266 @@
+//! Composite against immutable input for a stroke, so copy and filter brushes
+//! cannot read their own output by accident, even across a UV seam.
+use super::{Blend, Channel, Footprint, Layer, Paint, Stroke, Texel, Tool};
+use crate::{BMesh, ModelError, Result, bmesh_bvh::TriBvh, screen::Projector, surface_tools::v};
+use image::{Rgb, RgbImage};
+use std::collections::{BTreeMap, BTreeSet};
+use zengine_math::Vec3;
+
+type Color = [f32; 3];
+pub(super) struct Sample {
+    pub x: u32,
+    pub y: u32,
+    pub texel: Texel,
+    pub stencil: f32,
+}
+fn read(img: &RgbImage, x: u32, y: u32) -> Color {
+    img.get_pixel(x, y).0.map(|x| x as f32 / 255.)
+}
+fn mix(a: Color, b: Color, f: f32) -> Color {
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * f)
+}
+fn blend(mode: Blend, base: Color, over: Color) -> Color {
+    std::array::from_fn(|i| {
+        let (d, s) = (base[i], over[i]);
+        match mode {
+            Blend::Normal => s,
+            Blend::Multiply => d * s,
+            Blend::Screen => 1. - (1. - d) * (1. - s),
+            Blend::Overlay if d < 0.5 => 2. * d * s,
+            Blend::Overlay => 1. - 2. * (1. - d) * (1. - s),
+        }
+    })
+}
+struct Context<'a> {
+    mesh: &'a BMesh,
+    channel: Channel,
+    samples: &'a [Sample],
+    camera: Option<&'a Projector>,
+    target: Option<TriBvh>,
+    surface: Option<TriBvh>,
+}
+pub(super) fn apply(
+    mesh: &BMesh,
+    opts: &Paint,
+    img: &mut RgbImage,
+    camera: Option<&Projector>,
+    samples: &[Sample],
+) -> Result<usize> {
+    let mut context = Context { mesh, channel: opts.channel, samples, camera, target: None, surface: None };
+    let mut working = img.clone();
+    let coverage = context.stack(&opts.layers, &mut working, 0)?;
+    let mut count = 0;
+    for (s, a) in samples.iter().zip(coverage) {
+        if a <= 0. {
+            continue;
+        }
+        let rgb = mix(read(img, s.x, s.y), read(&working, s.x, s.y), s.stencil);
+        img.put_pixel(s.x, s.y, Rgb(opts.channel.encode(rgb)));
+        count += 1;
+    }
+    Ok(count)
+}
+
+impl Context<'_> {
+    fn stack(&mut self, layers: &[Layer], image: &mut RgbImage, depth: usize) -> Result<Vec<f32>> {
+        if depth > 8 || layers.is_empty() {
+            return Err(ModelError::invalid("use nonempty paint groups, at most eight deep"));
+        }
+        let mut coverage = vec![0.; self.samples.len()];
+        let clips = layers.iter().filter_map(|l| l.clip.as_deref()).collect::<BTreeSet<_>>();
+        let mut masks = BTreeMap::<&str, Vec<f32>>::new();
+        if clips.len().saturating_mul(self.samples.len()) > 64_000_000 {
+            return Err(ModelError::invalid("too many simultaneous paint masks for this size"));
+        }
+        for layer in layers {
+            if layer.layers.is_empty() == layer.strokes.is_empty() || !(0.0..=1.).contains(&layer.opacity) {
+                return Err(ModelError::invalid("each layer needs strokes or sublayers and opacity in 0..1"));
+            }
+            let mask = layer
+                .mask_tag
+                .as_ref()
+                .map(|name| {
+                    self.mesh
+                        .face_tags
+                        .get(name)
+                        .ok_or_else(|| ModelError::selection(format!("unknown paint face tag '{name}'")))
+                })
+                .transpose()?;
+            let clip = layer
+                .clip
+                .as_deref()
+                .map(|name| {
+                    masks
+                        .get(name)
+                        .ok_or_else(|| ModelError::selection(format!("unknown or forward clipping mask '{name}'")))
+                })
+                .transpose()?;
+            let mut work = image.clone();
+            let mut layer_alpha = if !layer.layers.is_empty() {
+                self.stack(&layer.layers, &mut work, depth + 1)?
+            } else {
+                let mut a = vec![0.; self.samples.len()];
+                for stroke in &layer.strokes {
+                    self.paint(stroke, &mut work, &mut a)?;
+                }
+                a
+            };
+            for (i, s) in self.samples.iter().enumerate() {
+                let a = layer_alpha[i];
+                let weight = if mask.is_some_and(|set| !set.contains(&s.texel.face)) {
+                    0.
+                } else {
+                    layer.opacity * clip.map_or(1., |v| v[i])
+                };
+                layer_alpha[i] *= weight;
+                if layer_alpha[i] <= 0. {
+                    continue;
+                }
+                let base = read(image, s.x, s.y);
+                let result = read(&work, s.x, s.y);
+                let pixel = if layer.blend == Blend::Normal {
+                    mix(base, result, weight)
+                } else {
+                    // Remove the backdrop before applying a non-normal blend.
+                    let source = std::array::from_fn(|c| ((result[c] - base[c] * (1. - a)) / a).clamp(0., 1.));
+                    mix(base, blend(layer.blend, base, source), layer_alpha[i])
+                };
+                image.put_pixel(s.x, s.y, Rgb(pixel.map(|v| (v * 255.).round() as u8)));
+                coverage[i] += (1. - coverage[i]) * layer_alpha[i];
+            }
+            if clips.contains(layer.name.as_str())
+                && (layer.name.is_empty() || masks.insert(&layer.name, layer_alpha).is_some())
+            {
+                return Err(ModelError::invalid("use distinct nonempty names for clipping masks"));
+            }
+        }
+        Ok(coverage)
+    }
+
+    fn paint(&mut self, s: &Stroke, work: &mut RgbImage, alpha: &mut [f32]) -> Result<()> {
+        if !(0.0..=1.).contains(&s.opacity) || !(0.0..=1.).contains(&s.pickup) || !(0.15..=16.).contains(&s.sigma) {
+            return Err(ModelError::invalid("stroke opacity and pickup must be 0..1, filter sigma 0.15..16"));
+        }
+        if self.camera.is_some() {
+            crate::screen::check_path(&s.path)?;
+        }
+        let path = crate::detail::stabilized(&s.path, s.stabilize)?;
+        s.alpha.validate()?;
+        let footprint = Footprint::new(&path, self.mesh, &mut self.surface, true)?;
+        let first = v(path.points[0]);
+        let dir = v(*path.points.last().unwrap()) - first;
+        let mut start = [0.; 3];
+        let mut stop = [0.; 3];
+        if matches!(s.tool, Tool::Brush | Tool::Gradient | Tool::Mix) {
+            start = s.target(self.channel)?;
+        }
+        if s.tool == Tool::Gradient {
+            if dir.length() < 1e-8 {
+                return Err(ModelError::invalid("a gradient needs distinct endpoints"));
+            }
+            let end = Stroke { color: s.end_color, value: s.end_value, normal: None, ..s.clone() };
+            stop = end.target(self.channel)?;
+        }
+        let offset = if s.tool == Tool::Clone {
+            let from = v(s.source.ok_or_else(|| ModelError::invalid("clone requires a source point"))?);
+            if !from.length().is_finite() || self.camera.is_some() && from.z != 0. {
+                return Err(ModelError::invalid("invalid clone source"));
+            }
+            from - first
+        } else {
+            Vec3::ZERO
+        };
+        let wear = s.wear.as_ref().map(|options| options.prepare(self.mesh)).transpose()?;
+        if self.camera.is_some() && wear.is_some() {
+            return Err(ModelError::invalid("use surface points for curvature wear"));
+        }
+        if let Some(d) = &s.decal {
+            d.validate()?;
+            if self.camera.is_none() {
+                return Err(ModelError::invalid("decal requires a projection frame"));
+            }
+        }
+        let wet = matches!(s.tool, Tool::Clone | Tool::Smudge | Tool::Mix);
+        if wet && self.target.is_none() {
+            let bvh = TriBvh::build(self.mesh);
+            let material = self.samples.first().and_then(|s| self.mesh.face(s.texel.face)).map(|f| f.material);
+            self.target =
+                Some(TriBvh::from_tris(bvh.tris.into_iter().filter(|t| Some(t.material) == material).collect()));
+        }
+        let copy = wet.then(|| work.clone());
+        let blur = matches!(s.tool, Tool::Blur | Tool::Sharpen).then(|| image::imageops::blur(work, s.sigma));
+        for (i, sample) in self.samples.iter().enumerate() {
+            let p = sample.texel.p;
+            let mut w = footprint.texel(&sample.texel) * s.opacity;
+            if w <= 0. {
+                continue;
+            }
+            if !matches!(s.alpha, crate::detail::Alpha::Preset(crate::detail::Preset::Solid)) {
+                let d = (p - first) / path.radius;
+                let axis = if self.camera.is_some() { -Vec3::FORWARD } else { sample.texel.n };
+                let seed = if axis.x.abs() < 0.99 { Vec3::RIGHT } else { Vec3::UP };
+                let u = (seed - axis * axis.dot(seed)).normalize();
+                w *= s.alpha.sample(u.dot(d), axis.cross(u).dot(d));
+            }
+            if w <= 0. {
+                continue;
+            }
+            if let Some(wear) = &wear {
+                w *= wear.weight(sample.texel.face, p);
+            }
+            let mut pigment = None;
+            if let Some(stamp) = &s.decal {
+                let [r, g, b, a] = stamp.sample(p.x, p.y);
+                w *= a;
+                pigment = Some([r, g, b]);
+            }
+            if w <= 0. {
+                continue;
+            }
+            let (x, y) = (sample.x, sample.y);
+            let base = read(work, x, y);
+            let color = match s.tool {
+                Tool::Brush => start,
+                Tool::Gradient => mix(start, stop, ((p - first).dot(dir) / dir.dot(dir)).clamp(0., 1.)),
+                Tool::Clone | Tool::Smudge | Tool::Mix => {
+                    let at = if s.tool == Tool::Clone {
+                        p + offset
+                    } else {
+                        // Pick up pigment upstream from the nearest segment
+                        // instead of smearing across the chord of a bent stroke.
+                        let (mut closest, mut source) = (f32::INFINITY, first);
+                        for pair in path.points.windows(2) {
+                            let a = v(pair[0]);
+                            let d = v(pair[1]) - a;
+                            let t = ((p - a).dot(d) / d.dot(d).max(1e-12)).clamp(0., 1.);
+                            let dist = (p - a - d * t).length();
+                            if dist < closest {
+                                closest = dist;
+                                source = p - d * t * s.pickup;
+                            }
+                        }
+                        source
+                    };
+                    let tree = self.target.as_ref().unwrap();
+                    let uv = if let Some(camera) = self.camera {
+                        camera.source_uv(tree, at)
+                    } else {
+                        tree.closest_point_within(at, path.radius).map(|h| h.uv)
+                    };
+                    let Some(uv) = uv else { continue };
+                    let coord = |f: f32| ((f * work.width() as f32) as u32).min(work.width() - 1);
+                    let color = read(copy.as_ref().unwrap(), coord(uv.x), coord(uv.y));
+                    if s.tool == Tool::Mix { mix(start, color, s.pickup) } else { color }
+                }
+                Tool::Blur => read(blur.as_ref().unwrap(), x, y),
+                Tool::Sharpen => mix(base, read(blur.as_ref().unwrap(), x, y), -1.),
+                Tool::Invert => base.map(|v| 1. - v),
+                Tool::Desaturate => [base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722; 3],
+            };
+            let pixel = mix(base, pigment.unwrap_or(color), w);
+            work.put_pixel(x, y, Rgb(pixel.map(|v| (v * 255.).round() as u8)));
+            alpha[i] += (1. - alpha[i]) * w;
+        }
+        Ok(())
+    }
+}

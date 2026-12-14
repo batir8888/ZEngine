@@ -3,8 +3,10 @@
 
 mod animated;
 mod assets;
+pub mod character;
 mod clip;
 mod controller;
+pub mod dynamics;
 mod fbx;
 mod model;
 mod system;

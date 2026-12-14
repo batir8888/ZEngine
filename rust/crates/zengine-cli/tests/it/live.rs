@@ -536,3 +536,55 @@ impl Drop for GameGuard {
         }
     }
 }
+
+#[test]
+fn live_model_sheet_previews_cloth_at_clip_time_without_changing_scene() {
+    if !available("live_model_sheet") {
+        return;
+    }
+    let _one = EDITOR.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path(), true);
+    let _guard = Guard(root.clone());
+    let model = "Assets/Turn.zmodel";
+    let recipe = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../docs/modeling/dynamics.json");
+    let (code, env) = zengine(&root, &["model", "build", recipe, model]);
+    assert_eq!(code, 0, "{env}");
+    let (code, env) = zengine(&root, &["editor", "start", "--headless", "--wait", "--timeout", "300"]);
+    assert_eq!(code, 0, "{env}");
+    let preview = |simulate: bool| {
+        let path = tmp.path().join(format!("sheet-{simulate}.png"));
+        let opts = serde_json::json!({"mode":"pbr","clip":"Walk","time":0.5,"simulate":simulate});
+        let (code, env) = zengine(
+            &root,
+            &[
+                "model",
+                "sheet",
+                model,
+                path.to_str().unwrap(),
+                "--tile-size",
+                "192",
+                "--view",
+                "back",
+                "--opts",
+                &opts.to_string(),
+            ],
+        );
+        assert_eq!(code, 0, "{env}");
+        let d = &env["data"];
+        assert_eq!(d["views"], serde_json::json!(["back"]));
+        assert_eq!((d["width"].as_u64(), d["height"].as_u64()), (Some(192), Some(192)));
+        assert_eq!(d["time"], 0.5);
+        assert_eq!(d["clip"], "Walk");
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        bytes
+    };
+    assert!(preview(false) != preview(true), "cloth should move");
+    let (code, env) = zengine(&root, &["editor", "status"]);
+    assert_eq!(code, 0, "{env}");
+    assert_eq!(env["data"]["dirty"], false);
+    assert_eq!(env["data"]["undo"]["canUndo"], false);
+    let (code, env) = zengine(&root, &["editor", "stop"]);
+    assert_eq!(code, 0, "{env}");
+}

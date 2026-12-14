@@ -12,6 +12,7 @@ zengine-math.workspace = true
 zengine-platform.workspace = true
 zengine-project.workspace = true
 zengine-scene.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 image = { workspace = true, features = ["png"] }
 texpresso = "2"

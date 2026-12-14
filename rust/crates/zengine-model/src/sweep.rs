@@ -170,9 +170,12 @@ impl Sweep {
                         mesh.face_mut(face).unwrap().loops[k].uv = uv;
                     }
                 }
-                for k in 0..n {
-                    let e = mesh.edge_between(ring[k], ring[(k + 1) % n]).unwrap();
-                    mesh.edge_mut(e).unwrap().seam = true;
+                // An open initial ring acquires its first edges on the next band.
+                if !matches!(mode, CapMode::Open) {
+                    for k in 0..n {
+                        let e = mesh.edge_between(ring[k], ring[(k + 1) % n]).unwrap();
+                        mesh.edge_mut(e).unwrap().seam = true;
+                    }
                 }
             }
             prev = ring;

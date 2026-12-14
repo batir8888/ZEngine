@@ -55,9 +55,9 @@ impl Stencil {
 }
 pub(crate) struct Projector {
     stencil: Option<Stencil>,
-    cam: Camera,
-    world: Mat4,
-    size: f32,
+    pub(crate) cam: Camera,
+    pub(crate) world: Mat4,
+    pub(crate) size: f32,
     occluders: TriBvh,
     lasso: Vec<[f32; 2]>,
 }
@@ -69,6 +69,7 @@ impl Frame {
     pub(crate) fn prepare(&self, doc: &ModelDocument, part: &str) -> Result<Projector> {
         if !(128..=2048).contains(&self.tile_size)
             || (!self.lasso.is_empty() && self.lasso.len() < 3)
+            || matches!(&self.view,ViewSpec::Custom { azimuth_deg,elevation_deg,.. } if !azimuth_deg.is_finite() || !elevation_deg.is_finite())
             || self.lasso.len() > 4096
             || self.lasso.iter().flatten().any(|x| !x.is_finite())
         {
@@ -129,7 +130,36 @@ impl Frame {
     }
 }
 impl Projector {
+    /// Recover source coordinates for projected clone and wet brushes. A
+    /// stencil limits the destination; the picker can lie outside it.
+    pub(crate) fn source_uv(&self, local: &TriBvh, p: Vec3) -> Option<zengine_math::Vec2> {
+        self.source_hit(local, p).map(|h| h.uv)
+    }
+
+    pub(crate) fn source_hit(&self, local: &TriBvh, p: Vec3) -> Option<crate::bmesh_bvh::RayHit> {
+        if !(0.0..self.size).contains(&p.x) || !(0.0..self.size).contains(&p.y) {
+            return None;
+        }
+        let offset = self.cam.right * (2. * p.x / self.size - 1.) + self.cam.up * (1. - 2. * p.y / self.size);
+        let (origin, dir) = if self.cam.ortho {
+            (self.cam.eye + offset * self.cam.half_extent, self.cam.forward)
+        } else {
+            (self.cam.eye, (self.cam.forward + offset * self.cam.fov_tan).normalize())
+        };
+        let inv = self.world.inverse();
+        let hit =
+            local.raycast(inv.transform_point(origin), inv.transform_dir(dir).normalize(), 0., f32::INFINITY, None)?;
+        let distance = (self.world.transform_point(hit.position) - origin).length();
+        if self.occluders.raycast_any(origin, dir, 0., distance - self.cam.half_extent * 1e-5) {
+            return None;
+        }
+        Some(hit)
+    }
+
     pub(crate) fn project(&self, local: Vec3) -> Option<(Vec3, f32)> {
+        self.select(local, true)
+    }
+    pub(crate) fn select(&self, local: Vec3, occlusion: bool) -> Option<(Vec3, f32)> {
         let p = self.world.transform_point(local);
         let [x, y, z] = self.cam.project(p, self.size)?;
         if !(0.0..self.size).contains(&x) || !(0.0..self.size).contains(&y) {
@@ -150,7 +180,10 @@ impl Projector {
         }
         let dir = if self.cam.ortho { -self.cam.forward } else { (self.cam.eye - p).normalize() };
         let length = if self.cam.ortho { z.max(self.cam.half_extent * 8.) } else { (self.cam.eye - p).length() };
-        if !self.occluders.is_empty() && self.occluders.raycast_any(p, dir, self.cam.half_extent * 1e-5, length) {
+        if occlusion
+            && !self.occluders.is_empty()
+            && self.occluders.raycast_any(p, dir, self.cam.half_extent * 1e-5, length)
+        {
             return None;
         }
         let alpha = self.stencil.as_ref().map_or(1., |s| s.weight(x, y));

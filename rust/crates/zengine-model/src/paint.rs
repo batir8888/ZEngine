@@ -19,6 +19,9 @@ pub enum Channel {
     Albedo,
     Normal,
     Roughness,
+    Metallic,
+    Occlusion,
+    Emissive,
     Height,
 }
 
@@ -28,7 +31,9 @@ impl Channel {
             Self::Albedo => &mat.albedo_texture,
             Self::Normal => &mat.normal_texture,
             Self::Height => &mat.height_texture,
-            Self::Roughness => &mat.metallic_roughness_texture,
+            Self::Roughness | Self::Metallic => &mat.metallic_roughness_texture,
+            Self::Occlusion => &mat.occlusion_texture,
+            Self::Emissive => &mat.emissive_texture,
         }
     }
 
@@ -38,6 +43,9 @@ impl Channel {
             Self::Normal => "normal",
             Self::Height => "height",
             Self::Roughness => "roughness",
+            Self::Metallic => "metallic",
+            Self::Emissive => "emissive",
+            Self::Occlusion => "occlusion",
         }
     }
 
@@ -50,7 +58,7 @@ impl Channel {
                 }
                 [n.x, n.y, n.z].map(|x| 0.5 + 0.5 * x)
             }
-            Self::Height => [c[0]; 3],
+            Self::Height | Self::Occlusion => [c[0]; 3],
             _ => c,
         };
         c.map(|x| (255.0 * x).round() as u8)
@@ -99,7 +107,14 @@ pub struct Layer {
     pub opacity: f32,
     #[serde(default)]
     pub mask_tag: Option<String>,
+    #[serde(default)]
     pub strokes: Vec<Stroke>,
+    /// Nested layers are composited before the group's blend and opacity.
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+    /// Alpha of an earlier sibling layer, by name.
+    #[serde(default)]
+    pub clip: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +129,10 @@ pub enum Blend {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stroke {
+    #[serde(default)]
+    pub wear: Option<Wear>,
+    #[serde(default)]
+    pub decal: Option<Stamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +143,43 @@ pub struct Stroke {
     pub opacity: f32,
     #[serde(flatten)]
     pub path: BrushPath,
+    #[serde(default)]
+    pub tool: Tool,
+    #[serde(default)]
+    pub source: Option<[f32; 3]>,
+    #[serde(default)]
+    pub end_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub end_value: Option<f32>,
+    #[serde(default = "pickup")]
+    pub pickup: f32,
+    #[serde(default = "sigma")]
+    pub sigma: f32,
+    #[serde(default)]
+    pub stabilize: f32,
+    #[serde(default)]
+    pub alpha: crate::detail::Alpha,
+}
+
+fn pickup() -> f32 {
+    0.65
+}
+fn sigma() -> f32 {
+    1.5
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tool {
+    #[default]
+    Brush,
+    Gradient,
+    Clone,
+    Smudge,
+    Mix,
+    Blur,
+    Sharpen,
+    Invert,
+    Desaturate,
 }
 
 pub struct PaintReport {
@@ -135,8 +191,14 @@ pub struct PaintReport {
 impl Stroke {
     fn target(&self, channel: Channel) -> Result<[f32; 3]> {
         match (channel, self.color, self.value, self.normal) {
-            (Channel::Albedo | Channel::Normal, Some(c), None, None) => Ok(c.map(|x| x as f32 / 255.0)),
-            (Channel::Height | Channel::Roughness, None, Some(v), None) if (0.0..=1.0).contains(&v) => Ok([v; 3]),
+            (Channel::Albedo | Channel::Emissive | Channel::Normal, Some(c), None, None) => {
+                Ok(c.map(|x| x as f32 / 255.0))
+            }
+            (Channel::Height | Channel::Roughness | Channel::Metallic | Channel::Occlusion, None, Some(v), None)
+                if (0.0..=1.0).contains(&v) =>
+            {
+                Ok([v; 3])
+            }
             (Channel::Normal, None, None, Some([x, y, z])) => {
                 let n = Vec3::new(x, y, z);
                 if !n.length().is_finite() || n.length() < 1e-6 || z < 0.0 {
@@ -152,43 +214,9 @@ impl Stroke {
     }
 }
 
-struct PreparedLayer<'a> {
-    layer: &'a Layer,
-    strokes: Vec<(Footprint<'a>, [f32; 3], f32)>,
-}
-
-impl PreparedLayer<'_> {
-    fn composite(&self, point: &Texel, dst: &mut [f32; 3]) -> bool {
-        let mut src = [0.0; 3];
-        let mut alpha = 0.0;
-        for (path, color, opacity) in &self.strokes {
-            let w = opacity * path.texel(point);
-            if w <= 0.0 {
-                continue;
-            }
-            for (s, c) in src.iter_mut().zip(color) {
-                *s += (c - *s) * w;
-            }
-            alpha += (1.0 - alpha) * w;
-        }
-        let opacity = alpha * self.layer.opacity;
-        if opacity <= 0.0 {
-            return false;
-        }
-        for (d, s) in dst.iter_mut().zip(src) {
-            let c = s / alpha;
-            let mixed = match self.layer.blend {
-                Blend::Normal => c,
-                Blend::Multiply => *d * c,
-                Blend::Screen => 1.0 - (1.0 - *d) * (1.0 - c),
-                Blend::Overlay if *d < 0.5 => 2.0 * *d * c,
-                Blend::Overlay => 1.0 - 2.0 * (1.0 - *d) * (1.0 - c),
-            };
-            *d += (mixed - *d) * opacity;
-        }
-        true
-    }
-}
+mod composite;
+mod finish;
+pub use finish::{Decal, Stamp, Wear};
 
 fn cross(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
@@ -201,29 +229,15 @@ fn raster(
     img: &mut RgbImage,
     projector: Option<&crate::screen::Projector>,
 ) -> Result<usize> {
-    let mut bvh = None;
-    let mut prepared = Vec::new();
-    for layer in &opts.layers {
-        let mut strokes = Vec::new();
-        for s in &layer.strokes {
-            strokes.push((Footprint::new(&s.path, mesh, &mut bvh, true)?, s.target(opts.channel)?, s.opacity));
-        }
-        prepared.push(PreparedLayer { layer, strokes });
-    }
-    drop(bvh);
+    let mut samples = Vec::new();
     let size = opts.size;
     let mut mask = vec![false; (size * size) as usize];
-    let mut count = 0;
     let mut normals = vec![Vec3::ZERO; mesh.vert_slots()];
     for id in mesh.vert_ids() {
         normals[id.0 as usize] = mesh.vert_normal(id);
     }
     for &fid in faces {
         let face = mesh.face(fid).unwrap();
-        let layers: Vec<_> = prepared
-            .iter()
-            .filter(|l| l.layer.mask_tag.as_ref().is_none_or(|tag| mesh.face_tags[tag].contains(&fid)))
-            .collect();
         let normal = mesh.face_normal(fid);
         for ids in triangulate_polygon_indices(mesh, &face.verts, normal) {
             let [a, b, c] = ids.map(|i| face.loops[i].uv * size as f32);
@@ -270,23 +284,12 @@ fn raster(
                         (point, 1.)
                     };
                     let texel = Texel { face: fid, p: sample, n: sn };
-                    let mut rgb = img.get_pixel(x, y).0.map(|c| c as f32 / 255.0);
-                    let original = rgb;
-                    let mut touched = false;
-                    for layer in &layers {
-                        touched |= layer.composite(&texel, &mut rgb);
-                    }
-                    if touched {
-                        for (c, b) in rgb.iter_mut().zip(original) {
-                            *c = b + (*c - b) * alpha
-                        }
-                        img.put_pixel(x, y, Rgb(opts.channel.encode(rgb)));
-                        count += 1;
-                    }
+                    samples.push(composite::Sample { x, y, texel, stencil: alpha });
                 }
             }
         }
     }
+    let count = composite::apply(mesh, opts, img, projector, &samples)?;
     if count == 0 {
         return Err(ModelError::selection("no painted texels: check the path, facing, material, mask and UV density"));
     }
@@ -308,11 +311,6 @@ pub fn paint(doc: &mut ModelDocument, part: Option<&str>, opts: &Paint) -> Resul
 pub fn project(doc: &mut ModelDocument, part: &str, opts: &Paint, frame: &crate::screen::Frame) -> Result<PaintReport> {
     if opts.level.unwrap_or(0) != 0 {
         return Err(ModelError::invalid("project onto the base cage with level 0"));
-    }
-    for l in &opts.layers {
-        for stroke in &l.strokes {
-            crate::screen::check_path(&stroke.path)?
-        }
     }
     let projector = frame.prepare(doc, part)?;
     let mut opts = opts.clone();
@@ -345,32 +343,17 @@ fn paint_inner(
     }
     let slot = opts.material as usize;
     let mat = doc.materials.get(slot).ok_or_else(|| ModelError::invalid("unknown material slot"))?;
-    for l in &opts.layers {
-        if let Some(tag) = &l.mask_tag
-            && !mesh.face_tags.contains_key(tag)
-        {
-            return Err(ModelError::selection(format!("unknown paint face tag '{tag}'")));
-        }
-        if !(0.0..=1.0).contains(&l.opacity) {
-            return Err(ModelError::invalid("layer opacity must be 0..1"));
-        }
-        for stroke in &l.strokes {
-            if !(0.0..=1.0).contains(&stroke.opacity) {
-                return Err(ModelError::invalid("stroke opacity must be 0..1"));
-            }
-        }
-    }
     let channel = opts.channel;
-    if opts
-        .base_value
-        .is_some_and(|v| !(0.0..=1.0).contains(&v) || !matches!(channel, Channel::Height | Channel::Roughness))
-        || opts.base.is_some() && !matches!(channel, Channel::Albedo | Channel::Normal)
+    if opts.base_value.is_some_and(|v| {
+        !(0.0..=1.0).contains(&v)
+            || !matches!(channel, Channel::Height | Channel::Roughness | Channel::Metallic | Channel::Occlusion)
+    }) || opts.base.is_some() && !matches!(channel, Channel::Albedo | Channel::Emissive | Channel::Normal)
     {
         return Err(ModelError::invalid("use base_value in 0..1 for scalar maps, base for RGB maps"));
     }
     let scalar = opts.base_value.map(|v| (v * 255.0).round() as u8);
     let base = match channel {
-        Channel::Height => scalar.map(|v| [v; 3]),
+        Channel::Height | Channel::Occlusion => scalar.map(|v| [v; 3]),
         Channel::Normal => opts.base.map(|c| channel.encode(c.map(|x| x as f32 / 255.0))),
         _ => opts.base,
     };
@@ -378,18 +361,21 @@ fn paint_inner(
         Channel::Albedo => [255; 3],
         Channel::Normal => [128, 128, 255],
         Channel::Height => [128; 3],
-        Channel::Roughness => [255; 3],
+        Channel::Roughness | Channel::Metallic | Channel::Occlusion => [255; 3],
+        Channel::Emissive => [0; 3],
     };
+    let mut alpha = None;
     let mut img = match (channel.slot(mat), base) {
         (_, Some(base)) => RgbImage::from_pixel(opts.size, opts.size, Rgb(base)),
         (None, None) => RgbImage::from_pixel(opts.size, opts.size, Rgb(blank)),
         (Some(TextureSlot::Embedded(i)), None) => {
             let tex = doc.textures.get(*i).ok_or_else(|| ModelError::invalid("missing embedded paint map"))?;
             let src = image::load_from_memory(&tex.png_bytes).map_err(|e| ModelError::io(e.to_string()))?;
-            if src.width() != opts.size || src.height() != opts.size || src.color().has_alpha() {
-                return Err(ModelError::invalid(
-                    "use the current RGB texture size, or specify base to start a new atlas",
-                ));
+            if src.width() != opts.size || src.height() != opts.size {
+                return Err(ModelError::invalid("use the current texture size, or specify base to start a new atlas"));
+            }
+            if src.color().has_alpha() {
+                alpha = Some(src.to_rgba8());
             }
             src.to_rgb8()
         }
@@ -397,19 +383,30 @@ fn paint_inner(
             return Err(ModelError::invalid("embed the source texture before painting it"));
         }
     };
+    // Imported maps can carry a scalar gain. Convert old pixels into the
+    // brush's space before compositing, then store the result at unit gain.
+    if base.is_none() && channel.slot(mat).is_some() {
+        apply_map_strength(&mut img, mat, channel);
+    }
     // glTF packs linear roughness into G and metalness into B. Preserve every
-    // other byte, including the padding, and fold the old scalar into G once.
-    let packed = (channel == Channel::Roughness).then(|| img.clone());
-    if packed.is_some() {
+    // other byte, including the padding, and fold the scalar into its own channel.
+    let packed = match channel {
+        Channel::Roughness => Some((img.clone(), 1, mat.roughness)),
+        Channel::Metallic => Some((img.clone(), 2, mat.metallic)),
+        _ => None,
+    };
+    if let Some((_, index, factor)) = packed.as_ref() {
         for pixel in img.pixels_mut() {
-            pixel[1] = scalar.unwrap_or_else(|| (pixel[1] as f32 * mat.roughness).round() as u8);
+            let byte = scalar.unwrap_or_else(|| (pixel[*index] as f32 * factor).round() as u8);
+            pixel.0 = [byte; 3];
         }
     }
     let painted_texels = raster(mesh, &faces, opts, &mut img, projector)?;
-    if let Some(original) = packed {
+    if let Some((original, index, _)) = packed {
         for (dst, src) in img.pixels_mut().zip(original.pixels()) {
-            dst[0] = src[0];
-            dst[2] = src[2];
+            let byte = dst[0];
+            *dst = *src;
+            dst[index] = byte;
         }
     }
     // Copy-on-write for shared materials and textures. Do not modify the document before validation succeeds.
@@ -434,6 +431,7 @@ fn paint_inner(
                             &m.metallic_roughness_texture,
                             &m.occlusion_texture,
                             &m.height_texture,
+                            &m.emissive_texture,
                         ]
                     })
                     .filter(|s| matches!(s,Some(TextureSlot::Embedded(k)) if *k==id))
@@ -447,7 +445,16 @@ fn paint_inner(
     let tex = EmbeddedTexture {
         name: format!("{}_{}_{material}", target.name, channel.name()),
         mime: "image/png".into(),
-        png_bytes: encode_png(&img)?,
+        png_bytes: if let Some(mut rgba) = alpha {
+            for (dst, src) in rgba.pixels_mut().zip(img.pixels()) {
+                dst.0[..3].copy_from_slice(&src.0);
+            }
+            let mut out = std::io::Cursor::new(Vec::new());
+            rgba.write_to(&mut out, image::ImageFormat::Png).map_err(|e| ModelError::io(e.to_string()))?;
+            out.into_inner()
+        } else {
+            encode_png(&img)?
+        },
     };
     if shared {
         let mut copy = mat.clone();
@@ -470,14 +477,48 @@ fn paint_inner(
     let target = Some(TextureSlot::Embedded(texture));
     match channel {
         Channel::Albedo => m.albedo_texture = target,
-        Channel::Normal => m.normal_texture = target,
+        Channel::Normal => {
+            m.normal_texture = target;
+            m.normal_scale = 1.;
+        }
         Channel::Roughness => {
             m.metallic_roughness_texture = target;
             m.roughness = 1.0;
         }
         Channel::Height => m.height_texture = target,
+        Channel::Metallic => {
+            m.metallic_roughness_texture = target;
+            m.metallic = 1.;
+        }
+        Channel::Emissive => {
+            m.emissive_texture = target;
+            if m.emissive == [0.; 3] {
+                m.emissive = [1.; 3];
+            }
+        }
+        Channel::Occlusion => {
+            m.occlusion_texture = target;
+            m.occlusion_strength = 1.;
+        }
     }
     Ok(PaintReport { painted_texels, texture, material })
+}
+
+fn apply_map_strength(img: &mut RgbImage, m: &ModelMaterial, channel: Channel) {
+    match channel {
+        Channel::Normal if m.normal_scale != 1. => {
+            for p in img.pixels_mut() {
+                let [r, g, b] = p.0.map(|x| x as f32 / 255.);
+                p.0 = channel.encode([(r - 0.5) * m.normal_scale + 0.5, (g - 0.5) * m.normal_scale + 0.5, b]);
+            }
+        }
+        Channel::Occlusion if m.occlusion_strength != 1. => {
+            for p in img.pixels_mut() {
+                p.0 = [(255. + (p[0] as f32 - 255.) * m.occlusion_strength).round() as u8; 3];
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Extract a portable RGB PNG. Scalar channels are expanded to grey, so the
@@ -489,9 +530,15 @@ pub fn map_image(doc: &ModelDocument, material: u16, channel: Channel) -> Result
     };
     let tex = doc.textures.get(*id).ok_or_else(|| ModelError::invalid("missing embedded texture"))?;
     let mut img = image::load_from_memory(&tex.png_bytes).map_err(|e| ModelError::io(e.to_string()))?.to_rgb8();
-    if channel == Channel::Roughness {
+    apply_map_strength(&mut img, m, channel);
+    if matches!(channel, Channel::Roughness | Channel::Metallic | Channel::Occlusion) {
+        let (index, factor) = match channel {
+            Channel::Roughness => (1, m.roughness),
+            Channel::Metallic => (2, m.metallic),
+            _ => (0, 1.),
+        };
         for p in img.pixels_mut() {
-            p.0 = [(p[1] as f32 * m.roughness).round() as u8; 3];
+            p.0 = [(p[index] as f32 * factor).round() as u8; 3];
         }
     }
     Ok(img)
@@ -557,4 +604,113 @@ pub fn displace(
         }
         Ok(deltas.len())
     })
+}
+
+/// A single brush writes a set of channels atomically. Packed G/B share
+/// storage and the material selected by the first copy-on-write operation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PbrPaint {
+    #[serde(default)]
+    pub wear: Option<Wear>,
+    pub part: String,
+    #[serde(default)]
+    pub material: u16,
+    #[serde(default)]
+    pub frame: Option<crate::screen::Frame>,
+    #[serde(default = "size")]
+    pub size: u32,
+    #[serde(default = "padding")]
+    pub padding: u32,
+    #[serde(flatten)]
+    pub path: BrushPath,
+    #[serde(default)]
+    pub mask_tag: Option<String>,
+    #[serde(default = "one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub albedo: Option<[u8; 3]>,
+    #[serde(default)]
+    pub normal: Option<[f32; 3]>,
+    #[serde(default)]
+    pub roughness: Option<f32>,
+    #[serde(default)]
+    pub metallic: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    #[serde(default)]
+    pub occlusion: Option<f32>,
+    #[serde(default)]
+    pub emissive: Option<[u8; 3]>,
+    #[serde(default)]
+    pub alpha: crate::detail::Alpha,
+}
+impl PbrPaint {
+    pub fn apply(&self, doc: &mut ModelDocument) -> Result<std::collections::BTreeMap<String, usize>> {
+        let mut staged = doc.clone();
+        let mut material = self.material;
+        let mut report = std::collections::BTreeMap::new();
+        for (channel, color, normal, value) in [
+            (Channel::Albedo, self.albedo, None, None),
+            (Channel::Emissive, self.emissive, None, None),
+            (Channel::Normal, None, self.normal, None),
+            (Channel::Metallic, None, None, self.metallic),
+            (Channel::Roughness, None, None, self.roughness),
+            (Channel::Height, None, None, self.height),
+            (Channel::Occlusion, None, None, self.occlusion),
+        ] {
+            if color.is_none() && normal.is_none() && value.is_none() {
+                continue;
+            }
+            let stroke = Stroke {
+                wear: self.wear.clone(),
+                decal: None,
+                color,
+                value,
+                normal,
+                opacity: self.opacity,
+                path: self.path.clone(),
+                tool: Tool::Brush,
+                source: None,
+                end_color: None,
+                end_value: None,
+                pickup: pickup(),
+                sigma: sigma(),
+                stabilize: 0.,
+                alpha: self.alpha.clone(),
+            };
+            let layer = Layer {
+                name: "PBR".into(),
+                blend: Blend::Normal,
+                opacity: 1.,
+                mask_tag: self.mask_tag.clone(),
+                strokes: vec![stroke],
+                layers: vec![],
+                clip: None,
+            };
+            let opts = Paint {
+                channel,
+                material,
+                base: None,
+                base_value: None,
+                size: self.size,
+                padding: self.padding,
+                level: None,
+                layers: vec![layer],
+            };
+            let r = if let Some(camera) = &self.frame {
+                project(&mut staged, &self.part, &opts, camera)?
+            } else {
+                paint(&mut staged, Some(&self.part), &opts)?
+            };
+            material = r.material as u16;
+            report.insert(channel.name().into(), r.texture);
+            report.insert("painted_texels".into(), r.painted_texels);
+        }
+        if report.is_empty() {
+            return Err(ModelError::invalid("select at least one PBR channel"));
+        }
+        report.insert("material".into(), material as usize);
+        *doc = staged;
+        Ok(report)
+    }
 }

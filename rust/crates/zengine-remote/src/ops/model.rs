@@ -9,9 +9,7 @@ use zengine_math::Vec3;
 use zengine_model::bake::{self, BakeMapKind, BakeOpts};
 use zengine_model::boolean::{self, BoolOp};
 use zengine_model::check::{self, CheckOpts};
-use zengine_model::document::{
-    EmbeddedTexture, ModelDocument, ModelPart, Modifier, Skeleton, SkeletonBone, TextureSlot,
-};
+use zengine_model::document::{ModelDocument, ModelPart, Modifier, SkeletonBone};
 use zengine_model::glb;
 use zengine_model::lod;
 use zengine_model::modifiers;
@@ -181,47 +179,7 @@ fn op_from_asset(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report>
 
     let recover_quads = p.get("quadrangulate").and_then(Json::as_bool).unwrap_or(true);
 
-    // Reconstruct skeleton from skin joints if present.
-    let mut skeleton = Skeleton::default();
-    if let Some(skin) = model_data.skins.first() {
-        let mut node_to_bone: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-        for (bi, &ni) in skin.joints.iter().enumerate() {
-            node_to_bone.insert(ni, bi);
-        }
-        // Compute world rest positions of nodes for bone heads.
-        let world_pos = compute_model_node_world_positions(&model_data);
-        for (bi, &ni) in skin.joints.iter().enumerate() {
-            let (bname, head, parent) = if let Some(node) = model_data.nodes.get(ni) {
-                let hp = world_pos[ni];
-                let par = node.parent.and_then(|pn| node_to_bone.get(&pn).copied());
-                (node.name.clone(), [hp.x, hp.y, hp.z], par)
-            } else {
-                (format!("Bone_{bi}"), [0.0; 3], None)
-            };
-            skeleton.bones.push(SkeletonBone {
-                name: bname,
-                parent,
-                head,
-                tail: [head[0], head[1] + 0.1, head[2]],
-                roll_deg: 0.0,
-                inverse_bind_matrix: None,
-            });
-        }
-    }
-
-    let mut parts = Vec::new();
-    for (mi, mm) in model_data.meshes.iter().enumerate() {
-        let prims: Vec<(u16, &zengine_assets::Mesh)> = mm
-            .primitives
-            .iter()
-            .filter_map(|pr| pr.mesh.as_deref().map(|m| (pr.material.unwrap_or(0) as u16, m)))
-            .collect();
-        if !prims.is_empty() {
-            let pname = if mm.name.is_empty() { format!("Part_{mi}") } else { mm.name.clone() };
-            parts.push((pname, prims));
-        }
-    }
-    let doc = rig::document_from_render_meshes(&model_data.name, parts, skeleton, recover_quads);
+    let doc = zengine_model::import::from_asset(&model_data, recover_quads).map_err(map_err)?;
     let (dst_abs, dst_rel) = resolve_model_path(ws, p.str("dst")?, Some("zmodel"));
     let guid = save_and_notify(ws, &doc, &dst_abs, dst_rel.as_deref(), dry)?;
     let path_str = dst_rel.unwrap_or_else(|| dst_abs.to_string_lossy().into_owned());
@@ -239,32 +197,6 @@ fn op_from_asset(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report>
             doc.skeleton.bones.len()
         ),
     ))
-}
-
-fn compute_model_node_world_positions(m: &zengine_anim::ModelData) -> Vec<Vec3> {
-    let n = m.nodes.len();
-    let mut out = vec![Vec3::ZERO; n];
-    let mut computed = vec![false; n];
-    fn solve(i: usize, m: &zengine_anim::ModelData, out: &mut [Vec3], done: &mut [bool]) -> Vec3 {
-        if done[i] {
-            return out[i];
-        }
-        let node = &m.nodes[i];
-        let p = if let Some(pi) = node.parent
-            && pi < m.nodes.len()
-        {
-            solve(pi, m, out, done) + node.translation
-        } else {
-            node.translation
-        };
-        out[i] = p;
-        done[i] = true;
-        p
-    }
-    for i in 0..n {
-        solve(i, m, &mut out, &mut computed);
-    }
-    out
 }
 
 fn op_build(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
@@ -398,7 +330,7 @@ fn op_sculpt(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let sval = p.get("sculpt").ok_or_else(|| CliError::new(Kind::Usage, "model.sculpt requires 'sculpt'"))?;
     let op: SculptOp = from_json(sval, "sculpt")?;
     let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
-    let moved = sculpt::apply_sculpt(&mut part.mesh, &op).map_err(map_err)?;
+    let moved = sculpt::sculpt_part(part, &op).map_err(map_err)?;
     if let Some(recipe) = &mut doc.recipe {
         recipe.steps.push(RecipeStep::Sculpt { part: p.opt_str("part").map(str::to_owned), sculpt: op });
     }
@@ -542,10 +474,19 @@ fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
     let low_part = doc.part(p.str("lowPart")?).ok_or_else(|| CliError::new(Kind::NotFound, "lowPart not found"))?;
     let high_part = doc.part(p.str("highPart")?).ok_or_else(|| CliError::new(Kind::NotFound, "highPart not found"))?;
-    let low_eval = doc.evaluate_part_mesh(low_part);
-    let high_eval = doc.evaluate_part_mesh(high_part);
+    let low = low_part.name.clone();
+    let mut slots = low_part
+        .mesh
+        .face_ids()
+        .map(|f| low_part.mesh.face(f).unwrap().material)
+        .collect::<std::collections::BTreeSet<_>>();
+    let slot = slots.pop_first().ok_or_else(|| CliError::new(Kind::Usage, "empty lowpoly surface"))?;
+    if p.bool("embed") && !slots.is_empty() {
+        return err(Kind::Usage, "use bake_material per output material when embedding on a multi-material mesh");
+    }
+    let source = high_part.name.clone();
 
-    let maps: Vec<BakeMapKind> = match p.get("maps") {
+    let maps: Vec<BakeMapKind> = match p.get("maps").filter(|v| !v.is_null()) {
         Some(v) => from_json(v, "maps")?,
         None => vec![BakeMapKind::Normal, BakeMapKind::AmbientOcclusion],
     };
@@ -559,7 +500,16 @@ fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         ao_radius: p.get("aoRadius").and_then(Json::as_f64).unwrap_or(0.5) as f32,
     };
 
-    let (images, bake_rep) = bake::bake_maps(&low_eval, &high_eval, &maps, &opts).map_err(map_err)?;
+    let cage = bake::Cage {
+        source,
+        target_faces: None,
+        source_faces: None,
+        shell: None,
+        offset: None,
+        distance: None,
+        fallback: true,
+    };
+    let (images, bake_rep) = bake::bake_document(&doc, &low, None, &[cage], &maps, &opts).map_err(map_err)?;
     let mut written = Vec::new();
     if !dry {
         if let Some(out_dir_raw) = p.opt_str("outDir") {
@@ -569,20 +519,7 @@ fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
             written = bake::save_baked_maps(&images, &out_dir_abs, stem, write_meta).map_err(map_err)?;
         }
         if p.bool("embed") {
-            for (kind, img) in &images {
-                let png_bytes = bake::encode_png(img).map_err(map_err)?;
-                let idx = doc.textures.len();
-                let name = format!("{}_{:?}", doc.name, kind).to_lowercase();
-                doc.textures.push(EmbeddedTexture { name, mime: "image/png".into(), png_bytes });
-                if let Some(mat) = doc.materials.first_mut() {
-                    match kind {
-                        BakeMapKind::Normal => mat.normal_texture = Some(TextureSlot::Embedded(idx)),
-                        BakeMapKind::Height => mat.height_texture = Some(TextureSlot::Embedded(idx)),
-                        BakeMapKind::AmbientOcclusion => mat.occlusion_texture = Some(TextureSlot::Embedded(idx)),
-                        _ => {}
-                    }
-                }
-            }
+            bake::embed(&mut doc, &low, slot, &images, bake_rep.emissive_scale).map_err(map_err)?;
             save_and_notify(ws, &doc, &abs, rel.as_deref(), false)?;
         } else {
             ws.db.refresh();
@@ -598,7 +535,7 @@ fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_lod(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
-    let ratios: Vec<f32> = match p.get("ratios") {
+    let ratios: Vec<f32> = match p.get("ratios").filter(|v| !v.is_null()) {
         Some(v) => from_json(v, "ratios")?,
         None => vec![0.5, 0.25, 0.1],
     };
@@ -730,6 +667,9 @@ fn op_check(ws: &Workspace, p: &Params) -> CliResult<Report> {
         Some(v) if !v.is_null() => from_json(v, "check opts")?,
         _ => CheckOpts::default(),
     };
+    if p.opt_str("part").is_some() && (opts.profile.is_some() || opts.motion.is_some() || opts.deviation.is_some()) {
+        return err(Kind::Usage, "profile, motion and deviation inspect the assembly; omit --part");
+    }
     let chk_rep = if let Some(pname) = p.opt_str("part") {
         let part = doc.part_or_default(Some(pname)).map_err(map_err)?;
         let eval = if opts.evaluated { doc.evaluate_part_mesh(part) } else { part.mesh.clone() };

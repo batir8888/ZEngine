@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use image::{Rgb, RgbImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
-use zengine_math::{Aabb, DEG2RAD, Quat, Vec2, Vec3};
+use zengine_math::{Aabb, DEG2RAD, Vec2, Vec3};
 
 use crate::bmesh::{BMesh, EdgeId, FaceId, triangulate_polygon_indices};
 use crate::document::{ModelDocument, PartRole, TextureSlot};
@@ -58,6 +58,12 @@ fn default_true() -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SheetOpts {
     #[serde(default)]
+    pub clip: Option<String>,
+    #[serde(default)]
+    pub time: f32,
+    #[serde(default)]
+    pub controls: crate::motion::Weights,
+    #[serde(default)]
     pub ik: Vec<crate::rig_tools::TwoBoneIk>,
     #[serde(default)]
     pub compare: Option<crate::reference::Comparison>,
@@ -100,6 +106,9 @@ pub struct SheetOpts {
 impl Default for SheetOpts {
     fn default() -> Self {
         Self {
+            clip: None,
+            time: 0.,
+            controls: Default::default(),
             ik: Vec::new(),
             compare: None,
             level: None,
@@ -136,6 +145,8 @@ fn default_tile_size() -> u32 {
 pub struct SheetReport {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub solved_pose: BTreeMap<String, [f32; 3]>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub solved_morphs: crate::motion::Weights,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub comparisons: Vec<crate::reference::Score>,
     /// In request order. Background, reference tiles and out-of-bounds samples are null.
@@ -171,6 +182,8 @@ fn xyz(p: Vec3) -> [f32; 3] {
 pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Path) -> Result<SheetReport> {
     let mut combined = BMesh::new();
     let mut owners = Vec::new();
+    let mut tracks = BTreeMap::new();
+    let mut configured = opts.clone();
     for (index, part) in doc.parts.iter().enumerate() {
         if !part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly) {
             continue;
@@ -188,6 +201,7 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
                     return Err(ModelError::invalid("preview level out of range"));
                 }
                 stack.layers.truncate(level);
+                stack.channels.retain(|l| l.level <= level);
                 if level == 0 {
                     preview.modifiers.remove(0);
                 }
@@ -200,13 +214,45 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
         if !opts.picks.is_empty() {
             owners.extend(eval.face_ids().map(|fid| (index, fid)));
         }
-        combined.append(&eval, 0);
+        let ids = combined.append(&eval, 0);
+        if let Some(cmp) = &opts.compare {
+            for mark in cmp.regions.iter().flat_map(|r| &r.landmarks) {
+                if let crate::reference::Location::Vertex { part: name, vertex } = &mark.source
+                    && *name == part.name
+                {
+                    let id = eval
+                        .vert_ids()
+                        .nth(*vertex)
+                        .ok_or_else(|| ModelError::selection("landmark vertex out of range"))?;
+                    tracks.insert((name.clone(), *vertex), ids[&id]);
+                }
+            }
+        }
     }
-    let mut pose = opts.pose.clone();
+    let mut state = if let Some(name) = &opts.clip {
+        doc.motion.clips.get(name).ok_or_else(|| ModelError::not_found("missing animation clip"))?.sample(opts.time)?
+    } else {
+        crate::motion::Pose::default()
+    };
+    state.pose.extend(opts.pose.clone());
+    state.morph_weights.extend(opts.morph_weights.clone());
+    state.controls.extend(opts.controls.clone());
     for ik in &opts.ik {
-        ik.solve(&doc.skeleton, &mut pose)?
+        ik.solve(&doc.skeleton, &mut state.pose)?;
     }
-    apply_morphs_and_pose(&mut combined, &doc.skeleton, &opts.morph_weights, &pose);
+    let state = crate::motion::solve(doc, state)?;
+    crate::motion::deform(&mut combined, &doc.skeleton, &state);
+    if let Some(cmp) = &mut configured.compare {
+        for mark in cmp.regions.iter_mut().flat_map(|r| &mut r.landmarks) {
+            if let crate::reference::Location::Vertex { part, vertex } = &mark.source {
+                let id = tracks
+                    .get(&(part.clone(), *vertex))
+                    .ok_or_else(|| ModelError::selection("missing or hidden landmark part"))?;
+                mark.source = crate::reference::Location::World { world: xyz(combined.pos(*id)) };
+            }
+        }
+    }
+    let opts = &configured;
     let weight_bone_idx = opts.weight_bone.as_deref().and_then(|n| doc.skeleton.find_bone(n));
     let mut palette = Vec::new();
     if matches!(opts.mode, SheetMode::Color | SheetMode::NormalMap | SheetMode::Height | SheetMode::Roughness) {
@@ -229,6 +275,7 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
                 image: load(&mat.albedo_texture)?,
                 roughness: mat.roughness,
                 emissive: mat.emissive,
+                emission: load(&mat.emissive_texture)?,
                 normal: load(&mat.normal_texture)?,
                 packed: load(&mat.metallic_roughness_texture)?,
                 height: load(&mat.height_texture)?,
@@ -236,8 +283,9 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
         }
     }
     let mut report = render_sheet(&combined, opts, weight_bone_idx, out_png, palette)?;
-    if !opts.ik.is_empty() {
-        report.solved_pose = pose.clone()
+    if !opts.ik.is_empty() || !doc.motion.is_empty() {
+        report.solved_pose = state.pose.clone();
+        report.solved_morphs = state.morph_weights.clone();
     }
     for hit in report.hits.iter_mut().flatten() {
         let (index, fid) = owners[hit.face as usize];
@@ -245,7 +293,11 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
         hit.part = Some(part.name.clone());
         hit.face = fid.0;
         let (world, orientation) = doc.world_transform(part);
-        if orientation == 0.0 || !pose.is_empty() || !opts.morph_weights.is_empty() {
+        if orientation == 0.0
+            || !state.pose.is_empty()
+            || !state.translations.is_empty()
+            || !state.morph_weights.is_empty()
+        {
             hit.local = None;
             hit.local_normal = None;
         } else {
@@ -313,6 +365,11 @@ fn render_sheet(
     {
         return Err(ModelError::invalid("comparison requires one reference (and optional crop) per view"));
     }
+    if let Some(c) = &opts.compare
+        && (c.regions.len() > 256 || c.regions.iter().any(|r| r.view >= opts.views.len()))
+    {
+        return Err(ModelError::invalid("use up to 256 regions and valid view indices"));
+    }
     for rp in &opts.refs {
         if let Ok(img) = image::open(rp) {
             let label = rp.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "ref".into());
@@ -358,9 +415,17 @@ fn render_sheet(
                 samples.insert((y - gy) * tile + x - gx, None);
             }
         }
-        let (tile_img, depth) = render_tile(&scene, &cam, tile, opts.mode, opts.wireframe, &mut samples);
+        let (mut tile_img, depth) = render_tile(&scene, &cam, tile, opts.mode, opts.wireframe, &mut samples);
         if let Some(mask) = masks.get(idx) {
-            let (diff, score) = mask.compare(&depth, tile, &cam.label)?;
+            let (diff, mut score) = mask.compare(&depth, tile, &cam.label)?;
+            let config = opts.compare.as_ref().unwrap();
+            let regions = config.regions.iter().filter(|r| r.view == idx);
+            if config.overlay > 0. || regions.clone().next().is_some() {
+                let target = mask.overlay(&mut tile_img, score.model_bounds, config.overlay);
+                if regions.clone().next().is_some() {
+                    score.measure_regions(regions.cloned(), &cam, &depth, &target, tile, &mut tile_img)?;
+                }
+            }
             ref_tiles[idx] = (format!("IOU {:.1}%", score.iou * 100.), diff);
             comparisons.push(score);
         }
@@ -418,6 +483,7 @@ fn render_sheet(
 
     Ok(SheetReport {
         solved_pose: BTreeMap::new(),
+        solved_morphs: BTreeMap::new(),
         comparisons,
         hits,
         width: sheet_w,
@@ -429,81 +495,6 @@ fn render_sheet(
         quads: summary.quads,
         tris: summary.tris,
     })
-}
-
-// ------------------------------------------------------------------ CPU morph + skinning preview
-
-fn apply_morphs_and_pose(
-    mesh: &mut BMesh,
-    skeleton: &crate::document::Skeleton,
-    morph_weights: &BTreeMap<String, f32>,
-    pose: &BTreeMap<String, [f32; 3]>,
-) {
-    if !morph_weights.is_empty() {
-        let mut deltas: Vec<(crate::bmesh::VertId, Vec3)> = Vec::new();
-        for morph in &mesh.morphs {
-            let w = morph_weights.get(&morph.name).copied().unwrap_or(morph.default_weight);
-            if w.abs() < 1e-6 {
-                continue;
-            }
-            for (&vid, &d) in &morph.deltas {
-                deltas.push((vid, d * w));
-            }
-        }
-        for (vid, d) in deltas {
-            if let Some(v) = mesh.vert_mut(vid) {
-                v.pos += d;
-            }
-        }
-    }
-
-    if pose.is_empty() || skeleton.is_empty() {
-        return;
-    }
-
-    // Forward kinematics per bone in topological order (parents precede children).
-    let n = skeleton.bones.len();
-    let mut world_pos = vec![Vec3::ZERO; n];
-    let mut world_rot = vec![Quat::IDENTITY; n];
-    for (i, b) in skeleton.bones.iter().enumerate() {
-        let local_rot = pose.get(&b.name).map(|e| Quat::euler(Vec3::new(e[0], e[1], e[2]))).unwrap_or(Quat::IDENTITY);
-        if let Some(p) = b.parent
-            && p < i
-        {
-            let ph = skeleton.bones[p].head;
-            let local_off = Vec3::new(b.head[0] - ph[0], b.head[1] - ph[1], b.head[2] - ph[2]);
-            world_pos[i] = world_pos[p] + world_rot[p].rotate(local_off);
-            world_rot[i] = world_rot[p] * local_rot;
-        } else {
-            world_pos[i] = Vec3::new(b.head[0], b.head[1], b.head[2]);
-            world_rot[i] = local_rot;
-        }
-    }
-
-    // Linear blend skinning on CPU vertices.
-    for vid in mesh.vert_ids().collect::<Vec<_>>() {
-        let v = mesh.vert(vid).unwrap();
-        if v.weights.is_empty() {
-            continue;
-        }
-        let p = v.pos;
-        let mut skinned = Vec3::ZERO;
-        let mut wsum = 0.0f32;
-        for &(bone, w) in &v.weights {
-            let bi = bone as usize;
-            if bi >= n || w <= 1e-6 {
-                continue;
-            }
-            let head = skeleton.bones[bi].head;
-            let rel = p - Vec3::new(head[0], head[1], head[2]);
-            let transformed = world_pos[bi] + world_rot[bi].rotate(rel);
-            skinned += transformed * w;
-            wsum += w;
-        }
-        if wsum > 1e-6 {
-            mesh.vert_mut(vid).unwrap().pos = skinned / wsum;
-        }
-    }
 }
 
 // ------------------------------------------------------------------ scene data & software rasterizer
@@ -527,7 +518,7 @@ struct RenderEdge {
     sharp: bool,
 }
 
-struct RenderScene {
+pub(crate) struct RenderScene {
     palette: Vec<Swatch>,
     tris: Vec<RenderTri>,
     edges: Vec<RenderEdge>,
@@ -543,6 +534,7 @@ struct Swatch {
     height: Atlas,
     roughness: f32,
     emissive: [f32; 3],
+    emission: Atlas,
 }
 
 fn sample_map(img: &Atlas, uv: Vec2, default: [u8; 3]) -> [u8; 3] {
@@ -580,9 +572,10 @@ impl Swatch {
         let rgb = sample_map(&self.image, uv, [255; 3]);
         let roughness = self.rough(uv);
         let spec = gloss.powf(8.0 + 96.0 * (1.0 - roughness)) * (0.32 - 0.28 * roughness);
+        let emission = sample_map(&self.emission, uv, [255; 3]);
         let channel = |i: usize| {
             let linear = (rgb[i] as f32 / 255.0).powf(2.2) * self.base[i];
-            (linear * light + spec + self.emissive[i]).max(0.0).powf(1.0 / 2.2)
+            (linear * light + spec + self.emissive[i] * (emission[i] as f32 / 255.).powf(2.2)).max(0.0).powf(1.0 / 2.2)
         };
         rgb_f(channel(0), channel(1), channel(2))
     }
@@ -761,6 +754,96 @@ fn bbox_corners(bb: &Aabb) -> [Vec3; 8] {
         Vec3::new(a.x, b.y, b.z),
         Vec3::new(b.x, b.y, b.z),
     ]
+}
+
+struct DrawRanges {
+    faces: Vec<std::ops::Range<usize>>,
+    edges: Vec<usize>,
+}
+/// Contour editing never changes connectivity. Keep one set of draw
+/// primitives and refit only changed faces and their shading neighbours.
+pub(crate) struct PreviewCache {
+    scene: RenderScene,
+    parts: BTreeMap<String, DrawRanges>,
+}
+impl PreviewCache {
+    pub(crate) fn new(doc: &ModelDocument) -> Self {
+        let mut scene = RenderScene { tris: vec![], edges: vec![], palette: vec![] };
+        let mut parts = BTreeMap::new();
+        for p in doc.parts.iter().filter(|p| p.visible && matches!(p.role, PartRole::Main | PartRole::Lowpoly)) {
+            let source = build_render_scene(&p.mesh, &BTreeSet::new(), &BTreeSet::new(), None);
+            let world = doc.world_transform(p).0;
+            let normal = world.inverse().transposed();
+            let mut faces = vec![0..0; p.mesh.face_slots()];
+            for mut t in source.tris {
+                let range = &mut faces[t.face as usize];
+                if range.start == range.end {
+                    range.start = scene.tris.len();
+                }
+                range.end = scene.tris.len() + 1;
+                t.p = t.p.map(|x| world.transform_point(x));
+                t.n = t.n.map(|x| normal.transform_dir(x).normalize());
+                scene.tris.push(t);
+            }
+            let mut edges = vec![0; p.mesh.edge_slots()];
+            for (id, mut e) in p.mesh.edge_ids().zip(source.edges) {
+                edges[id.0 as usize] = scene.edges.len();
+                e.a = world.transform_point(e.a);
+                e.b = world.transform_point(e.b);
+                scene.edges.push(e);
+            }
+            parts.insert(p.name.clone(), DrawRanges { faces, edges });
+        }
+        Self { scene, parts }
+    }
+    pub(crate) fn refit(&mut self, doc: &ModelDocument, name: &str, ids: impl Iterator<Item = crate::VertId>) {
+        let Some(p) = doc.part(name) else { return };
+        let Some(ranges) = self.parts.get(name) else { return };
+        let m = &p.mesh;
+        let world = doc.world_transform(p).0;
+        let normal = world.inverse().transposed();
+        let mut touched = BTreeSet::new();
+        for id in ids {
+            for &eid in m.vert_edges(id) {
+                let edge = &mut self.scene.edges[ranges.edges[eid.0 as usize]];
+                let [a, b] = m.edge(eid).unwrap().verts;
+                edge.a = world.transform_point(m.pos(a));
+                edge.b = world.transform_point(m.pos(b));
+            }
+            for &f in m.vert_faces(id) {
+                for &i in &m.face(f).unwrap().verts {
+                    touched.extend(m.vert_faces(i).iter().copied());
+                }
+            }
+        }
+        let mut normals = zengine_core::FastMap::default();
+        for id in touched {
+            let range = ranges.faces[id.0 as usize].clone();
+            let face = m.face(id).unwrap();
+            let flat = m.face_normal(id);
+            let triangles = triangulate_polygon_indices(m, &face.verts, flat);
+            if flat.length() < 1e-8 || triangles.len() != range.len() {
+                *self = Self::new(doc);
+                return;
+            }
+            for (tri, corners) in self.scene.tris[range].iter_mut().zip(triangles) {
+                let ids = corners.map(|i| face.verts[i]);
+                tri.p = ids.map(|i| world.transform_point(m.pos(i)));
+                tri.n = ids.map(|i| {
+                    let local = if face.smooth {
+                        pick_n(*normals.entry(i).or_insert_with(|| m.vert_normal(i)), flat)
+                    } else {
+                        flat
+                    };
+                    normal.transform_dir(local).normalize()
+                });
+            }
+        }
+    }
+
+    pub(crate) fn preview(&self, cam: &Camera, tile: u32, wire: bool) -> (RgbImage, Vec<f32>) {
+        render_tile(&self.scene, cam, tile, SheetMode::Clay, wire, &mut BTreeMap::new())
+    }
 }
 
 fn render_tile(

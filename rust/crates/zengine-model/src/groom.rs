@@ -8,6 +8,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use zengine_math::{Quat, Vec3};
+mod locks;
+pub use locks::{Drawing, Edit, GuideSimulation, LockEdit, Profile};
 fn one() -> usize {
     1
 }
@@ -26,6 +28,19 @@ fn spans() -> usize {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Groom {
     pub name: String,
+    #[serde(default)]
+    pub drawings: Vec<Drawing>,
+    #[serde(default)]
+    pub edits: Vec<LockEdit>,
+    #[serde(default)]
+    pub profile: Vec<Profile>,
+    /// Maximum midpoint deviation along a guide (metres). Zero disables adaptive sampling.
+    #[serde(default)]
+    pub tolerance: f32,
+    #[serde(default)]
+    pub simulation: Option<GuideSimulation>,
+    #[serde(default)]
+    pub transfer: bool,
     #[serde(default)]
     pub guides: Vec<Vec<[f32; 3]>>,
     #[serde(default)]
@@ -63,6 +78,10 @@ pub struct Groom {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Fur {
     pub roots: usize,
+    #[serde(default)]
+    pub density_map: Vec<Vec<u8>>,
+    #[serde(default)]
+    pub length_map: Vec<Vec<u8>>,
     pub length: f32,
     #[serde(default)]
     pub seed: u32,
@@ -79,6 +98,15 @@ impl Fur {
             || !(0.0..=0.95).contains(&self.variation)
         {
             return Err(ModelError::invalid("use 1..50000 roots, positive length, variation 0..0.95"));
+        }
+        for map in [&self.density_map, &self.length_map] {
+            if !map.is_empty()
+                && (map.len() > 2048
+                    || !(1..=2048).contains(&map[0].len())
+                    || map.iter().any(|r| r.len() != map[0].len()))
+            {
+                return Err(ModelError::invalid("use rectangular UV maps up to 2048x2048"));
+            }
         }
         let mesh = doc.world_mesh(doc.part_or_default(Some(name))?, true);
         let mask = self
@@ -117,9 +145,17 @@ impl Fur {
             let a = 1. - s;
             let b = s * rand();
             let c = s - b;
+            let uv = f.uv0 * a + f.uv1 * b + f.uv2 * c;
+            if !self.density_map.is_empty() && rand() >= locks::weight(&self.density_map, uv) {
+                continue;
+            }
+            let length = self.length * locks::weight(&self.length_map, uv);
+            if length < 1e-6 {
+                continue;
+            }
             let p = f.p0 * a + f.p1 * b + f.p2 * c;
             let n = (f.n0 * a + f.n1 * b + f.n2 * c).normalize();
-            let tip = p + n * (self.length * (1. + self.variation * (rand() * 2. - 1.)));
+            let tip = p + n * (length * (1. + self.variation * (rand() * 2. - 1.)));
             guides.push(vec![xyz(p), xyz(tip)]);
         }
         Ok(guides)
@@ -142,12 +178,24 @@ fn sample(points: &[[f32; 3]], t: f32) -> Vec3 {
 }
 impl Groom {
     pub fn build(&self, doc: &mut ModelDocument) -> Result<usize> {
+        let mut groom = self.clone();
+        if !self.drawings.is_empty() {
+            groom.guides.extend(self.draw(doc)?);
+            groom.drawings.clear();
+        }
+        let mesh = groom.generate(doc)?;
+        let n = insert(doc, &self.name, mesh)?;
+        doc.designs.grooms.insert(self.name.clone(), groom);
+        Ok(n)
+    }
+
+    fn generate(&self, doc: &ModelDocument) -> Result<BMesh> {
         if let Some(fur) = &self.fur {
             let name = self.scalp.as_deref().ok_or_else(|| ModelError::invalid("fur needs a scalp part"))?;
             let mut groom = self.clone();
             groom.guides.extend(fur.scatter(doc, name)?);
             groom.fur = None;
-            return groom.build(doc);
+            return groom.generate(doc);
         }
         if self.guides.is_empty()
             || !(1..=4096).contains(&self.count)
@@ -173,82 +221,61 @@ impl Groom {
             return Err(ModelError::invalid("empty scalp"));
         }
         let mut mesh = BMesh::new();
-        let count = self.guides.len() * self.count;
+        let locks = self.locks(scalp.as_ref())?;
+        let count = locks.len();
         let cols = (count as f32).sqrt().ceil() as usize;
-        for (index, g) in self.guides.iter().enumerate() {
-            let (u, w) = frame((v(g[1]) - v(g[0])).normalize());
-            for k in 0..self.count {
-                let id = index * self.count + k;
-                let angle = 2.3999631 * k as f32;
-                let base = (u * angle.cos() + w * angle.sin()) * (self.spread * (k as f32 / self.count as f32).sqrt());
-                let n = (g.len() - 1) * self.steps;
-                let mut sections = Vec::new();
+        for (id, sections) in locks.into_iter().enumerate() {
+            let n = sections.len() - 1;
+            let u = frame((v(sections[1].center) - v(sections[0].center)).normalize()).0;
+            let mut lock = if self.cards {
+                let mut last = u;
+                let mut coords = Vec::new();
                 for j in 0..=n {
-                    let t = j as f32 / n as f32;
-                    let a = angle + t * self.turns * std::f32::consts::TAU;
-                    let wave = (u * a.cos() + w * a.sin()) * (self.curl * t);
-                    let mut p = sample(g, t) + base * (1. - self.clump * t) + wave + v(self.comb) * (t * t);
-                    let r = self.radius * (1. - (1. - self.tip) * t.powi(2));
-                    if let Some(tree) = &scalp
-                        && let Some(h) = tree.closest_point(p)
-                    {
-                        let hgt = (p - h.position).dot(h.normal);
-                        if j == 0 || hgt < r * self.flatness {
-                            p = h.position + h.normal * (r * self.flatness)
-                        }
+                    let tangent =
+                        (v(sections[(j + 1).min(n)].center) - v(sections[j.saturating_sub(1)].center)).normalize();
+                    last = (last - tangent * last.dot(tangent)).normalize();
+                    if last == Vec3::ZERO {
+                        last = frame(tangent).0
                     }
-                    sections.push(Section {
-                        center: xyz(p),
-                        radii: [r, r * self.flatness],
-                        exponent: 2.,
-                        twist_deg: self.twist_deg * t,
-                        tag: (j == 0).then(|| "roots".to_string()),
-                    })
+                    let r = &sections[j];
+                    coords.push((v(r.center), Quat::angle_axis(r.twist_deg, tangent).rotate(last) * r.radii[0]));
                 }
-                let mut lock = if self.cards {
-                    let mut last = u;
-                    let mut coords = Vec::new();
-                    for j in 0..=n {
-                        let tangent =
-                            (v(sections[(j + 1).min(n)].center) - v(sections[j.saturating_sub(1)].center)).normalize();
-                        last = (last - tangent * last.dot(tangent)).normalize();
-                        if last == Vec3::ZERO {
-                            last = frame(tangent).0
-                        }
-                        let r = &sections[j];
-                        coords.push((v(r.center), Quat::angle_axis(r.twist_deg, tangent).rotate(last) * r.radii[0]));
-                    }
-                    let mut card = grid([1, n], false, self.material, |x, y| {
-                        let (c, dir) = coords[(y * n as f32).round() as usize];
-                        c + dir * (2. * x - 1.)
-                    })?;
-                    card.tag_verts("roots", &[crate::VertId(0), crate::VertId(1)]);
-                    card
-                } else {
-                    Sweep {
-                        sections,
-                        segments: self.segments,
-                        steps: 1,
-                        width_axis: None,
-                        cap_start: CapMode::Fan,
-                        cap_end: CapMode::Fan,
-                    }
-                    .build()?
-                };
-                let faces = lock.face_ids().collect::<Vec<_>>();
-                lock.tag_faces(&format!("lock_{id}"), &faces);
-                for f in faces {
-                    let face = lock.face_mut(f).unwrap();
-                    face.material = self.material;
-                    for l in &mut face.loops {
-                        l.uv.x = (0.01 + 0.98 * l.uv.x + (id % cols) as f32) / cols as f32;
-                        l.uv.y = (0.01 + 0.98 * l.uv.y + (id / cols) as f32) / cols as f32;
-                    }
+                let mut card = grid([1, n], false, self.material, |x, y| {
+                    let (c, dir) = coords[(y * n as f32).round() as usize];
+                    c + dir * (2. * x - 1.)
+                })?;
+                card.tag_verts("roots", &[crate::VertId(0), crate::VertId(1)]);
+                card
+            } else {
+                Sweep {
+                    sections,
+                    segments: self.segments,
+                    steps: 1,
+                    width_axis: None,
+                    cap_start: CapMode::Fan,
+                    cap_end: CapMode::Fan,
                 }
-                mesh.append(&lock, 0);
+                .build()?
+            };
+            let faces = lock.face_ids().collect::<Vec<_>>();
+            lock.tag_faces(&format!("lock_{id}"), &faces);
+            for f in faces {
+                let face = lock.face_mut(f).unwrap();
+                face.material = self.material;
+                for l in &mut face.loops {
+                    l.uv.x = (0.01 + 0.98 * l.uv.x + (id % cols) as f32) / cols as f32;
+                    l.uv.y = (0.01 + 0.98 * l.uv.y + (id / cols) as f32) / cols as f32;
+                }
             }
+            mesh.append(&lock, 0);
         }
-        insert(doc, &self.name, mesh)
+        if self.transfer {
+            let part = doc.part_or_default(Some(
+                self.scalp.as_deref().ok_or_else(|| ModelError::invalid("transfer needs a scalp"))?,
+            ))?;
+            crate::surface_tools::resample(&doc.world_mesh(part, true), &mut mesh, None, true, true, None)?;
+        }
+        Ok(mesh)
     }
 }
 

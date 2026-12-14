@@ -23,6 +23,12 @@ slow-timeout = { period = "60s" }
 filter = 'binary(/^bridge_/) | binary(bench_micro) | binary(runtime) | binary(scripting) | binary(scripting_tools) | package(zengine-player) & test(/^server::/)'
 setup = 'managed'
 
+# Live CLI tests need a real editor with scripting, including the model preview test.
+# Keep the environment local to this group so editor tests can cover a missing runtime.
+[[profile.default.scripts]]
+filter = 'package(zengine-cli) & test(/^live::/)'
+setup = 'managed'
+
 [[profile.default.overrides]]
 filter = 'package(zengine-render) & test(/^auto_lighting::/)'
 test-group = 'auto-lighting'

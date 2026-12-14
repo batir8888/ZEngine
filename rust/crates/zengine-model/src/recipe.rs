@@ -42,6 +42,52 @@ fn default_auto_smooth() -> f32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecipeStep {
+    PoseCorrective(Box<crate::motion::PoseCorrective>),
+    Decal(Box<crate::paint::Decal>),
+    BooleanStack(crate::hardware::Stack),
+    EditStack(crate::hardware::EditStack),
+    Hardware(crate::hardware::Hardware),
+    Sketch(Box<crate::sketch::Sketch>),
+    AdjustSketch(crate::sketch::Edit),
+    ProfileBevel {
+        part: String,
+        #[serde(default)]
+        edges: EdgeQuery,
+        width: f32,
+        samples: Vec<[f32; 2]>,
+        #[serde(default)]
+        tag_faces: Option<String>,
+    },
+    Fiber(crate::fiber::Fibers),
+    Style {
+        material: u16,
+        style: Option<zengine_assets::ArtStyle>,
+    },
+    Dynamics(crate::dynamics::Setup),
+    EditGroom(crate::groom::Edit),
+    Anatomy(Box<crate::anatomy::Base>),
+    AdjustAnatomy(Box<crate::anatomy::Edit>),
+    FeatureLoops(Box<crate::retopo::Loops>),
+    Stitch(Box<crate::retopo::Stitch>),
+    PoseLods(Box<crate::lod::Family>),
+    CharacterAtlas(Box<crate::atlas::Atlas>),
+    BakeMaterial(Box<crate::bake::Transfer>),
+    PbrPaint(Box<crate::paint::PbrPaint>),
+    CurvatureMask {
+        part: String,
+        tag: String,
+        range: [f32; 2],
+    },
+    Pattern(Box<crate::garment::Pattern>),
+    AlterPattern(Box<crate::garment::Alter>),
+    Trim(Box<crate::trim::Trim>),
+    LandmarkRig(Box<crate::motion::LandmarkRig>),
+    TwistWeights(Box<crate::motion::TwistWeights>),
+    RigControls(Box<crate::motion::Rig>),
+    Corrective(crate::motion::Corrective),
+    MotionClip(Box<crate::motion::Clip>),
+    ContourDrag(Box<crate::contour::Drag>),
+    FitLandmarks(Box<crate::contour::Fit>),
     ScreenEdit(crate::screen::Edit),
     ProjectPaint {
         part: String,
@@ -490,6 +536,162 @@ pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) ->
     }
     let mut details = BTreeMap::new();
     let op_name = match step {
+        RecipeStep::PoseCorrective(op) => {
+            details.insert("verts".into(), op.build(doc)?);
+            "pose_corrective"
+        }
+        RecipeStep::Decal(op) => {
+            let rep = op.apply(doc)?;
+            details.insert("texture".into(), rep.texture);
+            details.insert("painted_texels".into(), rep.painted_texels);
+            details.insert("material".into(), rep.material);
+            "decal"
+        }
+        RecipeStep::BooleanStack(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "boolean_stack"
+        }
+        RecipeStep::EditStack(op) => {
+            details.insert("faces".into(), op.apply(doc)?);
+            "edit_stack"
+        }
+        RecipeStep::Hardware(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "hardware"
+        }
+        RecipeStep::Sketch(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "sketch"
+        }
+        RecipeStep::AdjustSketch(op) => {
+            details.insert("faces".into(), op.apply(doc)?);
+            "adjust_sketch"
+        }
+        RecipeStep::ProfileBevel { part, edges, width, samples, tag_faces } => {
+            let p = doc.part_or_default_mut(Some(part))?;
+            if crate::multires::stack(p).is_some() {
+                return Err(ModelError::topology("apply multires before changing cage topology"));
+            }
+            let es = select::select_edges(&p.mesh, edges)?;
+            let mut mesh = p.mesh.clone();
+            let bevel = ops::profile_bevel(&mut mesh, &es, *width, samples)?;
+            if let Some(tag) = tag_faces {
+                mesh.tag_faces(tag, &bevel.bevel_faces);
+            }
+            details.insert("bevel_faces".into(), bevel.bevel_faces.len());
+            p.mesh = mesh;
+            "profile_bevel"
+        }
+        RecipeStep::Fiber(op) => {
+            details.insert("faces".into(), op.apply(doc)?);
+            "fiber"
+        }
+        RecipeStep::Style { material, style } => {
+            if style.is_some_and(|s| !s.valid()) {
+                return Err(ModelError::invalid("invalid art style"));
+            }
+            let m =
+                doc.materials.get_mut(*material as usize).ok_or_else(|| ModelError::not_found("missing material"))?;
+            m.style = *style;
+            details.insert("material".into(), *material as usize);
+            "style"
+        }
+        RecipeStep::Dynamics(setup) => {
+            details.insert("layers".into(), crate::dynamics::configure(doc, setup)?);
+            "dynamics"
+        }
+        RecipeStep::EditGroom(edit) => {
+            details.insert("faces".into(), edit.apply(doc)?);
+            "edit_groom"
+        }
+        RecipeStep::Anatomy(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "anatomy"
+        }
+        RecipeStep::AdjustAnatomy(op) => {
+            details.insert("faces".into(), op.apply(doc)?);
+            "adjust_anatomy"
+        }
+        RecipeStep::FeatureLoops(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "feature_loops"
+        }
+        RecipeStep::Stitch(op) => {
+            details.insert("welded".into(), op.build(doc)?);
+            "stitch"
+        }
+        RecipeStep::PoseLods(op) => {
+            let levels = op.generate(doc)?;
+            details.insert("lods".into(), levels.len());
+            for l in levels {
+                details.insert(format!("{}_triangles", l.part), l.triangles);
+                for (name, d) in l.poses {
+                    details.insert(format!("{}_{name}_max_um", l.part), (d.maximum * 1e6).round() as usize);
+                    details.insert(format!("{}_{name}_mean_um", l.part), (d.mean * 1e6).round() as usize);
+                }
+            }
+            "pose_lods"
+        }
+        RecipeStep::CharacterAtlas(op) => {
+            details = op.apply(doc)?;
+            "character_atlas"
+        }
+        RecipeStep::BakeMaterial(op) => {
+            details = op.apply(doc)?;
+            "bake_material"
+        }
+        RecipeStep::PbrPaint(op) => {
+            details = op.apply(doc)?;
+            "pbr_paint"
+        }
+        RecipeStep::CurvatureMask { part, tag, range } => {
+            let mesh = &mut doc.part_or_default_mut(Some(part))?.mesh;
+            details.insert("selected".into(), crate::detail::mask(mesh, tag, *range)?);
+            "curvature_mask"
+        }
+        RecipeStep::Pattern(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "pattern"
+        }
+        RecipeStep::AlterPattern(op) => {
+            details.insert("rebuilt".into(), op.apply(doc)?);
+            "alter_pattern"
+        }
+        RecipeStep::Trim(op) => {
+            details = op.build(doc)?;
+            "trim"
+        }
+        RecipeStep::LandmarkRig(rig) => {
+            details.insert("bones".into(), rig.build(doc)?);
+            "landmark_rig"
+        }
+        RecipeStep::RigControls(rig) => {
+            crate::motion::configure(doc, rig)?;
+            "rig_controls"
+        }
+        RecipeStep::TwistWeights(twist) => {
+            details.insert("vertices".into(), twist.build(doc)?);
+            "twist_weights"
+        }
+        RecipeStep::Corrective(corrective) => {
+            let rig = crate::motion::Rig { corrections: vec![corrective.clone()], ..Default::default() };
+            crate::motion::configure(doc, &rig)?;
+            "corrective"
+        }
+        RecipeStep::MotionClip(clip) => {
+            clip.validate(doc)?;
+            details.insert("keys".into(), clip.keys.len());
+            doc.motion.clips.insert(clip.name.clone(), *clip.clone());
+            "motion_clip"
+        }
+        RecipeStep::ContourDrag(op) => {
+            details.insert("moved".into(), op.apply(doc)?);
+            "contour_drag"
+        }
+        RecipeStep::FitLandmarks(op) => {
+            details.insert("moved".into(), op.apply(doc)?);
+            "fit_landmarks"
+        }
         RecipeStep::ScreenEdit(edit) => {
             details.insert("selected".into(), edit.apply(doc)?);
             "screen_edit"
@@ -827,7 +1029,7 @@ pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) ->
         }
         RecipeStep::Sculpt { part, sculpt } => {
             let p = doc.part_or_default_mut(part.as_deref())?;
-            let moved = sculpt::apply_sculpt(&mut p.mesh, sculpt)?;
+            let moved = sculpt::sculpt_part(p, sculpt)?;
             details.insert("moved".into(), moved);
             "sculpt"
         }

@@ -13,9 +13,9 @@ use serde_json::Map;
 use zengine_assets::import::decode_image_bytes;
 use zengine_assets::{AssetDatabase, AssetType, BlendShape, Material, Mesh, SkinWeight, Texture, Vertex};
 use zengine_core::{Json, ObjectId, files};
-use zengine_math::{Color, DEG2RAD, Mat4, Quat, Vec2, Vec3};
+use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
 use zengine_scene::Scene;
-use zengine_scene::components::{Animator, MeshCollider, MeshRenderer, SkinnedMeshRenderer};
+use zengine_scene::components::{Animator, LodGroup, MeshCollider, MeshRenderer, SkinnedMeshRenderer};
 
 use crate::clip::{AnimationClip, KeyMode, Keyframe, get_bool, get_f32, get_i32, get_str};
 
@@ -147,6 +147,12 @@ impl DerefMut for ModelClips {
     }
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ModelLods {
+    pub nodes: Vec<usize>,
+    pub heights: Vec<f32>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ModelData {
     pub name: String,
@@ -156,9 +162,14 @@ pub struct ModelData {
     pub meshes: Vec<ModelMesh>,
     pub skins: Vec<ModelSkin>,
     pub materials: Vec<Option<Arc<Material>>>,
+    /// Optional embedded displacement-map indices for editable GLB round trips.
+    pub height_maps: Vec<Option<usize>>,
     pub textures: Vec<Option<Arc<Texture>>>,
     /// Curve paths are relative to the instantiated root object.
     pub clips: ModelClips,
+    pub character: Option<Arc<crate::character::Character>>,
+    pub lod_groups: Vec<ModelLods>,
+    pub dynamics: crate::dynamics::Setup,
 }
 
 impl ModelData {
@@ -590,6 +601,12 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
 
     let mut model = ModelData { name: name.to_owned(), ..Default::default() };
 
+    if let Some(data) = doc.pointer("/extras/ZENGINE_character") {
+        let c: crate::character::Character =
+            serde_json::from_value(data.clone()).map_err(|e| format!("invalid character data: {e}"))?;
+        c.rig.validate(&c.joints)?;
+        model.character = Some(Arc::new(c));
+    }
     // ---- textures
     let images: Vec<Option<Arc<Texture>>> = array(doc, "images").iter().map(|im| load_texture_slot(&r, im)).collect();
     model.textures = array(doc, "textures")
@@ -605,6 +622,14 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
     let mut materials = Vec::new();
     for mj in array(doc, "materials") {
         let mut m = Material { name: get_str(obj(mj), "name", "Material"), ..Default::default() };
+        if let Some(style) = mj.pointer("/extras/ZENGINE_style") {
+            let style: zengine_assets::ArtStyle =
+                serde_json::from_value(style.clone()).map_err(|e| format!("invalid style: {e}"))?;
+            if !style.valid() {
+                return Err(format!("invalid style on '{}'", m.name));
+            }
+            m.style = Some(style);
+        }
         // Maps read from TEXCOORD_1 (higher sets are not imported and read the first).
         let pbr_null = Json::Null;
         let pbr_j = mj.get("pbrMetallicRoughness").unwrap_or(&pbr_null);
@@ -621,7 +646,7 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
         }
         if let Some(pbr) = mj.get("pbrMetallicRoughness") {
             if let Some(c) = floats(pbr, "baseColorFactor", 4) {
-                m.color = Color::rgba(c[0], c[1], c[2], c[3]);
+                m.color = Material::from_linear_factor([c[0], c[1], c[2]], c[3]);
             }
             if let Some(t) = tex_ref(pbr.get("baseColorTexture")) {
                 m.albedo_map = t;
@@ -646,7 +671,7 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
                 .get("extensions")
                 .and_then(|x| x.get("KHR_materials_emissive_strength"))
                 .map_or(1.0, |x| float(x, "emissiveStrength", 1.0));
-            m.emission = Color::rgba(e[0] * s, e[1] * s, e[2] * s, 1.0);
+            m.emission = Material::from_linear_factor([e[0] * s, e[1] * s, e[2] * s], 1.);
         }
         if let Some(t) = tex_ref(mj.get("emissiveTexture")) {
             m.emission_map = t;
@@ -695,6 +720,7 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
             "BLEND" => m.blend_mode = 2,
             _ => {}
         }
+        model.height_maps.push(mj.pointer("/extras/zengineHeightTexture").and_then(|s| index(s, "index")));
         materials.push(Some(Arc::new(m)));
     }
     model.materials = materials;
@@ -763,6 +789,42 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
             None => (0..model.nodes.len()).filter(|&i| model.nodes[i].parent.is_none()).collect(),
         };
         model.roots = roots;
+        if let Some(data) = doc.pointer("/extras/ZENGINE_lodGroups") {
+            let groups: Vec<ModelLods> =
+                serde_json::from_value(data.clone()).map_err(|e| format!("invalid LOD groups: {e}"))?;
+            let mut used = std::collections::HashSet::new();
+            for group in &groups {
+                if !(2..=17).contains(&group.nodes.len())
+                    || group.heights.len() != group.nodes.len()
+                    || group.heights.windows(2).any(|h| h[0] <= h[1])
+                    || group.heights.iter().any(|h| !(0.0..=1.).contains(h))
+                    || group
+                        .nodes
+                        .iter()
+                        .any(|&i| !used.insert(i) || model.nodes.get(i).is_none_or(|n| n.mesh.is_none()))
+                {
+                    return Err("invalid or duplicate LOD nodes or thresholds".into());
+                }
+                let base = group.nodes[0];
+                let parent = model.nodes[base].parent;
+                for &i in &group.nodes[1..] {
+                    if !model.nodes[i].children.is_empty()
+                        || model.nodes[i].parent.is_some()
+                        || model.roots.contains(&i)
+                        || model.nodes[i].skin != model.nodes[base].skin
+                    {
+                        return Err("a lower LOD must be a detached leaf sharing its base skin".into());
+                    }
+                    model.nodes[i].parent = parent;
+                    if let Some(p) = parent {
+                        model.nodes[p].children.push(i);
+                    } else {
+                        model.roots.push(i);
+                    }
+                }
+            }
+            model.lod_groups = groups;
+        }
         model.unique_node_names();
     }
 
@@ -917,6 +979,14 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
         clip.continuous_rotations(|path| rests.get(path).copied());
         clip.recalculate_length();
         model.clips.push(Some(Arc::new(clip)));
+    }
+    if let Some(data) = doc.pointer("/extras/ZENGINE_dynamics") {
+        let d: crate::dynamics::Setup =
+            serde_json::from_value(data.clone()).map_err(|e| format!("invalid dynamics: {e}"))?;
+        let meshes = model.nodes.iter().filter(|n| n.mesh.is_some()).map(|n| n.name.as_str()).collect::<Vec<_>>();
+        let names = model.nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>();
+        d.validate(&meshes, &names)?;
+        model.dynamics = d;
     }
     Ok(model)
 }
@@ -1283,6 +1353,7 @@ pub fn apply_model_import_settings(model: &mut ModelData, s: &ModelImportSetting
         done.push((old, new));
     }
     if s.scale != 1.0 {
+        model.dynamics.rescale(s.scale);
         for n in &mut model.nodes {
             n.translation *= s.scale;
         }
@@ -1409,6 +1480,7 @@ pub fn instantiate_model(
         build(scene, &model, &mut node_objects, root, container);
     }
 
+    let mut renderers = vec![Vec::new(); model.nodes.len()];
     // Mesh renderers (after all node objects exist so skins can reference their bones).
     for (ni, n) in model.nodes.iter().enumerate() {
         let Some(go) = node_objects[ni] else { continue };
@@ -1427,6 +1499,7 @@ pub fn instantiate_model(
             } else {
                 go
             };
+            renderers[ni].push(target);
             let mesh_ref = if combined { format!("{model_ref}#m{mi}") } else { format!("{model_ref}#m{mi}.{pi}") };
             let mat_ref = material(prim);
             if let Some(skin) = skin
@@ -1492,9 +1565,30 @@ pub fn instantiate_model(
         }
     }
 
+    model.dynamics.instantiate(&model, scene, container, &node_objects, &renderers);
+    // All levels animate under a common root. The renderer selects a level
+    // without enabling/disabling the objects or rebuilding their Animator.
+    for family in &model.lod_groups {
+        let mut levels = Vec::new();
+        for (&node, &height) in family.nodes.iter().zip(&family.heights) {
+            let Some(go) = node_objects[node] else { continue };
+            levels.push(serde_json::json!({"height":height,"renderers":[{"$ref":go}]}));
+        }
+        if levels.len() == family.nodes.len() {
+            let group = if model.lod_groups.len() == 1 {
+                container
+            } else {
+                scene.create(&format!("{} LOD", model.nodes[family.nodes[0]].name), Some(container))
+            };
+            scene.add(group, LodGroup { lods: Json::Array(levels), ..Default::default() });
+        }
+    }
+
     // The first imported clip plays.
-    if let Some(i) = model.clips.iter().position(Option::is_some) {
-        scene.add(container, Animator { clip: format!("{model_ref}#anim{i}"), ..Default::default() });
+    let clip = model.clips.iter().position(Option::is_some).map(|i| format!("{model_ref}#anim{i}"));
+    if clip.is_some() || model.character.is_some() {
+        let character = if model.character.is_some() { model_ref.to_owned() } else { String::new() };
+        scene.add(container, Animator { clip: clip.unwrap_or_default(), character, ..Default::default() });
     }
     Some(container)
 }

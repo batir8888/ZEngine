@@ -4,10 +4,12 @@
 
 [Моделирование по референсам и костюмы](MODELING-STUDIO.md) — экранные правки, сравнение силуэтов, трафареты, ткань, волосы, ретопология, IK и параметрические поверхности. Готовый пример — [парадный вымпел](modeling/pennant.json).
 
+[Сценарии M-1–M-30](MODELING-WORKFLOWS.md) показывают весь путь от перетаскивания контура и выкройки до анимации, проверки контактов, атласа, семейства LOD и замера на GPU. Начните с [портрета](modeling/portrait.json), [одежды в движении](modeling/dynamics.json), [отделки подола](modeling/atelier.json) или [кронштейна](modeling/bracket.json).
+
 ## Архитектура и формат `.zmodel`
 
 - **Полигональное ядро (`BMesh`):** radial-edge граф с квадами, треугольниками и n-гонами, угловыми UV0/UV1, флагами рёбер (`crease`, `sharp`, `seam`), слотами материалов, именованными тегами, весами скиннинга и морф-таргетами (blend shapes), которые автоматически интерполируются при топологических операциях.
-- **Формат `.zmodel`:** регистрируется как `AssetType::Model`. Хранит части модели, стеки модификаторов, материалы, встроенные текстуры, скелет и опциональный декларативный JSON-рецепт. Тяжёлые сетки (>8192 вершин) автоматически сжимаются `deflate`.
+- **Формат `.zmodel`:** регистрируется как `AssetType::Model`. Хранит части модели, стеки модификаторов, материалы, встроенные текстуры, скелет, клипы, настройки динамики, параметрические детали и опциональный декларативный JSON-рецепт. Тяжёлые сетки (>8192 вершин) автоматически сжимаются `deflate`.
 - **Чистый плеер и веб-сборки:** `zengine-player` (Desktop и Web/Wasm) не линкует `zengine-model`. При сборке игры (`build_pipeline`) каждый `.zmodel` компилируется в компактный бинарный `.glb` (кэшируется в `Library/BuildModels/`) и пакуется в `game.pak` под тем же путём/GUID.
 - **Живой редактор:** все команды `zengine model ...` и C# API `ZEngine.Modeling` при открытом редакторе обновляют ассет через `AssetDatabase::invalidate_asset` — модель во вьюпорте перерисовывается на следующем кадре.
 
@@ -19,10 +21,12 @@
 | Семантический выбор | `facing` (с допуском), `outer` (отсев внутренних стенок полостей), `x`/`y`/`z`, `near`+`radius`, `extreme`, `boundary`, `sharp_deg`, `seam`, `tag`, `grow`/`shrink`, `edge_loop`, `edge_ring`, `boundary_loops`, строгая проверка `expect` |
 | Edit Mode | `extrude`, `extrude_along` (по 3D-пути с parallel-transport фреймом, масштабом, скручиванием, `circle`, Catmull-Rom), `extrude_edges`, `inset`, `bevel` (сегменты + профиль), `loop_cut`, `slice`, `connect`, `subdivide`, `bridge`, `bridge_faces`, `cap` (`strip`/`ngon`/`fan`), `spin` (тело вращения), `move`/`scale`/`rotate`/`align` (с proportional falloff и симметрией), `circle`, `dissolve`, `merge_by_distance`, `collapse`, `halve`, `recalc_normals`, `triangulate`, `quadrangulate` |
 | Модификаторы | `Mirror` (клиппинг + сварка), Catmull-Clark `Subdivision` (с semi-sharp `crease` и переносом UV/весов/морфов), `Solidify`, `Bevel`, `Array` (линейный/радиальный), `Decimate` (QEM), `WeightedNormals` |
-| Скульпт и ретопология | `grab`, `inflate`, `smooth` (Taubin без усадки и Laplacian), `flatten`, `scrape`, `crease`, `pinch`, `clay`, непрерывные штрихи `stroke`, ось симметрии, маски по тегам, `shrinkwrap` поверх BVH |
+| Скульпт и ретопология | `grab`, `inflate`, `smooth` (Taubin без усадки и Laplacian), `flatten`, `scrape`, `crease`, `pinch`, `clay`, непрерывные штрихи `stroke`, ось симметрии, маски по тегам и кривизне, локальная детализация, независимые слои, `shrinkwrap` поверх BVH, петли по анатомическим ориентирам и сшивка участков |
 | Объём и CSG | **Voxel Remesh** (SDF + Surface Nets → 100%-квад manifold-база, плавное слияние `smooth_union_k`), **CSG Boolean** (`union`, `difference`, `intersection`) |
-| Game-Ready | UV-швы (`auto_seams`), проекции (`box`, `planar`, `cylindrical`, `spherical`), конформная развёртка **LSCM** + упаковщик атласов с padding и texel density; **QEM LOD**; многопоточное **запекание карт** highpoly → lowpoly (`normal` MikkTSpace, `object_normal`, `ambient_occlusion`, `curvature`, `height`, `thickness`, `material_id`) с дилатацией краёв и генерацией `.meta` |
-| Персонажи и риг | Шаблоны скелета (`humanoid`, `quadruped`, `chain`), зеркалирование костей `_L`↔`_R`, авто-скиннинг с проверкой видимости и Лапласовой диффузией весов, правка и зеркалирование весов, создание и L/R-разделение морф-таргетов, lossless-импорт готовых `.glb`/`.fbx` |
+| Game-Ready | UV-швы (`auto_seams`), проекции (`box`, `planar`, `cylindrical`, `spherical`), конформная развёртка **LSCM** + упаковщик атласов с padding и texel density; QEM с контролем деформаций в позах, общий атлас персонажа, проверка стоимости LOD и запекание карт highpoly → lowpoly (`albedo`, `roughness`, `metallic`, `emissive`, `normal` MikkTSpace, `object_normal`, `ambient_occlusion`, `curvature`, `height`, `thickness`, `material_id`) с дилатацией краёв и генерацией `.meta` |
+| Персонажи и риг | Шаблоны скелета (`humanoid`, `quadruped`, `chain`), зеркалирование костей `_L`↔`_R`, авто-скиннинг с проверкой видимости и Лапласовой диффузией весов, правка и зеркалирование весов, создание и L/R-разделение морф-таргетов, IK/FK, ограничения суставов, корректирующие формы, виземы и импорт редактируемых сеток из `.glb`/`.fbx` |
+| Одежда и волосы | Плоские выкройки, складки, швы, оборки, вышивка, плетение и кружево. Пряди с редактируемым сечением, динамика в игре и направленные блики |
+| Промышленные детали | Эскизы с ограничениями, NURBS, фаски с заданным профилем, редактируемые булевы операции, крепёж, декали и износ |
 | Контроль качества и визуализация | `check` / `check_assembly` / `compare_snapshot` (manifold, дыры, нормали, бюджет треугольников, BVH `self_intersect`, `intersect`, `zfight`, `floating` с 3D-координатами проблем); быстрый CPU-рендерер листов видов (4+ вида, полигональная сетка, `clay`/`wireframe`/`normals`/`uv_checker`/`weights`, `highlight`, `focus`, плитки референсов, позы); GPU PBR-лист (`model pbr-sheet` / `--mode pbr`) |
 
 ## Работа через CLI (`zengine model`)
@@ -152,6 +156,9 @@ zengine -p C:\Games\Demo model sheet Assets/Newt.zmodel newt.png --mode color --
 | `albedo` | `color:[r,g,b]` в sRGB, 0–255 | Базовый цвет |
 | `normal` | `normal:[x,y,z]` в касательном пространстве, z ≥ 0, либо RGB `color` | Нормализованный вектор в RGB, нейтральный фон [128,128,255] |
 | `roughness` | `value` от 0 до 1, от гладкой до матовой поверхности | Канал G в metallic-roughness. R и B сохраняются, прежний множитель шероховатости учитывается в G |
+| `metallic` | `value` от 0 до 1 | Канал B в metallic-roughness. R и G сохраняются |
+| `occlusion` | `value` от 0 до 1 | Канал R карты окклюзии |
+| `emissive` | `color:[r,g,b]` в sRGB, 0–255 | Карта свечения с отдельным множителем материала |
 | `height` | `value` от 0 до 1, нейтральное значение 0.5 | Одноканальные данные в серой RGB-карте. При экспорте GLB индекс текстуры записан в `material.extras.zengineHeightTexture.index` |
 
 Укажите `base_value` для нового фона скалярной карты. Без него операция продолжит текущую карту. Команда `{"op":"displace","material":0,"level":3,"strength":0.04,"midlevel":0.5}` сдвигает вершины вдоль нормалей на разность между высотой и нейтральным уровнем, умноженную на `strength`. Отсчёты на UV-швах усредняются. Высота и нейтральный уровень квантованы до 8 бит. Смещение применяется один раз за операцию, повторные операции суммируются. Для воспроизведения рельефа в сторонних программах используйте `displace` до экспорта GLB. Само поле `extras` не включает смещение в других рендерах.

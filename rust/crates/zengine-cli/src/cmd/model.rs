@@ -68,7 +68,7 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             ("model.op", json!({ "model": model, "step": step_val, "dryRun": w.dry_run }))
         }
         ModelCmd::Batch { model, steps, w } => {
-            let steps_val = if steps.trim_start().starts_with('[') {
+            let steps_val = if steps.trim_start().starts_with('[') || steps.starts_with('@') {
                 parse_json_arg(steps, "steps")?
             } else {
                 Json::String(abs_if_outside(Path::new(steps)))
@@ -213,19 +213,6 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             raw,
             opts,
         } => {
-            if mode.as_deref() == Some("pbr") {
-                if level.is_some() {
-                    return err(Kind::Usage, "--level requires a CPU sheet mode");
-                }
-                if !picks.is_empty() {
-                    return err(Kind::Usage, "--pick requires a CPU sheet mode");
-                }
-                return run_live(
-                    g,
-                    "model.pbr_sheet",
-                    json!({ "model": model, "out": abs_if_outside(out), "tileSize": tile_size.unwrap_or(512) }),
-                );
-            }
             let mut m = match opts {
                 Some(s) => match parse_json_arg(s, "opts")? {
                     Json::Object(map) => map,
@@ -277,6 +264,15 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             }
             if *raw {
                 m.insert("evaluated".into(), json!(false));
+            }
+            if m.get("mode").and_then(Json::as_str) == Some("pbr") {
+                m.remove("mode");
+                let size = m.get("tile_size").and_then(Json::as_u64).unwrap_or(512);
+                return run_live(
+                    g,
+                    "model.pbr_sheet",
+                    json!({"model":model,"out":abs_if_outside(out),"tileSize":size,"opts":m}),
+                );
             }
             ("model.sheet", json!({ "model": model, "out": abs_if_outside(out), "opts": Json::Object(m) }))
         }

@@ -62,8 +62,8 @@ pub fn boolean(a: &BMesh, b: &BMesh, op: BoolOp, quadrangulate_coplanar: bool) -
     let tris_b = extract_split_tris(b);
 
     // Split triangles of A against planes of overlapping B triangles, and vice versa.
-    let split_a = split_against(&tris_a, &bvh_b);
-    let split_b = split_against(&tris_b, &bvh_a);
+    let split_a = split_against(&tris_a, &bvh_b)?;
+    let split_b = split_against(&tris_b, &bvh_a)?;
 
     let mut kept: Vec<SplitTri> = Vec::new();
 
@@ -119,7 +119,7 @@ pub fn boolean(a: &BMesh, b: &BMesh, op: BoolOp, quadrangulate_coplanar: bool) -
         let _ = out.add_face(&[v0, v1, v2], Some(&ls), t.material, t.smooth);
     }
 
-    ops::merge_by_distance(&mut out, 1e-4);
+    ops::merge_by_distance(&mut out, 4e-6);
     out.cleanup_loose();
     if quadrangulate_coplanar {
         ops::quadrangulate_faces(&mut out, 1.5);
@@ -144,87 +144,73 @@ fn extract_split_tris(mesh: &BMesh) -> Vec<SplitTri> {
     out
 }
 
-/// Splits each triangle in `tris` by the planes of all overlapping triangles in `other_bvh`.
-fn split_against(tris: &[SplitTri], other_bvh: &TriBvh) -> Vec<SplitTri> {
+/// Keep convex fragments as polygons until all cuts have been made. An
+/// early triangle fan introduces arbitrary diagonals which are split again
+/// by every subsequent plane and can create slivers at the weld tolerance.
+fn split_against(tris: &[SplitTri], other_bvh: &TriBvh) -> Result<Vec<SplitTri>> {
     let mut result = Vec::with_capacity(tris.len());
-    let mut work = Vec::new();
-    let mut next = Vec::new();
-
     for &t in tris {
         let tb = t.bounds();
-        let mut planes: Vec<(Vec3, Vec3, Aabb)> = Vec::new();
+        let mut planes = Vec::new();
         other_bvh.query_aabb(&tb, |idx| {
-            let ot = &other_bvh.tris[idx];
-            if ot.face_normal.length() > 1e-6 {
-                planes.push((ot.p0, ot.face_normal, ot.bounds));
+            let other = &other_bvh.tris[idx];
+            if other.face_normal.length() > 1e-6 {
+                planes.push((other.p0, other.face_normal, other.bounds));
             }
         });
         if planes.is_empty() {
             result.push(t);
             continue;
         }
-
-        work.clear();
-        work.push(t);
-        for (origin, normal, p_bounds) in planes {
-            next.clear();
-            for sub in &work {
-                if !aabb_overlaps(&sub.bounds(), &p_bounds) {
-                    next.push(*sub);
+        let mut work = vec![t.p.into_iter().zip(t.uv).collect::<Vec<_>>()];
+        for (origin, n, bounds) in planes {
+            let mut next = Vec::with_capacity(work.len());
+            for poly in work {
+                let mut region = Aabb::default();
+                for &(p, _) in &poly {
+                    region.encapsulate_point(p);
+                }
+                if !aabb_overlaps(&region, &bounds) {
+                    next.push(poly);
                     continue;
                 }
-                split_tri_by_plane(*sub, origin, normal, &mut next);
+                let dist = |p: Vec3| (p - origin).dot(n);
+                let eps = 1e-6;
+                if !poly.iter().any(|&(p, _)| dist(p) > eps) || !poly.iter().any(|&(p, _)| dist(p) < -eps) {
+                    next.push(poly);
+                    continue;
+                }
+                let mut positive = Vec::new();
+                let mut negative = Vec::new();
+                for (i, &(p, a)) in poly.iter().enumerate() {
+                    let (q, b) = poly[(i + 1) % poly.len()];
+                    let (u, v) = (dist(p), dist(q));
+                    if u >= -eps {
+                        positive.push((p, a));
+                    }
+                    if u <= eps {
+                        negative.push((p, a));
+                    }
+                    if (u > eps && v < -eps) || (u < -eps && v > eps) {
+                        let alpha = u / (u - v);
+                        let intersection = (p + (q - p) * alpha, a + (b - a) * alpha);
+                        positive.push(intersection);
+                        negative.push(intersection);
+                    }
+                }
+                next.push(positive);
+                next.push(negative);
             }
-            std::mem::swap(&mut work, &mut next);
-            if work.len() > 256 {
-                // Guard against degenerate plane cascades
-                break;
+            work = next;
+            if work.len() > 8192 || result.len() > 1_000_000 {
+                return Err(ModelError::topology("Boolean fragmentation limit exceeded"));
             }
         }
-        result.extend_from_slice(&work);
-    }
-    result
-}
-
-fn split_tri_by_plane(t: SplitTri, origin: Vec3, normal: Vec3, out: &mut Vec<SplitTri>) {
-    let eps = 1e-5f32;
-    let d = [(t.p[0] - origin).dot(normal), (t.p[1] - origin).dot(normal), (t.p[2] - origin).dot(normal)];
-    let has_pos = d.iter().any(|&v| v > eps);
-    let has_neg = d.iter().any(|&v| v < -eps);
-    if !has_pos || !has_neg {
-        out.push(t);
-        return;
-    }
-
-    let mut pos_poly: Vec<(Vec3, Vec2)> = Vec::with_capacity(4);
-    let mut neg_poly: Vec<(Vec3, Vec2)> = Vec::with_capacity(4);
-
-    for i in 0..3 {
-        let j = (i + 1) % 3;
-        let (pa, pb) = (t.p[i], t.p[j]);
-        let (ua, ub) = (t.uv[i], t.uv[j]);
-        let (da, db) = (d[i], d[j]);
-
-        if da > eps {
-            pos_poly.push((pa, ua));
-        } else if da < -eps {
-            neg_poly.push((pa, ua));
-        } else {
-            pos_poly.push((pa, ua));
-            neg_poly.push((pa, ua));
-        }
-
-        if (da > eps && db < -eps) || (da < -eps && db > eps) {
-            let alpha = (da / (da - db)).clamp(0.0, 1.0);
-            let pm = pa + (pb - pa) * alpha;
-            let um = ua + (ub - ua) * alpha;
-            pos_poly.push((pm, um));
-            neg_poly.push((pm, um));
+        for poly in work {
+            emit_fan(&poly, t.material, t.smooth, &mut result);
         }
     }
-
-    emit_fan(&pos_poly, t.material, t.smooth, out);
-    emit_fan(&neg_poly, t.material, t.smooth, out);
+    Ok(result)
 }
 
 fn emit_fan(poly: &[(Vec3, Vec2)], material: u16, smooth: bool, out: &mut Vec<SplitTri>) {
