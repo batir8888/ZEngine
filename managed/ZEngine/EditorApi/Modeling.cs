@@ -53,6 +53,9 @@ namespace ZEngine.Modeling
         public static JsonDocument ExportGlb(string modelPath, string outGlb)
             => Call("model.export", new { model = modelPath, @out = outGlb });
 
+        public static JsonDocument ExportMap(string modelPath, string outPng, string channel, int material = 0)
+            => Call("model.export", new { model = modelPath, @out = outPng, map = channel, material });
+
         public static JsonDocument UnwrapUv(string modelPath, string method = "lscm", string? part = null, int marginPx = 4, int atlasSize = 1024)
             => Call("model.uv", new { model = modelPath, action = "unwrap", part, method, marginPx, atlasSize });
 
@@ -184,6 +187,18 @@ namespace ZEngine.Modeling
         /// Paint an embedded albedo atlas in local space, with ordered brush layers.
         public ModelSession Paint(object[] layers, int material = 0, int size = 512, string? part = null, int[]? baseColor = null)
             => Step(new { op = "paint", part, material, size, layers, @base = baseColor });
+
+        public ModelSession PaintMap(string channel, object[] layers, int material = 0, int size = 512,
+            string? part = null, float? baseValue = null, int? level = null)
+            => Step(new { op = "paint", part, material, size, layers, channel, base_value = baseValue, level });
+
+        public ModelSession Multires(int? levels = null, int? level = null, object? sculpt = null,
+            string? part = null, bool clearLevel = false)
+            => Step(new { op = "multires", part, levels, level, sculpt, clear_level = clearLevel });
+
+        public ModelSession Displace(float strength, int material = 0, float midlevel = 0.5f,
+            string? part = null, int? level = null)
+            => Step(new { op = "displace", strength, material, midlevel, part, level });
 
         public ModelSession VoxelRemesh(float voxelSize = 0.05f, float smoothUnionK = 0f, string[]? mergeParts = null, string? part = null)
             => Step(new

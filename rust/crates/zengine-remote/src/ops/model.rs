@@ -364,6 +364,9 @@ fn op_modifier(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
             let mval =
                 p.get("modifier").ok_or_else(|| CliError::new(Kind::Usage, "modifier add requires 'modifier'"))?;
             let m: Modifier = from_json(mval, "modifier")?;
+            if matches!(m, Modifier::Multires { .. }) {
+                return err(Kind::Usage, "use model op with op=multires to allocate detail levels");
+            }
             part.modifiers.push(m);
         }
         "remove" => {
@@ -574,6 +577,7 @@ fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
                 if let Some(mat) = doc.materials.first_mut() {
                     match kind {
                         BakeMapKind::Normal => mat.normal_texture = Some(TextureSlot::Embedded(idx)),
+                        BakeMapKind::Height => mat.height_texture = Some(TextureSlot::Embedded(idx)),
                         BakeMapKind::AmbientOcclusion => mat.occlusion_texture = Some(TextureSlot::Embedded(idx)),
                         _ => {}
                     }
@@ -701,6 +705,7 @@ fn op_describe(ws: &Workspace, p: &Params) -> CliResult<Report> {
             "role": part.role,
             "visible": part.visible,
             "modifiers": part.modifiers.len(),
+            "detailVertices":zengine_model::multires::stack(part).map(|s|s.layers.iter().map(|l|l.len()).collect::<Vec<_>>()),
             "summary": m.describe(),
         }));
     }
@@ -767,6 +772,32 @@ fn op_sheet(ws: &Workspace, p: &Params) -> CliResult<Report> {
 fn op_export(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    if let Some(value) = p.get("map").filter(|v| !v.is_null()) {
+        let channel: zengine_model::paint::Channel = from_json(value, "map")?;
+        let material: u16 = match p.get("material").filter(|v| !v.is_null()) {
+            Some(v) => from_json(v, "material")?,
+            None => 0,
+        };
+        let (path, rel) = resolve_model_path(ws, p.str("out")?, Some("png"));
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("png")) {
+            return err(Kind::Usage, "map export requires a .png output");
+        }
+        let img = zengine_model::paint::map_image(&doc, material, channel).map_err(map_err)?;
+        let guid = if dry {
+            None
+        } else {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| CliError::new(Kind::Internal, e.to_string()))?;
+            }
+            std::fs::write(&path, bake::encode_png(&img).map_err(map_err)?)
+                .map_err(|e| CliError::new(Kind::Internal, e.to_string()))?;
+            notify_asset_changed(ws, rel.as_deref())
+        };
+        return Ok(report(
+            json!({"path":path,"map":channel,"material":material,"width":img.width(),"height":img.height(),"guid":guid,"dryRun":dry}),
+            format!("Exported {channel:?} map to '{}'", path.display()),
+        ));
+    }
     let (out_abs, out_rel) = resolve_model_path(ws, p.str("out")?, Some("glb"));
     let guid = if !dry {
         glb::export_glb_file(&doc, &out_abs).map_err(map_err)?;

@@ -202,6 +202,7 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             model,
             out,
             mode,
+            level,
             tile_size,
             views,
             picks,
@@ -213,6 +214,9 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             opts,
         } => {
             if mode.as_deref() == Some("pbr") {
+                if level.is_some() {
+                    return err(Kind::Usage, "--level requires a CPU sheet mode");
+                }
                 if !picks.is_empty() {
                     return err(Kind::Usage, "--pick requires a CPU sheet mode");
                 }
@@ -231,6 +235,9 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             };
             if let Some(md) = mode {
                 m.insert("mode".into(), json!(md));
+            }
+            if let Some(level) = level {
+                m.insert("level".into(), json!(level));
             }
             if let Some(ts) = tile_size {
                 m.insert("tile_size".into(), json!(ts));
@@ -280,9 +287,10 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
                 json!({ "model": model, "out": abs_if_outside(out), "tileSize": tile_size }),
             );
         }
-        ModelCmd::Export { model, out, w } => {
-            ("model.export", json!({ "model": model, "out": abs_if_outside(out), "dryRun": w.dry_run }))
-        }
+        ModelCmd::Export { model, out, map, material, w } => (
+            "model.export",
+            json!({ "model": model, "out": abs_if_outside(out), "map":map,"material":material, "dryRun": w.dry_run }),
+        ),
     };
     run_method(g, method, params)
 }

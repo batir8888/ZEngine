@@ -25,6 +25,7 @@ pub fn evaluate_modifiers(base: &BMesh, modifiers: &[Modifier]) -> Result<BMesh>
 
 pub fn apply_modifier(mesh: &BMesh, modifier: &Modifier) -> Result<BMesh> {
     match modifier {
+        Modifier::Multires { stack } => stack.evaluate(mesh, stack.layers.len()),
         Modifier::Mirror { axis, clip, merge_dist } => Ok(apply_mirror(mesh, *axis, *clip, *merge_dist)),
         Modifier::Subdivision { levels, use_creases } => Ok(apply_catmull_clark(mesh, *levels, *use_creases)),
         Modifier::Solidify { thickness, offset, fill_rim } => apply_solidify(mesh, *thickness, *offset, *fill_rim),
@@ -98,7 +99,7 @@ pub fn apply_catmull_clark(mesh: &BMesh, levels: u32, use_creases: bool) -> BMes
     cur
 }
 
-fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
+pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
     if mesh.face_count() == 0 {
         return mesh.clone();
     }
@@ -277,7 +278,14 @@ fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
     }
 
     let mut e_out: FastMap<EdgeId, VertId> = FastMap::default();
-    for eid in mesh.edge_ids() {
+    // Wire meshes rebuild edges in face order. Stable endpoint order makes saved
+    // subdivision detail indices independent of the original edge creation order.
+    let mut edges: Vec<_> = mesh.edge_ids().collect();
+    edges.sort_unstable_by_key(|&eid| {
+        let [a, b] = mesh.edge(eid).unwrap().verts;
+        (a.min(b), a.max(b))
+    });
+    for eid in edges {
         let nvid = out.add_vert_with_weights(edge_pt[&eid], edge_weights[&eid].clone());
         for (mi, &d) in edge_morphs[&eid].iter().enumerate() {
             if d.length() > 1e-7 {

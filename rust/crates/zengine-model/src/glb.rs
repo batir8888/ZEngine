@@ -238,6 +238,11 @@ pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
         {
             m["occlusionTexture"] = json!({ "index": idx });
         }
+        if let Some(TextureSlot::Embedded(idx)) = &mat.height_texture
+            && *idx < gltf_textures.len()
+        {
+            m["extras"] = json!({"zengineHeightTexture": {"index":idx}});
+        }
         gltf_materials.push(m);
     }
 

@@ -14,6 +14,7 @@ pub mod document;
 pub mod glb;
 pub mod lod;
 pub mod modifiers;
+pub mod multires;
 pub mod ops;
 pub mod paint;
 pub mod primitives;
