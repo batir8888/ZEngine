@@ -515,26 +515,47 @@ float4 PSBright(FsOut i) : SV_Target {
 }
 float4 PSBlur(FsOut i) : SV_Target {
     float2 d = p2.zw * p2.xy;
-    float3 c = hdrTex.Sample(samPostLin, i.uv).rgb * 0.227027;
-    c += hdrTex.Sample(samPostLin, i.uv + d * 1.384615).rgb * 0.316216;
-    c += hdrTex.Sample(samPostLin, i.uv - d * 1.384615).rgb * 0.316216;
-    c += hdrTex.Sample(samPostLin, i.uv + d * 3.230769).rgb * 0.070270;
-    c += hdrTex.Sample(samPostLin, i.uv - d * 3.230769).rgb * 0.070270;
+    if (p14.z > 0.5) {
+        // Depth-aware (bilateral) blur for SSAO so occlusion does not bleed across silhouettes.
+        float cDist = length(WorldFromDepth(i.uv, SceneDepth(i.uv)) - p7.yzw);
+        float thresh = 0.04 * cDist + 0.05;
+        static const float offsets[5] = { 0.0, 1.384615, -1.384615, 3.230769, -3.230769 };
+        static const float weights[5] = { 0.227027, 0.316216, 0.316216, 0.070270, 0.070270 };
+        float3 sum = hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb * weights[0];
+        float total = weights[0];
+        [unroll] for (int k = 1; k < 5; ++k) {
+            float2 suv = i.uv + d * offsets[k];
+            float sDist = length(WorldFromDepth(suv, SceneDepth(suv)) - p7.yzw);
+            float w = weights[k] * saturate(1.0 - abs(sDist - cDist) / thresh);
+            sum += hdrTex.SampleLevel(samPostLin, suv, 0).rgb * w;
+            total += w;
+        }
+        return float4(sum / max(total, 1e-5), 1.0);
+    }
+    float3 c = hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb * 0.227027;
+    c += hdrTex.SampleLevel(samPostLin, i.uv + d * 1.384615, 0).rgb * 0.316216;
+    c += hdrTex.SampleLevel(samPostLin, i.uv - d * 1.384615, 0).rgb * 0.316216;
+    c += hdrTex.SampleLevel(samPostLin, i.uv + d * 3.230769, 0).rgb * 0.070270;
+    c += hdrTex.SampleLevel(samPostLin, i.uv - d * 3.230769, 0).rgb * 0.070270;
     return float4(c, 1.0);
 }
 // The target's image so far into the HDR buffer (a camera that keeps the colour of the cameras before it).
 float4 PSCopy(FsOut i) : SV_Target { return float4(hdrTex.Sample(samPostLin, i.uv).rgb, 1.0); }
+float Hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
 // A decoded image to a target that does not encode (the sRGB back buffer of OpenGL to the window): the sRGB curve the
 // hardware decoded it with, so the pixels come out as they are stored.
 float3 EncodeSrgb(float3 c) {
     c = saturate(c);
     return c <= 0.0031308 ? c * 12.92 : 1.055 * pow(c, 1.0 / 2.4) - 0.055;
 }
+float3 DecodeSrgb(float3 c) {
+    c = saturate(c);
+    return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
+}
 float4 PSEncode(FsOut i) : SV_Target { return float4(EncodeSrgb(hdrTex.Sample(samPostLin, i.uv).rgb), 1.0); }
 // The reverse: an encoded image to a target that encodes (gamma-space UI back into the sRGB back buffer of OpenGL).
 float4 PSDecode(FsOut i) : SV_Target {
-    float3 c = saturate(hdrTex.Sample(samPostLin, i.uv).rgb);
-    return float4(c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4), 1.0);
+    return float4(DecodeSrgb(hdrTex.Sample(samPostLin, i.uv).rgb), 1.0);
 }
 // SMAA 1x High (Jimenez, Echevarria, Sousa, Gutierrez, "Enhanced Subpixel Morphological Antialiasing", 2012):
 // edges of the image, orthogonal + diagonal pattern coverage (computed analytically without LUT textures, plus
@@ -734,11 +755,17 @@ float4 PSSmaaBlend(FsOut i) : SV_Target {
         dir = float2(p2.z, 0.0);
     }
     float sum = w.x + w.y;
-    if (sum < 1e-5) return float4(hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb, 1.0);
-    // A linear sample off the centre by w is the pixel mixed with its neighbour by w.
-    float3 a = hdrTex.SampleLevel(samPostLin, i.uv + dir * w.x, 0).rgb;
-    float3 b = hdrTex.SampleLevel(samPostLin, i.uv - dir * w.y, 0).rgb;
-    return float4((a * w.x + b * w.y) / sum, 1.0);
+    float3 res;
+    if (sum < 1e-5) {
+        res = hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb;
+    } else {
+        // A linear sample off the centre by w is the pixel mixed with its neighbour by w.
+        float3 a = hdrTex.SampleLevel(samPostLin, i.uv + dir * w.x, 0).rgb;
+        float3 b = hdrTex.SampleLevel(samPostLin, i.uv - dir * w.y, 0).rgb;
+        res = (a * w.x + b * w.y) / sum;
+    }
+    if (p5.y > 0.0) res = max(res + (Hash(i.uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
+    return float4(res, 1.0);
 }
 // FXAA (after FXAA 3.11 "quality", Timothy Lottes): edge-directed anti-aliasing of the finished image in gamma
 // space (t0, the target's UNORM view). p2.zw: one texel.
@@ -756,7 +783,11 @@ float4 PSFxaa(FsOut i) : SV_Target {
     float lMax = max(lM, max(max(lN, lS), max(lW, lE)));
     float range = lMax - lMin;
     if (range < max(0.0312, lMax * 0.125)) {
-        return float4(rgbM, 1.0);
+        float3 res = rgbM;
+        if (p5.y > 0.0) {
+            res = EncodeSrgb(max(DecodeSrgb(res) + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0));
+        }
+        return float4(res, 1.0);
     }
     float lNW = FxaaLuma(uv + float2(-t.x, -t.y));
     float lNE = FxaaLuma(uv + float2(t.x, -t.y));
@@ -805,10 +836,13 @@ float4 PSFxaa(FsOut i) : SV_Target {
     float s2 = (-2.0 * s1 + 3.0) * s1 * s1;
     fin = max(fin, s2 * s2 * 0.75);
     float2 fuv = uv + (horz ? float2(0.0, fin * stepLen) : float2(fin * stepLen, 0.0));
-    return float4(hdrTex.SampleLevel(samPostLin, fuv, 0).rgb, 1.0);
+    float3 res = hdrTex.SampleLevel(samPostLin, fuv, 0).rgb;
+    if (p5.y > 0.0) {
+        res = EncodeSrgb(max(DecodeSrgb(res) + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0));
+    }
+    return float4(res, 1.0);
 }
 float3 ACES(float3 x) { return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)); }
-float Hash(float2 p) { return frac(sin(dot(p, float2(12.9898, 78.233))) * 43758.5453); }
 
 // Screen-space ambient occlusion from depth only (normals from depth derivatives).
 float4 PSSsao(FsOut i) : SV_Target {
@@ -859,7 +893,7 @@ float4 PSSsr(FsOut i) : SV_Target {
     if (d >= 0.99999) return 0;
     uint2 materialSize;
     extraTex.GetDimensions(materialSize.x, materialSize.y);
-    float4 g = extraTex.Load(int3(clamp(i.uv + p14.zw, 0.0, 0.9999) * materialSize, 0));
+    float4 g = extraTex.Load(int3(clamp(i.uv, 0.0, 0.9999) * materialSize, 0));
     if (g.z < 0.05) return 0;
     float3 p = WorldFromDepth(i.uv, d);
     float3 n = DecodeNormal(g.xy);
@@ -871,7 +905,9 @@ float4 PSSsr(FsOut i) : SV_Target {
     float gloss = g.z * g.z * (p9.w > 0.5 ? smoothstep(0.55, 0.8, g.z) : 1.0);
     if (p9.w > 0.5 && gloss * f * p10.x < 0.02) return 0;
     int steps = max((int)p10.w, 1);
-    float jitter = p9.w > 0.5 ? GradientNoise(i.pos.xy) : Hash(i.pos.xy + p5.z);
+    float jitter = p14.z > 0.5
+        ? frac(GradientNoise(i.pos.xy) + frac(p5.z * 60.0) * 0.61803399)
+        : GradientNoise(i.pos.xy);
     float3 start = p + n * 0.02;
     float2 hitUv = 0;
     float hitT = -1;
@@ -1209,7 +1245,7 @@ Texture2D exposureTex : register(t6);   // PSComposite: the state of PSExposure
 // that, what is reflected on a floor would spill over what stands in front of it. Weighted by alpha, or the colour would
 // darken towards texels that found nothing.
 float4 SsrUpsampled(float2 uv) {
-    if (extraTex.Sample(samPostLin, uv).a <= 0.0) return 0;
+    if (extraTex.SampleLevel(samPostLin, uv, 0).a <= 0.0) return 0;
     float centre = length(WorldFromDepth(uv, SceneDepth(uv)) - p7.yzw);
     float2 size = floor(p9.xy * 0.5);
     float2 at = uv * size - 0.5;
@@ -1231,6 +1267,18 @@ float4 SsrUpsampled(float2 uv) {
         }
     }
     return float4(colour / max(alpha, 1e-5), alpha / max(total, 1e-5));
+}
+
+// Applies screen-space ambient occlusion and reflections to the HDR scene image before temporal anti-aliasing,
+// bloom, depth of field, motion blur and automatic exposure.
+float4 PSScreenLighting(FsOut i) : SV_Target {
+    float3 base = hdrTex.SampleLevel(samPostLin, i.uv, 0).rgb;
+    if (p4.y > 0.5) base *= lerp(1.0, aoTex.SampleLevel(samPostLin, i.uv, 0).r, p4.z);
+    if (p8.w > 0.5) {
+        float4 refl = p9.w > 0.5 ? SsrUpsampled(i.uv) : extraTex.SampleLevel(samPostLin, i.uv, 0);
+        base = lerp(base, refl.rgb, refl.a);
+    }
+    return float4(base, 1.0);
 }
 
 float4 PSComposite(FsOut i) : SV_Target {
@@ -1265,11 +1313,6 @@ float4 PSComposite(FsOut i) : SV_Target {
         float ld = dot(w - p7.yzw, p8.xyz);
         float coc = saturate((abs(ld - p3.y) - p3.z) / max(p3.z, 1e-3)) * p3.w;
         base = lerp(base, dofTex.Sample(samPostLin, uv).rgb, coc);
-    }
-    if (p4.y > 0.5) base *= lerp(1.0, aoTex.Sample(samPostLin, uv).r, p4.z);
-    if (p8.w > 0.5) {   // screen-space reflections
-        float4 refl = p9.w > 0.5 ? SsrUpsampled(uv) : extraTex.Sample(samPostLin, uv);
-        base = lerp(base, refl.rgb, refl.a);
     }
 
     float3 c = base * p0.x;
