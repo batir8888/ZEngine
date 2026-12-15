@@ -11,6 +11,8 @@
 План и его история — в [CLI-PLAN.md](CLI-PLAN.md) (реализованы все пять этапов). Справочник всех команд и флагов —
 [CLI-REFERENCE.md](CLI-REFERENCE.md): он генерируется `zengine commands --markdown`, тест проверяет, что он актуален.
 Агентам: `zengine skill show` печатает инструкцию, `zengine skill install` кладёт её в проект.
+Для создания и проверки 3D-ассетов в Codex есть отдельный [скилл zengine-modeling](../tools/skills/zengine-modeling/SKILL.md)
+с рецептом полой вазы и скриптом, который проверяет сетку и рендерит листы видов.
 
 ## Контракт вывода
 

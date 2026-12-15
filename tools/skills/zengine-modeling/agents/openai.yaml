@@ -1,0 +1,4 @@
+interface:
+  display_name: "Моделирование в ZEngine"
+  short_description: "Создание и правка 3D-моделей по рецептам и референсам"
+  default_prompt: "Используй $zengine-modeling, чтобы создать в ZEngine настольную лампу, проверить её с разных сторон и сохранить рецепт и .zmodel."
