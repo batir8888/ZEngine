@@ -58,7 +58,7 @@ fn file_texture(t: &ufbx::Texture) -> Option<&ufbx::Texture> {
 
 /// Pixels of a texture: embedded content, else the file at its absolute path, its path relative to the FBX, or its
 /// name next to the FBX (also in a "textures" folder), as exporters often store paths of another machine.
-fn load_texture(t: &ufbx::Texture, base_dir: &Path) -> Option<Texture> {
+fn load_texture(t: &ufbx::Texture, base_dir: &Path) -> Option<(Texture, Arc<[u8]>)> {
     let mut data: Vec<u8> = t.content.to_vec();
     if data.is_empty()
         && let Some(v) = &t.video
@@ -68,14 +68,14 @@ fn load_texture(t: &ufbx::Texture, base_dir: &Path) -> Option<Texture> {
     if data.is_empty() {
         data = texture_file_candidates(t, base_dir)
             .iter()
-            .filter(|p| !p.as_os_str().is_empty() && p.is_file())
+            .filter(|p| !p.as_os_str().is_empty() && files::is_file(p))
             .find_map(|p| files::read_binary_file(p).ok().filter(|d| !d.is_empty()))?;
     }
     let (width, height, rgba) = decode_image_bytes(&data).ok()?;
     // The file's name reads better than the element's (exporters name them "base_color_texture" and the like).
     let stem = Path::new(&*t.filename.replace('\\', "/")).file_stem().map(|s| s.to_string_lossy().into_owned());
     let name = stem.filter(|s| !s.is_empty()).unwrap_or_else(|| t.element.name.to_string());
-    Some(Texture { name, width, height, rgba, ..Default::default() })
+    Some((Texture { name, width, height, rgba, ..Default::default() }, Arc::from(data)))
 }
 
 fn convert_material(
@@ -286,7 +286,16 @@ pub fn load_fbx(file: &Path, model_ref: &str) -> Result<ModelData, String> {
             continue;
         }
         tex_index.insert(t.element.typed_id, model.textures.len());
-        model.textures.push(load_texture(t, &base_dir).map(Arc::new));
+        match load_texture(t, &base_dir) {
+            Some((tex, raw)) => {
+                model.textures.push(Some(Arc::new(tex)));
+                model.texture_sources.push(Some(raw));
+            }
+            None => {
+                model.textures.push(None);
+                model.texture_sources.push(None);
+            }
+        }
     }
 
     // ---- materials

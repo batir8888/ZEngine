@@ -617,7 +617,9 @@ namespace ZEngine.InputSystem
         public static InputActionAsset Load(string projectRelativePath)
         {
             string root = Path.GetDirectoryName(Application.dataPath.TrimEnd('/', '\\')) ?? "";
-            var asset = FromJson(File.ReadAllText(Path.Combine(root, projectRelativePath)));
+            string full = Path.Combine(root, projectRelativePath);
+            string json = ZEngine.Interop.Native.VfsReadText(full) ?? File.ReadAllText(full);
+            var asset = FromJson(json);
             if (asset.name.Length == 0) asset.name = Path.GetFileNameWithoutExtension(projectRelativePath);
             return asset;
         }

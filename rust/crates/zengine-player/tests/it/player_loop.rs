@@ -87,3 +87,70 @@ fn headless_player_runs_frames() {
     }
     assert!(!frames.join("frame_000005.png").exists());
 }
+
+#[test]
+fn headless_player_runs_from_game_pak() {
+    if !gpu_available() {
+        return;
+    }
+    use std::io::Write;
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src_project");
+    write_project(&src, &mut camera_scene(Color::rgba(0.0, 1.0, 0.0, 1.0)));
+
+    // Pack the project's Assets/ and ProjectSettings/ into a deflated ZENGPAK2 game.pak in a clean build folder.
+    let mut files = Vec::new();
+    let mut stack = vec![src.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() {
+                let rel = p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                files.push((rel, std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let packed_dir = dir.path().join("packed_game");
+    std::fs::create_dir_all(&packed_dir).unwrap();
+    let mut index = Vec::new();
+    let mut blobs = Vec::new();
+    for (rel, data) in &files {
+        let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(data).unwrap();
+        let comp = z.finish().unwrap();
+        index.push(serde_json::json!({"path": rel, "size": data.len(), "packed": comp.len()}));
+        blobs.push(comp);
+    }
+    let idx = serde_json::to_vec(&index).unwrap();
+    let mut pak = std::fs::File::create(packed_dir.join("game.pak")).unwrap();
+    pak.write_all(zengine_core::pak::PAK_MAGIC).unwrap();
+    pak.write_all(&(idx.len() as u32).to_le_bytes()).unwrap();
+    pak.write_all(&idx).unwrap();
+    for b in blobs {
+        pak.write_all(&b).unwrap();
+    }
+    drop(pak);
+
+    assert!(!packed_dir.join("Assets").exists());
+    assert!(!packed_dir.join("ProjectSettings").exists());
+
+    let shot = dir.path().join("pak_shot.png");
+    let mut args = Args::parse(["x", "--headless", "--frames", "2", "--width", "64", "--height", "48"], &packed_dir);
+    args.screenshot = shot.clone();
+    assert_eq!(zengine_player::run(args, &packed_dir), EXIT_OK);
+    assert!(!packed_dir.join("Assets").exists(), "packed run must not create an empty Assets/ folder");
+
+    let bytes = std::fs::read(&shot).expect("screenshot written from game.pak run");
+    let (w, h, px) = zengine_assets::import::decode_image_bytes(&bytes).unwrap();
+    assert_eq!((w, h), (64, 48));
+    let pixel = |x: usize, y: usize| -> [u8; 4] { px[(y * 64 + x) * 4..][..4].try_into().unwrap() };
+    let corner = pixel(1, 1);
+    assert!(corner[1] > 150 && corner[0] < 40 && corner[2] < 40, "corner {corner:?}");
+    let centre = pixel(32, 24);
+    assert!(centre[0] > centre[1] && centre[0] > centre[2], "centre {centre:?}");
+}

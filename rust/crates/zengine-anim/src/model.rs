@@ -147,7 +147,7 @@ impl DerefMut for ModelClips {
     }
 }
 
-#[derive(Clone, Debug, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ModelLods {
     pub nodes: Vec<usize>,
     pub heights: Vec<f32>,
@@ -165,6 +165,9 @@ pub struct ModelData {
     /// Optional embedded displacement-map indices for editable GLB round trips.
     pub height_maps: Vec<Option<usize>>,
     pub textures: Vec<Option<Arc<Texture>>>,
+    /// Original encoded bytes (PNG/JPEG/WebP) corresponding to `textures`, kept so `model.pmdl` cache
+    /// does not re-encode JPEGs into bloated PNGs.
+    pub texture_sources: Vec<Option<Arc<[u8]>>>,
     /// Curve paths are relative to the instantiated root object.
     pub clips: ModelClips,
     pub character: Option<Arc<crate::character::Character>>,
@@ -528,7 +531,7 @@ fn read_glb(bytes: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     (json, bin)
 }
 
-fn load_texture_slot(r: &GltfReader, im: &Json) -> Option<Arc<Texture>> {
+fn load_texture_slot(r: &GltfReader, im: &Json) -> Option<(Arc<Texture>, Arc<[u8]>)> {
     let mut data = Vec::new();
     if let Some(uri) = im.get("uri").and_then(Json::as_str) {
         if uri.starts_with("data:") {
@@ -548,7 +551,24 @@ fn load_texture_slot(r: &GltfReader, im: &Json) -> Option<Arc<Texture>> {
     if rgba.is_empty() {
         return None;
     }
-    Some(Arc::new(Texture { name: get_str(obj(im), "name", "Image"), width, height, rgba, ..Default::default() }))
+    let tex = Arc::new(Texture { name: get_str(obj(im), "name", "Image"), width, height, rgba, ..Default::default() });
+    Some((tex, Arc::from(data)))
+}
+
+/// External `.bin` buffer files referenced by a `.gltf` JSON file.
+pub fn gltf_external_buffers(file: &Path) -> Vec<PathBuf> {
+    if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("gltf")) {
+        return Vec::new();
+    }
+    let Ok(text) = files::read_text_file(file) else { return Vec::new() };
+    let Ok(doc) = serde_json::from_str::<Json>(&text) else { return Vec::new() };
+    let base = file.parent().map(Path::to_owned).unwrap_or_default();
+    array(&doc, "buffers")
+        .iter()
+        .filter_map(|b| b.get("uri").and_then(Json::as_str))
+        .filter(|uri| !uri.starts_with("data:"))
+        .map(|uri| base.join(url_decode(uri)))
+        .collect()
 }
 
 /// Image files a model (.gltf, .glb, .fbx) loads from disk itself: glTF images with an external `uri`, resolved
@@ -608,11 +628,16 @@ pub fn load_gltf_bytes(bytes: &[u8], name: &str, base_dir: &Path, model_ref: &st
         model.character = Some(Arc::new(c));
     }
     // ---- textures
-    let images: Vec<Option<Arc<Texture>>> = array(doc, "images").iter().map(|im| load_texture_slot(&r, im)).collect();
-    model.textures = array(doc, "textures")
-        .iter()
-        .map(|t| index(t, "source").and_then(|s| images.get(s).cloned().flatten()))
-        .collect();
+    let images: Vec<_> = array(doc, "images").iter().map(|im| load_texture_slot(&r, im)).collect();
+    for t in array(doc, "textures") {
+        if let Some((tex, raw)) = index(t, "source").and_then(|s| images.get(s).cloned().flatten()) {
+            model.textures.push(Some(tex));
+            model.texture_sources.push(Some(raw));
+        } else {
+            model.textures.push(None);
+            model.texture_sources.push(None);
+        }
+    }
 
     // ---- materials
     let tex_ref = |slot: Option<&Json>| -> Option<String> {

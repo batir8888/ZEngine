@@ -6,12 +6,15 @@
 //! [`install`]. Without it, models and clips are loaded but not cached.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use zengine_assets::{AssetDatabase, AssetType, Material, Mesh, SubAssetProvider, Texture};
+use zengine_assets::{AssetDatabase, AssetRecord, AssetType, Material, Mesh, SubAssetProvider, Texture};
 use zengine_core::{Guid, Json, files, log_error};
 
+use crate::cache::{
+    MODEL_CACHE_FILE, model_cache_current, model_settings_hash, model_source_stamp, read_model_cache, write_model_cache,
+};
 use crate::clip::AnimationClip;
 use crate::controller::AnimatorController;
 use crate::fbx::load_fbx;
@@ -58,31 +61,48 @@ fn sub_index(sub: &str, prefix: &str) -> Option<usize> {
     sub.strip_prefix(prefix)?.parse().ok()
 }
 
+fn load_model_from_source(file: &Path, guid: &str) -> Result<ModelData, String> {
+    let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if ext == "fbx" {
+        load_fbx(file, guid)
+    } else if ext == "zmodel" {
+        // Packed game builds ship compiled GLB bytes under the `.zmodel` path so players stay lean.
+        let is_packed_glb = files::read_binary_file(file).is_ok_and(|b| b.starts_with(b"glTF"));
+        if is_packed_glb {
+            load_gltf(file, guid)
+        } else if let Some(loader) = ZMODEL_LOADER.get() {
+            loader(file, guid)
+        } else {
+            Err("no .zmodel loader registered in this binary".into())
+        }
+    } else {
+        load_gltf(file, guid)
+    }
+}
+
 fn import_model(db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
     let path = db.path_from_ref(guid);
     if path.is_empty() {
         return None;
     }
     let file = db.absolute_path(&path);
-    let ext = file.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    let loaded = if ext == "fbx" {
-        load_fbx(&file, guid)
-    } else if ext == "zmodel" {
-        // Packed game builds ship compiled GLB bytes under the `.zmodel` path so players stay lean.
-        let is_packed_glb = files::read_binary_file(&file).is_ok_and(|b| b.starts_with(b"glTF"));
-        if is_packed_glb {
-            load_gltf(&file, guid)
-        } else if let Some(loader) = ZMODEL_LOADER.get() {
-            loader(&file, guid)
-        } else {
-            Err("no .zmodel loader registered in this binary".into())
-        }
-    } else {
-        load_gltf(&file, guid)
-    };
-    match loaded {
+    let cache = db.imported_dir(guid).join(MODEL_CACHE_FILE);
+    let stamp = model_source_stamp(&file);
+    let settings = model_import_settings(db, &path);
+    let shash = model_settings_hash(&settings, guid);
+    if let Some(cached) = read_model_cache(&cache, stamp, shash) {
+        return Some(Arc::new(cached));
+    }
+    if stamp == 0 {
+        log_error!("Failed to import model '{path}': source and import cache are missing");
+        return None;
+    }
+    match load_model_from_source(&file, guid) {
         Ok(mut m) => {
-            apply_model_import_settings(&mut m, &model_import_settings(db, &path));
+            apply_model_import_settings(&mut m, &settings);
+            if !files::has_pak(db.project_root()) {
+                write_model_cache(&cache, stamp, shash, &m);
+            }
             Some(Arc::new(m))
         }
         Err(e) => {
@@ -90,6 +110,49 @@ fn import_model(db: &AssetDatabase, guid: &str) -> Option<Arc<ModelData>> {
             None
         }
     }
+}
+
+/// Brings the `Library/Imported/<guid>/model.pmdl` import caches of `guids` up to date on worker threads without
+/// holding every decoded model in memory at once. Returns how many models were freshly imported.
+pub fn import_models(db: &AssetDatabase, guids: &[String]) -> usize {
+    let jobs: Vec<_> = guids
+        .iter()
+        .filter_map(|guid| {
+            let path = db.path_from_ref(guid);
+            if path.is_empty() {
+                return None;
+            }
+            let file = db.absolute_path(&path);
+            let stamp = model_source_stamp(&file);
+            if stamp == 0 {
+                return None;
+            }
+            let settings = model_import_settings(db, &path);
+            let shash = model_settings_hash(&settings, guid);
+            let cache = db.imported_dir(guid).join(MODEL_CACHE_FILE);
+            if model_cache_current(&cache, stamp, shash) {
+                return None;
+            }
+            Some((guid.clone(), path, file, cache, settings, stamp, shash))
+        })
+        .collect();
+    if jobs.is_empty() {
+        return 0;
+    }
+    let imported = std::sync::atomic::AtomicUsize::new(0);
+    zengine_platform::JobSystem::get().parallel_for(jobs.len(), |i| {
+        let (guid, path, file, cache, settings, stamp, shash) = &jobs[i];
+        match load_model_from_source(file, guid) {
+            Ok(mut m) => {
+                apply_model_import_settings(&mut m, settings);
+                if write_model_cache(cache, *stamp, *shash, &m) {
+                    imported.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(e) => log_error!("Failed to import model '{path}': {e}"),
+        }
+    });
+    imported.into_inner()
 }
 
 impl AnimAssets {
@@ -161,6 +224,22 @@ impl SubAssetProvider for AnimAssets {
 
     fn clone_for_render(&self) -> Option<Box<dyn SubAssetProvider>> {
         Some(Box::new(self.clone()))
+    }
+
+    fn current_import_cache(&self, db: &AssetDatabase, rec: &AssetRecord) -> Option<PathBuf> {
+        if rec.asset_type != AssetType::Model {
+            return None;
+        }
+        let file = db.absolute_path(&rec.path);
+        let stamp = model_source_stamp(&file);
+        if stamp == 0 {
+            return None;
+        }
+        let guid = rec.guid.to_string();
+        let settings = model_import_settings(db, &rec.path);
+        let shash = model_settings_hash(&settings, &guid);
+        let cache = db.imported_dir(&guid).join(MODEL_CACHE_FILE);
+        model_cache_current(&cache, stamp, shash).then_some(cache)
     }
 }
 

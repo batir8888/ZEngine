@@ -4,10 +4,35 @@
 //!
 //! Decoders run on the main thread (opening, prefill) and the streaming worker, never in the output callback.
 
-use std::fs::File;
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+use zengine_core::files::{self, FileReader};
+
+struct VfsMediaSource(FileReader);
+
+impl Read for VfsMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl Seek for VfsMediaSource {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.0.seek(pos)
+    }
+}
+
+impl MediaSource for VfsMediaSource {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.0.byte_len()
+    }
+}
 
 use opus_decoder::OpusDecoder;
 use symphonia::core::codecs::audio::well_known::{
@@ -90,7 +115,7 @@ impl StreamDecoder {
     pub fn open(origin: Origin, mono: bool) -> Option<Self> {
         let (source, ext): (Box<dyn MediaSource>, String) = match &origin {
             Origin::Memory(bytes, ext) => (Box::new(Cursor::new(bytes.clone())), ext.clone()),
-            Origin::File(path) => (Box::new(File::open(path).ok()?), extension(path)),
+            Origin::File(path) => (Box::new(VfsMediaSource(files::open_reader(path).ok()?)), extension(path)),
         };
         let mut hint = Hint::new();
         if !ext.is_empty() {
@@ -243,7 +268,7 @@ pub fn clip_info(path: &Path) -> Option<ClipInfo> {
     if !ext.is_empty() {
         hint.with_extension(&ext);
     }
-    let mss = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
+    let mss = MediaSourceStream::new(Box::new(VfsMediaSource(files::open_reader(path).ok()?)), Default::default());
     let reader =
         symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()).ok()?;
     let track = reader.default_track(TrackType::Audio)?;

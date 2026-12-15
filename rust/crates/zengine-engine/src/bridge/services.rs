@@ -114,6 +114,17 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
         return prefs(e, op, k, v, f, r);
     }
     match s {
+        "fs.exists" => return i32::from(!k.is_empty() && files::is_file(k)),
+        "fs.readText" => {
+            return if k.is_empty() { 0 } else { files::read_text_file(k).ok().map_or(0, |t| r.large(&t)) };
+        }
+        "fs.readBase64" => {
+            return if k.is_empty() {
+                0
+            } else {
+                files::read_binary_file(k).ok().map_or(0, |b| r.large(&zengine_core::base64::encode(&b)))
+            };
+        }
         "scene.count" => return r.num(e.settings().scenes_in_build().len() as f32),
         "scene.pathByIndex" => {
             let scenes = e.settings().scenes_in_build();

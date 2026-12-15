@@ -149,6 +149,41 @@ namespace ZEngine.Interop
             }
         }
 
+        // Reads a file from disk, falling back to the engine's mounted game.pak VFS when running from a packed build.
+        internal static bool VfsFileExists(string path)
+            => System.IO.File.Exists(path) || (Api.EngineCall != null && Service("fs.exists", path));
+
+        internal static string? VfsReadText(string path)
+        {
+            if (System.IO.File.Exists(path)) return System.IO.File.ReadAllText(path);
+            if (Api.EngineCall == null) return null;
+            byte[] s = Id("fs.readText"), x = Utf8(path);
+            byte[] buf = s_largeReply ??= new byte[4096];
+            while (true)
+            {
+                int cap = buf.Length;
+                buf[0] = 0;
+                int n;
+                fixed (byte* ps = s)
+                fixed (byte* px = x)
+                fixed (byte* py = s_empty)
+                fixed (byte* pb = buf) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
+                if (n == 0) return null;
+                if (n <= cap || cap >= (64 << 20))
+                    return Encoding.UTF8.GetString(buf, 0, Array.IndexOf(buf, (byte)0) is int z && z >= 0 ? z : cap);
+                buf = s_largeReply = new byte[n + 1];
+            }
+        }
+
+        internal static byte[]? VfsReadBytes(string path)
+        {
+            if (System.IO.File.Exists(path)) return System.IO.File.ReadAllBytes(path);
+            if (Api.EngineCall == null) return null;
+            string b64 = ServiceStringLarge("fs.readBase64", path);
+            if (b64.Length == 0) return null;
+            return Convert.FromBase64String(b64);
+        }
+
         internal static float3 GetVec3(uint comp, string name)
         {
             float* v = stackalloc float[3];

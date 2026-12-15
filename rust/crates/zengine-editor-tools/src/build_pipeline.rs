@@ -55,16 +55,18 @@ use zengine_editor_core::platform;
 pub use zengine_editor_core::panels::build_pipeline::{BUILD_CANCELLED, BuildReport, State, Target, player_file_name};
 
 /// The steps of a build in order, with their weights in the progress bar (rough shares of a first build's time).
-const BUILD_STEPS: [(&str, f32); 13] = [
+const BUILD_STEPS: [(&str, f32); 15] = [
     ("Validate and compile editor scripts", 10.0),
     ("Pre-process callbacks", 1.0),
     ("Copy engine", 8.0),
     ("Import textures", 10.0),
     ("Encode web textures", 15.0),
+    ("Import models", 10.0),
     ("Compile shaders", 20.0),
     ("Copy content", 20.0),
     ("Compile player scripts", 12.0),
     ("NativeAOT compile", 60.0),
+    ("Pack game.pak", 8.0),
     ("Finalize", 3.0),
     ("Pack tar.gz", 6.0),
     ("Pack web", 6.0),
@@ -237,22 +239,103 @@ const WEB_DOTNET_INDEX_HTML: &str = include_str!("../../zengine-player/web/index
 /// managed/ZEngine.Web publishes it.
 const WEB_DOTNET_DIR: &str = "dotnet";
 
+/// Whether a file's extension or magic bytes indicate it is already compressed (skipping deflate in `ZENGPAK2`).
+fn is_already_compressed(rel: &str, bytes: &[u8]) -> bool {
+    let ext = rel.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
+    if matches!(ext.as_str(), "ogg" | "mp3" | "png" | "jpg" | "jpeg" | "webp" | "lighting") {
+        return true;
+    }
+    bytes.len() >= 4
+        && (matches!(&bytes[..4], b"PTXZ" | b"PMSZ" | b"ZFLZ" | b"PMDZ")
+            || bytes.starts_with(zengine_gi::data::PACKED_MAGIC_V3))
+}
+
 /// Packs the files `rels` of `dir` into `pak` for the web player: `ZENGPAK2`, the length of the index as a
 /// little-endian u32, the JSON index `[{path, size, packed}]`, then the files back to back. A file that deflate makes
 /// at least a tenth smaller goes raw-deflated, `packed` bytes long (the page inflates it with
 /// `DecompressionStream("deflate-raw")`); the others go as they are, without `packed`. Returns the package's size.
 fn write_web_pak(dir: &Path, rels: &BTreeSet<String>, pak: &Path) -> Result<u64, String> {
-    use std::io::Write;
+    let entries: BTreeMap<String, PathBuf> = rels.iter().map(|rel| (rel.clone(), dir.join(rel))).collect();
+    write_pak_incremental(&entries, pak, None).map(|res| res.pak_size)
+}
+
+struct PakBuildResult {
+    pak_size: u64,
+    stored_sizes: BTreeMap<String, u64>,
+    copied: usize,
+    skipped: usize,
+}
+
+/// Packs `entries` (`rel_path -> src_path`) into a `ZENGPAK2` archive at `pak`.
+/// When `stamp_path` is provided and an existing `pak` is present, unchanged files (matching source size and mtime)
+/// reuse their already-compressed bytes verbatim from the previous `pak`, skipping both recompression and disk writes
+/// altogether if every entry matches.
+fn write_pak_incremental(
+    entries: &BTreeMap<String, PathBuf>,
+    pak: &Path,
+    stamp_path: Option<&Path>,
+) -> Result<PakBuildResult, String> {
+    use std::io::{Read, Seek, SeekFrom, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let rels: Vec<&String> = rels.iter().collect();
-    // Each file as it goes in (its bytes, deflated or not) and its size, compressed on all cores.
+
+    let meta_sig = |p: &Path| -> Option<(u64, u64)> {
+        let m = std::fs::metadata(p).ok()?;
+        let t = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        Some((m.len(), t))
+    };
+
+    let items: Vec<(&String, &PathBuf, Option<(u64, u64)>)> =
+        entries.iter().map(|(rel, src)| (rel, src, meta_sig(src))).collect();
+
+    let prev_stamps: BTreeMap<String, (u64, u64)> = stamp_path
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let prev_pak =
+        if stamp_path.is_some() && pak.is_file() { zengine_core::pak::PakArchive::open(pak).ok() } else { None };
+
+    enum Plan {
+        Reuse { offset: u64, size: u64, packed: Option<u64> },
+        Compress,
+    }
+
+    let mut plans = Vec::with_capacity(items.len());
+    let mut reused = 0usize;
+    let mut need_compress = Vec::new();
+    for (i, (rel, _, sig)) in items.iter().enumerate() {
+        if let (Some(arc), Some(cur_sig)) = (&prev_pak, *sig)
+            && prev_stamps.get(*rel).copied() == Some(cur_sig)
+            && let Some(entry) = arc.entry(rel)
+        {
+            plans.push(Plan::Reuse { offset: entry.offset, size: entry.size, packed: entry.packed });
+            reused += 1;
+        } else {
+            plans.push(Plan::Compress);
+            need_compress.push(i);
+        }
+    }
+
+    // Fast path: every single entry matches the existing game.pak.
+    if need_compress.is_empty()
+        && let Some(arc) = &prev_pak
+        && arc.entries().len() == items.len()
+        && let Ok(pak_meta) = std::fs::metadata(pak)
+    {
+        let stored_sizes =
+            items.iter().filter_map(|(rel, _, _)| Some(((*rel).clone(), arc.entry(rel)?.stored_len()))).collect();
+        return Ok(PakBuildResult { pak_size: pak_meta.len(), stored_sizes, copied: 0, skipped: reused });
+    }
+
+    // Compress new/changed entries in parallel across all cores.
     let next = AtomicUsize::new(0);
-    let pack = |rel: &str| -> Result<(Vec<u8>, u64, bool), String> {
-        let bytes = std::fs::read(dir.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+    let pack = |rel: &str, src: &Path| -> Result<(Vec<u8>, u64, bool), String> {
+        let bytes = std::fs::read(src).map_err(|e| format!("{rel}: {e}"))?;
         let size = bytes.len() as u64;
-        let ext = rel.rsplit_once('.').map_or("", |(_, e)| e).to_ascii_lowercase();
-        let packed_already = matches!(ext.as_str(), "ogg" | "mp3" | "png" | "jpg" | "jpeg" | "webp" | "lighting");
-        if bytes.len() >= 1024 && !packed_already {
+        if bytes.len() >= 1024 && !is_already_compressed(rel, &bytes) {
             let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
             if let Ok(d) = z.write_all(&bytes).and_then(|_| z.finish())
                 && d.len() * 10 <= bytes.len() * 9
@@ -262,47 +345,125 @@ fn write_web_pak(dir: &Path, rels: &BTreeSet<String>, pak: &Path) -> Result<u64,
         }
         Ok((bytes, size, false))
     };
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(rels.len().max(1));
-    let mut packed: Vec<(usize, Result<(Vec<u8>, u64, bool), String>)> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(rel) = rels.get(i) else { break done };
-                        done.push((i, pack(rel)));
-                    }
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(need_compress.len().max(1));
+    let mut compressed_list: Vec<(usize, Result<(Vec<u8>, u64, bool), String>)> = if need_compress.is_empty() {
+        Vec::new()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let k = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&idx) = need_compress.get(k) else { break done };
+                            let (rel, src, _) = items[idx];
+                            done.push((idx, pack(rel, src)));
+                        }
+                    })
                 })
-            })
-            .collect();
-        handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
-    });
-    packed.sort_by_key(|(i, _)| *i);
-    let files = packed.into_iter().map(|(_, f)| f).collect::<Result<Vec<_>, String>>()?;
-    let index: Vec<Json> = rels
-        .iter()
-        .zip(&files)
-        .map(|(rel, (data, size, deflated))| {
-            let mut e = json!({"path": rel, "size": size});
-            if *deflated {
-                e["packed"] = data.len().into();
-            }
-            e
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         })
-        .collect();
-    let index = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
-    let file = std::fs::File::create(pak).map_err(|e| format!("{}: {e}", pak.display()))?;
-    let mut out = std::io::BufWriter::new(file);
-    let write_err = |e: std::io::Error| format!("{}: {e}", pak.display());
-    out.write_all(b"ZENGPAK2").map_err(write_err)?;
-    out.write_all(&(index.len() as u32).to_le_bytes()).map_err(write_err)?;
-    out.write_all(&index).map_err(write_err)?;
-    for (data, _, _) in &files {
-        out.write_all(data).map_err(write_err)?;
+    };
+    compressed_list.sort_by_key(|(idx, _)| *idx);
+    let mut compressed_map: BTreeMap<usize, (Vec<u8>, u64, bool)> = BTreeMap::new();
+    for (idx, res) in compressed_list {
+        compressed_map.insert(idx, res?);
     }
-    out.flush().map_err(write_err)?;
-    Ok(12 + index.len() as u64 + files.iter().map(|(data, _, _)| data.len() as u64).sum::<u64>())
+
+    let mut index: Vec<Json> = Vec::with_capacity(items.len());
+    let mut stored_sizes: BTreeMap<String, u64> = BTreeMap::new();
+    let mut payload_total = 0u64;
+    for (i, (rel, _, _)) in items.iter().enumerate() {
+        match &plans[i] {
+            Plan::Reuse { size, packed, .. } => {
+                let mut e = json!({"path": rel, "size": size});
+                let stored = packed.unwrap_or(*size);
+                if let Some(p) = packed {
+                    e["packed"] = (*p).into();
+                }
+                index.push(e);
+                stored_sizes.insert((*rel).clone(), stored);
+                payload_total += stored;
+            }
+            Plan::Compress => {
+                let (data, size, deflated) = &compressed_map[&i];
+                let mut e = json!({"path": rel, "size": size});
+                if *deflated {
+                    e["packed"] = data.len().into();
+                }
+                index.push(e);
+                stored_sizes.insert((*rel).clone(), data.len() as u64);
+                payload_total += data.len() as u64;
+            }
+        }
+    }
+    let index_bytes = serde_json::to_vec(&index).map_err(|e| e.to_string())?;
+
+    // Drop the cached archive handle before writing/renaming; open a fresh reader only if reusing bytes.
+    drop(prev_pak);
+    let mut old_file =
+        if reused > 0 { Some(std::fs::File::open(pak).map_err(|e| format!("{}: {e}", pak.display()))?) } else { None };
+
+    if let Some(dir) = pak.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut tmp = pak.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let write_err = |e: std::io::Error| format!("{}: {e}", pak.display());
+    {
+        let file = std::fs::File::create(&tmp).map_err(write_err)?;
+        let mut out = std::io::BufWriter::new(file);
+        out.write_all(zengine_core::pak::PAK_MAGIC).map_err(write_err)?;
+        out.write_all(&(index_bytes.len() as u32).to_le_bytes()).map_err(write_err)?;
+        out.write_all(&index_bytes).map_err(write_err)?;
+        let mut copy_buf = vec![0u8; 64 * 1024];
+        for (i, plan) in plans.iter().enumerate() {
+            match plan {
+                Plan::Reuse { offset, size, packed } => {
+                    let src = old_file.as_mut().expect("old pak open");
+                    src.seek(SeekFrom::Start(*offset)).map_err(write_err)?;
+                    let mut left = packed.unwrap_or(*size);
+                    while left > 0 {
+                        let chunk = (left as usize).min(copy_buf.len());
+                        src.read_exact(&mut copy_buf[..chunk]).map_err(write_err)?;
+                        out.write_all(&copy_buf[..chunk]).map_err(write_err)?;
+                        left -= chunk as u64;
+                    }
+                }
+                Plan::Compress => {
+                    let (data, _, _) = &compressed_map[&i];
+                    out.write_all(data).map_err(write_err)?;
+                }
+            }
+        }
+        out.flush().map_err(write_err)?;
+    }
+    drop(old_file);
+    if std::fs::rename(&tmp, pak).is_err() {
+        std::fs::copy(&tmp, pak).map_err(write_err)?;
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    if let Some(sp) = stamp_path {
+        let new_stamps: BTreeMap<&str, (u64, u64)> =
+            items.iter().filter_map(|(rel, _, sig)| sig.map(|s| (rel.as_str(), s))).collect();
+        if let Some(dir) = sp.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(text) = serde_json::to_string(&new_stamps) {
+            let _ = std::fs::write(sp, text);
+        }
+    }
+
+    Ok(PakBuildResult {
+        pak_size: 12 + index_bytes.len() as u64 + payload_total,
+        stored_sizes,
+        copied: need_compress.len(),
+        skipped: reused,
+    })
 }
 
 /// `text` with the HTML special characters escaped.
@@ -504,6 +665,8 @@ fn category(rel: &str) -> &'static str {
         ".meta" => return "Metadata",
         _ if rel.starts_with("Library/ShaderCache/") => return "Shaders",
         _ if rel.starts_with("managed/GameAssembly.") => return "Scripts",
+        _ if rel.ends_with("/texture.ptex") => return "Textures",
+        _ if rel.ends_with("/mesh.pmesh") || rel.ends_with("/model.pmdl") => return "Models",
         _ if top == "Library" => return "Scripts",
         _ if matches!(top, "managed" | "dotnet" | "fonts" | "dxc") || e == ".exe" => return "Engine",
         _ if top == "ProjectSettings" => return "Settings",
@@ -592,42 +755,20 @@ fn lexical_normal(p: &Path) -> PathBuf {
     out
 }
 
-/// Stages a compressed copy of `src` at `staged` (incrementally, by mtime) when `compress` shrinks it.
-/// Returns `staged` if compressed, otherwise `src`.
-fn stage_compressed(src: &Path, staged: &Path, compress: fn(&[u8]) -> Option<Vec<u8>>) -> PathBuf {
-    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    if let (Some(s), Some(t)) = (modified(src), modified(staged))
-        && t >= s
-    {
-        return staged.to_path_buf();
+/// Removes empty directories below `dir` (skipping `Logs/`), bottom-up.
+fn remove_empty_dirs(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        let p = e.path();
+        if !p.is_dir() {
+            continue;
+        }
+        if p.file_name().is_some_and(|n| n == "Logs") {
+            continue;
+        }
+        remove_empty_dirs(&p);
+        let _ = std::fs::remove_dir(&p);
     }
-    if let Ok(bytes) = std::fs::read(src)
-        && let Some(packed) = compress(&bytes)
-        && staged.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok())
-        && std::fs::write(staged, packed).is_ok()
-    {
-        return staged.to_path_buf();
-    }
-    let _ = std::fs::remove_file(staged);
-    src.to_path_buf()
-}
-
-/// External `.bin` buffer URIs referenced by a `.gltf` JSON file.
-fn gltf_external_buffers(file: &Path) -> Vec<PathBuf> {
-    if !file.extension().is_some_and(|e| e.eq_ignore_ascii_case("gltf")) {
-        return Vec::new();
-    }
-    let Ok(text) = std::fs::read_to_string(file) else { return Vec::new() };
-    let Ok(doc) = serde_json::from_str::<Json>(&text) else { return Vec::new() };
-    let base = file.parent().map(Path::to_owned).unwrap_or_default();
-    doc.get("buffers")
-        .and_then(Json::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|b| b.get("uri").and_then(Json::as_str))
-        .filter(|uri| !uri.starts_with("data:"))
-        .map(|uri| base.join(uri.replace("%20", " ")))
-        .collect()
 }
 
 /// Scans `text` for 32-hex GUIDs and `Assets/...` / `Packages/...` asset paths that exist in `db`.
@@ -672,11 +813,43 @@ struct BuildAssetSet {
     paths: HashSet<String>,
     /// GUIDs of `paths`.
     guids: HashSet<String>,
-    /// External files loaded from disk by reachable models (glTF images/buffers, FBX textures).
-    /// Shipped as raw files; their `Library/Imported/<guid>/` is skipped unless also in `guids`.
-    model_external_paths: HashSet<String>,
-    /// Exact relative file paths allowed under `Assets/` and `Packages/` (assets, model externals, `.meta`s).
-    allowed_files: HashSet<String>,
+    /// External files loaded from disk by each reachable model (`model_path -> [rel paths of images/buffers]`).
+    /// Only needed for models that did not produce an up-to-date `model.pmdl` cache.
+    model_externals: BTreeMap<String, Vec<String>>,
+}
+
+impl BuildAssetSet {
+    /// Builds the exact allowed relative file paths under `Assets/` and `Packages/` plus the set of external
+    /// model files still required by models that are not shipped as `cache_only` (`model.pmdl`).
+    fn allowed_files(&self, cached_models: &HashSet<String>) -> (HashSet<String>, HashSet<String>) {
+        let mut model_external_paths: HashSet<String> = HashSet::new();
+        for (model_path, exts) in &self.model_externals {
+            if !cached_models.contains(model_path) {
+                model_external_paths.extend(exts.iter().cloned());
+            }
+        }
+        let mut allowed_files: HashSet<String> = HashSet::new();
+        let mut used_packages: HashSet<String> = HashSet::new();
+        for p in self.paths.iter().chain(&model_external_paths) {
+            allowed_files.insert(p.clone());
+            allowed_files.insert(format!("{p}.meta"));
+            let mut cur = p.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                allowed_files.insert(format!("{parent}.meta"));
+                cur = parent;
+            }
+            if let Some(rest) = p.strip_prefix("Packages/")
+                && let Some((pkg, _)) = rest.split_once('/')
+            {
+                used_packages.insert(pkg.to_owned());
+            }
+        }
+        for pkg in used_packages {
+            allowed_files.insert(format!("Packages/{pkg}/package.json"));
+            allowed_files.insert(format!("Packages/{pkg}/package.json.meta"));
+        }
+        (allowed_files, model_external_paths)
+    }
 }
 
 fn is_always_included_asset(rel: &str) -> bool {
@@ -711,7 +884,7 @@ fn collect_build_assets(
 
     let mut paths: HashSet<String> = HashSet::new();
     let mut guids: HashSet<String> = HashSet::new();
-    let mut model_external_paths: HashSet<String> = HashSet::new();
+    let mut model_externals: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     while let Some(path) = queue.pop() {
         if !paths.insert(path.clone()) {
@@ -741,38 +914,22 @@ fn collect_build_assets(
             }
         }
         if rec.asset_type == AssetType::Model {
-            for ext_path in zengine_anim::model_external_images(&abs).into_iter().chain(gltf_external_buffers(&abs)) {
+            let mut exts = Vec::new();
+            for ext_path in
+                zengine_anim::model_external_images(&abs).into_iter().chain(zengine_anim::gltf_external_buffers(&abs))
+            {
                 let norm = lexical_normal(&ext_path);
                 if let Ok(rel) = norm.strip_prefix(root) {
-                    model_external_paths.insert(rel.to_string_lossy().replace('\\', "/"));
+                    exts.push(rel.to_string_lossy().replace('\\', "/"));
                 }
+            }
+            if !exts.is_empty() {
+                model_externals.insert(path.clone(), exts);
             }
         }
     }
 
-    // Build exact allowed file set (files + their `.meta` + ancestor folder `.meta`s + used package.json).
-    let mut allowed_files: HashSet<String> = HashSet::new();
-    let mut used_packages: HashSet<String> = HashSet::new();
-    for p in paths.iter().chain(&model_external_paths) {
-        allowed_files.insert(p.clone());
-        allowed_files.insert(format!("{p}.meta"));
-        let mut cur = p.as_str();
-        while let Some((parent, _)) = cur.rsplit_once('/') {
-            allowed_files.insert(format!("{parent}.meta"));
-            cur = parent;
-        }
-        if let Some(rest) = p.strip_prefix("Packages/")
-            && let Some((pkg, _)) = rest.split_once('/')
-        {
-            used_packages.insert(pkg.to_owned());
-        }
-    }
-    for pkg in used_packages {
-        allowed_files.insert(format!("Packages/{pkg}/package.json"));
-        allowed_files.insert(format!("Packages/{pkg}/package.json.meta"));
-    }
-
-    BuildAssetSet { paths, guids, model_external_paths, allowed_files }
+    BuildAssetSet { paths, guids, model_externals }
 }
 
 fn rel_path(p: &Path, base: &Path) -> String {
@@ -1091,8 +1248,10 @@ impl BuildPipelineExt for EditorApp {
                 .filter(|(name, _)| match *name {
                     "Import textures" | "Compile shaders" => !server,
                     "Encode web textures" => target == Target::Web && !server,
+                    "Import models" => true,
                     "NativeAOT compile" => aot && target != Target::Web,
                     "Compile player scripts" => true,
+                    "Pack game.pak" => target != Target::Web,
                     "Pack tar.gz" => target == Target::Linux && !cfg!(unix),
                     "Pack web" => target == Target::Web,
                     _ => true,
@@ -1252,13 +1411,29 @@ impl BuildPipelineExt for EditorApp {
         if web && let Err(err) = std::fs::create_dir_all(out_dir) {
             return fail(r, format!("Cannot create {}: {err}", out_dir.display()));
         }
-        let mut written: BTreeSet<String> = BTreeSet::new(); // relative paths that belong to this build
+        let mut written: BTreeSet<String> = BTreeSet::new(); // relative paths on disk in out_dir
+        let mut pak_entries: BTreeMap<String, PathBuf> = BTreeMap::new(); // desktop content packed into game.pak
         let mut copy_ok = true; // false when a directory walk stopped early
-        let mut put = |r: &mut BuildReport, src: &Path, rel: &str| {
-            if sync_file(src, &out_dir.join(rel), r) {
-                written.insert(rel.to_string());
-            }
-        };
+        macro_rules! put {
+            ($r:expr, $src:expr, $rel:expr) => {{
+                let rel_s: &str = $rel;
+                if sync_file($src, &out_dir.join(rel_s), $r) {
+                    written.insert(rel_s.to_string());
+                }
+            }};
+        }
+        macro_rules! put_content {
+            ($r:expr, $src:expr, $rel:expr) => {{
+                let rel_s: &str = $rel;
+                if web || rel_s.starts_with("Assets/StreamingAssets/") {
+                    if sync_file($src, &out_dir.join(rel_s), $r) {
+                        written.insert(rel_s.to_string());
+                    }
+                } else {
+                    pak_entries.insert(rel_s.to_string(), ($src).to_path_buf());
+                }
+            }};
+        }
 
         // ---- engine ----
         let (product_raw, company, version, icon_ref) = {
@@ -1343,12 +1518,12 @@ impl BuildPipelineExt for EditorApp {
                     }
                 }
                 if staged.is_file() {
-                    put(&mut r, &staged, &exe_name);
+                    put!(&mut r, &staged, &exe_name);
                 } else {
-                    put(&mut r, &support.exe, &exe_name);
+                    put!(&mut r, &support.exe, &exe_name);
                 }
             } else {
-                put(&mut r, &support.exe, &exe_name);
+                put!(&mut r, &support.exe, &exe_name);
             }
         }
         let server = profile.server_build || self.args.server_build;
@@ -1357,7 +1532,7 @@ impl BuildPipelineExt for EditorApp {
             let boot = self.project_root.join("Library").join("ServerBoot.json");
             let _ = std::fs::create_dir_all(boot.parent().unwrap_or(Path::new("")));
             let _ = zengine_core::files::write_text_file(&boot, "{\n  \"server\": true\n}\n");
-            put(&mut r, &boot, "boot.json");
+            put!(&mut r, &boot, "boot.json");
             r.warnings.push("Dedicated server build: textures, audio clips and fonts are not included".into());
         } else if development && !web {
             // Development builds carry the DirectX Shader Compiler for shaders the build did not precompile (a
@@ -1377,7 +1552,7 @@ impl BuildPipelineExt for EditorApp {
                     for part in parts {
                         let (files, err) = walk_files(&dxc.join(&part));
                         for f in files {
-                            put(&mut r, &f, &format!("dxc/{}", rel_path(&f, dxc)));
+                            put!(&mut r, &f, &format!("dxc/{}", rel_path(&f, dxc)));
                         }
                         if let Some(err) = err {
                             r.warnings.push(format!("Shader compiler copy incomplete: {err}"));
@@ -1386,7 +1561,7 @@ impl BuildPipelineExt for EditorApp {
                     for f in std::fs::read_dir(dxc).into_iter().flatten().filter_map(|x| x.ok().map(|x| x.path())) {
                         let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                         if f.is_file() && (n.starts_with("LICENSE") || n.starts_with("LICENCE")) {
-                            put(&mut r, &f, &format!("dxc/{n}"));
+                            put!(&mut r, &f, &format!("dxc/{n}"));
                         }
                     }
                 }
@@ -1441,7 +1616,7 @@ impl BuildPipelineExt for EditorApp {
                     continue;
                 }
                 if f.is_file() {
-                    put(&mut r, &f, &format!("managed/{n}"));
+                    put!(&mut r, &f, &format!("managed/{n}"));
                 }
             }
         }
@@ -1457,7 +1632,7 @@ impl BuildPipelineExt for EditorApp {
                 ));
             }
             for (f, rel) in fonts {
-                put(&mut r, &f, &rel);
+                put_content!(&mut r, &f, &rel);
             }
         }
         step(&mut r, "Copy engine", &mut step_start);
@@ -1479,9 +1654,9 @@ impl BuildPipelineExt for EditorApp {
             collect_build_assets(&mut db, &self.project_root, &r.scenes, &settings_text)
         };
         log_info!(
-            "Build: {} reachable asset(s) (+{} model external file(s)) from {} scene(s)",
+            "Build: {} reachable asset(s) ({} model(s) with externals) from {} scene(s)",
             reachable.paths.len(),
-            reachable.model_external_paths.len(),
+            reachable.model_externals.len(),
             r.scenes.len()
         );
 
@@ -1576,6 +1751,27 @@ impl BuildPipelineExt for EditorApp {
                 );
                 step(&mut r, "Encode web textures", &mut step_start);
             }
+        }
+
+        // ---- model import cache: reachable glTF / GLB / FBX / zmodel imported into compact model.pmdl ----
+        {
+            progress!("Import models", 0.0, "");
+            let db = self.db();
+            let models: Vec<String> = db
+                .all()
+                .iter()
+                .filter(|x| x.asset_type == AssetType::Model && reachable.guids.contains(&x.guid.to_string()))
+                .map(|x| x.guid.to_string())
+                .collect();
+            let imported = zengine_anim::import_models(&db, &models);
+            drop(db);
+            if imported > 0 {
+                log_info!("Build: imported {imported} model(s) into the cache");
+            }
+            step(&mut r, "Import models", &mut step_start);
+        }
+
+        if !server {
             progress!("Compile shaders", 0.0, "Built-in programs, material variants and compute kernels");
 
             // ---- shaders: the built-in programs, the variants of the shaders the materials use and the compute
@@ -1656,32 +1852,11 @@ impl BuildPipelineExt for EditorApp {
                     let _ = std::fs::remove_file(f);
                 }
             }
-            // Desktop builds ship raw-deflated shader stages (`ZFLZ`) staged incrementally in Library/BuildShaders/.
-            // Web builds pack everything into deflated game.pak, so per-file compression is skipped there.
-            let shader_sources: Vec<PathBuf> = if !web {
-                let comp_dir = self.project_root.join("Library").join("BuildShaders").join(target.rid());
-                let out_paths: Vec<std::sync::Mutex<PathBuf>> =
-                    shaders.files.iter().map(|f| std::sync::Mutex::new(f.clone())).collect();
-                zengine_platform::JobSystem::get().parallel_for(shaders.files.len(), |i| {
-                    let f = &shaders.files[i];
-                    let ext = f.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-                    if matches!(ext.as_str(), "spv" | "dxil" | "refl" | "rtspv" | "txt") {
-                        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                        let staged = stage_compressed(
-                            f,
-                            &comp_dir.join(name),
-                            zengine_render::program::compress_shader_cache_bytes,
-                        );
-                        *out_paths[i].lock().unwrap_or_else(|e| e.into_inner()) = staged;
-                    }
-                });
-                out_paths.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
-            } else {
-                shaders.files.clone()
-            };
-            for (orig, src) in shaders.files.iter().zip(&shader_sources) {
+            // Both desktop and web builds pack shaders into deflated game.pak (ZENGPAK2), so per-file ZFLZ
+            // compression is skipped to avoid double-deflating.
+            for orig in &shaders.files {
                 let name = orig.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                put(&mut r, src, &format!("Library/ShaderCache/{name}"));
+                put_content!(&mut r, orig, &format!("Library/ShaderCache/{name}"));
             }
             let note = if development { "" } else { " (a release build has no shader compiler: not drawn)" };
             r.warnings.extend(shaders.errors.iter().map(|e| format!("Shader{note}: {e}")));
@@ -1713,16 +1888,26 @@ impl BuildPipelineExt for EditorApp {
             }
         }
 
-        // ---- sources left out: reachable textures and OBJ meshes go as their import cache alone when up to date
-        // (CacheOnlyAssets.json gives the player's asset database their records). External images of reachable models
-        // stay as raw files and skip `Library/Imported/<guid>/` unless also referenced by GUID. ----
+        // ---- sources left out: reachable textures, OBJ meshes and models go as their import cache alone when up to
+        // date (CacheOnlyAssets.json gives the player's asset database their records). External images/buffers of
+        // models that were NOT cached stay as raw files and skip `Library/Imported/<guid>/` unless also referenced. ----
+        let cached_models: HashSet<String> = {
+            let db = self.db();
+            db.all()
+                .iter()
+                .filter(|x| x.asset_type == AssetType::Model && reachable.guids.contains(&x.guid.to_string()))
+                .filter(|x| db.current_import_cache(x).is_some())
+                .map(|x| x.path.clone())
+                .collect()
+        };
+        let (allowed_files, uncached_model_externals) = reachable.allowed_files(&cached_models);
         let cache_only: BTreeMap<String, String> = {
             let db = self.db();
             db.all()
                 .iter()
                 .filter(|x| reachable.guids.contains(&x.guid.to_string()))
                 .filter(|x| !(server && x.asset_type == AssetType::Texture)) // servers ship no textures
-                .filter(|x| !reachable.model_external_paths.contains(&x.path))
+                .filter(|x| !uncached_model_externals.contains(&x.path))
                 .filter(|x| db.current_import_cache(x).is_some())
                 .map(|x| (x.path.clone(), x.guid.to_string()))
                 .collect()
@@ -1739,21 +1924,21 @@ impl BuildPipelineExt for EditorApp {
                 continue;
             }
             let rel = rel_path(f, &root);
-            if !reachable.allowed_files.contains(&rel) || cache_only.contains_key(&rel) {
+            if !allowed_files.contains(&rel) || cache_only.contains_key(&rel) {
                 continue;
             }
             progress!("Copy content", 0.6 * i as f32 / n, &rel);
             let packed = packed_lighting(f, &root, &rel, !web)
                 .or_else(|| packed_zmodel(f, &root, &rel))
                 .unwrap_or_else(|| f.clone());
-            put(&mut r, &packed, &rel);
+            put_content!(&mut r, &packed, &rel);
         }
         if let Some(err) = err {
             copy_ok = false;
             r.warnings.push(format!("Content copy aborted: {err}"));
         }
         if root.join("Assets.meta").is_file() {
-            put(&mut r, &root.join("Assets.meta"), "Assets.meta");
+            put_content!(&mut r, &root.join("Assets.meta"), "Assets.meta");
         }
         // Package contents go to Packages/<name>/ (only reachable files and their package.json).
         for (name, dir) in zengine_project::PackageManager::read_mounts(&root) {
@@ -1765,14 +1950,10 @@ impl BuildPipelineExt for EditorApp {
                     continue; // Samples~, .git, ...
                 }
                 let rel = format!("Packages/{name}/{rel}");
-                if is_script(&f)
-                    || server_skips(&f)
-                    || !reachable.allowed_files.contains(&rel)
-                    || cache_only.contains_key(&rel)
-                {
+                if is_script(&f) || server_skips(&f) || !allowed_files.contains(&rel) || cache_only.contains_key(&rel) {
                     continue;
                 }
-                put(&mut r, &packed_lighting(&f, &root, &rel, !web).unwrap_or(f), &rel);
+                put_content!(&mut r, &packed_lighting(&f, &root, &rel, !web).unwrap_or(f), &rel);
             }
             if let Some(err) = err {
                 copy_ok = false;
@@ -1783,12 +1964,15 @@ impl BuildPipelineExt for EditorApp {
             let index = root.join("Library").join("BuildCacheOnlyAssets.json");
             let assets: Vec<Json> = cache_only.iter().map(|(path, guid)| json!({"guid": guid, "path": path})).collect();
             let text = serde_json::to_string_pretty(&json!({"assets": assets})).unwrap_or_default();
-            let _ = zengine_core::files::write_text_file(&index, &text);
-            put(&mut r, &index, zengine_assets::CACHE_ONLY_ASSETS);
+            let unchanged = zengine_core::files::read_text_file(&index).is_ok_and(|cur| cur == text);
+            if !unchanged {
+                let _ = zengine_core::files::write_text_file(&index, &text);
+            }
+            put_content!(&mut r, &index, zengine_assets::CACHE_ONLY_ASSETS);
             log_info!("Build: {} source file(s) left out, their import cache goes instead", cache_only.len());
         }
-        // Artifacts of reachable imported assets (texture/mesh cache, ScriptedImporter output).
-        // Desktop builds ship raw-deflated `PTXZ`/`PMSZ` caches staged incrementally in Library/BuildImported/deflate/.
+        // Artifacts of reachable imported assets (texture/mesh/model cache, ScriptedImporter output).
+        // Both desktop and web pack these into deflated game.pak (ZENGPAK2).
         let (files, err) = walk_files(&root.join("Library").join("Imported"));
         let imported_items: Vec<(PathBuf, String)> = files
             .into_iter()
@@ -1800,30 +1984,14 @@ impl BuildPipelineExt for EditorApp {
             })
             .collect();
         let imported_sources: Vec<PathBuf> = if !web {
-            let comp_dir = root.join("Library").join("BuildImported").join("deflate");
-            let out_paths: Vec<std::sync::Mutex<PathBuf>> =
-                imported_items.iter().map(|(f, _)| std::sync::Mutex::new(f.clone())).collect();
-            zengine_platform::JobSystem::get().parallel_for(imported_items.len(), |i| {
-                let (f, rel) = &imported_items[i];
-                let compress: Option<fn(&[u8]) -> Option<Vec<u8>>> = match f.file_name().and_then(|n| n.to_str()) {
-                    Some("texture.ptex") => Some(zengine_assets::import::compress_texture_cache),
-                    Some("mesh.pmesh") => Some(zengine_assets::import::compress_mesh_cache),
-                    _ => None,
-                };
-                if let Some(compress) = compress {
-                    let sub = rel.strip_prefix("Library/Imported/").unwrap_or(rel);
-                    let staged = stage_compressed(f, &comp_dir.join(sub), compress);
-                    *out_paths[i].lock().unwrap_or_else(|e| e.into_inner()) = staged;
-                }
-            });
-            out_paths.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+            imported_items.iter().map(|(f, _)| f.clone()).collect()
         } else {
             imported_items.iter().map(|(f, rel)| web_textures.get(rel).cloned().unwrap_or_else(|| f.clone())).collect()
         };
         let n = imported_items.len().max(1) as f32;
         for (i, ((_, rel), src)) in imported_items.iter().zip(&imported_sources).enumerate() {
             progress!("Copy content", 0.8 + 0.2 * i as f32 / n, rel);
-            put(&mut r, src, rel);
+            put_content!(&mut r, src, rel);
         }
         if let Some(err) = err {
             copy_ok = false;
@@ -1835,17 +2003,18 @@ impl BuildPipelineExt for EditorApp {
             if !unchanged {
                 let _ = zengine_core::files::write_text_file(&staged, &settings_text);
             }
-            put(&mut r, &staged, "ProjectSettings/ProjectSettings.json");
+            put_content!(&mut r, &staged, "ProjectSettings/ProjectSettings.json");
         } else {
-            put(
+            put_content!(
                 &mut r,
                 &root.join("ProjectSettings").join("ProjectSettings.json"),
-                "ProjectSettings/ProjectSettings.json",
+                "ProjectSettings/ProjectSettings.json"
             );
         }
         // Every scene of the build list must have been copied (or it would be missing in the player).
         for s in r.scenes.clone() {
-            if !written.contains(&s.replace('\\', "/")) {
+            let key = s.replace('\\', "/");
+            if !written.contains(&key) && !pak_entries.contains_key(&key) {
                 return fail(r, format!("Scene was not copied into the build: {s}"));
             }
         }
@@ -1853,8 +2022,10 @@ impl BuildPipelineExt for EditorApp {
         progress!("Compile player scripts", 0.0, "C# (Roslyn), without ZENGINE_EDITOR");
 
         // ---- scripts for the player (no ZENGINE_EDITOR, editor-only assemblies left out, optimized) ----
-        // NativeAOT compiles them in Library/AotBuild; only their manifest goes into the build.
+        // NativeAOT compiles them in Library/AotBuild; desktop CoreCLR compiles into Library/BuildScripts/<rid>
+        // (then packed into game.pak); web compiles into Library/WebBuild/Library/ScriptAssemblies.
         let aot_dir = root.join("Library").join("AotBuild");
+        let desktop_scripts_dir = root.join("Library").join("BuildScripts").join(target.rid());
         if aot && !e.scripts().ready() {
             return fail(
                 r,
@@ -1870,8 +2041,13 @@ impl BuildPipelineExt for EditorApp {
             );
         }
         if e.script_assembly_path().exists() && e.scripts().ready() {
-            let scripts_out =
-                if aot { aot_dir.join("ScriptAssemblies") } else { out_dir.join("Library").join("ScriptAssemblies") };
+            let scripts_out = if aot {
+                aot_dir.join("ScriptAssemblies")
+            } else if !web {
+                desktop_scripts_dir.clone()
+            } else {
+                out_dir.join("Library").join("ScriptAssemblies")
+            };
             if aot {
                 let _ = std::fs::remove_dir_all(&scripts_out);
             }
@@ -1897,8 +2073,9 @@ impl BuildPipelineExt for EditorApp {
                     .collect();
                 aot_scripts.sort();
                 let manifest = "Library/ScriptAssemblies/Assemblies.json";
-                if sync_file(&scripts_out.join("Assemblies.json"), &out_dir.join(manifest), &mut r) {
-                    written.insert(manifest.into());
+                let manifest_src = scripts_out.join("Assemblies.json");
+                if manifest_src.is_file() {
+                    put_content!(&mut r, &manifest_src, manifest);
                 }
             } else if let Ok(rd) = std::fs::read_dir(&scripts_out) {
                 for f in rd.filter_map(|x| x.ok().map(|x| x.path())) {
@@ -1907,7 +2084,12 @@ impl BuildPipelineExt for EditorApp {
                         continue;
                     }
                     let n = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    written.insert(format!("Library/ScriptAssemblies/{n}"));
+                    let rel = format!("Library/ScriptAssemblies/{n}");
+                    if web {
+                        written.insert(rel);
+                    } else {
+                        pak_entries.insert(rel, f);
+                    }
                 }
             }
         }
@@ -1934,7 +2116,7 @@ impl BuildPipelineExt for EditorApp {
                             roots.extend(extra);
                         }
                     }
-                    let scripts_dir = out_dir.join("Library").join("ScriptAssemblies");
+                    let scripts_dir = desktop_scripts_dir.clone();
                     let cmd = json!({
                         "cmd": "webAssemblies",
                         "format": "dll",
@@ -2035,6 +2217,29 @@ impl BuildPipelineExt for EditorApp {
             step(&mut r, "NativeAOT compile", &mut step_start);
         }
 
+        // ---- Desktop: pack game content into compressed game.pak (ZENGPAK2, incrementally reusing unchanged entries) ----
+        let desktop_pak = if !web {
+            progress!("Pack game.pak", 0.0, "game.pak");
+            let out_hash = {
+                use std::hash::Hasher;
+                let mut h = std::hash::DefaultHasher::new();
+                h.write(out_dir.to_string_lossy().as_bytes());
+                h.finish()
+            };
+            let stamp_path = root.join("Library").join("BuildPak").join(format!("{out_hash:016x}.json"));
+            let res = match write_pak_incremental(&pak_entries, &out_dir.join("game.pak"), Some(&stamp_path)) {
+                Ok(res) => res,
+                Err(err) => return fail(r, format!("Cannot pack game.pak: {err}")),
+            };
+            r.copied += res.copied as i32;
+            r.skipped += res.skipped as i32;
+            written.insert("game.pak".to_string());
+            step(&mut r, "Pack game.pak", &mut step_start);
+            Some(res)
+        } else {
+            None
+        };
+
         progress!("Finalize", 0.0, "");
         // ---- incremental: files of earlier builds that are not part of this one are removed (Logs stay) ----
         // Skipped when a copy walk stopped early: files of the previous build may still be valid.
@@ -2049,12 +2254,24 @@ impl BuildPipelineExt for EditorApp {
                     r.removed += 1;
                 }
             }
+            if !web {
+                remove_empty_dirs(out_dir);
+            }
         }
-        // File list for the report.
+        // File list for the report: external files by their disk size, packed desktop files by their stored size in game.pak.
         for rel in &written {
+            if rel == "game.pak" && desktop_pak.is_some() {
+                continue;
+            }
             let Ok(m) = std::fs::metadata(out_dir.join(rel)) else { continue };
             r.files.push((rel.clone(), category(rel).to_string(), m.len()));
             r.total_size += m.len();
+        }
+        if let Some(pak_res) = &desktop_pak {
+            for (rel, &size) in &pak_res.stored_sizes {
+                r.files.push((rel.clone(), category(rel).to_string(), size));
+            }
+            r.total_size += pak_res.pak_size;
         }
         r.files.sort_by_key(|f| std::cmp::Reverse(f.2));
         step(&mut r, "Finalize", &mut step_start);
