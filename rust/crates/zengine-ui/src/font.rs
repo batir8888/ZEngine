@@ -143,7 +143,7 @@ pub fn bold_face(font_ref: &str) -> Option<String> {
                 BOLD_SUFFIXES
                     .iter()
                     .map(|b| p.with_file_name(format!("{family}{b}.{ext}")))
-                    .find(|f| f.is_file())
+                    .find(|f| files::is_file(f))
                     .map(|f| format!("file:{}", f.to_string_lossy().replace('\\', "/")))
             })
         })

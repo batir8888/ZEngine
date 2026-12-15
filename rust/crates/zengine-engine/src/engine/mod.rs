@@ -316,12 +316,12 @@ impl Engine {
         self.make_current();
         register_builtin_components();
 
-        // Bundled UI font (next to the executable, or next to the managed folder).
+        // Bundled UI font (project/game.pak, next to the executable, or next to the managed folder).
         let exe_dir = os::executable_path().parent().map(Path::to_path_buf).unwrap_or_default();
         let managed_parent = cfg.managed_dir.parent().map(Path::to_path_buf).unwrap_or_default();
-        for base in [&exe_dir, &managed_parent] {
+        for base in [&cfg.project_root, &exe_dir, &managed_parent] {
             let f = base.join("fonts").join("DefaultFont.ttf");
-            if !base.as_os_str().is_empty() && f.exists() {
+            if !base.as_os_str().is_empty() && files::is_file(&f) {
                 FontLibrary::get().set_default_font(&f);
                 break;
             }
@@ -373,9 +373,9 @@ impl Engine {
                 progress::report("Compiling scripts", 0.55);
                 self.rebuild_scripts();
             } else if !cfg.prebuilt_assembly.as_os_str().is_empty()
-                && (cfg.prebuilt_assembly.exists()
+                && (files::is_file(&cfg.prebuilt_assembly)
                     || zengine_script::aot_library(&cfg.managed_dir).is_file()
-                        && cfg.prebuilt_assembly.with_file_name("Assemblies.json").is_file())
+                        && files::is_file(cfg.prebuilt_assembly.with_file_name("Assemblies.json")))
             {
                 // (a NativeAOT game library has the assemblies compiled in: only their manifest is a file)
                 self.scripts_ok.set(self.scripts.load_assembly(&cfg.prebuilt_assembly, true));

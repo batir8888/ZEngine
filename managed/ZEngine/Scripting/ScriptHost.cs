@@ -279,7 +279,7 @@ namespace ZEngine
                 // Only the manifest ships: the assemblies are not files.
                 List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).ToList();
 #else
-                List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).Where(File.Exists).ToList();
+                List<string> files = AssemblyLayout.LoadOrder(dir).Select(n => Path.Combine(dir, n + ".dll")).Where(Native.VfsFileExists).ToList();
 #endif
                 if (files.Count == 0) files.Add(path);
 
@@ -292,12 +292,13 @@ namespace ZEngine
                 foreach (string file in files)
                 {
                     string pdbPath = Path.ChangeExtension(file, ".pdb");
-                    byte[] image = File.ReadAllBytes(file);
+                    byte[] image = Native.VfsReadBytes(file) ?? throw new FileNotFoundException("Script assembly not found.", file);
                     using var ms = new MemoryStream(image);
                     Assembly asm;
-                    if (File.Exists(pdbPath))
+                    byte[]? pdbBytes = Native.VfsReadBytes(pdbPath);
+                    if (pdbBytes != null)
                     {
-                        using var pdb = new MemoryStream(File.ReadAllBytes(pdbPath));
+                        using var pdb = new MemoryStream(pdbBytes);
                         asm = alc.LoadFromStream(ms, pdb);
                     }
                     else asm = alc.LoadFromStream(ms);

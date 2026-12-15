@@ -655,11 +655,12 @@ impl PackageManager {
                 .filter(|(_, p)| p.is_dir())
                 .collect();
         }
-        let mut m: Vec<(String, PathBuf)> = fs::read_dir(project_root.join("Packages"))
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| e.path().is_dir())
-                    .filter_map(|e| PackageInfo::load(&e.path()).map(|i| (i.name, e.path())))
+        let mut m: Vec<(String, PathBuf)> = zengine_core::files::read_dir(project_root.join("Packages"))
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .filter(|e| e.is_dir)
+                    .filter_map(|e| PackageInfo::load(&e.path).map(|i| (i.name, e.path)))
                     .collect()
             })
             .unwrap_or_default();

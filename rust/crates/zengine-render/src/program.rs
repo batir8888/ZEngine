@@ -230,10 +230,9 @@ pub(crate) fn shipped_caches() -> Vec<PathBuf> {
 pub(crate) fn shipped_has_dxil() -> bool {
     shipped_caches()
         .iter()
-        .filter_map(|d| std::fs::read_dir(d).ok())
+        .filter_map(|d| zengine_core::files::read_dir(d).ok())
         .flatten()
-        .flatten()
-        .any(|f| f.path().extension().is_some_and(|x| x == "dxil"))
+        .any(|f| !f.is_dir && f.path.extension().is_some_and(|x| x == "dxil"))
 }
 
 /// How many stages this thread compiled (or took from the user's cache) while shipped caches were set: the
@@ -261,7 +260,7 @@ pub const SHADER_ZLIB_MAGIC: &[u8; 4] = b"ZFLZ";
 /// Reads a shader cache file, inflating it transparently when prefixed with [`SHADER_ZLIB_MAGIC`].
 pub(crate) fn read_cache_file(file: &Path) -> Option<Vec<u8>> {
     use std::io::Read;
-    let bytes = std::fs::read(file).ok()?;
+    let bytes = zengine_core::files::read_binary_file(file).ok()?;
     if let Some(rest) = bytes.strip_prefix(SHADER_ZLIB_MAGIC) {
         let mut out = Vec::new();
         flate2::read::DeflateDecoder::new(rest).read_to_end(&mut out).ok()?;
@@ -699,7 +698,8 @@ pub fn shipped_wgsl(source: &str, entry: &str, stage: Stage, defines: &[String])
 #[cfg(target_os = "emscripten")]
 pub fn shipped_wgsl_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
     let name = wgsl_cache_name_hashed(source_hash, entry, stage, defines);
-    if let Some(bytes) = shipped_caches().iter().find_map(|d| std::fs::read(d.join(&name)).ok()) {
+    if let Some(bytes) = shipped_caches().iter().find_map(|d| zengine_core::files::read_binary_file(d.join(&name)).ok())
+    {
         return Ok(bytes);
     }
     SHIPPED_MISSES.with(|m| m.set(m.get() + 1));
@@ -770,7 +770,8 @@ pub fn shipped_glsl(source: &str, entry: &str, stage: Stage, defines: &[String])
 #[cfg(target_os = "emscripten")]
 pub fn shipped_glsl_hashed(source_hash: u64, entry: &str, stage: Stage, defines: &[String]) -> Result<Vec<u8>, String> {
     let name = glsl_cache_name_hashed(source_hash, entry, stage, &mode_defines(defines));
-    if let Some(bytes) = shipped_caches().iter().find_map(|d| std::fs::read(d.join(&name)).ok()) {
+    if let Some(bytes) = shipped_caches().iter().find_map(|d| zengine_core::files::read_binary_file(d.join(&name)).ok())
+    {
         return Ok(bytes);
     }
     SHIPPED_MISSES.with(|m| m.set(m.get() + 1));

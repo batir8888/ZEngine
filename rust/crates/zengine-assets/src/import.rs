@@ -15,18 +15,17 @@ use crate::types::{Mesh, Texture, TextureFormat, TextureImportSettings, Vertex};
 
 /// Changes when the file is written or resized (0 when it does not exist).
 pub fn source_stamp(p: &Path) -> u64 {
-    let Ok(meta) = std::fs::metadata(p) else { return 0 };
-    file_time(&meta) ^ meta.len().wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    files::source_stamp(p)
 }
 
 /// Last write time in nanoseconds since `UNIX_EPOCH` (`0` if unavailable or before epoch).
 pub fn file_time(meta: &std::fs::Metadata) -> u64 {
-    meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos() as u64)
+    files::metadata_time(meta)
 }
 
 /// [`file_time`] of a path; 0 when it does not exist.
 pub fn file_stamp(p: &Path) -> u64 {
-    std::fs::metadata(p).map_or(0, |m| file_time(&m))
+    files::file_stamp(p)
 }
 
 // ------------------------------------------------------------------------------------------------ OBJ
@@ -136,10 +135,7 @@ fn vertex_bytes(v: &Vertex, out: &mut Vec<u8>) {
 
 /// The first `n` bytes of a file (fewer when it is shorter).
 fn read_head(file: &Path, n: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut head = Vec::with_capacity(n);
-    std::fs::File::open(file).ok()?.take(n as u64).read_to_end(&mut head).ok()?;
-    Some(head)
+    files::read_head(file, n).ok()
 }
 
 /// Raw-deflate compresses `payload` and returns it if it saves at least 10% over the original size.
@@ -983,6 +979,16 @@ pub fn run_texture_job(job: &mut TextureJob) -> bool {
         write_texture_cache(job, stamp, settings);
     }
     true
+}
+
+/// Encodes an RGBA8 image as PNG bytes in memory.
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(out)
 }
 
 /// Writes an RGBA8 image as PNG.

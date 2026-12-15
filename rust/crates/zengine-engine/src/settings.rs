@@ -776,10 +776,17 @@ impl ProjectSettings {
     /// The settings of the project at `root` (defaults when the file is missing): for what is needed before the
     /// engine opens the project, such as the Ray Tracing setting GPU devices are made with.
     pub fn read(root: &Path) -> Self {
-        files::read_text_file(root.join("ProjectSettings").join("ProjectSettings.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Json>(&t).ok())
-            .map_or_else(Self::default, |j| Self::from_json(&j))
+        let text =
+            files::read_text_file(root.join("ProjectSettings").join("ProjectSettings.json")).ok().or_else(|| {
+                let pak = root.join("game.pak");
+                if !pak.is_file() {
+                    return None;
+                }
+                let bytes = files::read_pak_entry(&pak, "ProjectSettings/ProjectSettings.json").ok()?;
+                let s = String::from_utf8_lossy(&bytes);
+                Some(s.strip_prefix('\u{FEFF}').unwrap_or(&s).to_owned())
+            });
+        text.and_then(|t| serde_json::from_str::<Json>(&t).ok()).map_or_else(Self::default, |j| Self::from_json(&j))
     }
 
     /// Reads settings; missing or malformed keys keep their defaults, values are clamped like C++.

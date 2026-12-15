@@ -1071,5 +1071,40 @@ int offset;
         !web_out.join("_framework/old.wasm.z").exists() && web_out.join("_framework/dotnet.native.wasm.z").is_file()
     );
     std::fs::remove_dir_all(&players).unwrap();
+
+    // ---- Desktop CoreCLR build: scripts go into game.pak and load back through the VFS bridge ----
+    let desktop_out = dir.path().join("DesktopOut");
+    let fake_exe = dir.path().join("FakeExe");
+    std::fs::create_dir_all(fake_exe.join("managed")).unwrap();
+    for entry in std::fs::read_dir(exe_dir.join("managed")).unwrap().flatten() {
+        let p = entry.path();
+        if p.is_file() {
+            let _ = std::fs::copy(&p, fake_exe.join("managed").join(entry.file_name()));
+        }
+    }
+    let player_name = if cfg!(windows) { "zengine-player.exe" } else { "zengine-player" };
+    std::fs::write(fake_exe.join(player_name), b"player").unwrap();
+    app.exe_dir = fake_exe;
+    app.engine.settings_mut().build_target = -1;
+    app.engine.settings_mut().scripting_backend = 0;
+    let (ok, msg) = app.build_player(&desktop_out);
+    assert!(ok, "{msg}");
+    assert!(desktop_out.join("game.pak").is_file());
+    assert!(!desktop_out.join("Library").exists(), "ScriptAssemblies live in game.pak, not loose on disk");
+    {
+        let pak = zengine_core::pak::PakArchive::open(&desktop_out.join("game.pak")).expect("desktop game.pak");
+        assert!(pak.has_file("Library/ScriptAssemblies/Assembly-CSharp.dll"));
+        assert!(pak.has_file("Library/ScriptAssemblies/Assemblies.json"));
+        assert!(!pak.has_file("Library/ScriptAssemblies/Assembly-CSharp-Editor.dll"));
+    }
+    {
+        let _guard = zengine_core::files::PakGuard::mount(&desktop_out, desktop_out.join("game.pak")).unwrap();
+        let dll = desktop_out.join("Library/ScriptAssemblies/Assembly-CSharp.dll");
+        assert!(
+            app.engine.scripts().load_assembly(&dll, true),
+            "CoreCLR ScriptHost must load Assembly-CSharp.dll directly from game.pak"
+        );
+    }
+
     app.shutdown();
 }

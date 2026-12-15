@@ -387,10 +387,11 @@ namespace ZEngine
         {
             var set = new HashSet<string>(StringComparer.Ordinal);
             string path = Path.Combine(outDir, ManifestName);
-            if (!File.Exists(path)) return set;
+            string? text = ZEngine.Interop.Native.VfsReadText(path);
+            if (text == null) return set;
             try
             {
-                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
+                using JsonDocument doc = JsonDocument.Parse(text);
                 if (doc.RootElement.TryGetProperty("assemblies", out JsonElement arr))
                     foreach (JsonElement e in arr.EnumerateArray())
                         if (e.TryGetProperty("editorOnly", out JsonElement eo) && eo.ValueKind == JsonValueKind.True)
@@ -408,10 +409,11 @@ namespace ZEngine
         {
             var list = new List<(string, string, bool)>();
             string path = Path.Combine(outDir, ManifestName);
-            if (!File.Exists(path)) return list;
+            string? text = ZEngine.Interop.Native.VfsReadText(path);
+            if (text == null) return list;
             try
             {
-                using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(path));
+                using JsonDocument doc = JsonDocument.Parse(text);
                 if (!doc.RootElement.TryGetProperty("assemblies", out JsonElement arr) || arr.ValueKind != JsonValueKind.Array) return list;
                 foreach (JsonElement e in arr.EnumerateArray())
                 {

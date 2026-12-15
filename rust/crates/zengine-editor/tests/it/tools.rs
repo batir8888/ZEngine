@@ -412,8 +412,13 @@ fn player_build_copies_the_game_incrementally() {
     assert!(ok, "{msg}");
     let exe = if cfg!(windows) { "Proj.exe" } else { "Proj" };
     assert!(out.join(exe).is_file());
-    assert!(out.join(&start).is_file());
-    assert!(out.join("ProjectSettings").join("ProjectSettings.json").is_file());
+    assert!(out.join("game.pak").is_file(), "desktop build packs content into game.pak");
+    assert!(!out.join("Assets").exists(), "Assets/ is packed into game.pak, not loose on disk");
+    assert!(!out.join("Library").exists(), "Library/ is packed into game.pak, not loose on disk");
+    assert!(!out.join("ProjectSettings").exists(), "ProjectSettings/ is packed into game.pak");
+    let pak = zengine_core::pak::PakArchive::open(&out.join("game.pak")).expect("desktop game.pak");
+    assert!(pak.has_file(&start));
+    assert!(pak.has_file("ProjectSettings/ProjectSettings.json"));
     assert!(out.join("managed").join("ZEngine.dll").is_file());
     assert!(!out.join("managed").join("Microsoft.CodeAnalysis.dll").exists(), "Roslyn is editor-only");
     assert!(!out.join("managed").join("ZEngine.pdb").exists(), "no symbols outside development builds");
@@ -429,12 +434,14 @@ fn player_build_copies_the_game_incrementally() {
     assert_eq!(app.build_pipeline.last_build_exe, out.join(exe));
     let r = app.build_pipeline.last_build.clone();
     assert!(r.success && r.copied > 0 && r.files.iter().any(|f| f.1 == "Scenes"));
-    // The shaders are precompiled: at least the built-in programs' stages.
+    // The shaders are precompiled inside game.pak: at least the built-in programs' stages.
     let shaders = r.files.iter().filter(|f| f.1 == "Shaders").count();
     assert!(shaders >= zengine_render::renderer::BUILTIN_STAGES.len(), "{shaders} precompiled stages");
-    let shipped = std::fs::read_dir(out.join("Library").join("ShaderCache")).unwrap().count();
+    let shipped = pak.dir_children("Library/ShaderCache").map_or(0, |c| c.len());
     assert_eq!(shipped, shaders);
+    drop(pak);
     assert!(r.steps.iter().any(|s| s.0 == "Compile shaders"));
+    assert!(r.steps.iter().any(|s| s.0 == "Pack game.pak"));
     assert_eq!(r.platform, if cfg!(windows) { "WindowsStandalone64" } else { "LinuxStandalone64" });
     assert!(r.files.windows(2).all(|w| w[0].2 >= w[1].2), "largest first");
     // The report round-trips through its JSON.
@@ -494,18 +501,17 @@ fn player_build_copies_the_game_incrementally() {
     assert_eq!(app.build_pipeline.last_build.platform, other.platform());
     assert!(app.build_pipeline.last_build_exe.as_os_str().is_empty(), "a build for another OS does not run here");
     if other == Target::Linux {
-        // Linux builds ship SPIR-V + compact `.refl` (no DXIL), raw-deflated with ZFLZ where smaller.
-        let linux_shaders: Vec<String> = std::fs::read_dir(other_out.join("Library").join("ShaderCache"))
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        // Linux builds ship SPIR-V + compact `.refl` (no DXIL) packed inside game.pak.
+        let linux_pak = zengine_core::pak::PakArchive::open(&other_out.join("game.pak")).expect("linux game.pak");
+        let linux_shaders: Vec<String> =
+            linux_pak.dir_children("Library/ShaderCache").unwrap().iter().map(|e| e.name.clone()).collect();
         assert!(
             !linux_shaders.iter().any(|n| n.ends_with(".dxil")),
             "Linux build must not ship DXIL: {linux_shaders:?}"
         );
         assert!(linux_shaders.iter().any(|n| n.ends_with(".spv")), "Linux build must ship SPIR-V");
         assert!(linux_shaders.iter().any(|n| n.ends_with(".refl")), "Linux build must ship .refl");
-        // Built on Windows: a tar.gz keeps the executable bit of the player.
+        // Built on Windows: a tar.gz keeps the executable bit of the player and packs game.pak.
         let archive = dir.path().join("OtherOut.tar.gz");
         let gz = flate2::read::GzDecoder::new(std::fs::File::open(&archive).unwrap());
         let mut tar = tar::Archive::new(gz);
@@ -518,7 +524,7 @@ fn player_build_copies_the_game_incrementally() {
             })
             .collect();
         assert!(modes.contains(&("OtherOut/Proj".into(), 0o755)), "{modes:?}");
-        assert!(modes.iter().any(|(p, m)| p == &format!("OtherOut/{start}") && *m == 0o644), "{modes:?}");
+        assert!(modes.contains(&("OtherOut/game.pak".into(), 0o644)), "{modes:?}");
     }
     // NativeAOT compiles for this machine's OS only, and needs managed/aot/ZEngine.dll (the flavor without Roslyn).
     app.engine.settings_mut().scripting_backend = 1;
@@ -657,12 +663,41 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     assert!(zengine_assets::save_png(&root.join("Assets/Wall.png"), 16, 16, &px));
     std::fs::write(root.join("Assets/Bad.png"), b"not an image").unwrap();
     std::fs::write(root.join("Assets/Tri.obj"), b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
-    // A glTF model with its image in a file (B-7): the model reads it itself, so it goes as it is.
+    // A glTF model with an external .bin (mesh + sparse morph target) and an external image:
+    // builds import it into Library/Imported/<guid>/model.pmdl and omit the .gltf, .bin and model-only image.
     std::fs::create_dir_all(root.join("Assets/Tex")).unwrap();
     std::fs::create_dir_all(root.join("Assets/Models")).unwrap();
     assert!(zengine_assets::save_png(&root.join("Assets/Tex/Face Paint.png"), 16, 16, &px));
+    let mut bin = Vec::new();
+    for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes()); // positions (36 bytes)
+    }
+    for f in [0.0f32, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+        bin.extend_from_slice(&f.to_le_bytes()); // morph target 0 position deltas (36 bytes)
+    }
+    std::fs::write(root.join("Assets/Models/Hero.bin"), &bin).unwrap();
     let gltf = serde_json::json!({
         "asset": {"version": "2.0"},
+        "buffers": [{"uri": "Hero.bin", "byteLength": bin.len()}],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+            {"buffer": 0, "byteOffset": 36, "byteLength": 36}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"}
+        ],
+        "meshes": [{
+            "name": "HeroMesh",
+            "extras": {"targetNames": ["Smile"]},
+            "primitives": [{
+                "attributes": {"POSITION": 0},
+                "targets": [{"POSITION": 1}],
+                "material": 0
+            }]
+        }],
+        "nodes": [{"name": "HeroNode", "mesh": 0}],
+        "scenes": [{"nodes": [0]}],
         "images": [{"uri": "../Tex/Face%20Paint.png"}],
         "textures": [{"source": 0}],
         "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
@@ -707,51 +742,71 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     let out = dir.path().join("Out");
     let (ok, msg) = app.build_player(&out);
     assert!(ok, "{msg}");
-    assert!(!out.join("Assets/Wall.png").exists() && out.join("Assets/Wall.png.meta").is_file());
-    assert!(out.join(format!("Library/Imported/{wall}/texture.ptex")).is_file());
-    assert!(!out.join("Assets/Unused.png").exists() && !out.join("Assets/Unused.png.meta").exists());
-    assert!(!out.join(format!("Library/Imported/{unused}/texture.ptex")).exists());
-    assert!(!out.join("Assets/Tri.obj").exists() && out.join("Assets/Tri.obj.meta").is_file());
-    assert!(out.join(format!("Library/Imported/{tri}/mesh.pmesh")).is_file());
-    assert!(out.join("Assets/Bad.png").is_file(), "no cache: the source goes");
-    assert!(out.join("Assets/Tex/Face Paint.png").is_file(), "a glTF image goes as it is");
-    assert!(
-        !out.join(format!("Library/Imported/{face_paint}/texture.ptex")).exists(),
-        "model-only external image must not duplicate its texture.ptex in Library/Imported"
-    );
-    let hero = zengine_anim::load_gltf(&out.join("Assets/Models/Hero.gltf"), "G").expect("model in the build");
-    assert!(hero.textures[0].as_ref().is_some_and(|t| t.width == 16), "the model finds its image in the build");
-    assert!(!out.join("Library/Imported/0123456789abcdef0123456789abcdef").exists());
-    let text = std::fs::read_to_string(out.join(zengine_assets::CACHE_ONLY_ASSETS)).unwrap();
-    let index: Json = serde_json::from_str(&text).unwrap();
-    let listed: Vec<(&str, &str)> = index["assets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| (a["path"].as_str().unwrap(), a["guid"].as_str().unwrap()))
-        .collect();
-    assert!(listed.contains(&("Assets/Wall.png", wall.as_str())), "{listed:?}");
-    assert!(listed.contains(&("Assets/Tri.obj", tri.as_str())), "{listed:?}");
-    assert!(!listed.iter().any(|a| a.0 == "Assets/Bad.png"), "{listed:?}");
-    assert!(!listed.iter().any(|a| a.0 == "Assets/Tex/Face Paint.png"), "{listed:?}");
+    assert!(out.join("game.pak").is_file());
+    assert!(!out.join("Assets").exists() && !out.join("Library").exists());
+    {
+        let pak = zengine_core::pak::PakArchive::open(&out.join("game.pak")).expect("game.pak");
+        assert!(!pak.has_file("Assets/Wall.png") && pak.has_file("Assets/Wall.png.meta"));
+        assert!(pak.has_file(&format!("Library/Imported/{wall}/texture.ptex")));
+        assert!(!pak.has_file("Assets/Unused.png") && !pak.has_file("Assets/Unused.png.meta"));
+        assert!(!pak.has_file(&format!("Library/Imported/{unused}/texture.ptex")));
+        assert!(!pak.has_file("Assets/Tri.obj") && pak.has_file("Assets/Tri.obj.meta"));
+        assert!(pak.has_file(&format!("Library/Imported/{tri}/mesh.pmesh")));
+        assert!(pak.has_file("Assets/Bad.png"), "no cache: the source goes");
+        // Hero.gltf is shipped as model.pmdl cache: .gltf, .bin and its model-only external image are omitted.
+        assert!(!pak.has_file("Assets/Models/Hero.gltf") && pak.has_file("Assets/Models/Hero.gltf.meta"));
+        assert!(!pak.has_file("Assets/Models/Hero.bin"), "external glTF .bin must not be shipped when cached");
+        assert!(!pak.has_file("Assets/Tex/Face Paint.png"), "model-only image is embedded inside model.pmdl");
+        assert!(pak.has_file(&format!("Library/Imported/{hero_ref}/model.pmdl")));
+        assert!(
+            !pak.has_file(&format!("Library/Imported/{face_paint}/texture.ptex")),
+            "model-only external image must not duplicate its texture.ptex in Library/Imported"
+        );
+        assert!(!pak.has_file("Library/Imported/0123456789abcdef0123456789abcdef/texture.ptex"));
+        let text = String::from_utf8(pak.read_file(zengine_assets::CACHE_ONLY_ASSETS).unwrap()).unwrap();
+        let index: Json = serde_json::from_str(&text).unwrap();
+        let listed: Vec<(&str, &str)> = index["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| (a["path"].as_str().unwrap(), a["guid"].as_str().unwrap()))
+            .collect();
+        assert!(listed.contains(&("Assets/Wall.png", wall.as_str())), "{listed:?}");
+        assert!(listed.contains(&("Assets/Tri.obj", tri.as_str())), "{listed:?}");
+        assert!(listed.contains(&("Assets/Models/Hero.gltf", hero_ref.as_str())), "{listed:?}");
+        assert!(!listed.iter().any(|a| a.0 == "Assets/Bad.png"), "{listed:?}");
+        assert!(!listed.iter().any(|a| a.0 == "Assets/Tex/Face Paint.png"), "{listed:?}");
+    }
 
-    // The build folder as the player opens it: the assets have records and load from the cache.
-    let mut player = zengine_assets::AssetDatabase::new();
-    player.set_project_root(&out);
-    player.refresh();
-    let t = player.load_texture(&wall).expect("texture from its cache");
-    assert_eq!((t.width, t.height), (16, 16));
-    assert_eq!(player.load_mesh(&tri).expect("mesh from its cache").vertices.len(), 3);
-    let shipped = std::fs::read(out.join("Assets/Main.lighting")).unwrap();
-    assert!(shipped.starts_with(zengine_gi::data::PACKED_MAGIC_V3));
-    let back = zengine_gi::LightingData::from_bytes(&shipped).unwrap();
-    let halfs: Vec<[f32; 3]> = lighting.lightmaps[0]
-        .texels
-        .iter()
-        .map(|t| t.map(|v| zengine_math::f32_from_f16(zengine_math::f16_bits(v))))
-        .collect();
-    assert_eq!(back.lightmaps[0].texels, halfs);
-    assert_eq!(back.lightmaps[0].texels[1][2], f32::INFINITY, "past the half range, as the GPU gets it");
+    // The build folder as the player opens it: game.pak mounts automatically and assets load from their caches.
+    {
+        let mut player = zengine_assets::AssetDatabase::new();
+        zengine_anim::install(&mut player);
+        player.set_project_root(&out);
+        player.refresh();
+        let t = player.load_texture(&wall).expect("texture from its cache inside game.pak");
+        assert_eq!((t.width, t.height), (16, 16));
+        assert_eq!(player.load_mesh(&tri).expect("mesh from its cache inside game.pak").vertices.len(), 3);
+        let hero = zengine_anim::load_model(&mut player, &hero_ref).expect("model from model.pmdl inside game.pak");
+        assert!(hero.textures[0].as_ref().is_some_and(|t| t.width == 16), "embedded image loaded from model.pmdl");
+        let hm = hero.meshes[0].primitives[0].mesh.as_ref().expect("hero mesh");
+        assert_eq!(hm.vertices.len(), 3);
+        assert_eq!(hm.blend_shapes.len(), 1);
+        assert_eq!(hm.blend_shapes[0].name, "Smile");
+        assert_eq!(hm.blend_shapes[0].vertices, vec![0]);
+        let shipped = zengine_core::files::read_binary_file(out.join("Assets/Main.lighting")).unwrap();
+        assert!(shipped.starts_with(zengine_gi::data::PACKED_MAGIC_V3));
+        let back = zengine_gi::LightingData::from_bytes(&shipped).unwrap();
+        let halfs: Vec<[f32; 3]> = lighting.lightmaps[0]
+            .texels
+            .iter()
+            .map(|t| t.map(|v| zengine_math::f32_from_f16(zengine_math::f16_bits(v))))
+            .collect();
+        assert_eq!(back.lightmaps[0].texels, halfs);
+        assert_eq!(back.lightmaps[0].texels[1][2], f32::INFINITY, "past the half range, as the GPU gets it");
+        assert!(zengine_gi::data::is_packed_v3(&player, &main_light));
+        assert!(zengine_gi::data::load(&player, &main_light).is_some());
+    }
 
     // A changed source goes again (its cache is stale until the next import).
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -759,7 +814,10 @@ fn player_build_ships_the_import_cache_instead_of_the_sources() {
     app.db().invalidate_caches();
     let (ok, msg) = app.build_player(&out);
     assert!(ok, "{msg}");
-    assert!(!out.join("Assets/Tri.obj").exists(), "the build imports OBJ meshes first");
+    {
+        let pak = zengine_core::pak::PakArchive::open(&out.join("game.pak")).expect("rebuilt game.pak");
+        assert!(!pak.has_file("Assets/Tri.obj"), "the build imports OBJ meshes first");
+    }
     let mut player = zengine_assets::AssetDatabase::new();
     player.set_project_root(&out);
     player.refresh();

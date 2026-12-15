@@ -91,6 +91,18 @@ pub extern "C" fn zengine_web_start() -> i32 {
 /// Runs the player or the server for already parsed arguments (C++ `PlayerMain` after `Parse`).
 pub fn run(mut args: Args, exe_dir: &Path) -> i32 {
     args.resolve(exe_dir);
+    let pak_file = args.project.join("game.pak");
+    let _pak_guard = if !cfg!(target_os = "emscripten") && pak_file.is_file() {
+        match zengine_core::files::PakGuard::mount(&args.project, &pak_file) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                log_error!("Failed to open {}: {e}", pak_file.display());
+                return EXIT_STARTUP_FAILED;
+            }
+        }
+    } else {
+        None
+    };
     let logs = args.project.join("Logs");
     let log_file = if args.log_file.as_os_str().is_empty() {
         logs.join(if args.server { "server.log" } else { "player.log" })
@@ -146,10 +158,11 @@ pub fn engine_config(args: &Args, exe_dir: &Path, graphics: bool) -> EngineConfi
     let prebuilt = args.project.join("Library").join("ScriptAssemblies").join("Assembly-CSharp.dll");
     let managed_dir = managed_dir(exe_dir);
     let aot = zengine_script::aot_library(&managed_dir).is_file();
+    let has_prebuilt = zengine_core::files::is_file(&prebuilt);
     EngineConfig {
         project_root: args.project.clone(),
         managed_dir,
-        compile_scripts: !aot && !cfg!(target_os = "emscripten") && (args.compile || !prebuilt.exists()),
+        compile_scripts: !aot && !cfg!(target_os = "emscripten") && (args.compile || !has_prebuilt),
         prebuilt_assembly: prebuilt,
         audio: graphics && !args.no_audio,
         graphics,
@@ -494,7 +507,7 @@ impl Game {
         // A build's precompiled shaders: the renderer compiles only what is missing there (before it is created: it
         // compiles the built-in programs right away).
         let shipped = args.project.join("Library").join("ShaderCache");
-        if shipped.is_dir() {
+        if zengine_core::files::is_dir(&shipped) {
             zengine_render::program::add_shipped_cache(shipped);
         }
         zengine_render::gpu::request_ray_tracing(zengine_engine::ProjectSettings::read(&args.project).ray_tracing);

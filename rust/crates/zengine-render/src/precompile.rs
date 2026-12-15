@@ -505,7 +505,9 @@ static SHIPPED: RwLock<Vec<(PathBuf, Manifest)>> = RwLock::new(Vec::new());
 
 /// Reads the manifest of a shipped cache folder ([`crate::program::add_shipped_cache`]).
 pub(crate) fn load_manifest(dir: &Path) {
-    let Some(j) = std::fs::read_to_string(dir.join(MANIFEST)).ok().and_then(|t| serde_json::from_str::<Json>(&t).ok())
+    let Some(j) = zengine_core::files::read_text_file(dir.join(MANIFEST))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Json>(&t).ok())
     else {
         return;
     };

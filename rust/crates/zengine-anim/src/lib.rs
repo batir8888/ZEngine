@@ -3,6 +3,7 @@
 
 mod animated;
 mod assets;
+pub mod cache;
 pub mod character;
 mod clip;
 mod controller;
@@ -16,8 +17,12 @@ pub use animated::{
     read_animated, read_animated_asset, resolve_animation_path, write_animated, write_animated_asset,
 };
 pub use assets::{
-    AnimAssets, ZModelLoader, create_controller_asset, install, load_clip, load_controller, load_model,
+    AnimAssets, ZModelLoader, create_controller_asset, import_models, install, load_clip, load_controller, load_model,
     register_zmodel_loader, save_clip, save_controller,
+};
+pub use cache::{
+    MODEL_CACHE_FILE, compress_model_cache, model_cache_current, model_settings_hash, model_source_stamp,
+    read_model_cache, write_model_cache,
 };
 pub use clip::{
     AnimationBinding, AnimationClip, AnimationCurve, AnimationEvent, KeyMode, Keyframe, ObjectBinding, ObjectCurve,

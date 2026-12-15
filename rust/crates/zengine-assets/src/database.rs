@@ -35,6 +35,10 @@ pub trait SubAssetProvider: Send {
     fn clone_for_render(&self) -> Option<Box<dyn SubAssetProvider>> {
         None
     }
+    /// Up-to-date import cache file that can stand for this asset's source in player builds (`CacheOnlyAssets`).
+    fn current_import_cache(&self, _db: &AssetDatabase, _rec: &AssetRecord) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Runs the ScriptedImporter for `path`, writing artifacts and manifest.json into `out_dir`.
@@ -98,6 +102,16 @@ pub struct AssetDatabase {
     terrain_meshes: HashMap<ObjectId, (u32, Arc<Mesh>)>,
     /// Assets a player build ships without their source files ([`CACHE_ONLY_ASSETS`]): scans add them.
     cache_only: Vec<AssetRecord>,
+    /// Root mounted via `files::mount_pak` by this database (unmounted on drop or root change).
+    mounted_pak: Option<PathBuf>,
+}
+
+impl Drop for AssetDatabase {
+    fn drop(&mut self) {
+        if let Some(root) = self.mounted_pak.take() {
+            files::unmount_pak(&root);
+        }
+    }
 }
 
 impl Default for AssetDatabase {
@@ -230,13 +244,23 @@ impl AssetDatabase {
             class_cache: HashMap::new(),
             terrain_meshes: HashMap::new(),
             cache_only: Vec::new(),
+            mounted_pak: None,
         }
     }
 
     // ------------------------------------------------------------------ project and scan
 
     pub fn set_project_root(&mut self, root: &Path) {
+        if let Some(prev) = self.mounted_pak.take() {
+            files::unmount_pak(&prev);
+        }
         self.root = root.to_path_buf();
+        if !root.as_os_str().is_empty() {
+            let pak = root.join("game.pak");
+            if pak.is_file() && files::mount_pak(root, &pak).is_ok() {
+                self.mounted_pak = Some(root.to_path_buf());
+            }
+        }
         self.mounts = if root.as_os_str().is_empty() {
             Vec::new()
         } else {
@@ -317,29 +341,26 @@ impl AssetDatabase {
         out: &mut Vec<AssetRecord>,
         rel: &str,
         pending: &mut Vec<(PathBuf, String)>,
+        read_only: bool,
     ) {
-        let Ok(rd) = std::fs::read_dir(dir) else { return };
-        let mut entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
-        entries.sort_by_key(|e| e.file_name());
+        let Ok(entries) = files::read_dir(dir) else { return };
         // Write times of the .meta files come with the directory listing.
-        let mut meta_times: HashMap<std::ffi::OsString, u64> = HashMap::new();
+        let mut meta_times: HashMap<String, u64> = HashMap::new();
         for e in &entries {
-            if e.path().extension().is_some_and(|x| x == "meta")
-                && let Ok(m) = e.metadata()
-            {
-                meta_times.insert(e.file_name(), import::file_time(&m));
+            if e.name.ends_with(".meta") {
+                meta_times.insert(e.name.clone(), e.mtime);
             }
         }
         for e in entries {
-            let p = e.path();
-            let fname = e.file_name().to_string_lossy().into_owned();
+            let p = e.path;
+            let fname = e.name;
             if fname.is_empty() || fname.starts_with('.') || fname.ends_with('~') {
                 continue;
             }
             if p.extension().is_some_and(|x| x == "meta" || x == "tmp") {
                 continue;
             }
-            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+            let is_dir = e.is_dir;
             let path = format!("{rel}{fname}");
             let mut asset_type = if is_dir { AssetType::Folder } else { AssetType::from_extension(&ext_lower(&fname)) };
             if asset_type == AssetType::Unknown && self.custom_importers.contains_key(&ext_lower(&fname)) {
@@ -347,8 +368,7 @@ impl AssetDatabase {
             }
 
             let meta = meta_path(&p);
-            let mut meta_name = e.file_name();
-            meta_name.push(".meta");
+            let meta_name = format!("{fname}.meta");
             let mt = meta_times.get(&meta_name).copied();
             let mut guid = Guid::NULL;
             match (mt, self.meta_guids.get(&meta)) {
@@ -368,11 +388,13 @@ impl AssetDatabase {
             }
             if guid.is_null() {
                 guid = Guid::generate();
-                pending.push((meta, new_meta(guid, is_dir))); // written in parallel after the scan
+                if !read_only {
+                    pending.push((meta, new_meta(guid, is_dir))); // written in parallel after the scan
+                }
             }
             out.push(AssetRecord { guid, path: path.clone(), asset_type, is_folder: is_dir });
             if is_dir {
-                self.scan_directory(&p, out, &format!("{path}/"), pending);
+                self.scan_directory(&p, out, &format!("{path}/"), pending, read_only);
             }
         }
     }
@@ -383,8 +405,11 @@ impl AssetDatabase {
         if self.root.as_os_str().is_empty() {
             return false;
         }
+        let read_only = files::has_pak(&self.root);
         let assets = self.assets_root();
-        let _ = std::fs::create_dir_all(&assets);
+        if !read_only {
+            let _ = std::fs::create_dir_all(&assets);
+        }
         let mut fresh = Vec::new();
         {
             let meta = meta_path(&assets);
@@ -395,12 +420,14 @@ impl AssetDatabase {
                 .unwrap_or(Guid::NULL);
             if guid.is_null() {
                 guid = Guid::generate();
-                let _ = files::write_text_file(&meta, &new_meta(guid, true));
+                if !read_only {
+                    let _ = files::write_text_file(&meta, &new_meta(guid, true));
+                }
             }
             fresh.push(AssetRecord { guid, path: "Assets".into(), asset_type: AssetType::Folder, is_folder: true });
         }
         let mut pending = Vec::new();
-        self.scan_directory(&assets, &mut fresh, "Assets/", &mut pending);
+        self.scan_directory(&assets, &mut fresh, "Assets/", &mut pending, read_only);
         if !self.mounts.is_empty() {
             fresh.push(AssetRecord {
                 guid: folder_guid("Packages"),
@@ -416,7 +443,7 @@ impl AssetDatabase {
                     asset_type: AssetType::Folder,
                     is_folder: true,
                 });
-                self.scan_directory(&dir, &mut fresh, &format!("{path}/"), &mut pending);
+                self.scan_directory(&dir, &mut fresh, &format!("{path}/"), &mut pending, read_only);
             }
         }
         if !self.cache_only.is_empty() {
@@ -754,6 +781,7 @@ impl AssetDatabase {
                 let cache = self.imported_dir(&guid).join("mesh.pmesh");
                 import::mesh_cache_current(&cache, stamp).then_some(cache)
             }
+            AssetType::Model => self.provider.as_ref().and_then(|p| p.current_import_cache(self, rec)),
             _ => None,
         }
     }

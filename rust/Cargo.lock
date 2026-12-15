@@ -3986,6 +3986,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 name = "zengine-anim"
 version = "0.6.0"
 dependencies = [
+ "flate2",
  "serde",
  "serde_json",
  "tempfile",
@@ -4112,6 +4113,7 @@ dependencies = [
 name = "zengine-core"
 version = "0.6.0"
 dependencies = [
+ "flate2",
  "rand",
  "rustc-hash",
  "serde",
@@ -4430,6 +4432,7 @@ dependencies = [
 name = "zengine-player"
 version = "0.6.0"
 dependencies = [
+ "flate2",
  "mimalloc",
  "serde_json",
  "tempfile",

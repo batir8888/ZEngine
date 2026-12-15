@@ -15,6 +15,7 @@ zengine-assets.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 ufbx.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 zengine-render.workspace = true

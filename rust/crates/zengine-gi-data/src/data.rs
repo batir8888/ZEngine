@@ -1007,10 +1007,10 @@ pub fn load(db: &zengine_assets::AssetDatabase, r: &str) -> Option<std::sync::Ar
     {
         return Some(d.clone());
     }
-    let open = || std::fs::File::open(&path).ok().map(std::io::BufReader::new);
+    let open = || zengine_core::files::open_reader(&path).ok().map(std::io::BufReader::new);
     // A packed file whose fields are out of order cannot be streamed: read whole.
     let data = LightingData::from_reader_light(open()?)
-        .or_else(|| LightingData::from_bytes(&std::fs::read(&path).ok()?))
+        .or_else(|| LightingData::from_bytes(&zengine_core::files::read_binary_file(&path).ok()?))
         .map(std::sync::Arc::new)?;
     *c = Some((r.to_owned(), stamp, data.clone()));
     Some(data)
@@ -1019,13 +1019,15 @@ pub fn load(db: &zengine_assets::AssetDatabase, r: &str) -> Option<std::sync::Ar
 /// The lightmap atlases of asset `r` one at a time ([`LightingData::read_atlases`]).
 pub fn atlases(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u32, Halfs) -> bool) -> bool {
     let path = db.absolute_path(&db.path_from_ref(r));
-    std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlases(std::io::BufReader::new(file), f))
+    zengine_core::files::open_reader(path)
+        .is_ok_and(|file| LightingData::read_atlases(std::io::BufReader::new(file), f))
 }
 
 /// The lightmap atlases of asset `r` (half floats or BC6H blocks) one at a time ([`LightingData::read_atlases_any`]).
 pub fn atlases_any(db: &zengine_assets::AssetDatabase, r: &str, f: impl FnMut(u32, u32, Atlas) -> bool) -> bool {
     let path = db.absolute_path(&db.path_from_ref(r));
-    std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlases_any(std::io::BufReader::new(file), f))
+    zengine_core::files::open_reader(path)
+        .is_ok_and(|file| LightingData::read_atlases_any(std::io::BufReader::new(file), f))
 }
 
 /// Reads and decodes a single lightmap atlas `index` from asset `r` without decompressing other atlases in v3 files.
@@ -1036,15 +1038,14 @@ pub fn atlas_at(
     f: impl FnMut(u32, u32, Atlas) -> bool,
 ) -> bool {
     let path = db.absolute_path(&db.path_from_ref(r));
-    std::fs::File::open(path).is_ok_and(|file| LightingData::read_atlas_at(std::io::BufReader::new(file), index, f))
+    zengine_core::files::open_reader(path)
+        .is_ok_and(|file| LightingData::read_atlas_at(std::io::BufReader::new(file), index, f))
 }
 
 /// Whether asset `r` uses the per-atlas compressed `ZENGLGT3` container.
 pub fn is_packed_v3(db: &zengine_assets::AssetDatabase, r: &str) -> bool {
     let path = db.absolute_path(&db.path_from_ref(r));
-    let Ok(mut file) = std::fs::File::open(path) else { return false };
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic).is_ok() && magic == *PACKED_MAGIC_V3
+    zengine_core::files::read_head(path, 8).is_ok_and(|head| head.as_slice() == PACKED_MAGIC_V3)
 }
 
 struct ChainReader<'a, R> {
