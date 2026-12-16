@@ -1,0 +1,34 @@
+{
+  "name":"BrushTip",
+  "materials":[{"name":"Canvas","base_color":[1,1,1,1]}],
+  "steps":[
+    {"op":"patch","name":"Panel","controls":[[[-1,1,0],[1,1,0]],[[-1,-1,0],[1,-1,0]]],"resolution":[4,4]},
+    {"op":"project_paint","part":"Panel","frame":{"view":"front","tile_size":128},
+      "paint":{"size":256,"base":[25,55,72],"layers":[
+        {"name":"One path","strokes":[
+          {"alpha":"ring","points":[[28,32,0],[100,32,0]],"radius":10,"hardness":1,"color":[250,189,90]}
+        ]},
+        {"name":"Four stamps","strokes":[
+          {"alpha":"ring","points":[[28,64,0]],"radius":10,"hardness":1,"color":[250,189,90]},
+          {"alpha":"ring","points":[[52,64,0]],"radius":10,"hardness":1,"color":[250,189,90]},
+          {"alpha":"ring","points":[[76,64,0]],"radius":10,"hardness":1,"color":[250,189,90]},
+          {"alpha":"ring","points":[[100,64,0]],"radius":10,"hardness":1,"color":[250,189,90]}
+        ]},
+        {"name":"Custom tip","strokes":[
+          {"points":[[64,96,0]],"radius":15,"hardness":1,"color":[109,226,199],"alpha":[
+            [0,0,0,0,0,0,0,0,0,0,0],
+            [0,0,0,0,0,255,0,0,0,0,0],
+            [0,0,0,0,255,255,255,0,0,0,0],
+            [0,0,0,255,255,0,255,255,0,0,0],
+            [0,0,255,255,0,0,0,255,255,0,0],
+            [0,255,255,0,0,255,0,0,255,255,0],
+            [0,0,255,255,0,0,0,255,255,0,0],
+            [0,0,0,255,255,0,255,255,0,0,0],
+            [0,0,0,0,255,255,255,0,0,0,0],
+            [0,0,0,0,0,255,0,0,0,0,0],
+            [0,0,0,0,0,0,0,0,0,0,0]
+          ]}
+        ]}
+      ]}}
+  ]
+}
