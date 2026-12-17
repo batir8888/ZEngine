@@ -129,6 +129,9 @@ pub enum Blend {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stroke {
+    /// Omit to keep the original continuous footprint with a path-anchored alpha.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Placement>,
     #[serde(default)]
     pub wear: Option<Wear>,
     #[serde(default)]
@@ -216,7 +219,13 @@ impl Stroke {
 
 mod composite;
 mod finish;
+mod placement;
 pub use finish::{Decal, Stamp, Wear};
+pub use placement::{Mode, Orientation, Placement};
+
+// Only shared across the channels of a single PBR operation. Its geometry,
+// projector, material faces and sample order are identical for every channel.
+type CoverageCache = std::cell::OnceCell<Vec<f32>>;
 
 fn cross(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
@@ -228,6 +237,7 @@ fn raster(
     opts: &Paint,
     img: &mut RgbImage,
     projector: Option<&crate::screen::Projector>,
+    cache: Option<&CoverageCache>,
 ) -> Result<usize> {
     let mut samples = Vec::new();
     let size = opts.size;
@@ -289,7 +299,7 @@ fn raster(
             }
         }
     }
-    let count = composite::apply(mesh, opts, img, projector, &samples)?;
+    let count = composite::apply(mesh, opts, img, projector, &samples, cache)?;
     if count == 0 {
         return Err(ModelError::selection("no painted texels: check the path, facing, material, mask and UV density"));
     }
@@ -305,7 +315,7 @@ fn raster(
 }
 
 pub fn paint(doc: &mut ModelDocument, part: Option<&str>, opts: &Paint) -> Result<PaintReport> {
-    paint_inner(doc, part, opts, None)
+    paint_inner(doc, part, opts, None, None)
 }
 
 pub fn project(doc: &mut ModelDocument, part: &str, opts: &Paint, frame: &crate::screen::Frame) -> Result<PaintReport> {
@@ -315,7 +325,7 @@ pub fn project(doc: &mut ModelDocument, part: &str, opts: &Paint, frame: &crate:
     let projector = frame.prepare(doc, part)?;
     let mut opts = opts.clone();
     opts.level = Some(0);
-    paint_inner(doc, Some(part), &opts, Some(&projector))
+    paint_inner(doc, Some(part), &opts, Some(&projector), None)
 }
 
 fn paint_inner(
@@ -323,6 +333,7 @@ fn paint_inner(
     part: Option<&str>,
     opts: &Paint,
     projector: Option<&crate::screen::Projector>,
+    cache: Option<&CoverageCache>,
 ) -> Result<PaintReport> {
     if !(16..=4096).contains(&opts.size) || opts.padding > 32 {
         return Err(ModelError::invalid("paint size must be 16..4096 and padding 0..32"));
@@ -401,7 +412,7 @@ fn paint_inner(
             pixel.0 = [byte; 3];
         }
     }
-    let painted_texels = raster(mesh, &faces, opts, &mut img, projector)?;
+    let painted_texels = raster(mesh, &faces, opts, &mut img, projector, cache)?;
     if let Some((original, index, _)) = packed {
         for (dst, src) in img.pixels_mut().zip(original.pixels()) {
             let byte = dst[0];
@@ -610,6 +621,10 @@ pub fn displace(
 /// storage and the material selected by the first copy-on-write operation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PbrPaint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Placement>,
+    #[serde(default)]
+    pub stabilize: f32,
     #[serde(default)]
     pub wear: Option<Wear>,
     pub part: String,
@@ -649,6 +664,8 @@ impl PbrPaint {
         let mut staged = doc.clone();
         let mut material = self.material;
         let mut report = std::collections::BTreeMap::new();
+        let projector = self.frame.as_ref().map(|frame| frame.prepare(doc, &self.part)).transpose()?;
+        let cache = CoverageCache::new();
         for (channel, color, normal, value) in [
             (Channel::Albedo, self.albedo, None, None),
             (Channel::Emissive, self.emissive, None, None),
@@ -662,6 +679,7 @@ impl PbrPaint {
                 continue;
             }
             let stroke = Stroke {
+                stroke: self.stroke.clone(),
                 wear: self.wear.clone(),
                 decal: None,
                 color,
@@ -675,7 +693,7 @@ impl PbrPaint {
                 end_value: None,
                 pickup: pickup(),
                 sigma: sigma(),
-                stabilize: 0.,
+                stabilize: self.stabilize,
                 alpha: self.alpha.clone(),
             };
             let layer = Layer {
@@ -694,14 +712,10 @@ impl PbrPaint {
                 base_value: None,
                 size: self.size,
                 padding: self.padding,
-                level: None,
+                level: projector.as_ref().map(|_| 0),
                 layers: vec![layer],
             };
-            let r = if let Some(camera) = &self.frame {
-                project(&mut staged, &self.part, &opts, camera)?
-            } else {
-                paint(&mut staged, Some(&self.part), &opts)?
-            };
+            let r = paint_inner(&mut staged, Some(&self.part), &opts, projector.as_ref(), Some(&cache))?;
             material = r.material as u16;
             report.insert(channel.name().into(), r.texture);
             report.insert("painted_texels".into(), r.painted_texels);

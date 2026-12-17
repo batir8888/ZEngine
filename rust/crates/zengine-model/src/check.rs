@@ -32,6 +32,8 @@ pub struct CheckIssue {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckOpts {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conditions: Vec<crate::measure::Condition>,
     #[serde(default)]
     pub deviation: Option<crate::lod::Compare>,
     #[serde(default)]
@@ -59,6 +61,7 @@ pub struct CheckOpts {
 impl Default for CheckOpts {
     fn default() -> Self {
         Self {
+            conditions: vec![],
             motion: None,
             profile: None,
             deviation: None,
@@ -112,6 +115,15 @@ const MAX_CONTACT_CHECK_FACES: usize = 200_000;
 pub fn check_mesh(mesh: &BMesh, opts: &CheckOpts) -> CheckReport {
     let summary = mesh.describe();
     let mut issues = Vec::new();
+    if !opts.conditions.is_empty() {
+        issues.push(CheckIssue {
+            severity: Severity::Fail,
+            code: "invalid_condition".into(),
+            message: "measurement conditions require an assembly".into(),
+            count: opts.conditions.len(),
+            locations: vec![],
+        });
+    }
 
     if summary.faces == 0 {
         issues.push(CheckIssue {
@@ -339,7 +351,7 @@ pub fn check_assembly(doc: &ModelDocument, opts: &CheckOpts) -> CheckReport {
             continue;
         }
         let eval = doc.world_mesh(part, opts.evaluated);
-        let sub_opts = CheckOpts { expected_islands: None, max_tris: None, ..opts.clone() };
+        let sub_opts = CheckOpts { expected_islands: None, max_tris: None, conditions: vec![], ..opts.clone() };
         let rep = check_mesh(&eval, &sub_opts);
         for mut iss in rep.issues {
             iss.message = format!("[{}] {}", part.name, iss.message);
@@ -505,6 +517,7 @@ pub fn check_assembly(doc: &ModelDocument, opts: &CheckOpts) -> CheckReport {
             }
         }
     }
+    issues.extend(opts.conditions.iter().filter_map(|c| c.check(doc, opts.evaluated)));
     let passed = issues.iter().all(|i| i.severity != Severity::Fail);
     CheckReport { passed, summary, issues, contacts, profile, deviation }
 }

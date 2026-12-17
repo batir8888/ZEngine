@@ -38,6 +38,67 @@ fn voxel_remesh_fuses_overlapping_character_limbs_into_watertight_all_quad_base(
 }
 
 #[test]
+fn csg_coincident_and_touching_surfaces_have_a_single_owner() {
+    let a = primitives::cube(Vec3::new(1., 1., 1.), Vec3::ZERO, 1);
+    for offset in [0., 0.0000003] {
+        let b = primitives::cube(Vec3::new(1., 1., 1.), Vec3::new(offset, 0., 0.), 1);
+        for mode in [BoolOp::Union, BoolOp::Intersection, BoolOp::Difference] {
+            let result = boolean::boolean(&a, &b, mode, false).unwrap();
+            if mode == BoolOp::Difference {
+                assert_eq!(result.face_count(), 0);
+            } else {
+                assert_eq!(result.describe().boundary_edges, 0);
+                assert_eq!(result.describe().non_manifold_edges, 0);
+                assert!((signed_vol(&result) - 1.).abs() < 1e-5);
+            }
+        }
+        let b = primitives::cube(Vec3::new(1., 1., 1.), Vec3::new(1. + offset, 0., 0.), 1);
+        let result = boolean::boolean(&a, &b, BoolOp::Union, false).unwrap();
+        assert_eq!(result.describe().boundary_edges, 0);
+        assert_eq!(result.describe().non_manifold_edges, 0);
+        assert!((signed_vol(&result) - 2.).abs() < 1e-5);
+        assert_eq!(boolean::boolean(&a, &b, BoolOp::Intersection, false).unwrap().face_count(), 0);
+    }
+}
+
+#[test]
+fn csg_interpolates_both_uv_sets_and_keeps_source_labels() {
+    let mut a = primitives::cube(Vec3::new(1., 1., 1.), Vec3::ZERO, 1);
+    let b = primitives::cube(Vec3::new(0.6, 0.6, 2.), Vec3::new(0.3, 0.3, 0.), 1);
+    let faces = a.face_ids().collect::<Vec<_>>();
+    a.tag_faces("stock", &faces);
+    a.tag_edges("border", &a.edge_ids().collect::<Vec<_>>());
+    a.tag_verts("corners", &a.vert_ids().collect::<Vec<_>>());
+    for id in faces {
+        let f = a.face_mut(id).unwrap();
+        f.material = 2;
+        for corner in &mut f.loops {
+            corner.uv1 = corner.uv * 0.5 + zengine_math::Vec2::new(0.1, 0.25);
+        }
+    }
+    for id in a.edge_ids().collect::<Vec<_>>() {
+        let e = a.edge_mut(id).unwrap();
+        e.crease = 0.75;
+        e.seam = true;
+    }
+    let result = boolean::boolean(&a, &b, BoolOp::Difference, false).unwrap();
+    assert!(result.edge_ids().any(|e| result.edge(e).unwrap().seam && result.edge(e).unwrap().crease == 0.75));
+    assert!(result.face_tags["stock"].len() > 6);
+    assert!(result.edge_tags["border"].len() >= 8);
+    assert_eq!(result.vert_tags["corners"].len(), 6);
+    for id in result.face_ids() {
+        let f = result.face(id).unwrap();
+        assert_eq!(result.face_tags["stock"].contains(&id), f.material == 2);
+        if f.material == 2 {
+            for corner in &f.loops {
+                let expected = corner.uv * 0.5 + zengine_math::Vec2::new(0.1, 0.25);
+                assert!((corner.uv1.x - expected.x).abs() < 1e-5 && (corner.uv1.y - expected.y).abs() < 1e-5);
+            }
+        }
+    }
+}
+
+#[test]
 fn csg_boolean_difference_and_union_work_on_hard_surface_shapes() {
     let block = primitives::cube(Vec3::new(1.0, 1.0, 1.0), Vec3::ZERO, 1);
     let cutter = primitives::cube(Vec3::new(0.6, 0.6, 2.0), Vec3::new(0.3, 0.3, 0.0), 1);

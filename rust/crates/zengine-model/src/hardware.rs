@@ -6,7 +6,7 @@ use crate::{
     surface_tools::{insert, v},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use zengine_math::{Quat, Vec2, Vec3};
 fn yes() -> bool {
     true
@@ -118,7 +118,6 @@ impl Stack {
             if mesh.face_count() > 500000 {
                 return Err(ModelError::invalid("Boolean result exceeds 500k faces"));
             }
-            close_junctions(&mut mesh)?;
         }
         if self.quadrangulate {
             crate::ops::quadrangulate_faces(&mut mesh, 1.5);
@@ -149,73 +148,6 @@ impl EditStack {
         stack.save(doc);
         Ok(count)
     }
-}
-
-// Clipping a triangle with the adjacent solid may subdivide one side of
-// an edge more finely than its neighbour. Insert the same parameters on
-// the opposite half-edge before passing the solid to the next Boolean.
-fn close_junctions(mesh: &mut BMesh) -> Result<()> {
-    let boundary = mesh.edge_ids().filter(|&e| mesh.is_boundary_edge(e)).collect::<Vec<_>>();
-    let candidates = boundary.iter().flat_map(|&e| mesh.edge(e).unwrap().verts).collect::<BTreeSet<_>>();
-    let mut sorted: Vec<_> = candidates.into_iter().collect();
-    sorted.sort_by(|&a, &b| mesh.pos(a).x.total_cmp(&mesh.pos(b).x));
-    let mut split = BTreeMap::new();
-    for id in boundary {
-        let [a, b] = mesh.edge(id).unwrap().verts;
-        let (p, q) = (mesh.pos(a), mesh.pos(b));
-        let d = q - p;
-        let start = sorted.partition_point(|&i| mesh.pos(i).x < p.x.min(q.x) - 1e-5);
-        let mut samples = Vec::new();
-        for &i in &sorted[start..] {
-            let at = mesh.pos(i);
-            if at.x > p.x.max(q.x) + 1e-5 {
-                break;
-            }
-            if a == i || b == i {
-                continue;
-            }
-            let t = (at - p).dot(d) / d.dot(d);
-            if t > 0. && t < 1. && (at - p - d * t).length() < 1e-5 {
-                samples.push((t, i));
-            }
-        }
-        if !samples.is_empty() {
-            samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-            split.insert((b, a), samples.iter().rev().map(|&(t, i)| (1. - t, i)).collect::<Vec<_>>());
-            split.insert((a, b), samples);
-        }
-    }
-    if split.is_empty() {
-        return Ok(());
-    }
-    for f in mesh.face_ids().collect::<Vec<_>>() {
-        let face = mesh.face(f).unwrap();
-        let mut ring = Vec::new();
-        let mut loops = Vec::new();
-        for (i, &a) in face.verts.iter().enumerate() {
-            let j = (i + 1) % face.verts.len();
-            ring.push(a);
-            loops.push(face.loops[i]);
-            if let Some(samples) = split.get(&(a, face.verts[j])) {
-                for &(t, id) in samples {
-                    if face.verts.contains(&id) || ring.contains(&id) {
-                        continue;
-                    }
-                    ring.push(id);
-                    let (l, r) = (face.loops[i], face.loops[j]);
-                    loops.push(LoopData { uv: l.uv + (r.uv - l.uv) * t, uv1: l.uv1 + (r.uv1 - l.uv1) * t });
-                }
-            }
-        }
-        if ring.len() != face.verts.len() {
-            let material = face.material;
-            let smooth = face.smooth;
-            mesh.remove_face(f);
-            mesh.add_face(&ring, Some(&loops), material, smooth)?;
-        }
-    }
-    mesh.cleanup_loose();
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]

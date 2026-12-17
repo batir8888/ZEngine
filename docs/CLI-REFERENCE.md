@@ -1087,6 +1087,7 @@ mode: offline · writes the project · control-server method `model.build`
 | `--export-glb <EXPORT_GLB>` |  | Also export evaluated model to .glb |
 | `--sheet <SHEET>` |  | Also render a 4-view contact sheet PNG |
 | `--check` |  | Run topology & spatial contact check |
+| `--history` |  | Preserve a branchable history of the recipe steps |
 | `--dry-run` |  | Only report what would change; nothing is written |
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
@@ -1101,6 +1102,22 @@ mode: offline · writes the project · control-server method `model.op`
 |---|---|---|
 | `<MODEL>` | required |  |
 | `<STEP>` | required | RecipeStep JSON (or @file.json) |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model history`
+
+List, inspect, name or switch revisions stored inside a .zmodel
+
+mode: offline · writes the project · control-server method `model.history`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<ACTION>` | default list | list \| show \| checkpoint \| undo \| redo \| switch |
+| `--name <NAME>` |  | Checkpoint name for checkpoint or switch |
+| `--id <ID>` |  | Revision index for show, switch or redo at a branch |
 | `--dry-run` |  | Only report what would change; nothing is written |
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
@@ -1277,6 +1294,66 @@ mode: offline · control-server method `model.describe`
 | `--raw` |  | Describe raw base cage before modifiers |
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model inspect`
+
+Inspect editable faces, neighbors, edge loops, tags and available operations
+
+mode: offline · control-server method `model.inspect`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--part <PART>` |  |  |
+| `--opts <OPTS>` |  | JSON with faces (FaceQuery), edge ID, offset and limit (or @file.json) |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model measure`
+
+Measure geometry in assembly space, returning values, units and locations
+
+mode: offline · control-server method `model.measure`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--opts <OPTS>` | required | A measurement or array of measurements as JSON (or @file.json) |
+| `--raw` |  | Measure the base mesh before modifiers |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model diff`
+
+Compare versions by part and optionally render displacement heatmaps
+
+mode: offline · control-server method `model.diff`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<OTHER>` | required |  |
+| `--out <OUT>` |  | Side-by-side PNG, blue at zero and red at scale-m |
+| `--scale-m <SCALE_M>` |  | Distance in metres represented by red (default is the largest change) |
+| `--opts <OPTS>` |  | SheetOpts JSON for views, tile size, focus and evaluated geometry |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model preview`
+
+Render a proposed edit and return checks without saving the model
+
+mode: offline · control-server method `model.preview`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `<STEP>` | required | A recipe operation or array of operations (JSON or @file.json) |
+| `<OUT>` | required | Side-by-side PNG |
+| `--opts <OPTS>` |  | SheetOpts JSON (or @file.json) |
+| `--check-opts <CHECK_OPTS>` |  | CheckOpts JSON (or @file.json) |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
 
 ### `zengine model check`
 

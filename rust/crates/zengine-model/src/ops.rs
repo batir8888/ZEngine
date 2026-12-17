@@ -2109,6 +2109,20 @@ pub fn merge_by_distance(mesh: &mut BMesh, dist: f32) -> usize {
         return 0;
     }
 
+    // Keep selections on the surviving vertices and rebuilt edges. Both
+    // endpoints may have been remapped to vertices of another fragment.
+    for ids in mesh.vert_tags.values_mut() {
+        *ids = ids.iter().filter_map(|v| remap.get(v).copied()).collect();
+    }
+    let tagged_edges: Vec<_> = mesh
+        .edge_tags
+        .iter()
+        .map(|(name, ids)| {
+            let pairs =
+                ids.iter().filter_map(|&id| mesh.edge(id).map(|e| e.verts.map(|v| remap[&v]))).collect::<Vec<_>>();
+            (name.clone(), pairs)
+        })
+        .collect();
     // Rebuild faces with remapped vertices (deduplicating consecutive/duplicate vertices and skipping degenerate faces).
     let snaps: Vec<(FaceId, crate::bmesh::Face, Vec<String>)> =
         mesh.face_ids().map(|f| (f, mesh.face(f).unwrap().clone(), mesh.tags_of_face(f))).collect();
@@ -2152,6 +2166,10 @@ pub fn merge_by_distance(mesh: &mut BMesh, dist: f32) -> usize {
         }
     }
     mesh.cleanup_loose();
+    for (name, pairs) in tagged_edges {
+        let ids = pairs.into_iter().filter_map(|[a, b]| mesh.edge_between(a, b)).collect();
+        mesh.edge_tags.insert(name, ids);
+    }
     merged
 }
 
@@ -2296,7 +2314,21 @@ pub fn quadrangulate_faces(mesh: &mut BMesh, max_angle_deg: f32) -> usize {
             continue;
         }
         let e = mesh.edge(eid).unwrap();
-        if e.sharp || e.seam {
+        if e.sharp
+            || e.seam
+            || e.crease > 0.
+            || f0.smooth != f1.smooth
+            || mesh.edge_tags.values().any(|ids| ids.contains(&eid))
+            || mesh.face_tags.values().any(|ids| ids.contains(&ef[0]) != ids.contains(&ef[1]))
+        {
+            continue;
+        }
+        // A seam can also be implicit in either set of corner coordinates.
+        if e.verts.iter().any(|v| {
+            let a = f0.loops[f0.verts.iter().position(|id| id == v).unwrap()];
+            let b = f1.loops[f1.verts.iter().position(|id| id == v).unwrap()];
+            [a.uv - b.uv, a.uv1 - b.uv1].iter().any(|d| d.x.abs().max(d.y.abs()) > 1e-6)
+        }) {
             continue;
         }
         let d = mesh.face_normal(ef[0]).dot(mesh.face_normal(ef[1]));

@@ -44,7 +44,7 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             "model.from_asset",
             json!({ "src": src, "dst": dst, "quadrangulate": !no_quadrangulate, "dryRun": w.dry_run }),
         ),
-        ModelCmd::Build { recipe, out, export_glb, sheet, check, w } => {
+        ModelCmd::Build { recipe, out, export_glb, sheet, check, history, w } => {
             let recipe_val = if recipe.trim_start().starts_with('{') {
                 parse_json_arg(recipe, "recipe")?
             } else {
@@ -59,9 +59,13 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
                     "exportGlb": export_glb,
                     "sheet": sheet_str,
                     "check": check,
+                    "history":history,
                     "dryRun": w.dry_run,
                 }),
             )
+        }
+        ModelCmd::History { model, action, name, id, w } => {
+            ("model.history", json!({"model":model,"action":action,"name":name,"id":id,"dryRun":w.dry_run}))
         }
         ModelCmd::Op { model, step, w } => {
             let step_val = parse_json_arg(step, "step")?;
@@ -191,6 +195,31 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             ("model.rig", json!({ "model": model, "action": action, "part": part, "args": aval, "dryRun": w.dry_run }))
         }
         ModelCmd::Describe { model, raw } => ("model.describe", json!({ "model": model, "evaluated": !raw })),
+        ModelCmd::Inspect { model, part, opts } => {
+            let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?.unwrap_or_else(|| json!({}));
+            ("model.inspect", json!({"model":model,"part":part,"opts":opts}))
+        }
+        ModelCmd::Measure { model, opts, raw } => {
+            let requests = parse_json_arg(opts, "opts")?;
+            let measures = match requests {
+                Json::Array(items) => items,
+                one => vec![one],
+            };
+            ("model.measure", json!({"model":model,"measures":measures,"evaluated":!raw}))
+        }
+        ModelCmd::Diff { model, other, out, scale_m, opts } => {
+            let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?;
+            ("model.diff", json!({"model":model,"other":other,"out":out,"scaleM":scale_m,"opts":opts}))
+        }
+        ModelCmd::Preview { model, step, out, opts, check_opts } => {
+            let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?;
+            let checks = check_opts.as_deref().map(|s| parse_json_arg(s, "check-opts")).transpose()?;
+            let steps = match parse_json_arg(step, "step")? {
+                Json::Array(items) => items,
+                one => vec![one],
+            };
+            ("model.preview", json!({"model":model,"steps":steps,"out":out,"opts":opts,"checks":checks}))
+        }
         ModelCmd::Check { model, part, opts } => {
             let oval = match opts {
                 Some(s) => Some(parse_json_arg(s, "opts")?),

@@ -20,6 +20,96 @@ fn paint(doc: &mut ModelDocument, layers: Value) {
     )
     .unwrap();
 }
+
+fn rings(points: Value, settings: Value) -> (usize, Vec<u8>) {
+    let mut doc = make();
+    let strokes = if points.is_null() {
+        [28, 52, 76, 100]
+            .map(|x| json!({"alpha":"ring","points":[[x,64,0]],"radius":10,"hardness":1,"color":[250,189,90]}))
+            .to_vec()
+    } else {
+        vec![json!({"alpha":"ring","points":points,"radius":10,"hardness":1,"color":[250,189,90],"stroke":settings})]
+    };
+    let report = op(
+        &mut doc,
+        json!({"op":"project_paint","part":"Panel","frame":{"view":"front","tile_size":128},
+        "paint":{"size":256,"base":[25,55,72],"layers":[{"strokes":strokes}]}}),
+    )
+    .unwrap();
+    (report.details["painted_texels"], doc.textures.remove(0).png_bytes)
+}
+
+#[test]
+fn repeat_matches_four_stamps_exactly_and_keeps_legacy_output() {
+    let path = json!([[28, 64, 0], [100, 64, 0]]);
+    let old = rings(json!([[28, 64, 0]]), Value::Null);
+    assert_eq!(old.0, 670);
+    assert!(old == rings(path.clone(), Value::Null));
+    assert!(old == rings(path.clone(), json!({"mode":"single"})));
+    let expected = rings(Value::Null, Value::Null);
+    assert_eq!(expected.0, 2684);
+    let repeat = json!({"mode":"repeat","step_px":24});
+    for points in
+        [path.clone(), json!([[28, 64, 0], [28, 64, 0], [39, 64, 0], [54, 64, 0], [100, 64, 0], [110, 64, 0]])]
+    {
+        assert!(expected == rings(points, repeat.clone()));
+    }
+    assert!(expected == rings(path, json!({"mode":"repeat","step_diameter":1.2})));
+    assert!(old == rings(json!([[28, 64, 0], [28, 64, 0]]), repeat));
+}
+
+#[test]
+fn pbr_stamps_turn_and_repeat_without_cross_channel_drift() {
+    let mut doc = make();
+    let mut step = json!({"op":"pbr_paint","part":"Panel","size":128,"frame":{"view":"front","tile_size":128},
+        "points":[[32,32,0],[72,32,0],[72,74,0]],"radius":10,"hardness":1,"albedo":[0,0,0],"occlusion":0,
+        "stroke":{"mode":"repeat","orientation":"tangent","aspect":0.3,"step_px":30}});
+    op(&mut doc, step.clone()).unwrap();
+    let img = map_image(&doc, 0, Channel::Albedo).unwrap();
+    assert!(img == map_image(&doc, 0, Channel::Occlusion).unwrap());
+    let mut reference = make();
+    let strokes = [(32, 32, 0), (62, 32, 0), (72, 52, -90)].map(|(x, y, angle)| {
+        json!({
+            "points":[[x,y,0]],"color":[0,0,0],"radius":10,"hardness":1,
+            "stroke":{"mode":"single","angle_deg":angle,"aspect":0.3}
+        })
+    });
+    paint(&mut reference, json!([{"strokes":strokes}]));
+    assert!(img == map_image(&reference, 0, Channel::Albedo).unwrap());
+    let saved = doc.to_json_string().unwrap();
+    for bad in [
+        json!({"mode":"repeat"}),
+        json!({"mode":"repeat","step_px":0}),
+        json!({"mode":"repeat","step_m":0.2}),
+        json!({"mode":"repeat","step_px":1,"step_diameter":1}),
+        json!({"mode":"repeat","step_px":0.00001}),
+        json!({"mode":"continuous","step_px":1}),
+        json!({"mode":"single","aspect":0}),
+    ] {
+        step["stroke"] = bad;
+        assert!(op(&mut doc, step.clone()).is_err());
+        assert_eq!(doc.to_json_string().unwrap(), saved);
+    }
+}
+
+#[test]
+fn spray_is_seeded_and_loop_closure_never_accumulates_a_second_dab() {
+    let path = json!([[28, 64, 0], [100, 64, 0]]);
+    let spray = json!({"mode":"spray","seed":44});
+    let one = rings(path.clone(), spray.clone());
+    assert!(one == rings(json!([[28, 64, 0], [50, 64, 0], [100, 64, 0]]), spray));
+    assert!(one != rings(path, json!({"mode":"spray","seed":45})));
+    let mut doc = make();
+    paint(
+        &mut doc,
+        json!([{"strokes":[{"points":[[32,32,0],[64,32,0],[64,64,0],[32,64,0],[32,32,0]],
+        "stroke":{"mode":"repeat","step_px":32,"flow":0.5,"accumulate":true},
+        "radius":10,"hardness":1,"color":[0,0,0]}]}]),
+    );
+    let img = map_image(&doc, 0, Channel::Albedo).unwrap();
+    assert_eq!(img.get_pixel(32, 32).0, [128; 3]);
+    assert_eq!(img.get_pixel(64, 64).0, [128; 3]);
+}
 #[test]
 fn gradients_named_clips_and_isolated_group_opacity() {
     let mut doc = make();

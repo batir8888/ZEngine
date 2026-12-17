@@ -180,6 +180,12 @@ fn xyz(p: Vec3) -> [f32; 3] {
 
 /// Renders a multi-view contact sheet of a `ModelDocument` and writes it to `out_png`.
 pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Path) -> Result<SheetReport> {
+    let (report, image) = document_image(doc, opts)?;
+    save(&image, out_png)?;
+    Ok(report)
+}
+
+fn document_image(doc: &ModelDocument, opts: &SheetOpts) -> Result<(SheetReport, RgbImage)> {
     let mut combined = BMesh::new();
     let mut owners = Vec::new();
     let mut tracks = BTreeMap::new();
@@ -282,7 +288,7 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
             });
         }
     }
-    let mut report = render_sheet(&combined, opts, weight_bone_idx, out_png, palette)?;
+    let (mut report, image) = render_sheet(&combined, opts, weight_bone_idx, palette)?;
     if !opts.ik.is_empty() || !doc.motion.is_empty() {
         report.solved_pose = state.pose.clone();
         report.solved_morphs = state.morph_weights.clone();
@@ -307,7 +313,7 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
             hit.local_normal = Some(xyz(world.transposed().transform_dir(Vec3::new(x, y, z)).normalize()));
         }
     }
-    Ok(report)
+    Ok((report, image))
 }
 
 /// Renders a multi-view contact sheet of a single `BMesh` and writes it to `out_png`.
@@ -317,16 +323,17 @@ pub fn render_mesh_sheet(
     weight_bone_idx: Option<usize>,
     out_png: &Path,
 ) -> Result<SheetReport> {
-    render_sheet(mesh, opts, weight_bone_idx, out_png, Vec::new())
+    let (report, image) = render_sheet(mesh, opts, weight_bone_idx, Vec::new())?;
+    save(&image, out_png)?;
+    Ok(report)
 }
 
 fn render_sheet(
     mesh: &BMesh,
     opts: &SheetOpts,
     weight_bone_idx: Option<usize>,
-    out_png: &Path,
     palette: Vec<Swatch>,
-) -> Result<SheetReport> {
+) -> Result<(SheetReport, RgbImage)> {
     let summary = mesh.describe();
     let tile = opts.tile_size.clamp(128, 2048);
 
@@ -472,29 +479,79 @@ fn render_sheet(
         summary.boundary_edges,
         summary.non_manifold_edges
     );
-    draw_text(&mut sheet, 10, rows as u32 * tile + 9, &hud_text, 2, Rgb([220, 226, 236]));
+    let scale = if hud_text.len() as u32 * 12 + 20 <= sheet_w { 2 } else { 1 };
+    let text = if hud_text.len() as u32 * 6 + 20 <= sheet_w {
+        hud_text
+    } else {
+        format!("V:{} F:{}", summary.verts, summary.faces)
+    };
+    draw_text(&mut sheet, 10, rows as u32 * tile + 16 - 3 * scale, &text, scale, Rgb([220, 226, 236]));
 
+    Ok((
+        SheetReport {
+            solved_pose: BTreeMap::new(),
+            solved_morphs: BTreeMap::new(),
+            comparisons,
+            hits,
+            width: sheet_w,
+            height: sheet_h,
+            views: view_labels,
+            refs_loaded: ref_tiles.len(),
+            verts: summary.verts,
+            faces: summary.faces,
+            quads: summary.quads,
+            tris: summary.tris,
+        },
+        sheet,
+    ))
+}
+
+fn save(sheet: &RgbImage, out_png: &Path) -> Result<()> {
     if let Some(parent) = out_png.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent).map_err(|e| ModelError::io(e.to_string()))?;
     }
-    sheet.save(out_png).map_err(|e| ModelError::io(e.to_string()))?;
+    sheet.save(out_png).map_err(|e| ModelError::io(e.to_string()))
+}
 
-    Ok(SheetReport {
-        solved_pose: BTreeMap::new(),
-        solved_morphs: BTreeMap::new(),
-        comparisons,
-        hits,
-        width: sheet_w,
-        height: sheet_h,
-        views: view_labels,
-        refs_loaded: ref_tiles.len(),
-        verts: summary.verts,
-        faces: summary.faces,
-        quads: summary.quads,
-        tris: summary.tris,
-    })
+/// Keep both views in the same camera frame. In particular a translation or
+/// scale edit must not disappear as a side effect of automatic framing.
+pub(crate) fn pair(
+    before: &ModelDocument,
+    after: &ModelDocument,
+    opts: &SheetOpts,
+    scale: Option<f32>,
+    out: &Path,
+) -> Result<()> {
+    if !out.extension().is_some_and(|s| s.eq_ignore_ascii_case("png")) {
+        return Err(ModelError::invalid("use a .png output path for the comparison"));
+    }
+    if !(1..=8).contains(&opts.views.len()) || !opts.refs.is_empty() || opts.compare.is_some() {
+        return Err(ModelError::invalid("comparison sheets need one to eight views and no external references"));
+    }
+    let (_, left) = document_image(before, opts)?;
+    let (_, right) = document_image(after, opts)?;
+    let w = left.width();
+    let mut sheet = RgbImage::from_pixel(w * 2, left.height() + 32, Rgb([21, 24, 30]));
+    image::imageops::replace(&mut sheet, &left, 0, 32);
+    image::imageops::replace(&mut sheet, &right, w as i64, 32);
+    for (x, label) in [(0, "BEFORE"), (w, "AFTER")] {
+        draw_text(&mut sheet, x + 10, 9, label, 2, Rgb([226, 232, 240]));
+        if let Some(max) = scale {
+            let width = (w / 3).min(200);
+            for i in 0..width {
+                let [r, g, b] = weight_heatmap(i as f32 / width as f32);
+                for y in 10..22 {
+                    sheet.put_pixel(x + w - width - 10 + i, y, rgb_f(r, g, b));
+                }
+            }
+            if w >= 320 {
+                draw_text(&mut sheet, x + w - width - 113, 13, &format!("0-{max:.5} M"), 1, Rgb([226, 232, 240]));
+            }
+        }
+    }
+    save(&sheet, out)
 }
 
 // ------------------------------------------------------------------ scene data & software rasterizer

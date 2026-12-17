@@ -340,6 +340,7 @@ impl Designs {
 
 #[derive(Clone, Debug)]
 pub struct ModelDocument {
+    pub history: crate::history::History,
     pub version: u32,
     pub name: String,
     pub auto_smooth_deg: f32,
@@ -356,6 +357,7 @@ impl Default for ModelDocument {
     fn default() -> Self {
         Self {
             version: ZMODEL_FORMAT_VERSION,
+            history: Default::default(),
             name: "Model".to_owned(),
             auto_smooth_deg: 60.0,
             parts: Vec::new(),
@@ -504,6 +506,8 @@ impl ModelDocument {
 
 #[derive(Serialize, Deserialize)]
 struct WireDocument {
+    #[serde(default, skip_serializing_if = "crate::history::History::is_empty")]
+    history: crate::history::History,
     version: u32,
     name: String,
     #[serde(default = "default_angle_60")]
@@ -764,6 +768,7 @@ impl WireDocument {
             .collect();
         Ok(Self {
             version: doc.version,
+            history: doc.history.clone(),
             name: doc.name.clone(),
             auto_smooth_deg: doc.auto_smooth_deg,
             parts,
@@ -777,6 +782,7 @@ impl WireDocument {
     }
 
     fn into_doc(self) -> Result<ModelDocument> {
+        self.history.validate()?;
         let mut parts = Vec::with_capacity(self.parts.len());
         for wp in self.parts {
             let wm = if let Some(m) = wp.mesh {
@@ -827,6 +833,7 @@ impl WireDocument {
         // Dedup check not needed; return document.
         let _ = BTreeSet::<String>::new();
         Ok(ModelDocument {
+            history: self.history,
             version: self.version,
             name: self.name,
             auto_smooth_deg: self.auto_smooth_deg,

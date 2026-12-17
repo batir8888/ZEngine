@@ -1590,6 +1590,24 @@ pub enum ModelCmd {
         /// Run topology & spatial contact check
         #[arg(long)]
         check: bool,
+        /// Preserve a branchable history of the recipe steps
+        #[arg(long)]
+        history: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
+    /// List, inspect, name or switch revisions stored inside a .zmodel
+    History {
+        model: String,
+        /// list | show | checkpoint | undo | redo | switch
+        #[arg(default_value = "list")]
+        action: String,
+        /// Checkpoint name for checkpoint or switch
+        #[arg(long)]
+        name: Option<String>,
+        /// Revision index for show, switch or redo at a branch
+        #[arg(long)]
+        id: Option<usize>,
         #[command(flatten)]
         w: DryRun,
     },
@@ -1754,6 +1772,53 @@ pub enum ModelCmd {
         #[arg(long)]
         raw: bool,
     },
+    /// Inspect editable faces, neighbors, edge loops, tags and available operations
+    Inspect {
+        model: String,
+        #[arg(long)]
+        part: Option<String>,
+        /// JSON with faces (FaceQuery), edge ID, offset and limit (or @file.json)
+        #[arg(long)]
+        opts: Option<String>,
+    },
+    /// Measure geometry in assembly space, returning values, units and locations
+    Measure {
+        model: String,
+        /// A measurement or array of measurements as JSON (or @file.json)
+        #[arg(long)]
+        opts: String,
+        /// Measure the base mesh before modifiers
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Compare versions by part and optionally render displacement heatmaps
+    Diff {
+        model: String,
+        other: String,
+        /// Side-by-side PNG, blue at zero and red at scale-m
+        #[arg(long)]
+        out: Option<String>,
+        /// Distance in metres represented by red (default is the largest change)
+        #[arg(long)]
+        scale_m: Option<f32>,
+        /// SheetOpts JSON for views, tile size, focus and evaluated geometry
+        #[arg(long)]
+        opts: Option<String>,
+    },
+    /// Render a proposed edit and return checks without saving the model
+    Preview {
+        model: String,
+        /// A recipe operation or array of operations (JSON or @file.json)
+        step: String,
+        /// Side-by-side PNG
+        out: String,
+        /// SheetOpts JSON (or @file.json)
+        #[arg(long)]
+        opts: Option<String>,
+        /// CheckOpts JSON (or @file.json)
+        #[arg(long)]
+        check_opts: Option<String>,
+    },
     /// Check topology, contacts, animation, pose deviation, triangle budgets and per-LOD performance
     Check {
         model: String,
@@ -1826,6 +1891,7 @@ impl ModelCmd {
             ModelCmd::New { .. } => "new",
             ModelCmd::FromAsset { .. } => "from-asset",
             ModelCmd::Build { .. } => "build",
+            ModelCmd::History { .. } => "history",
             ModelCmd::Op { .. } => "op",
             ModelCmd::Batch { .. } => "batch",
             ModelCmd::Modifier { .. } => "modifier",
@@ -1837,6 +1903,10 @@ impl ModelCmd {
             ModelCmd::Lod { .. } => "lod",
             ModelCmd::Rig { .. } => "rig",
             ModelCmd::Describe { .. } => "describe",
+            ModelCmd::Inspect { .. } => "inspect",
+            ModelCmd::Measure { .. } => "measure",
+            ModelCmd::Diff { .. } => "diff",
+            ModelCmd::Preview { .. } => "preview",
             ModelCmd::Check { .. } => "check",
             ModelCmd::Sheet { .. } => "sheet",
             ModelCmd::PbrSheet { .. } => "pbr-sheet",

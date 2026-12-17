@@ -22,6 +22,21 @@ fn preview(doc: &ModelDocument, name: &str) {
     }
 }
 #[test]
+fn moved_hole_leaves_a_closed_plate_without_slivers() {
+    let recipe = include_str!("../../../../../docs/modeling/bracket.json");
+    for x in ["-0.248", "-0.228"] {
+        let r = serde_json::from_str(&recipe.replace("-0.248", x)).unwrap();
+        let doc = execute_recipe(&r).unwrap().0;
+        let mesh = &doc.part("Plate").unwrap().mesh;
+        assert_eq!(mesh.describe().non_manifold_edges, 0);
+        assert_eq!(mesh.describe().boundary_edges, 0);
+        let min = mesh.face_ids().map(|f| mesh.face_area(f)).fold(f32::INFINITY, f32::min);
+        assert!(min >= 1e-10, "{x}: {min}");
+        assert!(mesh.face_ids().all(|f| mesh.face_normal(f).length() > 0.99), "{x}: {min}");
+    }
+}
+
+#[test]
 fn sketch_drives_non_destructive_stack_across_reload() {
     let r = serde_json::from_str(include_str!("../../../../../docs/modeling/bracket.json")).unwrap();
     let doc = execute_recipe(&r).unwrap().0;
