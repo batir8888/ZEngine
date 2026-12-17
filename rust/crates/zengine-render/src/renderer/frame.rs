@@ -130,12 +130,17 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
     let scene_radius = scene_bounds.extents().length().max(1.0);
     // Camera frustum: the four corner rays from the near to the far plane, and the view direction.
     let inv_vp = (vp.view * vp.proj).inverse();
+    let inv_proj = vp.proj.inverse();
     let mut near_c = [Vec3::ZERO; 4];
     let mut far_c = [Vec3::ZERO; 4];
+    let mut view_near = [Vec3::ZERO; 4];
+    let mut view_far = [Vec3::ZERO; 4];
     for i in 0..4 {
         let (x, y) = (if i & 1 != 0 { 1.0 } else { -1.0 }, if i & 2 != 0 { 1.0 } else { -1.0 });
         near_c[i] = inv_vp.project(Vec3::new(x, y, 0.0));
         far_c[i] = inv_vp.project(Vec3::new(x, y, 1.0));
+        view_near[i] = inv_proj.project(Vec3::new(x, y, 0.0));
+        view_far[i] = inv_proj.project(Vec3::new(x, y, 1.0));
     }
     let fwd =
         ((far_c[0] + far_c[1] + far_c[2] + far_c[3]) - (near_c[0] + near_c[1] + near_c[2] + near_c[3])).normalize();
@@ -168,18 +173,27 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
     };
     let light_rot = Mat4::look_at_lh(Vec3::ZERO, light_dir, up); // light space without translation
     let light_rot_inv = light_rot.inverse();
+    let stable_scene_r = (scene_radius / 32.0).ceil() * 32.0;
     let mut prev = d0;
     let mut out = Vec::with_capacity(fractions.len());
     for (c, &fraction) in fractions.iter().enumerate() {
         let slice_far = d0 + (max_d - d0) * fraction;
+        let t0 = (prev - d0) / (d1 - d0);
+        let t1 = (slice_far - d0) / (d1 - d0);
         let mut pts = [Vec3::ZERO; 8];
+        let mut v_pts = [Vec3::ZERO; 8];
         for i in 0..4 {
             let ray = far_c[i] - near_c[i];
-            pts[i] = near_c[i] + ray * ((prev - d0) / (d1 - d0));
-            pts[i + 4] = near_c[i] + ray * ((slice_far - d0) / (d1 - d0));
+            pts[i] = near_c[i] + ray * t0;
+            pts[i + 4] = near_c[i] + ray * t1;
+            let v_ray = view_far[i] - view_near[i];
+            v_pts[i] = view_near[i] + v_ray * t0;
+            v_pts[i + 4] = view_near[i] + v_ray * t1;
         }
         let mut center = pts.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / 8.0);
-        let mut r = pts.iter().map(|&p| (p - center).length()).fold(0.0, f32::max);
+        // Compute cascade bounding sphere radius in view space so texel size never pops when rotating the camera.
+        let v_center = v_pts.iter().fold(Vec3::ZERO, |a, &p| a + p) * (1.0 / 8.0);
+        let mut r = v_pts.iter().map(|&p| (p - v_center).length()).fold(0.0, f32::max);
         r = (r * 16.0).ceil() / 16.0;
         let texel = 2.0 * r / SHADOW_SIZE as f32;
         // Stable cascades: the centre moves in whole shadow texels across the light's view plane.
@@ -187,8 +201,9 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
         lc.x = (lc.x / texel).floor() * texel;
         lc.y = (lc.y / texel).floor() * texel;
         center = light_rot_inv.transform_point(lc);
-        // Casters between the light and the slice count too: the near plane is pulled back past the scene.
-        let back = r + scene_radius * 2.0 + (center - scene_bounds.center()).length();
+        // Casters between the light and the slice count too: pull back coarsely so depth quantization stays stable.
+        let raw_back = r + stable_scene_r * 2.0 + (center - scene_bounds.center()).length();
+        let back = (raw_back / 32.0).ceil() * 32.0;
         let view = Mat4::look_at_lh(center - light_dir * back, center, up);
         let vpm = view * Mat4::ortho_lh(r * 2.0, r * 2.0, 0.1, back + r);
         f.cascade_vp[c] = cb::mat(&vpm);
@@ -838,5 +853,33 @@ mod tests {
         assert_eq!(opaque.iter().map(|i| i.rec).collect::<Vec<_>>(), expected);
         sort_items(&mut ranked, &mut Vec::new());
         assert_eq!(ranked.iter().map(|i| i.rec).collect::<Vec<_>>(), expected, "with ranks");
+    }
+
+    #[test]
+    fn cascades_texel_size_is_invariant_to_camera_rotation() {
+        let proj = Mat4::perspective_fov_lh(60.0_f32.to_radians(), 16.0 / 9.0, 0.1, 200.0);
+        let bounds = Aabb { min: Vec3::new(-40.0, -40.0, -40.0), max: Vec3::new(40.0, 40.0, 40.0) };
+        let light_dir = Vec3::new(0.4, -0.8, 0.4).normalize();
+        let make_frame = |yaw: f32, pitch: f32, pos: Vec3| {
+            let dir = Vec3::new(yaw.sin() * pitch.cos(), pitch.sin(), yaw.cos() * pitch.cos());
+            let vp = ViewParams {
+                view: Mat4::look_at_lh(pos, pos + dir, Vec3::UP),
+                proj,
+                camera_pos: pos,
+                shadow_cascades: 4,
+                shadow_distance: 80.0,
+                ..Default::default()
+            };
+            let mut f: FrameCb = bytemuck::Zeroable::zeroed();
+            cascades(&vp, light_dir, &bounds, &mut f);
+            f
+        };
+        let base = make_frame(0.0, -0.2, Vec3::new(0.0, 5.0, -10.0));
+        for step in 1..20 {
+            let angle = step as f32 * 0.31;
+            let moved = make_frame(angle, -0.15 + 0.05 * angle.sin(), Vec3::new(angle, 5.0, -10.0));
+            assert_eq!(base.cascade_texel, moved.cascade_texel, "texel size changed at step {step}");
+            assert_eq!(base.cascade_extent, moved.cascade_extent, "extent changed at step {step}");
+        }
     }
 }

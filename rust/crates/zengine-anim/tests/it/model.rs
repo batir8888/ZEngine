@@ -678,3 +678,27 @@ fn gltf_detail_maps_import_from_extensions_and_extras() {
     assert!(near(m1.detail_tiling.x, 3.0, 1e-5) && near(m1.detail_tiling.y, 5.0, 1e-5));
     assert_ne!(m1.uv1_maps & zengine_assets::Material::UV1_DETAIL, 0);
 }
+
+#[test]
+fn bare_model_mesh_and_material_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("Assets")).unwrap();
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    install(&mut db);
+    files::write_text_file(root.join("Assets/strip.gltf"), &build_gltf()).unwrap();
+    db.refresh();
+    let guid = db.find_by_path("Assets/strip.gltf").unwrap().guid.to_string();
+
+    let bare_mesh = db.load_mesh(&guid).expect("bare model GUID should load combined mesh");
+    let sub_mesh = db.load_mesh(&format!("{guid}#m0.0")).expect("sub-mesh");
+    assert_eq!(bare_mesh.vertices.len(), sub_mesh.vertices.len());
+    assert_eq!(bare_mesh.indices.len(), sub_mesh.indices.len());
+
+    let path_mesh = db.load_mesh("Assets/strip.gltf").expect("bare model path should load combined mesh");
+    assert_eq!(path_mesh.vertices.len(), sub_mesh.vertices.len());
+
+    let bare_mat = db.load_material(&guid).expect("bare model GUID should load first embedded material");
+    assert!(bare_mat.double_sided);
+}

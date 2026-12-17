@@ -482,9 +482,10 @@ impl<B: OwnBackend> PostPass<B> {
                     last: None,
                 },
             };
-            // At once in a view's first frame.
-            let adapt =
-                history.last.map_or(1.0, |t| 1.0 - (-now.duration_since(t).as_secs_f32() * EXPOSURE_SPEED).exp());
+            // At once in a view's first frame; clamp dt so frame hitches or pauses do not snap exposure.
+            let adapt = history
+                .last
+                .map_or(1.0, |t| 1.0 - (-now.duration_since(t).as_secs_f32().min(0.1) * EXPOSURE_SPEED).exp());
             let write = 1 - history.current;
             let c = params(rt, none, adapt, 0.0, 0.0, 0.0);
             let view = |v: &View| v.as_own::<B>().cloned().ok_or("a texture of another renderer");

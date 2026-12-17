@@ -171,9 +171,13 @@ impl SubAssetProvider for AnimAssets {
         is_model_guid(db, guid)
     }
 
-    /// `"m<mesh>.<primitive>"` or the whole skinned mesh `"m<mesh>"`.
+    /// `"m<mesh>.<primitive>"`, the whole skinned mesh `"m<mesh>"`, or `""` for the combined static mesh of a bare
+    /// model asset reference.
     fn mesh(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Mesh>> {
         let model = self.model(db, guid)?;
+        if sub.is_empty() {
+            return model.combined_static_mesh();
+        }
         let sub = sub.strip_prefix('m')?;
         let Some((mi, pi)) = sub.split_once('.') else {
             return model.meshes.get(sub.parse::<usize>().ok()?)?.combined_skin().map(Arc::new);
@@ -188,10 +192,13 @@ impl SubAssetProvider for AnimAssets {
         model.textures.get(sub_index(sub, "tex")?)?.clone()
     }
 
-    /// `"mat<i>"`, after the model's import settings: no materials, or embedded ones remapped to external ones.
+    /// `"mat<i>"` (or `""` for the model's first embedded material), after the model's import settings: no materials,
+    /// or embedded ones remapped to external ones.
     fn material(&mut self, db: &mut AssetDatabase, guid: &str, sub: &str) -> Option<Arc<Material>> {
         let model = self.model(db, guid)?;
-        let mat = model.materials.get(sub_index(sub, "mat")?)?.clone();
+        let idx =
+            if sub.is_empty() { model.materials.iter().position(Option::is_some)? } else { sub_index(sub, "mat")? };
+        let mat = model.materials.get(idx)?.clone();
         let settings = model_import_settings(db, &db.path_from_ref(guid));
         if settings.materials == 1 {
             return db.load_material("builtin:Default");

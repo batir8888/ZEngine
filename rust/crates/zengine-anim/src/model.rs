@@ -219,6 +219,137 @@ impl ModelData {
             fix(&mut self.nodes, &children);
         }
     }
+
+    /// Combines all rigid LOD0 mesh primitives of the model into one static mesh in model space.
+    /// Used when a bare model asset (without `#m<mesh>.<prim>`) is bound directly to a `MeshRenderer`
+    /// or `MeshCollider`.
+    pub fn combined_static_mesh(&self) -> Option<Arc<Mesh>> {
+        let mut excluded = vec![false; self.nodes.len()];
+        let mut stack = Vec::new();
+        for family in &self.lod_groups {
+            for &ni in family.nodes.iter().skip(1) {
+                if ni < excluded.len() && !excluded[ni] {
+                    excluded[ni] = true;
+                    stack.push(ni);
+                }
+            }
+        }
+        while let Some(ni) = stack.pop() {
+            for &child in &self.nodes[ni].children {
+                if child < excluded.len() && !excluded[child] {
+                    excluded[child] = true;
+                    stack.push(child);
+                }
+            }
+        }
+
+        let mut worlds = vec![Mat4::IDENTITY; self.nodes.len()];
+        let mut computed = vec![false; self.nodes.len()];
+        fn compute_world(
+            nodes: &[ModelNode],
+            ni: usize,
+            worlds: &mut [Mat4],
+            computed: &mut [bool],
+            visiting: &mut [bool],
+        ) -> Mat4 {
+            if computed[ni] {
+                return worlds[ni];
+            }
+            if visiting[ni] {
+                return Mat4::IDENTITY;
+            }
+            visiting[ni] = true;
+            let n = &nodes[ni];
+            let local = Mat4::trs(n.translation, n.rotation, n.scale);
+            let world = match n.parent {
+                Some(p) if p < nodes.len() => local * compute_world(nodes, p, worlds, computed, visiting),
+                _ => local,
+            };
+            visiting[ni] = false;
+            worlds[ni] = world;
+            computed[ni] = true;
+            world
+        }
+        let mut visiting = vec![false; self.nodes.len()];
+        for ni in 0..self.nodes.len() {
+            compute_world(&self.nodes, ni, &mut worlds, &mut computed, &mut visiting);
+        }
+
+        let mut parts: Vec<(Mat4, &Arc<Mesh>)> = Vec::new();
+        for (ni, n) in self.nodes.iter().enumerate() {
+            if excluded[ni] {
+                continue;
+            }
+            let Some(mi) = n.mesh else { continue };
+            let Some(mm) = self.meshes.get(mi) else { continue };
+            for prim in &mm.primitives {
+                if let Some(m) = &prim.mesh
+                    && !m.vertices.is_empty()
+                {
+                    parts.push((worlds[ni], m));
+                }
+            }
+        }
+        if parts.is_empty() {
+            for mm in &self.meshes {
+                for prim in &mm.primitives {
+                    if let Some(m) = &prim.mesh
+                        && !m.vertices.is_empty()
+                    {
+                        parts.push((Mat4::IDENTITY, m));
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        if parts.len() == 1 && parts[0].0 == Mat4::IDENTITY {
+            return Some(Arc::clone(parts[0].1));
+        }
+
+        let has_uv1 = parts.iter().any(|(_, m)| !m.uv1.is_empty());
+        let mut combined = Mesh { name: self.name.clone(), ..Default::default() };
+        for (world, part) in parts {
+            let base = u32::try_from(combined.vertices.len()).ok()?;
+            let normal_mat = world.inverse().transposed();
+            let r0 = Vec3::new(world.m[0][0], world.m[0][1], world.m[0][2]);
+            let r1 = Vec3::new(world.m[1][0], world.m[1][1], world.m[1][2]);
+            let r2 = Vec3::new(world.m[2][0], world.m[2][1], world.m[2][2]);
+            let flipped = r0.cross(r1).dot(r2) < 0.0;
+
+            combined.vertices.reserve(part.vertices.len());
+            for v in &part.vertices {
+                let position = world.transform_point(v.position);
+                let n = normal_mat.transform_dir(v.normal);
+                let normal = if n.length() > 1e-12 { n.normalize() } else { v.normal };
+                combined.vertices.push(Vertex { position, normal, uv: v.uv });
+            }
+            if has_uv1 {
+                if part.uv1.len() == part.vertices.len() {
+                    combined.uv1.extend_from_slice(&part.uv1);
+                } else {
+                    combined.uv1.extend(part.vertices.iter().map(|v| v.uv));
+                }
+            }
+            combined.indices.reserve(part.indices.len());
+            if flipped {
+                let (tris, rem) = part.indices.as_chunks::<3>();
+                for tri in tris {
+                    combined.indices.push(base + tri[0]);
+                    combined.indices.push(base + tri[2]);
+                    combined.indices.push(base + tri[1]);
+                }
+                for &idx in rem {
+                    combined.indices.push(base + idx);
+                }
+            } else {
+                combined.indices.extend(part.indices.iter().map(|&idx| base + idx));
+            }
+        }
+        combined.recalculate_bounds();
+        Some(Arc::new(combined))
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ JSON helpers
@@ -1616,4 +1747,85 @@ pub fn instantiate_model(
         scene.add(container, Animator { clip: clip.unwrap_or_default(), character, ..Default::default() });
     }
     Some(container)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unit_tri(offset_y: f32) -> Arc<Mesh> {
+        let mut m = Mesh {
+            name: "Tri".into(),
+            vertices: vec![
+                Vertex { position: Vec3::new(0.0, offset_y, 0.0), normal: Vec3::UP, uv: Vec2::default() },
+                Vertex { position: Vec3::new(1.0, offset_y, 0.0), normal: Vec3::UP, uv: Vec2::new(1.0, 0.0) },
+                Vertex { position: Vec3::new(0.0, offset_y, 1.0), normal: Vec3::UP, uv: Vec2::new(0.0, 1.0) },
+            ],
+            indices: vec![0, 1, 2],
+            ..Default::default()
+        };
+        m.recalculate_bounds();
+        Arc::new(m)
+    }
+
+    #[test]
+    fn combined_static_mesh_transforms_hierarchy_and_skips_lower_lods() {
+        let m0 = unit_tri(0.0);
+        let m1 = unit_tri(0.0);
+        let lod1 = unit_tri(10.0);
+        let model = ModelData {
+            name: "House".into(),
+            roots: vec![0, 2],
+            nodes: vec![
+                ModelNode {
+                    name: "Root".into(),
+                    translation: Vec3::new(2.0, 0.0, 0.0),
+                    children: vec![1],
+                    mesh: Some(0),
+                    ..Default::default()
+                },
+                ModelNode {
+                    name: "Roof".into(),
+                    parent: Some(0),
+                    translation: Vec3::new(0.0, 3.0, 0.0),
+                    mesh: Some(1),
+                    ..Default::default()
+                },
+                ModelNode { name: "House_LOD1".into(), mesh: Some(2), ..Default::default() },
+            ],
+            meshes: vec![
+                ModelMesh { name: "Base".into(), primitives: vec![ModelPrimitive { mesh: Some(m0), material: None }] },
+                ModelMesh { name: "Roof".into(), primitives: vec![ModelPrimitive { mesh: Some(m1), material: None }] },
+                ModelMesh {
+                    name: "Lod1".into(),
+                    primitives: vec![ModelPrimitive { mesh: Some(lod1), material: None }],
+                },
+            ],
+            lod_groups: vec![ModelLods { nodes: vec![0, 2], heights: vec![0.5, 0.1] }],
+            ..Default::default()
+        };
+
+        let combined = model.combined_static_mesh().expect("combined mesh");
+        assert_eq!(combined.vertices.len(), 6, "LOD1 must be excluded");
+        assert_eq!(combined.indices.len(), 6);
+        assert!((combined.bounds.min - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-5);
+        assert!((combined.bounds.max - Vec3::new(3.0, 3.0, 1.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn combined_static_mesh_reuses_arc_for_single_identity_primitive() {
+        let tri = unit_tri(0.0);
+        let model = ModelData {
+            name: "Single".into(),
+            roots: vec![0],
+            nodes: vec![ModelNode { name: "Mesh".into(), mesh: Some(0), ..Default::default() }],
+            meshes: vec![ModelMesh {
+                name: "Mesh".into(),
+                primitives: vec![ModelPrimitive { mesh: Some(Arc::clone(&tri)), material: None }],
+            }],
+            ..Default::default()
+        };
+        let combined = model.combined_static_mesh().expect("combined mesh");
+        assert!(Arc::ptr_eq(&combined, &tri));
+    }
 }

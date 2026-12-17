@@ -292,10 +292,15 @@ impl<'a> Workspace<'a> {
             return Ok(v.to_owned());
         }
         let a = self.asset(v)?;
-        if let Some(e) = expected
-            && !type_fits(e, a.asset_type, !a.sub.is_empty())
-        {
-            warnings.push(format!("{} is a {}, the field expects a {e}", a.path, a.asset_type.name()));
+        if let Some(e) = expected {
+            if !type_fits(e, a.asset_type, !a.sub.is_empty()) {
+                warnings.push(format!("{} is a {}, the field expects a {e}", a.path, a.asset_type.name()));
+            } else if e == "Mesh" && a.asset_type == AssetType::Model && a.sub.is_empty() {
+                warnings.push(format!(
+                    "{} is a Model asset: MeshRenderer renders its combined mesh with one material (use `prefab.instantiate` to keep all sub-meshes and materials, or pick a sub-mesh like '{}#m0.0')",
+                    a.path, a.path
+                ));
+            }
         }
         if self.access == Access::Read && self.meta_missing(&a.path) {
             warnings.push(format!("{} has no .meta yet: the GUID shown is temporary", a.path));
@@ -514,4 +519,34 @@ pub fn find_object(scene: &Scene, addr: &str) -> CliResult<ObjectId> {
         }
     }
     found.ok_or_else(|| CliError::new(Kind::Usage, "Empty object address"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bare_model_for_mesh_field_warns_with_guidance() {
+        let dir = std::env::temp_dir().join(format!("zengine_ws_model_warn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Assets/Models")).unwrap();
+        std::fs::write(dir.join("ProjectSettings.json"), r#"{"name":"Test"}"#).unwrap();
+        std::fs::write(dir.join("Assets/Models/Rock.glb"), b"glTF").unwrap();
+
+        let ws = Workspace::open(&dir, Access::Write).unwrap();
+        let mut bare_warnings = Vec::new();
+        let bare_ref = ws.asset_value("Assets/Models/Rock.glb", Some("Mesh"), &mut bare_warnings).unwrap();
+        assert!(!bare_ref.is_empty());
+        assert!(
+            bare_warnings.iter().any(|w| w.contains("prefab.instantiate") && w.contains("#m0.0")),
+            "expected actionable bare Model warning, got: {bare_warnings:?}"
+        );
+
+        let mut sub_warnings = Vec::new();
+        let sub_ref = ws.asset_value("Assets/Models/Rock.glb#m0.0", Some("Mesh"), &mut sub_warnings).unwrap();
+        assert!(sub_ref.ends_with("#m0.0"));
+        assert!(sub_warnings.is_empty(), "sub-mesh ref should not warn: {sub_warnings:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
