@@ -137,6 +137,10 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
         "model.lod" => op_lod(ws, p, dry),
         "model.rig" => op_rig(ws, p, dry),
         "model.describe" => op_describe(ws, p),
+        "model.schema" => Ok(schema_report()),
+        "model.validate_recipe" => Ok(validation_report(p.get("recipe").unwrap_or(&Json::Null))),
+        "model.explain" => op_explain(ws, p),
+        "model.repair" => op_repair(ws, p, dry),
         "model.inspect" => op_inspect(ws, p),
         "model.measure" => op_measure(ws, p),
         "model.diff" => op_diff(ws, p),
@@ -736,6 +740,60 @@ fn review_opts(p: &Params) -> CliResult<SheetOpts> {
             ..Default::default()
         })
     })
+}
+
+pub fn schema_report() -> Report {
+    let schema = zengine_model::schema::recipe_schema();
+    report(schema.clone(), serde_json::to_string_pretty(schema).unwrap())
+}
+
+pub fn validation_report(raw: &Json) -> Report {
+    let data = zengine_model::schema::validate(raw);
+    let human = serde_json::to_string_pretty(&data).unwrap();
+    report(data, human)
+}
+
+fn op_explain(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let opts: zengine_model::explain::Explain = from_json(p.get("opts").unwrap_or(&Json::Null), "explain opts")?;
+    let data = opts.run(&doc).map_err(map_err)?;
+    let human = serde_json::to_string_pretty(&data).unwrap();
+    Ok(report(data, human))
+}
+
+fn op_repair(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let step = RecipeStep::Repair(from_json(p.get("repair").unwrap_or(&Json::Null), "repair")?);
+    let opts: CheckOpts =
+        p.get("checks").filter(|v| !v.is_null()).map(|v| from_json(v, "checks")).transpose()?.unwrap_or_default();
+    let before = check::check_assembly(&doc, &opts);
+    let mut staged = doc.clone();
+    let result = recipe::execute_step(&mut staged, 0, &step).map_err(map_err)?;
+    let after = check::check_assembly(&staged, &opts);
+    let out = p.opt_str("out").map(|o| resolve_model_path(ws, o, Some("png")).0);
+    if let Some(path) = &out {
+        zengine_model::review::render_pair(&doc, &staged, &review_opts(p)?, path).map_err(map_err)?;
+    }
+    let apply = p.bool("apply") && !dry;
+    if apply {
+        if let Some(recipe) = &mut staged.recipe {
+            recipe.steps.push(step);
+        }
+        staged.record_edit("repair", &[]).map_err(map_err)?;
+        save_and_notify(ws, &staged, &abs, rel.as_deref(), false)?;
+    }
+    let human = format!(
+        "{} {} repair(s), check passed: {}",
+        if apply { "Applied" } else { "Previewed" },
+        result.details["repaired"],
+        after.passed
+    );
+    Ok(report(
+        json!({"applied":apply,"dryRun":!apply,"path":out,"before":before,"after":after,"details":result.details}),
+        human,
+    ))
 }
 
 fn op_diff(ws: &Workspace, p: &Params) -> CliResult<Report> {

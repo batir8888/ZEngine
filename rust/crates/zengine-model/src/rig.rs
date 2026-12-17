@@ -15,7 +15,7 @@ use crate::document::{ModelDocument, ModelPart, Skeleton, SkeletonBone};
 use crate::ops::{self, Axis, Falloff};
 use crate::{ModelError, Result};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "template", rename_all = "snake_case")]
 pub enum RigTemplate {
     /// 22-bone game-ready humanoid rig with feet at `y = 0` and crown at `y = height`.
@@ -178,7 +178,7 @@ pub fn mirror_bones(skeleton: &mut Skeleton, axis: Axis) -> usize {
 
 // ------------------------------------------------------------------ automatic skinning
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AutoSkinOpts {
     /// Distance falloff exponent (higher = sharper bone localization, default 3.5).
     #[serde(default = "default_falloff_pow")]

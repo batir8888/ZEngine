@@ -660,7 +660,7 @@ pub fn generate_lods(
     Ok(op.generate(doc)?.into_iter().map(|l| (l.part, l.triangles)).collect())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Family {
     pub part: String,

@@ -2,6 +2,7 @@
 //! recipe operations select, not to an evaluated subdivision or a render mesh.
 use crate::{
     EdgeId, ModelDocument, ModelError, Result,
+    anchor::Anchor,
     select::{self, FaceQuery},
     surface_tools::xyz,
 };
@@ -58,7 +59,7 @@ impl Inspect {
                 "neighbors":&m.face_neighbors(id)[..],"area_m2":m.face_area(id),
                 "normal":xyz(m.face_normal(id)),"center":xyz(m.face_center(id)),
                 "material":face.material,"smooth":face.smooth,"tags":m.tags_of_face(id),
-                "operations":operations}));
+                "reference":Anchor::face(m,id),"operations":operations}));
         }
         let focus = self.edge.or_else(|| edges.first().copied());
         let loops = if let Some(e) = focus {
@@ -86,14 +87,14 @@ impl Inspect {
                 let e = m.edge(id).unwrap();
                 let tags: Vec<_> = m.edge_tags.iter().filter(|(_, ids)| ids.contains(&id)).map(|(n, _)| n).collect();
                 json!({"id":id,"vertices":e.verts,"faces":m.edge_faces(id),"length_m":m.edge_length(id),
-                "seam":e.seam,"sharp":e.sharp,"crease":e.crease,"tags":tags})
+                "seam":e.seam,"sharp":e.sharp,"crease":e.crease,"tags":tags,"reference":Anchor::edge(m,id)})
             })
             .collect();
         let vertices: Vec<_> = vertices
             .into_iter()
             .map(|id| {
                 let tags: Vec<_> = m.vert_tags.iter().filter(|(_, ids)| ids.contains(&id)).map(|(n, _)| n).collect();
-                json!({"id":id,"position":xyz(m.pos(id)),"tags":tags})
+                json!({"id":id,"position":xyz(m.pos(id)),"tags":tags,"reference":Anchor::vertex(m,id)})
             })
             .collect();
         let end = self.offset.saturating_add(faces.len());

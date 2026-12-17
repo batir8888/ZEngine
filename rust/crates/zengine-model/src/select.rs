@@ -11,7 +11,7 @@ use crate::bmesh::{BMesh, EdgeId, FaceId, VertId, triangulate_polygon_indices};
 use crate::{ModelError, Result};
 
 /// Direction specification accepted in JSON/CLI/C#: `"+X"`, `"-Y"`, `"+Z"`, or arbitrary `[x, y, z]`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum DirSpec {
     Axis(String),
@@ -39,7 +39,7 @@ impl DirSpec {
 }
 
 /// Optional numeric coordinate filter: single value (within epsilon) or `[min, max]` with open bounds (`null`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum CoordRange {
     Exact(f32),
@@ -55,7 +55,7 @@ impl CoordRange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ExpectCount {
     Exact(usize),
@@ -92,8 +92,10 @@ impl ExpectCount {
 }
 
 /// Semantic query for faces.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FaceQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<crate::anchor::Anchor>,
     #[serde(default)]
     pub facing: Option<DirSpec>,
     #[serde(default = "default_tol_deg")]
@@ -132,8 +134,10 @@ pub struct FaceQuery {
 }
 
 /// Semantic query for edges.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EdgeQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<crate::anchor::Anchor>,
     /// Selects edges whose direction aligns with `along` (unsigned, within `tol_deg`).
     #[serde(default)]
     pub along: Option<DirSpec>,
@@ -179,8 +183,10 @@ pub struct EdgeQuery {
 }
 
 /// Semantic query for vertices.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct VertQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<crate::anchor::Anchor>,
     #[serde(default)]
     pub boundary: Option<bool>,
     #[serde(default)]
@@ -225,7 +231,9 @@ pub fn select_faces(mesh: &BMesh, q: &FaceQuery) -> Result<Vec<FaceId>> {
         None => None,
     };
 
-    let mut candidates: Vec<FaceId> = if let Some(ids) = &q.ids {
+    let mut candidates: Vec<FaceId> = if let Some(reference) = &q.reference {
+        vec![FaceId(reference.resolve(mesh, crate::anchor::Feature::Face, q.ids.is_some() || q.tag.is_some())?)]
+    } else if let Some(ids) = &q.ids {
         ids.iter().map(|&i| FaceId(i)).filter(|&f| mesh.face(f).is_some()).collect()
     } else if let Some(tag) = &q.tag {
         mesh.face_tags.get(tag).map(|s| s.iter().copied().collect()).unwrap_or_default()
@@ -327,7 +335,13 @@ pub fn select_edges(mesh: &BMesh, q: &EdgeQuery) -> Result<Vec<EdgeId>> {
         None => None,
     };
 
-    let mut candidates: Vec<EdgeId> = if let Some(ids) = &q.ids {
+    let mut candidates: Vec<EdgeId> = if let Some(reference) = &q.reference {
+        vec![EdgeId(reference.resolve(
+            mesh,
+            crate::anchor::Feature::Edge,
+            q.ids.is_some() || q.tag.is_some() || q.border_of_tag.is_some() || q.between_tags.is_some(),
+        )?)]
+    } else if let Some(ids) = &q.ids {
         ids.iter().map(|&i| EdgeId(i)).filter(|&e| mesh.edge(e).is_some()).collect()
     } else if let Some(tag) = &q.tag {
         mesh.edge_tags.get(tag).map(|s| s.iter().copied().collect()).unwrap_or_default()
@@ -423,7 +437,9 @@ pub fn select_verts(mesh: &BMesh, q: &VertQuery) -> Result<Vec<VertId>> {
         None => None,
     };
 
-    let mut candidates: Vec<VertId> = if let Some(ids) = &q.ids {
+    let mut candidates: Vec<VertId> = if let Some(reference) = &q.reference {
+        vec![VertId(reference.resolve(mesh, crate::anchor::Feature::Vertex, q.ids.is_some() || q.tag.is_some())?)]
+    } else if let Some(ids) = &q.ids {
         ids.iter().map(|&i| VertId(i)).filter(|&v| mesh.vert(v).is_some()).collect()
     } else if let Some(tag) = &q.tag {
         mesh.vert_tags.get(tag).map(|s| s.iter().copied().collect()).unwrap_or_default()

@@ -14,7 +14,7 @@ fn yes() -> bool {
 fn scale() -> [f32; 3] {
     [1.; 3]
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Cutter {
     pub part: String,
     pub mode: BoolOp,
@@ -27,7 +27,7 @@ pub struct Cutter {
     #[serde(default = "scale")]
     pub scale: [f32; 3],
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stack {
     pub name: String,
     pub base: String,
@@ -37,7 +37,7 @@ pub struct Stack {
     #[serde(default = "yes")]
     pub hide_inputs: bool,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct EditStack {
     pub part: String,
     #[serde(default)]
@@ -150,7 +150,7 @@ impl EditStack {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Item {
     Bolt,
@@ -164,7 +164,7 @@ pub enum Item {
     Gear,
     Flange,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Drive {
     #[default]
@@ -179,7 +179,7 @@ fn segments() -> usize {
 fn teeth() -> usize {
     16
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Hardware {
     pub name: String,
     pub item: Item,

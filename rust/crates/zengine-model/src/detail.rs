@@ -36,12 +36,12 @@ pub fn mask(mesh: &mut BMesh, tag: &str, range: [f32; 2]) -> Result<usize> {
     Ok(selected.len())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Plane {
     pub point: [f32; 3],
     pub normal: [f32; 3],
 }
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
     #[default]
@@ -53,7 +53,7 @@ pub enum Preset {
     Star,
     Flutes,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Alpha {
     Preset(Preset),
@@ -123,7 +123,7 @@ impl Alpha {
 fn one() -> f32 {
     1.
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Detail {
     #[serde(flatten)]
     pub path: BrushPath,

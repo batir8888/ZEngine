@@ -2,6 +2,7 @@
 //! are shared by model recipes, glTF extras and ordinary material assets.
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
@@ -13,6 +14,7 @@ pub enum Shading {
     Hair = 4,
     Fabric = 5,
 }
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ArtStyle {

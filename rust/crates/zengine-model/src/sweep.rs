@@ -7,7 +7,7 @@ use zengine_math::{PI, Quat, Vec2, Vec3};
 use crate::primitives::{CapMode, cap_ring};
 use crate::{BMesh, LoopData, ModelError, Result, VertId};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Sweep {
     pub sections: Vec<Section>,
     #[serde(default = "segments")]
@@ -23,7 +23,7 @@ pub struct Sweep {
     pub cap_end: CapMode,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Section {
     pub center: [f32; 3],
     pub radii: [f32; 2],

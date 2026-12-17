@@ -6,7 +6,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+recipe-schema = ["dep:schemars"]
+
 [dependencies]
+schemars = { workspace = true, optional = true }
 zengine-core.workspace = true
 zengine-math.workspace = true
 zengine-platform.workspace = true

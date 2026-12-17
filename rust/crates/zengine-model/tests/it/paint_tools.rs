@@ -21,6 +21,66 @@ fn paint(doc: &mut ModelDocument, layers: Value) {
     .unwrap();
 }
 
+#[test]
+fn dynamics_control_pigment_size_orientation_and_scalar_flow_together() {
+    let mut doc = make();
+    let mut step = json!({"op":"pbr_paint","part":"Panel","size":128,"frame":{"view":"front","tile_size":128},
+        "points":[[32,64,0],[96,64,0]],"radius":12,"hardness":1,"pressure":[0.5,1.],
+        "albedo":[255,0,0],"occlusion":0,
+        "stroke":{"mode":"repeat","step_px":32,"seed":44,"dynamics":{
+            "color":[0,0,255],"rotation_deg":[0,90],"tilt_deg":[0,60],"time_s":[0,2],
+            "curves":[{"input":"rotation","target":"angle","points":[[0,0],[90,90]]},
+                {"input":"tilt","target":"aspect","points":[[0,1],[60,0.25]]},
+                {"input":"speed","target":"flow","points":[[0,0],[32,1]]},
+                {"input":"pressure","target":"size","points":[[0,0],[1,1]]},
+                {"input":"time","target":"color","points":[[0,0],[2,1]]},
+                {"input":"progress","target":"scatter","points":[[0,0],[1,0]]}]}}});
+    op(&mut doc, step.clone()).unwrap();
+    let img = map_image(&doc, 0, Channel::Albedo).unwrap();
+    let ao = map_image(&doc, 0, Channel::Occlusion).unwrap();
+    assert_eq!(ao.get_pixel(64, 64)[0], 64);
+    assert_eq!(img.get_pixel(64, 64).0, [159, 64, 159]);
+    assert_eq!(img.get_pixel(102, 64).0, [0, 0, 255]);
+    assert_eq!(img.get_pixel(102, 74).0, [0, 0, 255]);
+    assert_eq!(img.get_pixel(109, 64).0, [255; 3]);
+    assert_eq!(img.get_pixel(26, 64).0, [255, 128, 128]);
+    assert_eq!(img.get_pixel(26, 74).0, [255; 3]);
+    let saved = doc.to_json_string().unwrap();
+    for bad in [
+        json!({"time_s":[1,1]}),
+        json!({"taper":[0.6,0.6]}),
+        json!({"tilt_deg":[0,91]}),
+        json!({"curves":[{"input":"time","target":"flow","points":[[0,1]]}]}),
+        json!({"curves":[{"input":"progress","target":"size","points":[[0.5,1],[0.2,0]]}]}),
+    ] {
+        step["stroke"]["dynamics"] = bad;
+        assert!(op(&mut doc, step.clone()).is_err());
+        assert_eq!(doc.to_json_string().unwrap(), saved);
+    }
+}
+
+#[test]
+fn timed_spray_accumulates_at_rest_and_taper_leaves_the_endpoints_clear() {
+    let mut doc = make();
+    paint(
+        &mut doc,
+        json!([{"strokes":[{"points":[[64,64,0],[64,64,0]],"color":[0,0,0],"radius":10,"hardness":1,"opacity":0.5,
+        "stroke":{"mode":"spray","step_s":0.25,"scatter":0,"flow":0.5,"accumulate":true,"dynamics":{"time_s":[0,0.5]}}}]}]),
+    );
+    // Three 50% passes give 87.5% coverage, then one 50% stroke opacity.
+    assert_eq!(map_image(&doc, 0, Channel::Albedo).unwrap().get_pixel(64, 64)[0], 143);
+    let mut doc = make();
+    paint(
+        &mut doc,
+        json!([{"strokes":[{"points":[[32,64,0],[96,64,0]],"color":[0,0,0],"radius":9,"hardness":1,
+        "stroke":{"mode":"repeat","step_px":32,"dynamics":{"taper":[0.2,0.2]}}}]}]),
+    );
+    let img = map_image(&doc, 0, Channel::Albedo).unwrap();
+    assert_eq!(img.get_pixel(26, 64)[0], 255);
+    assert_eq!(img.get_pixel(64, 64)[0], 0);
+    assert_eq!(img.get_pixel(102, 64)[0], 255);
+}
+
 fn rings(points: Value, settings: Value) -> (usize, Vec<u8>) {
     let mut doc = make();
     let strokes = if points.is_null() {

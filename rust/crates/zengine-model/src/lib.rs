@@ -6,6 +6,7 @@
 //! when viewed from outside (`(v1 - v0).cross(v2 - v0)` points outward).
 
 pub mod anatomy;
+pub mod anchor;
 pub mod atlas;
 pub mod bake;
 pub mod bmesh;
@@ -18,6 +19,7 @@ pub mod detail;
 pub mod document;
 pub mod drape;
 pub mod dynamics;
+pub mod explain;
 pub mod fiber;
 pub mod garment;
 pub mod glb;
@@ -40,12 +42,14 @@ pub mod recipe;
 pub mod reference;
 pub mod remesh;
 pub mod render_sheet;
+pub mod repair;
 pub mod retopo;
 pub mod review;
 pub mod rig;
 pub mod rig_tools;
 #[cfg(feature = "gpu-profile")]
 pub mod runtime_sheet;
+pub mod schema;
 pub mod screen;
 pub mod sculpt;
 pub mod select;

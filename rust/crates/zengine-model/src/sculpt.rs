@@ -13,7 +13,7 @@ use crate::bmesh_bvh::TriBvh;
 use crate::ops::{Axis, Falloff};
 use crate::{ModelError, Result};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "brush", rename_all = "snake_case")]
 pub enum SculptOp {
     Detail(Box<crate::detail::Detail>),
@@ -169,7 +169,7 @@ pub enum SculptOp {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokeBrushKind {
     Inflate,
@@ -196,7 +196,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ShapeKind {
     Elastic,
@@ -819,7 +819,7 @@ fn sample_stroke_points(points: &[[f32; 3]], step_len: f32) -> Vec<[f32; 3]> {
 
 // ------------------------------------------------------------------ shrinkwrap
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ShrinkwrapMode {
     #[default]
@@ -827,7 +827,7 @@ pub enum ShrinkwrapMode {
     ProjectNormal,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ShrinkwrapOpts {
     #[serde(default)]
     pub mode: ShrinkwrapMode,

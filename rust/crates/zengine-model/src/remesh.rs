@@ -13,7 +13,7 @@ use crate::primitives::add_oriented_face;
 use crate::sculpt::{self, SculptOp, ShrinkwrapMode, ShrinkwrapOpts};
 use crate::{ModelError, Result};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct VoxelRemeshOpts {
     /// Voxel cell size in meters.
     pub voxel_size: f32,

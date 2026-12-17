@@ -21,13 +21,13 @@ impl Library {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Key {
     pub time: f32,
     #[serde(flatten)]
     pub state: Pose,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Clip {
     pub name: String,
     pub keys: Vec<Key>,
@@ -144,7 +144,7 @@ pub fn configure(doc: &mut ModelDocument, settings: &Rig) -> Result<()> {
 }
 
 /// Position from a named point, a marked surface region or a vertex ordinal.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Landmark {
     World([f32; 3]),
@@ -178,7 +178,7 @@ impl Landmark {
         Ok(doc.world_transform(part).0.transform_point(local))
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Segment {
     pub name: String,
     pub from: String,
@@ -186,7 +186,7 @@ pub struct Segment {
     #[serde(default)]
     pub parent: Option<String>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LandmarkRig {
     pub landmarks: BTreeMap<String, Landmark>,
     pub bones: Vec<Segment>,
@@ -260,7 +260,7 @@ impl LandmarkRig {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TwistWeights {
     pub bone: String,
     pub parts: Vec<String>,
@@ -395,7 +395,7 @@ fn palette(skeleton: &Skeleton, state: &Pose) -> Vec<Mat4> {
 
 /// Make a correction at a posed joint. Targets are specified in posed space,
 /// while the stored shape (and glTF deltas) live before linear blend skinning.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PoseCorrective {
     pub part: String,
     #[serde(flatten)]
@@ -414,7 +414,7 @@ pub struct PoseCorrective {
     #[serde(default)]
     pub clearance: Option<Clearance>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Clearance {
     pub collider: String,
     pub gap: f32,

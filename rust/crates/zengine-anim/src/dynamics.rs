@@ -14,12 +14,14 @@ use zengine_scene::{
     },
 };
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Setup {
     pub layers: Vec<Layer>,
     pub colliders: Vec<Body>,
 }
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Body {
     pub name: String,
@@ -38,6 +40,7 @@ pub struct Body {
 fn y() -> i32 {
     1
 }
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layer {

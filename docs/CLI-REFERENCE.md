@@ -1295,6 +1295,57 @@ mode: offline · control-server method `model.describe`
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
 
+### `zengine model schema`
+
+Print the versioned JSON Schema for all modeling recipes
+
+mode: offline · control-server method `model.schema`
+
+Errors: `USAGE`, `INTERNAL`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model validate-recipe`
+
+Check recipe fields, references, units and selectors without writing a model
+
+mode: offline · control-server method `model.validate_recipe`
+
+| Argument | | Description |
+|---|---|---|
+| `<RECIPE>` | required | Recipe path, @file.json or inline JSON |
+
+Errors: `USAGE`, `INTERNAL`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model explain`
+
+Trace a part, face or check issue through the stored recipe
+
+mode: offline · control-server method `model.explain`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--opts <OPTS>` | required | JSON with part, face or issue code and optional checks (or @file.json) |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
+### `zengine model repair`
+
+Preview a local repair, check it, and save only with --apply
+
+mode: offline · writes the project · control-server method `model.repair`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required |  |
+| `--opts <OPTS>` | required | JSON with part, fix (winding, slivers, hole) and local selection |
+| `--out <OUT>` |  | Side-by-side PNG |
+| `--sheet-opts <SHEET_OPTS>` |  | SheetOpts for the paired views |
+| `--check-opts <CHECK_OPTS>` |  | CheckOpts for the before and after reports |
+| `--apply` |  | Save the repaired asset after checking it |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
 ### `zengine model inspect`
 
 Inspect editable faces, neighbors, edge loops, tags and available operations

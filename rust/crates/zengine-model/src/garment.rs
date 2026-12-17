@@ -26,7 +26,7 @@ fn perp(p: Vec3) -> Vec3 {
     Vec3::new(-p.y, p.x, 0.)
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
     #[default]
@@ -50,7 +50,7 @@ impl Profile {
         }
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Pleats {
     pub pitch: f32,
     pub amplitude: f32,
@@ -60,7 +60,7 @@ pub struct Pleats {
     pub profile: Profile,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Panel {
     pub name: String,
     /// Angle from the cutting table's X axis, before gather, folds and draping.
@@ -78,7 +78,7 @@ pub struct Panel {
     #[serde(default)]
     pub pleats: Option<Pleats>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Seam {
     /// [panel name, outline edge index]. The first edge drives the second.
     pub a: (String, usize),
@@ -92,7 +92,7 @@ pub struct Seam {
     #[serde(default)]
     pub pitch: Option<f32>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Pattern {
     pub name: String,
     pub panels: Vec<Panel>,
@@ -101,7 +101,7 @@ pub struct Pattern {
     #[serde(default = "default_subdivisions")]
     pub subdivisions: usize,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Alter {
     pub part: String,
     pub panel: String,

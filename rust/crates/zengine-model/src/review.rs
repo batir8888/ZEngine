@@ -145,15 +145,19 @@ pub fn preview(
                 .map_err(|e| ModelError::new(e.code, format!("preview step {i}: {}", e.message)))?,
         );
     }
+    let comparison = diff(doc, &staged, opts, None, None)?;
+    let check = check_assembly(&staged, checks);
+    render_pair(doc, &staged, opts, out)?;
+    Ok(json!({"path":out,"steps":reports,"diff":comparison,"check":check}))
+}
+
+pub fn render_pair(doc: &ModelDocument, staged: &ModelDocument, opts: &SheetOpts, out: &Path) -> Result<()> {
     let mut bounds = Aabb::default();
-    for model in [doc, &staged] {
+    for model in [doc, staged] {
         for p in model.parts.iter().filter(|p| visible(p)) {
             bounds.encapsulate(&model.world_mesh(p, opts.evaluated).bounds());
         }
     }
     let aligned = common_frame(opts, bounds)?;
-    let comparison = diff(doc, &staged, &aligned, None, None)?;
-    let check = check_assembly(&staged, checks);
-    render_sheet::pair(doc, &staged, &aligned, None, out)?;
-    Ok(json!({"path":out,"steps":reports,"diff":comparison,"check":check}))
+    render_sheet::pair(doc, staged, &aligned, None, out)
 }

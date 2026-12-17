@@ -25,7 +25,7 @@ fn pitch() -> f32 {
     0.03
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Trim {
     pub name: String,
     #[serde(default)]
@@ -55,7 +55,7 @@ pub struct Trim {
     pub style: Style,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Style {
     Embroidery {

@@ -11,6 +11,7 @@ rust-version = "1.100.0"
 license = "MIT"
 
 [workspace.dependencies]
+schemars = "1.2.3"
 zengine-math = { path = "crates/zengine-math" }
 zengine-core = { path = "crates/zengine-core" }
 serde = { version = "1", features = ["derive"] }
