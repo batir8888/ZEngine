@@ -320,6 +320,41 @@ fn lookup_mut<'a>(mut j: &'a mut Json, path: &[Seg]) -> Option<&'a mut Json> {
     Some(j)
 }
 
+/// Logical section of `ProjectSettings.json` for a dotted key path (e.g. `"gravity.1"` -> `"physics"`).
+///
+/// Agents working on independent sections (`physics`, `tags_layers`, `graphics`, `audio`, `scripting`, `build`,
+/// `scenes`, `navigation`, `app`) track independent section revisions and leases so concurrent edits never conflict.
+pub fn setting_section(key: &str) -> &'static str {
+    let top = key.split('.').next().unwrap_or("");
+    match top {
+        "productName" | "companyName" | "version" | "icon" | "startScene" => "app",
+        "buildScenes" => "scenes",
+        "activeBuildProfile" | "buildProfiles" | "developmentBuild" | "serverBuild" | "buildTarget"
+        | "scriptingBackend" | "buildOutput" => "build",
+        "scriptSolution" | "scriptingDefines" | "reloadScriptsOnPlay" | "executionOrder" => "scripting",
+        "audioMixer" | "maxRealVoices" => "audio",
+        "tags" | "layers" | "sortingLayers" => "tags_layers",
+        "navAreas" => "navigation",
+        "gravity" | "gravity2D" | "fixedTimestep" | "collisionMatrix" => "physics",
+        "transparencySortMode"
+        | "transparencySortAxis"
+        | "shadowCascades"
+        | "shadowDistance"
+        | "autoLighting"
+        | "rayTracing"
+        | "graphicsApis"
+        | "antiAliasing"
+        | "upscaling"
+        | "renderScale"
+        | "fsrSharpness"
+        | "dynamicResolution"
+        | "streamingMipmaps"
+        | "streamingMipmapsMemoryBudget"
+        | "streamingMipmapsMaxLevelReduction" => "graphics",
+        _ => "general",
+    }
+}
+
 fn known_keys(doc: &Json) -> Vec<String> {
     let mut keys: Vec<String> = ProjectSettings::KEYS.iter().map(|k| k.to_string()).collect();
     for k in doc.as_object().into_iter().flat_map(|m| m.keys()) {
@@ -345,7 +380,7 @@ fn settings_get(root: &Path, key: Option<&str>) -> CliResult<Report> {
         Json::String(s) => s.clone(),
         other => serde_json::to_string_pretty(other).unwrap_or_default(),
     };
-    Ok(Report::new(json!({"key": key, "value": value})).human(human))
+    Ok(Report::new(json!({"key": key, "section": setting_section(key), "value": value})).human(human))
 }
 
 fn settings_set(
@@ -409,7 +444,13 @@ fn settings_set(
         zengine_core::files::write_text_file(settings_path(root), &dump(&doc))
             .map_err(|e| CliError::new(Kind::Internal, format!("Cannot write ProjectSettings.json: {e}")))?;
     }
-    let data = json!({"key": key, "old": old, "value": new_value, "dryRun": dry_run});
+    let data = json!({
+        "key": key,
+        "section": setting_section(key),
+        "old": old,
+        "value": new_value,
+        "dryRun": dry_run,
+    });
     let human = format!(
         "{}{key}: {} -> {}",
         if dry_run { "(dry run) " } else { "" },
@@ -440,5 +481,16 @@ mod tests {
         assert!(same_value(&json!(0.019999999552965164), &json!(0.02)));
         assert!(!same_value(&json!(0.02), &json!("0.02")));
         assert!(same_value(&json!([0.0, -9.8100004196167]), &json!([0, -9.81])));
+    }
+
+    #[test]
+    fn setting_sections_cover_all_known_keys() {
+        for k in ProjectSettings::KEYS {
+            assert_ne!(setting_section(k), "general", "ProjectSettings key '{k}' should belong to a named section");
+        }
+        assert_eq!(setting_section("gravity.1"), "physics");
+        assert_eq!(setting_section("layers.8"), "tags_layers");
+        assert_eq!(setting_section("buildProfiles.0.target"), "build");
+        assert_eq!(setting_section("customUnknownKey"), "general");
     }
 }

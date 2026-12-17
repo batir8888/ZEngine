@@ -20,6 +20,7 @@ use zengine_core::Json;
 
 use crate::discovery::{self, Discovery};
 use crate::error::{CliError, CliResult, Kind};
+use crate::events::{AgentRegistry, EventLog};
 use crate::http;
 use crate::methods;
 use crate::protocol::{self, INVALID_REQUEST, PARSE_ERROR};
@@ -72,6 +73,8 @@ struct Shared {
     /// Calls queued for the main thread and not taken yet.
     queued: AtomicUsize,
     status: Mutex<(Json, Instant)>,
+    events: Mutex<EventLog>,
+    agents: Mutex<AgentRegistry>,
     tx: Mutex<Sender<Incoming>>,
     waker: Option<Waker>,
 }
@@ -105,6 +108,8 @@ impl Server {
             active: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             status: Mutex::new((json!({"kind": cfg.kind, "ready": false}), Instant::now())),
+            events: Mutex::new(EventLog::new()),
+            agents: Mutex::new(AgentRegistry::new()),
             tx: Mutex::new(tx),
             waker: cfg.waker,
         });
@@ -161,6 +166,28 @@ impl Server {
     /// The answer of `<kind>.status`, published by the main thread (every frame, and around long work).
     pub fn set_status(&self, status: Json) {
         *self.shared.status.lock().unwrap_or_else(|e| e.into_inner()) = (status, Instant::now());
+    }
+
+    /// Appends a workspace event to the off-thread [`EventLog`] ring buffer (`events.poll`).
+    pub fn push_event(
+        &self,
+        kind: &str,
+        agent_id: Option<&str>,
+        target: Option<&str>,
+        rev: Option<u64>,
+        data: Json,
+    ) -> u64 {
+        self.shared.events.lock().unwrap_or_else(|e| e.into_inner()).push(kind, agent_id, target, rev, data)
+    }
+
+    /// Number of currently live registered agents in the off-thread [`AgentRegistry`].
+    pub fn active_agents_count(&self) -> usize {
+        self.shared.agents.lock().unwrap_or_else(|e| e.into_inner()).active_count()
+    }
+
+    /// Current sequence cursor of the [`EventLog`].
+    pub fn event_cursor(&self) -> u64 {
+        self.shared.events.lock().unwrap_or_else(|e| e.into_inner()).last_seq()
     }
 
     pub fn root(&self) -> &Path {
@@ -481,6 +508,211 @@ fn check_lease_params(method: &str, params: &Json) -> CliResult<()> {
     Ok(())
 }
 
+/// Validates `agent.*`, `events.poll`, and `scene.shard` / `scene.merge_shards` parameters.
+fn check_stage3_params(method: &str, params: &Json) -> CliResult<()> {
+    let Some(obj) = params.as_object() else {
+        return Err(CliError::new(Kind::Usage, format!("{method}: params must be an object")));
+    };
+    let check_ty = |k: &str, v: &Json, ty: &str| -> CliResult<()> {
+        if v.is_null() {
+            return Ok(());
+        }
+        let ok = match ty {
+            "string" => v.is_string(),
+            "integer" => v.is_u64(),
+            "boolean" => v.is_boolean(),
+            "string_array" => v.as_array().is_some_and(|a| a.iter().all(Json::is_string)),
+            _ => true,
+        };
+        if !ok {
+            return Err(CliError::new(Kind::Usage, format!("{method}: '{k}' must be a {ty} (got {v})")));
+        }
+        Ok(())
+    };
+    match method {
+        "agent.register" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "role" | "note" => check_ty(k, v, "string")?,
+                    "scopes" => check_ty(k, v, "string_array")?,
+                    "ttlSecs" => check_ty(k, v, "integer")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("agent.register: unknown parameter '{other}' (known: role, note, scopes, ttlSecs)"),
+                        ));
+                    }
+                }
+            }
+        }
+        "agent.heartbeat" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "note" => check_ty(k, v, "string")?,
+                    "scopes" => check_ty(k, v, "string_array")?,
+                    "ttlSecs" => check_ty(k, v, "integer")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("agent.heartbeat: unknown parameter '{other}' (known: note, scopes, ttlSecs)"),
+                        ));
+                    }
+                }
+            }
+        }
+        "agent.unregister" => {
+            if let Some(other) = obj.keys().next() {
+                return Err(CliError::new(Kind::Usage, format!("agent.unregister: unknown parameter '{other}'")));
+            }
+        }
+        "agent.list" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "role" => check_ty(k, v, "string")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("agent.list: unknown parameter '{other}' (known: role)"),
+                        ));
+                    }
+                }
+            }
+        }
+        "events.poll" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "since" | "limit" => check_ty(k, v, "integer")?,
+                    "kinds" => check_ty(k, v, "string_array")?,
+                    "excludeSelf" => check_ty(k, v, "boolean")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!(
+                                "events.poll: unknown parameter '{other}' (known: since, limit, kinds, excludeSelf)"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        "scene.shard" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "scene" => check_ty(k, v, "string")?,
+                    "prune" => check_ty(k, v, "boolean")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("scene.shard: unknown parameter '{other}' (known: scene, prune)"),
+                        ));
+                    }
+                }
+            }
+        }
+        "scene.merge_shards" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "scene" => check_ty(k, v, "string")?,
+                    "dryRun" | "save" => check_ty(k, v, "boolean")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("scene.merge_shards: unknown parameter '{other}' (known: scene, dryRun, save)"),
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Answers `agent.*` and `events.poll` directly on the connection thread.
+fn handle_off_thread_stage3(s: &Shared, method: &str, params: &Json, meta: &CallMeta) -> Option<CliResult<Report>> {
+    match method {
+        "events.poll" => {
+            let since = params["since"].as_u64();
+            let limit = params["limit"].as_u64().unwrap_or(100) as usize;
+            let kinds: Option<Vec<String>> =
+                params["kinds"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+            let exclude_self = params["excludeSelf"].as_bool().unwrap_or(false);
+            let exclude = if exclude_self { meta.agent_id.as_deref() } else { None };
+            let data = s.events.lock().unwrap_or_else(|e| e.into_inner()).poll(since, limit, kinds.as_deref(), exclude);
+            let count = data["count"].as_u64().unwrap_or(0);
+            Some(Ok(Report::new(data).human(format!("{count} event(s)"))))
+        }
+        "agent.register" => {
+            let Some(agent_id) = meta.agent_id.as_deref() else {
+                return Some(Err(CliError::new(
+                    Kind::Usage,
+                    "agent.register requires agentId (X-ZEngine-Agent header or agentId param)",
+                )));
+            };
+            let role = params["role"].as_str();
+            let note = params["note"].as_str();
+            let scopes: Option<Vec<String>> =
+                params["scopes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+            let ttl = params["ttlSecs"].as_u64();
+            let (mut data, updated) =
+                s.agents.lock().unwrap_or_else(|e| e.into_inner()).register(agent_id, role, note, scopes, ttl);
+            if let Json::Object(o) = &mut data {
+                o.insert("updated".into(), json!(updated));
+            }
+            s.events.lock().unwrap_or_else(|e| e.into_inner()).push(
+                "agent.registered",
+                Some(agent_id),
+                Some(agent_id),
+                None,
+                json!({"role": data["role"], "updated": updated}),
+            );
+            Some(Ok(Report::new(data)
+                .human(format!("{} agent '{agent_id}'", if updated { "Updated" } else { "Registered" }))))
+        }
+        "agent.heartbeat" => {
+            let Some(agent_id) = meta.agent_id.as_deref() else {
+                return Some(Err(CliError::new(
+                    Kind::Usage,
+                    "agent.heartbeat requires agentId (X-ZEngine-Agent header or agentId param)",
+                )));
+            };
+            let note = params["note"].as_str();
+            let scopes: Option<Vec<String>> =
+                params["scopes"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect());
+            let ttl = params["ttlSecs"].as_u64();
+            let res = s.agents.lock().unwrap_or_else(|e| e.into_inner()).heartbeat(agent_id, note, scopes, ttl);
+            Some(res.map(|data| Report::new(data).human(format!("Heartbeat ok for '{agent_id}'"))))
+        }
+        "agent.unregister" => {
+            let Some(agent_id) = meta.agent_id.as_deref() else {
+                return Some(Err(CliError::new(
+                    Kind::Usage,
+                    "agent.unregister requires agentId (X-ZEngine-Agent header or agentId param)",
+                )));
+            };
+            let removed = s.agents.lock().unwrap_or_else(|e| e.into_inner()).unregister(agent_id);
+            if removed {
+                s.events.lock().unwrap_or_else(|e| e.into_inner()).push(
+                    "agent.unregistered",
+                    Some(agent_id),
+                    Some(agent_id),
+                    None,
+                    Json::Null,
+                );
+            }
+            Some(Ok(Report::new(json!({"agentId": agent_id, "removed": removed}))
+                .human(format!("Unregistered '{agent_id}'"))))
+        }
+        "agent.list" => {
+            let role = params["role"].as_str();
+            let agents = s.agents.lock().unwrap_or_else(|e| e.into_inner()).list(role);
+            let count = agents.len();
+            Some(Ok(Report::new(json!({"count": count, "agents": agents})).human(format!("{count} active agent(s)"))))
+        }
+        _ => None,
+    }
+}
+
 /// Enriches `methods::discover()` with `batch.apply`, `lease.*`, and multi-agent protocol metadata.
 pub fn discover_with_multi_agent() -> Json {
     let mut doc = methods::discover();
@@ -554,6 +786,92 @@ pub fn discover_with_multi_agent() -> Json {
             "x-scope": "editor",
             "x-mutates": false,
         }));
+        arr.push(json!({
+            "name": "agent.register",
+            "summary": "Register or update an AI agent in the daemon directory (answered off-thread)",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "role", "required": false, "description": "Agent role (e.g. level, code, qa)", "schema": {"type": "string"}},
+                {"name": "note", "required": false, "description": "Current task summary visible to peer agents", "schema": {"type": "string"}},
+                {"name": "scopes", "required": false, "description": "Scopes the agent intends to work on", "schema": {"type": "array"}},
+                {"name": "ttlSecs", "required": false, "description": "Registration TTL in seconds (10..3600, default 120)", "schema": {"type": "integer"}},
+            ],
+            "result": result_schema,
+            "x-scope": "server",
+            "x-mutates": true,
+        }));
+        arr.push(json!({
+            "name": "agent.heartbeat",
+            "summary": "Refresh registration TTL and status note for an active agent (answered off-thread)",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "note", "required": false, "description": "Updated task summary", "schema": {"type": "string"}},
+                {"name": "scopes", "required": false, "description": "Updated working scopes", "schema": {"type": "array"}},
+                {"name": "ttlSecs", "required": false, "description": "New TTL in seconds (10..3600, default 120)", "schema": {"type": "integer"}},
+            ],
+            "result": result_schema,
+            "x-scope": "server",
+            "x-mutates": true,
+        }));
+        arr.push(json!({
+            "name": "agent.unregister",
+            "summary": "Remove this agent from the active directory (answered off-thread)",
+            "paramStructure": "by-name",
+            "params": [],
+            "result": result_schema,
+            "x-scope": "server",
+            "x-mutates": true,
+        }));
+        arr.push(json!({
+            "name": "agent.list",
+            "summary": "List active registered agents (answered off-thread)",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "role", "required": false, "description": "Filter by agent role", "schema": {"type": "string"}},
+            ],
+            "result": result_schema,
+            "x-scope": "server",
+            "x-mutates": false,
+        }));
+        arr.push(json!({
+            "name": "events.poll",
+            "summary": "Poll workspace change events since a sequence cursor (answered off-thread)",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "since", "required": false, "description": "Return events with seq > since", "schema": {"type": "integer"}},
+                {"name": "limit", "required": false, "description": "Max events returned (1..500, default 100)", "schema": {"type": "integer"}},
+                {"name": "kinds", "required": false, "description": "Filter by event kind strings", "schema": {"type": "array"}},
+                {"name": "excludeSelf", "required": false, "description": "Exclude events emitted by this agentId", "schema": {"type": "boolean"}},
+            ],
+            "result": result_schema,
+            "x-scope": "server",
+            "x-mutates": false,
+        }));
+        arr.push(json!({
+            "name": "scene.shard",
+            "summary": "Export a scene into a conflict-free per-root-subtree directory (<scene>.d/) writing only changed shards",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "scene", "required": false, "description": "Target scene path or GUID (default: open scene)", "schema": {"type": "string"}},
+                {"name": "prune", "required": false, "description": "Delete obsolete shard files for removed roots (default true)", "schema": {"type": "boolean"}},
+            ],
+            "result": result_schema,
+            "x-scope": "scene",
+            "x-mutates": false,
+        }));
+        arr.push(json!({
+            "name": "scene.merge_shards",
+            "summary": "Reassemble a scene from its <scene>.d/ root shards, validating unique IDs and reloading/saving the scene",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "scene", "required": false, "description": "Target scene path or GUID (default: open scene)", "schema": {"type": "string"}},
+                {"name": "dryRun", "required": false, "description": "Validate shards without applying changes", "schema": {"type": "boolean"}},
+                {"name": "save", "required": false, "description": "Also write the merged .scene file to disk (default true)", "schema": {"type": "boolean"}},
+            ],
+            "result": result_schema,
+            "x-scope": "scene",
+            "x-mutates": true,
+        }));
     }
     if let Some(o) = doc.as_object_mut() {
         o.insert(
@@ -566,6 +884,10 @@ pub fn discover_with_multi_agent() -> Json {
                 "multiSceneCache": "Scene methods targeting non-open scenes use an in-memory per-scene cache with rev, UndoStack, and optional deferSave: true",
                 "selectiveUndo": "editor.undo / editor.redo with agentId selectively revert/reapply that agent's delta when commuting; accepts optional scene param",
                 "leases": ["lease.acquire", "lease.renew", "lease.release", "lease.list"],
+                "agents": ["agent.register", "agent.heartbeat", "agent.unregister", "agent.list"],
+                "events": "events.poll",
+                "shardedScenes": ["scene.shard", "scene.merge_shards"],
+                "settingsSections": "project.settings.get/set track per-section revisions and merge into ProjectSettings.json by section",
             }),
         );
     }
@@ -578,6 +900,20 @@ fn dispatch(s: &Shared, method: &str, mut params: Json, base_meta: &CallMeta) ->
         check_batch_params(&params)?;
     } else if matches!(method, "lease.acquire" | "lease.renew" | "lease.release" | "lease.list") {
         check_lease_params(method, &params)?;
+    } else if matches!(
+        method,
+        "agent.register"
+            | "agent.heartbeat"
+            | "agent.unregister"
+            | "agent.list"
+            | "events.poll"
+            | "scene.shard"
+            | "scene.merge_shards"
+    ) {
+        check_stage3_params(method, &params)?;
+        if let Some(res) = handle_off_thread_stage3(s, method, &params, &meta) {
+            return res;
+        }
     } else {
         let m = methods::find(method)
             .ok_or_else(|| CliError::new(Kind::NotFound, format!("Unknown method '{method}' (see rpc.discover)")))?;

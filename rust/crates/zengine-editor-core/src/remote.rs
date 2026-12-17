@@ -74,6 +74,8 @@ pub struct State {
     pub leases: LeaseTable,
     /// In-memory document cache for non-open scenes edited via RPC (`scene: "Assets/..."`).
     pub scenes: HashMap<String, CachedScene>,
+    /// Per-section revision counters for `ProjectSettings.json` (enables section-scoped `ifMatchRev`).
+    pub settings_revs: HashMap<String, u64>,
 }
 
 /// Width and height of a PNG file (its IHDR chunk).
@@ -247,6 +249,10 @@ impl EditorApp {
         o.insert("selection".into(), json!(self.selected_objects()));
         let active_leases = self.remote.leases.active_count_at(Instant::now());
         o.insert("activeLeases".into(), json!(active_leases));
+        let (active_agents, event_cursor) =
+            self.remote.server.as_ref().map_or((0, 0), |s| (s.active_agents_count(), s.event_cursor()));
+        o.insert("activeAgents".into(), json!(active_agents));
+        o.insert("eventCursor".into(), json!(event_cursor));
         if !self.remote.scenes.is_empty() {
             let mut cached: Vec<Json> = self
                 .remote
@@ -264,6 +270,13 @@ impl EditorApp {
     pub fn publish_remote_status(&self) {
         if let Some(s) = &self.remote.server {
             s.set_status(self.remote_status());
+        }
+    }
+
+    /// Emits a structured workspace event to the off-thread `EventLog` (`events.poll`).
+    fn emit_event(&self, kind: &str, agent_id: Option<&str>, target: Option<&str>, rev: Option<u64>, data: Json) {
+        if let Some(s) = &self.remote.server {
+            s.push_event(kind, agent_id, target, rev, data);
         }
     }
 
@@ -328,7 +341,16 @@ impl EditorApp {
                     } else if restart && self.engine.begin_rebuild_scripts_async() {
                         keep.push(Pending::Compile { inc, strict, restart: false });
                     } else {
-                        inc.reply(self.compile_result(strict));
+                        let agent = inc.meta.agent_id.clone();
+                        let rep = self.compile_result(strict);
+                        self.emit_event(
+                            "scripts.compiled",
+                            agent.as_deref(),
+                            Some("scripts"),
+                            None,
+                            json!({"ok": self.engine.scripts_ok(), "strict": strict}),
+                        );
+                        inc.reply(rep);
                     }
                 }
                 Pending::CheckCompile { inc, strict, agent, dir, thread } => {
@@ -392,6 +414,17 @@ impl EditorApp {
             let params = inc.params.clone();
             let meta = inc.meta.clone();
             let r = self.remote_lease_call(&method, &params, &meta);
+            return inc.reply(r);
+        }
+        if matches!(inc.method.as_str(), "scene.shard" | "scene.merge_shards") {
+            let method = inc.method.clone();
+            let params = inc.params.clone();
+            let meta = inc.meta.clone();
+            let r = if method == "scene.shard" {
+                self.remote_shard_scene(&params, &meta)
+            } else {
+                self.remote_merge_shards(&params, &meta)
+            };
             return inc.reply(r);
         }
         let Some(m) = methods::find(&inc.method) else {
@@ -531,6 +564,13 @@ impl EditorApp {
                 if let Json::Object(o) = &mut data {
                     o.insert("renewed".into(), json!(renewed));
                 }
+                self.emit_event(
+                    "lease.acquired",
+                    Some(owner),
+                    Some(&lease.scope),
+                    None,
+                    json!({"leaseId": lease.id, "renewed": renewed}),
+                );
                 let verb = if renewed { "Renewed" } else { "Acquired" };
                 Ok(Report::new(data).human(format!("{verb} lease {} on {}", lease.id, lease.scope)))
             }
@@ -555,6 +595,15 @@ impl EditorApp {
                     p["force"].as_bool().unwrap_or(false),
                 )?;
                 let count = released.len();
+                if count > 0 {
+                    self.emit_event(
+                        "lease.released",
+                        meta.agent_id.as_deref(),
+                        p["scope"].as_str(),
+                        None,
+                        json!({"count": count, "released": released}),
+                    );
+                }
                 Ok(Report::new(json!({"released": released, "count": count}))
                     .human(format!("Released {count} lease(s)")))
             }
@@ -592,7 +641,17 @@ impl EditorApp {
                 if p["all"].as_bool().unwrap_or(false) {
                     self.engine.save_project_settings();
                 }
-                let path = self.scene().path.clone();
+                let (path, rev) = {
+                    let s = self.scene();
+                    (s.path.clone(), s.revision())
+                };
+                self.emit_event(
+                    "scene.saved",
+                    meta.agent_id.as_deref(),
+                    Some(&path),
+                    Some(rev),
+                    json!({"prefabStage": self.stage.active}),
+                );
                 Ok(Report::new(json!({"scene": path, "prefabStage": self.stage.active})).human(format!("Saved {path}")))
             }
             "editor.select" => {
@@ -657,8 +716,8 @@ impl EditorApp {
                 }))
                 .human(play_mode_name(st)))
             }
-            "scene.open" => self.remote_open_scene(p),
-            "scene.save" => self.remote_save_scene(p),
+            "scene.open" => self.remote_open_scene(p, meta),
+            "scene.save" => self.remote_save_scene(p, meta),
             "model.pbr_sheet" => self.remote_model_pbr_sheet(p),
             _ => err(Kind::NotFound, format!("Unknown method '{name}'")),
         }
@@ -730,6 +789,13 @@ impl EditorApp {
             if let (Some(a), Json::Object(o)) = (&meta.agent_id, &mut data) {
                 o.insert("agentId".into(), json!(a));
             }
+            self.emit_event(
+                if undo { "scene.undone" } else { "scene.redone" },
+                meta.agent_id.as_deref(),
+                Some(&path),
+                Some(rev),
+                json!({"step": label, "selective": selective, "cached": true}),
+            );
             return Ok(Report::new(data).human(format!("{verb} '{label}' in {path}")));
         }
 
@@ -753,6 +819,13 @@ impl EditorApp {
             self.hierarchy_dirty = true;
             self.engine.mark_scene_dirty();
             let rev = self.scene().revision();
+            self.emit_event(
+                if undo { "scene.undone" } else { "scene.redone" },
+                Some(agent),
+                Some(&open_path),
+                Some(rev),
+                json!({"step": label, "selective": true, "cached": false}),
+            );
             return Ok(Report::new(json!({
                 "step": label,
                 "selective": true,
@@ -780,6 +853,13 @@ impl EditorApp {
         }
         self.hierarchy_dirty = true;
         let rev = self.scene().revision();
+        self.emit_event(
+            if undo { "scene.undone" } else { "scene.redone" },
+            meta.agent_id.as_deref(),
+            Some(&open_path),
+            Some(rev),
+            json!({"step": label, "selective": false, "cached": false}),
+        );
         Ok(Report::new(json!({
             "step": label,
             "selective": false,
@@ -823,7 +903,7 @@ impl EditorApp {
         }
     }
 
-    fn remote_open_scene(&mut self, p: &Json) -> CliResult<Report> {
+    fn remote_open_scene(&mut self, p: &Json, meta: &CallMeta) -> CliResult<Report> {
         if !self.editing() {
             return err(Kind::Usage, "Stop Play Mode before opening another scene (zengine play stop)");
         }
@@ -865,17 +945,23 @@ impl EditorApp {
         self.selected = 0;
         self.reset_undo();
         self.hierarchy_dirty = true;
-        Ok(Report::new(json!({"scene": path})).human(format!("Opened {path}")))
+        let rev = self.scene().revision();
+        self.emit_event("scene.opened", meta.agent_id.as_deref(), Some(&path), Some(rev), json!({}));
+        Ok(Report::new(json!({"scene": path, "rev": rev})).human(format!("Opened {path}")))
     }
 
-    fn remote_save_scene(&mut self, p: &Json) -> CliResult<Report> {
+    fn remote_save_scene(&mut self, p: &Json, meta: &CallMeta) -> CliResult<Report> {
         if !self.editing() {
             return err(Kind::Usage, "Stop Play Mode before saving (zengine play stop)");
         }
         let Some(target) = p["path"].as_str() else {
             self.save_current_scene(false);
-            let path = self.scene().path.clone();
-            return Ok(Report::new(json!({"scene": path})).human(format!("Saved {path}")));
+            let (path, rev) = {
+                let s = self.scene();
+                (s.path.clone(), s.revision())
+            };
+            self.emit_event("scene.saved", meta.agent_id.as_deref(), Some(&path), Some(rev), json!({"cached": false}));
+            return Ok(Report::new(json!({"scene": path, "rev": rev})).human(format!("Saved {path}")));
         };
         let mut path = target.replace('\\', "/");
         if !path.ends_with(".scene") {
@@ -886,6 +972,7 @@ impl EditorApp {
         }
         if self.remote.scenes.contains_key(&path) && self.scene().path != path {
             let rev = self.flush_cached_scene(&path)?;
+            self.emit_event("scene.saved", meta.agent_id.as_deref(), Some(&path), Some(rev), json!({"cached": true}));
             return Ok(Report::new(json!({"scene": path, "rev": rev, "cached": true}))
                 .human(format!("Saved cached scene {path}")));
         }
@@ -893,7 +980,227 @@ impl EditorApp {
             return err(Kind::Internal, format!("Could not save {path}"));
         }
         self.clear_scene_backup();
-        Ok(Report::new(json!({"scene": path})).human(format!("Saved as {path}")))
+        let rev = self.scene().revision();
+        self.emit_event("scene.saved", meta.agent_id.as_deref(), Some(&path), Some(rev), json!({"cached": false}));
+        Ok(Report::new(json!({"scene": path, "rev": rev})).human(format!("Saved as {path}")))
+    }
+
+    /// Exports a scene into sharded per-root files (`<scene>.d/manifest.json` + `<scene>.d/objects/*.json`).
+    fn remote_shard_scene(&mut self, p: &Json, meta: &CallMeta) -> CliResult<Report> {
+        if !self.has_project {
+            return err(Kind::Unreachable, "The editor has not opened the project yet");
+        }
+        let prune = p["prune"].as_bool().unwrap_or(true);
+        let open_path = self.scene().path.clone();
+        let other = match p["scene"].as_str() {
+            None => None,
+            Some(s) => {
+                let mut db = self.engine.db().borrow_mut();
+                let ws = Workspace::attach(&self.project_root, &mut db);
+                let path = ws.scene_path(Some(s))?;
+                (path != open_path || self.stage.active).then_some(path)
+            }
+        };
+
+        let (path, rev, doc) = if let Some(path) = other {
+            self.ensure_cached_scene(&path)?;
+            let mut cached = self.remote.scenes.remove(&path).expect("ensured");
+            let doc = {
+                let mut db = self.engine.db().borrow_mut();
+                zengine_assets::prefab::save_scene(&mut db, &mut cached.file.scene)
+            };
+            let rev = cached.file.scene.revision();
+            self.remote.scenes.insert(path.clone(), cached);
+            (path, rev, doc)
+        } else {
+            if open_path.is_empty() {
+                return err(Kind::Usage, "The open scene has no path yet; save it before sharding");
+            }
+            let doc = {
+                let mut db = self.engine.db().borrow_mut();
+                let mut scene = self.engine.scene().borrow_mut();
+                zengine_assets::prefab::save_scene(&mut db, &mut scene)
+            };
+            let rev = self.scene().revision();
+            (open_path, rev, doc)
+        };
+
+        let abs = self.engine.db().borrow().absolute_path(&path);
+        let dir = zengine_scene::sharded::shard_dir(&abs);
+        let stats = zengine_scene::sharded::write_sharded(&doc, &dir, prune)
+            .map_err(|e| CliError::new(Kind::Internal, format!("Cannot shard '{path}': {e}")))?;
+        let shard_rel = format!("{path}.d");
+        self.emit_event(
+            "scene.sharded",
+            meta.agent_id.as_deref(),
+            Some(&path),
+            Some(rev),
+            json!({
+                "shardDir": shard_rel,
+                "totalShards": stats.total_shards,
+                "written": stats.written,
+                "unchanged": stats.unchanged,
+                "pruned": stats.pruned,
+            }),
+        );
+        Ok(Report::new(json!({
+            "scene": path,
+            "shardDir": shard_rel,
+            "rev": rev,
+            "totalShards": stats.total_shards,
+            "written": stats.written,
+            "unchanged": stats.unchanged,
+            "pruned": stats.pruned,
+            "manifestWritten": stats.manifest_written,
+        }))
+        .human(format!(
+            "Sharded {path} -> {shard_rel} ({} shards: {} written, {} unchanged, {} pruned)",
+            stats.total_shards, stats.written, stats.unchanged, stats.pruned
+        )))
+    }
+
+    /// Merges `<scene>.d/` shards back into the target scene (open or cached), validating duplicate IDs first.
+    fn remote_merge_shards(&mut self, p: &Json, meta: &CallMeta) -> CliResult<Report> {
+        if !self.has_project {
+            return err(Kind::Unreachable, "The editor has not opened the project yet");
+        }
+        let dry = p["dryRun"].as_bool().unwrap_or(false);
+        let save = p["save"].as_bool().unwrap_or(true);
+        let open_path = self.scene().path.clone();
+        let other = match p["scene"].as_str() {
+            None => None,
+            Some(s) => {
+                let mut db = self.engine.db().borrow_mut();
+                let ws = Workspace::attach(&self.project_root, &mut db);
+                let path = ws.scene_path(Some(s))?;
+                (path != open_path || self.stage.active).then_some(path)
+            }
+        };
+        let path = match &other {
+            Some(p) => p.clone(),
+            None => {
+                if open_path.is_empty() {
+                    return err(Kind::Usage, "The open scene has no path yet; pass 'scene'");
+                }
+                open_path.clone()
+            }
+        };
+
+        if !dry {
+            if other.is_none() && !self.editing() {
+                return err(Kind::Usage, "Stop Play Mode before merging shards (zengine play stop)");
+            }
+            let scope = format!("scene:{path}");
+            self.remote.leases.check_write(meta.agent_id.as_deref(), &scope)?;
+            let current_rev = if let Some(other_path) = &other {
+                self.ensure_cached_scene(other_path)?;
+                self.remote.scenes.get(other_path).expect("ensured").file.scene.revision()
+            } else {
+                self.scene().revision()
+            };
+            Self::check_rev_value(meta, &path, current_rev)?;
+        }
+
+        let abs = self.engine.db().borrow().absolute_path(&path);
+        let dir = zengine_scene::sharded::shard_dir(&abs);
+        let shard_rel = format!("{path}.d");
+        let (merged_doc, mstats) = zengine_scene::sharded::merge_sharded(&dir)
+            .map_err(|e| CliError::new(Kind::ValidationFailed, format!("Cannot merge '{shard_rel}': {e}")))?;
+
+        // Validate that the reassembled document loads cleanly before mutating any live state.
+        {
+            let mut db = self.engine.db().borrow_mut();
+            let mut test_scene = Scene::new();
+            if !zengine_assets::prefab::load_scene(&mut db, &mut test_scene, &merged_doc) {
+                return err(Kind::ValidationFailed, format!("Merged document from '{shard_rel}' is not a valid scene"));
+            }
+        }
+
+        if dry {
+            return Ok(Report::new(json!({
+                "scene": path,
+                "shardDir": shard_rel,
+                "dryRun": true,
+                "shardCount": mstats.shard_count,
+                "discoveredShards": mstats.discovered_shards,
+                "objectCount": mstats.object_count,
+                "saved": false,
+            }))
+            .human(format!(
+                "(dry run) Validated {} shard(s) ({} object(s)) for {path}",
+                mstats.shard_count, mstats.object_count
+            )));
+        }
+
+        let (rev, saved, cached) = if let Some(other_path) = other {
+            self.ensure_cached_scene(&other_path)?;
+            let mut entry = self.remote.scenes.remove(&other_path).expect("ensured");
+            {
+                let mut db = self.engine.db().borrow_mut();
+                zengine_assets::prefab::load_scene(&mut db, &mut entry.file.scene, &merged_doc);
+            }
+            entry.file.scene.path = other_path.clone();
+            let rev = entry.file.scene.bump_revision();
+            entry.undo.reset(&mut entry.file.scene);
+            entry.dirty = true;
+            self.remote.scenes.insert(other_path.clone(), entry);
+            let saved = if save {
+                self.flush_cached_scene(&other_path)?;
+                true
+            } else {
+                false
+            };
+            (rev, saved, true)
+        } else {
+            self.flush_pending_undo();
+            let rev = {
+                let mut db = self.engine.db().borrow_mut();
+                let mut scene = self.engine.scene().borrow_mut();
+                zengine_assets::prefab::load_scene(&mut db, &mut scene, &merged_doc);
+                scene.path = path.clone();
+                scene.bump_revision()
+            };
+            self.selected = 0;
+            self.extra_selection.clear();
+            self.reset_undo();
+            self.hierarchy_dirty = true;
+            self.engine.mark_scene_dirty();
+            let saved = if save {
+                self.save_current_scene(false);
+                !self.engine.scene_dirty()
+            } else {
+                false
+            };
+            (rev, saved, false)
+        };
+
+        self.emit_event(
+            "scene.changed",
+            meta.agent_id.as_deref(),
+            Some(&path),
+            Some(rev),
+            json!({
+                "method": "scene.merge_shards",
+                "shardDir": shard_rel,
+                "shardCount": mstats.shard_count,
+                "discoveredShards": mstats.discovered_shards,
+                "objectCount": mstats.object_count,
+                "saved": saved,
+                "cached": cached,
+            }),
+        );
+        Ok(Report::new(json!({
+            "scene": path,
+            "shardDir": shard_rel,
+            "rev": rev,
+            "dryRun": false,
+            "shardCount": mstats.shard_count,
+            "discoveredShards": mstats.discovered_shards,
+            "objectCount": mstats.object_count,
+            "saved": saved,
+            "cached": cached,
+        }))
+        .human(format!("Merged {} shard(s) ({} object(s)) into {path}", mstats.shard_count, mstats.object_count)))
     }
 
     /// Renders a posed GPU PBR contact sheet of a `.zmodel`/`.glb`/`.fbx`
@@ -962,35 +1269,98 @@ impl EditorApp {
         let root = self.project_root.clone();
         match m.scope {
             Scope::Settings => {
-                if m.mutates && !p.bool("dryRun") {
-                    let scope = match p.opt_str("key") {
+                let dry = p.bool("dryRun");
+                let key = p.opt_str("key");
+                let section = key.map(ops::project::setting_section);
+                if m.mutates && !dry {
+                    if let Some(sec) = section {
+                        self.remote.leases.check_write(meta.agent_id.as_deref(), &format!("settings:{sec}"))?;
+                    }
+                    let key_scope = match key {
                         Some(k) if !k.is_empty() => format!("settings:{k}"),
                         _ => "settings".to_owned(),
                     };
-                    self.remote.leases.check_write(meta.agent_id.as_deref(), &scope)?;
+                    self.remote.leases.check_write(meta.agent_id.as_deref(), &key_scope)?;
+                    if let (Some(expected), Some(sec)) = (meta.if_match_rev, section) {
+                        let actual = self.remote.settings_revs.get(sec).copied().unwrap_or(0);
+                        if actual != expected {
+                            return Err(CliError::new(
+                                Kind::Conflict,
+                                format!(
+                                    "ProjectSettings section '{sec}' revision conflict: expected rev {expected}, \
+                                     current rev is {actual}"
+                                ),
+                            )
+                            .with_data(json!({
+                                "section": sec,
+                                "key": key,
+                                "expectedRev": expected,
+                                "actualRev": actual,
+                            })));
+                        }
+                    }
                 }
-                let r = ops::project::run(&root, m.name, &p, true)?;
-                if m.mutates && !p.bool("dryRun") {
+                let mut r = ops::project::run(&root, m.name, &p, true)?;
+                if m.mutates && !dry {
                     // The engine works with its copy of the settings: take the new file.
                     let doc = ops::project::read_settings_json(&root)?;
                     *self.engine.settings_mut() = ProjectSettings::from_json(&doc);
+                    if let Some(sec) = section {
+                        let rev = {
+                            let entry = self.remote.settings_revs.entry(sec.to_owned()).or_insert(0);
+                            *entry += 1;
+                            *entry
+                        };
+                        if let Json::Object(o) = &mut r.data {
+                            o.insert("sectionRev".into(), json!(rev));
+                        }
+                        self.emit_event(
+                            "settings.changed",
+                            meta.agent_id.as_deref(),
+                            Some(&format!("settings:{sec}")),
+                            Some(rev),
+                            json!({"section": sec, "key": key}),
+                        );
+                    }
+                } else if let Some(sec) = section {
+                    let rev = self.remote.settings_revs.get(sec).copied().unwrap_or(0);
+                    if let Json::Object(o) = &mut r.data {
+                        o.insert("sectionRev".into(), json!(rev));
+                    }
                 }
                 Ok(r)
             }
             Scope::Assets => {
-                if m.mutates && !p.bool("dryRun") {
-                    for key in ["path", "asset", "model", "from", "to", "out", "prefab"] {
-                        if let Some(raw) = p.opt_str(key)
-                            && !raw.is_empty()
-                        {
-                            let scope = format!("asset:{}", raw.replace('\\', "/"));
+                let mut target_asset: Option<String> = None;
+                for key in ["path", "asset", "model", "from", "to", "out", "prefab"] {
+                    if let Some(raw) = p.opt_str(key)
+                        && !raw.is_empty()
+                    {
+                        let norm = raw.replace('\\', "/");
+                        if target_asset.is_none() {
+                            target_asset = Some(norm.clone());
+                        }
+                        if m.mutates && !p.bool("dryRun") {
+                            let scope = format!("asset:{norm}");
                             self.remote.leases.check_write(meta.agent_id.as_deref(), &scope)?;
                         }
                     }
                 }
-                let mut db = self.engine.db().borrow_mut();
-                let mut ws = Workspace::attach(&root, &mut db);
-                ops::run_assets(&mut ws, m.name, &p)
+                let res = {
+                    let mut db = self.engine.db().borrow_mut();
+                    let mut ws = Workspace::attach(&root, &mut db);
+                    ops::run_assets(&mut ws, m.name, &p)
+                };
+                if res.is_ok() && m.mutates && !p.bool("dryRun") {
+                    self.emit_event(
+                        "asset.changed",
+                        meta.agent_id.as_deref(),
+                        target_asset.as_deref(),
+                        None,
+                        json!({"method": m.name}),
+                    );
+                }
+                res
             }
             _ => self.remote_scene_call(m, &p, meta),
         }
@@ -1214,6 +1584,15 @@ impl EditorApp {
                 false
             };
             let n = results.len();
+            if any_mutates && !dry {
+                self.emit_event(
+                    "scene.changed",
+                    meta.agent_id.as_deref(),
+                    Some(&path),
+                    Some(rev),
+                    json!({"method": "batch.apply", "applied": n, "cached": true, "saved": saved}),
+                );
+            }
             return Ok(Report::new(json!({
                 "applied": n,
                 "dryRun": dry,
@@ -1313,6 +1692,15 @@ impl EditorApp {
             }
         }
         let rev = self.scene().revision();
+        if any_mutates && !dry {
+            self.emit_event(
+                "scene.changed",
+                meta.agent_id.as_deref(),
+                Some(&open_path),
+                Some(rev),
+                json!({"method": "batch.apply", "applied": n, "cached": false, "saved": false}),
+            );
+        }
         Ok(Report::new(json!({
             "applied": n,
             "dryRun": dry,
@@ -1397,8 +1785,17 @@ impl EditorApp {
                 } else {
                     false
                 };
-                if !dry && let Json::Object(o) = &mut data {
-                    o.insert("saved".into(), json!(saved));
+                if !dry {
+                    if let Json::Object(o) = &mut data {
+                        o.insert("saved".into(), json!(saved));
+                    }
+                    self.emit_event(
+                        "scene.changed",
+                        meta.agent_id.as_deref(),
+                        Some(&path),
+                        Some(rev),
+                        json!({"method": m.name, "cached": true, "saved": saved}),
+                    );
                 }
             }
             if let Json::Object(o) = &mut data {
@@ -1468,8 +1865,18 @@ impl EditorApp {
                 }
             }
         }
+        let rev = self.scene().revision();
+        if m.mutates && !dry {
+            self.emit_event(
+                "scene.changed",
+                meta.agent_id.as_deref(),
+                Some(&open_path),
+                Some(rev),
+                json!({"method": m.name, "cached": false, "saved": false}),
+            );
+        }
         if let Json::Object(o) = &mut data {
-            o.insert("rev".into(), json!(self.scene().revision()));
+            o.insert("rev".into(), json!(rev));
         }
         Ok(Report::new(data).human(human).warnings(warnings))
     }
