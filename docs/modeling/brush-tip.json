@@ -8,11 +8,9 @@
         {"name":"One path","strokes":[
           {"alpha":"ring","points":[[28,32,0],[100,32,0]],"radius":10,"hardness":1,"color":[250,189,90]}
         ]},
-        {"name":"Four stamps","strokes":[
-          {"alpha":"ring","points":[[28,64,0]],"radius":10,"hardness":1,"color":[250,189,90]},
-          {"alpha":"ring","points":[[52,64,0]],"radius":10,"hardness":1,"color":[250,189,90]},
-          {"alpha":"ring","points":[[76,64,0]],"radius":10,"hardness":1,"color":[250,189,90]},
-          {"alpha":"ring","points":[[100,64,0]],"radius":10,"hardness":1,"color":[250,189,90]}
+        {"name":"Repeated stamps","strokes":[
+          {"stroke":{"mode":"repeat","step_px":24},"alpha":"ring",
+           "points":[[28,64,0],[100,64,0]],"radius":10,"hardness":1,"color":[250,189,90]}
         ]},
         {"name":"Custom tip","strokes":[
           {"points":[[64,96,0]],"radius":15,"hardness":1,"color":[109,226,199],"alpha":[

@@ -39,6 +39,25 @@ fn folded() -> ModelDocument {
 }
 
 #[test]
+fn repeated_surface_dabs_respect_folds_and_local_scale() {
+    let mut doc = folded();
+    doc.parts[0].scale = Vec3::new(1.5, 1., 1.);
+    let mut step = json!({"op":"paint","channel":"height","size":128,"base_value":0.0,
+        "layers":[{"strokes":[{"points":[[-0.4,0,-0.5],[0.4,0,-0.5]],"distance":"surface",
+            "radius":0.11,"hardness":1,"value":1,"stroke":{"mode":"repeat","step_mm":400}}]}]});
+    apply(&mut doc, step.clone()).unwrap();
+    let img = map_image(&doc, 0, Channel::Height).unwrap();
+    for x in [38, 64, 89] {
+        assert_eq!(img.get_pixel(x, 32)[0], 255);
+        assert_eq!(img.get_pixel(x, 96)[0], 0);
+    }
+    assert_eq!(img.get_pixel(50, 32)[0], 0);
+    step["layers"][0]["strokes"][0]["stroke"] = json!({"mode":"repeat","step_m":0.4});
+    apply(&mut doc, step).unwrap();
+    assert_eq!(img, map_image(&doc, 0, Channel::Height).unwrap());
+}
+
+#[test]
 fn distance_around_a_fold_protects_geometry_and_texels() {
     for mode in ["spatial", "surface"] {
         let mut doc = folded();

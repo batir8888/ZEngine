@@ -621,6 +621,20 @@ pub const METHODS: &[Method] = &[
             opt("exportGlb", "string", "Optional .glb export path"),
             opt("sheet", "string", "Optional contact sheet PNG path"),
             opt("check", "boolean", "Run topology/contact check and include report"),
+            opt("history", "boolean", "Track each recipe operation inside the model"),
+            DRY,
+        ]
+    ),
+    m!(
+        "model.history",
+        Assets,
+        true,
+        "Inspect, name, undo, redo or switch revisions of a model",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("action", "string", "list | show | checkpoint | undo | redo | switch"),
+            opt("name", "string", "Checkpoint name"),
+            opt("id", "integer", "Revision index"),
             DRY,
         ]
     ),
@@ -781,6 +795,54 @@ pub const METHODS: &[Method] = &[
         [
             req("model", "string", "Target .zmodel path or GUID"),
             opt("evaluated", "boolean", "Describe after evaluating modifiers (default: true)"),
+        ]
+    ),
+    m!(
+        "model.inspect",
+        Assets,
+        false,
+        "Inspect editable topology, adjacent faces, edge loops and possible operations",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            opt("part", "string", "Target part name"),
+            opt("opts", "object", "Face selector, focus edge, offset and page limit"),
+        ]
+    ),
+    m!(
+        "model.measure",
+        Assets,
+        false,
+        "Measure assembly geometry and return values, units and locations",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("measures", "array", "Array of measurement requests"),
+            opt("evaluated", "boolean", "Apply modifiers (default true)"),
+        ]
+    ),
+    m!(
+        "model.diff",
+        Assets,
+        false,
+        "Compare geometry by part with an optional PNG displacement map",
+        [
+            req("model", "string", "First .zmodel path or GUID"),
+            req("other", "string", "Second .zmodel path or GUID"),
+            opt("out", "string", "Side-by-side PNG path"),
+            opt("scaleM", "number", "Heatmap upper bound in metres"),
+            opt("opts", "object", "SheetOpts JSON"),
+        ]
+    ),
+    m!(
+        "model.preview",
+        Assets,
+        false,
+        "Render proposed operations and check the result without writing the model",
+        [
+            req("model", "string", "Source .zmodel path or GUID"),
+            req("steps", "array", "Recipe operations"),
+            req("out", "string", "Side-by-side PNG path"),
+            opt("opts", "object", "SheetOpts JSON"),
+            opt("checks", "object", "CheckOpts JSON"),
         ]
     ),
     m!(

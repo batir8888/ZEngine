@@ -137,6 +137,11 @@ fn closest(a: Tri, b: Tri) -> Witness {
     best
 }
 
+pub(crate) fn closest_pair(a: Tri, b: Tri) -> (f32, [Vec3; 2]) {
+    let w = closest(a, b);
+    (w.delta.length(), [point(a, w.a), point(b, w.b)])
+}
+
 fn span(t: Tri, axis: Vec3) -> (f32, f32) {
     let a = t[0].dot(axis);
     let b = t[1].dot(axis);

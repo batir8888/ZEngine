@@ -492,16 +492,31 @@ pub struct StepReport {
 
 /// Executes a full `Recipe` from scratch into a `ModelDocument`.
 pub fn execute_recipe(recipe: &Recipe) -> Result<(ModelDocument, Vec<StepReport>)> {
+    execute_with_history(recipe, false)
+}
+
+/// Optionally track each recipe step as one branchable revision.
+pub fn execute_with_history(recipe: &Recipe, history: bool) -> Result<(ModelDocument, Vec<StepReport>)> {
     let mut doc = ModelDocument::new(&recipe.name);
     doc.auto_smooth_deg = recipe.auto_smooth_deg;
     if !recipe.materials.is_empty() {
         doc.materials = recipe.materials.clone();
     }
-    doc.recipe = Some(recipe.clone());
+    doc.recipe = Some(Recipe {
+        name: recipe.name.clone(),
+        auto_smooth_deg: recipe.auto_smooth_deg,
+        materials: recipe.materials.clone(),
+        steps: Vec::with_capacity(recipe.steps.len()),
+    });
+    if history {
+        doc.checkpoint("start")?;
+    }
     let mut reports = Vec::with_capacity(recipe.steps.len());
     for (idx, step) in recipe.steps.iter().enumerate() {
         let rep = execute_step(&mut doc, idx, step)
             .map_err(|e| ModelError::new(e.code, format!("recipe step {idx}: {}", e.message)))?;
+        doc.recipe.as_mut().unwrap().steps.push(step.clone());
+        doc.record_edit(&rep.op, std::slice::from_ref(step))?;
         reports.push(rep);
     }
     Ok((doc, reports))

@@ -38,6 +38,7 @@ struct Context<'a> {
     camera: Option<&'a Projector>,
     target: Option<TriBvh>,
     surface: Option<TriBvh>,
+    cache: Option<&'a super::CoverageCache>,
 }
 pub(super) fn apply(
     mesh: &BMesh,
@@ -45,8 +46,9 @@ pub(super) fn apply(
     img: &mut RgbImage,
     camera: Option<&Projector>,
     samples: &[Sample],
+    cache: Option<&super::CoverageCache>,
 ) -> Result<usize> {
-    let mut context = Context { mesh, channel: opts.channel, samples, camera, target: None, surface: None };
+    let mut context = Context { mesh, channel: opts.channel, samples, camera, target: None, surface: None, cache };
     let mut working = img.clone();
     let coverage = context.stack(&opts.layers, &mut working, 0)?;
     let mut count = 0;
@@ -146,7 +148,24 @@ impl Context<'_> {
         }
         let path = crate::detail::stabilized(&s.path, s.stabilize)?;
         s.alpha.validate()?;
-        let footprint = Footprint::new(&path, self.mesh, &mut self.surface, true)?;
+        let local = super::CoverageCache::new();
+        let stamps = self.cache.unwrap_or(&local);
+        let footprint = if let Some(settings) = &s.stroke {
+            if stamps.get().is_none() {
+                let coverage = settings.coverage(
+                    &path,
+                    &s.alpha,
+                    self.mesh,
+                    &mut self.surface,
+                    self.camera.is_some(),
+                    self.samples,
+                )?;
+                let _ = stamps.set(coverage);
+            }
+            None
+        } else {
+            Some(Footprint::new(&path, self.mesh, &mut self.surface, true)?)
+        };
         let first = v(path.points[0]);
         let dir = v(*path.points.last().unwrap()) - first;
         let mut start = [0.; 3];
@@ -191,11 +210,14 @@ impl Context<'_> {
         let blur = matches!(s.tool, Tool::Blur | Tool::Sharpen).then(|| image::imageops::blur(work, s.sigma));
         for (i, sample) in self.samples.iter().enumerate() {
             let p = sample.texel.p;
-            let mut w = footprint.texel(&sample.texel) * s.opacity;
+            let mut w = match &footprint {
+                Some(footprint) => footprint.texel(&sample.texel),
+                None => stamps.get().unwrap()[i],
+            } * s.opacity;
             if w <= 0. {
                 continue;
             }
-            if !matches!(s.alpha, crate::detail::Alpha::Preset(crate::detail::Preset::Solid)) {
+            if footprint.is_some() && !matches!(s.alpha, crate::detail::Alpha::Preset(crate::detail::Preset::Solid)) {
                 let d = (p - first) / path.radius;
                 let axis = if self.camera.is_some() { -Vec3::FORWARD } else { sample.texel.n };
                 let seed = if axis.x.abs() < 0.99 { Vec3::RIGHT } else { Vec3::UP };

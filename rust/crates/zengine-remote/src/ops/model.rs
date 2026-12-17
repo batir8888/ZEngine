@@ -125,6 +125,7 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
         "model.new" => op_new(ws, p, dry),
         "model.from_asset" => op_from_asset(ws, p, dry),
         "model.build" => op_build(ws, p, dry),
+        "model.history" => op_history(ws, p, dry),
         "model.op" => op_step(ws, p, dry),
         "model.batch" => op_batch(ws, p, dry),
         "model.modifier" => op_modifier(ws, p, dry),
@@ -136,6 +137,10 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
         "model.lod" => op_lod(ws, p, dry),
         "model.rig" => op_rig(ws, p, dry),
         "model.describe" => op_describe(ws, p),
+        "model.inspect" => op_inspect(ws, p),
+        "model.measure" => op_measure(ws, p),
+        "model.diff" => op_diff(ws, p),
+        "model.preview" => op_preview(ws, p),
         "model.check" => op_check(ws, p),
         "model.sheet" => op_sheet(ws, p),
         "model.export" => op_export(ws, p, dry),
@@ -211,7 +216,7 @@ fn op_build(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         _ => return err(Kind::Usage, "model.build requires 'recipe' (file path or JSON object)"),
     };
 
-    let (doc, steps) = recipe::execute_recipe(&recipe).map_err(map_err)?;
+    let (doc, steps) = recipe::execute_with_history(&recipe, p.bool("history")).map_err(map_err)?;
     let (out_abs, out_rel) = resolve_model_path(ws, p.str("out")?, Some("zmodel"));
     let guid = save_and_notify(ws, &doc, &out_abs, out_rel.as_deref(), dry)?;
 
@@ -245,6 +250,35 @@ fn op_build(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     Ok(report(Json::Object(data), format!("Built '{}' ({} steps, {} parts)", path_str, steps.len(), doc.parts.len())))
 }
 
+fn op_history(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let name = p.opt_str("name");
+    let id = p.get("id").filter(|v| !v.is_null()).map(|v| from_json(v, "history id")).transpose()?;
+    let action = p.str("action")?;
+    let data = match action {
+        "list" if name.is_none() && id.is_none() => doc.history.list(),
+        "show" if name.is_none() => doc.history.show(id).map_err(map_err)?,
+        "checkpoint" | "undo" | "redo" | "switch" => {
+            if action == "checkpoint" {
+                if id.is_some() {
+                    return err(Kind::Usage, "checkpoint uses the current revision");
+                }
+                doc.checkpoint(p.str("name")?).map_err(map_err)?;
+            } else {
+                doc.navigate(action, id, name).map_err(map_err)?;
+            }
+            save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
+            let mut list = doc.history.list();
+            list["dryRun"] = json!(dry);
+            list
+        }
+        _ => return err(Kind::Usage, "use list, show, checkpoint, undo, redo or switch with matching options"),
+    };
+    let human = serde_json::to_string_pretty(&data).unwrap();
+    Ok(report(data, human))
+}
+
 fn op_step(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
@@ -252,8 +286,9 @@ fn op_step(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let step: RecipeStep = from_json(step_val, "step")?;
     let rep = recipe::execute_step(&mut doc, 0, &step).map_err(map_err)?;
     if let Some(rec) = &mut doc.recipe {
-        rec.steps.push(step);
+        rec.steps.push(step.clone());
     }
+    doc.record_edit(&rep.op, std::slice::from_ref(&step)).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(
         json!({ "op": rep.op, "details": rep.details, "guid": guid, "dryRun": dry }),
@@ -280,8 +315,9 @@ fn op_batch(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         reports.push(rep);
     }
     if let Some(rec) = &mut doc.recipe {
-        rec.steps.extend(steps);
+        rec.steps.extend(steps.iter().cloned());
     }
+    doc.record_edit("batch", &steps).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(json!({ "steps": reports, "guid": guid, "dryRun": dry }), format!("Applied {} steps", reports.len())))
 }
@@ -317,6 +353,7 @@ fn op_modifier(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         _ => return err(Kind::Usage, format!("unknown modifier action '{action}' (add, remove, clear, apply)")),
     }
     let count = part.modifiers.len();
+    doc.record_edit("modifier", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(
         json!({ "action": action, "modifiers": count, "guid": guid, "dryRun": dry }),
@@ -334,6 +371,7 @@ fn op_sculpt(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     if let Some(recipe) = &mut doc.recipe {
         recipe.steps.push(RecipeStep::Sculpt { part: p.opt_str("part").map(str::to_owned), sculpt: op });
     }
+    doc.record_edit("sculpt", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(json!({ "moved": moved, "guid": guid, "dryRun": dry }), format!("Sculpt moved {moved} vertices")))
 }
@@ -372,6 +410,7 @@ fn op_remesh(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
     part.mesh = remeshed;
     part.modifiers.clear();
+    doc.record_edit("remesh", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(
         json!({ "verts": sum.verts, "faces": sum.faces, "quads": sum.quads, "guid": guid, "dryRun": dry }),
@@ -406,6 +445,7 @@ fn op_boolean(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     if remove_cutter {
         doc.parts.retain(|x| x.name != cutter_name);
     }
+    doc.record_edit("boolean", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(
         json!({ "verts": sum.verts, "faces": sum.faces, "guid": guid, "dryRun": dry }),
@@ -464,6 +504,7 @@ fn op_uv(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         _ => return err(Kind::Usage, format!("unknown uv action '{action}' (auto_seams, unwrap, pack, check)")),
     };
     if mutated {
+        doc.record_edit("uv", &[]).map_err(map_err)?;
         save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     }
     Ok(report(data, human))
@@ -520,6 +561,7 @@ fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         }
         if p.bool("embed") {
             bake::embed(&mut doc, &low, slot, &images, bake_rep.emissive_scale).map_err(map_err)?;
+            doc.record_edit("bake", &[]).map_err(map_err)?;
             save_and_notify(ws, &doc, &abs, rel.as_deref(), false)?;
         } else {
             ws.db.refresh();
@@ -540,6 +582,7 @@ fn op_lod(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         None => vec![0.5, 0.25, 0.1],
     };
     let lods = lod::generate_lods(&mut doc, p.opt_str("part"), &ratios).map_err(map_err)?;
+    doc.record_edit("lod", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(json!({ "lods": lods, "guid": guid, "dryRun": dry }), format!("Generated {} LOD level(s)", lods.len())))
 }
@@ -626,6 +669,7 @@ fn op_rig(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
             );
         }
     };
+    doc.record_edit("rig", &[]).map_err(map_err)?;
     save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(data, human))
 }
@@ -660,6 +704,65 @@ fn op_describe(ws: &Workspace, p: &Params) -> CliResult<Report> {
     ))
 }
 
+fn op_inspect(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let opts: zengine_model::inspect::Inspect =
+        p.get("opts").map(|v| from_json(v, "inspect opts")).transpose()?.unwrap_or_default();
+    let data = opts.run(&doc, p.opt_str("part")).map_err(map_err)?;
+    let human = serde_json::to_string_pretty(&data).unwrap();
+    Ok(report(data, human))
+}
+
+fn op_measure(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let evaluated = p.get("evaluated").and_then(Json::as_bool).unwrap_or(true);
+    let requests: Vec<zengine_model::measure::Measurement> =
+        from_json(p.get("measures").unwrap_or(&Json::Null), "measures")?;
+    if requests.is_empty() {
+        return err(Kind::Usage, "provide at least one measurement");
+    }
+    let results = requests.iter().map(|r| r.run(&doc, evaluated)).collect::<Result<Vec<_>, _>>().map_err(map_err)?;
+    let human = results.iter().map(|r| format!("{}  {} {}", r.kind, r.value, r.unit)).collect::<Vec<_>>().join("\n");
+    Ok(report(json!({"measurements":results}), human))
+}
+
+fn review_opts(p: &Params) -> CliResult<SheetOpts> {
+    p.get("opts").filter(|v| !v.is_null()).map(|v| from_json(v, "sheet opts")).transpose().map(|opts| {
+        opts.unwrap_or_else(|| SheetOpts {
+            mode: render_sheet::SheetMode::Color,
+            wireframe: false,
+            ..Default::default()
+        })
+    })
+}
+
+fn op_diff(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let load = |key| -> CliResult<ModelDocument> {
+        let (abs, _) = resolve_model_path(ws, p.str(key)?, Some("zmodel"));
+        ModelDocument::load_file(&abs).map_err(map_err)
+    };
+    let out = p.opt_str("out").map(|o| resolve_model_path(ws, o, Some("png")).0);
+    let scale = p.get("scaleM").filter(|v| !v.is_null()).map(|v| from_json(v, "scaleM")).transpose()?;
+    let result = zengine_model::review::diff(&load("model")?, &load("other")?, &review_opts(p)?, out.as_deref(), scale)
+        .map_err(map_err)?;
+    let human = serde_json::to_string_pretty(&result).unwrap();
+    Ok(report(result, human))
+}
+
+fn op_preview(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let (out, _) = resolve_model_path(ws, p.str("out")?, Some("png"));
+    let steps: Vec<RecipeStep> = from_json(p.get("steps").unwrap_or(&Json::Null), "steps")?;
+    let checks =
+        p.get("checks").filter(|v| !v.is_null()).map(|v| from_json(v, "checks")).transpose()?.unwrap_or_default();
+    let result = zengine_model::review::preview(&doc, &steps, &review_opts(p)?, &checks, &out).map_err(map_err)?;
+    let human = format!("Rendered {} (check passed: {})", out.display(), result["check"]["passed"]);
+    Ok(report(result, human))
+}
+
 fn op_check(ws: &Workspace, p: &Params) -> CliResult<Report> {
     let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
@@ -667,8 +770,10 @@ fn op_check(ws: &Workspace, p: &Params) -> CliResult<Report> {
         Some(v) if !v.is_null() => from_json(v, "check opts")?,
         _ => CheckOpts::default(),
     };
-    if p.opt_str("part").is_some() && (opts.profile.is_some() || opts.motion.is_some() || opts.deviation.is_some()) {
-        return err(Kind::Usage, "profile, motion and deviation inspect the assembly; omit --part");
+    if p.opt_str("part").is_some()
+        && (opts.profile.is_some() || opts.motion.is_some() || opts.deviation.is_some() || !opts.conditions.is_empty())
+    {
+        return err(Kind::Usage, "profile, motion, deviation and conditions inspect the assembly; omit --part");
     }
     let chk_rep = if let Some(pname) = p.opt_str("part") {
         let part = doc.part_or_default(Some(pname)).map_err(map_err)?;
