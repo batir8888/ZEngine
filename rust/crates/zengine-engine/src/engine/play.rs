@@ -214,6 +214,11 @@ impl Engine {
         self.step_requested.set(true);
     }
 
+    /// Whether a single-frame step is queued while paused.
+    pub fn step_requested(&self) -> bool {
+        self.step_requested.get()
+    }
+
     /// Lays out the canvases and the UI Toolkit documents of the scene for a `width` x `height` target into `out`
     /// (what the player and the editor's game view draw). Document callbacks run without engine borrows held.
     pub fn build_ui(&self, width: i32, height: i32, out: &mut UiDrawData) {

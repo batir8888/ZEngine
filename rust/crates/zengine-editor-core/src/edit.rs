@@ -852,11 +852,39 @@ impl EditorApp {
         if self.prefs.console_clear_on_play {
             zengine_core::log::clear();
         }
-        // Awake and OnEnable may use compute shaders: the renderer is lent to scripts meanwhile.
+        // Awake and OnEnable may use compute shaders: the renderer is lent to scripts meanwhile
+        // (and lazily initialized in headless daemon mode only if a script touches the GPU).
         let e = self.engine.clone();
-        let entered = match self.renderer.as_mut() {
-            Some(r) => zengine_engine::bridge::lend_renderer(r, || e.enter_play()),
-            None => e.enter_play(),
+        let allow_lazy = self.headless_daemon();
+        let entered = if self.renderer.is_some() || allow_lazy {
+            let apis = self.prefs.graphics_apis.clone();
+            let renderer_slot = &mut self.renderer;
+            let graphics_active = &mut self.graphics_active;
+            let mut lend_err: Option<String> = None;
+            let ok = zengine_engine::bridge::lend_renderer_lazy(
+                || {
+                    if renderer_slot.is_none() && allow_lazy {
+                        match zengine_render::Renderer::headless_for(&apis) {
+                            Ok(r) => {
+                                *graphics_active = r.description();
+                                *renderer_slot = Some(r);
+                            }
+                            Err(err) => {
+                                lend_err = Some(err);
+                                return None;
+                            }
+                        }
+                    }
+                    renderer_slot.as_mut().map(std::ptr::NonNull::from)
+                },
+                || e.enter_play(),
+            );
+            if let Some(err) = lend_err {
+                zengine_core::log_error!("Lazy headless renderer failed: {err}");
+            }
+            ok
+        } else {
+            e.enter_play()
         };
         if entered {
             self.focus_window("Game");

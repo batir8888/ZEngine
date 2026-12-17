@@ -21,14 +21,15 @@ mod signals;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use zengine_core::{Json, log, log_error, log_info, log_warn};
-use zengine_engine::{BenchRecorder, Engine, EngineConfig, camera_passes, draw_camera_passes};
+use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState, camera_passes, draw_camera_passes};
 use zengine_math::{DEG2RAD, Mat4, Vec3};
 use zengine_platform::input::CursorLock;
-use zengine_platform::{FrameLimiter, Profiler, Window, crash, input, os, profile, profiler};
+use zengine_platform::{FrameLimiter, Profiler, WakeSignal, Window, crash, input, os, profile, profiler};
 use zengine_render::{
     Antialiasing, GraphicsApi, RenderFrameJob, RenderFrameResult, RenderTarget, RenderThread, RenderViewJob,
     RenderWorld, Renderer, UiDrawData, ViewParams,
@@ -207,7 +208,12 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
     if !args.record.as_os_str().is_empty() {
         log_warn!("--record: a dedicated server renders nothing; no frames are recorded");
     }
-    let mut remote = if args.remote { remote::Remote::start(&args.project, args.remote_port, true) } else { None };
+    let wake = WakeSignal::new();
+    let mut remote = if args.remote {
+        remote::Remote::start(&args.project, args.remote_port, true, Some(wake.waker()))
+    } else {
+        None
+    };
     let mut capture_warned = false;
     let mut frame = 0;
     let start = Instant::now();
@@ -240,11 +246,22 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
         if args.frames > 0 && frame >= args.frames {
             break;
         }
-        // Pace to the tick rate (frames given on the command line run as fast as possible).
+        // Pace to the tick rate without busy-polling (frames given on the command line run as fast as possible).
         if args.frames <= 0 {
             let next = start + Duration::from_secs_f64(frame as f64 / rate);
-            while Instant::now() < next && !stop_requested() {
-                std::thread::sleep(Duration::from_millis(1));
+            while !stop_requested() {
+                let Some(rem) = next.checked_duration_since(Instant::now()) else { break };
+                if wake.wait_timeout(rem.min(Duration::from_millis(50)))
+                    && let Some(r) = &mut remote
+                {
+                    r.drain(&engine);
+                    if r.quit {
+                        break;
+                    }
+                }
+            }
+            if remote.as_ref().is_some_and(|r| r.quit) {
+                break;
             }
         }
     }
@@ -498,6 +515,8 @@ struct Game {
     recycled_ui: UiDrawData, // returned from RenderThread::join for zero-alloc reuse
     last_cursor: (i32, i32, u64),
     remote: Option<remote::Remote>,
+    wake: Arc<WakeSignal>,
+    headless_deadline: Option<Instant>,
 }
 
 impl Game {
@@ -588,7 +607,9 @@ impl Game {
         let target_size = (sw.max(1) as u32, sh.max(1) as u32);
         let mut render_db = zengine_assets::AssetDatabase::new();
         engine.db().borrow().sync_render_mirror(&mut render_db);
-        let render = RenderThread::new(renderer, target, render_db, RenderThread::default_threaded());
+        // Non-benchmark headless runs skip the dedicated render worker thread to save thread/sync overhead.
+        let threaded = RenderThread::default_threaded() && !(args.headless && !benchmark);
+        let render = RenderThread::new(renderer, target, render_db, threaded);
         // --record: steady game time per frame (scripts may still change Time.captureDeltaTime).
         let recorder = if args.record.as_os_str().is_empty() {
             None
@@ -597,7 +618,12 @@ impl Game {
             engine.capture_delta_time.set(1.0 / fps as f32);
             record::Recorder::start(&args.record, fps)
         };
-        let remote = if args.remote { remote::Remote::start(&args.project, args.remote_port, false) } else { None };
+        let wake = WakeSignal::new();
+        let remote = if args.remote {
+            remote::Remote::start(&args.project, args.remote_port, false, Some(wake.waker()))
+        } else {
+            None
+        };
         Ok(Game {
             window,
             render,
@@ -620,6 +646,8 @@ impl Game {
             recycled_ui: UiDrawData::default(),
             last_cursor: (-1, -1, 0),
             remote,
+            wake,
+            headless_deadline: None,
             args,
         })
     }
@@ -650,6 +678,28 @@ impl Game {
             if r.quit {
                 return false;
             }
+        }
+        // Headless remote player while paused: sleep until an RPC wakes it (step, screenshot, resume, quit)
+        // instead of extracting, rendering 60 FPS on GPU, and busy-spinning.
+        if self.args.headless
+            && self.remote.is_some()
+            && !self.benchmark
+            && self.frame > 0
+            && self.engine.state() == PlayState::Paused
+            && !self.engine.step_requested()
+            && !self.remote.as_ref().is_some_and(remote::Remote::wants_screenshot)
+            && self.engine.screenshot_requests.borrow().is_empty()
+            && self.engine.camera_render_requests.borrow().is_empty()
+        {
+            if let Some(prev) = self.render.join() {
+                self.apply_finished_frame(prev);
+            }
+            if let Some(r) = &self.remote {
+                r.publish(&self.engine, self.frame, (self.last_resolution[0], self.last_resolution[1]), true);
+            }
+            self.headless_deadline = None;
+            self.wake.wait_timeout(Duration::from_secs(5));
+            return true;
         }
         if let Some(w) = self.window.as_mut() {
             {
@@ -872,7 +922,21 @@ impl Game {
             if self.remote.is_none() {
                 return false; // safety: headless needs --frames
             }
-            self.limiter.wait(60.0); // driven by agents until player.quit: real time, without burning a core
+            // Driven by agents until player.quit: non-spinning 60 FPS pace (or immediate if an RPC/step is pending).
+            if self.remote.as_ref().is_some_and(remote::Remote::has_pending) || self.engine.step_requested() {
+                self.headless_deadline = None;
+            } else {
+                let period = Duration::from_secs_f64(1.0 / 60.0);
+                let now = Instant::now();
+                let deadline = match self.headless_deadline {
+                    Some(d) if now.saturating_duration_since(d) <= period * 2 => d + period,
+                    _ => now + period,
+                };
+                self.headless_deadline = Some(deadline);
+                if let Some(rem) = deadline.checked_duration_since(now) {
+                    self.wake.wait_timeout(rem);
+                }
+            }
         }
         true
     }

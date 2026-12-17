@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod keys;
 pub mod os;
 pub mod profiler;
+pub mod wake;
 pub mod watcher;
 #[cfg(not(target_os = "emscripten"))]
 pub mod window;
@@ -24,6 +25,7 @@ pub use frame_limiter::FrameLimiter;
 pub use input::{InputEvent, InputState, PenState, PointerSample, TouchPhase, TouchPoint};
 pub use jobs::{JobSystem, lower_thread_priority};
 pub use profiler::Profiler;
+pub use wake::WakeSignal;
 pub use watcher::DirectoryWatcher;
 pub use window::Window;
 /// The window system crate, for code that handles raw window events ([`window::MessageHook`]: the editor's UI).

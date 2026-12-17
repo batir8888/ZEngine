@@ -104,7 +104,7 @@ impl EditorApp {
         if self.remote.server.is_some() || !self.remote_wanted() {
             return;
         }
-        let waker = self.window.as_ref().map(|w| w.waker());
+        let waker = self.window.as_ref().map(|w| w.waker()).or_else(|| Some(self.wake.waker()));
         let cfg = Config {
             root: self.project_root.clone(),
             kind: "editor".into(),
@@ -141,6 +141,23 @@ impl EditorApp {
     /// Calls are waiting (the editor must not idle).
     pub fn remote_busy(&self) -> bool {
         self.remote.server.as_ref().is_some_and(|s| s.has_pending()) || !self.remote.pending.is_empty()
+    }
+
+    /// True when queued RPCs or frame-driven pending calls (screenshot, profile, Play Mode step) need the next
+    /// frame immediately. Excludes `Pending::Compile`, which waits on a background thread and wakes via `WakeSignal`.
+    pub fn remote_needs_fast_loop(&self) -> bool {
+        self.remote.server.as_ref().is_some_and(|s| s.has_pending())
+            || self.remote.pending.iter().any(|p| !matches!(p, Pending::Compile { .. }))
+    }
+
+    /// True when a pending RPC requires UI and viewport rendering (e.g. `editor.screenshot`).
+    pub fn remote_wants_render(&self) -> bool {
+        self.remote.pending.iter().any(|p| matches!(p, Pending::Screenshot { .. }))
+    }
+
+    /// True when a pending RPC is capturing profiler frames (`profile.capture`).
+    pub fn remote_wants_profile(&self) -> bool {
+        self.remote.pending.iter().any(|p| matches!(p, Pending::Profile { .. }))
     }
 
     fn compile_state(&self) -> &'static str {
@@ -299,10 +316,16 @@ impl EditorApp {
                 if !path.is_absolute() {
                     return inc.reply(err(Kind::Usage, "editor.screenshot: give an absolute path"));
                 }
+                if self.headless_daemon()
+                    && let Err(e) = self.ensure_headless_renderer(true)
+                {
+                    return inc.reply(err(Kind::Internal, e));
+                }
                 if self.renderer.is_none() {
                     return inc.reply(err(Kind::Internal, "The editor has no renderer"));
                 }
                 let mut at = self.frame_counter;
+                let mut extra_frames = self.headless_daemon() && !self.headless_ui_ready;
                 if let Some(v) = params["view"].as_str() {
                     let window = match v {
                         "scene" => "Scene",
@@ -310,7 +333,10 @@ impl EditorApp {
                         _ => return inc.reply(err(Kind::Usage, format!("Unknown view '{v}' (scene, game)"))),
                     };
                     self.focus_window(window);
-                    at += 2; // the dock shows the tab on the next frames
+                    extra_frames = true;
+                }
+                if extra_frames {
+                    at += 2; // let the dock lay out and show the tab on the next frames
                 }
                 self.remote.pending.push(Pending::Screenshot { inc, path, at });
                 return;
@@ -579,6 +605,12 @@ impl EditorApp {
         let out_raw = p["out"].as_str().unwrap_or("");
         if model_raw.is_empty() || out_raw.is_empty() {
             return err(Kind::Usage, "model.pbr_sheet requires 'model' and 'out'");
+        }
+        if self.headless_daemon()
+            && self.renderer.is_none()
+            && let Err(e) = self.ensure_headless_renderer(false)
+        {
+            return err(Kind::Internal, e);
         }
         if self.renderer.is_none() {
             return err(Kind::Internal, "The editor has no GPU renderer");

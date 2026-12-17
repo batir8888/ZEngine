@@ -142,6 +142,7 @@ pub struct Engine {
     scripts_ok: Cell<bool>,
     script_signature: Cell<u64>,
     async_compile: RefCell<Option<AsyncCompile>>,
+    compile_waker: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
     prefs: RefCell<Json>,
     prefs_loaded: Cell<bool>,
     prefs_dirty: Cell<bool>,
@@ -245,6 +246,7 @@ impl Engine {
             scripts_ok: Cell::new(true),
             script_signature: Cell::new(0),
             async_compile: RefCell::new(None),
+            compile_waker: RefCell::new(None),
             prefs: RefCell::new(Json::Object(Default::default())),
             prefs_loaded: Cell::new(false),
             prefs_dirty: Cell::new(false),
@@ -293,6 +295,11 @@ impl Engine {
     /// Makes this engine the thread's current one.
     pub fn make_current(&self) {
         CURRENT.with(|c| *c.borrow_mut() = self.me.clone());
+    }
+
+    /// Registers a callback invoked on the background compiler thread when an async script rebuild finishes.
+    pub fn set_compile_waker(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.compile_waker.borrow_mut() = waker;
     }
 
     /// Registers a hook called when play mode ends and at shutdown (the bridge releases script-created objects).

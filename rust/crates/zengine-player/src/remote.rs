@@ -14,7 +14,7 @@ use zengine_core::{Json, log_error, log_info};
 use zengine_engine::{Engine, PlayState};
 use zengine_remote::methods::{self, PLAYER_SCENE_METHODS, Scope};
 use zengine_remote::ops::{self, Params, Workspace};
-use zengine_remote::{CliResult, Config, Incoming, Kind, Report, Server, err};
+use zengine_remote::{CliResult, Config, Incoming, Kind, Report, Server, Waker, err};
 
 pub struct Remote {
     server: Server,
@@ -30,13 +30,13 @@ pub struct Remote {
 
 impl Remote {
     /// Starts the server for the game in `root` (`port` 0: any free port).
-    pub fn start(root: &Path, port: u16, server_mode: bool) -> Option<Remote> {
+    pub fn start(root: &Path, port: u16, server_mode: bool, waker: Option<Waker>) -> Option<Remote> {
         let cfg = Config {
             root: root.to_path_buf(),
             kind: "player".into(),
             port,
             version: env!("CARGO_PKG_VERSION").into(),
-            waker: None,
+            waker,
         };
         match Server::start(cfg) {
             Ok(server) => {
@@ -84,6 +84,11 @@ impl Remote {
     /// Whether a screenshot waits for the frame being drawn.
     pub fn wants_screenshot(&self) -> bool {
         !self.shots.is_empty()
+    }
+
+    /// Whether queued RPC calls, pending screenshots, or Play Mode steps need the next loop iteration immediately.
+    pub fn has_pending(&self) -> bool {
+        self.server.has_pending() || !self.shots.is_empty() || self.step.is_some()
     }
 
     /// Answers the screenshot calls with the frame just drawn (`None`: it could not be read back).

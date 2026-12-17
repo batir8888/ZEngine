@@ -861,6 +861,12 @@ pub fn keep_previous_frame(except: &str) {
 pub fn get_time() -> f64 {
     with(|c| c.time)
 }
+/// Advances the editor UI clock without running a full GUI frame (headless daemon mode).
+pub fn advance_time(delta_time: f64) {
+    if delta_time > 0.0 {
+        with(|c| c.time += delta_time);
+    }
+}
 pub fn frame_count() -> i32 {
     with(|c| c.frame)
 }

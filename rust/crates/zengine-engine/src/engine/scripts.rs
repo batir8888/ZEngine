@@ -207,7 +207,14 @@ impl Engine {
         let root = self.project_root();
         let out = self.script_assembly_path().parent().map(Path::to_path_buf).unwrap_or_default();
         let defines = self.settings.borrow().scripting_define_list();
-        let thread = std::thread::spawn(move || compile_project_with(&api, &root, &out, "Editor", &defines));
+        let waker = self.compile_waker.borrow().clone();
+        let thread = std::thread::spawn(move || {
+            let res = compile_project_with(&api, &root, &out, "Editor", &defines);
+            if let Some(w) = waker {
+                w();
+            }
+            res
+        });
         *self.async_compile.borrow_mut() = Some(AsyncCompile { thread, start: Instant::now() });
         log_info!("Compiling scripts in the background...");
         true
