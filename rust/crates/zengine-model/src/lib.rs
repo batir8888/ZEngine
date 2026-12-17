@@ -7,6 +7,7 @@
 
 pub mod anatomy;
 pub mod anchor;
+pub mod assembly;
 pub mod atlas;
 pub mod bake;
 pub mod bmesh;

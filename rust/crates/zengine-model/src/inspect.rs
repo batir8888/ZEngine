@@ -98,7 +98,8 @@ impl Inspect {
             })
             .collect();
         let end = self.offset.saturating_add(faces.len());
-        Ok(json!({"part":part.name,"space":"local","matched":selected.len(),"offset":self.offset,
+        let design = crate::assembly::describe(doc)?;
+        Ok(json!({"part":part.name,"space":"local","assembly":design,"matched":selected.len(),"offset":self.offset,
             "next_offset":(end<selected.len()).then_some(end),
             "faces":faces,"edges":edges,"vertices":vertices,"focus":loops}))
     }

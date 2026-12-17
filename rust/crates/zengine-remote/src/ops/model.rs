@@ -328,7 +328,7 @@ fn op_step(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     doc.record_edit(&rep.op, std::slice::from_ref(&step)).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(
-        json!({ "op": rep.op, "details": rep.details, "guid": guid, "dryRun": dry }),
+        json!({ "op": rep.op, "details": rep.details,"updated_parts":rep.updated_parts, "guid": guid, "dryRun": dry }),
         format!("Applied '{}' to '{}'", rep.op, rel.unwrap_or_else(|| abs.to_string_lossy().into_owned())),
     ))
 }
@@ -368,6 +368,7 @@ fn op_batch(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_modifier(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let before = zengine_model::assembly::BeforeEdit::capture(&doc);
     let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
     let action = p.str("action")?;
     match action {
@@ -396,6 +397,7 @@ fn op_modifier(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         _ => return err(Kind::Usage, format!("unknown modifier action '{action}' (add, remove, clear, apply)")),
     }
     let count = part.modifiers.len();
+    before.propagate(&mut doc).map_err(map_err)?;
     doc.record_edit("modifier", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(
@@ -407,6 +409,7 @@ fn op_modifier(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_sculpt(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let before = zengine_model::assembly::BeforeEdit::capture(&doc);
     let sval = p.get("sculpt").ok_or_else(|| CliError::new(Kind::Usage, "model.sculpt requires 'sculpt'"))?;
     let op: SculptOp = from_json(sval, "sculpt")?;
     let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
@@ -414,6 +417,7 @@ fn op_sculpt(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     if let Some(recipe) = &mut doc.recipe {
         recipe.steps.push(RecipeStep::Sculpt { part: p.opt_str("part").map(str::to_owned), sculpt: op });
     }
+    before.propagate(&mut doc).map_err(map_err)?;
     doc.record_edit("sculpt", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(json!({ "moved": moved, "guid": guid, "dryRun": dry }), format!("Sculpt moved {moved} vertices")))
@@ -422,6 +426,7 @@ fn op_sculpt(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_remesh(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let before = zengine_model::assembly::BeforeEdit::capture(&doc);
     let opts = VoxelRemeshOpts {
         voxel_size: p.get("voxelSize").and_then(Json::as_f64).unwrap_or(0.05) as f32,
         smooth_union_k: p.get("smoothUnionK").and_then(Json::as_f64).unwrap_or(0.0) as f32,
@@ -453,6 +458,7 @@ fn op_remesh(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let part = doc.part_or_default_mut(p.opt_str("part")).map_err(map_err)?;
     part.mesh = remeshed;
     part.modifiers.clear();
+    before.propagate(&mut doc).map_err(map_err)?;
     doc.record_edit("remesh", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(
@@ -464,6 +470,7 @@ fn op_remesh(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_boolean(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let before = zengine_model::assembly::BeforeEdit::capture(&doc);
     let cutter_name = p.str("cutterPart")?;
     let mode_str = p.str("mode")?;
     let mode = match mode_str {
@@ -488,6 +495,7 @@ fn op_boolean(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     if remove_cutter {
         doc.parts.retain(|x| x.name != cutter_name);
     }
+    before.propagate(&mut doc).map_err(map_err)?;
     doc.record_edit("boolean", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(
@@ -499,6 +507,7 @@ fn op_boolean(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_uv(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let before = zengine_model::assembly::BeforeEdit::capture(&doc);
     let action = p.str("action")?;
     let margin_px = opt_i64(p, "marginPx").unwrap_or(4).max(0) as u32;
     let atlas_size = opt_i64(p, "atlasSize").unwrap_or(1024).max(64) as u32;
@@ -547,6 +556,7 @@ fn op_uv(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         _ => return err(Kind::Usage, format!("unknown uv action '{action}' (auto_seams, unwrap, pack, check)")),
     };
     if mutated {
+        before.propagate(&mut doc).map_err(map_err)?;
         doc.record_edit("uv", &[]).map_err(map_err)?;
         save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     }
@@ -556,6 +566,7 @@ fn op_uv(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let before = zengine_model::assembly::BeforeEdit::capture(&doc);
     let low_part = doc.part(p.str("lowPart")?).ok_or_else(|| CliError::new(Kind::NotFound, "lowPart not found"))?;
     let high_part = doc.part(p.str("highPart")?).ok_or_else(|| CliError::new(Kind::NotFound, "highPart not found"))?;
     let low = low_part.name.clone();
@@ -604,6 +615,7 @@ fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         }
         if p.bool("embed") {
             bake::embed(&mut doc, &low, slot, &images, bake_rep.emissive_scale).map_err(map_err)?;
+            before.propagate(&mut doc).map_err(map_err)?;
             doc.record_edit("bake", &[]).map_err(map_err)?;
             save_and_notify(ws, &doc, &abs, rel.as_deref(), false)?;
         } else {
@@ -620,11 +632,13 @@ fn op_bake(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_lod(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let before = zengine_model::assembly::BeforeEdit::capture(&doc);
     let ratios: Vec<f32> = match p.get("ratios").filter(|v| !v.is_null()) {
         Some(v) => from_json(v, "ratios")?,
         None => vec![0.5, 0.25, 0.1],
     };
     let lods = lod::generate_lods(&mut doc, p.opt_str("part"), &ratios).map_err(map_err)?;
+    before.propagate(&mut doc).map_err(map_err)?;
     doc.record_edit("lod", &[]).map_err(map_err)?;
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(json!({ "lods": lods, "guid": guid, "dryRun": dry }), format!("Generated {} LOD level(s)", lods.len())))
@@ -633,6 +647,7 @@ fn op_lod(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
 fn op_rig(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let before = zengine_model::assembly::BeforeEdit::capture(&doc);
     let action = p.str("action")?;
     let args = p.get("args").cloned().unwrap_or_else(|| json!({}));
 
@@ -712,6 +727,7 @@ fn op_rig(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
             );
         }
     };
+    before.propagate(&mut doc).map_err(map_err)?;
     doc.record_edit("rig", &[]).map_err(map_err)?;
     save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     Ok(report(data, human))
@@ -726,6 +742,9 @@ fn op_describe(ws: &Workspace, p: &Params) -> CliResult<Report> {
         let m = if evaluated { doc.evaluate_part_mesh(part) } else { part.mesh.clone() };
         parts_json.push(json!({
             "name": part.name,
+            "position":[part.position.x,part.position.y,part.position.z],
+            "rotation_deg":[part.rotation_deg.x,part.rotation_deg.y,part.rotation_deg.z],
+            "scale":[part.scale.x,part.scale.y,part.scale.z],
             "role": part.role,
             "visible": part.visible,
             "modifiers": part.modifiers.len(),
@@ -742,6 +761,7 @@ fn op_describe(ws: &Workspace, p: &Params) -> CliResult<Report> {
             "textures": doc.textures.len(),
             "bones": bone_names,
             "hasRecipe": doc.recipe.is_some(),
+            "assembly":zengine_model::assembly::describe(&doc).map_err(map_err)?,
         }),
         format!("Model '{}' ({} parts, {} bones)", doc.name, doc.parts.len(), doc.skeleton.bones.len()),
     ))

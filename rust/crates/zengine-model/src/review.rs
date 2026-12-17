@@ -31,16 +31,46 @@ fn matching_topology(a: &BMesh, b: &BMesh) -> bool {
         && a.face_ids().zip(b.face_ids()).all(|(i, j)| a.face(i).unwrap().verts == b.face(j).unwrap().verts)
 }
 
-/// A disposable mesh carries one scalar per vertex for the sheet renderer.
+/// Corresponding meshes can interpolate vertex displacement. Changed topology
+/// needs an actual closest-point query at each fragment: a moved hole may be
+/// connected to a distant corner by a very long, otherwise stationary triangle.
+#[derive(Default)]
+pub(crate) struct SurfaceDelta {
+    trees: Vec<TriBvh>,
+    face_to_tree: Vec<Option<usize>>,
+    scale: f32,
+}
+
+impl SurfaceDelta {
+    pub fn new(source: &ModelDocument, other: &ModelDocument, scale: f32) -> Self {
+        let mut delta = Self { scale, ..Default::default() };
+        for part in &source.parts {
+            let target = other.part(&part.name).filter(|p| !matching_topology(&part.mesh, &p.mesh));
+            let index = target.map(|p| {
+                delta.trees.push(TriBvh::build(&p.mesh));
+                delta.trees.len() - 1
+            });
+            delta.face_to_tree.extend(std::iter::repeat_n(index, part.mesh.face_count()));
+        }
+        delta
+    }
+
+    pub fn sample(&self, face: u32, world: zengine_math::Vec3) -> Option<f32> {
+        let id = self.face_to_tree.get(face as usize).copied().flatten()?;
+        let amount =
+            self.trees[id].closest_point_within(world, self.scale).map_or(1., |h| h.dist_sq.sqrt() / self.scale);
+        Some(amount)
+    }
+}
+
+/// A disposable mesh carries the displacement between matching vertex IDs.
 /// Never replace weights in either authoring document.
 fn heat(mesh: &mut BMesh, other: Option<&BMesh>, same: bool) {
-    let tree = other.filter(|_| !same).map(TriBvh::build);
     for id in mesh.vert_ids().collect::<Vec<_>>() {
-        let p = mesh.pos(id);
-        let distance = match (other, &tree) {
-            (_, Some(tree)) => tree.closest_point(p).map_or(f32::INFINITY, |h| h.dist_sq.sqrt()),
-            (Some(other), None) => (other.pos(id) - p).length(),
-            (None, None) => f32::INFINITY,
+        let distance = match other {
+            Some(other) if same => (other.pos(id) - mesh.pos(id)).length(),
+            Some(_) => 0.,
+            None => f32::INFINITY,
         };
         mesh.vert_mut(id).unwrap().weights = vec![(0, distance)];
     }

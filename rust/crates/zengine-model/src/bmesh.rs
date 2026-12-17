@@ -125,7 +125,7 @@ pub struct TagSummary {
 }
 
 /// Polygonal mesh with maintained adjacency tables.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct BMesh {
     verts: Vec<Option<Vert>>,
     edges: Vec<Option<Edge>>,

@@ -45,6 +45,17 @@ fn default_auto_smooth() -> f32 {
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecipeStep {
+    Parameters(crate::assembly::Parameters),
+    Define(crate::assembly::Define),
+    Instance(crate::assembly::Instance),
+    Mount(crate::assembly::Mount),
+    Mate(crate::assembly::Mate),
+    Unmate {
+        name: String,
+    },
+    Detach {
+        part: String,
+    },
     Repair(Box<crate::repair::Repair>),
     PoseCorrective(Box<crate::motion::PoseCorrective>),
     Decal(Box<crate::paint::Decal>),
@@ -492,6 +503,8 @@ pub struct StepReport {
     pub index: usize,
     pub op: String,
     pub details: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub updated_parts: Vec<String>,
 }
 
 /// Initialize an interactive authoring session with replayable source steps.
@@ -558,6 +571,10 @@ pub fn execute_with_history(recipe: &Recipe, history: bool) -> Result<(ModelDocu
 }
 
 pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) -> Result<StepReport> {
+    crate::assembly::execute(doc, index, step)
+}
+
+pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &RecipeStep) -> Result<StepReport> {
     // A detail index is meaningful only on the original cage topology.
     match step {
         RecipeStep::Extrude { part, .. }
@@ -586,6 +603,13 @@ pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) ->
     }
     let mut details = BTreeMap::new();
     let op_name = match step {
+        RecipeStep::Parameters(_)
+        | RecipeStep::Define(_)
+        | RecipeStep::Instance(_)
+        | RecipeStep::Mount(_)
+        | RecipeStep::Mate(_)
+        | RecipeStep::Unmate { .. }
+        | RecipeStep::Detach { .. } => crate::assembly::change(doc, step)?,
         RecipeStep::Repair(op) => {
             details.insert("repaired".into(), op.apply(doc)?);
             "repair"
@@ -1184,5 +1208,5 @@ pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) ->
             "auto_skin"
         }
     };
-    Ok(StepReport { index, op: op_name.to_owned(), details })
+    Ok(StepReport { index, op: op_name.to_owned(), details, updated_parts: Vec::new() })
 }

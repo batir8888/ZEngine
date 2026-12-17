@@ -13,7 +13,7 @@ use zengine_math::{Aabb, DEG2RAD, Vec2, Vec3};
 
 use crate::bmesh::{BMesh, EdgeId, FaceId, triangulate_polygon_indices};
 use crate::document::{ModelDocument, PartRole, TextureSlot};
-use crate::{ModelError, Result};
+use crate::{ModelError, Result, review::SurfaceDelta};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +186,15 @@ pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Pa
 }
 
 pub(crate) fn document_image(doc: &ModelDocument, opts: &SheetOpts, capture: bool) -> Result<(SheetReport, RgbImage)> {
+    document_frame(doc, opts, capture, SurfaceDelta::default())
+}
+
+fn document_frame(
+    doc: &ModelDocument,
+    opts: &SheetOpts,
+    capture: bool,
+    delta: SurfaceDelta,
+) -> Result<(SheetReport, RgbImage)> {
     let mut combined = BMesh::new();
     let mut owners = Vec::new();
     let mut tracks = BTreeMap::new();
@@ -288,7 +297,7 @@ pub(crate) fn document_image(doc: &ModelDocument, opts: &SheetOpts, capture: boo
             });
         }
     }
-    let (mut report, image) = render_sheet(&combined, opts, weight_bone_idx, palette, capture)?;
+    let (mut report, image) = render_sheet(&combined, opts, weight_bone_idx, palette, capture, delta)?;
     if !opts.ik.is_empty() || !doc.motion.is_empty() {
         report.solved_pose = state.pose.clone();
         report.solved_morphs = state.morph_weights.clone();
@@ -323,7 +332,7 @@ pub fn render_mesh_sheet(
     weight_bone_idx: Option<usize>,
     out_png: &Path,
 ) -> Result<SheetReport> {
-    let (report, image) = render_sheet(mesh, opts, weight_bone_idx, Vec::new(), false)?;
+    let (report, image) = render_sheet(mesh, opts, weight_bone_idx, Vec::new(), false, SurfaceDelta::default())?;
     save(&image, out_png)?;
     Ok(report)
 }
@@ -334,6 +343,7 @@ fn render_sheet(
     weight_bone_idx: Option<usize>,
     palette: Vec<Swatch>,
     capture: bool,
+    delta: SurfaceDelta,
 ) -> Result<(SheetReport, RgbImage)> {
     let summary = mesh.describe();
     let tile = opts.tile_size.clamp(128, 2048);
@@ -353,6 +363,7 @@ fn render_sheet(
     // Build scene triangles and polygonal wireframe edges once.
     let mut scene = build_render_scene(mesh, &hl_faces, &hl_edges, weight_bone_idx);
     scene.palette = palette;
+    scene.delta = delta;
     let mut hits = vec![None; opts.picks.len()];
     let focus_bb = if let Some((mn, mx)) = opts.focus {
         Aabb { min: Vec3::new(mn[0], mn[1], mn[2]), max: Vec3::new(mx[0], mx[1], mx[2]) }
@@ -532,8 +543,11 @@ pub(crate) fn pair(
     if !(1..=8).contains(&opts.views.len()) || !opts.refs.is_empty() || opts.compare.is_some() {
         return Err(ModelError::invalid("comparison sheets need one to eight views and no external references"));
     }
-    let (_, left) = document_image(before, opts, false)?;
-    let (_, right) = document_image(after, opts, false)?;
+    let distances = |doc: &ModelDocument, other: &ModelDocument| {
+        scale.map(|s| SurfaceDelta::new(doc, other, s)).unwrap_or_default()
+    };
+    let (_, left) = document_frame(before, opts, false, distances(before, after))?;
+    let (_, right) = document_frame(after, opts, false, distances(after, before))?;
     let w = left.width();
     let mut sheet = RgbImage::from_pixel(w * 2, left.height() + 32, Rgb([21, 24, 30]));
     image::imageops::replace(&mut sheet, &left, 0, 32);
@@ -578,6 +592,7 @@ struct RenderEdge {
 }
 
 pub(crate) struct RenderScene {
+    delta: SurfaceDelta,
     palette: Vec<Swatch>,
     tris: Vec<RenderTri>,
     edges: Vec<RenderEdge>,
@@ -702,7 +717,7 @@ fn build_render_scene(
             sharp: e.sharp || e.crease > 0.01,
         });
     }
-    RenderScene { tris, edges, palette: Vec::new() }
+    RenderScene { tris, edges, palette: Vec::new(), delta: Default::default() }
 }
 
 #[inline]
@@ -827,7 +842,7 @@ pub(crate) struct PreviewCache {
 }
 impl PreviewCache {
     pub(crate) fn new(doc: &ModelDocument) -> Self {
-        let mut scene = RenderScene { tris: vec![], edges: vec![], palette: vec![] };
+        let mut scene = RenderScene { tris: vec![], edges: vec![], palette: vec![], delta: Default::default() };
         let mut parts = BTreeMap::new();
         for p in doc.parts.iter().filter(|p| p.visible && matches!(p.role, PartRole::Main | PartRole::Lowpoly)) {
             let source = build_render_scene(&p.mesh, &BTreeSet::new(), &BTreeSet::new(), None);
@@ -1040,7 +1055,10 @@ fn render_tile(
                             }
                         }
                         SheetMode::Weights => {
-                            let w = (tri.weight[0] * w0 + tri.weight[1] * w1 + tri.weight[2] * w2).clamp(0.0, 1.0);
+                            let position = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
+                            let w = scene.delta.sample(tri.face, position).unwrap_or_else(|| {
+                                (tri.weight[0] * w0 + tri.weight[1] * w1 + tri.weight[2] * w2).clamp(0.0, 1.0)
+                            });
                             let shade = 0.55 + 0.45 * n.dot(key_dir).abs();
                             let c = weight_heatmap(w);
                             rgb_f(c[0] * shade, c[1] * shade, c[2] * shade)
