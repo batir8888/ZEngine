@@ -608,11 +608,15 @@ pub fn run_player(g: &Global, r: &RunArgs, out: &Out) -> CliResult<Report> {
     if let Some(f) = r.fps {
         args.extend(["--fps".into(), f.to_string().into()]);
     }
-    let log_file = g
-        .log_file
-        .as_deref()
-        .map(abs)
-        .unwrap_or_else(|| root.join("Logs").join(if r.server { "server.log" } else { "player.log" }));
+    let session = std::env::var("ZENGINE_SESSION").ok().and_then(|s| zengine_remote::discovery::sanitize_session(&s));
+    let log_file = g.log_file.as_deref().map(abs).unwrap_or_else(|| {
+        let base = if r.server { "server" } else { "player" };
+        let name = match &session {
+            Some(s) => format!("{base}.{s}.log"),
+            None => format!("{base}.log"),
+        };
+        root.join("Logs").join(name)
+    });
     args.extend(["--log-file".into(), log_file.as_os_str().into()]);
     let mut envs = Vec::new();
     for e in &r.env {

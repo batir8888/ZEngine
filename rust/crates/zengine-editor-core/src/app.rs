@@ -1745,7 +1745,7 @@ impl EditorApp {
         self.headless_play_deadline = None;
         let wait = if !self.tasks.is_empty() || self.test_session_running() {
             Duration::from_millis(16)
-        } else if self.engine.script_rebuild_running() {
+        } else if self.engine.script_rebuild_running() || self.remote_has_pending_compile() {
             // The background compiler calls `self.wake.notify()` on completion; short fallback only.
             Duration::from_millis(200)
         } else if self.asset_watcher.active() {

@@ -28,10 +28,20 @@ use crate::report::Report;
 /// Wakes the main thread when a call arrives (it may be waiting for window messages).
 pub type Waker = Arc<dyn Fn() + Send + Sync>;
 
+/// Multi-agent call metadata extracted from HTTP headers (`X-ZEngine-Agent`, `X-ZEngine-If-Match-Rev`)
+/// or RPC params (`agentId`, `ifMatchRev`) before per-method parameter validation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallMeta {
+    pub agent_id: Option<String>,
+    pub if_match_rev: Option<u64>,
+}
+
 pub struct Config {
     pub root: PathBuf,
     /// "editor" or "player".
     pub kind: String,
+    /// Optional session name (`Temp/ZEngineRemote.<kind>.<session>.json`) for multi-instance servers.
+    pub session: Option<String>,
     /// 0: any free port.
     pub port: u16,
     pub version: String,
@@ -42,6 +52,7 @@ pub struct Config {
 pub struct Incoming {
     pub method: String,
     pub params: Json,
+    pub meta: CallMeta,
     reply: Sender<CliResult<Report>>,
 }
 
@@ -70,6 +81,7 @@ pub struct Server {
     pub token: String,
     root: PathBuf,
     kind: String,
+    session: Option<String>,
     rx: Receiver<Incoming>,
     shared: Arc<Shared>,
     accept: Option<JoinHandle<()>>,
@@ -114,17 +126,20 @@ impl Server {
                 }
             }
         })?;
+        let session = cfg.session.as_deref().and_then(discovery::sanitize_session);
         let d = Discovery {
             pid: std::process::id(),
             port,
             token: token.clone(),
             kind: cfg.kind,
+            session: session.clone(),
             version: cfg.version,
             project: cfg.root.display().to_string(),
             started_at: discovery::now_rfc3339(),
         };
         let kind = d.kind.clone();
-        let server = Server { port, token, root: cfg.root, kind, rx, shared, accept: Some(accept), stopped: false };
+        let server =
+            Server { port, token, root: cfg.root, kind, session, rx, shared, accept: Some(accept), stopped: false };
         d.write(&server.root)?;
         Ok(server)
     }
@@ -172,7 +187,7 @@ impl Server {
         while self.shared.active.load(Ordering::SeqCst) > 0 && t0.elapsed() < Duration::from_secs(3) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        discovery::remove_kind(&self.root, &self.kind, std::process::id());
+        discovery::remove_session(&self.root, &self.kind, self.session.as_deref(), std::process::id());
     }
 }
 
@@ -225,12 +240,29 @@ fn serve(s: &Shared, mut stream: TcpStream) {
         Ok(j) => j,
         Err(e) => return send(&mut stream, 200, "OK", &fail(PARSE_ERROR, Kind::Usage, &format!("Invalid JSON: {e}"))),
     };
+    let base_meta = CallMeta {
+        agent_id: req.header("X-ZEngine-Agent").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+        if_match_rev: match req.header("X-ZEngine-If-Match-Rev") {
+            None => None,
+            Some(v) => match v.trim().parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => {
+                    return send(
+                        &mut stream,
+                        200,
+                        "OK",
+                        &fail(INVALID_REQUEST, Kind::Usage, "X-ZEngine-If-Match-Rev must be a non-negative integer"),
+                    );
+                }
+            },
+        },
+    };
     let answer = match &body {
         Json::Array(batch) => {
-            let out: Vec<Json> = batch.iter().filter_map(|r| call(s, r)).collect();
+            let out: Vec<Json> = batch.iter().filter_map(|r| call(s, r, &base_meta)).collect();
             if out.is_empty() { None } else { Some(Json::Array(out)) }
         }
-        one => call(s, one),
+        one => call(s, one, &base_meta),
     };
     match answer {
         Some(a) => send(&mut stream, 200, "OK", &a),
@@ -241,23 +273,187 @@ fn serve(s: &Shared, mut stream: TcpStream) {
 }
 
 /// Answers one request object (`None` for a notification).
-fn call(s: &Shared, j: &Json) -> Option<Json> {
+fn call(s: &Shared, j: &Json, base_meta: &CallMeta) -> Option<Json> {
     let req = match protocol::parse_request(j) {
         Ok(r) => r,
         Err(resp) => return Some(resp),
     };
-    let outcome = dispatch(s, &req.method, req.params);
+    let outcome = dispatch(s, &req.method, req.params, base_meta);
     req.id.map(|id| protocol::response(&id, &outcome))
 }
 
-fn dispatch(s: &Shared, method: &str, params: Json) -> CliResult<Report> {
-    let m = methods::find(method)
-        .ok_or_else(|| CliError::new(Kind::NotFound, format!("Unknown method '{method}' (see rpc.discover)")))?;
-    methods::check_params(m, &params)?;
+/// Extracts optional multi-agent meta-params (`agentId`, `ifMatchRev`) from `params` into `CallMeta`,
+/// stripping them before per-method parameter validation.
+fn extract_meta(method: &str, params: &mut Json, base: &CallMeta) -> CliResult<CallMeta> {
+    let mut meta = base.clone();
+    let Some(obj) = params.as_object_mut() else { return Ok(meta) };
+    if let Some(v) = obj.remove("agentId")
+        && !v.is_null()
+    {
+        let Some(s) = v.as_str() else {
+            return Err(CliError::new(Kind::Usage, format!("{method}: 'agentId' must be a string (got {v})")));
+        };
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            meta.agent_id = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(v) = obj.remove("ifMatchRev")
+        && !v.is_null()
+    {
+        let Some(n) = v.as_u64() else {
+            return Err(CliError::new(
+                Kind::Usage,
+                format!("{method}: 'ifMatchRev' must be a non-negative integer (got {v})"),
+            ));
+        };
+        meta.if_match_rev = Some(n);
+    }
+    Ok(meta)
+}
+
+const MAX_BATCH_OPS: usize = 256;
+
+/// Validates a `batch.apply` call and every operation inside `ops[]`.
+fn check_batch_params(params: &Json) -> CliResult<()> {
+    let Some(obj) = params.as_object() else {
+        return Err(CliError::new(Kind::Usage, "batch.apply: params must be an object"));
+    };
+    for (k, v) in obj {
+        if v.is_null() {
+            continue;
+        }
+        match k.as_str() {
+            "ops" => {
+                if !v.is_array() {
+                    return Err(CliError::new(Kind::Usage, "batch.apply: 'ops' must be an array"));
+                }
+            }
+            "dryRun" | "playMode" => {
+                if !v.is_boolean() {
+                    return Err(CliError::new(Kind::Usage, format!("batch.apply: '{k}' must be a boolean (got {v})")));
+                }
+            }
+            "scene" | "label" => {
+                if !v.is_string() {
+                    return Err(CliError::new(Kind::Usage, format!("batch.apply: '{k}' must be a string (got {v})")));
+                }
+            }
+            other => {
+                return Err(CliError::new(
+                    Kind::Usage,
+                    format!("batch.apply: unknown parameter '{other}' (known: ops, dryRun, scene, label, playMode)"),
+                ));
+            }
+        }
+    }
+    let Some(ops) = obj.get("ops").and_then(Json::as_array) else {
+        return Err(CliError::new(Kind::Usage, "batch.apply: missing parameter 'ops'"));
+    };
+    if ops.is_empty() {
+        return Err(CliError::new(Kind::Usage, "batch.apply: 'ops' must contain at least one operation"));
+    }
+    if ops.len() > MAX_BATCH_OPS {
+        return Err(CliError::new(
+            Kind::Usage,
+            format!("batch.apply: too many operations ({}, max {MAX_BATCH_OPS})", ops.len()),
+        ));
+    }
+    for (i, op) in ops.iter().enumerate() {
+        let Some(o) = op.as_object() else {
+            return Err(CliError::new(Kind::Usage, format!("batch.apply: ops[{i}] must be an object")));
+        };
+        let Some(op_method) = o.get("method").and_then(Json::as_str) else {
+            return Err(CliError::new(Kind::Usage, format!("batch.apply: ops[{i}] missing string 'method'")));
+        };
+        let Some(m) = methods::find(op_method) else {
+            return Err(CliError::new(Kind::NotFound, format!("batch.apply: ops[{i}] unknown method '{op_method}'")));
+        };
+        if m.scope != methods::Scope::Scene {
+            return Err(CliError::new(
+                Kind::Usage,
+                format!("batch.apply: ops[{i}] '{op_method}' is not a scene method"),
+            ));
+        }
+        let op_params = match o.get("params") {
+            None | Some(Json::Null) => json!({}),
+            Some(p @ Json::Object(_)) => p.clone(),
+            Some(other) => {
+                return Err(CliError::new(
+                    Kind::Usage,
+                    format!("batch.apply: ops[{i}].params must be an object (got {other})"),
+                ));
+            }
+        };
+        methods::check_params(m, &op_params)
+            .map_err(|e| CliError::new(e.kind, format!("batch.apply: ops[{i}] ({op_method}): {}", e.message)))?;
+    }
+    Ok(())
+}
+
+/// Enriches `methods::discover()` with `batch.apply` and multi-agent protocol metadata.
+pub fn discover_with_multi_agent() -> Json {
+    let mut doc = methods::discover();
+    if let Some(arr) = doc.get_mut("methods").and_then(Json::as_array_mut) {
+        arr.push(json!({
+            "name": "batch.apply",
+            "summary": "Run multiple scene operations atomically with one rollback/undo boundary and optional ifMatchRev check",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "ops", "required": true, "description": "Array of {method, params?} scene operations", "schema": {"type": "array"}},
+                {"name": "scene", "required": false, "description": "Target scene path or GUID (default: open scene)", "schema": {"type": "string"}},
+                {"name": "dryRun", "required": false, "description": "Validate and preview all operations without keeping changes", "schema": {"type": "boolean"}},
+                {"name": "label", "required": false, "description": "Custom undo step label", "schema": {"type": "string"}},
+                {"name": "playMode", "required": false, "description": "Allow applying to the playing scene", "schema": {"type": "boolean"}},
+            ],
+            "result": {"name": "result", "schema": {"type": "object", "properties": {"data": {}, "warnings": {"type": "array"}, "human": {"type": "string"}}}},
+            "x-scope": "scene",
+            "x-mutates": true,
+        }));
+    }
+    if let Some(o) = doc.as_object_mut() {
+        o.insert(
+            "x-multiAgent".into(),
+            json!({
+                "headers": ["X-ZEngine-Agent", "X-ZEngine-If-Match-Rev"],
+                "metaParams": ["agentId", "ifMatchRev"],
+                "scriptCheckOnly": "scripts.compile accepts checkOnly: true to compile into Temp/ScriptCheck/<agentId> without modifying the live assembly",
+                "playerSessions": "Temp/ZEngineRemote.player.<session>.json via --session <id>",
+            }),
+        );
+    }
+    doc
+}
+
+fn dispatch(s: &Shared, method: &str, mut params: Json, base_meta: &CallMeta) -> CliResult<Report> {
+    let meta = extract_meta(method, &mut params, base_meta)?;
+    if method == "batch.apply" {
+        check_batch_params(&params)?;
+    } else {
+        let m = methods::find(method)
+            .ok_or_else(|| CliError::new(Kind::NotFound, format!("Unknown method '{method}' (see rpc.discover)")))?;
+        let check_only =
+            if method == "scripts.compile" { params.as_object_mut().and_then(|o| o.remove("checkOnly")) } else { None };
+        if let Some(v) = &check_only
+            && !v.is_null()
+            && !v.is_boolean()
+        {
+            return Err(CliError::new(
+                Kind::Usage,
+                format!("scripts.compile: 'checkOnly' must be a boolean (got {v})"),
+            ));
+        }
+        methods::check_params(m, &params)?;
+        if let Some(v) = check_only
+            && let Some(o) = params.as_object_mut()
+        {
+            o.insert("checkOnly".into(), v);
+        }
+    }
     let status_method = format!("{}.status", s.kind);
     let logs_method = format!("{}.logs", s.kind);
     if method == "rpc.discover" {
-        return Ok(Report::new(methods::discover()));
+        return Ok(Report::new(discover_with_multi_agent()));
     }
     if method == status_method {
         let (mut status, at) = s.status.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -272,8 +468,12 @@ fn dispatch(s: &Shared, method: &str, params: Json) -> CliResult<Report> {
     }
     let (reply, rx) = mpsc::channel();
     s.queued.fetch_add(1, Ordering::SeqCst);
-    let sent =
-        s.tx.lock().unwrap_or_else(|e| e.into_inner()).send(Incoming { method: method.to_owned(), params, reply });
+    let sent = s.tx.lock().unwrap_or_else(|e| e.into_inner()).send(Incoming {
+        method: method.to_owned(),
+        params,
+        meta,
+        reply,
+    });
     if sent.is_err() {
         s.queued.fetch_sub(1, Ordering::SeqCst);
         return Err(CliError::new(Kind::Unreachable, "The editor is shutting down"));
@@ -287,5 +487,31 @@ fn dispatch(s: &Shared, method: &str, params: Json) -> CliResult<Report> {
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             Err(CliError::new(Kind::Unreachable, "The editor stopped before answering"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_meta_prefers_params_over_headers() {
+        let base = CallMeta { agent_id: Some("hdr-agent".into()), if_match_rev: Some(5) };
+        let mut params = json!({"name": "Cube", "agentId": "param-agent", "ifMatchRev": 7});
+        let meta = extract_meta("object.create", &mut params, &base).unwrap();
+        assert_eq!(meta.agent_id.as_deref(), Some("param-agent"));
+        assert_eq!(meta.if_match_rev, Some(7));
+        assert!(params.get("agentId").is_none());
+        assert!(params.get("ifMatchRev").is_none());
+        assert_eq!(params["name"], "Cube");
+    }
+
+    #[test]
+    fn batch_apply_validation_checks_sub_ops() {
+        assert!(check_batch_params(&json!({})).is_err());
+        assert!(check_batch_params(&json!({"ops": []})).is_err());
+        assert!(check_batch_params(&json!({"ops": [{"method": "editor.save"}]})).is_err());
+        assert!(check_batch_params(&json!({"ops": [{"method": "object.create", "params": {"name": "A"}}]})).is_ok());
+        assert!(check_batch_params(&json!({"ops": [{"method": "object.create"}]})).is_err());
     }
 }

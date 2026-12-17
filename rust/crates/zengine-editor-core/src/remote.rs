@@ -23,7 +23,7 @@ use zengine_engine::{PlayState, ProjectSettings};
 use zengine_remote::methods::{self, Scope};
 use zengine_remote::ops::{self, Params, Workspace};
 use zengine_remote::scripts as script_results;
-use zengine_remote::{CliError, CliResult, Config, Incoming, Kind, Report, Server, err, protocol};
+use zengine_remote::{CallMeta, CliError, CliResult, Config, Incoming, Kind, Report, Server, err, protocol};
 
 use crate::app::{Dialog, EDITOR_VERSION, EditorApp, build_id};
 
@@ -41,6 +41,15 @@ enum Pending {
     /// `scripts.compile`: once the background compilation finished (`restart`: one was already running when the call
     /// came, so another one follows for files changed since it started).
     Compile { inc: Incoming, strict: bool, restart: bool },
+    /// `scripts.compile` with `checkOnly: true`: isolated background compilation into `Temp/ScriptCheck/agent-<id>/`
+    /// that never touches `Library/ScriptAssemblies` or `self.engine.scripts_ok()`.
+    CheckCompile {
+        inc: Incoming,
+        strict: bool,
+        agent: String,
+        dir: PathBuf,
+        thread: std::thread::JoinHandle<Result<String, String>>,
+    },
 }
 
 #[derive(Default)]
@@ -108,6 +117,7 @@ impl EditorApp {
         let cfg = Config {
             root: self.project_root.clone(),
             kind: "editor".into(),
+            session: None,
             port: self.args.remote_port,
             version: EDITOR_VERSION.into(),
             waker,
@@ -129,7 +139,8 @@ impl EditorApp {
                 Pending::Screenshot { inc, .. }
                 | Pending::Profile { inc, .. }
                 | Pending::Step { inc, .. }
-                | Pending::Compile { inc, .. } => inc,
+                | Pending::Compile { inc, .. }
+                | Pending::CheckCompile { inc, .. } => inc,
             };
             inc.reply(Err(CliError::new(Kind::Unreachable, "The editor is shutting down")));
         }
@@ -144,10 +155,15 @@ impl EditorApp {
     }
 
     /// True when queued RPCs or frame-driven pending calls (screenshot, profile, Play Mode step) need the next
-    /// frame immediately. Excludes `Pending::Compile`, which waits on a background thread and wakes via `WakeSignal`.
+    /// frame immediately. Excludes background compile tasks (`Compile` / `CheckCompile`), which wake via `WakeSignal`.
     pub fn remote_needs_fast_loop(&self) -> bool {
         self.remote.server.as_ref().is_some_and(|s| s.has_pending())
-            || self.remote.pending.iter().any(|p| !matches!(p, Pending::Compile { .. }))
+            || self.remote.pending.iter().any(|p| !matches!(p, Pending::Compile { .. } | Pending::CheckCompile { .. }))
+    }
+
+    /// True when an isolated or live background script compile RPC is waiting for its worker thread.
+    pub fn remote_has_pending_compile(&self) -> bool {
+        self.remote.pending.iter().any(|p| matches!(p, Pending::Compile { .. } | Pending::CheckCompile { .. }))
     }
 
     /// True when a pending RPC requires UI and viewport rendering (e.g. `editor.screenshot`).
@@ -193,13 +209,14 @@ impl EditorApp {
         if compile == "errors" {
             o.insert("diagnostics".into(), Json::Array(self.engine.script_diagnostic_list()));
         }
-        let (path, name) = {
+        let (path, name, rev) = {
             let s = self.scene();
-            (s.path.clone(), s.name.clone())
+            (s.path.clone(), s.name.clone(), s.revision())
         };
         o.insert("playMode".into(), json!(play_mode_name(self.engine.state())));
         o.insert("openScene".into(), if path.is_empty() { Json::Null } else { json!(path) });
         o.insert("sceneName".into(), json!(name));
+        o.insert("sceneRev".into(), json!(rev));
         o.insert("dirty".into(), json!(self.engine.scene_dirty()));
         o.insert("prefabStage".into(), json!(self.stage.active));
         o.insert("safeMode".into(), json!(self.safe_mode));
@@ -284,6 +301,36 @@ impl EditorApp {
                         inc.reply(self.compile_result(strict));
                     }
                 }
+                Pending::CheckCompile { inc, strict, agent, dir, thread } => {
+                    if !thread.is_finished() {
+                        keep.push(Pending::CheckCompile { inc, strict, agent, dir, thread });
+                    } else {
+                        let res = thread.join().unwrap_or_else(|_| Err("the compiler thread panicked".into()));
+                        let (ok, text) = match res {
+                            Ok(t) => (true, t),
+                            Err(t) => (false, t),
+                        };
+                        let list = zengine_script::compile_result_diagnostics(&dir, ok, &text);
+                        let mut rep = script_results::compile_report("editor-check", ok, list, strict);
+                        match &mut rep {
+                            Ok(r) => {
+                                if let Json::Object(o) = &mut r.data {
+                                    o.insert("isolated".into(), json!(true));
+                                    o.insert("agentId".into(), json!(agent));
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(d) = e.data.as_deref_mut()
+                                    && let Json::Object(o) = d
+                                {
+                                    o.insert("isolated".into(), json!(true));
+                                    o.insert("agentId".into(), json!(agent));
+                                }
+                            }
+                        }
+                        inc.reply(rep);
+                    }
+                }
                 Pending::Step { inc, left, total } => {
                     if self.engine.state() == PlayState::Edit {
                         inc.reply(err(Kind::Usage, "Play Mode ended before the steps were done"));
@@ -304,12 +351,19 @@ impl EditorApp {
     }
 
     fn handle_remote(&mut self, inc: Incoming) {
+        if inc.method == "batch.apply" {
+            let params = inc.params.clone();
+            let meta = inc.meta.clone();
+            let r = self.remote_batch_apply(&params, &meta);
+            return inc.reply(r);
+        }
         let Some(m) = methods::find(&inc.method) else {
             let m = inc.method.clone();
             return inc.reply(err(Kind::NotFound, format!("Unknown method '{m}'")));
         };
         let name = m.name;
         let params = inc.params.clone();
+        let meta = inc.meta.clone();
         let r = match name {
             "editor.screenshot" => {
                 let path = PathBuf::from(params["path"].as_str().unwrap_or(""));
@@ -370,8 +424,8 @@ impl EditorApp {
                     Kind::NotFound,
                     format!("{name} is answered by a running game (`zengine run --remote`), not the editor"),
                 ),
-                Scope::Scene | Scope::Assets | Scope::Settings => self.remote_data_call(m, &params),
-                Scope::Server => Ok(Report::new(methods::discover())),
+                Scope::Scene | Scope::Assets | Scope::Settings => self.remote_data_call(m, &params, &meta),
+                Scope::Server => Ok(Report::new(zengine_remote::server::discover_with_multi_agent())),
             },
         };
         inc.reply(r);
@@ -656,7 +710,7 @@ impl EditorApp {
 
     /// Scene, asset and project-settings methods: the operations the offline commands run, on the open scene and
     /// the editor's asset database.
-    fn remote_data_call(&mut self, m: &methods::Method, params: &Json) -> CliResult<Report> {
+    fn remote_data_call(&mut self, m: &methods::Method, params: &Json, meta: &CallMeta) -> CliResult<Report> {
         if !self.has_project {
             return err(Kind::Unreachable, "The editor has not opened the project yet");
         }
@@ -677,12 +731,197 @@ impl EditorApp {
                 let mut ws = Workspace::attach(&root, &mut db);
                 ops::run_assets(&mut ws, m.name, &p)
             }
-            _ => self.remote_scene_call(m, &p),
+            _ => self.remote_scene_call(m, &p, meta),
         }
     }
 
+    fn check_if_match_rev(&self, meta: &CallMeta, scene_path: &str) -> CliResult<()> {
+        let Some(expected) = meta.if_match_rev else { return Ok(()) };
+        let actual = self.scene().revision();
+        if actual != expected {
+            return Err(CliError::new(
+                Kind::Conflict,
+                format!("Scene revision conflict on '{scene_path}': expected rev {expected}, current rev is {actual}"),
+            )
+            .with_data(json!({
+                "expectedRev": expected,
+                "actualRev": actual,
+                "scene": scene_path,
+            })));
+        }
+        Ok(())
+    }
+
+    fn agent_undo_label(meta: &CallMeta, op: &str) -> String {
+        match &meta.agent_id {
+            Some(id) => format!("Agent[{id}]: {op}"),
+            None => format!("Agent: {op}"),
+        }
+    }
+
+    /// Transactional `batch.apply`: runs a sequence of scene methods atomically inside one copy-on-write
+    /// recording scope (rolling back all changes on any error or `dryRun: true`).
+    fn remote_batch_apply(&mut self, params: &Json, meta: &CallMeta) -> CliResult<Report> {
+        if !self.has_project {
+            return err(Kind::Unreachable, "The editor has not opened the project yet");
+        }
+        let ops_arr =
+            params["ops"].as_array().ok_or_else(|| CliError::new(Kind::Usage, "batch.apply: missing 'ops'"))?;
+        let dry = params["dryRun"].as_bool().unwrap_or(false);
+        let play_mode = params["playMode"].as_bool().unwrap_or(false);
+        let custom_label = params["label"].as_str().map(str::to_owned);
+        let open_path = self.scene().path.clone();
+        let other = match params["scene"].as_str() {
+            None => None,
+            Some(s) => {
+                let mut db = self.engine.db().borrow_mut();
+                let ws = Workspace::attach(&self.project_root, &mut db);
+                let path = ws.scene_path(Some(s))?;
+                (path != open_path || self.stage.active).then_some(path)
+            }
+        };
+        if let Some(path) = other {
+            let mut db = self.engine.db().borrow_mut();
+            let mut ws = Workspace::attach(&self.project_root, &mut db);
+            let mut file = ws.load_scene(&path)?;
+            let mut any_mutates = false;
+            for op in ops_arr {
+                if let Some(m) = op["method"].as_str().and_then(methods::find)
+                    && m.mutates
+                {
+                    any_mutates = true;
+                }
+            }
+            if any_mutates && !file.unknown_types.is_empty() {
+                ws.save_scene(&mut file)?;
+            }
+            let prev_ns = file.scene.set_id_namespace(meta.agent_id.as_deref());
+            let mut results = Vec::with_capacity(ops_arr.len());
+            let mut warnings = ws.warnings();
+            for (i, op) in ops_arr.iter().enumerate() {
+                let op_method = op["method"].as_str().unwrap_or("");
+                let op_params_val = op.get("params").cloned().unwrap_or_else(|| json!({}));
+                let op_p = Params::new(&op_params_val);
+                let doc = ops::scene::Doc { path: &path, scene: &mut file.scene, unknown_types: &file.unknown_types };
+                match ops::scene::call(&mut ws, op_method, &op_p, doc, &mut warnings) {
+                    Ok((data, _)) => results.push(json!({"method": op_method, "data": data})),
+                    Err(mut e) => {
+                        file.scene.restore_id_namespace(prev_ns);
+                        e.data = Some(Box::new(json!({
+                            "failedOpIndex": i,
+                            "failedMethod": op_method,
+                            "rolledBack": true,
+                            "scene": path,
+                        })));
+                        return Err(e);
+                    }
+                }
+            }
+            file.scene.restore_id_namespace(prev_ns);
+            if any_mutates && !dry {
+                ws.save_scene(&mut file)?;
+            }
+            let n = results.len();
+            return Ok(Report::new(json!({
+                "applied": n,
+                "dryRun": dry,
+                "scene": path,
+                "saved": any_mutates && !dry,
+                "results": results,
+            }))
+            .human(format!("{}Applied {n} operation(s) to {path}", if dry { "(dry run) " } else { "" }))
+            .warnings(warnings));
+        }
+
+        let any_mutates =
+            ops_arr.iter().any(|op| op["method"].as_str().and_then(methods::find).is_some_and(|m| m.mutates));
+        if any_mutates {
+            self.check_if_match_rev(meta, &open_path)?;
+        }
+        if any_mutates && !self.editing() && !play_mode {
+            return err(
+                Kind::Usage,
+                "The editor is in Play Mode: this change would be lost when play stops (`zengine play stop` first, \
+                 or playMode: true to change the playing scene)",
+            );
+        }
+        if any_mutates && !dry && self.editing() {
+            self.flush_pending_undo();
+        }
+        if any_mutates {
+            self.engine.scene().borrow_mut().begin_recording();
+        }
+        let mut results = Vec::with_capacity(ops_arr.len());
+        let mut warnings = Vec::new();
+        let outcome: CliResult<()> = {
+            let mut db = self.engine.db().borrow_mut();
+            let mut scene = self.engine.scene().borrow_mut();
+            let prev_ns = scene.set_id_namespace(meta.agent_id.as_deref());
+            let mut ws = Workspace::attach(&self.project_root, &mut db);
+            let mut err_out = None;
+            for (i, op) in ops_arr.iter().enumerate() {
+                let op_method = op["method"].as_str().unwrap_or("");
+                let op_params_val = op.get("params").cloned().unwrap_or_else(|| json!({}));
+                let op_p = Params::new(&op_params_val);
+                let doc = ops::scene::Doc { path: &open_path, scene: &mut scene, unknown_types: &[] };
+                match ops::scene::call(&mut ws, op_method, &op_p, doc, &mut warnings) {
+                    Ok((data, _)) => results.push(json!({"method": op_method, "data": data})),
+                    Err(mut e) => {
+                        e.data = Some(Box::new(json!({
+                            "failedOpIndex": i,
+                            "failedMethod": op_method,
+                            "rolledBack": any_mutates,
+                            "scene": open_path,
+                        })));
+                        err_out = Some(e);
+                        break;
+                    }
+                }
+            }
+            scene.restore_id_namespace(prev_ns);
+            match err_out {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+        if any_mutates {
+            if dry || outcome.is_err() {
+                self.engine.scene().borrow_mut().end_recording_and_restore(false);
+            } else {
+                let mut scene = self.engine.scene().borrow_mut();
+                scene.merge_recording();
+                scene.bump_revision();
+            }
+        }
+        outcome?;
+        let n = results.len();
+        if any_mutates && !dry {
+            if self.editing() {
+                let default_label = format!("batch.apply ({n} ops)");
+                let label = custom_label.unwrap_or_else(|| Self::agent_undo_label(meta, &default_label));
+                self.commit_undo_now(&label);
+                self.engine.mark_scene_dirty();
+            }
+            self.hierarchy_dirty = true;
+            if !self.scene().is_alive(self.selected) {
+                self.selected = 0;
+            }
+        }
+        let rev = self.scene().revision();
+        Ok(Report::new(json!({
+            "applied": n,
+            "dryRun": dry,
+            "scene": open_path,
+            "rev": rev,
+            "saved": false,
+            "results": results,
+        }))
+        .human(format!("{}Applied {n} operation(s)", if dry { "(dry run) " } else { "" }))
+        .warnings(warnings))
+    }
+
     /// A scene method: on the open scene (each change one undo step), or on another scene's file.
-    fn remote_scene_call(&mut self, m: &methods::Method, p: &Params) -> CliResult<Report> {
+    fn remote_scene_call(&mut self, m: &methods::Method, p: &Params, meta: &CallMeta) -> CliResult<Report> {
         let open_path = self.scene().path.clone();
         let other = match p.opt_str("scene") {
             None => None,
@@ -707,6 +946,9 @@ impl EditorApp {
             return Ok(r);
         }
         let dry = p.bool("dryRun");
+        if m.mutates {
+            self.check_if_match_rev(meta, &open_path)?;
+        }
         if m.mutates && !self.editing() && !p.bool("playMode") {
             return err(
                 Kind::Usage,
@@ -725,15 +967,20 @@ impl EditorApp {
         let r = {
             let mut db = self.engine.db().borrow_mut();
             let mut scene = self.engine.scene().borrow_mut();
+            let prev_ns = scene.set_id_namespace(meta.agent_id.as_deref());
             let mut ws = Workspace::attach(&self.project_root, &mut db);
             let doc = ops::scene::Doc { path: &open_path, scene: &mut scene, unknown_types: &[] };
-            ops::scene::call(&mut ws, m.name, p, doc, &mut warnings)
+            let res = ops::scene::call(&mut ws, m.name, p, doc, &mut warnings);
+            scene.restore_id_namespace(prev_ns);
+            res
         };
         if m.mutates {
             if dry || r.is_err() {
                 self.engine.scene().borrow_mut().end_recording_and_restore(false);
             } else {
-                self.engine.scene().borrow_mut().merge_recording();
+                let mut scene = self.engine.scene().borrow_mut();
+                scene.merge_recording();
+                scene.bump_revision();
             }
         }
         let (mut data, mut human) = r?;
@@ -741,7 +988,8 @@ impl EditorApp {
             human = ops::scene::annotate(&mut data, human, &open_path, dry);
             if !dry {
                 if self.editing() {
-                    self.commit_undo_now(&format!("Agent: {}", m.name));
+                    let label = Self::agent_undo_label(meta, m.name);
+                    self.commit_undo_now(&label);
                     self.engine.mark_scene_dirty();
                 }
                 self.hierarchy_dirty = true;
@@ -752,6 +1000,9 @@ impl EditorApp {
                     o.insert("saved".into(), json!(false));
                 }
             }
+        }
+        if let Json::Object(o) = &mut data {
+            o.insert("rev".into(), json!(self.scene().revision()));
         }
         Ok(Report::new(data).human(human).warnings(warnings))
     }
@@ -770,20 +1021,46 @@ fn player_platform(name: &str) -> CliResult<&'static str> {
 
 impl EditorApp {
     /// `scripts.compile` for the editor (live): compiles in the background like a change of a script file, and
-    /// answers once the new code is loaded.
+    /// answers once the new code is loaded. With `checkOnly: true`, compiles into an isolated
+    /// `Temp/ScriptCheck/agent-<id>/` folder without touching `Library/ScriptAssemblies` or `scripts_ok`.
     fn remote_compile(&mut self, inc: Incoming) {
         let strict = inc.params["strict"].as_bool().unwrap_or(false);
+        let check_only = inc.params["checkOnly"].as_bool().unwrap_or(false);
         if !self.has_project {
             return inc.reply(err(Kind::Unreachable, "The editor has not opened the project yet"));
+        }
+        if !self.engine.scripts().ready() {
+            return inc.reply(err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running"));
+        }
+        if check_only {
+            let Some(api) = self.engine.scripts().managed_api() else {
+                return inc.reply(err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running"));
+            };
+            let agent = inc
+                .meta
+                .agent_id
+                .as_deref()
+                .and_then(zengine_remote::discovery::sanitize_session)
+                .unwrap_or_else(|| "default".to_owned());
+            let dir = self.project_root.join("Temp").join("ScriptCheck").join(format!("agent-{agent}"));
+            let _ = std::fs::create_dir_all(&dir);
+            let root = self.project_root.clone();
+            let defines = self.engine.settings().scripting_define_list();
+            let waker = self.window.as_ref().map(|w| w.waker()).unwrap_or_else(|| self.wake.waker());
+            let out_dir = dir.clone();
+            let thread = std::thread::spawn(move || {
+                let res = zengine_script::compile_project_with(&api, &root, &out_dir, "Editor", &defines);
+                waker();
+                res
+            });
+            self.remote.pending.push(Pending::CheckCompile { inc, strict, agent, dir, thread });
+            return;
         }
         if !self.editing() {
             return inc.reply(err(
                 Kind::Usage,
                 "The editor is in Play Mode, where scripts are hot-reloaded instead (`zengine play stop` first)",
             ));
-        }
-        if !self.engine.scripts().ready() {
-            return inc.reply(err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running"));
         }
         // A compilation that is already running may predate the change the caller made: run another one after it.
         let restart = self.engine.script_rebuild_running();

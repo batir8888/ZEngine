@@ -33,14 +33,49 @@ fn wait_timeout(g: &Global, default: u64) -> Duration {
     Duration::from_secs(g.timeout.unwrap_or(default))
 }
 
-/// The control server of the game started with `zengine run --remote`.
+/// Optional player session name from `ZENGINE_SESSION` (multi-agent isolated player instances).
+fn env_session() -> Option<String> {
+    std::env::var("ZENGINE_SESSION").ok().and_then(|s| discovery::sanitize_session(&s))
+}
+
+/// Optional agent identity from `ZENGINE_AGENT` (sent as `X-ZEngine-Agent`).
+fn env_agent() -> Option<String> {
+    std::env::var("ZENGINE_AGENT").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// Optional optimistic concurrency precondition from `ZENGINE_IF_MATCH_REV` (sent as `X-ZEngine-If-Match-Rev`).
+fn env_if_match_rev() -> CliResult<Option<u64>> {
+    let Ok(raw) = std::env::var("ZENGINE_IF_MATCH_REV") else { return Ok(None) };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| CliError::new(Kind::Usage, format!("ZENGINE_IF_MATCH_REV='{raw}' must be a non-negative integer")))
+}
+
+fn with_env_meta(c: Client) -> CliResult<Client> {
+    Ok(c.with_agent(env_agent()).with_if_match_rev(env_if_match_rev()?))
+}
+
+/// The control server of the game started with `zengine run --remote` (respects `ZENGINE_SESSION`).
 pub fn game_client(g: &Global, root: &Path) -> CliResult<Client> {
-    Client::find_kind(root, "player", call_timeout(g)).ok_or_else(|| {
+    let session = env_session();
+    let c = Client::find_session(root, "player", session.as_deref(), call_timeout(g)).ok_or_else(|| {
+        let suffix = match &session {
+            Some(s) => format!(" for session '{s}'"),
+            None => String::new(),
+        };
         CliError::new(
             Kind::Unreachable,
-            "No game with a control server is running for this project; start one with `zengine run --remote`",
+            format!(
+                "No game with a control server is running for this project{suffix}; start one with `zengine run --remote`"
+            ),
         )
-    })
+    })?;
+    with_env_meta(c)
 }
 
 /// The control server of the project's editor (with `--game`: of the running game).
@@ -49,7 +84,7 @@ pub fn client(g: &Global, root: &Path) -> CliResult<Client> {
         return game_client(g, root);
     }
     if let Some(c) = Client::find(root, call_timeout(g)) {
-        return Ok(c);
+        return with_env_meta(c);
     }
     match project::editor_pid(root) {
         Some(pid) => err(
@@ -114,6 +149,7 @@ pub fn run_method(g: &Global, method: &str, mut params: Json) -> CliResult<Repor
                 ),
             );
         };
+        let c = with_env_meta(c)?;
         let mut r = live_call(&c, method, params)?;
         r.warnings.push(format!(
             "The project is open in the editor (process {}): the change was made there{}",
@@ -150,6 +186,7 @@ pub fn run_scripts_method(g: &Global, method: &str, params: Json, out: &Out) -> 
                 ),
             );
         };
+        let c = with_env_meta(c)?;
         out.progress(&format!("Running {method} in the open editor (process {})", c.discovery.pid));
         return live_call(&c, method, params);
     }
@@ -500,17 +537,22 @@ pub fn start_game(
     port: Option<u16>,
     log: &Path,
 ) -> CliResult<Report> {
-    if let Some(d) = discovery::find_kind(root, "player") {
+    let session = env_session();
+    if let Some(d) = discovery::find_session(root, "player", session.as_deref()) {
+        let label = match &session {
+            Some(s) => format!(" (session '{s}', process {})", d.pid),
+            None => format!(" (process {})", d.pid),
+        };
         return err(
             Kind::AlreadyExists,
-            format!(
-                "A game with a control server already runs for this project (process {}); `zengine player stop` first",
-                d.pid
-            ),
+            format!("A game with a control server already runs for this project{label}; `zengine player stop` first"),
         );
     }
     let mut cmd = Command::new(exe);
     cmd.args(args).arg("--remote");
+    if let Some(s) = &session {
+        cmd.arg("--session").arg(s);
+    }
     if let Some(p) = port {
         cmd.arg("--remote-port").arg(p.to_string());
     }
@@ -528,7 +570,7 @@ pub fn start_game(
                 format!("The game exited ({status}) before its control server answered; see {}", log.display()),
             );
         }
-        if let Some(d) = discovery::find_kind(root, "player").filter(|d| d.pid == pid) {
+        if let Some(d) = discovery::find_session(root, "player", session.as_deref()).filter(|d| d.pid == pid) {
             let c = Client::new(d, Duration::from_secs(10));
             match c.call("player.status", json!({})) {
                 Ok(st) if st.data["ready"] == true => {
@@ -568,11 +610,16 @@ fn game_status_text(d: &Json) -> String {
 
 pub fn player(g: &Global, c: &PlayerCmd, out: &Out) -> CliResult<Report> {
     let root = project::find(g.project.as_deref())?;
+    let session = env_session();
     if let PlayerCmd::Logs { level, limit, .. } = c
-        && discovery::find_kind(&root, "player").is_none()
+        && discovery::find_session(&root, "player", session.as_deref()).is_none()
     {
         // No game running: the end of its log file.
-        let file = g.log_file.clone().unwrap_or_else(|| root.join("Logs").join("player.log"));
+        let default_name = match &session {
+            Some(s) => format!("player.{s}.log"),
+            None => "player.log".to_owned(),
+        };
+        let file = g.log_file.clone().unwrap_or_else(|| root.join("Logs").join(default_name));
         if !file.is_file() {
             return err(Kind::NotFound, format!("No game is running and there is no {}", file.display()));
         }
@@ -586,9 +633,19 @@ pub fn player(g: &Global, c: &PlayerCmd, out: &Out) -> CliResult<Report> {
         );
     }
     if let PlayerCmd::Status = c
-        && discovery::find_kind(&root, "player").is_none()
+        && discovery::find_session(&root, "player", session.as_deref()).is_none()
     {
-        return Ok(Report::new(json!({"running": false})).human("No game with a control server is running"));
+        let sessions: Vec<Json> = discovery::list_kind(&root, "player")
+            .into_iter()
+            .map(|d| json!({"session": d.session, "pid": d.pid, "port": d.port}))
+            .collect();
+        let mut data = json!({"running": false});
+        if !sessions.is_empty()
+            && let Json::Object(o) = &mut data
+        {
+            o.insert("sessions".into(), Json::Array(sessions));
+        }
+        return Ok(Report::new(data).human("No game with a control server is running"));
     }
     let cl = game_client(g, &root)?;
     match c {

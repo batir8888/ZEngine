@@ -18,6 +18,8 @@ pub struct Discovery {
     pub token: String,
     /// "editor" or "player".
     pub kind: String,
+    /// Optional session name for multi-instance servers (`Temp/ZEngineRemote.<kind>.<session>.json`).
+    pub session: Option<String>,
     /// Version of the engine that serves.
     pub version: String,
     /// Project root (absolute).
@@ -31,23 +33,42 @@ pub fn path(root: &Path) -> PathBuf {
     path_for(root, "editor")
 }
 
+/// Sanitizes a session identifier for filenames (`[A-Za-z0-9_-]`, up to 48 chars); empty -> `None`.
+pub fn sanitize_session(raw: &str) -> Option<String> {
+    let clean: String =
+        raw.trim().chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(48).collect();
+    if clean.is_empty() { None } else { Some(clean) }
+}
+
 /// The file of a server kind: `ZEngineRemote.json` for the editor, `ZEngineRemote.<kind>.json` otherwise.
 pub fn path_for(root: &Path, kind: &str) -> PathBuf {
-    let name = if kind == "editor" { "ZEngineRemote.json".to_owned() } else { format!("ZEngineRemote.{kind}.json") };
+    path_for_session(root, kind, None)
+}
+
+/// The file of a server kind and optional session: `ZEngineRemote.<kind>.<session>.json` when `session` is given.
+pub fn path_for_session(root: &Path, kind: &str, session: Option<&str>) -> PathBuf {
+    let name = match session.and_then(sanitize_session) {
+        Some(s) => format!("ZEngineRemote.{kind}.{s}.json"),
+        None if kind == "editor" => "ZEngineRemote.json".to_owned(),
+        None => format!("ZEngineRemote.{kind}.json"),
+    };
     root.join("Temp").join(name)
 }
 
 impl Discovery {
     pub fn to_json(&self) -> Json {
-        json!({
-            "pid": self.pid,
-            "port": self.port,
-            "token": self.token,
-            "kind": self.kind,
-            "version": self.version,
-            "project": self.project,
-            "startedAt": self.started_at,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("pid".into(), json!(self.pid));
+        obj.insert("port".into(), json!(self.port));
+        obj.insert("token".into(), json!(self.token));
+        obj.insert("kind".into(), json!(self.kind));
+        if let Some(s) = &self.session {
+            obj.insert("session".into(), json!(s));
+        }
+        obj.insert("version".into(), json!(self.version));
+        obj.insert("project".into(), json!(self.project));
+        obj.insert("startedAt".into(), json!(self.started_at));
+        Json::Object(obj)
     }
 
     pub fn from_json(j: &Json) -> Option<Discovery> {
@@ -57,15 +78,16 @@ impl Discovery {
             port: j.get("port")?.as_u64()? as u16,
             token: s("token")?,
             kind: s("kind").unwrap_or_else(|| "editor".into()),
+            session: s("session").and_then(|v| sanitize_session(&v)),
             version: s("version").unwrap_or_default(),
             project: s("project").unwrap_or_default(),
             started_at: s("startedAt").unwrap_or_default(),
         })
     }
 
-    /// Writes the file of `root` for its kind (atomically: a temporary file renamed over it).
+    /// Writes the file of `root` for its kind and optional session (atomically: a temporary file renamed over it).
     pub fn write(&self, root: &Path) -> std::io::Result<()> {
-        let p = path_for(root, &self.kind);
+        let p = path_for_session(root, &self.kind, self.session.as_deref());
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d)?;
         }
@@ -81,7 +103,12 @@ impl Discovery {
 
     /// The file of a server kind, stale or not.
     pub fn read_kind(root: &Path, kind: &str) -> Option<Discovery> {
-        let text = std::fs::read_to_string(path_for(root, kind)).ok()?;
+        Discovery::read_session(root, kind, None)
+    }
+
+    /// The file of a server kind and optional session, stale or not.
+    pub fn read_session(root: &Path, kind: &str, session: Option<&str>) -> Option<Discovery> {
+        let text = std::fs::read_to_string(path_for_session(root, kind, session)).ok()?;
         Discovery::from_json(&serde_json::from_str(&text).ok()?)
     }
 
@@ -98,7 +125,39 @@ pub fn find(root: &Path) -> Option<Discovery> {
 
 /// The running server of a kind ("editor", "player") of the project at `root`.
 pub fn find_kind(root: &Path, kind: &str) -> Option<Discovery> {
-    Discovery::read_kind(root, kind).filter(|d| d.is_live_for(root))
+    find_session(root, kind, None)
+}
+
+/// The running server of a kind and optional session (`ZEngineRemote.<kind>.<session>.json`).
+pub fn find_session(root: &Path, kind: &str, session: Option<&str>) -> Option<Discovery> {
+    Discovery::read_session(root, kind, session).filter(|d| d.is_live_for(root))
+}
+
+/// Lists all live servers of `kind` for `root` (both the default slot and any named sessions).
+pub fn list_kind(root: &Path, kind: &str) -> Vec<Discovery> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(root.join("Temp")) else { return out };
+    let default_name =
+        if kind == "editor" { "ZEngineRemote.json".to_owned() } else { format!("ZEngineRemote.{kind}.json") };
+    let session_prefix = format!("ZEngineRemote.{kind}.");
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let matches = name == default_name || (name.starts_with(&session_prefix) && name.ends_with(".json"));
+        if !matches {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else { continue };
+        let Ok(j) = serde_json::from_str::<Json>(&text) else { continue };
+        if let Some(d) = Discovery::from_json(&j)
+            && d.kind == kind
+            && d.is_live_for(root)
+        {
+            out.push(d);
+        }
+    }
+    out.sort_by(|a, b| a.session.cmp(&b.session).then(a.pid.cmp(&b.pid)));
+    out
 }
 
 /// Deletes the editor's file of `root` if it is the one process `pid` wrote.
@@ -108,8 +167,13 @@ pub fn remove(root: &Path, pid: u32) {
 
 /// Deletes the file of a server kind if it is the one process `pid` wrote.
 pub fn remove_kind(root: &Path, kind: &str, pid: u32) {
-    if Discovery::read_kind(root, kind).is_none_or(|d| d.pid == pid) {
-        let _ = std::fs::remove_file(path_for(root, kind));
+    remove_session(root, kind, None, pid);
+}
+
+/// Deletes the file of a server kind and optional session if it is the one process `pid` wrote.
+pub fn remove_session(root: &Path, kind: &str, session: Option<&str>, pid: u32) {
+    if Discovery::read_session(root, kind, session).is_none_or(|d| d.pid == pid) {
+        let _ = std::fs::remove_file(path_for_session(root, kind, session));
     }
 }
 
@@ -190,6 +254,7 @@ mod tests {
             port: 1234,
             token: "abc".into(),
             kind: "editor".into(),
+            session: None,
             version: "1".into(),
             project: root.display().to_string(),
             started_at: now_rfc3339(),
@@ -213,6 +278,22 @@ mod tests {
         assert!(path_for(root, "player").ends_with("ZEngineRemote.player.json"));
         assert!(find(root).is_none());
         assert_eq!(find_kind(root, "player"), Some(d.clone()));
+        // Named player sessions live side by side without colliding.
+        let mut s1 = d.clone();
+        s1.port = 1235;
+        s1.session = Some("agent-a".into());
+        s1.write(root).unwrap();
+        let mut s2 = d.clone();
+        s2.port = 1236;
+        s2.session = Some("agent-b".into());
+        s2.write(root).unwrap();
+        assert_eq!(find_session(root, "player", Some("agent-a")), Some(s1.clone()));
+        assert_eq!(find_session(root, "player", Some("agent-b")), Some(s2.clone()));
+        assert_eq!(list_kind(root, "player").len(), 3);
+        remove_session(root, "player", Some("agent-a"), d.pid);
+        assert!(find_session(root, "player", Some("agent-a")).is_none());
+        assert_eq!(find_session(root, "player", Some("agent-b")), Some(s2));
+        remove_session(root, "player", Some("agent-b"), d.pid);
         remove_kind(root, "player", d.pid);
         assert!(!path_for(root, "player").exists());
     }

@@ -209,8 +209,9 @@ pub fn run_server(args: &Args, exe_dir: &Path) -> i32 {
         log_warn!("--record: a dedicated server renders nothing; no frames are recorded");
     }
     let wake = WakeSignal::new();
+    let session = (!args.session.is_empty()).then(|| args.session.clone());
     let mut remote = if args.remote {
-        remote::Remote::start(&args.project, args.remote_port, true, Some(wake.waker()))
+        remote::Remote::start(&args.project, args.remote_port, true, session, Some(wake.waker()))
     } else {
         None
     };
@@ -619,8 +620,9 @@ impl Game {
             record::Recorder::start(&args.record, fps)
         };
         let wake = WakeSignal::new();
+        let session = (!args.session.is_empty()).then(|| args.session.clone());
         let remote = if args.remote {
-            remote::Remote::start(&args.project, args.remote_port, false, Some(wake.waker()))
+            remote::Remote::start(&args.project, args.remote_port, false, session, Some(wake.waker()))
         } else {
             None
         };
