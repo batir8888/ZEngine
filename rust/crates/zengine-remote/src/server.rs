@@ -329,7 +329,7 @@ fn check_batch_params(params: &Json) -> CliResult<()> {
                     return Err(CliError::new(Kind::Usage, "batch.apply: 'ops' must be an array"));
                 }
             }
-            "dryRun" | "playMode" => {
+            "dryRun" | "playMode" | "deferSave" => {
                 if !v.is_boolean() {
                     return Err(CliError::new(Kind::Usage, format!("batch.apply: '{k}' must be a boolean (got {v})")));
                 }
@@ -342,7 +342,9 @@ fn check_batch_params(params: &Json) -> CliResult<()> {
             other => {
                 return Err(CliError::new(
                     Kind::Usage,
-                    format!("batch.apply: unknown parameter '{other}' (known: ops, dryRun, scene, label, playMode)"),
+                    format!(
+                        "batch.apply: unknown parameter '{other}' (known: ops, dryRun, deferSave, scene, label, playMode)"
+                    ),
                 ));
             }
         }
@@ -391,9 +393,98 @@ fn check_batch_params(params: &Json) -> CliResult<()> {
     Ok(())
 }
 
-/// Enriches `methods::discover()` with `batch.apply` and multi-agent protocol metadata.
+/// Validates `lease.*` parameters.
+fn check_lease_params(method: &str, params: &Json) -> CliResult<()> {
+    let Some(obj) = params.as_object() else {
+        return Err(CliError::new(Kind::Usage, format!("{method}: params must be an object")));
+    };
+    let check_ty = |k: &str, v: &Json, ty: &str| -> CliResult<()> {
+        if v.is_null() {
+            return Ok(());
+        }
+        let ok = match ty {
+            "string" => v.is_string(),
+            "integer" => v.is_u64(),
+            "boolean" => v.is_boolean(),
+            _ => true,
+        };
+        if !ok {
+            return Err(CliError::new(Kind::Usage, format!("{method}: '{k}' must be a {ty} (got {v})")));
+        }
+        Ok(())
+    };
+    match method {
+        "lease.acquire" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "scope" | "reason" => check_ty(k, v, "string")?,
+                    "ttlSecs" => check_ty(k, v, "integer")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("lease.acquire: unknown parameter '{other}' (known: scope, ttlSecs, reason)"),
+                        ));
+                    }
+                }
+            }
+            if obj.get("scope").and_then(Json::as_str).is_none_or(|s| s.trim().is_empty()) {
+                return Err(CliError::new(Kind::Usage, "lease.acquire: missing parameter 'scope'"));
+            }
+        }
+        "lease.renew" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "leaseId" | "scope" => check_ty(k, v, "string")?,
+                    "ttlSecs" => check_ty(k, v, "integer")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("lease.renew: unknown parameter '{other}' (known: leaseId, scope, ttlSecs)"),
+                        ));
+                    }
+                }
+            }
+            if obj.get("leaseId").and_then(Json::as_str).is_none() && obj.get("scope").and_then(Json::as_str).is_none()
+            {
+                return Err(CliError::new(Kind::Usage, "lease.renew: provide 'leaseId' or 'scope'"));
+            }
+        }
+        "lease.release" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "leaseId" | "scope" => check_ty(k, v, "string")?,
+                    "all" | "force" => check_ty(k, v, "boolean")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("lease.release: unknown parameter '{other}' (known: leaseId, scope, all, force)"),
+                        ));
+                    }
+                }
+            }
+        }
+        "lease.list" => {
+            for (k, v) in obj {
+                match k.as_str() {
+                    "owner" | "scope" => check_ty(k, v, "string")?,
+                    other => {
+                        return Err(CliError::new(
+                            Kind::Usage,
+                            format!("lease.list: unknown parameter '{other}' (known: owner, scope)"),
+                        ));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Enriches `methods::discover()` with `batch.apply`, `lease.*`, and multi-agent protocol metadata.
 pub fn discover_with_multi_agent() -> Json {
     let mut doc = methods::discover();
+    let result_schema = json!({"name": "result", "schema": {"type": "object", "properties": {"data": {}, "warnings": {"type": "array"}, "human": {"type": "string"}}}});
     if let Some(arr) = doc.get_mut("methods").and_then(Json::as_array_mut) {
         arr.push(json!({
             "name": "batch.apply",
@@ -403,12 +494,65 @@ pub fn discover_with_multi_agent() -> Json {
                 {"name": "ops", "required": true, "description": "Array of {method, params?} scene operations", "schema": {"type": "array"}},
                 {"name": "scene", "required": false, "description": "Target scene path or GUID (default: open scene)", "schema": {"type": "string"}},
                 {"name": "dryRun", "required": false, "description": "Validate and preview all operations without keeping changes", "schema": {"type": "boolean"}},
+                {"name": "deferSave", "required": false, "description": "Keep edits to a non-open cached scene in memory until scene.save", "schema": {"type": "boolean"}},
                 {"name": "label", "required": false, "description": "Custom undo step label", "schema": {"type": "string"}},
                 {"name": "playMode", "required": false, "description": "Allow applying to the playing scene", "schema": {"type": "boolean"}},
             ],
-            "result": {"name": "result", "schema": {"type": "object", "properties": {"data": {}, "warnings": {"type": "array"}, "human": {"type": "string"}}}},
+            "result": result_schema,
             "x-scope": "scene",
             "x-mutates": true,
+        }));
+        arr.push(json!({
+            "name": "lease.acquire",
+            "summary": "Acquire or renew a TTL scope lease (scene:<path>[#<objectPath>], asset:<path>, settings[:<key>], scripts)",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "scope", "required": true, "description": "Scope to lease", "schema": {"type": "string"}},
+                {"name": "ttlSecs", "required": false, "description": "Lease TTL in seconds (5..3600, default 60)", "schema": {"type": "integer"}},
+                {"name": "reason", "required": false, "description": "Short description shown to conflicting agents", "schema": {"type": "string"}},
+            ],
+            "result": result_schema,
+            "x-scope": "editor",
+            "x-mutates": true,
+        }));
+        arr.push(json!({
+            "name": "lease.renew",
+            "summary": "Extend the TTL of an existing lease held by this agent",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "leaseId", "required": false, "description": "Lease id returned by lease.acquire", "schema": {"type": "string"}},
+                {"name": "scope", "required": false, "description": "Exact scope string of the lease", "schema": {"type": "string"}},
+                {"name": "ttlSecs", "required": false, "description": "New TTL in seconds (5..3600, default 60)", "schema": {"type": "integer"}},
+            ],
+            "result": result_schema,
+            "x-scope": "editor",
+            "x-mutates": true,
+        }));
+        arr.push(json!({
+            "name": "lease.release",
+            "summary": "Release one lease (by leaseId/scope) or all leases held by this agent (all: true)",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "leaseId", "required": false, "description": "Lease id to release", "schema": {"type": "string"}},
+                {"name": "scope", "required": false, "description": "Scope to release", "schema": {"type": "string"}},
+                {"name": "all", "required": false, "description": "Release all leases owned by this agent", "schema": {"type": "boolean"}},
+                {"name": "force", "required": false, "description": "Force-release another agent's lease", "schema": {"type": "boolean"}},
+            ],
+            "result": result_schema,
+            "x-scope": "editor",
+            "x-mutates": true,
+        }));
+        arr.push(json!({
+            "name": "lease.list",
+            "summary": "List active TTL scope leases",
+            "paramStructure": "by-name",
+            "params": [
+                {"name": "owner", "required": false, "description": "Filter by owner agentId", "schema": {"type": "string"}},
+                {"name": "scope", "required": false, "description": "Filter by overlapping scope", "schema": {"type": "string"}},
+            ],
+            "result": result_schema,
+            "x-scope": "editor",
+            "x-mutates": false,
         }));
     }
     if let Some(o) = doc.as_object_mut() {
@@ -419,6 +563,9 @@ pub fn discover_with_multi_agent() -> Json {
                 "metaParams": ["agentId", "ifMatchRev"],
                 "scriptCheckOnly": "scripts.compile accepts checkOnly: true to compile into Temp/ScriptCheck/<agentId> without modifying the live assembly",
                 "playerSessions": "Temp/ZEngineRemote.player.<session>.json via --session <id>",
+                "multiSceneCache": "Scene methods targeting non-open scenes use an in-memory per-scene cache with rev, UndoStack, and optional deferSave: true",
+                "selectiveUndo": "editor.undo / editor.redo with agentId selectively revert/reapply that agent's delta when commuting; accepts optional scene param",
+                "leases": ["lease.acquire", "lease.renew", "lease.release", "lease.list"],
             }),
         );
     }
@@ -429,6 +576,8 @@ fn dispatch(s: &Shared, method: &str, mut params: Json, base_meta: &CallMeta) ->
     let meta = extract_meta(method, &mut params, base_meta)?;
     if method == "batch.apply" {
         check_batch_params(&params)?;
+    } else if matches!(method, "lease.acquire" | "lease.renew" | "lease.release" | "lease.list") {
+        check_lease_params(method, &params)?;
     } else {
         let m = methods::find(method)
             .ok_or_else(|| CliError::new(Kind::NotFound, format!("Unknown method '{method}' (see rpc.discover)")))?;
@@ -443,11 +592,43 @@ fn dispatch(s: &Shared, method: &str, mut params: Json, base_meta: &CallMeta) ->
                 format!("scripts.compile: 'checkOnly' must be a boolean (got {v})"),
             ));
         }
+        let defer_save = if m.scope == methods::Scope::Scene && m.mutates {
+            params.as_object_mut().and_then(|o| o.remove("deferSave"))
+        } else {
+            None
+        };
+        if let Some(v) = &defer_save
+            && !v.is_null()
+            && !v.is_boolean()
+        {
+            return Err(CliError::new(Kind::Usage, format!("{method}: 'deferSave' must be a boolean (got {v})")));
+        }
+        let undo_scene = if matches!(method, "editor.undo" | "editor.redo") {
+            params.as_object_mut().and_then(|o| o.remove("scene"))
+        } else {
+            None
+        };
+        if let Some(v) = &undo_scene
+            && !v.is_null()
+            && !v.is_string()
+        {
+            return Err(CliError::new(Kind::Usage, format!("{method}: 'scene' must be a string (got {v})")));
+        }
         methods::check_params(m, &params)?;
         if let Some(v) = check_only
             && let Some(o) = params.as_object_mut()
         {
             o.insert("checkOnly".into(), v);
+        }
+        if let Some(v) = defer_save
+            && let Some(o) = params.as_object_mut()
+        {
+            o.insert("deferSave".into(), v);
+        }
+        if let Some(v) = undo_scene
+            && let Some(o) = params.as_object_mut()
+        {
+            o.insert("scene".into(), v);
         }
     }
     let status_method = format!("{}.status", s.kind);

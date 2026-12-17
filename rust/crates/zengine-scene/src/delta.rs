@@ -92,6 +92,20 @@ impl ObjectRecord {
     }
 }
 
+/// Reason two [`SceneDelta`] steps do not commute for selective out-of-order undo/redo.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeltaConflict {
+    pub scene_name: bool,
+    pub scene_settings: bool,
+    pub objects: Vec<ObjectId>,
+}
+
+impl DeltaConflict {
+    pub fn is_empty(&self) -> bool {
+        !self.scene_name && !self.scene_settings && self.objects.is_empty()
+    }
+}
+
 /// Bidirectional delta between two scene states, storing only objects and scene-level fields that changed.
 #[derive(Clone, Debug, Default)]
 pub struct SceneDelta {
@@ -130,6 +144,40 @@ impl SceneDelta {
             }
         }
         bytes
+    }
+
+    /// Computes whether `self` and `other` touch overlapping scene-level fields or [`ObjectId`]s.
+    ///
+    /// Root list additions/removals (`SceneDelta::roots`) are intentionally allowed to commute when the created or
+    /// deleted root objects themselves are disjoint, because [`Scene::apply_delta_selective`] preserves other agents'
+    /// root objects.
+    pub fn conflict_with(&self, other: &SceneDelta) -> DeltaConflict {
+        let mut objects = Vec::new();
+        // Both `self.objects` and `other.objects` are sorted by ObjectId (from `Scene::take_delta`).
+        let (mut i, mut j) = (0, 0);
+        while i < self.objects.len() && j < other.objects.len() {
+            let a = self.objects[i].0;
+            let b = other.objects[j].0;
+            match a.cmp(&b) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    objects.push(a);
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        DeltaConflict {
+            scene_name: self.name.is_some() && other.name.is_some(),
+            scene_settings: self.settings.is_some() && other.settings.is_some(),
+            objects,
+        }
+    }
+
+    /// True when `self` and `other` can be applied or reverted in either order without clobbering each other.
+    pub fn commutes_with(&self, other: &SceneDelta) -> bool {
+        self.conflict_with(other).is_empty()
     }
 }
 

@@ -630,15 +630,30 @@ impl Scene {
     /// Applies `delta` in-place (`forward`: redo; `!forward`: undo) without recording the restoration itself,
     /// then resets the top recorder (if any) to the restored state.
     pub fn apply_delta(&mut self, delta: &SceneDelta, forward: bool) {
+        self.apply_delta_inner(delta, forward, true);
+    }
+
+    /// Applies `delta` out-of-order for selective per-agent undo/redo, preserving concurrent root additions or
+    /// removals made by other agents.
+    pub fn apply_delta_selective(&mut self, delta: &SceneDelta, forward: bool) {
+        self.apply_delta_inner(delta, forward, false);
+    }
+
+    fn apply_delta_inner(&mut self, delta: &SceneDelta, forward: bool, apply_roots: bool) {
         let saved = std::mem::take(&mut self.recorders);
         let name = delta.name.as_ref().map(|(b, a)| if forward { a.as_str() } else { b.as_str() });
         let settings = delta.settings.as_ref().map(|(b, a)| if forward { a } else { b });
-        let roots = delta.roots.as_ref().map(|(b, a)| if forward { a.as_slice() } else { b.as_slice() });
+        let roots = if apply_roots {
+            delta.roots.as_ref().map(|(b, a)| if forward { a.as_slice() } else { b.as_slice() })
+        } else {
+            None
+        };
         let entries = delta
             .objects
             .iter()
             .map(|(id, b, a)| if forward { (*id, b.as_ref(), a.as_ref()) } else { (*id, a.as_ref(), b.as_ref()) });
         apply_records(self, name, settings, roots, entries, false);
+        self.revision += 1;
         self.recorders = saved;
         if !self.recorders.is_empty() {
             let fresh = ChangeRecorder::new(self);
