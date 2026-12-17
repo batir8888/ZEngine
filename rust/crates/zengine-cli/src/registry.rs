@@ -270,6 +270,7 @@ pub const META: &[Meta] = &[
         writes: true,
         errors: &[P, ProjectLocked, NotFound, ValidationFailed],
     },
+    Meta { path: "model brush", mode: Offline, writes: true, errors: &[P, ProjectLocked, NotFound, ValidationFailed] },
     Meta { path: "model build", mode: Offline, writes: true, errors: &[P, ProjectLocked, NotFound, ValidationFailed] },
     Meta { path: "model op", mode: Offline, writes: true, errors: &[P, ProjectLocked, NotFound, ValidationFailed] },
     Meta {
@@ -449,6 +450,7 @@ pub const RPC: &[(&str, &str)] = &[
     ("model from-asset", "model.from_asset"),
     ("model build", "model.build"),
     ("model op", "model.op"),
+    ("model brush", "model.brush"),
     ("model history", "model.history"),
     ("model batch", "model.batch"),
     ("model modifier", "model.modifier"),

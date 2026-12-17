@@ -147,6 +147,9 @@ impl Context<'_> {
             crate::screen::check_path(&s.path)?;
         }
         let path = crate::detail::stabilized(&s.path, s.stabilize)?;
+        if let Some(brush) = &s.brush {
+            brush.check()?;
+        }
         s.alpha.validate()?;
         let local = super::CoverageCache::new();
         let stamps = self.cache.unwrap_or(&local);

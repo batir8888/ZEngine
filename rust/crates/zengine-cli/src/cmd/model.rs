@@ -64,6 +64,14 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
                 }),
             )
         }
+        ModelCmd::Brush { action, source, out, opts, w } => {
+            let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?.unwrap_or_else(|| json!({}));
+            let source = source
+                .as_deref()
+                .map(|v| if v.starts_with("builtin:") { v.to_owned() } else { abs_if_outside(Path::new(v)) });
+            let out = out.as_deref().map(|v| abs_if_outside(Path::new(v)));
+            ("model.brush", json!({"action":action,"source":source,"out":out,"opts":opts,"dryRun":w.dry_run}))
+        }
         ModelCmd::History { model, action, name, id, w } => {
             ("model.history", json!({"model":model,"action":action,"name":name,"id":id,"dryRun":w.dry_run}))
         }
@@ -226,7 +234,10 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
                 parse_json_arg(&format!("@{}", path.display()), "recipe")?
             };
             if !g.live && !g.game {
-                return Ok(zengine_remote::ops::model::validation_report(&value));
+                return Ok(zengine_remote::ops::model::validation_report(
+                    g.project.as_deref().unwrap_or_else(|| Path::new(".")),
+                    &value,
+                ));
             }
             ("model.validate_recipe", json!({"recipe":value}))
         }

@@ -1,5 +1,6 @@
 mod anatomy;
 mod art;
+mod brush;
 mod check_sheet;
 mod collision;
 mod contours;

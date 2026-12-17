@@ -8,6 +8,20 @@ namespace ZEngine.Tests
     public class ModelingApiTests
     {
         [Fact]
+        public void GeneratedBrush_SerializesAsPortableNumbersInsteadOfBase64()
+        {
+            byte[][] mask = { new byte[] { 0, 100 }, new byte[] { 220, 255 } };
+            var brush = ModelTools.BrushDescription("Thread", mask, new { mode = "repeat", step_mm = 3 },
+                new { height = 0.6f }, new[] { "fabric" });
+            using var json = JsonDocument.Parse(ModelTools.Serialize(brush));
+            var root = json.RootElement;
+            Assert.Equal(1, root.GetProperty("version").GetInt32());
+            Assert.Equal(255, root.GetProperty("tip")[1][1].GetInt32());
+            Assert.Equal(3, root.GetProperty("stroke").GetProperty("step_mm").GetInt32());
+            Assert.Equal("fabric", root.GetProperty("tags")[0].GetString());
+        }
+
+        [Fact]
         public void BuildSculptStep_FlattensBrushFieldsIntoRecipeStep()
         {
             var dict = ModelSession.BuildSculptStep(

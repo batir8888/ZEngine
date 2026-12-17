@@ -1074,6 +1074,22 @@ mode: offline · writes the project · control-server method `model.from_asset`
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
 
+### `zengine model brush`
+
+Browse and create texture brushes or preview a stroke on a temporary surface
+
+mode: offline · writes the project · control-server method `model.brush`
+
+| Argument | | Description |
+|---|---|---|
+| `<ACTION>` | required | list \| create \| inspect \| import \| capture \| preview \| export \| users \| update |
+| `<SOURCE>` |  | builtin:<id>, .zbrush.json or an input PNG, matrix or .zmodel |
+| `--out <OUT>` |  | Destination .zbrush.json or PNG |
+| `--opts <OPTS>` |  | Brush definition, search or preview settings as JSON or @file.json |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
 ### `zengine model build`
 
 Execute a declarative JSON modeling recipe into a .zmodel (with optional GLB export, check and sheet)

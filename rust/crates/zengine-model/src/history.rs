@@ -44,6 +44,16 @@ impl History {
         self.revisions.is_empty()
     }
 
+    pub(crate) fn paint_steps_mut(&mut self) -> impl Iterator<Item = &mut RecipeStep> {
+        self.revisions
+            .iter_mut()
+            .filter_map(|node| match &mut node.state {
+                State::Paint { steps } => Some(steps),
+                _ => None,
+            })
+            .flatten()
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         let n = self.revisions.len();
         if self.head >= n.max(1) || self.checkpoints.iter().any(|(s, &i)| s.trim().is_empty() || i >= n) {

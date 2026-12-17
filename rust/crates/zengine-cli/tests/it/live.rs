@@ -588,3 +588,61 @@ fn live_model_sheet_previews_cloth_at_clip_time_without_changing_scene() {
     let (code, env) = zengine(&root, &["editor", "stop"]);
     assert_eq!(code, 0, "{env}");
 }
+
+#[test]
+fn generated_brush_matches_cli_and_keeps_csharp_edits_in_history() {
+    if !available("generated_brush_matches_cli_and_keeps_csharp_edits_in_history") {
+        return;
+    }
+    let _one = EDITOR.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path(), true);
+    let _guard = Guard(root.clone());
+    let run = |args: &[&str]| {
+        let (code, env) = zengine(&root, args);
+        assert_eq!(code, 0, "{env}");
+        env["data"].clone()
+    };
+    let snippet = r#"
+var mask = new byte[][] {
+ new byte[]{0,0,50,60,60,60,50,0,0},
+ new byte[]{0,230,255,255,255,255,255,230,0},
+ new byte[]{0,0,50,60,60,60,50,0,0}};
+var file = "Assets/Brushes/Custom.zbrush.json";
+using var brush = ZEngine.Modeling.ModelTools.CreateBrush(file, "Thread", mask,
+ new { mode = "repeat", step_mm = 8f, orientation = "tangent", seed = 814, aspect = 0.4f },
+ new { albedo = new[]{224, 142, 64}, height = 0.77f, roughness = 0.54f },new[]{"seam"});
+using var session=ZEngine.Modeling.ModelSession.Create("Strap",new {kind="plane",width=0.1f,depth=0.04f,segs_x=16,segs_z=4});
+session.Step(new { op="pbr_paint",part="Body", brush=file, size=256, radius=0.0044f,
+ points = new float[][]{new float[]{-0.04f,0f,0f},new float[]{0.04f,0f,0f}} });
+session.Save("Assets/CSharpStrap.zmodel");
+session.ExportGlb("Assets/CSharpStrap.glb");
+using var check = session.Check(new {closed=false});
+check.RootElement.GetProperty("data").GetProperty("passed").GetBoolean()
+"#;
+    assert_eq!(run(&["scripts", "eval", snippet])["result"], true);
+    let recipe = r#"{"name":"Strap","steps":[{"op":"new_part","name":"Body","primitive":{"kind":"plane","width":0.1,"depth":0.04,"segs_x":16,"segs_z":4}},{"op":"pbr_paint","part":"Body","brush":"Assets/Brushes/Custom.zbrush.json","size":256,"radius":0.0044,"points":[[-0.04,0,0],[0.04,0,0]]}]}"#;
+    assert_eq!(run(&["model", "validate-recipe", recipe])["passed"], true);
+    let file = "Assets/Recipe.zmodel";
+    run(&["model", "build", recipe, file, "--history", "--export-glb", "Assets/Recipe.glb"]);
+    let original = std::fs::read(root.join("Assets/CSharpStrap.glb")).unwrap();
+    assert!(std::fs::read(root.join("Assets/Recipe.glb")).unwrap() == original);
+    let catalog = run(&["model", "brush", "list", "--opts", r#"{"tag":"seam"}"#]);
+    assert_eq!(catalog["brushes"][0]["source"], "Assets/Brushes/Custom.zbrush.json");
+    let edit = r#"
+using var session=ZEngine.Modeling.ModelSession.Open("Assets/Recipe.zmodel");
+session.Step(new { op="pbr_paint",part="Body", brush="Assets/Brushes/Custom.zbrush.json", size=256,
+    radius=0.0044f, points=new float[][]{new float[]{-0.04f,0f,0.01f},new float[]{0.04f,0f,0.01f}} });
+session.Save("Assets/Recipe.zmodel");
+using var history=ZEngine.Modeling.ModelTools.History("Assets/Recipe.zmodel");
+history.RootElement.GetProperty("data").GetProperty("head").GetInt32()
+"#;
+    assert_eq!(run(&["scripts", "eval", edit])["result"], 3);
+    std::fs::remove_file(root.join("Assets/Brushes/Custom.zbrush.json")).unwrap();
+    assert_eq!(run(&["model", "history", file, "undo"])["head"], 2);
+    run(&["model", "export", file, "Assets/After.glb"]);
+    assert!(std::fs::read(root.join("Assets/After.glb")).unwrap() == original);
+    assert_eq!(run(&["model", "history", file, "redo"])["head"], 3);
+    run(&["model", "export", file, "Assets/After.glb"]);
+    assert!(std::fs::read(root.join("Assets/After.glb")).unwrap() != original);
+}

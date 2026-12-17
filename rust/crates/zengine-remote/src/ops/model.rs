@@ -8,13 +8,14 @@ use zengine_core::Json;
 use zengine_math::Vec3;
 use zengine_model::bake::{self, BakeMapKind, BakeOpts};
 use zengine_model::boolean::{self, BoolOp};
+use zengine_model::brush;
 use zengine_model::check::{self, CheckOpts};
-use zengine_model::document::{ModelDocument, ModelPart, Modifier, SkeletonBone};
+use zengine_model::document::{ModelDocument, Modifier, SkeletonBone};
 use zengine_model::glb;
 use zengine_model::lod;
 use zengine_model::modifiers;
 use zengine_model::ops::{Axis, Falloff};
-use zengine_model::primitives::{PrimitiveSpec, build_primitive};
+use zengine_model::primitives::PrimitiveSpec;
 use zengine_model::recipe::{self, Recipe, RecipeStep};
 use zengine_model::remesh::{self, VoxelRemeshOpts};
 use zengine_model::render_sheet::{self, SheetOpts};
@@ -125,6 +126,7 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
         "model.new" => op_new(ws, p, dry),
         "model.from_asset" => op_from_asset(ws, p, dry),
         "model.build" => op_build(ws, p, dry),
+        "model.brush" => op_brush(ws, p, dry),
         "model.history" => op_history(ws, p, dry),
         "model.op" => op_step(ws, p, dry),
         "model.batch" => op_batch(ws, p, dry),
@@ -138,7 +140,7 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
         "model.rig" => op_rig(ws, p, dry),
         "model.describe" => op_describe(ws, p),
         "model.schema" => Ok(schema_report()),
-        "model.validate_recipe" => Ok(validation_report(p.get("recipe").unwrap_or(&Json::Null))),
+        "model.validate_recipe" => Ok(validation_report(&ws.root, p.get("recipe").unwrap_or(&Json::Null))),
         "model.explain" => op_explain(ws, p),
         "model.repair" => op_repair(ws, p, dry),
         "model.inspect" => op_inspect(ws, p),
@@ -163,10 +165,8 @@ fn op_new(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
         _ => PrimitiveSpec::Cube { size: [1.0, 1.0, 1.0], center: [0.0, 0.0, 0.0], subdivisions: 1 },
     };
     let part_name = p.opt_str("part").unwrap_or("Body");
-    let mesh = build_primitive(&prim).map_err(map_err)?;
-    let sum = mesh.describe();
-    let mut doc = ModelDocument::new(&name);
-    doc.parts.push(ModelPart::new(part_name, mesh));
+    let doc = recipe::start(&name, Some((part_name, prim))).map_err(map_err)?;
+    let sum = doc.parts[0].mesh.describe();
     let guid = save_and_notify(ws, &doc, &abs, rel.as_deref(), dry)?;
     let path_str = rel.unwrap_or_else(|| abs.to_string_lossy().into_owned());
     Ok(report(
@@ -209,17 +209,22 @@ fn op_from_asset(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report>
 }
 
 fn op_build(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
-    let recipe: Recipe = match p.get("recipe") {
+    let mut raw: Json = match p.get("recipe") {
         Some(Json::String(file_str)) => {
             let (abs, _) = resolve_model_path(ws, file_str, None);
             let txt = std::fs::read_to_string(&abs)
                 .map_err(|e| CliError::new(Kind::NotFound, format!("cannot read recipe '{file_str}': {e}")))?;
             serde_json::from_str(&txt).map_err(|e| CliError::new(Kind::Usage, format!("invalid recipe JSON: {e}")))?
         }
-        Some(v) if v.is_object() => from_json(v, "recipe")?,
+        Some(v) if v.is_object() => v.clone(),
         _ => return err(Kind::Usage, "model.build requires 'recipe' (file path or JSON object)"),
     };
 
+    if let Some(steps) = raw.get_mut("steps") {
+        brush::Resolver::new(&ws.root).steps(steps).map_err(map_err)?;
+    }
+    let recipe: Recipe =
+        serde_json::from_value(raw).map_err(|e| CliError::new(Kind::Usage, format!("invalid recipe: {e}")))?;
     let (doc, steps) = recipe::execute_with_history(&recipe, p.bool("history")).map_err(map_err)?;
     let (out_abs, out_rel) = resolve_model_path(ws, p.str("out")?, Some("zmodel"));
     let guid = save_and_notify(ws, &doc, &out_abs, out_rel.as_deref(), dry)?;
@@ -252,6 +257,31 @@ fn op_build(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     }
 
     Ok(report(Json::Object(data), format!("Built '{}' ({} steps, {} parts)", path_str, steps.len(), doc.parts.len())))
+}
+
+fn op_brush(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let action = p.str("action")?;
+    let (out, rel) = p
+        .opt_str("out")
+        .map(|raw| {
+            let (abs, rel) = resolve_model_path(ws, raw, None);
+            (Some(abs), rel)
+        })
+        .unwrap_or_default();
+    let opts = p.get("opts").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+    let data = brush::command(&ws.root, action, p.opt_str("source"), opts, out.as_deref(), dry).map_err(map_err)?;
+    if !dry && matches!(action, "create" | "import" | "capture" | "export") {
+        notify_asset_changed(ws, rel.as_deref());
+    }
+    if action == "update"
+        && data["applied"] == true
+        && let Some(model) = data["model"].as_str()
+    {
+        let (_, rel) = resolve_model_path(ws, model, None);
+        notify_asset_changed(ws, rel.as_deref());
+    }
+    let human = serde_json::to_string_pretty(&data).unwrap();
+    Ok(report(data, human))
 }
 
 fn op_history(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
@@ -287,7 +317,10 @@ fn op_step(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
     let step_val = p.get("step").ok_or_else(|| CliError::new(Kind::Usage, "model.op requires 'step'"))?;
-    let step: RecipeStep = from_json(step_val, "step")?;
+    let mut input = step_val.clone();
+    brush::Resolver::new(&ws.root).step(&mut input).map_err(map_err)?;
+    let step: RecipeStep =
+        serde_json::from_value(input).map_err(|e| CliError::new(Kind::Usage, format!("invalid step: {e}")))?;
     let rep = recipe::execute_step(&mut doc, 0, &step).map_err(map_err)?;
     if let Some(rec) = &mut doc.recipe {
         rec.steps.push(step.clone());
@@ -300,19 +333,25 @@ fn op_step(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     ))
 }
 
+fn parse_steps(ws: &Workspace, mut input: Json) -> CliResult<Vec<RecipeStep>> {
+    brush::Resolver::new(&ws.root).steps(&mut input).map_err(map_err)?;
+    serde_json::from_value(input).map_err(|e| CliError::new(Kind::Usage, format!("invalid steps: {e}")))
+}
+
 fn op_batch(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
     let steps_val = p.get("steps").ok_or_else(|| CliError::new(Kind::Usage, "model.batch requires 'steps'"))?;
-    let steps: Vec<RecipeStep> = match steps_val {
+    let raw = match steps_val {
         Json::String(file_str) => {
             let (sabs, _) = resolve_model_path(ws, file_str, None);
             let txt = std::fs::read_to_string(&sabs)
                 .map_err(|e| CliError::new(Kind::NotFound, format!("cannot read steps '{file_str}': {e}")))?;
             serde_json::from_str(&txt).map_err(|e| CliError::new(Kind::Usage, format!("invalid steps JSON: {e}")))?
         }
-        v => from_json(v, "steps")?,
+        v => v.clone(),
     };
+    let steps = parse_steps(ws, raw)?;
     let mut reports = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let rep = recipe::execute_step(&mut doc, i, step).map_err(map_err)?;
@@ -712,7 +751,7 @@ fn op_inspect(ws: &Workspace, p: &Params) -> CliResult<Report> {
     let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
     let opts: zengine_model::inspect::Inspect =
-        p.get("opts").map(|v| from_json(v, "inspect opts")).transpose()?.unwrap_or_default();
+        p.get("opts").filter(|v| !v.is_null()).map(|v| from_json(v, "inspect opts")).transpose()?.unwrap_or_default();
     let data = opts.run(&doc, p.opt_str("part")).map_err(map_err)?;
     let human = serde_json::to_string_pretty(&data).unwrap();
     Ok(report(data, human))
@@ -747,8 +786,8 @@ pub fn schema_report() -> Report {
     report(schema.clone(), serde_json::to_string_pretty(schema).unwrap())
 }
 
-pub fn validation_report(raw: &Json) -> Report {
-    let data = zengine_model::schema::validate(raw);
+pub fn validation_report(root: &Path, raw: &Json) -> Report {
+    let data = zengine_model::schema::validate_in(root, raw);
     let human = serde_json::to_string_pretty(&data).unwrap();
     report(data, human)
 }
@@ -813,7 +852,7 @@ fn op_preview(ws: &Workspace, p: &Params) -> CliResult<Report> {
     let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
     let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
     let (out, _) = resolve_model_path(ws, p.str("out")?, Some("png"));
-    let steps: Vec<RecipeStep> = from_json(p.get("steps").unwrap_or(&Json::Null), "steps")?;
+    let steps = parse_steps(ws, p.get("steps").cloned().unwrap_or(Json::Null))?;
     let checks =
         p.get("checks").filter(|v| !v.is_null()).map(|v| from_json(v, "checks")).transpose()?.unwrap_or_default();
     let result = zengine_model::review::preview(&doc, &steps, &review_opts(p)?, &checks, &out).map_err(map_err)?;

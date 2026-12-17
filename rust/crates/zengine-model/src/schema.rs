@@ -17,6 +17,13 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     schema["properties"]["auto_smooth_deg"]["minimum"] = json!(0);
     schema["properties"]["auto_smooth_deg"]["maximum"] = json!(180);
     schema["unevaluatedProperties"] = json!(false);
+    // A project brush supplies the mode for partial per-stroke overrides.
+    schema["$defs"]["Placement"].as_object_mut().unwrap().remove("required");
+    for name in ["Stroke", "PbrPaint"] {
+        let owner = &mut schema["$defs"][name];
+        owner["if"] = json!({"properties":{"brush":{"type":"null"}}});
+        owner["then"] = json!({"properties":{"stroke":{"required":["mode"]}}});
+    }
     for step in schema["$defs"]["RecipeStep"]["oneOf"].as_array_mut().expect("tagged steps") {
         step["unevaluatedProperties"] = json!(false);
     }
@@ -155,6 +162,11 @@ fn selectors(doc: &ModelDocument, raw: &Value) -> Result<()> {
 }
 
 pub fn validate(raw: &Value) -> Value {
+    validate_in(std::path::Path::new("."), raw)
+}
+
+pub fn validate_in(root: &std::path::Path, raw: &Value) -> Value {
+    let mut brushes = crate::brush::Resolver::new(root);
     let mut issues = Vec::new();
     let mut checked = 0;
     if let Some(version) = raw.get("schema_version")
@@ -181,7 +193,16 @@ pub fn validate(raw: &Value) -> Value {
     if let Some(steps) = raw["steps"].as_array() {
         for (i, item) in steps.iter().enumerate() {
             let path = format!("$.steps[{i}]");
-            let step = match serde_json::from_value::<RecipeStep>(item.clone()) {
+            let mut input = item.clone();
+            if let Err(e) = brushes.step(&mut input) {
+                issues.push(error(&format!("{path}.brush"), e.code, e.message));
+                doc = None;
+                if issues.len() >= 64 {
+                    break;
+                }
+                continue;
+            }
+            let step = match serde_json::from_value::<RecipeStep>(input) {
                 Ok(step) => step,
                 Err(e) => {
                     let mut issue = error(&path, "step", e.to_string());
