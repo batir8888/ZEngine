@@ -314,6 +314,8 @@ impl ModelPart {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Designs {
+    #[serde(skip_serializing_if = "crate::assembly::Assembly::is_empty")]
+    pub assembly: crate::assembly::Assembly,
     pub stacks: BTreeMap<String, crate::hardware::Stack>,
     pub sketches: BTreeMap<String, crate::sketch::Sketch>,
     pub dynamics: zengine_anim::dynamics::Setup,
@@ -326,7 +328,8 @@ pub struct Designs {
 }
 impl Designs {
     fn is_empty(&self) -> bool {
-        self.stacks.is_empty()
+        self.assembly.is_empty()
+            && self.stacks.is_empty()
             && self.sketches.is_empty()
             && self.dynamics.is_empty()
             && self.anatomy.is_empty()

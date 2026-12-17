@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "name": "Adjustable bracket",
+  "materials": [
+    {"name":"Enamel","base_color":[0.11,0.28,0.45,1],"roughness":0.44},
+    {"name":"Steel","base_color":[0.55,0.58,0.63,1],"metallic":0.86,"roughness":0.34},
+    {"name":"Brass","base_color":[0.76,0.42,0.15,1],"metallic":0.78,"roughness":0.38}
+  ],
+  "steps": [
+    {"op":"parameters","values":{
+      "width":"84 cm", "height":"460 mm", "gauge":"68 mm",
+      "left":"-248 mm", "right":"248 mm", "rise":"17 mm",
+      "shaft":"49 mm", "hole":"shaft + 12 mm", "bore":"shaft + 6 mm",
+      "length":"140 mm", "longer":"length + 10 mm", "washer":"18 mm",
+      "separation":"0.5 mm", "seatZ":"-gauge / 2 - separation",
+      "shoulderZ":"seatZ - washer - separation"
+    }},
+    {"op":"define","name":"Blank","generator":{
+      "op":"sketch","depth":"=gauge",
+      "points":[["=-width/2","=-height/2"],["=width/2","=-height/2"],["=width/2","=height/2"],["=-width/2","=height/2"]]
+    }},
+    {"op":"define","name":"Punch","generator":{
+      "op":"new_part","primitive":{"kind":"cylinder","radius":"=hole","height":"=gauge * 3","segments":16},
+      "rotation_deg":["=90 deg",0,0]
+    }},
+    {"op":"define","name":"Plate","generator":{
+      "op":"boolean_stack","base":"Blank","cutters":[
+        {"part":"Punch","mode":"difference","offset":["=left","=rise",0]},
+        {"part":"Punch","mode":"difference","offset":["=right","=rise",0]}
+      ]
+    }},
+    {"op":"define","name":"Fastener","generator":{
+      "op":"hardware","item":"screw","drive":"cross","material":1,"radius":"=shaft","length":"=length"
+    }},
+    {"op":"define","name":"Seat","generator":{
+      "op":"hardware","item":"washer","material":1,"radius":"=105 mm","bore":"=bore","length":"=washer"
+    }},
+    {"op":"instance","name":"LongFastener","source":"Fastener","parameters":{"length":"longer"},"material":2},
+    {"op":"instance","name":"SecondSeat","source":"Seat","material":2},
+    {"op":"mount","name":"LeftHole","part":"Plate","at":{"kind":"cutter","cutter":0}},
+    {"op":"mount","name":"RightHole","part":"Plate","at":{"kind":"cutter","cutter":1}},
+    {"op":"mount","name":"ShaftA","part":"Fastener","at":{"kind":"rings","rings":["tip","shoulder"]}},
+    {"op":"mount","name":"ShaftB","part":"LongFastener","at":{"kind":"rings","rings":["tip","shoulder"]}},
+    {"op":"mount","name":"WasherA","part":"Seat","at":{"kind":"local","axis":"+Y"}},
+    {"op":"mount","name":"WasherB","part":"SecondSeat","at":{"kind":"local","axis":"+Y"}},
+    {"op":"mate","name":"LeftScrew","moving":"ShaftA","target":"LeftHole","kind":"coaxial","flip":true,"gap":"shoulderZ + length"},
+    {"op":"mate","name":"LeftSeat","moving":"WasherA","target":"LeftHole","kind":"coaxial","flip":true,"gap":"seatZ"},
+    {"op":"mate","name":"RightScrew","moving":"ShaftB","target":"RightHole","kind":"coaxial","flip":true,"gap":"shoulderZ + longer"},
+    {"op":"mate","name":"RightSeat","moving":"WasherB","target":"RightHole","kind":"coaxial","flip":true,"gap":"seatZ"}
+  ]
+}

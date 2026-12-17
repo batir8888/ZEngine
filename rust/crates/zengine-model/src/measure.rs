@@ -16,6 +16,7 @@ use zengine_math::{Aabb, Quat, Vec3};
 #[serde(untagged, deny_unknown_fields)]
 pub enum Point {
     Position([f32; 3]),
+    Mount { mount: String },
     Vertex { part: String, vertex: VertId },
     Face { part: String, face: FaceId },
     Origin { part: String },
@@ -25,6 +26,7 @@ impl Point {
     fn resolve(&self, doc: &ModelDocument) -> Result<Vec3> {
         let name = match self {
             Self::Position(p) => return Ok(v(*p)),
+            Self::Mount { mount } => return Ok(crate::assembly::frame(doc, mount)?.origin),
             Self::Vertex { part, .. } | Self::Face { part, .. } | Self::Origin { part } => part,
         };
         let part = doc.part_or_default(Some(name))?;
@@ -50,7 +52,10 @@ impl Point {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AxisRef {
+    #[serde(default)]
     part: String,
+    #[serde(default)]
+    mount: Option<String>,
     #[serde(default)]
     axis: Option<Axis>,
     #[serde(default)]
@@ -62,7 +67,22 @@ pub struct AxisRef {
 }
 
 impl AxisRef {
-    fn resolve(&self, doc: &ModelDocument) -> Result<(Vec3, Vec3)> {
+    pub(crate) fn for_mount(part: &str, axis: Option<Axis>, rings: Option<[String; 2]>, cutter: Option<usize>) -> Self {
+        Self { part: part.into(), mount: None, axis, rings, cutter, origin: None }
+    }
+    pub(crate) fn resolve(&self, doc: &ModelDocument) -> Result<(Vec3, Vec3)> {
+        if let Some(name) = &self.mount {
+            if !self.part.is_empty()
+                || self.rings.is_some()
+                || self.origin.is_some()
+                || self.axis.is_some()
+                || self.cutter.is_some()
+            {
+                return Err(ModelError::invalid("use a named mount alone as a measurement axis"));
+            }
+            let frame = crate::assembly::frame(doc, name)?;
+            return Ok((frame.origin, frame.z));
+        }
         let part = doc.part_or_default(Some(&self.part))?;
         let world = doc.world_transform(part).0;
         let origin = v(self.origin.unwrap_or_default());

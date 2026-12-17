@@ -180,3 +180,54 @@ fn bake_export_maps_and_profile_default_model_lods() {
     assert_eq!(levels.len(), 4);
     assert!(levels[3]["indices"].as_u64().unwrap() < levels[0]["indices"].as_u64().unwrap());
 }
+
+#[test]
+fn bracket_parameter_preview_commit_and_cycle_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let proj = dir.path().join("Assembly");
+    let status = Command::new(zengine_bin())
+        .args(["project", "new", proj.to_str().unwrap(), "--empty", "--json"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/modeling/bracket-assembly.json");
+    let model = "Assets/Bracket.zmodel";
+    let validation = run_json(&proj, &["model", "validate-recipe", recipe.to_str().unwrap()]);
+    assert_eq!(validation["data"]["passed"], true, "{validation}");
+    run_json(&proj, &["model", "build", recipe.to_str().unwrap(), model, "--history"]);
+    let change = r#"{"op":"parameters","values":{"left":"-228 mm"}}"#;
+    let before = std::fs::read(proj.join(model)).unwrap();
+    let image = proj.join("before-after.png");
+    let preview = run_json(
+        &proj,
+        &[
+            "model",
+            "preview",
+            model,
+            change,
+            image.to_str().unwrap(),
+            "--opts",
+            r#"{"views":["front"],"tile_size":192,"mode":"color","wireframe":false}"#,
+        ],
+    );
+    assert_eq!(preview["data"]["check"]["passed"], true, "{preview}");
+    assert!(image.is_file());
+    assert!(std::fs::read(proj.join(model)).unwrap() == before);
+    let response = run_json(&proj, &["model", "op", model, change]);
+    assert_eq!(response["data"]["updated_parts"], serde_json::json!(["Plate", "Fastener", "Seat"]));
+    let graph = run_json(&proj, &["model", "describe", model]);
+    assert_eq!(graph["data"]["assembly"]["parameters"]["left"]["unit"], "m");
+    let query = r#"{"kind":"distance","points":[{"mount":"LeftHole"},{"mount":"RightHole"}]}"#;
+    let measurements = run_json(&proj, &["model", "measure", model, "--opts", query]);
+    assert!((measurements["data"]["measurements"][0]["value"].as_f64().unwrap() - 0.476).abs() < 1e-6);
+    let after = std::fs::read(proj.join(model)).unwrap();
+    let bad = Command::new(zengine_bin())
+        .arg("-p")
+        .arg(&proj)
+        .args(["--json", "model", "op", model, r#"{"op":"parameters","values":{"left":"right","right":"left"}}"#])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stdout).contains("cyclic parameter"));
+    assert!(std::fs::read(proj.join(model)).unwrap() == after);
+}

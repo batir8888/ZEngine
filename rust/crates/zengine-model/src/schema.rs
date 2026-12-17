@@ -27,9 +27,83 @@ static SCHEMA: LazyLock<Value> = LazyLock::new(|| {
     for step in schema["$defs"]["RecipeStep"]["oneOf"].as_array_mut().expect("tagged steps") {
         step["unevaluatedProperties"] = json!(false);
     }
+    generators(&mut schema);
     schema["x-zengine-units"] = json!({"length":"m","angle":"deg","project_paint":"frame pixels","time":"s"});
     schema
 });
+
+/// Reuse the normal recipe grammar, including each primitive discriminator,
+/// while allowing expressions only at numeric positions in a generator.
+fn generators(schema: &mut Value) {
+    type Defs = serde_json::Map<String, Value>;
+
+    fn expressions(node: &mut Value, defs: &Defs, cloned: &mut Defs) {
+        let numeric = |ty: &Value| matches!(ty.as_str(), Some("number" | "integer"));
+        if numeric(&node["type"]) || node["type"].as_array().is_some_and(|a| a.iter().any(numeric)) {
+            *node = json!({"anyOf":[node,{"type":"string","pattern":"^=.+"}]});
+            return;
+        }
+        if let Some(key) = node["$ref"].as_str().and_then(|r| r.strip_prefix("#/$defs/")) {
+            let name = format!("Parametric{key}");
+            if !cloned.contains_key(&name) {
+                let mut target = defs[key].clone();
+                cloned.insert(name.clone(), Value::Null);
+                expressions(&mut target, defs, cloned);
+                cloned.insert(name.clone(), target);
+            }
+            node["$ref"] = json!(format!("#/$defs/{name}"));
+        }
+        match node {
+            Value::Object(o) => {
+                for child in o.values_mut() {
+                    expressions(child, defs, cloned);
+                }
+            }
+            Value::Array(a) => {
+                for child in a {
+                    expressions(child, defs, cloned);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let defs = schema["$defs"].as_object_mut().unwrap();
+    let mut cloned = Defs::new();
+    let mut choices = Vec::new();
+    for op in defs["RecipeStep"]["oneOf"].as_array().unwrap() {
+        if !op["properties"]["op"]["const"].as_str().is_some_and(|s| crate::assembly::GENERATORS.contains(&s)) {
+            continue;
+        }
+        let mut step = op.clone();
+        if let Some(key) = step["$ref"].as_str().and_then(|r| r.strip_prefix("#/$defs/")) {
+            let refer = &defs[key];
+            step.as_object_mut().unwrap().remove("$ref");
+            step["properties"].as_object_mut().unwrap().extend(refer["properties"].as_object().unwrap().clone());
+            step["required"]
+                .as_array_mut()
+                .unwrap()
+                .extend(refer["required"].as_array().into_iter().flatten().cloned());
+        }
+        step["properties"].as_object_mut().unwrap().remove("name");
+        step["required"].as_array_mut().unwrap().retain(|v| v != "name");
+        expressions(&mut step, defs, &mut cloned);
+        choices.push(step);
+    }
+    defs.extend(cloned);
+    defs.insert("Generator".into(), json!({"oneOf":choices}));
+    let generator = json!({"$ref":"#/$defs/Generator"});
+    if let Some(define) = defs.get_mut("Define") {
+        define["properties"]["generator"] = generator;
+    } else if let Some(define) = defs.get_mut("RecipeStep").unwrap()["oneOf"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["properties"]["op"]["const"] == "define")
+    {
+        define["properties"]["generator"] = generator;
+    }
+}
 
 pub fn recipe_schema() -> &'static Value {
     &SCHEMA
@@ -122,6 +196,15 @@ fn fields(schema: &Value, value: &Value, path: &str, issues: &mut Vec<Diagnostic
             }
         }
     }
+}
+
+pub(crate) fn check_generator(generator: &Value) -> Result<()> {
+    let mut issues = Vec::new();
+    fields(&SCHEMA["$defs"]["RecipeStep"], generator, "generator", &mut issues);
+    if let Some(issue) = issues.first() {
+        return Err(ModelError::invalid(format!("{}: {}", issue.path, issue.message)));
+    }
+    Ok(())
 }
 
 fn selectors(doc: &ModelDocument, raw: &Value) -> Result<()> {
