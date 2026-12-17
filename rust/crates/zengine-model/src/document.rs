@@ -506,6 +506,8 @@ impl ModelDocument {
 
 #[derive(Serialize, Deserialize)]
 struct WireDocument {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    brush_masks: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::history::History::is_empty")]
     history: crate::history::History,
     version: u32,
@@ -766,9 +768,13 @@ impl WireDocument {
                 data_base64: base64::encode(&t.png_bytes),
             })
             .collect();
+        let mut recipe = doc.recipe.clone();
+        let mut history = doc.history.clone();
+        let brush_masks = crate::brush::pool::pack(&mut recipe, &mut history)?;
         Ok(Self {
             version: doc.version,
-            history: doc.history.clone(),
+            brush_masks,
+            history,
             name: doc.name.clone(),
             auto_smooth_deg: doc.auto_smooth_deg,
             parts,
@@ -777,12 +783,13 @@ impl WireDocument {
             skeleton: doc.skeleton.clone(),
             motion: doc.motion.clone(),
             designs: doc.designs.clone(),
-            recipe: doc.recipe.clone(),
+            recipe,
         })
     }
 
-    fn into_doc(self) -> Result<ModelDocument> {
+    fn into_doc(mut self) -> Result<ModelDocument> {
         self.history.validate()?;
+        crate::brush::pool::unpack(&mut self.recipe, &mut self.history, &self.brush_masks)?;
         let mut parts = Vec::with_capacity(self.parts.len());
         for wp in self.parts {
             let wm = if let Some(m) = wp.mesh {

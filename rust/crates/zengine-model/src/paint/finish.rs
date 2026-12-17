@@ -100,6 +100,7 @@ impl Decal {
         stamp.validate()?;
         let [x, y, w, h] = stamp.rect;
         let stroke = Stroke {
+            brush: None,
             stroke: None,
             path: BrushPath {
                 points: vec![[x + w * 0.5, y + h * 0.5, 0.]],

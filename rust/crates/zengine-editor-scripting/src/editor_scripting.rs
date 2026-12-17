@@ -602,20 +602,18 @@ fn model_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut
     match s {
         "editor.model.session.new" => {
             let name = if a1.is_empty() { "Model" } else { a1 };
-            let mut doc = zengine_model::ModelDocument::new(name);
-            if !a2.trim().is_empty() {
-                match serde_json::from_str::<zengine_model::primitives::PrimitiveSpec>(a2)
-                    .map_err(|e| e.to_string())
-                    .and_then(|spec| zengine_model::primitives::build_primitive(&spec).map_err(|e| e.to_string()))
-                {
-                    Ok(mesh) => doc.parts.push(zengine_model::ModelPart::new("Body", mesh)),
-                    Err(msg) => {
-                        *r = 0.0;
-                        *out = err_json(&msg);
-                        return true;
-                    }
+            let initial = (!a2.trim().is_empty()).then(|| serde_json::from_str(a2).map(|p| ("Body", p))).transpose();
+            let doc = match initial
+                .map_err(|e| e.to_string())
+                .and_then(|p| zengine_model::recipe::start(name, p).map_err(|e| e.message))
+            {
+                Ok(doc) => doc,
+                Err(msg) => {
+                    *r = 0.0;
+                    *out = err_json(&msg);
+                    return true;
                 }
-            }
+            };
             let id = MODEL_SESSIONS.with(|st| {
                 let mut st = st.borrow_mut();
                 let id = st.next_id;
@@ -652,23 +650,38 @@ fn model_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut
         }
         "editor.model.session.step" => {
             let id: u32 = a1.parse().unwrap_or(0);
-            let step: zengine_model::recipe::RecipeStep = match serde_json::from_str(a2) {
-                Ok(v) => v,
-                Err(err) => {
-                    *out = err_json(&format!("invalid step JSON: {err}"));
-                    return true;
-                }
-            };
+            let root = e.db().borrow().project_root().to_owned();
+            let step: zengine_model::recipe::RecipeStep =
+                match serde_json::from_str(a2).map_err(|err| err.to_string()).and_then(|mut raw| {
+                    zengine_model::brush::Resolver::new(&root).step(&mut raw).map_err(|e| e.message)?;
+                    serde_json::from_value(raw).map_err(|err| err.to_string())
+                }) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        *out = err_json(&format!("invalid step JSON: {err}"));
+                        return true;
+                    }
+                };
             MODEL_SESSIONS.with(|st| {
                 let mut st = st.borrow_mut();
                 let Some(doc) = st.docs.get_mut(&id) else {
                     *out = err_json("invalid model session id");
                     return;
                 };
-                match zengine_model::recipe::execute_step(doc, 0, &step) {
+                // An edit and its history entry must either both succeed or both be discarded.
+                let mut staging = (!doc.history.is_empty()).then(|| doc.clone());
+                let target = staging.as_mut().unwrap_or(doc);
+                match zengine_model::recipe::execute_step(target, 0, &step) {
                     Ok(rep) => {
-                        if let Some(recipe) = &mut doc.recipe {
-                            recipe.steps.push(step);
+                        if let Some(recipe) = &mut target.recipe {
+                            recipe.steps.push(step.clone());
+                        }
+                        if let Err(e) = target.record_edit(&rep.op, std::slice::from_ref(&step)) {
+                            *out = err_json(&e.message);
+                            return;
+                        }
+                        if let Some(next) = staging {
+                            *doc = next;
                         }
                         *r = 1.0;
                         *out = ok_json(serde_json::to_value(&rep).unwrap_or_default());
@@ -679,8 +692,13 @@ fn model_service(e: &Engine, s: &str, a1: &str, a2: &str, r: &mut f32, out: &mut
         }
         "editor.model.session.check" => {
             let id: u32 = a1.parse().unwrap_or(0);
-            let opts: zengine_model::check::CheckOpts =
-                if a2.trim().is_empty() { Default::default() } else { serde_json::from_str(a2).unwrap_or_default() };
+            let opts = match serde_json::from_str(if a2.trim().is_empty() { "{}" } else { a2 }) {
+                Ok(opts) => opts,
+                Err(err) => {
+                    *out = err_json(&format!("invalid model check options: {err}"));
+                    return true;
+                }
+            };
             MODEL_SESSIONS.with(|st| {
                 let st = st.borrow();
                 let Some(doc) = st.docs.get(&id) else {

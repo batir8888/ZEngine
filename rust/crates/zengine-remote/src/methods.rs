@@ -626,6 +626,19 @@ pub const METHODS: &[Method] = &[
         ]
     ),
     m!(
+        "model.brush",
+        Assets,
+        true,
+        "Browse, create, inspect, preview, export and update texture brushes",
+        [
+            req("action", "string", "list | create | inspect | import | capture | preview | export | users | update"),
+            opt("source", "string", "builtin:<id>, project brush, PNG, matrix or model"),
+            opt("opts", "object", "Import, capture or preview settings"),
+            opt("out", "string", "Destination .zbrush.json or PNG path"),
+            DRY,
+        ]
+    ),
+    m!(
         "model.history",
         Assets,
         true,

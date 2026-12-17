@@ -129,6 +129,8 @@ pub enum Blend {
 
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stroke {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush: Option<crate::brush::BrushRef>,
     /// Omit to keep the original continuous footprint with a path-anchored alpha.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<Placement>,
@@ -624,6 +626,8 @@ pub fn displace(
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PbrPaint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush: Option<crate::brush::BrushRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<Placement>,
     #[serde(default)]
     pub stabilize: f32,
@@ -681,6 +685,7 @@ impl PbrPaint {
                 continue;
             }
             let stroke = Stroke {
+                brush: self.brush.clone(),
                 stroke: self.stroke.clone(),
                 wear: self.wear.clone(),
                 decal: None,

@@ -494,6 +494,30 @@ pub struct StepReport {
     pub details: BTreeMap<String, usize>,
 }
 
+/// Initialize an interactive authoring session with replayable source steps.
+pub fn start(name: &str, initial: Option<(&str, PrimitiveSpec)>) -> Result<ModelDocument> {
+    let steps = initial
+        .into_iter()
+        .map(|(part, primitive)| RecipeStep::NewPart {
+            name: part.to_owned(),
+            primitive,
+            role: PartRole::default(),
+            parent: None,
+            position: [0.; 3],
+            rotation_deg: [0.; 3],
+            scale: [1.; 3],
+        })
+        .collect();
+    execute_recipe(&Recipe {
+        schema_version: Some(crate::schema::VERSION),
+        name: name.into(),
+        auto_smooth_deg: default_auto_smooth(),
+        steps,
+        ..Default::default()
+    })
+    .map(|(doc, _)| doc)
+}
+
 /// Executes a full `Recipe` from scratch into a `ModelDocument`.
 pub fn execute_recipe(recipe: &Recipe) -> Result<(ModelDocument, Vec<StepReport>)> {
     execute_with_history(recipe, false)

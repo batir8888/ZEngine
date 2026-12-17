@@ -1596,6 +1596,21 @@ pub enum ModelCmd {
         #[command(flatten)]
         w: DryRun,
     },
+    /// Browse and create texture brushes or preview a stroke on a temporary surface
+    Brush {
+        /// list | create | inspect | import | capture | preview | export | users | update
+        action: String,
+        /// builtin:<id>, .zbrush.json or an input PNG, matrix or .zmodel
+        source: Option<String>,
+        /// Destination .zbrush.json or PNG
+        #[arg(long)]
+        out: Option<String>,
+        /// Brush definition, search or preview settings as JSON or @file.json
+        #[arg(long)]
+        opts: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
     /// List, inspect, name or switch revisions stored inside a .zmodel
     History {
         model: String,
@@ -1926,6 +1941,7 @@ impl ModelCmd {
             ModelCmd::New { .. } => "new",
             ModelCmd::FromAsset { .. } => "from-asset",
             ModelCmd::Build { .. } => "build",
+            ModelCmd::Brush { .. } => "brush",
             ModelCmd::History { .. } => "history",
             ModelCmd::Op { .. } => "op",
             ModelCmd::Batch { .. } => "batch",

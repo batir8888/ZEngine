@@ -180,12 +180,12 @@ fn xyz(p: Vec3) -> [f32; 3] {
 
 /// Renders a multi-view contact sheet of a `ModelDocument` and writes it to `out_png`.
 pub fn render_document_sheet(doc: &ModelDocument, opts: &SheetOpts, out_png: &Path) -> Result<SheetReport> {
-    let (report, image) = document_image(doc, opts)?;
+    let (report, image) = document_image(doc, opts, false)?;
     save(&image, out_png)?;
     Ok(report)
 }
 
-fn document_image(doc: &ModelDocument, opts: &SheetOpts) -> Result<(SheetReport, RgbImage)> {
+pub(crate) fn document_image(doc: &ModelDocument, opts: &SheetOpts, capture: bool) -> Result<(SheetReport, RgbImage)> {
     let mut combined = BMesh::new();
     let mut owners = Vec::new();
     let mut tracks = BTreeMap::new();
@@ -288,7 +288,7 @@ fn document_image(doc: &ModelDocument, opts: &SheetOpts) -> Result<(SheetReport,
             });
         }
     }
-    let (mut report, image) = render_sheet(&combined, opts, weight_bone_idx, palette)?;
+    let (mut report, image) = render_sheet(&combined, opts, weight_bone_idx, palette, capture)?;
     if !opts.ik.is_empty() || !doc.motion.is_empty() {
         report.solved_pose = state.pose.clone();
         report.solved_morphs = state.morph_weights.clone();
@@ -323,7 +323,7 @@ pub fn render_mesh_sheet(
     weight_bone_idx: Option<usize>,
     out_png: &Path,
 ) -> Result<SheetReport> {
-    let (report, image) = render_sheet(mesh, opts, weight_bone_idx, Vec::new())?;
+    let (report, image) = render_sheet(mesh, opts, weight_bone_idx, Vec::new(), false)?;
     save(&image, out_png)?;
     Ok(report)
 }
@@ -333,6 +333,7 @@ fn render_sheet(
     opts: &SheetOpts,
     weight_bone_idx: Option<usize>,
     palette: Vec<Swatch>,
+    capture: bool,
 ) -> Result<(SheetReport, RgbImage)> {
     let summary = mesh.describe();
     let tile = opts.tile_size.clamp(128, 2048);
@@ -422,7 +423,7 @@ fn render_sheet(
                 samples.insert((y - gy) * tile + x - gx, None);
             }
         }
-        let (mut tile_img, depth) = render_tile(&scene, &cam, tile, opts.mode, opts.wireframe, &mut samples);
+        let (mut tile_img, depth) = render_tile(&scene, &cam, tile, opts.mode, opts.wireframe, &mut samples, capture);
         if let Some(mask) = masks.get(idx) {
             let (diff, mut score) = mask.compare(&depth, tile, &cam.label)?;
             let config = opts.compare.as_ref().unwrap();
@@ -442,8 +443,9 @@ fn render_sheet(
             }
         }
         blit_tile(&mut sheet, &tile_img, gx, gy);
-        // Panel border
-        draw_rect_outline(&mut sheet, gx, gy, tile, tile, Rgb([60, 64, 74]));
+        if !capture {
+            draw_rect_outline(&mut sheet, gx, gy, tile, tile, Rgb([60, 64, 74]));
+        }
     }
 
     // Blit reference tiles.
@@ -506,7 +508,7 @@ fn render_sheet(
     ))
 }
 
-fn save(sheet: &RgbImage, out_png: &Path) -> Result<()> {
+pub(crate) fn save(sheet: &RgbImage, out_png: &Path) -> Result<()> {
     if let Some(parent) = out_png.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -530,8 +532,8 @@ pub(crate) fn pair(
     if !(1..=8).contains(&opts.views.len()) || !opts.refs.is_empty() || opts.compare.is_some() {
         return Err(ModelError::invalid("comparison sheets need one to eight views and no external references"));
     }
-    let (_, left) = document_image(before, opts)?;
-    let (_, right) = document_image(after, opts)?;
+    let (_, left) = document_image(before, opts, false)?;
+    let (_, right) = document_image(after, opts, false)?;
     let w = left.width();
     let mut sheet = RgbImage::from_pixel(w * 2, left.height() + 32, Rgb([21, 24, 30]));
     image::imageops::replace(&mut sheet, &left, 0, 32);
@@ -899,7 +901,7 @@ impl PreviewCache {
     }
 
     pub(crate) fn preview(&self, cam: &Camera, tile: u32, wire: bool) -> (RgbImage, Vec<f32>) {
-        render_tile(&self.scene, cam, tile, SheetMode::Clay, wire, &mut BTreeMap::new())
+        render_tile(&self.scene, cam, tile, SheetMode::Clay, wire, &mut BTreeMap::new(), false)
     }
 }
 
@@ -910,12 +912,13 @@ fn render_tile(
     mode: SheetMode,
     wireframe: bool,
     samples: &mut BTreeMap<u32, Option<SurfaceHit>>,
+    capture: bool,
 ) -> (RgbImage, Vec<f32>) {
     let bg = match mode {
         SheetMode::Wireframe => Rgb([242, 244, 248]),
         _ => Rgb([42, 46, 54]),
     };
-    let mut img = RgbImage::from_pixel(size, size, bg);
+    let mut img = RgbImage::from_pixel(size, size, if capture { Rgb([0; 3]) } else { bg });
     let mut zbuf = vec![f32::INFINITY; (size * size) as usize];
     let sz_f = size as f32;
 
@@ -1071,6 +1074,10 @@ fn render_tile(
         }
     }
 
+    // A captured brush must not include labels, the scale bar or an axis triad.
+    if capture {
+        return (img, zbuf);
+    }
     // View label + axis triad
     draw_text(&mut img, 10, 10, &cam.label, 2, Rgb([235, 240, 248]));
     draw_axis_triad(&mut img, cam, size);
@@ -1252,7 +1259,7 @@ fn draw_rect_outline(img: &mut RgbImage, x: u32, y: u32, w: u32, h: u32, col: Rg
 
 // ------------------------------------------------------------------ compact 5x7 ASCII pixel font
 
-fn draw_text(img: &mut RgbImage, mut x: u32, y: u32, text: &str, scale: u32, col: Rgb<u8>) {
+pub(crate) fn draw_text(img: &mut RgbImage, mut x: u32, y: u32, text: &str, scale: u32, col: Rgb<u8>) {
     let (iw, ih) = (img.width(), img.height());
     let sc = scale.max(1);
     for ch in text.chars() {

@@ -12,6 +12,7 @@ pub mod bake;
 pub mod bmesh;
 pub mod bmesh_bvh;
 pub mod boolean;
+pub mod brush;
 pub mod check;
 pub mod collision;
 pub mod contour;

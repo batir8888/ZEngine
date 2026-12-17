@@ -79,7 +79,7 @@ pub(super) struct Coverage {
 }
 
 impl Placement {
-    fn validate(&self, screen: bool) -> Result<()> {
+    pub(crate) fn validate(&self, screen: bool) -> Result<()> {
         if self.step_s.is_some() && self.mode != Mode::Spray {
             return Err(ModelError::invalid("step_s requires spray mode"));
         }
