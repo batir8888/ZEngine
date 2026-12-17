@@ -16,7 +16,7 @@ mod transform;
 
 pub use archive::{Archive, JsonReader, JsonWriter, PropInfo, p, p_asset, p_range};
 pub use component::{Component, ComponentRegistry};
-pub use delta::{ComponentRecord, ObjectRecord, SceneDelta};
+pub use delta::{ComponentRecord, DeltaConflict, ObjectRecord, SceneDelta};
 pub use scene::{
     DONT_DESTROY_SCENE, GameObject, INSTANCE_CHUNK, InstanceBatch, Scene, SceneListener, SceneSettings,
     StructureChange, SubtreeChange, static_flags,

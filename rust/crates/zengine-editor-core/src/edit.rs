@@ -180,12 +180,17 @@ impl EditorApp {
 
     /// Immediately records any pending scene changes as an undo step `label`. Returns whether anything changed.
     pub(crate) fn commit_undo_now(&mut self, label: &str) -> bool {
+        self.commit_undo_for(label, None)
+    }
+
+    /// Immediately records any pending scene changes as an undo step attributed to `agent_id`.
+    pub(crate) fn commit_undo_for(&mut self, label: &str, agent_id: Option<&str>) -> bool {
         let mut scene = self.engine.scene().borrow_mut();
         if scene.has_recorded_prefab_changes() {
             let mut db = self.engine.db().borrow_mut();
             zengine_assets::prefab::refresh_overrides(&mut db, &mut scene);
         }
-        self.undo.commit(&mut scene, label)
+        self.undo.commit_for(&mut scene, label, agent_id)
     }
 
     /// Records the undo step of this frame's changes once no mouse button or item is held.

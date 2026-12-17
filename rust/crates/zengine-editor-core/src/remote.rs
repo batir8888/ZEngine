@@ -14,16 +14,22 @@
 //!   (`--rpc <method> --rpc-params <json> --rpc-result <file>`, [`EditorApp::run_rpc_batch`]): the CLI starts one when
 //!   no editor has the project open, and both answer through the same code.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::json;
 use zengine_core::{Json, log_error, log_info};
+use zengine_editor_ui::undo::{SelectiveUndoError, UndoStack};
 use zengine_engine::{PlayState, ProjectSettings};
 use zengine_remote::methods::{self, Scope};
+use zengine_remote::ops::workspace::{SceneFile, find_object, object_path};
 use zengine_remote::ops::{self, Params, Workspace};
 use zengine_remote::scripts as script_results;
-use zengine_remote::{CallMeta, CliError, CliResult, Config, Incoming, Kind, Report, Server, err, protocol};
+use zengine_remote::{
+    CallMeta, CliError, CliResult, Config, Incoming, Kind, LeaseTable, Report, Server, err, protocol,
+};
+use zengine_scene::Scene;
 
 use crate::app::{Dialog, EDITOR_VERSION, EditorApp, build_id};
 
@@ -52,10 +58,22 @@ enum Pending {
     },
 }
 
+/// Non-open scene kept in memory for multi-agent concurrent editing without global `scene.open` switches.
+pub struct CachedScene {
+    pub file: SceneFile,
+    pub dirty: bool,
+    pub file_mtime: Option<SystemTime>,
+    pub undo: UndoStack,
+}
+
 #[derive(Default)]
 pub struct State {
     pub server: Option<Server>,
     pending: Vec<Pending>,
+    /// Active TTL scope leases for multi-agent conflict prevention.
+    pub leases: LeaseTable,
+    /// In-memory document cache for non-open scenes edited via RPC (`scene: "Assets/..."`).
+    pub scenes: HashMap<String, CachedScene>,
 }
 
 /// Width and height of a PNG file (its IHDR chunk).
@@ -227,6 +245,18 @@ impl EditorApp {
             json!({"canUndo": self.undo.can_undo(), "canRedo": self.undo.can_redo(), "label": self.undo.undo_label()}),
         );
         o.insert("selection".into(), json!(self.selected_objects()));
+        let active_leases = self.remote.leases.active_count_at(Instant::now());
+        o.insert("activeLeases".into(), json!(active_leases));
+        if !self.remote.scenes.is_empty() {
+            let mut cached: Vec<Json> = self
+                .remote
+                .scenes
+                .iter()
+                .map(|(p, c)| json!({"path": p, "rev": c.file.scene.revision(), "dirty": c.dirty}))
+                .collect();
+            cached.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+            o.insert("cachedScenes".into(), Json::Array(cached));
+        }
         j
     }
 
@@ -357,6 +387,13 @@ impl EditorApp {
             let r = self.remote_batch_apply(&params, &meta);
             return inc.reply(r);
         }
+        if matches!(inc.method.as_str(), "lease.acquire" | "lease.renew" | "lease.release" | "lease.list") {
+            let method = inc.method.clone();
+            let params = inc.params.clone();
+            let meta = inc.meta.clone();
+            let r = self.remote_lease_call(&method, &params, &meta);
+            return inc.reply(r);
+        }
         let Some(m) = methods::find(&inc.method) else {
             let m = inc.method.clone();
             return inc.reply(err(Kind::NotFound, format!("Unknown method '{m}'")));
@@ -418,8 +455,8 @@ impl EditorApp {
                 return self.remote_compile(inc);
             }
             _ => match m.scope {
-                Scope::Editor => self.remote_editor_call(name, &params),
-                Scope::Scripts => self.remote_scripts_call(name, &params),
+                Scope::Editor => self.remote_editor_call(name, &params, &meta),
+                Scope::Scripts => self.remote_scripts_call_with_meta(name, &params, &meta),
                 Scope::Player => err(
                     Kind::NotFound,
                     format!("{name} is answered by a running game (`zengine run --remote`), not the editor"),
@@ -433,24 +470,32 @@ impl EditorApp {
 
     fn remote_quit(&mut self, params: &Json) -> CliResult<Report> {
         let (save, force) = (params["save"].as_bool().unwrap_or(false), params["force"].as_bool().unwrap_or(false));
-        let dirty = self.has_project && self.engine.scene_dirty();
+        let open_dirty = self.has_project && self.engine.scene_dirty();
+        let dirty_cached: Vec<String> =
+            self.remote.scenes.iter().filter(|(_, c)| c.dirty).map(|(p, _)| p.clone()).collect();
+        let dirty = open_dirty || !dirty_cached.is_empty();
         let mut saved = false;
         if dirty && save {
             if !self.editing() {
                 self.exit_play();
             }
-            self.save_current_scene(false);
-            saved = !self.engine.scene_dirty();
-            if !saved {
-                return err(Kind::Internal, "Could not save the scene; nothing was closed");
+            if open_dirty {
+                self.save_current_scene(false);
+                if self.engine.scene_dirty() {
+                    return err(Kind::Internal, "Could not save the scene; nothing was closed");
+                }
             }
+            for p in &dirty_cached {
+                self.flush_cached_scene(p)?;
+            }
+            saved = true;
         } else if dirty && !force {
-            let path = self.scene().path.clone();
+            let path = if open_dirty { self.scene().path.clone() } else { dirty_cached.join(", ") };
             return Err(CliError::new(
                 Kind::UnsavedChanges,
                 format!(
-                    "The open scene{} has unsaved changes: `zengine editor stop --save` saves them, --force discards them",
-                    if path.is_empty() { String::new() } else { format!(" {path}") }
+                    "Unsaved scene changes ({}): `zengine editor stop --save` saves them, --force discards them",
+                    if path.is_empty() { "Untitled" } else { &path }
                 ),
             ));
         }
@@ -464,8 +509,66 @@ impl EditorApp {
         .human("The editor is closing"))
     }
 
+    /// TTL scope lease management (`lease.acquire`, `lease.renew`, `lease.release`, `lease.list`).
+    fn remote_lease_call(&mut self, method: &str, p: &Json, meta: &CallMeta) -> CliResult<Report> {
+        if !self.has_project {
+            return err(Kind::Unreachable, "The editor has not opened the project yet");
+        }
+        let now = Instant::now();
+        match method {
+            "lease.acquire" => {
+                let Some(owner) = meta.agent_id.as_deref() else {
+                    return err(
+                        Kind::Usage,
+                        "lease.acquire requires agentId (X-ZEngine-Agent header or agentId param)",
+                    );
+                };
+                let scope = p["scope"].as_str().unwrap_or("");
+                let ttl = p["ttlSecs"].as_u64();
+                let reason = p["reason"].as_str();
+                let (lease, renewed) = self.remote.leases.acquire(owner, scope, ttl, reason)?;
+                let mut data = lease.to_json(now);
+                if let Json::Object(o) = &mut data {
+                    o.insert("renewed".into(), json!(renewed));
+                }
+                let verb = if renewed { "Renewed" } else { "Acquired" };
+                Ok(Report::new(data).human(format!("{verb} lease {} on {}", lease.id, lease.scope)))
+            }
+            "lease.renew" => {
+                let Some(owner) = meta.agent_id.as_deref() else {
+                    return err(Kind::Usage, "lease.renew requires agentId (X-ZEngine-Agent header or agentId param)");
+                };
+                let lease = self.remote.leases.renew(
+                    owner,
+                    p["leaseId"].as_str(),
+                    p["scope"].as_str(),
+                    p["ttlSecs"].as_u64(),
+                )?;
+                Ok(Report::new(lease.to_json(now)).human(format!("Renewed lease {} on {}", lease.id, lease.scope)))
+            }
+            "lease.release" => {
+                let released = self.remote.leases.release(
+                    meta.agent_id.as_deref(),
+                    p["leaseId"].as_str(),
+                    p["scope"].as_str(),
+                    p["all"].as_bool().unwrap_or(false),
+                    p["force"].as_bool().unwrap_or(false),
+                )?;
+                let count = released.len();
+                Ok(Report::new(json!({"released": released, "count": count}))
+                    .human(format!("Released {count} lease(s)")))
+            }
+            "lease.list" => {
+                let leases = self.remote.leases.list(p["owner"].as_str(), p["scope"].as_str())?;
+                let count = leases.len();
+                Ok(Report::new(json!({"count": count, "leases": leases})).human(format!("{count} active lease(s)")))
+            }
+            _ => err(Kind::NotFound, format!("Unknown method '{method}'")),
+        }
+    }
+
     /// Methods on the editor itself.
-    fn remote_editor_call(&mut self, name: &str, p: &Json) -> CliResult<Report> {
+    fn remote_editor_call(&mut self, name: &str, p: &Json, meta: &CallMeta) -> CliResult<Report> {
         if !self.has_project {
             return err(Kind::Unreachable, "The editor has not opened the project yet");
         }
@@ -477,33 +580,7 @@ impl EditorApp {
                 }
                 Ok(Report::new(json!({"command": c})).human(format!("Ran '{c}'")))
             }
-            "editor.undo" | "editor.redo" => {
-                let undo = name == "editor.undo";
-                if !self.editing() {
-                    return err(Kind::Usage, "Undo works in Edit Mode only (zengine play stop)");
-                }
-                self.flush_pending_undo();
-                let label = if undo {
-                    self.undo.undo_label().to_owned()
-                } else {
-                    self.undo.redo_labels().last().cloned().unwrap_or_default()
-                };
-                let can = if undo { self.undo.can_undo() } else { self.undo.can_redo() };
-                if !can {
-                    return err(Kind::NotFound, if undo { "Nothing to undo" } else { "Nothing to redo" });
-                }
-                if undo {
-                    self.do_undo();
-                } else {
-                    self.do_redo();
-                }
-                self.hierarchy_dirty = true;
-                let verb = if undo { "Undid" } else { "Redid" };
-                Ok(Report::new(
-                    json!({"step": label, "canUndo": self.undo.can_undo(), "canRedo": self.undo.can_redo()}),
-                )
-                .human(format!("{verb} '{label}'")))
-            }
+            "editor.undo" | "editor.redo" => self.remote_undo_redo(name == "editor.undo", p, meta),
             "editor.save" => {
                 if !self.editing() {
                     return err(Kind::Usage, "Stop Play Mode before saving (zengine play stop)");
@@ -587,6 +664,155 @@ impl EditorApp {
         }
     }
 
+    /// Global or selective per-agent `editor.undo` / `editor.redo`, on the open scene or a cached non-open scene.
+    fn remote_undo_redo(&mut self, undo: bool, p: &Json, meta: &CallMeta) -> CliResult<Report> {
+        let verb = if undo { "Undid" } else { "Redid" };
+        let open_path = self.scene().path.clone();
+        let target_cached = match p["scene"].as_str() {
+            None => None,
+            Some(s) => {
+                let mut db = self.engine.db().borrow_mut();
+                let ws = Workspace::attach(&self.project_root, &mut db);
+                let path = ws.scene_path(Some(s))?;
+                (path != open_path || self.stage.active).then_some(path)
+            }
+        };
+        if let Some(path) = target_cached {
+            let Some(cached) = self.remote.scenes.get_mut(&path) else {
+                return err(Kind::NotFound, if undo { "Nothing to undo" } else { "Nothing to redo" });
+            };
+            let (label, selective, can_undo, can_redo) = match meta.agent_id.as_deref() {
+                Some(agent) => {
+                    let res = if undo {
+                        cached.undo.undo_for(&mut cached.file.scene, agent)
+                    } else {
+                        cached.undo.redo_for(&mut cached.file.scene, agent)
+                    };
+                    let label = Self::map_selective_undo_err(res, undo)?;
+                    (label, true, cached.undo.can_undo_for(agent), cached.undo.can_redo_for(agent))
+                }
+                None => {
+                    let label = if undo {
+                        cached.undo.undo_label().to_owned()
+                    } else {
+                        cached.undo.redo_labels().last().cloned().unwrap_or_default()
+                    };
+                    let ok = if undo {
+                        cached.undo.undo(&mut cached.file.scene)
+                    } else {
+                        cached.undo.redo(&mut cached.file.scene)
+                    };
+                    if !ok {
+                        return err(Kind::NotFound, if undo { "Nothing to undo" } else { "Nothing to redo" });
+                    }
+                    (label, false, cached.undo.can_undo(), cached.undo.can_redo())
+                }
+            };
+            let was_dirty = cached.dirty;
+            cached.dirty = true;
+            let rev = cached.file.scene.revision();
+            let saved = if !was_dirty {
+                self.flush_cached_scene(&path)?;
+                true
+            } else {
+                false
+            };
+            let mut data = json!({
+                "step": label,
+                "scene": path,
+                "rev": rev,
+                "saved": saved,
+                "cached": true,
+                "selective": selective,
+                "canUndo": can_undo,
+                "canRedo": can_redo,
+            });
+            if let (Some(a), Json::Object(o)) = (&meta.agent_id, &mut data) {
+                o.insert("agentId".into(), json!(a));
+            }
+            return Ok(Report::new(data).human(format!("{verb} '{label}' in {path}")));
+        }
+
+        if !self.editing() {
+            return err(Kind::Usage, "Undo works in Edit Mode only (zengine play stop)");
+        }
+        self.flush_pending_undo();
+        if let Some(agent) = meta.agent_id.as_deref() {
+            let res = {
+                let mut scene = self.engine.scene().borrow_mut();
+                if undo { self.undo.undo_for(&mut scene, agent) } else { self.undo.redo_for(&mut scene, agent) }
+            };
+            let label = Self::map_selective_undo_err(res, undo)?;
+            {
+                let s = self.engine.scene().borrow();
+                if !s.is_alive(self.selected) {
+                    self.selected = 0;
+                }
+                self.extra_selection.retain(|&id| s.is_alive(id));
+            }
+            self.hierarchy_dirty = true;
+            self.engine.mark_scene_dirty();
+            let rev = self.scene().revision();
+            return Ok(Report::new(json!({
+                "step": label,
+                "selective": true,
+                "agentId": agent,
+                "rev": rev,
+                "canUndo": self.undo.can_undo_for(agent),
+                "canRedo": self.undo.can_redo_for(agent),
+            }))
+            .human(format!("{verb} '{label}'")));
+        }
+
+        let label = if undo {
+            self.undo.undo_label().to_owned()
+        } else {
+            self.undo.redo_labels().last().cloned().unwrap_or_default()
+        };
+        let can = if undo { self.undo.can_undo() } else { self.undo.can_redo() };
+        if !can {
+            return err(Kind::NotFound, if undo { "Nothing to undo" } else { "Nothing to redo" });
+        }
+        if undo {
+            self.do_undo();
+        } else {
+            self.do_redo();
+        }
+        self.hierarchy_dirty = true;
+        let rev = self.scene().revision();
+        Ok(Report::new(json!({
+            "step": label,
+            "selective": false,
+            "rev": rev,
+            "canUndo": self.undo.can_undo(),
+            "canRedo": self.undo.can_redo(),
+        }))
+        .human(format!("{verb} '{label}'")))
+    }
+
+    fn map_selective_undo_err(res: Result<String, SelectiveUndoError>, undo: bool) -> CliResult<String> {
+        match res {
+            Ok(label) => Ok(label),
+            Err(SelectiveUndoError::NothingToUndo) => err(Kind::NotFound, "Nothing to undo for this agent"),
+            Err(SelectiveUndoError::NothingToRedo) => err(Kind::NotFound, "Nothing to redo for this agent"),
+            Err(SelectiveUndoError::Conflict { blocked_by, step_label, conflict }) => {
+                let verb = if undo { "undo" } else { "redo" };
+                let by = blocked_by.as_deref().unwrap_or("another user");
+                Err(CliError::new(
+                    Kind::Conflict,
+                    format!("Cannot selectively {verb}: later step '{step_label}' by {by} modified overlapping state"),
+                )
+                .with_data(json!({
+                    "blockedBy": blocked_by,
+                    "blockingStep": step_label,
+                    "objects": conflict.objects,
+                    "sceneName": conflict.scene_name,
+                    "sceneSettings": conflict.scene_settings,
+                })))
+            }
+        }
+    }
+
     /// Commits a scene change the user made this frame before an agent's change or undo.
     fn flush_pending_undo(&mut self) {
         if (self.changed_this_frame || self.pending_commit) && self.editing() {
@@ -620,6 +846,19 @@ impl EditorApp {
         if self.stage.active && !self.close_prefab_stage(false) {
             return err(Kind::UnsavedChanges, "The prefab being edited has unsaved changes");
         }
+        if let Some(cached) = self.remote.scenes.get(&path)
+            && cached.dirty
+        {
+            if p["save"].as_bool().unwrap_or(false) {
+                self.flush_cached_scene(&path)?;
+            } else if !p["force"].as_bool().unwrap_or(false) {
+                return err(
+                    Kind::UnsavedChanges,
+                    format!("Cached scene '{path}' has unsaved changes (save, or force to discard them)"),
+                );
+            }
+        }
+        self.remote.scenes.remove(&path);
         if !self.engine.open_scene(&path) {
             return err(Kind::ProjectInvalid, format!("Could not open {path} (see the editor log)"));
         }
@@ -644,6 +883,11 @@ impl EditorApp {
         }
         if !path.starts_with("Assets/") || path.contains("..") {
             return err(Kind::Usage, format!("'{path}': scenes live below Assets/"));
+        }
+        if self.remote.scenes.contains_key(&path) && self.scene().path != path {
+            let rev = self.flush_cached_scene(&path)?;
+            return Ok(Report::new(json!({"scene": path, "rev": rev, "cached": true}))
+                .human(format!("Saved cached scene {path}")));
         }
         if !self.engine.save_scene(&path) {
             return err(Kind::Internal, format!("Could not save {path}"));
@@ -718,6 +962,13 @@ impl EditorApp {
         let root = self.project_root.clone();
         match m.scope {
             Scope::Settings => {
+                if m.mutates && !p.bool("dryRun") {
+                    let scope = match p.opt_str("key") {
+                        Some(k) if !k.is_empty() => format!("settings:{k}"),
+                        _ => "settings".to_owned(),
+                    };
+                    self.remote.leases.check_write(meta.agent_id.as_deref(), &scope)?;
+                }
                 let r = ops::project::run(&root, m.name, &p, true)?;
                 if m.mutates && !p.bool("dryRun") {
                     // The engine works with its copy of the settings: take the new file.
@@ -727,6 +978,16 @@ impl EditorApp {
                 Ok(r)
             }
             Scope::Assets => {
+                if m.mutates && !p.bool("dryRun") {
+                    for key in ["path", "asset", "model", "from", "to", "out", "prefab"] {
+                        if let Some(raw) = p.opt_str(key)
+                            && !raw.is_empty()
+                        {
+                            let scope = format!("asset:{}", raw.replace('\\', "/"));
+                            self.remote.leases.check_write(meta.agent_id.as_deref(), &scope)?;
+                        }
+                    }
+                }
                 let mut db = self.engine.db().borrow_mut();
                 let mut ws = Workspace::attach(&root, &mut db);
                 ops::run_assets(&mut ws, m.name, &p)
@@ -735,9 +996,8 @@ impl EditorApp {
         }
     }
 
-    fn check_if_match_rev(&self, meta: &CallMeta, scene_path: &str) -> CliResult<()> {
+    fn check_rev_value(meta: &CallMeta, scene_path: &str, actual: u64) -> CliResult<()> {
         let Some(expected) = meta.if_match_rev else { return Ok(()) };
-        let actual = self.scene().revision();
         if actual != expected {
             return Err(CliError::new(
                 Kind::Conflict,
@@ -750,6 +1010,89 @@ impl EditorApp {
             })));
         }
         Ok(())
+    }
+
+    fn check_if_match_rev(&self, meta: &CallMeta, scene_path: &str) -> CliResult<()> {
+        Self::check_rev_value(meta, scene_path, self.scene().revision())
+    }
+
+    fn check_scene_op_lease(
+        leases: &mut LeaseTable,
+        actor: Option<&str>,
+        scene_path: &str,
+        scene: &Scene,
+        p: &Params,
+    ) -> CliResult<()> {
+        let mut checked = false;
+        for key in ["object", "parent"] {
+            if let Some(addr) = p.opt_str(key)
+                && !addr.is_empty()
+            {
+                let scope = match find_object(scene, addr) {
+                    Ok(id) => format!("scene:{scene_path}#/{}", object_path(scene, id)),
+                    Err(_) => format!("scene:{scene_path}#/{}", addr.trim_start_matches('/')),
+                };
+                leases.check_write(actor, &scope)?;
+                checked = true;
+            }
+        }
+        if !checked {
+            let scope = match p.opt_str("name") {
+                Some(name) if !name.is_empty() => format!("scene:{scene_path}#/{name}"),
+                _ => format!("scene:{scene_path}"),
+            };
+            leases.check_write(actor, &scope)?;
+        }
+        Ok(())
+    }
+
+    fn scene_disk_mtime(&self, rel: &str) -> Option<SystemTime> {
+        let abs = self.engine.db().borrow().absolute_path(rel);
+        std::fs::metadata(abs).ok()?.modified().ok()
+    }
+
+    /// Loads `path` into the in-memory multi-scene cache (reloading if modified externally while clean).
+    fn ensure_cached_scene(&mut self, path: &str) -> CliResult<()> {
+        let disk_mtime = self.scene_disk_mtime(path);
+        let need_load = match self.remote.scenes.get(path) {
+            None => true,
+            Some(c) => !c.dirty && c.file_mtime != disk_mtime,
+        };
+        if need_load {
+            let mut file = {
+                let mut db = self.engine.db().borrow_mut();
+                let mut ws = Workspace::attach(&self.project_root, &mut db);
+                ws.load_scene(path)?
+            };
+            let mut undo = UndoStack::new();
+            undo.reset(&mut file.scene);
+            self.remote
+                .scenes
+                .insert(path.to_owned(), CachedScene { file, dirty: false, file_mtime: disk_mtime, undo });
+        }
+        Ok(())
+    }
+
+    /// Writes a cached non-open scene to disk, updates its mtime, clears `dirty`, and returns its current revision.
+    fn flush_cached_scene(&mut self, path: &str) -> CliResult<u64> {
+        let mut cached = self
+            .remote
+            .scenes
+            .remove(path)
+            .ok_or_else(|| CliError::new(Kind::NotFound, format!("Scene '{path}' is not in the cache")))?;
+        let save_res = {
+            let mut db = self.engine.db().borrow_mut();
+            let mut ws = Workspace::attach(&self.project_root, &mut db);
+            ws.save_scene(&mut cached.file)
+        };
+        let rev = cached.file.scene.revision();
+        if save_res.is_ok() {
+            cached.dirty = false;
+            cached.file_mtime = self.scene_disk_mtime(path);
+        }
+        self.remote.scenes.insert(path.to_owned(), cached);
+        save_res?;
+        Ok(rev)
     }
 
     fn agent_undo_label(meta: &CallMeta, op: &str) -> String {
@@ -768,6 +1111,7 @@ impl EditorApp {
         let ops_arr =
             params["ops"].as_array().ok_or_else(|| CliError::new(Kind::Usage, "batch.apply: missing 'ops'"))?;
         let dry = params["dryRun"].as_bool().unwrap_or(false);
+        let defer_save = params["deferSave"].as_bool().unwrap_or(false);
         let play_mode = params["playMode"].as_bool().unwrap_or(false);
         let custom_label = params["label"].as_str().map(str::to_owned);
         let open_path = self.scene().path.clone();
@@ -780,61 +1124,109 @@ impl EditorApp {
                 (path != open_path || self.stage.active).then_some(path)
             }
         };
+        let any_mutates =
+            ops_arr.iter().any(|op| op["method"].as_str().and_then(methods::find).is_some_and(|m| m.mutates));
+
         if let Some(path) = other {
-            let mut db = self.engine.db().borrow_mut();
-            let mut ws = Workspace::attach(&self.project_root, &mut db);
-            let mut file = ws.load_scene(&path)?;
-            let mut any_mutates = false;
-            for op in ops_arr {
-                if let Some(m) = op["method"].as_str().and_then(methods::find)
-                    && m.mutates
-                {
-                    any_mutates = true;
+            self.ensure_cached_scene(&path)?;
+            let mut cached = self.remote.scenes.remove(&path).expect("ensured");
+            let run_result: CliResult<(Vec<Json>, Vec<String>)> = (|| {
+                if any_mutates {
+                    Self::check_rev_value(meta, &path, cached.file.scene.revision())?;
+                    if !cached.file.unknown_types.is_empty() {
+                        let mut db = self.engine.db().borrow_mut();
+                        let mut ws = Workspace::attach(&self.project_root, &mut db);
+                        ws.save_scene(&mut cached.file)?;
+                    }
+                    cached.file.scene.begin_recording();
                 }
-            }
-            if any_mutates && !file.unknown_types.is_empty() {
-                ws.save_scene(&mut file)?;
-            }
-            let prev_ns = file.scene.set_id_namespace(meta.agent_id.as_deref());
-            let mut results = Vec::with_capacity(ops_arr.len());
-            let mut warnings = ws.warnings();
-            for (i, op) in ops_arr.iter().enumerate() {
-                let op_method = op["method"].as_str().unwrap_or("");
-                let op_params_val = op.get("params").cloned().unwrap_or_else(|| json!({}));
-                let op_p = Params::new(&op_params_val);
-                let doc = ops::scene::Doc { path: &path, scene: &mut file.scene, unknown_types: &file.unknown_types };
-                match ops::scene::call(&mut ws, op_method, &op_p, doc, &mut warnings) {
-                    Ok((data, _)) => results.push(json!({"method": op_method, "data": data})),
-                    Err(mut e) => {
-                        file.scene.restore_id_namespace(prev_ns);
-                        e.data = Some(Box::new(json!({
-                            "failedOpIndex": i,
-                            "failedMethod": op_method,
-                            "rolledBack": true,
-                            "scene": path,
-                        })));
-                        return Err(e);
+                let prev_ns = cached.file.scene.set_id_namespace(meta.agent_id.as_deref());
+                let mut results = Vec::with_capacity(ops_arr.len());
+                let mut warnings = Vec::new();
+                let mut err_out = None;
+                {
+                    let mut db = self.engine.db().borrow_mut();
+                    let mut ws = Workspace::attach(&self.project_root, &mut db);
+                    for (i, op) in ops_arr.iter().enumerate() {
+                        let op_method = op["method"].as_str().unwrap_or("");
+                        let op_mutates = methods::find(op_method).is_some_and(|m| m.mutates);
+                        let op_params_val = op.get("params").cloned().unwrap_or_else(|| json!({}));
+                        let op_p = Params::new(&op_params_val);
+                        if op_mutates
+                            && let Err(e) = Self::check_scene_op_lease(
+                                &mut self.remote.leases,
+                                meta.agent_id.as_deref(),
+                                &path,
+                                &cached.file.scene,
+                                &op_p,
+                            )
+                        {
+                            err_out = Some(e);
+                            break;
+                        }
+                        let doc = ops::scene::Doc {
+                            path: &path,
+                            scene: &mut cached.file.scene,
+                            unknown_types: &cached.file.unknown_types,
+                        };
+                        match ops::scene::call(&mut ws, op_method, &op_p, doc, &mut warnings) {
+                            Ok((data, _)) => results.push(json!({"method": op_method, "data": data})),
+                            Err(mut e) => {
+                                e.data = Some(Box::new(json!({
+                                    "failedOpIndex": i,
+                                    "failedMethod": op_method,
+                                    "rolledBack": any_mutates,
+                                    "scene": path,
+                                })));
+                                err_out = Some(e);
+                                break;
+                            }
+                        }
                     }
                 }
-            }
-            file.scene.restore_id_namespace(prev_ns);
-            if any_mutates && !dry {
-                ws.save_scene(&mut file)?;
-            }
+                cached.file.scene.restore_id_namespace(prev_ns);
+                if any_mutates {
+                    if dry || err_out.is_some() {
+                        cached.file.scene.end_recording_and_restore(false);
+                    } else {
+                        cached.file.scene.merge_recording();
+                        cached.file.scene.bump_revision();
+                        let n = results.len();
+                        let default_label = format!("batch.apply ({n} ops)");
+                        let label =
+                            custom_label.clone().unwrap_or_else(|| Self::agent_undo_label(meta, &default_label));
+                        cached.undo.commit_for(&mut cached.file.scene, &label, meta.agent_id.as_deref());
+                        cached.dirty = true;
+                    }
+                }
+                match err_out {
+                    Some(e) => Err(e),
+                    None => Ok((results, warnings)),
+                }
+            })();
+            let rev = cached.file.scene.revision();
+            self.remote.scenes.insert(path.clone(), cached);
+            let (results, warnings) = run_result?;
+            let saved = if any_mutates && !dry && !defer_save {
+                self.flush_cached_scene(&path)?;
+                true
+            } else {
+                false
+            };
             let n = results.len();
             return Ok(Report::new(json!({
                 "applied": n,
                 "dryRun": dry,
                 "scene": path,
-                "saved": any_mutates && !dry,
+                "rev": rev,
+                "cached": true,
+                "saved": saved,
                 "results": results,
             }))
             .human(format!("{}Applied {n} operation(s) to {path}", if dry { "(dry run) " } else { "" }))
             .warnings(warnings));
         }
 
-        let any_mutates =
-            ops_arr.iter().any(|op| op["method"].as_str().and_then(methods::find).is_some_and(|m| m.mutates));
         if any_mutates {
             self.check_if_match_rev(meta, &open_path)?;
         }
@@ -861,8 +1253,21 @@ impl EditorApp {
             let mut err_out = None;
             for (i, op) in ops_arr.iter().enumerate() {
                 let op_method = op["method"].as_str().unwrap_or("");
+                let op_mutates = methods::find(op_method).is_some_and(|m| m.mutates);
                 let op_params_val = op.get("params").cloned().unwrap_or_else(|| json!({}));
                 let op_p = Params::new(&op_params_val);
+                if op_mutates
+                    && let Err(e) = Self::check_scene_op_lease(
+                        &mut self.remote.leases,
+                        meta.agent_id.as_deref(),
+                        &open_path,
+                        &scene,
+                        &op_p,
+                    )
+                {
+                    err_out = Some(e);
+                    break;
+                }
                 let doc = ops::scene::Doc { path: &open_path, scene: &mut scene, unknown_types: &[] };
                 match ops::scene::call(&mut ws, op_method, &op_p, doc, &mut warnings) {
                     Ok((data, _)) => results.push(json!({"method": op_method, "data": data})),
@@ -899,7 +1304,7 @@ impl EditorApp {
             if self.editing() {
                 let default_label = format!("batch.apply ({n} ops)");
                 let label = custom_label.unwrap_or_else(|| Self::agent_undo_label(meta, &default_label));
-                self.commit_undo_now(&label);
+                self.commit_undo_for(&label, meta.agent_id.as_deref());
                 self.engine.mark_scene_dirty();
             }
             self.hierarchy_dirty = true;
@@ -920,7 +1325,7 @@ impl EditorApp {
         .warnings(warnings))
     }
 
-    /// A scene method: on the open scene (each change one undo step), or on another scene's file.
+    /// A scene method: on the open scene (each change one undo step), or on another scene via the in-memory cache.
     fn remote_scene_call(&mut self, m: &methods::Method, p: &Params, meta: &CallMeta) -> CliResult<Report> {
         let open_path = self.scene().path.clone();
         let other = match p.opt_str("scene") {
@@ -932,21 +1337,83 @@ impl EditorApp {
                 (path != open_path || self.stage.active).then_some(path)
             }
         };
-        if other.is_some() {
-            // Not the open scene: its file, as the offline command edits it (no undo).
-            let mut db = self.engine.db().borrow_mut();
-            let mut ws = Workspace::attach(&self.project_root, &mut db);
-            let mut r = ops::scene::run_file(&mut ws, m, p)?;
-            if m.mutates
-                && !p.bool("dryRun")
-                && let Json::Object(o) = &mut r.data
-            {
-                o.insert("saved".into(), json!(true));
+        if let Some(path) = other {
+            let dry = p.bool("dryRun");
+            let defer_save = p.bool("deferSave");
+            self.ensure_cached_scene(&path)?;
+            let mut cached = self.remote.scenes.remove(&path).expect("ensured");
+            let run_res: CliResult<(Json, String, Vec<String>)> = (|| {
+                if m.mutates {
+                    Self::check_scene_op_lease(
+                        &mut self.remote.leases,
+                        meta.agent_id.as_deref(),
+                        &path,
+                        &cached.file.scene,
+                        p,
+                    )?;
+                    Self::check_rev_value(meta, &path, cached.file.scene.revision())?;
+                    if !cached.file.unknown_types.is_empty() {
+                        let mut db = self.engine.db().borrow_mut();
+                        let mut ws = Workspace::attach(&self.project_root, &mut db);
+                        ws.save_scene(&mut cached.file)?;
+                    }
+                    cached.file.scene.begin_recording();
+                }
+                let mut warnings = Vec::new();
+                let prev_ns = cached.file.scene.set_id_namespace(meta.agent_id.as_deref());
+                let res = {
+                    let mut db = self.engine.db().borrow_mut();
+                    let mut ws = Workspace::attach(&self.project_root, &mut db);
+                    let doc = ops::scene::Doc {
+                        path: &path,
+                        scene: &mut cached.file.scene,
+                        unknown_types: &cached.file.unknown_types,
+                    };
+                    ops::scene::call(&mut ws, m.name, p, doc, &mut warnings)
+                };
+                cached.file.scene.restore_id_namespace(prev_ns);
+                if m.mutates {
+                    if dry || res.is_err() {
+                        cached.file.scene.end_recording_and_restore(false);
+                    } else {
+                        cached.file.scene.merge_recording();
+                        cached.file.scene.bump_revision();
+                        let label = Self::agent_undo_label(meta, m.name);
+                        cached.undo.commit_for(&mut cached.file.scene, &label, meta.agent_id.as_deref());
+                        cached.dirty = true;
+                    }
+                }
+                let (data, human) = res?;
+                Ok((data, human, warnings))
+            })();
+            let rev = cached.file.scene.revision();
+            self.remote.scenes.insert(path.clone(), cached);
+            let (mut data, mut human, warnings) = run_res?;
+            if m.mutates {
+                human = ops::scene::annotate(&mut data, human, &path, dry);
+                let saved = if !dry && !defer_save {
+                    self.flush_cached_scene(&path)?;
+                    true
+                } else {
+                    false
+                };
+                if !dry && let Json::Object(o) = &mut data {
+                    o.insert("saved".into(), json!(saved));
+                }
             }
-            return Ok(r);
+            if let Json::Object(o) = &mut data {
+                o.insert("rev".into(), json!(rev));
+                o.insert("cached".into(), json!(true));
+            }
+            return Ok(Report::new(data).human(human).warnings(warnings));
         }
+
         let dry = p.bool("dryRun");
         if m.mutates {
+            {
+                let scene = self.engine.scene().borrow();
+                Self::check_scene_op_lease(&mut self.remote.leases, meta.agent_id.as_deref(), &open_path, &scene, p)?;
+            }
             self.check_if_match_rev(meta, &open_path)?;
         }
         if m.mutates && !self.editing() && !p.bool("playMode") {
@@ -989,7 +1456,7 @@ impl EditorApp {
             if !dry {
                 if self.editing() {
                     let label = Self::agent_undo_label(meta, m.name);
-                    self.commit_undo_now(&label);
+                    self.commit_undo_for(&label, meta.agent_id.as_deref());
                     self.engine.mark_scene_dirty();
                 }
                 self.hierarchy_dirty = true;
@@ -1062,6 +1529,9 @@ impl EditorApp {
                 "The editor is in Play Mode, where scripts are hot-reloaded instead (`zengine play stop` first)",
             ));
         }
+        if let Err(e) = self.remote.leases.check_write(inc.meta.agent_id.as_deref(), "scripts") {
+            return inc.reply(Err(e));
+        }
         // A compilation that is already running may predate the change the caller made: run another one after it.
         let restart = self.engine.script_rebuild_running();
         if !restart && !self.engine.begin_rebuild_scripts_async() && !self.engine.script_rebuild_running() {
@@ -1095,8 +1565,8 @@ impl EditorApp {
     }
 
     /// The managed side's answer to a host command, run like an editor action (deferred work, edit-mode instances);
-    /// a scene change in Edit Mode becomes one undo step "Agent: <method>". Log entries written meanwhile are added.
-    fn run_script_command(&mut self, method: &str, cmd: &Json) -> (Json, Vec<Json>) {
+    /// a scene change in Edit Mode becomes one undo step attributed to `agent_id`. Log entries written meanwhile are added.
+    fn run_script_command(&mut self, method: &str, cmd: &Json, agent_id: Option<&str>) -> (Json, Vec<Json>) {
         let edit = self.editing();
         if edit {
             self.flush_pending_undo();
@@ -1105,7 +1575,11 @@ impl EditorApp {
         let reply = self.script_call(cmd);
         self.run_deferred();
         if edit {
-            if self.commit_undo_now(&format!("Agent: {method}")) {
+            let label = match agent_id {
+                Some(id) => format!("Agent[{id}]: {method}"),
+                None => format!("Agent: {method}"),
+            };
+            if self.commit_undo_for(&label, agent_id) {
                 self.engine.mark_scene_dirty();
                 self.hierarchy_dirty = true;
                 if !self.scene().is_alive(self.selected) {
@@ -1149,6 +1623,10 @@ impl EditorApp {
 
     /// Methods on the project's C# code (live, and in a batch editor).
     pub fn remote_scripts_call(&mut self, name: &str, p: &Json) -> CliResult<Report> {
+        self.remote_scripts_call_with_meta(name, p, &CallMeta::default())
+    }
+
+    fn remote_scripts_call_with_meta(&mut self, name: &str, p: &Json, meta: &CallMeta) -> CliResult<Report> {
         if !self.has_project {
             return err(Kind::Unreachable, "The editor has not opened the project yet");
         }
@@ -1174,7 +1652,8 @@ impl EditorApp {
                     return err(Kind::Internal, "Scripting is unavailable: the .NET runtime is not running");
                 }
                 let code = p["code"].as_str().unwrap_or("");
-                let (reply, logs) = self.run_script_command(name, &json!({"cmd": "eval", "code": code}));
+                let (reply, logs) =
+                    self.run_script_command(name, &json!({"cmd": "eval", "code": code}), meta.agent_id.as_deref());
                 let mut r = script_results::eval_report(&reply).map(|r| with_logs(r, logs.clone()));
                 if let Err(e) = &mut r
                     && !logs.is_empty()
@@ -1201,7 +1680,7 @@ impl EditorApp {
                 self.require_loaded_scripts()?;
                 let cmd =
                     json!({"cmd": "cliRun", "name": p["name"], "args": p.get("args").cloned().unwrap_or(json!({}))});
-                let (reply, logs) = self.run_script_command(name, &cmd);
+                let (reply, logs) = self.run_script_command(name, &cmd, meta.agent_id.as_deref());
                 script_results::cmd_run_report(&reply).map(|r| with_logs(r, logs))
             }
             "test.list" => {
