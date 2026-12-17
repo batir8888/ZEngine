@@ -13,6 +13,7 @@
 pub mod client;
 pub mod discovery;
 pub mod error;
+pub mod events;
 pub mod http;
 pub mod leases;
 pub mod logs;
@@ -26,6 +27,7 @@ pub mod server;
 pub use client::Client;
 pub use discovery::Discovery;
 pub use error::{CliError, CliResult, Diag, Kind, err};
+pub use events::{AgentRegistry, Event, EventLog};
 pub use leases::{Lease, LeaseConflict, LeaseTable};
 pub use report::Report;
 pub use server::{CallMeta, Config, Incoming, Server, Waker};

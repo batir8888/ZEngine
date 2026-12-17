@@ -11,6 +11,7 @@ pub mod components;
 pub mod delta;
 mod scene;
 pub mod serializer;
+pub mod sharded;
 mod storage;
 mod transform;
 
@@ -22,6 +23,7 @@ pub use scene::{
     StructureChange, SubtreeChange, static_flags,
 };
 pub use serializer::SceneSerializer;
+pub use sharded::{ShardMergeStats, ShardWriteStats};
 pub use storage::{ComponentEntry, ComponentView, Entries};
 pub use transform::{Transform, TransformRef};
 pub use zengine_core::{Json, NULL_ID, ObjectId};
