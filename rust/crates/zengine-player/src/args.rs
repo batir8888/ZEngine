@@ -62,6 +62,8 @@ pub struct Args {
     /// Run the control server for agents (`zengine player ...`, `--game`); `remote_port` 0: any free port.
     pub remote: bool,
     pub remote_port: u16,
+    /// Optional multi-agent session name (`Temp/ZEngineRemote.player.<session>.json`).
+    pub session: String,
 }
 
 impl Args {
@@ -90,6 +92,7 @@ impl Args {
             log_file: PathBuf::new(),
             remote: false,
             remote_port: 0,
+            session: String::new(),
         }
     }
 
@@ -141,6 +144,9 @@ impl Args {
                     let mut n = 0;
                     int(&mut it, &mut n);
                     a.remote_port = n.clamp(0, u16::MAX as i32) as u16;
+                }
+                "--session" => {
+                    a.session = next(&mut it).to_string_lossy().into_owned();
                 }
                 "--fps" => {
                     let mut n = a.fps.unwrap_or(0);

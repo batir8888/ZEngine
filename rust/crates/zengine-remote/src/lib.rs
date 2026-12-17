@@ -26,4 +26,4 @@ pub use client::Client;
 pub use discovery::Discovery;
 pub use error::{CliError, CliResult, Diag, Kind, err};
 pub use report::Report;
-pub use server::{Config, Incoming, Server, Waker};
+pub use server::{CallMeta, Config, Incoming, Server, Waker};

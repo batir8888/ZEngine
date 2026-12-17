@@ -12,6 +12,7 @@ fn serve_and_stop() {
     let mut server = Server::start(Config {
         root: root.clone(),
         kind: "editor".into(),
+        session: None,
         port: 0,
         version: "test".into(),
         waker: None,
@@ -70,4 +71,60 @@ fn serve_and_stop() {
     assert!(!discovery::path(&root).exists(), "discovery file removed");
     let e = client.call("editor.status", json!({})).unwrap_err();
     assert_eq!(e.kind, Kind::Unreachable);
+}
+
+#[test]
+fn multi_agent_sessions_meta_and_batch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    let mut s_a = Server::start(Config {
+        root: root.clone(),
+        kind: "player".into(),
+        session: Some("agent-a".into()),
+        port: 0,
+        version: "test".into(),
+        waker: None,
+    })
+    .unwrap();
+    let mut s_b = Server::start(Config {
+        root: root.clone(),
+        kind: "player".into(),
+        session: Some("agent-b".into()),
+        port: 0,
+        version: "test".into(),
+        waker: None,
+    })
+    .unwrap();
+    assert_eq!(discovery::list_kind(&root, "player").len(), 2);
+
+    let ca = Client::find_session(&root, "player", Some("agent-a"), Duration::from_secs(10))
+        .expect("session a")
+        .with_agent(Some("agent-a".into()))
+        .with_if_match_rev(Some(42));
+    let cb = Client::find_session(&root, "player", Some("agent-b"), Duration::from_secs(10)).expect("session b");
+    assert_ne!(ca.discovery.port, cb.discovery.port);
+
+    // Header metadata arrives in Incoming.meta and batch.apply validates sub-ops before reaching main thread.
+    let disc = ca.call("rpc.discover", json!({})).unwrap();
+    assert!(disc.data["methods"].as_array().unwrap().iter().any(|m| m["name"] == "batch.apply"));
+    let t = std::thread::spawn(move || {
+        ca.call("batch.apply", json!({"ops": [{"method": "object.create", "params": {"name": "Box"}}]}))
+    });
+    let inc = loop {
+        if let Some(i) = s_a.try_recv() {
+            break i;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(inc.method, "batch.apply");
+    assert_eq!(inc.meta.agent_id.as_deref(), Some("agent-a"));
+    assert_eq!(inc.meta.if_match_rev, Some(42));
+    inc.reply(Err(zengine_remote::CliError::new(Kind::Conflict, "stale rev")));
+    assert_eq!(t.join().unwrap().unwrap_err().kind, Kind::Conflict);
+
+    s_a.stop();
+    assert!(discovery::find_session(&root, "player", Some("agent-a")).is_none());
+    assert!(discovery::find_session(&root, "player", Some("agent-b")).is_some());
+    s_b.stop();
+    assert!(discovery::list_kind(&root, "player").is_empty());
 }

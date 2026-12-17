@@ -27,10 +27,11 @@ pub enum Kind {
     ResolveFailed,
     RemoteDisabled,
     UnsavedChanges,
+    Conflict,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 19] = [
+    pub const ALL: [Kind; 20] = [
         Kind::Internal,
         Kind::Usage,
         Kind::ProjectNotFound,
@@ -50,6 +51,7 @@ impl Kind {
         Kind::ResolveFailed,
         Kind::RemoteDisabled,
         Kind::UnsavedChanges,
+        Kind::Conflict,
     ];
 
     pub fn token(self) -> &'static str {
@@ -73,6 +75,7 @@ impl Kind {
             Kind::ResolveFailed => "RESOLVE_FAILED",
             Kind::RemoteDisabled => "REMOTE_DISABLED",
             Kind::UnsavedChanges => "UNSAVED_CHANGES",
+            Kind::Conflict => "CONFLICT",
         }
     }
 
@@ -95,12 +98,13 @@ impl Kind {
             Kind::Timeout => 9,
             Kind::ValidationFailed => 10,
             Kind::NotFound => 11,
+            Kind::Conflict => 12,
         }
     }
 
     /// Whether running the same command again (unchanged) may succeed.
     pub fn retryable(self) -> bool {
-        matches!(self, Kind::Unreachable | Kind::Timeout)
+        matches!(self, Kind::Unreachable | Kind::Timeout | Kind::Conflict)
     }
 
     /// The kind with this token ([`Kind::token`]); `INTERNAL` for an unknown one.
@@ -135,6 +139,7 @@ impl Kind {
                  Allow local agents)"
             }
             Kind::UnsavedChanges => "The editor has unsaved changes (save them, or pass --save / --force)",
+            Kind::Conflict => "Optimistic concurrency or scope conflict (re-read the current state and retry)",
         }
     }
 

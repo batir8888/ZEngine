@@ -234,10 +234,17 @@ pub struct Scene {
     families: RefCell<FastMap<&'static str, (u64, Vec<ObjectId>)>>,
     structure_version: u64,
     active_version: u64,
+    /// Monotonic revision incremented on structural edits and explicit [`Scene::bump_revision`] calls
+    /// (used for optimistic concurrency checks by multi-agent RPC clients).
+    revision: u64,
     change_logs: FastMap<TypeId, ChangeLog>,
     change_stamp: u64,
     uid: u64,
     next_id: ObjectId,
+    /// Active agent namespace prefix (`0x1000_0000 | (hash12 << 16)`) for collision-free ID allocation.
+    id_namespace: Option<u32>,
+    /// Next 16-bit local counter per agent namespace.
+    namespace_next: FastMap<u32, u16>,
     next_seq: u64,
     next_comp_order: u64,
     listener: Option<Box<dyn SceneListener>>,
@@ -304,10 +311,13 @@ impl Scene {
             families: RefCell::new(FastMap::default()),
             structure_version: 0,
             active_version: 0,
+            revision: 0,
             change_logs: FastMap::default(),
             change_stamp: 0,
             uid: NEXT_SCENE_UID.fetch_add(1, Ordering::Relaxed),
             next_id: 1,
+            id_namespace: None,
+            namespace_next: FastMap::default(),
             next_seq: 1,
             next_comp_order: 1,
             listener: None,
@@ -375,15 +385,75 @@ impl Scene {
 
     // ------------------------------------------------------------------ ids and versions
 
+    /// Range `[0x1000_0000, 0x1FFF_FFFF]` reserved for agent-scoped non-colliding `ObjectId` allocation
+    /// (4096 namespaces × 65,535 local IDs; never overlaps with sequential `1..0x0FFF_FFFF` IDs).
+    const AGENT_ID_MIN: ObjectId = 0x1000_0000;
+    const AGENT_ID_MAX: ObjectId = 0x1FFF_FFFF;
+
+    /// Computes a deterministic 12-bit namespace prefix in `[0x1000_0000, 0x1FFF_0000]` for `agent_id`.
+    pub fn agent_id_namespace(agent_id: &str) -> u32 {
+        let mut h: u32 = 2_166_136_261;
+        for b in agent_id.as_bytes() {
+            h ^= *b as u32;
+            h = h.wrapping_mul(16_777_619);
+        }
+        Self::AGENT_ID_MIN | (((h ^ (h >> 12) ^ (h >> 24)) & 0x0FFF) << 16)
+    }
+
+    /// Sets the active ID allocation namespace for `agent_id` (`None` restores sequential allocation).
+    /// Returns the previous namespace so callers can restore it with [`Scene::restore_id_namespace`].
+    pub fn set_id_namespace(&mut self, agent_id: Option<&str>) -> Option<u32> {
+        let next = agent_id.filter(|s| !s.is_empty()).map(Self::agent_id_namespace);
+        std::mem::replace(&mut self.id_namespace, next)
+    }
+
+    /// Restores a namespace previously returned by [`Scene::set_id_namespace`].
+    pub fn restore_id_namespace(&mut self, prev: Option<u32>) {
+        self.id_namespace = prev;
+    }
+
+    /// Whether `id` is already assigned to any object, component, or transform (or is [`NULL_ID`]).
+    pub fn id_in_use(&self, id: ObjectId) -> bool {
+        id == NULL_ID
+            || self.objects.contains_key(&id)
+            || self.components.contains_key(&id)
+            || self.transforms.contains_key(&id)
+    }
+
     pub fn allocate_id(&mut self) -> ObjectId {
-        let id = self.next_id;
-        self.next_id += 1;
-        id
+        if let Some(base) = self.id_namespace {
+            let start = *self.namespace_next.get(&base).unwrap_or(&1);
+            let mut c = if start == 0 { 1 } else { start };
+            for _ in 0..u16::MAX {
+                let candidate = base | (c as u32);
+                c = if c == u16::MAX { 1 } else { c + 1 };
+                if !self.id_in_use(candidate) {
+                    self.namespace_next.insert(base, c);
+                    return candidate;
+                }
+            }
+        }
+        loop {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            if !self.id_in_use(id) {
+                return id;
+            }
+        }
     }
     /// Makes sure ids up to `up_to` are never handed out by [`Scene::allocate_id`].
     pub fn reserve_ids(&mut self, up_to: ObjectId) {
+        if (Self::AGENT_ID_MIN..=Self::AGENT_ID_MAX).contains(&up_to) {
+            let base = up_to & 0xFFFF_0000;
+            let next = ((up_to & 0xFFFF) as u16).saturating_add(1).max(1);
+            let entry = self.namespace_next.entry(base).or_insert(1);
+            if next > *entry {
+                *entry = next;
+            }
+            return;
+        }
         if up_to >= self.next_id {
-            self.next_id = up_to + 1;
+            self.next_id = up_to.saturating_add(1);
         }
     }
     /// Incremented on any structural change (create/destroy/reparent/component add/remove).
@@ -393,6 +463,15 @@ impl Scene {
     /// Incremented when an object is activated or deactivated, and on structural changes.
     pub fn active_version(&self) -> u64 {
         self.active_version
+    }
+    /// Monotonic revision of the scene (incremented on structural edits and explicit [`Scene::bump_revision`]).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    /// Advances and returns [`Scene::revision`] (for property-only edits such as `component.set`).
+    pub fn bump_revision(&mut self) -> u64 {
+        self.revision += 1;
+        self.revision
     }
     /// For structural changes made without the scene's knowledge: caches derived from the scene rebuild (the
     /// [`StructureChange`] and [`SubtreeChange`] logs restart).
@@ -404,6 +483,7 @@ impl Scene {
     fn bump(&mut self) {
         self.structure_version += 1;
         self.active_version += 1;
+        self.revision += 1;
     }
     /// Unique among the scenes of this process (keys caches derived from a scene).
     pub fn uid(&self) -> u64 {
@@ -967,6 +1047,7 @@ impl Scene {
         }
         self.free_unlinked(&removed);
         self.pending_destroy.clear();
+        self.namespace_next.clear();
         self.settings = SceneSettings::default();
         self.active_scene_handle = 0;
         self.bump();
@@ -1577,5 +1658,43 @@ trait TypeIdDyn {
 impl TypeIdDyn for dyn Component {
     fn type_id_dyn(&self) -> TypeId {
         (self as &dyn std::any::Any).type_id()
+    }
+}
+
+#[cfg(test)]
+mod multi_agent_tests {
+    use super::*;
+
+    #[test]
+    fn agent_namespaces_do_not_collide_with_each_other_or_sequential_ids() {
+        let mut s = Scene::new();
+        let seq = s.create("Seq", None);
+        assert!(seq < Scene::AGENT_ID_MIN);
+
+        let prev = s.set_id_namespace(Some("agent-alpha"));
+        let a1 = s.create("A1", None);
+        let a2 = s.create("A2", None);
+        assert!((Scene::AGENT_ID_MIN..=Scene::AGENT_ID_MAX).contains(&a1));
+        assert_eq!(a1 & 0xFFFF_0000, Scene::agent_id_namespace("agent-alpha"));
+        assert_ne!(a1, a2);
+
+        s.set_id_namespace(Some("agent-beta"));
+        let b1 = s.create("B1", None);
+        assert_eq!(b1 & 0xFFFF_0000, Scene::agent_id_namespace("agent-beta"));
+        assert_ne!(a1 & 0xFFFF_0000, b1 & 0xFFFF_0000);
+
+        s.restore_id_namespace(prev);
+        let seq2 = s.create("Seq2", None);
+        assert!(seq2 < Scene::AGENT_ID_MIN);
+        assert!(s.revision() >= 5);
+
+        // Reloading / reserving agent-scoped IDs does not inflate sequential next_id.
+        let mut s2 = Scene::new();
+        s2.reserve_ids(a2);
+        let seq_after = s2.allocate_id();
+        assert_eq!(seq_after, 1);
+        s2.set_id_namespace(Some("agent-alpha"));
+        let a3 = s2.allocate_id();
+        assert!(a3 > a2);
     }
 }

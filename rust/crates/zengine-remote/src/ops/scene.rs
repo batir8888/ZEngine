@@ -51,8 +51,12 @@ pub fn run_file(ws: &mut Workspace, m: &Method, p: &Params) -> CliResult<Report>
     }
     let dry = p.bool("dryRun");
     let mut warnings = ws.warnings();
+    let agent = std::env::var("ZENGINE_AGENT").ok().filter(|s| !s.trim().is_empty());
+    let prev_ns = file.scene.set_id_namespace(agent.as_deref());
     let doc = Doc { path: &path, scene: &mut file.scene, unknown_types: &file.unknown_types };
-    let (mut data, mut human) = call(ws, m.name, p, doc, &mut warnings)?;
+    let r = call(ws, m.name, p, doc, &mut warnings);
+    file.scene.restore_id_namespace(prev_ns);
+    let (mut data, mut human) = r?;
     if m.mutates {
         if !dry {
             ws.save_scene(&mut file)?;
