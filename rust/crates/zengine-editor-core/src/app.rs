@@ -10,13 +10,14 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use zengine_assets::AssetDatabase;
 use zengine_core::{FastSet, Json, ObjectId, log, log_error, log_info, log_warn};
 use zengine_engine::{BenchRecorder, Engine, EngineConfig, PlayState};
 use zengine_math::{DEG2RAD, Mat4, Quat, Vec2, Vec3};
-use zengine_platform::{DirectoryWatcher, FrameLimiter, Window};
+use zengine_platform::{DirectoryWatcher, FrameLimiter, WakeSignal, Window};
 use zengine_project::ProjectLock;
 use zengine_render::{GraphicsApi, Renderer};
 use zengine_scene::Scene;
@@ -42,6 +43,8 @@ const IDLE_FPS: f64 = 20.0;
 const IDLE_DELAY: f64 = 1.0;
 /// Asset folders are watched for changes; everything is rechecked this often anyway.
 const FULL_ASSET_CHECK: f64 = 10.0;
+/// Longer safety-net rescan interval for a headless daemon with an active OS file watcher.
+const HEADLESS_FULL_ASSET_CHECK: f64 = 60.0;
 
 /// The editor's version (shown in crash reports, written into projects).
 pub const EDITOR_VERSION: &str = zengine_project::EDITOR_VERSION;
@@ -711,6 +714,12 @@ pub struct EditorApp {
     pub auto: AutomationState,
     /// The control server for agents (`--remote`, "Allow local agents").
     pub remote: crate::remote::State,
+    /// Event-driven wakeup signal for headless daemon mode (RPC calls, file changes, async compiles).
+    pub(crate) wake: Arc<WakeSignal>,
+    /// True once the dockspace and panels have been laid out at least once in headless daemon mode.
+    pub(crate) headless_ui_ready: bool,
+    /// Non-spinning frame deadline for headless daemon Play Mode pacing.
+    headless_play_deadline: Option<Instant>,
     bench: Option<BenchRecorder>,
     bench_gc_before: Json,
     project_open_ms: f64,
@@ -917,6 +926,9 @@ impl EditorApp {
             profiler_paused: false,
             auto: AutomationState { frames: args.frames, ..Default::default() },
             remote: Default::default(),
+            wake: WakeSignal::new(),
+            headless_ui_ready: false,
+            headless_play_deadline: None,
             bench: None,
             bench_gc_before: Json::Null,
             project_open_ms: 0.0,
@@ -1182,8 +1194,49 @@ impl EditorApp {
         self.renderer = None;
     }
 
-    /// The window and the renderer (`--headless`: a hidden window and an offscreen back buffer).
+    /// True when running as a long-lived headless control-server daemon for agents
+    /// (`zengine editor start --headless`, i.e. `--headless --remote` without `--bench`,
+    /// `--test-script`, `--frames`, or `--screenshot`).
+    ///
+    /// Benchmarks, automated UI test scripts, and one-shot `--frames`/`--screenshot` runs still
+    /// initialize the full offscreen UI and renderer upfront so they measure and render identically
+    /// to a visible editor.
+    pub fn headless_daemon(&self) -> bool {
+        self.args.headless
+            && self.args.remote
+            && self.args.bench.as_os_str().is_empty()
+            && self.args.test_script.as_os_str().is_empty()
+            && self.args.frames <= 0
+            && self.args.screenshot.as_os_str().is_empty()
+    }
+
+    /// Lazily initializes the offscreen GPU renderer in headless daemon mode.
+    /// When `for_ui` is true, resizes the backbuffer to the virtual editor size (1600x900)
+    /// so `editor.screenshot` can render the UI and Scene/Game views.
+    pub(crate) fn ensure_headless_renderer(&mut self, for_ui: bool) -> Result<(), String> {
+        if self.renderer.is_none() {
+            let r = Renderer::headless_for(&self.prefs.graphics_apis)?;
+            self.graphics_active = r.description();
+            self.renderer = Some(r);
+        }
+        if for_ui {
+            let size = self.window_size();
+            if let Some(r) = self.renderer.as_mut() {
+                r.resize_backbuffer(size.x as u32, size.y as u32);
+            }
+        }
+        Ok(())
+    }
+
+    /// The window and the renderer (`--headless`: a hidden window and an offscreen back buffer;
+    /// headless daemon mode skips both until a GPU operation actually needs them).
     fn init_graphics(&mut self) -> Result<(), String> {
+        if self.headless_daemon() {
+            platform::set_dialog_owner(None);
+            self.asset_watcher.set_waker(Some(self.wake.waker()));
+            self.engine.set_compile_waker(Some(self.wake.waker()));
+            return Ok(());
+        }
         let headless = self.args.headless;
         let mut window = Window::create("ZEngine Editor", 1600, 900, !headless)
             .map_err(|e| format!("Failed to create window: {e}"))?;
@@ -1300,6 +1353,7 @@ impl EditorApp {
             managed_dir: managed.clone(),
             compile_scripts: true,
             audio: !self.batch && !self.args.headless,
+            graphics: !self.batch && !self.headless_daemon(),
             ..Default::default()
         };
         self.engine.scripts().set_release_code(self.prefs.code_optimization == 1);
@@ -1332,7 +1386,7 @@ impl EditorApp {
         self.reset_undo();
         self.selected = 0;
         self.current_folder = "Assets".into();
-        if !self.batch {
+        if !self.batch && !self.headless_daemon() {
             self.restore_script_windows();
         }
         self.load_gizmo_settings();
@@ -1520,21 +1574,40 @@ impl EditorApp {
                 self.set_status(&msg, 0);
             }
             let now = Instant::now();
-            let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.25);
+            let real_dt = now.duration_since(self.last_frame).as_secs_f64();
+            let dt = (real_dt as f32).min(0.25);
             self.last_frame = now;
 
             let size = self.window_size();
             // Calls of agents, before the frame's UI shows their result.
             self.drain_remote();
-            self.frame(dt, size);
-            if self.has_project {
-                let _s = zengine_platform::profiler::Scope::new("Render.Views");
-                self.render_views();
-            }
-            if let Some(r) = self.renderer.as_mut() {
-                r.begin_backbuffer(crate::theme::clear_color(crate::theme::color("bg-app")));
-                let _s = zengine_platform::profiler::Scope::new("Editor.GuiRender");
-                gui::render(r);
+            let daemon = self.headless_daemon();
+            let need_render = !daemon
+                || self.remote_wants_render()
+                || !self.auto.pending_shot.as_os_str().is_empty()
+                || (self.has_project
+                    && (!self.engine.screenshot_requests.borrow().is_empty()
+                        || !self.engine.camera_render_requests.borrow().is_empty()));
+            if need_render {
+                if daemon {
+                    let _ = self.ensure_headless_renderer(true);
+                }
+                self.frame(dt, size);
+                if daemon {
+                    self.headless_ui_ready = true;
+                }
+                if self.has_project {
+                    let _s = zengine_platform::profiler::Scope::new("Render.Views");
+                    self.render_views();
+                }
+                if let Some(r) = self.renderer.as_mut() {
+                    r.begin_backbuffer(crate::theme::clear_color(crate::theme::color("bg-app")));
+                    let _s = zengine_platform::profiler::Scope::new("Editor.GuiRender");
+                    gui::render(r);
+                }
+            } else {
+                gui::advance_time(real_dt);
+                self.headless_tick(dt);
             }
             self.frame_counter += 1;
             let final_frame = self.auto.frames > 0 && self.frame_counter >= self.auto.frames;
@@ -1549,7 +1622,10 @@ impl EditorApp {
                 self.save_screenshot(&shot);
             }
             self.remote_after_render();
-            {
+            if daemon {
+                self.publish_remote_status();
+            }
+            if need_render {
                 let _s = zengine_platform::profiler::Scope::new("Present");
                 // Unlimited (no VSync, no cap); scripted test runs keep VSync, and so do benchmarks with --paced.
                 let vsync = self.auto.active && (self.bench.is_none() || self.args.paced);
@@ -1557,12 +1633,14 @@ impl EditorApp {
                     r.present(vsync);
                 }
             }
-            if self.bench.is_none() || self.args.paced {
+            if daemon {
+                self.pace_headless_daemon();
+            } else if self.bench.is_none() || self.args.paced {
                 self.pace_frame();
             }
-            {
+            if !daemon || self.remote_wants_profile() {
                 let mut p = zengine_platform::Profiler::get();
-                if !self.profiler_paused || self.bench.is_some() {
+                if !self.profiler_paused || self.bench.is_some() || self.remote_wants_profile() {
                     p.add("Frame", self.delta_time as f64 * 1000.0);
                     p.next_frame();
                 } else {
@@ -1618,6 +1696,65 @@ impl EditorApp {
         let out = zengine_engine::bridge::lend_renderer(&mut r, || f(self));
         self.renderer = Some(r);
         out
+    }
+
+    /// Lightweight frame step for headless daemon mode when no screenshot/UI render is needed:
+    /// runs build requests, engine tick (asset/script refresh, Play Mode, `[ExecuteAlways]`),
+    /// background tasks, test sessions, deferred work, and undo commits without building or
+    /// rendering any editor UI or 3D views.
+    fn headless_tick(&mut self, dt: f32) {
+        self.run_requested_build();
+        self.delta_time = dt;
+        if self.has_project {
+            self.tick_engine();
+            self.update_background_tasks();
+            if self.test_session_running() {
+                self.update_tests();
+            }
+        }
+        self.run_deferred();
+        self.commit_undo_if_needed();
+    }
+
+    /// Event-driven sleep for headless daemon mode: 0% CPU when idle in Edit/Paused mode,
+    /// waking immediately on RPC calls, filesystem changes, or async compile completion;
+    /// non-spinning paced ticks when actively playing.
+    fn pace_headless_daemon(&mut self) {
+        if self.exit_requested || self.remote_needs_fast_loop() {
+            self.headless_play_deadline = None;
+            return;
+        }
+        let playing = self.has_project && self.engine.state() == PlayState::Playing;
+        if playing {
+            let fps = {
+                let t = self.engine.target_frame_rate.get() as f64;
+                if t > 0.0 { t.clamp(1.0, 1000.0) } else { 60.0 }
+            };
+            let period = Duration::from_secs_f64(1.0 / fps);
+            let now = Instant::now();
+            let deadline = match self.headless_play_deadline {
+                Some(d) if now.saturating_duration_since(d) <= period * 2 => d + period,
+                _ => now + period,
+            };
+            self.headless_play_deadline = Some(deadline);
+            if let Some(rem) = deadline.checked_duration_since(now) {
+                self.wake.wait_timeout(rem);
+            }
+            return;
+        }
+        self.headless_play_deadline = None;
+        let wait = if !self.tasks.is_empty() || self.test_session_running() {
+            Duration::from_millis(16)
+        } else if self.engine.script_rebuild_running() {
+            // The background compiler calls `self.wake.notify()` on completion; short fallback only.
+            Duration::from_millis(200)
+        } else if self.asset_watcher.active() {
+            // RPC calls and asset file changes wake immediately via `self.wake`.
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(500)
+        };
+        self.wake.wait_timeout(wait);
     }
 
     /// One frame of editor logic and UI (everything but rendering the views and presenting): engine tick, panels,
@@ -1687,7 +1824,11 @@ impl EditorApp {
         let e = self.engine.clone();
         let t = gui::get_time();
         // Asset refresh and script hot reload (edit mode only): only after the folder watcher saw a change.
-        if e.state() == PlayState::Edit && self.prefs.auto_refresh && t - self.last_script_poll > 0.5 {
+        let watcher_pending = self.asset_watcher.has_pending();
+        if e.state() == PlayState::Edit
+            && self.prefs.auto_refresh
+            && (watcher_pending || t - self.last_script_poll > 0.5)
+        {
             let _s = zengine_platform::profiler::Scope::new("Editor.AssetRefresh");
             self.last_script_poll = t;
             self.poll_asset_changes(t);
@@ -1810,10 +1951,36 @@ impl EditorApp {
                     e.editor_update(dt);
                 }
             };
-            // Scripts' compute shaders and ray tracing run on the editor's renderer.
-            match self.renderer.as_mut() {
-                Some(r) => zengine_engine::bridge::lend_renderer(r, tick),
-                None => tick(),
+            // Scripts' compute shaders and ray tracing run on the editor's renderer (lazily initialized in headless daemon mode).
+            let allow_lazy = self.headless_daemon();
+            if self.renderer.is_some() || allow_lazy {
+                let mut lend_err: Option<String> = None;
+                let apis = self.prefs.graphics_apis.clone();
+                let renderer_slot = &mut self.renderer;
+                let graphics_active = &mut self.graphics_active;
+                zengine_engine::bridge::lend_renderer_lazy(
+                    || {
+                        if renderer_slot.is_none() && allow_lazy {
+                            match Renderer::headless_for(&apis) {
+                                Ok(r) => {
+                                    *graphics_active = r.description();
+                                    *renderer_slot = Some(r);
+                                }
+                                Err(err) => {
+                                    lend_err = Some(err);
+                                    return None;
+                                }
+                            }
+                        }
+                        renderer_slot.as_mut().map(std::ptr::NonNull::from)
+                    },
+                    tick,
+                );
+                if let Some(err) = lend_err {
+                    log_error!("Lazy headless renderer failed: {err}");
+                }
+            } else {
+                tick();
             }
         }
         if e.quit_requested.get() {
@@ -2124,7 +2291,12 @@ impl EditorApp {
         let changes = if self.asset_watcher.active() { self.asset_watcher.take_changes() } else { None };
         let complete = changes.is_some();
         let changed = changes.unwrap_or_default();
-        if !complete || t - self.last_full_asset_check > FULL_ASSET_CHECK {
+        let full_check = if self.headless_daemon() && self.asset_watcher.active() {
+            HEADLESS_FULL_ASSET_CHECK
+        } else {
+            FULL_ASSET_CHECK
+        };
+        if !complete || t - self.last_full_asset_check > full_check {
             self.last_full_asset_check = t;
             self.pending_asset_changes = true;
             self.pending_script_changes = true;

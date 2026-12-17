@@ -30,16 +30,21 @@ pub struct DirectoryWatcher {
     watcher: Option<RecommendedWatcher>,
     pending: Arc<Mutex<Pending>>,
     watched: Vec<PathBuf>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DirectoryWatcher {
+    /// Sets a callback invoked from the watcher thread whenever a file or directory changes.
+    pub fn set_waker(&mut self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.waker = waker;
+    }
     /// Watches `dirs` recursively (replacing what was watched before). False when none of them could be opened.
     pub fn watch(&mut self, dirs: &[PathBuf]) -> bool {
         self.stop();
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Pending::default();
         #[cfg(target_os = "emscripten")]
         {
-            let _ = dirs;
+            let _ = (dirs, &self.waker);
             false
         }
         #[cfg(not(target_os = "emscripten"))]
@@ -49,18 +54,30 @@ impl DirectoryWatcher {
     #[cfg(not(target_os = "emscripten"))]
     fn watch_native(&mut self, dirs: &[PathBuf]) -> bool {
         let pending = self.pending.clone();
+        let waker = self.waker.clone();
         let handler = move |res: notify::Result<notify::Event>| {
-            let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
-            match res {
-                Ok(ev) => {
-                    if ev.need_rescan() {
-                        p.lost = true;
+            let mut should_wake = false;
+            {
+                let mut p = pending.lock().unwrap_or_else(|e| e.into_inner());
+                match res {
+                    Ok(ev) => {
+                        if ev.need_rescan() {
+                            p.lost = true;
+                            should_wake = true;
+                        }
+                        if !matches!(ev.kind, EventKind::Access(_)) {
+                            p.changes.extend(ev.paths);
+                            should_wake = true;
+                        }
                     }
-                    if !matches!(ev.kind, EventKind::Access(_)) {
-                        p.changes.extend(ev.paths);
+                    Err(_) => {
+                        p.lost = true;
+                        should_wake = true;
                     }
                 }
-                Err(_) => p.lost = true,
+            }
+            if should_wake && let Some(w) = &waker {
+                w();
             }
         };
         let Ok(mut w) = notify::recommended_watcher(handler) else { return false };
@@ -87,6 +104,12 @@ impl DirectoryWatcher {
 
     pub fn watched(&self) -> &[PathBuf] {
         &self.watched
+    }
+
+    /// True when the watcher thread has queued file changes or a rescan flag since the last [`Self::take_changes`].
+    pub fn has_pending(&self) -> bool {
+        let p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        p.lost || !p.changes.is_empty()
     }
 
     /// The paths changed since the last call (created, deleted, renamed or written; duplicates possible), or
