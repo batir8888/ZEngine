@@ -1114,7 +1114,7 @@ float3 GiDecodeBent(float2 e) {
 // whole and a fraction (exact in half floats), negative where the main pass left no surface for the trace, 0 for the
 // sky; the encoded normal.
 float4 PSGiDepth(FsOut i) : SV_Target {
-    int3 pixel = int3(i.uv * p9.xy, 0);
+    int3 pixel = int3(min(i.uv * p9.xy, p9.xy - 1.0), 0);
     float d = depthTex.Load(pixel).r;
     if (d >= 0.99999) return 0;
     float z = ViewDepth(d);
@@ -1126,7 +1126,7 @@ GiTargets PSGiTrace(FsOut i) {
     GiTargets o;
     o.gi = float4(0.0, 0.0, 0.0, 1.0);
     o.surface = float4(0.0, 0.0, 0.0, 1.0);
-    int3 pixel = int3(i.uv * p9.xy, 0);
+    int3 pixel = int3(min(i.uv * p9.xy, p9.xy - 1.0), 0);
     float d = depthTex.Load(pixel).r;
     if (d < 0.99999 && GiHasSurface(giDiffuseTex.Load(pixel).a, ViewDepth(d))) {
         float3 p = WorldFromDepth((pixel.xy + 0.5) / p9.xy, d);   // that pixel's centre: on the surface
@@ -1206,16 +1206,21 @@ GiTargets PSGiTemporal(FsOut i) {
     GiTargets o;
     o.gi = giATex.Load(pixel);
     o.surface = giBTex.Load(pixel);
-    float2 uv = i.pos.xy / p14.xy;
     if (o.surface.z > 0.0 && p13.w > 0.5) {
-        float d = SceneDepth(uv);
-        float4 prev = mul(float4(WorldFromDepth(uv, d), 1.0), pPrevViewProj);
+        // Point-load the exact full-res depth sample that PSGiTrace used so silhouettes match oldSurface.z,
+        // then remove the half-res sub-texel offset so a static camera maps directly onto the same history texel.
+        int3 fullPx = int3(min(i.uv * p9.xy, p9.xy - 1.0), 0);
+        float d = depthTex.Load(fullPx).r;
+        float2 fullUv = (float2(fullPx.xy) + 0.5) / p9.xy;
+        float4 prev = mul(float4(WorldFromDepth(fullUv, d), 1.0), pPrevViewProj);
         float2 puv = prev.xy / max(prev.w, 1e-4) * float2(0.5, -0.5) + 0.5;
-        if (prev.w > 1e-4 && all(puv >= 0.0) && all(puv <= 1.0)) {
-            float4 oldSurface = giHistBTex.Load(int3(min(puv * p14.xy, p14.xy - 1.0), 0));
+        float2 histUv = puv - (fullUv - i.uv);
+        if (prev.w > 1e-4 && all(histUv >= 0.0) && all(histUv <= 1.0)) {
+            float4 oldSurface = giHistBTex.Load(int3(min(histUv * p14.xy, p14.xy - 1.0), 0));
             float expected = ClipViewDepth(prev);
             if (oldSurface.z > 0.0 && abs(oldSurface.z - expected) < 0.02 * expected + 0.02) {
-                // Clamped to what the neighbourhood holds now, which keeps light changes from trailing.
+                // Clamped to what the neighbourhood holds now, with a minimum margin so sparse 2-ray misses do not
+                // collapse zero-variance neighbourhoods and wipe accumulated history.
                 float4 mean = 0, sq = 0;
                 for (int y = -1; y <= 1; ++y) {
                     for (int x = -1; x <= 1; ++x) {
@@ -1227,7 +1232,8 @@ GiTargets PSGiTemporal(FsOut i) {
                 }
                 mean /= 9.0;
                 float4 dev = sqrt(max(sq / 9.0 - mean * mean, 0.0));
-                float4 oldGi = clamp(giHistATex.SampleLevel(samPostLin, puv, 0), mean - dev * 3.0, mean + dev * 3.0);
+                float4 margin = max(dev * 3.0, float4(0.12 + 0.25 * mean.rgb, 0.25));
+                float4 oldGi = clamp(giHistATex.SampleLevel(samPostLin, histUv, 0), mean - margin, mean + margin);
                 float frames = min(oldSurface.w + 1.0, 64.0);
                 float w = max(1.0 / frames, 0.05);
                 o.gi = lerp(oldGi, o.gi, w);
@@ -1337,13 +1343,21 @@ float4 PSGiResolve(FsOut i) : SV_Target {
 // time. p2.x is how far it moves this frame; the previous state is in t1.
 float4 PSExposure(FsOut i) : SV_Target {
     float sum = 0.0, total = 0.0;
+    const float2 cellStep = float2(1.0 / 16.0, 1.0 / 9.0);
+    const float2 q = cellStep * 0.25;
     for (int y = 0; y < 9; ++y) {
         for (int x = 0; x < 16; ++x) {
-            float2 uv = (float2(x, y) + 0.5) / float2(16.0, 9.0);
+            float2 uv = (float2(x, y) + 0.5) * cellStep;
             float2 d = uv - 0.5;
             float w = 1.0 - 1.5 * dot(d, d);
-            float3 c = hdrTex.SampleLevel(samPostLin, uv, 0.0).rgb;
-            sum += log2(max(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-3)) * w;
+            float3 c = 0.25 * (
+                hdrTex.SampleLevel(samPostLin, uv + float2(-q.x, -q.y), 0.0).rgb +
+                hdrTex.SampleLevel(samPostLin, uv + float2( q.x, -q.y), 0.0).rgb +
+                hdrTex.SampleLevel(samPostLin, uv + float2(-q.x,  q.y), 0.0).rgb +
+                hdrTex.SampleLevel(samPostLin, uv + float2( q.x,  q.y), 0.0).rgb
+            );
+            float lum = clamp(dot(c, float3(0.2126, 0.7152, 0.0722)), 1e-3, 16.0);
+            sum += log2(lum) * w;
             total += w;
         }
     }

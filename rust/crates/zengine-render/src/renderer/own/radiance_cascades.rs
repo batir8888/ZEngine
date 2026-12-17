@@ -36,8 +36,8 @@ const SLACK: f32 = 2.0;
 const SETTLED_ROUNDS: u32 = 8;
 const REFINED_ROUNDS: u32 = 24;
 /// Rounds the probes near an object that changed keep of what they had, and all of them when a light or the sky did.
-const RENEWED_OBJECTS: f32 = 1.0;
-const RENEWED_LIGHTS: f32 = 2.0;
+const RENEWED_OBJECTS: f32 = 4.0;
+const RENEWED_LIGHTS: f32 = 6.0;
 /// Rays a frame traces at most (scaled dynamically down to [`MIN_RAYS_PER_FRAME`] from `GPU.Probes` timing).
 pub(super) const RAYS_PER_FRAME: u32 = 1 << 18;
 const MIN_RAYS_PER_FRAME: u32 = 1 << 15;
@@ -59,6 +59,37 @@ pub(crate) fn adapt_ray_budget(current: u32, gpu_ms: Option<f64>) -> u32 {
     } else {
         current
     }
+}
+
+pub(crate) fn lights_significantly_changed(a: &[RtLight], b: &[RtLight]) -> bool {
+    if a.len() != b.len() {
+        return true;
+    }
+    a.iter().zip(b).any(|(x, y)| {
+        if x.kind != y.kind || x.shadows != y.shadows || x.inverse_square != y.inverse_square {
+            return true;
+        }
+        if x.direction.dot(y.direction) < 0.9996 {
+            return true;
+        }
+        if (x.position - y.position).length() > 0.25 {
+            return true;
+        }
+        let max_range = x.range.max(y.range).max(1.0);
+        if (x.range - y.range).abs() > max_range * 0.05 {
+            return true;
+        }
+        if (x.cos_half - y.cos_half).abs() > 0.02 || (x.cos_inner - y.cos_inner).abs() > 0.02 {
+            return true;
+        }
+        for i in 0..3 {
+            let scale = x.color[i].abs().max(y.color[i].abs()).max(0.1);
+            if (x.color[i] - y.color[i]).abs() > scale * 0.06 {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// `RcParams` of the kernels.
@@ -200,6 +231,7 @@ struct SceneRays<B: OwnBackend> {
     pools: u64,
     placed: u64,
     light_list: Vec<RtLight>,
+    renewed_lights: Vec<RtLight>,
     sky_image: Option<Arc<SkyImage>>,
     ambient: [[f32; 4]; 3],
     objects_version: u64,
@@ -225,6 +257,7 @@ impl<B: OwnBackend> Default for SceneRays<B> {
             pools: 0,
             placed: 0,
             light_list: Vec::new(),
+            renewed_lights: Vec::new(),
             sky_image: None,
             ambient: [[0.0; 4]; 3],
             objects_version: 0,
@@ -241,8 +274,10 @@ impl<B: OwnBackend> SceneRays<B> {
         self.data.set_objects(objects)
     }
 
-    /// Takes the lights and the sky; whether either changed.
-    fn set_light(&mut self, lights: Vec<RtLight>, sky: &Arc<SkyImage>) -> bool {
+    /// Takes the lights and the sky; returns `(upload_lights, renew_probes)`.
+    /// Small continuous light animations still upload to the GPU buffer so traced rays stay accurate,
+    /// without resetting all probe rounds every frame.
+    fn set_light(&mut self, lights: Vec<RtLight>, sky: &Arc<SkyImage>) -> (bool, bool) {
         let new_sky = self.sky_image.as_ref().is_none_or(|s| !Arc::ptr_eq(s, sky));
         let new_lights = self.light_list != lights;
         if new_sky {
@@ -257,7 +292,11 @@ impl<B: OwnBackend> SceneRays<B> {
         if new_lights {
             self.light_list = lights;
         }
-        new_sky || new_lights
+        let renew = new_sky || (new_lights && lights_significantly_changed(&self.renewed_lights, &self.light_list));
+        if renew {
+            self.renewed_lights = self.light_list.clone();
+        }
+        (new_lights, renew)
     }
 
     /// Writes what changed into the buffers.
@@ -734,9 +773,9 @@ impl<B: OwnBackend> Cascades<B> {
                 rays.pending = Some(rx);
             }
         }
-        let new_light = rays.set_light(rt_lights(lights), &sky);
+        let (upload_lights, renew_light) = rays.set_light(rt_lights(lights), &sky);
         rays.upload(device, list)?;
-        if new_light || rays.lights.buffer.is_none() {
+        if upload_lights || rays.lights.buffer.is_none() {
             rays.upload_light(device, list)?;
         }
         if let Entry::Vacant(e) = self.views.entry(key) {
@@ -746,7 +785,7 @@ impl<B: OwnBackend> Cascades<B> {
             if let Some(boxes) = changed.as_ref().filter(|b| !b.is_empty()) {
                 v.renew_in(Some(boxes), RENEWED_OBJECTS);
             }
-            if new_light {
+            if renew_light {
                 v.renew_in(None, RENEWED_LIGHTS);
             }
         }
@@ -856,5 +895,38 @@ mod tests {
         let up = adapt_ray_budget(MIN_RAYS_PER_FRAME, Some(0.5));
         assert!(up > MIN_RAYS_PER_FRAME && up <= RAYS_PER_FRAME);
         assert_eq!(up % GROUP, 0);
+    }
+
+    #[test]
+    fn lights_significantly_changed_ignores_small_deltas() {
+        let base = RtLight {
+            kind: 0,
+            position: Vec3::ZERO,
+            direction: Vec3::new(0.0, -1.0, 0.0),
+            color: [1.0, 0.95, 0.9],
+            range: 10.0,
+            cos_half: 0.8,
+            cos_inner: 0.9,
+            inverse_square: true,
+            shadows: true,
+        };
+        let mut subtle = base;
+        // 0.3 deg rotation and 2% intensity pulse should not reset all GI probes.
+        subtle.direction = Vec3::new(0.005, -0.9999875, 0.0).normalize();
+        subtle.color = [1.02, 0.96, 0.91];
+        assert!(!lights_significantly_changed(&[base], &[subtle]));
+
+        // Large rotation (> 2 deg), position move (> 0.25 m), or color jump (> 6%) must renew.
+        let mut rotated = base;
+        rotated.direction = Vec3::new(0.05, -0.9987, 0.0).normalize();
+        assert!(lights_significantly_changed(&[base], &[rotated]));
+
+        let mut moved = base;
+        moved.position = Vec3::new(0.4, 0.0, 0.0);
+        assert!(lights_significantly_changed(&[base], &[moved]));
+
+        let mut dimmed = base;
+        dimmed.color = [0.8, 0.75, 0.7];
+        assert!(lights_significantly_changed(&[base], &[dimmed]));
     }
 }

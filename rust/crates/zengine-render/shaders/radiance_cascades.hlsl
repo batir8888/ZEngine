@@ -837,21 +837,28 @@ void CSRenew(uint3 id : SV_DispatchThreadID) {
         return;
     }
     float3 p = float3(st.xyz) * cbGrid[c].x;
-    float margin = cbGrid[c].x * 4.0;
+    float baseMargin = cbGrid[c].x * 4.0;
     int rounds = st.w;
     bool moved = false;
     for (uint b = 0; b < cbBoxes; b++) {
+        bool isObject = cbBoxHi[b].w > 0.5;
+        float margin = isObject
+            ? min(baseMargin, max(length(cbBoxHi[b].xyz - cbBoxLo[b].xyz) * 2.0, cbGrid[c].x * 1.5))
+            : baseMargin;
         if (all(p >= cbBoxLo[b].xyz - margin) && all(p <= cbBoxHi[b].xyz + margin)) {
             rounds = min(rounds, int(cbBoxLo[b].w));
             // Objects (not lights) may have moved walls.
-            moved = moved || cbBoxHi[b].w > 0.5;
+            moved = moved || isObject;
         }
     }
     light[id.x * PROBE_STRIDE + 4] = asfloat(int4(st.xyz, rounds));
     if (moved) {
         float4 cw = light[id.x * PROBE_STRIDE + 5];
-        cw.w = -1.0;
-        light[id.x * PROBE_STRIDE + 5] = cw;
+        // Flag wall rescan (< 0) while preserving the existing `flat` wall-axis bitmask until CSTrace visits this probe.
+        if (cw.w >= 0.0) {
+            cw.w = -(cw.w + 1.0);
+            light[id.x * PROBE_STRIDE + 5] = cw;
+        }
     }
 }
 
@@ -968,7 +975,7 @@ void CSTexels(uint3 id : SV_DispatchThreadID) {
     if (Traced(at, w)) {
         float4 cw = light[at * PROBE_STRIDE + 5];
         wall.xyz = cw.xyz;
-        uint flat = uint(max(cw.w, 0.0));
+        uint flat = uint(cw.w < 0.0 ? max(-cw.w - 1.0, 0.0) : cw.w);
         float strength = 0.0;
         bool inner = all(cell + 1 < int3(NX, NY, NZ));
         for (uint axis = 0; axis < 3 && inner; axis++) {

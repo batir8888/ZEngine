@@ -658,6 +658,14 @@ impl AssetDatabase {
 
     // ------------------------------------------------------------------ meshes
 
+    fn resolve_provider_guid(&self, r: &str) -> Option<String> {
+        if self.provider_handles(r) {
+            return Some(r.to_owned());
+        }
+        let g = self.ref_from_path(r);
+        (!g.is_empty() && self.provider_handles(&g)).then_some(g)
+    }
+
     pub fn load_mesh(&mut self, r: &str) -> Option<Arc<Mesh>> {
         if r.is_empty() {
             return None;
@@ -673,6 +681,8 @@ impl AssetDatabase {
             }
         } else if let Some(name) = r.strip_prefix("builtin:") {
             primitives::create_builtin_mesh(name).map(Arc::new)
+        } else if let Some(guid) = self.resolve_provider_guid(r) {
+            self.with_provider(|p, db| p.mesh(db, &guid, "")).flatten()
         } else {
             self.load_obj(r).map(Arc::new)
         };
@@ -1058,6 +1068,8 @@ impl AssetDatabase {
             }
         } else if let Some(name) = r.strip_prefix("builtin:") {
             Some(Arc::new(builtin_material(name)))
+        } else if let Some(guid) = self.resolve_provider_guid(r) {
+            self.with_provider(|p, db| p.material(db, &guid, "")).flatten()
         } else {
             let path = self.path_from_ref(r);
             files::read_text_file(self.absolute_path(&path)).ok().filter(|_| !path.is_empty()).and_then(|text| {
