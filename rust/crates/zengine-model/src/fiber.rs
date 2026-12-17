@@ -14,7 +14,7 @@ pub(crate) fn rotate(p: Vec2, angle_deg: f32) -> Vec2 {
     let (s, c) = angle_deg.to_radians().sin_cos();
     Vec2::new(c * p.x + s * p.y, -s * p.x + c * p.y)
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Panel {
     #[serde(default)]
     pub faces: FaceQuery,
@@ -24,7 +24,7 @@ pub struct Panel {
     #[serde(default)]
     pub angle_deg: f32,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Fibers {
     pub part: String,
     pub panels: Vec<Panel>,

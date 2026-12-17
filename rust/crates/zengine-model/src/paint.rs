@@ -12,7 +12,7 @@ use crate::multires;
 use crate::stroke::{BrushPath, Footprint, Texel};
 use crate::{BMesh, EmbeddedTexture, FaceId, ModelDocument, ModelError, ModelMaterial, Result};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Channel {
     #[default]
@@ -65,7 +65,7 @@ impl Channel {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Paint {
     #[serde(default)]
     pub channel: Channel,
@@ -97,7 +97,7 @@ fn one() -> f32 {
     1.0
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Layer {
     #[serde(default)]
     pub name: String,
@@ -117,7 +117,7 @@ pub struct Layer {
     pub clip: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Blend {
     #[default]
@@ -127,7 +127,7 @@ pub enum Blend {
     Overlay,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stroke {
     /// Omit to keep the original continuous footprint with a path-anchored alpha.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,7 +170,7 @@ fn pickup() -> f32 {
 fn sigma() -> f32 {
     1.5
 }
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Tool {
     #[default]
@@ -218,14 +218,16 @@ impl Stroke {
 }
 
 mod composite;
+mod dynamics;
 mod finish;
 mod placement;
+pub use dynamics::{Curve, Dynamics, Input, Target};
 pub use finish::{Decal, Stamp, Wear};
 pub use placement::{Mode, Orientation, Placement};
 
 // Only shared across the channels of a single PBR operation. Its geometry,
 // projector, material faces and sample order are identical for every channel.
-type CoverageCache = std::cell::OnceCell<Vec<f32>>;
+type CoverageCache = std::cell::OnceCell<placement::Coverage>;
 
 fn cross(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
@@ -619,7 +621,7 @@ pub fn displace(
 
 /// A single brush writes a set of channels atomically. Packed G/B share
 /// storage and the material selected by the first copy-on-write operation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PbrPaint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stroke: Option<Placement>,

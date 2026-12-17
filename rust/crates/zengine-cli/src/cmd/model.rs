@@ -207,6 +207,42 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             };
             ("model.measure", json!({"model":model,"measures":measures,"evaluated":!raw}))
         }
+        ModelCmd::Schema => {
+            if !g.live && !g.game {
+                return Ok(zengine_remote::ops::model::schema_report());
+            }
+            ("model.schema", json!({}))
+        }
+        ModelCmd::ValidateRecipe { recipe } => {
+            let value = if recipe.trim_start().starts_with('{') || recipe.starts_with('@') {
+                parse_json_arg(recipe, "recipe")?
+            } else {
+                let path = Path::new(recipe);
+                let path = if path.starts_with("Assets") || path.starts_with("Packages") {
+                    g.project.as_deref().unwrap_or_else(|| Path::new(".")).join(path)
+                } else {
+                    path.to_path_buf()
+                };
+                parse_json_arg(&format!("@{}", path.display()), "recipe")?
+            };
+            if !g.live && !g.game {
+                return Ok(zengine_remote::ops::model::validation_report(&value));
+            }
+            ("model.validate_recipe", json!({"recipe":value}))
+        }
+        ModelCmd::Explain { model, opts } => {
+            let opts = parse_json_arg(opts, "opts")?;
+            ("model.explain", json!({"model":model,"opts":opts}))
+        }
+        ModelCmd::Repair { model, opts, out, sheet_opts, check_opts, apply, w } => {
+            let fix = parse_json_arg(opts, "opts")?;
+            let checks = check_opts.as_deref().map(|s| parse_json_arg(s, "check-opts")).transpose()?;
+            let sheet = sheet_opts.as_deref().map(|s| parse_json_arg(s, "sheet-opts")).transpose()?;
+            (
+                "model.repair",
+                json!({"model":model,"repair":fix,"opts":sheet,"checks":checks,"out":out,"apply":apply,"dryRun":w.dry_run || !apply}),
+            )
+        }
         ModelCmd::Diff { model, other, out, scale_m, opts } => {
             let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?;
             ("model.diff", json!({"model":model,"other":other,"out":out,"scaleM":scale_m,"opts":opts}))

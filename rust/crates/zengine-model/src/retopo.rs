@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::f32::consts::TAU;
 use zengine_math::{Vec2, Vec3};
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct Guides {
     pub density: Vec<Vec<f32>>,
@@ -146,7 +146,7 @@ fn transfer_corners(src: &BMesh, dst: &mut BMesh) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Feature {
     Eyelid,
@@ -156,7 +156,7 @@ pub enum Feature {
     Cord,
     Web,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Loops {
     pub name: String,
     pub source: String,
@@ -291,7 +291,7 @@ impl Loops {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stitch {
     pub name: String,
     pub a: (String, String),

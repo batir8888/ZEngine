@@ -1791,6 +1791,41 @@ pub enum ModelCmd {
         #[arg(long)]
         raw: bool,
     },
+    /// Print the versioned JSON Schema for all modeling recipes
+    Schema,
+    /// Check recipe fields, references, units and selectors without writing a model
+    ValidateRecipe {
+        /// Recipe path, @file.json or inline JSON
+        recipe: String,
+    },
+    /// Trace a part, face or check issue through the stored recipe
+    Explain {
+        model: String,
+        /// JSON with part, face or issue code and optional checks (or @file.json)
+        #[arg(long)]
+        opts: String,
+    },
+    /// Preview a local repair, check it, and save only with --apply
+    Repair {
+        model: String,
+        /// JSON with part, fix (winding, slivers, hole) and local selection
+        #[arg(long)]
+        opts: String,
+        /// Side-by-side PNG
+        #[arg(long)]
+        out: Option<String>,
+        /// SheetOpts for the paired views
+        #[arg(long)]
+        sheet_opts: Option<String>,
+        /// CheckOpts for the before and after reports
+        #[arg(long)]
+        check_opts: Option<String>,
+        /// Save the repaired asset after checking it
+        #[arg(long)]
+        apply: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
     /// Compare versions by part and optionally render displacement heatmaps
     Diff {
         model: String,
@@ -1905,6 +1940,10 @@ impl ModelCmd {
             ModelCmd::Describe { .. } => "describe",
             ModelCmd::Inspect { .. } => "inspect",
             ModelCmd::Measure { .. } => "measure",
+            ModelCmd::Schema => "schema",
+            ModelCmd::ValidateRecipe { .. } => "validate-recipe",
+            ModelCmd::Explain { .. } => "explain",
+            ModelCmd::Repair { .. } => "repair",
             ModelCmd::Diff { .. } => "diff",
             ModelCmd::Preview { .. } => "preview",
             ModelCmd::Check { .. } => "check",

@@ -30,7 +30,7 @@ fn smooth(t: f32) -> f32 {
     a * a * (3. - 2. * a)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Drag {
     pub part: String,
     pub frame: Frame,
@@ -199,19 +199,19 @@ impl Drag {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Observation {
     pub vertex: usize,
     pub target: [f32; 2],
     #[serde(default = "strength")]
     pub weight: f32,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct FitView {
     pub frame: Frame,
     pub landmarks: Vec<Observation>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Fit {
     pub part: String,
     pub views: Vec<FitView>,

@@ -21,8 +21,11 @@ use crate::uv::{self, UnwrapMethod};
 use crate::{ModelError, Result};
 
 /// A reproducible multi-step modeling recipe.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Recipe {
+    /// Omit for legacy recipes. Set to 1 to pin the current recipe grammar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<u32>,
     #[serde(default = "default_model_name")]
     pub name: String,
     #[serde(default = "default_auto_smooth")]
@@ -39,9 +42,10 @@ fn default_auto_smooth() -> f32 {
     60.0
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RecipeStep {
+    Repair(Box<crate::repair::Repair>),
     PoseCorrective(Box<crate::motion::PoseCorrective>),
     Decal(Box<crate::paint::Decal>),
     BooleanStack(crate::hardware::Stack),
@@ -497,12 +501,19 @@ pub fn execute_recipe(recipe: &Recipe) -> Result<(ModelDocument, Vec<StepReport>
 
 /// Optionally track each recipe step as one branchable revision.
 pub fn execute_with_history(recipe: &Recipe, history: bool) -> Result<(ModelDocument, Vec<StepReport>)> {
+    if recipe.schema_version.is_some_and(|v| v != crate::schema::VERSION) {
+        return Err(ModelError::invalid(format!(
+            "unsupported recipe schema version, expected {}",
+            crate::schema::VERSION
+        )));
+    }
     let mut doc = ModelDocument::new(&recipe.name);
     doc.auto_smooth_deg = recipe.auto_smooth_deg;
     if !recipe.materials.is_empty() {
         doc.materials = recipe.materials.clone();
     }
     doc.recipe = Some(Recipe {
+        schema_version: recipe.schema_version,
         name: recipe.name.clone(),
         auto_smooth_deg: recipe.auto_smooth_deg,
         materials: recipe.materials.clone(),
@@ -551,6 +562,10 @@ pub fn execute_step(doc: &mut ModelDocument, index: usize, step: &RecipeStep) ->
     }
     let mut details = BTreeMap::new();
     let op_name = match step {
+        RecipeStep::Repair(op) => {
+            details.insert("repaired".into(), op.apply(doc)?);
+            "repair"
+        }
         RecipeStep::PoseCorrective(op) => {
             details.insert("verts".into(), op.build(doc)?);
             "pose_corrective"

@@ -8,7 +8,7 @@ use crate::ops::Axis;
 use crate::remesh::{VoxelRemeshOpts, extract_surface, smooth_min};
 use crate::{BMesh, ModelError, Result};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Volume {
     pub shapes: Vec<Shape>,
     /// Maximum samples along the longest axis, including the exterior band.
@@ -25,7 +25,7 @@ fn smoothing() -> u32 {
     2
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Shape {
     #[serde(flatten)]
     pub form: Form,
@@ -41,7 +41,7 @@ pub struct Shape {
     pub material: u16,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Combine {
     #[default]
@@ -50,7 +50,7 @@ pub enum Combine {
     Intersect,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "shape", rename_all = "snake_case")]
 pub enum Form {
     Ellipsoid {

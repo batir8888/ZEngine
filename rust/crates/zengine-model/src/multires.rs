@@ -12,7 +12,7 @@ const MAX_FACES: usize = 2_000_000;
 // Ordered pairs keep indices numeric inside serde's internally tagged modifier enum.
 type Layer = Vec<(u32, [f32; 3])>;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stack {
     topology: u64,
     pub layers: Vec<Layer>,
@@ -20,7 +20,7 @@ pub struct Stack {
     pub channels: Vec<Channel>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Channel {
     pub name: String,
     pub level: usize,
@@ -28,7 +28,7 @@ pub struct Channel {
     deltas: Layer,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Edit {
     /// Named, independent displacement channel at this subdivision level.
     #[serde(default)]

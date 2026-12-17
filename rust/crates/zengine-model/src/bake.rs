@@ -18,7 +18,7 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BakeMapKind {
     Normal,
@@ -37,7 +37,7 @@ pub enum BakeMapKind {
     MaterialId,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BakeOpts {
     #[serde(default = "default_size")]
     pub width: u32,
@@ -638,7 +638,7 @@ fn material_id_color(mat: u16) -> Rgb<u8> {
     Rgb(PALETTE[(mat as usize) % PALETTE.len()])
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Cage {
     pub source: String,
     #[serde(default)]
@@ -671,7 +671,7 @@ fn pbr_maps() -> Vec<BakeMapKind> {
     vec![Albedo, Normal, Roughness, Metallic, Emissive]
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Transfer {
     pub part: String,
     pub cages: Vec<Cage>,

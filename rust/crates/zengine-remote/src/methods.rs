@@ -797,6 +797,39 @@ pub const METHODS: &[Method] = &[
             opt("evaluated", "boolean", "Describe after evaluating modifiers (default: true)"),
         ]
     ),
+    m!("model.schema", Assets, false, "Return the versioned JSON Schema for model recipes", []),
+    m!(
+        "model.validate_recipe",
+        Assets,
+        false,
+        "Preflight a modeling recipe without writing any assets",
+        [req("recipe", "object", "Recipe JSON")]
+    ),
+    m!(
+        "model.explain",
+        Assets,
+        false,
+        "Trace part or face geometry and check issues through the stored recipe",
+        [
+            req("model", "string", "Source .zmodel path or GUID"),
+            req("opts", "object", "Part name, optional face ID or issue code and CheckOpts"),
+        ]
+    ),
+    m!(
+        "model.repair",
+        Assets,
+        true,
+        "Preview or apply a bounded repair and compare the two check reports",
+        [
+            req("model", "string", "Source .zmodel path or GUID"),
+            req("repair", "object", "Part, repair type and selection"),
+            opt("out", "string", "Comparison PNG path"),
+            opt("opts", "object", "SheetOpts for paired views"),
+            opt("checks", "object", "CheckOpts for both versions"),
+            opt("apply", "boolean", "Write the repaired model (default false)"),
+            DRY,
+        ]
+    ),
     m!(
         "model.inspect",
         Assets,

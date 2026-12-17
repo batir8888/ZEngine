@@ -16,9 +16,10 @@ zengine-cloth = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 zengine-core.workspace = true
 zengine-math.workspace = true
-zengine-assets.workspace = true
-zengine-anim.workspace = true
+zengine-assets = { workspace = true, features = ["recipe-schema"] }
+zengine-anim = { workspace = true, features = ["recipe-schema"] }
 serde.workspace = true
+schemars.workspace = true
 serde_json.workspace = true
 rustc-hash.workspace = true
 smallvec.workspace = true

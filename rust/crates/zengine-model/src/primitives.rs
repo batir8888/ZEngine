@@ -7,7 +7,7 @@ use crate::bmesh::{BMesh, FaceId, LoopData, VertId};
 use crate::{ModelError, Result};
 
 /// How circular ends (cylinder, cone, circle) are capped.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CapMode {
     /// Quad-only strip / grid cap (safe under Catmull-Clark Subdivision when segment count is even).
@@ -22,7 +22,7 @@ pub enum CapMode {
 }
 
 /// Declarative specification for creating a base primitive mesh.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PrimitiveSpec {
     Sweep {

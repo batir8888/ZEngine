@@ -9,7 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use zengine_math::{Aabb, Mat4, Vec3};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Frame {
     pub view: ViewSpec,
     pub tile_size: u32,
@@ -24,7 +24,7 @@ pub struct Frame {
 }
 
 /// Portable greyscale stamp. Keeping samples in the recipe avoids external file dependencies.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stencil {
     pub rect: [f32; 4],
     #[serde(default)]
@@ -190,7 +190,7 @@ impl Projector {
         (alpha > 0.).then_some((Vec3::new(x, y, 0.), alpha))
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Edit {
     pub part: String,
     pub frame: Frame,

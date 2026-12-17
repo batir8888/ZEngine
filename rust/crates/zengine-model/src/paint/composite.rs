@@ -212,7 +212,7 @@ impl Context<'_> {
             let p = sample.texel.p;
             let mut w = match &footprint {
                 Some(footprint) => footprint.texel(&sample.texel),
-                None => stamps.get().unwrap()[i],
+                None => stamps.get().unwrap().alpha[i],
             } * s.opacity;
             if w <= 0. {
                 continue;
@@ -278,6 +278,14 @@ impl Context<'_> {
                 Tool::Sharpen => mix(base, read(blur.as_ref().unwrap(), x, y), -1.),
                 Tool::Invert => base.map(|v| 1. - v),
                 Tool::Desaturate => [base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722; 3],
+            };
+            let color = if matches!(self.channel, Channel::Albedo | Channel::Emissive)
+                && let Some(target) = s.stroke.as_ref().and_then(|p| p.dynamics.as_ref()).and_then(|d| d.color)
+                && let Some(tint) = stamps.get().and_then(|c| c.tint.as_ref())
+            {
+                mix(color, target.map(|x| x as f32 / 255.), tint[i])
+            } else {
+                color
             };
             let pixel = mix(base, pigment.unwrap_or(color), w);
             work.put_pixel(x, y, Rgb(pixel.map(|v| (v * 255.).round() as u8)));

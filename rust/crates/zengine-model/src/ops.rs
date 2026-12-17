@@ -48,7 +48,7 @@ pub struct SliceResult {
     pub cap_faces: Vec<FaceId>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Falloff {
     #[default]
@@ -73,7 +73,7 @@ impl Falloff {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Axis {
     X,
@@ -117,7 +117,7 @@ impl Axis {
 
 // ------------------------------------------------------------------ extrude faces
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExtrudeOpts {
     /// Distance along region (or per-face) normal.
     #[serde(default)]
@@ -295,7 +295,7 @@ fn extrude_region(mesh: &mut BMesh, faces: &[FaceId], opts: &ExtrudeOpts) -> Res
 
 // ------------------------------------------------------------------ extrude along 3D path
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ExtrudeAlongOpts {
     /// Per-point scale multipliers (same length as `points`, or empty for uniform 1.0).
     #[serde(default)]
@@ -1797,7 +1797,7 @@ pub fn spin(
 
 // ------------------------------------------------------------------ transforms & loop tools
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct TransformOpts {
     #[serde(default)]
     pub pivot: Option<[f32; 3]>,

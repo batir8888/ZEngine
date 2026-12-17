@@ -25,7 +25,7 @@ fn sides() -> usize {
 fn spans() -> usize {
     5
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Groom {
     pub name: String,
     #[serde(default)]
@@ -75,7 +75,7 @@ pub struct Groom {
     #[serde(default)]
     pub material: u16,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Fur {
     pub roots: usize,
     #[serde(default)]
@@ -279,7 +279,7 @@ impl Groom {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct PathArray {
     pub name: String,
     pub source: String,

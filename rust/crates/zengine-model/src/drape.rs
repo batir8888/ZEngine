@@ -25,7 +25,7 @@ fn margin() -> f32 {
     0.002
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Fabric {
     Silk,
@@ -53,7 +53,7 @@ impl Fabric {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Contacts {
     pub part: String,
     #[serde(default)]
@@ -77,7 +77,7 @@ pub struct Contacts {
     #[serde(default)]
     pub preserve: Vec<ViewSpec>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Drape {
     #[serde(flatten)]
     pub contacts: Contacts,
@@ -103,7 +103,7 @@ pub struct Drape {
     #[serde(default)]
     pub tension: Vec<Tension>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Tension {
     #[serde(flatten)]
     pub path: crate::stroke::BrushPath,

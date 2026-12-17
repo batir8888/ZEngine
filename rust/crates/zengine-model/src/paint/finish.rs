@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use zengine_math::Vec3;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Stamp {
     pub rect: [f32; 4],
     #[serde(default)]
@@ -59,7 +59,7 @@ impl Stamp {
         out
     }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Decal {
     pub part: String,
     pub frame: Frame,
@@ -152,7 +152,7 @@ impl Decal {
 fn range() -> [f32; 2] {
     [10., 180.]
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Wear {
     pub width: f32,
     /// Signed dihedral angle. Negative values select recessed corners.

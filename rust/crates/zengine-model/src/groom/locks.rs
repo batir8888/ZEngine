@@ -5,7 +5,7 @@ use crate::{ModelDocument, ModelError, Result, bmesh_bvh::TriBvh, screen::Frame}
 use serde::{Deserialize, Serialize};
 use zengine_math::{Vec2, Vec3};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Drawing {
     pub frame: Frame,
     pub points: Vec<[f32; 2]>,
@@ -18,7 +18,7 @@ fn unit() -> f32 {
 fn two() -> f32 {
     2.
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Profile {
     pub at: f32,
     #[serde(default = "unit")]
@@ -31,7 +31,7 @@ pub struct Profile {
     pub exponent: f32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LockEdit {
     pub locks: Vec<usize>,
     /// Split into two diverging locks. The new indices follow existing locks.
@@ -44,7 +44,7 @@ pub struct LockEdit {
     #[serde(default)]
     pub profile: Vec<Profile>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Edit {
     pub part: String,
     #[serde(default)]
@@ -358,7 +358,7 @@ fn gravity() -> [f32; 3] {
 fn stiffness() -> f32 {
     0.08
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GuideSimulation {
     #[serde(default = "frames")]
     pub frames: usize,

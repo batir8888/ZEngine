@@ -20,7 +20,7 @@ use crate::{ModelError, Result};
 
 pub const ZMODEL_FORMAT_VERSION: u32 = 1;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PartRole {
     #[default]
@@ -33,7 +33,7 @@ pub enum PartRole {
 }
 
 /// Non-destructive modifier stack entries (evaluated in Stage 2 `modifiers.rs`).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Modifier {
     Multires {
@@ -125,7 +125,7 @@ fn default_angle_60() -> f32 {
     60.0
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AlphaMode {
     #[default]
@@ -139,7 +139,7 @@ fn cutoff() -> f32 {
 fn full() -> f32 {
     1.
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ModelMaterial {
     #[serde(default)]
     pub alpha_mode: AlphaMode,
@@ -207,7 +207,7 @@ fn default_roughness() -> f32 {
     0.5
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum TextureSlot {
     Embedded(usize),

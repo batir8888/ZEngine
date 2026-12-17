@@ -18,7 +18,7 @@ fn resolution() -> usize {
 fn unit() -> f32 {
     1.
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Template {
     Head,
@@ -26,7 +26,7 @@ pub enum Template {
     Hand,
     Creature,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Base {
     pub name: String,
     pub template: Template,
@@ -48,7 +48,7 @@ pub struct Base {
     #[serde(default)]
     pub rotation_deg: [f32; 3],
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Edit {
     pub part: String,
     #[serde(default)]

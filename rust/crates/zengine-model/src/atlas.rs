@@ -19,7 +19,7 @@ fn size() -> u32 {
 fn mips() -> u32 {
     3
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Atlas {
     pub name: String,
     pub parts: Vec<String>,

@@ -33,6 +33,7 @@ pub struct Joint {
     pub parent: Option<usize>,
 }
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pose {
@@ -87,6 +88,7 @@ impl Pose {
     }
 }
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Limit {
     pub bone: String,
@@ -94,6 +96,7 @@ pub struct Limit {
     pub max: [f32; 3],
 }
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Driver {
     pub bone: String,
@@ -103,6 +106,7 @@ pub struct Driver {
     pub range: [f32; 3],
 }
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Corrective {
     pub morph: String,
@@ -131,6 +135,7 @@ impl Corrective {
     }
 }
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Twist {
     pub bone: String,
@@ -138,6 +143,7 @@ pub struct Twist {
     pub helpers: Vec<String>,
 }
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TwoBone {
     pub upper: String,
@@ -146,6 +152,7 @@ pub struct TwoBone {
     pub pole: [f32; 3],
 }
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Ik {
     #[serde(flatten)]
@@ -214,6 +221,7 @@ impl TwoBone {
     }
 }
 
+#[cfg_attr(feature = "recipe-schema", derive(schemars::JsonSchema))]
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Rig {

@@ -8,7 +8,7 @@ use std::collections::BinaryHeap;
 use zengine_core::FastMap;
 use zengine_math::Vec3;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Distance {
     #[default]
@@ -17,7 +17,7 @@ pub enum Distance {
     Surface,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BrushPath {
     #[serde(default)]
     pub distance: Distance,

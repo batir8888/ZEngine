@@ -37,7 +37,7 @@ pub enum SheetMode {
     Weights,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ViewSpec {
     /// Preset name: `"front"`, `"back"`, `"side"`/`"right"`, `"left"`, `"top"`, `"bottom"`, `"persp"`, `"persp_back"`.

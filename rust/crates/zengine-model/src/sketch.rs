@@ -13,13 +13,13 @@ use zengine_math::{Vec2, Vec3};
 
 type Pair = [usize; 2];
 type Point = [f64; 2];
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum Dimension {
     Constant(f64),
     Named(String),
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case", tag = "kind")]
 pub enum Constraint {
     Fixed { point: usize, at: Point },
@@ -37,7 +37,7 @@ pub enum Constraint {
 fn tol() -> f64 {
     1e-6
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Sketch {
     pub name: String,
     pub points: Vec<Point>,
@@ -58,7 +58,7 @@ pub struct Sketch {
     #[serde(default)]
     pub rotation_deg: [f32; 3],
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Edit {
     pub part: String,
     #[serde(default)]

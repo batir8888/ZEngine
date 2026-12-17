@@ -10,7 +10,7 @@ use crate::bmesh::{BMesh, FaceId, VertId, triangulate_polygon_indices};
 use crate::ops::Axis;
 use crate::{ModelError, Result};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum UnwrapMethod {
     /// Least Squares Conformal Maps per seam-delimited island + area-normalized atlas packing.

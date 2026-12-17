@@ -267,7 +267,7 @@ fn broadphase(template: &TriBvh, start: &[Vec3], end: &[Vec3]) -> TriBvh {
     TriBvh::from_tris(tris)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Allow {
     /// Face tags on the two partners. A wildcard covers every face.
     pub tags: [String; 2],

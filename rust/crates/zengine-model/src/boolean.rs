@@ -14,7 +14,7 @@ use crate::{FaceId, ModelError, Result};
 const WELD: f32 = 4e-6;
 const PLANE_EPS: f32 = 1e-6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BoolOp {
     Union,
@@ -148,7 +148,7 @@ pub fn boolean(a: &BMesh, b: &BMesh, op: BoolOp, quadrangulate_coplanar: bool) -
 
     ops::merge_by_distance(&mut out, WELD);
     out.cleanup_loose();
-    fix_slivers(&mut out)?;
+    fix_slivers(&mut out, None)?;
     close_junctions(&mut out)?;
     if quadrangulate_coplanar {
         ops::quadrangulate_faces(&mut out, 1.5);
@@ -263,8 +263,10 @@ fn emit_fan(poly: &[(Vec3, LoopData)], source: FaceId, out: &mut Vec<SplitTri>) 
 /// Welding can leave a vertex almost exactly on an old fan diagonal. Rotate
 /// that diagonal into the neighbouring triangle instead of deleting a face
 /// (which opens a hole) or welding the third vertex to a distant endpoint.
-fn fix_slivers(mesh: &mut BMesh) -> Result<()> {
-    let small: Vec<_> = mesh.face_ids().filter(|&f| mesh.face_area(f) < 5e-9).collect();
+pub(crate) fn fix_slivers(mesh: &mut BMesh, selection: Option<&BTreeSet<FaceId>>) -> Result<usize> {
+    let mut count = 0;
+    let small: Vec<_> =
+        mesh.face_ids().filter(|&f| selection.is_none_or(|ids| ids.contains(&f)) && mesh.face_area(f) < 5e-9).collect();
     for id in small {
         let Some(face) = mesh.face(id) else { continue };
         if face.verts.len() != 3 {
@@ -327,8 +329,9 @@ fn fix_slivers(mesh: &mut BMesh) -> Result<()> {
         for tag in tags {
             mesh.tag_faces(&tag, &[left, right]);
         }
+        count += 1;
     }
-    Ok(())
+    Ok(count)
 }
 
 fn matching_uv(a: LoopData, b: LoopData) -> bool {

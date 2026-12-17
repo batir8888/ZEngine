@@ -64,7 +64,7 @@ pub(crate) fn grid(res: [usize; 2], wrap: bool, material: u16, sample: impl Fn(f
     Ok(m)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Patch {
     pub name: String,
     pub controls: Vec<Vec<[f32; 3]>>,
@@ -298,7 +298,7 @@ pub fn transfer(doc: &mut ModelDocument, source: &str, part: &str, morphs: bool,
     Ok(m.vert_count())
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Lathe {
     pub name: String,
     pub profile: Vec<[f32; 2]>,

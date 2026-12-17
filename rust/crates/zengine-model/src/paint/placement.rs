@@ -1,6 +1,9 @@
 //! Explicit texture brush placement. Distances are measured in the input path's
 //! space, before projection onto the UV atlas or the part's world transform.
-use super::composite::Sample;
+use super::{
+    composite::Sample,
+    dynamics::{Dynamics, Location, Style},
+};
 use crate::{
     BMesh, ModelError, Result,
     bmesh_bvh::TriBvh,
@@ -11,7 +14,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use zengine_math::{Aabb, Vec3};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     Single,
@@ -20,7 +23,7 @@ pub enum Mode {
     Spray,
 }
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Orientation {
     #[default]
@@ -28,10 +31,14 @@ pub enum Orientation {
     Tangent,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_s: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamics: Option<Dynamics>,
     #[serde(default)]
     pub step_px: Option<f32>,
     #[serde(default)]
@@ -63,14 +70,25 @@ struct Dab {
     radius: f32,
     pressure: f32,
     tangent: Vec3,
+    style: Style,
+}
+
+pub(super) struct Coverage {
+    pub alpha: Vec<f32>,
+    pub tint: Option<Vec<f32>>,
 }
 
 impl Placement {
     fn validate(&self, screen: bool) -> Result<()> {
-        let steps = [self.step_px, self.step_m, self.step_mm, self.step_diameter];
+        if self.step_s.is_some() && self.mode != Mode::Spray {
+            return Err(ModelError::invalid("step_s requires spray mode"));
+        }
+        let steps = [self.step_px, self.step_m, self.step_mm, self.step_diameter, self.step_s];
         let count = steps.iter().flatten().count();
         if count > 1 || steps.iter().flatten().any(|&s| !s.is_finite() || s <= 0.) {
-            return Err(ModelError::invalid("use one positive stroke step_px, step_m, step_mm or step_diameter"));
+            return Err(ModelError::invalid(
+                "use one positive stroke step_px, step_m, step_mm, step_s or step_diameter",
+            ));
         }
         if screen && (self.step_m.is_some() || self.step_mm.is_some()) || !screen && self.step_px.is_some() {
             return Err(ModelError::invalid("use step_px in a projection frame, step_m or step_mm in part space"));
@@ -92,35 +110,80 @@ impl Placement {
     }
 
     fn dabs(&self, path: &BrushPath) -> Result<Vec<Dab>> {
+        let defaults = Dynamics::default();
+        let dynamics = self.dynamics.as_ref().unwrap_or(&defaults);
+        let timed = self.step_s.is_some();
+        dynamics.validate(path, timed)?;
         let radius = |i| path.radii.get(i).copied().unwrap_or(path.radius);
         let pressure = |i| path.pressure.get(i).copied().unwrap_or(1.);
         let first = v(path.points[0]);
-        let tangent = path.points.iter().map(|&p| v(p) - first).find(|d| d.length() > 0.).unwrap_or(Vec3::RIGHT);
-        let mut dabs = vec![Dab { point: first, radius: radius(0), pressure: pressure(0), tangent }];
+        let lengths = path
+            .points
+            .windows(2)
+            .map(|p| {
+                let d = v(p[1]) - v(p[0]);
+                f64::from(d.x).hypot(d.y.into()).hypot(d.z.into())
+            })
+            .collect::<Vec<_>>();
+        let total: f64 = lengths.iter().sum();
+        if total > f32::MAX as f64 || !total.is_finite() {
+            return Err(ModelError::invalid("stroke coordinates out of range"));
+        }
+        let seconds = |i: usize| match dynamics.time_s.get(i..=i + 1) {
+            Some([a, b]) => *b as f64 - *a as f64,
+            _ => 0.,
+        };
+        let mut tangent = path.points.iter().map(|&p| v(p) - first).find(|d| d.length() > 0.).unwrap_or(Vec3::RIGHT);
+        let make = |i: usize, t: f32, distance: f64, tangent: Vec3| {
+            let j = (i + 1).min(path.points.len() - 1);
+            let lerp = |a: f32, b: f32| a * (1. - t) + b * t;
+            let pressure = lerp(pressure(i), pressure(j));
+            let speed = if seconds(i) > 0. { (lengths[i] / seconds(i)) as f32 } else { 0. };
+            let style = dynamics.sample(Location {
+                i,
+                t,
+                pressure,
+                speed,
+                length: distance as f32,
+                progress: if total > 0. { (distance / total).clamp(0., 1.) as f32 } else { 0.5 },
+            });
+            Dab {
+                point: v(path.points[i]).lerp(v(path.points[j]), t),
+                radius: lerp(radius(i), radius(j)),
+                pressure,
+                tangent,
+                style,
+            }
+        };
+        let mut dabs = vec![make(0, 0., 0., tangent)];
         if self.mode == Mode::Single {
             return Ok(dabs);
         }
-        let fixed = self.step_px.or(self.step_m).map(f64::from).or_else(|| self.step_mm.map(|m| m as f64 / 1000.));
+        let fixed = self
+            .step_s
+            .or(self.step_px)
+            .or(self.step_m)
+            .map(f64::from)
+            .or_else(|| self.step_mm.map(|m| m as f64 / 1000.));
         let relative = self.step_diameter.unwrap_or(if self.mode == Mode::Continuous { 0.025 } else { 0.1 });
-        let step = |r: f32| fixed.unwrap_or(2. * r as f64 * relative as f64);
-        // Keep a single arc-length cursor in f64. Restarting at segment boundaries
-        // changes both the phase and the random sequence when adding path points.
-        let mut offset = 0.;
-        let mut next = step(radius(0));
-        let closed = path.points.first() == path.points.last();
-        let last = path.points.windows(2).rposition(|p| p[0] != p[1]);
-        for (i, pair) in path.points.windows(2).enumerate() {
-            let a = v(pair[0]);
-            let delta = v(pair[1]) - a;
-            let length = f64::from(delta.x).hypot(delta.y.into()).hypot(delta.z.into());
-            if !length.is_finite() {
-                return Err(ModelError::invalid("stroke coordinates out of range"));
-            }
-            if length == 0. {
+        // Taper may shrink the actual radius to zero. A spacing floor of 1% of
+        // the input radius keeps the cursor moving through a fully tapered tip.
+        let step =
+            |dab: &Dab| fixed.unwrap_or(2. * dab.radius as f64 * dab.style.size.max(0.01) as f64 * relative as f64);
+        let mut next = step(&dabs[0]);
+        let closed = !timed && path.points.first() == path.points.last();
+        let last = lengths.iter().rposition(|&s| s > 0.);
+        let (mut offset, mut traveled) = (0., 0.);
+        for (i, &length) in lengths.iter().enumerate() {
+            let span = if timed { seconds(i) } else { length };
+            if span == 0. {
                 continue;
             }
-            let end = offset + length;
-            let eps = (end * 2e-7).min(step(radius(i).min(radius(i + 1))) * 0.001);
+            if length > 0. {
+                tangent = v(path.points[i + 1]) - v(path.points[i]);
+            }
+            let end = offset + span;
+            let eps = (end * 2e-7).min(step(dabs.last().unwrap()) * 0.001);
             while next <= end + eps {
                 if closed && last == Some(i) && next >= end - eps {
                     break;
@@ -128,32 +191,23 @@ impl Placement {
                 if dabs.len() >= 65_536 {
                     return Err(ModelError::invalid("stroke exceeds 65536 stamps, increase the step or split it"));
                 }
-                let t = ((next - offset) / length).clamp(0., 1.) as f32;
-                let lerp = |a: f32, b: f32| a * (1. - t) + b * t;
-                let r = lerp(radius(i), radius(i + 1));
-                dabs.push(Dab {
-                    point: a.lerp(v(pair[1]), t),
-                    radius: r,
-                    pressure: lerp(pressure(i), pressure(i + 1)),
-                    tangent: delta,
-                });
-                next += step(r);
+                let ratio = ((next - offset) / span).clamp(0., 1.);
+                let dab = make(i, ratio as f32, traveled + length * ratio, tangent);
+                next += step(&dab);
+                dabs.push(dab);
             }
             offset = end;
+            traveled += length;
         }
         if self.mode == Mode::Continuous
             && !closed
             && let Some(i) = last
+            && dabs.last().unwrap().point != v(path.points[i + 1])
         {
-            let end = v(path.points[i + 1]);
-            if dabs.last().unwrap().point != end {
-                dabs.push(Dab {
-                    point: end,
-                    radius: radius(i + 1),
-                    pressure: pressure(i + 1),
-                    tangent: end - v(path.points[i]),
-                });
+            if dabs.len() >= 65_536 {
+                return Err(ModelError::invalid("stroke exceeds 65536 stamps"));
             }
+            dabs.push(make(i, 1., total, tangent));
         }
         Ok(dabs)
     }
@@ -166,10 +220,11 @@ impl Placement {
         bvh: &mut Option<TriBvh>,
         screen: bool,
         samples: &[Sample],
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Coverage> {
         self.validate(screen)?;
         let dabs = self.dabs(path)?;
         let mut coverage = vec![0f32; samples.len()];
+        let mut tint = self.dynamics.as_ref().and_then(|d| d.color).map(|_| vec![0f32; samples.len()]);
         // Texels of each rasterised triangle are contiguous. Cull whole runs
         // before evaluating falloff, geodesic patches and texture samples.
         const BLOCK: usize = 64;
@@ -183,7 +238,16 @@ impl Placement {
         let scatter = self.scatter.unwrap_or(if self.mode == Mode::Spray { 1. } else { 0. });
         let mut single =
             BrushPath { points: vec![[0.; 3]], pressure: vec![1.], radii: vec![], symmetry: None, ..path.clone() };
-        for dab in dabs {
+        for mut dab in dabs {
+            dab.radius *= dab.style.size;
+            if !dab.radius.is_finite() {
+                return Err(ModelError::invalid("dynamic radius out of range"));
+            }
+            if dab.radius <= 0. || dab.style.flow <= 0. || dab.pressure <= 0. {
+                continue;
+            }
+            let scatter = (scatter + dab.style.scatter).min(16.);
+            let aspect = (self.aspect * dab.style.aspect).max(0.01);
             let normal = if screen {
                 -Vec3::FORWARD
             } else {
@@ -193,7 +257,7 @@ impl Placement {
             };
             let u = basis(normal, previous, (self.orientation == Orientation::Tangent).then_some(dab.tangent));
             previous = Some((normal, u));
-            let (s, c) = self.angle_deg.to_radians().sin_cos();
+            let (s, c) = (self.angle_deg + dab.style.angle).to_radians().sin_cos();
             let u = u * c + normal.cross(u) * s;
             let w = normal.cross(u);
             let (sin, cos) = (unit() * std::f32::consts::TAU).sin_cos();
@@ -223,7 +287,7 @@ impl Placement {
                         if d.dot(d) >= 1. {
                             continue;
                         }
-                        let (x, y) = (u.dot(d), w.dot(d) / self.aspect);
+                        let (x, y) = (u.dot(d), w.dot(d) / aspect);
                         if x * x + y * y >= 1. {
                             continue;
                         }
@@ -231,18 +295,21 @@ impl Placement {
                         if strength <= 0. {
                             continue;
                         }
-                        let weight = strength * self.flow * alpha.sample(x, y);
+                        let weight = strength * self.flow * dab.style.flow * alpha.sample(x, y);
                         let a = &mut coverage[i];
-                        if self.accumulate {
-                            *a += (1. - *a) * weight;
-                        } else {
-                            *a = a.max(weight);
+                        if weight <= 0. || !self.accumulate && weight < *a {
+                            continue;
+                        }
+                        let retained = if self.accumulate { *a * (1. - weight) } else { 0. };
+                        *a = retained + weight;
+                        if let Some(tint) = &mut tint {
+                            tint[i] = (tint[i] * retained + dab.style.tint * weight) / *a;
                         }
                     }
                 }
             }
         }
-        Ok(coverage)
+        Ok(Coverage { alpha: coverage, tint })
     }
 }
 
