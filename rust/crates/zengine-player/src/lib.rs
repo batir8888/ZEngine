@@ -361,21 +361,35 @@ pub fn cursor_lock(mode: i32) -> CursorLock {
     }
 }
 
-/// Applies what scripts asked of the window this frame (Screen.fullScreen / SetResolution, Cursor.visible /
-/// lockState / SetCursor). `last_cursor` is `(visible, lock, custom_version)` applied so far.
+/// Applies what scripts asked of the window this frame (Screen.fullScreen / fullScreenMode / SetResolution,
+/// Cursor.visible / lockState / SetCursor). `last_cursor` is `(visible, lock, custom_version)` applied so far.
 fn apply_window_requests(window: &mut Window, engine: &Engine, last_cursor: &mut (i32, i32, u64)) {
-    let fullscreen = engine.fullscreen_request.get();
+    let mode_req = engine.fullscreen_mode_request.get();
+    let legacy_fs = engine.fullscreen_request.get();
     let [rw, rh] = engine.resolution_request.get();
-    if fullscreen >= 0 || rw > 0 {
-        if rw > 0 {
-            window.set_client_size(rw as u32, rh.max(0) as u32);
-        }
-        if fullscreen >= 0 {
-            window.set_fullscreen(fullscreen != 0);
-        }
+    let refresh_hz = engine.refresh_rate_request.get().max(0) as u32;
+    if mode_req >= 0 || legacy_fs >= 0 || rw > 0 {
+        let mode = if mode_req >= 0 {
+            zengine_platform::FullScreenMode::from_i32(mode_req)
+        } else if legacy_fs >= 0 {
+            if legacy_fs != 0 {
+                zengine_platform::FullScreenMode::FullScreenWindow
+            } else {
+                zengine_platform::FullScreenMode::Windowed
+            }
+        } else {
+            window.fullscreen_mode()
+        };
+        let size = (rw > 0 && rh > 0).then_some((rw as u32, rh as u32));
+        window.set_fullscreen_mode(mode, size, refresh_hz);
+        engine.fullscreen_mode_request.set(-1);
         engine.fullscreen_request.set(-1);
         engine.resolution_request.set([0, 0]);
+        engine.refresh_rate_request.set(0);
     }
+    engine.fullscreen_mode.set(window.fullscreen_mode() as i32);
+    let cur_res = window.current_resolution();
+    engine.current_resolution.set([cur_res.width as i32, cur_res.height as i32, cur_res.refresh_rate as i32]);
     let cur_vis_lock = (engine.cursor_visible.get(), engine.cursor_lock.get());
     if cur_vis_lock != (last_cursor.0, last_cursor.1) {
         window.set_cursor_state(cur_vis_lock.0 != 0, cursor_lock(cur_vis_lock.1));
@@ -561,9 +575,31 @@ impl Game {
         let title = engine.settings().product_name.clone();
         if let Some(w) = &window {
             w.set_title(&title);
-            if args.fullscreen {
-                w.set_fullscreen(true);
+            let avail: Vec<[i32; 3]> = w
+                .available_resolutions()
+                .into_iter()
+                .map(|r| [r.width as i32, r.height as i32, r.refresh_rate as i32])
+                .collect();
+            *engine.available_resolutions.borrow_mut() = avail;
+            let cur = w.current_resolution();
+            engine.current_resolution.set([cur.width as i32, cur.height as i32, cur.refresh_rate as i32]);
+            let initial_mode = if let Some(m) = args.fullscreen_mode {
+                zengine_platform::FullScreenMode::from_i32(m)
+            } else if args.fullscreen {
+                zengine_platform::FullScreenMode::FullScreenWindow
+            } else {
+                zengine_platform::FullScreenMode::from_i32(engine.settings().default_fullscreen_mode)
+            };
+            if initial_mode != zengine_platform::FullScreenMode::Windowed {
+                let req_size = (args.width > 0 && args.height > 0).then_some((args.width as u32, args.height as u32));
+                w.set_fullscreen_mode(initial_mode, req_size, 0);
             }
+            engine.fullscreen_mode.set(w.fullscreen_mode() as i32);
+        } else {
+            let hw = args.width.max(1);
+            let hh = args.height.max(1);
+            engine.current_resolution.set([hw, hh, 60]);
+            *engine.available_resolutions.borrow_mut() = vec![[hw, hh, 60]];
         }
         // --show-fps: title and log; a development build: the title.
         let show_fps = args.show_fps || engine.settings().development_build;

@@ -16,6 +16,7 @@ use zengine_math::Vec2;
 
 use crate::input::{self, CursorLock, InputEvent, PointerKind, PointerSample};
 use crate::keys;
+use crate::{DisplayResolution, FullScreenMode};
 
 #[derive(Debug)]
 pub enum WindowError {
@@ -159,10 +160,26 @@ impl Window {
         }
     }
 
+    pub fn set_fullscreen_mode(&self, mode: FullScreenMode, _size: Option<(u32, u32)>, _refresh_rate: u32) {
+        self.set_fullscreen(mode.is_fullscreen());
+    }
+
+    pub fn fullscreen_mode(&self) -> FullScreenMode {
+        if self.is_fullscreen() { FullScreenMode::FullScreenWindow } else { FullScreenMode::Windowed }
+    }
+
     pub fn is_fullscreen(&self) -> bool {
         let mut s = EmscriptenFullscreenChangeEvent::zeroed();
         // SAFETY: the API fills the struct.
         unsafe { emscripten_get_fullscreen_status(&mut s) == 0 && s.is_fullscreen }
+    }
+
+    pub fn current_resolution(&self) -> DisplayResolution {
+        DisplayResolution { width: self.width().max(1), height: self.height().max(1), refresh_rate: 60 }
+    }
+
+    pub fn available_resolutions(&self) -> Vec<DisplayResolution> {
+        vec![self.current_resolution()]
     }
 
     pub fn scale_factor(&self) -> f32 {

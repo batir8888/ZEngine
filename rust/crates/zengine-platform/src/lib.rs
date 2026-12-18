@@ -28,6 +28,44 @@ pub use profiler::Profiler;
 pub use wake::WakeSignal;
 pub use watcher::DirectoryWatcher;
 pub use window::Window;
+
+/// Window presentation mode matching `ZEngine.FullScreenMode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum FullScreenMode {
+    /// Exclusive hardware fullscreen switching the monitor's video mode.
+    ExclusiveFullScreen = 0,
+    /// Borderless fullscreen window covering the monitor at desktop resolution.
+    FullScreenWindow = 1,
+    /// Maximized window with title bar and borders.
+    MaximizedWindow = 2,
+    /// Standard resizable window.
+    #[default]
+    Windowed = 3,
+}
+
+impl FullScreenMode {
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            0 => Self::ExclusiveFullScreen,
+            1 => Self::FullScreenWindow,
+            2 => Self::MaximizedWindow,
+            _ => Self::Windowed,
+        }
+    }
+
+    pub fn is_fullscreen(self) -> bool {
+        matches!(self, Self::ExclusiveFullScreen | Self::FullScreenWindow)
+    }
+}
+
+/// Supported monitor display resolution and refresh rate (Hz).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplayResolution {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_rate: u32,
+}
 /// The window system crate, for code that handles raw window events ([`window::MessageHook`]: the editor's UI).
 #[cfg(not(target_os = "emscripten"))]
 pub use winit;

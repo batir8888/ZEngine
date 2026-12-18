@@ -55,6 +55,8 @@ pub struct Args {
     pub show_fps: bool,
     /// Start in (borderless) fullscreen.
     pub fullscreen: bool,
+    /// Optional explicit startup window mode (`0` exclusive, `1` borderless, `2` maximized, `3` windowed).
+    pub fullscreen_mode: Option<i32>,
     /// No audio device (silent automated runs).
     pub no_audio: bool,
     /// Log file instead of `<project>/Logs/player.log` (`server.log`).
@@ -88,6 +90,7 @@ impl Args {
             fps: None,
             show_fps: false,
             fullscreen: false,
+            fullscreen_mode: None,
             no_audio: false,
             log_file: PathBuf::new(),
             remote: false,
@@ -136,6 +139,19 @@ impl Args {
                 "--render-off" => a.render_off = next(&mut it).to_string_lossy().into_owned(),
                 "--show-fps" => a.show_fps = true,
                 "--fullscreen" => a.fullscreen = true,
+                "--fullscreen-mode" => {
+                    let mode_str = next(&mut it).to_string_lossy().to_ascii_lowercase();
+                    a.fullscreen_mode = match mode_str.as_str() {
+                        "exclusive" | "0" => Some(0),
+                        "borderless" | "fullscreen" | "fullscreenwindow" | "1" => Some(1),
+                        "maximized" | "maximizedwindow" | "2" => Some(2),
+                        "windowed" | "3" => Some(3),
+                        _ => {
+                            log_warn!("--fullscreen-mode: unknown mode '{mode_str}'");
+                            None
+                        }
+                    };
+                }
                 "--no-audio" => a.no_audio = true,
                 "--log-file" | "-logFile" => a.log_file = next(&mut it).into(),
                 "--remote" => a.remote = true,

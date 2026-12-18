@@ -316,6 +316,36 @@ namespace ZEngine
         }
     }
 
+    public enum FullScreenMode
+    {
+        ExclusiveFullScreen = 0,
+        FullScreenWindow = 1,
+        MaximizedWindow = 2,
+        Windowed = 3
+    }
+
+    public struct Resolution : IEquatable<Resolution>
+    {
+        public int width;
+        public int height;
+        public int refreshRate;
+
+        public Resolution(int width, int height, int refreshRate = 60)
+        {
+            this.width = width;
+            this.height = height;
+            this.refreshRate = refreshRate;
+        }
+
+        public bool Equals(Resolution other)
+            => width == other.width && height == other.height && refreshRate == other.refreshRate;
+        public override bool Equals(object? obj) => obj is Resolution other && Equals(other);
+        public override int GetHashCode() => HashCode.Combine(width, height, refreshRate);
+        public static bool operator ==(Resolution a, Resolution b) => a.Equals(b);
+        public static bool operator !=(Resolution a, Resolution b) => !a.Equals(b);
+        public override string ToString() => $"{width} x {height} @ {refreshRate}Hz";
+    }
+
     public static unsafe class Screen
     {
         public static int width { get { int* wh = stackalloc int[2]; Native.Api.ScreenSize(wh); return wh[0]; } }
@@ -345,10 +375,79 @@ namespace ZEngine
         // Takes effect in standalone players (the editor's Game view ignores it).
         public static bool fullScreen
         {
+            get => Native.ServiceFloat("screen.getFullscreen") != 0f;
             set => Native.Service("screen.setFullscreen", "", "", value ? 1f : 0f);
         }
+
+        public static FullScreenMode fullScreenMode
+        {
+            get => (FullScreenMode)Math.Clamp((int)Native.ServiceFloat("screen.getFullscreenMode", "", 3f), 0, 3);
+            set => Native.Service("screen.setFullscreenMode", "", "", (int)value);
+        }
+
+        public static Resolution currentResolution
+        {
+            get
+            {
+                string s = Native.ServiceString("screen.currentResolution");
+                if (TryParseResolution(s, out Resolution res)) return res;
+                return new Resolution(Math.Max(1, width), Math.Max(1, height), 60);
+            }
+        }
+
+        public static Resolution[] resolutions
+        {
+            get
+            {
+                string s = Native.ServiceString("screen.resolutions");
+                if (string.IsNullOrEmpty(s)) return new[] { currentResolution };
+                string[] parts = s.Split(';', StringSplitOptions.RemoveEmptyEntries);
+                var list = new List<Resolution>(parts.Length);
+                foreach (string part in parts)
+                {
+                    if (TryParseResolution(part, out Resolution res)) list.Add(res);
+                }
+                return list.Count > 0 ? list.ToArray() : new[] { currentResolution };
+            }
+        }
+
         public static void SetResolution(int width, int height, bool fullscreen)
-            => Native.Service("screen.setResolution", height.ToString(), fullscreen ? "1" : "0", width);
+            => SetResolution(width, height, fullscreen ? FullScreenMode.FullScreenWindow : FullScreenMode.Windowed, 0);
+
+        public static void SetResolution(int width, int height, bool fullscreen, int preferredRefreshRate)
+            => SetResolution(width, height, fullscreen ? FullScreenMode.FullScreenWindow : FullScreenMode.Windowed, preferredRefreshRate);
+
+        public static void SetResolution(int width, int height, FullScreenMode fullscreenMode, int preferredRefreshRate = 0)
+        {
+            string kh = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{height} {Math.Max(0, preferredRefreshRate)}");
+            string mv = ((int)fullscreenMode).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Native.Service("screen.setResolutionMode", kh, mv, width);
+        }
+
+        private static bool TryParseResolution(string s, out Resolution res)
+        {
+            res = default;
+            if (string.IsNullOrEmpty(s)) return false;
+            int x = s.IndexOf('x');
+            if (x <= 0) return false;
+            int at = s.IndexOf('@', x + 1);
+            ReadOnlySpan<char> span = s.AsSpan();
+            ReadOnlySpan<char> wPart = span[..x];
+            ReadOnlySpan<char> hPart = at > x ? span[(x + 1)..at] : span[(x + 1)..];
+            ReadOnlySpan<char> hzPart = at > x ? span[(at + 1)..] : ReadOnlySpan<char>.Empty;
+            if (!int.TryParse(wPart, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int w) ||
+                !int.TryParse(hPart, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int h))
+            {
+                return false;
+            }
+            int hz = 60;
+            if (!hzPart.IsEmpty)
+            {
+                int.TryParse(hzPart, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out hz);
+            }
+            res = new Resolution(w, h, Math.Max(1, hz));
+            return true;
+        }
     }
 
     public enum CursorLockMode { None = 0, Locked = 1, Confined = 2 }

@@ -108,6 +108,9 @@ impl Engine {
         self.state.set(PlayState::Playing);
         let settings = self.settings.borrow().clone();
         self.fixed_delta_time.set(settings.fixed_timestep);
+        // Apply Play Mode cursor defaults before scripts run so Awake/Start can override them.
+        self.cursor_visible.set(i32::from(settings.default_cursor_visible));
+        self.cursor_lock.set(i32::from(settings.default_cursor_locked));
         {
             let mut p = self.physics.borrow_mut();
             p.gravity = settings.gravity;

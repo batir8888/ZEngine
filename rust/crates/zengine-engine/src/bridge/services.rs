@@ -699,14 +699,61 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
                 s.non_streaming_bytes
             ))
         }
+        "screen.getFullscreen" => {
+            let m = e.fullscreen_mode.get();
+            r.num(if m == 0 || m == 1 { 1.0 } else { 0.0 })
+        }
         "screen.setFullscreen" => {
-            e.fullscreen_request.set(if f != 0.0 { 1 } else { 0 });
+            let on = f != 0.0;
+            e.fullscreen_request.set(i32::from(on));
+            e.fullscreen_mode_request.set(if on { 1 } else { 3 });
+            1
+        }
+        "screen.getFullscreenMode" => r.num(e.fullscreen_mode.get() as f32),
+        "screen.setFullscreenMode" => {
+            let mode = (f as i32).clamp(0, 3);
+            e.fullscreen_mode_request.set(mode);
+            e.fullscreen_request.set(i32::from(mode == 0 || mode == 1));
             1
         }
         "screen.setResolution" => {
             e.resolution_request.set([f as i32, atoi(k)]);
-            e.fullscreen_request.set(atoi(v));
+            let on = atoi(v) != 0;
+            e.fullscreen_request.set(i32::from(on));
+            e.fullscreen_mode_request.set(if on { 1 } else { 3 });
+            e.refresh_rate_request.set(0);
             1
+        }
+        "screen.setResolutionMode" => {
+            // f: width, k: "height refreshHz", v: FullScreenMode (0..3)
+            let mut parts = k.split_whitespace();
+            let h = parts.next().map_or(0, atoi);
+            let hz = parts.next().map_or(0, atoi).max(0);
+            let mode = atoi(v).clamp(0, 3);
+            e.resolution_request.set([f as i32, h]);
+            e.refresh_rate_request.set(hz);
+            e.fullscreen_mode_request.set(mode);
+            e.fullscreen_request.set(i32::from(mode == 0 || mode == 1));
+            1
+        }
+        "screen.currentResolution" => {
+            let [w, h, hz] = e.current_resolution.get();
+            let w = if w > 0 { w } else { e.screen_width.get().max(1) };
+            let h = if h > 0 { h } else { e.screen_height.get().max(1) };
+            let hz = hz.max(1);
+            r.str(&format!("{w}x{h}@{hz}"))
+        }
+        "screen.resolutions" => {
+            let list = e.available_resolutions.borrow();
+            let out = if list.is_empty() {
+                let [w, h, hz] = e.current_resolution.get();
+                let w = if w > 0 { w } else { e.screen_width.get().max(1) };
+                let h = if h > 0 { h } else { e.screen_height.get().max(1) };
+                format!("{w}x{h}@{}", hz.max(1))
+            } else {
+                list.iter().map(|[w, h, hz]| format!("{w}x{h}@{hz}")).collect::<Vec<_>>().join(";")
+            };
+            r.large(&out)
         }
         "cursor.setVisible" => {
             e.cursor_visible.set(if f != 0.0 { 1 } else { 0 });

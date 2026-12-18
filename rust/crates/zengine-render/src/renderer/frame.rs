@@ -201,8 +201,9 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
         lc.x = (lc.x / texel).floor() * texel;
         lc.y = (lc.y / texel).floor() * texel;
         center = light_rot_inv.transform_point(lc);
-        // Casters between the light and the slice count too: pull back coarsely so depth quantization stays stable.
-        let raw_back = r + stable_scene_r * 2.0 + (center - scene_bounds.center()).length();
+        // Casters between the light and the slice count too: pull back by one scene radius so every caster inside
+        // `scene_bounds` is captured without wasting half the cascade depth range on empty space.
+        let raw_back = r + stable_scene_r + (center - scene_bounds.center()).length();
         let back = (raw_back / 32.0).ceil() * 32.0;
         let view = Mat4::look_at_lh(center - light_dir * back, center, up);
         let vpm = view * Mat4::ortho_lh(r * 2.0, r * 2.0, 0.1, back + r);
@@ -215,7 +216,7 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
         prev = slice_far;
     }
     f.cascade_params[0] = count as f32;
-    f.cascade_params[1] = 0.1;
+    f.cascade_params[1] = 0.15;
     f.light_view_proj = f.cascade_vp[0];
     out
 }

@@ -204,6 +204,9 @@ fn sanitize_path_part(s: &str) -> String {
 pub const BUILTIN_TAGS: [&str; 7] =
     ["Untagged", "Respawn", "Finish", "EditorOnly", "MainCamera", "Player", "GameController"];
 
+/// Default window presentation mode names for `ProjectSettings::default_fullscreen_mode`.
+pub const FULLSCREEN_MODE_NAMES: [&str; 4] = ["ExclusiveFullScreen", "FullScreenWindow", "MaximizedWindow", "Windowed"];
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProjectSettings {
     pub product_name: String,
@@ -285,6 +288,13 @@ pub struct ProjectSettings {
     /// through RayTracingAccelerationStructure. DX12 then compiles shaders with DXC, so builds ship its library.
     /// Read when the editor or the player starts.
     pub ray_tracing: bool,
+    /// Default window mode when a standalone player starts (0 ExclusiveFullScreen, 1 FullScreenWindow,
+    /// 2 MaximizedWindow, 3 Windowed).
+    pub default_fullscreen_mode: i32,
+    /// Default cursor lock in Play Mode (`true` -> `CursorLockMode.Locked`).
+    pub default_cursor_locked: bool,
+    /// Default cursor visibility in Play Mode (`false` -> hidden).
+    pub default_cursor_visible: bool,
     pub layer_names: [String; 32],
     pub collision_matrix: [u32; 32],
 }
@@ -332,6 +342,9 @@ impl Default for ProjectSettings {
             texture_streaming: false,
             streaming_budget_mb: 512.0,
             streaming_max_level_reduction: 2,
+            default_fullscreen_mode: 3,
+            default_cursor_locked: true,
+            default_cursor_visible: false,
             layer_names: Self::default_layer_names(),
             collision_matrix: Self::default_collision_matrix(),
         }
@@ -367,7 +380,7 @@ impl ProjectSettings {
     }
 
     /// Every top-level key [`ProjectSettings::from_json`] reads (`to_json` leaves some out at their defaults).
-    pub const KEYS: [&'static str; 41] = [
+    pub const KEYS: [&'static str; 44] = [
         "productName",
         "companyName",
         "version",
@@ -407,6 +420,9 @@ impl ProjectSettings {
         "streamingMipmaps",
         "streamingMipmapsMemoryBudget",
         "streamingMipmapsMaxLevelReduction",
+        "defaultFullScreenMode",
+        "defaultCursorLocked",
+        "defaultCursorVisible",
         "layers",
         "collisionMatrix",
     ];
@@ -717,6 +733,18 @@ impl ProjectSettings {
             j.insert("streamingMipmapsMemoryBudget".into(), f(self.streaming_budget_mb));
             j.insert("streamingMipmapsMaxLevelReduction".into(), json!(self.streaming_max_level_reduction));
         }
+        if self.default_fullscreen_mode != 3 {
+            j.insert(
+                "defaultFullScreenMode".into(),
+                json!(FULLSCREEN_MODE_NAMES[self.default_fullscreen_mode.clamp(0, 3) as usize]),
+            );
+        }
+        if !self.default_cursor_locked {
+            j.insert("defaultCursorLocked".into(), json!(false));
+        }
+        if self.default_cursor_visible {
+            j.insert("defaultCursorVisible".into(), json!(true));
+        }
         let names: Map<String, Json> = self
             .layer_names
             .iter()
@@ -766,6 +794,9 @@ impl ProjectSettings {
             ("streamingMipmaps", json!(self.texture_streaming)),
             ("streamingMipmapsMemoryBudget", f(self.streaming_budget_mb)),
             ("streamingMipmapsMaxLevelReduction", json!(self.streaming_max_level_reduction)),
+            ("defaultFullScreenMode", json!(FULLSCREEN_MODE_NAMES[self.default_fullscreen_mode.clamp(0, 3) as usize])),
+            ("defaultCursorLocked", json!(self.default_cursor_locked)),
+            ("defaultCursorVisible", json!(self.default_cursor_visible)),
         ];
         for (k, v) in rest {
             m.entry(k).or_insert(v);
@@ -895,6 +926,19 @@ impl ProjectSettings {
         s.texture_streaming = get_bool(j, "streamingMipmaps", false);
         s.streaming_budget_mb = get_f32(j, "streamingMipmapsMemoryBudget", 512.0).max(0.0);
         s.streaming_max_level_reduction = get_i32(j, "streamingMipmapsMaxLevelReduction", 2).clamp(0, 7);
+        s.default_fullscreen_mode = j
+            .get("defaultFullScreenMode")
+            .and_then(|v| {
+                v.as_str()
+                    .and_then(|n| {
+                        FULLSCREEN_MODE_NAMES.iter().position(|x| x.eq_ignore_ascii_case(n)).map(|i| i as i32)
+                    })
+                    .or_else(|| v.as_i64().map(|i| i as i32))
+            })
+            .unwrap_or(3)
+            .clamp(0, 3);
+        s.default_cursor_locked = get_bool(j, "defaultCursorLocked", true);
+        s.default_cursor_visible = get_bool(j, "defaultCursorVisible", false);
         s.graphics_apis = j
             .get("graphicsApis")
             .and_then(Json::as_array)
