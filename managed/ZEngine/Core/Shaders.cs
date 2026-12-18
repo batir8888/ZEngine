@@ -13,7 +13,8 @@ namespace ZEngine
     // same name (a material or a renderer's property block can still override them per object).
     public static class Shader
     {
-        static string V(float x, float y, float z, float w) => string.Join(' ', new[] { x, y, z, w }.Select(f => f.ToString("R", CultureInfo.InvariantCulture)));
+        static string V(float x, float y, float z, float w)
+            => string.Create(CultureInfo.InvariantCulture, $"{x:R} {y:R} {z:R} {w:R}");
 
         public static void EnableKeyword(string keyword) => Native.Service("shader.keyword", keyword, "1");
         public static void DisableKeyword(string keyword) => Native.Service("shader.keyword", keyword, "0");

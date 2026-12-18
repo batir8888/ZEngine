@@ -336,9 +336,19 @@ namespace ZEngine
 
         public static GameObject[] FindGameObjectsWithTag(string tag)
         {
+            string raw = Native.ServiceStringLarge("scene.findByTag", tag ?? "");
+            if (string.IsNullOrEmpty(raw)) return Array.Empty<GameObject>();
             var list = new List<GameObject>();
-            foreach (GameObject go in All())
-                if (go.activeInHierarchy && go.tag == tag) list.Add(go);
+            int start = 0;
+            while (start < raw.Length)
+            {
+                int sp = raw.IndexOf(' ', start);
+                ReadOnlySpan<char> tok = sp < 0 ? raw.AsSpan(start) : raw.AsSpan(start, sp - start);
+                if (uint.TryParse(tok, out uint gid) && FromId(gid) is { } go)
+                    list.Add(go);
+                if (sp < 0) break;
+                start = sp + 1;
+            }
             return list.ToArray();
         }
 

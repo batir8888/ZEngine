@@ -48,8 +48,9 @@ const UPLOAD_CHUNK: u64 = 1 << 20;
 /// Upload memory kept for reuse after the GPU is done with it; past this it is freed.
 const RECYCLED_UPLOAD: u64 = 64 << 20;
 /// Lists the GPU may be behind by: past this a submit waits for the oldest (each holds its allocator and upload
-/// memory).
-const MAX_IN_FLIGHT: usize = 32;
+/// memory). Frame-level pacing lives in `OwnRenderer::scene_fences` (2 frames in flight), so 16 gives room for
+/// scene + UI + upload lists without stalling mid-frame on a lightweight UI submit.
+const MAX_IN_FLIGHT: usize = 16;
 /// Command lists kept for reuse.
 const RECYCLED_LISTS: usize = 16;
 /// Where constant buffers may start, and the size they are rounded up to.

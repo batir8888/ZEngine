@@ -293,6 +293,7 @@ struct SeenCasters {
 /// Which of the casters (`lists`: [`Casters::lists`]) the map of `view_proj` sees: the frustum culls the draw list's
 /// `frustum_bounds` four at a time into `visible`; with `reach`, only casters whose `bounds` (by draw) touch that
 /// sphere. `recorded` answers whether a caster is drawn (the frame debugger's limit).
+#[allow(clippy::too_many_arguments)]
 fn seen_casters(
     lists: &[&[Caster]; 3],
     bounds: &[Aabb],
@@ -300,12 +301,20 @@ fn seen_casters(
     visible: &mut Vec<bool>,
     view_proj: &Mat4,
     reach: Option<(Vec3, f32)>,
+    min_size: f32,
     recorded: &mut dyn FnMut(&Caster) -> bool,
 ) -> SeenCasters {
     Frustum::from_view_proj(view_proj).cull(frustum_bounds, visible);
     let visible = &*visible;
     let casts = |c: &Caster| {
-        visible[c.slot as usize]
+        let s = c.slot as usize;
+        visible[s]
+            && (min_size <= 0.0 || {
+                let dx = frustum_bounds.max_x[s] - frustum_bounds.min_x[s];
+                let dy = frustum_bounds.max_y[s] - frustum_bounds.min_y[s];
+                let dz = frustum_bounds.max_z[s] - frustum_bounds.min_z[s];
+                dx < 0.0 || dx.max(dy).max(dz) >= min_size
+            })
             && reach.is_none_or(|(p, r)| {
                 let b = &bounds[c.draw as usize];
                 !b.is_valid() || (clamp_point(p, b) - p).length() <= r
@@ -690,10 +699,19 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             }
         }
     }
-    let views = cascades_vp.iter().enumerate().map(|(c, m)| (m, &cascade_map.expect("made").layers[c], None));
+    let views = cascades_vp.iter().enumerate().map(|(c, m)| {
+        // Cull sub-2.5-texel casters in far cascades (c >= 1): invisible under PCF/PCSS while cutting shadow tris/draws.
+        let min_size = if c == 0 {
+            0.0
+        } else {
+            let sx = (m.m[0][0] * m.m[0][0] + m.m[1][0] * m.m[1][0] + m.m[2][0] * m.m[2][0]).sqrt();
+            if sx > 1e-6 { (2.0 / (sx * SHADOW_SIZE as f32)) * 2.5 } else { 0.0 }
+        };
+        (m, &cascade_map.expect("made").layers[c], None, min_size)
+    });
     let local_views = local_vp.iter().enumerate().filter(|(s, _)| !kept[*s]).filter_map(|(s, (m, light))| {
         let l = &lights[(*light)?];
-        Some((m, &local_map.expect("made").layers[s], Some((l.pos, l.range))))
+        Some((m, &local_map.expect("made").layers[s], Some((l.pos, l.range)), 0.0))
     });
     let views: Vec<_> = views.chain(local_views).collect();
     lap("CPU.Shadows.Signatures", &mut stage);
@@ -715,18 +733,28 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
                     crate::capture::shadow_event(name, &r.mesh.name, triangles, vertices)
                 })
             };
-            for &(m, _, reach) in &views {
-                seen_lists.push(seen_casters(&lists, &bounds, frustum_bounds, visible, m, reach, &mut recorded));
+            for &(m, _, reach, min_size) in &views {
+                seen_lists.push(seen_casters(
+                    &lists,
+                    &bounds,
+                    frustum_bounds,
+                    visible,
+                    m,
+                    reach,
+                    min_size,
+                    &mut recorded,
+                ));
             }
         } else {
             // Which casters each map sees is most of the CPU's part of drawing it: on the workers, every map at
             // once (Meshes5k has 52 maps a frame: 4 cascades and 8 point lights' cubes).
-            let at: Vec<(Mat4, Option<(Vec3, f32)>)> = views.iter().map(|&(m, _, reach)| (*m, reach)).collect();
+            let at = views.iter().map(|&(m, _, reach, min_size)| (*m, reach, min_size)).collect::<Vec<_>>();
             let out: Vec<std::sync::Mutex<SeenCasters>> = at.iter().map(|_| Default::default()).collect();
             zengine_platform::JobSystem::get().parallel_for(at.len(), |i| {
                 SHADOW_VISIBLE.with_borrow_mut(|visible| {
-                    let (m, reach) = &at[i];
-                    let seen = seen_casters(&lists, &bounds, frustum_bounds, visible, m, *reach, &mut |_| true);
+                    let (m, reach, min_size) = &at[i];
+                    let seen =
+                        seen_casters(&lists, &bounds, frustum_bounds, visible, m, *reach, *min_size, &mut |_| true);
                     *out[i].lock().unwrap_or_else(|e| e.into_inner()) = seen;
                 })
             });
@@ -734,7 +762,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
         }
     }
     lap("CPU.Shadows.Seen", &mut stage);
-    for (&(m, target, reach), seen_casters) in views.iter().zip(&seen_lists) {
+    for (&(m, target, reach, _), seen_casters) in views.iter().zip(&seen_lists) {
         let casters = casters.as_ref().expect("made");
         let seen = ShadowView { view_proj: m, target };
         let span = timers.begin(list, if reach.is_none() { "GPU.Shadows" } else { "GPU.Local shadows" });

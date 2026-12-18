@@ -364,7 +364,7 @@ impl<B: OwnBackend> PostPass<B> {
             let filter = [ensure::<B>(device, filter_a, w, h)?, ensure::<B>(device, filter_b, w, h)?];
             for (from, to, spread) in [(&new, &trace, 1.0), (&trace, &filter, 2.0), (&filter, &trace, 4.0)] {
                 let c = constants(spread);
-                let srcs = [Some(&*from[0]), Some(&*from[1]), None, None, None, Some(gbuffer)];
+                let srcs = [Some(&*from[0]), Some(&*from[1]), None, None, None, Some(&*march)];
                 fs.pass_with(list, &self.gi_spatial, &[&to[0], &to[1]], HDR_FORMAT, &c, &srcs, None)?;
             }
         }
@@ -454,6 +454,10 @@ impl<B: OwnBackend> PostPass<B> {
                 let div = if vp.post.ssr_half { 2 } else { 1 };
                 let a = ensure::<B>(device, &mut t.ssr, rt.width / div, rt.height / div)?;
                 let mut c = frame::post_constants(vp, rt, none, (0.0, 0.0, 0.0, 0.0), time, false);
+                let pm = &vp.proj.m;
+                c.gi[0] = pm[2][2];
+                c.gi[1] = pm[3][2];
+                c.gi[2] = if pm[2][3] == 0.0 { 1.0 } else { 0.0 };
                 c.gi[14] = f32::from(u8::from(temporal));
                 fs.pass(list, &self.ssr, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth), None, None, Some(g)])?;
                 Some(a)

@@ -260,6 +260,27 @@ namespace ZEngine
         internal static MonoBehaviour? FindInstance(uint compId)
             => s_byComp.TryGetValue(compId, out ScriptInstance? inst) && !inst.Destroyed ? inst.Target : null;
 
+        internal static void CollectInstances<T>(List<T> into, bool includeInactive) where T : Component
+        {
+            foreach (ScriptInstance inst in s_byComp.Values)
+            {
+                if (inst.Destroyed || inst.Target is not T match) continue;
+                if (!includeInactive && !match.gameObject.activeInHierarchy) continue;
+                into.Add(match);
+            }
+        }
+
+        internal static T? FindFirstInstance<T>(bool includeInactive) where T : Component
+        {
+            foreach (ScriptInstance inst in s_byComp.Values)
+            {
+                if (inst.Destroyed || inst.Target is not T match) continue;
+                if (!includeInactive && !match.gameObject.activeInHierarchy) continue;
+                return match;
+            }
+            return null;
+        }
+
         internal static void ScheduleDestroy(Object? obj, float delay)
         {
             if (ReferenceEquals(obj, null)) return;

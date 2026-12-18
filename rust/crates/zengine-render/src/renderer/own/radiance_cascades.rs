@@ -27,7 +27,7 @@ const MAX_VIEWS: usize = 3;
 /// Frames a view keeps its probes unused, and a scene its trees.
 const UNUSED_FRAMES: u64 = 300;
 /// Frames between two looks at a scene whose objects change, at least (per thousand objects as well).
-const OBJECTS_EVERY: u32 = 4;
+const OBJECTS_EVERY: u32 = 8;
 /// How far off a surface the grids are sampled, in spacings; what is behind a wall is out of reach anyway.
 const GI_BIAS: f32 = 0.5;
 /// Probes the camera may leave the middle of a grid by before it moves.
@@ -555,7 +555,21 @@ impl<B: OwnBackend> ViewProbes<B> {
             list.dispatch(all.div_ceil(GROUP), 1, 1);
             p.boxes = 0;
         }
-        let mut budget = if self.refined() { 0 } else { budget };
+        // Once all cascades have completed initial lighting passes, taper background probe budget so probes stay
+        // smooth (< 1 ms) instead of bursting full 262k-ray frames on minor object motion.
+        let lit_pass = self.rounds.iter().all(|&r| r >= 2);
+        let warmed = self.rounds.iter().all(|&r| r >= SETTLED_ROUNDS);
+        let mut budget = if self.refined() {
+            0
+        } else if self.settled() {
+            MIN_RAYS_PER_FRAME
+        } else if warmed {
+            (budget / 4).max(MIN_RAYS_PER_FRAME)
+        } else if lit_pass {
+            (budget / 2).max(MIN_RAYS_PER_FRAME)
+        } else {
+            budget
+        };
         let traced = budget > 0;
         if traced {
             list.set_pipeline(&kernels.trace);

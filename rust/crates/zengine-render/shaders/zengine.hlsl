@@ -311,6 +311,7 @@ float2 ZEngineVogelDisk(int idx, int count, float phi) {
 }
 
 // Directional light PCSS (orthographic cascade c): depths are linear over cascadeDepth, uv over cascadeExtent.
+// Uses cascade-adaptive tap counts (16/12/8) with screen-space IGN rotation to keep far cascades fast.
 float SoftCascade(int c, float2 uv, float z, float bias, float tanHalfAngle, float3 wpos) {
     float texel = params.z;   // 1 / shadow map size
     float phi = ZEngineShadowPhase(wpos);
@@ -320,19 +321,49 @@ float SoftCascade(int c, float2 uv, float z, float bias, float tanHalfAngle, flo
     // Slightly widen blocker threshold with search radius so sloped terrain never self-blocks.
     float blockerBias = bias * (1.0 + (search / max(texel, 1e-5)) * 0.12);
     float blocker = 0.0, found = 0.0;
-    [unroll] for (int i = 0; i < 16; ++i) {
-        float2 q = saturate(uv + ZEngineVogelDisk(i, 16, phi) * search);
-        float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
-        if (d < z - blockerBias) { blocker += d; found += 1.0; }
+    if (c == 0) {
+        [unroll] for (int i = 0; i < 16; ++i) {
+            float2 q = saturate(uv + ZEngineVogelDisk(i, 16, phi) * search);
+            float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
+            if (d < z - blockerBias) { blocker += d; found += 1.0; }
+        }
+        if (found < 0.5) return 1.0;
+        float radius = clamp((z - blocker / found) * uvPerDepth, 1.25 * texel, 48.0 * texel);
+        float sum = 0.0;
+        [unroll] for (int k = 0; k < 16; ++k) {
+            float2 q = uv + ZEngineVogelDisk(k, 16, phi + 1.17) * radius;
+            sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z - bias);
+        }
+        return sum / 16.0;
+    } else if (c == 1) {
+        [unroll] for (int i = 0; i < 12; ++i) {
+            float2 q = saturate(uv + ZEngineVogelDisk(i, 12, phi) * search);
+            float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
+            if (d < z - blockerBias) { blocker += d; found += 1.0; }
+        }
+        if (found < 0.5) return 1.0;
+        float radius = clamp((z - blocker / found) * uvPerDepth, 1.25 * texel, 40.0 * texel);
+        float sum = 0.0;
+        [unroll] for (int k = 0; k < 12; ++k) {
+            float2 q = uv + ZEngineVogelDisk(k, 12, phi + 1.17) * radius;
+            sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z - bias);
+        }
+        return sum / 12.0;
+    } else {
+        [unroll] for (int i = 0; i < 8; ++i) {
+            float2 q = saturate(uv + ZEngineVogelDisk(i, 8, phi) * search);
+            float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
+            if (d < z - blockerBias) { blocker += d; found += 1.0; }
+        }
+        if (found < 0.5) return 1.0;
+        float radius = clamp((z - blocker / found) * uvPerDepth, 1.25 * texel, 32.0 * texel);
+        float sum = 0.0;
+        [unroll] for (int k = 0; k < 8; ++k) {
+            float2 q = uv + ZEngineVogelDisk(k, 8, phi + 1.17) * radius;
+            sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z - bias);
+        }
+        return sum / 8.0;
     }
-    if (found < 0.5) return 1.0;
-    float radius = clamp((z - blocker / found) * uvPerDepth, 1.25 * texel, 48.0 * texel);
-    float sum = 0.0;
-    [unroll] for (int k = 0; k < 16; ++k) {
-        float2 q = uv + ZEngineVogelDisk(k, 16, phi + 1.17) * radius;
-        sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z - bias);
-    }
-    return sum / 16.0;
 }
 
 float SampleCascadeNdl(int c, float3 wpos, float3 N, float ndl) {
@@ -351,11 +382,19 @@ float SampleCascadeNdl(int c, float3 wpos, float3 N, float ndl) {
     float radius = params.z * 1.35;
     float z = ls.z - bias;
     float sum = 0.0;
-    [unroll] for (int k = 0; k < 9; ++k) {
-        float2 q = uv + ZEngineVogelDisk(k, 9, phi) * radius;
-        sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z);
+    if (c < 2) {
+        [unroll] for (int k = 0; k < 9; ++k) {
+            float2 q = uv + ZEngineVogelDisk(k, 9, phi) * radius;
+            sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z);
+        }
+        return sum / 9.0;
+    } else {
+        [unroll] for (int k = 0; k < 5; ++k) {
+            float2 q = uv + ZEngineVogelDisk(k, 5, phi) * radius;
+            sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z);
+        }
+        return sum / 5.0;
     }
-    return sum / 9.0;
 #endif
 }
 
