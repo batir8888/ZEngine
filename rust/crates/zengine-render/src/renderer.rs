@@ -116,6 +116,9 @@ pub enum Antialiasing {
     /// `sharpness` (0..1). Where there is no such history (WebGL 2, the frame debugger, a view that keeps the
     /// colour, a part of a target) the view gets SMAA.
     Taa { sharpness: f32 },
+    /// Lightweight single-pass built-in Temporal Anti-Aliasing (YCoCg variance-clipped history + sharpening),
+    /// works on D3D12, Vulkan, WebGPU, and RenderTextures without FSR 3.1's compute pass stack.
+    FastTaa { sharpness: f32 },
 }
 
 #[derive(Clone, Debug)]
@@ -456,7 +459,7 @@ const EXPOSURE_SPEED: f32 = 1.5;
 
 /// The entry points of the built-in programs, compiled from [`ZENGINE_LIBRARY`] + [`BUILTIN_SHADERS`] without
 /// defines when a renderer is created (and precompiled by builds).
-pub const BUILTIN_STAGES: [(&str, Stage); 48] = [
+pub const BUILTIN_STAGES: [(&str, Stage); 49] = [
     ("VSMesh", Stage::Vertex),
     ("VSMeshInst", Stage::Vertex),
     ("VSMeshLMInst", Stage::Vertex),
@@ -502,6 +505,7 @@ pub const BUILTIN_STAGES: [(&str, Stage); 48] = [
     ("PSEasu", Stage::Fragment),
     ("PSRcas", Stage::Fragment),
     ("PSFxaa", Stage::Fragment),
+    ("PSTaa", Stage::Fragment),
     ("PSSmaaEdges", Stage::Fragment),
     ("PSSmaaWeights", Stage::Fragment),
     ("PSSmaaBlend", Stage::Fragment),

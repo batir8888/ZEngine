@@ -515,3 +515,32 @@ fn film_grain_survives_smaa_and_does_not_degrade_edge_aa() {
         "SMAA should preserve film grain (applied after AA): SMAA std={std_smaa:.2} vs Off std={std_off:.2}"
     );
 }
+
+#[test]
+fn fast_taa_converges_and_smooths_edges() {
+    register_builtin_components();
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene(&mut db);
+    let ref_img = reference(&mut r, &mut db, &mut s, 22.0);
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    r.render_scene(&mut db, &mut s, &view(22.0, Antialiasing::Off), &mut rt);
+    let off_px = grey(&r, &rt);
+    let mut vp = view(22.0, Antialiasing::FastTaa { sharpness: 0.35 });
+    vp.history = 99;
+    for _ in 0..8 {
+        r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    }
+    let px = grey(&r, &rt);
+    let mid = px[(SIZE / 2 * SIZE + SIZE / 2) as usize];
+    let corner = px[0];
+    assert!(mid > 235.0, "FastTAA center should stay bright: {mid}");
+    assert!(corner < 10.0, "FastTAA corner should stay black: {corner}");
+    let err = |a: &[f32]| a.iter().zip(&ref_img).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32;
+    assert!(
+        err(&px) < err(&off_px),
+        "FastTAA should come closer to supersampling than Off: fast_taa={:.2} vs off={:.2}",
+        err(&px),
+        err(&off_px)
+    );
+}

@@ -135,6 +135,9 @@ pub(super) struct ScenePass<B: OwnBackend> {
     morphs: Morphs<B>,
     /// Persistent constant buffers and WebGPU render bundle cache for the main opaque pass.
     bundles: forward::BundleCache<B>,
+    /// Lazy snapshots of opaque color (`t36`) & depth (`t35`) exposed to transparent custom shaders.
+    opaque_color_copy: Option<(u32, u32, Format, B::View)>,
+    opaque_depth_copy: Option<(u32, u32, B::View)>,
 }
 
 impl<B: OwnBackend> ScenePass<B> {
@@ -224,6 +227,8 @@ impl<B: OwnBackend> ScenePass<B> {
             orders: ListOrders::default(),
             morphs: Morphs::default(),
             bundles: forward::BundleCache::default(),
+            opaque_color_copy: None,
+            opaque_depth_copy: None,
         })
     }
 }
@@ -1016,6 +1021,28 @@ impl<B: OwnBackend> State<B> {
         let inst_bindless = select_bindless(pass.mesh_inst_bindless.as_ref(), bindless_on, gbuffer.is_some(), gi_on);
         let lm_bindless = select_bindless(pass.mesh_lm_bindless.as_ref(), bindless_on, gbuffer.is_some(), gi_on);
         let lm_inst = select_bindless(pass.mesh_lm_inst.as_ref(), true, gbuffer.is_some(), gi_on);
+        let need_opaque_copies = !crate::program::no_compute()
+            && !transparent.is_empty()
+            && transparent.iter().any(|it| it.shader.is_some());
+        if need_opaque_copies {
+            let need_col = pass
+                .opaque_color_copy
+                .as_ref()
+                .is_none_or(|(w, h, fmt, _)| (*w, *h, *fmt) != (rt.width, rt.height, main_format));
+            if need_col {
+                let desc = TextureDesc::d2(rt.width, rt.height, main_format, Usage::RENDER_TARGET | Usage::SAMPLED);
+                let tex = device.create_texture(&desc)?;
+                let view = device.create_view(&tex, &whole(&desc))?;
+                pass.opaque_color_copy = Some((rt.width, rt.height, main_format, view));
+            }
+            let need_dep = pass.opaque_depth_copy.as_ref().is_none_or(|(w, h, _)| (*w, *h) != (rt.width, rt.height));
+            if need_dep {
+                let desc = TextureDesc::d2(rt.width, rt.height, Format::Depth24Stencil8, Usage::DEPTH | Usage::SAMPLED);
+                let tex = device.create_texture(&desc)?;
+                let view = device.create_view(&tex, &whole(&desc))?;
+                pass.opaque_depth_copy = Some((rt.width, rt.height, view));
+            }
+        }
         let scene_views = SceneViews::<B> {
             sky: sky.map(|v| &**v),
             reflections,
@@ -1024,6 +1051,8 @@ impl<B: OwnBackend> State<B> {
             local: local_map,
             cells: cells.as_ref().map(|(buffer, range)| (*buffer, *range)),
             materials: pass.material_table.as_ref().zip(material_range),
+            scene_depth: None,
+            scene_color: None,
         };
         let opaque_snapshot = temporal_frame.as_ref().map(|(h, _, _)| h.opaque.clone());
         let forward_targets = forward::ForwardTargets::<B> {
@@ -1033,6 +1062,8 @@ impl<B: OwnBackend> State<B> {
             gbuffer: gbuffer.as_deref(),
             gi_targets: gi_targets.as_ref(),
             opaque_snapshot: opaque_snapshot.as_deref(),
+            opaque_color_copy: need_opaque_copies.then(|| &pass.opaque_color_copy.as_ref().expect("made").3),
+            opaque_depth_copy: need_opaque_copies.then(|| &pass.opaque_depth_copy.as_ref().expect("made").2),
             main_format,
             g_format,
             post_on,
@@ -1393,6 +1424,9 @@ impl<B: OwnBackend> State<B> {
                 Antialiasing::Fxaa => post.as_mut().expect("made").fxaa(&mut list, device, pipelines, rt, grain)?,
                 Antialiasing::Smaa | Antialiasing::Taa { .. } => {
                     post.as_mut().expect("made").smaa(&mut list, device, pipelines, rt, grain)?
+                }
+                Antialiasing::FastTaa { sharpness } => {
+                    post.as_mut().expect("made").fast_taa(&mut list, device, pipelines, vp, rt, sharpness, grain)?
                 }
             }
         }

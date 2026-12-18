@@ -24,6 +24,8 @@ pub struct Remote {
     step: Option<(Incoming, i32, i32)>,
     /// `player.quit` was called.
     pub quit: bool,
+    /// Keys tapped via `player.input` without an explicit `down` flag: released on the next frame.
+    tap_releases: Vec<u8>,
     /// A dedicated server: nothing is drawn.
     server_mode: bool,
     /// Optional session name (`Temp/ZEngineRemote.player.<session>.json`).
@@ -55,7 +57,15 @@ impl Remote {
                     None => "Temp/ZEngineRemote.player.json".to_owned(),
                 };
                 log_info!("Control server for agents on 127.0.0.1:{} ({file})", server.port);
-                Some(Remote { server, shots: Vec::new(), step: None, quit: false, server_mode, session })
+                Some(Remote {
+                    server,
+                    shots: Vec::new(),
+                    step: None,
+                    quit: false,
+                    tap_releases: Vec::new(),
+                    server_mode,
+                    session,
+                })
             }
             Err(e) => {
                 log_error!("Could not start the control server: {e}");
@@ -109,7 +119,7 @@ impl Remote {
 
     /// Whether queued RPC calls, pending screenshots, or Play Mode steps need the next loop iteration immediately.
     pub fn has_pending(&self) -> bool {
-        self.server.has_pending() || !self.shots.is_empty() || self.step.is_some()
+        self.server.has_pending() || !self.shots.is_empty() || self.step.is_some() || !self.tap_releases.is_empty()
     }
 
     /// Answers the screenshot calls with the frame just drawn (`None`: it could not be read back).
@@ -129,6 +139,12 @@ impl Remote {
 
     /// Runs the queued calls (before the frame's tick).
     pub fn drain(&mut self, engine: &Engine) {
+        if !self.tap_releases.is_empty() {
+            let mut inp = zengine_platform::input::input();
+            for vk in self.tap_releases.drain(..) {
+                inp.on_event(&zengine_platform::InputEvent::Key { vk, down: false });
+            }
+        }
         if let Some((inc, left, total)) = self.step.take() {
             if engine.state() == PlayState::Edit {
                 inc.reply(err(Kind::Usage, "The game stopped before the steps were done"));
@@ -194,6 +210,7 @@ impl Remote {
                 let state = if engine.state() == PlayState::Paused { "paused" } else { "playing" };
                 Ok(Report::new(json!({"playMode": state})).human(if paused { "Paused" } else { "Playing" }))
             }
+            "player.input" => handle_player_input(&params, &mut self.tap_releases),
             name if m.scope == Scope::Scene && PLAYER_SCENE_METHODS.contains(&name) => {
                 scene_call(engine, m, &params, &meta)
             }
@@ -339,4 +356,119 @@ fn scene_call(engine: &Engine, m: &methods::Method, params: &Json, meta: &CallMe
         o.insert("rev".into(), json!(engine.scene().borrow().revision()));
     }
     Ok(Report::new(data).human(human).warnings(warnings))
+}
+
+/// Parses a human-readable key name or numeric Win32 virtual-key code for `player.input`.
+fn parse_vk(raw: &str) -> Option<u8> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u8>() {
+        return Some(n);
+    }
+    let upper = s.to_ascii_uppercase();
+    if upper.len() == 1 {
+        let b = upper.as_bytes()[0];
+        if b.is_ascii_uppercase() || b.is_ascii_digit() {
+            return Some(b);
+        }
+    }
+    use zengine_platform::keys;
+    let vk = match upper.as_str() {
+        "ESC" | "ESCAPE" => keys::VK_ESCAPE,
+        "TAB" => keys::VK_TAB,
+        "ENTER" | "RETURN" => keys::VK_RETURN,
+        "SPACE" | "SPACEBAR" => keys::VK_SPACE,
+        "BACKSPACE" | "BACK" => keys::VK_BACK,
+        "SHIFT" | "LSHIFT" | "LEFTSHIFT" => keys::VK_SHIFT,
+        "RSHIFT" | "RIGHTSHIFT" => keys::VK_RSHIFT,
+        "CTRL" | "CONTROL" | "LCTRL" | "LEFTCONTROL" => keys::VK_CONTROL,
+        "RCTRL" | "RIGHTCONTROL" => keys::VK_RCONTROL,
+        "ALT" | "MENU" | "LALT" | "LEFTALT" => keys::VK_MENU,
+        "RALT" | "RIGHTALT" => keys::VK_RMENU,
+        "LEFT" | "LEFTARROW" => keys::VK_LEFT,
+        "RIGHT" | "RIGHTARROW" => keys::VK_RIGHT,
+        "UP" | "UPARROW" => keys::VK_UP,
+        "DOWN" | "DOWNARROW" => keys::VK_DOWN,
+        "DELETE" | "DEL" => keys::VK_DELETE,
+        "INSERT" | "INS" => keys::VK_INSERT,
+        "HOME" => keys::VK_HOME,
+        "END" => keys::VK_END,
+        "PAGEUP" | "PGUP" => keys::VK_PRIOR,
+        "PAGEDOWN" | "PGDN" => keys::VK_NEXT,
+        "F1" => keys::VK_F1,
+        "F2" => keys::VK_F1 + 1,
+        "F3" => keys::VK_F1 + 2,
+        "F4" => keys::VK_F1 + 3,
+        "F5" => keys::VK_F1 + 4,
+        "F6" => keys::VK_F1 + 5,
+        "F7" => keys::VK_F1 + 6,
+        "F8" => keys::VK_F1 + 7,
+        "F9" => keys::VK_F1 + 8,
+        "F10" => keys::VK_F1 + 9,
+        "F11" => keys::VK_F1 + 10,
+        "F12" => keys::VK_F1 + 11,
+        _ => return None,
+    };
+    Some(vk)
+}
+
+/// Injects synthetic input events into `zengine_platform::input::input()` for automated playtesting.
+fn handle_player_input(params: &Json, tap_releases: &mut Vec<u8>) -> CliResult<Report> {
+    use zengine_platform::InputEvent;
+    let mut injected = 0usize;
+    {
+        let mut inp = zengine_platform::input::input();
+        if params["reset"].as_bool().unwrap_or(false) {
+            inp.on_event(&InputEvent::FocusLost);
+            tap_releases.clear();
+            injected += 1;
+        }
+        if let Some(key) = params["key"].as_str() {
+            let Some(vk) = parse_vk(key) else {
+                return err(Kind::Usage, format!("player.input: unknown key '{key}'"));
+            };
+            match params.get("down").and_then(Json::as_bool) {
+                Some(down) => inp.on_event(&InputEvent::Key { vk, down }),
+                None => {
+                    inp.on_event(&InputEvent::Key { vk, down: true });
+                    tap_releases.push(vk);
+                }
+            }
+            injected += 1;
+        }
+        if let (Some(mx), Some(my)) = (params["mouseX"].as_f64(), params["mouseY"].as_f64()) {
+            inp.on_event(&InputEvent::MouseMove(zengine_math::Vec2::new(mx as f32, my as f32)));
+            injected += 1;
+        }
+        let dx = params["mouseDeltaX"].as_f64().unwrap_or(0.0) as f32;
+        let dy = params["mouseDeltaY"].as_f64().unwrap_or(0.0) as f32;
+        if dx != 0.0 || dy != 0.0 {
+            inp.on_event(&InputEvent::RawMotion(zengine_math::Vec2::new(dx, dy)));
+            injected += 1;
+        }
+        if let Some(btn) = params["mouseButton"].as_i64() {
+            let down = params["down"].as_bool().unwrap_or(true);
+            inp.on_event(&InputEvent::MouseButton { button: btn.clamp(0, 4) as usize, down });
+            injected += 1;
+        }
+        if let Some(w) = params["wheel"].as_f64() {
+            inp.on_event(&InputEvent::Wheel(w as f32));
+            injected += 1;
+        }
+        if let Some(text) = params["text"].as_str() {
+            for ch in text.chars() {
+                inp.on_event(&InputEvent::Char(ch));
+                injected += 1;
+            }
+        }
+    }
+    if injected == 0 {
+        return err(
+            Kind::Usage,
+            "player.input: pass at least one of key, mouseX/mouseY, mouseDeltaX/Y, mouseButton, wheel, text, or reset",
+        );
+    }
+    Ok(Report::new(json!({"injected": injected})).human(format!("Injected {injected} input event(s)")))
 }

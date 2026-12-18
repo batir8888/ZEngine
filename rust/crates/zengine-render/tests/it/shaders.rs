@@ -382,3 +382,122 @@ ENDHLSL
     // Default white detail texture * 2x boosts linear albedo from 0.4 to 0.8 when mask = 1.
     assert!(on[0] > off[0] + 30, "detail albedo helper should brighten pixel: on={on:?} off={off:?}");
 }
+
+#[test]
+fn transparent_reads_scene_depth_and_color_and_terrain_splat_blends() {
+    register_builtin_components();
+    let mut r = match Renderer::headless() {
+        Ok(r) => r,
+        Err(e) if std::env::var_os("CI").is_some() => return eprintln!("skipped: {e}"),
+        Err(e) => panic!("{e}"),
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    write(
+        root,
+        "Assets/Shaders/DepthGlass.shader",
+        r#"Shader "Test/DepthGlass" {
+            Properties {
+                _GlobalTint ("Global Tint", 2D) = "black" {}
+            }
+            SubShader {
+                Tags { "Queue" = "Transparent" "RenderType" = "Transparent" }
+                Pass {
+                    Blend SrcAlpha OneMinusSrcAlpha
+                    ZWrite Off
+                    HLSLPROGRAM
+                    #pragma vertex VS
+                    #pragma fragment PS
+                    #include "ZEngine.hlsl"
+                    struct VSIn { float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0; };
+                    struct VSOut { float4 pos : SV_Position; float3 wpos : TEXCOORD0; float2 uv : TEXCOORD1; };
+                    VSOut VS(VSIn v) {
+                        VSOut o;
+                        float4 wp = mul(float4(v.pos, 1.0), world);
+                        o.pos = mul(wp, viewProj);
+                        o.wpos = wp.xyz;
+                        o.uv = v.uv;
+                        return o;
+                    }
+                    float4 PS(VSOut i) : SV_Target {
+                        float2 suv = ZEngineScreenUV(i.pos);
+                        float eyeD = ZEngineSceneEyeDepth(suv);
+                        float3 bg = ZEngineSampleSceneColor(suv);
+                        float3 gt = _GlobalTint.Sample(sampler_GlobalTint, i.uv).rgb;
+                        float hasDepth = eyeD < 10.0 ? 1.0 : 0.0;
+                        return float4(bg.r * 0.5 + hasDepth * 0.5, gt.g * 0.5, 0.0, 1.0);
+                    }
+                    ENDHLSL
+                }
+            }
+        }"#,
+    );
+    let mut db = AssetDatabase::new();
+    db.set_project_root(root);
+    db.refresh();
+    let sh_ref = db.ref_from_path("Assets/Shaders/DepthGlass.shader");
+    let mat_glass =
+        material(&mut db, root, "DepthGlass", &Material { shader: sh_ref, blend_mode: 2, ..Default::default() });
+
+    let mut scene = Scene::new();
+    // Opaque red cube behind transparent glass quad
+    let back = scene.create("Back", None);
+    scene.transform_mut(back).local_position = Vec3::new(0.0, 0.0, 1.0);
+    scene.transform_mut(back).local_scale = Vec3::new(3.0, 3.0, 0.5);
+    scene.add(back, MeshRenderer { material: "builtin:Red".into(), ..Default::default() });
+    let front = scene.create("Front", None);
+    scene.transform_mut(front).local_position = Vec3::new(0.0, 0.0, -0.5);
+    scene.transform_mut(front).local_scale = Vec3::new(3.0, 3.0, 0.1);
+    scene.add(front, MeshRenderer { material: mat_glass, ..Default::default() });
+
+    shader_globals().textures.insert("_GlobalTint".into(), "builtin:White".into());
+    shader_globals().version += 1;
+    let mut rt = r.create_render_target(32, 32);
+    let eye = Vec3::new(0.0, 0.0, -3.5);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(45.0 * DEG2RAD, 1.0, 0.1, 20.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut scene, &vp, &mut rt);
+    shader_globals().textures.clear();
+    shader_globals().version += 1;
+    assert_eq!(r.shader_error("Assets/Shaders/DepthGlass.shader"), "");
+    let rgba = r.readback_rgba(&rt).unwrap();
+    let c = &rgba[(16 * 32 + 16) * 4..][..4];
+    assert!(c[0] > 140, "transparent shader should read opaque scene depth & color: {c:?}");
+    assert!(c[1] > 100, "global texture should sample builtin:White: {c:?}");
+
+    // Multi-layer splatmap Terrain rendering test.
+    let mut tscene = Scene::new();
+    let tgo = tscene.create("SplatTerrain", None);
+    tscene.transform_mut(tgo).local_position = Vec3::new(-5.0, 0.0, -5.0);
+    let mut terrain = zengine_scene::components::Terrain {
+        resolution: 9,
+        size: Vec3::new(10.0, 1.0, 10.0),
+        splatmap: "builtin:White".into(),
+        layer_albedo: ["builtin:White".into(), "builtin:White".into(), "builtin:White".into(), "builtin:White".into()],
+        ..Default::default()
+    };
+    terrain.ensure_data();
+    tscene.add(tgo, terrain);
+    let lgo = tscene.create("Sun", None);
+    tscene.transform_mut(lgo).local_rotation = zengine_math::Quat::euler(Vec3::new(60.0, 0.0, 0.0));
+    tscene.add(lgo, zengine_scene::components::Light { intensity: 2.0, ..Default::default() });
+    let tvp = ViewParams {
+        camera_pos: Vec3::new(0.0, 6.0, -4.0),
+        view: Mat4::look_at_lh(Vec3::new(0.0, 6.0, -4.0), Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(45.0 * DEG2RAD, 1.0, 0.1, 40.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut tscene, &tvp, &mut rt);
+    assert_eq!(r.shader_error(zengine_render::shaders::BUILTIN_TERRAIN_SPLAT_REF), "");
+    let trgba = r.readback_rgba(&rt).unwrap();
+    let tc = &trgba[(16 * 32 + 16) * 4..][..4];
+    assert!(tc[0] > 80 && tc[1] > 80 && tc[2] > 80, "4-layer splat terrain should render lit: {tc:?}");
+}

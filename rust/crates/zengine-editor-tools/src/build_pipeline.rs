@@ -1340,6 +1340,27 @@ impl BuildPipelineExt for EditorApp {
         if web && (profile.server_build || self.args.server_build) {
             return fail(r, "Dedicated servers are not built for the web: choose Windows or Linux.".into());
         }
+        // Sync any build scene whose sharded `<scene>.d/` directory is newer than the flat `.scene` file.
+        for rel in r.scenes.clone() {
+            let abs = self.db().absolute_path(&rel);
+            if zengine_scene::sharded::sharded_is_newer(&abs) {
+                let dir = zengine_scene::sharded::shard_dir(&abs);
+                match zengine_scene::sharded::merge_sharded(&dir) {
+                    Ok((doc, stats)) => {
+                        if let Ok(text) = serde_json::to_string_pretty(&doc) {
+                            let _ = zengine_core::files::write_text_file(&abs, &(text + "\n"));
+                            log_info!(
+                                "Build: merged {} shard(s) ({} objects) into {}",
+                                stats.shard_count,
+                                stats.object_count,
+                                rel
+                            );
+                        }
+                    }
+                    Err(err) => return fail(r, format!("Cannot merge sharded scene '{rel}': {err}")),
+                }
+            }
+        }
         let aot_zengine = managed.join("aot").join("ZEngine.dll");
         if aot && target != Target::host() && !web {
             return fail(
@@ -1351,6 +1372,12 @@ impl BuildPipelineExt for EditorApp {
                     target.name()
                 ),
             );
+        }
+        if aot
+            && !web
+            && let Err(err) = ensure_fresh_aot_zengine(&managed, &aot_zengine)
+        {
+            r.warnings.push(err);
         }
         if aot && !web && !aot_zengine.is_file() {
             return fail(
@@ -2611,6 +2638,55 @@ pub fn build_from_dialog(app: &mut EditorApp) {
 }
 pub fn draw_build_window(app: &mut EditorApp) {
     <EditorApp as BuildPipelineExt>::draw_build_window(app);
+}
+
+/// Rebuilds `<managed>/aot/ZEngine.dll` automatically when missing or older than `<managed>/ZEngine.dll`
+/// (in a source checkout where `managed/ZEngine/ZEngine.csproj` is reachable), preventing stale NativeAOT
+/// `TypeLoadException` mismatches after engine API updates.
+fn ensure_fresh_aot_zengine(managed: &Path, aot_zengine: &Path) -> Result<(), String> {
+    let main_dll = managed.join("ZEngine.dll");
+    let main_mtime = std::fs::metadata(&main_dll).and_then(|m| m.modified()).ok();
+    let aot_mtime = std::fs::metadata(aot_zengine).and_then(|m| m.modified()).ok();
+    let stale = match (main_mtime, aot_mtime) {
+        (_, None) => true,
+        (Some(m), Some(a)) => m > a + std::time::Duration::from_secs(2),
+        (None, Some(_)) => false,
+    };
+    if !stale {
+        return Ok(());
+    }
+    let csproj = managed
+        .ancestors()
+        .take(4)
+        .map(|a| a.join("managed").join("ZEngine").join("ZEngine.csproj"))
+        .find(|p| p.is_file());
+    let Some(csproj) = csproj else {
+        if aot_zengine.is_file() {
+            return Err(format!(
+                "NativeAOT: {} is older than {}; rebuild the AOT ZEngine.dll if scripts reference newly added APIs",
+                aot_zengine.display(),
+                main_dll.display()
+            ));
+        }
+        return Ok(());
+    };
+    let aot_out = managed.join("aot");
+    let _ = std::fs::create_dir_all(&aot_out);
+    log_info!("Build: refreshing NativeAOT ZEngine.dll ({})", aot_zengine.display());
+    let out = std::process::Command::new("dotnet")
+        .arg("build")
+        .arg(&csproj)
+        .args(["-c", "Release", "-p:ZEngineAot=true", "-p:BaseIntermediateOutputPath=obj/aot/", "-o"])
+        .arg(&aot_out)
+        .args(["--nologo", "-v:minimal"])
+        .output()
+        .map_err(|e| format!("NativeAOT: failed to run `dotnet build` for AOT ZEngine.dll: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(format!("NativeAOT: automatic rebuild of aot/ZEngine.dll failed:\n{stdout}{stderr}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

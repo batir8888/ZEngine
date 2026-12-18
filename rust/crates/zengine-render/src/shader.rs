@@ -1566,17 +1566,24 @@ void {kernel}(uint3 ze_id : SV_DispatchThreadID) {{
     }
 }
 
-/// Global shader state (Shader.EnableKeyword / Shader.SetGlobalFloat ...).
+/// Global shader state (Shader.EnableKeyword / Shader.SetGlobalFloat / Shader.SetGlobalTexture ...).
 #[derive(Debug)]
 pub struct ShaderGlobals {
     pub keywords: BTreeSet<String>,
     pub values: BTreeMap<String, Vec4>,
+    pub textures: BTreeMap<String, String>,
     /// Bumped on every change.
     pub version: u64,
 }
 
-static GLOBALS: LazyLock<Mutex<ShaderGlobals>> =
-    LazyLock::new(|| Mutex::new(ShaderGlobals { keywords: BTreeSet::new(), values: BTreeMap::new(), version: 1 }));
+static GLOBALS: LazyLock<Mutex<ShaderGlobals>> = LazyLock::new(|| {
+    Mutex::new(ShaderGlobals {
+        keywords: BTreeSet::new(),
+        values: BTreeMap::new(),
+        textures: BTreeMap::new(),
+        version: 1,
+    })
+});
 
 pub fn shader_globals() -> std::sync::MutexGuard<'static, ShaderGlobals> {
     GLOBALS.lock().unwrap_or_else(|e| e.into_inner())

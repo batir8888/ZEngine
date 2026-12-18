@@ -9,6 +9,25 @@ use crate::renderer::frame;
 use crate::rhi;
 use crate::target::ExposureHistory;
 
+/// Per-`RenderTarget` history buffer for lightweight single-pass `Antialiasing::FastTaa`.
+pub(super) struct FastTaaHistory<B: OwnBackend> {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) camera: u64,
+    pub(super) frame: u32,
+    pub(super) valid: bool,
+    pub(super) srgb: B::View,
+}
+
+impl<B: OwnBackend> FastTaaHistory<B> {
+    fn new(device: &B::Device, width: u32, height: u32, camera: u64) -> Result<Self, String> {
+        let desc = TextureDesc::d2(width.max(1), height.max(1), COLOR_SRGB, Usage::RENDER_TARGET | Usage::SAMPLED);
+        let tex = device.create_texture(&desc)?;
+        let srgb = device.create_view(&tex, &whole(&desc))?;
+        Ok(Self { width, height, camera, frame: 0, valid: false, srgb })
+    }
+}
+
 /// A texture of post-processing: HDR, drawn into and sampled.
 struct PostTexture<B: OwnBackend> {
     view: Arc<B::View>,
@@ -91,6 +110,7 @@ pub(super) struct PostPass<B: OwnBackend> {
     ssr: Program,
     screen_lighting: Program,
     fxaa: Program,
+    taa: Program,
     smaa_edges: Program,
     smaa_weights: Program,
     smaa_blend: Program,
@@ -215,6 +235,7 @@ impl<B: OwnBackend> PostPass<B> {
             ssr: program("PSSsr")?,
             screen_lighting: program("PSScreenLighting")?,
             fxaa: program("PSFxaa")?,
+            taa: program("PSTaa")?,
             smaa_edges: program("PSSmaaEdges")?,
             smaa_weights: program("PSSmaaWeights")?,
             smaa_blend: program("PSSmaaBlend")?,
@@ -604,6 +625,48 @@ impl<B: OwnBackend> PostPass<B> {
         fs.pass(list, &self.smaa_edges, &edges, Format::Rgba8Unorm, &c, &[Some(&encoded)])?;
         fs.pass(list, &self.smaa_weights, &weights, Format::Rgba8Unorm, &c, &[Some(&edges)])?;
         fs.pass(list, &self.smaa_blend, &to, COLOR_SRGB, &c, &[Some(&linear), Some(&weights)])?;
+        self.aa_src = Some(src);
+        Ok(())
+    }
+
+    /// Lightweight single-pass Temporal Anti-Aliasing (YCoCg variance-clipped history + sharpening) stored per
+    /// `RenderTarget`, works across D3D12, Vulkan, WebGPU, and RenderTextures without FSR 3.1.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fast_taa(
+        &mut self,
+        list: &mut B::CommandList,
+        device: &B::Device,
+        pipelines: &mut B::PipelineCache,
+        vp: &ViewParams<'_>,
+        rt: &mut RenderTarget,
+        sharpness: f32,
+        grain: f32,
+    ) -> Result<(), String> {
+        let src = self.copy_for_aa(list, device, pipelines, rt)?;
+        let (w, h) = (rt.width, rt.height);
+        let mut hist = match rt.fast_taa.take().and_then(|b| b.downcast::<FastTaaHistory<B>>().ok()) {
+            Some(h_box) if h_box.width == w && h_box.height == h && h_box.camera == vp.history => h_box,
+            _ => Box::new(FastTaaHistory::<B>::new(device, w, h, vp.history)?),
+        };
+        let mut c = aa_constants(rt);
+        let view_proj = vp.view * vp.proj;
+        c.inv_view_proj = cb::mat(&view_proj.inverse());
+        c.view_proj = cb::mat(&view_proj);
+        c.prev_view_proj = cb::mat(&if rt.has_prev { rt.prev_view_proj } else { view_proj });
+        c.v[0] = if hist.valid && rt.has_prev { 1.0 } else { 0.0 };
+        c.v[1] = sharpness.clamp(0.0, 1.0);
+        c.v[21] = grain;
+        c.v[22] = self.time;
+        let view = |v: &View| v.as_own::<B>().cloned().ok_or("a target of another renderer");
+        let cur_linear = view(&src.srgb_view)?;
+        let depth = view(&rt.depth_view)?;
+        let to = view(&rt.srgb_view)?;
+        let mut fs = Fullscreen::<B> { device, pipelines, sampler: self.sampler };
+        fs.pass(list, &self.taa, &to, COLOR_SRGB, &c, &[Some(&cur_linear), Some(&hist.srgb), Some(&depth)])?;
+        // Copy resolved output back into per-target history for next frame.
+        list.copy_texture(&to, &hist.srgb);
+        hist.valid = true;
+        rt.fast_taa = Some(hist);
         self.aa_src = Some(src);
         Ok(())
     }

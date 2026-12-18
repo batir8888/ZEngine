@@ -14,6 +14,102 @@ use zengine_core::{Json, files};
 use crate::shader::{ComputeShaderAsset, ShaderAsset};
 use crate::shadergraph::{ShaderGraph, database_loader, generate_shader};
 
+/// Built-in 4-layer RGBA splatmap PBR shader reference used automatically by multi-layer `Terrain` components.
+pub const BUILTIN_TERRAIN_SPLAT_REF: &str = "builtin:TerrainSplat";
+
+const TERRAIN_SPLAT_SHADER: &str = r#"Shader "ZEngine/TerrainSplat" {
+    Properties {
+        _SplatMap ("Splat Map (RGBA)", 2D) = "white" {}
+        _Layer0Albedo ("Layer 0 Albedo", 2D) = "white" {}
+        _Layer1Albedo ("Layer 1 Albedo", 2D) = "white" {}
+        _Layer2Albedo ("Layer 2 Albedo", 2D) = "white" {}
+        _Layer3Albedo ("Layer 3 Albedo", 2D) = "white" {}
+        _Layer0Normal ("Layer 0 Normal", 2D) = "bump" {}
+        _Layer1Normal ("Layer 1 Normal", 2D) = "bump" {}
+        _Layer2Normal ("Layer 2 Normal", 2D) = "bump" {}
+        _Layer3Normal ("Layer 3 Normal", 2D) = "bump" {}
+        _LayerTile ("Layer Tile Repeats", Vector) = (20, 20, 20, 20)
+        _LayerRoughness ("Layer Roughness", Vector) = (0.85, 0.80, 0.78, 0.72)
+        _LayerMetallic ("Layer Metallic", Vector) = (0, 0, 0, 0)
+        _UvRepeat ("Terrain Base UV Repeat", Float) = 25.0
+    }
+    SubShader {
+        Tags { "Queue" = "Geometry" "RenderType" = "Opaque" }
+        Pass {
+            ZWrite On
+            ZTest LEqual
+            Cull Back
+            HLSLPROGRAM
+            #pragma vertex VS
+            #pragma fragment PS
+            #include "ZEngine.hlsl"
+
+            struct VSIn {
+                float3 pos : POSITION;
+                float3 nrm : NORMAL;
+                float2 uv  : TEXCOORD0;
+            };
+            struct VSOut {
+                float4 pos  : SV_Position;
+                float3 wpos : TEXCOORD0;
+                float3 wnrm : TEXCOORD1;
+                float2 uv   : TEXCOORD2;
+            };
+
+            VSOut VS(VSIn v) {
+                VSOut o;
+                float4 wp = mul(float4(v.pos, 1.0), world);
+                o.pos  = mul(wp, viewProj);
+                o.wpos = wp.xyz;
+                o.wnrm = normalize(mul(v.nrm, (float3x3)worldInvT));
+                o.uv   = v.uv;
+                return o;
+            }
+
+            float3 DecodeTerrainNormal(float3 enc) {
+                float2 xy = enc.xy * 2.0 - 1.0;
+                return float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
+            }
+
+            float4 PS(VSOut i) : SV_Target {
+                float2 splatUv = saturate(i.uv / max(_UvRepeat, 1e-4));
+                float4 w = _SplatMap.Sample(sampler_SplatMap, splatUv);
+                float wSum = w.r + w.g + w.b + w.a;
+                w = wSum > 1e-4 ? (w / wSum) : float4(1.0, 0.0, 0.0, 0.0);
+
+                float2 uv0 = splatUv * _LayerTile.x;
+                float2 uv1 = splatUv * _LayerTile.y;
+                float2 uv2 = splatUv * _LayerTile.z;
+                float2 uv3 = splatUv * _LayerTile.w;
+
+                float3 a0 = _Layer0Albedo.Sample(sampler_Layer0Albedo, uv0).rgb;
+                float3 a1 = _Layer1Albedo.Sample(sampler_Layer1Albedo, uv1).rgb;
+                float3 a2 = _Layer2Albedo.Sample(sampler_Layer2Albedo, uv2).rgb;
+                float3 a3 = _Layer3Albedo.Sample(sampler_Layer3Albedo, uv3).rgb;
+                float3 albedo = a0 * w.r + a1 * w.g + a2 * w.b + a3 * w.a;
+
+                float3 n0 = DecodeTerrainNormal(_Layer0Normal.Sample(sampler_Layer0Normal, uv0).xyz);
+                float3 n1 = DecodeTerrainNormal(_Layer1Normal.Sample(sampler_Layer1Normal, uv1).xyz);
+                float3 n2 = DecodeTerrainNormal(_Layer2Normal.Sample(sampler_Layer2Normal, uv2).xyz);
+                float3 n3 = DecodeTerrainNormal(_Layer3Normal.Sample(sampler_Layer3Normal, uv3).xyz);
+                float3 tsN = normalize(n0 * w.r + n1 * w.g + n2 * w.b + n3 * w.a);
+
+                float3 N = normalize(i.wnrm);
+                float3 T = normalize(float3(1.0, 0.0, 0.0) - N * N.x);
+                float3 B = cross(N, T);
+                float3 worldN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
+
+                float rough = dot(_LayerRoughness, w);
+                float metal = dot(_LayerMetallic, w);
+                float3 col = ZEnginePBR(albedo, metal, rough, 1.0, 0.0, worldN, i.wpos);
+                return float4(ZEngineApplyFog(col, i.wpos), 1.0);
+            }
+            ENDHLSL
+        }
+    }
+}
+"#;
+
 #[derive(Default)]
 pub struct ShaderLibrary {
     shaders: HashMap<String, (u64, Arc<ShaderAsset>)>,
@@ -101,6 +197,15 @@ impl ShaderLibrary {
 
     /// The parsed shader (errors are kept in the result); `None` when the file is missing.
     pub fn load(&mut self, db: &AssetDatabase, r: &str) -> Option<Arc<ShaderAsset>> {
+        if r == BUILTIN_TERRAIN_SPLAT_REF {
+            return Some(
+                self.shaders
+                    .entry(r.to_owned())
+                    .or_insert_with(|| (1, Arc::new(ShaderAsset::parse(TERRAIN_SPLAT_SHADER, r))))
+                    .1
+                    .clone(),
+            );
+        }
         if let Some((_, s)) = self.transient.get(r) {
             return Some(s.clone());
         }

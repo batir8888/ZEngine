@@ -316,7 +316,7 @@ namespace ZEngine
         public AntiAliasingMode antiAliasing
         {
             get => (AntiAliasingMode)Native.GetInt(id, "antialiasing");
-            set => Native.SetInt(id, "antialiasing", Math.Clamp((int)value, 0, 4));
+            set => Native.SetInt(id, "antialiasing", Math.Clamp((int)value, 0, 5));
         }
         // The display (0 = Display 1) the camera draws on when it has no target texture.
         public int targetDisplay { get => Native.GetInt(id, "targetDisplay"); set => Native.SetInt(id, "targetDisplay", Math.Clamp(value, 0, 7)); }
@@ -351,7 +351,7 @@ namespace ZEngine
 
     // Default: of a camera, the project's setting; of the project, SMAA on automatically lit 3D cameras. TAA is
     // FSR 3.1 at full resolution (WebGL 2 draws SMAA instead).
-    public enum AntiAliasingMode { Default = 0, Off = 1, FXAA = 2, SMAA = 3, TAA = 4 }
+    public enum AntiAliasingMode { Default = 0, Off = 1, FXAA = 2, SMAA = 3, TAA = 4, FastTAA = 5 }
 
     // Rectangle and Disc are area lights: baked only (lightmaps and probes), as in Unity's built-in pipeline.
     public enum LightType { Directional = 0, Point = 1, Spot = 2, Rectangle = 3, Disc = 4 }
@@ -401,6 +401,22 @@ namespace ZEngine
 
     public sealed class MeshRenderer : Renderer
     {
+        // Assign a runtime-constructed `Mesh` (auto-uploads to the GPU if not uploaded yet).
+        public Mesh? sharedMesh
+        {
+            set => SetMesh(value);
+        }
+        public void SetMesh(Mesh? value)
+        {
+            if (value == null)
+            {
+                Native.SetString(id, "mesh", "");
+                return;
+            }
+            if (string.IsNullOrEmpty(value.runtimeRef)) value.UploadMeshData();
+            Native.SetString(id, "mesh", value.reference);
+        }
+
         // Lightmap texels relative to the bake's texels per unit; 0: no lightmap (baked light from the probes).
         public float scaleInLightmap { get => Native.GetFloat(id, "scaleInLightmap", 1f); set => Native.SetFloat(id, "scaleInLightmap", value); }
         // Per-renderer values for custom shader properties (they win over the material and global values).

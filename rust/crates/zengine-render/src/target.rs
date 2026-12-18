@@ -57,6 +57,7 @@ pub struct RenderTarget {
     pub prev_view_proj: Mat4,
     pub has_prev: bool,
     pub(crate) temporal: Option<Box<dyn std::any::Any + Send + Sync>>,
+    pub(crate) fast_taa: Option<Box<dyn std::any::Any + Send + Sync>>,
     pub(crate) gi_history: Option<GiHistory>,
     pub(crate) exposure: Option<ExposureHistory>,
     /// The same on the engine's own backends: the views' state of the backend that draws into the target.
@@ -87,6 +88,7 @@ impl RenderTarget {
             prev_view_proj: Mat4::IDENTITY,
             has_prev: false,
             temporal: None,
+            fast_taa: None,
             gi_history: None,
             exposure: None,
             occlusion_own: None,

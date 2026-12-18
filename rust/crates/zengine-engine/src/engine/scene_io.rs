@@ -81,13 +81,12 @@ impl Engine {
 
     pub fn open_scene(&self, rel: &str) -> bool {
         let abs = self.db.borrow().absolute_path(rel);
-        let Ok(text) = files::read_text_file(&abs) else {
-            log_error!("Cannot open scene '{rel}'");
-            return false;
-        };
-        let Ok(doc) = serde_json::from_str::<Json>(&text) else {
-            log_error!("Scene '{rel}' is not valid JSON");
-            return false;
+        let doc = match zengine_scene::sharded::read_scene_doc(&abs) {
+            Ok(doc) => doc,
+            Err(e) => {
+                log_error!("Cannot open scene '{rel}': {e}");
+                return false;
+            }
         };
         if self.state.get() == PlayState::Edit && self.scripts.ready() {
             self.scripts.stop_edit_mode(&self.scene); // OnDisable/OnDestroy before the scene goes
@@ -326,17 +325,18 @@ impl Engine {
     fn read_scene_doc(&self, raw_path: &str, op_name: &str) -> Option<(String, Json)> {
         let path = raw_path.replace('\\', "/");
         let abs = self.db.borrow().absolute_path(&path);
-        if abs.as_os_str().is_empty() || !abs.is_file() {
+        if abs.as_os_str().is_empty()
+            || (!abs.is_file() && !zengine_scene::sharded::shard_dir(&abs).join("manifest.json").is_file())
+        {
             log_error!("{op_name}: scene '{path}' does not exist");
             return None;
         }
-        let Ok(text) = files::read_text_file(&abs) else {
-            log_error!("{op_name}: cannot read scene '{path}'");
-            return None;
-        };
-        let Ok(doc) = serde_json::from_str::<Json>(&text) else {
-            log_error!("{op_name}: scene '{path}' is not valid JSON");
-            return None;
+        let doc = match zengine_scene::sharded::read_scene_doc(&abs) {
+            Ok(doc) => doc,
+            Err(e) => {
+                log_error!("{op_name}: cannot read scene '{path}': {e}");
+                return None;
+            }
         };
         if doc.get("format").and_then(Json::as_str) != Some("zengine.scene") {
             log_error!("{op_name}: scene '{path}' has an unsupported format");

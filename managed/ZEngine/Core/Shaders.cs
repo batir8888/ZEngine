@@ -22,6 +22,18 @@ namespace ZEngine
         public static void SetGlobalInt(string name, int value) => SetGlobalFloat(name, value);
         public static void SetGlobalVector(string name, float4 value) => Native.Service("shader.setGlobal", name, V(value.x, value.y, value.z, value.w));
         public static void SetGlobalColor(string name, Color value) => Native.Service("shader.setGlobal", name, V(value.r, value.g, value.b, value.a));
+        public static void SetGlobalTexture(string name, string textureRef) => Native.Service("shader.setGlobalTexture", name, textureRef ?? "");
+        public static void SetGlobalTexture(string name, Texture? texture)
+        {
+            string texRef = texture switch
+            {
+                RenderTexture rt => rt.reference,
+                Texture2D t2d => t2d.reference,
+                _ => ""
+            };
+            Native.Service("shader.setGlobalTexture", name, texRef);
+        }
+        public static void ClearGlobalTexture(string name) => Native.Service("shader.setGlobalTexture", name, "");
 
         // Deterministic property identifier for named shader properties and CommandBuffer temporary render targets.
         public static int PropertyToID(string name)

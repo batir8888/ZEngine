@@ -64,7 +64,7 @@ pub enum CameraClear {
 pub const CAMERA_CLEAR_NAMES: [&str; 4] = ["Skybox", "Solid Color", "Depth Only", "Don't Clear"];
 
 /// Anti-aliasing choices of a camera by value; the project's setting counts the same from 1 on.
-pub const CAMERA_ANTIALIASING_NAMES: [&str; 5] = ["Project Settings", "Off", "FXAA", "SMAA", "TAA"];
+pub const CAMERA_ANTIALIASING_NAMES: [&str; 6] = ["Project Settings", "Off", "FXAA", "SMAA", "TAA", "FastTAA"];
 
 /// How a physical camera's sensor fits the screen (Unity's `Camera.GateFitMode`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -90,6 +90,7 @@ pub struct AssetDatabase {
     material_cache: FastMap<String, Option<Arc<Material>>>,
     transient_materials: FastMap<String, Arc<Material>>,
     transient_textures: FastMap<String, Arc<Texture>>,
+    transient_meshes: FastMap<String, Arc<Mesh>>,
     pub(crate) prefab_cache: HashMap<String, PrefabEntry>,
     pub(crate) resolved_prefab_cache: HashMap<String, PrefabEntry>,
     pub(crate) prefab: PrefabState,
@@ -235,6 +236,7 @@ impl AssetDatabase {
             material_cache: FastMap::default(),
             transient_materials: FastMap::default(),
             transient_textures: FastMap::default(),
+            transient_meshes: FastMap::default(),
             prefab_cache: HashMap::new(),
             resolved_prefab_cache: HashMap::new(),
             prefab: PrefabState::default(),
@@ -656,6 +658,28 @@ impl AssetDatabase {
         self.transient_textures.clear();
     }
 
+    /// In-memory meshes built at runtime from C# (`ZEngine.Mesh.UploadMeshData`), looked up before files;
+    /// `None` removes one.
+    pub fn register_transient_mesh(&mut self, r: &str, m: Option<Arc<Mesh>>) {
+        match m {
+            Some(m) => self.transient_meshes.insert(r.to_owned(), m),
+            None => self.transient_meshes.remove(r),
+        };
+        self.mesh_cache.remove(r);
+        self.transient_version += 1;
+    }
+
+    /// Forgets every in-memory runtime mesh (the end of play mode).
+    pub fn clear_transient_meshes(&mut self) {
+        if !self.transient_meshes.is_empty() {
+            for k in self.transient_meshes.keys() {
+                self.mesh_cache.remove(k);
+            }
+            self.transient_meshes.clear();
+            self.transient_version += 1;
+        }
+    }
+
     // ------------------------------------------------------------------ meshes
 
     fn resolve_provider_guid(&self, r: &str) -> Option<String> {
@@ -669,6 +693,9 @@ impl AssetDatabase {
     pub fn load_mesh(&mut self, r: &str) -> Option<Arc<Mesh>> {
         if r.is_empty() {
             return None;
+        }
+        if let Some(m) = self.transient_meshes.get(r) {
+            return Some(m.clone());
         }
         if let Some(m) = self.mesh_cache.get(r) {
             return m.clone();
@@ -729,7 +756,7 @@ impl AssetDatabase {
         }
         terrain.ensure_data();
         let g = terrain.build_geometry();
-        let mut mesh = Mesh { name: "Terrain".into(), indices: g.indices, ..Default::default() };
+        let mut mesh = Mesh { name: "Terrain".into(), indices: g.indices, uv1: g.uv1, ..Default::default() };
         mesh.vertices = (0..g.positions.len())
             .map(|i| crate::types::Vertex {
                 position: g.positions[i],
@@ -1767,6 +1794,7 @@ impl AssetDatabase {
         if transient_changed {
             mirror.transient_materials = self.transient_materials.clone();
             mirror.transient_textures = self.transient_textures.clone();
+            mirror.transient_meshes = self.transient_meshes.clone();
             mirror.transient_version = self.transient_version;
         }
         if gen_changed {

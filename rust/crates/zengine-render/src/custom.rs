@@ -387,10 +387,18 @@ pub fn property_values(s: &ShaderAsset, mat: &Material, block: Option<&Json>) ->
             apply(k, v);
         }
     }
-    let globals: Vec<(String, [f32; 4])> =
-        shader_globals().values.iter().map(|(k, v)| (k.clone(), [v.x, v.y, v.z, v.w])).collect();
+    let (globals, global_textures) = {
+        let g = shader_globals();
+        (
+            g.values.iter().map(|(k, v)| (k.clone(), [v.x, v.y, v.z, v.w])).collect::<Vec<_>>(),
+            g.textures.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>(),
+        )
+    };
     for (k, v) in globals {
         apply(&k, &Json::Array(v.iter().map(|&x| Json::from(x)).collect()));
+    }
+    for (k, v) in global_textures {
+        apply(&k, &Json::String(v));
     }
     if let Some(o) = block.and_then(Json::as_object) {
         for (k, v) in o {
