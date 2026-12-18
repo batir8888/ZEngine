@@ -391,7 +391,7 @@ namespace ZEngine.UI
         public void RefreshShownValue()
         {
             string label = (_value >= 0 && _value < _options.Count) ? _options[_value] : "";
-            captionText.text = $"{label}  ▾";
+            captionText.text = $"{label}  v";
         }
 
         public void Show()
