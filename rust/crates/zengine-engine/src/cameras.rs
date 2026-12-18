@@ -85,6 +85,7 @@ pub fn camera_passes(
             // TAA blends the frames of a camera that owns its colour output (including split-screen viewports).
             4 if target.is_none() && !vp.keep_color => Antialiasing::Taa { sharpness: engine.settings().fsr_sharpness },
             4 => Antialiasing::Smaa,
+            5 => Antialiasing::FastTaa { sharpness: engine.settings().fsr_sharpness },
             _ => Antialiasing::Off,
         };
         vp.history = cid as u64 | 1 << 32;

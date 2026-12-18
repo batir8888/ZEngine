@@ -632,6 +632,22 @@ public class ServiceProbe : MonoBehaviour
         smooth.antiAliasing = AntiAliasingMode.SMAA;
         QualitySettings.antiAliasing = AntiAliasingMode.TAA;
         new GameObject("AntiAliasing:" + before + ":" + smooth.antiAliasing + ":" + QualitySettings.antiAliasing);
+
+        // Runtime GPU Mesh + Shader.SetGlobalTexture + Dropdown + FastTAA verification.
+        var mesh = new Mesh { name = "ProcTri" };
+        mesh.vertices = new[] { new float3(0, 0, 0), new float3(1, 0, 0), new float3(0, 1, 0) };
+        mesh.uv = new[] { new float2(0, 0), new float2(1, 0), new float2(0, 1) };
+        mesh.triangles = new[] { 0, 1, 2 };
+        string mref = mesh.UploadMeshData();
+        var procGo = new GameObject("ProcMeshHost");
+        var pmr = procGo.AddComponent<MeshRenderer>();
+        pmr.sharedMesh = mesh;
+        Shader.SetGlobalTexture("_GlobalTestTex", "builtin:White");
+        var ddCanvas = new GameObject("DdCanvas").AddComponent<ZEngine.UI.Canvas>();
+        var dd = ZEngine.UI.Dropdown.Create(ddCanvas.transform, "ModeDd", float2.zero, float2.zero, new float2(0.5f, 0.5f), float2.zero, new float2(140f, 30f), new[] { "A", "B", "C" }, 1);
+        dd.value = 2;
+        smooth.antiAliasing = AntiAliasingMode.FastTAA;
+        new GameObject("Upgrades:" + mref.StartsWith("mesh:") + ":" + (pmr.mesh == mref) + ":" + dd.value + ":" + smooth.antiAliasing);
     }
 }
 "#,
@@ -653,11 +669,17 @@ public class ServiceProbe : MonoBehaviour
         "Product:SmokeProject:True",
         "CursorDefault:False:Locked",
         "ScreenRes:1920x1080@144:2:Windowed",
+        "Upgrades:True:True:2:FastTAA",
         streaming,
         smoothing,
     ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
+    assert_eq!(
+        zengine_render::shader::shader_globals().textures.get("_GlobalTestTex").map(String::as_str),
+        Some("builtin:White")
+    );
+    zengine_render::shader::shader_globals().textures.clear();
     assert!(!e.debug_lines().is_empty());
     assert_eq!(e.target_frame_rate.get(), 144.0);
     assert_eq!(e.resolution_request.get(), [1920, 1080]);

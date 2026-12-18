@@ -38,6 +38,8 @@ namespace ZEngine
         public float2[] uv2 = Array.Empty<float2>();
         public int[] triangles = Array.Empty<int>();
         public Bounds bounds;
+        internal string runtimeRef = "";
+        public string reference => runtimeRef;
         public int vertexCount => vertices.Length;
 
         public void Clear()
@@ -48,6 +50,59 @@ namespace ZEngine
             uv2 = Array.Empty<float2>();
             triangles = Array.Empty<int>();
             bounds = default;
+        }
+
+        /// Uploads or updates this mesh on the GPU as a transient runtime asset (`mesh:<id>`), so it can be assigned
+        /// directly to `MeshRenderer.sharedMesh` / `MeshRenderer.mesh` in Play Mode.
+        public unsafe string UploadMeshData()
+        {
+            int vc = vertices.Length;
+            int ic = triangles.Length;
+            if (vc == 0) return runtimeRef;
+            bool hasN = normals.Length == vc;
+            bool hasUv = uv.Length == vc;
+            bool hasUv2 = uv2.Length == vc;
+            uint flags = (hasN ? 1u : 0u) | (hasUv ? 2u : 0u) | (hasUv2 ? 4u : 0u);
+            int totalBytes = vc * (12 + (hasN ? 12 : 0) + (hasUv ? 8 : 0) + (hasUv2 ? 8 : 0)) + ic * 4;
+            var buf = new byte[totalBytes];
+            int off = 0;
+            void WriteFloat(float val)
+            {
+                int bits = BitConverter.SingleToInt32Bits(val);
+                buf[off++] = (byte)bits;
+                buf[off++] = (byte)(bits >> 8);
+                buf[off++] = (byte)(bits >> 16);
+                buf[off++] = (byte)(bits >> 24);
+            }
+            for (int i = 0; i < vc; i++) { WriteFloat(vertices[i].x); WriteFloat(vertices[i].y); WriteFloat(vertices[i].z); }
+            if (hasN) for (int i = 0; i < vc; i++) { WriteFloat(normals[i].x); WriteFloat(normals[i].y); WriteFloat(normals[i].z); }
+            if (hasUv) for (int i = 0; i < vc; i++) { WriteFloat(uv[i].x); WriteFloat(uv[i].y); }
+            if (hasUv2) for (int i = 0; i < vc; i++) { WriteFloat(uv2[i].x); WriteFloat(uv2[i].y); }
+            for (int i = 0; i < ic; i++)
+            {
+                uint idx = (uint)triangles[i];
+                buf[off++] = (byte)idx;
+                buf[off++] = (byte)(idx >> 8);
+                buf[off++] = (byte)(idx >> 16);
+                buf[off++] = (byte)(idx >> 24);
+            }
+            string safeName = (name ?? "").Replace('|', '_');
+            string meta = string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{runtimeRef}|{safeName}|{vc}|{ic}|{flags}");
+            string res = Native.ServiceString("render.meshUpload", meta, Convert.ToBase64String(buf));
+            if (!string.IsNullOrEmpty(res)) runtimeRef = res;
+            RecalculateBounds();
+            return runtimeRef;
+        }
+
+        public string Apply() => UploadMeshData();
+
+        public void Release()
+        {
+            if (!string.IsNullOrEmpty(runtimeRef))
+            {
+                Native.Service("render.meshRelease", runtimeRef);
+                runtimeRef = "";
+            }
         }
 
         public void SetVertices(List<float3> v) => vertices = v.ToArray();

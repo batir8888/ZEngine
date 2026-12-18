@@ -19,10 +19,13 @@ pub struct TerrainGeometry {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
+    /// Normalized `0..1` terrain coordinates for splatmap sampling.
+    pub uv1: Vec<Vec2>,
     pub indices: Vec<u32>,
 }
 
-/// Height-field terrain: a grid mesh whose heights can be sculpted in the editor.
+/// Height-field terrain: a grid mesh whose heights can be sculpted in the editor, with optional 4-layer PBR
+/// splatmap blending (R, G, B, A channels select layers 0..3 when `splatmap` is set).
 #[derive(Clone, Debug)]
 pub struct Terrain {
     /// Vertices per side.
@@ -34,6 +37,18 @@ pub struct Terrain {
     pub heightmap: String,
     /// Texture tiles across the terrain.
     pub uv_repeat: f32,
+    /// Optional RGBA splatmap texture blending up to 4 PBR layers (empty: use single `material`).
+    pub splatmap: String,
+    /// Albedo textures for splatmap layers 0..3.
+    pub layer_albedo: [String; 4],
+    /// Normal map textures for splatmap layers 0..3 (optional; flat normal when empty).
+    pub layer_normal: [String; 4],
+    /// UV tile repeats per layer across the full terrain.
+    pub layer_tile: [f32; 4],
+    /// Roughness per layer (0..1).
+    pub layer_roughness: [f32; 4],
+    /// Metallic per layer (0..1).
+    pub layer_metallic: [f32; 4],
     /// Serialized height data (base64 of little-endian uint16 samples).
     pub heights: String,
 
@@ -54,6 +69,12 @@ impl Default for Terrain {
             material: "builtin:Green".into(),
             heightmap: String::new(),
             uv_repeat: 25.0,
+            splatmap: String::new(),
+            layer_albedo: Default::default(),
+            layer_normal: Default::default(),
+            layer_tile: [20.0, 20.0, 20.0, 20.0],
+            layer_roughness: [0.85, 0.80, 0.78, 0.72],
+            layer_metallic: [0.0; 4],
             heights: String::new(),
             data: Vec::new(),
             mesh_dirty: true,
@@ -74,6 +95,19 @@ impl Component for Terrain {
         ar.asset_ref(&p_asset("material", "Material"), &mut self.material);
         ar.asset_ref(&p_asset("heightmap", "Texture"), &mut self.heightmap);
         ar.float(&p("uvRepeat"), &mut self.uv_repeat);
+        ar.asset_ref(&p_asset("splatmap", "Texture"), &mut self.splatmap);
+        const ALBEDO_KEYS: [&str; 4] = ["layer0Albedo", "layer1Albedo", "layer2Albedo", "layer3Albedo"];
+        const NORMAL_KEYS: [&str; 4] = ["layer0Normal", "layer1Normal", "layer2Normal", "layer3Normal"];
+        const TILE_KEYS: [&str; 4] = ["layer0Tile", "layer1Tile", "layer2Tile", "layer3Tile"];
+        const ROUGH_KEYS: [&str; 4] = ["layer0Roughness", "layer1Roughness", "layer2Roughness", "layer3Roughness"];
+        const METAL_KEYS: [&str; 4] = ["layer0Metallic", "layer1Metallic", "layer2Metallic", "layer3Metallic"];
+        for i in 0..4 {
+            ar.asset_ref(&p_asset(ALBEDO_KEYS[i], "Texture"), &mut self.layer_albedo[i]);
+            ar.asset_ref(&p_asset(NORMAL_KEYS[i], "Texture"), &mut self.layer_normal[i]);
+            ar.float(&p(TILE_KEYS[i]), &mut self.layer_tile[i]);
+            ar.float(&p(ROUGH_KEYS[i]), &mut self.layer_roughness[i]);
+            ar.float(&p(METAL_KEYS[i]), &mut self.layer_metallic[i]);
+        }
         if !ar.reading() && self.encoded_revision != self.revision && !self.data.is_empty() {
             let bytes: Vec<u8> = self.data.iter().flat_map(|v| v.to_le_bytes()).collect();
             self.heights = base64::encode(&bytes);
@@ -153,6 +187,7 @@ impl Terrain {
             positions: Vec::with_capacity(count),
             normals: Vec::with_capacity(count),
             uvs: Vec::with_capacity(count),
+            uv1: Vec::with_capacity(count),
             indices: Vec::with_capacity((n - 1) as usize * (n - 1) as usize * 6),
         };
         let h = |i: i32, j: i32| self.sample(i.clamp(0, n - 1), j.clamp(0, n - 1));
@@ -164,10 +199,10 @@ impl Terrain {
                 // Central differences scaled to world units (dx == dz for square cells; handles the general case).
                 let nrm = Vec3::new((h(i - 1, j) - h(i + 1, j)) * dz, 2.0 * dx * dz, (h(i, j - 1) - h(i, j + 1)) * dx);
                 g.normals.push(nrm.normalize());
-                g.uvs.push(Vec2::new(
-                    i as f32 / (n - 1) as f32 * self.uv_repeat,
-                    j as f32 / (n - 1) as f32 * self.uv_repeat,
-                ));
+                let u01 = i as f32 / (n - 1) as f32;
+                let v01 = j as f32 / (n - 1) as f32;
+                g.uvs.push(Vec2::new(u01 * self.uv_repeat, v01 * self.uv_repeat));
+                g.uv1.push(Vec2::new(u01, v01));
             }
         }
         for j in 0..n - 1 {

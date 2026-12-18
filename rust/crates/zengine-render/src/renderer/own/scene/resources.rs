@@ -46,7 +46,7 @@ impl<B: OwnBackend> OwnMesh<B> {
 /// Samplers of a draw with a material's own shader: s0..s15.
 pub(super) const CUSTOM_SAMPLERS: usize = 16;
 /// Registers of a mesh draw: t0..t34 (`t34` holds the bindless material table).
-pub(in super::super) const MESH_SRVS: usize = 35;
+pub(in super::super) const MESH_SRVS: usize = 37;
 
 /// Samplers of textures by their import settings: filter, wrap, anisotropy.
 pub(in super::super) struct TextureSamplers<B: OwnBackend>(FastMap<(i32, i32, i32), B::Sampler>);
@@ -89,6 +89,8 @@ pub(in super::super) struct SceneViews<'a, B: OwnBackend> {
     pub(in super::super) local: Option<&'a B::View>,
     pub(in super::super) cells: Option<(&'a B::Buffer, BufferRange)>,
     pub(in super::super) materials: Option<(&'a B::Buffer, BufferRange)>,
+    pub(in super::super) scene_depth: Option<&'a B::View>,
+    pub(in super::super) scene_color: Option<&'a B::View>,
 }
 
 impl<B: OwnBackend> Clone for SceneViews<'_, B> {
@@ -101,7 +103,17 @@ impl<B: OwnBackend> Copy for SceneViews<'_, B> {}
 
 impl<B: OwnBackend> Default for SceneViews<'_, B> {
     fn default() -> Self {
-        Self { sky: None, reflections: None, probes: None, cascades: None, local: None, cells: None, materials: None }
+        Self {
+            sky: None,
+            reflections: None,
+            probes: None,
+            cascades: None,
+            local: None,
+            cells: None,
+            materials: None,
+            scene_depth: None,
+            scene_color: None,
+        }
     }
 }
 
@@ -127,6 +139,12 @@ impl<'a, B: OwnBackend> SceneViews<'a, B> {
         }
         if let Some((buffer, range)) = self.materials {
             binds[34] = Bind::Buffer(buffer, range);
+        }
+        if let Some(v) = self.scene_depth {
+            binds[35] = Bind::Texture(v);
+        }
+        if let Some(v) = self.scene_color {
+            binds[36] = Bind::Texture(v);
         }
     }
 }

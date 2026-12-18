@@ -974,6 +974,90 @@ float4 PSFxaa(FsOut i) : SV_Target {
     }
     return float4(res, 1.0);
 }
+
+// Lightweight single-pass Temporal Anti-Aliasing (YCoCg variance-clipped history + subtle sharpening).
+// t0 (hdrTex): current jittered frame (linear), t1 (bloomTex): previous resolved frame (linear), t2 (depthTex): depth.
+// p0.x: 1 when previous history is valid, p0.y: sharpness (0..1), p2.xy: size, p2.zw: 1/size, p5.y: film grain, p5.z: time.
+float3 TaaRgbToYCoCg(float3 c) {
+    float co = c.r - c.b;
+    float t  = c.b + co * 0.5;
+    float cg = c.g - t;
+    float y  = t + cg * 0.5;
+    return float3(y, co, cg);
+}
+float3 TaaYCoCgToRgb(float3 ycc) {
+    float t = ycc.x - ycc.z * 0.5;
+    float g = ycc.z + t;
+    float b = t - ycc.y * 0.5;
+    float r = b + ycc.y;
+    return max(float3(r, g, b), 0.0);
+}
+float4 PSTaa(FsOut i) : SV_Target {
+    float2 uv = i.uv;
+    float2 tx = p2.zw;
+    float3 cur = max(hdrTex.SampleLevel(samPostLin, uv, 0).rgb, 0.0);
+    if (p0.x < 0.5) {
+        if (p5.y > 0.0) cur = max(cur + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
+        return float4(cur, 1.0);
+    }
+    // 3x3 neighborhood YCoCg mean & variance + closest depth for accurate silhouette reprojection.
+    float3 m1 = 0.0, m2 = 0.0;
+    float bestD = 1.0;
+    float2 bestUv = uv;
+    float3 nSum = 0.0;
+    [unroll] for (int oy = -1; oy <= 1; ++oy) {
+        [unroll] for (int ox = -1; ox <= 1; ++ox) {
+            float2 suv = saturate(uv + float2(ox, oy) * tx);
+            float3 s = max(hdrTex.SampleLevel(samPostLin, suv, 0).rgb, 0.0);
+            float3 ycc = TaaRgbToYCoCg(s);
+            m1 += ycc;
+            m2 += ycc * ycc;
+            if ((ox == 0) != (oy == 0)) nSum += s;
+            float sd = SceneDepth(suv);
+            if (sd < bestD) { bestD = sd; bestUv = suv; }
+        }
+    }
+    float3 mu = m1 / 9.0;
+    float3 sigma = sqrt(max(m2 / 9.0 - mu * mu, 0.0));
+    float3 boxMin = mu - sigma * 1.25;
+    float3 boxMax = mu + sigma * 1.25;
+
+    float2 prevUv = uv;
+    bool valid = true;
+    if (bestD < 0.99999) {
+        float3 wp = WorldFromDepth(bestUv, bestD);
+        float4 prev = mul(float4(wp, 1.0), pPrevViewProj);
+        if (prev.w > 1e-4) {
+            float2 reproj = prev.xy / prev.w * float2(0.5, -0.5) + 0.5;
+            prevUv = uv + (reproj - bestUv);
+            valid = all(prevUv >= 0.0) && all(prevUv <= 1.0);
+        } else {
+            valid = false;
+        }
+    }
+    float3 res = cur;
+    if (valid) {
+        float3 hist = max(bloomTex.SampleLevel(samPostLin, prevUv, 0).rgb, 0.0);
+        float3 histYcc = TaaRgbToYCoCg(hist);
+        float3 clampedYcc = clamp(histYcc, boxMin, boxMax);
+        float clipAmt = length(histYcc - clampedYcc);
+        float3 clipped = TaaYCoCgToRgb(clampedYcc);
+        float alpha = saturate(0.12 + clipAmt * 0.45);
+        res = lerp(clipped, cur, alpha);
+    }
+    // Optional gentle contrast-adaptive unsharp mask to preserve crisp textures.
+    if (p0.y > 0.01) {
+        float3 blur4 = nSum * 0.25;
+        float3 sharp = res + (res - blur4) * (p0.y * 0.35);
+        float3 loRgb = TaaYCoCgToRgb(boxMin);
+        float3 hiRgb = TaaYCoCgToRgb(boxMax);
+        res = clamp(sharp, loRgb, hiRgb);
+    }
+    if (p5.y > 0.0) {
+        res = max(res + (Hash(uv * p2.xy + p5.z) - 0.5) * p5.y * 0.15, 0.0);
+    }
+    return float4(max(res, 0.0), 1.0);
+}
 float3 ACES(float3 x) { return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)); }
 
 // Screen-space ambient occlusion from depth only (normals from depth derivatives).

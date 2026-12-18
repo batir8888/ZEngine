@@ -334,6 +334,53 @@ pub fn merge_sharded(dir: &Path) -> Result<(Json, ShardMergeStats), String> {
     Ok((Json::Object(doc), stats))
 }
 
+fn newest_mtime_in(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut best: Option<std::time::SystemTime> = None;
+    let mut visit = |p: &Path| {
+        if let Ok(t) = std::fs::metadata(p).and_then(|m| m.modified())
+            && best.is_none_or(|b| t > b)
+        {
+            best = Some(t);
+        }
+    };
+    visit(&dir.join("manifest.json"));
+    if let Ok(rd) = std::fs::read_dir(dir.join("objects")) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("json")) {
+                visit(&p);
+            }
+        }
+    }
+    best
+}
+
+/// True when `<scene_file>.d/manifest.json` exists and either `<scene_file>` is missing or any shard/manifest
+/// inside `<scene_file>.d` is newer than `<scene_file>`.
+pub fn sharded_is_newer(scene_file: &Path) -> bool {
+    let dir = shard_dir(scene_file);
+    if !dir.join("manifest.json").is_file() {
+        return false;
+    }
+    let Ok(file_mtime) = std::fs::metadata(scene_file).and_then(|m| m.modified()) else {
+        return true;
+    };
+    newest_mtime_in(&dir).is_some_and(|t| t > file_mtime)
+}
+
+/// Reads a scene document transparently from either `<scene>.d/` (when `path` is a sharded directory or an adjacent
+/// `<path>.d/` has newer shards than `<path>`) or the flat `.scene` file.
+pub fn read_scene_doc(path: &Path) -> Result<Json, String> {
+    if path.is_dir() && path.join("manifest.json").is_file() {
+        return merge_sharded(path).map(|(doc, _)| doc);
+    }
+    if sharded_is_newer(path) {
+        return merge_sharded(&shard_dir(path)).map(|(doc, _)| doc);
+    }
+    let text = files::read_text_file(path).map_err(|e| format!("cannot read '{}': {e}", path.display()))?;
+    serde_json::from_str::<Json>(&text).map_err(|e| format!("'{}' is not valid JSON: {e}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,6 +489,12 @@ mod tests {
         // Prune cleans up both unreferenced shards when writing the original scene again.
         let st = write_sharded(&orig, &sdir, true).unwrap();
         assert_eq!(st.pruned, 2);
+
+        // read_scene_doc reads directly from `<scene>.d` when the flat `.scene` file is missing or older.
+        let flat = dir.join("Arena.scene");
+        let loaded = read_scene_doc(&flat).unwrap();
+        assert_eq!(loaded["format"], "zengine.scene");
+        assert_eq!(loaded["objects"].as_array().unwrap().len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

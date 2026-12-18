@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using ZEngine.Interop;
 
@@ -344,6 +345,227 @@ namespace ZEngine.UI
         public bool interactable { get => Native.GetBool(id, "interactable", true); set => Native.SetBool(id, "interactable", value); }
         public event Action<float>? onValueChanged;
         internal void RaiseChanged(float v) => onValueChanged?.Invoke(v);
+    }
+
+    /// Composite dropdown selector widget built from Canvas UI primitives (`Button` + `Text` + `VerticalLayoutGroup`
+    /// + high-sort popup overlay). Use `Dropdown.Create(...)` to instantiate inside any Canvas hierarchy.
+    public sealed class Dropdown
+    {
+        public GameObject gameObject { get; }
+        public RectTransform rectTransform { get; }
+        public Button button { get; }
+        public Text captionText { get; }
+        public event Action<int>? onValueChanged;
+
+        readonly List<string> _options = new();
+        readonly GameObject _popupGo;
+        readonly Transform _listRoot;
+        readonly Color _itemBg;
+        readonly Color _itemHover;
+        readonly Color _textColor;
+        readonly float _itemHeight;
+        readonly float _fontSize;
+        int _value;
+        bool _expanded;
+
+        public IReadOnlyList<string> options => _options;
+        public bool isExpanded => _expanded;
+
+        public int value
+        {
+            get => _value;
+            set => SetValueInternal(value, notify: true);
+        }
+
+        public void SetValueWithoutNotify(int index) => SetValueInternal(index, notify: false);
+
+        public void SetOptions(IEnumerable<string> items, int selectedIndex = 0)
+        {
+            _options.Clear();
+            foreach (string item in items) _options.Add(item ?? "");
+            _value = _options.Count > 0 ? Math.Clamp(selectedIndex, 0, _options.Count - 1) : 0;
+            RebuildItems();
+            RefreshShownValue();
+        }
+
+        public void RefreshShownValue()
+        {
+            string label = (_value >= 0 && _value < _options.Count) ? _options[_value] : "";
+            captionText.text = $"{label}  ▾";
+        }
+
+        public void Show()
+        {
+            if (_options.Count == 0) return;
+            _expanded = true;
+            _popupGo.SetActive(true);
+        }
+
+        public void Hide()
+        {
+            _expanded = false;
+            _popupGo.SetActive(false);
+        }
+
+        public void Toggle()
+        {
+            if (_expanded) Hide(); else Show();
+        }
+
+        void SetValueInternal(int index, bool notify)
+        {
+            int clamped = _options.Count > 0 ? Math.Clamp(index, 0, _options.Count - 1) : 0;
+            bool changed = clamped != _value;
+            _value = clamped;
+            RefreshShownValue();
+            if (notify && changed) onValueChanged?.Invoke(_value);
+        }
+
+        void RebuildItems()
+        {
+            for (int i = _listRoot.childCount - 1; i >= 0; i--)
+            {
+                Object.Destroy(_listRoot.GetChild(i).gameObject);
+            }
+            for (int i = 0; i < _options.Count; i++)
+            {
+                int idx = i;
+                var itemGo = new GameObject($"Option_{idx}");
+                itemGo.transform.SetParent(_listRoot, false);
+                var rt = itemGo.AddComponent<RectTransform>();
+                rt.anchorMin = new float2(0f, 1f);
+                rt.anchorMax = new float2(1f, 1f);
+                rt.pivot = new float2(0.5f, 1f);
+                rt.sizeDelta = new float2(0f, _itemHeight);
+                var le = itemGo.AddComponent<LayoutElement>();
+                le.preferredHeight = _itemHeight;
+                le.minHeight = _itemHeight;
+                var img = itemGo.AddComponent<Image>();
+                img.color = _itemBg;
+                var btn = itemGo.AddComponent<Button>();
+                btn.normalColor = _itemBg;
+                btn.highlightedColor = _itemHover;
+                btn.pressedColor = _itemBg;
+                btn.onClick += () =>
+                {
+                    SetValueInternal(idx, notify: true);
+                    Hide();
+                };
+                var lblGo = new GameObject("Label");
+                lblGo.transform.SetParent(itemGo.transform, false);
+                var lrt = lblGo.AddComponent<RectTransform>();
+                lrt.anchorMin = float2.zero;
+                lrt.anchorMax = new float2(1f, 1f);
+                lrt.anchoredPosition = float2.zero;
+                lrt.sizeDelta = new float2(-16f, 0f);
+                var txt = lblGo.AddComponent<Text>();
+                txt.text = _options[idx];
+                txt.fontSize = _fontSize;
+                txt.color = _textColor;
+                txt.alignment = TextAnchor.MiddleLeft;
+                txt.raycastTarget = false;
+            }
+            var prt = _popupGo.GetComponent<RectTransform>();
+            if (prt != null)
+            {
+                prt.sizeDelta = new float2(0f, Math.Max(_itemHeight, _options.Count * _itemHeight + 8f));
+            }
+        }
+
+        Dropdown(
+            GameObject root, RectTransform rt, Button btn, Text caption, GameObject popup, Transform listRoot,
+            Color itemBg, Color itemHover, Color textColor, float itemHeight, float fontSize)
+        {
+            gameObject = root;
+            rectTransform = rt;
+            button = btn;
+            captionText = caption;
+            _popupGo = popup;
+            _listRoot = listRoot;
+            _itemBg = itemBg;
+            _itemHover = itemHover;
+            _textColor = textColor;
+            _itemHeight = itemHeight;
+            _fontSize = fontSize;
+            btn.onClick += Toggle;
+        }
+
+        public static Dropdown Create(
+            Transform parent,
+            string name,
+            float2 anchorMin,
+            float2 anchorMax,
+            float2 pivot,
+            float2 anchoredPosition,
+            float2 sizeDelta,
+            IEnumerable<string> options,
+            int initialValue = 0,
+            float fontSize = 13f,
+            float itemHeight = 28f,
+            Color? normalColor = null,
+            Color? highlightedColor = null,
+            Color? popupBgColor = null,
+            Color? textColor = null)
+        {
+            Color bg = normalColor ?? new Color(0.14f, 0.18f, 0.25f, 1f);
+            Color hover = highlightedColor ?? new Color(0.22f, 0.28f, 0.38f, 1f);
+            Color popBg = popupBgColor ?? new Color(0.08f, 0.11f, 0.16f, 0.98f);
+            Color txtCol = textColor ?? new Color(0.96f, 0.95f, 0.91f, 1f);
+
+            var go = new GameObject(name);
+            go.transform.SetParent(parent, false);
+            var rt = go.AddComponent<RectTransform>();
+            rt.anchorMin = anchorMin;
+            rt.anchorMax = anchorMax;
+            rt.pivot = pivot;
+            rt.anchoredPosition = anchoredPosition;
+            rt.sizeDelta = sizeDelta;
+            var img = go.AddComponent<Image>();
+            img.color = bg;
+            var btn = go.AddComponent<Button>();
+            btn.normalColor = bg;
+            btn.highlightedColor = hover;
+            btn.pressedColor = bg;
+
+            var capGo = new GameObject("Caption");
+            capGo.transform.SetParent(go.transform, false);
+            var crt = capGo.AddComponent<RectTransform>();
+            crt.anchorMin = float2.zero;
+            crt.anchorMax = new float2(1f, 1f);
+            crt.anchoredPosition = float2.zero;
+            crt.sizeDelta = new float2(-14f, 0f);
+            var cap = capGo.AddComponent<Text>();
+            cap.fontSize = fontSize;
+            cap.color = txtCol;
+            cap.alignment = TextAnchor.MiddleCenter;
+            cap.raycastTarget = false;
+
+            var popupGo = new GameObject("DropdownList");
+            popupGo.transform.SetParent(go.transform, false);
+            var prt = popupGo.AddComponent<RectTransform>();
+            prt.anchorMin = new float2(0f, 0f);
+            prt.anchorMax = new float2(1f, 0f);
+            prt.pivot = new float2(0.5f, 1f);
+            prt.anchoredPosition = new float2(0f, -2f);
+            prt.sizeDelta = new float2(0f, itemHeight);
+            var pImg = popupGo.AddComponent<Image>();
+            pImg.color = popBg;
+            var vlg = popupGo.AddComponent<VerticalLayoutGroup>();
+            vlg.spacing = 2f;
+            vlg.paddingTop = 4f;
+            vlg.paddingBottom = 4f;
+            vlg.paddingLeft = 4f;
+            vlg.paddingRight = 4f;
+            vlg.childControlWidth = true;
+            vlg.childControlHeight = true;
+            vlg.childForceExpandWidth = true;
+            vlg.childForceExpandHeight = false;
+            popupGo.SetActive(false);
+
+            var dd = new Dropdown(go, rt, btn, cap, popupGo, popupGo.transform, bg, hover, txtCol, itemHeight, fontSize);
+            dd.SetOptions(options, initialValue);
+            return dd;
+        }
     }
 
     // ---- pointer events & EventSystem -----------------------------------------------

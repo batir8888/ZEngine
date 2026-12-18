@@ -156,6 +156,7 @@ impl Engine {
         self.camera_render_requests.borrow_mut().clear();
         self.camera_command_buffers.borrow_mut().clear();
         self.db.borrow_mut().clear_transient_textures(); // render textures scripts made
+        self.db.borrow_mut().clear_transient_meshes(); // runtime procedural meshes scripts made
         zengine_tilemap::library::clear_transient(); // tiles created by scripts during play
         self.run_reset_hooks(); // UI Toolkit elements scripts created and never attached
         let ready = self.scripts.ready();

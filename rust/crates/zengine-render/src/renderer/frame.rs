@@ -651,8 +651,33 @@ pub(super) fn draw_source(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectI
     {
         let terrain = scene.get_as_mut::<Terrain>(tid).expect("found");
         let mat_ref = terrain.material.clone();
+        let splat_mat = if !terrain.splatmap.is_empty() {
+            let mut props = serde_json::Map::new();
+            props.insert("_SplatMap".into(), serde_json::json!(terrain.splatmap));
+            for i in 0..4 {
+                if !terrain.layer_albedo[i].is_empty() {
+                    props.insert(format!("_Layer{i}Albedo"), serde_json::json!(terrain.layer_albedo[i]));
+                }
+                if !terrain.layer_normal[i].is_empty() {
+                    props.insert(format!("_Layer{i}Normal"), serde_json::json!(terrain.layer_normal[i]));
+                }
+            }
+            props.insert("_LayerTile".into(), serde_json::json!(terrain.layer_tile));
+            props.insert("_LayerRoughness".into(), serde_json::json!(terrain.layer_roughness));
+            props.insert("_LayerMetallic".into(), serde_json::json!(terrain.layer_metallic));
+            props.insert("_UvRepeat".into(), serde_json::json!(terrain.uv_repeat.max(1e-4)));
+            Some(Arc::new(Material {
+                name: "TerrainSplat".into(),
+                shader: crate::shaders::BUILTIN_TERRAIN_SPLAT_REF.into(),
+                shader_properties: serde_json::Value::Object(props),
+                ..Default::default()
+            }))
+        } else {
+            None
+        };
         let mesh = db.terrain_mesh(tid, terrain);
-        (DrawKind::Terrain(tid), mesh, db.load_material(&mat_ref), Color::WHITE, true, true)
+        let mat = splat_mat.or_else(|| db.load_material(&mat_ref));
+        (DrawKind::Terrain(tid), mesh, mat, Color::WHITE, true, true)
     } else {
         return None;
     };

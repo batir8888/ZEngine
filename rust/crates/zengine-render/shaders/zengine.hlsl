@@ -212,6 +212,11 @@ StructuredBuffer<uint> zengineLightGrid : register(t33);
 // with a point sampler.
 Texture2DArray<float> shadowMapRaw : register(t25);
 Texture2DArray<float> localShadowMapRaw : register(t26);
+#ifndef ZENGINE_GLES
+// Snapshot of opaque scene depth and color available to transparent custom shaders (water foam, refraction, soft particles).
+Texture2D<float> zengineSceneDepth : register(t35);
+Texture2D zengineSceneColor : register(t36);
+#endif
 SamplerState samRaw : register(s2);   // below the samplers of a shader's texture properties (s4..)
 #ifndef ZENGINE_NO_CUBE_ARRAYS   // WebGL 2 has none: no reflection probes there
 TextureCubeArray probeTex : register(t20);              // reflection probe cubemaps (sRGB)
@@ -870,6 +875,44 @@ float3 ZEngineLit(float3 albedo, float3 N, float3 wpos, float specular, float sh
 
 float3 ZEngineApplyFog(float3 color, float3 wpos) {
     return lerp(color, ToLinear(fogColor.rgb), FogFactor(length(cameraPos.xyz - wpos)));
+}
+
+// Screen-space UV (0..1) of the current pixel from SV_Position.
+float2 ZEngineScreenUV(float4 svPos) {
+    float2 dims = shadowParams.y > 0.5 ? shadowParams.yz : float2(1280.0, 720.0);
+    return svPos.xy / dims;
+}
+
+// Raw hardware depth (0..1, 1 = sky) of the opaque scene behind a transparent fragment.
+float ZEngineSampleSceneDepth(float2 screenUV) {
+#ifdef ZENGINE_GLES
+    return 1.0;
+#else
+    return zengineSceneDepth.SampleLevel(samRaw, saturate(screenUV), 0);
+#endif
+}
+
+// Opaque scene color behind a transparent fragment (for refraction and underwater absorption).
+float3 ZEngineSampleSceneColor(float2 screenUV) {
+#ifdef ZENGINE_GLES
+    return 0.0;
+#else
+    return zengineSceneColor.SampleLevel(samProbe, saturate(screenUV), 0).rgb;
+#endif
+}
+
+// Reconstructs world position from a screen-space UV and raw depth value.
+float3 ZEngineWorldPosFromDepth(float2 screenUV, float rawDepth) {
+    float4 ndc = float4(screenUV.x * 2.0 - 1.0, 1.0 - screenUV.y * 2.0, rawDepth, 1.0);
+    float4 w = mul(ndc, invViewProj);
+    return w.xyz / max(abs(w.w), 1e-5);
+}
+
+// Distance in world units from the camera to the opaque surface behind `screenUV` (1e5 for sky).
+float ZEngineSceneEyeDepth(float2 screenUV) {
+    float d = ZEngineSampleSceneDepth(screenUV);
+    if (d >= 0.99999) return 1e5;
+    return length(ZEngineWorldPosFromDepth(screenUV, d) - cameraPos.xyz);
 }
 
 #ifdef ZENGINE_GBUFFER_TARGETS

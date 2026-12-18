@@ -33,6 +33,8 @@ pub(super) struct ForwardTargets<'a, B: OwnBackend> {
     pub(super) gbuffer: Option<&'a B::View>,
     pub(super) gi_targets: Option<&'a [Arc<B::View>; 2]>,
     pub(super) opaque_snapshot: Option<&'a B::View>,
+    pub(super) opaque_color_copy: Option<&'a B::View>,
+    pub(super) opaque_depth_copy: Option<&'a B::View>,
     pub(super) main_format: Format,
     pub(super) g_format: Option<Format>,
     pub(super) post_on: bool,
@@ -694,8 +696,20 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     )?;
                     (bound_mat, bound_lm_atlas, bound_mesh) = (None, None, None);
                 }
+                let mut copied_any = false;
                 if let Some(snapshot) = targets.opaque_snapshot {
                     list.copy_texture(targets.target, snapshot);
+                    copied_any = true;
+                }
+                if let Some(col_copy) = targets.opaque_color_copy {
+                    list.copy_texture(targets.target, col_copy);
+                    copied_any = true;
+                }
+                if let Some(dep_copy) = targets.opaque_depth_copy {
+                    list.copy_texture(targets.depth, dep_copy);
+                    copied_any = true;
+                }
+                if copied_any {
                     set_main_targets::<B>(list, targets);
                 }
                 blending = true;
@@ -935,6 +949,14 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 if let Some(lm) = lightmap {
                     binds[24] = Bind::Texture(lm.atlas.as_own::<B>().ok_or("a texture of another renderer")?);
                     list.set_vertex_buffer(1, &lm.mesh.uv2, lm.mesh.uv2_offset());
+                }
+                if transparent_pass {
+                    if let Some(dep) = targets.opaque_depth_copy {
+                        binds[35] = Bind::Texture(dep);
+                    }
+                    if let Some(col) = targets.opaque_color_copy {
+                        binds[36] = Bind::Texture(col);
+                    }
                 }
                 list.set_samplers(&samplers)?;
                 list.set_resources(&binds)?;

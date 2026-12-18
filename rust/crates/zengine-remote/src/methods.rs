@@ -193,6 +193,24 @@ pub const METHODS: &[Method] = &[
         "Pause and advance the game by frames",
         [opt("frames", "integer", "Frames (default 1)")]
     ),
+    m!(
+        "player.input",
+        Player,
+        false,
+        "Inject keyboard, mouse, wheel, or text input into the running game",
+        [
+            opt("key", "string", "Key name (e.g. Escape, W, Space, Tab, F1) or virtual-key code"),
+            opt("down", "boolean", "Key/button pressed (true) or released (false); omit with key for single-frame tap"),
+            opt("mouseX", "number", "Mouse cursor X in client pixels"),
+            opt("mouseY", "number", "Mouse cursor Y in client pixels"),
+            opt("mouseDeltaX", "number", "Raw relative mouse delta X (for locked cursor look)"),
+            opt("mouseDeltaY", "number", "Raw relative mouse delta Y (for locked cursor look)"),
+            opt("mouseButton", "integer", "Mouse button index (0 left, 1 right, 2 middle)"),
+            opt("wheel", "number", "Mouse wheel scroll notches"),
+            opt("text", "string", "Unicode text characters to type"),
+            opt("reset", "boolean", "Clear all held keys and buttons"),
+        ]
+    ),
     // ------------------------------------------------------------------ scenes
     m!("scene.list", Assets, false, "Every .scene with its GUID and whether it is in the build", []),
     m!(

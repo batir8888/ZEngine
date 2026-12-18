@@ -16,7 +16,7 @@ use zengine_nav::{NAV_MAX_AREAS, NavArea, default_nav_areas};
 pub const UPSCALING_NAMES: [&str; 4] = ["Off", "Bilinear", "FSR 1", "FSR 3.1"];
 
 /// Anti-aliasing modes of [`ProjectSettings::antialiasing`] by value (a camera counts the same from 1 on).
-pub const ANTIALIASING_NAMES: [&str; 5] = ["Auto", "Off", "FXAA", "SMAA", "TAA"];
+pub const ANTIALIASING_NAMES: [&str; 6] = ["Auto", "Off", "FXAA", "SMAA", "TAA", "FastTAA"];
 
 /// A scene of the Build Settings list.
 #[derive(Clone, Debug, PartialEq)]
@@ -715,7 +715,7 @@ impl ProjectSettings {
             j.insert("graphicsApis".into(), json!(self.graphics_apis));
         }
         if self.antialiasing != 0 {
-            j.insert("antiAliasing".into(), json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 4) as usize]));
+            j.insert("antiAliasing".into(), json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 5) as usize]));
         }
         if self.upscaling != 0 {
             j.insert("upscaling".into(), json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize]));
@@ -786,7 +786,7 @@ impl ProjectSettings {
             ("autoLighting", json!(self.auto_lighting)),
             ("rayTracing", json!(self.ray_tracing)),
             ("graphicsApis", json!(self.graphics_apis)),
-            ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 4) as usize])),
+            ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 5) as usize])),
             ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize])),
             ("renderScale", f(self.render_scale)),
             ("fsrSharpness", f(self.fsr_sharpness)),

@@ -327,7 +327,14 @@ fn lookup_mut<'a>(mut j: &'a mut Json, path: &[Seg]) -> Option<&'a mut Json> {
 pub fn setting_section(key: &str) -> &'static str {
     let top = key.split('.').next().unwrap_or("");
     match top {
-        "productName" | "companyName" | "version" | "icon" | "startScene" => "app",
+        "productName"
+        | "companyName"
+        | "version"
+        | "icon"
+        | "startScene"
+        | "defaultFullScreenMode"
+        | "defaultCursorLocked"
+        | "defaultCursorVisible" => "app",
         "buildScenes" => "scenes",
         "activeBuildProfile" | "buildProfiles" | "developmentBuild" | "serverBuild" | "buildTarget"
         | "scriptingBackend" | "buildOutput" => "build",

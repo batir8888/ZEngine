@@ -94,7 +94,7 @@ pub(super) fn view<'a>(vp: &ViewParams<'a>) -> Option<ViewParams<'a>> {
         Antialiasing::Off => None,
         Antialiasing::Fxaa => Some("fxaa"),
         Antialiasing::Smaa => Some("smaa"),
-        Antialiasing::Taa { .. } => Some("taa"),
+        Antialiasing::Taa { .. } | Antialiasing::FastTaa { .. } => Some("taa"),
     };
     if mode.is_some_and(is_off) {
         v.antialiasing = Antialiasing::Off;

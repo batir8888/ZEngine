@@ -522,6 +522,40 @@ impl<B: OwnBackend> State<B> {
             temporal.filter(|_| !vp.keep_color && !vp.keep_depth && !self.capture.on)
         {
             self.render_temporal(db, scene, vp, rt, scale, sharpness)
+        } else if matches!(vp.antialiasing, Antialiasing::FastTaa { .. })
+            && !vp.keep_color
+            && !vp.keep_depth
+            && !self.capture.on
+        {
+            rt.temporal = None;
+            // Apply an 8-sample Halton (2, 3) subpixel jitter to projection for single-pass FastTAA.
+            let frame_idx = rt
+                .fast_taa
+                .as_mut()
+                .and_then(|b| b.downcast_mut::<post::FastTaaHistory<B>>())
+                .map(|h| {
+                    let i = h.frame;
+                    h.frame = h.frame.wrapping_add(1);
+                    i
+                })
+                .unwrap_or(0);
+            let mut jittered = vp.clone();
+            const HALTON8: [(f32, f32); 8] = [
+                (0.5000, 0.3333),
+                (0.2500, 0.6667),
+                (0.7500, 0.1111),
+                (0.1250, 0.4444),
+                (0.6250, 0.7778),
+                (0.3750, 0.2222),
+                (0.8750, 0.5556),
+                (0.0625, 0.8889),
+            ];
+            let (hx, hy) = HALTON8[(frame_idx as usize) % HALTON8.len()];
+            let jx = (hx - 0.5) * 2.0 / rt.width.max(1) as f32;
+            let jy = (hy - 0.5) * 2.0 / rt.height.max(1) as f32;
+            jittered.proj.m[2][0] += jx;
+            jittered.proj.m[2][1] += jy;
+            self.try_render_scene(db, scene, &jittered, rt, None)
         } else {
             if !vp.keep_color {
                 rt.temporal = None;

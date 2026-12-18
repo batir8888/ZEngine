@@ -424,6 +424,16 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
             g.version += 1;
             r.num(1.0)
         }
+        "shader.setGlobalTexture" => {
+            let mut g = zengine_render::shader::shader_globals();
+            if v.is_empty() {
+                g.textures.remove(k);
+            } else {
+                g.textures.insert(k.to_owned(), v.to_owned());
+            }
+            g.version += 1;
+            r.num(1.0)
+        }
         // RenderTexture made by a script: "width height filterMode wrapMode" -> its texture reference.
         "render.rtCreate" => {
             static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
@@ -443,6 +453,110 @@ pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
         "render.rtRelease" => {
             if k.starts_with("rt:") {
                 e.db().borrow_mut().register_transient_texture(k, None);
+            }
+            r.num(1.0)
+        }
+        // Runtime GPU mesh created/updated by C# `ZEngine.Mesh.UploadMeshData()`.
+        // k = "<existingRef>|<name>|<vCount>|<iCount>|<flags>" (flags: 1=normals, 2=uv, 4=uv2)
+        // v = base64 of tightly packed little-endian f32/u32 arrays.
+        "render.meshUpload" => {
+            static NEXT_MESH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+            let mut parts = k.split('|');
+            let existing = parts.next().unwrap_or("");
+            let mesh_name = parts.next().unwrap_or("RuntimeMesh");
+            let vcount: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let icount: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let flags: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let raw = zengine_core::base64::decode(v);
+            let has_n = (flags & 1) != 0;
+            let has_uv = (flags & 2) != 0;
+            let has_uv2 = (flags & 4) != 0;
+            let need = vcount
+                .saturating_mul(
+                    12 + if has_n { 12 } else { 0 } + if has_uv { 8 } else { 0 } + if has_uv2 { 8 } else { 0 },
+                )
+                .saturating_add(icount.saturating_mul(4));
+            if vcount == 0 || raw.len() < need {
+                return 0;
+            }
+            let read_f32 = |off: &mut usize| -> f32 {
+                let b = [raw[*off], raw[*off + 1], raw[*off + 2], raw[*off + 3]];
+                *off += 4;
+                f32::from_le_bytes(b)
+            };
+            let read_u32 = |off: &mut usize| -> u32 {
+                let b = [raw[*off], raw[*off + 1], raw[*off + 2], raw[*off + 3]];
+                *off += 4;
+                u32::from_le_bytes(b)
+            };
+            let mut off = 0usize;
+            let mut vertices = Vec::with_capacity(vcount);
+            for _ in 0..vcount {
+                let x = read_f32(&mut off);
+                let y = read_f32(&mut off);
+                let z = read_f32(&mut off);
+                vertices.push(zengine_assets::Vertex {
+                    position: zengine_math::Vec3::new(x, y, z),
+                    normal: zengine_math::Vec3::UP,
+                    uv: zengine_math::Vec2::new(0.0, 0.0),
+                });
+            }
+            if has_n {
+                for vtx in &mut vertices {
+                    vtx.normal = zengine_math::Vec3::new(read_f32(&mut off), read_f32(&mut off), read_f32(&mut off));
+                }
+            }
+            if has_uv {
+                for vtx in &mut vertices {
+                    vtx.uv = zengine_math::Vec2::new(read_f32(&mut off), read_f32(&mut off));
+                }
+            }
+            let mut uv1 = Vec::new();
+            if has_uv2 {
+                uv1.reserve(vcount);
+                for _ in 0..vcount {
+                    uv1.push(zengine_math::Vec2::new(read_f32(&mut off), read_f32(&mut off)));
+                }
+            }
+            let mut indices = Vec::with_capacity(icount);
+            for _ in 0..icount {
+                indices.push(read_u32(&mut off));
+            }
+            if !has_n {
+                let mut acc = vec![zengine_math::Vec3::ZERO; vcount];
+                for tri in indices.as_chunks::<3>().0 {
+                    let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if a < vcount && b < vcount && c < vcount {
+                        let fnrm = (vertices[b].position - vertices[a].position)
+                            .cross(vertices[c].position - vertices[a].position);
+                        acc[a] += fnrm;
+                        acc[b] += fnrm;
+                        acc[c] += fnrm;
+                    }
+                }
+                for (vtx, n) in vertices.iter_mut().zip(acc) {
+                    vtx.normal = if n.dot(n) > 1e-12 { n.normalize() } else { zengine_math::Vec3::UP };
+                }
+            }
+            let mut mesh = zengine_assets::Mesh {
+                name: if mesh_name.is_empty() { "RuntimeMesh".into() } else { mesh_name.to_owned() },
+                vertices,
+                indices,
+                uv1,
+                ..Default::default()
+            };
+            mesh.recalculate_bounds();
+            let key = if existing.starts_with("mesh:") {
+                existing.to_owned()
+            } else {
+                format!("mesh:{}", NEXT_MESH.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            };
+            e.db().borrow_mut().register_transient_mesh(&key, Some(std::sync::Arc::new(mesh)));
+            r.str(&key)
+        }
+        "render.meshRelease" => {
+            if k.starts_with("mesh:") {
+                e.db().borrow_mut().register_transient_mesh(k, None);
             }
             r.num(1.0)
         }
