@@ -73,7 +73,7 @@ pub const LOCAL_SHADOW_SIZE: u32 = 1024;
 pub const LOCAL_SHADOW_SLICES: usize = cb::LOCAL_SHADOW_SLICES;
 const SHADOW_FORMAT: rhi::Format = rhi::Format::Depth32Float;
 /// Depth bias of shadow casters: constant, and slope x 1000.
-const SHADOW_BIAS: i32 = 1500;
+const SHADOW_BIAS: i32 = 1200;
 const SHADOW_SLOPE_BIAS_MILLI: i32 = 2000;
 /// Depth comparisons of a shader pass's ZTest codes (see `ShaderPass::ztest`).
 const ZTEST_COMPARE: [rhi::Compare; 8] = [

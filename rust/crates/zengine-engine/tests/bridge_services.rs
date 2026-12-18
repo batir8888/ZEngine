@@ -607,6 +607,13 @@ public class ServiceProbe : MonoBehaviour
         PlayerPrefs.Save();
         Debug.DrawLine(float3.zero, new float3(1, 2, 3), Color.red, 5f);
         Application.targetFrameRate = 144;
+        bool defaultCurVis = Cursor.visible;
+        CursorLockMode defaultCurLock = Cursor.lockState;
+        new GameObject("CursorDefault:" + defaultCurVis + ":" + defaultCurLock);
+        var curRes = Screen.currentResolution;
+        var allRes = Screen.resolutions;
+        new GameObject("ScreenRes:" + curRes.width + "x" + curRes.height + "@" + curRes.refreshRate + ":" + allRes.Length + ":" + Screen.fullScreenMode);
+        Screen.SetResolution(1920, 1080, FullScreenMode.ExclusiveFullScreen, 144);
         Cursor.visible = false;
         Cursor.lockState = CursorLockMode.Locked;
         new GameObject("Prefs:" + PlayerPrefs.GetInt("score") + ":" + PlayerPrefs.GetString("name") + ":" + PlayerPrefs.GetFloat("vol")
@@ -632,17 +639,30 @@ public class ServiceProbe : MonoBehaviour
     rebuild(e);
     assert!(e.scripts().has_type("ServiceProbe"));
     host(e, "ServiceHost", "ServiceProbe");
+    e.current_resolution.set([1920, 1080, 144]);
+    *e.available_resolutions.borrow_mut() = vec![[1280, 720, 60], [1920, 1080, 144]];
+    e.fullscreen_mode.set(3);
     assert!(e.enter_play());
     tick(e, 3, DT);
     // No renderer lent here: the texture memory counters read 0.
     let streaming = "Streaming:True:128:3:0:0";
     let smoothing = "AntiAliasing:Default:SMAA:TAA";
-    for n in ["Prefs:42:Ada Lovelace:0.25:False:7", "Required:True", "Product:SmokeProject:True", streaming, smoothing]
-    {
+    for n in [
+        "Prefs:42:Ada Lovelace:0.25:False:7",
+        "Required:True",
+        "Product:SmokeProject:True",
+        "CursorDefault:False:Locked",
+        "ScreenRes:1920x1080@144:2:Windowed",
+        streaming,
+        smoothing,
+    ] {
         assert!(has(e, n), "{n} missing: {:?}", names(e));
     }
     assert!(!e.debug_lines().is_empty());
     assert_eq!(e.target_frame_rate.get(), 144.0);
+    assert_eq!(e.resolution_request.get(), [1920, 1080]);
+    assert_eq!(e.fullscreen_mode_request.get(), 0);
+    assert_eq!(e.refresh_rate_request.get(), 144);
     assert!(e.cursor_visible.get() == 0 && e.cursor_lock.get() == 1);
     {
         let mut s = e.settings_mut();

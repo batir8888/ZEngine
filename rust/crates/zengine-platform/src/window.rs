@@ -16,6 +16,7 @@ use zengine_math::Vec2;
 
 use crate::input::{self, CursorLock, InputEvent, PointerKind, PointerSample};
 use crate::keys;
+use crate::{DisplayResolution, FullScreenMode};
 
 pub use winit::window::Window as NativeWindow;
 
@@ -52,6 +53,8 @@ struct State {
     dropped: Vec<PathBuf>,
     drop_point: Vec2,
     cursor_pos: Vec2,
+    cursor_visible: bool,
+    focused: bool,
     lock: CursorLock,
     hook: Option<MessageHook>,
 }
@@ -85,6 +88,8 @@ impl Window {
                 dropped: Vec::new(),
                 drop_point: Vec2::default(),
                 cursor_pos: Vec2::default(),
+                cursor_visible: true,
+                focused: true,
                 lock: CursorLock::Free,
                 hook: None,
             },
@@ -163,11 +168,120 @@ impl Window {
 
     /// Borderless fullscreen on the monitor the window is on; restores the previous placement when turned off.
     pub fn set_fullscreen(&self, on: bool) {
-        self.native().set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+        self.set_fullscreen_mode(if on { FullScreenMode::FullScreenWindow } else { FullScreenMode::Windowed }, None, 0);
     }
+
+    /// Switches between exclusive fullscreen, borderless fullscreen, maximized window, and windowed mode.
+    /// When `size` is provided, exclusive fullscreen selects the closest matching monitor video mode and
+    /// windowed mode resizes the client area after leaving fullscreen.
+    pub fn set_fullscreen_mode(&self, mode: FullScreenMode, size: Option<(u32, u32)>, refresh_rate: u32) {
+        let w = self.native();
+        match mode {
+            FullScreenMode::ExclusiveFullScreen => {
+                let target_size = size
+                    .filter(|&(rw, rh)| rw > 0 && rh > 0)
+                    .or_else(|| {
+                        let cur = self.current_resolution();
+                        (cur.width > 0 && cur.height > 0).then_some((cur.width, cur.height))
+                    })
+                    .unwrap_or((self.state.width.max(1), self.state.height.max(1)));
+                let best = w.current_monitor().or_else(|| w.primary_monitor()).and_then(|m| {
+                    let want_mhz = refresh_rate.saturating_mul(1000);
+                    m.video_modes().min_by_key(|vm| {
+                        let s = vm.size();
+                        let dw = (s.width as i64 - target_size.0 as i64).abs();
+                        let dh = (s.height as i64 - target_size.1 as i64).abs();
+                        let exact = i64::from(dw != 0 || dh != 0);
+                        let area_err = dw + dh;
+                        let hz_err = if want_mhz > 0 {
+                            (vm.refresh_rate_millihertz() as i64 - want_mhz as i64).abs()
+                        } else {
+                            -(vm.refresh_rate_millihertz() as i64)
+                        };
+                        let depth_rank = -(vm.bit_depth() as i64);
+                        (exact, area_err, hz_err, depth_rank)
+                    })
+                });
+                match best {
+                    Some(vm) => w.set_fullscreen(Some(Fullscreen::Exclusive(vm))),
+                    None => w.set_fullscreen(Some(Fullscreen::Borderless(None))),
+                }
+            }
+            FullScreenMode::FullScreenWindow => {
+                w.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            }
+            FullScreenMode::MaximizedWindow => {
+                w.set_fullscreen(None);
+                w.set_maximized(true);
+            }
+            FullScreenMode::Windowed => {
+                w.set_fullscreen(None);
+                w.set_maximized(false);
+                if let Some((rw, rh)) = size
+                    && rw > 0
+                    && rh > 0
+                {
+                    let _ = w.request_inner_size(PhysicalSize::new(rw, rh));
+                }
+            }
+        }
+    }
+
+    pub fn fullscreen_mode(&self) -> FullScreenMode {
+        let w = self.native();
+        match w.fullscreen() {
+            Some(Fullscreen::Exclusive(_)) => FullScreenMode::ExclusiveFullScreen,
+            Some(Fullscreen::Borderless(_)) => FullScreenMode::FullScreenWindow,
+            None if w.is_maximized() => FullScreenMode::MaximizedWindow,
+            None => FullScreenMode::Windowed,
+        }
+    }
+
     pub fn is_fullscreen(&self) -> bool {
         self.native().fullscreen().is_some()
     }
+
+    /// Current monitor's native resolution and refresh rate (Hz).
+    pub fn current_resolution(&self) -> DisplayResolution {
+        let w = self.native();
+        if let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) {
+            let s = m.size();
+            let hz = m.refresh_rate_millihertz().map_or(60, |mhz| mhz.saturating_add(500) / 1000).max(1);
+            if s.width > 0 && s.height > 0 {
+                return DisplayResolution { width: s.width, height: s.height, refresh_rate: hz };
+            }
+        }
+        DisplayResolution { width: self.state.width.max(1), height: self.state.height.max(1), refresh_rate: 60 }
+    }
+
+    /// Supported monitor video modes, deduplicated by `(width, height)` keeping the highest refresh rate,
+    /// sorted from smallest to largest.
+    pub fn available_resolutions(&self) -> Vec<DisplayResolution> {
+        let w = self.native();
+        let mut by_size: std::collections::BTreeMap<(u32, u32), u32> = std::collections::BTreeMap::new();
+        if let Some(m) = w.current_monitor().or_else(|| w.primary_monitor()) {
+            for vm in m.video_modes() {
+                let s = vm.size();
+                if s.width < 640 || s.height < 360 {
+                    continue;
+                }
+                let hz = vm.refresh_rate_millihertz().saturating_add(500) / 1000;
+                let entry = by_size.entry((s.width, s.height)).or_insert(0);
+                if hz > *entry {
+                    *entry = hz.max(1);
+                }
+            }
+        }
+        if by_size.is_empty() {
+            let cur = self.current_resolution();
+            by_size.insert((cur.width, cur.height), cur.refresh_rate);
+        }
+        by_size
+            .into_iter()
+            .map(|((width, height), refresh_rate)| DisplayResolution { width, height, refresh_rate })
+            .collect()
+    }
+
     /// Device pixels per point of the monitor the window is on (the system display scale: 1.5 at 150 %).
     pub fn scale_factor(&self) -> f32 {
         self.native().scale_factor() as f32
@@ -193,22 +307,17 @@ impl Window {
 
     /// Cursor visibility and lock mode (free, locked to the centre with relative motion, confined).
     pub fn set_cursor_state(&mut self, visible: bool, lock: CursorLock) {
-        let w = self.native();
-        w.set_cursor_visible(visible);
-        let grab = match lock {
-            CursorLock::Free => w.set_cursor_grab(CursorGrabMode::None),
-            CursorLock::Locked => {
-                w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined))
-            }
-            CursorLock::Confined => w.set_cursor_grab(CursorGrabMode::Confined),
-        };
-        if grab.is_err() {
-            zengine_core::log_warn!("Cursor lock mode {lock:?} is not supported by this window system");
+        self.state.cursor_visible = visible;
+        self.state.lock = lock;
+        if self.state.focused {
+            self.state.apply_os_cursor(visible, lock);
+        } else {
+            // Never trap the user's cursor while another window has focus; re-applied on Focus(true).
+            self.state.apply_os_cursor(true, CursorLock::Free);
         }
         if lock == CursorLock::Locked {
             input::input().forget_mouse();
         }
-        self.state.lock = lock;
     }
 
     /// Sets a custom RGBA cursor image with hotspot, or restores the default system cursor when `None`.
@@ -291,6 +400,7 @@ impl ApplicationHandler for State {
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event
+            && self.focused
             && self.lock == CursorLock::Locked
         {
             self.input_count += 1;
@@ -334,7 +444,18 @@ impl ApplicationHandler for State {
                     }
                 }
             }
-            E::Focused(false) => feed(InputEvent::FocusLost),
+            E::Focused(focused) => {
+                self.focused = focused;
+                if !focused {
+                    self.apply_os_cursor(true, CursorLock::Free);
+                    feed(InputEvent::FocusLost);
+                } else {
+                    self.apply_os_cursor(self.cursor_visible, self.lock);
+                    if self.lock == CursorLock::Locked {
+                        input::input().forget_mouse();
+                    }
+                }
+            }
             E::DroppedFile(path) => {
                 self.dropped.push(path);
                 self.drop_point = self.cursor_pos;
@@ -346,6 +467,33 @@ impl ApplicationHandler for State {
 }
 
 impl State {
+    fn apply_os_cursor(&self, visible: bool, lock: CursorLock) {
+        let Some(w) = self.window.as_ref() else { return };
+        w.set_cursor_visible(visible);
+        let grab = match lock {
+            CursorLock::Free => w.set_cursor_grab(CursorGrabMode::None),
+            CursorLock::Locked => {
+                w.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| w.set_cursor_grab(CursorGrabMode::Confined))
+            }
+            CursorLock::Confined => w.set_cursor_grab(CursorGrabMode::Confined),
+        };
+        if grab.is_err() {
+            zengine_core::log_warn!("Cursor lock mode {lock:?} is not supported by this window system");
+        }
+        if lock == CursorLock::Locked {
+            self.center_cursor();
+        }
+    }
+
+    fn center_cursor(&self) {
+        let Some(w) = self.window.as_ref() else { return };
+        if self.width > 1 && self.height > 1 {
+            let cx = (self.width / 2) as f64;
+            let cy = (self.height / 2) as f64;
+            let _ = w.set_cursor_position(PhysicalPosition::new(cx, cy));
+        }
+    }
+
     fn translate_input(&mut self, event: &WindowEvent) {
         match event {
             WindowEvent::KeyboardInput { event: k, .. } => {
@@ -394,7 +542,11 @@ impl State {
             }
             WindowEvent::CursorMoved { position: PhysicalPosition { x, y }, .. } => {
                 self.cursor_pos = Vec2::new(*x as f32, *y as f32);
-                if self.lock != CursorLock::Locked {
+                if self.lock == CursorLock::Locked {
+                    if self.focused {
+                        self.center_cursor();
+                    }
+                } else {
                     feed(InputEvent::MouseMove(self.cursor_pos));
                 }
             }

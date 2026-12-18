@@ -47,7 +47,7 @@ cbuffer FrameCB : register(b0) {
     float4 timeParams;      // t / 20, t, 2t, 3t (seconds)
     float4 lightShadow[8];  // per light: x first slice of localShadowMap (< 0: no shadow), y strength,
                             // z texel size per unit distance (normal offset), w faces (1 spot, 6 point)
-    float4 shadowParams;    // x: 1 / local shadow map size
+    float4 shadowParams;    // x: 1 / local shadow map size, yz: viewport width/height for screen-space shadow dither
     row_major float4x4 cascadeVP[4];        // directional shadow cascades (slices of shadowMap)
     float4 cascadeSplits;   // view depth where each cascade ends
     float4 cascadeParams;   // x: cascade count, y: blend band (fraction of a cascade's far distance)
@@ -291,93 +291,104 @@ float FogFactor(float dist) {
     return 0.0;
 }
 
-// ---- soft shadows (percentage-closer soft shadows): blockers found around the point give the penumbra width,
-// the shadow is filtered over it; a rotation per pixel turns the sample pattern's banding into fine noise.
-static const float2 ZENGINE_POISSON[16] = {
-    float2(-0.942, -0.399), float2(0.946, -0.769), float2(-0.094, -0.929), float2(0.345, 0.294),
-    float2(-0.916, 0.458), float2(-0.815, -0.879), float2(-0.383, 0.277), float2(0.975, 0.756),
-    float2(0.443, -0.975), float2(0.537, -0.474), float2(-0.265, -0.419), float2(0.792, 0.191),
-    float2(-0.242, 0.997), float2(-0.814, 0.914), float2(0.200, 0.786), float2(0.144, -0.141)
-};
-
-float2x2 ZEngineShadowRotation(float3 wpos) {
-    float a = frac(sin(dot(wpos.xz + wpos.y, float2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
-    float c = cos(a), s = sin(a);
-    return float2x2(c, -s, s, c);
+// ---- shadow filtering: screen-space Interleaved Gradient Noise + golden-angle Vogel disk PCF / PCSS.
+float ZEngineShadowPhase(float3 wpos) {
+    float4 c = mul(float4(wpos, 1.0), viewProj);
+    float2 dims = shadowParams.y > 0.5 ? shadowParams.yz : float2(1280.0, 720.0);
+    float2 px = (c.xy / max(abs(c.w), 1e-4) * float2(0.5, -0.5) + 0.5) * dims;
+    return frac(52.9829189 * frac(dot(floor(px), float2(0.06711056, 0.00583715)))) * 6.2831853;
 }
 
-// The 3x3 bilinear comparison taps one texel apart that hard shadows take (texel weights 1-f, 1, 1, f along each axis,
-// f the tap's fraction) as 2x2 bilinear taps: per axis the positions a, b and weights wa, wb of a pair of taps that
-// cover the four texels with the same weights.
-void ZEngineShadowTaps(float2 uv, float texel, out float2 a, out float2 b, out float2 wa, out float2 wb) {
-    float2 tc = uv / texel - 0.5;
-    float2 i0 = floor(tc), f = tc - i0;
-    a = (i0 - 0.5 + 1.0 / (2.0 - f)) * texel;
-    b = (i0 + 1.5 + f / (1.0 + f)) * texel;
-    wa = (2.0 - f) / 3.0;
-    wb = (1.0 + f) / 3.0;
+float2 ZEngineVogelDisk(int idx, int count, float phi) {
+    float r = sqrt(((float)idx + 0.5) / (float)count);
+    float theta = (float)idx * 2.3999632 + phi;
+    return float2(cos(theta), sin(theta)) * r;
 }
 
-// Directional light (orthographic cascade c): depths are linear over cascadeDepth, uv over cascadeExtent.
+// Directional light PCSS (orthographic cascade c): depths are linear over cascadeDepth, uv over cascadeExtent.
 float SoftCascade(int c, float2 uv, float z, float bias, float tanHalfAngle, float3 wpos) {
     float texel = params.z;   // 1 / shadow map size
-    float2x2 rot = ZEngineShadowRotation(wpos);
+    float phi = ZEngineShadowPhase(wpos);
     float uvPerDepth = cascadeDepth[c] * tanHalfAngle / max(cascadeExtent[c], 1e-4);
-    float search = clamp(z * uvPerDepth, 2.0 * texel, 48.0 * texel);
-    float blocker = 0, found = 0;
+    float maxWorldSearch = min(cascadeDepth[c] * 0.35, 35.0);
+    float search = clamp(maxWorldSearch * tanHalfAngle / max(cascadeExtent[c], 1e-4), 1.5 * texel, 36.0 * texel);
+    // Slightly widen blocker threshold with search radius so sloped terrain never self-blocks.
+    float blockerBias = bias * (1.0 + (search / max(texel, 1e-5)) * 0.12);
+    float blocker = 0.0, found = 0.0;
     [unroll] for (int i = 0; i < 16; ++i) {
-        float2 q = saturate(uv + mul(ZENGINE_POISSON[i], rot) * search);
+        float2 q = saturate(uv + ZEngineVogelDisk(i, 16, phi) * search);
         float d = shadowMapRaw.SampleLevel(samRaw, float3(q, c), 0);
-        if (d < z - bias) { blocker += d; found += 1.0; }
+        if (d < z - blockerBias) { blocker += d; found += 1.0; }
     }
     if (found < 0.5) return 1.0;
-    float radius = clamp((z - blocker / found) * uvPerDepth, texel, 48.0 * texel);
-    float sum = 0;
-    [unroll] for (int k = 0; k < 16; ++k)
-        sum += shadowMap.SampleCmpLevelZero(samShadow, float3(uv + mul(ZENGINE_POISSON[k], rot) * radius, c), z - bias);
+    float radius = clamp((z - blocker / found) * uvPerDepth, 1.25 * texel, 48.0 * texel);
+    float sum = 0.0;
+    [unroll] for (int k = 0; k < 16; ++k) {
+        float2 q = uv + ZEngineVogelDisk(k, 16, phi + 1.17) * radius;
+        sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z - bias);
+    }
     return sum / 16.0;
 }
 
-float SampleCascade(int c, float3 wpos, float3 N) {
-    float3 p = wpos + N * (cascadeTexel[c] * 1.5);
+float SampleCascadeNdl(int c, float3 wpos, float3 N, float ndl) {
+    // Slope-scaled normal offset: tight on sun-facing ground (minimal Peter-Panning), strong on grazing walls.
+    float sinTheta = sqrt(saturate(1.0 - ndl * ndl));
+    float3 p = wpos + N * (cascadeTexel[c] * (0.45 + 1.55 * sinTheta));
     float4 ls = mul(float4(p, 1.0), cascadeVP[c]);
     float2 uv = ls.xy * float2(0.5, -0.5) + 0.5;
     if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1 || ls.z > 1.0) return 1.0;
+    float bias = clamp((cascadeTexel[c] * (0.85 + 2.0 * sinTheta)) / max(cascadeDepth[c], 1.0), 0.0003, 0.0012);
 #ifdef ZENGINE_SHADOW_1TAP
-    return shadowMap.SampleCmpLevelZero(samShadow, float3(uv, c), ls.z - 0.0008);
+    return shadowMap.SampleCmpLevelZero(samShadow, float3(uv, c), ls.z - bias);
 #else
-    if (lightSoft[0].x > 0.0) return SoftCascade(c, uv, ls.z, 0.0008, lightSoft[0].x, wpos);
-    float2 a, b, wa, wb;
-    ZEngineShadowTaps(uv, params.z, a, b, wa, wb);
-    float z = ls.z - 0.0008;
-    return (shadowMap.SampleCmpLevelZero(samShadow, float3(a.x, a.y, c), z) * wa.x
-            + shadowMap.SampleCmpLevelZero(samShadow, float3(b.x, a.y, c), z) * wb.x) * wa.y
-         + (shadowMap.SampleCmpLevelZero(samShadow, float3(a.x, b.y, c), z) * wa.x
-            + shadowMap.SampleCmpLevelZero(samShadow, float3(b.x, b.y, c), z) * wb.x) * wb.y;
+    if (lightSoft[0].x > 0.0) return SoftCascade(c, uv, ls.z, bias, lightSoft[0].x, wpos);
+    float phi = ZEngineShadowPhase(wpos);
+    float radius = params.z * 1.35;
+    float z = ls.z - bias;
+    float sum = 0.0;
+    [unroll] for (int k = 0; k < 9; ++k) {
+        float2 q = uv + ZEngineVogelDisk(k, 9, phi) * radius;
+        sum += shadowMap.SampleCmpLevelZero(samShadow, float3(q, c), z);
+    }
+    return sum / 9.0;
 #endif
 }
 
-// Directional shadow: the cascade covering the view depth, blended into the next one (or faded out at the shadow
-// distance) over the last part of its range.
-float SampleShadow(float3 wpos, float3 N) {
+float SampleCascade(int c, float3 wpos, float3 N) {
+    float3 L = normalize(ZENGINE_LIGHT_POS(0).xyz);
+    return SampleCascadeNdl(c, wpos, N, saturate(dot(N, L)));
+}
+
+// Directional shadow: the cascade covering the view depth, smoothly blended into the next one (or faded out at the
+// shadow distance) over the last part of its range.
+float SampleShadowNdl(float3 wpos, float3 N, float ndl) {
 #ifdef ZENGINE_NO_SHADOW_MAPS   // the filter taps would only slow shader compiles
     return 1.0;
 #else
     int count = (int)cascadeParams.x;
-    if (count <= 1) return SampleCascade(0, wpos, N);
+    if (count <= 1) return SampleCascadeNdl(0, wpos, N, ndl);
     float d = dot(wpos - cameraPos.xyz, cameraFwd.xyz);
     [loop] for (int c = 0; c < count; ++c) {
         float far = cascadeSplits[c];
         if (d >= far) continue;
-        float s = SampleCascade(c, wpos, N);
+        float s = SampleCascadeNdl(c, wpos, N, ndl);
         float band = far * cascadeParams.y, start = far - band;
         if (d > start) {
-            float k = saturate((d - start) / max(band, 1e-4));
-            s = lerp(s, c + 1 < count ? SampleCascade(c + 1, wpos, N) : 1.0, k);
+            float k = smoothstep(0.0, 1.0, saturate((d - start) / max(band, 1e-4)));
+            s = lerp(s, c + 1 < count ? SampleCascadeNdl(c + 1, wpos, N, ndl) : 1.0, k);
         }
         return s;
     }
     return 1.0;
+#endif
+}
+
+float SampleShadow(float3 wpos, float3 N) {
+#ifdef ZENGINE_NO_SHADOW_MAPS
+    return 1.0;
+#else
+    float3 L = normalize(ZENGINE_LIGHT_POS(0).xyz);
+    return SampleShadowNdl(wpos, N, saturate(dot(N, L)));
 #endif
 }
 
@@ -393,23 +404,25 @@ int ZEngineCubeFace(float3 d) {
 // radius R behind a blocker at distance b casts a penumbra (d - b) R / b wide at a receiver at distance d.
 float SoftLocal(int slice, float2 uv, float z, float4 soft, float3 wpos) {
     float texel = shadowParams.x;   // 1 / local shadow map size
-    float2x2 rot = ZEngineShadowRotation(wpos);
+    float phi = ZEngineShadowPhase(wpos);
     float zn = soft.y, zf = soft.z;
     float d = zn * zf / max(zf - z * (zf - zn), 1e-5);
     float uvPerWorld = 1.0 / max(2.0 * soft.w * d, 1e-5);
-    float search = clamp(soft.x * uvPerWorld * 2.0, 2.0 * texel, 48.0 * texel);
-    float blocker = 0, found = 0;
+    float search = clamp(soft.x * uvPerWorld * 2.0, 2.0 * texel, 64.0 * texel);
+    float blocker = 0.0, found = 0.0;
     [unroll] for (int i = 0; i < 16; ++i) {
-        float2 q = saturate(uv + mul(ZENGINE_POISSON[i], rot) * search);
+        float2 q = saturate(uv + ZEngineVogelDisk(i, 16, phi) * search);
         float bz = localShadowMapRaw.SampleLevel(samRaw, float3(q, slice), 0);
         if (bz < z - 0.00005) { blocker += zn * zf / max(zf - bz * (zf - zn), 1e-5); found += 1.0; }
     }
     if (found < 0.5) return 1.0;
     float b = blocker / found;
-    float radius = clamp((d - b) * soft.x / max(b, 1e-3) * uvPerWorld, texel, 48.0 * texel);
-    float sum = 0;
-    [unroll] for (int k = 0; k < 16; ++k)
-        sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(uv + mul(ZENGINE_POISSON[k], rot) * radius, slice), z - 0.00005);
+    float radius = clamp((d - b) * soft.x / max(b, 1e-3) * uvPerWorld, 1.25 * texel, 48.0 * texel);
+    float sum = 0.0;
+    [unroll] for (int k = 0; k < 16; ++k) {
+        float2 q = uv + ZEngineVogelDisk(k, 16, phi + 1.17) * radius;
+        sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(q, slice), z - 0.00005);
+    }
     return sum / 16.0;
 }
 
@@ -422,7 +435,8 @@ float ZEngineLocalShadowNdl(int k, float3 wpos, float3 N, float3 L, float dist, 
     if (ls.x < -0.5) return 1.0;
     int slice = (int)(ls.x + 0.5) + (ls.w > 1.5 ? ZEngineCubeFace(wpos - ZENGINE_LIGHT_POS(k).xyz) : 0);
     float texel = dist * ls.z;
-    float3 p = wpos + N * (texel * (1.0 + 2.0 * (1.0 - ndl))) + L * (texel * 0.5);
+    float sinTheta = sqrt(saturate(1.0 - ndl * ndl));
+    float3 p = wpos + N * (texel * (0.35 + 1.45 * sinTheta)) + L * (texel * 0.35);
     int row = (int)lightGrid.w + slice * 4;
     float4 c = p.x * zengineLightData[row] + p.y * zengineLightData[row + 1] + p.z * zengineLightData[row + 2]
         + zengineLightData[row + 3];
@@ -436,14 +450,15 @@ float ZEngineLocalShadowNdl(int k, float3 wpos, float3 N, float3 L, float dist, 
 #else
     float4 soft = ZENGINE_LIGHT_SOFT(k);
     if (soft.x > 0.0) return lerp(1.0, SoftLocal(slice, uv, ndc.z, soft, wpos), ls.y);
-    float2 a, b, wa, wb;
-    ZEngineShadowTaps(uv, shadowParams.x, a, b, wa, wb);
+    float phi = ZEngineShadowPhase(wpos);
+    float radius = shadowParams.x;
     float z = ndc.z - 0.00005;
-    float sum = (localShadowMap.SampleCmpLevelZero(samShadow, float3(a.x, a.y, slice), z) * wa.x
-                 + localShadowMap.SampleCmpLevelZero(samShadow, float3(b.x, a.y, slice), z) * wb.x) * wa.y
-              + (localShadowMap.SampleCmpLevelZero(samShadow, float3(a.x, b.y, slice), z) * wa.x
-                 + localShadowMap.SampleCmpLevelZero(samShadow, float3(b.x, b.y, slice), z) * wb.x) * wb.y;
-    return lerp(1.0, sum, ls.y);
+    float sum = 0.0;
+    [unroll] for (int t = 0; t < 9; ++t) {
+        float2 q = uv + ZEngineVogelDisk(t, 9, phi) * radius;
+        sum += localShadowMap.SampleCmpLevelZero(samShadow, float3(q, slice), z);
+    }
+    return lerp(1.0, sum / 9.0, ls.y);
 #endif
 #endif
 }
@@ -500,7 +515,7 @@ float3 ZEngineLightRadianceNdl(int k, float3 N, float3 wpos, bool facing, out fl
         }
 #endif
         NdL = saturate(ndlRaw);
-        if (k == 0 && params.y > 0.5 && receive) s = lerp(1.0, SampleShadow(wpos, N), lightShadow[0].y);   // y: strength
+        if (k == 0 && params.y > 0.5 && receive) s = lerp(1.0, SampleShadowNdl(wpos, N, NdL), lightShadow[0].y);   // y: strength
     } else {
         float4 lp = ZENGINE_LIGHT_POS(k);
         float3 d = lp.xyz - wpos;

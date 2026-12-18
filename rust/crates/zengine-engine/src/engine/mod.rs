@@ -189,10 +189,20 @@ pub struct Engine {
     pub target_frame_rate: Cell<f32>,
     /// 0 = off, > 0 = on.
     pub v_sync_count: Cell<i32>,
-    /// Player: -1 nothing, 0 windowed, 1 fullscreen.
+    /// Player: -1 nothing, 0 windowed, 1 fullscreen (legacy bool request).
     pub fullscreen_request: Cell<i32>,
+    /// Player: current window presentation mode (0 ExclusiveFullScreen, 1 FullScreenWindow, 2 MaximizedWindow, 3 Windowed).
+    pub fullscreen_mode: Cell<i32>,
+    /// Player: -1 nothing, 0..=3 requested `FullScreenMode`.
+    pub fullscreen_mode_request: Cell<i32>,
     /// Player: requested client size (0 = none).
     pub resolution_request: Cell<[i32; 2]>,
+    /// Player: requested refresh rate in Hz (0 = default/highest).
+    pub refresh_rate_request: Cell<i32>,
+    /// Current display resolution `[width, height, refresh_hz]`.
+    pub current_resolution: Cell<[i32; 3]>,
+    /// Supported display resolutions `[width, height, refresh_hz]` from the active monitor.
+    pub available_resolutions: RefCell<Vec<[i32; 3]>>,
     /// 1 visible, 0 hidden.
     pub cursor_visible: Cell<i32>,
     /// 0 free, 1 locked, 2 confined.
@@ -275,7 +285,12 @@ impl Engine {
             target_frame_rate: Cell::new(-1.0),
             v_sync_count: Cell::new(1),
             fullscreen_request: Cell::new(-1),
+            fullscreen_mode: Cell::new(3),
+            fullscreen_mode_request: Cell::new(-1),
             resolution_request: Cell::new([0, 0]),
+            refresh_rate_request: Cell::new(0),
+            current_resolution: Cell::new([1280, 720, 60]),
+            available_resolutions: RefCell::new(Vec::new()),
             cursor_visible: Cell::new(1),
             cursor_lock: Cell::new(0),
             custom_cursor: RefCell::new(None),

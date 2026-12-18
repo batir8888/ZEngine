@@ -640,9 +640,9 @@ float4 PSBright(FsOut i) : SV_Target {
     float l = max(c.r, max(c.g, c.b));
     float threshold = max(p1.z, 0.0);
     float knee = max(threshold * 0.5, 0.1);
-    float soft = clamp(l - threshold + knee, 0.0, 2.0 * knee);
-    soft = (soft * soft) / max(4.0 * knee, 1e-4);
-    float contrib = max(soft, l - threshold) / max(l, 1e-4);
+    float excess = max(l - threshold, 0.0);
+    // C1-smooth onset starting strictly at `threshold`: LDR colors <= threshold never bleed bloom.
+    float contrib = (excess * excess) / max((excess + knee) * l, 1e-4);
     return float4(c * saturate(contrib), 1.0);
 }
 float4 PSBlur(FsOut i) : SV_Target {

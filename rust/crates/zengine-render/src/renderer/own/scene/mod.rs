@@ -700,6 +700,8 @@ impl<B: OwnBackend> State<B> {
         // The own backends have the light buffer and grid (WebGPU too: its stages are not WebGL's); without compute
         // the light rows hold only the view-projections of the local shadow slices.
         let mut light_rows = frame::light_rows(&lights, do_shadow, !no_compute, slice_count * 4, &mut f);
+        f.shadow_params[1] = rt.width.max(1) as f32;
+        f.shadow_params[2] = rt.height.max(1) as f32;
         let directional = lights.iter().filter(|l| l.light_type == 0).count();
         let grid = !lights.is_empty() && !no_compute;
         let slices: Vec<Mat4> = local_vp.iter().map(|(m, _)| *m).collect();
