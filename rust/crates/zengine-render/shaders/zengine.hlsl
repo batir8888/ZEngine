@@ -799,7 +799,12 @@ float3 ZEnginePBRParts(float3 albedo, float metallic, float roughness, float ao,
     float3 V = normalize(cameraPos.xyz - wpos);
     float NdV = max(dot(N, V), 1e-3);
     roughness = clamp(roughness, 0.0, 1.0);
-    float lr = max(roughness, 0.08);   // punctual highlights of a perfect mirror would be a single pixel
+    // Kaplanyan-Hill geometric specular AA: widen microfacet roughness where normals vary rapidly across a pixel
+    // so distant normal-mapped ripples, roofs and metals do not alias into flickering HDR fireflies.
+    float3 dndu = ddx(N);
+    float3 dndv = ddy(N);
+    float specAA = min(max(dot(dndu, dndu), dot(dndv, dndv)) * 0.25, 0.18);
+    float lr = max(sqrt(clamp(roughness * roughness + specAA, 0.0, 1.0)), 0.08);
     float a = lr * lr, a2 = a * a, a2Minus1 = a2 - 1.0;
     float k = (lr + 1.0) * (lr + 1.0) * 0.125;
     float invK = 1.0 - k;

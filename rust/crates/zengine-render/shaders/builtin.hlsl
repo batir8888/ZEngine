@@ -618,11 +618,32 @@ float4 PSSpriteMotion(SpriteMotionOut i) : SV_Target {
     return float4(MotionUV(i.previous) - MotionUV(i.current), 0, 1);
 }
 SamplerState samPostLin : register(s2);
+float3 BloomKarisTap(float2 uv, out float w) {
+    // Clamp extreme sub-pixel HDR specular spikes before Karis weighting so single-pixel glints cannot explode into
+    // flickering white bloom orbs.
+    float3 c = min(max(hdrTex.SampleLevel(samPostLin, saturate(uv), 0).rgb, 0.0), 8.0);
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    w = 1.0 / (1.0 + luma);
+    return c;
+}
 float4 PSBright(FsOut i) : SV_Target {
-    float3 c = hdrTex.Sample(samPostLin, i.uv).rgb;
+    // 5-tap Karis-averaged downsample + soft quadratic knee for temporally stable, firefly-free bloom.
+    float2 o = p2.xy;
+    float w0, w1, w2, w3, w4;
+    float3 c0 = BloomKarisTap(i.uv, w0);
+    float3 c1 = BloomKarisTap(i.uv + float2(-o.x, -o.y), w1);
+    float3 c2 = BloomKarisTap(i.uv + float2( o.x, -o.y), w2);
+    float3 c3 = BloomKarisTap(i.uv + float2(-o.x,  o.y), w3);
+    float3 c4 = BloomKarisTap(i.uv + float2( o.x,  o.y), w4);
+    float3 c = (c0 * (w0 * 0.5) + (c1 * w1 + c2 * w2 + c3 * w3 + c4 * w4) * 0.125)
+             / max(w0 * 0.5 + (w1 + w2 + w3 + w4) * 0.125, 1e-4);
     float l = max(c.r, max(c.g, c.b));
-    float k = saturate((l - p1.z) / max(l, 1e-4));
-    return float4(c * k, 1.0);
+    float threshold = max(p1.z, 0.0);
+    float knee = max(threshold * 0.5, 0.1);
+    float soft = clamp(l - threshold + knee, 0.0, 2.0 * knee);
+    soft = (soft * soft) / max(4.0 * knee, 1e-4);
+    float contrib = max(soft, l - threshold) / max(l, 1e-4);
+    return float4(c * saturate(contrib), 1.0);
 }
 float4 PSBlur(FsOut i) : SV_Target {
     float2 d = p2.zw * p2.xy;
@@ -964,10 +985,12 @@ float4 PSSsao(FsOut i) : SV_Target {
     if (dot(n, p7.yzw - p) < 0) n = -n;
     float3 t = normalize(abs(n.y) < 0.99 ? cross(n, float3(0, 1, 0)) : cross(n, float3(1, 0, 0)));
     float3 b = cross(n, t);
-    float rot = Hash(i.pos.xy) * 6.2831853;
+    float rot = frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715)))) * 6.2831853;
     float occ = 0;
+    float valid = 0;
     const int kSamples = 12;
     float camDist = length(p - p7.yzw);
+    float bias = max(0.02 * p4.w, camDist * 0.0025);
     [unroll] for (int k = 0; k < kSamples; ++k) {
         float fk = (k + 0.5) / kSamples;
         float a = rot + fk * 6.2831853 * 2.618;
@@ -975,13 +998,18 @@ float4 PSSsao(FsOut i) : SV_Target {
         float3 dir = normalize(t * cos(a) * r + b * sin(a) * r + n * (0.35 + 0.65 * sqrt(1.0 - fk)));
         float3 s = p + dir * p4.w * (0.25 + 0.75 * fk * fk);
         float4 clip = mul(float4(s, 1.0), pViewProj);
+        if (clip.w <= 1e-4) continue;
         float2 suv = clip.xy / clip.w * float2(0.5, -0.5) + 0.5;
+        if (any(suv < 0.0) || any(suv > 1.0)) continue;
         float sd = SceneDepth(suv);
+        valid += 1.0;
+        if (sd >= 0.99999) continue;
         float sceneDist = length(WorldFromDepth(suv, sd) - p7.yzw), sampleDist = length(s - p7.yzw);
-        float range = saturate(p4.w / max(abs(camDist - sceneDist), 1e-3));
-        occ += (sceneDist < sampleDist - 0.02 * p4.w) ? range : 0.0;
+        float range = smoothstep(p4.w * 2.0, p4.w * 0.25, abs(camDist - sceneDist));
+        occ += (sceneDist < sampleDist - bias) ? range : 0.0;
     }
-    float ao = 1.0 - occ / kSamples;
+    float distFade = 1.0 - smoothstep(100.0, 220.0, camDist);
+    float ao = 1.0 - (occ / max(valid, 1.0)) * distFade;
     return float4(ao, ao, ao, 1);
 }
 
@@ -1019,7 +1047,8 @@ float4 PSSsr(FsOut i) : SV_Target {
     float jitter = p14.z > 0.5
         ? frac(GradientNoise(i.pos.xy) + frac(p5.z * 60.0) * 0.61803399)
         : GradientNoise(i.pos.xy);
-    float3 start = p + n * 0.02;
+    float camDist = length(p - p7.yzw);
+    float3 start = p + n * max(0.02, camDist * 0.003);
     float2 hitUv = 0;
     float hitT = -1;
     float prevT = 0.0, prevDiff = -1.0;
@@ -1043,12 +1072,14 @@ float4 PSSsr(FsOut i) : SV_Target {
                 float mid = (lo + hi) * 0.5;
                 float3 m = start + r * mid;
                 float4 mc = mul(float4(m, 1.0), pViewProj);
-                float2 muv = mc.xy / mc.w * float2(0.5, -0.5) + 0.5;
+                if (mc.w <= 1e-4) break;
+                float2 muv = saturate(mc.xy / mc.w * float2(0.5, -0.5) + 0.5);
                 float md = length(m - p7.yzw) - length(WorldFromDepth(muv, SceneDepth(muv)) - p7.yzw);
                 if (md > 0.0) { hi = mid; huv = muv; hd = md; } else lo = mid;
             }
             // Behind by more than the thickness: the ray passed behind an object, not into it.
-            if (hd < p10.z) {
+            float thick = max(p10.z, hi * 0.03);
+            if (hd < thick) {
                 hitUv = huv;
                 hitT = hi;
                 break;
@@ -1064,7 +1095,8 @@ float4 PSSsr(FsOut i) : SV_Target {
     float grazing = p9.w > 0.5 ? 24.0 : 4.0;
     float fade = edge.x * edge.y * saturate(1.0 - hitT / p10.y) * saturate((1.0 - dot(r, v)) * grazing);
     float w = saturate(gloss * f * fade * p10.x);
-    return float4(hdrTex.SampleLevel(samPostLin, hitUv, 0).rgb, w);
+    float3 refCol = min(max(hdrTex.SampleLevel(samPostLin, hitUv, 0).rgb, 0.0), 6.0);
+    return float4(refCol, w);
 }
 
 // ---- screen-space ray-traced global illumination ----
@@ -1418,31 +1450,47 @@ float4 PSComposite(FsOut i) : SV_Target {
         uv = duv;
     }
     float3 base;
-    if (p5.x > 0) {   // chromatic aberration: red and blue shifted towards / away from the centre
-        float2 dir = (uv - 0.5) * p5.x * 0.025;
-        base = float3(hdrTex.Sample(samPostLin, uv + dir).r, hdrTex.Sample(samPostLin, uv).g, hdrTex.Sample(samPostLin, uv - dir).b);
+    if (p5.x > 0) {   // chromatic aberration: edge-weighted radial R/B shift keeps screen center sharp
+        float2 off = uv - 0.5;
+        float2 dir = off * (0.35 + 1.65 * dot(off, off)) * p5.x * 0.025;
+        base = float3(
+            hdrTex.SampleLevel(samPostLin, saturate(uv + dir), 0).r,
+            hdrTex.SampleLevel(samPostLin, uv, 0).g,
+            hdrTex.SampleLevel(samPostLin, saturate(uv - dir), 0).b
+        );
     } else {
-        base = hdrTex.Sample(samPostLin, uv).rgb;
+        base = hdrTex.SampleLevel(samPostLin, uv, 0).rgb;
     }
-    if (p4.x > 0) {   // camera motion blur: reproject with the previous frame's view
-        float3 w = WorldFromDepth(uv, SceneDepth(uv));
+    int3 depthPx = int3(min(uv * p9.xy, p9.xy - 1.0), 0);
+    float rawD = depthTex.Load(depthPx).r;
+    if (p4.x > 0) {   // camera motion blur: guard prev.w > 0 and center the blur kernel symmetrically around uv
+        float3 w = WorldFromDepth(uv, rawD);
         float4 prev = mul(float4(w, 1.0), pPrevViewProj);
-        float2 puv = prev.xy / prev.w * float2(0.5, -0.5) + 0.5;
-        float2 vel = clamp((uv - puv) * p4.x, -0.06, 0.06);
-        float3 acc = base;
-        [unroll] for (int k = 1; k < 8; ++k) acc += hdrTex.Sample(samPostLin, uv - vel * (k / 7.0)).rgb;
-        base = acc / 8.0;
+        if (prev.w > 1e-4) {
+            float2 puv = prev.xy / prev.w * float2(0.5, -0.5) + 0.5;
+            float2 vel = clamp((uv - puv) * p4.x, -0.06, 0.06);
+            float3 acc = 0;
+            [unroll] for (int k = 0; k < 8; ++k) {
+                float t = (k / 7.0) - 0.5;
+                acc += hdrTex.SampleLevel(samPostLin, saturate(uv + vel * t), 0).rgb;
+            }
+            base = acc / 8.0;
+        }
     }
-    if (p3.x > 0.5) {   // depth of field: blend towards the blurred image outside the focus range
-        float3 w = WorldFromDepth(uv, SceneDepth(uv));
-        float ld = dot(w - p7.yzw, p8.xyz);
-        float coc = saturate((abs(ld - p3.y) - p3.z) / max(p3.z, 1e-3)) * p3.w;
-        base = lerp(base, dofTex.Sample(samPostLin, uv).rgb, coc);
+    if (p3.x > 0.5) {   // depth of field: point-loaded depth prevents silhouette ringing; sky gets full far-field CoC
+        float coc = p3.w;
+        if (rawD < 0.99999) {
+            float3 w = WorldFromDepth(uv, rawD);
+            float ld = dot(w - p7.yzw, p8.xyz);
+            coc = saturate((abs(ld - p3.y) - p3.z) / max(p3.z, 1e-3)) * p3.w;
+        }
+        base = lerp(base, dofTex.SampleLevel(samPostLin, uv, 0).rgb, coc);
     }
 
-    float3 c = base * p0.x;
-    if (p1.w > 0.5) c += bloomTex.Sample(samPostLin, uv).rgb * p0.y;
+    float3 c = max(base, 0.0) * p0.x;
+    if (p1.w > 0.5) c += max(bloomTex.SampleLevel(samPostLin, uv, 0).rgb, 0.0) * p0.y;
     if (p9.z > 0.5) c *= clamp(0.22 * exp2(-exposureTex.Load(int3(0, 0, 0)).r), 0.4, 5.0);
+    c = max(c, 0.0);
     if (p0.w > 1.5) c = c / (1.0 + c);
     else if (p0.w > 0.5) c = ACES(c);
     // Color grading: filter, white balance, hue, saturation, contrast.
@@ -1454,7 +1502,7 @@ float4 PSComposite(FsOut i) : SV_Target {
     // Contrast as a power around middle grey: ratios stay, darks are not pushed below black.
     if (abs(p1.y - 1.0) > 1e-3) c = 0.18 * pow(max(c, 0.0) / 0.18, max(p1.y, 0.0));
     float2 d = uv - 0.5;
-    c *= saturate(1.0 - p0.z * dot(d, d) * 2.5);
+    c *= pow(saturate(1.0 - p0.z * dot(d, d) * 2.2), 1.35);
     if (p5.y > 0) c += (Hash(uv * p9.xy + p5.z) - 0.5) * p5.y * 0.15;   // film grain
     return float4(max(c, 0.0), 1.0);
 }
