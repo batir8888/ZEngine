@@ -531,7 +531,14 @@ impl<B: OwnBackend> PostPass<B> {
             let flags = (false, false, dof.is_some());
             let c = params(rt, flags, texel.0, texel.1, 0.0, 0.0);
             fs.pass(list, &self.bright, &a, HDR_FORMAT, &c, &[Some(hdr), None, Some(&depth)])?;
-            blur(&mut fs, list, (&a, &b), half, 2, flags)?;
+            // Progressive multi-radius separable blur for a wide, silky bloom halo without tight flickering dots.
+            let (tx, ty) = (1.0 / half.0.max(1) as f32, 1.0 / half.1.max(1) as f32);
+            for scale in [1.0f32, 1.75, 2.75] {
+                let ch = params(rt, flags, tx * scale, ty * scale, 1.0, 0.0);
+                fs.pass(list, &self.blur, &b, HDR_FORMAT, &ch, &[Some(&a), None, Some(&depth)])?;
+                let cv = params(rt, flags, tx * scale, ty * scale, 0.0, 1.0);
+                fs.pass(list, &self.blur, &a, HDR_FORMAT, &cv, &[Some(&b), None, Some(&depth)])?;
+            }
             Some(a)
         } else {
             None
