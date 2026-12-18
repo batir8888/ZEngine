@@ -179,6 +179,37 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             }
             return r.num(if go != 0 { 1.0 } else { 0.0 });
         }
+        "scene.findComponents" => {
+            let include_inactive = v == "1";
+            let scene = e.scene().borrow();
+            let ids = scene.component_ids_by_name(k, include_inactive);
+            let mut out = String::with_capacity(ids.len() * 11);
+            for (idx, id) in ids.iter().enumerate() {
+                if idx > 0 {
+                    out.push(' ');
+                }
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{id}"));
+            }
+            return r.large(&out);
+        }
+        "scene.findFirstComponent" => {
+            let include_inactive = v == "1";
+            let scene = e.scene().borrow();
+            let id = scene.first_component_id_by_name(k, include_inactive).unwrap_or(0);
+            return r.str(&id.to_string());
+        }
+        "scene.findByTag" => {
+            let scene = e.scene().borrow();
+            let ids = scene.object_ids_by_tag(k);
+            let mut out = String::with_capacity(ids.len() * 11);
+            for (idx, id) in ids.iter().enumerate() {
+                if idx > 0 {
+                    out.push(' ');
+                }
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{id}"));
+            }
+            return r.large(&out);
+        }
         "input.touches" | "input.pen" => return touches(e, s, r),
         "asset.refFromPath" => return r.str(&e.db().borrow().ref_from_path(k)),
         "asset.pathFromRef" => return r.str(&e.db().borrow().path_from_ref(k)),

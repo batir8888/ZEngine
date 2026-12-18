@@ -602,6 +602,8 @@ impl<B: OwnBackend> State<B> {
             rtas,
             cmd_scratch,
             last_graph,
+            #[cfg(not(target_os = "emscripten"))]
+            scene_fences,
             ..
         } = self;
         let world: &crate::renderer::world::RenderWorld = worlds.front();
@@ -1470,6 +1472,15 @@ impl<B: OwnBackend> State<B> {
         timers.resolve(&mut list);
         let fence = device.submit(list)?;
         timers.submitted(fence);
+        #[cfg(not(target_os = "emscripten"))]
+        {
+            scene_fences.push_back(fence);
+            if scene_fences.len() > 2
+                && let Some(old) = scene_fences.pop_front()
+            {
+                device.wait(old)?;
+            }
+        }
         cpu_track("CPU.Submit", submit_start);
         if let Some(v) = occluding {
             v.end(rt, fence);

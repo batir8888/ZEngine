@@ -1337,6 +1337,90 @@ impl Scene {
         }
         g.components.iter().copied().find(|&c| self.component(c).is_some_and(|e| e.data.type_name() == type_name))
     }
+
+    /// Component ids of exact built-in type `type_name` (or `"Transform"`) in object order, optionally filtering to
+    /// active-in-hierarchy owners. Scans only that type's dense column instead of every scene object.
+    pub fn component_ids_by_name(&self, type_name: &str, include_inactive: bool) -> Vec<ObjectId> {
+        if type_name == Transform::TYPE_NAME {
+            return self
+                .order
+                .iter()
+                .filter_map(|&go| {
+                    let g = self.objects.get(&go)?;
+                    if !include_inactive && !self.active_in_hierarchy_of(g) {
+                        return None;
+                    }
+                    Some(self.tf.id[g.slot as usize])
+                })
+                .collect();
+        }
+        for col in &self.columns {
+            if col.is_empty() || col.entry(0).data.type_name() != type_name {
+                continue;
+            }
+            let ids = col.ordered_ids();
+            if include_inactive {
+                return ids.to_vec();
+            }
+            let mut out = Vec::with_capacity(ids.len());
+            for &cid in ids.iter() {
+                if let Some(slot) = self.components.get(&cid) {
+                    let owner = col.entry(slot.row as usize).owner;
+                    if self.active_in_hierarchy(owner) {
+                        out.push(cid);
+                    }
+                }
+            }
+            return out;
+        }
+        Vec::new()
+    }
+
+    /// First component id of exact built-in type `type_name` (or `"Transform"`) in object order.
+    pub fn first_component_id_by_name(&self, type_name: &str, include_inactive: bool) -> Option<ObjectId> {
+        if type_name == Transform::TYPE_NAME {
+            for &go in &self.order {
+                let Some(g) = self.objects.get(&go) else { continue };
+                if include_inactive || self.active_in_hierarchy_of(g) {
+                    return Some(self.tf.id[g.slot as usize]);
+                }
+            }
+            return None;
+        }
+        for col in &self.columns {
+            if col.is_empty() || col.entry(0).data.type_name() != type_name {
+                continue;
+            }
+            let ids = col.ordered_ids();
+            if include_inactive {
+                return ids.first().copied();
+            }
+            for &cid in ids.iter() {
+                if let Some(slot) = self.components.get(&cid) {
+                    let owner = col.entry(slot.row as usize).owner;
+                    if self.active_in_hierarchy(owner) {
+                        return Some(cid);
+                    }
+                }
+            }
+            return None;
+        }
+        None
+    }
+
+    /// Active-in-hierarchy object ids matching `tag`, in scene order.
+    pub fn object_ids_by_tag(&self, tag: &str) -> Vec<ObjectId> {
+        let mut out = Vec::new();
+        for &go in &self.order {
+            if let Some(g) = self.objects.get(&go)
+                && g.tag == tag
+                && self.active_in_hierarchy_of(g)
+            {
+                out.push(go);
+            }
+        }
+        out
+    }
     pub fn get_component<T: Component>(&self, go: ObjectId) -> Option<&T> {
         self.get_as(self.find_component::<T>(go)?)
     }

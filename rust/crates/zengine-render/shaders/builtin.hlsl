@@ -1109,7 +1109,9 @@ float3 HueShift(float3 c, float deg) {
 // Output: the reflected colour and its weight (smoothness, Fresnel, fades at the screen edges and far along the ray).
 // p9.w: half resolution, where nothing is traced for a weight that could not show and the dither stays, since nothing
 // accumulates what an animated one would average out.
-Texture2D extraTex : register(t5);   // PSSsr: the g-buffer; PSComposite: the reflections
+Texture2D extraTex : register(t5);   // PSSsr: the g-buffer; PSComposite: the reflections; PSGiSpatial: half-res giMarch
+float ViewDepth(float d) { return p11.z > 0.5 ? (d - p11.y) / p11.x : p11.y / (d - p11.x); }
+float ClipViewDepth(float4 clip) { return p11.z > 0.5 ? (clip.z - p11.y) / p11.x : clip.w; }
 float GradientNoise(float2 p) { return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))); }
 float4 PSSsr(FsOut i) : SV_Target {
     float d = SceneDepth(i.uv);
@@ -1126,13 +1128,21 @@ float4 PSSsr(FsOut i) : SV_Target {
     float f = g.w + (1.0 - g.w) * pow(1.0 - ndv, 5.0);
     // A sharp mirror image is no likeness of what a rough surface shows: half resolution keeps it to polished ones.
     float gloss = g.z * g.z * (p9.w > 0.5 ? smoothstep(0.55, 0.8, g.z) : 1.0);
-    if (p9.w > 0.5 && gloss * f * p10.x < 0.02) return 0;
+    // Early-out for reflections whose maximum possible contribution is below 8-bit visibility.
+    if (gloss * f * p10.x < (p9.w > 0.5 ? 0.02 : 0.008)) return 0;
+    float rv = dot(r, v);
+    if (rv >= (p9.w > 0.5 ? 0.999 : 0.995)) return 0;
     int steps = max((int)p10.w, 1);
     float jitter = p14.z > 0.5
         ? frac(GradientNoise(i.pos.xy) + frac(p5.z * 60.0) * 0.61803399)
         : GradientNoise(i.pos.xy);
     float camDist = length(p - p7.yzw);
     float3 start = p + n * max(0.02, camDist * 0.003);
+    // Points along the reflected ray are linear in clip space and view depth: no 4x4 matrix or sqrt per step.
+    float4 cStart = mul(float4(start, 1.0), pViewProj);
+    float4 cDir = mul(float4(r, 0.0), pViewProj);
+    float zStart = dot(start - p7.yzw, p8.xyz);
+    float zDir = dot(r, p8.xyz);
     float2 hitUv = 0;
     float hitT = -1;
     float prevT = 0.0, prevDiff = -1.0;
@@ -1140,25 +1150,23 @@ float4 PSSsr(FsOut i) : SV_Target {
         // Steps grow along the ray (fine near the surface), jittered against banding.
         float s = (k - 1 + jitter) / steps;
         float t = p10.y * s * s + 0.02;
-        float3 q = start + r * t;
-        float4 c = mul(float4(q, 1.0), pViewProj);
+        float4 c = cStart + cDir * t;
         if (c.w <= 1e-4) break;
         float2 uv = c.xy / c.w * float2(0.5, -0.5) + 0.5;
         if (any(uv < 0.0) || any(uv > 1.0)) break;
         float sd = SceneDepth(uv);
-        float diff = length(q - p7.yzw) - length(WorldFromDepth(uv, sd) - p7.yzw);
+        float diff = (zStart + zDir * t) - ViewDepth(sd);
         if (diff > 0.0 && prevDiff <= 0.0 && sd < 0.99999) {
             // The ray went behind what is on screen: find where between the last two steps.
             float lo = prevT, hi = t;
             float2 huv = uv;
             float hd = diff;
-            [unroll] for (int b = 0; b < 6; ++b) {
+            [unroll] for (int b = 0; b < 4; ++b) {
                 float mid = (lo + hi) * 0.5;
-                float3 m = start + r * mid;
-                float4 mc = mul(float4(m, 1.0), pViewProj);
+                float4 mc = cStart + cDir * mid;
                 if (mc.w <= 1e-4) break;
                 float2 muv = saturate(mc.xy / mc.w * float2(0.5, -0.5) + 0.5);
-                float md = length(m - p7.yzw) - length(WorldFromDepth(muv, SceneDepth(muv)) - p7.yzw);
+                float md = (zStart + zDir * mid) - ViewDepth(SceneDepth(muv));
                 if (md > 0.0) { hi = mid; huv = muv; hd = md; } else lo = mid;
             }
             // Behind by more than the thickness: the ray passed behind an object, not into it.
@@ -1177,7 +1185,7 @@ float4 PSSsr(FsOut i) : SV_Target {
     // A ray along the view may be lost behind what is on screen, but it is also what a floor mirrors far away: half
     // resolution lets it through until it is nearly parallel.
     float grazing = p9.w > 0.5 ? 24.0 : 4.0;
-    float fade = edge.x * edge.y * saturate(1.0 - hitT / p10.y) * saturate((1.0 - dot(r, v)) * grazing);
+    float fade = edge.x * edge.y * saturate(1.0 - hitT / p10.y) * saturate((1.0 - rv) * grazing);
     float w = saturate(gloss * f * fade * p10.x);
     float3 refCol = min(max(hdrTex.SampleLevel(samPostLin, hitUv, 0).rgb, 0.0), 6.0);
     return float4(refCol, w);
@@ -1201,8 +1209,6 @@ Texture2D giIndirectTex : register(t4);  // resolve: the main pass's `indirect` 
 Texture2D giMarchTex : register(t1);     // trace: PSGiDepth
 struct GiTargets { float4 gi : SV_Target0; float4 surface : SV_Target1; };
 
-float ViewDepth(float d) { return p11.z > 0.5 ? (d - p11.y) / p11.x : p11.y / (d - p11.x); }
-float ClipViewDepth(float4 clip) { return p11.z > 0.5 ? (clip.z - p11.y) / p11.x : clip.w; }
 // The full-resolution pixel under a pixel of a texture of size p14.xy.
 int3 GiFullPixel(float2 p) { return int3(clamp(p, 0.0, p14.xy - 1.0) * p9.xy / p14.xy, 0); }
 // Whether the main pass's targets describe what is in a pixel at this view depth. A custom shader writes none of
@@ -1368,7 +1374,8 @@ GiTargets PSGiSpatial(FsOut i) {
     o.gi = giATex.Load(pixel);
     o.surface = giBTex.Load(pixel);
     if (o.surface.z > 0.0) {
-        float3 n = DecodeNormal(extraTex.Load(GiFullPixel(i.pos.xy)).xy);
+        // Read trace-resolution normals from giMarch (.zw) instead of full-resolution g-buffer (4x smaller cache footprint).
+        float3 n = DecodeNormal(extraTex.Load(pixel).zw);
         float z = o.surface.z;
         float4 gi = 0;
         float2 bent = 0;
@@ -1378,7 +1385,7 @@ GiTargets PSGiSpatial(FsOut i) {
             for (int x = -1; x <= 1; ++x) {
                 int2 at = clamp(pixel.xy + int2(x, y) * spread, int2(0, 0), int2(p14.xy) - 1);
                 float4 s = giBTex.Load(int3(at, 0));
-                float3 sn = DecodeNormal(extraTex.Load(GiFullPixel(float2(at) + 0.5)).xy);
+                float3 sn = DecodeNormal(extraTex.Load(int3(at, 0)).zw);
                 float nw = max(dot(n, sn), 0.0);
                 nw *= nw; nw *= nw; nw *= nw;
                 float h = (x == 0 ? 1.0f : 0.5f) * (y == 0 ? 1.0f : 0.5f);

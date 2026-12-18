@@ -124,6 +124,10 @@ pub(crate) struct State<B: OwnBackend> {
     cmd_scratch: command_buffer::CmdScratch<B>,
     /// Last compiled per-view `RenderGraph` for inspection/testing (backlog A-5).
     last_graph: Option<crate::renderer::CompiledGraph>,
+    /// Fence values of recent scene submissions, pacing CPU to at most 2 scene frames ahead of the GPU
+    /// (prevents 2-frame beat oscillation between heavy scene submits and lightweight UI submits).
+    #[cfg_attr(target_os = "emscripten", allow(dead_code))]
+    scene_fences: std::collections::VecDeque<u64>,
 }
 
 impl<B: OwnBackend> State<B> {
@@ -182,6 +186,7 @@ impl<B: OwnBackend> State<B> {
             warned: Mutex::new(FastSet::default()),
             cmd_scratch: Default::default(),
             last_graph: None,
+            scene_fences: std::collections::VecDeque::with_capacity(4),
         })
     }
 

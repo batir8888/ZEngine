@@ -106,6 +106,27 @@ namespace ZEngine
 
         static void Gather<T>(List<T> into, bool includeInactive) where T : Component
         {
+            if (typeof(MonoBehaviour).IsAssignableFrom(typeof(T)) && Application.isPlaying)
+            {
+                ScriptHost.CollectInstances(into, includeInactive);
+                return;
+            }
+            if (Component.NativeTypeName(typeof(T)) is { } native)
+            {
+                string raw = Native.ServiceStringLarge("scene.findComponents", native, includeInactive ? "1" : "0");
+                if (string.IsNullOrEmpty(raw)) return;
+                int start = 0;
+                while (start < raw.Length)
+                {
+                    int sp = raw.IndexOf(' ', start);
+                    ReadOnlySpan<char> tok = sp < 0 ? raw.AsSpan(start) : raw.AsSpan(start, sp - start);
+                    if (uint.TryParse(tok, out uint cid) && Component.FromId(cid) is T comp)
+                        into.Add(comp);
+                    if (sp < 0) break;
+                    start = sp + 1;
+                }
+                return;
+            }
             foreach (GameObject go in GameObject.All())
             {
                 if (!includeInactive && !go.activeInHierarchy) continue;
@@ -127,6 +148,13 @@ namespace ZEngine
         public static T? FindFirstObjectByType<T>(FindObjectsInactive findObjectsInactive) where T : Component
         {
             bool includeInactive = findObjectsInactive == FindObjectsInactive.Include;
+            if (typeof(MonoBehaviour).IsAssignableFrom(typeof(T)) && Application.isPlaying)
+                return ScriptHost.FindFirstInstance<T>(includeInactive);
+            if (Component.NativeTypeName(typeof(T)) is { } native)
+            {
+                string raw = Native.ServiceString("scene.findFirstComponent", native, includeInactive ? "1" : "0");
+                return uint.TryParse(raw, out uint cid) && cid != 0 ? Component.FromId(cid) as T : null;
+            }
             foreach (GameObject go in GameObject.All())
             {
                 if (!includeInactive && !go.activeInHierarchy) continue;
@@ -146,20 +174,9 @@ namespace ZEngine
             => FindObjectsByType<T>(includeInactive ? FindObjectsInactive.Include : FindObjectsInactive.Exclude, FindObjectsSortMode.None);
 
         public static T? FindFirstObjectByType<T>() where T : Component
-        {
-            foreach (GameObject go in GameObject.All())
-            {
-                T? c = go.GetComponent<T>();
-                if (c != null) return c;
-            }
-            return null;
-        }
+            => FindFirstObjectByType<T>(FindObjectsInactive.Include);
 
         public static T[] FindObjectsByType<T>() where T : Component
-        {
-            var list = new List<T>();
-            foreach (GameObject go in GameObject.All()) list.AddRange(go.GetComponents<T>());
-            return list.ToArray();
-        }
+            => FindObjectsByType<T>(FindObjectsInactive.Include, FindObjectsSortMode.None);
     }
 }
