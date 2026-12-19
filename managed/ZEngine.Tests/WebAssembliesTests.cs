@@ -105,5 +105,69 @@ public static class Loader {
             Assert.DoesNotContain("System.Text.Json.dll", drop);
             Assert.Contains("Microsoft.VisualBasic.Core.dll", drop);
         }
+
+        [Fact]
+        public void ConvertToWebcil_ProducesReadableWebcilAndHash()
+        {
+            string? nuget = Environment.GetEnvironmentVariable("NUGET_PACKAGES");
+            if (string.IsNullOrWhiteSpace(nuget))
+                nuget = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".nuget", "packages");
+            string packRoot = Path.Combine(nuget, "microsoft.net.sdk.webassembly.pack");
+            string? converter = Directory.Exists(packRoot)
+                ? Directory.GetDirectories(packRoot)
+                    .OrderByDescending(d => d, StringComparer.OrdinalIgnoreCase)
+                    .Select(d => Path.Combine(d, "tools", "net", "Microsoft.NET.WebAssembly.Webcil.dll"))
+                    .FirstOrDefault(File.Exists)
+                : null;
+            if (converter == null) return; // local nuget pack not present
+
+            string tmp = Path.Combine(Path.GetTempPath(), "zengine-webcil-test-" + Guid.NewGuid().ToString("N"));
+            string inDir = Path.Combine(tmp, "in");
+            string outDir = Path.Combine(tmp, "out");
+            Directory.CreateDirectory(inDir);
+            try
+            {
+                string dllPath = Path.Combine(inDir, "MiniLib.dll");
+                string coreDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+                var comp = CSharpCompilation.Create(
+                    "MiniLib",
+                    new[] { CSharpSyntaxTree.ParseText("public static class Mini { public static int X() => 42; }") },
+                    new MetadataReference[]
+                    {
+                        MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+                        MetadataReference.CreateFromFile(Path.Combine(coreDir, "System.Runtime.dll")),
+                    },
+                    new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+                var emit = comp.Emit(dllPath);
+                Assert.True(emit.Success, string.Join("\n", emit.Diagnostics));
+
+                string req = JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["converter"] = converter,
+                    ["inputDir"] = inDir,
+                    ["outputDir"] = outDir,
+                    ["skip"] = Array.Empty<string>(),
+                });
+                using var doc = JsonDocument.Parse(WebAssemblies.ConvertToWebcil(JsonDocument.Parse(req).RootElement));
+                var root = doc.RootElement;
+                Assert.False(root.TryGetProperty("error", out _), root.GetRawText());
+
+                string wasmPath = Path.Combine(outDir, "MiniLib.wasm");
+                Assert.True(File.Exists(wasmPath));
+                byte[] wasmBytes = File.ReadAllBytes(wasmPath);
+                Assert.Equal(wasmBytes.LongLength, root.GetProperty("sizes").GetProperty("MiniLib.wasm").GetInt64());
+                string expectedHash = "sha256-" + Convert.ToBase64String(System.Security.Cryptography.SHA256.HashData(wasmBytes));
+                Assert.Equal(expectedHash, root.GetProperty("hashes").GetProperty("MiniLib.wasm").GetString());
+
+                byte[]? md = WebAssemblies.WebcilMetadata(wasmBytes);
+                Assert.NotNull(md);
+                var (asmName, _) = WebAssemblies.References(md!);
+                Assert.Equal("MiniLib", asmName);
+            }
+            finally
+            {
+                if (Directory.Exists(tmp)) Directory.Delete(tmp, true);
+            }
+        }
     }
 }

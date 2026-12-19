@@ -46,14 +46,6 @@
 
 - Отложено: исследование meshlets / mesh shaders / DGC / Work Graphs. (WebGPU Render Bundles и не-bindless батчинг лайтмап `VSMeshLMInst` реализованы 2026-12-06.)
 
-## Сборки
-
-### B-3. Обрезка `_framework` в веб-сборках с C#
-
-Статус: открыто. Обрезка неиспользуемых сборок по графу ссылок (`webAssemblies`), статическое сканирование `#US` / `MemberReferences` на `Type.GetType` / `Assembly.Load*` / `Activator.CreateInstance` с предупреждениями сборки и поддержка `Assets/link.xml` сделаны (53 из 183 сборок, `_framework` 16,4 → 13,4 МБ).
-
-- Осталось: обрезка по членам (ILLink) потребует возить IL-сборки и конвертер в webcil.
-
 ## Моделирование для агентов
 
 Статус: открыто. Реализованные [сценарии M-1–M-30](MODELING-WORKFLOWS.md), [проверка моделей, история и схема](MODELING-REVIEW.md), [параметрические сборки](MODELING-ASSEMBLIES.md), [подгонка по референсам](MODELING-REFERENCES.md) и [команды студии](MODELING-STUDIO.md) описаны отдельно; полный план развития вынесен в [дорожную карту моделирования](MODELING-ROADMAP.md), детали покраски и кистей — в [план текстурирования](MODELING-TEXTURING-PLAN.md).

@@ -147,6 +147,8 @@ namespace ZEngine
                     return AotDirectives.Write(root);
                 case "webAssemblies":   // web build with scripts: the assemblies of _framework/ the game can reach
                     return WebAssemblies.Find(root);
+                case "webcilConvert":   // web build with ILLink: convert trimmed IL .dll files to webcil .wasm
+                    return WebAssemblies.ConvertToWebcil(root);
                 case "codeOptimization":   // editor: the next compilation builds Debug or Release assemblies
                     ScriptCompiler.EditorRelease = root.GetProperty("release").GetBoolean();
                     return "{\"ok\":true}";

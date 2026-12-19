@@ -37,7 +37,7 @@
 //! window of `progress.rs` can draw frames of its own: the steps with their times, the file being copied, and Cancel,
 //! checked between files and steps (it kills a running `dotnet publish`).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::time::{Instant, SystemTime};
@@ -212,6 +212,393 @@ fn web_boot_without(js: &str, drop: &HashSet<String>) -> Option<String> {
     let list = config.pointer_mut("/resources/assembly")?.as_array_mut()?;
     list.retain(|a| a.get("name").and_then(Json::as_str).is_none_or(|n| !drop.contains(n)));
     Some(format!("{}{}{}", &js[..start], serde_json::to_string_pretty(&config).ok()?, &js[end..]))
+}
+
+/// FIPS 180-4 SHA-256 digest (used to recompute `resources.hash` in `dotnet.js` boot config).
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] =
+        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = Vec::with_capacity((data.len() + 9).next_multiple_of(64));
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (i, b) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*b);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn sha256_integrity(data: &[u8]) -> String {
+    format!("sha256-{}", zengine_core::base64::encode(&sha256(data)))
+}
+
+/// Reads ILLink `--feature` switches from the web player's `dotnet.js` `runtimeConfig.runtimeOptions.configProperties`,
+/// supplemented with standard browser-wasm SDK trimmer defaults, while forcing
+/// `System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault=true` for game scripts.
+fn web_boot_feature_switches(js: &str) -> Vec<(String, String)> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in [
+        ("Microsoft.Extensions.DependencyInjection.VerifyOpenGenericServiceTrimmability", "true"),
+        ("System.ComponentModel.DefaultValueAttribute.IsSupported", "false"),
+        ("System.ComponentModel.Design.IDesignerHost.IsSupported", "false"),
+        (
+            "System.ComponentModel.TypeConverter.EnableUnsafeBinaryFormatterInDesigntimeLicenseContextSerialization",
+            "false",
+        ),
+        ("System.ComponentModel.TypeDescriptor.IsComObjectDescriptorSupported", "false"),
+        ("System.Data.DataSet.XmlSerializationIsSupported", "false"),
+        ("System.Resources.ResourceManager.AllowCustomResourceTypes", "false"),
+        ("System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported", "true"),
+        ("System.Runtime.InteropServices.BuiltInComInterop.IsSupported", "false"),
+        ("System.Runtime.InteropServices.EnableConsumingManagedCodeFromNativeHosting", "false"),
+        ("System.Runtime.InteropServices.EnableCppCLIHostActivation", "false"),
+        ("System.Runtime.InteropServices.Marshalling.EnableGeneratedComInterfaceComImportInterop", "false"),
+        ("System.StartupHookProvider.IsSupported", "false"),
+        ("System.Threading.Thread.EnableAutoreleasePool", "false"),
+    ] {
+        map.insert(k.into(), v.into());
+    }
+    if let Some((_, _, config)) = web_boot_config(js)
+        && let Some(props) = config.pointer("/runtimeConfig/runtimeOptions/configProperties").and_then(Json::as_object)
+    {
+        for (k, v) in props {
+            if let Some(b) = v.as_bool() {
+                map.insert(k.clone(), b.to_string());
+            } else if let Some(s) = v.as_str() {
+                map.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    map.insert("System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault".into(), "true".into());
+    map.into_iter().collect()
+}
+
+/// Rewrites `dotnet.js` boot config for ILLink-trimmed assemblies: keeps only entries present in `kept`
+/// (`name -> (payload_size, sha256_hash)`), updates `payloadSize` and `hash`, and recomputes `resources.hash`.
+/// Returns `None` if any `coreAssembly` entry is missing from `kept`.
+fn web_boot_with_trimmed(js: &str, kept: &HashMap<String, (u64, String)>) -> Option<String> {
+    let (start, end, mut config) = web_boot_config(js)?;
+    if let Some(core) = config.pointer_mut("/resources/coreAssembly").and_then(Json::as_array_mut) {
+        for entry in core.iter_mut() {
+            let name = entry.get("name").and_then(Json::as_str)?.to_owned();
+            let (size, hash) = kept.get(&name)?;
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("payloadSize".into(), json!(*size));
+                obj.insert("hash".into(), json!(hash));
+            }
+        }
+    }
+    if let Some(list) = config.pointer_mut("/resources/assembly").and_then(Json::as_array_mut) {
+        list.retain_mut(|entry| {
+            let Some(name) = entry.get("name").and_then(Json::as_str).map(str::to_owned) else {
+                return false;
+            };
+            let Some((size, hash)) = kept.get(&name) else {
+                return false;
+            };
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("payloadSize".into(), json!(*size));
+                obj.insert("hash".into(), json!(hash));
+            }
+            true
+        });
+    }
+    if let Some(res) = config.get_mut("resources").and_then(Json::as_object_mut) {
+        let mut concat = String::new();
+        for (key, val) in res.iter() {
+            if key == "hash" {
+                continue;
+            }
+            if let Some(arr) = val.as_array() {
+                for item in arr {
+                    if let Some(h) = item.get("hash").and_then(Json::as_str) {
+                        concat.push_str(h);
+                    }
+                }
+            }
+        }
+        if !concat.is_empty() {
+            res.insert("hash".into(), json!(sha256_integrity(concat.as_bytes())));
+        }
+    }
+    Some(format!("{}{}{}", &js[..start], serde_json::to_string_pretty(&config).ok()?, &js[end..]))
+}
+
+struct WebIlTrimTools {
+    dotnet: PathBuf,
+    illink: PathBuf,
+    webcil: PathBuf,
+    il_dirs: Vec<PathBuf>,
+    substitutions: Option<PathBuf>,
+}
+
+fn latest_subdir(dir: &Path) -> Option<PathBuf> {
+    let mut dirs: Vec<PathBuf> =
+        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    dirs.pop()
+}
+
+fn nuget_packages_dir() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("NUGET_PACKAGES")
+        && !p.trim().is_empty()
+    {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).ok()?;
+    let pb = PathBuf::from(home).join(".nuget").join("packages");
+    pb.is_dir().then_some(pb)
+}
+
+fn find_nuget_tool(nuget: &Path, pkg: &str, preferred_ver: Option<&str>, rel: &str) -> Option<PathBuf> {
+    let root = nuget.join(pkg);
+    if !root.is_dir() {
+        return None;
+    }
+    if let Some(ver) = preferred_ver {
+        let cand = root.join(ver).join(rel);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let mut dirs: Vec<PathBuf> =
+        std::fs::read_dir(&root).ok()?.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    dirs.sort();
+    dirs.into_iter().rev().map(|d| d.join(rel)).find(|p| p.is_file())
+}
+
+/// Discovers local ILLink, Webcil converter, and IL input directories for member-level web trimming.
+fn find_web_il_trim_tools(player: &Path, exe_dir: &Path, web_mt: bool) -> Result<WebIlTrimTools, String> {
+    let player_il = player.join("il");
+    if !player_il.join("ZEngine.Web.dll").is_file() || !player_il.join("ZEngine.dll").is_file() {
+        return Err(format!("ZEngine.Web.dll / ZEngine.dll not found in {}", player_il.display()));
+    }
+    let mut il_dirs = vec![player_il.clone()];
+    let mut pack_version: Option<String> = None;
+    let mut dotnet_root: Option<PathBuf> = None;
+
+    for anc in exe_dir.ancestors().take(6) {
+        let cand = anc.join("rust").join(".dotnet");
+        if cand.is_dir() {
+            dotnet_root = Some(cand);
+            break;
+        }
+        let cand2 = anc.join(".dotnet");
+        if cand2.is_dir() {
+            dotnet_root = Some(cand2);
+            break;
+        }
+    }
+
+    if !player_il.join("System.Private.CoreLib.dll").is_file() {
+        let pack_name = if web_mt {
+            "Microsoft.NETCore.App.Runtime.Mono.multithread.browser-wasm"
+        } else {
+            "Microsoft.NETCore.App.Runtime.Mono.browser-wasm"
+        };
+        let pack_ver_dir = dotnet_root
+            .as_ref()
+            .and_then(|r| latest_subdir(&r.join("packs").join(pack_name)))
+            .ok_or_else(|| format!("framework IL not in {} and {pack_name} pack not found", player_il.display()))?;
+        pack_version = pack_ver_dir.file_name().map(|n| n.to_string_lossy().into_owned());
+        let bw = pack_ver_dir.join("runtimes").join("browser-wasm");
+        let lib = latest_subdir(&bw.join("lib")).ok_or("browser-wasm lib/ directory not found")?;
+        let native = bw.join("native");
+        if !native.join("System.Private.CoreLib.dll").is_file() {
+            return Err(format!("System.Private.CoreLib.dll not found in {}", native.display()));
+        }
+        il_dirs.push(lib);
+        il_dirs.push(native);
+    }
+
+    let tools_dir = player_il.join("tools");
+    let nuget = nuget_packages_dir();
+    let illink = if tools_dir.join("illink.dll").is_file() {
+        tools_dir.join("illink.dll")
+    } else if let Some(p) = nuget
+        .as_deref()
+        .and_then(|n| find_nuget_tool(n, "microsoft.net.illink.tasks", pack_version.as_deref(), "tools/net/illink.dll"))
+    {
+        p
+    } else {
+        return Err("illink.dll not found in player/il/tools or NuGet cache".into());
+    };
+
+    let webcil = if tools_dir.join("Microsoft.NET.WebAssembly.Webcil.dll").is_file() {
+        tools_dir.join("Microsoft.NET.WebAssembly.Webcil.dll")
+    } else if let Some(p) = nuget.as_deref().and_then(|n| {
+        find_nuget_tool(
+            n,
+            "microsoft.net.sdk.webassembly.pack",
+            pack_version.as_deref(),
+            "tools/net/Microsoft.NET.WebAssembly.Webcil.dll",
+        )
+    }) {
+        p
+    } else {
+        return Err("Microsoft.NET.WebAssembly.Webcil.dll not found in player/il/tools or NuGet cache".into());
+    };
+
+    let dotnet_exe = if cfg!(windows) { "dotnet.exe" } else { "dotnet" };
+    let dotnet = dotnet_root
+        .as_ref()
+        .map(|r| r.join(dotnet_exe))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("dotnet"));
+
+    let subs_name = "ILLink.Substitutions.WasmIntrinsics.xml";
+    let substitutions = if tools_dir.join(subs_name).is_file() {
+        Some(tools_dir.join(subs_name))
+    } else {
+        dotnet_root.as_ref().and_then(|r| {
+            let sdk_root = r.join("packs").join("Microsoft.NET.Runtime.WebAssembly.Sdk");
+            let ver_dir = pack_version
+                .as_deref()
+                .map(|v| sdk_root.join(v))
+                .filter(|p| p.is_dir())
+                .or_else(|| latest_subdir(&sdk_root))?;
+            let cand = ver_dir.join("Sdk").join(subs_name);
+            cand.is_file().then_some(cand)
+        })
+    };
+
+    Ok(WebIlTrimTools { dotnet, illink, webcil, il_dirs, substitutions })
+}
+
+/// The assemblies listed in `resources.coreAssembly` of `dotnet.js` (without `.wasm`).
+fn web_boot_core_assemblies(js: &str) -> Vec<String> {
+    let Some((_, _, config)) = web_boot_config(js) else { return Vec::new() };
+    config
+        .pointer("/resources/coreAssembly")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|a| a.get("name")?.as_str())
+        .map(|n| n.trim_end_matches(".wasm").to_owned())
+        .collect()
+}
+
+/// Builds the CLI argument vector for `dotnet illink.dll`.
+#[allow(clippy::too_many_arguments)]
+fn build_illink_args(
+    il_dirs: &[PathBuf],
+    scripts_dir: &Path,
+    script_assemblies: &[String],
+    reflection_preserved: &[String],
+    core_assemblies: &[String],
+    link_xml: Option<&Path>,
+    substitutions: Option<&Path>,
+    features: &[(String, String)],
+    out_dir: &Path,
+) -> Vec<String> {
+    let mut args = Vec::new();
+    for dir in il_dirs {
+        args.push("-d".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    if scripts_dir.is_dir() {
+        args.push("-d".into());
+        args.push(scripts_dir.to_string_lossy().into_owned());
+    }
+    let mut rooted = BTreeSet::new();
+    for base in ["ZEngine.Web", "ZEngine"] {
+        rooted.insert(base.to_owned());
+        args.extend(["-a".into(), base.into(), "all".into()]);
+    }
+    for asm in script_assemblies {
+        let stem = asm.strip_suffix(".dll").unwrap_or(asm);
+        if rooted.insert(stem.to_owned()) {
+            args.extend(["-a".into(), stem.to_owned(), "all".into()]);
+        }
+    }
+    for asm in reflection_preserved {
+        let stem = asm.strip_suffix(".dll").or_else(|| asm.strip_suffix(".wasm")).unwrap_or(asm);
+        if rooted.insert(stem.to_owned()) {
+            args.extend(["-a".into(), stem.to_owned(), "all".into()]);
+        }
+    }
+    if let Some(xml) = link_xml
+        && xml.is_file()
+    {
+        args.push("-x".into());
+        args.push(xml.to_string_lossy().into_owned());
+    }
+    args.extend([
+        "--trim-mode".into(),
+        "link".into(),
+        "--action".into(),
+        "copyused".into(),
+        "--skip-unresolved".into(),
+        "true".into(),
+    ]);
+    // Keep coreAssembly (including System.Private.CoreLib) untouched so metadata tokens match the prelinked
+    // dotnet.native.wasm icall table (-DLINK_ICALLS=1).
+    for core in core_assemblies {
+        let stem = core.strip_suffix(".dll").or_else(|| core.strip_suffix(".wasm")).unwrap_or(core);
+        if !stem.is_empty() {
+            args.extend(["--action".into(), "copy".into(), stem.to_owned()]);
+        }
+    }
+    for (k, v) in features {
+        args.extend(["--feature".into(), k.clone(), v.clone()]);
+    }
+    if let Some(subs) = substitutions
+        && subs.is_file()
+    {
+        args.push("--substitutions".into());
+        args.push(subs.to_string_lossy().into_owned());
+    }
+    args.push("-out".into());
+    args.push(out_dir.to_string_lossy().into_owned());
+    args
 }
 
 /// The version of a web build the page names its files by (`{{BUILD_VERSION}}`): a hash of the contents of the
@@ -2363,6 +2750,8 @@ impl BuildPipelineExt for EditorApp {
                 // The assemblies of the base library the game cannot reach stay out, and the boot config of
                 // dotnet.js no longer lists them (the runtime downloads every assembly it lists).
                 let mut boot = src.join("dotnet.js");
+                let mut trimmed_wasm_dir: Option<PathBuf> = None;
+                let mut trimmed_files: HashSet<String> = HashSet::new();
                 let js = std::fs::read_to_string(&boot).unwrap_or_default();
                 if let Some(mut roots) = web_boot_roots(&js) {
                     let link_xml = self.project_root.join("Assets").join("link.xml");
@@ -2377,11 +2766,16 @@ impl BuildPipelineExt for EditorApp {
                     let cmd = json!({"cmd": "webAssemblies", "framework": src.to_string_lossy(),
                         "scripts": scripts.to_string_lossy(), "roots": roots});
                     let reply = self.with_scripts_renderer(|_| e.scripts().call(&cmd));
-                    if let Some(preserved) = reply.get("reflectionPreserved").and_then(Json::as_array)
-                        && !preserved.is_empty()
-                    {
-                        let list: Vec<&str> = preserved.iter().filter_map(Json::as_str).collect();
-                        log_info!("Build: preserved reflection-referenced assemblies: {}", list.join(", "));
+                    let reflection_preserved: Vec<String> = reply
+                        .get("reflectionPreserved")
+                        .and_then(Json::as_array)
+                        .map(|a| a.iter().filter_map(Json::as_str).map(str::to_owned).collect())
+                        .unwrap_or_default();
+                    if !reflection_preserved.is_empty() {
+                        log_info!(
+                            "Build: preserved reflection-referenced assemblies: {}",
+                            reflection_preserved.join(", ")
+                        );
                     }
                     if let Some(warns) = reply.get("warnings").and_then(Json::as_array) {
                         for w in warns.iter().filter_map(Json::as_str) {
@@ -2395,21 +2789,187 @@ impl BuildPipelineExt for EditorApp {
                         .map(|a| a.iter().filter_map(Json::as_str).map(str::to_owned).collect())
                         .unwrap_or_default();
                     let staged = deflated.join("_framework").join("dotnet.js");
-                    match web_boot_without(&js, &drop) {
-                        Some(trimmed) if !drop.is_empty() => {
-                            let current = std::fs::read_to_string(&staged).is_ok_and(|t| t == trimmed);
-                            let _ = std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")));
-                            if current || std::fs::write(&staged, &trimmed).is_ok() {
-                                let total = reply.get("assemblies").and_then(Json::as_u64).unwrap_or(0);
-                                let kept = total.saturating_sub(drop.len() as u64);
-                                log_info!("Build: the web player takes {kept} of its {total} assemblies");
-                                rels.retain(|rel| !drop.contains(rel));
-                                boot = staged;
+
+                    let mut il_trimmed = false;
+                    let il_trim_disabled = std::env::var("ZENGINE_WEB_IL_TRIM").ok().as_deref() == Some("0");
+                    if !il_trim_disabled {
+                        match find_web_il_trim_tools(player, &self.exe_dir, web_mt) {
+                            Ok(tools) => {
+                                let trim_root = self.project_root.join("Library").join("WebIlTrim").join(if web_mt {
+                                    "mt"
+                                } else {
+                                    "st"
+                                });
+                                let dll_out = trim_root.join("dll");
+                                let wasm_out = trim_root.join("wasm");
+                                let _ = std::fs::remove_dir_all(&trim_root);
+                                let _ = std::fs::create_dir_all(&dll_out);
+                                let _ = std::fs::create_dir_all(&wasm_out);
+                                let script_dlls: Vec<String> = std::fs::read_dir(&scripts)
+                                    .ok()
+                                    .into_iter()
+                                    .flatten()
+                                    .flatten()
+                                    .filter_map(|ent| {
+                                        let name = ent.file_name().to_string_lossy().into_owned();
+                                        name.ends_with(".dll").then_some(name)
+                                    })
+                                    .collect();
+                                let features = web_boot_feature_switches(&js);
+                                let core_assemblies = web_boot_core_assemblies(&js);
+                                let illink_args = build_illink_args(
+                                    &tools.il_dirs,
+                                    &scripts,
+                                    &script_dlls,
+                                    &reflection_preserved,
+                                    &core_assemblies,
+                                    link_xml.is_file().then_some(link_xml.as_path()),
+                                    tools.substitutions.as_deref(),
+                                    &features,
+                                    &dll_out,
+                                );
+                                let out = std::process::Command::new(&tools.dotnet)
+                                    .arg(&tools.illink)
+                                    .args(&illink_args)
+                                    .output();
+                                match out {
+                                    Ok(res) if res.status.success() => {
+                                        let combined = format!(
+                                            "{}\n{}",
+                                            String::from_utf8_lossy(&res.stdout),
+                                            String::from_utf8_lossy(&res.stderr)
+                                        );
+                                        let il_warns = combined.lines().filter(|l| l.contains("warning IL2")).count();
+                                        if il_warns > 0 {
+                                            log_info!(
+                                                "Build: ILLink completed with {il_warns} IL2xxx analysis warning(s)"
+                                            );
+                                        }
+                                        let conv_cmd = json!({
+                                            "cmd": "webcilConvert",
+                                            "converter": tools.webcil.to_string_lossy(),
+                                            "inputDir": dll_out.to_string_lossy(),
+                                            "outputDir": wasm_out.to_string_lossy(),
+                                            "skip": script_dlls,
+                                        });
+                                        let conv_reply = self.with_scripts_renderer(|_| e.scripts().call(&conv_cmd));
+                                        if let Some(err) = conv_reply.get("error").and_then(Json::as_str) {
+                                            let msg = format!(
+                                                "Webcil conversion after ILLink failed ({err}); falling back to assembly-level trimming"
+                                            );
+                                            log_warn!("Build: {msg}");
+                                            r.warnings.push(msg);
+                                        } else {
+                                            let mut kept: HashMap<String, (u64, String)> = HashMap::new();
+                                            if let (Some(sizes), Some(hashes)) = (
+                                                conv_reply.get("sizes").and_then(Json::as_object),
+                                                conv_reply.get("hashes").and_then(Json::as_object),
+                                            ) {
+                                                for (name, sz) in sizes {
+                                                    if let (Some(s), Some(h)) =
+                                                        (sz.as_u64(), hashes.get(name).and_then(Json::as_str))
+                                                    {
+                                                        kept.insert(name.clone(), (s, h.to_owned()));
+                                                    }
+                                                }
+                                            }
+                                            if let Some(trimmed_js) = web_boot_with_trimmed(&js, &kept) {
+                                                let current =
+                                                    std::fs::read_to_string(&staged).is_ok_and(|t| t == trimmed_js);
+                                                let _ =
+                                                    std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")));
+                                                if current || std::fs::write(&staged, &trimmed_js).is_ok() {
+                                                    let total_bytes: u64 = kept.values().map(|(s, _)| *s).sum();
+                                                    log_info!(
+                                                        "Build: ILLink trimmed _framework to {} assemblies ({:.2} MiB uncompressed webcil)",
+                                                        kept.len(),
+                                                        total_bytes as f64 / (1024.0 * 1024.0)
+                                                    );
+                                                    // Keep non-assembly files (js, native wasm, icu, ...) plus trimmed assemblies.
+                                                    let all_src_asms: HashSet<String> = web_boot_config(&js)
+                                                        .map(|(_, _, cfg)| {
+                                                            let mut s = HashSet::new();
+                                                            for ptr in
+                                                                ["/resources/coreAssembly", "/resources/assembly"]
+                                                            {
+                                                                if let Some(arr) =
+                                                                    cfg.pointer(ptr).and_then(Json::as_array)
+                                                                {
+                                                                    for item in arr {
+                                                                        if let Some(n) =
+                                                                            item.get("name").and_then(Json::as_str)
+                                                                        {
+                                                                            s.insert(n.to_owned());
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            s
+                                                        })
+                                                        .unwrap_or_default();
+                                                    rels.retain(|rel| {
+                                                        !all_src_asms.contains(rel) || kept.contains_key(rel)
+                                                    });
+                                                    for name in kept.keys() {
+                                                        rels.insert(name.clone());
+                                                        trimmed_files.insert(name.clone());
+                                                    }
+                                                    trimmed_wasm_dir = Some(wasm_out);
+                                                    boot = staged.clone();
+                                                    il_trimmed = true;
+                                                }
+                                            } else {
+                                                let msg = "ILLink output is missing a required coreAssembly; falling back to assembly-level trimming".to_owned();
+                                                log_warn!("Build: {msg}");
+                                                r.warnings.push(msg);
+                                            }
+                                        }
+                                    }
+                                    Ok(res) => {
+                                        let stderr = String::from_utf8_lossy(&res.stderr);
+                                        let stdout = String::from_utf8_lossy(&res.stdout);
+                                        log_warn!("Build: ILLink exited with {}: {stdout}{stderr}", res.status);
+                                        r.warnings.push(format!(
+                                            "ILLink exited with {}; falling back to assembly-level trimming",
+                                            res.status
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        let msg = format!(
+                                            "Cannot run ILLink ({err}); falling back to assembly-level trimming"
+                                        );
+                                        log_warn!("Build: {msg}");
+                                        r.warnings.push(msg);
+                                    }
+                                }
+                            }
+                            Err(reason) => {
+                                let msg = format!(
+                                    "Member-level ILLink trimming skipped ({reason}); using assembly-level trimming"
+                                );
+                                log_warn!("Build: {msg}");
+                                r.warnings.push(msg);
                             }
                         }
-                        _ => {
-                            let why = reply.get("error").and_then(Json::as_str).unwrap_or("none to leave out");
-                            log_warn!("Build: the web player takes all its assemblies ({why})");
+                    }
+
+                    if !il_trimmed {
+                        match web_boot_without(&js, &drop) {
+                            Some(trimmed) if !drop.is_empty() => {
+                                let current = std::fs::read_to_string(&staged).is_ok_and(|t| t == trimmed);
+                                let _ = std::fs::create_dir_all(staged.parent().unwrap_or(Path::new("")));
+                                if current || std::fs::write(&staged, &trimmed).is_ok() {
+                                    let total = reply.get("assemblies").and_then(Json::as_u64).unwrap_or(0);
+                                    let kept = total.saturating_sub(drop.len() as u64);
+                                    log_info!("Build: the web player takes {kept} of its {total} assemblies");
+                                    rels.retain(|rel| !drop.contains(rel));
+                                    boot = staged;
+                                }
+                            }
+                            _ => {
+                                let why = reply.get("error").and_then(Json::as_str).unwrap_or("none to leave out");
+                                log_warn!("Build: the web player takes all its assemblies ({why})");
+                            }
                         }
                     }
                 }
@@ -2419,10 +2979,23 @@ impl BuildPipelineExt for EditorApp {
                         let _ = std::fs::remove_file(f);
                     }
                 }
+                let staged_root = if trimmed_wasm_dir.is_some() {
+                    self.project_root.join("Library").join(format!("{deflated_dir}-il"))
+                } else {
+                    deflated.clone()
+                };
                 for rel in &rels {
-                    let (name, staged) = (web_name(rel), deflated.join("_framework").join(web_name(rel)));
+                    let (name, staged) = (web_name(rel), staged_root.join("_framework").join(web_name(rel)));
                     let dst = framework.join(&name);
-                    let from = if rel == "dotnet.js" { boot.clone() } else { src.join(rel) };
+                    let from = if rel == "dotnet.js" {
+                        boot.clone()
+                    } else if let Some(ref wdir) = trimmed_wasm_dir
+                        && trimmed_files.contains(rel)
+                    {
+                        wdir.join(rel)
+                    } else {
+                        src.join(rel)
+                    };
                     sync_web_file(&from, &staged, &dst, &mut r);
                     files.push((format!("_framework/{name}"), std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)));
                 }
@@ -2691,9 +3264,12 @@ fn ensure_fresh_aot_zengine(managed: &Path, aot_zengine: &Path) -> Result<(), St
 
 #[cfg(test)]
 mod link_xml_tests {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
-    use super::{dotnet_deps_without, parse_link_xml};
+    use super::{
+        build_illink_args, dotnet_deps_without, find_web_il_trim_tools, parse_link_xml, sha256, web_boot_config,
+        web_boot_feature_switches, web_boot_with_trimmed,
+    };
 
     #[test]
     fn parse_link_xml_extracts_assemblies_and_skips_comments() {
@@ -2744,5 +3320,128 @@ mod link_xml_tests {
             .as_object()
             .unwrap();
         assert!(nat.contains_key("coreclr.dll"));
+    }
+
+    #[test]
+    fn sha256_matches_nist_abc_vector() {
+        let digest = sha256(b"abc");
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn web_boot_with_trimmed_updates_sizes_hashes_and_drops_unused() {
+        let js = r#"var cfg = /*json-start*/{
+  "mainAssemblyName": "ZEngine.Web",
+  "resources": {
+    "hash": "sha256-old",
+    "wasmNative": [{"name": "dotnet.native.wasm", "hash": "sha256-nat"}],
+    "coreAssembly": [
+      {"name": "System.Private.CoreLib.wasm", "payloadSize": 1000, "hash": "sha256-oldcore"}
+    ],
+    "assembly": [
+      {"name": "ZEngine.wasm", "payloadSize": 500, "hash": "sha256-oldz"},
+      {"name": "Unused.wasm", "payloadSize": 999, "hash": "sha256-unused"}
+    ]
+  },
+  "runtimeConfig": {
+    "runtimeOptions": {
+      "configProperties": {
+        "System.Globalization.Invariant": true,
+        "System.Diagnostics.Debugger.IsSupported": false
+      }
+    }
+  }
+}/*json-end*/;"#;
+        let features = web_boot_feature_switches(js);
+        assert!(features.contains(&("System.Globalization.Invariant".into(), "true".into())));
+        assert!(features.contains(&("System.Diagnostics.Debugger.IsSupported".into(), "false".into())));
+        assert!(
+            features.contains(&("System.Text.Json.JsonSerializer.IsReflectionEnabledByDefault".into(), "true".into()))
+        );
+
+        let mut kept = HashMap::new();
+        kept.insert("System.Private.CoreLib.wasm".into(), (222u64, "sha256-newcore".into()));
+        kept.insert("ZEngine.wasm".into(), (111u64, "sha256-newz".into()));
+
+        let updated = web_boot_with_trimmed(js, &kept).expect("should rewrite boot config");
+        let (_, _, cfg) = web_boot_config(&updated).expect("valid boot json");
+        let core = cfg.pointer("/resources/coreAssembly").unwrap().as_array().unwrap();
+        assert_eq!(core.len(), 1);
+        assert_eq!(core[0]["payloadSize"], 222);
+        assert_eq!(core[0]["hash"], "sha256-newcore");
+
+        let asms = cfg.pointer("/resources/assembly").unwrap().as_array().unwrap();
+        assert_eq!(asms.len(), 1);
+        assert_eq!(asms[0]["name"], "ZEngine.wasm");
+        assert_eq!(asms[0]["payloadSize"], 111);
+        assert_eq!(asms[0]["hash"], "sha256-newz");
+
+        let res_hash = cfg.pointer("/resources/hash").unwrap().as_str().unwrap();
+        assert!(res_hash.starts_with("sha256-"));
+        assert_ne!(res_hash, "sha256-old");
+
+        // Missing coreAssembly must fail so the caller falls back.
+        kept.remove("System.Private.CoreLib.wasm");
+        assert!(web_boot_with_trimmed(js, &kept).is_none());
+    }
+
+    #[test]
+    fn find_web_il_trim_tools_discovers_or_reports_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let player = tmp.path().join("dotnet");
+        let exe_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        assert!(find_web_il_trim_tools(&player, &exe_dir, false).is_err());
+
+        let il = player.join("il");
+        let tools = il.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        for f in ["ZEngine.Web.dll", "ZEngine.dll", "System.Private.CoreLib.dll"] {
+            std::fs::write(il.join(f), b"stub").unwrap();
+        }
+        std::fs::write(tools.join("illink.dll"), b"stub").unwrap();
+        std::fs::write(tools.join("Microsoft.NET.WebAssembly.Webcil.dll"), b"stub").unwrap();
+
+        let found = find_web_il_trim_tools(&player, &exe_dir, false).expect("tools should be found");
+        assert_eq!(found.illink, tools.join("illink.dll"));
+        assert_eq!(found.webcil, tools.join("Microsoft.NET.WebAssembly.Webcil.dll"));
+        assert_eq!(found.il_dirs, vec![il]);
+    }
+
+    #[test]
+    fn build_illink_args_includes_roots_scripts_link_xml_and_features() {
+        let tmp = tempfile::tempdir().unwrap();
+        let il_dir = tmp.path().join("il");
+        let scripts_dir = tmp.path().join("scripts");
+        let out_dir = tmp.path().join("out");
+        std::fs::create_dir_all(&il_dir).unwrap();
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        let link_xml = tmp.path().join("link.xml");
+        std::fs::write(&link_xml, "<linker/>").unwrap();
+
+        let subs_xml = tmp.path().join("ILLink.Substitutions.WasmIntrinsics.xml");
+        std::fs::write(&subs_xml, "<linker/>").unwrap();
+
+        let args = build_illink_args(
+            &[il_dir],
+            &scripts_dir,
+            &["GameScripts.dll".into()],
+            &["System.Xml".into()],
+            &["System.Private.CoreLib".into()],
+            Some(&link_xml),
+            Some(&subs_xml),
+            &[("System.Globalization.Invariant".into(), "true".into())],
+            &out_dir,
+        );
+        assert!(args.windows(3).any(|w| w == ["-a", "ZEngine.Web", "all"]));
+        assert!(args.windows(3).any(|w| w == ["-a", "ZEngine", "all"]));
+        assert!(args.windows(3).any(|w| w == ["-a", "GameScripts", "all"]));
+        assert!(args.windows(3).any(|w| w == ["-a", "System.Xml", "all"]));
+        assert!(args.windows(3).any(|w| w == ["--action", "copy", "System.Private.CoreLib"]));
+        assert!(args.windows(2).any(|w| w[0] == "-x" && w[1].ends_with("link.xml")));
+        assert!(args.windows(2).any(|w| w[0] == "--substitutions" && w[1].ends_with("WasmIntrinsics.xml")));
+        assert!(args.windows(3).any(|w| w == ["--feature", "System.Globalization.Invariant", "true"]));
+        assert!(args.windows(2).any(|w| w == ["--trim-mode", "link"]));
     }
 }
