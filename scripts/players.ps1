@@ -22,7 +22,8 @@
 param(
     [Parameter(Mandatory = $true)][ValidateSet("linux-x64", "win-x64", "web", "web-mt")][string]$Rid,
     [string]$Prefix = "",
-    [ValidateSet("Release", "Debug")][string]$Config = "Release"
+    [ValidateSet("Release", "Debug")][string]$Config = "Release",
+    [switch]$WithFrameworkIl
 )
 
 $ErrorActionPreference = "Stop"
@@ -165,11 +166,33 @@ if ($Rid -eq "web" -or $Rid -eq "web-mt") {
                 & $dotnet @publishArgs
                 if ($LASTEXITCODE -ne 0) { throw "dotnet publish of managed/ZEngine.Web failed" }
                 $dotnetSubdir = if ($webMt) { "dotnet-mt" } else { "dotnet" }
+                $webIlCandidates = @(
+                    (Join-Path $tmp "publish/ZEngine.Web.dll"),
+                    (Join-Path $root "managed/ZEngine.Web/$webObjRel/Release/net11.0/ZEngine.Web.dll"),
+                    (Join-Path $root "managed/ZEngine.Web/bin/Release/net11.0/ZEngine.Web.dll")
+                )
+                $webIlDll = $webIlCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+                $zengineIlDll = Join-Path $tmp "zengine/ZEngine.dll"
                 # Also next to the cargo target folder, where an editor run from rust/target finds it.
                 foreach ($dir in @((Join-Path $out "dotnet"), (Join-Path $root "rust/target/$triple/$dotnetSubdir"))) {
                     if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
                     New-Item -ItemType Directory -Force $dir | Out-Null
                     Copy-Item -Recurse (Join-Path $tmp "publish/wwwroot/_framework") $dir
+                    $ilDir = Join-Path $dir "il"
+                    New-Item -ItemType Directory -Force $ilDir | Out-Null
+                    if ($webIlDll) { Copy-Item -Force $webIlDll (Join-Path $ilDir "ZEngine.Web.dll") }
+                    if (Test-Path $zengineIlDll) { Copy-Item -Force $zengineIlDll (Join-Path $ilDir "ZEngine.dll") }
+                    if ($WithFrameworkIl) {
+                        $packName = if ($webMt) { "Microsoft.NETCore.App.Runtime.Mono.multithread.browser-wasm" } else { "Microsoft.NETCore.App.Runtime.Mono.browser-wasm" }
+                        $packVer = Get-ChildItem (Join-Path $dotnetRoot "packs/$packName") -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
+                        if ($packVer) {
+                            $bwRoot = Join-Path $packVer.FullName "runtimes/browser-wasm"
+                            $libDir = Get-ChildItem (Join-Path $bwRoot "lib") -Directory -ErrorAction SilentlyContinue | Sort-Object Name | Select-Object -Last 1
+                            if ($libDir) { Copy-Item -Force (Join-Path $libDir.FullName "*.dll") $ilDir }
+                            $natCore = Join-Path $bwRoot "native/System.Private.CoreLib.dll"
+                            if (Test-Path $natCore) { Copy-Item -Force $natCore $ilDir }
+                        }
+                    }
                 }
             } finally {
                 if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }

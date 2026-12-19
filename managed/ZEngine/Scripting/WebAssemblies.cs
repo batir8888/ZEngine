@@ -2,9 +2,12 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 using System.Reflection.Metadata;
 using System.Reflection.Metadata.Ecma335;
 using System.Reflection.PortableExecutable;
+using System.Runtime.Loader;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace ZEngine
@@ -226,7 +229,7 @@ namespace ZEngine
             return char.IsLetter(token[0]) || token[0] == '_';
         }
 
-        static unsafe (string, List<string>) References(byte[] metadata)
+        internal static unsafe (string, List<string>) References(byte[] metadata)
         {
             fixed (byte* p = metadata)
             {
@@ -241,7 +244,7 @@ namespace ZEngine
         // the module's second data segment is the webcil image, a "WbIL" header, section headers (virtual size,
         // virtual address, raw size, raw offset) and the sections, among them the CLI header pointing at the
         // metadata. Null for a file that is no webcil assembly.
-        static byte[]? WebcilMetadata(byte[] wasm)
+        internal static byte[]? WebcilMetadata(byte[] wasm)
         {
             if (wasm.Length < 8 || wasm[0] != 0 || wasm[1] != (byte)'a' || wasm[2] != (byte)'s' || wasm[3] != (byte)'m')
                 return null;
@@ -303,6 +306,124 @@ namespace ZEngine
                 byte x = b[at++];
                 v |= (uint)(x & 0x7F) << shift;
                 if ((x & 0x80) == 0) return v;
+            }
+        }
+
+        static readonly object s_webcilLock = new();
+        static string? s_webcilPath;
+        static MethodInfo? s_webcilFromPe;
+        static MethodInfo? s_webcilConvert;
+
+        static (MethodInfo fromPe, MethodInfo convert) LoadWebcilMethods(string converterDll)
+        {
+            lock (s_webcilLock)
+            {
+                if (s_webcilFromPe != null && s_webcilConvert != null &&
+                    string.Equals(s_webcilPath, converterDll, StringComparison.OrdinalIgnoreCase))
+                    return (s_webcilFromPe, s_webcilConvert);
+
+                Assembly asm = AssemblyLoadContext.Default.LoadFromAssemblyPath(Path.GetFullPath(converterDll));
+                Type? convType = asm.GetType("Microsoft.NET.WebAssembly.Webcil.WebcilConverter");
+                if (convType == null)
+                    throw new InvalidOperationException("WebcilConverter type not found in " + converterDll);
+
+                MethodInfo? fromPe = null;
+                foreach (MethodInfo m in convType.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (m.Name != "FromPortableExecutable") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    if (ps.Length >= 2 && ps[0].ParameterType == typeof(string) && ps[1].ParameterType == typeof(string))
+                    {
+                        bool restOptional = true;
+                        for (int i = 2; i < ps.Length; i++)
+                            if (!ps[i].HasDefaultValue) { restOptional = false; break; }
+                        if (restOptional) { fromPe = m; break; }
+                    }
+                }
+                if (fromPe == null)
+                    throw new InvalidOperationException("WebcilConverter.FromPortableExecutable(string, string, ...) not found");
+
+                MethodInfo? convert = null;
+                foreach (MethodInfo m in convType.GetMethods(BindingFlags.Public | BindingFlags.Instance))
+                {
+                    if (m.Name != "ConvertToWebcil") continue;
+                    ParameterInfo[] ps = m.GetParameters();
+                    bool allOptional = true;
+                    for (int i = 0; i < ps.Length; i++)
+                        if (!ps[i].HasDefaultValue) { allOptional = false; break; }
+                    if (allOptional) { convert = m; break; }
+                }
+                if (convert == null)
+                    throw new InvalidOperationException("WebcilConverter.ConvertToWebcil() not found");
+
+                s_webcilPath = converterDll;
+                s_webcilFromPe = fromPe;
+                s_webcilConvert = convert;
+                return (fromPe, convert);
+            }
+        }
+
+        static object?[] BuildArgs(MethodInfo m, params object?[] prefix)
+        {
+            ParameterInfo[] ps = m.GetParameters();
+            var args = new object?[ps.Length];
+            for (int i = 0; i < prefix.Length; i++) args[i] = prefix[i];
+            for (int i = prefix.Length; i < ps.Length; i++) args[i] = ps[i].DefaultValue;
+            return args;
+        }
+
+        // Converts all managed .dll files in `inputDir` (excluding `skip`) to webcil .wasm files in `outputDir`.
+        // Returns {"sizes": {"Foo.wasm": 1234}, "hashes": {"Foo.wasm": "sha256-..."}} or {"error": "..."}.
+        internal static string ConvertToWebcil(JsonElement root)
+        {
+            try
+            {
+                string converter = root.GetProperty("converter").GetString() ?? "";
+                string inputDir = root.GetProperty("inputDir").GetString() ?? "";
+                string outputDir = root.GetProperty("outputDir").GetString() ?? "";
+                var skip = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (root.TryGetProperty("skip", out JsonElement skipEl) && skipEl.ValueKind == JsonValueKind.Array)
+                    foreach (JsonElement item in skipEl.EnumerateArray())
+                        if (item.GetString() is string s && !string.IsNullOrEmpty(s)) skip.Add(s);
+
+                var (fromPe, convert) = LoadWebcilMethods(converter);
+                Directory.CreateDirectory(outputDir);
+                var sizes = new Dictionary<string, long>(StringComparer.Ordinal);
+                var hashes = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (string dll in Directory.GetFiles(inputDir, "*.dll"))
+                {
+                    string fileName = Path.GetFileName(dll);
+                    if (skip.Contains(fileName)) continue;
+                    string wasmName = Path.GetFileNameWithoutExtension(dll) + ".wasm";
+                    string wasmPath = Path.Combine(outputDir, wasmName);
+                    object? conv = fromPe.Invoke(null, BuildArgs(fromPe, dll, wasmPath));
+                    if (conv == null)
+                        throw new InvalidOperationException("FromPortableExecutable returned null for " + fileName);
+                    try
+                    {
+                        convert.Invoke(conv, BuildArgs(convert));
+                    }
+                    finally
+                    {
+                        (conv as IDisposable)?.Dispose();
+                    }
+                    byte[] bytes = File.ReadAllBytes(wasmPath);
+                    sizes[wasmName] = bytes.LongLength;
+                    hashes[wasmName] = "sha256-" + Convert.ToBase64String(SHA256.HashData(bytes));
+                }
+                return JsonSerializer.Serialize(new Dictionary<string, object>
+                {
+                    ["sizes"] = sizes,
+                    ["hashes"] = hashes,
+                });
+            }
+            catch (TargetInvocationException tie) when (tie.InnerException != null)
+            {
+                return "{\"error\":" + JsonSerializer.Serialize(tie.InnerException.Message) + "}";
+            }
+            catch (Exception e)
+            {
+                return "{\"error\":" + JsonSerializer.Serialize(e.Message) + "}";
             }
         }
     }
