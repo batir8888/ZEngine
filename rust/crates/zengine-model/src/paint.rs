@@ -1,14 +1,18 @@
 //! Surface-space PBR painting. Rasterise UV triangles back to local positions so one
 //! stroke spans seams. Recipes retain the layers, GLB consumers just need the final PNG.
 
-use image::{Rgb, RgbImage};
+use image::{Rgb, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
-use zengine_math::{Vec2, Vec3};
+use std::collections::BTreeMap;
+use zengine_core::FastMap;
+use zengine_math::{Aabb, Vec2, Vec3};
 
-use crate::bake::{dilate_image, encode_png};
+use crate::bake::{dilate_image, dilate_image_subregion, encode_png};
 use crate::bmesh::triangulate_polygon_indices;
 use crate::document::TextureSlot;
 use crate::multires;
+use crate::ops::Axis;
+use crate::recipe::RecipeStep;
 use crate::stroke::{BrushPath, Footprint, Texel};
 use crate::{BMesh, EmbeddedTexture, FaceId, ModelDocument, ModelError, ModelMaterial, Result};
 
@@ -187,10 +191,155 @@ pub enum Tool {
     Desaturate,
 }
 
+/// Axis-aligned pixel rectangle `[x, y, width, height]` tracking modified texels (M-108).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirtyRect {
+    min_x: u32,
+    min_y: u32,
+    max_x: u32,
+    max_y: u32,
+    empty: bool,
+}
+
+impl DirtyRect {
+    pub fn empty() -> Self {
+        Self { min_x: u32::MAX, min_y: u32::MAX, max_x: 0, max_y: 0, empty: true }
+    }
+
+    #[inline]
+    pub fn include(&mut self, x: u32, y: u32) {
+        if self.empty {
+            self.min_x = x;
+            self.min_y = y;
+            self.max_x = x;
+            self.max_y = y;
+            self.empty = false;
+        } else {
+            self.min_x = self.min_x.min(x);
+            self.min_y = self.min_y.min(y);
+            self.max_x = self.max_x.max(x);
+            self.max_y = self.max_y.max(y);
+        }
+    }
+
+    pub fn union(&mut self, other: Self) {
+        if other.empty {
+            return;
+        }
+        self.include(other.min_x, other.min_y);
+        self.include(other.max_x, other.max_y);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.empty
+    }
+
+    pub fn to_array(&self) -> [u32; 4] {
+        if self.empty {
+            [0, 0, 0, 0]
+        } else {
+            [self.min_x, self.min_y, self.max_x - self.min_x + 1, self.max_y - self.min_y + 1]
+        }
+    }
+
+    pub fn expanded(&self, pad: u32, size: u32) -> (u32, u32, u32, u32) {
+        if self.empty || size == 0 {
+            return (0, 0, 0, 0);
+        }
+        let x0 = self.min_x.saturating_sub(pad);
+        let y0 = self.min_y.saturating_sub(pad);
+        let x1 = (self.max_x + pad + 1).min(size);
+        let y1 = (self.max_y + pad + 1).min(size);
+        (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct PaintReport {
     pub painted_texels: usize,
     pub texture: usize,
     pub material: usize,
+    /// Bounding box `[x, y, width, height]` of modified texels (before padding dilation).
+    pub dirty_rect: [u32; 4],
+}
+
+/// Report returned by batched paint replay (`execute_paint_batch` / `edit_paint_revision`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BatchReport {
+    pub steps_applied: usize,
+    pub painted_texels: usize,
+    pub dirty_rects: BTreeMap<usize, [u32; 4]>,
+}
+
+/// Deferred PNG image cache for batching consecutive paint operations without
+/// re-decoding and re-encoding PNGs between strokes (M-108).
+#[derive(Default)]
+pub(crate) struct PaintBatch {
+    images: FastMap<usize, (RgbImage, Option<RgbaImage>, String)>,
+    dirty: BTreeMap<usize, DirtyRect>,
+}
+
+impl PaintBatch {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn take_or_decode(
+        &mut self,
+        doc: &ModelDocument,
+        tex_idx: usize,
+        size: u32,
+    ) -> Result<(RgbImage, Option<RgbaImage>)> {
+        if let Some((img, alpha, _)) = self.images.remove(&tex_idx) {
+            if img.width() != size || img.height() != size {
+                self.images.insert(tex_idx, (img, alpha, String::new()));
+                return Err(ModelError::invalid("use the current texture size, or specify base to start a new atlas"));
+            }
+            return Ok((img, alpha));
+        }
+        let tex = doc.textures.get(tex_idx).ok_or_else(|| ModelError::invalid("missing embedded paint map"))?;
+        let src = image::load_from_memory(&tex.png_bytes).map_err(|e| ModelError::io(e.to_string()))?;
+        if src.width() != size || src.height() != size {
+            return Err(ModelError::invalid("use the current texture size, or specify base to start a new atlas"));
+        }
+        let alpha = src.color().has_alpha().then(|| src.to_rgba8());
+        Ok((src.to_rgb8(), alpha))
+    }
+
+    fn store(&mut self, tex_idx: usize, img: RgbImage, alpha: Option<RgbaImage>, name: String, dirty: DirtyRect) {
+        self.images.insert(tex_idx, (img, alpha, name));
+        self.dirty.entry(tex_idx).or_insert_with(DirtyRect::empty).union(dirty);
+    }
+
+    pub(crate) fn flush(self, doc: &mut ModelDocument) -> Result<BTreeMap<usize, [u32; 4]>> {
+        let mut out_dirty = BTreeMap::new();
+        for (idx, rect) in self.dirty {
+            out_dirty.insert(idx, rect.to_array());
+        }
+        let mut sorted: Vec<_> = self.images.into_iter().collect();
+        sorted.sort_unstable_by_key(|(idx, _)| *idx);
+        for (tex_idx, (img, alpha, name)) in sorted {
+            let png_bytes = if let Some(mut rgba) = alpha {
+                for (dst, src) in rgba.pixels_mut().zip(img.pixels()) {
+                    dst.0[..3].copy_from_slice(&src.0);
+                }
+                let mut out = std::io::Cursor::new(Vec::new());
+                rgba.write_to(&mut out, image::ImageFormat::Png).map_err(|e| ModelError::io(e.to_string()))?;
+                out.into_inner()
+            } else {
+                encode_png(&img)?
+            };
+            let tex = EmbeddedTexture { name, mime: "image/png".into(), png_bytes };
+            if tex_idx == doc.textures.len() {
+                doc.textures.push(tex);
+            } else if tex_idx < doc.textures.len() {
+                doc.textures[tex_idx] = tex;
+            } else {
+                return Err(ModelError::invalid("paint batch texture index out of range"));
+            }
+        }
+        Ok(out_dirty)
+    }
 }
 
 impl Stroke {
@@ -235,17 +384,108 @@ fn cross(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
 }
 
-fn raster(
+fn mirror_pt(p: Vec3, axis: Axis) -> Vec3 {
+    match axis {
+        Axis::X => Vec3::new(-p.x, p.y, p.z),
+        Axis::Y => Vec3::new(p.x, -p.y, p.z),
+        Axis::Z => Vec3::new(p.x, p.y, -p.z),
+    }
+}
+
+fn aabb_overlaps(a: &Aabb, b: &Aabb) -> bool {
+    a.min.x <= b.max.x
+        && a.max.x >= b.min.x
+        && a.min.y <= b.max.y
+        && a.max.y >= b.min.y
+        && a.min.z <= b.max.z
+        && a.max.z >= b.min.z
+}
+
+fn aabb_contains(a: &Aabb, p: Vec3) -> bool {
+    p.x >= a.min.x && p.x <= a.max.x && p.y >= a.min.y && p.y <= a.max.y && p.z >= a.min.z && p.z <= a.max.z
+}
+
+/// Computes a conservative 3D bounding box covering all strokes in `layers` when safe to cull
+/// (3D surface painting without global/neighborhood tools like Gradient, Clone, Smudge, Mix, Blur, Sharpen, Wear, Decal).
+fn layers_3d_bounds(layers: &[Layer], projector: Option<&crate::screen::Projector>) -> Option<Aabb> {
+    if projector.is_some() || layers.is_empty() {
+        return None;
+    }
+    let mut bb = Aabb::default();
+    let mut any = false;
+    fn visit(layers: &[Layer], bb: &mut Aabb, any: &mut bool) -> bool {
+        for layer in layers {
+            if !layer.layers.is_empty() && !visit(&layer.layers, bb, any) {
+                return false;
+            }
+            for s in &layer.strokes {
+                if !matches!(s.tool, Tool::Brush | Tool::Invert | Tool::Desaturate)
+                    || s.wear.is_some()
+                    || s.decal.is_some()
+                    || s.path.points.is_empty()
+                {
+                    return false;
+                }
+                let base_r = s.path.radius.max(s.path.radii.iter().copied().fold(0.0f32, f32::max));
+                if !base_r.is_finite() || base_r <= 0.0 {
+                    return false;
+                }
+                let mut scatter = 0.0f32;
+                let mut size_mult = 1.0f32;
+                if let Some(pl) = &s.stroke {
+                    let default_scatter = if pl.mode == Mode::Spray { 1.0 } else { 0.0 };
+                    scatter = pl.scatter.unwrap_or(default_scatter).max(0.0);
+                    if let Some(dyn_) = &pl.dynamics {
+                        for c in &dyn_.curves {
+                            if c.target == Target::Size {
+                                for &[_, y] in &c.points {
+                                    if y.is_finite() {
+                                        size_mult = size_mult.max(y);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // Extra margin accounts for finite alpha stamp extent and scatter.
+                let pad = Vec3::ONE * (base_r * size_mult * (1.0 + scatter + 0.15) + 1e-3);
+                for &pt in &s.path.points {
+                    let p = Vec3::new(pt[0], pt[1], pt[2]);
+                    if !p.length().is_finite() {
+                        return false;
+                    }
+                    bb.encapsulate_point(p - pad);
+                    bb.encapsulate_point(p + pad);
+                    if let Some(axis) = s.path.symmetry {
+                        let mp = mirror_pt(p, axis);
+                        bb.encapsulate_point(mp - pad);
+                        bb.encapsulate_point(mp + pad);
+                    }
+                    *any = true;
+                }
+            }
+        }
+        true
+    }
+    if visit(layers, &mut bb, &mut any) && any { Some(bb) } else { None }
+}
+
+/// Reusable rasterized UV samples + optional full coverage mask shared across channels of a `PbrPaint`.
+struct Rasterized {
+    samples: Vec<composite::Sample>,
+    full_mask: Option<Vec<bool>>,
+}
+
+fn rasterize_samples(
     mesh: &BMesh,
     faces: &[FaceId],
-    opts: &Paint,
-    img: &mut RgbImage,
+    size: u32,
     projector: Option<&crate::screen::Projector>,
-    cache: Option<&CoverageCache>,
-) -> Result<usize> {
+    bounds: Option<Aabb>,
+) -> Result<Rasterized> {
     let mut samples = Vec::new();
-    let size = opts.size;
-    let mut mask = vec![false; (size * size) as usize];
+    let mut full_mask = bounds.is_none().then(|| vec![false; (size * size) as usize]);
+    let mut sparse_seen: FastMap<(u32, u32), ()> = FastMap::default();
     let mut normals = vec![Vec3::ZERO; mesh.vert_slots()];
     for id in mesh.vert_ids() {
         normals[id.0 as usize] = mesh.vert_normal(id);
@@ -267,8 +507,17 @@ fn raster(
                 )));
             }
             let p = ids.map(|i| mesh.pos(face.verts[i]));
+            if let Some(bb) = &bounds {
+                let mut tri_bb = Aabb::default();
+                tri_bb.encapsulate_point(p[0]);
+                tri_bb.encapsulate_point(p[1]);
+                tri_bb.encapsulate_point(p[2]);
+                if !aabb_overlaps(&tri_bb, bb) {
+                    continue;
+                }
+            }
             let n = ids.map(|i| if face.smooth { normals[face.verts[i].0 as usize] } else { normal });
-            let min = |a: f32, b: f32, c: f32| a.min(b).min(c).floor() as u32;
+            let min = |a: f32, b: f32, c: f32| a.min(b).min(c).floor().max(0.0) as u32;
             let max = |a: f32, b: f32, c: f32| (a.max(b).max(c).ceil() as u32).min(size);
             for y in min(a.y, b.y, c.y)..max(a.y, b.y, c.y) {
                 for x in min(a.x, b.x, c.x)..max(a.x, b.x, c.x) {
@@ -279,17 +528,33 @@ fn raster(
                     if u.min(v).min(w) < -1e-5 {
                         continue;
                     }
-                    let idx = (y * size + x) as usize;
-                    if mask[idx] {
-                        if u.min(v).min(w) > 1e-4 {
-                            return Err(ModelError::invalid(format!(
-                                "overlapping UVs at texel ({x},{y}), unwrap before paint"
-                            )));
-                        }
-                        continue;
-                    }
-                    mask[idx] = true;
                     let point = p[0] * u + p[1] * v + p[2] * w;
+                    if let Some(mask) = full_mask.as_mut() {
+                        let idx = (y * size + x) as usize;
+                        if mask[idx] {
+                            if u.min(v).min(w) > 1e-4 {
+                                return Err(ModelError::invalid(format!(
+                                    "overlapping UVs at texel ({x},{y}), unwrap before paint"
+                                )));
+                            }
+                            continue;
+                        }
+                        mask[idx] = true;
+                    } else {
+                        if let Some(bb) = &bounds
+                            && !aabb_contains(bb, point)
+                        {
+                            continue;
+                        }
+                        if sparse_seen.insert((x, y), ()).is_some() {
+                            if u.min(v).min(w) > 1e-4 {
+                                return Err(ModelError::invalid(format!(
+                                    "overlapping UVs at texel ({x},{y}), unwrap before paint"
+                                )));
+                            }
+                            continue;
+                        }
+                    }
                     let sn = (n[0] * u + n[1] * v + n[2] * w).normalize();
                     let (sample, alpha) = if let Some(camera) = projector {
                         let Some(pixel) = camera.project(point) else { continue };
@@ -303,23 +568,126 @@ fn raster(
             }
         }
     }
-    let count = composite::apply(mesh, opts, img, projector, &samples, cache)?;
-    if count == 0 {
-        return Err(ModelError::selection("no painted texels: check the path, facing, material, mask and UV density"));
-    }
-    dilate_image(img, &mask, opts.padding);
-    if opts.channel == Channel::Normal && opts.padding > 0 {
-        for (pixel, covered) in img.pixels_mut().zip(mask) {
-            if !covered {
-                pixel.0 = opts.channel.encode(pixel.0.map(|x| x as f32 / 255.0));
+    Ok(Rasterized { samples, full_mask })
+}
+
+/// Builds a UV coverage mask strictly for the subregion `[x0..x0+sw, y0..y0+sh]` for fast local dilation.
+fn rasterize_subregion_mask(
+    mesh: &BMesh,
+    faces: &[FaceId],
+    size: u32,
+    x0: u32,
+    y0: u32,
+    sw: u32,
+    sh: u32,
+) -> Vec<bool> {
+    let mut sub_mask = vec![false; (sw * sh) as usize];
+    let (x1, y1) = (x0 + sw, y0 + sh);
+    for &fid in faces {
+        let face = mesh.face(fid).unwrap();
+        let normal = mesh.face_normal(fid);
+        for ids in triangulate_polygon_indices(mesh, &face.verts, normal) {
+            let [a, b, c] = ids.map(|i| face.loops[i].uv * size as f32);
+            let area = cross(b - a, c - a);
+            if area.abs() < 1e-8 {
+                continue;
+            }
+            let min_x = (a.x.min(b.x).min(c.x).floor().max(0.0) as u32).max(x0);
+            let max_x = (a.x.max(b.x).max(c.x).ceil() as u32).min(x1);
+            let min_y = (a.y.min(b.y).min(c.y).floor().max(0.0) as u32).max(y0);
+            let max_y = (a.y.max(b.y).max(c.y).ceil() as u32).min(y1);
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
+            for y in min_y..max_y {
+                for x in min_x..max_x {
+                    let pt = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let u = cross(b - pt, c - pt) / area;
+                    let v = cross(c - pt, a - pt) / area;
+                    let w = 1.0 - u - v;
+                    if u.min(v).min(w) >= -1e-5 {
+                        sub_mask[((y - y0) * sw + (x - x0)) as usize] = true;
+                    }
+                }
             }
         }
     }
-    Ok(count)
+    sub_mask
+}
+
+fn raster(
+    mesh: &BMesh,
+    faces: &[FaceId],
+    opts: &Paint,
+    img: &mut RgbImage,
+    projector: Option<&crate::screen::Projector>,
+    cache: Option<&CoverageCache>,
+    precomputed: Option<&Rasterized>,
+) -> Result<(usize, DirtyRect)> {
+    let owned;
+    let rast = if let Some(r) = precomputed {
+        r
+    } else {
+        let bounds = layers_3d_bounds(&opts.layers, projector);
+        owned = rasterize_samples(mesh, faces, opts.size, projector, bounds)?;
+        &owned
+    };
+    let (count, dirty) = composite::apply(mesh, opts, img, projector, &rast.samples, cache)?;
+    if count == 0 {
+        return Err(ModelError::selection("no painted texels: check the path, facing, material, mask and UV density"));
+    }
+    if opts.padding > 0 {
+        if let Some(mask) = &rast.full_mask {
+            let (x0, y0, sw, sh) = dirty.expanded(opts.padding, opts.size);
+            if sw * sh * 2 < opts.size * opts.size {
+                let mut sub_mask = vec![false; (sw * sh) as usize];
+                for sy in 0..sh {
+                    let src_row = ((y0 + sy) * opts.size + x0) as usize;
+                    let dst_row = (sy * sw) as usize;
+                    sub_mask[dst_row..dst_row + sw as usize].copy_from_slice(&mask[src_row..src_row + sw as usize]);
+                }
+                dilate_image_subregion(img, &sub_mask, opts.padding, x0, y0, sw, sh);
+                if opts.channel == Channel::Normal {
+                    for sy in 0..sh {
+                        for sx in 0..sw {
+                            if !sub_mask[(sy * sw + sx) as usize] {
+                                let p = img.get_pixel_mut(x0 + sx, y0 + sy);
+                                p.0 = opts.channel.encode(p.0.map(|x| x as f32 / 255.0));
+                            }
+                        }
+                    }
+                }
+            } else {
+                dilate_image(img, mask, opts.padding);
+                if opts.channel == Channel::Normal {
+                    for (pixel, &covered) in img.pixels_mut().zip(mask) {
+                        if !covered {
+                            pixel.0 = opts.channel.encode(pixel.0.map(|x| x as f32 / 255.0));
+                        }
+                    }
+                }
+            }
+        } else {
+            let (x0, y0, sw, sh) = dirty.expanded(opts.padding, opts.size);
+            let sub_mask = rasterize_subregion_mask(mesh, faces, opts.size, x0, y0, sw, sh);
+            dilate_image_subregion(img, &sub_mask, opts.padding, x0, y0, sw, sh);
+            if opts.channel == Channel::Normal {
+                for sy in 0..sh {
+                    for sx in 0..sw {
+                        if !sub_mask[(sy * sw + sx) as usize] {
+                            let p = img.get_pixel_mut(x0 + sx, y0 + sy);
+                            p.0 = opts.channel.encode(p.0.map(|x| x as f32 / 255.0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((count, dirty))
 }
 
 pub fn paint(doc: &mut ModelDocument, part: Option<&str>, opts: &Paint) -> Result<PaintReport> {
-    paint_inner(doc, part, opts, None, None)
+    paint_inner(doc, part, opts, None, None, None, None)
 }
 
 pub fn project(doc: &mut ModelDocument, part: &str, opts: &Paint, frame: &crate::screen::Frame) -> Result<PaintReport> {
@@ -329,15 +697,43 @@ pub fn project(doc: &mut ModelDocument, part: &str, opts: &Paint, frame: &crate:
     let projector = frame.prepare(doc, part)?;
     let mut opts = opts.clone();
     opts.level = Some(0);
-    paint_inner(doc, Some(part), &opts, Some(&projector), None)
+    paint_inner(doc, Some(part), &opts, Some(&projector), None, None, None)
 }
 
+pub(crate) fn paint_batched(
+    doc: &mut ModelDocument,
+    part: Option<&str>,
+    opts: &Paint,
+    batch: &mut PaintBatch,
+) -> Result<PaintReport> {
+    paint_inner(doc, part, opts, None, None, None, Some(batch))
+}
+
+pub(crate) fn project_batched(
+    doc: &mut ModelDocument,
+    part: &str,
+    opts: &Paint,
+    frame: &crate::screen::Frame,
+    batch: &mut PaintBatch,
+) -> Result<PaintReport> {
+    if opts.level.unwrap_or(0) != 0 {
+        return Err(ModelError::invalid("project onto the base cage with level 0"));
+    }
+    let projector = frame.prepare(doc, part)?;
+    let mut opts = opts.clone();
+    opts.level = Some(0);
+    paint_inner(doc, Some(part), &opts, Some(&projector), None, None, Some(batch))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_inner(
     doc: &mut ModelDocument,
     part: Option<&str>,
     opts: &Paint,
     projector: Option<&crate::screen::Projector>,
     cache: Option<&CoverageCache>,
+    precomputed: Option<&Rasterized>,
+    mut batch: Option<&mut PaintBatch>,
 ) -> Result<PaintReport> {
     if !(16..=4096).contains(&opts.size) || opts.padding > 32 {
         return Err(ModelError::invalid("paint size must be 16..4096 and padding 0..32"));
@@ -384,15 +780,23 @@ fn paint_inner(
         (_, Some(base)) => RgbImage::from_pixel(opts.size, opts.size, Rgb(base)),
         (None, None) => RgbImage::from_pixel(opts.size, opts.size, Rgb(blank)),
         (Some(TextureSlot::Embedded(i)), None) => {
-            let tex = doc.textures.get(*i).ok_or_else(|| ModelError::invalid("missing embedded paint map"))?;
-            let src = image::load_from_memory(&tex.png_bytes).map_err(|e| ModelError::io(e.to_string()))?;
-            if src.width() != opts.size || src.height() != opts.size {
-                return Err(ModelError::invalid("use the current texture size, or specify base to start a new atlas"));
+            if let Some(b) = batch.as_deref_mut() {
+                let (decoded, a) = b.take_or_decode(doc, *i, opts.size)?;
+                alpha = a;
+                decoded
+            } else {
+                let tex = doc.textures.get(*i).ok_or_else(|| ModelError::invalid("missing embedded paint map"))?;
+                let src = image::load_from_memory(&tex.png_bytes).map_err(|e| ModelError::io(e.to_string()))?;
+                if src.width() != opts.size || src.height() != opts.size {
+                    return Err(ModelError::invalid(
+                        "use the current texture size, or specify base to start a new atlas",
+                    ));
+                }
+                if src.color().has_alpha() {
+                    alpha = Some(src.to_rgba8());
+                }
+                src.to_rgb8()
             }
-            if src.color().has_alpha() {
-                alpha = Some(src.to_rgba8());
-            }
-            src.to_rgb8()
         }
         (Some(TextureSlot::Path(_)), None) => {
             return Err(ModelError::invalid("embed the source texture before painting it"));
@@ -416,7 +820,7 @@ fn paint_inner(
             pixel.0 = [byte; 3];
         }
     }
-    let painted_texels = raster(mesh, &faces, opts, &mut img, projector, cache)?;
+    let (painted_texels, dirty) = raster(mesh, &faces, opts, &mut img, projector, cache, precomputed)?;
     if let Some((original, index, _)) = packed {
         for (dst, src) in img.pixels_mut().zip(original.pixels()) {
             let byte = dst[0];
@@ -457,20 +861,7 @@ fn paint_inner(
         }
         _ => doc.textures.len(),
     };
-    let tex = EmbeddedTexture {
-        name: format!("{}_{}_{material}", target.name, channel.name()),
-        mime: "image/png".into(),
-        png_bytes: if let Some(mut rgba) = alpha {
-            for (dst, src) in rgba.pixels_mut().zip(img.pixels()) {
-                dst.0[..3].copy_from_slice(&src.0);
-            }
-            let mut out = std::io::Cursor::new(Vec::new());
-            rgba.write_to(&mut out, image::ImageFormat::Png).map_err(|e| ModelError::io(e.to_string()))?;
-            out.into_inner()
-        } else {
-            encode_png(&img)?
-        },
-    };
+    let tex_name = format!("{}_{}_{material}", target.name, channel.name());
     if shared {
         let mut copy = mat.clone();
         copy.name = format!("{}_{}", copy.name, target.name);
@@ -483,10 +874,36 @@ fn paint_inner(
             }
         }
     }
-    if texture == doc.textures.len() {
-        doc.textures.push(tex);
+    if let Some(b) = batch {
+        if texture == doc.textures.len() {
+            // Reserve slot with a lightweight placeholder until `batch.flush(doc)` encodes the PNG once.
+            doc.textures.push(EmbeddedTexture {
+                name: tex_name.clone(),
+                mime: "image/png".into(),
+                png_bytes: Vec::new(),
+            });
+        }
+        b.store(texture, img, alpha, tex_name, dirty);
     } else {
-        doc.textures[texture] = tex;
+        let tex = EmbeddedTexture {
+            name: tex_name,
+            mime: "image/png".into(),
+            png_bytes: if let Some(mut rgba) = alpha {
+                for (dst, src) in rgba.pixels_mut().zip(img.pixels()) {
+                    dst.0[..3].copy_from_slice(&src.0);
+                }
+                let mut out = std::io::Cursor::new(Vec::new());
+                rgba.write_to(&mut out, image::ImageFormat::Png).map_err(|e| ModelError::io(e.to_string()))?;
+                out.into_inner()
+            } else {
+                encode_png(&img)?
+            },
+        };
+        if texture == doc.textures.len() {
+            doc.textures.push(tex);
+        } else {
+            doc.textures[texture] = tex;
+        }
     }
     let m = &mut doc.materials[material];
     let target = Some(TextureSlot::Embedded(texture));
@@ -516,7 +933,7 @@ fn paint_inner(
             m.occlusion_strength = 1.;
         }
     }
-    Ok(PaintReport { painted_texels, texture, material })
+    Ok(PaintReport { painted_texels, texture, material, dirty_rect: dirty.to_array() })
 }
 
 fn apply_map_strength(img: &mut RgbImage, m: &ModelMaterial, channel: Channel) {
@@ -667,11 +1084,78 @@ pub struct PbrPaint {
 }
 impl PbrPaint {
     pub fn apply(&self, doc: &mut ModelDocument) -> Result<std::collections::BTreeMap<String, usize>> {
+        let mut batch = PaintBatch::new();
+        // Stage without cloning `doc.history` (can be large) while keeping full atomic rollback on any channel error.
+        let history = std::mem::take(&mut doc.history);
         let mut staged = doc.clone();
+        doc.history = history;
+        let report = self.apply_into(&mut staged, &mut batch)?;
+        batch.flush(&mut staged)?;
+        staged.history = std::mem::take(&mut doc.history);
+        *doc = staged;
+        Ok(report)
+    }
+
+    pub(crate) fn apply_into(
+        &self,
+        doc: &mut ModelDocument,
+        batch: &mut PaintBatch,
+    ) -> Result<std::collections::BTreeMap<String, usize>> {
+        if !(16..=4096).contains(&self.size) || self.padding > 32 {
+            return Err(ModelError::invalid("paint size must be 16..4096 and padding 0..32"));
+        }
         let mut material = self.material;
         let mut report = std::collections::BTreeMap::new();
         let projector = self.frame.as_ref().map(|frame| frame.prepare(doc, &self.part)).transpose()?;
         let cache = CoverageCache::new();
+
+        // Precompute UV samples ONCE for all active channels of this PBR stroke.
+        let level_opt = projector.as_ref().map(|_| 0);
+        let precomputed = {
+            let target = doc.part_or_default(Some(&self.part))?;
+            let evaluated;
+            let mesh = if let Some(s) = multires::stack(target) {
+                evaluated = s.evaluate(&target.mesh, level_opt.unwrap_or(s.layers.len()))?;
+                &evaluated
+            } else {
+                &target.mesh
+            };
+            let faces: Vec<_> = mesh.face_ids().filter(|&f| mesh.face(f).unwrap().material == material).collect();
+            if faces.is_empty() {
+                return Err(ModelError::selection("no faces with requested paint material"));
+            }
+            let sample_layer = Layer {
+                name: "PBR".into(),
+                blend: Blend::Normal,
+                opacity: 1.,
+                mask_tag: self.mask_tag.clone(),
+                strokes: vec![Stroke {
+                    brush: self.brush.clone(),
+                    stroke: self.stroke.clone(),
+                    wear: self.wear.clone(),
+                    decal: None,
+                    color: self.albedo,
+                    value: self.roughness,
+                    normal: self.normal,
+                    opacity: self.opacity,
+                    path: self.path.clone(),
+                    tool: Tool::Brush,
+                    source: None,
+                    end_color: None,
+                    end_value: None,
+                    pickup: pickup(),
+                    sigma: sigma(),
+                    stabilize: self.stabilize,
+                    alpha: self.alpha.clone(),
+                }],
+                layers: vec![],
+                clip: None,
+            };
+            let bounds = layers_3d_bounds(std::slice::from_ref(&sample_layer), projector.as_ref());
+            rasterize_samples(mesh, &faces, self.size, projector.as_ref(), bounds)?
+        };
+
+        let mut dirty_union = DirtyRect::empty();
         for (channel, color, normal, value) in [
             (Channel::Albedo, self.albedo, None, None),
             (Channel::Emissive, self.emissive, None, None),
@@ -719,19 +1203,75 @@ impl PbrPaint {
                 base_value: None,
                 size: self.size,
                 padding: self.padding,
-                level: projector.as_ref().map(|_| 0),
+                level: level_opt,
                 layers: vec![layer],
             };
-            let r = paint_inner(&mut staged, Some(&self.part), &opts, projector.as_ref(), Some(&cache))?;
+            let r = paint_inner(
+                doc,
+                Some(&self.part),
+                &opts,
+                projector.as_ref(),
+                Some(&cache),
+                Some(&precomputed),
+                Some(batch),
+            )?;
             material = r.material as u16;
+            if r.dirty_rect[2] > 0 && r.dirty_rect[3] > 0 {
+                dirty_union.include(r.dirty_rect[0], r.dirty_rect[1]);
+                dirty_union.include(r.dirty_rect[0] + r.dirty_rect[2] - 1, r.dirty_rect[1] + r.dirty_rect[3] - 1);
+            }
             report.insert(channel.name().into(), r.texture);
             report.insert("painted_texels".into(), r.painted_texels);
         }
         if report.is_empty() {
             return Err(ModelError::invalid("select at least one PBR channel"));
         }
+        let dr = dirty_union.to_array();
+        report.insert("dirty_x".into(), dr[0] as usize);
+        report.insert("dirty_y".into(), dr[1] as usize);
+        report.insert("dirty_w".into(), dr[2] as usize);
+        report.insert("dirty_h".into(), dr[3] as usize);
         report.insert("material".into(), material as usize);
-        *doc = staged;
         Ok(report)
     }
+}
+
+/// Executes a sequence of paint operations (`Paint`, `ProjectPaint`, `PbrPaint`) atomically in a single
+/// deferred PNG batch, avoiding intermediate PNG decode/encode overhead (M-108).
+pub fn execute_paint_batch(doc: &mut ModelDocument, steps: &[RecipeStep]) -> Result<BatchReport> {
+    if steps.is_empty() {
+        return Ok(BatchReport::default());
+    }
+    let history = std::mem::take(&mut doc.history);
+    let mut staged = doc.clone();
+    doc.history = history;
+
+    let mut batch = PaintBatch::new();
+    let mut total_texels = 0usize;
+    for step in steps {
+        match step {
+            RecipeStep::Paint { part, paint: opts } => {
+                let r = paint_batched(&mut staged, part.as_deref(), opts, &mut batch)?;
+                total_texels += r.painted_texels;
+            }
+            RecipeStep::ProjectPaint { part, frame, paint: opts } => {
+                let r = project_batched(&mut staged, part, opts, frame, &mut batch)?;
+                total_texels += r.painted_texels;
+            }
+            RecipeStep::PbrPaint(pbr) => {
+                let r = pbr.apply_into(&mut staged, &mut batch)?;
+                total_texels += r.get("painted_texels").copied().unwrap_or(0);
+            }
+            _ => {
+                return Err(ModelError::invalid("execute_paint_batch only accepts paint, project_paint, or pbr_paint"));
+            }
+        }
+        if let Some(recipe) = &mut staged.recipe {
+            recipe.steps.push(step.clone());
+        }
+    }
+    let dirty_rects = batch.flush(&mut staged)?;
+    staged.history = std::mem::take(&mut doc.history);
+    *doc = staged;
+    Ok(BatchReport { steps_applied: steps.len(), painted_texels: total_texels, dirty_rects })
 }

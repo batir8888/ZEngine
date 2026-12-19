@@ -843,6 +843,10 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             details.insert("painted_texels".into(), rep.painted_texels);
             details.insert("texture".into(), rep.texture);
             details.insert("material".into(), rep.material);
+            details.insert("dirty_x".into(), rep.dirty_rect[0] as usize);
+            details.insert("dirty_y".into(), rep.dirty_rect[1] as usize);
+            details.insert("dirty_w".into(), rep.dirty_rect[2] as usize);
+            details.insert("dirty_h".into(), rep.dirty_rect[3] as usize);
             "project_paint"
         }
         RecipeStep::Groom(op) => {
@@ -1193,6 +1197,10 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             details.insert("painted_texels".into(), result.painted_texels);
             details.insert("texture".into(), result.texture);
             details.insert("material".into(), result.material);
+            details.insert("dirty_x".into(), result.dirty_rect[0] as usize);
+            details.insert("dirty_y".into(), result.dirty_rect[1] as usize);
+            details.insert("dirty_w".into(), result.dirty_rect[2] as usize);
+            details.insert("dirty_h".into(), result.dirty_rect[3] as usize);
             "paint"
         }
         RecipeStep::Shrinkwrap { part, target_part, opts } => {

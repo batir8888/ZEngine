@@ -3,7 +3,8 @@
 //! store their inputs only and replay against the nearest checkpoint.
 use crate::{
     ModelDocument, ModelError, Result,
-    recipe::{RecipeStep, execute_step},
+    paint::{self, BatchReport},
+    recipe::RecipeStep,
 };
 use flate2::{Compression, read::DeflateDecoder, write::DeflateEncoder};
 use serde::{Deserialize, Serialize};
@@ -98,7 +99,7 @@ impl History {
         Ok(json!({"id":id,"parent":node.parent,"label":node.label,"paint":steps}))
     }
 
-    fn restore(&self, mut id: usize) -> Result<ModelDocument> {
+    fn restore(&self, mut id: usize) -> Result<(ModelDocument, BatchReport)> {
         let mut replay = Vec::new();
         let mut doc = loop {
             let revision = self.revisions.get(id).ok_or_else(|| ModelError::not_found("missing history revision"))?;
@@ -125,17 +126,32 @@ impl History {
                 }
             }
         };
-        for steps in replay.into_iter().rev() {
-            for step in steps {
-                // Recreate only embedded paint inputs. No arbitrary recipe or
-                // file-backed operation is run when switching branches.
-                execute_step(&mut doc, 0, step)?;
-                if let Some(recipe) = &mut doc.recipe {
-                    recipe.steps.push(step.clone());
+        let flat: Vec<RecipeStep> = replay.into_iter().rev().flatten().cloned().collect();
+        // Recreate only embedded paint inputs in a single deferred PNG batch (M-108).
+        // No arbitrary recipe or file-backed operation is run when switching branches.
+        let report = paint::execute_paint_batch(&mut doc, &flat)?;
+        Ok((doc, report))
+    }
+
+    /// If `target` is a direct descendant of `from` connected purely by `State::Paint` revisions,
+    /// returns the ordered delta paint steps so navigation can fast-forward without restoring a snapshot.
+    fn paint_delta_path(&self, from: usize, target: usize) -> Option<Vec<RecipeStep>> {
+        if target == from {
+            return Some(Vec::new());
+        }
+        let mut chain = Vec::new();
+        let mut cur = target;
+        while cur != from {
+            let rev = self.revisions.get(cur)?;
+            match &rev.state {
+                State::Paint { steps } => {
+                    chain.push(steps);
+                    cur = rev.parent?;
                 }
+                State::Snapshot { .. } => return None,
             }
         }
-        Ok(doc)
+        Some(chain.into_iter().rev().flatten().cloned().collect())
     }
 }
 
@@ -217,10 +233,39 @@ impl ModelDocument {
             },
             _ => return Err(ModelError::invalid("use undo, redo [id] or switch with name or id")),
         };
-        let mut next = h.restore(target)?;
+        // Fast-forward incremental replay when moving forward along pure paint revisions (M-108).
+        if let Some(delta) = h.paint_delta_path(h.head, target) {
+            if !delta.is_empty() {
+                paint::execute_paint_batch(self, &delta)?;
+            }
+            self.history.head = target;
+            return Ok(());
+        }
+        let (mut next, _) = h.restore(target)?;
         next.history = std::mem::take(&mut self.history);
         next.history.head = target;
         *self = next;
         Ok(())
+    }
+
+    /// Replaces the paint steps at an earlier `State::Paint` revision and replays the active branch
+    /// atomically through `PaintBatch`, reporting affected dirty rectangles (M-108).
+    pub fn edit_paint_revision(&mut self, rev_id: usize, steps: Vec<RecipeStep>) -> Result<BatchReport> {
+        self.history.validate()?;
+        if steps.is_empty() || !steps.iter().all(is_paint) {
+            return Err(ModelError::invalid("edit_paint_revision requires non-empty paint steps"));
+        }
+        let rev =
+            self.history.revisions.get(rev_id).ok_or_else(|| ModelError::not_found("missing history revision"))?;
+        if !matches!(rev.state, State::Paint { .. }) {
+            return Err(ModelError::invalid("can only edit a paint history revision"));
+        }
+        let mut next_history = self.history.clone();
+        next_history.revisions[rev_id].state = State::Paint { steps };
+        let head = next_history.head;
+        let (mut next_doc, report) = next_history.restore(head)?;
+        next_doc.history = next_history;
+        *self = next_doc;
+        Ok(report)
     }
 }
