@@ -5,8 +5,10 @@
 //! the string length + 1 so that callers can retry with a bigger buffer.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::json;
 use zengine_core::{Json, files};
@@ -64,6 +66,162 @@ unsafe fn cstr_cow<'a>(p: *const c_char) -> Cow<'a, str> {
     }
     // SAFETY: caller guarantees `p` is a valid NUL-terminated string.
     unsafe { CStr::from_ptr(p) }.to_string_lossy()
+}
+
+const MAX_INTERNED_SERVICES: usize = 65_536;
+
+struct ServiceKeyTable {
+    names: Vec<&'static str>,
+    by_name: HashMap<&'static str, i32>,
+}
+
+static SERVICE_KEYS: OnceLock<Mutex<ServiceKeyTable>> = OnceLock::new();
+
+fn service_key_table() -> &'static Mutex<ServiceKeyTable> {
+    SERVICE_KEYS.get_or_init(|| Mutex::new(ServiceKeyTable { names: Vec::new(), by_name: HashMap::new() }))
+}
+
+fn intern_service_key(name: &str) -> i32 {
+    if name.is_empty() {
+        return -1;
+    }
+    let mut table = service_key_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&key) = table.by_name.get(name) {
+        return key;
+    }
+    if table.names.len() >= MAX_INTERNED_SERVICES {
+        return -1;
+    }
+    let Ok(key) = i32::try_from(table.names.len()) else {
+        return -1;
+    };
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    table.names.push(leaked);
+    table.by_name.insert(leaked, key);
+    key
+}
+
+fn resolve_service_key(key: i32) -> Option<&'static str> {
+    let idx = usize::try_from(key).ok()?;
+    let table = service_key_table().lock().unwrap_or_else(|e| e.into_inner());
+    table.names.get(idx).copied()
+}
+
+unsafe extern "C" fn service_key(name: *const c_char) -> i32 {
+    if name.is_null() {
+        return -1;
+    }
+    // SAFETY: NUL-terminated service name.
+    let s = unsafe { cstr_cow(name) };
+    intern_service_key(&s)
+}
+
+unsafe extern "C" fn service_k(
+    key: i32,
+    a1: *const c_char,
+    a2: *const c_char,
+    f: f32,
+    result: *mut f32,
+    sbuf: *mut c_char,
+    scap: i32,
+) -> i32 {
+    let Some(s) = resolve_service_key(key) else {
+        return 0;
+    };
+    bridge("service_k", 0, |e| {
+        // SAFETY: NUL-terminated arguments (or null).
+        let (k, v) = unsafe { (cstr_cow(a1), cstr_cow(a2)) };
+        let r = Reply { result, sbuf, scap };
+        call(e, s, &k, &v, f, &r)
+    })
+}
+
+fn scene_index_of_path(e: &Engine, path: &str) -> i32 {
+    // Slash- and case-insensitive: the same file can be spelled several ways.
+    let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
+    let want = norm(path);
+    let scenes = e.settings().scenes_in_build();
+    scenes.iter().position(|p| norm(p) == want).map_or(-1, |i| i as i32)
+}
+
+fn scene_active_name(e: &Engine) -> String {
+    // The file name, not the name stored inside the file (a copied or renamed scene keeps the old one).
+    let scene = e.scene().borrow();
+    if scene.path.is_empty() {
+        return scene.name.clone();
+    }
+    let file = scene.path.rsplit(['/', '\\']).next().unwrap_or("");
+    file.rfind('.').map_or(file, |d| &file[..d]).to_owned()
+}
+
+unsafe extern "C" fn scene_op(op: i32, index: i32, path: *const c_char, buf: *mut c_char, cap: i32) -> i32 {
+    let fallback = match op {
+        4 | 8 | 9 | 10 | 11 | 12 | 13 => -1,
+        _ => 0,
+    };
+    bridge("scene_op", fallback, |e| match op {
+        0 => e.settings().scenes_in_build().len() as i32,
+        1 => e.loaded_scenes().len() as i32,
+        2 => e.active_scene_handle(),
+        3 => i32::from(e.set_active_scene(index)),
+        4 => {
+            // SAFETY: NUL-terminated path (or null).
+            let p = unsafe { cstr_cow(path) };
+            scene_index_of_path(e, &p)
+        }
+        5 => e.pending_scene_op_count() as i32,
+        6 => {
+            // SAFETY: NUL-terminated path (or null).
+            let p = unsafe { cstr_cow(path) };
+            e.request_scene_load_additive(&p);
+            1
+        }
+        7 => {
+            // SAFETY: NUL-terminated handle/path (or null).
+            let p = unsafe { cstr_cow(path) };
+            e.request_scene_unload(&p);
+            1
+        }
+        8 => {
+            let scenes = e.settings().scenes_in_build();
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| scenes.get(i))
+                // SAFETY: `cap` bytes (or null).
+                .map_or(-1, |p| unsafe { copy_str(p, buf, cap) })
+        }
+        9 => {
+            let scenes = e.loaded_scenes();
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| scenes.get(i))
+                // SAFETY: `cap` bytes (or null).
+                .map_or(-1, |sc| unsafe { copy_str(&sc.path, buf, cap) })
+        }
+        10 => {
+            let scenes = e.loaded_scenes();
+            usize::try_from(index)
+                .ok()
+                .and_then(|i| scenes.get(i))
+                // SAFETY: `cap` bytes (or null).
+                .map_or(-1, |sc| unsafe { copy_str(&sc.name, buf, cap) })
+        }
+        11 => {
+            let scenes = e.loaded_scenes();
+            usize::try_from(index).ok().and_then(|i| scenes.get(i)).map_or(-1, |sc| sc.handle)
+        }
+        12 => {
+            let p = e.scene().borrow().path.clone();
+            // SAFETY: `cap` bytes (or null).
+            unsafe { copy_str(&p, buf, cap) }
+        }
+        13 => {
+            let n = scene_active_name(e);
+            // SAFETY: `cap` bytes (or null).
+            unsafe { copy_str(&n, buf, cap) }
+        }
+        _ => fallback,
+    })
 }
 
 unsafe extern "C" fn engine_call(
@@ -147,23 +305,9 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             let scenes = e.settings().scenes_in_build();
             return usize::try_from(atoi(k)).ok().and_then(|i| scenes.get(i)).map_or(0, |p| r.str(p));
         }
-        "scene.indexOfPath" => {
-            // Slash- and case-insensitive: the same file can be spelled several ways.
-            let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
-            let want = norm(k);
-            let scenes = e.settings().scenes_in_build();
-            return r.num(scenes.iter().position(|p| norm(p) == want).map_or(-1.0, |i| i as f32));
-        }
+        "scene.indexOfPath" => return r.num(scene_index_of_path(e, k) as f32),
         "scene.activePath" => return r.str(&e.scene().borrow().path),
-        "scene.activeName" => {
-            // The file name, not the name stored inside the file (a copied or renamed scene keeps the old one).
-            let scene = e.scene().borrow();
-            if scene.path.is_empty() {
-                return r.str(&scene.name);
-            }
-            let file = scene.path.rsplit(['/', '\\']).next().unwrap_or("");
-            return r.str(file.rfind('.').map_or(file, |d| &file[..d]));
-        }
+        "scene.activeName" => return r.str(&scene_active_name(e)),
         "scene.pendingCount" => return r.num(e.pending_scene_op_count() as f32),
         "scene.loadedCount" => return r.num(e.loaded_scenes().len() as f32),
         "scene.loadedPathAt" => {
@@ -926,4 +1070,7 @@ pub(super) fn stem(path: &str) -> String {
 
 pub(super) fn fill(a: &mut NativeApi) {
     a.engine_call = Some(engine_call);
+    a.service_key = Some(service_key);
+    a.service_k = Some(service_k);
+    a.scene_op = Some(scene_op);
 }

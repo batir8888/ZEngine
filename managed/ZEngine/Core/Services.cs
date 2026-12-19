@@ -502,52 +502,68 @@ namespace ZEngine
 
     public static unsafe class SceneManager
     {
+        internal static string ReadSceneStr(int op, int index = 0)
+        {
+            byte* buf = stackalloc byte[256];
+            int n = Native.Api.SceneOp(op, index, null, buf, 256);
+            if (n <= 0) return string.Empty;
+            if (n < 256) return System.Text.Encoding.UTF8.GetString(buf, n);
+            byte[] big = new byte[n + 1];
+            fixed (byte* p = big) Native.Api.SceneOp(op, index, null, p, big.Length);
+            return System.Text.Encoding.UTF8.GetString(big, 0, n);
+        }
+
+        internal static int IndexOfPath(string path)
+        {
+            fixed (byte* p = Native.Utf8(path ?? "")) return Native.Api.SceneOp(4, 0, p, null, 0);
+        }
+        internal static int PendingCount() => Native.Api.SceneOp(5, 0, null, null, 0);
+
         // Number of enabled scenes in Build Settings.
-        public static int sceneCountInBuildSettings => (int)Native.ServiceFloat("scene.count");
+        public static int sceneCountInBuildSettings => Native.Api.SceneOp(0, 0, null, null, 0);
         // Number of currently loaded scenes in runtime.
-        public static int sceneCount => Math.Max(1, (int)Native.ServiceFloat("scene.loadedCount"));
+        public static int sceneCount => Math.Max(1, Native.Api.SceneOp(1, 0, null, null, 0));
 
         public static Scene GetSceneAt(int index)
         {
-            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            int count = Native.Api.SceneOp(1, 0, null, null, 0);
             if (index < 0 || index >= count) return default;
-            string idx = index.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            string path = Native.ServiceString("scene.loadedPathAt", idx);
-            string name = Native.ServiceString("scene.loadedNameAt", idx);
-            int handle = (int)Native.ServiceFloat("scene.loadedHandleAt", idx, -1);
+            string path = ReadSceneStr(9, index);
+            string name = ReadSceneStr(10, index);
+            int handle = Native.Api.SceneOp(11, index, null, null, 0);
             return new Scene
             {
                 handle = handle,
                 name = name,
                 path = path,
-                buildIndex = string.IsNullOrEmpty(path) ? -1 : (int)Native.ServiceFloat("scene.indexOfPath", path, -1),
+                buildIndex = string.IsNullOrEmpty(path) ? -1 : IndexOfPath(path),
             };
         }
 
         public static Scene GetActiveScene()
         {
-            int activeHandle = (int)Native.ServiceFloat("scene.activeHandle", "", 0);
-            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            int activeHandle = Native.Api.SceneOp(2, 0, null, null, 0);
+            int count = Native.Api.SceneOp(1, 0, null, null, 0);
             for (int i = 0; i < count; i++)
             {
                 Scene s = GetSceneAt(i);
                 if (s.handle == activeHandle) return s;
             }
-            string path = Native.ServiceString("scene.activePath");
+            string path = ReadSceneStr(12);
             return new Scene
             {
                 handle = activeHandle,
-                name = Native.ServiceString("scene.activeName"),
+                name = ReadSceneStr(13),
                 path = path,
-                buildIndex = (int)Native.ServiceFloat("scene.indexOfPath", path, -1),
+                buildIndex = IndexOfPath(path),
             };
         }
 
         public static bool SetActiveScene(Scene scene) =>
-            scene.handle > 0 && Native.ServiceFloat("scene.setActive", scene.handle.ToString(System.Globalization.CultureInfo.InvariantCulture)) != 0f;
+            scene.handle > 0 && Native.Api.SceneOp(3, scene.handle, null, null, 0) != 0;
 
         // Scene at a Build Settings index (path of the scene file).
-        public static string GetScenePathByBuildIndex(int buildIndex) => Native.ServiceString("scene.pathByIndex", buildIndex.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        public static string GetScenePathByBuildIndex(int buildIndex) => ReadSceneStr(8, buildIndex);
 
         public static void LoadScene(int buildIndex) => LoadScene(buildIndex, LoadSceneMode.Single);
         public static void LoadScene(int buildIndex, LoadSceneMode mode)
@@ -574,7 +590,7 @@ namespace ZEngine
         {
             string? p = ResolvePath(nameOrPath);
             if (p == null) { Debug.LogError($"LoadScene: scene '{nameOrPath}' was not found"); return false; }
-            if (mode == LoadSceneMode.Additive) Native.ServiceFloat("scene.loadAdditive", p);
+            if (mode == LoadSceneMode.Additive) { fixed (byte* s = Native.Utf8(p)) Native.Api.SceneOp(6, 0, s, null, 0); }
             else fixed (byte* s = Native.Utf8(p)) Native.Api.SceneLoad(s);
             return true;
         }
@@ -590,7 +606,8 @@ namespace ZEngine
         public static SceneLoadOperation UnloadSceneAsync(Scene scene)
         {
             if (!scene.isLoaded) return new SceneLoadOperation(null, unload: true);
-            Native.ServiceFloat("scene.unload", scene.handle.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            fixed (byte* s = Native.Utf8(scene.handle.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                Native.Api.SceneOp(7, 0, s, null, 0);
             return new SceneLoadOperation(scene.path, unload: true);
         }
         public static SceneLoadOperation UnloadSceneAsync(string sceneNameOrPath)
@@ -598,7 +615,8 @@ namespace ZEngine
             string? resolved = ResolvePath(sceneNameOrPath);
             Scene found = !string.IsNullOrEmpty(resolved) ? GetSceneByPath(resolved!) : GetSceneByName(sceneNameOrPath);
             if (!found.isLoaded) return new SceneLoadOperation(null, unload: true);
-            Native.ServiceFloat("scene.unload", found.handle.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            fixed (byte* s = Native.Utf8(found.handle.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                Native.Api.SceneOp(7, 0, s, null, 0);
             return new SceneLoadOperation(found.path, unload: true);
         }
         public static SceneLoadOperation UnloadSceneAsync(int sceneBuildIndex)
@@ -610,7 +628,7 @@ namespace ZEngine
         // The scene by file name or path among loaded scenes.
         public static Scene GetSceneByName(string name)
         {
-            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            int count = Native.Api.SceneOp(1, 0, null, null, 0);
             for (int i = 0; i < count; i++)
             {
                 Scene s = GetSceneAt(i);
@@ -621,7 +639,7 @@ namespace ZEngine
         public static Scene GetSceneByPath(string path)
         {
             string target = Normalize(path);
-            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            int count = Native.Api.SceneOp(1, 0, null, null, 0);
             for (int i = 0; i < count; i++)
             {
                 Scene s = GetSceneAt(i);
@@ -638,7 +656,7 @@ namespace ZEngine
         internal static bool HasLoadedPath(string path)
         {
             string target = Normalize(path);
-            int count = (int)Native.ServiceFloat("scene.loadedCount");
+            int count = Native.Api.SceneOp(1, 0, null, null, 0);
             for (int i = 0; i < count; i++)
             {
                 if (Normalize(GetSceneAt(i).path) == target) return true;
@@ -677,7 +695,7 @@ namespace ZEngine
                 name = name,
                 path = path,
                 handle = handle,
-                buildIndex = string.IsNullOrEmpty(path) ? -1 : (int)Native.ServiceFloat("scene.indexOfPath", path, -1),
+                buildIndex = string.IsNullOrEmpty(path) ? -1 : IndexOfPath(path),
             };
 
         internal static void OnSceneLoaded(string name, string path, int handle, int mode)
@@ -720,7 +738,7 @@ namespace ZEngine
                 if (_path == null) return true;
                 bool loaded = SceneManager.HasLoadedPath(_path);
                 bool settled = _unload ? !loaded : loaded;
-                return settled && (int)Native.ServiceFloat("scene.pendingCount") == 0;
+                return settled && SceneManager.PendingCount() == 0;
             }
         }
         public float progress => isDone ? 1f : 0f;
@@ -739,7 +757,7 @@ namespace ZEngine
         public string name => System.IO.Path.GetFileNameWithoutExtension(path);
         public bool IsValid => path.Length > 0;
         // Position in Build Settings, -1 when the scene is not part of the build.
-        public int buildIndex => IsValid ? (int)Native.ServiceFloat("scene.indexOfPath", path, -1) : -1;
+        public int buildIndex => IsValid ? SceneManager.IndexOfPath(path) : -1;
         public static implicit operator string(SceneReference r) => r?.path ?? "";
         public override string ToString() => path;
     }

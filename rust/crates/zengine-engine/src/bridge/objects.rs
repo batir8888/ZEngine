@@ -1,6 +1,8 @@
 //! Game objects, components, serialized properties, transforms and the scene.
 
+use std::collections::HashMap;
 use std::ffi::c_char;
+use std::sync::{Mutex, OnceLock};
 
 use zengine_core::ObjectId;
 use zengine_math::{Color, Mat4, Quat, Vec3};
@@ -43,7 +45,10 @@ impl<'a> PropAccess<'a> {
 
     /// Ints and bools are interchangeable; every other kind must match exactly.
     fn matches(&mut self, p: &PropInfo, k: PropKind) -> bool {
-        if self.found || self.target != p.name {
+        if self.found
+            || self.target.len() != p.name.len()
+            || (!std::ptr::eq(self.target.as_ptr(), p.name.as_ptr()) && self.target != p.name)
+        {
             return false;
         }
         let int_like = |x: PropKind| x == PropKind::Int || x == PropKind::Bool;
@@ -52,6 +57,52 @@ impl<'a> PropAccess<'a> {
         }
         self.found = true;
         true
+    }
+}
+
+struct PropKeyTable {
+    names: Vec<&'static str>,
+    by_name: HashMap<&'static str, i32>,
+}
+
+static PROP_KEYS: OnceLock<Mutex<PropKeyTable>> = OnceLock::new();
+
+fn prop_key_table() -> &'static Mutex<PropKeyTable> {
+    PROP_KEYS.get_or_init(|| Mutex::new(PropKeyTable { names: Vec::new(), by_name: HashMap::new() }))
+}
+
+fn intern_prop_key(name: &str) -> i32 {
+    if name.is_empty() {
+        return -1;
+    }
+    let mut table = prop_key_table().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&key) = table.by_name.get(name) {
+        return key;
+    }
+    let Ok(key) = i32::try_from(table.names.len()) else {
+        return -1;
+    };
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    table.names.push(leaked);
+    table.by_name.insert(leaked, key);
+    key
+}
+
+fn resolve_prop_key(key: i32) -> Option<&'static str> {
+    let idx = usize::try_from(key).ok()?;
+    let table = prop_key_table().lock().unwrap_or_else(|e| e.into_inner());
+    table.names.get(idx).copied()
+}
+
+fn prop_kind_from_code(kind: i32) -> Option<PropKind> {
+    match kind {
+        0 => Some(PropKind::Float),
+        1 => Some(PropKind::Int),
+        2 => Some(PropKind::Bool),
+        3 => Some(PropKind::Vec3),
+        4 => Some(PropKind::Color),
+        5 => Some(PropKind::Str),
+        _ => None,
     }
 }
 
@@ -158,17 +209,122 @@ unsafe fn cstr_borrowed<'a>(p: *const c_char) -> &'a str {
 }
 
 /// Get: the filled access when the component exists (`found` tells whether the property does).
+fn get_by_name<'a>(e: &Engine, id: ObjectId, name: &'a str, kind: PropKind) -> Option<PropAccess<'a>> {
+    let mut a = PropAccess::new(name, kind, false);
+    access(e, id, &mut a).then_some(a)
+}
+
+fn set_by_name(e: &Engine, id: ObjectId, name: &str, kind: PropKind, fill: impl FnOnce(&mut PropAccess<'_>)) -> i32 {
+    let mut a = PropAccess::new(name, kind, true);
+    fill(&mut a);
+    (access(e, id, &mut a) && a.found) as i32
+}
+
+/// Get: the filled access when the component exists (`found` tells whether the property does).
 fn get<'a>(e: &Engine, id: ObjectId, name: *const c_char, kind: PropKind) -> Option<PropAccess<'a>> {
     // SAFETY: NUL-terminated property name.
-    let mut a = PropAccess::new(unsafe { cstr_borrowed(name) }, kind, false);
-    access(e, id, &mut a).then_some(a)
+    get_by_name(e, id, unsafe { cstr_borrowed(name) }, kind)
 }
 
 fn set(e: &Engine, id: ObjectId, name: *const c_char, kind: PropKind, fill: impl FnOnce(&mut PropAccess<'_>)) -> i32 {
     // SAFETY: NUL-terminated property name.
-    let mut a = PropAccess::new(unsafe { cstr_borrowed(name) }, kind, true);
-    fill(&mut a);
-    (access(e, id, &mut a) && a.found) as i32
+    set_by_name(e, id, unsafe { cstr_borrowed(name) }, kind, fill)
+}
+
+unsafe extern "C" fn prop_key(name: *const c_char) -> i32 {
+    // SAFETY: NUL-terminated property name.
+    intern_prop_key(unsafe { cstr_borrowed(name) })
+}
+
+unsafe extern "C" fn prop_get_k(
+    comp: u32,
+    key: i32,
+    kind: i32,
+    out_f: *mut f32,
+    out_i: *mut i32,
+    buf: *mut c_char,
+    cap: i32,
+) -> i32 {
+    let fallback = if kind == 5 { -1 } else { 0 };
+    let Some(prop_kind) = prop_kind_from_code(kind) else {
+        return fallback;
+    };
+    let Some(name) = resolve_prop_key(key) else {
+        return fallback;
+    };
+    bridge("prop_get_k", fallback, |e| match get_by_name(e, comp, name, prop_kind) {
+        Some(a) if a.found => match prop_kind {
+            PropKind::Float => {
+                // SAFETY: one float or null.
+                unsafe { write(out_f, &[a.f]) };
+                1
+            }
+            PropKind::Int | PropKind::Bool => {
+                if !out_i.is_null() {
+                    // SAFETY: one int.
+                    unsafe { *out_i = a.i };
+                }
+                1
+            }
+            PropKind::Vec3 => {
+                // SAFETY: three floats or null.
+                unsafe { write3(out_f, a.v) };
+                1
+            }
+            PropKind::Color => {
+                // SAFETY: four floats or null.
+                unsafe { write(out_f, &[a.c.r, a.c.g, a.c.b, a.c.a]) };
+                1
+            }
+            PropKind::Str => {
+                // SAFETY: `cap` bytes.
+                unsafe { copy_str(&a.s, buf, cap) }
+            }
+        },
+        _ => fallback,
+    })
+}
+
+unsafe extern "C" fn prop_set_k(
+    comp: u32,
+    key: i32,
+    kind: i32,
+    val_f: *const f32,
+    val_i: i32,
+    s: *const c_char,
+) -> i32 {
+    let Some(prop_kind) = prop_kind_from_code(kind) else {
+        return 0;
+    };
+    let Some(name) = resolve_prop_key(key) else {
+        return 0;
+    };
+    bridge("prop_set_k", 0, |e| match prop_kind {
+        PropKind::Float => {
+            if val_f.is_null() {
+                return 0;
+            }
+            // SAFETY: one float.
+            let v = unsafe { *val_f };
+            set_by_name(e, comp, name, PropKind::Float, |a| a.f = v)
+        }
+        PropKind::Int | PropKind::Bool => set_by_name(e, comp, name, prop_kind, |a| a.i = val_i),
+        PropKind::Vec3 => {
+            // SAFETY: three floats.
+            let v = unsafe { read3(val_f) };
+            set_by_name(e, comp, name, PropKind::Vec3, |a| a.v = v)
+        }
+        PropKind::Color => {
+            // SAFETY: four floats.
+            let c = unsafe { read_color(val_f) };
+            set_by_name(e, comp, name, PropKind::Color, |a| a.c = c)
+        }
+        PropKind::Str => {
+            // SAFETY: NUL-terminated value.
+            let val = unsafe { text(s) };
+            set_by_name(e, comp, name, PropKind::Str, |a| a.s = val)
+        }
+    })
 }
 
 unsafe extern "C" fn prop_get_float(comp: u32, name: *const c_char, out: *mut f32) -> i32 {
@@ -888,6 +1044,9 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.prop_set_color = Some(prop_set_color);
     a.prop_get_string = Some(prop_get_string);
     a.prop_set_string = Some(prop_set_string);
+    a.prop_key = Some(prop_key);
+    a.prop_get_k = Some(prop_get_k);
+    a.prop_set_k = Some(prop_set_k);
     a.tf_get_position = Some(tf_get_position);
     a.tf_set_position = Some(tf_set_position);
     a.tf_get_local_position = Some(tf_get_local_position);

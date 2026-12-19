@@ -382,6 +382,39 @@ pub struct NativeApi {
     /// Direct UI operations: `op` 0 getSelected -> go, 1 setSelected(`go`), 2 rect(`go`) -> `out[4]`,
     /// 3 screenToLocal(`go`, `aux` cam_go, `p[2]`) -> `out[2]`, 4 scrollNormalized(`go`, `p[2]`).
     pub ui_op: Option<unsafe extern "C" fn(op: i32, go: u32, aux: u32, p: *const f32, out: *mut f32) -> i32>,
+    /// Interns a component property name and returns a stable non-negative key (`-1` on null/empty).
+    pub prop_key: Option<unsafe extern "C" fn(name: Str) -> i32>,
+    /// Reads a component property by interned `key`. `kind`: 0 float (`out_f[1]`), 1 int (`out_i[1]`),
+    /// 2 bool (`out_i[1]`), 3 vec3 (`out_f[3]`), 4 color (`out_f[4]`), 5 string (`buf`/`cap`, returns length or -1).
+    pub prop_get_k: Option<
+        unsafe extern "C" fn(
+            comp: u32,
+            key: i32,
+            kind: i32,
+            out_f: *mut f32,
+            out_i: *mut i32,
+            buf: Buf,
+            cap: i32,
+        ) -> i32,
+    >,
+    /// Writes a component property by interned `key`. `kind`: 0 float (`val_f[0]`), 1 int (`val_i`),
+    /// 2 bool (`val_i`), 3 vec3 (`val_f[3]`), 4 color (`val_f[4]`), 5 string (`s`).
+    pub prop_set_k:
+        Option<unsafe extern "C" fn(comp: u32, key: i32, kind: i32, val_f: *const f32, val_i: i32, s: Str) -> i32>,
+    /// Interns an engine service name and returns a stable non-negative key (`-1` on null/empty or table full).
+    pub service_key: Option<unsafe extern "C" fn(name: Str) -> i32>,
+    /// Calls an engine service by interned `key` (same arguments and return conventions as `engine_call`).
+    pub service_k:
+        Option<unsafe extern "C" fn(key: i32, a1: Str, a2: Str, f: f32, result: *mut f32, sbuf: Buf, scap: i32) -> i32>,
+    /// Global shader state: `op` 0 setGlobalFloat(`name`, `v[0]`), 1 setGlobalVector(`name`, `v[4]`),
+    /// 2 setGlobalColor(`name`, `v[4]`), 3 setGlobalTexture(`name`, `tex`), 4 enableKeyword(`name`),
+    /// 5 disableKeyword(`name`), 6 isKeywordEnabled(`name`) -> 0/1.
+    pub shader_op: Option<unsafe extern "C" fn(op: i32, name: Str, v: *const f32, tex: Str, out: *mut f32) -> i32>,
+    /// Scene manager operations: `op` 0 count (build), 1 loadedCount, 2 activeHandle, 3 setActive(`index`) -> 0/1,
+    /// 4 indexOfPath(`path`) -> index or -1, 5 pendingCount, 6 loadAdditive(`path`), 7 unload(`path`),
+    /// 8 pathByIndex(`index`) -> length in `buf` or -1, 9 loadedPathAt(`index`), 10 loadedNameAt(`index`),
+    /// 11 loadedHandleAt(`index`) -> handle or -1, 12 activePath -> length, 13 activeName -> length.
+    pub scene_op: Option<unsafe extern "C" fn(op: i32, index: i32, path: Str, buf: Buf, cap: i32) -> i32>,
 }
 
 impl NativeApi {
@@ -513,7 +546,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 135 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 142 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -552,6 +585,13 @@ const _: () = assert!(offset_of!(NativeApi, p2d_op) == 8 + 131 * P);
 const _: () = assert!(offset_of!(NativeApi, runtime_state_op) == 8 + 132 * P);
 const _: () = assert!(offset_of!(NativeApi, sorting_layer_op) == 8 + 133 * P);
 const _: () = assert!(offset_of!(NativeApi, ui_op) == 8 + 134 * P);
+const _: () = assert!(offset_of!(NativeApi, prop_key) == 8 + 135 * P);
+const _: () = assert!(offset_of!(NativeApi, prop_get_k) == 8 + 136 * P);
+const _: () = assert!(offset_of!(NativeApi, prop_set_k) == 8 + 137 * P);
+const _: () = assert!(offset_of!(NativeApi, service_key) == 8 + 138 * P);
+const _: () = assert!(offset_of!(NativeApi, service_k) == 8 + 139 * P);
+const _: () = assert!(offset_of!(NativeApi, shader_op) == 8 + 140 * P);
+const _: () = assert!(offset_of!(NativeApi, scene_op) == 8 + 141 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

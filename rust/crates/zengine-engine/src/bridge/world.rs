@@ -406,32 +406,18 @@ pub(super) fn animation(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32
 pub(super) fn rendering(e: &Engine, s: &str, k: &str, v: &str, r: &Reply) -> i32 {
     match s {
         "shader.keyword" => {
-            let mut g = zengine_render::shader::shader_globals();
-            let changed = if v == "1" { g.keywords.insert(k.to_owned()) } else { g.keywords.remove(k) };
-            if changed {
-                g.version += 1;
-            }
+            shader_set_keyword(k, v == "1");
             r.num(1.0)
         }
-        "shader.isKeyword" => {
-            r.num(if zengine_render::shader::shader_globals().keywords.contains(k) { 1.0 } else { 0.0 })
-        }
+        "shader.isKeyword" => r.num(if shader_is_keyword(k) { 1.0 } else { 0.0 }),
         "shader.setGlobal" => {
             let mut x = [0.0f32; 4];
             scan_f32(v, &mut x);
-            let mut g = zengine_render::shader::shader_globals();
-            g.values.insert(k.to_owned(), zengine_math::Vec4::new(x[0], x[1], x[2], x[3]));
-            g.version += 1;
+            shader_set_global_vec4(k, x);
             r.num(1.0)
         }
         "shader.setGlobalTexture" => {
-            let mut g = zengine_render::shader::shader_globals();
-            if v.is_empty() {
-                g.textures.remove(k);
-            } else {
-                g.textures.insert(k.to_owned(), v.to_owned());
-            }
-            g.version += 1;
+            shader_set_global_texture(k, v);
             r.num(1.0)
         }
         // RenderTexture made by a script: "width height filterMode wrapMode" -> its texture reference.
@@ -1217,6 +1203,86 @@ unsafe extern "C" fn sorting_layer_op(op: i32, index: i32, name: *const c_char, 
     })
 }
 
+fn shader_set_keyword(name: &str, enable: bool) {
+    let mut g = zengine_render::shader::shader_globals();
+    let changed = if enable { g.keywords.insert(name.to_owned()) } else { g.keywords.remove(name) };
+    if changed {
+        g.version += 1;
+    }
+}
+
+fn shader_is_keyword(name: &str) -> bool {
+    zengine_render::shader::shader_globals().keywords.contains(name)
+}
+
+fn shader_set_global_vec4(name: &str, x: [f32; 4]) {
+    let mut g = zengine_render::shader::shader_globals();
+    g.values.insert(name.to_owned(), zengine_math::Vec4::new(x[0], x[1], x[2], x[3]));
+    g.version += 1;
+}
+
+fn shader_set_global_texture(name: &str, tex: &str) {
+    let mut g = zengine_render::shader::shader_globals();
+    if tex.is_empty() {
+        g.textures.remove(name);
+    } else {
+        g.textures.insert(name.to_owned(), tex.to_owned());
+    }
+    g.version += 1;
+}
+
+unsafe extern "C" fn shader_op(op: i32, name: *const c_char, v: *const f32, tex: *const c_char, _out: *mut f32) -> i32 {
+    let name_str = if name.is_null() {
+        ""
+    } else {
+        // SAFETY: NUL-terminated name.
+        unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("")
+    };
+    match op {
+        0 => {
+            let x = if v.is_null() {
+                0.0
+            } else {
+                // SAFETY: one float.
+                unsafe { *v }
+            };
+            shader_set_global_vec4(name_str, [x, 0.0, 0.0, 0.0]);
+            1
+        }
+        1 | 2 => {
+            let x = if v.is_null() {
+                [0.0; 4]
+            } else {
+                // SAFETY: four floats.
+                let s = unsafe { std::slice::from_raw_parts(v, 4) };
+                [s[0], s[1], s[2], s[3]]
+            };
+            shader_set_global_vec4(name_str, x);
+            1
+        }
+        3 => {
+            let tex_str = if tex.is_null() {
+                ""
+            } else {
+                // SAFETY: NUL-terminated texture ref.
+                unsafe { CStr::from_ptr(tex) }.to_str().unwrap_or("")
+            };
+            shader_set_global_texture(name_str, tex_str);
+            1
+        }
+        4 => {
+            shader_set_keyword(name_str, true);
+            1
+        }
+        5 => {
+            shader_set_keyword(name_str, false);
+            1
+        }
+        6 => i32::from(shader_is_keyword(name_str)),
+        _ => 0,
+    }
+}
+
 pub(super) fn fill(a: &mut NativeApi) {
     a.nav_agent_state = Some(nav_agent_state);
     a.nav_query = Some(nav_query);
@@ -1224,4 +1290,5 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.nav_area = Some(nav_area);
     a.p2d_op = Some(p2d_op);
     a.sorting_layer_op = Some(sorting_layer_op);
+    a.shader_op = Some(shader_op);
 }
