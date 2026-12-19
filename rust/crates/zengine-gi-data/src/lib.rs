@@ -1,6 +1,8 @@
 //! Data formats, BVH, sky evaluation and ray-tracing descriptors shared between `zengine-render` (which reads baked
 //! lighting and traces real-time probes on the GPU) and `zengine-gi` (which bakes lightmaps and probe volumes).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod bvh;
 pub mod data;
 pub mod rt;

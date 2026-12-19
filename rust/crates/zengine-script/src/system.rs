@@ -1193,7 +1193,7 @@ impl ScriptSystem {
         let mut ordered: Vec<(i32, ObjectId)> = ids
             .into_iter()
             .filter(|&id| id != 0)
-            .map(|id| (self.execution_order(&s.get_as::<ScriptComponent>(id).expect("view").script_type), id))
+            .filter_map(|id| s.get_as::<ScriptComponent>(id).map(|sc| (self.execution_order(&sc.script_type), id)))
             .collect();
         ordered.sort_by_key(|(order, _)| *order); // stable
         let list: Rc<[ObjectId]> = ordered.into_iter().map(|(_, id)| id).collect();

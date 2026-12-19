@@ -8,6 +8,8 @@
 //! and scripts work from it) and [`ClothSystem::update`] after it. The crate runs on one thread: the web player has
 //! no others.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod bones;
 mod collide;
 mod contact;

@@ -149,7 +149,7 @@ fn unescape(v: &str) -> String {
     while k < v.len() {
         let c = v.as_bytes()[k];
         if c != b'&' {
-            let ch = v[k..].chars().next().unwrap();
+            let Some(ch) = v[k..].chars().next() else { break };
             o.push(ch);
             k += ch.len_utf8();
             continue;

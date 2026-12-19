@@ -13,6 +13,8 @@
 //! The engine supplies the native side of the interop table (the port of `ScriptBridge.cpp`) and passes it to
 //! [`ScriptSystem::initialize`].
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod interop;
 pub mod runtime;
 pub mod solution;

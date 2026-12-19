@@ -5,6 +5,8 @@
 //! [`ObjectId`]. A GameObject's [`Transform`] lives inside the object; other components are stored by value
 //! in one dense array per type. C++ base-class queries (`View<Collider>`) become component *families*.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod archive;
 mod component;
 pub mod components;

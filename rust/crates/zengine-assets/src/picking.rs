@@ -53,7 +53,7 @@ pub fn object_bounds(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) ->
     }
     if let Some(tid) = scene.find_component::<Terrain>(go) {
         let world = scene.local_to_world(go);
-        let terrain = scene.get_as_mut::<Terrain>(tid).expect("found");
+        let terrain = scene.get_as_mut::<Terrain>(tid)?;
         let m = db.terrain_mesh(tid, terrain);
         return m.bounds.is_valid().then(|| m.bounds.transformed(&world));
     }
@@ -166,10 +166,7 @@ pub fn raycast(
         }
         let mesh = match (mesh_ref, terrain_id) {
             (Some(r), _) => db.load_mesh(&r),
-            (None, Some(tid)) => {
-                let t = scene.get_as_mut::<Terrain>(tid).expect("found");
-                Some(db.terrain_mesh(tid, t))
-            }
+            (None, Some(tid)) => scene.get_as_mut::<Terrain>(tid).map(|t| db.terrain_mesh(tid, t)),
             _ => continue,
         };
         let Some(mesh) = mesh.filter(|m| !m.indices.is_empty()) else { continue };

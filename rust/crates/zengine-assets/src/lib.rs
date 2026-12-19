@@ -5,6 +5,8 @@
 //! audio settings and mixers, and shaders are loaded by the crates that own those types; they reach model
 //! sub-assets (`"<guid>#..."`) through [`SubAssetProvider`].
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod database;
 pub mod import;
 pub mod picking;

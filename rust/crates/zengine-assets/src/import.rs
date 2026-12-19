@@ -124,7 +124,7 @@ fn put<const N: usize>(out: &mut Vec<u8>, b: [u8; N]) {
 }
 
 fn rd<const N: usize>(d: &[u8], off: usize) -> [u8; N] {
-    d[off..off + N].try_into().expect("bounds checked")
+    d.get(off..off + N).and_then(|s| s.try_into().ok()).unwrap_or([0; N])
 }
 
 fn vertex_bytes(v: &Vertex, out: &mut Vec<u8>) {

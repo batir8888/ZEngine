@@ -10,6 +10,8 @@
 //! The components live in zengine-scene (`zengine_scene::components`). The project's navigation areas (C++
 //! `ProjectSettings::navAreas`) are passed in as a slice of [`NavArea`] until the engine settings are ported.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod bake;
 mod data;
 mod system;

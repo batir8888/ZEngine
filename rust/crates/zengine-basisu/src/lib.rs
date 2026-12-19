@@ -2,6 +2,8 @@
 //! to whatever the GPU samples ([`Ktx2::transcode`]), and unpack BC1/BC3/BC4/BC5/BC7 blocks on the CPU when needed
 //! ([`decode_bc_block`], [`decode_bc_image`]). Encoding lives in `zengine-basisu-encode`.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::ffi::c_void;
 use std::marker::PhantomData;
 

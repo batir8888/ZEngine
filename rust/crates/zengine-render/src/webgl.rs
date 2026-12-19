@@ -427,7 +427,7 @@ impl Inner {
 
     /// Logs `message` the first time it comes.
     fn warn_once(&self, message: String) {
-        let mut warned = self.warned.lock().unwrap();
+        let mut warned = self.warned.lock().unwrap_or_else(|e| e.into_inner());
         if warned.len() < 256 && warned.insert(message.clone()) {
             zengine_core::log_warn!("{NAME}: {message}");
         }
@@ -616,7 +616,7 @@ impl Inner {
 
     /// Deletes what was dropped since the last list, and forgets it.
     fn bury(&self, ctx: &mut Ctx) {
-        let dead = std::mem::take(&mut *self.dead.lock().unwrap());
+        let dead = std::mem::take(&mut *self.dead.lock().unwrap_or_else(|e| e.into_inner()));
         let gl = &self.gl;
         // SAFETY: the objects are no longer used by anything recorded; the context drops them once the GPU is done.
         unsafe {
@@ -672,7 +672,7 @@ impl Inner {
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        let ctx = self.ctx.get_mut().unwrap();
+        let ctx = self.ctx.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: nothing uses the context any more.
         unsafe {
             for (_, s) in &ctx.samplers {
@@ -862,7 +862,7 @@ impl Device {
             _ => glow::TEXTURE_2D,
         };
         let gl = &self.inner.gl;
-        let mut ctx = self.inner.ctx.lock().unwrap();
+        let mut ctx = self.inner.ctx.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: plain calls on the current context with a texture just made.
         let raw = unsafe {
             let raw = gl.create_texture().map_err(|e| format!("WebGL 2: {e}"))?;
@@ -922,7 +922,7 @@ impl Device {
     }
 
     pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, String> {
-        let mut ctx = self.inner.ctx.lock().unwrap();
+        let mut ctx = self.inner.ctx.lock().unwrap_or_else(|e| e.into_inner());
         Ok(Sampler { id: self.inner.sampler(&mut ctx, desc) })
     }
 
@@ -978,7 +978,7 @@ impl Device {
         };
         let key = (hash(d.vs), d.ps.map_or(0, hash));
         let program = {
-            let mut ctx = self.inner.ctx.lock().unwrap();
+            let mut ctx = self.inner.ctx.lock().unwrap_or_else(|e| e.into_inner());
             match ctx.programs.get(&key).and_then(std::sync::Weak::upgrade) {
                 Some(p) => p,
                 None => {
@@ -990,7 +990,9 @@ impl Device {
             }
         };
         let first = d.targets.first();
-        if d.targets.iter().any(|t| t.blend != first.unwrap().blend || t.write_mask != first.unwrap().write_mask) {
+        if let Some(first) = first
+            && d.targets.iter().any(|t| t.blend != first.blend || t.write_mask != first.write_mask)
+        {
             self.inner.warn_once("targets blended or masked unlike the first: WebGL 2 does them all alike".into());
         }
         if d.wireframe {
@@ -1106,7 +1108,7 @@ impl Device {
         let size = size.max(4).next_multiple_of(4);
         let index = usage.contains(BufferUsage::INDEX);
         let gl = &self.inner.gl;
-        let mut ctx = self.inner.ctx.lock().unwrap();
+        let mut ctx = self.inner.ctx.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: plain calls on the current context with a buffer just made. An index buffer is bound to the vertex
         // array's index binding, which the next indexed draw sets again.
         let raw = unsafe {
@@ -1169,7 +1171,7 @@ impl Device {
         }
         let i = &self.inner;
         let value = i.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut ctx = i.ctx.lock().unwrap();
+        let mut ctx = i.ctx.lock().unwrap_or_else(|e| e.into_inner());
         i.bury(&mut ctx);
         let result = Player::new(i, &mut ctx, &list).play();
         // SAFETY: a plain call on the current context.
@@ -1199,7 +1201,7 @@ impl Device {
         if i.done.load(Ordering::SeqCst) >= value {
             return true;
         }
-        let mut ctx = i.ctx.lock().unwrap();
+        let mut ctx = i.ctx.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(&(v, fence)) = ctx.fences.first() {
             // SAFETY: the fence is alive until deleted here.
             let signaled = unsafe { i.gl.get_sync_status(fence) } == glow::SIGNALED;
@@ -1299,7 +1301,7 @@ struct TextureResource {
 
 impl Drop for TextureResource {
     fn drop(&mut self) {
-        self.inner.dead.lock().unwrap().textures.push((self.id, self.raw));
+        self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).textures.push((self.id, self.raw));
     }
 }
 
@@ -1423,7 +1425,7 @@ fn fragment_outputs(glsl: &str) -> u32 {
 
 impl Drop for Linked {
     fn drop(&mut self) {
-        self.inner.dead.lock().unwrap().programs.push(self.raw);
+        self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).programs.push(self.raw);
     }
 }
 
@@ -1509,7 +1511,7 @@ struct BufferInner {
 
 impl Drop for BufferInner {
     fn drop(&mut self) {
-        self.inner.dead.lock().unwrap().buffers.push(self.raw);
+        self.inner.dead.lock().unwrap_or_else(|e| e.into_inner()).buffers.push(self.raw);
     }
 }
 
@@ -2455,7 +2457,7 @@ impl<'a> Player<'a> {
                     let t = &v.texture;
                     let whole = v.mips.start == 0 && v.mips.end == t.desc.mips;
                     let want = if whole { None } else { Some(v.mips.clone()) };
-                    let mut levels = t.levels.lock().unwrap();
+                    let mut levels = t.levels.lock().unwrap_or_else(|e| e.into_inner());
                     if *levels != want {
                         i.unit(self.ctx, unit);
                         gl.tex_parameter_i32(target, glow::TEXTURE_BASE_LEVEL, v.mips.start as i32);

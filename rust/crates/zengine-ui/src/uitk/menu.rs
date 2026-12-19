@@ -119,8 +119,10 @@ fn close_from(st: &St, level: usize) {
     let boxes = {
         let mut s = st.borrow_mut();
         let mut v = Vec::new();
-        while s.levels.len() > level {
-            v.push(s.levels.pop().unwrap().box_);
+        while s.levels.len() > level
+            && let Some(lv) = s.levels.pop()
+        {
+            v.push(lv.box_);
         }
         if level > 0 && level <= s.levels.len() {
             s.levels[level - 1].open_child = -1;
@@ -363,7 +365,7 @@ pub fn show_menu(panel: &PanelInner, position: Vec2, items: Vec<MenuItem>, min_w
     layer.add_class("unity-menu-layer");
     layer.set_inline_style("position: absolute; left: 0; top: 0; right: 0; bottom: 0");
     layer.set_focusable(true);
-    let panel_rc = panel.overlay().panel().expect("panel");
+    let Some(panel_rc) = panel.overlay().panel() else { return layer.el() };
     let st: St = Rc::new(RefCell::new(MenuState {
         panel: Rc::downgrade(&panel_rc),
         layer: layer.el(),

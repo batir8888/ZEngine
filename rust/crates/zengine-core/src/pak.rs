@@ -231,7 +231,7 @@ impl PakArchive {
         if &header[..8] != PAK_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "not a ZENGPAK2 archive"));
         }
-        let index_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        let index_len = u32::from_le_bytes([header[8], header[9], header[10], header[11]]) as usize;
         if 12u64.saturating_add(index_len as u64) > file_len {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "ZENGPAK2 index truncated"));
         }

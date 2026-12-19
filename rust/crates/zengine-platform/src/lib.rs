@@ -4,6 +4,8 @@
 //! window layers are replaced by one winit window; input keeps the engine's Win32 virtual-key codes on every
 //! platform, so scripts and the editor see the same key numbers as before.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod crash;
 pub mod frame_limiter;
 pub mod http;

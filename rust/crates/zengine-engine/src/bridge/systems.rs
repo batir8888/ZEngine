@@ -317,13 +317,14 @@ unsafe extern "C" fn blend_shapes(
             return match op {
                 6 => i32::from(sm.sub_mesh_visible(i)),
                 7 => {
-                    scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found").sub_mesh_mut(i).visible = count != 0;
+                    let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
+                    sm.sub_mesh_mut(i).visible = count != 0;
                     1
                 }
                 // SAFETY: the caller provides cap bytes for the result, or a NUL-terminated input.
                 8 => unsafe { copy_str(sm.sub_mesh_material(i), name, cap) },
                 9 if !name.is_null() => {
-                    let sm = scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found");
+                    let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
                     let dest = if i == 0 { &mut sm.material } else { &mut sm.sub_mesh_mut(i).material };
                     *dest = unsafe { text(name) };
                     1
@@ -337,8 +338,8 @@ unsafe extern "C" fn blend_shapes(
                 11 if !values.is_null() && count == 4 => {
                     // SAFETY: four input floats.
                     let [r, g, b, a] = unsafe { values.cast::<[f32; 4]>().read() };
-                    scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found").sub_mesh_mut(i).tint =
-                        Color::rgba(r, g, b, a);
+                    let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
+                    sm.sub_mesh_mut(i).tint = Color::rgba(r, g, b, a);
                     1
                 }
                 _ => -1,
@@ -364,7 +365,7 @@ unsafe extern "C" fn blend_shapes(
                 n as i32
             }
             (4, Some(i)) if !values.is_null() => {
-                let sm = scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found");
+                let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
                 let n = n.min(shapes.len() - i);
                 if sm.blend_shape_weights.len() < i + n {
                     sm.blend_shape_weights.resize(i + n, 0.0);
@@ -459,8 +460,10 @@ unsafe extern "C" fn deformer(
         let mut scene = e.scene().borrow_mut();
         let Some(sm) = scene.get_as::<SkinnedMeshRenderer>(comp) else { return -1 };
         if op == 2 {
-            if sm.deformer.is_some() {
-                scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found").deformer = None;
+            if sm.deformer.is_some()
+                && let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp)
+            {
+                sm.deformer = None;
             }
             return 1;
         }
@@ -475,7 +478,8 @@ unsafe extern "C" fn deformer(
                 let (v, node, w) = unsafe { (list(vertices, n), list(nodes, n), list(weights, n)) };
                 let nodes = usize::try_from(start).unwrap_or(0);
                 let Some(d) = VertexDeformer::new(&sm.mesh, vertex_count, nodes, v, node, w) else { return -1 };
-                scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found").deformer = Some(Box::new(d));
+                let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
+                sm.deformer = Some(Box::new(d));
                 1
             }
             1 => {
@@ -485,8 +489,8 @@ unsafe extern "C" fn deformer(
                 }
                 // SAFETY: 3 floats per node of `count`.
                 let (p, q) = unsafe { (list(positions, n * 3), list(normals, n * 3)) };
-                let sm = scene.get_as_mut::<SkinnedMeshRenderer>(comp).expect("found");
-                let d = sm.deformer.as_mut().expect("bound");
+                let Some(sm) = scene.get_as_mut::<SkinnedMeshRenderer>(comp) else { return -1 };
+                let Some(d) = sm.deformer.as_mut() else { return 0 };
                 d.set(start, p, q).map_or(-1, |set| set as i32)
             }
             3 => sm.deformer_of(vertex_count).map_or(0, |d| d.node_count() as i32),

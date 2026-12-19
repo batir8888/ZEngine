@@ -1,6 +1,8 @@
 //! Animation (port of Animation.h / Model.h): curves and clips, animator controllers, the animation runtime, and
 //! glTF / FBX model import with its sub-assets.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod animated;
 mod assets;
 pub mod cache;

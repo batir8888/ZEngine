@@ -2,6 +2,8 @@
 //!
 //! Port of `engine/include/zengine/Core.h` + `engine/src/Core.cpp`.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod base64;
 pub mod files;
 mod guid;

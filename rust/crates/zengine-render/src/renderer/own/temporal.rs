@@ -350,6 +350,7 @@ impl<B: OwnBackend> History<B> {
             &[tex(&self.dilated_masks), tex(&self.locks), tex(&self.accumulation[next])],
             &[],
         )?;
+        let last_luma = self.luma_mips.last().ok_or("temporal: missing luma mip")?;
         run(
             Kernel::Instability,
             low,
@@ -358,7 +359,7 @@ impl<B: OwnBackend> History<B> {
                 tex(exposure),
                 tex(&self.dilated_masks),
                 tex(&self.dilated_mv),
-                tex(self.luma_mips.last().unwrap()),
+                tex(last_luma),
                 tex(&self.luma_history[prev]),
                 tex(&self.luma_mips[0]),
                 tex(&self.luma[next]),

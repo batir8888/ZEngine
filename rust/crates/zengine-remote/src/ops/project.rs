@@ -192,7 +192,7 @@ fn info(root: &Path) -> CliResult<Report> {
         .unwrap_or_else(|| json!({}));
     let pid = editor_pid(root);
     let server = discovery::find(root);
-    let eff = s.effective_build_profile(None).expect("effective build profile");
+    let eff = s.effective_build_profile(None).map_err(|e| CliError::new(Kind::Internal, e))?;
     let target = match eff.target {
         0 => "windows",
         1 => "linux",
@@ -412,9 +412,13 @@ fn settings_set(
     if doc.get(top).is_none() {
         let defaults = ProjectSettings::from_json(&doc).to_json_full();
         let d = defaults.get(top).cloned().unwrap_or(Json::Null);
-        doc.as_object_mut().expect("object").insert(top.clone(), d);
+        if let Some(m) = doc.as_object_mut() {
+            m.insert(top.clone(), d);
+        }
     }
-    let (last, parent_path) = path.split_last().expect("non-empty");
+    let Some((last, parent_path)) = path.split_last() else {
+        return err(Kind::Usage, format!("Empty setting path '{key}'"));
+    };
     let parent = lookup_mut(&mut doc, parent_path)
         .ok_or_else(|| CliError::new(Kind::NotFound, format!("No setting '{key}'")))?;
     let old = match (last, parent) {

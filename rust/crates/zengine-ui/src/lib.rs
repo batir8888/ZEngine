@@ -1,5 +1,7 @@
 //! ZEngine UI: canvas UI components (UI.h), the UI Toolkit (UXML/USS, controls), UIDocument and fonts.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod canvas;
 pub mod font;
 pub mod uidocument;

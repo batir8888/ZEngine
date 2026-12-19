@@ -663,8 +663,8 @@ impl Default for FieldData {
     }
 }
 
-/// The BaseField constructor: the label and the input element.
-pub fn init_base_field(e: Element) {
+/// The BaseField constructor: creates and attaches the label and input elements, returning `(label, input)`.
+pub fn init_base_field(e: Element) -> (Element, Element) {
     e.add_class("unity-base-field");
     let label = e.hierarchy_add(Label::new(""));
     label.add_class("unity-base-field__label");
@@ -672,9 +672,11 @@ pub fn init_base_field(e: Element) {
     let input = e.hierarchy_add(VisualElement::new());
     input.add_class("unity-base-field__input");
     let node = super::element::node_of(e);
-    let f = node.kind.field_data().expect("field kind");
-    f.label_element.set(label.el());
-    f.input_element.set(input.el());
+    if let Some(f) = node.kind.field_data() {
+        f.label_element.set(label.el());
+        f.input_element.set(input.el());
+    }
+    (label.el(), input.el())
 }
 
 /// BaseField::SetAttribute.
@@ -742,10 +744,9 @@ impl Toggle {
             text_element: Cell::new(Handle::NONE),
         });
         let e = o.el();
-        init_base_field(e);
+        let (_, input) = init_base_field(e);
         o.add_class("unity-toggle");
         o.set_focusable(true);
-        let input = e.input_element().unwrap();
         input.add_class("unity-toggle__input");
         let checkmark = input.hierarchy_add(VisualElement::new());
         checkmark.add_class("unity-toggle__checkmark");
@@ -1314,9 +1315,12 @@ impl Kind for TextInput {
                         }
                     }
                     Key::C => {
-                        let can = panel.as_ref().is_some_and(|p| p.has_set_clipboard());
-                        if ctrl && can && self.has_selection() && !self.password.get() {
-                            panel.as_ref().unwrap().set_clipboard(&self.selected_text());
+                        if ctrl
+                            && self.has_selection()
+                            && !self.password.get()
+                            && let Some(p) = panel.as_ref().filter(|p| p.has_set_clipboard())
+                        {
+                            p.set_clipboard(&self.selected_text());
                         } else {
                             handled = ctrl;
                         }
@@ -1504,12 +1508,12 @@ impl TextField {
             committed: RefCell::new(String::new()),
         });
         let e = o.el();
-        init_base_field(e);
+        let (_, placeholder_input) = init_base_field(e);
         o.add_class("unity-text-field");
         o.add_class("unity-base-text-field");
         o.add_class("unity-text-field-base");
         o.set_delegates_focus(true);
-        e.input_element().unwrap().remove();
+        placeholder_input.remove();
         let input = o.hierarchy_add(TextInput::new());
         input.add_class("unity-base-field__input");
         {
@@ -1648,14 +1652,13 @@ impl NumericField {
             drag_x: Cell::new(0.0),
         });
         let e = o.el();
-        init_base_field(e);
+        let (label_el, placeholder_input) = init_base_field(e);
         o.add_class(if integer { "unity-integer-field" } else { "unity-float-field" });
         o.add_class("unity-base-text-field");
         o.add_class("unity-text-field-base");
         o.set_delegates_focus(true);
-        let label_el = e.label_element().unwrap();
         label_el.add_class("unity-base-field__label--draggable");
-        e.input_element().unwrap().remove();
+        placeholder_input.remove();
         let input = o.hierarchy_add(TextInput::new());
         input.add_class("unity-base-field__input");
         {
@@ -1866,12 +1869,11 @@ impl Slider {
             dragging: Cell::new(false),
         });
         let e = o.el();
-        init_base_field(e);
+        let (_, input) = init_base_field(e);
         o.add_class(if integer { "unity-slider-int" } else { "unity-slider" });
         o.add_class("unity-base-slider");
         o.add_class("unity-base-slider--horizontal");
         o.set_focusable(true);
-        let input = e.input_element().unwrap();
         input.add_class("unity-base-slider__input");
         let tracker = input.hierarchy_add(VisualElement::new());
         tracker.add_class("unity-base-slider__tracker");
@@ -2314,12 +2316,11 @@ impl DropdownField {
             index: Cell::new(-1),
         });
         let e = o.el();
-        init_base_field(e);
+        let (_, input) = init_base_field(e);
         o.add_class("unity-base-popup-field");
         o.add_class("unity-popup-field");
         o.add_class("unity-dropdown-field");
         o.set_focusable(true);
-        let input = e.input_element().unwrap();
         input.add_class("unity-base-popup-field__input");
         input.add_class("unity-popup-field__input");
         let text = input.hierarchy_add(Label::new(""));
@@ -2466,9 +2467,9 @@ impl RadioButtonGroup {
             buttons: RefCell::new(Vec::new()),
             value: Cell::new(-1),
         });
-        init_base_field(o.el());
+        let (_, input) = init_base_field(o.el());
         o.add_class("unity-radio-button-group");
-        o.input_element().unwrap().add_class("unity-radio-button-group__container");
+        input.add_class("unity-radio-button-group__container");
         if !label.is_empty() {
             o.set_label(label);
         }
@@ -2505,7 +2506,7 @@ impl Kind for RadioButtonGroup {
 }
 impl Handle<RadioButtonGroup> {
     pub fn set_choices(self, c: &[String]) {
-        let input = self.input_element().unwrap();
+        let Some(input) = self.input_element() else { return };
         input.clear();
         self.kind().buttons.borrow_mut().clear();
         for (i, text) in c.iter().enumerate() {
@@ -2572,14 +2573,13 @@ impl VectorField {
     pub fn new(components: usize) -> Owned<VectorField> {
         let count = components.clamp(2, 4);
         let o = Owned::new(VectorField { field: FieldData::default(), count, fields: RefCell::new(Vec::new()) });
-        init_base_field(o.el());
+        let (_, input) = init_base_field(o.el());
         o.add_class("unity-composite-field");
         o.add_class(match count {
             2 => "unity-vector2-field",
             3 => "unity-vector3-field",
             _ => "unity-vector4-field",
         });
-        let input = o.input_element().unwrap();
         input.add_class("unity-composite-field__input");
         let h = o.handle();
         for (i, name) in ["X", "Y", "Z", "W"].iter().take(count).enumerate() {
@@ -2665,10 +2665,9 @@ impl ColorField {
             swatch: Cell::new(Element::NONE),
             value: Cell::new(Color::rgba(1.0, 1.0, 1.0, 1.0)),
         });
-        init_base_field(o.el());
+        let (_, input) = init_base_field(o.el());
         o.add_class("unity-color-field");
         o.set_focusable(true);
-        let input = o.input_element().unwrap();
         input.add_class("unity-color-field__input");
         let swatch = input.hierarchy_add(VisualElement::new());
         swatch.add_class("unity-color-field__color");

@@ -27,6 +27,8 @@
 //! plugs its GUI and services in with [`bridge::set_editor_hooks`], the owner of the renderer registers it for
 //! compute shaders with [`bridge::set_renderer`].
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod bench;
 pub mod bridge;
 mod cameras;

@@ -315,8 +315,12 @@ pub(crate) fn g(v: f64) -> String {
         return if v.is_sign_negative() { "-0".into() } else { "0".into() };
     }
     let sci = format!("{v:.5e}");
-    let (mantissa, exp) = sci.split_once('e').expect("exponent");
-    let x: i32 = exp.parse().expect("exponent value");
+    let Some((mantissa, exp)) = sci.split_once('e') else {
+        return sci;
+    };
+    let Ok(x) = exp.parse::<i32>() else {
+        return sci;
+    };
     fn trim(s: &str) -> &str {
         if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.') } else { s }
     }

@@ -13,9 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard};
 #[cfg(not(target_os = "emscripten"))]
 use std::thread;
-#[cfg(not(target_os = "emscripten"))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(i32)]
@@ -83,6 +81,7 @@ struct State {
     wake: Condvar,
     #[cfg_attr(target_os = "emscripten", allow(dead_code))] // no writer thread to wait for
     drained: Condvar,
+    has_writer: AtomicBool,
     file: Mutex<Option<File>>,
 }
 
@@ -99,14 +98,14 @@ static STATE: LazyLock<&'static State> = LazyLock::new(|| {
         io: Mutex::new(Io { pending: String::new(), queued: 0, written: 0 }),
         wake: Condvar::new(),
         drained: Condvar::new(),
+        has_writer: AtomicBool::new(false),
         file: Mutex::new(None),
     }));
     // Web builds have no threads: there [`write`] outputs right away.
     #[cfg(not(target_os = "emscripten"))]
-    thread::Builder::new()
-        .name("zengine-log".into())
-        .spawn(move || s.run())
-        .expect("failed to start the log writer thread");
+    if thread::Builder::new().name("zengine-log".into()).spawn(move || s.run()).is_ok() {
+        s.has_writer.store(true, Ordering::Release);
+    }
     s
 });
 
@@ -147,8 +146,7 @@ impl State {
         }
     }
 
-    /// Writes what is queued on the calling thread (web builds, which have no writer thread).
-    #[cfg(target_os = "emscripten")]
+    /// Writes what is queued on the calling thread (web builds, or when the writer thread could not start).
     fn drain(&self) {
         let batch = {
             let mut io = lock(&self.io);
@@ -161,14 +159,11 @@ impl State {
     }
 
     /// Waits (bounded) until everything queued so far is written.
-    #[cfg(target_os = "emscripten")]
     fn flush(&self) {
-        self.drain();
-    }
-
-    /// Waits (bounded) until everything queued so far is written.
-    #[cfg(not(target_os = "emscripten"))]
-    fn flush(&self) {
+        if !self.has_writer.load(Ordering::Acquire) {
+            self.drain();
+            return;
+        }
         let io = lock(&self.io);
         let target = io.queued;
         self.wake.notify_one();
@@ -198,17 +193,20 @@ pub fn write(level: LogLevel, message: String) {
     }
     // Errors do not wait for the writer (a burst of them would stall the frame up to the flush timeout each):
     // the panic and crash handlers flush before the process ends.
-    s.wake.notify_one();
-    #[cfg(target_os = "emscripten")]
-    s.drain();
+    if s.has_writer.load(Ordering::Acquire) {
+        s.wake.notify_one();
+    } else {
+        s.drain();
+    }
     let mut e = lock(&s.entries);
     if level.is_error() {
         e.errors += 1;
     }
     e.entries.push_back(LogEntry { level, message, timestamp: t });
     e.by_level[level as usize & 3] += 1;
-    if e.entries.len() > MAX_ENTRIES {
-        let front = e.entries.pop_front().expect("non-empty");
+    if e.entries.len() > MAX_ENTRIES
+        && let Some(front) = e.entries.pop_front()
+    {
         e.by_level[front.level as usize & 3] -= 1;
     }
     e.version += 1;

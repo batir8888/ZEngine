@@ -76,7 +76,7 @@ pub fn model_settings_hash(settings: &ModelImportSettings, guid: &str) -> u64 {
 }
 
 fn rd<const N: usize>(d: &[u8], off: usize) -> [u8; N] {
-    d[off..off + N].try_into().expect("bounds checked")
+    d.get(off..off + N).and_then(|s| s.try_into().ok()).unwrap_or([0; N])
 }
 
 /// Whether `file` is a valid model import cache built from `(stamp, settings_hash)` (header only).

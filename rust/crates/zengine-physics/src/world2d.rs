@@ -439,7 +439,7 @@ impl Impl {
                 },
             );
         }
-        let br = self.bodies.get_mut(&go).expect("inserted above");
+        let Some(br) = self.bodies.get_mut(&go) else { return };
         let body = &mut self.world.bodies[br.handle];
         if br.body_type != body_type {
             body.set_body_type(rapier_type, true);
@@ -643,7 +643,7 @@ impl Impl {
             }
             handles.push(h);
         }
-        let rec = self.shapes.get_mut(&comp).expect("exists");
+        let Some(rec) = self.shapes.get_mut(&comp) else { return };
         rec.colliders = handles;
         rec.include_layers = base.include_layers as u32;
         rec.exclude_layers = base.exclude_layers as u32;
@@ -671,8 +671,10 @@ impl Impl {
         let rbs = std::mem::take(&mut self.active_bodies);
         for &id in &rbs {
             let Some(rb) = scene.get_as::<Rigidbody2D>(id) else { continue };
-            if component_enabled(scene, id) && rb.simulated {
-                let go = scene.component_owner(id).expect("component alive");
+            if component_enabled(scene, id)
+                && rb.simulated
+                && let Some(go) = scene.component_owner(id)
+            {
                 self.ensure_body(scene, go, Some((id, rb)));
             }
         }
@@ -719,7 +721,7 @@ impl Impl {
         // Gone: shapes of removed colliders, bodies nothing uses any more.
         let gone: Vec<ObjectId> = self.shapes.iter().filter(|(_, s)| !s.seen).map(|(id, _)| *id).collect();
         for id in gone {
-            let rec = self.shapes.remove(&id).expect("listed");
+            let Some(rec) = self.shapes.remove(&id) else { continue };
             self.remove_colliders(&rec.colliders);
             if let Some(b) = self.bodies.get_mut(&rec.body_go) {
                 b.mass_dirty = true;
@@ -727,7 +729,7 @@ impl Impl {
         }
         let gone: Vec<ObjectId> = self.bodies.iter().filter(|(_, b)| !b.seen).map(|(id, _)| *id).collect();
         for go in gone {
-            let br = self.bodies.remove(&go).expect("listed");
+            let Some(br) = self.bodies.remove(&go) else { continue };
             self.world.remove_body(br.handle);
         }
         self.update_mass(scene);
@@ -798,8 +800,9 @@ impl Impl {
                     continue;
                 }
                 // A body it was attached to was removed (with its joints): build it again.
-                let rec = self.joints.remove(&id).expect("checked");
-                if let Some(h) = rec.helper {
+                if let Some(rec) = self.joints.remove(&id)
+                    && let Some(h) = rec.helper
+                {
                     self.world.remove_body(h);
                 }
             }
@@ -910,7 +913,7 @@ impl Impl {
         self.active_joints = joints;
         let dead: Vec<ObjectId> = self.joints.keys().filter(|id| !live.contains(*id)).copied().collect();
         for id in dead {
-            let rec = self.joints.remove(&id).expect("listed");
+            let Some(rec) = self.joints.remove(&id) else { continue };
             self.world.impulse_joints.remove(rec.handle, true);
             if let Some(h) = rec.helper {
                 self.world.remove_body(h);

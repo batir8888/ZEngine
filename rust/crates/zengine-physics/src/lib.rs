@@ -2,6 +2,8 @@
 //! (rapier3d for [`PhysicsWorld`], rapier2d for [`Physics2DWorld`]). The API and the scene-side semantics (layers,
 //! triggers, events, joints, character controllers, queries) are the same; solver behaviour differs in detail.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod world2d;
 mod world3d;
 

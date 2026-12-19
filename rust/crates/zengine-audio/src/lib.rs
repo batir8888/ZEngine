@@ -6,6 +6,8 @@
 //! The output callback is real-time safe: it owns the mixing graph and talks to the main thread and the streaming
 //! worker through lock-free queues only (no locks, allocation, freeing, file I/O or decoding on the callback path).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod assets;
 mod decode;
 mod dsp;

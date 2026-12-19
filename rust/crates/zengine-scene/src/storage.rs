@@ -306,9 +306,11 @@ impl<T: Component> Column for TypedColumn<T> {
         self.keys.reserve(n);
         for (new_row, row_slot) in self.order.values_mut().enumerate() {
             let old_row = *row_slot as usize;
-            self.entries.push(old_entries[old_row].take().expect("order permutation"));
-            self.keys.push(old_keys[old_row]);
-            *row_slot = new_row as u32;
+            if let Some(entry) = old_entries.get_mut(old_row).and_then(Option::take) {
+                self.entries.push(entry);
+                self.keys.push(old_keys[old_row]);
+                *row_slot = new_row as u32;
+            }
         }
         self.entries_ordered = true;
         true
@@ -341,7 +343,9 @@ impl<T: Component> ComponentStorage for T {
         Box::new(TypedColumn::<T>::new())
     }
     fn push_into(self: Box<Self>, col: &mut dyn Column, id: ObjectId, owner: ObjectId, key: OrderKey) -> u32 {
-        let col = col.as_any_mut().downcast_mut::<TypedColumn<T>>().expect("column of the component's type");
+        let Some(col) = col.as_any_mut().downcast_mut::<TypedColumn<T>>() else {
+            return u32::MAX;
+        };
         let row = col.entries.len() as u32;
         if col.entries_ordered && col.order.last_key_value().is_some_and(|(&last, _)| key < last) {
             col.entries_ordered = false;
@@ -353,7 +357,10 @@ impl<T: Component> ComponentStorage for T {
         row
     }
     fn replace_at(self: Box<Self>, col: &mut dyn Column, row: usize) {
-        let col = col.as_any_mut().downcast_mut::<TypedColumn<T>>().expect("column of the component's type");
-        col.entries[row].data = *self;
+        if let Some(col) = col.as_any_mut().downcast_mut::<TypedColumn<T>>()
+            && let Some(slot) = col.entries.get_mut(row)
+        {
+            slot.data = *self;
+        }
     }
 }

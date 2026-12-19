@@ -576,7 +576,7 @@ impl CpuHeap {
     }
 
     fn alloc(self: &Arc<CpuHeap>) -> Result<CpuDescriptor, String> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let ptr = match s.free.pop() {
             Some(p) => p,
             None => {
@@ -614,7 +614,7 @@ struct CpuDescriptor {
 
 impl Drop for CpuDescriptor {
     fn drop(&mut self) {
-        self.heap.state.lock().unwrap().free.push(self.handle.ptr);
+        self.heap.state.lock().unwrap_or_else(|e| e.into_inner()).free.push(self.handle.ptr);
     }
 }
 
@@ -632,7 +632,7 @@ impl Ring {
     /// Index of `n` consecutive descriptors and the updated ring head, or None until the GPU frees some.
     fn alloc(&self, n: u32) -> Option<(u32, u64)> {
         let (n, size) = (n as u64, RING_DESCRIPTORS as u64);
-        let mut pos = self.pos.lock().unwrap();
+        let mut pos = self.pos.lock().unwrap_or_else(|e| e.into_inner());
         let (head, tail) = *pos;
         let at = head % size;
         let skip = if at + n > size { size - at } else { 0 };
@@ -686,7 +686,7 @@ struct BindlessState {
 
 impl BindlessHeap {
     fn alloc(&self) -> Option<u32> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = s.free.pop() {
             return Some(i);
         }
@@ -710,7 +710,7 @@ struct BindlessSlot {
 
 impl Drop for BindlessSlot {
     fn drop(&mut self) {
-        self.state.lock().unwrap().free.push(self.index);
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).free.push(self.index);
     }
 }
 
@@ -813,13 +813,13 @@ impl Inner {
         // SAFETY: reading the fence's value.
         let done = unsafe { self.fence.GetCompletedValue() };
         let finished: Vec<Submitted> = {
-            let mut in_flight = self.in_flight.lock().unwrap();
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             let n = in_flight.iter().take_while(|(v, _)| *v <= done).count();
             in_flight.drain(..n).map(|(_, s)| s).collect()
         };
         let tail = finished.iter().map(|s| s.ring_end).max();
         if !finished.is_empty() {
-            let mut r = self.recycled.lock().unwrap();
+            let mut r = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
             for s in finished {
                 if r.lists.len() < RECYCLED_LISTS {
                     r.lists.push((s.allocator, s.list));
@@ -834,7 +834,7 @@ impl Inner {
             }
         }
         if let Some(t) = tail {
-            let mut pos = self.ring.pos.lock().unwrap();
+            let mut pos = self.ring.pos.lock().unwrap_or_else(|e| e.into_inner());
             pos.1 = pos.1.max(t);
         }
     }
@@ -845,7 +845,7 @@ impl Inner {
             if let Some(pair) = self.ring.alloc(n) {
                 return Ok(pair);
             }
-            let oldest = self.in_flight.lock().unwrap().first().map(|(v, _)| *v);
+            let oldest = self.in_flight.lock().unwrap_or_else(|e| e.into_inner()).first().map(|(v, _)| *v);
             match oldest {
                 Some(v) => self.wait(v)?,
                 None => return Err(format!("D3D12: one list uses more than {RING_DESCRIPTORS} descriptors")),
@@ -856,7 +856,7 @@ impl Inner {
     /// The shader-visible table of samplers `ids` (made once per combination).
     fn sampler_table(&self, ids: &[u32]) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, String> {
         let s = &self.samplers;
-        let mut state = s.state.lock().unwrap();
+        let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
         let start = match state.tables.get(ids) {
             Some(&start) => start,
             None => {
@@ -1435,7 +1435,7 @@ impl Device {
     /// The sampler of `desc` (made once).
     pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, String> {
         let s = &self.inner.samplers;
-        let mut state = s.state.lock().unwrap();
+        let mut state = s.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = state.made.get(desc) {
             return Ok(Sampler { id });
         }
@@ -1771,7 +1771,7 @@ impl Device {
     /// A list to record into; [`Device::submit`] runs it.
     pub fn command_list(&self) -> Result<CommandList, String> {
         let i = &self.inner;
-        let reused = i.recycled.lock().unwrap().lists.pop();
+        let reused = i.recycled.lock().unwrap_or_else(|e| e.into_inner()).lists.pop();
         // SAFETY: plain creation calls; the root signature and heaps outlive the list (the device waits for its lists).
         // A reused list and its allocator were retired: the GPU is done with them.
         unsafe {
@@ -1840,7 +1840,7 @@ impl Device {
             ring_end: list.ring_end,
         };
         let ahead = {
-            let mut in_flight = i.in_flight.lock().unwrap();
+            let mut in_flight = i.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             in_flight.push((value, submitted));
             in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
         };
@@ -1896,7 +1896,7 @@ impl Device {
         if cached != u32::MAX {
             return Some(cached);
         }
-        let mut guard = v.bindless_guard.lock().unwrap();
+        let mut guard = v.bindless_guard.lock().unwrap_or_else(|e| e.into_inner());
         let cached = v.bindless_slot.load(Ordering::Acquire);
         if cached != u32::MAX {
             return Some(cached);
@@ -2298,7 +2298,7 @@ impl CommandList {
         layers: Range<u32>,
         to: D3D12_RESOURCE_STATES,
     ) {
-        let mut states = tex.states.lock().unwrap();
+        let mut states = tex.states.lock().unwrap_or_else(|e| e.into_inner());
         let mut barriers = Vec::new();
         if states.iter().all(|&s| s == states[0]) && mips.len() as u32 == tex.desc.mips && {
             tex.desc.dimension == Dimension::D3 || layers.len() as u32 == tex.desc.layers
@@ -2339,7 +2339,7 @@ impl CommandList {
     pub fn use_texture(&mut self, v: &View) {
         self.transition(v, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         if v.bindless_slot.load(Ordering::Acquire) != u32::MAX
-            && let Some(slot) = v.bindless_guard.lock().unwrap().as_ref().cloned()
+            && let Some(slot) = v.bindless_guard.lock().unwrap_or_else(|e| e.into_inner()).as_ref().cloned()
             && !self.bindless_slots.last().is_some_and(|s| Arc::ptr_eq(s, &slot))
         {
             self.bindless_slots.push(slot);
@@ -3156,7 +3156,7 @@ impl CommandList {
         let fits = |c: &UploadChunk| c.used.next_multiple_of(align) + len <= c.size;
         if !self.uploads.last().is_some_and(fits) {
             let reused = {
-                let mut r = self.inner.recycled.lock().unwrap();
+                let mut r = self.inner.recycled.lock().unwrap_or_else(|e| e.into_inner());
                 let found = r.uploads.iter().position(|c| c.size >= len);
                 found.map(|n| {
                     let chunk = r.uploads.swap_remove(n);
