@@ -113,3 +113,140 @@ fn alpha_library_and_stabilizer_are_deterministic() {
         assert_ne!(doc.to_json_string().unwrap(), raw.to_json_string().unwrap());
     }
 }
+
+#[test]
+fn local_multires_subdivides_region_without_cracks_or_t_junctions() {
+    let mut doc = ModelDocument::new("Head");
+    let mut mesh = primitives::cube(Vec3::new(2.0, 2.0, 2.0), Vec3::ZERO, 6);
+    // Tag a 2x2 patch of faces on the +Z front face.
+    let front_patch: Vec<_> = mesh
+        .face_ids()
+        .filter(|&f| {
+            let n = mesh.face_normal(f);
+            let c = mesh.face_center(f);
+            n.z > 0.9 && c.x.abs() < 0.35 && c.y.abs() < 0.35
+        })
+        .collect();
+    assert_eq!(front_patch.len(), 4);
+    mesh.tag_faces("face", &front_patch);
+    let back_vert = mesh.vert_ids().find(|&v| mesh.pos(v).z < -0.99 && mesh.pos(v).x.abs() < 0.1).unwrap();
+    let back_pos = mesh.pos(back_vert);
+    doc.parts.push(ModelPart::new("Clay", mesh));
+
+    // Subdivide only the tagged "face" region 4 levels deep.
+    op(&mut doc, json!({"op": "multires", "levels": 4, "region": {"tag": "face"}})).unwrap();
+    let eval = doc.evaluate_part_mesh(&doc.parts[0]);
+    let summary = eval.describe();
+
+    // Global 4 levels on 216 faces would be 55,296 faces; local 4 levels on 4 faces is < 1,500.
+    assert!(summary.faces > 1000 && summary.faces < 2000, "unexpected face count: {}", summary.faces);
+    assert_eq!(summary.boundary_edges, 0, "local multires must be watertight with zero cracks");
+    assert_eq!(summary.non_manifold_edges, 0, "local multires must have zero non-manifold edges");
+    assert_eq!(eval.pos(back_vert), back_pos, "untouched vertices outside the region must not move");
+
+    // Sculpt on level 4 inside the refined region and verify JSON round-trip.
+    let moved = op(
+        &mut doc,
+        json!({
+            "op": "multires",
+            "level": 4,
+            "sculpt": {"brush": "detail", "points": [[0.0, 0.0, 1.0]], "radius": 0.25, "height": 0.05}
+        }),
+    )
+    .unwrap();
+    assert!(moved > 20, "expected dense sculpt verts in local region, moved={moved}");
+
+    let sculpted = doc.evaluate_part_mesh(&doc.parts[0]);
+    assert!(sculpted.bounds().max.z > 1.03, "sculpt displacement should protrude +Z");
+    assert_eq!(sculpted.describe().boundary_edges, 0);
+    assert_eq!(sculpted.describe().non_manifold_edges, 0);
+
+    let saved = doc.to_json_string().unwrap();
+    let restored = ModelDocument::from_json_str(&saved).unwrap();
+    let re_eval = restored.evaluate_part_mesh(&restored.parts[0]);
+    assert_eq!(sculpted.vert_count(), re_eval.vert_count());
+    assert_eq!(sculpted.face_count(), re_eval.face_count());
+    for v in sculpted.vert_ids() {
+        assert!((sculpted.pos(v) - re_eval.pos(v)).length() < 1e-5);
+    }
+}
+
+#[test]
+fn local_multires_allows_dense_sculpt_beyond_global_2m_face_limit() {
+    // 16x16 per cube face = 1,536 base faces; global 6 levels = 6,291,456 faces (> 2M limit).
+    let mut doc = ModelDocument::new("DenseCage");
+    let mut mesh = primitives::cube(Vec3::new(2.0, 2.0, 2.0), Vec3::ZERO, 16);
+    let patch: Vec<_> = mesh
+        .face_ids()
+        .filter(|&f| {
+            let n = mesh.face_normal(f);
+            let c = mesh.face_center(f);
+            n.z > 0.9 && c.x.abs() < 0.14 && c.y.abs() < 0.14
+        })
+        .collect();
+    assert_eq!(patch.len(), 4);
+    mesh.tag_faces("eye", &patch);
+    doc.parts.push(ModelPart::new("Body", mesh));
+
+    // Global 6 levels must still be rejected by capacity.
+    assert!(op(&mut doc, json!({"op": "multires", "levels": 6})).is_err());
+
+    // Local 6 levels on the 4-face "eye" region succeeds with ~18k faces instead of 6.29M.
+    op(&mut doc, json!({"op": "multires", "levels": 6, "region": {"tag": "eye"}})).unwrap();
+    let eval = doc.evaluate_part_mesh(&doc.parts[0]);
+    let summary = eval.describe();
+    assert!(summary.faces > 16_000 && summary.faces < 25_000, "faces={}", summary.faces);
+    assert_eq!(summary.boundary_edges, 0);
+    assert_eq!(summary.non_manifold_edges, 0);
+}
+
+#[test]
+fn local_multires_preserves_weights_morphs_and_extends_progressively() {
+    let mut doc = ModelDocument::new("Layered");
+    let mut mesh = primitives::cube(Vec3::new(2.0, 2.0, 2.0), Vec3::ZERO, 4);
+    let ids: Vec<_> = mesh.vert_ids().collect();
+    mesh.morphs.push(MorphTarget {
+        name: "Inflate".into(),
+        deltas: ids.iter().map(|&id| (id, Vec3::UP * 0.05)).collect(),
+        ..Default::default()
+    });
+    for &id in &ids {
+        mesh.vert_mut(id).unwrap().weights = vec![(0, 1.0)];
+    }
+    let front: Vec<_> = mesh.face_ids().filter(|&f| mesh.face_normal(f).z > 0.9).collect();
+    mesh.tag_faces("front", &front);
+    doc.parts.push(ModelPart::new("Clay", mesh));
+
+    // Levels 1..2 on "front", sculpt a named layer at level 2.
+    op(&mut doc, json!({"op": "multires", "levels": 2, "region": {"tag": "front"}})).unwrap();
+    op(
+        &mut doc,
+        json!({
+            "op": "multires",
+            "level": 2,
+            "layer": "brow",
+            "weight": 1.0,
+            "sculpt": {"brush": "detail", "points": [[0.0, 0.0, 1.0]], "radius": 0.4, "height": 0.04}
+        }),
+    )
+    .unwrap();
+
+    // Extend to level 3 on a smaller bounding box inside the front face.
+    op(
+        &mut doc,
+        json!({
+            "op": "multires",
+            "levels": 3,
+            "region": {"bbox": {"min": [-0.35, -0.35, 0.9], "max": [0.35, 0.35, 1.2]}}
+        }),
+    )
+    .unwrap();
+
+    let eval = doc.evaluate_part_mesh(&doc.parts[0]);
+    let summary = eval.describe();
+    assert_eq!(summary.boundary_edges, 0);
+    assert_eq!(summary.non_manifold_edges, 0);
+    assert!(eval.bounds().max.z > 1.02, "level 2 sculpt detail must propagate to level 3");
+    assert_eq!(eval.vert_count(), eval.morphs[0].deltas.len());
+    assert!(eval.vert_ids().all(|v| eval.vert(v).unwrap().weights == [(0, 1.0)]));
+}
