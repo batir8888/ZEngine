@@ -149,7 +149,9 @@ fn is_root_transform_prop(type_name: &str, key: &str) -> bool {
 
 /// Instance objects below `root` that belong to the same asset, keyed by their id inside the asset.
 fn linked_objects(scene: &Scene, root: ObjectId) -> HashMap<ObjectId, ObjectId> {
-    let asset = &scene.get(root).expect("live root").prefab_asset;
+    let Some(asset) = scene.get(root).map(|o| &o.prefab_asset) else {
+        return HashMap::new();
+    };
     all_of(scene, root)
         .into_iter()
         .filter_map(|g| {
@@ -173,7 +175,7 @@ fn compute_overrides(
 ) -> Vec<String> {
     let mut out = Vec::new();
     {
-        let g = scene.get(go).expect("live object");
+        let Some(g) = scene.get(go) else { return out };
         if str_of(pobj, "name", "") != g.name {
             out.push("GameObject.name".into());
         }
@@ -204,11 +206,14 @@ fn compute_overrides(
             if instance_root && is_root_transform_prop(&ty, key) {
                 continue;
             }
-            if ty == "Script" && key == "fields" && val.is_object() {
+            if ty == "Script"
+                && key == "fields"
+                && let Some(val_obj) = val.as_object()
+            {
                 let mut now_fields =
                     now.get("fields").filter(|f| f.is_object()).cloned().unwrap_or(Json::Object(Map::new()));
                 remap_refs(&mut now_fields, inst_to_src, false);
-                for (f, fv) in val.as_object().expect("checked") {
+                for (f, fv) in val_obj {
                     if !now_fields.get(f).is_some_and(|nv| json_eq(nv, fv)) {
                         out.push(format!("Script.fields.{f}"));
                     }
@@ -231,13 +236,12 @@ fn apply_object(
     instance_root: bool,
     src_to_inst: &HashMap<ObjectId, ObjectId>,
 ) {
-    let ov = scene.get(go).expect("live object").prefab_overrides.clone();
+    let Some(ov) = scene.get(go).map(|g| g.prefab_overrides.clone()) else { return };
     let has = |s: &str| ov.iter().any(|o| o == s);
     if !has("GameObject.active") {
         scene.set_active(go, pobj.get("active").and_then(Json::as_bool).unwrap_or(true));
     }
-    {
-        let g = scene.get_mut(go).expect("live object");
+    if let Some(g) = scene.get_mut(go) {
         if !has("GameObject.name")
             && let Some(n) = pobj.get("name").and_then(Json::as_str)
         {
@@ -275,13 +279,16 @@ fn apply_object(
             if instance_root && is_root_transform_prop(&ty, key) {
                 continue;
             }
-            if ty == "Script" && key == "fields" && val.is_object() {
+            if ty == "Script"
+                && key == "fields"
+                && let Some(val_obj) = val.as_object()
+            {
                 let Comp::Id(id) = c else { continue };
                 let Some(sc) = scene.get_as_mut::<ScriptComponent>(id) else { continue };
                 if !sc.fields.is_object() {
                     sc.fields = Json::Object(Map::new());
                 }
-                for (f, fv) in val.as_object().expect("checked") {
+                for (f, fv) in val_obj {
                     if has(&format!("Script.fields.{f}")) {
                         continue;
                     }
@@ -311,12 +318,16 @@ fn refresh_root(scene: &mut Scene, root: ObjectId, doc: &Json) {
             Some(pobj) => compute_overrides(scene, obj, pobj, obj == root, &inst_to_src),
             None => Vec::new(),
         };
-        scene.get_mut(obj).expect("linked object").prefab_overrides = ov;
+        if let Some(o) = scene.get_mut(obj) {
+            o.prefab_overrides = ov;
+        }
     }
     // Objects of the asset that no longer exist in this instance were deleted on purpose.
     let removed: Vec<ObjectId> =
         objects(doc).iter().map(|o| id_of(o, "id")).filter(|&id| id != 0 && !linked.contains_key(&id)).collect();
-    scene.get_mut(root).expect("live root").prefab_removed = removed;
+    if let Some(r) = scene.get_mut(root) {
+        r.prefab_removed = removed;
+    }
 }
 
 fn unlink(scene: &mut Scene, g: ObjectId) {
@@ -335,8 +346,9 @@ fn instance_roots(scene: &Scene, asset: Option<&str>) -> Vec<ObjectId> {
         .iter()
         .copied()
         .filter(|&g| {
-            let o = scene.get(g).expect("live object");
-            o.prefab_root && !o.prefab_asset.is_empty() && asset.is_none_or(|a| o.prefab_asset == a)
+            scene.get(g).is_some_and(|o| {
+                o.prefab_root && !o.prefab_asset.is_empty() && asset.is_none_or(|a| o.prefab_asset == a)
+            })
         })
         .collect()
 }
@@ -378,14 +390,16 @@ pub fn instantiate(db: &mut AssetDatabase, scene: &mut Scene, r: &str, parent: O
     let roots = SceneSerializer::instantiate_mapped(scene, &doc, parent, &mut created);
     let &root = roots.first()?;
     for (&src, &go) in &created {
-        let o = scene.get_mut(go).expect("just created");
+        let Some(o) = scene.get_mut(go) else { continue };
         o.prefab_asset = r.to_owned();
         o.prefab_source = src;
         o.prefab_root = false;
         o.prefab_overrides.clear();
         o.prefab_removed.clear();
     }
-    scene.get_mut(root).expect("just created").prefab_root = true;
+    if let Some(o) = scene.get_mut(root) {
+        o.prefab_root = true;
+    }
     if db.prefab.scratch == 0 {
         let stamp = db.prefab_stamp(r);
         db.prefab.sync_stamps.insert(r.to_owned(), stamp);
@@ -400,7 +414,7 @@ pub fn overrides(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) -> Has
         return HashSet::new();
     };
     let (Some(doc), Some(root)) = (db.load_prefab_doc(&asset), root_of(scene, go)) else { return HashSet::new() };
-    let src = scene.get(go).expect("live").prefab_source;
+    let Some(src) = scene.get(go).map(|o| o.prefab_source) else { return HashSet::new() };
     let Some(pobj) = find_object(&doc, src) else { return HashSet::new() };
     let linked = linked_objects(scene, root);
     compute_overrides(scene, go, pobj, go == root, &instance_to_source(&linked)).into_iter().collect()
@@ -409,7 +423,7 @@ pub fn overrides(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId) -> Has
 /// Recomputes the override lists of all instances (before a scene is saved).
 pub fn refresh_overrides(db: &mut AssetDatabase, scene: &mut Scene) {
     for root in instance_roots(scene, None) {
-        let asset = scene.get(root).expect("live").prefab_asset.clone();
+        let Some(asset) = scene.get(root).map(|o| o.prefab_asset.clone()) else { continue };
         // The asset as it was when the instance was last in sync (falls back to the current file).
         if let Some(last) = db.prefab.last_docs.get(&asset).cloned() {
             refresh_root(scene, root, &last);
@@ -421,10 +435,11 @@ pub fn refresh_overrides(db: &mut AssetDatabase, scene: &mut Scene) {
 
 /// Brings non-overridden properties of one instance in line with its asset.
 pub fn sync(db: &mut AssetDatabase, scene: &mut Scene, root: ObjectId) {
-    let asset = scene.get(root).expect("live root").prefab_asset.clone();
+    let Some((asset, removed)) = scene.get(root).map(|o| (o.prefab_asset.clone(), o.prefab_removed.clone())) else {
+        return;
+    };
     let Some(doc) = db.load_prefab_doc(&asset) else { return };
     let mut linked = linked_objects(scene, root);
-    let removed = scene.get(root).expect("live root").prefab_removed.clone();
 
     // Pass 1: make sure every prefab object has an instance (children added to the asset appear).
     let mut skipped: HashSet<ObjectId> = HashSet::new();
@@ -439,9 +454,10 @@ pub fn sync(db: &mut AssetDatabase, scene: &mut Scene, root: ObjectId) {
         }
         let Some(&parent) = linked.get(&parent_src) else { continue };
         let go = scene.create(str_of(o, "name", "GameObject"), Some(parent));
-        let g = scene.get_mut(go).expect("just created");
-        g.prefab_asset = asset.clone();
-        g.prefab_source = src;
+        if let Some(g) = scene.get_mut(go) {
+            g.prefab_asset = asset.clone();
+            g.prefab_source = src;
+        }
         linked.insert(src, go);
     }
 
@@ -475,7 +491,7 @@ pub fn sync_all(db: &mut AssetDatabase, scene: &mut Scene) {
 pub fn check_for_changes(db: &mut AssetDatabase, scene: &mut Scene) -> bool {
     let mut assets: Vec<String> = Vec::new();
     for r in instance_roots(scene, None) {
-        let a = scene.get(r).expect("live").prefab_asset.clone();
+        let Some(a) = scene.get(r).map(|o| o.prefab_asset.clone()) else { continue };
         if !assets.contains(&a) {
             assets.push(a);
         }
@@ -549,10 +565,10 @@ fn build_asset_doc(
     first_free: ObjectId,
 ) -> Json {
     let all = all_of(scene, root);
-    let root_asset = scene.get(root).expect("live root").prefab_asset.clone();
+    let root_asset = scene.get(root).map(|o| o.prefab_asset.clone()).unwrap_or_default();
     let mut next = first_free;
     for &g in &all {
-        let o = scene.get(g).expect("live");
+        let Some(o) = scene.get(g) else { continue };
         if o.prefab_asset == root_asset && o.prefab_source != 0 {
             next = next.max(o.prefab_source + 1);
         }
@@ -563,7 +579,7 @@ fn build_asset_doc(
         }
     }
     for &g in &all {
-        let o = scene.get(g).expect("live");
+        let Some(o) = scene.get(g) else { continue };
         let id = if !root_asset.is_empty() && o.prefab_asset == root_asset && o.prefab_source != 0 {
             o.prefab_source
         } else if root_asset.is_empty() {
@@ -632,7 +648,8 @@ fn load_resolved(
             continue;
         }
         let rd = root_of(temp, go).and_then(|r| go_to_doc.get(&r).copied()).unwrap_or(0);
-        let mut d = derived_id(rd, temp.get(go).expect("live").prefab_source);
+        let src = temp.get(go).map_or(0, |o| o.prefab_source);
+        let mut d = derived_id(rd, src);
         while doc_to_go.contains_key(&d) {
             d += 1;
         }
@@ -704,8 +721,7 @@ fn write_flat_doc(db: &mut AssetDatabase, r: &str, flat: &Json) -> bool {
                     temp.set_parent(go, parent, false, None);
                 }
                 temp.set_active(go, fo.get("active").and_then(Json::as_bool).unwrap_or(true));
-                {
-                    let g = temp.get_mut(go).expect("live");
+                if let Some(g) = temp.get_mut(go) {
                     if let Some(n) = fo.get("name").and_then(Json::as_str) {
                         g.name = n.to_owned();
                     }
@@ -713,7 +729,8 @@ fn write_flat_doc(db: &mut AssetDatabase, r: &str, flat: &Json) -> bool {
                     g.layer = fo.get("layer").and_then(Json::as_i64).unwrap_or(0) as i32;
                     g.static_flags = fo.get("static").and_then(Json::as_i64).unwrap_or(0) as i32;
                 }
-                for c in temp.get(go).expect("live").components().to_vec() {
+                let old_comps = temp.get(go).map(|g| g.components().to_vec()).unwrap_or_default();
+                for c in old_comps {
                     temp.remove_component(c);
                 }
                 for cj in fo.get("components").and_then(Json::as_array).into_iter().flatten() {
@@ -755,7 +772,7 @@ fn write_flat_doc(db: &mut AssetDatabase, r: &str, flat: &Json) -> bool {
             }
             // What now differs from the nested assets / the variant base becomes their overrides.
             for g in instance_roots(&temp, None) {
-                let a = temp.get(g).expect("live").prefab_asset.clone();
+                let Some(a) = temp.get(g).map(|o| o.prefab_asset.clone()) else { continue };
                 if let Some(nd) = db.load_prefab_doc(&a) {
                     refresh_root(&mut temp, g, &nd);
                 }
@@ -817,7 +834,9 @@ pub fn create_variant(db: &mut AssetDatabase, base_ref: &str) -> Option<String> 
     let mut temp = Scene::new();
     let r = instantiate(db, &mut temp, base_ref, None)?;
     let stem = Path::new(&base_path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    temp.get_mut(r).expect("live").name = format!("{stem} Variant");
+    if let Some(o) = temp.get_mut(r) {
+        o.name = format!("{stem} Variant");
+    }
     let folder = base_path.rsplit_once('/').map_or("", |(f, _)| f).to_owned();
     create_asset(db, &mut temp, r, &folder, true)
 }
@@ -832,18 +851,19 @@ pub fn create_asset(
     folder: &str,
     variant: bool,
 ) -> Option<String> {
-    {
+    let root_name = {
         let r = scene.get(root)?;
         if variant && (!r.prefab_root || r.prefab_asset.is_empty()) {
             return None;
         }
-    }
-    let out_path = db.unique_path(folder, &scene.get(root).expect("live").name, ".prefab");
+        r.name.clone()
+    };
+    let out_path = db.unique_path(folder, &root_name, ".prefab");
     let all = all_of(scene, root);
     // Nested instances keep their links (with up-to-date overrides); objects of the prefab `root` belongs to are
     // copied unless a variant is made; objects whose instance root is outside the subtree become plain objects.
     for &g in &all {
-        if scene.get(g).expect("live").prefab_asset.is_empty() {
+        if scene.get(g).is_none_or(|o| o.prefab_asset.is_empty()) {
             continue;
         }
         let r = root_of(scene, g);
@@ -853,7 +873,7 @@ pub fn create_asset(
         }
     }
     for &g in &all {
-        let o = scene.get(g).expect("live");
+        let Some(o) = scene.get(g) else { continue };
         if o.prefab_root && !o.prefab_asset.is_empty() {
             let a = o.prefab_asset.clone();
             if let Some(d) = synced_doc(db, &a) {
@@ -873,11 +893,14 @@ pub fn create_asset(
     // The objects become one instance of the new asset (its resolved form has the same ids).
     for &g in &all {
         unlink(scene, g);
-        let o = scene.get_mut(g).expect("live");
-        o.prefab_asset = r.clone();
-        o.prefab_source = g;
+        if let Some(o) = scene.get_mut(g) {
+            o.prefab_asset = r.clone();
+            o.prefab_source = g;
+        }
     }
-    scene.get_mut(root).expect("live").prefab_root = true;
+    if let Some(o) = scene.get_mut(root) {
+        o.prefab_root = true;
+    }
     if db.prefab.scratch == 0 {
         let stamp = db.prefab_stamp(&r);
         db.prefab.sync_stamps.insert(r.clone(), stamp);
@@ -902,7 +925,7 @@ pub fn apply(db: &mut AssetDatabase, scene: &mut Scene, root: ObjectId) -> bool 
     }
     let doc = db.load_prefab_doc(&asset).map_or(flat, |d| (*d).clone());
     for g in all_of(scene, root) {
-        let o = scene.get_mut(g).expect("live");
+        let Some(o) = scene.get_mut(g) else { continue };
         if o.prefab_asset == asset || o.prefab_asset.is_empty() {
             o.prefab_asset = asset.clone();
             o.prefab_source = id_map.get(&g).copied().unwrap_or(NULL_ID);
@@ -910,7 +933,9 @@ pub fn apply(db: &mut AssetDatabase, scene: &mut Scene, root: ObjectId) -> bool 
             o.prefab_removed.clear();
         }
     }
-    scene.get_mut(root).expect("live").prefab_root = true;
+    if let Some(o) = scene.get_mut(root) {
+        o.prefab_root = true;
+    }
     // Other instances follow the new asset.
     let stamp = db.prefab_stamp(&asset);
     db.prefab.sync_stamps.insert(asset.clone(), stamp);
@@ -926,7 +951,7 @@ pub fn apply(db: &mut AssetDatabase, scene: &mut Scene, root: ObjectId) -> bool 
 /// Writes one component (`component`: a component id or the object's Transform id) to the asset.
 pub fn apply_component(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId, component: ObjectId) -> bool {
     let Some(root) = root_of(scene, go) else { return false };
-    let asset = scene.get(root).expect("live").prefab_asset.clone();
+    let Some(asset) = scene.get(root).map(|o| o.prefab_asset.clone()) else { return false };
     let path = db.path_from_ref(&asset);
     let Some(doc_ptr) = db.load_prefab_doc(&asset) else { return false };
     if path.is_empty() {
@@ -937,14 +962,13 @@ pub fn apply_component(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId, 
     // Index of `c` among components of its type.
     let idx = match c {
         Comp::Transform => 0,
-        Comp::Id(id) => scene
-            .get(go)
-            .expect("live")
-            .components()
-            .iter()
-            .take_while(|&&x| x != id)
-            .filter(|&&x| scene.component(x).is_some_and(|e| e.data.type_name() == ty))
-            .count(),
+        Comp::Id(id) => scene.get(go).map_or(0, |o| {
+            o.components()
+                .iter()
+                .take_while(|&&x| x != id)
+                .filter(|&&x| scene.component(x).is_some_and(|e| e.data.type_name() == ty))
+                .count()
+        }),
     };
     let enabled = enabled_of(scene, c);
     let mut props = describe_json(scene, go, c);
@@ -955,7 +979,7 @@ pub fn apply_component(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId, 
         let linked = linked_objects(scene, root);
         remap_refs(f, &instance_to_source(&linked), true);
     }
-    let src = scene.get(go).expect("live").prefab_source;
+    let Some(src) = scene.get(go).map(|o| o.prefab_source) else { return false };
     let mut doc = (*doc_ptr).clone();
     if let Some(o) =
         doc.get_mut("objects").and_then(Json::as_array_mut).and_then(|a| a.iter_mut().find(|o| id_of(o, "id") == src))
@@ -1003,32 +1027,38 @@ pub fn apply_component(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId, 
 /// Resets one component's overrides (`component`: a component id or the object's Transform id).
 pub fn revert_component(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectId, component: ObjectId) {
     let Some(root) = root_of(scene, go) else { return };
-    let asset = scene.get(root).expect("live").prefab_asset.clone();
+    let Some(asset) = scene.get(root).map(|o| o.prefab_asset.clone()) else { return };
     let Some(doc) = db.load_prefab_doc(&asset) else { return };
-    if find_object(&doc, scene.get(go).expect("live").prefab_source).is_none() {
+    if scene.get(go).is_none_or(|o| find_object(&doc, o.prefab_source).is_none()) {
         return;
     }
     let c = if scene.transform(go).id == component { Comp::Transform } else { Comp::Id(component) };
     let prefix = format!("{}.", type_of(scene, c));
     // Dropping this component's overrides and syncing restores its values.
-    scene.get_mut(go).expect("live").prefab_overrides.retain(|s| !s.starts_with(&prefix));
+    if let Some(o) = scene.get_mut(go) {
+        o.prefab_overrides.retain(|s| !s.starts_with(&prefix));
+    }
     sync(db, scene, root);
 }
 
 /// Resets every override of the instance (also restores removed objects and components).
 pub fn revert(db: &mut AssetDatabase, scene: &mut Scene, root: ObjectId) {
     for g in all_of(scene, root) {
-        scene.get_mut(g).expect("live").prefab_overrides.clear();
+        if let Some(o) = scene.get_mut(g) {
+            o.prefab_overrides.clear();
+        }
     }
-    scene.get_mut(root).expect("live").prefab_removed.clear();
+    if let Some(o) = scene.get_mut(root) {
+        o.prefab_removed.clear();
+    }
     sync(db, scene, root);
 }
 
 /// Breaks the link: the objects become plain scene objects.
 pub fn unpack(scene: &mut Scene, root: ObjectId) {
-    let asset = scene.get(root).expect("live").prefab_asset.clone();
+    let Some(asset) = scene.get(root).map(|o| o.prefab_asset.clone()) else { return };
     for g in all_of(scene, root) {
-        if scene.get(g).expect("live").prefab_asset == asset {
+        if scene.get(g).is_some_and(|o| o.prefab_asset == asset) {
             unlink(scene, g);
         }
     }

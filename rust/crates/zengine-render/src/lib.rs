@@ -5,6 +5,8 @@
 //! assets and generated shader graph code go through DXC, to DXIL for D3D12 and SPIR-V for Vulkan; web builds carry
 //! the WGSL and GLSL ES naga translated that SPIR-V to when the editor built the game.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+
 pub mod capture;
 pub mod cb;
 pub mod compute;

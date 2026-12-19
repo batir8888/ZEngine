@@ -190,39 +190,41 @@ impl TileAsset {
             "columns": self.columns, "rows": self.rows, "frames": self.frames, "color": [c.r, c.g, c.b, c.a],
             "collider": pick(&COLLIDERS, self.collider),
         });
-        let o = j.as_object_mut().expect("object");
-        if self.kind == TileKind::Animated as i32 {
-            o.insert("speed".into(), self.speed.into());
-            o.insert("startTime".into(), self.start_time.into());
-        }
-        if self.kind == TileKind::Rule as i32 {
-            let rules: Vec<Json> = self
-                .rules
-                .iter()
-                .map(|r| {
-                    let mut rj = json!({
-                        "neighbors": r.neighbors, "transform": pick(&TRANSFORMS, r.transform),
-                        "output": pick(&OUTPUTS, r.output), "frames": r.frames,
-                    });
-                    let ro = rj.as_object_mut().expect("object");
-                    if r.output == RuleOutput::Animation as i32 {
-                        ro.insert("speed".into(), r.speed.into());
-                    }
-                    if r.collider >= 0 {
-                        ro.insert("collider".into(), pick(&COLLIDERS, r.collider).into());
-                    }
-                    rj
-                })
-                .collect();
-            o.insert("rules".into(), Json::Array(rules));
-        }
-        if !self.physics_shapes.is_empty() {
-            let shapes: Vec<Json> = self
-                .physics_shapes
-                .iter()
-                .map(|poly| Json::Array(poly.iter().map(|p| json!([p.x, p.y])).collect()))
-                .collect();
-            o.insert("physicsShapes".into(), Json::Array(shapes));
+        if let Some(o) = j.as_object_mut() {
+            if self.kind == TileKind::Animated as i32 {
+                o.insert("speed".into(), self.speed.into());
+                o.insert("startTime".into(), self.start_time.into());
+            }
+            if self.kind == TileKind::Rule as i32 {
+                let rules: Vec<Json> = self
+                    .rules
+                    .iter()
+                    .map(|r| {
+                        let mut rj = json!({
+                            "neighbors": r.neighbors, "transform": pick(&TRANSFORMS, r.transform),
+                            "output": pick(&OUTPUTS, r.output), "frames": r.frames,
+                        });
+                        if let Some(ro) = rj.as_object_mut() {
+                            if r.output == RuleOutput::Animation as i32 {
+                                ro.insert("speed".into(), r.speed.into());
+                            }
+                            if r.collider >= 0 {
+                                ro.insert("collider".into(), pick(&COLLIDERS, r.collider).into());
+                            }
+                        }
+                        rj
+                    })
+                    .collect();
+                o.insert("rules".into(), Json::Array(rules));
+            }
+            if !self.physics_shapes.is_empty() {
+                let shapes: Vec<Json> = self
+                    .physics_shapes
+                    .iter()
+                    .map(|poly| Json::Array(poly.iter().map(|p| json!([p.x, p.y])).collect()))
+                    .collect();
+                o.insert("physicsShapes".into(), Json::Array(shapes));
+            }
         }
         j
     }

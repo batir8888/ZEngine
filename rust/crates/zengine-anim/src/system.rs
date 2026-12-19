@@ -315,7 +315,9 @@ impl Evaluator {
                 let cb = self.resolve(scene, root, clip, version);
                 self.binds.insert(key, cb);
             }
-            let cb = self.binds.get_mut(&key).expect("resolved");
+            let Some(cb) = self.binds.get_mut(&key) else {
+                continue;
+            };
             // Renamed since the paths were resolved (renames do not change the structure version).
             for p in &mut cb.paths {
                 let path = self.paths[p.path as usize].as_str();
@@ -472,7 +474,7 @@ impl Evaluator {
                     }
                     w.mask |= 1 << (12 + sub.min(3));
                 }
-                ChannelKind::Other => unreachable!(),
+                ChannelKind::Other => {}
             }
         }
         for w in writes.iter() {
@@ -621,7 +623,9 @@ pub fn apply_layers(scene: &mut Scene, root: ObjectId, layers: &[PlayableLayer],
         if output_weight < 1.0 {
             let keys: Vec<u64> = result.entries.iter().map(|(k, _)| *k).collect();
             for k in keys {
-                let r = *result.get(k).expect("key");
+                let Some(&r) = result.get(k) else {
+                    continue;
+                };
                 let cur = ev.read(scene, &r).unwrap_or(r.get());
                 let e = result.entry(k, || r);
                 e.sum = cur + (r.get() - cur) * output_weight.max(0.0);

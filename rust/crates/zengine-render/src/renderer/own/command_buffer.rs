@@ -359,7 +359,7 @@ fn draw_builtin_quad_or_mesh<B: OwnBackend>(
         mcb.misc[3] = 1.0;
         mat_sampler = cx.by_texture.get(cx.device, &tex)?;
         extra_views.push(v);
-        binds[0] = Bind::Texture(extra_views.last().unwrap().as_own::<B>().ok_or("other backend")?);
+        binds[0] = Bind::Texture(extra_views.last().and_then(|v| v.as_own::<B>()).ok_or("other backend")?);
     }
 
     let depth_format = if is_blit { None } else { dst.depth.as_ref().map(|_| DEPTH_FORMAT) };

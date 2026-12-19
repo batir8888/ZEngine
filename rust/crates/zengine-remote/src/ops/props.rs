@@ -473,7 +473,9 @@ pub fn set_props(
         if k == "enabled" && !schema.iter().any(|p| p.info.name == "enabled") {
             let Target::Component(c) = t else { return err(Kind::Usage, "The Transform cannot be disabled") };
             let Some(b) = v.as_bool() else { return err(Kind::ValidationFailed, "'enabled' expects true or false") };
-            let e = scene.component_mut(c).expect("component of the object");
+            let Some(e) = scene.component_mut(c) else {
+                return err(Kind::NotFound, "Component no longer exists");
+            };
             changes.push(("enabled".into(), Json::Bool(e.enabled), Json::Bool(b)));
             e.enabled = b;
             continue;
@@ -495,16 +497,19 @@ pub fn set_props(
         expected.insert(k.clone(), value);
     }
     if !fields.is_empty() {
-        let Target::Component(c) = t else { unreachable!("scripts are components") };
-        let sc = scene.get_as_mut::<ScriptComponent>(c).expect("script component");
+        let Target::Component(c) = t else { return err(Kind::Internal, "Scripts are components") };
+        let Some(sc) = scene.get_as_mut::<ScriptComponent>(c) else {
+            return err(Kind::NotFound, "Script component no longer exists");
+        };
         if !sc.fields.is_object() {
             sc.fields = Json::Object(Map::new());
         }
         let class = sc.script_type.clone();
-        let obj = sc.fields.as_object_mut().expect("object");
-        for (k, v) in fields {
-            let old = obj.insert(k.clone(), v.clone()).unwrap_or(Json::Null);
-            changes.push((format!("fields.{k}"), old, v));
+        if let Some(obj) = sc.fields.as_object_mut() {
+            for (k, v) in fields {
+                let old = obj.insert(k.clone(), v.clone()).unwrap_or(Json::Null);
+                changes.push((format!("fields.{k}"), old, v));
+            }
         }
         warnings.push(format!(
             "Fields of the C# script {class} are not checked offline (their types are only known when the scripts \

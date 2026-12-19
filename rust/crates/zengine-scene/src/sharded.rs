@@ -141,7 +141,7 @@ pub fn write_sharded(scene_doc: &Json, dir: &Path, prune: bool) -> Result<ShardW
     let mut root_names: HashMap<ObjectId, String> = HashMap::new();
     let mut groups: HashMap<ObjectId, Vec<Json>> = HashMap::new();
     for obj in objects {
-        let id = obj_id(obj).expect("validated");
+        let Some(id) = obj_id(obj) else { continue };
         let root_id = find_root(id);
         if !groups.contains_key(&root_id) {
             root_order.push(root_id);

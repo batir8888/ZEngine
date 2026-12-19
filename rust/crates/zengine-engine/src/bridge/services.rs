@@ -623,11 +623,12 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
                 if !d.bindings.is_object() {
                     d.bindings = json!({});
                 }
-                let map = d.bindings.as_object_mut().expect("object");
-                if go != 0 {
-                    map.insert(track, json!({"$ref": go}));
-                } else {
-                    map.remove(&track);
+                if let Some(map) = d.bindings.as_object_mut() {
+                    if go != 0 {
+                        map.insert(track, json!({"$ref": go}));
+                    } else {
+                        map.remove(&track);
+                    }
                 }
             }
             if e.state() == PlayState::Edit {
@@ -745,7 +746,9 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
             if !btn.on_click.is_array() {
                 btn.on_click = Json::Array(Vec::new());
             }
-            btn.on_click.as_array_mut().expect("array").push(entry);
+            if let Some(arr) = btn.on_click.as_array_mut() {
+                arr.push(entry);
+            }
             return 1;
         }
         "ui.buttonClearClicks" => {
@@ -975,7 +978,7 @@ fn prefs(e: &Engine, op: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
     if !p.is_object() {
         *p = json!({});
     }
-    let map = p.as_object_mut().expect("object");
+    let Some(map) = p.as_object_mut() else { return 0 };
     match op {
         "has" => r.num(if map.contains_key(k) { 1.0 } else { 0.0 }),
         "getFloat" => r.num(map.get(k).and_then(Json::as_f64).map_or(f, |x| x as f32)),

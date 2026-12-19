@@ -3,6 +3,8 @@
 //!
 //! Port of `engine/include/zengine/Math.h` + `engine/src/Math.cpp`; numerics are kept identical.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod geom;
 mod mat4;
 mod quat;

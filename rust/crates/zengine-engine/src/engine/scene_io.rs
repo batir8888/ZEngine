@@ -411,7 +411,10 @@ impl Engine {
             let mut s = self.scene.borrow_mut();
             s.destroy_non_persistent();
             s.active_scene_handle = h;
-            let (name, roots) = SceneSerializer::load_additive(&mut s, &doc, h).expect("validated scene");
+            let Some((name, roots)) = SceneSerializer::load_additive(&mut s, &doc, h) else {
+                log_error!("LoadScene: failed to parse scene '{path}'");
+                return;
+            };
             SceneSerializer::apply_settings(&mut s, &doc);
             strip_editor_only_roots(&mut s, &roots, strip_editor_only);
             s.name = name.clone();
@@ -445,7 +448,10 @@ impl Engine {
         let strip_editor_only = !self.is_editor();
         let doc_name = {
             let mut s = self.scene.borrow_mut();
-            let (name, roots) = SceneSerializer::load_additive(&mut s, &doc, h).expect("validated scene");
+            let Some((name, roots)) = SceneSerializer::load_additive(&mut s, &doc, h) else {
+                log_error!("LoadScene(Additive): failed to parse scene '{path}'");
+                return;
+            };
             strip_editor_only_roots(&mut s, &roots, strip_editor_only);
             name
         };

@@ -124,7 +124,7 @@ pub(super) struct Slot<B: OwnBackend> {
 
 impl<B: OwnBackend> Drop for Slot<B> {
     fn drop(&mut self) {
-        self.pool.lock().unwrap().pending.push(self.ranges);
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).pending.push(self.ranges);
     }
 }
 
@@ -174,7 +174,7 @@ impl<B: OwnBackend> MeshPool<B> {
     ) -> Result<Placed<B>, String> {
         let (nv, ni) = ((vertices.len() as u64 / VERTEX_BYTES) as u32, (indices.len() as u64 / INDEX_BYTES) as u32);
         debug_assert!(nv > 0 && ni > 0, "an empty mesh");
-        let mut pool = self.0.lock().unwrap();
+        let mut pool = self.0.lock().unwrap_or_else(|e| e.into_inner());
         debug_assert_eq!(pool.has_uv2, uv2.is_some(), "uv2 stream mismatch with pool kind");
         let reached: Vec<Ranges> = {
             let (done, waiting): (Vec<_>, Vec<_>) =
@@ -240,12 +240,12 @@ impl<B: OwnBackend> MeshPool<B> {
     /// Tags the ranges of meshes dropped so far with a fence the GPU reaches after every list submitted before (an
     /// empty list's): call it when no list that could draw them is still being recorded.
     pub fn seal(&self, device: &B::Device) -> Result<(), String> {
-        let pending = std::mem::take(&mut self.0.lock().unwrap().pending);
+        let pending = std::mem::take(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()).pending);
         if pending.is_empty() {
             return Ok(());
         }
         let fence = device.submit(device.command_list()?)?;
-        self.0.lock().unwrap().sealed.push((fence, pending));
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).sealed.push((fence, pending));
         Ok(())
     }
 }

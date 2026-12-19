@@ -49,14 +49,14 @@ impl JobSystem {
             (hw - 1).min(15) // the main thread works too
         };
         let queue = Arc::new(Queue { jobs: Mutex::new(VecDeque::new()), wake: Condvar::new() });
+        let mut workers = 0;
         for i in 0..n {
             let q = queue.clone();
-            thread::Builder::new()
-                .name(format!("zengine-worker-{i}"))
-                .spawn(move || run(&q))
-                .expect("failed to start a worker thread");
+            if thread::Builder::new().name(format!("zengine-worker-{i}")).spawn(move || run(&q)).is_ok() {
+                workers += 1;
+            }
         }
-        JobSystem { queue, workers: n }
+        JobSystem { queue, workers }
     }
 
     pub fn worker_count(&self) -> usize {

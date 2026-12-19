@@ -4,7 +4,7 @@
 //! the first pointer, key or touch event resumes it (rustc exports `#[no_mangle]` functions to the page's `Module`).
 
 use std::cell::RefCell;
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CStr, c_char, c_int};
 
 use cpal::SampleFormat;
 
@@ -19,7 +19,7 @@ unsafe extern "C" {
 }
 
 /// Creates the AudioContext (suspended until a user gesture resumes it); its sample rate, 0 without Web Audio.
-const OPEN: &str = r#"(function () {
+const OPEN: &CStr = cr#"(function () {
   var AC = window.AudioContext || window.webkitAudioContext;
   if (!AC) return 0;
   var ctx = new AC();
@@ -30,7 +30,7 @@ const OPEN: &str = r#"(function () {
 })()"#;
 
 /// Connects the node that pulls the graph's output.
-const START: &str = r#"(function () {
+const START: &CStr = cr#"(function () {
   var a = Module.zengineAudio;
   var node = a.ctx.createScriptProcessor(2048, 0, 2);
   node.onaudioprocess = function (e) {
@@ -45,7 +45,7 @@ const START: &str = r#"(function () {
 })()"#;
 
 /// Disconnects the node and closes the context.
-const STOP: &str = r#"(function () {
+const STOP: &CStr = cr#"(function () {
   var a = Module.zengineAudio;
   if (!a) return;
   ['pointerdown', 'keydown', 'touchend'].forEach(function (e) { window.removeEventListener(e, a.resume, true); });
@@ -54,8 +54,7 @@ const STOP: &str = r#"(function () {
   Module.zengineAudio = null;
 })()"#;
 
-fn run(script: &str) {
-    let script = CString::new(script).expect("no NUL in the script");
+fn run(script: &CStr) {
     // SAFETY: a NUL-terminated script.
     unsafe { emscripten_run_script(script.as_ptr()) }
 }
@@ -85,9 +84,8 @@ impl Drop for Stream {
 
 /// The output "device": the page's AudioContext at its sample rate, stereo f32.
 pub fn open_device() -> Option<(Device, cpal::StreamConfig, SampleFormat)> {
-    let script = CString::new(OPEN).expect("no NUL in the script");
     // SAFETY: a NUL-terminated script.
-    let rate = unsafe { emscripten_run_script_int(script.as_ptr()) };
+    let rate = unsafe { emscripten_run_script_int(OPEN.as_ptr()) };
     let rate = u32::try_from(rate).ok().filter(|r| *r > 0)?;
     let config = cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: cpal::BufferSize::Fixed(FRAMES) };
     Some((Device, config, SampleFormat::F32))

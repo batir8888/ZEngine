@@ -582,7 +582,7 @@ impl PanelInner {
                 // Transitions: animate the properties listed in the new style that changed.
                 let mut transitions = std::mem::take(&mut node.d.borrow_mut().transitions);
                 for pi in 0..Prop::COUNT {
-                    let p = Prop::from_index(pi).unwrap();
+                    let Some(p) = Prop::from_index(pi) else { continue };
                     let Some(to) = get_animatable(target, p) else { continue };
                     let running = transitions.iter().position(|t| t.prop == p);
                     if let Some(ri) = running

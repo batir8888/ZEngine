@@ -178,8 +178,8 @@ impl Frustum {
         visible.clear();
         visible.reserve(n);
         let lane4 = |v: &[f32], i: usize| -> F4 {
-            if i + 4 <= v.len() {
-                F4::load(v[i..i + 4].try_into().expect("four lanes"))
+            if let Some(chunk) = v.get(i..i + 4).and_then(|s| <[f32; 4]>::try_from(s).ok()) {
+                F4::load(&chunk)
             } else {
                 F4::load(&std::array::from_fn(|k| v.get(i + k).copied().unwrap_or(0.0)))
             }

@@ -234,7 +234,7 @@ impl Engine {
         if !self.async_compile.borrow().as_ref().is_some_and(|a| a.thread.is_finished()) {
             return false;
         }
-        let job = self.async_compile.borrow_mut().take().expect("job");
+        let Some(job) = self.async_compile.borrow_mut().take() else { return false };
         let result = job.thread.join().unwrap_or_else(|_| Err("the compiler thread panicked".into()));
         let ok = result.is_ok() && self.scripts.load_assembly(&self.script_assembly_path(), true);
         self.write_solution();

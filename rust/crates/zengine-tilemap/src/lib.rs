@@ -4,6 +4,8 @@
 //! The components (Grid, Tilemap, TilemapRenderer, TilemapCollider2D) live in zengine-scene. The 2D physics world
 //! reads a TilemapCollider2D's shapes from the component: [`update_tilemap_colliders`] fills them before each step.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod asset;
 mod collider;
 pub mod library;

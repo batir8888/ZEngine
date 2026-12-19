@@ -646,8 +646,8 @@ fn read_glb(bytes: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
     let (mut json, mut bin) = (Vec::new(), None);
     let mut pos = 12;
     while pos + 8 <= bytes.len() {
-        let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
-        let ty = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+        let len = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let ty = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
         pos += 8;
         if pos + len > bytes.len() {
             break;

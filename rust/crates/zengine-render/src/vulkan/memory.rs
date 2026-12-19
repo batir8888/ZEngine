@@ -83,7 +83,7 @@ impl Allocator {
         let (size, align) = (requirements.size.max(1), requirements.alignment.max(1));
         let host = self.types[memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
         let max_shared = if host { HOST_BLOCK } else { BLOCK };
-        let mut blocks = self.blocks.lock().unwrap();
+        let mut blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let mut existing_shared = 0usize;
         if size < max_shared / 2 {
             for (index, block) in blocks.iter_mut().enumerate() {
@@ -152,7 +152,7 @@ impl Allocator {
 
     /// Gives the range back; a block left empty is freed. Nothing may use the memory any more.
     pub fn free(&self, device: &ash::Device, a: &Allocation) {
-        let mut blocks = self.blocks.lock().unwrap();
+        let mut blocks = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         let Some(block) = blocks[a.block].as_mut() else { return };
         let at = block.free.partition_point(|&(o, _)| o < a.offset);
         block.free.insert(at, (a.offset, a.size));
@@ -176,7 +176,7 @@ impl Allocator {
 
     /// Frees what is left (resources that outlived their users); the device goes next.
     pub fn destroy(&self, device: &ash::Device) {
-        for block in self.blocks.lock().unwrap().drain(..).flatten() {
+        for block in self.blocks.lock().unwrap_or_else(|e| e.into_inner()).drain(..).flatten() {
             // SAFETY: the device is being destroyed: nothing uses its memory.
             unsafe { device.free_memory(block.memory, None) };
         }

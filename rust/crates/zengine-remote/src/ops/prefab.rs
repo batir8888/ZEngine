@@ -50,8 +50,10 @@ pub fn call(ws: &mut Workspace, method: &str, p: &Params, scene: &mut Scene) -> 
             if let Some(v) = pos {
                 scene.transform_mut(root).local_position = v;
             }
-            if let Some(n) = p.opt_str("name") {
-                scene.get_mut(root).expect("created").name = n.to_owned();
+            if let Some(n) = p.opt_str("name")
+                && let Some(o) = scene.get_mut(root)
+            {
+                o.name = n.to_owned();
             }
             let path = object_path(scene, root);
             Ok((
@@ -103,7 +105,11 @@ fn instance(ws: &Workspace, scene: &Scene, object: &str) -> CliResult<(ObjectId,
     let root = prefab::root_of(scene, go).ok_or_else(|| {
         CliError::new(Kind::NotFound, format!("'{}' is not part of a prefab instance", object_path(scene, go)))
     })?;
-    let asset = scene.get(root).expect("live").prefab_asset.clone();
+    let asset = scene
+        .get(root)
+        .ok_or_else(|| CliError::new(Kind::NotFound, "Prefab root no longer exists"))?
+        .prefab_asset
+        .clone();
     let path = ws.db.path_from_ref(&asset);
     if path.is_empty() {
         return err(Kind::NotFound, format!("The prefab asset {asset} of this instance is missing"));

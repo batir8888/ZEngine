@@ -54,7 +54,9 @@ fn summary(mut v: Vec<f32>) -> Map<String, Json> {
     j.insert("p50".into(), json!(pct(0.50)));
     j.insert("p95".into(), json!(pct(0.95)));
     j.insert("p99".into(), json!(pct(0.99)));
-    j.insert("max".into(), json!(*v.last().expect("non-empty") as f64));
+    if let Some(&max) = v.last() {
+        j.insert("max".into(), json!(max as f64));
+    }
     j
 }
 

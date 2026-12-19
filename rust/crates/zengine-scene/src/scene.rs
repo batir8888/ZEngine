@@ -558,7 +558,9 @@ impl Scene {
             self.begin_recording();
         } else {
             let rec = ChangeRecorder::new(self);
-            *self.recorders.last_mut().expect("non-empty") = rec;
+            if let Some(last) = self.recorders.last_mut() {
+                *last = rec;
+            }
         }
     }
 
@@ -657,7 +659,9 @@ impl Scene {
         self.recorders = saved;
         if !self.recorders.is_empty() {
             let fresh = ChangeRecorder::new(self);
-            *self.recorders.last_mut().expect("non-empty") = fresh;
+            if let Some(last) = self.recorders.last_mut() {
+                *last = fresh;
+            }
         }
     }
 
@@ -1201,7 +1205,9 @@ impl Scene {
         self.next_comp_order += 1;
         let row = data.push_into(column, id, go, (seq, comp_order));
         self.components.insert(id, Slot { col, row });
-        self.objects.get_mut(&go).expect("checked").components.push(id);
+        if let Some(obj) = self.objects.get_mut(&go) {
+            obj.components.push(id);
+        }
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), go);
         self.notify(|l, s| l.on_component_added(s, id));
@@ -1223,7 +1229,9 @@ impl Scene {
         {
             ms.row = slot.row;
         }
-        self.objects.get_mut(&owner).expect("owner alive").components.retain(|&c| c != id);
+        if let Some(obj) = self.objects.get_mut(&owner) {
+            obj.components.retain(|&c| c != id);
+        }
         self.bump();
         self.note_change(TypeId::of::<StructureChange>(), owner);
     }
@@ -1242,7 +1250,7 @@ impl Scene {
             (i, j as usize)
         };
         self.record_before(owner);
-        let owner_obj = self.objects.get_mut(&owner).expect("owner alive");
+        let Some(owner_obj) = self.objects.get_mut(&owner) else { return false };
         owner_obj.components.swap(i, j);
         let owner_seq = owner_obj.seq;
         // Reassign monotonic keys for this owner's components in the affected column(s) in O(k log n).
@@ -1256,8 +1264,7 @@ impl Scene {
             .collect();
         let other_id = owner_obj.components[i];
         let other_col = self.components.get(&other_id).map(|s| s.col);
-        let other_col_rows: Vec<(u32, usize)> = if other_col.is_some_and(|c| c != slot.col) {
-            let oc = other_col.unwrap();
+        let other_col_rows: Vec<(u32, usize)> = if let Some(oc) = other_col.filter(|&c| c != slot.col) {
             owner_obj
                 .components
                 .iter()
@@ -1510,7 +1517,8 @@ impl Scene {
 
     /// Object order: the owner's creation order, then the component's position in its owner.
     fn component_order_key(&self, c: ObjectId) -> (u64, usize) {
-        let owner = &self.objects[&self.component(c).expect("live component").owner];
+        let Some(entry) = self.component(c) else { return (u64::MAX, 0) };
+        let Some(owner) = self.objects.get(&entry.owner) else { return (u64::MAX, 0) };
         (owner.seq, owner.components.iter().position(|&x| x == c).unwrap_or(0))
     }
 
@@ -1709,11 +1717,13 @@ impl Scene {
         let world = keep_world.then(|| self.local_to_world(go));
         match old_parent {
             Some(p) => {
-                let ch = &mut self.objects.get_mut(&p).expect("parent alive").children;
-                if ch.last() == Some(&go) {
-                    ch.pop();
-                } else {
-                    ch.retain(|&c| c != go);
+                if let Some(parent) = self.objects.get_mut(&p) {
+                    let ch = &mut parent.children;
+                    if ch.last() == Some(&go) {
+                        ch.pop();
+                    } else {
+                        ch.retain(|&c| c != go);
+                    }
                 }
             }
             None => {
@@ -1726,8 +1736,8 @@ impl Scene {
         }
         let slot = self.slot(go) as usize;
         self.tf.parent[slot] = new_parent.map_or(NO_SLOT, |p| self.slot(p));
-        let list = match new_parent {
-            Some(p) => &mut self.objects.get_mut(&p).expect("checked").children,
+        let list = match new_parent.and_then(|p| self.objects.get_mut(&p)) {
+            Some(parent) => &mut parent.children,
             None => &mut self.roots,
         };
         let at = index.filter(|&i| i <= list.len()).unwrap_or(list.len());

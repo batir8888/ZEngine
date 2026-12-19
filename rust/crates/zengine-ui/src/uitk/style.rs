@@ -1270,8 +1270,8 @@ fn split_comma(v: &[Token]) -> Vec<Vec<Token>> {
     for t in v {
         if t.ty == TokenType::Comma {
             out.push(Vec::new());
-        } else {
-            out.last_mut().unwrap().push(t.clone());
+        } else if let Some(last) = out.last_mut() {
+            last.push(t.clone());
         }
     }
     out

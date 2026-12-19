@@ -56,7 +56,7 @@ impl SceneSerializer {
         id_map: Option<&HashMap<ObjectId, ObjectId>>,
         links: bool,
     ) {
-        let g = scene.get(go).expect("live object");
+        let Some(g) = scene.get(go) else { return };
         let component_ids = g.components().to_vec();
         let children = g.children().to_vec();
         let doc_id = id_map.and_then(|m| m.get(&go)).copied().unwrap_or(go);
@@ -99,7 +99,7 @@ impl SceneSerializer {
             comps.push(Json::Object(cj));
         }
         for cid in component_ids {
-            let (ty, enabled, props) = scene.describe_component_untracked(cid).expect("component of a live object");
+            let Some((ty, enabled, props)) = scene.describe_component_untracked(cid) else { continue };
             let mut cj = Map::new();
             cj.insert("type".into(), ty.into());
             if !enabled {
@@ -193,7 +193,7 @@ impl SceneSerializer {
         // Pass 1: create objects and copy transforms + components in-memory.
         for &(src, _) in &order {
             let (name, active, tag, layer, static_flags, prefab_meta, comp_ids, tf_copy) = {
-                let g = scene.get(src).expect("live");
+                let Some(g) = scene.get(src) else { continue };
                 let pm = if prefab_links && !g.prefab_asset.is_empty() {
                     Some((
                         g.prefab_asset.clone(),
@@ -221,8 +221,7 @@ impl SceneSerializer {
             if !active {
                 scene.set_active(dst, false);
             }
-            {
-                let g = scene.get_mut(dst).expect("just created");
+            if let Some(g) = scene.get_mut(dst) {
                 g.tag = tag;
                 g.layer = layer;
                 g.static_flags = static_flags;
@@ -254,7 +253,7 @@ impl SceneSerializer {
                 };
                 let Some(dst_cid) = scene.add_component(dst, ty) else { continue };
                 copy_buf.reset_read();
-                let e = scene.component_mut(dst_cid).expect("just added");
+                let Some(e) = scene.component_mut(dst_cid) else { continue };
                 e.enabled = enabled;
                 e.data.describe(&mut copy_buf);
                 if e.data.is::<ScriptComponent>() {
@@ -419,8 +418,7 @@ impl SceneSerializer {
             let go =
                 scene.create_with_id(&get_str(o, "name", "GameObject"), if preserve_ids { file_id } else { NULL_ID });
             scene.set_active(go, get_bool(o, "active", true));
-            {
-                let g = scene.get_mut(go).expect("just created");
+            if let Some(g) = scene.get_mut(go) {
                 g.tag = get_str(o, "tag", "Untagged");
                 g.layer = get_i32(o, "layer", 0);
                 g.static_flags = get_i32(o, "static", 0);
@@ -450,7 +448,7 @@ impl SceneSerializer {
                     continue;
                 }
                 let Some(cid) = scene.add_component(go, ty) else { continue };
-                let e = scene.component_mut(cid).expect("just added");
+                let Some(e) = scene.component_mut(cid) else { continue };
                 e.enabled = enabled;
                 if let Some(props) = props {
                     e.data.describe(&mut JsonReader::new(props));

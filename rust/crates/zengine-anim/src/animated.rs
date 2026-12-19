@@ -412,7 +412,9 @@ pub fn write_animated(scene: &mut Scene, go: ObjectId, component: &str, property
         }
         let parts: Vec<_> = legacy_skin_parts(scene, go).collect();
         for &child in &parts {
-            set(scene.get_component_mut::<SkinnedMeshRenderer>(child).expect("found"));
+            if let Some(smr) = scene.get_component_mut::<SkinnedMeshRenderer>(child) {
+                set(smr);
+            }
         }
         return !parts.is_empty();
     }

@@ -109,13 +109,21 @@ pub fn begin(spec: HttpRequestSpec) -> i32 {
         *r.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
     }
     #[cfg(not(target_os = "emscripten"))]
-    std::thread::Builder::new()
-        .name(format!("zengine-http-{id}"))
-        .spawn(move || {
-            let res = run(&spec, &r);
-            *r.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
-        })
-        .expect("failed to start an HTTP worker thread");
+    {
+        let r_fallback = r.clone();
+        let spec_fallback = spec.clone();
+        if std::thread::Builder::new()
+            .name(format!("zengine-http-{id}"))
+            .spawn(move || {
+                let res = run(&spec, &r);
+                *r.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
+            })
+            .is_err()
+        {
+            let res = run(&spec_fallback, &r_fallback);
+            *r_fallback.response.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(res));
+        }
+    }
     id
 }
 

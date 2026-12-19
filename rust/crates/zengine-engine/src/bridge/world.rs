@@ -957,7 +957,7 @@ unsafe extern "C" fn nav_agent_op(
             let mut scene = e.scene().borrow_mut();
             let owner = scene.component_owner(comp).unwrap_or(0);
             let (base_off, mask) = {
-                let a = scene.get_as::<NavMeshAgent>(comp).expect("agent");
+                let Some(a) = scene.get_as::<NavMeshAgent>(comp) else { return 0 };
                 (a.base_offset, a.area_mask)
             };
             let from = scene.position(owner);
@@ -1011,10 +1011,10 @@ unsafe extern "C" fn nav_agent_op(
                 let name =
                     scene.component_owner(comp).and_then(|g| scene.get(g)).map_or(String::new(), |g| g.name.clone());
                 log_info!("NavMeshSurface '{name}': {report}");
-                let surface = scene.get_as_mut::<NavMeshSurface>(comp).expect("surface");
-                zengine_nav::set_surface_data(surface, data);
-            } else {
-                let surface = scene.get_as_mut::<NavMeshSurface>(comp).expect("surface");
+                if let Some(surface) = scene.get_as_mut::<NavMeshSurface>(comp) {
+                    zengine_nav::set_surface_data(surface, data);
+                }
+            } else if let Some(surface) = scene.get_as_mut::<NavMeshSurface>(comp) {
                 zengine_nav::set_surface_data(surface, None);
                 surface.nav_mesh_data.clear();
             }

@@ -112,7 +112,9 @@ fn script(s: &mut Scene, go: ObjectId, ty: &str) {
 /// scripts of a new project (FlyCamera, Spinner, Bobbing).
 pub(crate) fn populate_default_scene(s: &mut Scene, scripts: bool) {
     let cam = object(s, "Main Camera", Vec3::new(0.0, 2.5, -7.0));
-    s.get_mut(cam).expect("camera").tag = "MainCamera".into();
+    if let Some(obj) = s.get_mut(cam) {
+        obj.tag = "MainCamera".into();
+    }
     s.transform_mut(cam).local_rotation = euler(15.0, 0.0, 0.0);
     s.add_component(cam, "Camera");
     if scripts {
@@ -148,7 +150,9 @@ fn physics_scene() -> Scene {
     phys.name = "Physics".into();
     let s = &mut phys;
     let cam = object(s, "Main Camera", Vec3::new(0.0, 3.5, -11.0));
-    s.get_mut(cam).expect("camera").tag = "MainCamera".into();
+    if let Some(obj) = s.get_mut(cam) {
+        obj.tag = "MainCamera".into();
+    }
     s.transform_mut(cam).local_rotation = euler(10.0, 0.0, 0.0);
     s.add_component(cam, "Camera");
     script(s, cam, "Launcher");

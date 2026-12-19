@@ -163,7 +163,8 @@ pub fn resolved_cells<'a>(db: &AssetDatabase, tm: &'a mut Tilemap) -> &'a HashMa
             }
         }
     }
-    &tm.resolve_cache.as_ref().and_then(|c| c.downcast_ref::<Cache>()).expect("cache").resolved
+    static EMPTY: std::sync::LazyLock<HashMap<i64, Resolved>> = std::sync::LazyLock::new(HashMap::new);
+    tm.resolve_cache.as_ref().and_then(|c| c.downcast_ref::<Cache>()).map_or(&*EMPTY, |c| &c.resolved)
 }
 
 /// The resolved cells of `tm` as [`resolved_cells`] last left them, without checking them: `None` before its first

@@ -581,7 +581,9 @@ fn create(
             let mut s = Scene::new();
             s.name = name.clone();
             let cam = s.create("Main Camera", None);
-            s.get_mut(cam).expect("created").tag = "MainCamera".into();
+            if let Some(o) = s.get_mut(cam) {
+                o.tag = "MainCamera".into();
+            }
             s.transform_mut(cam).local_position = zengine_math::Vec3::new(0.0, 1.5, -6.0);
             s.add_component(cam, "Camera");
             let sun = s.create("Directional Light", None);
@@ -634,7 +636,7 @@ fn create(
                 ws.db.refresh();
                 path.clone()
             }
-            (_, None) => unreachable!("every other kind has contents"),
+            (_, None) => return err(Kind::Internal, format!("No template for {path}")),
         };
         if made != path {
             ws.move_with_meta(&made, &path)?;

@@ -548,7 +548,7 @@ impl Inner {
 
     /// The layout of `entries` (made once).
     fn group_layout(&self, entries: &[Entry]) -> Arc<GroupLayout> {
-        let mut layouts = self.layouts.lock().unwrap();
+        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = layouts.get(entries) {
             return l.clone();
         }
@@ -622,11 +622,10 @@ impl Inner {
     /// Reclaims completed upload chunks from `in_flight` and returns one of at least `min_size` bytes.
     fn take_upload_chunk(&self, min_size: u64) -> Result<UploadChunk, String> {
         let done = self.done.load(Ordering::Acquire);
-        let mut pool = self.upload_pool.lock().unwrap();
-        while let Some(&(fence, _)) = pool.in_flight.front()
-            && fence <= done
+        let mut pool = self.upload_pool.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.in_flight.front().is_some_and(|&(fence, _)| fence <= done)
+            && let Some((fence, mut chunk)) = pool.in_flight.pop_front()
         {
-            let (fence, mut chunk) = pool.in_flight.pop_front().unwrap();
             if chunk.size == UPLOAD_CHUNK {
                 chunk.data.clear();
                 pool.free.push((fence, chunk));
@@ -656,11 +655,10 @@ impl Inner {
     /// Drops pooled upload chunks idle for more than 64 submits (keeping up to 2 warm chunks).
     fn retire_upload_chunks(&self, submit: u64) {
         let done = self.done.load(Ordering::Acquire);
-        let mut pool = self.upload_pool.lock().unwrap();
-        while let Some(&(fence, _)) = pool.in_flight.front()
-            && fence <= done
+        let mut pool = self.upload_pool.lock().unwrap_or_else(|e| e.into_inner());
+        while pool.in_flight.front().is_some_and(|&(fence, _)| fence <= done)
+            && let Some((fence, mut chunk)) = pool.in_flight.pop_front()
         {
-            let (fence, mut chunk) = pool.in_flight.pop_front().unwrap();
             if chunk.size == UPLOAD_CHUNK {
                 chunk.data.clear();
                 pool.free.push((fence, chunk));
@@ -684,7 +682,7 @@ impl Inner {
 
     /// The view of a small texture or the buffer for an empty register of `key`.
     fn dummy(&self, key: DummyKey) -> (WGPUTextureView, WGPUBuffer) {
-        let mut dummies = self.dummies.lock().unwrap();
+        let mut dummies = self.dummies.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&(_, view, buffer)) = dummies.get(&key) {
             return (view, buffer);
         }
@@ -744,7 +742,7 @@ impl Inner {
 
     /// Allocates a begin/end timestamp pair for the next render or compute pass in the current frame.
     fn alloc_pass_timestamp(&self) -> Option<WGPUPassTimestampWrites> {
-        let mut pool = self.timestamps.as_ref()?.lock().unwrap();
+        let mut pool = self.timestamps.as_ref()?.lock().unwrap_or_else(|e| e.into_inner());
         if pool.active.is_none()
             && let Some(idx) = pool.slots.iter().position(|s| !s.in_use)
         {
@@ -770,7 +768,7 @@ impl Inner {
     /// Called back by the queue when the GPU is done with the list of fence `value`.
     fn finished(&self, value: u64) {
         self.done.fetch_max(value, Ordering::SeqCst);
-        let mut t = self.timing.lock().unwrap();
+        let mut t = self.timing.lock().unwrap_or_else(|e| e.into_inner());
         let now = std::time::Instant::now();
         // Several frames can finish in one callback: the GPU was busy from the first one's start (or the last
         // finish) until now.
@@ -794,7 +792,7 @@ impl Drop for Inner {
     fn drop(&mut self) {
         // SAFETY: nothing uses the device's objects any more.
         unsafe {
-            for (_, (texture, view, buffer)) in self.dummies.get_mut().unwrap().drain() {
+            for (_, (texture, view, buffer)) in self.dummies.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
                 if !view.is_null() {
                     wgpuTextureViewRelease(view);
                 }
@@ -805,16 +803,16 @@ impl Drop for Inner {
                     wgpuBufferRelease(buffer);
                 }
             }
-            self.texture_groups.get_mut().unwrap().clear();
-            self.constant_groups.get_mut().unwrap().clear();
-            let pool = self.upload_pool.get_mut().unwrap();
+            self.texture_groups.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            self.constant_groups.get_mut().unwrap_or_else(|e| e.into_inner()).clear();
+            let pool = self.upload_pool.get_mut().unwrap_or_else(|e| e.into_inner());
             for (_, chunk) in pool.in_flight.drain(..) {
                 destroy_upload_chunk(chunk);
             }
             for (_, chunk) in pool.free.drain(..) {
                 destroy_upload_chunk(chunk);
             }
-            let s = self.samplers.get_mut().unwrap();
+            let s = self.samplers.get_mut().unwrap_or_else(|e| e.into_inner());
             for (_, g) in s.groups.drain() {
                 wgpuBindGroupRelease(g);
             }
@@ -824,11 +822,11 @@ impl Drop for Inner {
             if !self.empty_group.is_null() {
                 wgpuBindGroupRelease(self.empty_group);
             }
-            for (_, l) in self.layouts.get_mut().unwrap().drain() {
+            for (_, l) in self.layouts.get_mut().unwrap_or_else(|e| e.into_inner()).drain() {
                 wgpuBindGroupLayoutRelease(l.layout);
             }
             if let Some(pool) = self.timestamps.as_mut() {
-                for s in pool.get_mut().unwrap().slots.drain(..) {
+                for s in pool.get_mut().unwrap_or_else(|e| e.into_inner()).slots.drain(..) {
                     wgpuQuerySetDestroy(s.query_set);
                     wgpuQuerySetRelease(s.query_set);
                     wgpuBufferDestroy(s.resolve_buf);
@@ -1144,7 +1142,7 @@ impl Device {
 
     /// The sampler of `desc` (made once).
     pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, String> {
-        let mut state = self.inner.samplers.lock().unwrap();
+        let mut state = self.inner.samplers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = state.made.get(desc) {
             return Ok(Sampler { id });
         }
@@ -1217,7 +1215,7 @@ impl Device {
         if list.error.is_none()
             && let Some(pool) = &self.inner.timestamps
         {
-            let mut pool = pool.lock().unwrap();
+            let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(idx) = pool.active.take() {
                 let slot = &mut pool.slots[idx];
                 if slot.passes > 0 {
@@ -1256,13 +1254,13 @@ impl Device {
             }
             (Err(_), Some((idx, _, _))) => {
                 if let Some(pool) = &self.inner.timestamps {
-                    let mut pool = pool.lock().unwrap();
+                    let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
                     pool.slots[idx].in_use = false;
                     pool.slots[idx].passes = 0;
                 }
             }
             (Ok(v), None) if self.inner.timestamps.is_none() => {
-                let mut t = self.inner.timing.lock().unwrap();
+                let mut t = self.inner.timing.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(start) = t.open.take() {
                     t.presents.push_back((*v, start));
                 }
@@ -1592,7 +1590,7 @@ impl Device {
     /// [`Device::reached`] its fence value.
     pub fn read_buffer_now(&self, b: &Buffer) -> Result<Vec<u8>, String> {
         let read = b.inner.read.as_ref().expect("reading back a buffer without MAP_READ");
-        Ok(read.lock().unwrap().clone())
+        Ok(read.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     /// Fails: a browser cannot wait for the GPU.
@@ -1635,11 +1633,11 @@ impl Device {
             return Err(e);
         }
         let value = i.submitted.fetch_add(1, Ordering::SeqCst) + 1;
-        i.timing.lock().unwrap().open.get_or_insert_with(std::time::Instant::now);
+        i.timing.lock().unwrap_or_else(|e| e.into_inner()).open.get_or_insert_with(std::time::Instant::now);
         // Retire groups and idle upload chunks from old scenes even when caches never fill.
         if value.is_multiple_of(64) {
-            i.texture_groups.lock().unwrap().retain(|_, g| value - g.last_submit <= 64);
-            i.constant_groups.lock().unwrap().retain(|_, g| value - g.last_submit <= 64);
+            i.texture_groups.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, g| value - g.last_submit <= 64);
+            i.constant_groups.lock().unwrap_or_else(|e| e.into_inner()).retain(|_, g| value - g.last_submit <= 64);
             i.retire_upload_chunks(value);
         }
         // SAFETY: each upload buffer belongs to this list; its word-aligned data is live for the write. Resources
@@ -1656,7 +1654,7 @@ impl Device {
             wgpuCommandBufferRelease(commands);
             let uploads = std::mem::take(&mut list.uploads);
             if !uploads.is_empty() {
-                let mut pool = i.upload_pool.lock().unwrap();
+                let mut pool = i.upload_pool.lock().unwrap_or_else(|e| e.into_inner());
                 for chunk in uploads {
                     pool.in_flight.push_back((value, chunk));
                 }
@@ -1671,7 +1669,7 @@ impl Device {
             wgpuQueueOnSubmittedWorkDone(i.queue, done);
             let maps = std::mem::take(&mut list.maps);
             if !maps.is_empty() {
-                *i.mapping.lock().unwrap().entry(value).or_default() += maps.len() as u32;
+                *i.mapping.lock().unwrap_or_else(|e| e.into_inner()).entry(value).or_default() += maps.len() as u32;
             }
             for b in maps {
                 let size = b.size as usize;
@@ -1697,7 +1695,7 @@ impl Device {
     /// How long the GPU worked on the presented frames it finished since the last call, in milliseconds, and their
     /// number (`None` when none did).
     pub fn take_gpu_time(&self) -> Option<(f32, u32)> {
-        let mut t = self.inner.timing.lock().unwrap();
+        let mut t = self.inner.timing.lock().unwrap_or_else(|e| e.into_inner());
         let frames = std::mem::take(&mut t.frames);
         (frames > 0).then(|| (std::mem::take(&mut t.busy_ms), frames))
     }
@@ -1706,12 +1704,13 @@ impl Device {
     /// to it are read.
     pub fn reached(&self, value: u64) -> bool {
         let i = &self.inner;
-        i.done.load(Ordering::SeqCst) >= value && i.mapping.lock().unwrap().range(..=value).next().is_none()
+        i.done.load(Ordering::SeqCst) >= value
+            && i.mapping.lock().unwrap_or_else(|e| e.into_inner()).range(..=value).next().is_none()
     }
 
     /// Total upload chunks allocated so far across pooled lists.
     pub fn upload_chunks_made(&self) -> u64 {
-        self.inner.upload_pool.lock().unwrap().made
+        self.inner.upload_pool.lock().unwrap_or_else(|e| e.into_inner()).made
     }
 
     /// Returns at once, as [`Device::wait`].
@@ -1803,7 +1802,7 @@ unsafe extern "C" fn timestamp_mapped(
     let (inner, idx, count) = *unsafe { Box::from_raw(data as *mut (Arc<Inner>, usize, u32)) };
     let mut gpu_ms: Option<f32> = None;
     if let Some(pool) = &inner.timestamps {
-        let mut pool = pool.lock().unwrap();
+        let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
         let slot = &mut pool.slots[idx];
         if status == WGPUMapAsyncStatus_Success {
             let mut vals = [0u64; (TS_MAX_PASSES * 2) as usize];
@@ -1823,7 +1822,7 @@ unsafe extern "C" fn timestamp_mapped(
         slot.passes = 0;
     }
     if let Some(ms) = gpu_ms {
-        let mut t = inner.timing.lock().unwrap();
+        let mut t = inner.timing.lock().unwrap_or_else(|e| e.into_inner());
         t.busy_ms += ms;
         t.frames += 1;
     }
@@ -1836,14 +1835,14 @@ unsafe extern "C" fn mapped(status: WGPUMapAsyncStatus, _m: WGPUStringView, data
     if status == WGPUMapAsyncStatus_Success
         && let Some(read) = &b.read
     {
-        let mut out = read.lock().unwrap();
+        let mut out = read.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: the buffer is mapped for reading over its whole size, and `out` holds as many bytes.
         unsafe {
             wgpuBufferReadMappedRange(b.buffer, 0, out.as_mut_ptr() as *mut c_void, out.len());
             wgpuBufferUnmap(b.buffer);
         }
     }
-    let mut mapping = inner.mapping.lock().unwrap();
+    let mut mapping = inner.mapping.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(n) = mapping.get_mut(&value) {
         *n -= 1;
         if *n == 0 {
@@ -2839,7 +2838,7 @@ impl CommandList {
         );
         let i = &self.inner;
         let submit = i.submitted.load(Ordering::Relaxed);
-        let mut cache = i.texture_groups.lock().unwrap();
+        let mut cache = i.texture_groups.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(g) = cache.get_mut(&key) {
             g.last_submit = submit;
             // SAFETY: the cache keeps the handle alive; the caller takes this reference.
@@ -2889,7 +2888,7 @@ impl CommandList {
                             let key = (layout.id, buf_ids);
                             let submit = i.submitted.load(Ordering::Relaxed);
                             let g = {
-                                let mut cache = i.constant_groups.lock().unwrap();
+                                let mut cache = i.constant_groups.lock().unwrap_or_else(|e| e.into_inner());
                                 if let Some(cached) = cache.get_mut(&key) {
                                     cached.last_submit = submit;
                                     // SAFETY: the cache keeps the handle alive; this list takes its own reference.
@@ -2942,7 +2941,7 @@ impl CommandList {
                                 .iter()
                                 .map(|e| self.binds[slot].samplers.get(e.binding as usize).copied().unwrap_or(u32::MAX))
                                 .collect();
-                            let mut s = i.samplers.lock().unwrap();
+                            let mut s = i.samplers.lock().unwrap_or_else(|e| e.into_inner());
                             let key = (layout.id, ids);
                             let g = match s.groups.get(&key) {
                                 Some(&g) => g,
@@ -3618,7 +3617,7 @@ impl Drop for CommandList {
         // SAFETY: unsubmitted upload chunks return to the pool; queued ones were moved out in `submit`.
         if !self.uploads.is_empty() {
             let submit = self.inner.submitted.load(Ordering::Relaxed);
-            let mut pool = self.inner.upload_pool.lock().unwrap();
+            let mut pool = self.inner.upload_pool.lock().unwrap_or_else(|e| e.into_inner());
             for mut chunk in self.uploads.drain(..) {
                 if chunk.size == UPLOAD_CHUNK {
                     chunk.data.clear();

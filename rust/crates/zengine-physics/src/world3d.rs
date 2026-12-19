@@ -347,7 +347,7 @@ impl EventHandler for Collector {
                 rec.point = fv(c1.position().transform_point(pt.local_p1));
             }
         }
-        self.0.lock().unwrap().push(rec);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).push(rec);
     }
 
     fn handle_contact_force_event(&self, _: Real, _: &RigidBodySet, _: &ColliderSet, _: &ContactPair, _: Real) {}
@@ -516,7 +516,7 @@ impl Sim {
 
     fn create_body(&mut self, db: &mut AssetDatabase, scene: &mut Scene, matrix: &CollisionMatrix, go: ObjectId) {
         let rb = scene.get_component::<Rigidbody>(go).cloned();
-        let obj = scene.get(go).expect("live");
+        let Some(obj) = scene.get(go) else { return };
         let layer = obj.layer;
         let mut colliders = Vec::new();
         let mut terrain = None;
@@ -625,16 +625,17 @@ impl Sim {
                 if scale.y == 0.0 { 1.0 } else { scale.y },
                 if scale.z == 0.0 { 1.0 } else { scale.z },
             );
-            let t = scene.get_as_mut::<Terrain>(tid).expect("terrain");
-            let mesh = db.terrain_mesh(tid, t);
-            if let Some(shape) = trimesh(&mesh, s) {
-                let cb = ColliderBuilder::new(shape)
-                    .friction(0.6)
-                    .collision_groups(groups(matrix, layer))
-                    .active_events(ActiveEvents::COLLISION_EVENTS)
-                    .user_data(go as u128);
-                info.colliders.push(self.w.insert_collider(cb, Some(handle)));
-                densities.push(1.0);
+            if let Some(t) = scene.get_as_mut::<Terrain>(tid) {
+                let mesh = db.terrain_mesh(tid, t);
+                if let Some(shape) = trimesh(&mesh, s) {
+                    let cb = ColliderBuilder::new(shape)
+                        .friction(0.6)
+                        .collision_groups(groups(matrix, layer))
+                        .active_events(ActiveEvents::COLLISION_EVENTS)
+                        .user_data(go as u128);
+                    info.colliders.push(self.w.insert_collider(cb, Some(handle)));
+                    densities.push(1.0);
+                }
             }
         }
         if info.colliders.is_empty() {
@@ -665,7 +666,7 @@ impl Sim {
     }
 
     fn create_character(&mut self, scene: &Scene, matrix: &CollisionMatrix, go: ObjectId, cid: ObjectId) {
-        let cc = scene.get_as::<CharacterController>(cid).expect("character").clone();
+        let Some(cc) = scene.get_as::<CharacterController>(cid).cloned() else { return };
         let scale = scene.lossy_scale(go);
         let (sy, sxz) = (scale.y.abs(), scale.x.abs().max(scale.z.abs()));
         let radius = (cc.radius * sxz).max(0.02);
@@ -829,7 +830,9 @@ impl Sim {
                     Some(cid) => {
                         !enabled(scene, cid)
                             || !scene.active_in_hierarchy(**go)
-                            || character_signature(scene, **go, cid, scene.get_as(cid).expect("cc")) != ci.signature
+                            || scene
+                                .get_as(cid)
+                                .is_none_or(|cc| character_signature(scene, **go, cid, cc) != ci.signature)
                     }
                     None => true,
                 }
@@ -841,7 +844,7 @@ impl Sim {
         }
         let ccs: Vec<ObjectId> = scene.view::<CharacterController>().to_vec();
         for cid in ccs {
-            let go = scene.component_owner(cid).expect("live");
+            let Some(go) = scene.component_owner(cid) else { continue };
             if !self.characters.contains_key(&go)
                 && scene.active_in_hierarchy(go)
                 && enabled(scene, cid)
@@ -871,7 +874,7 @@ impl Sim {
         }
         let joints: Vec<ObjectId> = scene.view_family(JOINT_FAMILY).to_vec();
         for cid in joints {
-            let go = scene.component_owner(cid).expect("live");
+            let Some(go) = scene.component_owner(cid) else { continue };
             if scene.active_in_hierarchy(go) && enabled(scene, cid) && !self.joints.contains_key(&cid) {
                 self.create_joint(scene, go, cid);
             }
@@ -1075,7 +1078,7 @@ impl PhysicsWorld {
             sim.structure_version = scene.active_version();
         }
         self.flush_pending();
-        let sim = self.sim.as_mut().expect("active");
+        let Some(sim) = self.sim.as_mut() else { return };
         sim.w.gravity = tv(self.gravity);
         sim.w.integration_parameters.dt = dt.max(1e-4);
 
@@ -1184,7 +1187,7 @@ impl PhysicsWorld {
                 _ => fv(sim.w.bodies[h].linvel()),
             })
         };
-        for r in collector.0.into_inner().unwrap() {
+        for r in collector.0.into_inner().unwrap_or_else(|e| e.into_inner()) {
             if r.a == r.b {
                 continue;
             }
@@ -1554,7 +1557,7 @@ impl PhysicsWorld {
             kcc.solve_character_collision_impulses(dt, &mut qp, &*shape, CHARACTER_MASS, &collisions);
         }
 
-        let ci = sim.characters.get_mut(&go).expect("character");
+        let Some(ci) = sim.characters.get_mut(&go) else { return 0 };
         ci.pos = pos;
         ci.grounded = grounded;
         let delta = pos - start;

@@ -360,8 +360,10 @@ impl UiDocumentSystem {
         let mut list: Vec<(i32, ObjectId)> = Vec::new();
         for &cid in scene.view::<UIDocument>().iter() {
             let Some(e) = scene.component(cid) else { continue };
-            if e.enabled && scene.active_in_hierarchy(e.owner) {
-                let d = e.data.downcast_ref::<UIDocument>().expect("UIDocument");
+            if e.enabled
+                && scene.active_in_hierarchy(e.owner)
+                && let Some(d) = e.data.downcast_ref::<UIDocument>()
+            {
                 list.push((d.sorting_order, cid));
             }
         }
@@ -477,7 +479,7 @@ impl UiDocumentSystem {
         order.sort_by_key(|id| std::cmp::Reverse(self.docs[id].sorting_order)); // stable
         if !enabled {
             for id in &order {
-                let d = self.docs.get_mut(id).expect("doc");
+                let Some(d) = self.docs.get_mut(id) else { continue };
                 if d.hovered {
                     d.panel.pointer_left_panel();
                     d.hovered = false;
@@ -497,7 +499,7 @@ impl UiDocumentSystem {
             });
         }
         for id in &order {
-            let d = self.docs.get_mut(id).expect("doc");
+            let Some(d) = self.docs.get_mut(id) else { continue };
             if Some(*id) == target {
                 d.panel.pointer_move(at(d), mods);
                 d.hovered = true;

@@ -219,7 +219,9 @@ pub(super) fn open(panel: &PanelInner, field: Handle<ColorField>, anchor: Rect) 
     for label in ["R", "G", "B", "A"].iter().take(if alpha { 4 } else { 3 }) {
         let slider = menu.add(Slider::new(label, 0.0, 1.0));
         slider.show_input_field(true);
-        slider.input_field().unwrap().set_format("%.4g");
+        if let Some(f) = slider.input_field() {
+            f.set_format("%.4g");
+        }
         sliders.push(slider);
     }
     let footer = menu.add(VisualElement::new());
@@ -253,7 +255,10 @@ pub(super) fn open(panel: &PanelInner, field: Handle<ColorField>, anchor: Rect) 
     restore.set_clicked(move || reset.set_rgb(original));
     let mut focus = vec![sv, hue];
     for (i, &slider) in picker.sliders.iter().enumerate() {
-        focus.extend([slider.el(), slider.input_field().unwrap().input().el()]);
+        focus.push(slider.el());
+        if let Some(f) = slider.input_field() {
+            focus.push(f.input().el());
+        }
         let track = picker.clone();
         slider.tracker().set_generate_visual_content(move |p, r| {
             let c = Color { a: 1.0, ..track.color.get() };
@@ -288,31 +293,33 @@ pub(super) fn open(panel: &PanelInner, field: Handle<ColorField>, anchor: Rect) 
 
     // The panel's Tab order covers the root tree, not the overlay.
     focus.extend([restore.el(), hex.input().el()]);
-    menu.parent().unwrap().register_trickle_callback(EventType::KeyDown, move |ev| {
-        match ev.key {
-            Key::Tab => {
-                let index = focus.iter().position(|&e| Some(e) == ev.target);
-                let next = if ev.modifiers & modifiers::SHIFT != 0 {
-                    (index.unwrap_or(0) + focus.len() - 1) % focus.len()
-                } else {
-                    index.map_or(0, |i| (i + 1) % focus.len())
-                };
-                focus[next].focus();
-            }
-            Key::Escape => {
-                if let Some(panel) = menu.panel() {
-                    // FocusOut commits a delayed field. Discard an unfinished hex edit first.
-                    hex.set_value(&hex_string(picker.color.get(), alpha), false);
-                    close_menus(&panel);
-                    if field.is_alive() {
-                        field.focus();
+    if let Some(parent) = menu.parent() {
+        parent.register_trickle_callback(EventType::KeyDown, move |ev| {
+            match ev.key {
+                Key::Tab => {
+                    let index = focus.iter().position(|&e| Some(e) == ev.target);
+                    let next = if ev.modifiers & modifiers::SHIFT != 0 {
+                        (index.unwrap_or(0) + focus.len() - 1) % focus.len()
+                    } else {
+                        index.map_or(0, |i| (i + 1) % focus.len())
+                    };
+                    focus[next].focus();
+                }
+                Key::Escape => {
+                    if let Some(panel) = menu.panel() {
+                        // FocusOut commits a delayed field. Discard an unfinished hex edit first.
+                        hex.set_value(&hex_string(picker.color.get(), alpha), false);
+                        close_menus(&panel);
+                        if field.is_alive() {
+                            field.focus();
+                        }
                     }
                 }
+                _ => return,
             }
-            _ => return,
-        }
-        ev.stop_propagation();
-        ev.prevent_default();
-    });
+            ev.stop_propagation();
+            ev.prevent_default();
+        });
+    }
     sv.focus();
 }

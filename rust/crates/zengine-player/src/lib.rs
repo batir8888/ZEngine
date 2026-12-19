@@ -13,6 +13,8 @@
 //!   always runs as a server.
 //! - `--remote`: the control server for agents ([`remote`]), in the player and the dedicated server.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 mod args;
 mod dynamic_resolution;
 mod record;
@@ -835,7 +837,7 @@ impl Game {
             .find(|p| p.target.is_none())
             .or_else(|| passes.first())
             .map(|p| p.vp.clone())
-            .unwrap_or_else(|| fallback_vp.clone().expect("fallback present"));
+            .unwrap_or_else(|| fallback_vp.clone().unwrap_or_else(|| fallback_view_params(&self.engine, sw, sh)));
         let mut staging = std::mem::take(&mut self.staging_world);
         {
             let mut db = self.engine.db().borrow_mut();

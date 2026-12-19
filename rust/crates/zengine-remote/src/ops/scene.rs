@@ -127,10 +127,11 @@ pub fn call(
             let mesh = p.opt_str("primitive").map(primitive_mesh).transpose()?;
             let go = scene.create(name, parent);
             if let Some(mesh) = mesh {
-                let mr = scene.add_component(go, "MeshRenderer").expect("registered");
-                let mut props = Map::new();
-                props.insert("mesh".into(), json!(format!("builtin:{mesh}")));
-                set_props(ws, scene, go, Target::Component(mr), &props, false, warn)?;
+                if let Some(mr) = scene.add_component(go, "MeshRenderer") {
+                    let mut props = Map::new();
+                    props.insert("mesh".into(), json!(format!("builtin:{mesh}")));
+                    set_props(ws, scene, go, Target::Component(mr), &props, false, warn)?;
+                }
                 add_primitive_collider(scene, go, mesh);
                 let y = match mesh {
                     "Plane" | "Quad" => 0.0,
@@ -178,7 +179,9 @@ pub fn call(
             }
             let go = find_object(scene, &p.addr("object")?)?;
             let old = object_path(scene, go);
-            scene.get_mut(go).expect("found").name = name.to_owned();
+            if let Some(o) = scene.get_mut(go) {
+                o.name = name.to_owned();
+            }
             let path = object_path(scene, go);
             Ok((json!({"id": go, "oldPath": old, "path": path}), format!("Renamed '{old}' to '{path}'")))
         }
@@ -210,8 +213,9 @@ pub fn call(
         "object.update" => {
             let go = find_object(scene, &p.addr("object")?)?;
             let (active, tag) = (p.opt_bool("active"), p.opt_str("tag"));
-            let old_active = scene.get(go).expect("found").active_self();
-            let old_tag = scene.get(go).expect("found").tag.clone();
+            let Some((old_active, old_tag)) = scene.get(go).map(|o| (o.active_self(), o.tag.clone())) else {
+                return err(Kind::NotFound, "Object no longer exists");
+            };
             if let Some(a) = active {
                 scene.set_active(go, a);
             }
@@ -269,7 +273,9 @@ fn set_tag(ws: &Workspace, scene: &mut Scene, go: ObjectId, tag: &str, warnings:
             tags.join(", ")
         ));
     }
-    scene.get_mut(go).expect("live object").tag = tag.to_owned();
+    if let Some(o) = scene.get_mut(go) {
+        o.tag = tag.to_owned();
+    }
     Ok(())
 }
 
@@ -407,7 +413,7 @@ fn component_json(scene: &mut Scene, go: ObjectId, t: Target) -> Json {
     match t {
         Target::Transform => json!({"type": "Transform", "props": scene.transform(go).props_json()}),
         Target::Component(c) => {
-            let e = scene.component_mut(c).expect("component");
+            let Some(e) = scene.component_mut(c) else { return Json::Null };
             let mut m = Map::new();
             m.insert("type".into(), json!(e.data.type_name()));
             if let Some(s) = e.data.downcast_ref::<ScriptComponent>() {
@@ -428,8 +434,8 @@ fn targets(scene: &Scene, go: ObjectId) -> Vec<Target> {
 }
 
 fn object_json(ws: &Workspace, scene: &mut Scene, go: ObjectId, full: bool) -> Map<String, Json> {
-    let o = scene.get(go).expect("live object");
     let mut m = Map::new();
+    let Some(o) = scene.get(go) else { return m };
     m.insert("id".into(), json!(go));
     m.insert("name".into(), json!(o.name));
     m.insert("path".into(), json!(object_path(scene, go)));
@@ -471,7 +477,7 @@ fn tree_node(ws: &Workspace, scene: &mut Scene, go: ObjectId, depth: Option<usiz
 }
 
 fn tree_text(scene: &Scene, go: ObjectId, indent: usize, depth: Option<usize>, out: &mut String) {
-    let o = scene.get(go).expect("live");
+    let Some(o) = scene.get(go) else { return };
     let comps: Vec<String> = scene
         .get(go)
         .map(|g| g.components().to_vec())
@@ -587,7 +593,7 @@ fn find(
         subtree(scene, r, &mut all);
     }
     for go in all {
-        let o = scene.get(go).expect("live");
+        let Some(o) = scene.get(go) else { continue };
         if name.is_some_and(|n| !glob(n, &o.name)) || tag.is_some_and(|t| o.tag != t) {
             continue;
         }
@@ -627,7 +633,9 @@ fn new(ws: &mut Workspace, path: &str, template: &str, dry_run: bool) -> CliResu
     if template == "default" {
         // As File > New Scene in the editor.
         let cam = scene.create("Main Camera", None);
-        scene.get_mut(cam).expect("created").tag = "MainCamera".into();
+        if let Some(o) = scene.get_mut(cam) {
+            o.tag = "MainCamera".into();
+        }
         scene.transform_mut(cam).local_position = Vec3::new(0.0, 1.5, -6.0);
         scene.add_component(cam, "Camera");
         let sun = scene.create("Directional Light", None);

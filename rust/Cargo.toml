@@ -96,10 +96,13 @@ debug = "line-tables-only"
 # (up to 2x on hot calls across crates) and a smaller executable. Uses default codegen-units (16) so heavy library
 # crates like zengine-render compile in parallel (~51s instead of ~5.5 min with codegen-units = 1); fat LTO merges
 # all CGUs at link time anyway (A/B on 2026-12-11: player frames 0..+1.2%, Scripts2k +2.7%, total dist ~2x quicker).
+# panic = "abort" drops unwind tables and landing pads (A/B on 2026-12-19: zengine-player.exe 28.82 -> 21.99 MB,
+# -23.7%, frame time within noise).
 [profile.dist]
 inherits = "release"
 lto = "fat"
 strip = "symbols"
+panic = "abort"
 
 # Fast player LTO for dist.ps1 -Fast (editor and zengine-cli use plain `release`: A/B on 2026-12-11 showed +0.5..3.2%
 # within run-to-run noise while cutting editor link from ~5m15s to 2.1s).
@@ -107,3 +110,4 @@ strip = "symbols"
 inherits = "release"
 lto = "thin"
 strip = "symbols"
+panic = "abort"

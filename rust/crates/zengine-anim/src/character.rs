@@ -277,13 +277,17 @@ impl Rig {
         }
         for t in &self.twists {
             check(&t.bone)?;
-            let src = &joints.iter().find(|j| j.name == t.bone).unwrap();
+            let Some(src) = joints.iter().find(|j| j.name == t.bone) else {
+                return Err("unknown twist bone".into());
+            };
             if t.helpers.is_empty() || (v(src.tail) - v(src.head)).length() < 1e-6 {
                 return Err("invalid twist chain".into());
             }
             for name in &t.helpers {
                 check(name)?;
-                let j = joints.iter().find(|j| &j.name == name).unwrap();
+                let Some(j) = joints.iter().find(|j| &j.name == name) else {
+                    return Err("unknown twist helper".into());
+                };
                 if j.parent != src.parent || j.head != src.head || name == &t.bone {
                     return Err("twist helpers require the source pivot and parent".into());
                 }

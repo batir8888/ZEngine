@@ -969,17 +969,19 @@ impl AssetDatabase {
         let Some(rec) = self.find_by_path(path).filter(|r| r.asset_type == expected) else { return false };
         let guid = rec.guid.to_string();
         let meta = meta_path(&self.absolute_path(path));
-        let mut j = files::read_text_file(&meta)
+        let mut o = files::read_text_file(&meta)
             .ok()
             .and_then(|t| parse_json(&t))
-            .filter(Json::is_object)
-            .unwrap_or(Json::Object(Map::new()));
-        let o = j.as_object_mut().expect("object");
+            .and_then(|v| match v {
+                Json::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
         o.insert("fileFormatVersion".into(), 1.into());
         o.insert("guid".into(), guid.into());
         o.insert("importer".into(), importer);
         self.version += 1;
-        files::write_text_file(&meta, &pretty(&j)).is_ok()
+        files::write_text_file(&meta, &pretty(&Json::Object(o))).is_ok()
     }
 
     /// Texture import settings (defaults when the .meta has none).
@@ -996,10 +998,15 @@ impl AssetDatabase {
     /// Writes sprite sheet / single-sprite metadata into the texture's `.meta` without disturbing other importer
     /// settings or invalidating the binary pixel cache, and clears the in-memory texture cache entry.
     pub fn set_sprite_meta(&mut self, path: &str, meta: &crate::types::SpriteMeta) -> bool {
-        let mut importer = self.importer_settings(path).filter(Json::is_object).unwrap_or(Json::Object(Map::new()));
-        let o = importer.as_object_mut().expect("object");
-        meta.apply_to_importer_json(o);
-        if !self.set_importer_settings(path, AssetType::Texture, importer) {
+        let mut o = self
+            .importer_settings(path)
+            .and_then(|v| match v {
+                Json::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
+        meta.apply_to_importer_json(&mut o);
+        if !self.set_importer_settings(path, AssetType::Texture, Json::Object(o)) {
             return false;
         }
         let guid = self.ref_from_path(path);
@@ -1025,20 +1032,25 @@ impl AssetDatabase {
 
     /// Sets (or with "" removes) a secondary texture of a sprite texture in its .meta.
     pub fn set_secondary_texture(&mut self, path: &str, name: &str, texture: &str) -> bool {
-        let mut importer = self.importer_settings(path).filter(Json::is_object).unwrap_or(Json::Object(Map::new()));
+        let mut o = self
+            .importer_settings(path)
+            .and_then(|v| match v {
+                Json::Object(m) => Some(m),
+                _ => None,
+            })
+            .unwrap_or_default();
         let mut s = self.secondary_textures(path);
         if texture.is_empty() {
             s.remove(name);
         } else {
             s.insert(name.to_owned(), texture.into());
         }
-        let o = importer.as_object_mut().expect("object");
         if s.is_empty() {
             o.remove("secondaryTextures");
         } else {
             o.insert("secondaryTextures".into(), Json::Object(s));
         }
-        if !self.set_importer_settings(path, AssetType::Texture, importer) {
+        if !self.set_importer_settings(path, AssetType::Texture, Json::Object(o)) {
             return false;
         }
         let guid = self.ref_from_path(path);

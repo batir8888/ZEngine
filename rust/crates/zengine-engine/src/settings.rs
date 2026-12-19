@@ -122,20 +122,21 @@ impl BuildProfile {
 
     pub fn to_json_full(&self) -> Json {
         let mut j = self.to_json();
-        let m = j.as_object_mut().expect("to_json returns an object");
-        let backend = if self.scripting_backend == 1 { "aot" } else { "coreclr" };
-        let bs: Vec<Json> = self.scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
-        for (k, v) in [
-            ("scriptingBackend", json!(backend)),
-            ("developmentBuild", json!(self.development_build)),
-            ("serverBuild", json!(self.server_build && self.target != 2)),
-            ("webMultithreading", json!(self.web_multithreading && self.target == 2)),
-            ("scriptingDefines", json!(self.scripting_defines)),
-            ("output", json!(self.output)),
-            ("overrideScenes", json!(self.override_scenes)),
-            ("scenes", Json::Array(bs)),
-        ] {
-            m.entry(k).or_insert(v);
+        if let Some(m) = j.as_object_mut() {
+            let backend = if self.scripting_backend == 1 { "aot" } else { "coreclr" };
+            let bs: Vec<Json> = self.scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
+            for (k, v) in [
+                ("scriptingBackend", json!(backend)),
+                ("developmentBuild", json!(self.development_build)),
+                ("serverBuild", json!(self.server_build && self.target != 2)),
+                ("webMultithreading", json!(self.web_multithreading && self.target == 2)),
+                ("scriptingDefines", json!(self.scripting_defines)),
+                ("output", json!(self.output)),
+                ("overrideScenes", json!(self.override_scenes)),
+                ("scenes", Json::Array(bs)),
+            ] {
+                m.entry(k).or_insert(v);
+            }
         }
         j
     }
@@ -761,45 +762,50 @@ impl ProjectSettings {
     /// [`ProjectSettings::KEYS`] is present.
     pub fn to_json_full(&self) -> Json {
         let mut j = self.to_json();
-        let m = j.as_object_mut().expect("to_json returns an object");
-        let a = self.transparency_sort_axis;
-        let bs: Vec<Json> = self.build_scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
-        let order: Map<String, Json> = self.execution_order.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-        let bp: Vec<Json> = self.build_profiles.iter().map(BuildProfile::to_json_full).collect();
-        m.insert("buildProfiles".into(), Json::Array(bp));
-        let rest = [
-            ("executionOrder", Json::Object(order)),
-            ("tags", json!(self.tags)),
-            ("sortingLayers", json!(self.sorting_layers)),
-            ("transparencySortMode", json!(self.transparency_sort_mode)),
-            ("transparencySortAxis", json!([f(a.x), f(a.y), f(a.z)])),
-            ("audioMixer", json!(self.audio_mixer)),
-            ("buildScenes", Json::Array(bs)),
-            ("activeBuildProfile", json!(self.active_build_profile)),
-            ("developmentBuild", json!(self.development_build)),
-            ("serverBuild", json!(self.server_build)),
-            ("buildTarget", json!(self.build_target)),
-            ("scriptingBackend", json!(self.scripting_backend)),
-            ("buildOutput", json!(self.build_output)),
-            ("shadowCascades", json!(self.shadow_cascades)),
-            ("shadowDistance", f(self.shadow_distance)),
-            ("autoLighting", json!(self.auto_lighting)),
-            ("rayTracing", json!(self.ray_tracing)),
-            ("graphicsApis", json!(self.graphics_apis)),
-            ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 5) as usize])),
-            ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize])),
-            ("renderScale", f(self.render_scale)),
-            ("fsrSharpness", f(self.fsr_sharpness)),
-            ("dynamicResolution", json!(self.dynamic_resolution)),
-            ("streamingMipmaps", json!(self.texture_streaming)),
-            ("streamingMipmapsMemoryBudget", f(self.streaming_budget_mb)),
-            ("streamingMipmapsMaxLevelReduction", json!(self.streaming_max_level_reduction)),
-            ("defaultFullScreenMode", json!(FULLSCREEN_MODE_NAMES[self.default_fullscreen_mode.clamp(0, 3) as usize])),
-            ("defaultCursorLocked", json!(self.default_cursor_locked)),
-            ("defaultCursorVisible", json!(self.default_cursor_visible)),
-        ];
-        for (k, v) in rest {
-            m.entry(k).or_insert(v);
+        if let Some(m) = j.as_object_mut() {
+            let a = self.transparency_sort_axis;
+            let bs: Vec<Json> =
+                self.build_scenes.iter().map(|b| json!({"path": b.path, "enabled": b.enabled})).collect();
+            let order: Map<String, Json> = self.execution_order.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+            let bp: Vec<Json> = self.build_profiles.iter().map(BuildProfile::to_json_full).collect();
+            m.insert("buildProfiles".into(), Json::Array(bp));
+            let rest = [
+                ("executionOrder", Json::Object(order)),
+                ("tags", json!(self.tags)),
+                ("sortingLayers", json!(self.sorting_layers)),
+                ("transparencySortMode", json!(self.transparency_sort_mode)),
+                ("transparencySortAxis", json!([f(a.x), f(a.y), f(a.z)])),
+                ("audioMixer", json!(self.audio_mixer)),
+                ("buildScenes", Json::Array(bs)),
+                ("activeBuildProfile", json!(self.active_build_profile)),
+                ("developmentBuild", json!(self.development_build)),
+                ("serverBuild", json!(self.server_build)),
+                ("buildTarget", json!(self.build_target)),
+                ("scriptingBackend", json!(self.scripting_backend)),
+                ("buildOutput", json!(self.build_output)),
+                ("shadowCascades", json!(self.shadow_cascades)),
+                ("shadowDistance", f(self.shadow_distance)),
+                ("autoLighting", json!(self.auto_lighting)),
+                ("rayTracing", json!(self.ray_tracing)),
+                ("graphicsApis", json!(self.graphics_apis)),
+                ("antiAliasing", json!(ANTIALIASING_NAMES[self.antialiasing.clamp(0, 5) as usize])),
+                ("upscaling", json!(UPSCALING_NAMES[self.upscaling.clamp(0, 3) as usize])),
+                ("renderScale", f(self.render_scale)),
+                ("fsrSharpness", f(self.fsr_sharpness)),
+                ("dynamicResolution", json!(self.dynamic_resolution)),
+                ("streamingMipmaps", json!(self.texture_streaming)),
+                ("streamingMipmapsMemoryBudget", f(self.streaming_budget_mb)),
+                ("streamingMipmapsMaxLevelReduction", json!(self.streaming_max_level_reduction)),
+                (
+                    "defaultFullScreenMode",
+                    json!(FULLSCREEN_MODE_NAMES[self.default_fullscreen_mode.clamp(0, 3) as usize]),
+                ),
+                ("defaultCursorLocked", json!(self.default_cursor_locked)),
+                ("defaultCursorVisible", json!(self.default_cursor_visible)),
+            ];
+            for (k, v) in rest {
+                m.entry(k).or_insert(v);
+            }
         }
         j
     }

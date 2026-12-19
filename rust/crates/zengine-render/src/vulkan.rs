@@ -613,12 +613,12 @@ impl Inner {
     fn retire(&self) {
         let done = self.completed();
         let finished: Vec<Submitted> = {
-            let mut in_flight = self.in_flight.lock().unwrap();
+            let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             let n = in_flight.iter().take_while(|(v, _)| *v <= done).count();
             in_flight.drain(..n).map(|(_, s)| s).collect()
         };
         for s in finished {
-            let mut r = self.recycled.lock().unwrap();
+            let mut r = self.recycled.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the GPU is done with the list, so its pools can be reset or destroyed.
             unsafe {
                 if r.lists.len() < RECYCLED_LISTS
@@ -692,7 +692,7 @@ impl Inner {
 
     /// The layout of a set of textures or storage with `bindings` (made once per list of them).
     fn set_layout(&self, bindings: Vec<Binding>) -> Result<Arc<SetLayout>, String> {
-        let mut layouts = self.set_layouts.lock().unwrap();
+        let mut layouts = self.set_layouts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(l) = layouts.get(&bindings) {
             return Ok(l.clone());
         }
@@ -721,7 +721,7 @@ impl Inner {
         storage: &SetLayout,
         bindless: bool,
     ) -> Result<vk::PipelineLayout, String> {
-        let mut layouts = self.pipeline_layouts.lock().unwrap();
+        let mut layouts = self.pipeline_layouts.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&l) = layouts.get(&(textures.id, storage.id, bindless)) {
             return Ok(l);
         }
@@ -742,7 +742,7 @@ impl Inner {
 
     /// A pool for sets of textures and storage of the draws of a list.
     fn descriptor_pool(&self) -> Result<vk::DescriptorPool, String> {
-        if let Some(pool) = self.recycled.lock().unwrap().descriptors.pop() {
+        if let Some(pool) = self.recycled.lock().unwrap_or_else(|e| e.into_inner()).descriptors.pop() {
             return Ok(pool);
         }
         let size = |ty, per_set| vk::DescriptorPoolSize { ty, descriptor_count: POOL_SETS * per_set };
@@ -761,7 +761,7 @@ impl Inner {
 
     /// The set of samplers `ids` (made once per combination).
     fn sampler_set(&self, ids: &[u32]) -> Result<vk::DescriptorSet, String> {
-        let mut s = self.samplers.lock().unwrap();
+        let mut s = self.samplers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&set) = s.sets.get(ids) {
             return Ok(set);
         }
@@ -810,7 +810,7 @@ impl Drop for Inner {
             let _ = self.device.device_wait_idle();
             self.teardown.begin();
             self.retire();
-            let r = std::mem::take(&mut *self.recycled.lock().unwrap());
+            let r = std::mem::take(&mut *self.recycled.lock().unwrap_or_else(|e| e.into_inner()));
             for (pool, _) in r.lists {
                 self.device.destroy_command_pool(pool, None);
             }
@@ -820,17 +820,17 @@ impl Drop for Inner {
             for chunk in r.uploads {
                 self.destroy_chunk(chunk);
             }
-            let s = std::mem::take(&mut *self.samplers.lock().unwrap());
+            let s = std::mem::take(&mut *self.samplers.lock().unwrap_or_else(|e| e.into_inner()));
             for pool in s.pools {
                 self.device.destroy_descriptor_pool(pool, None);
             }
             for sampler in s.samplers {
                 self.device.destroy_sampler(sampler, None);
             }
-            for (_, layout) in self.pipeline_layouts.lock().unwrap().drain() {
+            for (_, layout) in self.pipeline_layouts.lock().unwrap_or_else(|e| e.into_inner()).drain() {
                 self.device.destroy_pipeline_layout(layout, None);
             }
-            for (_, layout) in self.set_layouts.lock().unwrap().drain() {
+            for (_, layout) in self.set_layouts.lock().unwrap_or_else(|e| e.into_inner()).drain() {
                 self.device.destroy_descriptor_set_layout(layout.layout, None);
             }
             if let Some(b) = self.bindless.take() {
@@ -1385,27 +1385,33 @@ impl Device {
             let info = vk::DescriptorSetLayoutCreateInfo::default()
                 .flags(vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR)
                 .bindings(&constants);
-            let made = device.create_descriptor_set_layout(&info, None);
-            let Ok(constants_layout) = made else {
-                device.destroy_semaphore(timeline, None);
-                return Err(format!("Vulkan constants layout: {}", made.unwrap_err()));
+            let constants_layout = match device.create_descriptor_set_layout(&info, None) {
+                Ok(l) => l,
+                Err(e) => {
+                    device.destroy_semaphore(timeline, None);
+                    return Err(format!("Vulkan constants layout: {e}"));
+                }
             };
             let samplers = bindings(vk::DescriptorType::SAMPLER, SAMPLER_SLOTS);
             let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&samplers);
-            let made = device.create_descriptor_set_layout(&info, None);
-            let Ok(samplers_layout) = made else {
-                device.destroy_descriptor_set_layout(constants_layout, None);
-                device.destroy_semaphore(timeline, None);
-                return Err(format!("Vulkan samplers layout: {}", made.unwrap_err()));
+            let samplers_layout = match device.create_descriptor_set_layout(&info, None) {
+                Ok(l) => l,
+                Err(e) => {
+                    device.destroy_descriptor_set_layout(constants_layout, None);
+                    device.destroy_semaphore(timeline, None);
+                    return Err(format!("Vulkan samplers layout: {e}"));
+                }
             };
             let sets = [constants_layout, samplers_layout];
             let info = vk::PipelineLayoutCreateInfo::default().set_layouts(&sets);
-            let made = device.create_pipeline_layout(&info, None);
-            let Ok(base_layout) = made else {
-                device.destroy_descriptor_set_layout(samplers_layout, None);
-                device.destroy_descriptor_set_layout(constants_layout, None);
-                device.destroy_semaphore(timeline, None);
-                return Err(format!("Vulkan base layout: {}", made.unwrap_err()));
+            let base_layout = match device.create_pipeline_layout(&info, None) {
+                Ok(l) => l,
+                Err(e) => {
+                    device.destroy_descriptor_set_layout(samplers_layout, None);
+                    device.destroy_descriptor_set_layout(constants_layout, None);
+                    device.destroy_semaphore(timeline, None);
+                    return Err(format!("Vulkan base layout: {e}"));
+                }
             };
             Ok((timeline, (constants_layout, samplers_layout, base_layout)))
         }
@@ -1635,7 +1641,7 @@ impl Device {
     /// The sampler of `desc` (made once).
     pub fn create_sampler(&self, desc: &SamplerDesc) -> Result<Sampler, String> {
         let i = &self.inner;
-        let mut state = i.samplers.lock().unwrap();
+        let mut state = i.samplers.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = state.made.get(desc) {
             return Ok(Sampler { id });
         }
@@ -1715,7 +1721,7 @@ impl Device {
         // SAFETY: plain queries and creation calls; the old chain is retired by the new one and destroyed once the
         // queue is done presenting from it.
         unsafe {
-            check("queue wait", i.device.queue_wait_idle(*i.queue.lock().unwrap()))?;
+            check("queue wait", i.device.queue_wait_idle(*i.queue.lock().unwrap_or_else(|e| e.into_inner())))?;
             for semaphore in s.ready.drain(..) {
                 i.device.destroy_semaphore(semaphore, None);
             }
@@ -1828,7 +1834,7 @@ impl Device {
         let (waits, chains, indices) = ([ready], [s.chain], [s.current]);
         let info = vk::PresentInfoKHR::default().wait_semaphores(&waits).swapchains(&chains).image_indices(&indices);
         // SAFETY: the queue has the commands that leave the buffer in the present state and signal `ready`.
-        let shown = unsafe { i.swapchains.queue_present(*i.queue.lock().unwrap(), &info) };
+        let shown = unsafe { i.swapchains.queue_present(*i.queue.lock().unwrap_or_else(|e| e.into_inner()), &info) };
         let stale = match shown {
             Ok(suboptimal) => suboptimal,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => true,
@@ -2155,7 +2161,7 @@ impl Device {
     /// A list to record into; [`Device::submit`] runs it.
     pub fn command_list(&self) -> Result<CommandList, String> {
         let i = &self.inner;
-        let reused = i.recycled.lock().unwrap().lists.pop();
+        let reused = i.recycled.lock().unwrap_or_else(|e| e.into_inner()).lists.pop();
         // SAFETY: plain creation calls; a reused pool was reset when the GPU was done with it.
         unsafe {
             let (pool, buffer) = match reused {
@@ -2222,7 +2228,7 @@ impl Device {
         // SAFETY: what the list uses stays alive in `in_flight` until the fence reaches the value it signals.
         unsafe {
             check("closing a command list", i.device.end_command_buffer(list.buffer))?;
-            let queue = i.queue.lock().unwrap();
+            let queue = i.queue.lock().unwrap_or_else(|e| e.into_inner());
             let value = i.signalled.load(Ordering::SeqCst) + 1;
             let buffers = [list.buffer];
             let signals: Vec<vk::Semaphore> = std::iter::once(i.timeline).chain(ready).collect();
@@ -2244,7 +2250,7 @@ impl Device {
                 _keep: std::mem::take(&mut list.keep),
             };
             let ahead = {
-                let mut in_flight = i.in_flight.lock().unwrap();
+                let mut in_flight = i.in_flight.lock().unwrap_or_else(|e| e.into_inner());
                 in_flight.push((value, submitted));
                 in_flight.len().checked_sub(MAX_IN_FLIGHT + 1).map(|n| in_flight[n].0)
             };
@@ -2302,7 +2308,7 @@ impl Device {
         if cached != u32::MAX {
             return Some(cached);
         }
-        let mut slots = bindless.slots.lock().unwrap();
+        let mut slots = bindless.slots.lock().unwrap_or_else(|e| e.into_inner());
         let cached = v.inner.bindless_slot.load(Ordering::Acquire);
         if cached != u32::MAX {
             return Some(cached);
@@ -2703,7 +2709,7 @@ impl Drop for ViewInner {
         if slot != u32::MAX
             && let Some(bindless) = &self.texture.inner.bindless
         {
-            bindless.slots.lock().unwrap().free.push(slot);
+            bindless.slots.lock().unwrap_or_else(|e| e.into_inner()).free.push(slot);
         }
         for &view in &self.owned {
             // SAFETY: lists keep the views they use until the GPU is done.
@@ -3124,7 +3130,7 @@ impl CommandList {
     fn transition_range(&mut self, tex: &Arc<TextureResource>, mips: Range<u32>, layers: Range<u32>, to: State) {
         let d3 = tex.desc.dimension == Dimension::D3;
         let layers = if d3 { 0..1 } else { layers };
-        let mut states = tex.states.lock().unwrap();
+        let mut states = tex.states.lock().unwrap_or_else(|e| e.into_inner());
         let mut barriers = Vec::new();
         let mut before = vk::PipelineStageFlags::empty();
         let mut barrier = |from: State, mip: u32, mip_count: u32, layer: u32, layer_count: u32| {
@@ -4260,7 +4266,7 @@ impl CommandList {
         let fits = |c: &UploadChunk| c.used.next_multiple_of(align) + len <= c.size;
         if !self.uploads.last().is_some_and(fits) {
             let reused = {
-                let mut r = self.inner.recycled.lock().unwrap();
+                let mut r = self.inner.recycled.lock().unwrap_or_else(|e| e.into_inner());
                 let found = r.uploads.iter().position(|c| c.size >= len);
                 found.map(|n| {
                     let chunk = r.uploads.swap_remove(n);

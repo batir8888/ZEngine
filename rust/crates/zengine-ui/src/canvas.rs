@@ -681,7 +681,7 @@ fn layout_group_rects(
 
     let mut metrics_main: Vec<AxisMetrics> = Vec::with_capacity(n);
     for &c in &children {
-        let rt = scene.get_component::<RectTransform>(c).expect("checked");
+        let Some(rt) = scene.get_component::<RectTransform>(c) else { continue };
         let mm = if ctrl_main {
             measure_axis(scene, db, c, is_vert, 0)
         } else {
@@ -2269,7 +2269,7 @@ fn emit_text(
     let max_w = if tx.wrap { n.size.x } else { 1e30 };
 
     let wrap_line = |lines: &mut Vec<Vec<PlacedItem>>, pen: &mut f32, last_space: &mut Option<usize>| {
-        let line = lines.last_mut().expect("at least one line");
+        let Some(line) = lines.last_mut() else { return };
         let mut carry = Vec::new();
         if let Some(ls) = *last_space {
             carry = line.split_off(ls + 1);
@@ -2302,25 +2302,27 @@ fn emit_text(
                 if prev != 0 {
                     pen += atlas.kerning(prev, cp) * sk;
                 }
-                if pen + adv > max_w && !lines.last().expect("line").is_empty() {
+                if pen + adv > max_w && lines.last().is_some_and(|l| !l.is_empty()) {
                     wrap_line(&mut lines, &mut pen, &mut last_space);
                 }
-                let cur = lines.last_mut().expect("at least one line");
-                cur.push(PlacedItem::Glyph { gi, x: pen, cp, color, size_scale, bold, italic });
-                if cp == ' ' as u32 {
-                    last_space = Some(cur.len() - 1);
+                if let Some(cur) = lines.last_mut() {
+                    cur.push(PlacedItem::Glyph { gi, x: pen, cp, color, size_scale, bold, italic });
+                    if cp == ' ' as u32 {
+                        last_space = Some(cur.len() - 1);
+                    }
                 }
                 pen += adv;
                 prev = cp;
             }
             RichToken::Sprite { name, color, size_scale } => {
                 let sz = line_h * size_scale * 0.9;
-                if pen + sz > max_w && !lines.last().expect("line").is_empty() {
+                if pen + sz > max_w && lines.last().is_some_and(|l| !l.is_empty()) {
                     wrap_line(&mut lines, &mut pen, &mut last_space);
                 }
                 let (tex, uv) = resolve_inline_sprite(db, &name);
-                let cur = lines.last_mut().expect("at least one line");
-                cur.push(PlacedItem::Sprite { tex, uv, x: pen, width: sz, height: sz, color });
+                if let Some(cur) = lines.last_mut() {
+                    cur.push(PlacedItem::Sprite { tex, uv, x: pen, width: sz, height: sz, color });
+                }
                 pen += sz;
                 prev = 0;
             }
