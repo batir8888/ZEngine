@@ -111,6 +111,9 @@ pub enum RecipeStep {
     Lattice(Box<crate::deform::Lattice>),
     MeshDeform(Box<crate::deform::MeshDeform>),
     Loft(Box<crate::loft::Loft>),
+    Curve(Box<crate::curve::Create>),
+    CurveEdit(Box<crate::curve::Edit>),
+    CurveToMesh(Box<crate::curve::ToMesh>),
     ScreenEdit(crate::screen::Edit),
     ProjectPaint {
         part: String,
@@ -807,6 +810,18 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
         RecipeStep::Loft(op) => {
             details.insert("faces".into(), op.build(doc)?);
             "loft"
+        }
+        RecipeStep::Curve(op) => {
+            details.insert("points".into(), op.apply(doc)?);
+            "curve"
+        }
+        RecipeStep::CurveEdit(op) => {
+            details.insert("changed".into(), op.apply(doc)?);
+            "curve_edit"
+        }
+        RecipeStep::CurveToMesh(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "curve_to_mesh"
         }
         RecipeStep::FitLandmarks(op) => {
             details.insert("moved".into(), op.apply(doc)?);

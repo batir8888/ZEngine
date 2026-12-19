@@ -352,6 +352,7 @@ pub struct ModelDocument {
     pub textures: Vec<EmbeddedTexture>,
     pub skeleton: Skeleton,
     pub motion: crate::motion::Library,
+    pub curves: Vec<crate::curve::Curve>,
     pub designs: Designs,
     pub recipe: Option<Recipe>,
 }
@@ -368,6 +369,7 @@ impl Default for ModelDocument {
             textures: Vec::new(),
             skeleton: Skeleton::default(),
             motion: Default::default(),
+            curves: Vec::new(),
             designs: Default::default(),
             recipe: None,
         }
@@ -526,6 +528,8 @@ struct WireDocument {
     skeleton: Skeleton,
     #[serde(default, skip_serializing_if = "crate::motion::Library::is_empty")]
     motion: crate::motion::Library,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    curves: Vec<crate::curve::Curve>,
     #[serde(default, skip_serializing_if = "Designs::is_empty")]
     designs: Designs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -785,6 +789,7 @@ impl WireDocument {
             textures,
             skeleton: doc.skeleton.clone(),
             motion: doc.motion.clone(),
+            curves: doc.curves.clone(),
             designs: doc.designs.clone(),
             recipe,
         })
@@ -852,6 +857,7 @@ impl WireDocument {
             textures,
             skeleton: self.skeleton,
             motion: self.motion,
+            curves: self.curves,
             designs: self.designs,
             recipe: self.recipe,
         })
