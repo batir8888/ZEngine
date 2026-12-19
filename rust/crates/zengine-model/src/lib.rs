@@ -44,6 +44,7 @@ pub mod paint;
 mod pbr;
 pub mod primitives;
 pub mod profile;
+pub mod quad_remesh;
 pub mod recipe;
 pub mod reference;
 pub mod reference_fit;

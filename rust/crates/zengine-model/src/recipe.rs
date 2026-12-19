@@ -13,6 +13,7 @@ use crate::lod;
 use crate::modifiers;
 use crate::ops::{self, Axis, ExtrudeAlongOpts, ExtrudeOpts, TransformOpts};
 use crate::primitives::{CapMode, PrimitiveSpec, build_primitive};
+use crate::quad_remesh::{self, QuadRemeshOpts};
 use crate::remesh::{self, VoxelRemeshOpts};
 use crate::rig::{self, AutoSkinOpts, RigTemplate};
 use crate::sculpt::{self, SculptOp, ShrinkwrapOpts};
@@ -451,6 +452,12 @@ pub enum RecipeStep {
         merge_parts: Vec<String>,
         #[serde(flatten)]
         opts: VoxelRemeshOpts,
+    },
+    QuadRemesh {
+        #[serde(default)]
+        part: Option<String>,
+        #[serde(flatten)]
+        opts: QuadRemeshOpts,
     },
     Boolean {
         #[serde(default)]
@@ -1231,6 +1238,28 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             p.mesh = remeshed;
             p.modifiers.clear();
             "voxel_remesh"
+        }
+        RecipeStep::QuadRemesh { part, opts } => {
+            let eval = {
+                let p = doc.part_or_default(part.as_deref())?;
+                let has_weights = p.mesh.vert_ids().any(|v| p.mesh.vert(v).is_some_and(|vd| !vd.weights.is_empty()));
+                let has_morphs = !p.mesh.morphs.is_empty();
+                let has_multires = p.modifiers.iter().any(|m| matches!(m, Modifier::Multires { .. }));
+                if has_weights || has_morphs || has_multires {
+                    return Err(ModelError::invalid(
+                        "quad_remesh cannot run on a part with skin weights, morph targets, or a multires modifier; bake or strip them first",
+                    ));
+                }
+                doc.evaluate_part_mesh(p)
+            };
+            let guides = quad_remesh::resolve_guides(doc, &opts.guides, opts.target_edge)?;
+            let remeshed = quad_remesh::quad_remesh_with_polylines(&eval, opts, &guides)?;
+            let p = doc.part_or_default_mut(part.as_deref())?;
+            details.insert("verts".into(), remeshed.vert_count());
+            details.insert("faces".into(), remeshed.face_count());
+            p.mesh = remeshed;
+            p.modifiers.clear();
+            "quad_remesh"
         }
         RecipeStep::Boolean { part, cutter_part, mode, quadrangulate, remove_cutter } => {
             let cutter = doc
