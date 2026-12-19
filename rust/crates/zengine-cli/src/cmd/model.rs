@@ -203,6 +203,19 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             ("model.rig", json!({ "model": model, "action": action, "part": part, "args": aval, "dryRun": w.dry_run }))
         }
         ModelCmd::Describe { model, raw } => ("model.describe", json!({ "model": model, "evaluated": !raw })),
+        ModelCmd::Calibrate { model, opts } => {
+            let opts = parse_json_arg(opts, "opts")?;
+            ("model.calibrate", json!({"model":model,"opts":opts}))
+        }
+        ModelCmd::Fit { model, opts, out, apply, include_step, w } => {
+            let opts = parse_json_arg(opts, "opts")?;
+            let out = out.as_deref().map(|path| abs_if_outside(Path::new(path)));
+            (
+                "model.fit",
+                json!({"model":model,"opts":opts,"out":out,"apply":apply,
+                "includeStep":include_step,"dryRun":w.dry_run || (!apply && out.is_none())}),
+            )
+        }
         ModelCmd::Inspect { model, part, opts } => {
             let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?.unwrap_or_else(|| json!({}));
             ("model.inspect", json!({"model":model,"part":part,"opts":opts}))

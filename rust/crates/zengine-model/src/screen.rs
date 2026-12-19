@@ -130,6 +130,10 @@ impl Frame {
     }
 }
 impl Projector {
+    pub(crate) fn occlusion_disabled(&self) -> bool {
+        self.occluders.is_empty()
+    }
+
     /// Recover source coordinates for projected clone and wet brushes. A
     /// stencil limits the destination; the picker can lie outside it.
     pub(crate) fn source_uv(&self, local: &TriBvh, p: Vec3) -> Option<zengine_math::Vec2> {
@@ -140,12 +144,7 @@ impl Projector {
         if !(0.0..self.size).contains(&p.x) || !(0.0..self.size).contains(&p.y) {
             return None;
         }
-        let offset = self.cam.right * (2. * p.x / self.size - 1.) + self.cam.up * (1. - 2. * p.y / self.size);
-        let (origin, dir) = if self.cam.ortho {
-            (self.cam.eye + offset * self.cam.half_extent, self.cam.forward)
-        } else {
-            (self.cam.eye, (self.cam.forward + offset * self.cam.fov_tan).normalize())
-        };
+        let (origin, dir) = self.cam.ray(zengine_math::Vec2::new(p.x, p.y), self.size);
         let inv = self.world.inverse();
         let hit =
             local.raycast(inv.transform_point(origin), inv.transform_dir(dir).normalize(), 0., f32::INFINITY, None)?;

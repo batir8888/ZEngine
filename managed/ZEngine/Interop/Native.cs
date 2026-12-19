@@ -126,6 +126,28 @@ namespace ZEngine.Interop
             return Encoding.UTF8.GetString(buf, len);
         }
 
+        // Editor commands may mutate assets. Fetch a larger response from the
+        // same thread without re-executing the operation on buffer overflow.
+        internal static string EditorStringOnce(string service, string a1 = "", string a2 = "")
+        {
+            const int Capacity = 4096;
+            byte* buf = stackalloc byte[Capacity];
+            int need;
+            fixed (byte* s = Id("editor.once." + service))
+            fixed (byte* x = Utf8(a1))
+            fixed (byte* y = Utf8(a2))
+                need = Api.EngineCall(s, x, y, 0f, null, buf, Capacity);
+            if (need <= 0) return "";
+            if (need <= Capacity) return Encoding.UTF8.GetString(buf, need - 1);
+
+            byte[] result = GC.AllocateUninitializedArray<byte>(need);
+            fixed (byte* s = Id("editor.takeReply"))
+            fixed (byte* p = result)
+                if (Api.EngineCall(s, null, null, 0f, null, p, need) != need)
+                    throw new InvalidOperationException("The pending editor response was lost.");
+            return Encoding.UTF8.GetString(result, 0, need - 1);
+        }
+
         // String service whose reply may be long (editor queries). The service must be idempotent: a reply that did
         // not fit is requested again with a larger buffer. Editor services return the reply length + 1.
         [ThreadStatic] static byte[]? s_largeReply;

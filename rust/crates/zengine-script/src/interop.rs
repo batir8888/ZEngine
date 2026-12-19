@@ -359,6 +359,29 @@ pub struct NativeApi {
     /// Navigation area table: `op` 0 areaFromName (`name`) -> index or -1; 1 getAreaCost (`index`) -> writes `value`,
     /// returns 1; 2 setAreaCost (`index`, `*value`) -> 1.
     pub nav_area: Option<unsafe extern "C" fn(op: i32, index: i32, name: Str, value: *mut f32) -> i32>,
+    /// AudioSource and listener pause operations: `op` 0 getListenerPause -> `*result` 0/1,
+    /// 1 setListenerPause(`value != 0`), 2 getTime(`comp`) -> `*result`, 3 setTime(`comp`, `value`),
+    /// 4 pause(`comp`), 5 unpause(`comp`), 6 playOneShot(`comp`, `name`, `value`),
+    /// 7 playClipAtPoint(`name`, `pos[3]`, `value`).
+    pub audio_source_op: Option<
+        unsafe extern "C" fn(op: i32, comp: u32, name: Str, value: f32, pos: *const f32, result: *mut f32) -> i32,
+    >,
+    /// 2D physics state and query operations: `op` 0 isAwake(`a`), 1 setAwake(`a`, `b != 0`), 2 mass(`a`) -> `*out`,
+    /// 3 setPosition(`a`, `p[2]`), 4 setRotation(`a`, `f`), 5 gravity -> `out[2]`, 6 setGravity(`p[2]`),
+    /// 7 connected(`a`, `b` when `f != 0` sets connected body id, returns current id),
+    /// 8 bounds(`a`) -> `out[6]` (center xyz, size xyz), 9 closestPoint(`a`, `p[2]`) -> `out[2]`,
+    /// 10 ignoreLayerCollision(`a`, `b`, `f != 0`), 11 getIgnoreLayerCollision(`a`, `b`) -> 0/1,
+    /// 12 getLayerCollisionMask(`a`) -> mask as i32, 13 ignoreCollision(`a`, `b`, `f != 0`).
+    pub p2d_op: Option<unsafe extern "C" fn(op: i32, a: u32, b: u32, f: f32, p: *const f32, out: *mut f32) -> i32>,
+    /// Fast integer/bool runtime settings: `op` 0 getTargetFrameRate, 1 setTargetFrameRate, 2 getVSync, 3 setVSync,
+    /// 4 getAntiAliasing, 5 setAntiAliasing, 6 getFullscreen, 7 setFullscreen, 8 getFullscreenMode,
+    /// 9 setFullscreenMode, 10 getCursorVisible, 11 setCursorVisible, 12 getCursorLock, 13 setCursorLock.
+    pub runtime_state_op: Option<unsafe extern "C" fn(op: i32, value: i32) -> i32>,
+    /// Sorting layer lookup: `op` 0 indexOf(`name`) -> layer index; 1 nameOf(`index`, `buf`, `cap`) -> byte length.
+    pub sorting_layer_op: Option<unsafe extern "C" fn(op: i32, index: i32, name: Str, buf: Buf, cap: i32) -> i32>,
+    /// Direct UI operations: `op` 0 getSelected -> go, 1 setSelected(`go`), 2 rect(`go`) -> `out[4]`,
+    /// 3 screenToLocal(`go`, `aux` cam_go, `p[2]`) -> `out[2]`, 4 scrollNormalized(`go`, `p[2]`).
+    pub ui_op: Option<unsafe extern "C" fn(op: i32, go: u32, aux: u32, p: *const f32, out: *mut f32) -> i32>,
 }
 
 impl NativeApi {
@@ -490,7 +513,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 130 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 135 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -524,6 +547,11 @@ const _: () = assert!(offset_of!(NativeApi, audio_mixer) == 8 + 126 * P);
 const _: () = assert!(offset_of!(NativeApi, nav_query) == 8 + 127 * P);
 const _: () = assert!(offset_of!(NativeApi, nav_agent_op) == 8 + 128 * P);
 const _: () = assert!(offset_of!(NativeApi, nav_area) == 8 + 129 * P);
+const _: () = assert!(offset_of!(NativeApi, audio_source_op) == 8 + 130 * P);
+const _: () = assert!(offset_of!(NativeApi, p2d_op) == 8 + 131 * P);
+const _: () = assert!(offset_of!(NativeApi, runtime_state_op) == 8 + 132 * P);
+const _: () = assert!(offset_of!(NativeApi, sorting_layer_op) == 8 + 133 * P);
+const _: () = assert!(offset_of!(NativeApi, ui_op) == 8 + 134 * P);
 const _: () = assert!(offset_of!(ManagedApi, create_script) == 8);
 const _: () = assert!(offset_of!(ManagedApi, shutdown) == 8 + 10 * P);
 const _: () = assert!(offset_of!(ManagedApi, compile_project) == 8 + 13 * P);

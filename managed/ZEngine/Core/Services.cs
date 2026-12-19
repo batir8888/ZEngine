@@ -254,10 +254,10 @@ namespace ZEngine
         public static void Quit() => Native.Api.Quit();
 
         // Frame cap (<= 0 = uncapped; vertical sync may still limit the rate).
-        public static int targetFrameRate
+        public static unsafe int targetFrameRate
         {
-            get => (int)Native.ServiceFloat("app.getTargetFrameRate", "", -1f);
-            set => Native.Service("app.setTargetFrameRate", "", "", value);
+            get => Native.Api.RuntimeStateOp(0, 0);
+            set => Native.Api.RuntimeStateOp(1, value);
         }
 
         public static string dataPath => Native.ServiceString("app.dataPath");
@@ -270,17 +270,17 @@ namespace ZEngine
     public static class QualitySettings
     {
         // 0 = off, anything else = vertical sync on.
-        public static int vSyncCount
+        public static unsafe int vSyncCount
         {
-            get => (int)Native.ServiceFloat("app.getVSync", "", 1f);
-            set => Native.Service("app.setVSync", "", "", value);
+            get => Native.Api.RuntimeStateOp(2, 0);
+            set => Native.Api.RuntimeStateOp(3, value);
         }
 
         // Anti-aliasing of the cameras that leave it to the project (Camera.antiAliasing = Default).
-        public static AntiAliasingMode antiAliasing
+        public static unsafe AntiAliasingMode antiAliasing
         {
-            get => (AntiAliasingMode)(int)Native.ServiceFloat("quality.getAntiAliasing");
-            set => Native.Service("quality.setAntiAliasing", "", "", (int)value);
+            get => (AntiAliasingMode)Native.Api.RuntimeStateOp(4, 0);
+            set => Native.Api.RuntimeStateOp(5, (int)value);
         }
 
         // Mipmap streaming of textures imported with Streaming Mipmaps (Project Settings > Texture Streaming): the GPU
@@ -373,16 +373,16 @@ namespace ZEngine
         }
 
         // Takes effect in standalone players (the editor's Game view ignores it).
-        public static bool fullScreen
+        public static unsafe bool fullScreen
         {
-            get => Native.ServiceFloat("screen.getFullscreen") != 0f;
-            set => Native.Service("screen.setFullscreen", "", "", value ? 1f : 0f);
+            get => Native.Api.RuntimeStateOp(6, 0) != 0;
+            set => Native.Api.RuntimeStateOp(7, value ? 1 : 0);
         }
 
-        public static FullScreenMode fullScreenMode
+        public static unsafe FullScreenMode fullScreenMode
         {
-            get => (FullScreenMode)Math.Clamp((int)Native.ServiceFloat("screen.getFullscreenMode", "", 3f), 0, 3);
-            set => Native.Service("screen.setFullscreenMode", "", "", (int)value);
+            get => (FullScreenMode)Math.Clamp(Native.Api.RuntimeStateOp(8, 0), 0, 3);
+            set => Native.Api.RuntimeStateOp(9, (int)value);
         }
 
         public static Resolution currentResolution
@@ -455,15 +455,15 @@ namespace ZEngine
 
     public static class Cursor
     {
-        public static bool visible
+        public static unsafe bool visible
         {
-            get => Native.ServiceFloat("cursor.getVisible", "", 1f) != 0f;
-            set => Native.Service("cursor.setVisible", "", "", value ? 1f : 0f);
+            get => Native.Api.RuntimeStateOp(10, 0) != 0;
+            set => Native.Api.RuntimeStateOp(11, value ? 1 : 0);
         }
-        public static CursorLockMode lockState
+        public static unsafe CursorLockMode lockState
         {
-            get => (CursorLockMode)(int)Native.ServiceFloat("cursor.getLock");
-            set => Native.Service("cursor.setLock", "", "", (float)(int)value);
+            get => (CursorLockMode)Native.Api.RuntimeStateOp(12, 0);
+            set => Native.Api.RuntimeStateOp(13, (int)value);
         }
         public static void SetCursor(Texture2D? texture, float2 hotspot, CursorMode cursorMode = CursorMode.Auto)
         {

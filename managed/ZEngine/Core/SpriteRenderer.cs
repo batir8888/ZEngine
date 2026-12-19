@@ -56,8 +56,33 @@ namespace ZEngine
 
         public int sortingLayerID
         {
-            get => (int)Native.ServiceFloat("render.sortingLayerIndex", sortingLayerName);
-            set => sortingLayerName = Native.ServiceString("render.sortingLayerName", value.ToString(CultureInfo.InvariantCulture));
+            get
+            {
+                unsafe
+                {
+                    fixed (byte* n = Native.Utf8(sortingLayerName))
+                        return Native.Api.SortingLayerOp(0, 0, n, null, 0);
+                }
+            }
+            set
+            {
+                unsafe
+                {
+                    byte* buf = stackalloc byte[256];
+                    int len = Native.Api.SortingLayerOp(1, value, null, buf, 256);
+                    if (len < 0) len = 0;
+                    if (len > 256)
+                    {
+                        byte[] big = new byte[len];
+                        fixed (byte* p = big) len = Native.Api.SortingLayerOp(1, value, null, p, len);
+                        sortingLayerName = System.Text.Encoding.UTF8.GetString(big, 0, Math.Min(len, big.Length));
+                    }
+                    else
+                    {
+                        sortingLayerName = System.Text.Encoding.UTF8.GetString(buf, len);
+                    }
+                }
+            }
         }
 
         public int sortingOrder
@@ -151,8 +176,33 @@ namespace ZEngine.Rendering
 
         public int sortingLayerID
         {
-            get => (int)Native.ServiceFloat("render.sortingLayerIndex", sortingLayerName);
-            set => sortingLayerName = Native.ServiceString("render.sortingLayerName", value.ToString(CultureInfo.InvariantCulture));
+            get
+            {
+                unsafe
+                {
+                    fixed (byte* n = Native.Utf8(sortingLayerName))
+                        return Native.Api.SortingLayerOp(0, 0, n, null, 0);
+                }
+            }
+            set
+            {
+                unsafe
+                {
+                    byte* buf = stackalloc byte[256];
+                    int len = Native.Api.SortingLayerOp(1, value, null, buf, 256);
+                    if (len < 0) len = 0;
+                    if (len > 256)
+                    {
+                        byte[] big = new byte[len];
+                        fixed (byte* p = big) len = Native.Api.SortingLayerOp(1, value, null, p, len);
+                        sortingLayerName = System.Text.Encoding.UTF8.GetString(big, 0, Math.Min(len, big.Length));
+                    }
+                    else
+                    {
+                        sortingLayerName = System.Text.Encoding.UTF8.GetString(buf, len);
+                    }
+                }
+            }
         }
 
         public int sortingOrder

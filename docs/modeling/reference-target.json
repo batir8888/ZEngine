@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "name": "ReferenceTarget",
+  "materials": [
+    { "name": "Body", "base_color": [0.88, 0.21, 0.036, 1.0], "roughness": 0.58 },
+    { "name": "Trim", "base_color": [0.015, 0.39, 0.78, 1.0], "roughness": 0.47 }
+  ],
+  "steps": [
+    { "op": "new_part", "name": "Body", "position": [-0.82, 0, 0],
+      "primitive": { "kind": "uv_sphere", "radius": 0.67, "segments": 24, "rings": 16 } },
+    { "op": "new_part", "name": "Trim", "position": [0.83, 0.03, 0],
+      "primitive": { "kind": "uv_sphere", "radius": 0.4, "segments": 20, "rings": 12 } },
+    { "op": "set_material", "part": "Trim", "faces": {}, "material": 1 },
+    { "op": "new_part", "name": "Fixed", "position": [0, -1.6, 0],
+      "primitive": { "kind": "cube", "size": [0.12, 0.12, 0.12] } }
+  ]
+}

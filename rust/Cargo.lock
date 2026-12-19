@@ -4435,6 +4435,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smallvec",
+ "spade",
  "tempfile",
  "zengine-anim",
  "zengine-assets",

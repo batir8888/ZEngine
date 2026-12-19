@@ -231,3 +231,53 @@ fn bracket_parameter_preview_commit_and_cycle_rejection() {
     assert!(String::from_utf8_lossy(&bad.stdout).contains("cyclic parameter"));
     assert!(std::fs::read(proj.join(model)).unwrap() == after);
 }
+
+#[test]
+fn calibrated_fit_previews_then_records_a_portable_step_with_undo() {
+    use serde_json::json;
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("Fit");
+    run_json(tmp.path(), &["project", "new", proj.to_str().unwrap(), "--empty"]);
+    let model = "Assets/Subject.zmodel";
+    let recipe =
+        json!({"name":"Subject","steps":[{"op":"new_part","name":"Body","primitive":{"kind":"cube","size":[1,1,1]}}]});
+    run_json(&proj, &["model", "build", &recipe.to_string(), model, "--history"]);
+    let body = std::fs::read(proj.join(model)).unwrap();
+    let calibration = json!({"tile_size":256,"landmarks":[
+        {"point":[-1,-1,-1],"pixel":[64,192]}, {"point":[1,-1,-1],"pixel":[192,192]},
+        {"point":[-1,1,-1],"pixel":[64,64]}, {"point":[-1,-1,1],"pixel":[64,192]},
+        {"point":{"part":"Body"},"pixel":[128,128]}
+    ]});
+    let calibrated = run_json(&proj, &["model", "calibrate", model, "--opts", &calibration.to_string()]);
+    assert_eq!(calibrated["data"]["projection"], "orthographic");
+    assert!(calibrated["data"]["rms_px"].as_f64().unwrap() < 1e-4);
+    let params = json!({"tile_size":256,"targets":[{"part":"Body","views":[
+        {"view":calibrated["data"]["view"],"landmarks":[{"vertex":0,"target":[104,152]}]}
+    ]}]});
+    let file = tmp.path().join("options.json");
+    std::fs::write(&file, params.to_string()).unwrap();
+    let file = format!("@{}", file.display());
+    let png = tmp.path().join("residual.png");
+    let r =
+        run_json(&proj, &["model", "fit", model, "--opts", &file, "--out", png.to_str().unwrap(), "--include-step"]);
+    assert_eq!(r["data"]["applied"], false);
+    assert_eq!(r["data"]["step"]["op"], "apply_fit");
+    assert!(r["data"]["moved"].as_u64().unwrap() > 0);
+    assert!(png.is_file());
+    let dry = tmp.path().join("dry.png");
+    run_json(&proj, &["model", "fit", model, "--opts", &file, "--apply", "--dry-run", "--out", dry.to_str().unwrap()]);
+    assert!(!dry.exists());
+    assert!(body == std::fs::read(proj.join(model)).unwrap());
+    let applied = run_json(&proj, &["model", "fit", model, "--opts", &file, "--apply"]);
+    assert_eq!(applied["data"]["applied"], true);
+    assert_eq!(applied["data"]["targets"], r["data"]["targets"]);
+    let export = || {
+        run_json(&proj, &["model", "export", model, "Assets/After.glb"]);
+        std::fs::read(proj.join("Assets/After.glb")).unwrap()
+    };
+    let fitted = export();
+    run_json(&proj, &["model", "history", model, "undo"]);
+    assert!(export() != fitted);
+    run_json(&proj, &["model", "history", model, "redo"]);
+    assert!(export() == fitted);
+}

@@ -19,7 +19,7 @@ namespace ZEngine.Modeling
         public static JsonDocument Call(string method, object? parameters = null)
         {
             string payload = parameters is null ? "{}" : JsonSerializer.Serialize(parameters, JsonOpts);
-            string reply = Native.ServiceString("editor.model.call", method, payload);
+            string reply = Native.EditorStringOnce("editor.model.call", method, payload);
             if (string.IsNullOrEmpty(reply))
                 throw new InvalidOperationException($"editor.model.call '{method}' is only available inside ZEngine Editor.");
             var doc = JsonDocument.Parse(reply);
@@ -67,6 +67,14 @@ namespace ZEngine.Modeling
             => Call("model.validate_recipe", new { recipe });
 
         public static JsonDocument RecipeSchema() => Call("model.schema");
+
+        /// <summary>Recover a reusable camera from known model points and their pixel positions.</summary>
+        public static JsonDocument Calibrate(string modelPath, object opts)
+            => Call("model.calibrate", new { model = modelPath, opts });
+
+        /// <summary>Fit independent parts to multi-view masks and landmarks. Preview by default.</summary>
+        public static JsonDocument Fit(string modelPath, object opts, bool apply = false, string? outPng = null, bool includeStep = false)
+            => Call("model.fit", new { model = modelPath, opts, apply, @out = outPng, includeStep });
 
         public static JsonDocument Inspect(string modelPath, string? part = null, object? opts = null)
             => Call("model.inspect", new { model = modelPath, part, opts });
@@ -130,7 +138,7 @@ namespace ZEngine.Modeling
         public static ModelSession Create(string name = "Model", object? initialPrimitive = null)
         {
             string prim = initialPrimitive is null ? "" : ModelTools.Serialize(initialPrimitive);
-            string reply = Native.ServiceString("editor.model.session.new", name, prim);
+            string reply = Native.EditorStringOnce("editor.model.session.new", name, prim);
             var doc = ParseOk(reply, "session.new");
             uint id = doc.RootElement.GetProperty("data").GetProperty("id").GetUInt32();
             doc.Dispose();
@@ -139,7 +147,7 @@ namespace ZEngine.Modeling
 
         public static ModelSession Open(string zmodelPath)
         {
-            string reply = Native.ServiceString("editor.model.session.open", zmodelPath, "");
+            string reply = Native.EditorStringOnce("editor.model.session.open", zmodelPath, "");
             var doc = ParseOk(reply, "session.open");
             uint id = doc.RootElement.GetProperty("data").GetProperty("id").GetUInt32();
             doc.Dispose();
@@ -149,7 +157,7 @@ namespace ZEngine.Modeling
         public ModelSession Step(object recipeStep)
         {
             EnsureOpen();
-            string reply = Native.ServiceString("editor.model.session.step", _id.ToString(), ModelTools.Serialize(recipeStep));
+            string reply = Native.EditorStringOnce("editor.model.session.step", _id.ToString(), ModelTools.Serialize(recipeStep));
             using var _ = ParseOk(reply, "session.step");
             return this;
         }
@@ -274,32 +282,32 @@ namespace ZEngine.Modeling
         {
             EnsureOpen();
             string payload = opts is null ? "" : ModelTools.Serialize(opts);
-            return ParseOk(Native.ServiceString("editor.model.session.check", _id.ToString(), payload), "session.check");
+            return ParseOk(Native.EditorStringOnce("editor.model.session.check", _id.ToString(), payload), "session.check");
         }
 
         public JsonDocument Describe()
         {
             EnsureOpen();
-            return ParseOk(Native.ServiceString("editor.model.session.describe", _id.ToString(), ""), "session.describe");
+            return ParseOk(Native.EditorStringOnce("editor.model.session.describe", _id.ToString(), ""), "session.describe");
         }
 
         public JsonDocument RenderSheet(string outPng, object? opts = null)
         {
             EnsureOpen();
             string payload = ModelTools.Serialize(new { @out = outPng, opts });
-            return ParseOk(Native.ServiceString("editor.model.session.sheet", _id.ToString(), payload), "session.sheet");
+            return ParseOk(Native.EditorStringOnce("editor.model.session.sheet", _id.ToString(), payload), "session.sheet");
         }
 
         public void Save(string assetPath)
         {
             EnsureOpen();
-            using var _ = ParseOk(Native.ServiceString("editor.model.session.save", _id.ToString(), assetPath), "session.save");
+            using var _ = ParseOk(Native.EditorStringOnce("editor.model.session.save", _id.ToString(), assetPath), "session.save");
         }
 
         public void ExportGlb(string outGlbPath)
         {
             EnsureOpen();
-            using var _ = ParseOk(Native.ServiceString("editor.model.session.export", _id.ToString(), outGlbPath), "session.export");
+            using var _ = ParseOk(Native.EditorStringOnce("editor.model.session.export", _id.ToString(), outGlbPath), "session.export");
         }
 
         public void Dispose()
@@ -308,7 +316,7 @@ namespace ZEngine.Modeling
             _disposed = true;
             if (_id != 0)
             {
-                Native.ServiceString("editor.model.session.close", _id.ToString(), "");
+                Native.EditorStringOnce("editor.model.session.close", _id.ToString(), "");
                 _id = 0;
             }
         }

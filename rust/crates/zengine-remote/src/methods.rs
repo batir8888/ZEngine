@@ -862,6 +862,30 @@ pub const METHODS: &[Method] = &[
         ]
     ),
     m!(
+        "model.calibrate",
+        Assets,
+        false,
+        "Solve a fixed orthographic or perspective camera from model and image correspondences",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("opts", "object", "Calibration landmarks, tile size, projection and outlier threshold"),
+        ]
+    ),
+    m!(
+        "model.fit",
+        Assets,
+        true,
+        "Compare and fit part silhouettes and landmarks from one or more views",
+        [
+            req("model", "string", "Target .zmodel path or GUID"),
+            req("opts", "object", "Targets, views, reference masks, landmarks and solver settings"),
+            opt("out", "string", "Before and after error map PNG"),
+            opt("apply", "boolean", "Write accepted model changes (default false)"),
+            opt("includeStep", "boolean", "Include the standalone apply_fit step in the report"),
+            DRY,
+        ]
+    ),
+    m!(
         "model.inspect",
         Assets,
         false,
@@ -869,7 +893,7 @@ pub const METHODS: &[Method] = &[
         [
             req("model", "string", "Target .zmodel path or GUID"),
             opt("part", "string", "Target part name"),
-            opt("opts", "object", "Face selector, focus edge, offset and page limit"),
+            opt("opts", "object", "Face selector, focus edge, symmetry query, offset and page limit"),
         ]
     ),
     m!(

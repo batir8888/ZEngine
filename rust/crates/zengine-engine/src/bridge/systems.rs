@@ -56,6 +56,60 @@ unsafe extern "C" fn audio_mixer(op: i32, name: *const c_char, value: f32, resul
     })
 }
 
+unsafe extern "C" fn audio_source_op(
+    op: i32,
+    comp: u32,
+    name: *const c_char,
+    value: f32,
+    pos: *const f32,
+    result: *mut f32,
+) -> i32 {
+    bridge("audio_source_op", 0, |e| {
+        let key = if name.is_null() {
+            ""
+        } else {
+            // SAFETY: NUL-terminated UTF-8 from managed code.
+            unsafe { std::ffi::CStr::from_ptr(name) }.to_str().unwrap_or("")
+        };
+        let put = |x: f32| {
+            // SAFETY: one float or null.
+            unsafe { write(result, &[x]) };
+            1
+        };
+        match op {
+            0 => put(if e.audio().borrow().listener_pause() { 1.0 } else { 0.0 }),
+            1 => {
+                e.audio().borrow_mut().set_listener_pause(value != 0.0);
+                1
+            }
+            2 => put(e.audio().borrow().playback_time(comp)),
+            3 => {
+                e.audio().borrow_mut().set_playback_time(comp, value);
+                1
+            }
+            4 => {
+                e.audio().borrow_mut().pause(comp);
+                1
+            }
+            5 => {
+                e.audio().borrow_mut().unpause(comp);
+                1
+            }
+            6 => e.audio().borrow_mut().play_one_shot(&e.scene().borrow(), &e.db().borrow(), comp, key, value) as i32,
+            7 => {
+                if pos.is_null() {
+                    return 0;
+                }
+                // SAFETY: caller provides 3 floats.
+                let p = unsafe { std::slice::from_raw_parts(pos, 3) };
+                e.audio().borrow_mut().play_clip_at_point(&e.db().borrow(), key, Vec3::new(p[0], p[1], p[2]), value)
+                    as i32
+            }
+            _ => 0,
+        }
+    })
+}
+
 /// Animator.Play, SetFloat, ParticleSystem.Emit, ... Returns 1 when the method was handled; numbers go to `result`.
 unsafe extern "C" fn comp_call(
     comp: u32,
@@ -478,11 +532,63 @@ unsafe extern "C" fn ui_pointer_over() -> i32 {
     bridge("ui_pointer_over", 0, |e| e.ui().borrow().pointer_over_ui() as i32)
 }
 
+unsafe extern "C" fn ui_op(op: i32, go: u32, aux: u32, p: *const f32, out: *mut f32) -> i32 {
+    bridge("ui_op", 0, |e| match op {
+        0 => e.ui().borrow().selected() as i32,
+        1 => {
+            e.ui().borrow_mut().set_selected(go);
+            1
+        }
+        2 => {
+            let (w, h) = (e.screen_width.get().max(1), e.screen_height.get().max(1));
+            let Some(rect) = e.ui().borrow_mut().rect_of(&e.scene().borrow(), &e.db().borrow(), go, w, h) else {
+                return 0;
+            };
+            // SAFETY: caller provides 4 floats or null.
+            unsafe { write(out, &rect) };
+            1
+        }
+        3 => {
+            if p.is_null() {
+                return 0;
+            }
+            // SAFETY: caller provides 2 floats.
+            let s = unsafe { std::slice::from_raw_parts(p, 2) };
+            let (w, h) = (e.screen_width.get().max(1), e.screen_height.get().max(1));
+            let Some(pt) = e.ui().borrow_mut().screen_to_local_point(
+                &e.scene().borrow(),
+                &e.db().borrow(),
+                go,
+                zengine_math::Vec2::new(s[0], s[1]),
+                aux,
+                w,
+                h,
+            ) else {
+                return 0;
+            };
+            // SAFETY: caller provides 2 floats or null.
+            unsafe { write(out, &[pt.x, pt.y]) };
+            1
+        }
+        4 => {
+            if p.is_null() {
+                return 0;
+            }
+            // SAFETY: caller provides 2 floats.
+            let s = unsafe { std::slice::from_raw_parts(p, 2) };
+            e.ui().borrow().set_scroll_normalized(&mut e.scene().borrow_mut(), go, zengine_math::Vec2::new(s[0], s[1]));
+            1
+        }
+        _ => 0,
+    })
+}
+
 pub(super) fn fill(a: &mut NativeApi) {
     a.audio_play = Some(audio_play);
     a.audio_stop = Some(audio_stop);
     a.audio_is_playing = Some(audio_is_playing);
     a.audio_mixer = Some(audio_mixer);
+    a.audio_source_op = Some(audio_source_op);
     a.comp_call = Some(comp_call);
     a.anim_param = Some(anim_param);
     a.blend_shapes = Some(blend_shapes);
@@ -490,4 +596,5 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.deformer = Some(deformer);
     a.comp_query_string = Some(comp_query_string);
     a.ui_pointer_over = Some(ui_pointer_over);
+    a.ui_op = Some(ui_op);
 }

@@ -38,10 +38,13 @@ namespace ZEngine
 
     public sealed unsafe class Rigidbody2D : Behaviour
     {
-        string Go => P2D.Id(goId);
         public RigidbodyType2D bodyType { get => (RigidbodyType2D)Native.GetInt(id, "bodyType"); set => Native.SetInt(id, "bodyType", (int)value); }
         public bool isKinematic { get => bodyType == RigidbodyType2D.Kinematic; set => bodyType = value ? RigidbodyType2D.Kinematic : RigidbodyType2D.Dynamic; }
-        public float mass { get => Native.ServiceFloat("p2d.mass", Go) is > 0 and var m ? m : Native.GetFloat(id, "mass", 1f); set => Native.SetFloat(id, "mass", value); }
+        public float mass
+        {
+            get { float m = 0f; return Native.Api.P2dOp(2, goId, 0, 0f, null, &m) != 0 && m > 0f ? m : Native.GetFloat(id, "mass", 1f); }
+            set => Native.SetFloat(id, "mass", value);
+        }
         public float drag { get => Native.GetFloat(id, "linearDrag"); set => Native.SetFloat(id, "linearDrag", value); }
         public float angularDrag { get => Native.GetFloat(id, "angularDrag", 0.05f); set => Native.SetFloat(id, "angularDrag", value); }
         public float gravityScale { get => Native.GetFloat(id, "gravityScale", 1f); set => Native.SetFloat(id, "gravityScale", value); }
@@ -72,7 +75,8 @@ namespace ZEngine
             {
                 float3 p = transform.position;
                 transform.position = new float3(value.x, value.y, p.z);
-                Native.Service("p2d.setPosition", Go, P2D.F(value.x) + " " + P2D.F(value.y));
+                float* xy = stackalloc float[2] { value.x, value.y };
+                Native.Api.P2dOp(3, goId, 0, 0f, xy, null);
             }
         }
         public float rotation
@@ -82,7 +86,7 @@ namespace ZEngine
             {
                 float3 e = transform.eulerAngles;
                 transform.eulerAngles = new float3(e.x, e.y, value);
-                Native.Service("p2d.setRotation", Go, P2D.F(value));
+                Native.Api.P2dOp(4, goId, 0, value, null, null);
             }
         }
 
@@ -104,9 +108,9 @@ namespace ZEngine
             Native.Api.Rb2dMovePosition(goId, p);
         }
         public void MoveRotation(float angle) => Native.Api.Rb2dMoveRotation(goId, angle);
-        public bool IsAwake() => Native.ServiceFloat("p2d.isAwake", Go) != 0f;
-        public void WakeUp() => Native.Service("p2d.setAwake", Go, "1");
-        public void Sleep() => Native.Service("p2d.setAwake", Go, "0");
+        public bool IsAwake() => Native.Api.P2dOp(0, goId, 0, 0f, null, null) != 0;
+        public void WakeUp() => Native.Api.P2dOp(1, goId, 1, 0f, null, null);
+        public void Sleep() => Native.Api.P2dOp(1, goId, 0, 0f, null, null);
     }
 
     public class Collider2D : Behaviour
@@ -133,20 +137,22 @@ namespace ZEngine
         {
             get
             {
-                string raw = Native.ServiceString("p2d.bounds", P2D.Id(id));
-                if (string.IsNullOrEmpty(raw)) return default;
-                var f = P2D.Floats(raw);
-                if (f.Length < 6) return default;
-                return new Bounds(new float3(f[0], f[1], f[2]), new float3(f[3], f[4], f[5]));
+                unsafe
+                {
+                    float* b = stackalloc float[6];
+                    if (Native.Api.P2dOp(8, id, 0, 0f, null, b) == 0) return default;
+                    return new Bounds(new float3(b[0], b[1], b[2]), new float3(b[3], b[4], b[5]));
+                }
             }
         }
 
         public float2 ClosestPoint(float2 position)
         {
-            string raw = Native.ServiceString("p2d.closestPoint", P2D.Id(id), P2D.F(position.x) + " " + P2D.F(position.y));
-            if (string.IsNullOrEmpty(raw)) return position;
-            var f = P2D.Floats(raw);
-            return f.Length >= 2 ? new float2(f[0], f[1]) : position;
+            unsafe
+            {
+                float* p = stackalloc float[4] { position.x, position.y, 0f, 0f };
+                return Native.Api.P2dOp(9, id, 0, 0f, p, p + 2) != 0 ? new float2(p[2], p[3]) : position;
+            }
         }
 
         public int Cast(float2 direction, RaycastHit2D[] results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true)
@@ -221,8 +227,8 @@ namespace ZEngine
     {
         public Rigidbody2D? connectedBody
         {
-            get { uint go = (uint)Native.ServiceValue("p2d.connected", P2D.Id(id), ""); return go != 0 ? GameObject.FromId(go)?.GetComponent<Rigidbody2D>() : null; }
-            set => Native.ServiceValue("p2d.connected", P2D.Id(id), value != null ? P2D.Id(value.gameObject.id) : "0");
+            get { unsafe { uint go = (uint)Native.Api.P2dOp(7, id, 0, 0f, null, null); return go != 0 ? GameObject.FromId(go)?.GetComponent<Rigidbody2D>() : null; } }
+            set { unsafe { Native.Api.P2dOp(7, id, value != null ? value.gameObject.id : 0u, 1f, null, null); } }
         }
         public float2 anchor { get => Native.GetVec2(id, "anchor"); set => Native.SetVec2(id, "anchor", value); }
         public float2 connectedAnchor { get => Native.GetVec2(id, "connectedAnchor"); set => Native.SetVec2(id, "connectedAnchor", value); }
@@ -417,8 +423,8 @@ namespace ZEngine
 
         public static float2 gravity
         {
-            get { var f = P2D.Floats(Native.ServiceString("p2d.gravity")); return f.Length >= 2 ? new float2(f[0], f[1]) : new float2(0, -9.81f); }
-            set => Native.Service("p2d.setGravity", "", P2D.F(value.x) + " " + P2D.F(value.y));
+            get { unsafe { float* g = stackalloc float[2]; return Native.Api.P2dOp(5, 0, 0, 0f, null, g) != 0 ? new float2(g[0], g[1]) : new float2(0, -9.81f); } }
+            set { unsafe { float* g = stackalloc float[2] { value.x, value.y }; Native.Api.P2dOp(6, 0, 0, 0f, g, null); } }
         }
 
         // Phys2dQuery kinds: casts (one hit), every hit of a raycast/shape/collider cast, overlaps (game objects).
@@ -542,20 +548,23 @@ namespace ZEngine
 
         public static int GetLayerCollisionMask(int layer)
         {
-            string s = Native.ServiceString("p2d.getLayerCollisionMask", layer.ToString(CultureInfo.InvariantCulture));
-            return int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int m) ? m : 0;
+            unsafe { return Native.Api.P2dOp(12, unchecked((uint)layer), 0, 0f, null, null); }
         }
 
         public static void IgnoreLayerCollision(int layer1, int layer2, bool ignore = true)
-            => Native.Service("p2d.ignoreLayerCollision", "", $"{layer1} {layer2} {(ignore ? 1 : 0)}");
+        {
+            unsafe { Native.Api.P2dOp(10, unchecked((uint)layer1), unchecked((uint)layer2), ignore ? 1f : 0f, null, null); }
+        }
 
         public static bool GetIgnoreLayerCollision(int layer1, int layer2)
-            => Native.ServiceValue("p2d.getIgnoreLayerCollision", "", $"{layer1} {layer2}") != 0f;
+        {
+            unsafe { return Native.Api.P2dOp(11, unchecked((uint)layer1), unchecked((uint)layer2), 0f, null, null) != 0; }
+        }
 
         public static void IgnoreCollision(Collider2D? collider1, Collider2D? collider2, bool ignore = true)
         {
             if (collider1 == null || collider2 == null) return;
-            Native.Service("p2d.ignoreCollision", "", $"{collider1.id} {collider2.id} {(ignore ? 1 : 0)}");
+            unsafe { Native.Api.P2dOp(13, collider1.id, collider2.id, ignore ? 1f : 0f, null, null); }
         }
     }
 }

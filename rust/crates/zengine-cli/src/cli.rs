@@ -704,6 +704,39 @@ pub enum PlayerCmd {
         #[arg(default_value_t = 1, value_name = "FRAMES")]
         frames: u32,
     },
+    /// Inject keyboard, mouse, wheel, or text input into the running game
+    Input {
+        /// Key name (e.g. Escape, W, Space, Tab, F1) or virtual-key code
+        #[arg(long, value_name = "KEY")]
+        key: Option<String>,
+        /// Key/button pressed (true) or released (false); omit with --key for single-frame tap
+        #[arg(long, value_name = "BOOL")]
+        down: Option<bool>,
+        /// Mouse cursor X in client pixels
+        #[arg(long, value_name = "PX", allow_hyphen_values = true)]
+        mouse_x: Option<f64>,
+        /// Mouse cursor Y in client pixels
+        #[arg(long, value_name = "PX", allow_hyphen_values = true)]
+        mouse_y: Option<f64>,
+        /// Raw relative mouse delta X (for locked cursor look)
+        #[arg(long, value_name = "DX", allow_hyphen_values = true)]
+        mouse_delta_x: Option<f64>,
+        /// Raw relative mouse delta Y (for locked cursor look)
+        #[arg(long, value_name = "DY", allow_hyphen_values = true)]
+        mouse_delta_y: Option<f64>,
+        /// Mouse button index (0 left, 1 right, 2 middle)
+        #[arg(long, value_name = "BUTTON")]
+        mouse_button: Option<i32>,
+        /// Mouse wheel scroll notches
+        #[arg(long, value_name = "NOTCHES", allow_hyphen_values = true)]
+        wheel: Option<f64>,
+        /// Unicode text characters to type
+        #[arg(long, value_name = "TEXT")]
+        text: Option<String>,
+        /// Clear all held keys and buttons
+        #[arg(long)]
+        reset: bool,
+    },
     /// Quit the game (as Application.Quit) and wait until it exited
     Stop,
 }
@@ -717,6 +750,7 @@ impl PlayerCmd {
             PlayerCmd::Pause => "pause",
             PlayerCmd::Resume => "resume",
             PlayerCmd::Step { .. } => "step",
+            PlayerCmd::Input { .. } => "input",
             PlayerCmd::Stop => "stop",
         }
     }
@@ -1787,12 +1821,37 @@ pub enum ModelCmd {
         #[arg(long)]
         raw: bool,
     },
+    /// Recover a fixed camera from corresponding model points and image pixels
+    Calibrate {
+        model: String,
+        /// Projection, tile size and 3D to pixel landmarks (JSON or @file.json)
+        #[arg(long)]
+        opts: String,
+    },
+    /// Compare part masks and landmarks, then optionally apply a multi-view fit
+    Fit {
+        model: String,
+        /// Targets with fixed views, masks, landmarks and protected vertex tags (JSON or @file.json)
+        #[arg(long)]
+        opts: String,
+        /// Before and after error map with correction vectors
+        #[arg(long)]
+        out: Option<String>,
+        /// Save the fitted model and record replayable edits
+        #[arg(long)]
+        apply: bool,
+        /// Return the portable apply_fit step in the JSON report
+        #[arg(long)]
+        include_step: bool,
+        #[command(flatten)]
+        w: DryRun,
+    },
     /// Inspect editable faces, neighbors, edge loops, tags and available operations
     Inspect {
         model: String,
         #[arg(long)]
         part: Option<String>,
-        /// JSON with faces (FaceQuery), edge ID, offset and limit (or @file.json)
+        /// JSON with faces (FaceQuery), edge ID, symmetry, offset and limit (or @file.json)
         #[arg(long)]
         opts: Option<String>,
     },
@@ -1954,6 +2013,8 @@ impl ModelCmd {
             ModelCmd::Lod { .. } => "lod",
             ModelCmd::Rig { .. } => "rig",
             ModelCmd::Describe { .. } => "describe",
+            ModelCmd::Calibrate { .. } => "calibrate",
+            ModelCmd::Fit { .. } => "fit",
             ModelCmd::Inspect { .. } => "inspect",
             ModelCmd::Measure { .. } => "measure",
             ModelCmd::Schema => "schema",

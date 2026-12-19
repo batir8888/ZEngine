@@ -22,6 +22,8 @@ $model = "$project/Assets/Juniper.zmodel"
 
 ## Контур и ориентиры · M-1, M-2, M-29, M-30
 
+Для автоматического поиска камеры, уменьшения ошибки нескольких силуэтов и достройки симметричной части см. [M-37 и M-40–M-43](MODELING-REFERENCES.md).
+
 ```powershell
 python tools/modeling/contours.py $model --view front --view side --ref front.png --ref side.png
 ```

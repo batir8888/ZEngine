@@ -1,0 +1,29 @@
+{
+  "tile_size": 256,
+  "iterations": 14,
+  "targets": [
+    {
+      "part": "Body",
+      "views": [
+        {
+          "view": { "label": "Front", "eye": [0, 0, -4], "target": [0, 0, 0], "up": [0, 1, 0], "ortho_height_m": 4 },
+          "mask": { "source": "References/front.png", "color": [241, 122, 53] },
+          "ignore": "References/occluded.png"
+        },
+        {
+          "view": { "label": "Right", "eye": [4, 0, 0], "target": [0, 0, 0], "up": [0, 1, 0], "ortho_height_m": 4 },
+          "mask": { "source": "References/side.png", "color": [241, 122, 53] }
+        }
+      ]
+    },
+    {
+      "part": "Trim",
+      "views": [
+        {
+          "view": { "label": "Front", "eye": [0, 0, -4], "target": [0, 0, 0], "up": [0, 1, 0], "ortho_height_m": 4 },
+          "mask": { "source": "References/front.png", "color": [32, 167, 229] }
+        }
+      ]
+    }
+  ]
+}

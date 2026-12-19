@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod graph;
-pub(crate) const GENERATORS: [&str; 6] = ["new_part", "sketch", "hardware", "boolean_stack", "patch", "lathe"];
+pub(crate) const GENERATORS: [&str; 7] = ["new_part", "sketch", "hardware", "boolean_stack", "patch", "lathe", "loft"];
 mod mate;
 mod mount;
 mod parameters;
@@ -24,7 +24,7 @@ pub use parameters::{Expression, Parameters, Values};
 #[serde(deny_unknown_fields)]
 pub struct Define {
     pub name: String,
-    /// A single new_part, sketch, hardware, boolean_stack, lathe or patch step
+    /// A single new_part, sketch, hardware, boolean_stack, lathe, patch or loft step
     /// without its name. Prefix a numeric expression with '='.
     pub generator: Value,
 }
