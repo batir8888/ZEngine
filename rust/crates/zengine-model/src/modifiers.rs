@@ -2,7 +2,7 @@
 //! Mirror, Catmull-Clark Subdivision (with semi-sharp creases & UV/weight/morph interpolation),
 //! Solidify, Bevel, Array (linear/radial), Decimate, and WeightedNormals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use smallvec::SmallVec;
 use zengine_core::FastMap;
@@ -366,6 +366,452 @@ pub(crate) fn catmull_clark_once(mesh: &BMesh, use_creases: bool) -> BMesh {
     }
 
     out
+}
+
+/// Locally subdivides only `selected_faces` via Catmull-Clark while stitching adjacent
+/// unsubdivided faces without T-junctions or boundary cracks. Returns the resulting mesh
+/// and the sorted child face IDs produced from `selected_faces`.
+pub(crate) fn catmull_clark_local(
+    mesh: &BMesh,
+    selected_faces: &BTreeSet<FaceId>,
+    use_creases: bool,
+) -> (BMesh, Vec<u32>) {
+    if mesh.face_count() == 0 || selected_faces.is_empty() {
+        return (mesh.clone(), Vec::new());
+    }
+    if selected_faces.len() >= mesh.face_count() && mesh.face_ids().all(|f| selected_faces.contains(&f)) {
+        let out = catmull_clark_once(mesh, use_creases);
+        let child_ids = out.face_ids().map(|f| f.0).collect();
+        return (out, child_ids);
+    }
+
+    // 1. Classify split edges, region boundary edges, and transition faces.
+    let mut split_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut region_bnd_edges: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut transition_faces: BTreeSet<FaceId> = BTreeSet::new();
+
+    for &fid in selected_faces {
+        for eid in mesh.face_edges(fid) {
+            split_edges.insert(eid);
+            let ef = mesh.edge_faces(eid);
+            let touches_outside = ef.iter().any(|nf| !selected_faces.contains(nf));
+            if touches_outside {
+                region_bnd_edges.insert(eid);
+                for &nf in ef {
+                    if !selected_faces.contains(&nf) {
+                        transition_faces.insert(nf);
+                    }
+                }
+            }
+        }
+    }
+
+    // Determine which transition faces require an interior centroid (n-gons or quads with >=3 split edges).
+    let mut centroid_faces: BTreeSet<FaceId> = selected_faces.clone();
+    for &fid in &transition_faces {
+        let face = mesh.face(fid).unwrap();
+        let n = face.verts.len();
+        let split_cnt = mesh.face_edges(fid).into_iter().filter(|e| split_edges.contains(e)).count();
+        if n >= 5 || (n == 4 && split_cnt >= 3) {
+            centroid_faces.insert(fid);
+        }
+    }
+
+    // 2. Face points for selected and centroid-transition faces.
+    let morph_count = mesh.morphs.len();
+    let mut face_pt: FastMap<FaceId, Vec3> = FastMap::default();
+    let mut face_uv: FastMap<FaceId, LoopData> = FastMap::default();
+    let mut face_weights: FastMap<FaceId, Vec<(u16, f32)>> = FastMap::default();
+    let mut face_morphs: FastMap<FaceId, Vec<Vec3>> = FastMap::default();
+
+    for &fid in &centroid_faces {
+        let face = mesh.face(fid).unwrap();
+        let inv = 1.0 / face.verts.len() as f32;
+        let mut p = Vec3::ZERO;
+        let mut uv = Vec2::default();
+        let mut uv1 = Vec2::default();
+        let mut wmap: BTreeMap<u16, f32> = BTreeMap::new();
+        let mut md = vec![Vec3::ZERO; morph_count];
+        for (i, &vid) in face.verts.iter().enumerate() {
+            let v = mesh.vert(vid).unwrap();
+            p += v.pos * inv;
+            uv = uv + face.loops[i].uv * inv;
+            uv1 = uv1 + face.loops[i].uv1 * inv;
+            for &(bone, bw) in &v.weights {
+                *wmap.entry(bone).or_insert(0.0) += bw * inv;
+            }
+            for (mi, morph) in mesh.morphs.iter().enumerate() {
+                if let Some(&d) = morph.deltas.get(&vid) {
+                    md[mi] += d * inv;
+                }
+            }
+        }
+        face_pt.insert(fid, p);
+        face_uv.insert(fid, LoopData { uv, uv1 });
+        face_weights.insert(fid, wmap.into_iter().filter(|&(_, w)| w > 1e-6).collect());
+        face_morphs.insert(fid, md);
+    }
+
+    // 3. Edge points for split edges.
+    let mut edge_pt: FastMap<EdgeId, Vec3> = FastMap::default();
+    let mut edge_mid: FastMap<EdgeId, Vec3> = FastMap::default();
+    let mut edge_sharpness: FastMap<EdgeId, f32> = FastMap::default();
+    let mut edge_weights: FastMap<EdgeId, Vec<(u16, f32)>> = FastMap::default();
+    let mut edge_morphs: FastMap<EdgeId, Vec<Vec3>> = FastMap::default();
+
+    for &eid in &split_edges {
+        let e = mesh.edge(eid).unwrap();
+        let (v0, v1) = (e.verts[0], e.verts[1]);
+        let mid = (mesh.pos(v0) + mesh.pos(v1)) * 0.5;
+        edge_mid.insert(eid, mid);
+
+        let ef = mesh.edge_faces(eid);
+        let is_region_bnd = region_bnd_edges.contains(&eid);
+        let is_mesh_bnd = ef.len() != 2;
+        let crease = if use_creases { e.crease.clamp(0.0, 1.0) } else { 0.0 };
+        let sharp_w = if is_mesh_bnd || is_region_bnd { 1.0 } else { crease };
+        edge_sharpness.insert(eid, sharp_w);
+
+        // Region boundary edges use exact linear midpoints so transition triangles stay C0-continuous.
+        let smooth_p = if !is_region_bnd && ef.len() == 2 {
+            (mesh.pos(v0) + mesh.pos(v1) + face_pt[&ef[0]] + face_pt[&ef[1]]) * 0.25
+        } else {
+            mid
+        };
+        edge_pt.insert(eid, smooth_p + (mid - smooth_p) * sharp_w);
+
+        let mut wmap: BTreeMap<u16, f32> = BTreeMap::new();
+        for &(b, w) in &mesh.vert(v0).unwrap().weights {
+            *wmap.entry(b).or_insert(0.0) += w * 0.5;
+        }
+        for &(b, w) in &mesh.vert(v1).unwrap().weights {
+            *wmap.entry(b).or_insert(0.0) += w * 0.5;
+        }
+        edge_weights.insert(eid, wmap.into_iter().filter(|&(_, w)| w > 1e-6).collect());
+
+        let mut md = vec![Vec3::ZERO; morph_count];
+        for (mi, morph) in mesh.morphs.iter().enumerate() {
+            let d0 = morph.deltas.get(&v0).copied().unwrap_or(Vec3::ZERO);
+            let d1 = morph.deltas.get(&v1).copied().unwrap_or(Vec3::ZERO);
+            md[mi] = (d0 + d1) * 0.5;
+        }
+        edge_morphs.insert(eid, md);
+    }
+
+    // 4. Updated original vertex positions (only strictly interior vertices of `selected_faces` move).
+    let mut new_vert_pos: FastMap<VertId, Vec3> = FastMap::default();
+    for vid in mesh.vert_ids() {
+        let p = mesh.pos(vid);
+        let vf = mesh.vert_faces(vid);
+        if vf.is_empty() || !vf.iter().all(|f| selected_faces.contains(f)) {
+            new_vert_pos.insert(vid, p);
+            continue;
+        }
+        let ve = mesh.vert_edges(vid);
+        let bnd_edges: SmallVec<[EdgeId; 4]> = ve.iter().copied().filter(|&e| mesh.is_boundary_edge(e)).collect();
+        let sharp_edges: SmallVec<[EdgeId; 4]> =
+            ve.iter().copied().filter(|&e| edge_sharpness.get(&e).copied().unwrap_or(0.0) > 1e-4).collect();
+
+        let n = vf.len() as f32;
+        let smooth_pos = if bnd_edges.is_empty() && ve.len() == vf.len() && vf.len() >= 3 {
+            let mut f_avg = Vec3::ZERO;
+            for &f in vf {
+                f_avg += face_pt[&f];
+            }
+            f_avg = f_avg / n;
+
+            let mut r_avg = Vec3::ZERO;
+            for &e in ve {
+                r_avg += edge_mid[&e];
+            }
+            r_avg = r_avg / ve.len() as f32;
+
+            (f_avg + r_avg * 2.0 + p * (n - 3.0)) / n
+        } else {
+            p
+        };
+
+        let pos = if !bnd_edges.is_empty() {
+            if bnd_edges.len() == 2 {
+                let a = mesh.other_vert(bnd_edges[0], vid).unwrap();
+                let b = mesh.other_vert(bnd_edges[1], vid).unwrap();
+                (mesh.pos(a) + p * 6.0 + mesh.pos(b)) / 8.0
+            } else {
+                p
+            }
+        } else if sharp_edges.is_empty() {
+            smooth_pos
+        } else if sharp_edges.len() == 2 {
+            let a = mesh.other_vert(sharp_edges[0], vid).unwrap();
+            let b = mesh.other_vert(sharp_edges[1], vid).unwrap();
+            let crease_pos = (mesh.pos(a) + p * 6.0 + mesh.pos(b)) / 8.0;
+            let avg_c = (edge_sharpness[&sharp_edges[0]] + edge_sharpness[&sharp_edges[1]]) * 0.5;
+            smooth_pos + (crease_pos - smooth_pos) * avg_c
+        } else if sharp_edges.len() >= 3 {
+            let avg_c = sharp_edges.iter().map(|e| edge_sharpness[e]).sum::<f32>() / sharp_edges.len() as f32;
+            smooth_pos + (p - smooth_pos) * avg_c
+        } else {
+            smooth_pos
+        };
+        new_vert_pos.insert(vid, pos);
+    }
+
+    // 5. Construct output BMesh in deterministic order.
+    let mut out = BMesh::new();
+    for m in &mesh.morphs {
+        out.morphs.push(MorphTarget {
+            name: m.name.clone(),
+            default_weight: m.default_weight,
+            deltas: BTreeMap::new(),
+        });
+    }
+
+    let mut v_out: FastMap<VertId, VertId> = FastMap::default();
+    for vid in mesh.vert_ids() {
+        let src = mesh.vert(vid).unwrap();
+        let nvid = out.add_vert_with_weights(new_vert_pos[&vid], src.weights.clone());
+        for (mi, morph) in mesh.morphs.iter().enumerate() {
+            if let Some(&d) = morph.deltas.get(&vid) {
+                out.morphs[mi].deltas.insert(nvid, d);
+            }
+        }
+        v_out.insert(vid, nvid);
+    }
+
+    let mut f_out: FastMap<FaceId, VertId> = FastMap::default();
+    for &fid in &centroid_faces {
+        let nvid = out.add_vert_with_weights(face_pt[&fid], face_weights[&fid].clone());
+        for (mi, &d) in face_morphs[&fid].iter().enumerate() {
+            if d.length() > 1e-7 {
+                out.morphs[mi].deltas.insert(nvid, d);
+            }
+        }
+        f_out.insert(fid, nvid);
+    }
+
+    let mut e_out: FastMap<EdgeId, VertId> = FastMap::default();
+    let mut sorted_split_edges: Vec<EdgeId> = split_edges.iter().copied().collect();
+    sorted_split_edges.sort_unstable_by_key(|&eid| {
+        let [a, b] = mesh.edge(eid).unwrap().verts;
+        (a.min(b), a.max(b))
+    });
+    for eid in sorted_split_edges {
+        let nvid = out.add_vert_with_weights(edge_pt[&eid], edge_weights[&eid].clone());
+        for (mi, &d) in edge_morphs[&eid].iter().enumerate() {
+            if d.length() > 1e-7 {
+                out.morphs[mi].deltas.insert(nvid, d);
+            }
+        }
+        e_out.insert(eid, nvid);
+    }
+
+    let copy_edge_flags = |out: &mut BMesh, orig_e: EdgeId, a: VertId, b: VertId, decay_crease: bool| {
+        let oe = mesh.edge(orig_e).unwrap();
+        if let Some(ne) = out.edge_between(a, b)
+            && let Some(ned) = out.edge_mut(ne)
+        {
+            if oe.crease > 0.0 {
+                ned.crease = if !decay_crease || oe.crease >= 0.999 { oe.crease } else { (oe.crease * 0.75).max(0.0) };
+            }
+            ned.sharp |= oe.sharp;
+            ned.seam |= oe.seam;
+        }
+    };
+
+    let mut child_faces: Vec<u32> = Vec::new();
+
+    for fid in mesh.face_ids() {
+        let face = mesh.face(fid).unwrap();
+        let tags = mesh.tags_of_face(fid);
+        let n = face.verts.len();
+
+        if selected_faces.contains(&fid) {
+            let fv = f_out[&fid];
+            let fl = face_uv[&fid];
+            for i in 0..n {
+                let v_prev = face.verts[(i + n - 1) % n];
+                let v_cur = face.verts[i];
+                let v_next = face.verts[(i + 1) % n];
+                let e_prev = mesh.edge_between(v_prev, v_cur).unwrap();
+                let e_next = mesh.edge_between(v_cur, v_next).unwrap();
+                let ev_prev = e_out[&e_prev];
+                let ev_next = e_out[&e_next];
+                let vc = v_out[&v_cur];
+
+                let lp = lerp_loop(face.loops[(i + n - 1) % n], face.loops[i], 0.5);
+                let lc = face.loops[i];
+                let ln = lerp_loop(face.loops[i], face.loops[(i + 1) % n], 0.5);
+
+                if let Ok(nfid) =
+                    out.add_face(&[ev_prev, vc, ev_next, fv], Some(&[lp, lc, ln, fl]), face.material, face.smooth)
+                {
+                    child_faces.push(nfid.0);
+                    for t in &tags {
+                        out.tag_faces(t, &[nfid]);
+                    }
+                }
+                copy_edge_flags(&mut out, e_prev, ev_prev, vc, true);
+                copy_edge_flags(&mut out, e_next, vc, ev_next, true);
+            }
+        } else if transition_faces.contains(&fid) {
+            // Collect per-edge split flags and midpoints.
+            let mut split_mask = SmallVec::<[Option<(VertId, LoopData)>; 6]>::with_capacity(n);
+            let mut split_indices = SmallVec::<[usize; 6]>::new();
+            let mut orig_edges = SmallVec::<[EdgeId; 6]>::with_capacity(n);
+            for i in 0..n {
+                let v0 = face.verts[i];
+                let v1 = face.verts[(i + 1) % n];
+                let eid = mesh.edge_between(v0, v1).unwrap();
+                orig_edges.push(eid);
+                if let Some(&mv) = e_out.get(&eid) {
+                    let ml = lerp_loop(face.loops[i], face.loops[(i + 1) % n], 0.5);
+                    split_mask.push(Some((mv, ml)));
+                    split_indices.push(i);
+                } else {
+                    split_mask.push(None);
+                }
+            }
+
+            let cv = |i: usize| (v_out[&face.verts[i % n]], face.loops[i % n]);
+            let mut emit = |poly: &[(VertId, LoopData)]| {
+                let vs: SmallVec<[VertId; 4]> = poly.iter().map(|&(v, _)| v).collect();
+                let ls: SmallVec<[LoopData; 4]> = poly.iter().map(|&(_, l)| l).collect();
+                if let Ok(nfid) = out.add_face(&vs, Some(&ls), face.material, face.smooth) {
+                    for t in &tags {
+                        out.tag_faces(t, &[nfid]);
+                    }
+                }
+            };
+
+            match (n, split_indices.len()) {
+                (3, 1) => {
+                    let s = split_indices[0];
+                    let m = split_mask[s].unwrap();
+                    let (a, b, c) = (cv(s), cv(s + 1), cv(s + 2));
+                    emit(&[a, m, c]);
+                    emit(&[m, b, c]);
+                }
+                (3, 2) => {
+                    // Find the single unsplit edge `u`; the two split edges meet at `(u + 2) % 3`.
+                    let u = (0..3).find(|&i| split_mask[i].is_none()).unwrap();
+                    let s0 = (u + 1) % 3;
+                    let s1 = (u + 2) % 3;
+                    let (v_u0, v_u1, v_apex) = (cv(u), cv(u + 1), cv(u + 2));
+                    let (m0, m1) = (split_mask[s0].unwrap(), split_mask[s1].unwrap());
+                    emit(&[m0, v_apex, m1]);
+                    emit(&[v_u0, v_u1, m0, m1]);
+                }
+                (3, 3) => {
+                    let (v0, v1, v2) = (cv(0), cv(1), cv(2));
+                    let (m0, m1, m2) = (split_mask[0].unwrap(), split_mask[1].unwrap(), split_mask[2].unwrap());
+                    emit(&[v0, m0, m2]);
+                    emit(&[m0, v1, m1]);
+                    emit(&[m1, v2, m2]);
+                    emit(&[m0, m1, m2]);
+                }
+                (4, 1) => {
+                    let s = split_indices[0];
+                    let m = split_mask[s].unwrap();
+                    let (a, b, c, d) = (cv(s), cv(s + 1), cv(s + 2), cv(s + 3));
+                    emit(&[a, m, d]);
+                    emit(&[m, c, d]);
+                    emit(&[m, b, c]);
+                }
+                (4, 2) if (split_indices[1] - split_indices[0]) == 2 => {
+                    // Two opposite split edges -> 2 clean quads.
+                    let s = split_indices[0];
+                    let m0 = split_mask[s].unwrap();
+                    let m2 = split_mask[(s + 2) % 4].unwrap();
+                    let (a, b, c, d) = (cv(s), cv(s + 1), cv(s + 2), cv(s + 3));
+                    emit(&[a, m0, m2, d]);
+                    emit(&[m0, b, c, m2]);
+                }
+                (4, 2) => {
+                    // Two adjacent split edges -> 4 triangles.
+                    let s = if split_indices[0] == 0 && split_indices[1] == 3 { 3 } else { split_indices[0] };
+                    let m0 = split_mask[s].unwrap();
+                    let m1 = split_mask[(s + 1) % 4].unwrap();
+                    let (a, b, c, d) = (cv(s), cv(s + 1), cv(s + 2), cv(s + 3));
+                    emit(&[a, m0, d]);
+                    emit(&[m0, b, m1]);
+                    emit(&[m0, m1, d]);
+                    emit(&[m1, c, d]);
+                }
+                _ => {
+                    // General fan from face centroid to every consecutive pair on the expanded ring.
+                    let center = (f_out[&fid], face_uv[&fid]);
+                    let mut ring = SmallVec::<[(VertId, LoopData); 12]>::new();
+                    for i in 0..n {
+                        ring.push(cv(i));
+                        if let Some(m) = split_mask[i] {
+                            ring.push(m);
+                        }
+                    }
+                    let rn = ring.len();
+                    for i in 0..rn {
+                        emit(&[ring[i], ring[(i + 1) % rn], center]);
+                    }
+                }
+            }
+
+            // Propagate crease/sharp/seam flags along boundary edges of transition faces.
+            for i in 0..n {
+                let va = v_out[&face.verts[i]];
+                let vb = v_out[&face.verts[(i + 1) % n]];
+                if let Some((mv, _)) = split_mask[i] {
+                    copy_edge_flags(&mut out, orig_edges[i], va, mv, false);
+                    copy_edge_flags(&mut out, orig_edges[i], mv, vb, false);
+                } else {
+                    copy_edge_flags(&mut out, orig_edges[i], va, vb, false);
+                }
+            }
+        } else {
+            // Untouched face: copy verbatim.
+            let vs: SmallVec<[VertId; 4]> = face.verts.iter().map(|v| v_out[v]).collect();
+            if let Ok(nfid) = out.add_face(&vs, Some(&face.loops), face.material, face.smooth) {
+                for t in &tags {
+                    out.tag_faces(t, &[nfid]);
+                }
+            }
+            for i in 0..n {
+                let va = face.verts[i];
+                let vb = face.verts[(i + 1) % n];
+                let orig_e = mesh.edge_between(va, vb).unwrap();
+                copy_edge_flags(&mut out, orig_e, v_out[&va], v_out[&vb], false);
+            }
+        }
+    }
+
+    // Carry over vertex tags for original verts.
+    for (tag, set) in &mesh.vert_tags {
+        let mapped: Vec<VertId> = set.iter().filter_map(|v| v_out.get(v).copied()).collect();
+        out.tag_verts(tag, &mapped);
+    }
+
+    // Carry over edge tags for untouched and split edges.
+    for (tag, set) in &mesh.edge_tags {
+        let mut mapped = Vec::new();
+        for &eid in set {
+            let Some(ed) = mesh.edge(eid) else { continue };
+            let (a, b) = (v_out[&ed.verts[0]], v_out[&ed.verts[1]]);
+            if let Some(&mv) = e_out.get(&eid) {
+                if let Some(e0) = out.edge_between(a, mv) {
+                    mapped.push(e0);
+                }
+                if let Some(e1) = out.edge_between(mv, b) {
+                    mapped.push(e1);
+                }
+            } else if let Some(ne) = out.edge_between(a, b) {
+                mapped.push(ne);
+            }
+        }
+        if !mapped.is_empty() {
+            out.tag_edges(tag, &mapped);
+        }
+    }
+
+    child_faces.sort_unstable();
+    (out, child_faces)
 }
 
 fn lerp_loop(a: LoopData, b: LoopData, t: f32) -> LoopData {
