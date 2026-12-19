@@ -208,13 +208,15 @@ pub(crate) fn check_generator(generator: &Value) -> Result<()> {
 }
 
 fn selectors(doc: &ModelDocument, raw: &Value) -> Result<()> {
-    for name in ["faces", "verts", "edge", "edges", "query", "faces_a", "faces_b"] {
+    for name in ["faces", "verts", "edge", "edges", "query", "faces_a", "faces_b", "to", "side"] {
         let Some(q) = raw.get(name).filter(|v| v.is_object()) else { continue };
         let kind = match (name, raw["op"].as_str()) {
             ("query", Some("tag_faces")) | ("faces", _) => 0,
             ("query", Some("tag_edges")) | ("edge" | "edges", _) => 1,
             ("query", Some("tag_verts")) | ("verts", _) => 2,
             ("faces_a" | "faces_b", Some("bridge_faces")) => 0,
+            ("to", Some("slide")) => 2,
+            ("side", Some("slide")) => 0,
             _ => continue,
         };
         let m = &doc.part_or_default(raw["part"].as_str())?.mesh;

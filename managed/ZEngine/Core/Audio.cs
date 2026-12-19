@@ -14,8 +14,8 @@ namespace ZEngine
         // Global pause for all AudioSources (except those with ignoreListenerPause = true).
         public static bool pause
         {
-            get => Native.ServiceFloat("audio.getListenerPause") != 0f;
-            set => Native.Service("audio.setListenerPause", "", "", value ? 1f : 0f);
+            get { float v = 0f; return Native.Api.AudioSourceOp(0, 0, null, 0f, null, &v) != 0 && v != 0f; }
+            set => Native.Api.AudioSourceOp(1, 0, null, value ? 1f : 0f, null, null);
         }
     }
 
@@ -97,13 +97,13 @@ namespace ZEngine
         public bool isPlaying => Native.Api.AudioIsPlaying(id) != 0;
         public float time
         {
-            get => Native.ServiceFloat("audio.getTime", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
-            set => Native.Service("audio.setTime", id.ToString(System.Globalization.CultureInfo.InvariantCulture), "", value);
+            get { float v = 0f; return Native.Api.AudioSourceOp(2, id, null, 0f, null, &v) != 0 ? v : 0f; }
+            set => Native.Api.AudioSourceOp(3, id, null, value, null, null);
         }
         public void Play() => Native.Api.AudioPlay(id);
         public void Stop() => Native.Api.AudioStop(id);
-        public void Pause() => Native.Service("audio.pause", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        public void UnPause() => Native.Service("audio.unpause", id.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        public void Pause() => Native.Api.AudioSourceOp(4, id, null, 0f, null, null);
+        public void UnPause() => Native.Api.AudioSourceOp(5, id, null, 0f, null, null);
 
         public void PlayOneShot(AudioClip? clip, float volumeScale = 1f)
         {
@@ -113,7 +113,8 @@ namespace ZEngine
         public void PlayOneShot(string clipRef, float volumeScale = 1f)
         {
             if (string.IsNullOrEmpty(clipRef)) return;
-            Native.Service("audio.playOneShot", id.ToString(System.Globalization.CultureInfo.InvariantCulture), clipRef, volumeScale);
+            fixed (byte* c = Native.Utf8(clipRef))
+                Native.Api.AudioSourceOp(6, id, c, volumeScale, null, null);
         }
 
         public static void PlayClipAtPoint(AudioClip? clip, float3 position, float volume = 1f)
@@ -124,8 +125,9 @@ namespace ZEngine
         public static void PlayClipAtPoint(string clipRef, float3 position, float volume = 1f)
         {
             if (string.IsNullOrEmpty(clipRef)) return;
-            var ic = System.Globalization.CultureInfo.InvariantCulture;
-            Native.Service("audio.playClipAtPoint", clipRef, $"{position.x.ToString("R", ic)} {position.y.ToString("R", ic)} {position.z.ToString("R", ic)}", volume);
+            float* pos = stackalloc float[3] { position.x, position.y, position.z };
+            fixed (byte* c = Native.Utf8(clipRef))
+                Native.Api.AudioSourceOp(7, 0, c, volume, pos, null);
         }
     }
 }

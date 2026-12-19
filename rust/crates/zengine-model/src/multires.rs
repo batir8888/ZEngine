@@ -47,7 +47,7 @@ pub struct Edit {
     pub clear_level: bool,
 }
 
-fn signature(mesh: &BMesh) -> u64 {
+pub(crate) fn signature(mesh: &BMesh) -> u64 {
     // Stable across vertex compaction, unlike hashing the raw vertex IDs.
     let mut ids = vec![0; mesh.vert_slots()];
     for (i, id) in mesh.vert_ids().enumerate() {

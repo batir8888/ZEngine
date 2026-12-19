@@ -17,7 +17,7 @@ use zengine_script::NativeApi;
 use zengine_tilemap::TileAsset;
 
 use super::services::{Reply, dump, stem};
-use super::{atof, bridge, gf, id_of, read3, scan_f32, scan_i32, write};
+use super::{atof, bridge, copy_str, gf, id_of, read3, scan_f32, scan_i32, write};
 use crate::{Engine, PlayState};
 
 // ---- tilemaps --------------------------------------------------------------------------------------------------
@@ -1072,9 +1072,156 @@ unsafe extern "C" fn nav_area(op: i32, index: i32, name: *const c_char, value: *
     })
 }
 
+unsafe extern "C" fn p2d_op(op: i32, a: u32, b: u32, f: f32, p: *const f32, out: *mut f32) -> i32 {
+    bridge("p2d_op", 0, |e| match op {
+        0 => e.physics_2d().borrow().is_awake(a) as i32,
+        1 => {
+            e.physics_2d().borrow_mut().set_awake(a, b != 0);
+            1
+        }
+        2 => {
+            let m = e.physics_2d().borrow().mass(a);
+            // SAFETY: one float or null.
+            unsafe { write(out, &[m]) };
+            1
+        }
+        3 => {
+            if p.is_null() {
+                return 0;
+            }
+            // SAFETY: two floats.
+            let xy = unsafe { std::slice::from_raw_parts(p, 2) };
+            e.physics_2d().borrow_mut().set_position(a, Vec2::new(xy[0], xy[1]));
+            1
+        }
+        4 => {
+            e.physics_2d().borrow_mut().set_rotation(a, f);
+            1
+        }
+        5 => {
+            let w = e.physics_2d().borrow();
+            let g2 = if w.active() { w.gravity() } else { e.settings().gravity_2d };
+            // SAFETY: two floats or null.
+            unsafe { write(out, &[g2.x, g2.y]) };
+            1
+        }
+        6 => {
+            if p.is_null() {
+                return 0;
+            }
+            // SAFETY: two floats.
+            let xy = unsafe { std::slice::from_raw_parts(p, 2) };
+            let g2 = Vec2::new(xy[0], xy[1]);
+            e.physics_2d().borrow_mut().set_gravity(g2);
+            e.settings_mut().gravity_2d = g2;
+            1
+        }
+        7 => {
+            let mut scene = e.scene().borrow_mut();
+            let Some(j) = scene.component_mut(a).and_then(|c| joint_base_mut(&mut c.data)) else {
+                return 0;
+            };
+            if f != 0.0 {
+                j.connected_body = b;
+            }
+            j.connected_body as i32
+        }
+        8 => {
+            let scene = e.scene().borrow();
+            let Some((lo, hi)) = e.physics_2d().borrow().collider_bounds(&scene, a) else {
+                return 0;
+            };
+            let z = scene.component_owner(a).map_or(0.0, |owner| scene.position(owner).z);
+            let vals =
+                [(lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5, z, (hi.x - lo.x).max(0.0), (hi.y - lo.y).max(0.0), 0.0];
+            // SAFETY: six floats or null.
+            unsafe { write(out, &vals) };
+            1
+        }
+        9 => {
+            if p.is_null() {
+                return 0;
+            }
+            // SAFETY: two floats.
+            let xy = unsafe { std::slice::from_raw_parts(p, 2) };
+            let scene = e.scene().borrow();
+            let pt = e.physics_2d().borrow().closest_point(&scene, a, Vec2::new(xy[0], xy[1]));
+            // SAFETY: two floats or null.
+            unsafe { write(out, &[pt.x, pt.y]) };
+            1
+        }
+        10 => {
+            let (l1, l2) = (a as i32, b as i32);
+            let ignore = f != 0.0;
+            if (0..32).contains(&l1) && (0..32).contains(&l2) {
+                let mut st = e.settings_mut();
+                if ignore {
+                    st.collision_matrix[l1 as usize] &= !(1u32 << l2 as usize);
+                    st.collision_matrix[l2 as usize] &= !(1u32 << l1 as usize);
+                } else {
+                    st.collision_matrix[l1 as usize] |= 1u32 << l2 as usize;
+                    st.collision_matrix[l2 as usize] |= 1u32 << l1 as usize;
+                }
+                let m = st.collision_matrix;
+                drop(st);
+                e.physics_2d().borrow_mut().set_collision_matrix(m);
+            }
+            1
+        }
+        11 => {
+            let (l1, l2) = (a as i32, b as i32);
+            let ignored = e.physics_2d().borrow().get_ignore_layer_collision(l1, l2).unwrap_or_else(|| {
+                if (0..32).contains(&l1) && (0..32).contains(&l2) {
+                    (e.settings().collision_matrix[l1 as usize] & (1u32 << l2 as usize)) == 0
+                } else {
+                    false
+                }
+            });
+            ignored as i32
+        }
+        12 => {
+            let l = a as i32;
+            let mask =
+                e.physics_2d().borrow().get_layer_collision_mask(l).unwrap_or_else(|| {
+                    if (0..32).contains(&l) { e.settings().collision_matrix[l as usize] } else { 0 }
+                });
+            mask as i32
+        }
+        13 => {
+            e.physics_2d().borrow_mut().ignore_collision(a, b, f != 0.0);
+            1
+        }
+        _ => 0,
+    })
+}
+
+unsafe extern "C" fn sorting_layer_op(op: i32, index: i32, name: *const c_char, buf: *mut c_char, cap: i32) -> i32 {
+    bridge("sorting_layer_op", 0, |e| match op {
+        0 => {
+            let key = if name.is_null() {
+                ""
+            } else {
+                // SAFETY: NUL-terminated UTF-8 from managed code.
+                unsafe { CStr::from_ptr(name) }.to_str().unwrap_or("")
+            };
+            let layers = &e.settings().sorting_layers;
+            layers.iter().position(|n| n == key).unwrap_or(0) as i32
+        }
+        1 => {
+            let layers = &e.settings().sorting_layers;
+            let s = usize::try_from(index).ok().and_then(|i| layers.get(i)).map_or("Default", String::as_str);
+            // SAFETY: caller provides `cap` bytes.
+            unsafe { copy_str(s, buf, cap) }
+        }
+        _ => 0,
+    })
+}
+
 pub(super) fn fill(a: &mut NativeApi) {
     a.nav_agent_state = Some(nav_agent_state);
     a.nav_query = Some(nav_query);
     a.nav_agent_op = Some(nav_agent_op);
     a.nav_area = Some(nav_area);
+    a.p2d_op = Some(p2d_op);
+    a.sorting_layer_op = Some(sorting_layer_op);
 }

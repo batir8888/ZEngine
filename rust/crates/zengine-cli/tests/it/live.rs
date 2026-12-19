@@ -646,3 +646,47 @@ history.RootElement.GetProperty("data").GetProperty("head").GetInt32()
     run(&["model", "export", file, "Assets/After.glb"]);
     assert!(std::fs::read(root.join("Assets/After.glb")).unwrap() != original);
 }
+
+#[test]
+fn oversized_csharp_model_responses_do_not_repeat_edits() {
+    if !available("oversized_csharp_model_responses_do_not_repeat_edits") {
+        return;
+    }
+    let _one = EDITOR.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let root = new_project(tmp.path(), true);
+    let _guard = Guard(root.clone());
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../docs/modeling");
+    std::fs::create_dir(root.join("References")).unwrap();
+    for file in ["front.png", "side.png", "occluded.png"] {
+        std::fs::copy(demo.join("references").join(file), root.join("References").join(file)).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let (code, env) = zengine(&root, args);
+        assert_eq!(code, 0, "{env}");
+        env["data"].clone()
+    };
+    let model = "Assets/Fit.zmodel";
+    run(&["model", "build", demo.join("reference-target.json").to_str().unwrap(), model, "--history"]);
+    let head = run(&["model", "history", model])["head"].as_u64().unwrap();
+    let mut opts: Json = serde_json::from_slice(&std::fs::read(demo.join("reference-fit.json")).unwrap()).unwrap();
+    // A second execution would make a second revision and different geometry.
+    opts["iterations"] = serde_json::json!(1);
+    opts["targets"][0]["views"][0]["view"]["label"] = serde_json::json!("Проверка");
+    let script=r#"
+var path="Assets/Fit.zmodel";
+using var options=System.Text.Json.JsonDocument.Parse(OPTS);
+using var edit=ZEngine.Modeling.ModelTools.Fit(path,options.RootElement,apply:true,includeStep:true);
+var result=edit.RootElement.GetProperty("data");
+using var schema=ZEngine.Modeling.ModelTools.RecipeSchema();
+using var detail=ZEngine.Modeling.ModelTools.Inspect(path,"Body",new {limit=128});
+result.GetProperty("step").GetProperty("parts")[0].GetProperty("positions").GetArrayLength()>100
+ && result.GetProperty("targets")[0].GetProperty("before")[0].GetProperty("view").GetProperty("label").GetString()=="ПРОВЕРКА"
+ && schema.RootElement.GetProperty("data").TryGetProperty("$defs",out var _defs)
+ && detail.RootElement.GetProperty("data").GetProperty("faces").GetArrayLength()==128
+"#.replace("OPTS",&serde_json::to_string(&opts.to_string()).unwrap());
+    assert_eq!(run(&["scripts", "eval", &script])["result"], true);
+    assert_eq!(run(&["model", "history", model])["head"], head + 1);
+    run(&["model", "history", model, "undo"]);
+    assert_eq!(run(&["model", "history", model])["head"], head);
+}

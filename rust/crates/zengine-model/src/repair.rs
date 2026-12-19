@@ -57,19 +57,8 @@ impl Repair {
                 crate::boolean::fix_slivers(&mut mesh, Some(&selected))?
             }
             Self::Hole { near, radius, material, .. } => {
-                let center = v(*near);
-                if !center.length().is_finite() || !radius.is_finite() || *radius <= 0. {
-                    return Err(ModelError::invalid("hole repair needs finite near and positive radius"));
-                }
-                let loops = select::boundary_loops(&mesh);
-                let mut matches =
-                    loops.iter().filter(|ring| ring.iter().all(|&id| (mesh.pos(id) - center).length() <= *radius));
-                let ring =
-                    matches.next().ok_or_else(|| ModelError::selection("no complete hole inside repair radius"))?;
-                if matches.next().is_some() {
-                    return Err(ModelError::selection("multiple holes inside repair radius"));
-                }
-                let mat = cap(&mut mesh, ring, *material)?;
+                let ring = bounded_ring(&mesh, *near, *radius)?;
+                let mat = cap(&mut mesh, &ring, *material)?;
                 if mat as usize >= doc.materials.len() {
                     return Err(ModelError::invalid("unknown repair material"));
                 }
@@ -84,10 +73,21 @@ impl Repair {
     }
 }
 
-fn cap(mesh: &mut BMesh, ring: &[VertId], material: Option<u16>) -> Result<u16> {
-    if ring.len() < 3 || ring.len() > 4096 {
-        return Err(ModelError::topology("repair holes of 3..4096 edges"));
+pub(crate) fn bounded_ring(mesh: &BMesh, near: [f32; 3], radius: f32) -> Result<Vec<VertId>> {
+    let center = v(near);
+    if !center.length().is_finite() || !radius.is_finite() || radius <= 0. {
+        return Err(ModelError::invalid("hole repair needs finite near and positive radius"));
     }
+    let loops = select::boundary_loops(mesh);
+    let mut matches = loops.iter().filter(|ring| ring.iter().all(|&id| (mesh.pos(id) - center).length() <= radius));
+    let ring = matches.next().ok_or_else(|| ModelError::selection("no complete hole inside repair radius"))?;
+    if matches.next().is_some() {
+        return Err(ModelError::selection("multiple holes inside repair radius"));
+    }
+    Ok(ring.clone())
+}
+
+pub(crate) fn boundary_frame(mesh: &BMesh, ring: &[VertId], material: Option<u16>) -> Result<(Vec3, Vec3, u16)> {
     let c = select::chain_center(mesh, ring);
     let mut normal = Vec3::ZERO;
     let mut materials = BTreeSet::new();
@@ -115,7 +115,14 @@ fn cap(mesh: &mut BMesh, ring: &[VertId], material: Option<u16>) -> Result<u16> 
     if normal.length() < 1e-8 {
         return Err(ModelError::topology("collapsed boundary"));
     }
-    let outward = normal.normalize();
+    Ok((c, normal.normalize(), mat))
+}
+
+fn cap(mesh: &mut BMesh, ring: &[VertId], material: Option<u16>) -> Result<u16> {
+    if ring.len() < 3 || ring.len() > 4096 {
+        return Err(ModelError::topology("repair holes of 3..4096 edges"));
+    }
+    let (c, outward, mat) = boundary_frame(mesh, ring, material)?;
     let radius = ring.iter().map(|&id| (mesh.pos(id) - c).length()).fold(0., f32::max);
     if ring.iter().any(|&id| (mesh.pos(id) - c).dot(outward).abs() > 1e-5 * radius.max(0.1)) {
         return Err(ModelError::topology("only planar holes support automatic local repair"));

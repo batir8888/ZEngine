@@ -22,15 +22,11 @@ namespace ZEngine.UI
         {
             get
             {
-                string raw = Native.ServiceString("ui.rect", goId.ToString(CultureInfo.InvariantCulture));
-                if (string.IsNullOrEmpty(raw)) return Rect.zero;
-                string[] parts = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length < 4) return Rect.zero;
-                return new Rect(
-                    float.Parse(parts[0], CultureInfo.InvariantCulture),
-                    float.Parse(parts[1], CultureInfo.InvariantCulture),
-                    float.Parse(parts[2], CultureInfo.InvariantCulture),
-                    float.Parse(parts[3], CultureInfo.InvariantCulture));
+                unsafe
+                {
+                    float* r = stackalloc float[4];
+                    return Native.Api.UiOp(2, goId, 0, null, r) != 0 ? new Rect(r[0], r[1], r[2], r[3]) : Rect.zero;
+                }
             }
         }
     }
@@ -43,15 +39,13 @@ namespace ZEngine.UI
             localPoint = float2.zero;
             if (rect == null || !rect.Exists) return false;
             uint camGo = cam != null && cam.Exists ? cam.gameObject.id : 0u;
-            string payload = string.Create(CultureInfo.InvariantCulture, $"{screenPoint.x:R} {screenPoint.y:R} {camGo}");
-            string raw = Native.ServiceString("ui.screenToLocal", rect.gameObject.id.ToString(CultureInfo.InvariantCulture), payload);
-            if (string.IsNullOrEmpty(raw)) return false;
-            string[] parts = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 2) return false;
-            localPoint = new float2(
-                float.Parse(parts[0], CultureInfo.InvariantCulture),
-                float.Parse(parts[1], CultureInfo.InvariantCulture));
-            return true;
+            unsafe
+            {
+                float* p = stackalloc float[4] { screenPoint.x, screenPoint.y, 0f, 0f };
+                if (Native.Api.UiOp(3, rect.gameObject.id, camGo, p, p + 2) == 0) return false;
+                localPoint = new float2(p[2], p[3]);
+                return true;
+            }
         }
 
         public static bool RectangleContainsScreenPoint(RectTransform? rect, float2 screenPoint, Camera? cam = null)
@@ -174,8 +168,7 @@ namespace ZEngine.UI
         public float2 normalizedPosition
         {
             get => Native.GetVec2(id, "normalizedPosition");
-            set => Native.Service("ui.scrollNormalized", gameObject.id.ToString(CultureInfo.InvariantCulture),
-                                  string.Create(CultureInfo.InvariantCulture, $"{value.x} {value.y}"));
+            set { unsafe { float* p = stackalloc float[2] { value.x, value.y }; Native.Api.UiOp(4, gameObject.id, 0, p, null); } }
         }
         public float horizontalNormalizedPosition { get => normalizedPosition.x; set => normalizedPosition = new float2(value, normalizedPosition.y); }
         public float verticalNormalizedPosition { get => normalizedPosition.y; set => normalizedPosition = new float2(normalizedPosition.x, value); }
@@ -591,13 +584,13 @@ namespace ZEngine.UI
         {
             get
             {
-                uint go = (uint)Native.ServiceFloat("ui.getSelected");
+                uint go = (uint)Native.Api.UiOp(0, 0, 0, null, null);
                 return go == 0 ? null : GameObject.FromId(go);
             }
         }
 
         public static void SetSelectedGameObject(GameObject? selected)
-            => Native.Service("ui.setSelected", selected != null && selected.Exists ? selected.id.ToString(CultureInfo.InvariantCulture) : "0");
+            => Native.Api.UiOp(1, selected != null && selected.Exists ? selected.id : 0u, 0, null, null);
     }
 
     internal static unsafe class UIEvents

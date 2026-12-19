@@ -1208,11 +1208,22 @@ pub fn slice_plane(
     clear_inner: bool,
     clear_outer: bool,
 ) -> Result<SliceResult> {
+    slice_plane_with_epsilon(mesh, origin, normal, fill, clear_inner, clear_outer, 1e-5)
+}
+
+pub(crate) fn slice_plane_with_epsilon(
+    mesh: &mut BMesh,
+    origin: Vec3,
+    normal: Vec3,
+    fill: bool,
+    clear_inner: bool,
+    clear_outer: bool,
+    eps: f32,
+) -> Result<SliceResult> {
     let nrm = normal.normalize();
     if nrm.length() < 1e-6 {
         return Err(ModelError::invalid("slice_plane: zero normal"));
     }
-    let eps = 1e-5f32;
     let dist = |p: Vec3| (p - origin).dot(nrm);
 
     // Signed distance per vertex
@@ -1323,6 +1334,29 @@ pub fn slice_plane(
         }
     }
 
+    // Each surviving fragment inherits the original edge's attributes.
+    // Read them while the orphaned original edges still exist.
+    for (&eid, &(split, _)) in &edge_split {
+        let edge = mesh.edge(eid).unwrap().clone();
+        for v in edge.verts {
+            if let Some(fragment) = mesh.edge_between(v, split) {
+                let item = mesh.edge_mut(fragment).unwrap();
+                item.sharp = edge.sharp;
+                item.seam = edge.seam;
+                item.crease = edge.crease;
+                for tagged in mesh.edge_tags.values_mut() {
+                    if tagged.contains(&eid) {
+                        tagged.insert(fragment);
+                    }
+                }
+            }
+        }
+        for tagged in mesh.vert_tags.values_mut() {
+            if edge.verts.iter().all(|v| tagged.contains(v)) {
+                tagged.insert(split);
+            }
+        }
+    }
     mesh.cleanup_loose();
 
     // Optional cap fill on the cut boundary loops when one side was cleared.

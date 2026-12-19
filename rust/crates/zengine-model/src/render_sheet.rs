@@ -42,6 +42,7 @@ pub enum SheetMode {
 pub enum ViewSpec {
     /// Preset name: `"front"`, `"back"`, `"side"`/`"right"`, `"left"`, `"top"`, `"bottom"`, `"persp"`, `"persp_back"`.
     Named(String),
+    Calibrated(crate::calibration::FixedView),
     Custom {
         label: String,
         azimuth_deg: f32,
@@ -738,6 +739,69 @@ pub(crate) struct Camera {
 }
 
 impl Camera {
+    /// Shared pixel centres, depth and perspective-correct interpolation for
+    /// inspection sheets, projected correspondence and the silhouette solver.
+    pub(crate) fn rasterize(
+        &self,
+        points: [Vec3; 3],
+        size: u32,
+        zbuf: &mut [f32],
+        mut fragment: impl FnMut(usize, [f32; 3]),
+    ) {
+        let sz_f = size as f32;
+        let (Some(s0), Some(s1), Some(s2)) =
+            (self.project(points[0], sz_f), self.project(points[1], sz_f), self.project(points[2], sz_f))
+        else {
+            return;
+        };
+
+        let area = edge_fn(s0, s1, s2);
+        if area.abs() < 1e-4 {
+            return;
+        }
+        let inv_area = 1.0 / area;
+
+        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as i32;
+        let max_x = s0[0].max(s1[0]).max(s2[0]).ceil().min(sz_f - 1.0) as i32;
+        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as i32;
+        let max_y = s0[1].max(s1[1]).max(s2[1]).ceil().min(sz_f - 1.0) as i32;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let pt = [px as f32 + 0.5, py as f32 + 0.5, 0.0];
+                let w0 = edge_fn(s1, s2, pt) * inv_area;
+                let w1 = edge_fn(s2, s0, pt) * inv_area;
+                let w2 = 1.0 - w0 - w1;
+                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
+                    continue;
+                }
+                let (w0, w1, w2, depth) = if self.ortho {
+                    (w0, w1, w2, s0[2] * w0 + s1[2] * w1 + s2[2] * w2)
+                } else {
+                    let (a, b, c) = (w0 / s0[2], w1 / s1[2], w2 / s2[2]);
+                    let z = (a + b + c).recip();
+                    (a * z, b * z, c * z, z)
+                };
+                let idx = (py as u32 * size + px as u32) as usize;
+                if depth >= zbuf[idx] {
+                    continue;
+                }
+                zbuf[idx] = depth;
+
+                fragment(idx, [w0, w1, w2]);
+            }
+        }
+    }
+
+    pub(crate) fn ray(&self, pixel: Vec2, size: f32) -> (Vec3, Vec3) {
+        let offset = self.right * (2. * pixel.x / size - 1.) + self.up * (1. - 2. * pixel.y / size);
+        if self.ortho {
+            (self.eye + offset * self.half_extent, self.forward)
+        } else {
+            (self.eye, (self.forward + offset * self.fov_tan).normalize())
+        }
+    }
+
     /// Projects a world point into `(px, py, depth)` in pixel coordinates `[0..size]`, returning `None` if behind near plane.
     #[inline]
     pub(crate) fn project(&self, p: Vec3, size: f32) -> Option<[f32; 3]> {
@@ -762,6 +826,7 @@ impl Camera {
 
 pub(crate) fn resolve_view(spec: &ViewSpec, bb: &Aabb) -> Camera {
     let (label, az_deg, el_deg, ortho) = match spec {
+        ViewSpec::Calibrated(view) => return view.camera(),
         ViewSpec::Named(name) => match name.to_ascii_lowercase().as_str() {
             "front" => ("FRONT".to_owned(), 0.0f32, 0.0f32, true),
             "back" => ("BACK".to_owned(), 180.0, 0.0, true),
@@ -944,130 +1009,91 @@ fn render_tile(
 
     // Rasterize filled triangles
     for tri in &scene.tris {
-        let (Some(s0), Some(s1), Some(s2)) =
-            (cam.project(tri.p[0], sz_f), cam.project(tri.p[1], sz_f), cam.project(tri.p[2], sz_f))
-        else {
-            continue;
-        };
-
-        let area = edge_fn(s0, s1, s2);
-        if area.abs() < 1e-4 {
-            continue;
-        }
-        let inv_area = 1.0 / area;
-
-        let min_x = s0[0].min(s1[0]).min(s2[0]).floor().max(0.0) as i32;
-        let max_x = s0[0].max(s1[0]).max(s2[0]).ceil().min(sz_f - 1.0) as i32;
-        let min_y = s0[1].min(s1[1]).min(s2[1]).floor().max(0.0) as i32;
-        let max_y = s0[1].max(s1[1]).max(s2[1]).ceil().min(sz_f - 1.0) as i32;
-
-        for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let pt = [px as f32 + 0.5, py as f32 + 0.5, 0.0];
-                let w0 = edge_fn(s1, s2, pt) * inv_area;
-                let w1 = edge_fn(s2, s0, pt) * inv_area;
-                let w2 = 1.0 - w0 - w1;
-                if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 {
-                    continue;
-                }
-                let (w0, w1, w2, depth) = if cam.ortho {
-                    (w0, w1, w2, s0[2] * w0 + s1[2] * w1 + s2[2] * w2)
-                } else {
-                    let (a, b, c) = (w0 / s0[2], w1 / s1[2], w2 / s2[2]);
-                    let z = (a + b + c).recip();
-                    (a * z, b * z, c * z, z)
-                };
-                let idx = (py as u32 * size + px as u32) as usize;
-                if depth >= zbuf[idx] {
-                    continue;
-                }
-                zbuf[idx] = depth;
-
-                let n = (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize();
-                let uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
-                if !samples.is_empty()
-                    && let Some(slot) = samples.get_mut(&(idx as u32))
-                {
-                    let world = xyz(tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2);
-                    *slot = Some(SurfaceHit {
-                        part: None,
-                        face: tri.face,
-                        material: tri.material,
-                        world,
-                        normal: xyz(n),
-                        local: Some(world),
-                        local_normal: Some(xyz(n)),
-                        uv: [uv.x, uv.y],
-                    });
-                }
-                let swatch = scene.palette.get(tri.material as usize);
-                let color = if tri.highlighted {
-                    let ndl = n.dot(key_dir).abs().max(0.25);
-                    rgb_f(0.92 * ndl + 0.08, 0.16 * ndl, 0.16 * ndl)
-                } else {
-                    match mode {
-                        SheetMode::Wireframe => Rgb([232, 236, 242]),
-                        SheetMode::NormalMap => {
-                            Rgb(swatch.map_or([128, 128, 255], |s| sample_map(&s.normal, uv, [128, 128, 255])))
-                        }
-                        SheetMode::Height => Rgb(swatch.map_or([128; 3], |s| sample_map(&s.height, uv, [128; 3]))),
-                        SheetMode::Roughness => Rgb([swatch.map_or(128, |s| (s.rough(uv) * 255.0).round() as u8); 3]),
-                        SheetMode::Color => {
-                            let n = swatch.map_or(n, |s| s.mapped_normal(tri, uv, n));
-                            let sn = if n.dot(cam.forward) > 0.0 { -n } else { n };
-                            let light = 0.27
-                                + 0.68 * sn.dot(key_dir).max(0.0)
-                                + 0.22 * sn.dot(fill_dir).max(0.0)
-                                + 0.22 * sn.dot(rim_dir).max(0.0);
-                            let gloss = sn.dot((key_dir - cam.forward).normalize()).max(0.0);
-                            swatch.map_or_else(|| rgb_f(light, light, light), |s| s.shade(uv, light, gloss))
-                        }
-                        SheetMode::Clay => {
-                            let is_back = n.dot(-cam.forward) < 0.0;
-                            let sn = if is_back { -n } else { n };
-                            let key = sn.dot(key_dir).max(0.0);
-                            let fill = sn.dot(fill_dir).max(0.0);
-                            let rim = sn.dot(rim_dir).max(0.0).powf(2.0);
-                            let h = (key_dir - cam.forward).normalize();
-                            let spec = sn.dot(h).max(0.0).powf(24.0) * 0.18;
-                            let lum = (0.18 + 0.62 * key + 0.22 * fill + 0.18 * rim + spec) * tri.back_color_tint;
-                            if is_back {
-                                // Subtle warm tint for backfaces so flipped/open insides are immediately obvious
-                                rgb_f(lum * 0.95, lum * 0.62, lum * 0.58)
-                            } else {
-                                rgb_f(lum * 0.88, lum * 0.90, lum * 0.94)
-                            }
-                        }
-                        SheetMode::Normals => rgb_f(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5),
-                        SheetMode::UvChecker => {
-                            let cx = (uv.x * 8.0).floor() as i32;
-                            let cy = (uv.y * 8.0).floor() as i32;
-                            let check = (cx + cy) & 1 == 0;
-                            let key = n.dot(key_dir).abs().max(0.35);
-                            if check {
-                                rgb_f(
-                                    (0.25 + 0.6 * uv.x.rem_euclid(1.0)) * key,
-                                    (0.25 + 0.6 * uv.y.rem_euclid(1.0)) * key,
-                                    0.75 * key,
-                                )
-                            } else {
-                                rgb_f(0.18 * key, 0.20 * key, 0.24 * key)
-                            }
-                        }
-                        SheetMode::Weights => {
-                            let position = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
-                            let w = scene.delta.sample(tri.face, position).unwrap_or_else(|| {
-                                (tri.weight[0] * w0 + tri.weight[1] * w1 + tri.weight[2] * w2).clamp(0.0, 1.0)
-                            });
-                            let shade = 0.55 + 0.45 * n.dot(key_dir).abs();
-                            let c = weight_heatmap(w);
-                            rgb_f(c[0] * shade, c[1] * shade, c[2] * shade)
+        cam.rasterize(tri.p, size, &mut zbuf, |idx, [w0, w1, w2]| {
+            let n = (tri.n[0] * w0 + tri.n[1] * w1 + tri.n[2] * w2).normalize();
+            let uv = tri.uv[0] * w0 + tri.uv[1] * w1 + tri.uv[2] * w2;
+            if !samples.is_empty()
+                && let Some(slot) = samples.get_mut(&(idx as u32))
+            {
+                let world = xyz(tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2);
+                *slot = Some(SurfaceHit {
+                    part: None,
+                    face: tri.face,
+                    material: tri.material,
+                    world,
+                    normal: xyz(n),
+                    local: Some(world),
+                    local_normal: Some(xyz(n)),
+                    uv: [uv.x, uv.y],
+                });
+            }
+            let swatch = scene.palette.get(tri.material as usize);
+            let color = if tri.highlighted {
+                let ndl = n.dot(key_dir).abs().max(0.25);
+                rgb_f(0.92 * ndl + 0.08, 0.16 * ndl, 0.16 * ndl)
+            } else {
+                match mode {
+                    SheetMode::Wireframe => Rgb([232, 236, 242]),
+                    SheetMode::NormalMap => {
+                        Rgb(swatch.map_or([128, 128, 255], |s| sample_map(&s.normal, uv, [128, 128, 255])))
+                    }
+                    SheetMode::Height => Rgb(swatch.map_or([128; 3], |s| sample_map(&s.height, uv, [128; 3]))),
+                    SheetMode::Roughness => Rgb([swatch.map_or(128, |s| (s.rough(uv) * 255.0).round() as u8); 3]),
+                    SheetMode::Color => {
+                        let n = swatch.map_or(n, |s| s.mapped_normal(tri, uv, n));
+                        let sn = if n.dot(cam.forward) > 0.0 { -n } else { n };
+                        let light = 0.27
+                            + 0.68 * sn.dot(key_dir).max(0.0)
+                            + 0.22 * sn.dot(fill_dir).max(0.0)
+                            + 0.22 * sn.dot(rim_dir).max(0.0);
+                        let gloss = sn.dot((key_dir - cam.forward).normalize()).max(0.0);
+                        swatch.map_or_else(|| rgb_f(light, light, light), |s| s.shade(uv, light, gloss))
+                    }
+                    SheetMode::Clay => {
+                        let is_back = n.dot(-cam.forward) < 0.0;
+                        let sn = if is_back { -n } else { n };
+                        let key = sn.dot(key_dir).max(0.0);
+                        let fill = sn.dot(fill_dir).max(0.0);
+                        let rim = sn.dot(rim_dir).max(0.0).powf(2.0);
+                        let h = (key_dir - cam.forward).normalize();
+                        let spec = sn.dot(h).max(0.0).powf(24.0) * 0.18;
+                        let lum = (0.18 + 0.62 * key + 0.22 * fill + 0.18 * rim + spec) * tri.back_color_tint;
+                        if is_back {
+                            // Subtle warm tint for backfaces so flipped/open insides are immediately obvious
+                            rgb_f(lum * 0.95, lum * 0.62, lum * 0.58)
+                        } else {
+                            rgb_f(lum * 0.88, lum * 0.90, lum * 0.94)
                         }
                     }
-                };
-                img.put_pixel(px as u32, py as u32, color);
-            }
-        }
+                    SheetMode::Normals => rgb_f(n.x * 0.5 + 0.5, n.y * 0.5 + 0.5, n.z * 0.5 + 0.5),
+                    SheetMode::UvChecker => {
+                        let cx = (uv.x * 8.0).floor() as i32;
+                        let cy = (uv.y * 8.0).floor() as i32;
+                        let check = (cx + cy) & 1 == 0;
+                        let key = n.dot(key_dir).abs().max(0.35);
+                        if check {
+                            rgb_f(
+                                (0.25 + 0.6 * uv.x.rem_euclid(1.0)) * key,
+                                (0.25 + 0.6 * uv.y.rem_euclid(1.0)) * key,
+                                0.75 * key,
+                            )
+                        } else {
+                            rgb_f(0.18 * key, 0.20 * key, 0.24 * key)
+                        }
+                    }
+                    SheetMode::Weights => {
+                        let position = tri.p[0] * w0 + tri.p[1] * w1 + tri.p[2] * w2;
+                        let w = scene.delta.sample(tri.face, position).unwrap_or_else(|| {
+                            (tri.weight[0] * w0 + tri.weight[1] * w1 + tri.weight[2] * w2).clamp(0.0, 1.0)
+                        });
+                        let shade = 0.55 + 0.45 * n.dot(key_dir).abs();
+                        let c = weight_heatmap(w);
+                        rgb_f(c[0] * shade, c[1] * shade, c[2] * shade)
+                    }
+                }
+            };
+            img.put_pixel(idx as u32 % size, idx as u32 / size, color);
+        });
     }
 
     // Draw clean polygonal wireframe edges using z-buffer with slight depth bias!
@@ -1155,7 +1181,7 @@ fn draw_line_z(img: &mut RgbImage, zbuf: &[f32], size: u32, a: [f32; 3], b: [f32
     }
 }
 
-fn draw_line_2d(img: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgb<u8>) {
+pub(crate) fn draw_line_2d(img: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgb<u8>) {
     let (w, h) = (img.width() as i32, img.height() as i32);
     let dx = (x1 - x0) as f32;
     let dy = (y1 - y0) as f32;

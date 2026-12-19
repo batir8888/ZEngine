@@ -17,6 +17,12 @@ use zengine_script::NativeApi;
 use super::{atoi, bridge, copy_out, copy_str, editor_hooks, id_of, uitk, world};
 use crate::{Engine, PlayState};
 
+thread_local! {
+    // An editor script retrieves an oversized result synchronously, before
+    // issuing another command. The first call may have mutated the project.
+    static EDITOR_REPLY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Where an `engine_call` answer goes.
 pub(super) struct Reply {
     result: *mut f32,
@@ -102,13 +108,24 @@ fn call(e: &Engine, s: &str, k: &str, v: &str, f: f32, r: &Reply) -> i32 {
     }
     if s.starts_with("editor.") {
         let Some(hook) = editor_hooks().service else { return 0 };
+        if s == "editor.takeReply" {
+            return EDITOR_REPLY.with(|reply| reply.take().map_or(0, |value| r.large(&value)));
+        }
+        let once = s.strip_prefix("editor.once.").filter(|name| name.starts_with("editor."));
+        if once.is_some() {
+            EDITOR_REPLY.with(|reply| reply.take());
+        }
         let mut num = r.current().unwrap_or(f);
         let mut out = String::new();
-        if !hook(s, k, v, f, &mut num, &mut out) {
+        if !hook(once.unwrap_or(s), k, v, f, &mut num, &mut out) {
             return 0;
         }
         r.num(num);
-        return r.large(&out); // lets callers retry a long reply with a larger buffer
+        let bytes = r.large(&out);
+        if once.is_some() && bytes > r.scap {
+            EDITOR_REPLY.with(|reply| reply.replace(Some(out)));
+        }
+        return bytes;
     }
     if let Some(op) = s.strip_prefix("prefs.") {
         return prefs(e, op, k, v, f, r);

@@ -23,7 +23,7 @@ pub enum Point {
 }
 
 impl Point {
-    fn resolve(&self, doc: &ModelDocument) -> Result<Vec3> {
+    pub(crate) fn resolve(&self, doc: &ModelDocument) -> Result<Vec3> {
         let name = match self {
             Self::Position(p) => return Ok(v(*p)),
             Self::Mount { mount } => return Ok(crate::assembly::frame(doc, mount)?.origin),

@@ -291,6 +291,22 @@ pub(crate) fn outline(mask: &[bool], size: usize) -> Vec<bool> {
 /// Exact Euclidean distance transform. The lower envelope of parabolas in each
 /// row/column avoids an all-pairs search even on large masks full of fine lace.
 pub(crate) fn distances(points: &[bool], size: usize) -> Vec<f32> {
+    let mut field = transform(points, size, None);
+    for v in &mut field {
+        *v = v.sqrt();
+    }
+    field
+}
+
+/// Row-major site index of the closest foreground pixel. Requires a nonempty mask.
+pub(crate) fn nearest(points: &[bool], size: usize) -> Vec<u32> {
+    let mut sites = (0..points.len() as u32).collect::<Vec<_>>();
+    transform(points, size, Some(&mut sites));
+    sites
+}
+
+fn transform(points: &[bool], size: usize, mut sites: Option<&mut [u32]>) -> Vec<f32> {
+    let mut origins = vec![0u32; size];
     let mut field = points.iter().map(|&on| if on { 0. } else { f32::INFINITY }).collect::<Vec<_>>();
     let mut hull = Vec::<(usize, f32)>::with_capacity(size);
     let mut line = vec![0.; size];
@@ -300,6 +316,9 @@ pub(crate) fn distances(points: &[bool], size: usize) -> Vec<f32> {
             for i in 0..size {
                 let d = field[origin + i * stride];
                 line[i] = d;
+                if let Some(ids) = sites.as_ref() {
+                    origins[i] = ids[origin + i * stride];
+                }
                 if !d.is_finite() {
                     continue;
                 }
@@ -323,12 +342,12 @@ pub(crate) fn distances(points: &[bool], size: usize) -> Vec<f32> {
                     k += 1;
                 }
                 let j = hull[k].0;
+                if let Some(ids) = sites.as_mut() {
+                    ids[origin + i * stride] = origins[j];
+                }
                 field[origin + i * stride] = line[j] + (i.abs_diff(j) as f32).powi(2);
             }
         }
-    }
-    for v in &mut field {
-        *v = v.sqrt();
     }
     field
 }

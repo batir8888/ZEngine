@@ -103,6 +103,14 @@ pub enum RecipeStep {
     MotionClip(Box<crate::motion::Clip>),
     ContourDrag(Box<crate::contour::Drag>),
     FitLandmarks(Box<crate::contour::Fit>),
+    ApplyFit(Box<crate::reference_fit::Fitted>),
+    Symmetrize(Box<crate::symmetry::Symmetrize>),
+    KnifeProject(Box<crate::topology::KnifeProject>),
+    GridFill(Box<crate::topology::GridFill>),
+    Slide(Box<crate::topology::Slide>),
+    Lattice(Box<crate::deform::Lattice>),
+    MeshDeform(Box<crate::deform::MeshDeform>),
+    Loft(Box<crate::loft::Loft>),
     ScreenEdit(crate::screen::Edit),
     ProjectPaint {
         part: String,
@@ -765,6 +773,40 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
         RecipeStep::ContourDrag(op) => {
             details.insert("moved".into(), op.apply(doc)?);
             "contour_drag"
+        }
+        RecipeStep::ApplyFit(op) => {
+            details.insert("moved".into(), op.apply(doc)?);
+            "apply_fit"
+        }
+        RecipeStep::Symmetrize(op) => {
+            details.insert("changed".into(), op.apply(doc)?);
+            "symmetrize"
+        }
+        RecipeStep::KnifeProject(op) => {
+            let (cut_edges, inside_faces) = op.apply(doc)?;
+            details.insert("cut_edges".into(), cut_edges);
+            details.insert("inside_faces".into(), inside_faces);
+            "knife_project"
+        }
+        RecipeStep::GridFill(op) => {
+            details.insert("quads".into(), op.apply(doc)?);
+            "grid_fill"
+        }
+        RecipeStep::Slide(op) => {
+            details.insert("moved".into(), op.apply(doc)?);
+            "slide"
+        }
+        RecipeStep::Lattice(op) => {
+            details.insert("moved".into(), op.apply(doc)?);
+            "lattice"
+        }
+        RecipeStep::MeshDeform(op) => {
+            details.insert("moved".into(), op.apply(doc)?);
+            "mesh_deform"
+        }
+        RecipeStep::Loft(op) => {
+            details.insert("faces".into(), op.build(doc)?);
+            "loft"
         }
         RecipeStep::FitLandmarks(op) => {
             details.insert("moved".into(), op.apply(doc)?);

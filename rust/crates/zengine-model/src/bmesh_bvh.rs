@@ -410,6 +410,16 @@ impl TriBvh {
         }
         hits % 2 == 1
     }
+
+    /// Rejects vertex edits that fold or invert any triangle relative to the snapshot.
+    pub(crate) fn preserves_winding(&self, mesh: &BMesh) -> bool {
+        self.tris.iter().all(|tri| {
+            let [a, b, c] = tri.vertices.map(|id| mesh.pos(id));
+            let area = (b - a).cross(c - a);
+            let old = (tri.p1 - tri.p0).cross(tri.p2 - tri.p0);
+            area.length().is_finite() && (old.dot(old) < 1e-30 || area.dot(old) > 1e-4 * old.dot(old))
+        })
+    }
 }
 
 fn build_node(tris: &mut [BvhTri], nodes: &mut Vec<Node>, start: usize, end: usize) -> u32 {

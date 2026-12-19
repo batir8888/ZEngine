@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 #[serde(default, deny_unknown_fields)]
 pub struct Inspect {
     pub faces: Option<FaceQuery>,
+    pub symmetry: Option<crate::symmetry::Query>,
     pub edge: Option<EdgeId>,
     pub offset: usize,
     pub limit: Option<usize>,
@@ -99,8 +100,11 @@ impl Inspect {
             .collect();
         let end = self.offset.saturating_add(faces.len());
         let design = crate::assembly::describe(doc)?;
-        Ok(json!({"part":part.name,"space":"local","assembly":design,"matched":selected.len(),"offset":self.offset,
+        let symmetry = self.symmetry.as_ref().map(|query| query.inspect(m)).transpose()?;
+        Ok(
+            json!({"part":part.name,"space":"local","symmetry":symmetry,"assembly":design,"matched":selected.len(),"offset":self.offset,
             "next_offset":(end<selected.len()).then_some(end),
-            "faces":faces,"edges":edges,"vertices":vertices,"focus":loops}))
+            "faces":faces,"edges":edges,"vertices":vertices,"focus":loops}),
+        )
     }
 }

@@ -80,6 +80,54 @@ unsafe extern "C" fn app_flags() -> i32 {
     })
 }
 
+unsafe extern "C" fn runtime_state_op(op: i32, value: i32) -> i32 {
+    bridge("runtime_state_op", 0, |e| match op {
+        0 => e.target_frame_rate.get() as i32,
+        1 => {
+            e.target_frame_rate.set(value as f32);
+            1
+        }
+        2 => e.v_sync_count.get(),
+        3 => {
+            e.v_sync_count.set(value);
+            1
+        }
+        4 => e.settings().antialiasing,
+        5 => {
+            e.settings_mut().antialiasing = value.clamp(0, 5);
+            1
+        }
+        6 => {
+            let m = e.fullscreen_mode.get();
+            i32::from(m == 0 || m == 1)
+        }
+        7 => {
+            let on = value != 0;
+            e.fullscreen_request.set(i32::from(on));
+            e.fullscreen_mode_request.set(if on { 1 } else { 3 });
+            1
+        }
+        8 => e.fullscreen_mode.get(),
+        9 => {
+            let mode = value.clamp(0, 3);
+            e.fullscreen_mode_request.set(mode);
+            e.fullscreen_request.set(i32::from(mode == 0 || mode == 1));
+            1
+        }
+        10 => e.cursor_visible.get(),
+        11 => {
+            e.cursor_visible.set(i32::from(value != 0));
+            1
+        }
+        12 => e.cursor_lock.get(),
+        13 => {
+            e.cursor_lock.set(value);
+            1
+        }
+        _ => 0,
+    })
+}
+
 // ---- input ---------------------------------------------------------------------------------------------------------
 
 fn gated(name: &str, f: impl FnOnce(&input::InputState) -> bool) -> i32 {
@@ -425,6 +473,7 @@ pub(super) fn fill(a: &mut NativeApi) {
     a.time_set_scale = Some(time_set_scale);
     a.time_extra = Some(time_extra);
     a.app_flags = Some(app_flags);
+    a.runtime_state_op = Some(runtime_state_op);
     a.input_key_down = Some(input_key_down);
     a.input_key_pressed = Some(input_key_pressed);
     a.input_key_released = Some(input_key_released);

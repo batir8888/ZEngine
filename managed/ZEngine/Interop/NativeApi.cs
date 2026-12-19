@@ -182,6 +182,16 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<uint, int, int, float*, float*, int, int*, int> NavAgentOp;
         // Navigation area table (op, index, name, value)
         public delegate* unmanaged[Cdecl]<int, int, byte*, float*, int> NavArea;
+        // AudioSource and listener pause operations (op, comp, name, value, pos, result)
+        public delegate* unmanaged[Cdecl]<int, uint, byte*, float, float*, float*, int> AudioSourceOp;
+        // 2D physics state and query operations (op, a, b, f, p, out)
+        public delegate* unmanaged[Cdecl]<int, uint, uint, float, float*, float*, int> P2dOp;
+        // Fast integer/bool runtime settings (op, value)
+        public delegate* unmanaged[Cdecl]<int, int, int> RuntimeStateOp;
+        // Sorting layer lookup (op, index, name, buf, cap)
+        public delegate* unmanaged[Cdecl]<int, int, byte*, byte*, int, int> SortingLayerOp;
+        // Direct UI operations (op, go, aux, p, out)
+        public delegate* unmanaged[Cdecl]<int, uint, uint, float*, float*, int> UiOp;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

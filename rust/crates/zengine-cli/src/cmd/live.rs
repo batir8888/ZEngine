@@ -671,6 +671,51 @@ pub fn player(g: &Global, c: &PlayerCmd, out: &Out) -> CliResult<Report> {
         PlayerCmd::Pause => cl.call("player.pause", json!({"paused": true})),
         PlayerCmd::Resume => cl.call("player.pause", json!({"paused": false})),
         PlayerCmd::Step { frames } => cl.call("player.step", json!({"frames": frames})),
+        PlayerCmd::Input {
+            key,
+            down,
+            mouse_x,
+            mouse_y,
+            mouse_delta_x,
+            mouse_delta_y,
+            mouse_button,
+            wheel,
+            text,
+            reset,
+        } => {
+            let mut params = serde_json::Map::new();
+            if let Some(v) = key {
+                params.insert("key".into(), json!(v));
+            }
+            if let Some(v) = down {
+                params.insert("down".into(), json!(v));
+            }
+            if let Some(v) = mouse_x {
+                params.insert("mouseX".into(), json!(v));
+            }
+            if let Some(v) = mouse_y {
+                params.insert("mouseY".into(), json!(v));
+            }
+            if let Some(v) = mouse_delta_x {
+                params.insert("mouseDeltaX".into(), json!(v));
+            }
+            if let Some(v) = mouse_delta_y {
+                params.insert("mouseDeltaY".into(), json!(v));
+            }
+            if let Some(v) = mouse_button {
+                params.insert("mouseButton".into(), json!(v));
+            }
+            if let Some(v) = wheel {
+                params.insert("wheel".into(), json!(v));
+            }
+            if let Some(v) = text {
+                params.insert("text".into(), json!(v));
+            }
+            if *reset {
+                params.insert("reset".into(), json!(true));
+            }
+            cl.call("player.input", Json::Object(params))
+        }
         PlayerCmd::Stop => {
             let pid = cl.discovery.pid;
             cl.call("player.quit", json!({}))?;

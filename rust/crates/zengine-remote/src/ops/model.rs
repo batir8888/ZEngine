@@ -143,6 +143,8 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
         "model.validate_recipe" => Ok(validation_report(&ws.root, p.get("recipe").unwrap_or(&Json::Null))),
         "model.explain" => op_explain(ws, p),
         "model.repair" => op_repair(ws, p, dry),
+        "model.calibrate" => op_calibrate(ws, p),
+        "model.fit" => op_fit(ws, p, dry),
         "model.inspect" => op_inspect(ws, p),
         "model.measure" => op_measure(ws, p),
         "model.diff" => op_diff(ws, p),
@@ -765,6 +767,58 @@ fn op_describe(ws: &Workspace, p: &Params) -> CliResult<Report> {
         }),
         format!("Model '{}' ({} parts, {} bones)", doc.name, doc.parts.len(), doc.skeleton.bones.len()),
     ))
+}
+
+fn op_calibrate(ws: &Workspace, p: &Params) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let opts: zengine_model::calibration::Calibration =
+        from_json(p.get("opts").unwrap_or(&Json::Null), "calibration opts")?;
+    let data = opts.solve(&doc).map_err(map_err)?;
+    let human = serde_json::to_string_pretty(&data).unwrap();
+    Ok(report(data, human))
+}
+
+fn op_fit(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, rel) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let opts: zengine_model::reference_fit::Request = from_json(p.get("opts").unwrap_or(&Json::Null), "fit opts")?;
+    let out = p.opt_str("out").filter(|_| !dry).map(|o| resolve_model_path(ws, o, Some("png")).0);
+    let result = opts.run(&doc, &ws.root, out.is_some()).map_err(map_err)?;
+    if let Some(path) = &out {
+        result.save(path).map_err(map_err)?;
+    }
+    let mut data = result.report;
+    let step = RecipeStep::ApplyFit(Box::new(result.step));
+    let apply = p.bool("apply") && !dry && data["moved"].as_u64().unwrap_or_default() > 0;
+    if p.bool("includeStep") {
+        data["step"] = json!(&step);
+    }
+    if apply {
+        let change = recipe::execute_step(&mut doc, 0, &step).map_err(map_err)?;
+        data["updated_parts"] = json!(change.updated_parts);
+        if let Some(recipe) = &mut doc.recipe {
+            recipe.steps.push(step);
+        }
+        doc.record_edit("fit", &[]).map_err(map_err)?;
+        save_and_notify(ws, &doc, &abs, rel.as_deref(), false)?;
+    }
+    data["applied"] = json!(apply);
+    data["path"] = json!(out);
+    data["dryRun"] = json!(dry || !p.bool("apply"));
+    let mut human = format!("{} {} vertex changes", if apply { "Applied" } else { "Previewed" }, data["moved"]);
+    for part in data["targets"].as_array().unwrap() {
+        let trace = part["loss_px"].as_array().unwrap();
+        human.push_str(&format!(
+            "\n{}  {:.3} -> {:.3} px  ({} iterations, {} protected)",
+            part["part"].as_str().unwrap(),
+            trace[0].as_f64().unwrap(),
+            trace.last().unwrap().as_f64().unwrap(),
+            part["accepted"],
+            part["protected"]
+        ));
+    }
+    Ok(report(data, human))
 }
 
 fn op_inspect(ws: &Workspace, p: &Params) -> CliResult<Report> {
