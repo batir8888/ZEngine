@@ -619,6 +619,83 @@ pub(crate) fn dilate_image(img: &mut RgbImage, initial_mask: &[bool], passes: u3
     }
 }
 
+/// Runs `passes` of dilation strictly inside the `[x0..x0+sw, y0..y0+sh]` subregion,
+/// avoiding full-image clones and scans on high-resolution (1K–4K) paint atlases (M-108).
+pub(crate) fn dilate_image_subregion(
+    img: &mut RgbImage,
+    initial_sub_mask: &[bool],
+    passes: u32,
+    x0: u32,
+    y0: u32,
+    sw: u32,
+    sh: u32,
+) {
+    if passes == 0 || sw == 0 || sh == 0 {
+        return;
+    }
+    let (sw_i, sh_i) = (sw as i32, sh as i32);
+    let mut sub = RgbImage::new(sw, sh);
+    for sy in 0..sh {
+        for sx in 0..sw {
+            sub.put_pixel(sx, sy, *img.get_pixel(x0 + sx, y0 + sy));
+        }
+    }
+    let mut mask = initial_sub_mask.to_vec();
+    let mut next_mask = mask.clone();
+    for _ in 0..passes {
+        let prev = sub.clone();
+        let mut any = false;
+        for y in 0..sh_i {
+            for x in 0..sw_i {
+                let idx = (y * sw_i + x) as usize;
+                if mask[idx] {
+                    continue;
+                }
+                let mut r = 0u32;
+                let mut g = 0u32;
+                let mut b = 0u32;
+                let mut cnt = 0u32;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx >= 0 && ny >= 0 && nx < sw_i && ny < sh_i {
+                            let nidx = (ny * sw_i + nx) as usize;
+                            if mask[nidx] {
+                                let p = prev.get_pixel(nx as u32, ny as u32);
+                                r += p[0] as u32;
+                                g += p[1] as u32;
+                                b += p[2] as u32;
+                                cnt += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(nr) = r.checked_div(cnt) {
+                    sub.put_pixel(
+                        x as u32,
+                        y as u32,
+                        Rgb([nr as u8, g.checked_div(cnt).unwrap_or(0) as u8, b.checked_div(cnt).unwrap_or(0) as u8]),
+                    );
+                    next_mask[idx] = true;
+                    any = true;
+                }
+            }
+        }
+        mask.copy_from_slice(&next_mask);
+        if !any {
+            break;
+        }
+    }
+    for sy in 0..sh {
+        for sx in 0..sw {
+            let idx = (sy * sw + sx) as usize;
+            if mask[idx] && !initial_sub_mask[idx] {
+                img.put_pixel(x0 + sx, y0 + sy, *sub.get_pixel(sx, sy));
+            }
+        }
+    }
+}
+
 #[inline]
 fn rgb_u8(r: f32, g: f32, b: f32) -> Rgb<u8> {
     Rgb([(r.clamp(0.0, 1.0) * 255.0) as u8, (g.clamp(0.0, 1.0) * 255.0) as u8, (b.clamp(0.0, 1.0) * 255.0) as u8])
