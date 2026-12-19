@@ -11,19 +11,41 @@ namespace ZEngine
 {
     // Global shader state: keywords that select variants of every custom shader, and values for properties of the
     // same name (a material or a renderer's property block can still override them per object).
-    public static class Shader
+    public static unsafe class Shader
     {
-        static string V(float x, float y, float z, float w)
-            => string.Create(CultureInfo.InvariantCulture, $"{x:R} {y:R} {z:R} {w:R}");
-
-        public static void EnableKeyword(string keyword) => Native.Service("shader.keyword", keyword, "1");
-        public static void DisableKeyword(string keyword) => Native.Service("shader.keyword", keyword, "0");
-        public static bool IsKeywordEnabled(string keyword) => Native.ServiceFloat("shader.isKeyword", keyword) != 0f;
-        public static void SetGlobalFloat(string name, float value) => Native.Service("shader.setGlobal", name, V(value, 0, 0, 0));
+        public static void EnableKeyword(string keyword)
+        {
+            fixed (byte* n = Native.Utf8(keyword ?? "")) Native.Api.ShaderOp(4, n, null, null, null);
+        }
+        public static void DisableKeyword(string keyword)
+        {
+            fixed (byte* n = Native.Utf8(keyword ?? "")) Native.Api.ShaderOp(5, n, null, null, null);
+        }
+        public static bool IsKeywordEnabled(string keyword)
+        {
+            fixed (byte* n = Native.Utf8(keyword ?? "")) return Native.Api.ShaderOp(6, n, null, null, null) != 0;
+        }
+        public static void SetGlobalFloat(string name, float value)
+        {
+            fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(0, n, &value, null, null);
+        }
         public static void SetGlobalInt(string name, int value) => SetGlobalFloat(name, value);
-        public static void SetGlobalVector(string name, float4 value) => Native.Service("shader.setGlobal", name, V(value.x, value.y, value.z, value.w));
-        public static void SetGlobalColor(string name, Color value) => Native.Service("shader.setGlobal", name, V(value.r, value.g, value.b, value.a));
-        public static void SetGlobalTexture(string name, string textureRef) => Native.Service("shader.setGlobalTexture", name, textureRef ?? "");
+        public static void SetGlobalVector(string name, float4 value)
+        {
+            float* v = stackalloc float[4] { value.x, value.y, value.z, value.w };
+            fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(1, n, v, null, null);
+        }
+        public static void SetGlobalColor(string name, Color value)
+        {
+            float* v = stackalloc float[4] { value.r, value.g, value.b, value.a };
+            fixed (byte* n = Native.Utf8(name ?? "")) Native.Api.ShaderOp(2, n, v, null, null);
+        }
+        public static void SetGlobalTexture(string name, string textureRef)
+        {
+            fixed (byte* n = Native.Utf8(name ?? ""))
+            fixed (byte* t = Native.Utf8(textureRef ?? ""))
+                Native.Api.ShaderOp(3, n, null, t, null);
+        }
         public static void SetGlobalTexture(string name, Texture? texture)
         {
             string texRef = texture switch
@@ -32,9 +54,9 @@ namespace ZEngine
                 Texture2D t2d => t2d.reference,
                 _ => ""
             };
-            Native.Service("shader.setGlobalTexture", name, texRef);
+            SetGlobalTexture(name, texRef);
         }
-        public static void ClearGlobalTexture(string name) => Native.Service("shader.setGlobalTexture", name, "");
+        public static void ClearGlobalTexture(string name) => SetGlobalTexture(name, "");
 
         // Deterministic property identifier for named shader properties and CommandBuffer temporary render targets.
         public static int PropertyToID(string name)

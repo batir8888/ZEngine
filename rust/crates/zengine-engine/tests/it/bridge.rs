@@ -401,3 +401,213 @@ fn lend_renderer_lazy_only_acquires_on_demand() {
     );
     assert_eq!(acquires, 1);
 }
+
+#[test]
+fn keyed_properties_match_named_properties() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("KeyedPropProject");
+    assert!(create_project_on_disk(&root, "KeyedPropProject"));
+    let e = engine(&root);
+    let api = native_api();
+    let prop_key = api.prop_key.unwrap();
+    let prop_get_k = api.prop_get_k.unwrap();
+    let prop_set_k = api.prop_set_k.unwrap();
+
+    // Stability and invalid names.
+    // SAFETY: NUL-terminated C strings.
+    unsafe {
+        assert_eq!(prop_key(std::ptr::null()), -1);
+        assert_eq!(prop_key(c("").as_ptr()), -1);
+        let k1 = prop_key(c("intensity").as_ptr());
+        let k2 = prop_key(c("intensity").as_ptr());
+        assert!(k1 >= 0);
+        assert_eq!(k1, k2);
+    }
+
+    let cube = unsafe { api.go_create_primitive.unwrap()(0) };
+    let tf = unsafe { api.go_component_at.unwrap()(cube, 0) };
+    let mesh = unsafe { api.go_component_at.unwrap()(cube, 1) };
+    let light = unsafe { api.go_add_component.unwrap()(cube, c("Light").as_ptr()) };
+
+    unsafe {
+        // Float
+        let k_int = prop_key(c("intensity").as_ptr());
+        let val = 3.75f32;
+        assert_eq!(prop_set_k(light, k_int, 0, &val, 0, std::ptr::null()), 1);
+        let (mut fk, mut fnamed) = (0.0f32, 0.0f32);
+        assert_eq!(prop_get_k(light, k_int, 0, &mut fk, std::ptr::null_mut(), std::ptr::null_mut(), 0), 1);
+        assert_eq!(api.prop_get_float.unwrap()(light, c("intensity").as_ptr(), &mut fnamed), 1);
+        assert_eq!(fk, 3.75);
+        assert_eq!(fk, fnamed);
+
+        // Int (choice)
+        let k_type = prop_key(c("type").as_ptr());
+        assert_eq!(prop_set_k(light, k_type, 1, std::ptr::null(), 1, std::ptr::null()), 1);
+        let (mut ik, mut inamed) = (0i32, 0i32);
+        assert_eq!(prop_get_k(light, k_type, 1, std::ptr::null_mut(), &mut ik, std::ptr::null_mut(), 0), 1);
+        assert_eq!(api.prop_get_int.unwrap()(light, c("type").as_ptr(), &mut inamed), 1);
+        assert_eq!(ik, 1);
+        assert_eq!(ik, inamed);
+
+        // Bool
+        let k_shad = prop_key(c("shadows").as_ptr());
+        assert_eq!(prop_set_k(light, k_shad, 2, std::ptr::null(), 0, std::ptr::null()), 1);
+        let (mut bk, mut bnamed) = (1i32, 1i32);
+        assert_eq!(prop_get_k(light, k_shad, 2, std::ptr::null_mut(), &mut bk, std::ptr::null_mut(), 0), 1);
+        assert_eq!(api.prop_get_bool.unwrap()(light, c("shadows").as_ptr(), &mut bnamed), 1);
+        assert_eq!(bk, 0);
+        assert_eq!(bk, bnamed);
+
+        // Vec3 (through Transform fallback)
+        let k_pos = prop_key(c("position").as_ptr());
+        let pos_in = [4.0f32, 5.0, 6.0];
+        assert_eq!(prop_set_k(tf, k_pos, 3, pos_in.as_ptr(), 0, std::ptr::null()), 1);
+        let mut pos_out = [0.0f32; 3];
+        assert_eq!(prop_get_k(tf, k_pos, 3, pos_out.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), 0), 1);
+        assert_eq!(pos_out, pos_in);
+        assert_eq!(e.scene().borrow().position(cube), Vec3::new(4.0, 5.0, 6.0));
+
+        // Color
+        let k_col = prop_key(c("color").as_ptr());
+        let col_in = [0.2f32, 0.4, 0.6, 0.8];
+        assert_eq!(prop_set_k(light, k_col, 4, col_in.as_ptr(), 0, std::ptr::null()), 1);
+        let mut col_out = [0.0f32; 4];
+        assert_eq!(prop_get_k(light, k_col, 4, col_out.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), 0), 1);
+        assert_eq!(col_out, col_in);
+
+        // String
+        let k_mesh = prop_key(c("mesh").as_ptr());
+        assert_eq!(prop_set_k(mesh, k_mesh, 5, std::ptr::null(), 0, c("builtin:Sphere").as_ptr()), 1);
+        let mut sbuf = [0 as c_char; 64];
+        let slen = prop_get_k(mesh, k_mesh, 5, std::ptr::null_mut(), std::ptr::null_mut(), sbuf.as_mut_ptr(), 64);
+        assert_eq!(slen, "builtin:Sphere".len() as i32);
+        assert_eq!(CStr::from_ptr(sbuf.as_ptr()).to_str().unwrap(), "builtin:Sphere");
+
+        // Unknown property / invalid key -> 0 (or -1 for string)
+        let k_nope = prop_key(c("nonexistentProp").as_ptr());
+        assert_eq!(prop_get_k(light, k_nope, 0, &mut fk, std::ptr::null_mut(), std::ptr::null_mut(), 0), 0);
+        assert_eq!(prop_get_k(light, k_nope, 5, std::ptr::null_mut(), std::ptr::null_mut(), sbuf.as_mut_ptr(), 64), -1);
+        assert_eq!(prop_get_k(light, -1, 0, &mut fk, std::ptr::null_mut(), std::ptr::null_mut(), 0), 0);
+        assert_eq!(
+            prop_get_k(light, 999_999, 5, std::ptr::null_mut(), std::ptr::null_mut(), sbuf.as_mut_ptr(), 64),
+            -1
+        );
+    }
+
+    e.shutdown();
+}
+
+#[test]
+fn keyed_services_match_engine_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("KeyedSvcProject");
+    assert!(create_project_on_disk(&root, "KeyedSvcProject"));
+    let e = engine(&root);
+    let api = native_api();
+    let svc_key = api.service_key.unwrap();
+    let svc_k = api.service_k.unwrap();
+
+    unsafe {
+        assert_eq!(svc_key(std::ptr::null()), -1);
+        assert_eq!(svc_key(c("").as_ptr()), -1);
+        let k1 = svc_key(c("scene.count").as_ptr());
+        let k2 = svc_key(c("scene.count").as_ptr());
+        assert!(k1 >= 0);
+        assert_eq!(k1, k2);
+
+        // scene.count
+        let mut r = -1.0f32;
+        assert_eq!(svc_k(k1, c("").as_ptr(), c("").as_ptr(), 0.0, &mut r, std::ptr::null_mut(), 0), 1);
+        let (ec_n, ec_r, _) = call(&api, "scene.count", "", "", 0.0);
+        assert_eq!(ec_n, 1);
+        assert_eq!(r, ec_r);
+
+        // layer.nameToLayer ("Default" -> 0)
+        let k_layer = svc_key(c("layer.nameToLayer").as_ptr());
+        let mut layer_r = -99.0f32;
+        assert_eq!(
+            svc_k(k_layer, c("Default").as_ptr(), c("").as_ptr(), 0.0, &mut layer_r, std::ptr::null_mut(), 0),
+            1
+        );
+        assert_eq!(layer_r, 0.0);
+        assert_eq!(call(&api, "layer.nameToLayer", "Default", "", 0.0).1, 0.0);
+
+        // prefs.setFloat / prefs.getFloat
+        let k_set = svc_key(c("prefs.setFloat").as_ptr());
+        let k_get = svc_key(c("prefs.getFloat").as_ptr());
+        assert_eq!(
+            svc_k(k_set, c("vol").as_ptr(), c("").as_ptr(), 0.65, std::ptr::null_mut(), std::ptr::null_mut(), 0),
+            1
+        );
+        let mut pref_r = 0.0f32;
+        assert_eq!(svc_k(k_get, c("vol").as_ptr(), c("").as_ptr(), -1.0, &mut pref_r, std::ptr::null_mut(), 0), 1);
+        assert!((pref_r - 0.65).abs() < 1e-6);
+        assert!((call(&api, "prefs.getFloat", "vol", "", -1.0).1 - 0.65).abs() < 1e-6);
+
+        // scene.activeName (string)
+        let k_name = svc_key(c("scene.activeName").as_ptr());
+        let mut buf = [0 as c_char; 256];
+        assert_eq!(svc_k(k_name, c("").as_ptr(), c("").as_ptr(), 0.0, std::ptr::null_mut(), buf.as_mut_ptr(), 256), 1);
+        let name_k = CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned();
+        assert_eq!(name_k, call(&api, "scene.activeName", "", "", 0.0).2);
+
+        // Unknown key -> 0
+        assert_eq!(svc_k(-1, c("").as_ptr(), c("").as_ptr(), 0.0, std::ptr::null_mut(), std::ptr::null_mut(), 0), 0);
+        assert_eq!(
+            svc_k(999_999, c("").as_ptr(), c("").as_ptr(), 0.0, std::ptr::null_mut(), std::ptr::null_mut(), 0),
+            0
+        );
+    }
+
+    e.shutdown();
+}
+
+#[test]
+fn shader_and_scene_ops() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("ShaderSceneOps");
+    assert!(create_project_on_disk(&root, "ShaderSceneOps"));
+    let e = engine(&root);
+    let api = native_api();
+    let shader_op = api.shader_op.unwrap();
+    let scene_op = api.scene_op.unwrap();
+
+    unsafe {
+        // scene_op 0/1/2/4/12 match engine_call
+        assert_eq!(
+            scene_op(0, 0, std::ptr::null(), std::ptr::null_mut(), 0),
+            call(&api, "scene.count", "", "", 0.0).1 as i32
+        );
+        assert_eq!(
+            scene_op(1, 0, std::ptr::null(), std::ptr::null_mut(), 0),
+            call(&api, "scene.loadedCount", "", "", 0.0).1 as i32
+        );
+        assert_eq!(
+            scene_op(2, 0, std::ptr::null(), std::ptr::null_mut(), 0),
+            call(&api, "scene.activeHandle", "", "", 0.0).1 as i32
+        );
+        assert_eq!(
+            scene_op(4, 0, c("Assets/Scenes/Missing.scene").as_ptr(), std::ptr::null_mut(), 0),
+            call(&api, "scene.indexOfPath", "Assets/Scenes/Missing.scene", "", 0.0).1 as i32
+        );
+        let mut pbuf = [0 as c_char; 256];
+        let plen = scene_op(12, 0, std::ptr::null(), pbuf.as_mut_ptr(), 256);
+        let active_path =
+            if plen > 0 { CStr::from_ptr(pbuf.as_ptr()).to_string_lossy().into_owned() } else { String::new() };
+        assert_eq!(active_path, call(&api, "scene.activePath", "", "", 0.0).2);
+
+        // shader_op keywords: enable (4) -> isEnabled (6) == 1, disable (5) -> isEnabled (6) == 0
+        let kw = c("ZENGINE_TEST_SHADER_OP_KW");
+        assert_eq!(shader_op(4, kw.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), 1);
+        assert_eq!(shader_op(6, kw.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), 1);
+        assert_eq!(shader_op(5, kw.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), 1);
+        assert_eq!(shader_op(6, kw.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), 0);
+
+        // shader_op setGlobalFloat (0) matches engine_call behavior without graphics
+        let val = 2.25f32;
+        assert_eq!(shader_op(0, c("_TestOpFloat").as_ptr(), &val, std::ptr::null(), std::ptr::null_mut()), 1);
+        assert_eq!(call(&api, "shader.setGlobal", "_TestOpFloat", "2.25 0 0 0", 0.0).0, 1);
+    }
+
+    e.shutdown();
+}

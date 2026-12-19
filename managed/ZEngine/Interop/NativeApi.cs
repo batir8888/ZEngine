@@ -192,6 +192,20 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<int, int, byte*, byte*, int, int> SortingLayerOp;
         // Direct UI operations (op, go, aux, p, out)
         public delegate* unmanaged[Cdecl]<int, uint, uint, float*, float*, int> UiOp;
+        // Interned property key lookup (name -> key >= 0 or -1)
+        public delegate* unmanaged[Cdecl]<byte*, int> PropKey;
+        // Keyed component property read (comp, key, kind, out_f, out_i, buf, cap)
+        public delegate* unmanaged[Cdecl]<uint, int, int, float*, int*, byte*, int, int> PropGetK;
+        // Keyed component property write (comp, key, kind, val_f, val_i, s)
+        public delegate* unmanaged[Cdecl]<uint, int, int, float*, int, byte*, int> PropSetK;
+        // Interned service key lookup (name -> key >= 0 or -1)
+        public delegate* unmanaged[Cdecl]<byte*, int> ServiceKey;
+        // Keyed engine service call (key, a1, a2, f, result, sbuf, scap)
+        public delegate* unmanaged[Cdecl]<int, byte*, byte*, float, float*, byte*, int, int> ServiceK;
+        // Global shader state (op, name, v, tex, out)
+        public delegate* unmanaged[Cdecl]<int, byte*, float*, byte*, float*, int> ShaderOp;
+        // Scene manager operations (op, index, path, buf, cap)
+        public delegate* unmanaged[Cdecl]<int, int, byte*, byte*, int, int> SceneOp;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

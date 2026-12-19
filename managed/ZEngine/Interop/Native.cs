@@ -68,58 +68,87 @@ namespace ZEngine.Interop
         }
 
         // ---- property helpers --------------------------------------------------
+        static readonly Dictionary<string, int> s_propKeys = new();
+        internal static int PropKey(string name)
+        {
+            lock (s_propKeys)
+            {
+                if (s_propKeys.TryGetValue(name, out int key)) return key;
+                fixed (byte* n = Id(name)) key = Api.PropKey(n);
+                if (key >= 0 && s_propKeys.Count < 4096) s_propKeys[name] = key;
+                return key;
+            }
+        }
         internal static float GetFloat(uint comp, string name, float def = 0f)
         {
             float v = def;
-            fixed (byte* n = Id(name)) Api.PropGetFloat(comp, n, &v);
+            Api.PropGetK(comp, PropKey(name), 0, &v, null, null, 0);
             return v;
         }
         internal static void SetFloat(uint comp, string name, float v)
         {
-            fixed (byte* n = Id(name)) Api.PropSetFloat(comp, n, v);
+            Api.PropSetK(comp, PropKey(name), 0, &v, 0, null);
         }
         internal static int GetInt(uint comp, string name, int def = 0)
         {
             int v = def;
-            fixed (byte* n = Id(name)) Api.PropGetInt(comp, n, &v);
+            Api.PropGetK(comp, PropKey(name), 1, null, &v, null, 0);
             return v;
         }
         internal static void SetInt(uint comp, string name, int v)
         {
-            fixed (byte* n = Id(name)) Api.PropSetInt(comp, n, v);
+            Api.PropSetK(comp, PropKey(name), 1, null, v, null);
         }
         internal static bool GetBool(uint comp, string name, bool def = false)
         {
             int v = def ? 1 : 0;
-            fixed (byte* n = Id(name)) Api.PropGetBool(comp, n, &v);
+            Api.PropGetK(comp, PropKey(name), 2, null, &v, null, 0);
             return v != 0;
         }
         internal static void SetBool(uint comp, string name, bool v)
         {
-            fixed (byte* n = Id(name)) Api.PropSetBool(comp, n, v ? 1 : 0);
+            Api.PropSetK(comp, PropKey(name), 2, null, v ? 1 : 0, null);
         }
-        // Engine services by name (see N_EngineCall in the native bridge).
+        // Engine services by interned key (falling back to N_EngineCall when unavailable).
+        static readonly Dictionary<string, int> s_serviceKeys = new();
+        internal static int ServiceKey(string service)
+        {
+            if (Api.ServiceKey == null) return -1;
+            lock (s_serviceKeys)
+            {
+                if (s_serviceKeys.TryGetValue(service, out int key)) return key;
+                fixed (byte* s = Id(service)) key = Api.ServiceKey(s);
+                if (key >= 0 && s_serviceKeys.Count < 4096) s_serviceKeys[service] = key;
+                return key;
+            }
+        }
+        static int CallService(string service, byte* x, byte* y, float f, float* r, byte* buf, int cap)
+        {
+            if (Api.ServiceK != null)
+            {
+                int key = ServiceKey(service);
+                if (key >= 0) return Api.ServiceK(key, x, y, f, r, buf, cap);
+            }
+            fixed (byte* s = Id(service)) return Api.EngineCall(s, x, y, f, r, buf, cap);
+        }
         internal static bool Service(string service, string a1 = "", string a2 = "", float f = 0f)
         {
-            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
-            fixed (byte* y = Utf8(a2)) return Api.EngineCall(s, x, y, f, null, null, 0) != 0;
+            fixed (byte* y = Utf8(a2)) return CallService(service, x, y, f, null, null, 0) != 0;
         }
         internal static float ServiceFloat(string service, string a1 = "", float f = 0f)
         {
             float r = f;
-            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
-            fixed (byte* y = s_empty) Api.EngineCall(s, x, y, f, &r, null, 0);
+            fixed (byte* y = s_empty) CallService(service, x, y, f, &r, null, 0);
             return r;
         }
         internal static string ServiceString(string service, string a1 = "", string a2 = "")
         {
             byte* buf = stackalloc byte[1024];
             int n;
-            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
-            fixed (byte* y = Utf8(a2)) n = Api.EngineCall(s, x, y, 0f, null, buf, 1024);
+            fixed (byte* y = Utf8(a2)) n = CallService(service, x, y, 0f, null, buf, 1024);
             if (n == 0) return a2;
             int len = 0;
             while (len < 1023 && buf[len] != 0) len++;
@@ -154,17 +183,22 @@ namespace ZEngine.Interop
 
         internal static string ServiceStringLarge(string service, string a1 = "", string a2 = "")
         {
-            byte[] s = Id(service), x = Utf8(a1), y = Utf8(a2);
+            int key = Api.ServiceK != null ? ServiceKey(service) : -1;
+            byte[]? s = key < 0 ? Id(service) : null;
+            byte[] x = Utf8(a1), y = Utf8(a2);
             byte[] buf = s_largeReply ??= new byte[4096];   // reused between calls (grows to the largest reply)
             while (true)
             {
                 int cap = buf.Length;
                 buf[0] = 0;   // a reply that writes nothing reads as empty
                 int n;
-                fixed (byte* ps = s)
                 fixed (byte* px = x)
                 fixed (byte* py = y)
-                fixed (byte* pb = buf) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
+                fixed (byte* pb = buf)
+                {
+                    if (key >= 0) n = Api.ServiceK(key, px, py, 0f, null, pb, cap);
+                    else fixed (byte* ps = s) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
+                }
                 if (n == 0) return "";
                 if (n <= cap || cap >= (64 << 20)) return Encoding.UTF8.GetString(buf, 0, Array.IndexOf(buf, (byte)0) is int z && z >= 0 ? z : cap);
                 buf = s_largeReply = new byte[n + 1];
@@ -173,23 +207,28 @@ namespace ZEngine.Interop
 
         // Reads a file from disk, falling back to the engine's mounted game.pak VFS when running from a packed build.
         internal static bool VfsFileExists(string path)
-            => System.IO.File.Exists(path) || (Api.EngineCall != null && Service("fs.exists", path));
+            => System.IO.File.Exists(path) || ((Api.ServiceK != null || Api.EngineCall != null) && Service("fs.exists", path));
 
         internal static string? VfsReadText(string path)
         {
             if (System.IO.File.Exists(path)) return System.IO.File.ReadAllText(path);
-            if (Api.EngineCall == null) return null;
-            byte[] s = Id("fs.readText"), x = Utf8(path);
+            if (Api.ServiceK == null && Api.EngineCall == null) return null;
+            int key = Api.ServiceK != null ? ServiceKey("fs.readText") : -1;
+            byte[]? s = key < 0 ? Id("fs.readText") : null;
+            byte[] x = Utf8(path);
             byte[] buf = s_largeReply ??= new byte[4096];
             while (true)
             {
                 int cap = buf.Length;
                 buf[0] = 0;
                 int n;
-                fixed (byte* ps = s)
                 fixed (byte* px = x)
                 fixed (byte* py = s_empty)
-                fixed (byte* pb = buf) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
+                fixed (byte* pb = buf)
+                {
+                    if (key >= 0) n = Api.ServiceK(key, px, py, 0f, null, pb, cap);
+                    else fixed (byte* ps = s) n = Api.EngineCall(ps, px, py, 0f, null, pb, cap);
+                }
                 if (n == 0) return null;
                 if (n <= cap || cap >= (64 << 20))
                     return Encoding.UTF8.GetString(buf, 0, Array.IndexOf(buf, (byte)0) is int z && z >= 0 ? z : cap);
@@ -200,7 +239,7 @@ namespace ZEngine.Interop
         internal static byte[]? VfsReadBytes(string path)
         {
             if (System.IO.File.Exists(path)) return System.IO.File.ReadAllBytes(path);
-            if (Api.EngineCall == null) return null;
+            if (Api.ServiceK == null && Api.EngineCall == null) return null;
             string b64 = ServiceStringLarge("fs.readBase64", path);
             if (b64.Length == 0) return null;
             return Convert.FromBase64String(b64);
@@ -210,21 +249,20 @@ namespace ZEngine.Interop
         {
             float* v = stackalloc float[3];
             v[0] = v[1] = v[2] = 0f;
-            fixed (byte* n = Id(name)) Api.PropGetVec3(comp, n, v);
+            Api.PropGetK(comp, PropKey(name), 3, v, null, null, 0);
             return new float3(v[0], v[1], v[2]);
         }
         internal static void SetVec3(uint comp, string name, float3 value)
         {
             float* v = stackalloc float[3] { value.x, value.y, value.z };
-            fixed (byte* n = Id(name)) Api.PropSetVec3(comp, n, v);
+            Api.PropSetK(comp, PropKey(name), 3, v, 0, null);
         }
         // Number result of a service taking two string arguments (`fallback` when the service is unknown).
         internal static float ServiceValue(string service, string a1, string a2, float fallback = 0f)
         {
             float r = fallback;
-            fixed (byte* s = Id(service))
             fixed (byte* x = Utf8(a1))
-            fixed (byte* y = Utf8(a2)) Api.EngineCall(s, x, y, 0f, &r, null, 0);
+            fixed (byte* y = Utf8(a2)) CallService(service, x, y, 0f, &r, null, 0);
             return r;
         }
 
@@ -232,25 +270,25 @@ namespace ZEngine.Interop
         {
             float* v = stackalloc float[3];
             v[0] = v[1] = v[2] = 0f;
-            fixed (byte* n = Id(name)) Api.PropGetVec3(comp, n, v);
+            Api.PropGetK(comp, PropKey(name), 3, v, null, null, 0);
             return new float2(v[0], v[1]);
         }
         internal static void SetVec2(uint comp, string name, float2 value)
         {
             float* v = stackalloc float[3] { value.x, value.y, 0f };
-            fixed (byte* n = Id(name)) Api.PropSetVec3(comp, n, v);
+            Api.PropSetK(comp, PropKey(name), 3, v, 0, null);
         }
         internal static Color GetColor(uint comp, string name)
         {
             float* c = stackalloc float[4];
             c[0] = c[1] = c[2] = c[3] = 1f;
-            fixed (byte* n = Id(name)) Api.PropGetColor(comp, n, c);
+            Api.PropGetK(comp, PropKey(name), 4, c, null, null, 0);
             return new Color(c[0], c[1], c[2], c[3]);
         }
         internal static void SetColor(uint comp, string name, Color v)
         {
             float* c = stackalloc float[4] { v.r, v.g, v.b, v.a };
-            fixed (byte* n = Id(name)) Api.PropSetColor(comp, n, c);
+            Api.PropSetK(comp, PropKey(name), 4, c, 0, null);
         }
         internal static bool Call(uint comp, string method, string arg = "", float f = 0f)
         {
@@ -273,20 +311,18 @@ namespace ZEngine.Interop
         }
         internal static string GetString(uint comp, string name)
         {
+            int key = PropKey(name);
             byte* buf = stackalloc byte[512];
-            int len;
-            fixed (byte* n = Id(name)) len = Api.PropGetString(comp, n, buf, 512);
+            int len = Api.PropGetK(comp, key, 5, null, null, buf, 512);
             if (len < 0) return string.Empty;
             if (len < 512) return Encoding.UTF8.GetString(buf, len);
             byte[] big = new byte[len + 1];
-            fixed (byte* p = big)
-            fixed (byte* n = Id(name)) Api.PropGetString(comp, n, p, big.Length);
+            fixed (byte* p = big) Api.PropGetK(comp, key, 5, null, null, p, big.Length);
             return Encoding.UTF8.GetString(big, 0, len);
         }
         internal static void SetString(uint comp, string name, string v)
         {
-            fixed (byte* n = Id(name))
-            fixed (byte* s = Utf8(v)) Api.PropSetString(comp, n, s);
+            fixed (byte* s = Utf8(v)) Api.PropSetK(comp, PropKey(name), 5, null, 0, s);
         }
     }
 }
