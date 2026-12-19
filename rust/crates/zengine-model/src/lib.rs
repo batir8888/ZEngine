@@ -18,6 +18,7 @@ pub mod calibration;
 pub mod check;
 pub mod collision;
 pub mod contour;
+pub mod curve;
 pub mod deform;
 pub mod detail;
 pub mod document;

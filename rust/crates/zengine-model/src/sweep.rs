@@ -51,6 +51,83 @@ fn center(s: &Section) -> Vec3 {
     Vec3::new(x, y, z)
 }
 
+/// Computes rotation-minimising frames `(tangent, u, v)` along `path`.
+/// For closed paths, distributes closure twist uniformly so the last ring aligns with the first.
+pub(crate) fn rmf_frames(path: &[Vec3], closed: bool, width_axis: Option<[f32; 3]>) -> Result<Vec<(Vec3, Vec3, Vec3)>> {
+    let min_pts = if closed { 3 } else { 2 };
+    if path.len() < min_pts {
+        return Err(ModelError::invalid("path needs at least 2 points (3 for closed)"));
+    }
+    let seg_count = if closed { path.len() } else { path.len() - 1 };
+    let mut directions = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let next = (i + 1) % path.len();
+        let delta = path[next] - path[i];
+        let length = delta.length();
+        if length < 1e-7 || !length.is_finite() {
+            return Err(ModelError::invalid("coincident sweep sections"));
+        }
+        directions.push(delta / length);
+    }
+
+    let first_t = if closed {
+        let t = (directions[seg_count - 1] + directions[0]).normalize();
+        if t == Vec3::ZERO { directions[0] } else { t }
+    } else {
+        directions[0]
+    };
+    let seed = match width_axis {
+        Some([x, y, z]) => Vec3::new(x, y, z),
+        None if first_t.x.abs() > 0.95 => Vec3::UP,
+        None => Vec3::RIGHT,
+    };
+    let mut u = (seed - first_t * seed.dot(first_t)).normalize();
+    if u == Vec3::ZERO {
+        return Err(ModelError::invalid("width_axis must not be parallel to the sweep"));
+    }
+    let mut prev_t = first_t;
+    let mut frames = Vec::with_capacity(path.len());
+    for j in 0..path.len() {
+        let t = if closed {
+            let d_prev = directions[(j + seg_count - 1) % seg_count];
+            let d_next = directions[j];
+            (d_prev + d_next).normalize()
+        } else {
+            (directions[j.saturating_sub(1)] + directions[j.min(directions.len() - 1)]).normalize()
+        };
+        let dot = prev_t.dot(t);
+        if t == Vec3::ZERO || dot < -0.99999 {
+            return Err(ModelError::invalid("sweep reverses direction"));
+        }
+        let axis = prev_t.cross(t);
+        let transport = Quat::new(axis.x, axis.y, axis.z, 1.0 + dot).normalized();
+        u = transport.rotate(u);
+        u = (u - t * t.dot(u)).normalize();
+        prev_t = t;
+        frames.push((t, u, t.cross(u)));
+    }
+    if closed {
+        // Parallel-transport the last frame back to index 0 to measure closure twist and remove it linearly.
+        let (t0, u0, v0) = frames[0];
+        let dot = prev_t.dot(t0);
+        if dot > -0.99999 {
+            let axis = prev_t.cross(t0);
+            let transport = Quat::new(axis.x, axis.y, axis.z, 1.0 + dot).normalized();
+            let u_back = transport.rotate(u);
+            let u_back = (u_back - t0 * t0.dot(u_back)).normalize();
+            let angle = u_back.dot(v0).atan2(u_back.dot(u0));
+            let n = frames.len() as f32;
+            for (j, (t, u_f, v_f)) in frames.iter_mut().enumerate() {
+                let corr = -(angle * (j as f32 / n));
+                let rotated = Quat::angle_axis(corr.to_degrees(), *t).rotate(*u_f);
+                *u_f = (rotated - *t * t.dot(rotated)).normalize();
+                *v_f = t.cross(*u_f);
+            }
+        }
+    }
+    Ok(frames)
+}
+
 impl Sweep {
     pub fn build(&self) -> Result<BMesh> {
         let n = self.segments;
@@ -84,45 +161,23 @@ impl Sweep {
         }
         path.push(center(&self.sections[last]));
         let mut lengths = vec![0.0];
-        let mut directions = Vec::new();
         for pair in path.windows(2) {
-            let delta = pair[1] - pair[0];
-            let length = delta.length();
+            let length = (pair[1] - pair[0]).length();
             if length < 1e-7 || !length.is_finite() {
                 return Err(ModelError::invalid("coincident sweep sections"));
             }
             lengths.push(lengths.last().unwrap() + length);
-            directions.push(delta / length);
         }
-        let mut prev_t = directions[0];
-        let seed = match self.width_axis {
-            Some([x, y, z]) => Vec3::new(x, y, z),
-            None if prev_t.x.abs() > 0.95 => Vec3::UP,
-            None => Vec3::RIGHT,
-        };
-        let mut u = (seed - prev_t * seed.dot(prev_t)).normalize();
-        if u == Vec3::ZERO {
-            return Err(ModelError::invalid("width_axis must not be parallel to the sweep"));
-        }
+        let frames = rmf_frames(&path, false, self.width_axis)?;
         let mut mesh = BMesh::new();
         let mut prev: Vec<VertId> = Vec::new();
         let mut last_v = 0.0;
-        for (j, &c) in path.iter().enumerate() {
+        for (j, (&c, &(t, u, _))) in path.iter().zip(&frames).enumerate() {
             let i = (j / self.steps).min(last - 1);
             let a = &self.sections[i];
             let b = &self.sections[i + 1];
             let f = (j - i * self.steps) as f32 / self.steps as f32;
             let lerp = |a: f32, b: f32| a + (b - a) * f;
-            let t = (directions[j.saturating_sub(1)] + directions[j.min(directions.len() - 1)]).normalize();
-            let dot = prev_t.dot(t);
-            if t == Vec3::ZERO || dot < -0.99999 {
-                return Err(ModelError::invalid("sweep reverses direction"));
-            }
-            let axis = prev_t.cross(t);
-            let transport = Quat::new(axis.x, axis.y, axis.z, 1.0 + dot).normalized();
-            u = transport.rotate(u);
-            u = (u - t * t.dot(u)).normalize();
-            prev_t = t;
             let width = Quat::angle_axis(lerp(a.twist_deg, b.twist_deg), t).rotate(u);
             let height = t.cross(width);
             let rx = lerp(a.radii[0], b.radii[0]);

@@ -6,6 +6,7 @@ mod check_sheet;
 mod collision;
 mod contours;
 mod core_ops;
+mod curves;
 mod detail;
 mod dynamics;
 mod families;
