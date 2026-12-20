@@ -426,6 +426,14 @@ pub enum RecipeStep {
     MaterialLayer(crate::material_stack::MaterialLayerOp),
     PaintPath(Box<crate::paint_path::PaintPathOp>),
     PackAsset(crate::pack::PackOpts),
+    Field(Box<crate::fields::FieldStep>),
+    GeoGraph(Box<crate::geo_graph::GeoGraph>),
+    Scatter(Box<crate::scatter::ScatterOpts>),
+    Panelize(Box<crate::panelize::PanelizeOpts>),
+    Architecture(Box<crate::arch::ArchOpts>),
+    Foliage(Box<crate::foliage::FoliageOpts>),
+    RouteCable(Box<crate::routing::RoutingOpts>),
+    Damage(Box<crate::damage::DamageOpts>),
     Shrinkwrap {
         #[serde(default)]
         part: Option<String>,
@@ -1225,6 +1233,67 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             details.insert("lods".into(), rep.lods);
             details.insert("texels_per_meter".into(), rep.texels_per_meter.round() as usize);
             "pack_asset"
+        }
+        RecipeStep::Field(step) => {
+            let rep = crate::fields::apply_field_step(doc, step)?;
+            details.insert("evaluated".into(), rep.evaluated);
+            details.insert("affected".into(), rep.affected);
+            "field"
+        }
+        RecipeStep::GeoGraph(graph) => {
+            let rep = crate::geo_graph::eval_geo_graph(doc, graph)?;
+            details.insert("nodes".into(), rep.nodes_evaluated);
+            details.insert("verts".into(), rep.verts);
+            details.insert("faces".into(), rep.faces);
+            "geo_graph"
+        }
+        RecipeStep::Scatter(opts) => {
+            let rep = crate::scatter::apply_scatter(doc, opts)?;
+            details.insert("placed".into(), rep.placed);
+            details.insert("rejected_density".into(), rep.rejected_density);
+            details.insert("rejected_boundary".into(), rep.rejected_boundary);
+            details.insert("rejected_spacing".into(), rep.rejected_spacing);
+            "scatter"
+        }
+        RecipeStep::Panelize(opts) => {
+            let rep = crate::panelize::apply_panelize(doc, opts)?;
+            details.insert("panels".into(), rep.panels);
+            details.insert("seam_faces".into(), rep.seam_faces);
+            details.insert("frame_faces".into(), rep.frame_faces);
+            "panelize"
+        }
+        RecipeStep::Architecture(opts) => {
+            let rep = crate::arch::apply_architecture(doc, opts)?;
+            details.insert("walls".into(), rep.walls);
+            details.insert("floors".into(), rep.floors as usize);
+            details.insert("openings".into(), rep.openings);
+            details.insert("faces".into(), rep.faces);
+            "architecture"
+        }
+        RecipeStep::Foliage(opts) => {
+            let rep = crate::foliage::apply_foliage(doc, opts)?;
+            details.insert("branches".into(), rep.branches);
+            details.insert("leaf_cards".into(), rep.leaf_cards);
+            details.insert("lods_created".into(), rep.lods_created as usize);
+            details.insert("faces".into(), rep.faces);
+            "foliage"
+        }
+        RecipeStep::RouteCable(opts) => {
+            let rep = crate::routing::apply_routing(doc, opts)?;
+            details.insert("path_points".into(), rep.path_points);
+            details.insert("obstacle_pushes".into(), rep.obstacle_pushes);
+            details.insert("brackets".into(), rep.brackets);
+            details.insert("faces".into(), rep.faces);
+            "route_cable"
+        }
+        RecipeStep::Damage(opts) => {
+            let rep = crate::damage::apply_damage(doc, opts)?;
+            details.insert("verts_displaced".into(), rep.verts_displaced);
+            details.insert("chips_applied".into(), rep.chips_applied);
+            details.insert("cracks_applied".into(), rep.cracks_applied);
+            details.insert("dents_applied".into(), rep.dents_applied);
+            details.insert("shards_created".into(), rep.shards_created);
+            "damage"
         }
         RecipeStep::Shrinkwrap { part, target_part, opts } => {
             let target = doc

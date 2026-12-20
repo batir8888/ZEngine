@@ -22,6 +22,7 @@ mod material_stack;
 mod modifiers_sculpt;
 mod motion;
 mod paint_tools;
+mod procedural;
 mod quad_remesh;
 mod reference_fit;
 mod remesh_bool_rig;
