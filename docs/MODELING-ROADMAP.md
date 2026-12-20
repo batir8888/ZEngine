@@ -14,9 +14,7 @@
 
 ### Покраска и стек слоёв
 
-`M-108` (частичный пересчёт затронутых областей, пакетный `PaintBatch`, быстрый `redo`, `edit_paint_revision`, отчёт `dirty_rect` и замеры 1К–4К), `M-62` (редактируемый стек слоёв материала в `.zmodel`, операция `material_layer`, `compare_layer`), `M-102` (обводка кривых M-53, ломаных, швов, тегов и границ выделения `paint_path`, режимы `chain`/`ribbon`/`stretch`, параллельные смещения `offsets`), `M-103` (поканальные `channel_opts`, поворот касательных нормалей, `height_to_normal_scale` и прозрачность `alpha_value` в `pbr_paint`), `M-104` (селекторы масок `color`/`connected`/`faces`/`material`/`uv_island`/`stencil`, режимы кисти маски `add`/`subtract`/`restore`, `expand_px`/`shrink_px`/`feather_px`) и `M-105` (инструменты ретуши `erase`, `restore`, `dodge`, `burn`, `hue_sat`, `heal` с подгонкой тона, `clone_aligned`) реализованы.
-
-- **M-106. Бесшовная покраска в 3D и UV.** Единые операции покраски в 3D и UV с изоляцией детали, проекцией только по видимому и симметрией; автоматическая диагностика швов, растяжения, перекрытий и полей под mip-уровни.
+Все задачи блока выполнены и доступны в рецептах и схеме: `M-108` (частичный пересчёт, `PaintBatch`, быстрый `redo`, `edit_paint_revision`, отчёт `dirty_rect` и замеры 1К–4К), `M-62` (редактируемый стек слоёв материала в `.zmodel`, `material_layer`, `compare_layer`), `M-102` (`paint_path`, `chain`/`ribbon`/`stretch`, `offsets`), `M-103` (`channel_opts`, поворот нормалей, `height_to_normal_scale`, `alpha_value`), `M-104` (`MaskSelector`, `MaskMode`, `expand_px`/`shrink_px`/`feather_px`), `M-105` (`erase`/`restore`/`dodge`/`burn`/`hue_sat`/`heal`, `clone_aligned`) и `M-106` (`PaintSpace::Surface`/`Uv`, `RadialSymmetry`, `diagnose_uv_paint`).
 
 ### Сетка, поверхности и скульптинг
 

@@ -69,8 +69,35 @@ impl Channel {
     }
 }
 
+/// Coordinate space for painting: 3D surface (seamless across UV seams) or direct 2D UV (M-106).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PaintSpace {
+    #[default]
+    Surface,
+    Uv,
+}
+
+/// Pre-paint UV atlas diagnostic report (M-106): seams, stretch, overlaps / mirrored islands, and mip gutters.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct UvPaintDiagnostics {
+    pub faces_checked: usize,
+    pub seam_edges: usize,
+    pub out_of_bounds_faces: usize,
+    pub zero_area_faces: usize,
+    pub overlapping_texels: usize,
+    pub mirrored_overlap_warning: bool,
+    pub mean_stretch: f32,
+    pub max_stretch: f32,
+    pub min_gutter_px: u32,
+    pub mip_gutter_ok: bool,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Paint {
+    #[serde(default)]
+    pub space: PaintSpace,
     #[serde(default)]
     pub channel: Channel,
     /// Optional scalar background for height or roughness.
@@ -459,6 +486,7 @@ fn layers_3d_bounds(layers: &[Layer], projector: Option<&crate::screen::Projecto
                         | Tool::HueSat
                 ) || s.wear.is_some()
                     || s.decal.is_some()
+                    || s.path.radial_symmetry.is_some()
                     || s.path.points.is_empty()
                 {
                     return false;
@@ -518,6 +546,7 @@ fn rasterize_samples(
     faces: &[FaceId],
     size: u32,
     projector: Option<&crate::screen::Projector>,
+    space: PaintSpace,
     bounds: Option<Aabb>,
 ) -> Result<Rasterized> {
     let mut samples = Vec::new();
@@ -593,13 +622,19 @@ fn rasterize_samples(
                         }
                     }
                     let sn = (n[0] * u + n[1] * v + n[2] * w).normalize();
-                    let (sample, alpha) = if let Some(camera) = projector {
+                    let (sample, alpha, sn_out) = if space == PaintSpace::Uv {
+                        (
+                            Vec3::new((x as f32 + 0.5) / size as f32, (y as f32 + 0.5) / size as f32, 0.0),
+                            1.0,
+                            Vec3::FORWARD,
+                        )
+                    } else if let Some(camera) = projector {
                         let Some(pixel) = camera.project(point) else { continue };
-                        pixel
+                        (pixel.0, pixel.1, sn)
                     } else {
-                        (point, 1.)
+                        (point, 1., sn)
                     };
-                    let texel = Texel { face: fid, p: sample, n: sn };
+                    let texel = Texel { face: fid, p: sample, n: sn_out };
                     samples.push(composite::Sample { x, y, texel, stencil: alpha });
                 }
             }
@@ -665,8 +700,8 @@ fn raster(
     let rast = if let Some(r) = precomputed {
         r
     } else {
-        let bounds = layers_3d_bounds(&opts.layers, projector);
-        owned = rasterize_samples(mesh, faces, opts.size, projector, bounds)?;
+        let bounds = if opts.space == PaintSpace::Uv { None } else { layers_3d_bounds(&opts.layers, projector) };
+        owned = rasterize_samples(mesh, faces, opts.size, projector, opts.space, bounds)?;
         &owned
     };
     let (count, dirty) = composite::apply(mesh, opts, img, projector, &rast.samples, cache)?;
@@ -1113,6 +1148,8 @@ pub struct PbrPaint {
     #[serde(default)]
     pub material: u16,
     #[serde(default)]
+    pub space: PaintSpace,
+    #[serde(default)]
     pub frame: Option<crate::screen::Frame>,
     #[serde(default = "size")]
     pub size: u32,
@@ -1223,8 +1260,12 @@ impl PbrPaint {
                 layers: vec![],
                 clip: None,
             };
-            let bounds = layers_3d_bounds(std::slice::from_ref(&sample_layer), projector.as_ref());
-            rasterize_samples(mesh, &faces, self.size, projector.as_ref(), bounds)?
+            let bounds = if self.space == PaintSpace::Uv {
+                None
+            } else {
+                layers_3d_bounds(std::slice::from_ref(&sample_layer), projector.as_ref())
+            };
+            rasterize_samples(mesh, &faces, self.size, projector.as_ref(), self.space, bounds)?
         };
 
         let mut dirty_union = DirtyRect::empty();
@@ -1296,6 +1337,7 @@ impl PbrPaint {
                 clip: None,
             };
             let opts = Paint {
+                space: self.space,
                 channel,
                 material,
                 base: None,
@@ -1412,6 +1454,7 @@ impl PbrPaint {
                 lightness: 0.0,
             };
             let opts = Paint {
+                space: self.space,
                 channel: Channel::Occlusion,
                 material,
                 base: None,
@@ -1534,4 +1577,183 @@ pub fn height_map_to_normal(height: &RgbImage, scale: f32) -> RgbImage {
         let n = Vec3::new(-dx * scale, -dy * scale, 1.0).normalize();
         Rgb([(0.5 + 0.5 * n.x) * 255.0, (0.5 + 0.5 * n.y) * 255.0, (0.5 + 0.5 * n.z) * 255.0].map(|v| v.round() as u8))
     })
+}
+
+/// Diagnoses UV readiness before painting (M-106): detects UV seams, area stretch distortion,
+/// overlapping / mirrored UV islands (warning that painting one side modifies both), and mip gutter clearance.
+pub fn diagnose_uv_paint(mesh: &BMesh, material: u16, size: u32, padding: u32) -> UvPaintDiagnostics {
+    let faces: Vec<FaceId> = mesh.face_ids().filter(|&f| mesh.face(f).unwrap().material == material).collect();
+    let mut diag = UvPaintDiagnostics { faces_checked: faces.len(), min_gutter_px: u32::MAX, ..Default::default() };
+    if faces.is_empty() || size == 0 {
+        return diag;
+    }
+
+    // 1. Count UV seam edges (marked seam or discontinuous corner UVs between adjacent faces).
+    for eid in mesh.edge_ids() {
+        let ef = mesh.edge_faces(eid);
+        if ef.len() == 2 && ef.iter().all(|&f| mesh.face(f).unwrap().material == material) {
+            let e = mesh.edge(eid).unwrap();
+            let fa = mesh.face(ef[0]).unwrap();
+            let fb = mesh.face(ef[1]).unwrap();
+            let uv_of = |face: &crate::bmesh::Face, v: crate::VertId| {
+                face.verts.iter().position(|&id| id == v).map(|i| face.loops[i].uv)
+            };
+            let discontinuous =
+                match (uv_of(fa, e.verts[0]), uv_of(fa, e.verts[1]), uv_of(fb, e.verts[0]), uv_of(fb, e.verts[1])) {
+                    (Some(a0), Some(a1), Some(b0), Some(b1)) => {
+                        (a0.x - b0.x).hypot(a0.y - b0.y) > 1e-4 || (a1.x - b1.x).hypot(a1.y - b1.y) > 1e-4
+                    }
+                    _ => false,
+                };
+            if e.seam || discontinuous {
+                diag.seam_edges += 1;
+            }
+        }
+    }
+
+    // 2. Rasterize face IDs onto an atlas grid to detect overlaps/mirrored islands, OOB, stretch, and gutter spacing.
+    let probe_size = size.min(512);
+    let mut owner = vec![u32::MAX; (probe_size * probe_size) as usize];
+    let mut densities = Vec::new();
+    for &fid in &faces {
+        let face = mesh.face(fid).unwrap();
+        let normal = mesh.face_normal(fid);
+        let mut oob = false;
+        let mut uv_area_sum = 0.0f32;
+        let mut area_3d_sum = 0.0f32;
+        for ids in triangulate_polygon_indices(mesh, &face.verts, normal) {
+            let [a, b, c] = ids.map(|i| face.loops[i].uv * probe_size as f32);
+            if [a, b, c].iter().any(|pt| {
+                pt.x < -0.001 || pt.x > probe_size as f32 + 0.001 || pt.y < -0.001 || pt.y > probe_size as f32 + 0.001
+            }) {
+                oob = true;
+            }
+            let area_uv = cross(b - a, c - a).abs() * 0.5;
+            uv_area_sum += area_uv;
+            let [p0, p1, p2] = ids.map(|i| mesh.pos(face.verts[i]));
+            area_3d_sum += (p1 - p0).cross(p2 - p0).length() * 0.5;
+            if area_uv < 1e-6 {
+                continue;
+            }
+            let area = cross(b - a, c - a);
+            let min_x = a.x.min(b.x).min(c.x).floor().max(0.0) as u32;
+            let max_x = (a.x.max(b.x).max(c.x).ceil() as u32).min(probe_size);
+            let min_y = a.y.min(b.y).min(c.y).floor().max(0.0) as u32;
+            let max_y = (a.y.max(b.y).max(c.y).ceil() as u32).min(probe_size);
+            for y in min_y..max_y {
+                for x in min_x..max_x {
+                    let pt = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let u = cross(b - pt, c - pt) / area;
+                    let v = cross(c - pt, a - pt) / area;
+                    let w = 1.0 - u - v;
+                    if u.min(v).min(w) > 1e-4 {
+                        let idx = (y * probe_size + x) as usize;
+                        if owner[idx] != u32::MAX && owner[idx] != fid.0 {
+                            diag.overlapping_texels += 1;
+                        } else {
+                            owner[idx] = fid.0;
+                        }
+                    }
+                }
+            }
+        }
+        if oob {
+            diag.out_of_bounds_faces += 1;
+        }
+        if uv_area_sum < 1e-6 {
+            diag.zero_area_faces += 1;
+        } else if area_3d_sum > 1e-8 {
+            densities.push((uv_area_sum / area_3d_sum).sqrt());
+        }
+    }
+
+    if !densities.is_empty() {
+        densities.sort_by(|a, b| a.total_cmp(b));
+        let med = densities[densities.len() / 2].max(1e-6);
+        let mut sum_s = 0.0f32;
+        let mut max_s = 1.0f32;
+        for &d in &densities {
+            let ratio = (d / med).max(med / d.max(1e-6));
+            sum_s += ratio;
+            max_s = max_s.max(ratio);
+        }
+        diag.mean_stretch = sum_s / densities.len() as f32;
+        diag.max_stretch = max_s;
+    }
+
+    // 3. Estimate mip gutter clearance between disconnected UV islands.
+    let mut island_of: FastMap<u32, u32> = FastMap::default();
+    let mut next_island = 0u32;
+    for &fid in &faces {
+        if island_of.contains_key(&fid.0) {
+            continue;
+        }
+        let iid = next_island;
+        next_island += 1;
+        let mut q = std::collections::VecDeque::new();
+        island_of.insert(fid.0, iid);
+        q.push_back(fid);
+        while let Some(cur) = q.pop_front() {
+            for eid in mesh.face_edges(cur) {
+                if mesh.edge(eid).is_some_and(|e| e.seam) {
+                    continue;
+                }
+                for &nf in mesh.edge_faces(eid) {
+                    if nf != cur && !island_of.contains_key(&nf.0) && mesh.face(nf).unwrap().material == material {
+                        island_of.insert(nf.0, iid);
+                        q.push_back(nf);
+                    }
+                }
+            }
+        }
+    }
+    let scale_factor = (size as f32 / probe_size as f32).max(1.0);
+    let check_r = ((padding.max(2) as f32 / scale_factor).ceil() as i32).clamp(1, 16);
+    let mut min_gap = u32::MAX;
+    if next_island > 1 {
+        for y in 0..probe_size as i32 {
+            for x in 0..probe_size as i32 {
+                let f0 = owner[(y * probe_size as i32 + x) as usize];
+                if f0 == u32::MAX {
+                    continue;
+                }
+                let i0 = island_of[&f0];
+                for dy in -check_r..=check_r {
+                    for dx in -check_r..=check_r {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx >= 0 && ny >= 0 && nx < probe_size as i32 && ny < probe_size as i32 {
+                            let f1 = owner[(ny * probe_size as i32 + nx) as usize];
+                            if f1 != u32::MAX && island_of[&f1] != i0 {
+                                let dist_px = ((dx.abs().max(dy.abs()) as f32) * scale_factor).round() as u32;
+                                min_gap = min_gap.min(dist_px);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    diag.min_gutter_px = if min_gap == u32::MAX { size } else { min_gap };
+    diag.mip_gutter_ok = diag.min_gutter_px >= padding.saturating_mul(2).max(2);
+    diag.mirrored_overlap_warning = diag.overlapping_texels > 0;
+    if diag.mirrored_overlap_warning {
+        diag.warnings.push(format!(
+            "overlapping/mirrored UV islands ({} texels): painting one side will modify both sides",
+            diag.overlapping_texels
+        ));
+    }
+    if !diag.mip_gutter_ok {
+        diag.warnings.push(format!(
+            "UV island gutter ({}px) is smaller than recommended mip padding ({}px)",
+            diag.min_gutter_px,
+            padding.saturating_mul(2)
+        ));
+    }
+    if diag.out_of_bounds_faces > 0 {
+        diag.warnings.push(format!("{} faces have UVs outside [0, 1]", diag.out_of_bounds_faces));
+    }
+    if diag.max_stretch > 4.0 {
+        diag.warnings.push(format!("high UV stretch detected (max {:.2}x)", diag.max_stretch));
+    }
+    diag
 }

@@ -111,6 +111,7 @@ impl Decal {
                 pressure: vec![],
                 radii: vec![],
                 symmetry: None,
+                radial_symmetry: None,
                 facing: None,
             },
             tool: Tool::Brush,
@@ -142,6 +143,7 @@ impl Decal {
             clip: None,
         };
         let paint = Paint {
+            space: super::PaintSpace::Surface,
             channel: self.channel,
             base_value: None,
             level: None,

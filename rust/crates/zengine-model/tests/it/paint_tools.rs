@@ -526,3 +526,83 @@ fn retouch_erase_dodge_burn_huesat_heal_and_fixed_vs_aligned_clone() {
     // Heal preserves destination's darker local tone rather than overwriting with bright 240.
     assert!(cimg.get_pixel(96, 64).0[0] < 200, "heal must match destination local tone");
 }
+
+#[test]
+fn seamless_3d_cylinder_uv_space_paint_radial_symmetry_and_diagnostics() {
+    // 1. Cylinder seam test: 3D stroke crossing the UV seam (x = +0.5, y = 0, z = 0) paints both UV halves seamlessly!
+    let mut doc = ModelDocument::new("Cyl");
+    let cyl = zengine_model::primitives::cylinder(
+        0.5,
+        0.5,
+        1.0,
+        16,
+        2,
+        zengine_model::primitives::CapMode::Open,
+        zengine_model::primitives::CapMode::Open,
+        zengine_math::Vec3::ZERO,
+    )
+    .unwrap();
+    doc.parts.push(zengine_model::ModelPart::new("Barrel", cyl));
+
+    let diag = zengine_model::paint::diagnose_uv_paint(&doc.parts[0].mesh, 0, 128, 3);
+    assert!(diag.seam_edges > 0, "cylinder barrel must report its UV seam");
+    assert!(!diag.mirrored_overlap_warning, "unwrapped cylinder has no overlapping UVs");
+
+    // Paint directly across the seam in 3D surface space with 4-way radial symmetry around Y!
+    op(
+        &mut doc,
+        json!({
+            "op": "pbr_paint", "part": "Barrel", "size": 128,
+            "points": [[0.5, 0.0, -0.05], [0.5, 0.0, 0.05]],
+            "radius": 0.14, "hardness": 1.0,
+            "radial_symmetry": { "axis": "y", "count": 4 },
+            "albedo": [240, 40, 40]
+        }),
+    )
+    .unwrap();
+    let img = map_image(&doc, 0, Channel::Albedo).unwrap();
+    // Both left (u ~ 0.0) and right (u ~ 1.0) halves of the UV seam must show the red stroke,
+    // plus the 4 radial copies around the barrel!
+    let left_hit = (0..6).any(|x| img.get_pixel(x, 64).0[0] > 200 && img.get_pixel(x, 64).0[2] < 80);
+    let right_hit = (122..128).any(|x| img.get_pixel(x, 64).0[0] > 200 && img.get_pixel(x, 64).0[2] < 80);
+    let mid_hit = (60..68).any(|x| img.get_pixel(x, 64).0[0] > 200 && img.get_pixel(x, 64).0[2] < 80);
+    assert!(left_hit && right_hit, "3D stroke across cylinder seam must paint both UV halves");
+    assert!(mid_hit, "4-way radial symmetry must paint opposite side at u=0.5");
+
+    // 2. Direct 2D UV-space painting (`space: "uv"`).
+    op(
+        &mut doc,
+        json!({
+            "op": "pbr_paint", "part": "Barrel", "size": 128,
+            "space": "uv",
+            "points": [[0.25, 0.25, 0.0]],
+            "radius": 0.08, "hardness": 1.0,
+            "albedo": [20, 220, 40]
+        }),
+    )
+    .unwrap();
+    let img2 = map_image(&doc, 0, Channel::Albedo).unwrap();
+    let uv_px = img2.get_pixel(32, 32).0;
+    assert!(uv_px[1] > 200 && uv_px[0] < 60, "UV-space paint must hit exact texel (32,32), got {uv_px:?}");
+
+    // 3. Mirrored / stacked UV islands diagnostic warns upfront that both sides will be modified.
+    let mut mirrored = zengine_model::BMesh::new();
+    let v0 = mirrored.add_vert(zengine_math::Vec3::new(-1.0, 0.0, 0.0));
+    let v1 = mirrored.add_vert(zengine_math::Vec3::new(0.0, 0.0, 0.0));
+    let v2 = mirrored.add_vert(zengine_math::Vec3::new(0.0, 1.0, 0.0));
+    let v3 = mirrored.add_vert(zengine_math::Vec3::new(-1.0, 1.0, 0.0));
+    let v4 = mirrored.add_vert(zengine_math::Vec3::new(1.0, 0.0, 0.0));
+    let v5 = mirrored.add_vert(zengine_math::Vec3::new(1.0, 1.0, 0.0));
+    let uvs = [
+        zengine_model::LoopData { uv: zengine_math::Vec2::new(0.1, 0.1), uv1: zengine_math::Vec2::default() },
+        zengine_model::LoopData { uv: zengine_math::Vec2::new(0.9, 0.1), uv1: zengine_math::Vec2::default() },
+        zengine_model::LoopData { uv: zengine_math::Vec2::new(0.9, 0.9), uv1: zengine_math::Vec2::default() },
+        zengine_model::LoopData { uv: zengine_math::Vec2::new(0.1, 0.9), uv1: zengine_math::Vec2::default() },
+    ];
+    mirrored.add_face(&[v0, v1, v2, v3], Some(&uvs), 0, true).unwrap();
+    mirrored.add_face(&[v1, v4, v5, v2], Some(&uvs), 0, true).unwrap();
+    let mdiag = zengine_model::paint::diagnose_uv_paint(&mirrored, 0, 128, 3);
+    assert!(mdiag.mirrored_overlap_warning, "stacked/mirrored UV islands must trigger overlap warning");
+    assert!(mdiag.overlapping_texels > 100);
+    assert!(!mdiag.warnings.is_empty());
+}

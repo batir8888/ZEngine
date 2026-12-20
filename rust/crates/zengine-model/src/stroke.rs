@@ -17,6 +17,46 @@ pub enum Distance {
     Surface,
 }
 
+/// Radial (rotational) symmetry for 3D brushes (M-106).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct RadialSymmetry {
+    pub axis: Axis,
+    pub count: u32,
+    #[serde(default)]
+    pub center: [f32; 3],
+}
+
+impl RadialSymmetry {
+    pub fn rotate(&self, p: Vec3, step: u32) -> Vec3 {
+        if self.count <= 1 || step == 0 {
+            return p;
+        }
+        let c = Vec3::new(self.center[0], self.center[1], self.center[2]);
+        let d = p - c;
+        let angle = std::f32::consts::TAU * (step as f32 / self.count as f32);
+        let (s, cs) = angle.sin_cos();
+        let r = match self.axis {
+            Axis::X => Vec3::new(d.x, d.y * cs - d.z * s, d.y * s + d.z * cs),
+            Axis::Y => Vec3::new(d.x * cs + d.z * s, d.y, -d.x * s + d.z * cs),
+            Axis::Z => Vec3::new(d.x * cs - d.y * s, d.x * s + d.y * cs, d.z),
+        };
+        c + r
+    }
+
+    pub fn rotate_dir(&self, d: Vec3, step: u32) -> Vec3 {
+        if self.count <= 1 || step == 0 {
+            return d;
+        }
+        let angle = std::f32::consts::TAU * (step as f32 / self.count as f32);
+        let (s, cs) = angle.sin_cos();
+        match self.axis {
+            Axis::X => Vec3::new(d.x, d.y * cs - d.z * s, d.y * s + d.z * cs),
+            Axis::Y => Vec3::new(d.x * cs + d.z * s, d.y, -d.x * s + d.z * cs),
+            Axis::Z => Vec3::new(d.x * cs - d.y * s, d.x * s + d.y * cs, d.z),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct BrushPath {
     #[serde(default)]
@@ -35,6 +75,8 @@ pub struct BrushPath {
     pub falloff: Falloff,
     #[serde(default)]
     pub symmetry: Option<Axis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radial_symmetry: Option<RadialSymmetry>,
     /// Reject opposing normals, e.g. the far wall of a thin shell.
     #[serde(default)]
     pub facing: Option<[f32; 3]>,
@@ -60,12 +102,30 @@ impl BrushPath {
         if self.facing.is_some_and(|a| !a.iter().all(|n| n.is_finite()) || v(a).length() < 1e-8) {
             return Err(ModelError::invalid("facing must be a non-zero direction"));
         }
+        if let Some(rs) = self.radial_symmetry
+            && !(2..=64).contains(&rs.count)
+        {
+            return Err(ModelError::invalid("radial_symmetry count must be in 2..=64"));
+        }
         Ok(())
     }
 
     pub fn sample(&self, p: Vec3, normal: Vec3) -> f32 {
-        let w = self.weight(p, normal);
-        if let Some(axis) = self.symmetry { w.max(self.weight(axis.mirror(p), axis.mirror(normal))) } else { w }
+        let mut w = self.weight(p, normal);
+        if let Some(axis) = self.symmetry {
+            w = w.max(self.weight(axis.mirror(p), axis.mirror(normal)));
+        }
+        if let Some(rs) = self.radial_symmetry {
+            for k in 1..rs.count {
+                let rp = rs.rotate(p, k);
+                let rn = rs.rotate_dir(normal, k);
+                w = w.max(self.weight(rp, rn));
+                if let Some(axis) = self.symmetry {
+                    w = w.max(self.weight(axis.mirror(rp), axis.mirror(rn)));
+                }
+            }
+        }
+        w
     }
 
     fn weight(&self, p: Vec3, normal: Vec3) -> f32 {
