@@ -1352,6 +1352,32 @@ impl EditorApp {
                     ops::run_assets(&mut ws, m.name, &p)
                 };
                 if res.is_ok() && m.mutates && !p.bool("dryRun") {
+                    if m.name.starts_with("model.") {
+                        let synced = {
+                            let mut db = self.engine.db().borrow_mut();
+                            let guid = target_asset
+                                .as_deref()
+                                .and_then(|t| {
+                                    db.find_by_path(t).or_else(|| db.find_by_guid(zengine_core::Guid::parse(t)))
+                                })
+                                .map(|rec| rec.guid.to_string());
+                            if let Some(guid) = guid {
+                                let mut scene = self.engine.scene().borrow_mut();
+                                let n = zengine_anim::sync_model_instances(&mut db, &mut scene, &guid);
+                                let now = db.asset_file_stamp(&guid);
+                                if now != 0 {
+                                    self.model_sync_stamps.insert(guid, now);
+                                }
+                                n
+                            } else {
+                                0
+                            }
+                        };
+                        self.panels.zmodel_summary_stamp = 0;
+                        if synced > 0 {
+                            self.engine.mark_scene_dirty();
+                        }
+                    }
                     self.emit_event(
                         "asset.changed",
                         meta.agent_id.as_deref(),

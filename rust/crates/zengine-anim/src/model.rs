@@ -4,7 +4,7 @@
 //! Sub-assets of a model are addressed with references of the form `"<model guid>#<kind><index>"`:
 //!   `#m<mesh>.<primitive>` mesh primitive, `#m<mesh>` combined skinned mesh, `#mat<i>` material, `#tex<i>` texture, `#anim<i>` animation clip.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1611,8 +1611,18 @@ pub fn instantiate_model(
 ) -> Option<ObjectId> {
     let model = crate::load_model(db, model_ref)?;
     let settings = model_import_settings(db, &db.path_from_ref(model_ref));
-
     let container = scene.create(&model.name, parent);
+    populate_model_container(scene, &model, &settings, model_ref, container);
+    Some(container)
+}
+
+fn populate_model_container(
+    scene: &mut Scene,
+    model: &ModelData,
+    settings: &ModelImportSettings,
+    model_ref: &str,
+    container: ObjectId,
+) {
     let mut node_objects: Vec<Option<ObjectId>> = vec![None; model.nodes.len()];
 
     fn build(scene: &mut Scene, model: &ModelData, objs: &mut [Option<ObjectId>], ni: usize, parent: ObjectId) {
@@ -1633,7 +1643,7 @@ pub fn instantiate_model(
         }
     }
     for &root in &model.roots {
-        build(scene, &model, &mut node_objects, root, container);
+        build(scene, model, &mut node_objects, root, container);
     }
 
     let mut renderers = vec![Vec::new(); model.nodes.len()];
@@ -1721,7 +1731,7 @@ pub fn instantiate_model(
         }
     }
 
-    model.dynamics.instantiate(&model, scene, container, &node_objects, &renderers);
+    model.dynamics.instantiate(model, scene, container, &node_objects, &renderers);
     // All levels animate under a common root. The renderer selects a level
     // without enabling/disabling the objects or rebuilding their Animator.
     for family in &model.lod_groups {
@@ -1746,7 +1756,273 @@ pub fn instantiate_model(
         let character = if model.character.is_some() { model_ref.to_owned() } else { String::new() };
         scene.add(container, Animator { clip: clip.unwrap_or_default(), character, ..Default::default() });
     }
-    Some(container)
+}
+
+/// Extracts the base model asset reference from a sub-asset reference (`"<guid>#m0.0"` -> `"<guid>"`).
+fn model_ref_from_sub(sub: &str) -> Option<&str> {
+    let (base, rest) = sub.split_once('#')?;
+    if !base.is_empty() && !rest.is_empty() { Some(base) } else { None }
+}
+
+/// Returns all unique model asset references currently referenced by objects in `scene`.
+pub fn referenced_model_refs(scene: &Scene) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push = |r: &str| {
+        if !r.is_empty() && seen.insert(r.to_owned()) {
+            out.push(r.to_owned());
+        }
+    };
+    for &id in scene.objects() {
+        if let Some(mr) = scene.get_component::<MeshRenderer>(id)
+            && let Some(base) = model_ref_from_sub(&mr.mesh)
+        {
+            push(base);
+        }
+        if let Some(smr) = scene.get_component::<SkinnedMeshRenderer>(id)
+            && let Some(base) = model_ref_from_sub(&smr.mesh)
+        {
+            push(base);
+        }
+        if let Some(anim) = scene.get_component::<Animator>(id) {
+            if let Some(base) = model_ref_from_sub(&anim.clip) {
+                push(base);
+            }
+            if !anim.character.is_empty() {
+                push(&anim.character);
+            }
+        }
+    }
+    out
+}
+
+fn object_references_model(scene: &Scene, id: ObjectId, prefix: &str, model_ref: &str) -> bool {
+    if let Some(mr) = scene.get_component::<MeshRenderer>(id)
+        && (mr.mesh.starts_with(prefix) || mr.material.starts_with(prefix))
+    {
+        return true;
+    }
+    if let Some(smr) = scene.get_component::<SkinnedMeshRenderer>(id)
+        && (smr.mesh.starts_with(prefix) || smr.material.starts_with(prefix))
+    {
+        return true;
+    }
+    if let Some(anim) = scene.get_component::<Animator>(id)
+        && (anim.clip.starts_with(prefix) || anim.character == model_ref)
+    {
+        return true;
+    }
+    false
+}
+
+fn subtree_references_model(scene: &Scene, root: ObjectId, prefix: &str, model_ref: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if object_references_model(scene, id, prefix, model_ref) {
+            return true;
+        }
+        if let Some(go) = scene.get(id) {
+            stack.extend_from_slice(go.children());
+        }
+    }
+    false
+}
+
+fn collect_bone_refs_in_subtree(scene: &Scene, root: ObjectId, prefix: &str, out: &mut HashSet<ObjectId>) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if let Some(smr) = scene.get_component::<SkinnedMeshRenderer>(id)
+            && smr.mesh.starts_with(prefix)
+            && let Some(arr) = smr.bones.as_array()
+        {
+            for item in arr {
+                if let Some(bid) = item.get("$ref").and_then(Json::as_u64).and_then(|v| ObjectId::try_from(v).ok()) {
+                    out.insert(bid);
+                }
+            }
+        }
+        if let Some(go) = scene.get(id) {
+            stack.extend_from_slice(go.children());
+        }
+    }
+}
+
+fn subtree_contains_any(scene: &Scene, root: ObjectId, targets: &HashSet<ObjectId>) -> bool {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if targets.contains(&id) {
+            return true;
+        }
+        if let Some(go) = scene.get(id) {
+            stack.extend_from_slice(go.children());
+        }
+    }
+    false
+}
+
+/// Synchronizes all instantiated occurrences of `model_ref` in `scene` with the latest imported `ModelData`.
+///
+/// For each model container created by [`instantiate_model`], its Transform, name, tags, custom components,
+/// and unrelated user child objects are preserved while the model's generated child hierarchy is rebuilt.
+/// Standalone objects with a `MeshRenderer` / `SkinnedMeshRenderer` referencing `model_ref` are also counted
+/// (their mesh/material references automatically resolve to the freshly loaded sub-assets after invalidation).
+///
+/// Returns the number of synced model instances / standalone objects.
+pub fn sync_model_instances(db: &mut AssetDatabase, scene: &mut Scene, model_ref: &str) -> usize {
+    let Some(model) = crate::load_model(db, model_ref) else {
+        return 0;
+    };
+    let settings = model_import_settings(db, &db.path_from_ref(model_ref));
+    let prefix = format!("{model_ref}#");
+
+    // Collect every object in the scene that directly references this model.
+    let mut ref_objs: Vec<ObjectId> = Vec::new();
+    for &id in scene.objects() {
+        if object_references_model(scene, id, &prefix, model_ref) {
+            ref_objs.push(id);
+        }
+    }
+    if ref_objs.is_empty() {
+        return 0;
+    }
+
+    // Identify container roots: the highest ancestor of a model renderer that itself does not carry
+    // a MeshRenderer/SkinnedMeshRenderer for this model (the container created by `instantiate_model`).
+    let mut containers: Vec<ObjectId> = Vec::new();
+    let mut container_set: HashSet<ObjectId> = HashSet::new();
+    let mut standalone_count = 0usize;
+
+    for &id in &ref_objs {
+        let is_renderer = scene.get_component::<MeshRenderer>(id).is_some_and(|mr| mr.mesh.starts_with(&prefix))
+            || scene.get_component::<SkinnedMeshRenderer>(id).is_some_and(|smr| smr.mesh.starts_with(&prefix));
+        if !is_renderer {
+            // Could be an Animator on the container itself; check if its children reference the model.
+            if let Some(go) = scene.get(id)
+                && go.children().iter().any(|&c| subtree_references_model(scene, c, &prefix, model_ref))
+                && container_set.insert(id)
+            {
+                containers.push(id);
+            }
+            continue;
+        }
+        // Walk up to find the nearest parent that acts as a model container (no renderer of this model).
+        let mut cur = scene.transform(id).parent();
+        let mut found_container = None;
+        while let Some(p) = cur {
+            let parent_is_model_renderer =
+                scene.get_component::<MeshRenderer>(p).is_some_and(|mr| mr.mesh.starts_with(&prefix))
+                    || scene.get_component::<SkinnedMeshRenderer>(p).is_some_and(|smr| smr.mesh.starts_with(&prefix));
+            if !parent_is_model_renderer {
+                found_container = Some(p);
+                break;
+            }
+            cur = scene.transform(p).parent();
+        }
+        if let Some(c) = found_container {
+            if container_set.insert(c) {
+                containers.push(c);
+            }
+        } else {
+            standalone_count += 1;
+        }
+    }
+
+    // Exclude any candidate container that is a descendant of another candidate container.
+    let containers: Vec<ObjectId> = containers
+        .into_iter()
+        .filter(|&c| {
+            let mut p = scene.transform(c).parent();
+            while let Some(anc) = p {
+                if container_set.contains(&anc) {
+                    return false;
+                }
+                p = scene.transform(anc).parent();
+            }
+            true
+        })
+        .collect();
+
+    let mut synced = standalone_count;
+    for container in containers {
+        let Some(children) = scene.get(container).map(|go| go.children().to_vec()) else {
+            continue;
+        };
+        let mut bone_targets = HashSet::new();
+        for &c in &children {
+            collect_bone_refs_in_subtree(scene, c, &prefix, &mut bone_targets);
+        }
+        let mut to_destroy = Vec::new();
+        for &c in &children {
+            let is_model_child = subtree_references_model(scene, c, &prefix, model_ref)
+                || (!bone_targets.is_empty() && subtree_contains_any(scene, c, &bone_targets));
+            if is_model_child {
+                to_destroy.push(c);
+            }
+        }
+        for c in to_destroy {
+            scene.destroy_immediate(c);
+        }
+
+        // Remove auto-generated LodGroup / Animator on the container that referenced this model before repopulating.
+        let comps_to_remove: Vec<ObjectId> = scene
+            .get(container)
+            .map(|go| {
+                go.components()
+                    .iter()
+                    .copied()
+                    .filter(|&cid| {
+                        scene.get_as::<LodGroup>(cid).is_some()
+                            || scene
+                                .get_as::<Animator>(cid)
+                                .is_some_and(|a| a.clip.starts_with(&prefix) || a.character == model_ref)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for cid in comps_to_remove {
+            scene.remove_component(cid);
+        }
+
+        populate_model_container(scene, &model, &settings, model_ref, container);
+        synced += 1;
+    }
+
+    synced
+}
+
+/// Detects model assets (`.zmodel`, `.glb`, `.gltf`, `.fbx`) referenced in `scene` whose source files changed
+/// on disk, invalidates their cached imports in `db`, and re-synchronizes their scene instances.
+///
+/// Returns the list of model asset references that were reloaded.
+pub fn check_for_model_changes(
+    db: &mut AssetDatabase,
+    scene: &mut Scene,
+    stamps: &mut HashMap<String, u64>,
+) -> Vec<String> {
+    let refs = referenced_model_refs(scene);
+    if refs.is_empty() {
+        return Vec::new();
+    }
+    let mut reloaded = Vec::new();
+    for r in refs {
+        let now = db.asset_file_stamp(&r);
+        if now == 0 {
+            continue;
+        }
+        match stamps.get(&r) {
+            None => {
+                stamps.insert(r, now);
+                continue;
+            }
+            Some(&prev) if prev == now => continue,
+            _ => {}
+        }
+        db.invalidate_asset(&r);
+        sync_model_instances(db, scene, &r);
+        stamps.insert(r.clone(), now);
+        reloaded.push(r);
+    }
+    reloaded
 }
 
 #[cfg(test)]
@@ -1827,5 +2103,79 @@ mod tests {
         };
         let combined = model.combined_static_mesh().expect("combined mesh");
         assert!(Arc::ptr_eq(&combined, &tri));
+    }
+
+    #[test]
+    fn sync_model_instances_rebuilds_children_preserving_root_transform_and_user_children() {
+        fn test_zmodel_loader(path: &Path, name: &str) -> Result<ModelData, String> {
+            let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+            let count = if text.contains("v2") { 2 } else { 1 };
+            let mut nodes = Vec::new();
+            let mut meshes = Vec::new();
+            let mut roots = Vec::new();
+            for i in 0..count {
+                roots.push(i);
+                nodes.push(ModelNode { name: format!("Part{i}"), mesh: Some(i), ..Default::default() });
+                meshes.push(ModelMesh {
+                    name: format!("Mesh{i}"),
+                    primitives: vec![ModelPrimitive { mesh: Some(unit_tri(i as f32)), material: None }],
+                });
+            }
+            Ok(ModelData { name: name.to_owned(), roots, nodes, meshes, ..Default::default() })
+        }
+
+        crate::register_zmodel_loader(test_zmodel_loader);
+
+        let dir = std::env::temp_dir().join(format!("zengine_m110_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets_dir = dir.join("Assets");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        let model_path = assets_dir.join("prop.zmodel");
+        std::fs::write(&model_path, "v1").unwrap();
+
+        let mut db = AssetDatabase::default();
+        crate::install(&mut db);
+        db.set_project_root(&dir);
+        db.refresh();
+        let guid = db.find_by_path("Assets/prop.zmodel").expect("zmodel record").guid.to_string();
+
+        let mut scene = Scene::default();
+        let container = instantiate_model(&mut db, &mut scene, &guid, None).expect("instantiate");
+        {
+            let mut t = scene.transform_mut(container);
+            t.local_position = Vec3::new(3.0, 4.0, 5.0);
+        }
+        let user_child = scene.create("UserLight", Some(container));
+
+        let mut stamps = HashMap::new();
+        // Initial scan records baseline stamp and does not trigger reload.
+        assert!(check_for_model_changes(&mut db, &mut scene, &mut stamps).is_empty());
+
+        // Simulate external rebuild on disk with a bumped mtime.
+        std::fs::write(&model_path, "v2_updated_model_contents").unwrap();
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        std::fs::File::options().write(true).open(&model_path).unwrap().set_modified(future).unwrap();
+
+        let reloaded = check_for_model_changes(&mut db, &mut scene, &mut stamps);
+        assert_eq!(reloaded, vec![guid.clone()]);
+
+        // Root transform and user child must survive untouched.
+        assert_eq!(scene.transform(container).local_position, Vec3::new(3.0, 4.0, 5.0));
+        assert!(scene.get(user_child).is_some(), "unrelated user child must be preserved");
+
+        // Model children should now reflect v2 (2 mesh renderers: Part0 and Part1).
+        let mesh_refs: Vec<String> = scene
+            .get(container)
+            .unwrap()
+            .children()
+            .iter()
+            .filter_map(|&cid| scene.get_component::<MeshRenderer>(cid).map(|mr| mr.mesh.clone()))
+            .collect();
+        assert_eq!(mesh_refs, vec![format!("{guid}#m0.0"), format!("{guid}#m1.0")]);
+
+        // Subsequent check with no further disk edits is a no-op.
+        assert!(check_for_model_changes(&mut db, &mut scene, &mut stamps).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

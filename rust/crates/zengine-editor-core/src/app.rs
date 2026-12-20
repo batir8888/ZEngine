@@ -704,6 +704,8 @@ pub struct EditorApp {
     asset_watcher: DirectoryWatcher,
     pub pending_asset_changes: bool,
     pub pending_script_changes: bool,
+    /// Last synced file stamps for model assets referenced in the open scene (`.zmodel`, `.glb`, `.gltf`, `.fbx`).
+    pub model_sync_stamps: HashMap<String, u64>,
     last_full_asset_check: f64,
     last_script_poll: f64,
     last_backup: f64,
@@ -918,6 +920,7 @@ impl EditorApp {
             asset_watcher: DirectoryWatcher::default(),
             pending_asset_changes: true,
             pending_script_changes: true,
+            model_sync_stamps: HashMap::new(),
             last_full_asset_check: 0.0,
             last_script_poll: 0.0,
             last_backup: 0.0,
@@ -1834,13 +1837,20 @@ impl EditorApp {
             self.poll_asset_changes(t);
             if self.pending_asset_changes {
                 self.pending_asset_changes = false;
-                let changed = {
+                let (prefabs_changed, models_changed) = {
                     let mut db = e.db().borrow_mut();
                     db.refresh();
                     let mut scene = e.scene().borrow_mut();
-                    zengine_assets::prefab::check_for_changes(&mut db, &mut scene)
+                    let pf = zengine_assets::prefab::check_for_changes(&mut db, &mut scene);
+                    let md = zengine_anim::check_for_model_changes(&mut db, &mut scene, &mut self.model_sync_stamps);
+                    (pf, md)
                 };
-                if changed {
+                if !models_changed.is_empty() {
+                    self.panels.zmodel_summary_stamp = 0;
+                    let n = models_changed.len();
+                    self.set_status(&format!("Reloaded {n} model asset{}", if n == 1 { "" } else { "s" }), 0);
+                }
+                if prefabs_changed || !models_changed.is_empty() {
                     e.mark_scene_dirty();
                 }
             }

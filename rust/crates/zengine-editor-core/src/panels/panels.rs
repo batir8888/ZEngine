@@ -75,7 +75,7 @@ pub fn project_asset_color(t: AssetType) -> Color {
 /// Anything that can be instantiated into the scene by a drop.
 fn is_prefab(path: &str) -> bool {
     let e = Path::new(path).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    e == "prefab" || e == "gltf" || e == "glb" || e == "fbx"
+    e == "prefab" || e == "gltf" || e == "glb" || e == "fbx" || e == "zmodel"
 }
 
 fn stem(p: &str) -> String {
@@ -261,6 +261,66 @@ pub fn script_location_in(text: &str) -> Option<(String, i32)> {
     None
 }
 
+/// Cached metadata summary of a `.zmodel` source document shown in the asset Inspector.
+#[derive(Clone, Debug, Default)]
+pub struct ZModelSummary {
+    pub name: String,
+    pub parts: Vec<(String, String, usize, usize, usize)>,
+    pub total_verts: usize,
+    pub total_faces: usize,
+    pub total_modifiers: usize,
+    pub materials: Vec<(String, usize)>,
+    pub embedded_textures: usize,
+    pub bones: usize,
+    pub curves: usize,
+    pub recipe_steps: Option<usize>,
+    pub error: Option<String>,
+}
+
+impl ZModelSummary {
+    pub fn from_file(abs: &Path) -> Self {
+        match zengine_model::ModelDocument::load_file(abs) {
+            Ok(doc) => {
+                let mut total_verts = 0usize;
+                let mut total_faces = 0usize;
+                let mut total_modifiers = 0usize;
+                let parts = doc
+                    .parts
+                    .iter()
+                    .map(|p| {
+                        let v = p.mesh.vert_count();
+                        let f = p.mesh.face_count();
+                        let m = p.modifiers.len();
+                        total_verts += v;
+                        total_faces += f;
+                        total_modifiers += m;
+                        (p.name.clone(), format!("{:?}", p.role), v, f, m)
+                    })
+                    .collect();
+                let materials = doc
+                    .materials
+                    .iter()
+                    .map(|m| (m.name.clone(), m.layers.as_ref().map_or(0, |s| s.layers.len())))
+                    .collect();
+                Self {
+                    name: doc.name,
+                    parts,
+                    total_verts,
+                    total_faces,
+                    total_modifiers,
+                    materials,
+                    embedded_textures: doc.textures.len(),
+                    bones: doc.skeleton.bones.len(),
+                    curves: doc.curves.len(),
+                    recipe_steps: doc.recipe.as_ref().map(|r| r.steps.len()),
+                    error: None,
+                }
+            }
+            Err(e) => Self { error: Some(e.to_string()), ..Default::default() },
+        }
+    }
+}
+
 /// State of the shared panel code (C++ members of `Panels.cpp`).
 pub struct State {
     /// The .asmdef / .asmref edited in the Inspector, its edited and applied documents.
@@ -276,6 +336,10 @@ pub struct State {
     pub model_settings: zengine_anim::ModelImportSettings,
     pub model_settings_applied: zengine_anim::ModelImportSettings,
     pub model_clip_names: Vec<String>,
+    /// Cached `.zmodel` document summary for the Inspector (keyed by path + file stamp).
+    pub zmodel_summary_path: String,
+    pub zmodel_summary_stamp: u64,
+    pub zmodel_summary: Option<ZModelSummary>,
     /// Live script field values while playing: script component -> (read at, values).
     pub live_field_cache: HashMap<ObjectId, (f64, Json)>,
     /// What the inspector attributes read from script instances: script component -> (read at, state).
@@ -307,6 +371,9 @@ impl Default for State {
             model_settings: Default::default(),
             model_settings_applied: Default::default(),
             model_clip_names: Vec::new(),
+            zmodel_summary_path: String::new(),
+            zmodel_summary_stamp: 0,
+            zmodel_summary: None,
             live_field_cache: HashMap::new(),
             inspector_state_cache: HashMap::new(),
             script_members: (-1, HashMap::new()),
@@ -1920,6 +1987,10 @@ impl EditorApp {
 
     /// Model import settings: edited on a copy, written to the .meta on Apply (reimport).
     pub fn draw_model_import_inspector(&mut self, rec: &AssetRecord, r: &str) {
+        if rec.path.to_ascii_lowercase().ends_with(".zmodel") {
+            self.draw_zmodel_source_inspector(rec, r);
+            ui::separator();
+        }
         if self.panels.model_settings_path != rec.path {
             self.panels.model_settings_path = rec.path.clone();
             let s = zengine_anim::model_import_settings(&self.db(), &rec.path);
@@ -2104,6 +2175,100 @@ impl EditorApp {
             self.instantiate_prefab_asset(&rec.path, None);
         }
     }
+
+    fn draw_zmodel_source_inspector(&mut self, rec: &AssetRecord, r: &str) {
+        let stamp = self.db().asset_file_stamp(r);
+        if self.panels.zmodel_summary_path != rec.path
+            || self.panels.zmodel_summary_stamp != stamp
+            || self.panels.zmodel_summary.is_none()
+        {
+            let abs = self.db().absolute_path(&rec.path);
+            self.panels.zmodel_summary_path = rec.path.clone();
+            self.panels.zmodel_summary_stamp = stamp;
+            self.panels.zmodel_summary = Some(ZModelSummary::from_file(&abs));
+        }
+
+        ui::separator_text("ZModel Source");
+        if let Some(s) = self.panels.zmodel_summary.clone() {
+            if let Some(err) = &s.error {
+                ui::text_colored(red_text(), &format!("Failed to read .zmodel: {err}"));
+            } else {
+                ui::text(&format!(
+                    "{} part(s), {} base vertices, {} faces, {} modifier(s)",
+                    s.parts.len(),
+                    s.total_verts,
+                    s.total_faces,
+                    s.total_modifiers
+                ));
+                let layered = s.materials.iter().filter(|(_, l)| *l > 0).count();
+                let recipe_str = match s.recipe_steps {
+                    Some(n) => format!("recipe ({n} steps)"),
+                    None => "no recipe".into(),
+                };
+                ui::text_disabled(&format!(
+                    "{} material(s) ({layered} layered), {} texture(s), {} bone(s), {} curve(s), {recipe_str}",
+                    s.materials.len(),
+                    s.embedded_textures,
+                    s.bones,
+                    s.curves,
+                ));
+                if !s.parts.is_empty() && ui::collapsing_header("Parts##zmodel_parts", 0) {
+                    for (name, role, v, f, m) in &s.parts {
+                        if *m > 0 {
+                            ui::bullet_text(&format!("{name} [{role}] — {v}v / {f}f, {m} mod(s)"));
+                        } else {
+                            ui::bullet_text(&format!("{name} [{role}] — {v}v / {f}f"));
+                        }
+                    }
+                }
+                if !s.materials.is_empty() && ui::collapsing_header("Materials##zmodel_mats", 0) {
+                    for (name, layers) in &s.materials {
+                        if *layers > 0 {
+                            ui::bullet_text(&format!("{name} ({layers} layer(s))"));
+                        } else {
+                            ui::bullet_text(name);
+                        }
+                    }
+                }
+            }
+        }
+
+        if ui::button("Reload & Sync Scene") {
+            let synced = {
+                let mut db = self.engine.db().borrow_mut();
+                db.invalidate_asset(r);
+                let mut scene = self.engine.scene().borrow_mut();
+                let n = zengine_anim::sync_model_instances(&mut db, &mut scene, r);
+                let now = db.asset_file_stamp(r);
+                if now != 0 {
+                    self.model_sync_stamps.insert(r.to_owned(), now);
+                }
+                n
+            };
+            self.panels.zmodel_summary_stamp = 0;
+            if synced > 0 {
+                self.engine.mark_scene_dirty();
+            }
+            self.set_status(&format!("Reloaded {} ({synced} scene instance(s) synced)", file_name(&rec.path)), 0);
+        }
+        ui::same_line();
+        if ui::button("Export GLB") {
+            let abs = self.db().absolute_path(&rec.path);
+            let glb_abs = abs.with_extension("glb");
+            match zengine_model::ModelDocument::load_file(&abs)
+                .and_then(|doc| zengine_model::glb::export_glb_file(&doc, &glb_abs))
+            {
+                Ok(()) => {
+                    self.db().refresh();
+                    let rel_glb = Path::new(&rec.path).with_extension("glb");
+                    self.set_status(&format!("Exported {}", rel_glb.display()), 0);
+                }
+                Err(e) => {
+                    self.set_status(&format!("Export GLB failed: {e}"), 2);
+                }
+            }
+        }
+    }
 }
 
 // ------------------------------------------------------------------ project
@@ -2116,7 +2281,7 @@ impl EditorApp {
     /// Assets > Import New Asset: files picked in a native dialog are copied into the folder open in the Project panel
     /// (as a drop from the file manager); a single file gets selected.
     pub fn import_new_assets(&mut self) {
-        const MODELS: &[&str] = &["fbx", "gltf", "glb", "obj"];
+        const MODELS: &[&str] = &["fbx", "gltf", "glb", "obj", "zmodel"];
         const TEXTURES: &[&str] = &["png", "jpg", "jpeg", "bmp", "tga"];
         const AUDIO: &[&str] = &["wav", "ogg", "mp3"];
         const OTHER: &[&str] =
@@ -2669,5 +2834,72 @@ impl EditorApp {
         }
         self.dialog_text = path.to_string();
         self.dialog = Dialog::DeleteAsset;
+    }
+}
+
+#[cfg(test)]
+mod zmodel_inspector_tests {
+    use super::*;
+
+    #[test]
+    fn zmodel_summary_reads_parts_materials_layers_and_skeleton() {
+        let mut doc = zengine_model::ModelDocument::new("Crate");
+        let mut body = zengine_model::ModelPart::new(
+            "Body",
+            zengine_model::primitives::cube(zengine_math::Vec3::ONE, zengine_math::Vec3::ZERO, 1),
+        );
+        body.modifiers.push(zengine_model::Modifier::WeightedNormals { auto_smooth_deg: 60.0 });
+        doc.parts.push(body);
+        doc.parts.push(zengine_model::ModelPart::new(
+            "Lid",
+            zengine_model::primitives::cube(zengine_math::Vec3::new(1.0, 0.2, 1.0), zengine_math::Vec3::ZERO, 1),
+        ));
+
+        let mut stack = zengine_model::material_stack::MaterialStack { size: 16, padding: 2, layers: Vec::new() };
+        stack.layers.push(zengine_model::material_stack::MaterialLayer {
+            name: "Paint".into(),
+            visible: true,
+            locked: false,
+            opacity: 1.0,
+            blend: zengine_model::paint::Blend::Normal,
+            channels: Vec::new(),
+            mask: None,
+            kind: zengine_model::material_stack::LayerKind::Fill {
+                albedo: Some([200, 50, 25]),
+                roughness: Some(0.5),
+                metallic: Some(0.0),
+                emissive: None,
+                height: None,
+                normal: None,
+                occlusion: None,
+            },
+        });
+        doc.materials[0].name = "PaintedWood".into();
+        doc.materials[0].layers = Some(stack);
+
+        doc.skeleton.bones.push(zengine_model::SkeletonBone {
+            name: "Root".into(),
+            parent: None,
+            head: [0.0, 0.0, 0.0],
+            tail: [0.0, 1.0, 0.0],
+            roll_deg: 0.0,
+            inverse_bind_matrix: None,
+        });
+
+        let path = std::env::temp_dir().join(format!("zengine_m110_summary_{}.zmodel", std::process::id()));
+        doc.save_file(&path).unwrap();
+
+        let summary = ZModelSummary::from_file(&path);
+        assert!(summary.error.is_none(), "unexpected error: {:?}", summary.error);
+        assert_eq!(summary.name, "Crate");
+        assert_eq!(summary.parts.len(), 2);
+        assert_eq!(summary.total_verts, 16);
+        assert_eq!(summary.total_faces, 12);
+        assert_eq!(summary.total_modifiers, 1);
+        assert_eq!(summary.materials, vec![("PaintedWood".to_owned(), 1)]);
+        assert_eq!(summary.bones, 1);
+        assert!(is_prefab("Assets/Models/crate.zmodel"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }
