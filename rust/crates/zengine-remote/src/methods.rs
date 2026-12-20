@@ -981,6 +981,18 @@ pub const METHODS: &[Method] = &[
         ]
     ),
     m!(
+        "model.optimize",
+        Assets,
+        true,
+        "Optimize a .zmodel for polygon, texture, and geometric-error budgets (.zmodel or .glb)",
+        [
+            req("model", "string", "Source .zmodel path or GUID"),
+            req("out", "string", "Output .zmodel or .glb path"),
+            opt("opts", "object", "OptimizeOpts JSON"),
+            DRY,
+        ]
+    ),
+    m!(
         "model.pbr_sheet",
         Editor,
         false,

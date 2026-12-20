@@ -153,6 +153,7 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
         "model.sheet" => op_sheet(ws, p),
         "model.export" => op_export(ws, p, dry),
         "model.pack" => op_pack(ws, p, dry),
+        "model.optimize" => op_optimize(ws, p, dry),
         _ => err(Kind::NotFound, format!("Unknown model method '{method}'")),
     }
 }
@@ -1065,6 +1066,49 @@ fn op_pack(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
             pack_rep.atlases,
             pack_rep.total_tris,
             pack_rep.texels_per_meter
+        ),
+    ))
+}
+
+fn op_optimize(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let opts: zengine_model::optimize::OptimizeOpts = match p.get("opts").filter(|v| !v.is_null()) {
+        Some(v) => from_json(v, "opts")?,
+        None => Default::default(),
+    };
+    let opt_rep = zengine_model::optimize::optimize_model(&mut doc, &opts).map_err(map_err)?;
+    let (out_abs, out_rel) = resolve_model_path(ws, p.str("out")?, Some("zmodel"));
+    let is_glb = out_abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+    let guid = if !dry {
+        if let Some(parent) = out_abs.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| CliError::new(Kind::Internal, e.to_string()))?;
+        }
+        if is_glb {
+            glb::export_glb_file(&doc, &out_abs).map_err(map_err)?;
+        } else {
+            doc.save_file(&out_abs).map_err(map_err)?;
+        }
+        notify_asset_changed(ws, out_rel.as_deref())
+    } else {
+        None
+    };
+    let path_str = out_rel.unwrap_or_else(|| out_abs.to_string_lossy().into_owned());
+    Ok(report(
+        json!({
+            "path": path_str,
+            "guid": guid,
+            "dryRun": dry,
+            "optimize": opt_rep,
+        }),
+        format!(
+            "Optimized '{}' -> '{}' ({} -> {} tris, {} texture(s) resized, mean err {:.4})",
+            abs.display(),
+            path_str,
+            opt_rep.tris_before,
+            opt_rep.tris_after,
+            opt_rep.textures_resized,
+            opt_rep.mean_error
         ),
     ))
 }

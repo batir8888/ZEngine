@@ -380,6 +380,10 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?;
             ("model.pack", json!({ "model": model, "out": abs_if_outside(out), "opts": opts, "dryRun": w.dry_run }))
         }
+        ModelCmd::Optimize { model, out, opts, w } => {
+            let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?;
+            ("model.optimize", json!({ "model": model, "out": abs_if_outside(out), "opts": opts, "dryRun": w.dry_run }))
+        }
     };
     run_method(g, method, params)
 }

@@ -441,6 +441,10 @@ pub enum RecipeStep {
     UvOp(Box<crate::uv_ops::UvOpStep>),
     PhotoToNormal(Box<crate::photo_normal::PhotoNormalOpts>),
     BuildBrush(Box<crate::brush_builder::BrushBuilderSpec>),
+    Optimize(crate::optimize::OptimizeOpts),
+    AddSocket(crate::sockets::GameSocket),
+    SetPivot(crate::sockets::PivotOpts),
+    BakeImpostor(crate::impostor::ImpostorOpts),
     Shrinkwrap {
         #[serde(default)]
         part: Option<String>,
@@ -1348,6 +1352,30 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             details.insert("texture_index".into(), rep.texture_index);
             details.insert("tip_index".into(), rep.tip_index);
             "build_brush"
+        }
+        RecipeStep::Optimize(opts) => {
+            let rep = crate::optimize::optimize_model(doc, opts)?;
+            details.insert("tris_before".into(), rep.tris_before);
+            details.insert("tris_after".into(), rep.tris_after);
+            details.insert("textures_resized".into(), rep.textures_resized);
+            "optimize"
+        }
+        RecipeStep::AddSocket(sock) => {
+            let _ = crate::sockets::add_socket(doc, sock)?;
+            details.insert("sockets".into(), crate::sockets::list_sockets(doc).len());
+            "add_socket"
+        }
+        RecipeStep::SetPivot(opts) => {
+            let rep = crate::sockets::apply_pivot(doc, opts)?;
+            details.insert("verts_shifted".into(), rep.verts_shifted);
+            "set_pivot"
+        }
+        RecipeStep::BakeImpostor(opts) => {
+            let rep = crate::impostor::bake_impostor(doc, opts)?;
+            details.insert("atlas_texture_index".into(), rep.atlas_texture_index);
+            details.insert("views".into(), rep.views as usize);
+            details.insert("filled_pixels".into(), rep.filled_pixels);
+            "bake_impostor"
         }
         RecipeStep::Shrinkwrap { part, target_part, opts } => {
             let target = doc

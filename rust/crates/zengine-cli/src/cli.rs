@@ -2004,6 +2004,18 @@ pub enum ModelCmd {
         #[command(flatten)]
         w: DryRun,
     },
+    /// Optimize a .zmodel under polygon, texture, and geometric-error budgets (.zmodel or .glb)
+    Optimize {
+        /// Source .zmodel path
+        model: String,
+        /// Output .zmodel or .glb path
+        out: PathBuf,
+        /// OptimizeOpts JSON (or @file.json): max_tris, max_texture_size, max_error, preserve_uv_seams
+        #[arg(long)]
+        opts: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
 }
 
 impl ModelCmd {
@@ -2040,6 +2052,7 @@ impl ModelCmd {
             ModelCmd::PbrSheet { .. } => "pbr-sheet",
             ModelCmd::Export { .. } => "export",
             ModelCmd::Pack { .. } => "pack",
+            ModelCmd::Optimize { .. } => "optimize",
         }
     }
 }

@@ -1557,6 +1557,21 @@ mode: offline · writes the project · control-server method `model.pack`
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
 
+### `zengine model optimize`
+
+Optimize a .zmodel under polygon, texture, and geometric-error budgets (.zmodel or .glb)
+
+mode: offline · writes the project · control-server method `model.optimize`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required | Source .zmodel path |
+| `<OUT>` | required | Output .zmodel or .glb path |
+| `--opts <OPTS>` |  | OptimizeOpts JSON (or @file.json): max_tris, max_texture_size, max_error, preserve_uv_seams |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
 ### `zengine schema components`
 
 Component types that can be added (and the Transform / Script specials)
