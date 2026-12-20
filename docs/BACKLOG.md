@@ -62,7 +62,8 @@
 - **M-105. Ретушь.** Сделано (`1ba0b24`): инструменты `erase` (включая `LayerStroke::erase`), `restore`, `dodge`, `burn`, `hue_sat`, `heal` (подгонка тона по локальному среднему) и переключатель `clone_aligned` (фиксированный / смещаемый источник) в `paint.rs`/`composite.rs`/`material_stack.rs`, тесты `paint_tools::`.
 - **M-106. Бесшовная покраска в 3D и UV.** Сделано: единый режим `PaintSpace` (`surface`/`uv`) в `Paint` и `PbrPaint`, радиальная симметрия `RadialSymmetry` в `stroke.rs`, автоматическая диагностика UV-атласа `paint::diagnose_uv_paint` (швы, растяжение, перекрытия/зеркальные острова с предупреждением, поля под mip-уровни), тесты `paint_tools::`.
 - **M-108. Скорость покраски и частичный пересчёт.** Сделано (`89587e9`): 3D-AABB отсечение треугольников и `WorkBuf::Sparse` в `paint.rs`/`composite.rs`, частичная дилатация `dilate_image_subregion`, общая растеризация и `PaintBatch` для `PbrPaint` и истории (`execute_paint_batch`, быстрый `redo`, `edit_paint_revision`), отчёт `dirty_rect`, замеры 1К/2К/4К в [bench-log/2026-12.md](bench-log/2026-12.md).
-- **Остальные задачи P1.** Связка `.zmodel` со сценой редактора и универсальная упаковка игрового ассета (M-110, M-111) остаются в [дорожной карте](MODELING-ROADMAP.md).
+- **M-111. Универсальная упаковка игрового ассета (`model pack`).** Сделано: модуль `pack.rs`, шаг `pack_asset`, RPC `model.pack` и команда CLI `zengine model pack` (сборка многодетальной модели в бюджет `max_draw_calls`/`max_atlases`, контроль `texels_per_meter`, авто-развёртка, запекание AO, генерация LOD), тесты `game_ready::`.
+- **Остальные задачи P1.** Живая связка `.zmodel` со сценой редактора (M-110) остаётся в [дорожной карте](MODELING-ROADMAP.md).
 - **P2.** Процедурный граф геометрии, процедурные и умные материалы, normal map 1:1 по фото и подготовка игровых ассетов. Подробности и критерии приёмки собраны в [дорожной карте](MODELING-ROADMAP.md).
 
 ## Долг

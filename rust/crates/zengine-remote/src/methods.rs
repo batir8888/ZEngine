@@ -969,6 +969,18 @@ pub const METHODS: &[Method] = &[
         ]
     ),
     m!(
+        "model.pack",
+        Assets,
+        true,
+        "Pack a multi-part .zmodel into a target draw-call and texture-atlas budget (.zmodel or .glb)",
+        [
+            req("model", "string", "Source .zmodel path or GUID"),
+            req("out", "string", "Output .zmodel or .glb path"),
+            opt("opts", "object", "PackOpts JSON"),
+            DRY,
+        ]
+    ),
+    m!(
         "model.pbr_sheet",
         Editor,
         false,

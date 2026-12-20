@@ -95,3 +95,78 @@ fn bake_highpoly_subdiv_to_lowpoly_cube_produces_valid_normal_ao_curvature_maps(
     assert!(meta_text.contains("\"NormalMap\""));
     assert!(meta_text.contains("\"sRGB\": false"));
 }
+
+#[test]
+fn model_pack_merges_multipart_prop_within_draw_call_budget_with_ao_and_lods() {
+    use zengine_model::{ModelDocument, ModelMaterial, ModelPart, pack};
+
+    let mut doc = ModelDocument::new("PropAsset");
+    doc.materials = vec![
+        ModelMaterial {
+            name: "Wood".into(),
+            base_color: [0.55, 0.35, 0.18, 1.0],
+            roughness: 0.75,
+            ..Default::default()
+        },
+        ModelMaterial {
+            name: "Steel".into(),
+            base_color: [0.7, 0.72, 0.75, 1.0],
+            metallic: 0.9,
+            roughness: 0.25,
+            ..Default::default()
+        },
+        ModelMaterial { name: "Glass".into(), base_color: [0.8, 0.9, 1.0, 0.4], roughness: 0.05, ..Default::default() },
+    ];
+
+    let mut body = primitives::cube(Vec3::new(1.0, 0.8, 0.6), Vec3::ZERO, 2);
+    for f in body.face_ids().collect::<Vec<_>>() {
+        body.face_mut(f).unwrap().material = 0;
+    }
+    let mut trim = primitives::cube(Vec3::new(1.04, 0.12, 0.64), Vec3::new(0.0, 0.35, 0.0), 2);
+    for f in trim.face_ids().collect::<Vec<_>>() {
+        trim.face_mut(f).unwrap().material = 1;
+    }
+    let mut lens = primitives::cube(Vec3::new(0.25, 0.25, 0.1), Vec3::new(0.0, 0.0, 0.35), 1);
+    for f in lens.face_ids().collect::<Vec<_>>() {
+        lens.face_mut(f).unwrap().material = 2;
+    }
+
+    doc.parts.push(ModelPart::new("Body", body));
+    doc.parts.push(ModelPart::new("Trim", trim));
+    doc.parts.push(ModelPart::new("Lens", lens));
+
+    // Keeping Glass separate (2 draw calls) must fail if max_draw_calls = 1.
+    let too_tight = pack::PackOpts {
+        name: "PropPacked".into(),
+        keep_materials: vec![2],
+        max_draw_calls: 1,
+        max_atlases: 2,
+        atlas_size: 256,
+        ..Default::default()
+    };
+    assert!(pack::pack_asset(&mut doc.clone(), &too_tight).is_err());
+
+    // Pack all 3 parts into 1 draw call + 1 atlas with AO bake and 2 LODs.
+    let rep = pack::pack_asset(
+        &mut doc,
+        &pack::PackOpts {
+            name: "PropPacked".into(),
+            max_draw_calls: 1,
+            max_atlases: 1,
+            atlas_size: 256,
+            lod_ratios: vec![0.5, 0.25],
+            bake_ao: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rep.within_budget);
+    assert_eq!(rep.source_parts, 3);
+    assert_eq!(rep.draw_calls, 1);
+    assert_eq!(rep.atlases, 1);
+    assert_eq!(rep.lods, 2);
+    assert!(rep.texels_per_meter > 10.0);
+    assert!(doc.part("PropPacked").is_some());
+    assert!(doc.materials[0].albedo_texture.is_some());
+    assert!(doc.materials[0].occlusion_texture.is_some());
+}

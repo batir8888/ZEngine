@@ -152,6 +152,7 @@ pub fn run(ws: &mut Workspace, method: &str, p: &Params) -> CliResult<Report> {
         "model.check" => op_check(ws, p),
         "model.sheet" => op_sheet(ws, p),
         "model.export" => op_export(ws, p, dry),
+        "model.pack" => op_pack(ws, p, dry),
         _ => err(Kind::NotFound, format!("Unknown model method '{method}'")),
     }
 }
@@ -1023,4 +1024,47 @@ fn op_export(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
     };
     let path_str = out_rel.unwrap_or_else(|| out_abs.to_string_lossy().into_owned());
     Ok(report(json!({ "path": path_str, "guid": guid, "dryRun": dry }), format!("Exported GLB to '{path_str}'")))
+}
+
+fn op_pack(ws: &mut Workspace, p: &Params, dry: bool) -> CliResult<Report> {
+    let (abs, _) = resolve_model_path(ws, p.str("model")?, Some("zmodel"));
+    let mut doc = ModelDocument::load_file(&abs).map_err(map_err)?;
+    let opts: zengine_model::pack::PackOpts = match p.get("opts").filter(|v| !v.is_null()) {
+        Some(v) => from_json(v, "opts")?,
+        None => Default::default(),
+    };
+    let pack_rep = zengine_model::pack::pack_asset(&mut doc, &opts).map_err(map_err)?;
+    let (out_abs, out_rel) = resolve_model_path(ws, p.str("out")?, Some("zmodel"));
+    let is_glb = out_abs.extension().is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+    let guid = if !dry {
+        if let Some(parent) = out_abs.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| CliError::new(Kind::Internal, e.to_string()))?;
+        }
+        if is_glb {
+            glb::export_glb_file(&doc, &out_abs).map_err(map_err)?;
+        } else {
+            doc.save_file(&out_abs).map_err(map_err)?;
+        }
+        notify_asset_changed(ws, out_rel.as_deref())
+    } else {
+        None
+    };
+    let path_str = out_rel.unwrap_or_else(|| out_abs.to_string_lossy().into_owned());
+    Ok(report(
+        json!({
+            "path": path_str,
+            "guid": guid,
+            "dryRun": dry,
+            "pack": pack_rep,
+        }),
+        format!(
+            "Packed {} parts into '{}' ({} draw calls, {} atlases, {} tris, {:.1} px/m)",
+            pack_rep.source_parts,
+            path_str,
+            pack_rep.draw_calls,
+            pack_rep.atlases,
+            pack_rep.total_tris,
+            pack_rep.texels_per_meter
+        ),
+    ))
 }

@@ -376,6 +376,10 @@ pub fn run(g: &Global, cmd: &ModelCmd) -> CliResult<Report> {
             "model.export",
             json!({ "model": model, "out": abs_if_outside(out), "map":map,"material":material, "dryRun": w.dry_run }),
         ),
+        ModelCmd::Pack { model, out, opts, w } => {
+            let opts = opts.as_deref().map(|s| parse_json_arg(s, "opts")).transpose()?;
+            ("model.pack", json!({ "model": model, "out": abs_if_outside(out), "opts": opts, "dryRun": w.dry_run }))
+        }
     };
     run_method(g, method, params)
 }

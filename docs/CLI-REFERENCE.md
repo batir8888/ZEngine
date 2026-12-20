@@ -1542,6 +1542,21 @@ mode: offline · writes the project · control-server method `model.export`
 
 Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
 
+### `zengine model pack`
+
+Pack a multi-part .zmodel into a target draw-call and texture-atlas budget (.zmodel or .glb)
+
+mode: offline · writes the project · control-server method `model.pack`
+
+| Argument | | Description |
+|---|---|---|
+| `<MODEL>` | required | Source .zmodel path |
+| `<OUT>` | required | Output .zmodel or .glb path |
+| `--opts <OPTS>` |  | PackOpts JSON (or @file.json): max_draw_calls, max_atlases, atlas_size, texels_per_meter, lod_ratios, bake_ao |
+| `--dry-run` |  | Only report what would change; nothing is written |
+
+Errors: `USAGE`, `INTERNAL`, `PROJECT_NOT_FOUND`, `PROJECT_LOCKED`, `NOT_FOUND`, `VALIDATION_FAILED`, `UNREACHABLE`, `REMOTE_DISABLED`, `TIMEOUT`
+
 ### `zengine schema components`
 
 Component types that can be added (and the Transform / Script specials)

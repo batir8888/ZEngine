@@ -1992,6 +1992,18 @@ pub enum ModelCmd {
         #[command(flatten)]
         w: DryRun,
     },
+    /// Pack a multi-part .zmodel into a target draw-call and texture-atlas budget (.zmodel or .glb)
+    Pack {
+        /// Source .zmodel path
+        model: String,
+        /// Output .zmodel or .glb path
+        out: PathBuf,
+        /// PackOpts JSON (or @file.json): max_draw_calls, max_atlases, atlas_size, texels_per_meter, lod_ratios, bake_ao
+        #[arg(long)]
+        opts: Option<String>,
+        #[command(flatten)]
+        w: DryRun,
+    },
 }
 
 impl ModelCmd {
@@ -2027,6 +2039,7 @@ impl ModelCmd {
             ModelCmd::Sheet { .. } => "sheet",
             ModelCmd::PbrSheet { .. } => "pbr-sheet",
             ModelCmd::Export { .. } => "export",
+            ModelCmd::Pack { .. } => "pack",
         }
     }
 }

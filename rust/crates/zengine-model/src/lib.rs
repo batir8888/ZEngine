@@ -41,6 +41,7 @@ pub mod modifiers;
 pub mod motion;
 pub mod multires;
 pub mod ops;
+pub mod pack;
 pub mod paint;
 pub mod paint_path;
 mod pbr;
