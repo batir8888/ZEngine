@@ -19,6 +19,7 @@ mod import;
 mod inspection;
 mod locks;
 mod material_stack;
+mod materials_p2;
 mod modifiers_sculpt;
 mod motion;
 mod paint_tools;

@@ -434,6 +434,13 @@ pub enum RecipeStep {
     Foliage(Box<crate::foliage::FoliageOpts>),
     RouteCable(Box<crate::routing::RoutingOpts>),
     Damage(Box<crate::damage::DamageOpts>),
+    ProcTexture(Box<crate::proc_tex::ProcTexOpts>),
+    SmartMaterial(Box<crate::smart_material::SmartMaterialOpts>),
+    ProjectTexture(Box<crate::projection::ProjectionOpts>),
+    TrimStrip(Box<crate::trim_sheet::TrimStripOpts>),
+    UvOp(Box<crate::uv_ops::UvOpStep>),
+    PhotoToNormal(Box<crate::photo_normal::PhotoNormalOpts>),
+    BuildBrush(Box<crate::brush_builder::BrushBuilderSpec>),
     Shrinkwrap {
         #[serde(default)]
         part: Option<String>,
@@ -1294,6 +1301,53 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             details.insert("dents_applied".into(), rep.dents_applied);
             details.insert("shards_created".into(), rep.shards_created);
             "damage"
+        }
+        RecipeStep::ProcTexture(opts) => {
+            let rep = crate::proc_tex::apply_proc_texture(doc, opts)?;
+            details.insert("texture_index".into(), rep.texture_index);
+            details.insert("width".into(), rep.width as usize);
+            details.insert("height".into(), rep.height as usize);
+            "proc_texture"
+        }
+        RecipeStep::SmartMaterial(opts) => {
+            let rep = crate::smart_material::apply_smart_material(doc, opts)?;
+            details.insert("mask_texture_index".into(), rep.mask_texture_index);
+            details.insert("albedo_texture_index".into(), rep.albedo_texture_index);
+            details.insert("active_pixels".into(), rep.active_pixels);
+            details.insert("excluded_pixels".into(), rep.excluded_pixels);
+            "smart_material"
+        }
+        RecipeStep::ProjectTexture(opts) => {
+            let rep = crate::projection::apply_projection(doc, opts)?;
+            details.insert("texture_index".into(), rep.texture_index);
+            details.insert("seam_pixels".into(), rep.seam_pixels);
+            "project_texture"
+        }
+        RecipeStep::TrimStrip(opts) => {
+            let rep = crate::trim_sheet::apply_trim_strip(doc, opts)?;
+            details.insert("faces".into(), rep.faces);
+            "trim_strip"
+        }
+        RecipeStep::UvOp(step) => {
+            let rep = crate::uv_ops::apply_uv_op(doc, step)?;
+            details.insert("islands".into(), rep.islands);
+            details.insert("modified_loops".into(), rep.modified_loops);
+            details.insert("transferred_maps".into(), rep.transferred_maps);
+            details.insert("missed_pixels".into(), rep.missed_pixels);
+            "uv_op"
+        }
+        RecipeStep::PhotoToNormal(opts) => {
+            let rep = crate::photo_normal::apply_photo_normal(doc, opts)?;
+            details.insert("texture_index".into(), rep.texture_index);
+            details.insert("width".into(), rep.width as usize);
+            details.insert("height".into(), rep.height as usize);
+            "photo_to_normal"
+        }
+        RecipeStep::BuildBrush(spec) => {
+            let rep = crate::brush_builder::apply_build_brush(doc, spec)?;
+            details.insert("texture_index".into(), rep.texture_index);
+            details.insert("tip_index".into(), rep.tip_index);
+            "build_brush"
         }
         RecipeStep::Shrinkwrap { part, target_part, opts } => {
             let target = doc
