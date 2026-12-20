@@ -133,11 +133,97 @@ pub struct LayerStroke {
     pub alpha: crate::detail::Alpha,
 }
 
+/// Brush mode when painting into a `LayerMask` (M-104).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskMode {
+    /// Blend toward explicit `value`.
+    #[default]
+    Replace,
+    /// White mask brush: reveal (`1.0`).
+    Add,
+    /// Black mask brush: hide (`0.0`).
+    Subtract,
+    /// Partial restore toward `LayerMask::base`.
+    Restore,
+}
+
+/// How a `MaskSelector` combines with the current mask buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskCombine {
+    #[default]
+    Replace,
+    Add,
+    Subtract,
+    Intersect,
+}
+
+/// Selection generator for masks and flood-fill (M-104).
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "select", rename_all = "snake_case")]
+pub enum MaskSelector {
+    /// Select texels whose current composited color is within `tolerance` (0..1) of `color`.
+    Color {
+        color: [u8; 3],
+        #[serde(default = "default_tol")]
+        tolerance: f32,
+        #[serde(default)]
+        contiguous_seed: Option<[f32; 3]>,
+        #[serde(default)]
+        combine: MaskCombine,
+    },
+    /// Topological flood-fill of connected mesh faces starting from the face nearest `seed`
+    /// (protects adjacent touching shells/sleeves).
+    Connected {
+        seed: [f32; 3],
+        #[serde(default)]
+        combine: MaskCombine,
+    },
+    /// Select all faces matching a `FaceQuery`.
+    Faces {
+        query: Box<crate::select::FaceQuery>,
+        #[serde(default)]
+        combine: MaskCombine,
+    },
+    /// Select all faces assigned to `material`.
+    Material {
+        material: u16,
+        #[serde(default)]
+        combine: MaskCombine,
+    },
+    /// Flood-fill the UV island containing the face nearest `seed` (stops at UV seams/discontinuities).
+    UvIsland {
+        seed: [f32; 3],
+        #[serde(default)]
+        combine: MaskCombine,
+    },
+    /// Sample a 2D alpha stencil in UV space (`center` in `0..1`, `scale` in UV units).
+    Stencil {
+        alpha: crate::detail::Alpha,
+        #[serde(default = "default_uv_center")]
+        center: [f32; 2],
+        #[serde(default = "default_one")]
+        scale: f32,
+        #[serde(default)]
+        combine: MaskCombine,
+    },
+}
+
+fn default_tol() -> f32 {
+    0.15
+}
+fn default_uv_center() -> [f32; 2] {
+    [0.5, 0.5]
+}
+
 /// Grayscale stroke painting into a `LayerMask` (`0.0` = hide/erase, `1.0` = reveal).
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct MaskStroke {
     #[serde(flatten)]
     pub path: BrushPath,
+    #[serde(default)]
+    pub mode: MaskMode,
     #[serde(default)]
     pub value: f32,
     #[serde(default = "default_one")]
@@ -148,15 +234,24 @@ pub struct MaskStroke {
     pub alpha: crate::detail::Alpha,
 }
 
-/// Non-destructive layer mask combining a uniform base, optional face tag, and grayscale strokes.
+/// Non-destructive layer mask combining a uniform base, optional face tag, selectors, grayscale strokes,
+/// and border expand/shrink/feather refinement (M-104).
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct LayerMask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub face_tag: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selectors: Vec<MaskSelector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub strokes: Vec<MaskStroke>,
     #[serde(default = "default_one")]
     pub base: f32,
+    #[serde(default)]
+    pub expand_px: u32,
+    #[serde(default)]
+    pub shrink_px: u32,
+    #[serde(default)]
+    pub feather_px: f32,
     #[serde(default)]
     pub invert: bool,
     #[serde(default = "default_one")]
@@ -165,7 +260,17 @@ pub struct LayerMask {
 
 impl Default for LayerMask {
     fn default() -> Self {
-        Self { face_tag: None, strokes: Vec::new(), base: 1.0, invert: false, opacity: 1.0 }
+        Self {
+            face_tag: None,
+            selectors: Vec::new(),
+            strokes: Vec::new(),
+            base: 1.0,
+            expand_px: 0,
+            shrink_px: 0,
+            feather_px: 0.0,
+            invert: false,
+            opacity: 1.0,
+        }
     }
 }
 
@@ -873,7 +978,95 @@ fn blend3(mode: Blend, base: [f32; 3], over: [f32; 3]) -> [f32; 3] {
     })
 }
 
-fn eval_mask(mesh: &BMesh, samples: &[Sample], mask: Option<&LayerMask>) -> Result<Vec<f32>> {
+fn closest_face_to_seed(mesh: &BMesh, seed: [f32; 3]) -> Option<FaceId> {
+    let p = Vec3::new(seed[0], seed[1], seed[2]);
+    mesh.face_ids()
+        .map(|f| {
+            let d = mesh.face_center(f) - p;
+            (f, d.dot(d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(f, _)| f)
+}
+
+fn flood_connected_faces(mesh: &BMesh, seed: [f32; 3], stop_at_uv_seams: bool) -> BTreeSet<FaceId> {
+    let mut visited = BTreeSet::new();
+    let Some(start) = closest_face_to_seed(mesh, seed) else { return visited };
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert(start);
+    queue.push_back(start);
+    while let Some(fid) = queue.pop_front() {
+        for eid in mesh.face_edges(fid) {
+            if stop_at_uv_seams && mesh.edge(eid).is_some_and(|e| e.seam) {
+                continue;
+            }
+            for &nf in mesh.edge_faces(eid) {
+                if nf == fid || visited.contains(&nf) {
+                    continue;
+                }
+                if stop_at_uv_seams && !faces_share_uv_edge(mesh, fid, nf, eid) {
+                    continue;
+                }
+                visited.insert(nf);
+                queue.push_back(nf);
+            }
+        }
+    }
+    visited
+}
+
+fn faces_share_uv_edge(mesh: &BMesh, fa: FaceId, fb: FaceId, eid: crate::EdgeId) -> bool {
+    let (Some(a), Some(b), Some(e)) = (mesh.face(fa), mesh.face(fb), mesh.edge(eid)) else { return false };
+    let uv_of = |face: &crate::bmesh::Face, v: crate::VertId| -> Option<Vec2> {
+        face.verts.iter().position(|&id| id == v).map(|i| face.loops[i].uv)
+    };
+    let (Some(ua0), Some(ua1), Some(ub0), Some(ub1)) =
+        (uv_of(a, e.verts[0]), uv_of(a, e.verts[1]), uv_of(b, e.verts[0]), uv_of(b, e.verts[1]))
+    else {
+        return false;
+    };
+    (ua0.x - ub0.x).hypot(ua0.y - ub0.y) < 1e-4 && (ua1.x - ub1.x).hypot(ua1.y - ub1.y) < 1e-4
+}
+
+fn combine_mask(cur: f32, sel: f32, mode: MaskCombine) -> f32 {
+    match mode {
+        MaskCombine::Replace => sel,
+        MaskCombine::Add => cur.max(sel),
+        MaskCombine::Subtract => (cur - sel).clamp(0.0, 1.0),
+        MaskCombine::Intersect => cur.min(sel),
+    }
+}
+
+fn morph_mask_grid(grid: &mut [f32], size: u32, radius: u32, dilate: bool) {
+    let (w, h) = (size as i32, size as i32);
+    for _ in 0..radius {
+        let prev = grid.to_vec();
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as usize;
+                let mut best = prev[idx];
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (nx, ny) = (x + dx, y + dy);
+                        if nx >= 0 && ny >= 0 && nx < w && ny < h {
+                            let v = prev[(ny * w + nx) as usize];
+                            best = if dilate { best.max(v) } else { best.min(v) };
+                        }
+                    }
+                }
+                grid[idx] = best;
+            }
+        }
+    }
+}
+
+fn eval_mask(
+    mesh: &BMesh,
+    samples: &[Sample],
+    size: u32,
+    backdrop: &[[f32; 3]],
+    mask: Option<&LayerMask>,
+) -> Result<Vec<f32>> {
     let Some(m) = mask else {
         return Ok(vec![1.0; samples.len()]);
     };
@@ -883,11 +1076,111 @@ fn eval_mask(mesh: &BMesh, samples: &[Sample], mask: Option<&LayerMask>) -> Resu
         .map(|t| mesh.face_tags.get(t).ok_or_else(|| ModelError::selection(format!("unknown mask face tag '{t}'"))))
         .transpose()?;
     let mut vals = vec![m.base; samples.len()];
+
+    // 1. Apply structured selectors (color, connected shell, faces, material, UV island, stencil).
+    for sel in &m.selectors {
+        match sel {
+            MaskSelector::Color { color, tolerance, contiguous_seed, combine } => {
+                let target = color.map(|c| c as f32 / 255.0);
+                let tol = tolerance.clamp(0.0, 1.0);
+                let matches_color = |i: usize| {
+                    let b = backdrop[i];
+                    let d = (b[0] - target[0]).abs().max((b[1] - target[1]).abs()).max((b[2] - target[2]).abs());
+                    d <= tol
+                };
+                if let Some(seed) = contiguous_seed {
+                    let sp = Vec3::new(seed[0], seed[1], seed[2]);
+                    let mut grid_idx = vec![usize::MAX; (size * size) as usize];
+                    for (i, s) in samples.iter().enumerate() {
+                        grid_idx[(s.y * size + s.x) as usize] = i;
+                    }
+                    let start = samples
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            (a.texel.p - sp).dot(a.texel.p - sp).total_cmp(&(b.texel.p - sp).dot(b.texel.p - sp))
+                        })
+                        .map(|(i, _)| i);
+                    let mut flood = vec![false; samples.len()];
+                    if let Some(si) = start
+                        && matches_color(si)
+                    {
+                        let mut q = std::collections::VecDeque::new();
+                        flood[si] = true;
+                        q.push_back(si);
+                        while let Some(ci) = q.pop_front() {
+                            let (cx, cy) = (samples[ci].x as i32, samples[ci].y as i32);
+                            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                                let (nx, ny) = (cx + dx, cy + dy);
+                                if nx >= 0 && ny >= 0 && nx < size as i32 && ny < size as i32 {
+                                    let ni = grid_idx[(ny as u32 * size + nx as u32) as usize];
+                                    if ni != usize::MAX && !flood[ni] && matches_color(ni) {
+                                        flood[ni] = true;
+                                        q.push_back(ni);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (i, &hit) in flood.iter().enumerate() {
+                        vals[i] = combine_mask(vals[i], if hit { 1.0 } else { 0.0 }, *combine);
+                    }
+                } else {
+                    for (i, v) in vals.iter_mut().enumerate() {
+                        *v = combine_mask(*v, if matches_color(i) { 1.0 } else { 0.0 }, *combine);
+                    }
+                }
+            }
+            MaskSelector::Connected { seed, combine } => {
+                let faces = flood_connected_faces(mesh, *seed, false);
+                for (i, s) in samples.iter().enumerate() {
+                    vals[i] = combine_mask(vals[i], if faces.contains(&s.texel.face) { 1.0 } else { 0.0 }, *combine);
+                }
+            }
+            MaskSelector::Faces { query, combine } => {
+                let faces: BTreeSet<_> = crate::select::select_faces(mesh, query)?.into_iter().collect();
+                for (i, s) in samples.iter().enumerate() {
+                    vals[i] = combine_mask(vals[i], if faces.contains(&s.texel.face) { 1.0 } else { 0.0 }, *combine);
+                }
+            }
+            MaskSelector::Material { material, combine } => {
+                for (i, s) in samples.iter().enumerate() {
+                    let hit = mesh.face(s.texel.face).is_some_and(|f| f.material == *material);
+                    vals[i] = combine_mask(vals[i], if hit { 1.0 } else { 0.0 }, *combine);
+                }
+            }
+            MaskSelector::UvIsland { seed, combine } => {
+                let faces = flood_connected_faces(mesh, *seed, true);
+                for (i, s) in samples.iter().enumerate() {
+                    vals[i] = combine_mask(vals[i], if faces.contains(&s.texel.face) { 1.0 } else { 0.0 }, *combine);
+                }
+            }
+            MaskSelector::Stencil { alpha, center, scale, combine } => {
+                alpha.validate()?;
+                let inv_scale = 1.0 / scale.max(1e-4);
+                let inv_size = 1.0 / size as f32;
+                for (i, s) in samples.iter().enumerate() {
+                    let u = ((s.x as f32 + 0.5) * inv_size - center[0]) * 2.0 * inv_scale;
+                    let v = ((s.y as f32 + 0.5) * inv_size - center[1]) * 2.0 * inv_scale;
+                    let w = if u.abs() <= 1.0 && v.abs() <= 1.0 { alpha.sample(u, v) } else { 0.0 };
+                    vals[i] = combine_mask(vals[i], w, *combine);
+                }
+            }
+        }
+    }
+
+    // 2. Apply grayscale mask strokes (Add / Subtract / Restore / Replace, with optional geodesic fold protection).
     let mut surface = None;
     for s in &m.strokes {
         let path = crate::detail::stabilized(&s.path, s.stabilize)?;
         let fp = Footprint::new(&path, mesh, &mut surface, true)?;
         let first = Vec3::new(path.points[0][0], path.points[0][1], path.points[0][2]);
+        let target_val = match s.mode {
+            MaskMode::Replace => s.value,
+            MaskMode::Add => 1.0,
+            MaskMode::Subtract => 0.0,
+            MaskMode::Restore => m.base,
+        };
         for (i, sample) in samples.iter().enumerate() {
             let mut w = fp.texel(&sample.texel) * s.opacity;
             if w <= 0.0 {
@@ -901,10 +1194,38 @@ fn eval_mask(mesh: &BMesh, samples: &[Sample], mask: Option<&LayerMask>) -> Resu
                 w *= s.alpha.sample(u.dot(d), axis.cross(u).dot(d));
             }
             if w > 0.0 {
-                vals[i] = vals[i] + (s.value - vals[i]) * w.clamp(0.0, 1.0);
+                vals[i] = vals[i] + (target_val - vals[i]) * w.clamp(0.0, 1.0);
             }
         }
     }
+
+    // 3. Optional UV-space expand, shrink, and Gaussian feathering.
+    if m.expand_px > 0 || m.shrink_px > 0 || m.feather_px > 0.05 {
+        let mut grid = vec![0.0f32; (size * size) as usize];
+        for (i, s) in samples.iter().enumerate() {
+            grid[(s.y * size + s.x) as usize] = vals[i].clamp(0.0, 1.0);
+        }
+        if m.expand_px > 0 {
+            morph_mask_grid(&mut grid, size, m.expand_px.min(32), true);
+        }
+        if m.shrink_px > 0 {
+            morph_mask_grid(&mut grid, size, m.shrink_px.min(32), false);
+        }
+        if m.feather_px > 0.05 {
+            let gray = image::GrayImage::from_fn(size, size, |x, y| {
+                image::Luma([(grid[(y * size + x) as usize] * 255.0).round() as u8])
+            });
+            let blurred = image::imageops::blur(&gray, m.feather_px.min(32.0));
+            for (i, s) in samples.iter().enumerate() {
+                vals[i] = blurred.get_pixel(s.x, s.y)[0] as f32 / 255.0;
+            }
+        } else {
+            for (i, s) in samples.iter().enumerate() {
+                vals[i] = grid[(s.y * size + s.x) as usize];
+            }
+        }
+    }
+
     for (i, sample) in samples.iter().enumerate() {
         let mut v = vals[i].clamp(0.0, 1.0);
         if let Some(set) = tag_set
@@ -1006,7 +1327,7 @@ fn composite_layers(
         if !layer.visible || layer.opacity <= 0.0 || !layer.affects_channel(ch) {
             continue;
         }
-        let mask = eval_mask(mesh, samples, layer.mask.as_ref())?;
+        let mask = eval_mask(mesh, samples, size, buf, layer.mask.as_ref())?;
         match &layer.kind {
             LayerKind::Fill { .. } => {
                 let Some(val) = fill_value(&layer.kind, ch) else { continue };

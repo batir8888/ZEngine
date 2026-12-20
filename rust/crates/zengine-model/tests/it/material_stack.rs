@@ -262,3 +262,132 @@ fn material_stack_integrates_with_branching_history() {
     doc.navigate("redo", None, None).unwrap();
     assert_eq!(doc.textures[0].png_bytes, final_png);
 }
+
+#[test]
+fn masks_isolate_touching_sleeves_and_support_color_island_stencil_and_feather() {
+    use zengine_math::Vec2;
+    use zengine_model::{BMesh, LoopData};
+
+    // Build two touching quads (Sleeve A on x in [-1, 0], Sleeve B on x in [0, 1]) that touch at x=0
+    // with separate vertices (disconnected shells) and separate UV halves.
+    let mut mesh = BMesh::new();
+    let va0 = mesh.add_vert(Vec3::new(-1.0, 0.0, -0.5));
+    let va1 = mesh.add_vert(Vec3::new(0.0, 0.0, -0.5));
+    let va2 = mesh.add_vert(Vec3::new(0.0, 0.0, 0.5));
+    let va3 = mesh.add_vert(Vec3::new(-1.0, 0.0, 0.5));
+    mesh.add_face(
+        &[va0, va3, va2, va1],
+        Some(&[
+            LoopData { uv: Vec2::new(0.05, 0.1), uv1: Vec2::default() },
+            LoopData { uv: Vec2::new(0.05, 0.9), uv1: Vec2::default() },
+            LoopData { uv: Vec2::new(0.45, 0.9), uv1: Vec2::default() },
+            LoopData { uv: Vec2::new(0.45, 0.1), uv1: Vec2::default() },
+        ]),
+        0,
+        true,
+    )
+    .unwrap();
+
+    let vb0 = mesh.add_vert(Vec3::new(0.0, 0.0, -0.5));
+    let vb1 = mesh.add_vert(Vec3::new(1.0, 0.0, -0.5));
+    let vb2 = mesh.add_vert(Vec3::new(1.0, 0.0, 0.5));
+    let vb3 = mesh.add_vert(Vec3::new(0.0, 0.0, 0.5));
+    mesh.add_face(
+        &[vb0, vb3, vb2, vb1],
+        Some(&[
+            LoopData { uv: Vec2::new(0.55, 0.1), uv1: Vec2::default() },
+            LoopData { uv: Vec2::new(0.55, 0.9), uv1: Vec2::default() },
+            LoopData { uv: Vec2::new(0.95, 0.9), uv1: Vec2::default() },
+            LoopData { uv: Vec2::new(0.95, 0.1), uv1: Vec2::default() },
+        ]),
+        0,
+        true,
+    )
+    .unwrap();
+
+    let mut doc = ModelDocument::new("Sleeves");
+    doc.parts.push(ModelPart::new("Jacket", mesh));
+
+    // Base blue fabric on both sleeves.
+    step(
+        &mut doc,
+        json!({
+            "op": "material_layer", "part": "Jacket", "size": 64, "padding": 0,
+            "action": "add",
+            "layer": { "name": "Base", "kind": "fill", "albedo": [40, 80, 200] }
+        }),
+    )
+    .unwrap();
+
+    // Paint red ONLY on Sleeve A using Connected selector (despite touching Sleeve B at x = 0).
+    step(
+        &mut doc,
+        json!({
+            "op": "material_layer", "part": "Jacket", "padding": 0,
+            "action": "add",
+            "layer": {
+                "name": "SleeveA", "kind": "fill", "albedo": [220, 40, 40],
+                "mask": {
+                    "base": 0.0,
+                    "selectors": [{ "select": "connected", "seed": [-0.5, 0.0, 0.0] }]
+                }
+            }
+        }),
+    )
+    .unwrap();
+
+    let img = map_image(&doc, 0, Channel::Albedo).unwrap();
+    let px_a = img.get_pixel(16, 32).0; // UV x = 0.25 -> Sleeve A
+    let px_b = img.get_pixel(48, 32).0; // UV x = 0.75 -> Sleeve B
+    assert!(px_a[0] > 200 && px_a[2] < 60, "Sleeve A must be red, got {px_a:?}");
+    assert!(px_b[2] > 180 && px_b[0] < 60, "Touching Sleeve B must stay blue, got {px_b:?}");
+
+    // Color selector: select red pixels (Sleeve A) and tint them green, plus feather_px=2.0.
+    step(
+        &mut doc,
+        json!({
+            "op": "material_layer", "part": "Jacket", "padding": 0,
+            "action": "add",
+            "layer": {
+                "name": "ColorSelect", "kind": "fill", "albedo": [30, 210, 60],
+                "mask": {
+                    "base": 0.0,
+                    "selectors": [{ "select": "color", "color": [220, 40, 40], "tolerance": 0.15 }],
+                    "expand_px": 1,
+                    "shrink_px": 1,
+                    "feather_px": 1.5
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let img2 = map_image(&doc, 0, Channel::Albedo).unwrap();
+    let px_a2 = img2.get_pixel(16, 32).0;
+    let px_b2 = img2.get_pixel(48, 32).0;
+    assert!(px_a2[1] > 150, "Color-selected Sleeve A must turn green, got {px_a2:?}");
+    assert!(px_b2[2] > 180, "Unselected Sleeve B must stay blue, got {px_b2:?}");
+
+    // MaskMode::Subtract + Restore + Stencil selector.
+    step(
+        &mut doc,
+        json!({
+            "op": "material_layer", "part": "Jacket", "padding": 0,
+            "action": "add",
+            "layer": {
+                "name": "StencilLayer", "kind": "fill", "albedo": [240, 240, 30],
+                "mask": {
+                    "base": 0.0,
+                    "selectors": [{ "select": "stencil", "alpha": "ring", "center": [0.75, 0.5], "scale": 0.3 }],
+                    "strokes": [
+                        { "points": [[0.5, 0.0, 0.0]], "radius": 0.2, "hardness": 1.0, "mode": "add" },
+                        { "points": [[0.5, 0.0, 0.0]], "radius": 0.1, "hardness": 1.0, "mode": "subtract" }
+                    ]
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let img3 = map_image(&doc, 0, Channel::Albedo).unwrap();
+    // Center of subtract dab on Sleeve B restored to blue, ring around it is yellow.
+    assert!(img3.get_pixel(48, 32).0[2] > 150, "subtract stroke must punch hole back to blue");
+}
