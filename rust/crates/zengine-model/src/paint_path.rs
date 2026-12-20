@@ -325,6 +325,9 @@ pub fn apply(doc: &mut ModelDocument, op: &PaintPathOp) -> Result<BTreeMap<Strin
                 occlusion: op.occlusion,
                 emissive: op.emissive,
                 alpha: op.alpha.clone(),
+                channel_opts: BTreeMap::new(),
+                height_to_normal_scale: None,
+                alpha_value: None,
             };
             let rep = pbr.apply_into(&mut staged, &mut batch)?;
             material = rep.get("material").copied().unwrap_or(material as usize) as u16;

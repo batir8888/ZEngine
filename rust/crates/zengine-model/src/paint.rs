@@ -1038,6 +1038,28 @@ pub fn displace(
     })
 }
 
+/// Per-channel override for material brushes in `PbrPaint` (M-103):
+/// strength, inversion, blend mode, channel lock, and optional per-channel alpha stamp.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct ChannelOpts {
+    #[serde(default = "one")]
+    pub strength: f32,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default)]
+    pub blend: Blend,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<crate::detail::Alpha>,
+}
+
+impl Default for ChannelOpts {
+    fn default() -> Self {
+        Self { strength: 1.0, invert: false, blend: Blend::Normal, locked: false, alpha: None }
+    }
+}
+
 /// A single brush writes a set of channels atomically. Packed G/B share
 /// storage and the material selected by the first copy-on-write operation.
 #[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -1081,6 +1103,15 @@ pub struct PbrPaint {
     pub emissive: Option<[u8; 3]>,
     #[serde(default)]
     pub alpha: crate::detail::Alpha,
+    /// Per-channel strength, invert, blend, lock, and alpha stamp overrides keyed by channel name (`albedo`, `normal`, ...).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub channel_opts: BTreeMap<String, ChannelOpts>,
+    /// When set alongside `height`, derives tangent-space normals from the painted height map scaled by this factor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_to_normal_scale: Option<f32>,
+    /// Separate transparency editing (`0.0` = transparent, `1.0` = opaque) written into the albedo RGBA alpha channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_value: Option<f32>,
 }
 impl PbrPaint {
     pub fn apply(&self, doc: &mut ModelDocument) -> Result<std::collections::BTreeMap<String, usize>> {
@@ -1156,7 +1187,8 @@ impl PbrPaint {
         };
 
         let mut dirty_union = DirtyRect::empty();
-        for (channel, color, normal, value) in [
+        let angle_rad = self.stroke.as_ref().map_or(0.0, |p| p.angle_deg).to_radians();
+        for (channel, mut color, mut normal, mut value) in [
             (Channel::Albedo, self.albedo, None, None),
             (Channel::Emissive, self.emissive, None, None),
             (Channel::Normal, None, self.normal, None),
@@ -1168,6 +1200,28 @@ impl PbrPaint {
             if color.is_none() && normal.is_none() && value.is_none() {
                 continue;
             }
+            let copts = self.channel_opts.get(channel.name()).cloned().unwrap_or_default();
+            if copts.locked {
+                continue;
+            }
+            if !(0.0..=1.0).contains(&copts.strength) {
+                return Err(ModelError::invalid("channel_opts strength must be in 0..1"));
+            }
+            if copts.invert {
+                color = color.map(|c| c.map(|v| 255 - v));
+                value = value.map(|v| 1.0 - v);
+                normal = normal.map(|n| [-n[0], -n[1], n[2]]);
+            }
+            // Rotate tangent-space normal XY with stamp rotation angle and re-normalize.
+            if channel == Channel::Normal
+                && angle_rad.abs() > 1e-6
+                && let Some(n) = normal
+            {
+                let (s, c) = angle_rad.sin_cos();
+                let rot = Vec3::new(n[0] * c - n[1] * s, n[0] * s + n[1] * c, n[2]).normalize();
+                normal = Some(if rot == Vec3::ZERO { [0.0, 0.0, 1.0] } else { [rot.x, rot.y, rot.z] });
+            }
+            let use_custom_alpha = copts.alpha.is_some();
             let stroke = Stroke {
                 brush: self.brush.clone(),
                 stroke: self.stroke.clone(),
@@ -1176,7 +1230,7 @@ impl PbrPaint {
                 color,
                 value,
                 normal,
-                opacity: self.opacity,
+                opacity: self.opacity * copts.strength,
                 path: self.path.clone(),
                 tool: Tool::Brush,
                 source: None,
@@ -1185,11 +1239,11 @@ impl PbrPaint {
                 pickup: pickup(),
                 sigma: sigma(),
                 stabilize: self.stabilize,
-                alpha: self.alpha.clone(),
+                alpha: copts.alpha.unwrap_or_else(|| self.alpha.clone()),
             };
             let layer = Layer {
                 name: "PBR".into(),
-                blend: Blend::Normal,
+                blend: copts.blend,
                 opacity: 1.,
                 mask_tag: self.mask_tag.clone(),
                 strokes: vec![stroke],
@@ -1211,7 +1265,7 @@ impl PbrPaint {
                 Some(&self.part),
                 &opts,
                 projector.as_ref(),
-                Some(&cache),
+                (!use_custom_alpha).then_some(&cache),
                 Some(&precomputed),
                 Some(batch),
             )?;
@@ -1223,6 +1277,128 @@ impl PbrPaint {
             report.insert(channel.name().into(), r.texture);
             report.insert("painted_texels".into(), r.painted_texels);
         }
+
+        // Optional height-to-normal synthesis (M-103): derive tangent-space normals from the painted height map.
+        if let Some(scale) = self.height_to_normal_scale {
+            if !scale.is_finite() || scale <= 0.0 {
+                return Err(ModelError::invalid("height_to_normal_scale must be finite and > 0"));
+            }
+            let normal_locked = self.channel_opts.get("normal").is_some_and(|o| o.locked);
+            if !normal_locked && let Some(&h_tex) = report.get("height") {
+                let (h_img, _) = batch.take_or_decode(doc, h_tex, self.size)?;
+                let n_img = height_map_to_normal(&h_img, scale);
+                batch.store(h_tex, h_img, None, format!("{}_height_{material}", self.part), DirtyRect::empty());
+                let slot = material as usize;
+                let n_tex = match doc.materials[slot].normal_texture {
+                    Some(TextureSlot::Embedded(id)) if id < doc.textures.len() => id,
+                    _ => {
+                        let id = doc.textures.len();
+                        doc.textures.push(EmbeddedTexture {
+                            name: format!("{}_normal_{material}", self.part),
+                            mime: "image/png".into(),
+                            png_bytes: Vec::new(),
+                        });
+                        id
+                    }
+                };
+                batch.store(n_tex, n_img, None, format!("{}_normal_{material}", self.part), dirty_union);
+                doc.materials[slot].normal_texture = Some(TextureSlot::Embedded(n_tex));
+                doc.materials[slot].normal_scale = 1.0;
+                report.insert("normal".into(), n_tex);
+            }
+        }
+
+        // Optional independent transparency editing (M-103): write alpha channel of albedo RGBA without touching RGB.
+        if let Some(alpha_val) = self.alpha_value {
+            if !(0.0..=1.0).contains(&alpha_val) {
+                return Err(ModelError::invalid("alpha_value must be in 0..1"));
+            }
+            let slot = material as usize;
+            let (rgb_img, existing_alpha, tex_id) = match doc.materials[slot].albedo_texture {
+                Some(TextureSlot::Embedded(id)) if id < doc.textures.len() => {
+                    let (img, a) = batch.take_or_decode(doc, id, self.size)?;
+                    (img, a, id)
+                }
+                _ => {
+                    let bc = doc.materials[slot].base_color;
+                    let fill = [0, 1, 2].map(|k| (bc[k].clamp(0.0, 1.0) * 255.0).round() as u8);
+                    let id = doc.textures.len();
+                    doc.textures.push(EmbeddedTexture {
+                        name: format!("{}_albedo_{material}", self.part),
+                        mime: "image/png".into(),
+                        png_bytes: Vec::new(),
+                    });
+                    (RgbImage::from_pixel(self.size, self.size, Rgb(fill)), None, id)
+                }
+            };
+            let mut rgba = existing_alpha.unwrap_or_else(|| {
+                let mut out = RgbaImage::new(self.size, self.size);
+                for (dst, src) in out.pixels_mut().zip(rgb_img.pixels()) {
+                    dst.0 = [src[0], src[1], src[2], 255];
+                }
+                out
+            });
+            let target_a = (alpha_val * 255.0).round() as u8;
+            let mut a_img = RgbImage::from_fn(self.size, self.size, |x, y| {
+                let a = rgba.get_pixel(x, y)[3];
+                Rgb([a, a, a])
+            });
+            let stroke = Stroke {
+                brush: self.brush.clone(),
+                stroke: self.stroke.clone(),
+                wear: self.wear.clone(),
+                decal: None,
+                color: None,
+                value: Some(alpha_val),
+                normal: None,
+                opacity: self.opacity,
+                path: self.path.clone(),
+                tool: Tool::Brush,
+                source: None,
+                end_color: None,
+                end_value: None,
+                pickup: pickup(),
+                sigma: sigma(),
+                stabilize: self.stabilize,
+                alpha: self.alpha.clone(),
+            };
+            let opts = Paint {
+                channel: Channel::Occlusion,
+                material,
+                base: None,
+                base_value: None,
+                size: self.size,
+                padding: self.padding,
+                level: level_opt,
+                layers: vec![Layer {
+                    name: "Alpha".into(),
+                    blend: Blend::Normal,
+                    opacity: 1.,
+                    mask_tag: self.mask_tag.clone(),
+                    strokes: vec![stroke],
+                    layers: vec![],
+                    clip: None,
+                }],
+            };
+            let mesh_ref = doc.part_or_default(Some(&self.part))?.mesh.clone();
+            let faces: Vec<_> =
+                mesh_ref.face_ids().filter(|&f| mesh_ref.face(f).unwrap().material == material).collect();
+            let (a_painted, a_dirty) =
+                raster(&mesh_ref, &faces, &opts, &mut a_img, projector.as_ref(), Some(&cache), Some(&precomputed))?;
+            for (dst, src) in rgba.pixels_mut().zip(a_img.pixels()) {
+                dst.0[3] = src[0];
+            }
+            let _ = target_a;
+            dirty_union.union(a_dirty);
+            batch.store(tex_id, rgb_img, Some(rgba), format!("{}_albedo_{material}", self.part), a_dirty);
+            doc.materials[slot].albedo_texture = Some(TextureSlot::Embedded(tex_id));
+            if doc.materials[slot].alpha_mode == crate::document::AlphaMode::Opaque {
+                doc.materials[slot].alpha_mode = crate::document::AlphaMode::Blend;
+            }
+            report.insert("alpha".into(), tex_id);
+            report.insert("painted_texels".into(), a_painted);
+        }
+
         if report.is_empty() {
             return Err(ModelError::invalid("select at least one PBR channel"));
         }
@@ -1284,4 +1460,29 @@ pub fn execute_paint_batch(doc: &mut ModelDocument, steps: &[RecipeStep]) -> Res
     staged.history = std::mem::take(&mut doc.history);
     *doc = staged;
     Ok(BatchReport { steps_applied: steps.len(), painted_texels: total_texels, dirty_rects })
+}
+
+/// Converts a grayscale height map into a tangent-space normal map using a 3x3 Sobel kernel (M-103).
+pub fn height_map_to_normal(height: &RgbImage, scale: f32) -> RgbImage {
+    let (w, h) = (height.width() as i32, height.height() as i32);
+    let sample = |x: i32, y: i32| -> f32 {
+        let cx = x.clamp(0, w - 1) as u32;
+        let cy = y.clamp(0, h - 1) as u32;
+        height.get_pixel(cx, cy)[0] as f32 / 255.0
+    };
+    RgbImage::from_fn(height.width(), height.height(), |ux, uy| {
+        let (x, y) = (ux as i32, uy as i32);
+        let tl = sample(x - 1, y - 1);
+        let t = sample(x, y - 1);
+        let tr = sample(x + 1, y - 1);
+        let l = sample(x - 1, y);
+        let r = sample(x + 1, y);
+        let bl = sample(x - 1, y + 1);
+        let b = sample(x, y + 1);
+        let br = sample(x + 1, y + 1);
+        let dx = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+        let dy = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+        let n = Vec3::new(-dx * scale, -dy * scale, 1.0).normalize();
+        Rgb([(0.5 + 0.5 * n.x) * 255.0, (0.5 + 0.5 * n.y) * 255.0, (0.5 + 0.5 * n.z) * 255.0].map(|v| v.round() as u8))
+    })
 }

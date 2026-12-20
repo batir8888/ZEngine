@@ -372,3 +372,101 @@ fn paint_path_double_stitch_closed_loop_ribbon_stretch_and_seams() {
     .unwrap();
     assert!(s_rep.details["painted_texels"] > 100);
 }
+
+#[test]
+fn material_brush_channel_locks_normal_rotation_height_to_normal_and_alpha() {
+    let mut doc = ModelDocument::new("MatBrush");
+    doc.parts.push(zengine_model::ModelPart::new(
+        "Panel",
+        zengine_model::primitives::plane(2.0, 2.0, 4, 4, zengine_math::Vec3::ZERO),
+    ));
+
+    // 1. Seed initial green albedo across the panel.
+    op(
+        &mut doc,
+        json!({
+            "op": "pbr_paint", "part": "Panel", "size": 64,
+            "points": [[0.0, 0.0, 0.0]], "radius": 2.0, "hardness": 1.0,
+            "albedo": [40, 200, 60], "roughness": 0.5
+        }),
+    )
+    .unwrap();
+    let orig_albedo = map_image(&doc, 0, Channel::Albedo).unwrap().get_pixel(32, 32).0;
+    assert_eq!(orig_albedo, [40, 200, 60]);
+
+    // 2. Lock albedo while painting roughness + height + height_to_normal_scale:
+    // albedo MUST remain untouched, roughness inverted (0.2 -> 0.8), normal synthesized from height.
+    op(
+        &mut doc,
+        json!({
+            "op": "pbr_paint", "part": "Panel", "size": 64,
+            "points": [[0.0, 0.0, 0.0]], "radius": 0.35, "hardness": 0.5,
+            "albedo": [250, 10, 10],
+            "roughness": 0.2,
+            "height": 0.9,
+            "height_to_normal_scale": 3.0,
+            "channel_opts": {
+                "albedo": { "locked": true },
+                "roughness": { "invert": true, "strength": 1.0 }
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(map_image(&doc, 0, Channel::Albedo).unwrap().get_pixel(32, 32).0, orig_albedo);
+    let rough_center = map_image(&doc, 0, Channel::Roughness).unwrap().get_pixel(32, 32).0[0];
+    assert!(rough_center > 180, "inverted roughness 0.2 -> 0.8 (~204), got {rough_center}");
+    let norm_img = map_image(&doc, 0, Channel::Normal).unwrap();
+    let has_tilted_normal = norm_img.pixels().any(|p| p[0].abs_diff(128) > 15 || p[1].abs_diff(128) > 15);
+    assert!(has_tilted_normal, "height_to_normal_scale must generate tilted tangent normals along height slope");
+
+    // 3. Tangent-normal rotation: angle_deg=90 rotates tangent normal [0.6, 0, 0.8] -> [0, 0.6, 0.8].
+    let mut rot_doc = ModelDocument::new("RotNorm");
+    rot_doc.parts.push(doc.parts[0].clone());
+    op(
+        &mut rot_doc,
+        json!({
+            "op": "pbr_paint", "part": "Panel", "size": 64,
+            "points": [[0.0, 0.0, 0.0]], "radius": 0.4, "hardness": 1.0,
+            "stroke": { "mode": "single", "angle_deg": 90.0 },
+            "normal": [0.6, 0.0, 0.8]
+        }),
+    )
+    .unwrap();
+    let rn = map_image(&rot_doc, 0, Channel::Normal).unwrap().get_pixel(32, 32).0;
+    assert!(rn[0].abs_diff(128) <= 2 && rn[1] > 190, "expected 90deg rotated normal ~[128,204,230], got {rn:?}");
+
+    // 4. Separate transparency editing (`alpha_value`) preserves RGB albedo and writes RGBA alpha.
+    op(
+        &mut doc,
+        json!({
+            "op": "pbr_paint", "part": "Panel", "size": 64,
+            "points": [[0.0, 0.0, 0.0]], "radius": 0.3, "hardness": 1.0,
+            "alpha_value": 0.25
+        }),
+    )
+    .unwrap();
+    assert_eq!(doc.materials[0].alpha_mode, zengine_model::document::AlphaMode::Blend);
+    let albedo_slot = match doc.materials[0].albedo_texture {
+        Some(zengine_model::document::TextureSlot::Embedded(id)) => id,
+        _ => panic!("expected embedded albedo"),
+    };
+    let rgba = image::load_from_memory(&doc.textures[albedo_slot].png_bytes).unwrap().to_rgba8();
+    let center_rgba = rgba.get_pixel(32, 32).0;
+    assert_eq!(&center_rgba[..3], &orig_albedo, "alpha_value must not disturb RGB albedo");
+    assert!((center_rgba[3] as i32 - 64).abs() <= 2, "expected alpha ~64 (0.25), got {}", center_rgba[3]);
+    assert_eq!(rgba.get_pixel(4, 4).0[3], 255, "outside brush alpha must stay opaque");
+
+    // 5. Freckles scatter: deterministic spray changing only albedo without touching roughness.
+    let before_rough = map_image(&doc, 0, Channel::Roughness).unwrap();
+    op(
+        &mut doc,
+        json!({
+            "op": "pbr_paint", "part": "Panel", "size": 64,
+            "points": [[-0.5, 0.0, 0.0], [0.5, 0.0, 0.0]], "radius": 0.06, "hardness": 0.7,
+            "stroke": { "mode": "spray", "seed": 77, "step_diameter": 0.5, "scatter": 2.0 },
+            "albedo": [140, 90, 60]
+        }),
+    )
+    .unwrap();
+    assert_eq!(map_image(&doc, 0, Channel::Roughness).unwrap(), before_rough);
+}
