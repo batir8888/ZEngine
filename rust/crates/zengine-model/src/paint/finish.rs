@@ -127,6 +127,10 @@ impl Decal {
             sigma: 1.,
             stabilize: 0.,
             alpha: Default::default(),
+            clone_aligned: true,
+            hue_deg: 0.0,
+            saturation: 1.0,
+            lightness: 0.0,
         };
         let layer = Layer {
             name: "Decal".into(),

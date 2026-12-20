@@ -470,3 +470,59 @@ fn material_brush_channel_locks_normal_rotation_height_to_normal_and_alpha() {
     .unwrap();
     assert_eq!(map_image(&doc, 0, Channel::Roughness).unwrap(), before_rough);
 }
+
+#[test]
+fn retouch_erase_dodge_burn_huesat_heal_and_fixed_vs_aligned_clone() {
+    let mut doc = make();
+    // 1. Base mid-gray + Erase on top layer reveals underlying blue layer.
+    paint(
+        &mut doc,
+        json!([
+            { "name": "Under", "strokes": [{ "points": [[64, 64, 0]], "radius": 80, "hardness": 1, "color": [30, 80, 220] }] },
+            { "name": "Over", "strokes": [
+                { "points": [[64, 64, 0]], "radius": 80, "hardness": 1, "color": [220, 40, 40] },
+                { "tool": "erase", "points": [[64, 64, 0]], "radius": 20, "hardness": 1 }
+            ]}
+        ]),
+    );
+    let img = map_image(&doc, 0, Channel::Albedo).unwrap();
+    assert!(img.get_pixel(64, 64).0[2] > 180, "erase must expose underlying blue layer");
+    assert!(img.get_pixel(20, 20).0[0] > 180, "outside erase red top layer remains");
+
+    // 2. Dodge, Burn, and HueSat on mid-tone patch.
+    let mut rdoc = make();
+    paint(
+        &mut rdoc,
+        json!([{ "strokes": [
+            { "points": [[64, 64, 0]], "radius": 90, "hardness": 1, "color": [120, 60, 60] },
+            { "tool": "dodge", "points": [[32, 64, 0]], "radius": 12, "hardness": 1, "value": 0.5 },
+            { "tool": "burn", "points": [[96, 64, 0]], "radius": 12, "hardness": 1, "value": 0.5 },
+            { "tool": "hue_sat", "points": [[64, 32, 0]], "radius": 12, "hardness": 1, "hue_deg": 120.0, "saturation": 1.0 }
+        ]}]),
+    );
+    let rimg = map_image(&rdoc, 0, Channel::Albedo).unwrap();
+    assert!(rimg.get_pixel(32, 64).0[0] > 170, "dodge must lighten");
+    assert!(rimg.get_pixel(96, 64).0[0] < 70, "burn must darken");
+    assert!(
+        rimg.get_pixel(64, 32).0[1] > 100 && rimg.get_pixel(64, 32).0[0] < 80,
+        "hue_sat +120deg shifts red -> green"
+    );
+
+    // 3. Fixed vs Aligned Clone + Heal (tone-matched healing).
+    let mut cdoc = make();
+    paint(
+        &mut cdoc,
+        json!([{ "strokes": [
+            { "points": [[32, 64, 0]], "radius": 14, "hardness": 1, "color": [240, 200, 160] },
+            { "points": [[96, 64, 0]], "radius": 14, "hardness": 1, "color": [120, 90, 70] },
+            { "tool": "clone", "clone_aligned": false, "source": [32, 64, 0], "points": [[64, 96, 0], [80, 96, 0]], "radius": 8, "hardness": 1 },
+            { "tool": "heal", "source": [32, 64, 0], "points": [[96, 64, 0]], "radius": 10, "hardness": 1 }
+        ]}]),
+    );
+    let cimg = map_image(&cdoc, 0, Channel::Albedo).unwrap();
+    // Fixed clone paints the exact source color along the whole stroke.
+    assert_eq!(cimg.get_pixel(64, 96).0, [240, 200, 160]);
+    assert_eq!(cimg.get_pixel(80, 96).0, [240, 200, 160]);
+    // Heal preserves destination's darker local tone rather than overwriting with bright 240.
+    assert!(cimg.get_pixel(96, 64).0[0] < 200, "heal must match destination local tone");
+}

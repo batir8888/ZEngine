@@ -168,6 +168,22 @@ pub struct Stroke {
     pub stabilize: f32,
     #[serde(default)]
     pub alpha: crate::detail::Alpha,
+    /// For `Tool::Clone` / `Tool::Heal`: `true` (default) = aligned moving offset, `false` = fixed source point.
+    #[serde(default = "default_true")]
+    pub clone_aligned: bool,
+    /// For `Tool::HueSat`: hue shift in degrees.
+    #[serde(default)]
+    pub hue_deg: f32,
+    /// For `Tool::HueSat`: saturation multiplier (default `1.0`).
+    #[serde(default = "one")]
+    pub saturation: f32,
+    /// For `Tool::HueSat`: lightness offset (`-1..=1`).
+    #[serde(default)]
+    pub lightness: f32,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn pickup() -> f32 {
@@ -189,6 +205,18 @@ pub enum Tool {
     Sharpen,
     Invert,
     Desaturate,
+    /// Erase layer coverage back to the underlying layer (M-105).
+    Erase,
+    /// Restore region back toward the pre-layer/original surface (M-105).
+    Restore,
+    /// Lighten pixels smoothly (exposure in `value`, default `0.5`) (M-105).
+    Dodge,
+    /// Darken pixels smoothly (exposure in `value`, default `0.5`) (M-105).
+    Burn,
+    /// Local hue, saturation, and lightness adjustment (M-105).
+    HueSat,
+    /// Texture healing from `source` with local tone/luminance matching (M-105).
+    Heal,
 }
 
 /// Axis-aligned pixel rectangle `[x, y, width, height]` tracking modified texels (M-108).
@@ -419,8 +447,17 @@ fn layers_3d_bounds(layers: &[Layer], projector: Option<&crate::screen::Projecto
                 return false;
             }
             for s in &layer.strokes {
-                if !matches!(s.tool, Tool::Brush | Tool::Invert | Tool::Desaturate)
-                    || s.wear.is_some()
+                if !matches!(
+                    s.tool,
+                    Tool::Brush
+                        | Tool::Invert
+                        | Tool::Desaturate
+                        | Tool::Erase
+                        | Tool::Restore
+                        | Tool::Dodge
+                        | Tool::Burn
+                        | Tool::HueSat
+                ) || s.wear.is_some()
                     || s.decal.is_some()
                     || s.path.points.is_empty()
                 {
@@ -1178,6 +1215,10 @@ impl PbrPaint {
                     sigma: sigma(),
                     stabilize: self.stabilize,
                     alpha: self.alpha.clone(),
+                    clone_aligned: true,
+                    hue_deg: 0.0,
+                    saturation: 1.0,
+                    lightness: 0.0,
                 }],
                 layers: vec![],
                 clip: None,
@@ -1240,6 +1281,10 @@ impl PbrPaint {
                 sigma: sigma(),
                 stabilize: self.stabilize,
                 alpha: copts.alpha.unwrap_or_else(|| self.alpha.clone()),
+                clone_aligned: true,
+                hue_deg: 0.0,
+                saturation: 1.0,
+                lightness: 0.0,
             };
             let layer = Layer {
                 name: "PBR".into(),
@@ -1361,6 +1406,10 @@ impl PbrPaint {
                 sigma: sigma(),
                 stabilize: self.stabilize,
                 alpha: self.alpha.clone(),
+                clone_aligned: true,
+                hue_deg: 0.0,
+                saturation: 1.0,
+                lightness: 0.0,
             };
             let opts = Paint {
                 channel: Channel::Occlusion,

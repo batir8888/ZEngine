@@ -131,6 +131,9 @@ pub struct LayerStroke {
     pub emissive: Option<[u8; 3]>,
     #[serde(default)]
     pub alpha: crate::detail::Alpha,
+    /// When true, erases this paint layer's coverage back toward the underlying layer (M-105).
+    #[serde(default)]
+    pub erase: bool,
 }
 
 /// Brush mode when painting into a `LayerMask` (M-104).
@@ -1346,7 +1349,10 @@ fn composite_layers(
                 let mut alpha = vec![0.0f32; samples.len()];
                 let mut any = false;
                 for s in strokes {
-                    let Some(target) = stroke_value(s, ch) else { continue };
+                    let target = if s.erase { None } else { stroke_value(s, ch) };
+                    if !s.erase && target.is_none() {
+                        continue;
+                    }
                     any = true;
                     let path = crate::detail::stabilized(&s.path, s.stabilize)?;
                     let fp = Footprint::new(&path, mesh, &mut surface, true)?;
@@ -1370,8 +1376,14 @@ fn composite_layers(
                         if w <= 0.0 {
                             continue;
                         }
-                        layer_buf[i] = mix3(layer_buf[i], target, w.clamp(0.0, 1.0));
-                        alpha[i] += (1.0 - alpha[i]) * w.clamp(0.0, 1.0);
+                        let wc = w.clamp(0.0, 1.0);
+                        if s.erase {
+                            layer_buf[i] = mix3(layer_buf[i], buf[i], wc);
+                            alpha[i] *= 1.0 - wc;
+                        } else {
+                            layer_buf[i] = mix3(layer_buf[i], target.unwrap(), wc);
+                            alpha[i] += (1.0 - alpha[i]) * wc;
+                        }
                     }
                 }
                 if !any {

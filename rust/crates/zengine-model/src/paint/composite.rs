@@ -82,9 +82,52 @@ impl WorkBuf {
 
 fn layers_need_full_image(layers: &[Layer]) -> bool {
     layers.iter().any(|l| {
-        l.strokes.iter().any(|s| matches!(s.tool, Tool::Clone | Tool::Smudge | Tool::Mix | Tool::Blur | Tool::Sharpen))
+        l.strokes
+            .iter()
+            .any(|s| matches!(s.tool, Tool::Clone | Tool::Smudge | Tool::Mix | Tool::Blur | Tool::Sharpen | Tool::Heal))
             || layers_need_full_image(&l.layers)
     })
+}
+
+fn rgb_to_hsl(c: Color) -> Color {
+    let max = c[0].max(c[1]).max(c[2]);
+    let min = c[0].min(c[1]).min(c[2]);
+    let l = 0.5 * (max + min);
+    let d = max - min;
+    if d < 1e-6 {
+        return [0.0, 0.0, l];
+    }
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if (max - c[0]).abs() < 1e-6 {
+        ((c[1] - c[2]) / d + if c[1] < c[2] { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - c[1]).abs() < 1e-6 {
+        ((c[2] - c[0]) / d + 2.0) / 6.0
+    } else {
+        ((c[0] - c[1]) / d + 4.0) / 6.0
+    };
+    [h, s, l]
+}
+
+fn hsl_to_rgb(hsl: Color) -> Color {
+    let (h, s, l) = (hsl[0].rem_euclid(1.0), hsl[1].clamp(0.0, 1.0), hsl[2].clamp(0.0, 1.0));
+    if s < 1e-6 {
+        return [l; 3];
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let hue2rgb = |mut t: f32| {
+        t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [hue2rgb(h + 1.0 / 3.0), hue2rgb(h), hue2rgb(h - 1.0 / 3.0)]
 }
 
 pub(super) fn apply(
@@ -153,7 +196,7 @@ impl Context<'_> {
             } else {
                 let mut a = vec![0.; self.samples.len()];
                 for stroke in &layer.strokes {
-                    self.paint(stroke, &mut work, &mut a)?;
+                    self.paint(stroke, image, &mut work, &mut a)?;
                 }
                 a
             };
@@ -189,7 +232,7 @@ impl Context<'_> {
         Ok(coverage)
     }
 
-    fn paint(&mut self, s: &Stroke, work: &mut WorkBuf, alpha: &mut [f32]) -> Result<()> {
+    fn paint(&mut self, s: &Stroke, backdrop: &WorkBuf, work: &mut WorkBuf, alpha: &mut [f32]) -> Result<()> {
         if !(0.0..=1.).contains(&s.opacity) || !(0.0..=1.).contains(&s.pickup) || !(0.15..=16.).contains(&s.sigma) {
             return Err(ModelError::invalid("stroke opacity and pickup must be 0..1, filter sigma 0.15..16"));
         }
@@ -233,14 +276,14 @@ impl Context<'_> {
             let end = Stroke { color: s.end_color, value: s.end_value, normal: None, ..s.clone() };
             stop = end.target(self.channel)?;
         }
-        let offset = if s.tool == Tool::Clone {
-            let from = v(s.source.ok_or_else(|| ModelError::invalid("clone requires a source point"))?);
+        let (source_pt, offset) = if matches!(s.tool, Tool::Clone | Tool::Heal) {
+            let from = v(s.source.ok_or_else(|| ModelError::invalid("clone/heal requires a source point"))?);
             if !from.length().is_finite() || self.camera.is_some() && from.z != 0. {
-                return Err(ModelError::invalid("invalid clone source"));
+                return Err(ModelError::invalid("invalid clone/heal source"));
             }
-            from - first
+            (from, from - first)
         } else {
-            Vec3::ZERO
+            (Vec3::ZERO, Vec3::ZERO)
         };
         let wear = s.wear.as_ref().map(|options| options.prepare(self.mesh)).transpose()?;
         if self.camera.is_some() && wear.is_some() {
@@ -252,7 +295,7 @@ impl Context<'_> {
                 return Err(ModelError::invalid("decal requires a projection frame"));
             }
         }
-        let wet = matches!(s.tool, Tool::Clone | Tool::Smudge | Tool::Mix);
+        let wet = matches!(s.tool, Tool::Clone | Tool::Smudge | Tool::Mix | Tool::Heal);
         if wet && self.target.is_none() {
             let bvh = TriBvh::build(self.mesh);
             let material = self.samples.first().and_then(|s| self.mesh.face(s.texel.face)).map(|f| f.material);
@@ -263,8 +306,8 @@ impl Context<'_> {
             WorkBuf::Full(img) => img.clone(),
             WorkBuf::Sparse(_) => unreachable!("wet tools always use WorkBuf::Full"),
         });
-        let blur = matches!(s.tool, Tool::Blur | Tool::Sharpen).then(|| match work {
-            WorkBuf::Full(img) => image::imageops::blur(img, s.sigma),
+        let blur = matches!(s.tool, Tool::Blur | Tool::Sharpen | Tool::Heal).then(|| match work {
+            WorkBuf::Full(img) => image::imageops::blur(img, s.sigma.max(2.0)),
             WorkBuf::Sparse(_) => unreachable!("filter tools always use WorkBuf::Full"),
         });
         for (i, sample) in self.samples.iter().enumerate() {
@@ -300,12 +343,19 @@ impl Context<'_> {
             }
             let (x, y) = (sample.x, sample.y);
             let base = work.read_sample(i, x, y);
+            if s.tool == Tool::Erase {
+                let bg = backdrop.read_sample(i, x, y);
+                let pixel = mix(base, bg, w);
+                work.write_sample(i, x, y, pixel.map(|v| (v * 255.).round() as u8));
+                alpha[i] *= (1. - w).clamp(0., 1.);
+                continue;
+            }
             let color = match s.tool {
                 Tool::Brush => start,
                 Tool::Gradient => mix(start, stop, ((p - first).dot(dir) / dir.dot(dir)).clamp(0., 1.)),
-                Tool::Clone | Tool::Smudge | Tool::Mix => {
-                    let at = if s.tool == Tool::Clone {
-                        p + offset
+                Tool::Clone | Tool::Smudge | Tool::Mix | Tool::Heal => {
+                    let at = if matches!(s.tool, Tool::Clone | Tool::Heal) {
+                        if s.clone_aligned { p + offset } else { source_pt }
                     } else {
                         // Pick up pigment upstream from the nearest segment
                         // instead of smearing across the chord of a bent stroke.
@@ -333,13 +383,41 @@ impl Context<'_> {
                         let w = copy.as_ref().unwrap().width();
                         ((f * w as f32) as u32).min(w - 1)
                     };
-                    let color = read(copy.as_ref().unwrap(), coord(uv.x), coord(uv.y));
-                    if s.tool == Tool::Mix { mix(start, color, s.pickup) } else { color }
+                    let (sx, sy) = (coord(uv.x), coord(uv.y));
+                    let color = read(copy.as_ref().unwrap(), sx, sy);
+                    match s.tool {
+                        Tool::Mix => mix(start, color, s.pickup),
+                        Tool::Heal => {
+                            // High-frequency detail from source + low-frequency tone from destination.
+                            let b_img = blur.as_ref().unwrap();
+                            let src_mean = read(b_img, sx, sy);
+                            let dst_mean = read(b_img, x, y);
+                            std::array::from_fn(|k| (dst_mean[k] + (color[k] - src_mean[k])).clamp(0., 1.))
+                        }
+                        _ => color,
+                    }
                 }
                 Tool::Blur => read(blur.as_ref().unwrap(), x, y),
                 Tool::Sharpen => mix(base, read(blur.as_ref().unwrap(), x, y), -1.),
                 Tool::Invert => base.map(|v| 1. - v),
                 Tool::Desaturate => [base[0] * 0.2126 + base[1] * 0.7152 + base[2] * 0.0722; 3],
+                Tool::Restore => backdrop.read_sample(i, x, y),
+                Tool::Dodge => {
+                    let exp = s.value.unwrap_or(0.5).clamp(0., 1.);
+                    base.map(|v| (v + (1. - v) * exp).clamp(0., 1.))
+                }
+                Tool::Burn => {
+                    let exp = s.value.unwrap_or(0.5).clamp(0., 1.);
+                    base.map(|v| (v * (1. - exp)).clamp(0., 1.))
+                }
+                Tool::HueSat => {
+                    let mut hsl = rgb_to_hsl(base);
+                    hsl[0] += s.hue_deg / 360.0;
+                    hsl[1] = (hsl[1] * s.saturation).clamp(0., 1.);
+                    hsl[2] = (hsl[2] + s.lightness).clamp(0., 1.);
+                    hsl_to_rgb(hsl)
+                }
+                Tool::Erase => unreachable!(),
             };
             let color = if matches!(self.channel, Channel::Albedo | Channel::Emissive)
                 && let Some(target) = s.stroke.as_ref().and_then(|p| p.dynamics.as_ref()).and_then(|d| d.color)
