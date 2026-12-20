@@ -21,6 +21,12 @@ pub enum Mode {
     Repeat,
     Continuous,
     Spray,
+    /// Uniformly spaced tangent-aligned links; on closed contours adjusts step to divide perimeter evenly.
+    Chain,
+    /// Continuous repeating ribbon mapping the brush alpha along arc length.
+    Ribbon,
+    /// Stretches a single brush alpha smoothly from start to end of the path.
+    Stretch,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -93,11 +99,11 @@ impl Placement {
         if screen && (self.step_m.is_some() || self.step_mm.is_some()) || !screen && self.step_px.is_some() {
             return Err(ModelError::invalid("use step_px in a projection frame, step_m or step_mm in part space"));
         }
-        if self.mode == Mode::Repeat && count != 1 {
-            return Err(ModelError::invalid("repeat requires a stroke step"));
+        if matches!(self.mode, Mode::Repeat | Mode::Chain) && count != 1 {
+            return Err(ModelError::invalid("repeat and chain require a stroke step"));
         }
-        if matches!(self.mode, Mode::Single | Mode::Continuous) && count != 0 {
-            return Err(ModelError::invalid("only repeat and spray take a stroke step"));
+        if matches!(self.mode, Mode::Single | Mode::Continuous | Mode::Ribbon | Mode::Stretch) && count != 0 {
+            return Err(ModelError::invalid("only repeat, chain and spray take a stroke step"));
         }
         if !self.angle_deg.is_finite()
             || self.scatter.is_some_and(|s| !(0.0..=16.).contains(&s))
@@ -166,12 +172,21 @@ impl Placement {
             .map(f64::from)
             .or_else(|| self.step_mm.map(|m| m as f64 / 1000.));
         let relative = self.step_diameter.unwrap_or(if self.mode == Mode::Continuous { 0.025 } else { 0.1 });
+        let closed = !timed && path.points.first() == path.points.last();
+        // In Chain mode on a closed contour, adjust the fixed step so an integer number of links
+        // divides the perimeter evenly without duplicating the first stamp.
+        let fixed = if self.mode == Mode::Chain && closed && total > 0. {
+            let base_step = fixed.unwrap_or(2. * dabs[0].radius as f64 * relative as f64).max(1e-6);
+            let n = (total / base_step).round().max(1.0);
+            Some(total / n)
+        } else {
+            fixed
+        };
         // Taper may shrink the actual radius to zero. A spacing floor of 1% of
         // the input radius keeps the cursor moving through a fully tapered tip.
         let step =
             |dab: &Dab| fixed.unwrap_or(2. * dab.radius as f64 * dab.style.size.max(0.01) as f64 * relative as f64);
         let mut next = step(&dabs[0]);
-        let closed = !timed && path.points.first() == path.points.last();
         let last = lengths.iter().rposition(|&s| s > 0.);
         let (mut offset, mut traveled) = (0., 0.);
         for (i, &length) in lengths.iter().enumerate() {
@@ -222,6 +237,9 @@ impl Placement {
         samples: &[Sample],
     ) -> Result<Coverage> {
         self.validate(screen)?;
+        if matches!(self.mode, Mode::Ribbon | Mode::Stretch) {
+            return self.ribbon_or_stretch_coverage(path, alpha, samples);
+        }
         let dabs = self.dabs(path)?;
         let mut coverage = vec![0f32; samples.len()];
         let mut tint = self.dynamics.as_ref().and_then(|d| d.color).map(|_| vec![0f32; samples.len()]);
@@ -255,7 +273,8 @@ impl Placement {
                     .closest_point_within(dab.point, dab.radius)
                     .map_or(Vec3::FORWARD, |hit| hit.normal)
             };
-            let u = basis(normal, previous, (self.orientation == Orientation::Tangent).then_some(dab.tangent));
+            let orient_tangent = self.orientation == Orientation::Tangent || self.mode == Mode::Chain;
+            let u = basis(normal, previous, orient_tangent.then_some(dab.tangent));
             previous = Some((normal, u));
             let (s, c) = (self.angle_deg + dab.style.angle).to_radians().sin_cos();
             let u = u * c + normal.cross(u) * s;
@@ -310,6 +329,97 @@ impl Placement {
             }
         }
         Ok(Coverage { alpha: coverage, tint })
+    }
+
+    /// Continuous arc-length parameterized coverage for `Mode::Ribbon` (repeating along arc length)
+    /// and `Mode::Stretch` (stretching one stamp across the full path from start to end).
+    fn ribbon_or_stretch_coverage(&self, path: &BrushPath, alpha: &Alpha, samples: &[Sample]) -> Result<Coverage> {
+        let mut coverage = vec![0f32; samples.len()];
+        let pts = &path.points;
+        if pts.len() < 2 {
+            return Ok(Coverage { alpha: coverage, tint: None });
+        }
+        let mut cum = vec![0.0f32; pts.len()];
+        for i in 0..pts.len() - 1 {
+            cum[i + 1] = cum[i] + (v(pts[i + 1]) - v(pts[i])).length();
+        }
+        let total = *cum.last().unwrap_or(&0.0);
+        if total < 1e-6 {
+            return Ok(Coverage { alpha: coverage, tint: None });
+        }
+        let aspect = self.aspect.max(0.01);
+        let radius_at = |i: usize, t: f32| {
+            let r0 = path.radii.get(i).copied().unwrap_or(path.radius);
+            let r1 = path.radii.get(i + 1).copied().unwrap_or(path.radius);
+            r0 + (r1 - r0) * t
+        };
+        let pressure_at = |i: usize, t: f32| {
+            let p0 = path.pressure.get(i).copied().unwrap_or(1.0);
+            let p1 = path.pressure.get(i + 1).copied().unwrap_or(1.0);
+            p0 + (p1 - p0) * t
+        };
+
+        for symmetry in std::iter::once(None).chain(path.symmetry.map(Some)) {
+            let mirror = |p: Vec3| symmetry.map_or(p, |ax| ax.mirror(p));
+            let facing = path.facing.map(|f| mirror(v(f)));
+            for (i, s) in samples.iter().enumerate() {
+                if let Some(fdir) = facing
+                    && fdir.dot(s.texel.n) <= 0.0
+                {
+                    continue;
+                }
+                let sp = s.texel.p;
+                let mut best_d2 = f32::INFINITY;
+                let mut best_info = None;
+                for seg in 0..pts.len() - 1 {
+                    let a = mirror(v(pts[seg]));
+                    let b = mirror(v(pts[seg + 1]));
+                    let ab = b - a;
+                    let len_sq = ab.dot(ab);
+                    if len_sq < 1e-12 {
+                        continue;
+                    }
+                    let t = ((sp - a).dot(ab) / len_sq).clamp(0.0, 1.0);
+                    let q = a + ab * t;
+                    let diff = sp - q;
+                    let d2 = diff.dot(diff);
+                    if d2 < best_d2 {
+                        let r = radius_at(seg, t);
+                        if d2 < r * r {
+                            best_d2 = d2;
+                            best_info = Some((seg, t, ab / len_sq.sqrt(), diff, r, pressure_at(seg, t)));
+                        }
+                    }
+                }
+                let Some((seg, t, tangent, diff, r, pressure)) = best_info else { continue };
+                let n = s.texel.n;
+                let binormal = n.cross(tangent).normalize();
+                let v_coord = if binormal.length() > 1e-5 {
+                    (diff.dot(binormal) / r).clamp(-1.0, 1.0)
+                } else {
+                    (diff.length() / r).clamp(0.0, 1.0)
+                };
+                let arc_s = cum[seg] + (cum[seg + 1] - cum[seg]) * t;
+                let u_coord = if self.mode == Mode::Stretch {
+                    (arc_s / total).clamp(0.0, 1.0) * 2.0 - 1.0
+                } else {
+                    let period = (2.0 * r * aspect).max(1e-5);
+                    (arc_s / period).fract() * 2.0 - 1.0
+                };
+                let abs_v = v_coord.abs();
+                let edge_falloff = if abs_v <= path.hardness {
+                    1.0
+                } else {
+                    let k = ((abs_v - path.hardness) / (1.0 - path.hardness).max(1e-5)).clamp(0.0, 1.0);
+                    1.0 - k * k * (3.0 - 2.0 * k)
+                };
+                let w = alpha.sample(u_coord, v_coord) * edge_falloff * pressure * self.flow;
+                if w > coverage[i] {
+                    coverage[i] = w;
+                }
+            }
+        }
+        Ok(Coverage { alpha: coverage, tint: None })
     }
 }
 

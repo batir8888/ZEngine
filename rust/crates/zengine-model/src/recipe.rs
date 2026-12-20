@@ -424,6 +424,7 @@ pub enum RecipeStep {
         paint: crate::paint::Paint,
     },
     MaterialLayer(crate::material_stack::MaterialLayerOp),
+    PaintPath(Box<crate::paint_path::PaintPathOp>),
     Shrinkwrap {
         #[serde(default)]
         part: Option<String>,
@@ -1210,6 +1211,10 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             details.insert("channels_baked".into(), rep.channels_baked);
             details.insert("material".into(), rep.material);
             "material_layer"
+        }
+        RecipeStep::PaintPath(op) => {
+            details.extend(crate::paint_path::apply(doc, op)?);
+            "paint_path"
         }
         RecipeStep::Shrinkwrap { part, target_part, opts } => {
             let target = doc

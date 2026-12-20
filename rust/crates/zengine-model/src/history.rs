@@ -43,6 +43,7 @@ fn is_paint(step: &RecipeStep) -> bool {
             | RecipeStep::PbrPaint(_)
             | RecipeStep::ProjectPaint { .. }
             | RecipeStep::MaterialLayer(_)
+            | RecipeStep::PaintPath(_)
     )
 }
 

@@ -269,3 +269,106 @@ fn brush_keeps_unpainted_imported_normals_and_occlusion_at_their_visible_strengt
     assert_eq!(sample(&doc, Channel::Normal, 32), [204, 128, 230]);
     assert_eq!(sample(&doc, Channel::Occlusion, 32), [51; 3]);
 }
+
+#[test]
+fn paint_path_double_stitch_closed_loop_ribbon_stretch_and_seams() {
+    let mut doc = ModelDocument::new("Belt");
+    let mut mesh = zengine_model::primitives::plane(2.0, 2.0, 4, 4, zengine_math::Vec3::ZERO);
+    // Tag center 2x2 faces as "patch" and mark one horizontal seam line.
+    let patch_faces: Vec<_> = mesh
+        .face_ids()
+        .filter(|&f| {
+            let c = mesh.face_center(f);
+            c.x.abs() < 0.5 && c.z.abs() < 0.5
+        })
+        .collect();
+    mesh.tag_faces("patch", &patch_faces);
+    for e in mesh.edge_ids().collect::<Vec<_>>() {
+        let c = mesh.edge_center(e);
+        if c.z.abs() < 1e-4 {
+            mesh.edge_mut(e).unwrap().seam = true;
+        }
+    }
+    doc.parts.push(zengine_model::ModelPart::new("Belt", mesh));
+
+    // 1. Curved M-53 Bezier belt path with double stitch offsets [-0.08, 0.08] in Chain mode.
+    op(
+        &mut doc,
+        json!({
+            "op": "curve", "name": "BeltCurve",
+            "splines": [{
+                "points": [
+                    {"co": [-0.7, 0.0, -0.2], "handle_right": [-0.3, 0.0, 0.3]},
+                    {"co": [0.7, 0.0, -0.2], "handle_left": [0.3, 0.0, 0.3]}
+                ],
+                "closed": false
+            }]
+        }),
+    )
+    .unwrap();
+    let rep = op(
+        &mut doc,
+        json!({
+            "op": "paint_path", "part": "Belt", "size": 128,
+            "source": "curve", "name": "BeltCurve",
+            "offsets": [-0.08, 0.08],
+            "radius": 0.03, "hardness": 1.0,
+            "stroke": {"mode": "chain", "step_m": 0.12, "aspect": 0.4},
+            "albedo": [220, 150, 40], "height": 0.8
+        }),
+    )
+    .unwrap();
+    assert_eq!(rep.details["paths"], 2);
+    assert!(rep.details["painted_texels"] > 100);
+
+    // 2. Closed contour via FaceBorder with Chain mode + accumulate=true: uniform spacing, no duplicate first dab!
+    let mut loop_doc = ModelDocument::new("Loop");
+    loop_doc.parts.push(doc.parts[0].clone());
+    let border_rep = op(
+        &mut loop_doc,
+        json!({
+            "op": "paint_path", "part": "Belt", "size": 128,
+            "source": "face_border", "query": {"tag": "patch"},
+            "radius": 0.05, "hardness": 1.0,
+            "stroke": {"mode": "chain", "step_m": 0.5, "flow": 0.5, "accumulate": true},
+            "albedo": [0, 0, 0]
+        }),
+    )
+    .unwrap();
+    assert!(border_rep.details["paths"] >= 1);
+    let img = map_image(&loop_doc, 0, Channel::Albedo).unwrap();
+    // On a 1x1 square border (perimeter 4.0, step 0.5 -> 8 evenly spaced dabs), no pixel should be double-hit (< 120).
+    let min_val = img.pixels().map(|p| p[0]).min().unwrap();
+    assert!(min_val >= 120, "closed chain must not double-stamp start vertex (min_val={min_val})");
+
+    // 3. Ribbon & Stretch modes + Seams tracing.
+    let mut rib_doc = ModelDocument::new("Ribbon");
+    rib_doc.parts.push(doc.parts[0].clone());
+    let r_rep = op(
+        &mut rib_doc,
+        json!({
+            "op": "paint_path", "part": "Belt", "size": 128,
+            "source": "seams",
+            "radius": 0.08, "hardness": 0.8,
+            "stroke": {"mode": "ribbon", "aspect": 0.5},
+            "alpha": "ring",
+            "albedo": [30, 180, 220]
+        }),
+    )
+    .unwrap();
+    assert!(r_rep.details["painted_texels"] > 200);
+
+    let s_rep = op(
+        &mut rib_doc,
+        json!({
+            "op": "paint_path", "part": "Belt", "size": 128,
+            "source": "polyline", "points": [[-0.6, 0.0, 0.5], [0.6, 0.0, 0.5]],
+            "radius": 0.1, "hardness": 0.9,
+            "stroke": {"mode": "stretch"},
+            "alpha": "star",
+            "albedo": [240, 60, 160]
+        }),
+    )
+    .unwrap();
+    assert!(s_rep.details["painted_texels"] > 100);
+}

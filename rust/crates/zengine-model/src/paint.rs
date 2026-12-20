@@ -1267,6 +1267,11 @@ pub fn execute_paint_batch(doc: &mut ModelDocument, steps: &[RecipeStep]) -> Res
                 pending.flush(&mut staged)?;
                 crate::material_stack::apply(&mut staged, op)?;
             }
+            RecipeStep::PaintPath(op) => {
+                let pending = std::mem::take(&mut batch);
+                pending.flush(&mut staged)?;
+                crate::paint_path::apply(&mut staged, op)?;
+            }
             _ => {
                 return Err(ModelError::invalid("execute_paint_batch only accepts paint, project_paint, or pbr_paint"));
             }
