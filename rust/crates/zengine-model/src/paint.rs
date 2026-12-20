@@ -1262,6 +1262,11 @@ pub fn execute_paint_batch(doc: &mut ModelDocument, steps: &[RecipeStep]) -> Res
                 let r = pbr.apply_into(&mut staged, &mut batch)?;
                 total_texels += r.get("painted_texels").copied().unwrap_or(0);
             }
+            RecipeStep::MaterialLayer(op) => {
+                let pending = std::mem::take(&mut batch);
+                pending.flush(&mut staged)?;
+                crate::material_stack::apply(&mut staged, op)?;
+            }
             _ => {
                 return Err(ModelError::invalid("execute_paint_batch only accepts paint, project_paint, or pbr_paint"));
             }

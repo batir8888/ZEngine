@@ -423,6 +423,7 @@ pub enum RecipeStep {
         #[serde(flatten)]
         paint: crate::paint::Paint,
     },
+    MaterialLayer(crate::material_stack::MaterialLayerOp),
     Shrinkwrap {
         #[serde(default)]
         part: Option<String>,
@@ -1202,6 +1203,13 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             details.insert("dirty_w".into(), result.dirty_rect[2] as usize);
             details.insert("dirty_h".into(), result.dirty_rect[3] as usize);
             "paint"
+        }
+        RecipeStep::MaterialLayer(op) => {
+            let rep = crate::material_stack::apply(doc, op)?;
+            details.insert("layers".into(), rep.layers);
+            details.insert("channels_baked".into(), rep.channels_baked);
+            details.insert("material".into(), rep.material);
+            "material_layer"
         }
         RecipeStep::Shrinkwrap { part, target_part, opts } => {
             let target = doc

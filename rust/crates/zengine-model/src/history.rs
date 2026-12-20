@@ -37,7 +37,13 @@ pub struct History {
 }
 
 fn is_paint(step: &RecipeStep) -> bool {
-    matches!(step, RecipeStep::Paint { .. } | RecipeStep::PbrPaint(_) | RecipeStep::ProjectPaint { .. })
+    matches!(
+        step,
+        RecipeStep::Paint { .. }
+            | RecipeStep::PbrPaint(_)
+            | RecipeStep::ProjectPaint { .. }
+            | RecipeStep::MaterialLayer(_)
+    )
 }
 
 impl History {

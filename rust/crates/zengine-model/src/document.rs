@@ -174,6 +174,8 @@ pub struct ModelMaterial {
     pub height_texture: Option<TextureSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emissive_texture: Option<TextureSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<crate::material_stack::MaterialStack>,
 }
 
 impl Default for ModelMaterial {
@@ -196,6 +198,7 @@ impl Default for ModelMaterial {
             occlusion_texture: None,
             height_texture: None,
             emissive_texture: None,
+            layers: None,
         }
     }
 }

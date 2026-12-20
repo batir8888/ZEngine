@@ -89,6 +89,7 @@ fn textures(doc: &mut ModelDocument, model: &ModelData) -> Result<()> {
                 .and_then(|k| map.get(&k))
                 .copied()
                 .map(TextureSlot::Embedded),
+            layers: None,
         });
     }
     Ok(())

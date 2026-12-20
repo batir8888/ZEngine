@@ -381,6 +381,7 @@ GPU-прогон использует изолированный рендере�
 | `curves::` | Кривые Безье, разбиение де Кастельжо, авто-ручки C1, плоский `offset`, `curve_to_mesh` |
 | `quad_remesh::` | Квад-ретопология по 4-RoSy полю, острые рёбра и углы, направляющие кривые/ломаные, детерминизм |
 | `detail::` | Локальное подразделение `multires` по `region` без T-стыков, слои, веса/морфы и кисти деталей |
+| `material_stack::` | Редактируемый стек слоёв материала в `.zmodel`, скол эмали по нескольким каналам, фильтры, группы, история |
 
 ### Кривые Безье (M-53)
 
@@ -435,6 +436,35 @@ GPU-прогон использует изолированный рендере�
     "level": 4,
     "layer": "pores",
     "sculpt": {"brush": "detail", "points": [[0.0, 0.0, 1.0]], "radius": 0.2, "height": 0.02}
+  }
+]
+```
+
+### Редактируемый стек материалов (M-62)
+
+Каждый материал в `.zmodel` может хранить редактируемый стек слоёв (`layers`): заливки (`fill`), слои краски (`paint`), группы (`group`), фильтры (`levels`, `hsl`, `blur`, `sharpen`, `invert`, `desaturate`) и маски с тегами и мазками. Операция `material_layer` поддерживает `add`, `remove`, `reorder`, `set` (видимость, блокировка, непрозрачность, смешивание, каналы, маска), `duplicate`, `paint`, `mask_paint` и `rebake`, а также интегрирована с ветвящейся историей (`undo`/`redo`).
+
+```json
+[
+  {
+    "op": "material_layer",
+    "part": "Panel",
+    "size": 512,
+    "action": "add",
+    "layer": {"name": "Metal", "kind": "fill", "albedo": [185, 190, 195], "metallic": 0.95, "roughness": 0.25}
+  },
+  {
+    "op": "material_layer",
+    "part": "Panel",
+    "action": "add",
+    "layer": {"name": "Enamel", "kind": "fill", "albedo": [200, 30, 30], "metallic": 0.0, "roughness": 0.15}
+  },
+  {
+    "op": "material_layer",
+    "part": "Panel",
+    "action": "mask_paint",
+    "name": "Enamel",
+    "stroke": {"points": [[0.0, 0.0, 0.0]], "radius": 0.2, "hardness": 1.0, "value": 0.0}
   }
 ]
 ```

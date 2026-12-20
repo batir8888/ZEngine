@@ -1,0 +1,1285 @@
+//! Persistent, non-destructive multi-channel material layer stack stored in `.zmodel` (M-62).
+//! Supports Fill, Paint, Group, and Filter layers with per-layer masks, blend modes,
+//! opacity, visibility, locking, reordering, duplication, and multi-channel before/after diffing.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use image::{Rgb, RgbImage};
+use serde::{Deserialize, Serialize};
+use zengine_math::{Vec2, Vec3};
+
+use crate::bake::{dilate_image, encode_png};
+use crate::bmesh::triangulate_polygon_indices;
+use crate::document::TextureSlot;
+use crate::multires;
+use crate::paint::{Blend, Channel, DirtyRect, Placement, Wear};
+use crate::stroke::{BrushPath, Footprint, Texel};
+use crate::{BMesh, EmbeddedTexture, FaceId, ModelDocument, ModelError, Result};
+
+fn default_size() -> u32 {
+    512
+}
+fn default_padding() -> u32 {
+    3
+}
+fn default_true() -> bool {
+    true
+}
+fn default_one() -> f32 {
+    1.0
+}
+
+/// Persistent editable layer stack attached to a `ModelMaterial` in `.zmodel`.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MaterialStack {
+    #[serde(default = "default_size")]
+    pub size: u32,
+    #[serde(default = "default_padding")]
+    pub padding: u32,
+    #[serde(default)]
+    pub layers: Vec<MaterialLayer>,
+}
+
+impl Default for MaterialStack {
+    fn default() -> Self {
+        Self { size: default_size(), padding: default_padding(), layers: Vec::new() }
+    }
+}
+
+/// One node in a material layer stack (fill, paint, group, or adjustment filter).
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MaterialLayer {
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub blend: Blend,
+    /// Optional explicit channel subset; empty means all channels populated by this layer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub channels: Vec<Channel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<LayerMask>,
+    #[serde(flatten)]
+    pub kind: LayerKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LayerKind {
+    Fill {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        albedo: Option<[u8; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        normal: Option<[f32; 3]>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roughness: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metallic: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        occlusion: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        emissive: Option<[u8; 3]>,
+    },
+    Paint {
+        #[serde(default)]
+        strokes: Vec<LayerStroke>,
+    },
+    Group {
+        #[serde(default)]
+        children: Vec<MaterialLayer>,
+    },
+    Filter {
+        #[serde(flatten)]
+        filter: LayerFilter,
+    },
+}
+
+/// Multi-channel stroke stored inside a `LayerKind::Paint` layer.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LayerStroke {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brush: Option<crate::brush::BrushRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Placement>,
+    #[serde(default)]
+    pub stabilize: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wear: Option<Wear>,
+    #[serde(flatten)]
+    pub path: BrushPath,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub albedo: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<[u8; 3]>,
+    #[serde(default)]
+    pub alpha: crate::detail::Alpha,
+}
+
+/// Grayscale stroke painting into a `LayerMask` (`0.0` = hide/erase, `1.0` = reveal).
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MaskStroke {
+    #[serde(flatten)]
+    pub path: BrushPath,
+    #[serde(default)]
+    pub value: f32,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub stabilize: f32,
+    #[serde(default)]
+    pub alpha: crate::detail::Alpha,
+}
+
+/// Non-destructive layer mask combining a uniform base, optional face tag, and grayscale strokes.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct LayerMask {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub strokes: Vec<MaskStroke>,
+    #[serde(default = "default_one")]
+    pub base: f32,
+    #[serde(default)]
+    pub invert: bool,
+    #[serde(default = "default_one")]
+    pub opacity: f32,
+}
+
+impl Default for LayerMask {
+    fn default() -> Self {
+        Self { face_tag: None, strokes: Vec::new(), base: 1.0, invert: false, opacity: 1.0 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "filter", rename_all = "snake_case")]
+pub enum LayerFilter {
+    Levels {
+        #[serde(default)]
+        in_min: f32,
+        #[serde(default = "default_one")]
+        in_max: f32,
+        #[serde(default = "default_one")]
+        gamma: f32,
+        #[serde(default)]
+        out_min: f32,
+        #[serde(default = "default_one")]
+        out_max: f32,
+    },
+    Hsl {
+        #[serde(default)]
+        hue_deg: f32,
+        #[serde(default = "default_one")]
+        saturation: f32,
+        #[serde(default)]
+        lightness: f32,
+    },
+    Blur {
+        #[serde(default = "default_one")]
+        sigma: f32,
+    },
+    Sharpen {
+        #[serde(default = "default_one")]
+        sigma: f32,
+        #[serde(default = "default_one")]
+        amount: f32,
+    },
+    Invert,
+    Desaturate,
+}
+
+/// Recipe / API action on a material's layer stack.
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum LayerAction {
+    Add {
+        layer: MaterialLayer,
+        #[serde(default)]
+        index: Option<usize>,
+        #[serde(default)]
+        group: Option<String>,
+    },
+    Remove {
+        name: String,
+    },
+    Reorder {
+        name: String,
+        to_index: usize,
+    },
+    Set {
+        name: String,
+        #[serde(default)]
+        visible: Option<bool>,
+        #[serde(default)]
+        locked: Option<bool>,
+        #[serde(default)]
+        opacity: Option<f32>,
+        #[serde(default)]
+        blend: Option<Blend>,
+        #[serde(default)]
+        channels: Option<Vec<Channel>>,
+        #[serde(default)]
+        mask: Option<LayerMask>,
+        #[serde(default)]
+        clear_mask: bool,
+    },
+    Duplicate {
+        name: String,
+        new_name: String,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    Paint {
+        name: String,
+        stroke: Box<LayerStroke>,
+    },
+    MaskPaint {
+        name: String,
+        stroke: MaskStroke,
+    },
+    Rebake,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MaterialLayerOp {
+    #[serde(default)]
+    pub part: Option<String>,
+    #[serde(default)]
+    pub material: u16,
+    #[serde(default)]
+    pub size: Option<u32>,
+    #[serde(default)]
+    pub padding: Option<u32>,
+    #[serde(flatten)]
+    pub action: LayerAction,
+}
+
+/// Per-channel before/after difference report.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ChannelDiff {
+    pub channel: String,
+    pub changed_texels: usize,
+    pub mean_abs_diff: f32,
+    pub max_abs_diff: u8,
+    pub dirty_rect: [u32; 4],
+}
+
+/// Multi-channel before/after comparison report across all active stack channels.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CompareReport {
+    pub channels: Vec<ChannelDiff>,
+}
+
+/// Summary returned after applying a `MaterialLayerOp`.
+#[derive(Clone, Debug, Default)]
+pub struct StackReport {
+    pub layers: usize,
+    pub channels_baked: usize,
+    pub material: usize,
+}
+
+impl MaterialLayer {
+    fn validate(&self, depth: usize) -> Result<()> {
+        if depth > 8 {
+            return Err(ModelError::invalid("material layer nesting exceeds max depth 8"));
+        }
+        if self.name.trim().is_empty() {
+            return Err(ModelError::invalid("material layer name must be non-empty"));
+        }
+        if !(0.0..=1.0).contains(&self.opacity) {
+            return Err(ModelError::invalid("material layer opacity must be in 0..1"));
+        }
+        if let Some(m) = &self.mask {
+            if !(0.0..=1.0).contains(&m.base) || !(0.0..=1.0).contains(&m.opacity) {
+                return Err(ModelError::invalid("layer mask base and opacity must be in 0..1"));
+            }
+            for s in &m.strokes {
+                if !(0.0..=1.0).contains(&s.value) || !(0.0..=1.0).contains(&s.opacity) {
+                    return Err(ModelError::invalid("mask stroke value and opacity must be in 0..1"));
+                }
+                s.alpha.validate()?;
+            }
+        }
+        match &self.kind {
+            LayerKind::Fill { roughness, metallic, height, occlusion, .. } => {
+                for v in [roughness, metallic, height, occlusion].into_iter().flatten() {
+                    if !(0.0..=1.0).contains(v) {
+                        return Err(ModelError::invalid("fill scalar channel must be in 0..1"));
+                    }
+                }
+            }
+            LayerKind::Paint { strokes } => {
+                for s in strokes {
+                    if !(0.0..=1.0).contains(&s.opacity) {
+                        return Err(ModelError::invalid("layer stroke opacity must be in 0..1"));
+                    }
+                    for v in [s.roughness, s.metallic, s.height, s.occlusion].into_iter().flatten() {
+                        if !(0.0..=1.0).contains(&v) {
+                            return Err(ModelError::invalid("layer stroke scalar channel must be in 0..1"));
+                        }
+                    }
+                    s.alpha.validate()?;
+                }
+            }
+            LayerKind::Group { children } => {
+                let mut seen = BTreeSet::new();
+                for child in children {
+                    if !seen.insert(child.name.as_str()) {
+                        return Err(ModelError::invalid(format!("duplicate layer name '{}'", child.name)));
+                    }
+                    child.validate(depth + 1)?;
+                }
+            }
+            LayerKind::Filter { filter } => match filter {
+                LayerFilter::Levels { gamma, .. } if !gamma.is_finite() || *gamma <= 0.0 => {
+                    return Err(ModelError::invalid("levels filter gamma must be > 0"));
+                }
+                LayerFilter::Blur { sigma } | LayerFilter::Sharpen { sigma, .. }
+                    if !sigma.is_finite() || !(0.15..=16.0).contains(sigma) =>
+                {
+                    return Err(ModelError::invalid("filter sigma must be in 0.15..16"));
+                }
+                _ => {}
+            },
+        }
+        Ok(())
+    }
+
+    fn collect_channels(&self, out: &mut BTreeSet<u8>) {
+        if !self.visible {
+            return;
+        }
+        if !self.channels.is_empty() {
+            for &ch in &self.channels {
+                out.insert(channel_id(ch));
+            }
+            return;
+        }
+        match &self.kind {
+            LayerKind::Fill { albedo, normal, roughness, metallic, height, occlusion, emissive } => {
+                if albedo.is_some() {
+                    out.insert(channel_id(Channel::Albedo));
+                }
+                if normal.is_some() {
+                    out.insert(channel_id(Channel::Normal));
+                }
+                if roughness.is_some() {
+                    out.insert(channel_id(Channel::Roughness));
+                }
+                if metallic.is_some() {
+                    out.insert(channel_id(Channel::Metallic));
+                }
+                if height.is_some() {
+                    out.insert(channel_id(Channel::Height));
+                }
+                if occlusion.is_some() {
+                    out.insert(channel_id(Channel::Occlusion));
+                }
+                if emissive.is_some() {
+                    out.insert(channel_id(Channel::Emissive));
+                }
+            }
+            LayerKind::Paint { strokes } => {
+                for s in strokes {
+                    if s.albedo.is_some() {
+                        out.insert(channel_id(Channel::Albedo));
+                    }
+                    if s.normal.is_some() {
+                        out.insert(channel_id(Channel::Normal));
+                    }
+                    if s.roughness.is_some() {
+                        out.insert(channel_id(Channel::Roughness));
+                    }
+                    if s.metallic.is_some() {
+                        out.insert(channel_id(Channel::Metallic));
+                    }
+                    if s.height.is_some() {
+                        out.insert(channel_id(Channel::Height));
+                    }
+                    if s.occlusion.is_some() {
+                        out.insert(channel_id(Channel::Occlusion));
+                    }
+                    if s.emissive.is_some() {
+                        out.insert(channel_id(Channel::Emissive));
+                    }
+                }
+            }
+            LayerKind::Group { children } => {
+                for c in children {
+                    c.collect_channels(out);
+                }
+            }
+            LayerKind::Filter { .. } => {}
+        }
+    }
+
+    fn affects_channel(&self, ch: Channel) -> bool {
+        self.channels.is_empty() || self.channels.contains(&ch)
+    }
+}
+
+fn channel_id(ch: Channel) -> u8 {
+    match ch {
+        Channel::Albedo => 0,
+        Channel::Normal => 1,
+        Channel::Roughness => 2,
+        Channel::Metallic => 3,
+        Channel::Height => 4,
+        Channel::Occlusion => 5,
+        Channel::Emissive => 6,
+    }
+}
+
+fn channel_from_id(id: u8) -> Channel {
+    match id {
+        0 => Channel::Albedo,
+        1 => Channel::Normal,
+        2 => Channel::Roughness,
+        3 => Channel::Metallic,
+        4 => Channel::Height,
+        5 => Channel::Occlusion,
+        _ => Channel::Emissive,
+    }
+}
+
+fn channel_name(ch: Channel) -> &'static str {
+    match ch {
+        Channel::Albedo => "albedo",
+        Channel::Normal => "normal",
+        Channel::Roughness => "roughness",
+        Channel::Metallic => "metallic",
+        Channel::Height => "height",
+        Channel::Occlusion => "occlusion",
+        Channel::Emissive => "emissive",
+    }
+}
+
+fn find_layer_mut<'a>(layers: &'a mut [MaterialLayer], name: &str) -> Option<&'a mut MaterialLayer> {
+    for l in layers {
+        if l.name == name {
+            return Some(l);
+        }
+        if let LayerKind::Group { children } = &mut l.kind
+            && let Some(found) = find_layer_mut(children, name)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn has_layer(layers: &[MaterialLayer], name: &str) -> bool {
+    layers.iter().any(|l| {
+        l.name == name
+            || match &l.kind {
+                LayerKind::Group { children } => has_layer(children, name),
+                _ => false,
+            }
+    })
+}
+
+fn remove_layer(layers: &mut Vec<MaterialLayer>, name: &str) -> Result<bool> {
+    if let Some(pos) = layers.iter().position(|l| l.name == name) {
+        if layers[pos].locked {
+            return Err(ModelError::invalid(format!("layer '{name}' is locked")));
+        }
+        layers.remove(pos);
+        return Ok(true);
+    }
+    for l in layers.iter_mut() {
+        if let LayerKind::Group { children } = &mut l.kind {
+            if l.locked && has_layer(children, name) {
+                return Err(ModelError::invalid(format!("group '{}' is locked", l.name)));
+            }
+            if remove_layer(children, name)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn reorder_layer(layers: &mut Vec<MaterialLayer>, name: &str, to_index: usize) -> Result<bool> {
+    if let Some(pos) = layers.iter().position(|l| l.name == name) {
+        if layers[pos].locked {
+            return Err(ModelError::invalid(format!("layer '{name}' is locked")));
+        }
+        let item = layers.remove(pos);
+        let dst = to_index.min(layers.len());
+        layers.insert(dst, item);
+        return Ok(true);
+    }
+    for l in layers.iter_mut() {
+        if let LayerKind::Group { children } = &mut l.kind {
+            if l.locked && has_layer(children, name) {
+                return Err(ModelError::invalid(format!("group '{}' is locked", l.name)));
+            }
+            if reorder_layer(children, name, to_index)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn duplicate_layer(layers: &mut Vec<MaterialLayer>, name: &str, new_name: &str, index: Option<usize>) -> Result<bool> {
+    if let Some(pos) = layers.iter().position(|l| l.name == name) {
+        let mut copy = layers[pos].clone();
+        copy.name = new_name.to_owned();
+        copy.locked = false;
+        let dst = index.unwrap_or(pos + 1).min(layers.len());
+        layers.insert(dst, copy);
+        return Ok(true);
+    }
+    for l in layers.iter_mut() {
+        if let LayerKind::Group { children } = &mut l.kind {
+            if l.locked && has_layer(children, name) {
+                return Err(ModelError::invalid(format!("group '{}' is locked", l.name)));
+            }
+            if duplicate_layer(children, name, new_name, index)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn count_layers(layers: &[MaterialLayer]) -> usize {
+    layers
+        .iter()
+        .map(|l| {
+            1 + match &l.kind {
+                LayerKind::Group { children } => count_layers(children),
+                _ => 0,
+            }
+        })
+        .sum()
+}
+
+/// Applies a `MaterialLayerOp` atomically to the document and re-composites the material's maps.
+pub fn apply(doc: &mut ModelDocument, op: &MaterialLayerOp) -> Result<StackReport> {
+    let slot = op.material as usize;
+    if slot >= doc.materials.len() {
+        return Err(ModelError::invalid("unknown material slot"));
+    }
+
+    let mut stack = doc.materials[slot].layers.clone().unwrap_or_default();
+    if let Some(sz) = op.size {
+        if !(16..=4096).contains(&sz) {
+            return Err(ModelError::invalid("material stack size must be 16..4096"));
+        }
+        stack.size = sz;
+    }
+    if let Some(pad) = op.padding {
+        if pad > 32 {
+            return Err(ModelError::invalid("material stack padding must be 0..32"));
+        }
+        stack.padding = pad;
+    }
+
+    match &op.action {
+        LayerAction::Add { layer, index, group } => {
+            layer.validate(0)?;
+            if has_layer(&stack.layers, &layer.name) {
+                return Err(ModelError::invalid(format!("layer '{}' already exists", layer.name)));
+            }
+            if let Some(group_name) = group {
+                let g = find_layer_mut(&mut stack.layers, group_name)
+                    .ok_or_else(|| ModelError::not_found(format!("group '{group_name}' not found")))?;
+                if g.locked {
+                    return Err(ModelError::invalid(format!("group '{group_name}' is locked")));
+                }
+                let LayerKind::Group { children } = &mut g.kind else {
+                    return Err(ModelError::invalid(format!("layer '{group_name}' is not a group")));
+                };
+                let dst = index.unwrap_or(children.len()).min(children.len());
+                children.insert(dst, layer.clone());
+            } else {
+                let dst = index.unwrap_or(stack.layers.len()).min(stack.layers.len());
+                stack.layers.insert(dst, layer.clone());
+            }
+        }
+        LayerAction::Remove { name } => {
+            if !remove_layer(&mut stack.layers, name)? {
+                return Err(ModelError::not_found(format!("layer '{name}' not found")));
+            }
+        }
+        LayerAction::Reorder { name, to_index } => {
+            if !reorder_layer(&mut stack.layers, name, *to_index)? {
+                return Err(ModelError::not_found(format!("layer '{name}' not found")));
+            }
+        }
+        LayerAction::Set { name, visible, locked, opacity, blend, channels, mask, clear_mask } => {
+            let l = find_layer_mut(&mut stack.layers, name)
+                .ok_or_else(|| ModelError::not_found(format!("layer '{name}' not found")))?;
+            let unlocking_only = *locked == Some(false)
+                && visible.is_none()
+                && opacity.is_none()
+                && blend.is_none()
+                && channels.is_none()
+                && mask.is_none()
+                && !*clear_mask;
+            if l.locked && !unlocking_only && *locked != Some(false) {
+                return Err(ModelError::invalid(format!("layer '{name}' is locked")));
+            }
+            if let Some(v) = visible {
+                l.visible = *v;
+            }
+            if let Some(lk) = locked {
+                l.locked = *lk;
+            }
+            if let Some(o) = opacity {
+                l.opacity = *o;
+            }
+            if let Some(b) = blend {
+                l.blend = *b;
+            }
+            if let Some(ch) = channels {
+                l.channels = ch.clone();
+            }
+            if *clear_mask {
+                l.mask = None;
+            } else if let Some(m) = mask {
+                l.mask = Some(m.clone());
+            }
+            l.validate(0)?;
+        }
+        LayerAction::Duplicate { name, new_name, index } => {
+            if new_name.trim().is_empty() || has_layer(&stack.layers, new_name) {
+                return Err(ModelError::invalid(format!("duplicate target name '{new_name}' is invalid or exists")));
+            }
+            if !duplicate_layer(&mut stack.layers, name, new_name, *index)? {
+                return Err(ModelError::not_found(format!("layer '{name}' not found")));
+            }
+        }
+        LayerAction::Paint { name, stroke } => {
+            let l = find_layer_mut(&mut stack.layers, name)
+                .ok_or_else(|| ModelError::not_found(format!("layer '{name}' not found")))?;
+            if l.locked {
+                return Err(ModelError::invalid(format!("layer '{name}' is locked")));
+            }
+            let LayerKind::Paint { strokes } = &mut l.kind else {
+                return Err(ModelError::invalid(format!("layer '{name}' is not a paint layer")));
+            };
+            strokes.push((**stroke).clone());
+            l.validate(0)?;
+        }
+        LayerAction::MaskPaint { name, stroke } => {
+            let l = find_layer_mut(&mut stack.layers, name)
+                .ok_or_else(|| ModelError::not_found(format!("layer '{name}' not found")))?;
+            if l.locked {
+                return Err(ModelError::invalid(format!("layer '{name}' is locked")));
+            }
+            let m = l.mask.get_or_insert_with(LayerMask::default);
+            m.strokes.push(stroke.clone());
+            l.validate(0)?;
+        }
+        LayerAction::Rebake => {}
+    }
+
+    // Validate and bake on a staged copy for atomic rollback on any error.
+    let history = std::mem::take(&mut doc.history);
+    let mut staged = doc.clone();
+    doc.history = history;
+    staged.materials[slot].layers = Some(stack.clone());
+    let baked = composite_into_document(&mut staged, op.part.as_deref(), op.material, &stack)?;
+    staged.history = std::mem::take(&mut doc.history);
+    *doc = staged;
+    Ok(StackReport { layers: count_layers(&stack.layers), channels_baked: baked, material: slot })
+}
+
+/// Compares the composited PBR maps of `material` with vs without a named layer (before/after).
+pub fn compare_layer(
+    doc: &ModelDocument,
+    part: Option<&str>,
+    material: u16,
+    layer_name: &str,
+) -> Result<CompareReport> {
+    let slot = material as usize;
+    let mat = doc.materials.get(slot).ok_or_else(|| ModelError::invalid("unknown material slot"))?;
+    let stack = mat.layers.as_ref().ok_or_else(|| ModelError::not_found("material has no editable layer stack"))?;
+    if !has_layer(&stack.layers, layer_name) {
+        return Err(ModelError::not_found(format!("layer '{layer_name}' not found")));
+    }
+
+    let mut without = stack.clone();
+    if let Some(l) = find_layer_mut(&mut without.layers, layer_name) {
+        l.visible = false;
+    }
+
+    let after_maps = render_stack_maps(doc, part, material, stack)?;
+    let before_maps = render_stack_maps(doc, part, material, &without)?;
+    Ok(diff_map_sets(&before_maps, &after_maps))
+}
+
+fn diff_map_sets(before: &BTreeMap<u8, RgbImage>, after: &BTreeMap<u8, RgbImage>) -> CompareReport {
+    let mut all_ids = BTreeSet::new();
+    all_ids.extend(before.keys().copied());
+    all_ids.extend(after.keys().copied());
+    let mut channels = Vec::new();
+    for id in all_ids {
+        let ch = channel_from_id(id);
+        let (Some(a), Some(b)) = (before.get(&id), after.get(&id)) else { continue };
+        let (w, h) = (a.width().min(b.width()), a.height().min(b.height()));
+        let mut changed = 0usize;
+        let mut sum_diff = 0u64;
+        let mut max_diff = 0u8;
+        let mut dirty = DirtyRect::empty();
+        for y in 0..h {
+            for x in 0..w {
+                let pa = a.get_pixel(x, y).0;
+                let pb = b.get_pixel(x, y).0;
+                let d = pa[0].abs_diff(pb[0]).max(pa[1].abs_diff(pb[1])).max(pa[2].abs_diff(pb[2]));
+                if d > 0 {
+                    changed += 1;
+                    sum_diff += d as u64;
+                    max_diff = max_diff.max(d);
+                    dirty.include(x, y);
+                }
+            }
+        }
+        let total = (w as usize * h as usize).max(1);
+        channels.push(ChannelDiff {
+            channel: channel_name(ch).into(),
+            changed_texels: changed,
+            mean_abs_diff: sum_diff as f32 / total as f32,
+            max_abs_diff: max_diff,
+            dirty_rect: dirty.to_array(),
+        });
+    }
+    CompareReport { channels }
+}
+
+struct Sample {
+    x: u32,
+    y: u32,
+    texel: Texel,
+}
+
+fn cross2(a: Vec2, b: Vec2) -> f32 {
+    a.x * b.y - a.y * b.x
+}
+
+fn rasterize_material(mesh: &BMesh, faces: &[FaceId], size: u32) -> Result<(Vec<Sample>, Vec<bool>)> {
+    let mut samples = Vec::new();
+    let mut mask = vec![false; (size * size) as usize];
+    let mut normals = vec![Vec3::ZERO; mesh.vert_slots()];
+    for id in mesh.vert_ids() {
+        normals[id.0 as usize] = mesh.vert_normal(id);
+    }
+    for &fid in faces {
+        let face = mesh.face(fid).unwrap();
+        let normal = mesh.face_normal(fid);
+        for ids in triangulate_polygon_indices(mesh, &face.verts, normal) {
+            let [a, b, c] = ids.map(|i| face.loops[i].uv * size as f32);
+            let area = cross2(b - a, c - a);
+            if area.abs() < 1e-8
+                || [a, b, c].iter().any(|pt| {
+                    pt.x < -0.001 || pt.x > size as f32 + 0.001 || pt.y < -0.001 || pt.y > size as f32 + 0.001
+                })
+            {
+                return Err(ModelError::invalid(format!(
+                    "material stack requires a UV atlas in [0,1] with nonzero area (face {})",
+                    fid.0
+                )));
+            }
+            let p = ids.map(|i| mesh.pos(face.verts[i]));
+            let n = ids.map(|i| if face.smooth { normals[face.verts[i].0 as usize] } else { normal });
+            let min = |a: f32, b: f32, c: f32| a.min(b).min(c).floor().max(0.0) as u32;
+            let max = |a: f32, b: f32, c: f32| (a.max(b).max(c).ceil() as u32).min(size);
+            for y in min(a.y, b.y, c.y)..max(a.y, b.y, c.y) {
+                for x in min(a.x, b.x, c.x)..max(a.x, b.x, c.x) {
+                    let pt = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let u = cross2(b - pt, c - pt) / area;
+                    let v = cross2(c - pt, a - pt) / area;
+                    let w = 1.0 - u - v;
+                    if u.min(v).min(w) < -1e-5 {
+                        continue;
+                    }
+                    let idx = (y * size + x) as usize;
+                    if mask[idx] {
+                        continue;
+                    }
+                    mask[idx] = true;
+                    let point = p[0] * u + p[1] * v + p[2] * w;
+                    let sn = (n[0] * u + n[1] * v + n[2] * w).normalize();
+                    samples.push(Sample { x, y, texel: Texel { face: fid, p: point, n: sn } });
+                }
+            }
+        }
+    }
+    Ok((samples, mask))
+}
+
+fn channel_blank(ch: Channel, mat: &crate::ModelMaterial) -> [f32; 3] {
+    match ch {
+        Channel::Albedo => [mat.base_color[0], mat.base_color[1], mat.base_color[2]],
+        Channel::Normal => [0.5, 0.5, 1.0],
+        Channel::Height => [0.5; 3],
+        Channel::Roughness => [mat.roughness; 3],
+        Channel::Metallic => [mat.metallic; 3],
+        Channel::Occlusion => [1.0; 3],
+        Channel::Emissive => mat.emissive,
+    }
+}
+
+fn encode_channel(ch: Channel, c: [f32; 3]) -> [u8; 3] {
+    let c = match ch {
+        Channel::Normal => {
+            let n = Vec3::new(c[0] * 2.0 - 1.0, c[1] * 2.0 - 1.0, c[2] * 2.0 - 1.0).normalize();
+            if n == Vec3::ZERO {
+                return [128, 128, 255];
+            }
+            [n.x, n.y, n.z].map(|x| (0.5 + 0.5 * x).clamp(0.0, 1.0))
+        }
+        Channel::Height | Channel::Occlusion | Channel::Roughness | Channel::Metallic => [c[0].clamp(0.0, 1.0); 3],
+        _ => c.map(|x| x.clamp(0.0, 1.0)),
+    };
+    c.map(|x| (255.0 * x).round() as u8)
+}
+
+fn mix3(a: [f32; 3], b: [f32; 3], f: f32) -> [f32; 3] {
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+}
+
+fn blend3(mode: Blend, base: [f32; 3], over: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|i| {
+        let (d, s) = (base[i], over[i]);
+        match mode {
+            Blend::Normal => s,
+            Blend::Multiply => d * s,
+            Blend::Screen => 1.0 - (1.0 - d) * (1.0 - s),
+            Blend::Overlay if d < 0.5 => 2.0 * d * s,
+            Blend::Overlay => 1.0 - 2.0 * (1.0 - d) * (1.0 - s),
+        }
+    })
+}
+
+fn eval_mask(mesh: &BMesh, samples: &[Sample], mask: Option<&LayerMask>) -> Result<Vec<f32>> {
+    let Some(m) = mask else {
+        return Ok(vec![1.0; samples.len()]);
+    };
+    let tag_set = m
+        .face_tag
+        .as_ref()
+        .map(|t| mesh.face_tags.get(t).ok_or_else(|| ModelError::selection(format!("unknown mask face tag '{t}'"))))
+        .transpose()?;
+    let mut vals = vec![m.base; samples.len()];
+    let mut surface = None;
+    for s in &m.strokes {
+        let path = crate::detail::stabilized(&s.path, s.stabilize)?;
+        let fp = Footprint::new(&path, mesh, &mut surface, true)?;
+        let first = Vec3::new(path.points[0][0], path.points[0][1], path.points[0][2]);
+        for (i, sample) in samples.iter().enumerate() {
+            let mut w = fp.texel(&sample.texel) * s.opacity;
+            if w <= 0.0 {
+                continue;
+            }
+            if !matches!(s.alpha, crate::detail::Alpha::Preset(crate::detail::Preset::Solid)) {
+                let d = (sample.texel.p - first) / path.radius;
+                let axis = sample.texel.n;
+                let seed = if axis.x.abs() < 0.99 { Vec3::RIGHT } else { Vec3::UP };
+                let u = (seed - axis * axis.dot(seed)).normalize();
+                w *= s.alpha.sample(u.dot(d), axis.cross(u).dot(d));
+            }
+            if w > 0.0 {
+                vals[i] = vals[i] + (s.value - vals[i]) * w.clamp(0.0, 1.0);
+            }
+        }
+    }
+    for (i, sample) in samples.iter().enumerate() {
+        let mut v = vals[i].clamp(0.0, 1.0);
+        if let Some(set) = tag_set
+            && !set.contains(&sample.texel.face)
+        {
+            v = 0.0;
+        }
+        if m.invert {
+            v = 1.0 - v;
+        }
+        vals[i] = v * m.opacity;
+    }
+    Ok(vals)
+}
+
+fn fill_value(kind: &LayerKind, ch: Channel) -> Option<[f32; 3]> {
+    let LayerKind::Fill { albedo, normal, roughness, metallic, height, occlusion, emissive } = kind else {
+        return None;
+    };
+    match ch {
+        Channel::Albedo => albedo.map(|c| c.map(|x| x as f32 / 255.0)),
+        Channel::Emissive => emissive.map(|c| c.map(|x| x as f32 / 255.0)),
+        Channel::Normal => normal.map(|n| {
+            let v = Vec3::new(n[0], n[1], n[2]).normalize();
+            if v == Vec3::ZERO { [0.5, 0.5, 1.0] } else { [0.5 + 0.5 * v.x, 0.5 + 0.5 * v.y, 0.5 + 0.5 * v.z] }
+        }),
+        Channel::Roughness => roughness.map(|v| [v; 3]),
+        Channel::Metallic => metallic.map(|v| [v; 3]),
+        Channel::Height => height.map(|v| [v; 3]),
+        Channel::Occlusion => occlusion.map(|v| [v; 3]),
+    }
+}
+
+fn stroke_value(s: &LayerStroke, ch: Channel) -> Option<[f32; 3]> {
+    match ch {
+        Channel::Albedo => s.albedo.map(|c| c.map(|x| x as f32 / 255.0)),
+        Channel::Emissive => s.emissive.map(|c| c.map(|x| x as f32 / 255.0)),
+        Channel::Normal => s.normal.map(|n| {
+            let v = Vec3::new(n[0], n[1], n[2]).normalize();
+            if v == Vec3::ZERO { [0.5, 0.5, 1.0] } else { [0.5 + 0.5 * v.x, 0.5 + 0.5 * v.y, 0.5 + 0.5 * v.z] }
+        }),
+        Channel::Roughness => s.roughness.map(|v| [v; 3]),
+        Channel::Metallic => s.metallic.map(|v| [v; 3]),
+        Channel::Height => s.height.map(|v| [v; 3]),
+        Channel::Occlusion => s.occlusion.map(|v| [v; 3]),
+    }
+}
+
+fn rgb_to_hsl(c: [f32; 3]) -> [f32; 3] {
+    let max = c[0].max(c[1]).max(c[2]);
+    let min = c[0].min(c[1]).min(c[2]);
+    let l = 0.5 * (max + min);
+    let d = max - min;
+    if d < 1e-6 {
+        return [0.0, 0.0, l];
+    }
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if (max - c[0]).abs() < 1e-6 {
+        ((c[1] - c[2]) / d + if c[1] < c[2] { 6.0 } else { 0.0 }) / 6.0
+    } else if (max - c[1]).abs() < 1e-6 {
+        ((c[2] - c[0]) / d + 2.0) / 6.0
+    } else {
+        ((c[0] - c[1]) / d + 4.0) / 6.0
+    };
+    [h, s, l]
+}
+
+fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
+    let (h, s, l) = (hsl[0].rem_euclid(1.0), hsl[1].clamp(0.0, 1.0), hsl[2].clamp(0.0, 1.0));
+    if s < 1e-6 {
+        return [l; 3];
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let hue2rgb = |mut t: f32| {
+        t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    [hue2rgb(h + 1.0 / 3.0), hue2rgb(h), hue2rgb(h - 1.0 / 3.0)]
+}
+
+fn composite_layers(
+    mesh: &BMesh,
+    samples: &[Sample],
+    size: u32,
+    ch: Channel,
+    layers: &[MaterialLayer],
+    buf: &mut [[f32; 3]],
+) -> Result<()> {
+    for layer in layers {
+        if !layer.visible || layer.opacity <= 0.0 || !layer.affects_channel(ch) {
+            continue;
+        }
+        let mask = eval_mask(mesh, samples, layer.mask.as_ref())?;
+        match &layer.kind {
+            LayerKind::Fill { .. } => {
+                let Some(val) = fill_value(&layer.kind, ch) else { continue };
+                for (i, dst) in buf.iter_mut().enumerate() {
+                    let w = (layer.opacity * mask[i]).clamp(0.0, 1.0);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let blended = blend3(layer.blend, *dst, val);
+                    *dst = mix3(*dst, blended, w);
+                }
+            }
+            LayerKind::Paint { strokes } => {
+                let mut surface = None;
+                let mut layer_buf = buf.to_vec();
+                let mut alpha = vec![0.0f32; samples.len()];
+                let mut any = false;
+                for s in strokes {
+                    let Some(target) = stroke_value(s, ch) else { continue };
+                    any = true;
+                    let path = crate::detail::stabilized(&s.path, s.stabilize)?;
+                    let fp = Footprint::new(&path, mesh, &mut surface, true)?;
+                    let wear = s.wear.as_ref().map(|w| w.prepare(mesh)).transpose()?;
+                    let first = Vec3::new(path.points[0][0], path.points[0][1], path.points[0][2]);
+                    for (i, sample) in samples.iter().enumerate() {
+                        let mut w = fp.texel(&sample.texel) * s.opacity;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        if !matches!(s.alpha, crate::detail::Alpha::Preset(crate::detail::Preset::Solid)) {
+                            let d = (sample.texel.p - first) / path.radius;
+                            let axis = sample.texel.n;
+                            let seed = if axis.x.abs() < 0.99 { Vec3::RIGHT } else { Vec3::UP };
+                            let u = (seed - axis * axis.dot(seed)).normalize();
+                            w *= s.alpha.sample(u.dot(d), axis.cross(u).dot(d));
+                        }
+                        if let Some(wr) = &wear {
+                            w *= wr.weight(sample.texel.face, sample.texel.p);
+                        }
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        layer_buf[i] = mix3(layer_buf[i], target, w.clamp(0.0, 1.0));
+                        alpha[i] += (1.0 - alpha[i]) * w.clamp(0.0, 1.0);
+                    }
+                }
+                if !any {
+                    continue;
+                }
+                for (i, dst) in buf.iter_mut().enumerate() {
+                    let a = alpha[i];
+                    let w = (layer.opacity * mask[i]).clamp(0.0, 1.0);
+                    let eff = a * w;
+                    if eff <= 0.0 {
+                        continue;
+                    }
+                    let blended = if layer.blend == Blend::Normal {
+                        mix3(*dst, layer_buf[i], w)
+                    } else {
+                        let src = std::array::from_fn(|c| ((layer_buf[i][c] - dst[c] * (1.0 - a)) / a).clamp(0.0, 1.0));
+                        mix3(*dst, blend3(layer.blend, *dst, src), eff)
+                    };
+                    *dst = blended;
+                }
+            }
+            LayerKind::Group { children } => {
+                let mut sub = buf.to_vec();
+                composite_layers(mesh, samples, size, ch, children, &mut sub)?;
+                for (i, dst) in buf.iter_mut().enumerate() {
+                    let w = (layer.opacity * mask[i]).clamp(0.0, 1.0);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let blended = blend3(layer.blend, *dst, sub[i]);
+                    *dst = mix3(*dst, blended, w);
+                }
+            }
+            LayerKind::Filter { filter } => {
+                let blurred = match filter {
+                    LayerFilter::Blur { sigma } | LayerFilter::Sharpen { sigma, .. } => {
+                        let mut img = RgbImage::new(size, size);
+                        for (i, s) in samples.iter().enumerate() {
+                            img.put_pixel(s.x, s.y, Rgb(encode_channel(ch, buf[i])));
+                        }
+                        Some(image::imageops::blur(&img, *sigma))
+                    }
+                    _ => None,
+                };
+                for (i, dst) in buf.iter_mut().enumerate() {
+                    let w = (layer.opacity * mask[i]).clamp(0.0, 1.0);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let filtered = match filter {
+                        LayerFilter::Levels { in_min, in_max, gamma, out_min, out_max } => {
+                            let span = (*in_max - *in_min).max(1e-5);
+                            let inv_g = 1.0 / *gamma;
+                            dst.map(|v| {
+                                let t = ((v - *in_min) / span).clamp(0.0, 1.0).powf(inv_g);
+                                (*out_min + t * (*out_max - *out_min)).clamp(0.0, 1.0)
+                            })
+                        }
+                        LayerFilter::Hsl { hue_deg, saturation, lightness } => {
+                            let mut hsl = rgb_to_hsl(*dst);
+                            hsl[0] += hue_deg / 360.0;
+                            hsl[1] = (hsl[1] * saturation).clamp(0.0, 1.0);
+                            hsl[2] = (hsl[2] + lightness).clamp(0.0, 1.0);
+                            hsl_to_rgb(hsl)
+                        }
+                        LayerFilter::Blur { .. } => {
+                            let s = &samples[i];
+                            blurred.as_ref().unwrap().get_pixel(s.x, s.y).0.map(|x| x as f32 / 255.0)
+                        }
+                        LayerFilter::Sharpen { amount, .. } => {
+                            let s = &samples[i];
+                            let b = blurred.as_ref().unwrap().get_pixel(s.x, s.y).0.map(|x| x as f32 / 255.0);
+                            std::array::from_fn(|k| (dst[k] + (dst[k] - b[k]) * amount).clamp(0.0, 1.0))
+                        }
+                        LayerFilter::Invert => dst.map(|v| 1.0 - v),
+                        LayerFilter::Desaturate => [dst[0] * 0.2126 + dst[1] * 0.7152 + dst[2] * 0.0722; 3],
+                    };
+                    let blended = blend3(layer.blend, *dst, filtered);
+                    *dst = mix3(*dst, blended, w);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_stack_maps(
+    doc: &ModelDocument,
+    part: Option<&str>,
+    material: u16,
+    stack: &MaterialStack,
+) -> Result<BTreeMap<u8, RgbImage>> {
+    let target = doc.part_or_default(part)?;
+    let evaluated;
+    let mesh = if let Some(s) = multires::stack(target) {
+        evaluated = s.evaluate(&target.mesh, s.layers.len())?;
+        &evaluated
+    } else {
+        &target.mesh
+    };
+    let faces: Vec<_> = mesh.face_ids().filter(|&f| mesh.face(f).unwrap().material == material).collect();
+    if faces.is_empty() {
+        return Err(ModelError::selection("no faces with requested material for layer stack"));
+    }
+    let mat = doc.materials.get(material as usize).ok_or_else(|| ModelError::invalid("unknown material slot"))?;
+
+    let mut active_ids = BTreeSet::new();
+    for l in &stack.layers {
+        l.collect_channels(&mut active_ids);
+    }
+    if active_ids.is_empty() {
+        active_ids.insert(channel_id(Channel::Albedo));
+    }
+
+    let (samples, uv_mask) = rasterize_material(mesh, &faces, stack.size)?;
+    let mut maps = BTreeMap::new();
+    for id in active_ids {
+        let ch = channel_from_id(id);
+        let blank = channel_blank(ch, mat);
+        let mut buf = vec![blank; samples.len()];
+        composite_layers(mesh, &samples, stack.size, ch, &stack.layers, &mut buf)?;
+
+        let mut img = RgbImage::from_pixel(stack.size, stack.size, Rgb(encode_channel(ch, blank)));
+        for (i, s) in samples.iter().enumerate() {
+            img.put_pixel(s.x, s.y, Rgb(encode_channel(ch, buf[i])));
+        }
+        if stack.padding > 0 {
+            dilate_image(&mut img, &uv_mask, stack.padding);
+            if ch == Channel::Normal {
+                for (pixel, &covered) in img.pixels_mut().zip(&uv_mask) {
+                    if !covered {
+                        pixel.0 = encode_channel(ch, pixel.0.map(|x| x as f32 / 255.0));
+                    }
+                }
+            }
+        }
+        maps.insert(id, img);
+    }
+    Ok(maps)
+}
+
+fn composite_into_document(
+    doc: &mut ModelDocument,
+    part: Option<&str>,
+    material: u16,
+    stack: &MaterialStack,
+) -> Result<usize> {
+    let slot = material as usize;
+    let maps = render_stack_maps(doc, part, material, stack)?;
+    let target_name = doc.part_or_default(part)?.name.clone();
+    let count = maps.len();
+
+    let put_tex =
+        |doc: &mut ModelDocument, existing: Option<TextureSlot>, name: String, img: &RgbImage| -> Result<usize> {
+            let tex = EmbeddedTexture { name, mime: "image/png".into(), png_bytes: encode_png(img)? };
+            match existing {
+                Some(TextureSlot::Embedded(id)) if id < doc.textures.len() => {
+                    doc.textures[id] = tex;
+                    Ok(id)
+                }
+                _ => {
+                    let id = doc.textures.len();
+                    doc.textures.push(tex);
+                    Ok(id)
+                }
+            }
+        };
+
+    // Handle glTF packed metallic (B) + roughness (G) map when either or both are active.
+    let r_map = maps.get(&channel_id(Channel::Roughness));
+    let m_map = maps.get(&channel_id(Channel::Metallic));
+    if r_map.is_some() || m_map.is_some() {
+        let size = stack.size;
+        let def_r = (doc.materials[slot].roughness.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let def_m = (doc.materials[slot].metallic.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut mr = RgbImage::from_pixel(size, size, Rgb([255, def_r, def_m]));
+        for y in 0..size {
+            for x in 0..size {
+                let g = r_map.map_or(def_r, |im| im.get_pixel(x, y)[0]);
+                let b = m_map.map_or(def_m, |im| im.get_pixel(x, y)[0]);
+                mr.put_pixel(x, y, Rgb([255, g, b]));
+            }
+        }
+        let existing = doc.materials[slot].metallic_roughness_texture.clone();
+        let id = put_tex(doc, existing, format!("{target_name}_mr_{slot}"), &mr)?;
+        doc.materials[slot].metallic_roughness_texture = Some(TextureSlot::Embedded(id));
+        if r_map.is_some() {
+            doc.materials[slot].roughness = 1.0;
+        }
+        if m_map.is_some() {
+            doc.materials[slot].metallic = 1.0;
+        }
+    }
+
+    for (id, img) in &maps {
+        let ch = channel_from_id(*id);
+        if matches!(ch, Channel::Roughness | Channel::Metallic) {
+            continue;
+        }
+        let existing = match ch {
+            Channel::Albedo => doc.materials[slot].albedo_texture.clone(),
+            Channel::Normal => doc.materials[slot].normal_texture.clone(),
+            Channel::Height => doc.materials[slot].height_texture.clone(),
+            Channel::Occlusion => doc.materials[slot].occlusion_texture.clone(),
+            Channel::Emissive => doc.materials[slot].emissive_texture.clone(),
+            _ => None,
+        };
+        let tex_id = put_tex(doc, existing, format!("{target_name}_{}_{slot}", channel_name(ch)), img)?;
+        let m = &mut doc.materials[slot];
+        match ch {
+            Channel::Albedo => m.albedo_texture = Some(TextureSlot::Embedded(tex_id)),
+            Channel::Normal => {
+                m.normal_texture = Some(TextureSlot::Embedded(tex_id));
+                m.normal_scale = 1.0;
+            }
+            Channel::Height => m.height_texture = Some(TextureSlot::Embedded(tex_id)),
+            Channel::Occlusion => {
+                m.occlusion_texture = Some(TextureSlot::Embedded(tex_id));
+                m.occlusion_strength = 1.0;
+            }
+            Channel::Emissive => {
+                m.emissive_texture = Some(TextureSlot::Embedded(tex_id));
+                if m.emissive == [0.0; 3] {
+                    m.emissive = [1.0; 3];
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(count)
+}

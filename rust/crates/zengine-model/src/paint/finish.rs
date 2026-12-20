@@ -164,12 +164,12 @@ pub struct Wear {
     #[serde(default)]
     pub seed: u32,
 }
-pub(super) struct EdgeMask<'a> {
+pub(crate) struct EdgeMask<'a> {
     settings: &'a Wear,
     edges: BTreeMap<FaceId, Vec<(Vec3, Vec3, f32)>>,
 }
 impl Wear {
-    pub(super) fn prepare(&self, mesh: &BMesh) -> Result<EdgeMask<'_>> {
+    pub(crate) fn prepare(&self, mesh: &BMesh) -> Result<EdgeMask<'_>> {
         let [lo, hi] = self.angles;
         if !(-180.0..=180.).contains(&lo)
             || !(lo..=180.).contains(&hi)
@@ -197,7 +197,7 @@ impl Wear {
     }
 }
 impl EdgeMask<'_> {
-    pub(super) fn weight(&self, face: FaceId, p: Vec3) -> f32 {
+    pub(crate) fn weight(&self, face: FaceId, p: Vec3) -> f32 {
         let Some(edges) = self.edges.get(&face) else { return 0. };
         let s = self.settings;
         let mut k = s.seed;

@@ -35,6 +35,7 @@ pub mod import;
 pub mod inspect;
 pub mod lod;
 pub mod loft;
+pub mod material_stack;
 pub mod measure;
 pub mod modifiers;
 pub mod motion;
