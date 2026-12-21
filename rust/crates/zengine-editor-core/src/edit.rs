@@ -998,9 +998,9 @@ impl EditorApp {
         if self.ephemeral {
             return;
         }
+        let summary = r.summary.split("\nStack:").next().unwrap_or(&r.summary).trim_end();
         let msg = format!(
-            "ZEngine Editor closed unexpectedly.\n\n{}\nThe report was saved to:\n{}\n\nNothing was sent anywhere. Open the folder?",
-            r.summary,
+            "ZEngine Editor closed unexpectedly.\n\n{summary}\n\nThe report was saved to:\n{}\n\nNothing was sent anywhere. Open the folder?",
             r.folder.display()
         );
         if platform::message_box("Crash report", &msg, platform::Buttons::YesNo) == platform::Answer::Yes {

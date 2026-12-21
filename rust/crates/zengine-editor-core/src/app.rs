@@ -1119,9 +1119,6 @@ impl EditorApp {
             log_error!("{e}");
             return 1;
         }
-        if !self.ephemeral {
-            self.show_pending_crash_reports();
-        }
         self.register_commands();
         let profile = self.prefs.shortcut_profile.clone();
         self.load_shortcut_profile(&profile);
@@ -1635,6 +1632,10 @@ impl EditorApp {
                 if let Some(r) = self.renderer.as_mut() {
                     r.present(vsync);
                 }
+            }
+            if !self.ephemeral && self.frame_counter == 1 {
+                self.show_pending_crash_reports();
+                self.last_frame = Instant::now();
             }
             if daemon {
                 self.pace_headless_daemon();
