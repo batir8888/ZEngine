@@ -997,6 +997,8 @@ pub struct PipelineKey {
     pub depth_only_fragment: bool,
     /// Stencil test and writes (Stencil blocks of shader passes); the reference value is set per draw.
     pub stencil: Option<StencilKey>,
+    /// Enable hardware alpha-to-coverage when rendering cutout materials into an MSAA target.
+    pub alpha_to_coverage: bool,
 }
 
 /// The stencil state of a pipeline (front and back faces alike).
@@ -1071,6 +1073,7 @@ impl PipelineKey {
             color_mask: 15,
             depth_only_fragment: false,
             stencil: None,
+            alpha_to_coverage: false,
         }
     }
 }
@@ -1098,6 +1101,8 @@ pub struct RenderStates {
     pub wireframe: bool,
     /// Whether the fragment stage runs (a program without one never runs it).
     pub fragment: bool,
+    /// Enable hardware alpha-to-coverage for MSAA cutout rendering.
+    pub alpha_to_coverage: bool,
 }
 
 impl RenderStates {
@@ -1146,6 +1151,7 @@ impl RenderStates {
             cull: key.cull,
             wireframe: key.wireframe,
             fragment: outputs.is_some() && (key.color.is_some() || key.depth_only_fragment),
+            alpha_to_coverage: key.alpha_to_coverage && outputs.is_some() && key.color.is_some(),
         }
     }
 }

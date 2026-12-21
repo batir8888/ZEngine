@@ -232,6 +232,7 @@ fn m59_foliage_generates_seasonal_tree_and_lods() {
             leaf_size: 0.45,
             season: Season::Autumn,
             lod_levels: 2,
+            ..Default::default()
         },
     )
     .unwrap();

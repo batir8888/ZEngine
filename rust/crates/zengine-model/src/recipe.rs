@@ -1240,6 +1240,8 @@ pub(crate) fn execute_single(doc: &mut ModelDocument, index: usize, step: &Recip
             let rep = crate::pack::pack_asset(doc, opts)?;
             details.insert("draw_calls".into(), rep.draw_calls);
             details.insert("atlases".into(), rep.atlases);
+            details.insert("opaque_slots".into(), rep.opaque_slots);
+            details.insert("cutout_slots".into(), rep.cutout_slots);
             details.insert("total_tris".into(), rep.total_tris);
             details.insert("lods".into(), rep.lods);
             details.insert("texels_per_meter".into(), rep.texels_per_meter.round() as usize);

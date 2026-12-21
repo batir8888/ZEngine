@@ -473,6 +473,17 @@ pub fn export_glb_bytes(doc: &ModelDocument) -> Result<Vec<u8>> {
         }
         root["extras"]["ZENGINE_lodGroups"] = json!(groups);
     }
+    if !doc.designs.impostors.is_empty() {
+        let mut impostors = serde_json::Map::new();
+        for (name, meta) in &doc.designs.impostors {
+            let mut val = json!(meta);
+            if let Some(&node) = part_node_map.get(&meta.part) {
+                val["node"] = json!(node);
+            }
+            impostors.insert(name.clone(), val);
+        }
+        root["extras"]["ZENGINE_impostors"] = Value::Object(impostors);
+    }
     if !doc.designs.dynamics.is_empty() {
         let names = part_node_map.keys().map(String::as_str).collect::<Vec<_>>();
         let setup = crate::dynamics::compile(doc, &doc.designs.dynamics, &names)?;

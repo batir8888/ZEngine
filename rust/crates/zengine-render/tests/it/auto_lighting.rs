@@ -365,6 +365,7 @@ fn a_roof_of_instances_keeps_the_sky_out() {
         layer: 0,
         cast_shadows: true,
         receive_shadows: true,
+        ..Default::default()
     }]);
     let dark = settled_mean(&mut r, &mut db, &mut roofed, &vp, &mut rt);
     assert!(dark[1] < open[1] * 0.6, "{dark:?} against {open:?}");

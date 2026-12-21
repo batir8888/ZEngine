@@ -71,6 +71,7 @@ struct VSOut {
     nointerpolation uint matId : TEXCOORD4;
     nointerpolation uint lmTex : TEXCOORD5;
 #endif
+    float4 instTint : TEXCOORD6;
 };
 
 VSOut VSMesh(VSIn i) {
@@ -85,6 +86,7 @@ VSOut VSMesh(VSIn i) {
     o.matId = 0u;
     o.lmTex = 0xffffffffu;
 #endif
+    o.instTint = float4(1.0, 1.0, 1.0, 1.0);
     return o;
 }
 
@@ -102,10 +104,12 @@ VSOut VSMeshLM(VSInLM i) {
     o.matId = 0u;
     o.lmTex = 0xffffffffu;
 #endif
+    o.instTint = float4(1.0, 1.0, 1.0, 1.0);
     return o;
 }
 
 // GPU instancing: the object matrices come from a per-instance vertex stream (rows of world, rows of worldInvT).
+// n1.w and n2.w carry the packed RGBA8 per-instance tint as exact integers (RG and BA in [0, 65535]).
 struct VSInInst {
     float3 pos : POSITION; float3 nrm : NORMAL; float2 uv : TEXCOORD0;
     float4 w0 : INSTWORLD0; float4 w1 : INSTWORLD1; float4 w2 : INSTWORLD2; float4 w3 : INSTWORLD3;
@@ -125,6 +129,14 @@ VSOut VSMeshInst(VSInInst i) {
     o.matId = asuint(i.n0.w);
     o.lmTex = 0xffffffffu;
 #endif
+    uint rg = (uint)(i.n1.w + 0.5);
+    uint ba = (uint)(i.n2.w + 0.5);
+    o.instTint = float4(
+        (float)((rg >> 8u) & 255u),
+        (float)(rg & 255u),
+        (float)((ba >> 8u) & 255u),
+        (float)(ba & 255u)
+    ) * (1.0 / 255.0);
     return o;
 }
 
@@ -150,6 +162,7 @@ VSOut VSMeshLMInst(VSInLMInst i) {
     o.matId = asuint(i.n0.w);
     o.lmTex = asuint(i.n1.w);
 #endif
+    o.instTint = float4(1.0, 1.0, 1.0, 1.0);
     return o;
 }
 
@@ -171,6 +184,7 @@ VSOut VSSkinned(VSInSkin i) {
     o.matId = 0u;
     o.lmTex = 0xffffffffu;
 #endif
+    o.instTint = float4(1.0, 1.0, 1.0, 1.0);
     return o;
 }
 
@@ -353,8 +367,9 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
         );
     }
     float3 V = normalize(cameraPos.xyz - i.wpos);
-    float3 albedo = ToLinear(mColor.rgb * tint.rgb);
-    float alpha = mColor.a * tint.a;
+    float4 objTint = tint * i.instTint;
+    float3 albedo = ToLinear(mColor.rgb * objTint.rgb);
+    float alpha = mColor.a * objTint.a;
     if (mMisc.w > 0.5) {
         float4 t = ZE_SAMPLE(albedoTex, bm.tex0.x, ZE_UV(1u));
         albedo *= t.rgb;
@@ -440,11 +455,11 @@ float4 ShadeMesh(VSOut i, bool front, out float4 gbuf, out float4 indirect, out 
 void PSShadowCutout(VSOut i) {
 #ifdef ZENGINE_BINDLESS
     ZEngineBindlessMaterial bm = zengineMaterials[i.matId];
-    float alpha = bm.matColor.a * tint.a;
+    float alpha = bm.matColor.a * tint.a * i.instTint.a;
     if (bm.misc.w > 0.5) alpha *= ZEngineSampleBindless(bm.tex0.x, MapUvWith(i, 1u, bm.misc2.z, bm.tiling), debugParams.w).a;
     clip(alpha - bm.misc2.y);
 #else
-    float alpha = matColor.a * tint.a;
+    float alpha = matColor.a * tint.a * i.instTint.a;
     if (misc.w > 0.5) alpha *= albedoTex.SampleBias(samLinear, MapUv(i, 1u), debugParams.w).a;
     clip(alpha - misc2.y);
 #endif

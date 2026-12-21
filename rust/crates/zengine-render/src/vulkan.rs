@@ -1873,6 +1873,7 @@ impl Device {
             topology: Topology::TriangleList,
             cull: Cull::None,
             wireframe: false,
+            alpha_to_coverage: false,
         })
     }
 
@@ -1942,8 +1943,9 @@ impl Device {
             .depth_bias_clamp(bias.map_or(0.0, |z| z.bias_clamp))
             .depth_bias_slope_factor(bias.map_or(0.0, |z| z.slope_bias))
             .line_width(1.0);
-        let samples =
-            vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let samples = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1)
+            .alpha_to_coverage_enable(d.alpha_to_coverage);
         let stencil = d.depth.and_then(|z| z.stencil);
         let face = match stencil {
             Some(s) => vk::StencilOpState {
@@ -2875,6 +2877,7 @@ impl PipelineCache {
                     topology: states.topology,
                     cull: states.cull,
                     wireframe: states.wireframe,
+                    alpha_to_coverage: states.alpha_to_coverage,
                 })?;
                 self.created += 1;
                 Ok(e.insert(pipeline))

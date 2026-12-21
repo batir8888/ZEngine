@@ -1032,8 +1032,17 @@ impl Parser {
             let stem = Path::new(&path).file_stem().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
             s.name = if stem.is_empty() { path.clone() } else { stem };
         }
-        if s.properties.iter().filter(|p| p.prop_type == PropertyType::Texture).count() > 8 {
-            s.errors.push(format!("{path}: at most 8 texture properties"));
+        let tex_count = s.properties.iter().filter(|p| p.prop_type == PropertyType::Texture).count();
+        let has_vt = s.properties.iter().any(|p| p.virtual_texture);
+        let max_tex = if !s.grab_names().is_empty() {
+            (GRAB_REGISTER - 4) as usize
+        } else if has_vt {
+            (VT_CACHE_REGISTER - 4) as usize
+        } else {
+            12
+        };
+        if tex_count > max_tex {
+            s.errors.push(format!("{path}: at most {max_tex} texture properties"));
         }
         if s.grab_names().len() > 2 {
             s.errors.push(format!("{path}: at most 2 GrabPass textures"));

@@ -425,6 +425,7 @@ mod tests {
             matrices: vec![Mat4::from_translation(Vec3::new(x, -0.7, 3.0))],
             cast_shadows: false,
             receive_shadows: false,
+            ..Default::default()
         };
         scene.set_instances(vec![batch(1.0)]);
         let vp = ViewParams {

@@ -418,15 +418,52 @@ impl<B: OwnBackend> State<B> {
         draw_list.update(db, scene, &mut gpu_mesh);
         lap("CPU.Items.Update", &mut stage);
 
-        // Terrains: their meshes follow height edits. Skinned meshes: this frame's bone palettes, and bounds around
-        // their bones. A terrain whose mesh is not on the GPU and a skinned mesh without bones are left out.
+        // Terrains: their meshes follow height edits and distance-based geomipmap LODs with neighbor stitching.
+        // Skinned meshes: this frame's bone palettes, and bounds around their bones.
         let deformed = draw_list.deformed();
+        let mut terrain_info: FastMap<(String, i32, i32), u32> = FastMap::default();
+        let mut terrain_lods: FastMap<ObjectId, u32> = FastMap::default();
+        for &(i, kind) in &deformed {
+            if let DrawKind::Terrain(tid) = kind
+                && let Some(t) = scene.get_as::<zengine_scene::components::Terrain>(tid)
+            {
+                let world = scene.world_at_slot(draw_list[i].slot);
+                let b = draw_list::mesh_bounds(&draw_list[i].mesh, &world);
+                let dist = if b.is_valid() {
+                    let cx = vp.camera_pos.x.clamp(b.min.x, b.max.x);
+                    let cy = vp.camera_pos.y.clamp(b.min.y, b.max.y);
+                    let cz = vp.camera_pos.z.clamp(b.min.z, b.max.z);
+                    (Vec3::new(cx, cy, cz) - vp.camera_pos).length()
+                } else {
+                    (world.translation() - vp.camera_pos).length()
+                };
+                let lod = t.choose_lod(dist);
+                terrain_lods.insert(tid, lod);
+                terrain_info.insert((t.tile_group.clone(), t.tile_x, t.tile_z), lod);
+            }
+        }
         let mut left_out = Vec::new();
         let mut palette = Vec::new();
         pass.morphs.update += 1;
         for (i, kind) in deformed {
             let drawn = match kind {
-                DrawKind::Terrain(tid) => draw_list.update_terrain(db, scene, i, tid, &mut gpu_mesh),
+                DrawKind::Terrain(tid) => {
+                    let (lod, nb_lods) = match scene.get_as::<zengine_scene::components::Terrain>(tid) {
+                        Some(t) => {
+                            let l = terrain_lods.get(&tid).copied().unwrap_or(0);
+                            let nb = |dx: i32, dz: i32| {
+                                terrain_info
+                                    .get(&(t.tile_group.clone(), t.tile_x + dx, t.tile_z + dz))
+                                    .copied()
+                                    .unwrap_or(l)
+                            };
+                            let nbs = [nb(-1, 0), nb(1, 0), nb(0, -1), nb(0, 1)];
+                            (l, nbs)
+                        }
+                        None => (0, [0; 4]),
+                    };
+                    draw_list.update_terrain_lod(db, scene, i, tid, (lod, nb_lods), &mut gpu_mesh)
+                }
                 DrawKind::Skinned(sid) => match draw_list.pose(scene, i, sid, &mut palette) {
                     Some(bounds) => {
                         let vertices = pass.morphs.of(device, scene, sid, &draw_list[i].mesh);
@@ -464,6 +501,7 @@ impl<B: OwnBackend> State<B> {
                                  data: &mut Vec<InstanceData>,
                                  k: usize,
                                  matrices: &[Mat4],
+                                 tints: &[Color],
                                  mesh: &Aabb,
                                  bounds: &mut Vec<Aabb>| {
             let gpu_batch = draw_list::is_gpu_batch(matrices.len(), mesh);
@@ -479,15 +517,15 @@ impl<B: OwnBackend> State<B> {
             }
             if gpu_batch {
                 let mut worlds = spare_w.pop().unwrap_or_default();
-                draw_list::chunk_worlds(matrices, mesh, &mut worlds, bounds);
+                draw_list::chunk_worlds(matrices, tints, mesh, &mut worlds, bounds);
                 written_worlds.push((buffers[k].clone(), worlds));
             } else {
-                draw_list::chunk_instances(matrices, mesh, data, bounds);
+                draw_list::chunk_instances(matrices, tints, mesh, data, bounds);
                 written.push((buffers[k].clone(), std::mem::replace(data, spare.pop().unwrap_or_default())));
             }
             Some(buffers[k].clone())
         };
-        draw_list.update_tail(db, scene, &mut gpu_mesh, Some(&mut upload_chunks));
+        draw_list.update_tail(db, scene, (vp.camera_pos, vp.proj.m[1][1]), &mut gpu_mesh, Some(&mut upload_chunks));
         for (buffer, mut data) in written {
             list.write_buffer(&buffer, 0, bytemuck::cast_slice(&data))?;
             data.clear();
@@ -841,6 +879,8 @@ impl<B: OwnBackend> State<B> {
             custom_samplers,
             black: custom_black.as_own::<B>().ok_or("a texture of another renderer")?.as_ref(),
             time: vp.time,
+            camera_pos: vp.camera_pos,
+            proj_y: vp.proj.m[1][1],
         };
         let mut cmd_temps: FastMap<i32, RenderTarget> = FastMap::default();
         let cam_target_srgb = CmdTarget {
@@ -1071,6 +1111,7 @@ impl<B: OwnBackend> State<B> {
             post_on,
             gi_on,
             draw_mode,
+            samples: 1,
         };
         let forward_programs = forward::ForwardPrograms::<B> {
             single,

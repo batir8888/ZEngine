@@ -212,7 +212,7 @@ fn builds_ship_the_variants_their_materials_use() {
     let mats: Vec<Arc<Material>> = refs.iter().map(|r| db.load_material(r).unwrap()).collect();
     let report = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    assert_eq!((report.variants, report.stripped), (11, 6));
+    assert_eq!((report.variants, report.stripped), (12, 6));
     let dxil =
         |files: &[std::path::PathBuf]| files.iter().filter(|f| f.extension().is_some_and(|e| e == "dxil")).count();
     let stages = BUILTIN_STAGES.len()
@@ -221,9 +221,10 @@ fn builds_ship_the_variants_their_materials_use() {
         + culling_kernels().len()
         + cascade_kernels().count()
         + zengine_render::renderer::fsr3_kernels().len();
-    assert_eq!(report.files.len() - dxil(&report.files), stages + 11 * 3 + 2 + 5 + 1 + 1);
-    // The same stages as DXIL, but for the vertex stages with semantics (11 variants and the lightmapped one).
-    assert_eq!(dxil(&report.files), stages + 11 * 2 + 2 + 4 + 1);
+    // +5 SPIR-V / +4 DXIL for the always-precompiled builtin:TerrainSplat forward pass (including g-buffer targets).
+    assert_eq!(report.files.len() - dxil(&report.files), stages + 11 * 3 + 2 + 5 + 5 + 1 + 1);
+    // The same stages as DXIL, but for the vertex stages with semantics (11 variants, lightmapped, and TerrainSplat).
+    assert_eq!(dxil(&report.files), stages + 11 * 2 + 2 + 4 + 4 + 1);
     assert!(report.files.iter().all(|f| f.starts_with(&cache) && f.is_file()));
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cache.join("variants.json")).unwrap()).unwrap();
@@ -232,6 +233,7 @@ fn builds_ship_the_variants_their_materials_use() {
     assert_eq!(count("Assets/Variants.shader", "1"), 2);
     assert_eq!(count("Assets/Unused.shader", "0"), 2);
     assert_eq!(count("Assets/Lit.shader", "0"), 1);
+    assert_eq!(count(zengine_render::shaders::BUILTIN_TERRAIN_SPLAT_REF, "0"), 1);
     let again = precompile(&mut db, &cache, &mats, &shaders, std::slice::from_ref(&compute), &effects);
     assert_eq!(again.files, report.files);
     let kind = |files: &[PathBuf], ext: &str| files.iter().filter(|f| f.extension().is_some_and(|e| e == ext)).count();

@@ -176,6 +176,7 @@ fn canopy() -> (Scene, Vec3, Vec3) {
         layer: 0,
         cast_shadows: true,
         receive_shadows: true,
+        ..Default::default()
     }]);
     sun(&mut s, 60.0, 35.0, 1.0);
     (s, Vec3::new(0.0, 1.7, -9.0), Vec3::new(0.0, 1.2, 4.0))

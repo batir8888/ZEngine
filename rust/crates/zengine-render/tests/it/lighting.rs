@@ -328,6 +328,7 @@ fn instance_batches_cast_shadows() {
             layer: 0,
             cast_shadows: true,
             receive_shadows: true,
+            ..Default::default()
         }]);
         sc
     };
@@ -407,6 +408,7 @@ fn cutout_casters_let_light_through_their_holes() {
         layer: 0,
         cast_shadows: true,
         receive_shadows: true,
+        ..Default::default()
     }]);
     let on = h.render(&mut db, &mut batch, &rig, true);
     assert!(at(&on, solid_x, 0.0) < lit - 50, "instances: solid {}, {lit} lit", at(&on, solid_x, 0.0));
@@ -492,6 +494,7 @@ fn double_sided_casters_cast_from_both_sides() {
             layer: 0,
             cast_shadows: true,
             receive_shadows: true,
+            ..Default::default()
         }
     };
     let mut sc = bare();

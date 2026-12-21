@@ -10,6 +10,7 @@ mod curves;
 mod detail;
 mod dynamics;
 mod families;
+mod foliage_pack;
 mod game_ready;
 mod garment;
 mod guides;

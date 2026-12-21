@@ -418,6 +418,7 @@ fn draws_indexed_vertices_with_depth_and_blending() {
         topology: Topology::TriangleList,
         cull: Cull::Back,
         wireframe: false,
+        alpha_to_coverage: false,
     };
     let opaque = device.create_render_pipeline(&desc).unwrap();
     let over = BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add };
@@ -508,6 +509,7 @@ fn masks_draws_with_stencil_and_instances() {
         topology: Topology::TriangleStrip,
         cull: Cull::None,
         wireframe: false,
+        alpha_to_coverage: false,
     };
     let mark = device.create_render_pipeline(&desc).unwrap();
     let colour = [ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 15 }];
@@ -843,6 +845,7 @@ fn builtin_programs_make_vulkan_pipelines() {
             topology: Topology::TriangleList,
             cull: Cull::Back,
             wireframe: false,
+            alpha_to_coverage: false,
         };
         match device.create_render_pipeline(&desc) {
             Ok(_) => made += 1,
@@ -1001,6 +1004,7 @@ fn pipeline_cache_builds_keyed_pipelines_and_persists_to_disk() {
         color_mask: 15,
         depth_only_fragment: false,
         stencil: None,
+        alpha_to_coverage: false,
     };
     let _p1 = cache.get(&device, &prog, &key).unwrap();
     assert_eq!(cache.created(), 1);

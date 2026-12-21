@@ -468,6 +468,8 @@ pub struct PipelineDesc<'a> {
     pub topology: Topology,
     pub cull: Cull,
     pub wireframe: bool,
+    /// Enable hardware alpha-to-coverage for MSAA cutout foliage (ignored when sample count is 1).
+    pub alpha_to_coverage: bool,
 }
 
 /// A part of a buffer bound to a register: `stride` 0 is a `ByteAddressBuffer` (raw), any other a

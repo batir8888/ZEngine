@@ -32,6 +32,10 @@ const TERRAIN_SPLAT_SHADER: &str = r#"Shader "ZEngine/TerrainSplat" {
         _LayerRoughness ("Layer Roughness", Vector) = (0.85, 0.80, 0.78, 0.72)
         _LayerMetallic ("Layer Metallic", Vector) = (0, 0, 0, 0)
         _UvRepeat ("Terrain Base UV Repeat", Float) = 25.0
+        _AntiTilingParams ("Anti-Tiling (Strength, MacroScale, MacroStrength, 0)", Vector) = (0, 0.15, 0, 0)
+        _SlopeParams ("Slope Blend (Strength, Start, End, Layer)", Vector) = (0, 0.35, 0.65, 2)
+        _HeightParams ("Height Blend (Strength, Start, End, Layer)", Vector) = (0, 0.6, 0.85, 3)
+        _TerrainHeight ("Terrain Height", Float) = 30.0
     }
     SubShader {
         Tags { "Queue" = "Geometry" "RenderType" = "Opaque" }
@@ -50,19 +54,21 @@ const TERRAIN_SPLAT_SHADER: &str = r#"Shader "ZEngine/TerrainSplat" {
                 float2 uv  : TEXCOORD0;
             };
             struct VSOut {
-                float4 pos  : SV_Position;
-                float3 wpos : TEXCOORD0;
-                float3 wnrm : TEXCOORD1;
-                float2 uv   : TEXCOORD2;
+                float4 pos    : SV_Position;
+                float3 wpos   : TEXCOORD0;
+                float3 wnrm   : TEXCOORD1;
+                float2 uv     : TEXCOORD2;
+                float  localH : TEXCOORD3;
             };
 
             VSOut VS(VSIn v) {
                 VSOut o;
                 float4 wp = mul(float4(v.pos, 1.0), world);
-                o.pos  = mul(wp, viewProj);
-                o.wpos = wp.xyz;
-                o.wnrm = normalize(mul(v.nrm, (float3x3)worldInvT));
-                o.uv   = v.uv;
+                o.pos    = mul(wp, viewProj);
+                o.wpos   = wp.xyz;
+                o.wnrm   = normalize(mul(v.nrm, (float3x3)worldInvT));
+                o.uv     = v.uv;
+                o.localH = v.pos.y;
                 return o;
             }
 
@@ -71,31 +77,250 @@ const TERRAIN_SPLAT_SHADER: &str = r#"Shader "ZEngine/TerrainSplat" {
                 return float3(xy, sqrt(saturate(1.0 - dot(xy, xy))));
             }
 
+            float2 TerrainHash22(float2 p) {
+                float3 p3 = frac(float3(p.xyx) * float3(0.1031, 0.1030, 0.0973));
+                p3 += dot(p3, p3.yzx + 33.33);
+                return frac((p3.xx + p3.yz) * p3.zy);
+            }
+
+            float2 TerrainRotate2D(float2 v, float angle) {
+                float s = sin(angle);
+                float c = cos(angle);
+                return float2(c * v.x - s * v.y, s * v.x + c * v.y);
+            }
+
+            float4 TerrainLayerMask(float idx) {
+                float i = floor(clamp(idx, 0.0, 3.0) + 0.5);
+                return float4(
+                    i < 0.5 ? 1.0 : 0.0,
+                    (i >= 0.5 && i < 1.5) ? 1.0 : 0.0,
+                    (i >= 1.5 && i < 2.5) ? 1.0 : 0.0,
+                    i >= 2.5 ? 1.0 : 0.0
+                );
+            }
+
+            struct TerrainLattice {
+                float2 uv0;
+                float2 uv1;
+                float2 uv2;
+                float ang0;
+                float ang1;
+                float ang2;
+                float3 w;
+            };
+
+            TerrainLattice ComputeTerrainLattice(float2 uv) {
+                // Skewed 2D triangle lattice: 3 isotropic rotated/offset taps with seamless boundaries.
+                float2 skewed = float2(uv.x + 0.57735027 * uv.y, 1.15470054 * uv.y);
+                float2 baseId = floor(skewed);
+                float2 f = frac(skewed);
+                float upper = f.x > f.y ? 1.0 : 0.0;
+                float2 v0 = baseId;
+                float2 v1 = baseId + float2(upper, 1.0 - upper);
+                float2 v2 = baseId + float2(1.0, 1.0);
+                float3 bw = upper > 0.5
+                    ? float3(1.0 - f.x, f.x - f.y, f.y)
+                    : float3(1.0 - f.y, f.y - f.x, f.x);
+                bw = bw * bw * bw;
+                bw /= max(bw.x + bw.y + bw.z, 1e-5);
+
+                float2 h0 = TerrainHash22(v0);
+                float2 h1 = TerrainHash22(v1);
+                float2 h2 = TerrainHash22(v2);
+
+                TerrainLattice L;
+                L.ang0 = h0.x * 6.2831853;
+                L.ang1 = h1.x * 6.2831853;
+                L.ang2 = h2.x * 6.2831853;
+                L.uv0 = TerrainRotate2D(uv, L.ang0) + h0;
+                L.uv1 = TerrainRotate2D(uv, L.ang1) + h1;
+                L.uv2 = TerrainRotate2D(uv, L.ang2) + h2;
+                L.w = bw;
+                return L;
+            }
+
             float4 PS(VSOut i) : SV_Target {
                 float2 splatUv = saturate(i.uv / max(_UvRepeat, 1e-4));
                 float4 w = _SplatMap.Sample(sampler_SplatMap, splatUv);
                 float wSum = w.r + w.g + w.b + w.a;
                 w = wSum > 1e-4 ? (w / wSum) : float4(1.0, 0.0, 0.0, 0.0);
 
+                float3 N = normalize(i.wnrm);
+                float slopeAmt = saturate(_SlopeParams.x);
+                if (slopeAmt > 1e-4) {
+                    float slope = 1.0 - saturate(N.y);
+                    float s0 = _SlopeParams.y;
+                    float s1 = max(_SlopeParams.z, s0 + 1e-4);
+                    float sMask = smoothstep(s0, s1, slope) * slopeAmt;
+                    w = lerp(w, TerrainLayerMask(_SlopeParams.w), sMask);
+                }
+                float heightAmt = saturate(_HeightParams.x);
+                if (heightAmt > 1e-4) {
+                    float h01 = saturate(i.localH / max(_TerrainHeight, 1e-4));
+                    float h0 = _HeightParams.y;
+                    float h1 = max(_HeightParams.z, h0 + 1e-4);
+                    float hMask = smoothstep(h0, h1, h01) * heightAmt;
+                    w = lerp(w, TerrainLayerMask(_HeightParams.w), hMask);
+                }
+                float wNorm = w.r + w.g + w.b + w.a;
+                w = wNorm > 1e-4 ? (w / wNorm) : float4(1.0, 0.0, 0.0, 0.0);
+
+                // Compute UVs and screen-space gradients unconditionally before layer-weight branches.
                 float2 uv0 = splatUv * _LayerTile.x;
                 float2 uv1 = splatUv * _LayerTile.y;
                 float2 uv2 = splatUv * _LayerTile.z;
                 float2 uv3 = splatUv * _LayerTile.w;
+                float2 dx0 = ddx(uv0), dy0 = ddy(uv0);
+                float2 dx1 = ddx(uv1), dy1 = ddy(uv1);
+                float2 dx2 = ddx(uv2), dy2 = ddy(uv2);
+                float2 dx3 = ddx(uv3), dy3 = ddy(uv3);
 
-                float3 a0 = _Layer0Albedo.Sample(sampler_Layer0Albedo, uv0).rgb;
-                float3 a1 = _Layer1Albedo.Sample(sampler_Layer1Albedo, uv1).rgb;
-                float3 a2 = _Layer2Albedo.Sample(sampler_Layer2Albedo, uv2).rgb;
-                float3 a3 = _Layer3Albedo.Sample(sampler_Layer3Albedo, uv3).rgb;
-                float3 albedo = a0 * w.r + a1 * w.g + a2 * w.b + a3 * w.a;
+                float antiTiling = saturate(_AntiTilingParams.x);
+                float macroScale = max(_AntiTilingParams.y, 1e-3);
+                float macroStrength = saturate(_AntiTilingParams.z);
 
-                float3 n0 = DecodeTerrainNormal(_Layer0Normal.Sample(sampler_Layer0Normal, uv0).xyz);
-                float3 n1 = DecodeTerrainNormal(_Layer1Normal.Sample(sampler_Layer1Normal, uv1).xyz);
-                float3 n2 = DecodeTerrainNormal(_Layer2Normal.Sample(sampler_Layer2Normal, uv2).xyz);
-                float3 n3 = DecodeTerrainNormal(_Layer3Normal.Sample(sampler_Layer3Normal, uv3).xyz);
-                float3 tsN = normalize(n0 * w.r + n1 * w.g + n2 * w.b + n3 * w.a);
+                float3 albedo = float3(0.0, 0.0, 0.0);
+                float3 tsN = float3(0.0, 0.0, 0.0);
 
-                float3 N = normalize(i.wnrm);
-                float3 T = normalize(float3(1.0, 0.0, 0.0) - N * N.x);
+                if (w.r > 1e-4) {
+                    float3 a = float3(0.0, 0.0, 0.0);
+                    float3 n = float3(0.0, 0.0, 1.0);
+                    if (antiTiling > 1e-4) {
+                        TerrainLattice L = ComputeTerrainLattice(uv0);
+                        float3 sa = _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, L.uv0, TerrainRotate2D(dx0, L.ang0), TerrainRotate2D(dy0, L.ang0)).rgb * L.w.x
+                                  + _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, L.uv1, TerrainRotate2D(dx0, L.ang1), TerrainRotate2D(dy0, L.ang1)).rgb * L.w.y
+                                  + _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, L.uv2, TerrainRotate2D(dx0, L.ang2), TerrainRotate2D(dy0, L.ang2)).rgb * L.w.z;
+                        float3 n0 = DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, L.uv0, TerrainRotate2D(dx0, L.ang0), TerrainRotate2D(dy0, L.ang0)).xyz);
+                        float3 n1 = DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, L.uv1, TerrainRotate2D(dx0, L.ang1), TerrainRotate2D(dy0, L.ang1)).xyz);
+                        float3 n2 = DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, L.uv2, TerrainRotate2D(dx0, L.ang2), TerrainRotate2D(dy0, L.ang2)).xyz);
+                        n0.xy = TerrainRotate2D(n0.xy, -L.ang0);
+                        n1.xy = TerrainRotate2D(n1.xy, -L.ang1);
+                        n2.xy = TerrainRotate2D(n2.xy, -L.ang2);
+                        float3 sn = normalize(n0 * L.w.x + n1 * L.w.y + n2 * L.w.z);
+                        if (antiTiling < 0.9999) {
+                            a = lerp(_Layer0Albedo.SampleGrad(sampler_Layer0Albedo, uv0, dx0, dy0).rgb, sa, antiTiling);
+                            n = normalize(lerp(DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, uv0, dx0, dy0).xyz), sn, antiTiling));
+                        } else {
+                            a = sa;
+                            n = sn;
+                        }
+                    } else {
+                        a = _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, uv0, dx0, dy0).rgb;
+                        n = DecodeTerrainNormal(_Layer0Normal.SampleGrad(sampler_Layer0Normal, uv0, dx0, dy0).xyz);
+                    }
+                    if (macroStrength > 1e-4) {
+                        float3 ma = _Layer0Albedo.SampleGrad(sampler_Layer0Albedo, uv0 * macroScale + float2(0.37, 0.71), dx0 * macroScale, dy0 * macroScale).rgb;
+                        a = lerp(a, lerp(a, ma, 0.5), macroStrength);
+                    }
+                    albedo += a * w.r;
+                    tsN += n * w.r;
+                }
+
+                if (w.g > 1e-4) {
+                    float3 a = float3(0.0, 0.0, 0.0);
+                    float3 n = float3(0.0, 0.0, 1.0);
+                    if (antiTiling > 1e-4) {
+                        TerrainLattice L = ComputeTerrainLattice(uv1);
+                        float3 sa = _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, L.uv0, TerrainRotate2D(dx1, L.ang0), TerrainRotate2D(dy1, L.ang0)).rgb * L.w.x
+                                  + _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, L.uv1, TerrainRotate2D(dx1, L.ang1), TerrainRotate2D(dy1, L.ang1)).rgb * L.w.y
+                                  + _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, L.uv2, TerrainRotate2D(dx1, L.ang2), TerrainRotate2D(dy1, L.ang2)).rgb * L.w.z;
+                        float3 n0 = DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, L.uv0, TerrainRotate2D(dx1, L.ang0), TerrainRotate2D(dy1, L.ang0)).xyz);
+                        float3 n1 = DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, L.uv1, TerrainRotate2D(dx1, L.ang1), TerrainRotate2D(dy1, L.ang1)).xyz);
+                        float3 n2 = DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, L.uv2, TerrainRotate2D(dx1, L.ang2), TerrainRotate2D(dy1, L.ang2)).xyz);
+                        n0.xy = TerrainRotate2D(n0.xy, -L.ang0);
+                        n1.xy = TerrainRotate2D(n1.xy, -L.ang1);
+                        n2.xy = TerrainRotate2D(n2.xy, -L.ang2);
+                        float3 sn = normalize(n0 * L.w.x + n1 * L.w.y + n2 * L.w.z);
+                        if (antiTiling < 0.9999) {
+                            a = lerp(_Layer1Albedo.SampleGrad(sampler_Layer1Albedo, uv1, dx1, dy1).rgb, sa, antiTiling);
+                            n = normalize(lerp(DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, uv1, dx1, dy1).xyz), sn, antiTiling));
+                        } else {
+                            a = sa;
+                            n = sn;
+                        }
+                    } else {
+                        a = _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, uv1, dx1, dy1).rgb;
+                        n = DecodeTerrainNormal(_Layer1Normal.SampleGrad(sampler_Layer1Normal, uv1, dx1, dy1).xyz);
+                    }
+                    if (macroStrength > 1e-4) {
+                        float3 ma = _Layer1Albedo.SampleGrad(sampler_Layer1Albedo, uv1 * macroScale + float2(0.37, 0.71), dx1 * macroScale, dy1 * macroScale).rgb;
+                        a = lerp(a, lerp(a, ma, 0.5), macroStrength);
+                    }
+                    albedo += a * w.g;
+                    tsN += n * w.g;
+                }
+
+                if (w.b > 1e-4) {
+                    float3 a = float3(0.0, 0.0, 0.0);
+                    float3 n = float3(0.0, 0.0, 1.0);
+                    if (antiTiling > 1e-4) {
+                        TerrainLattice L = ComputeTerrainLattice(uv2);
+                        float3 sa = _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, L.uv0, TerrainRotate2D(dx2, L.ang0), TerrainRotate2D(dy2, L.ang0)).rgb * L.w.x
+                                  + _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, L.uv1, TerrainRotate2D(dx2, L.ang1), TerrainRotate2D(dy2, L.ang1)).rgb * L.w.y
+                                  + _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, L.uv2, TerrainRotate2D(dx2, L.ang2), TerrainRotate2D(dy2, L.ang2)).rgb * L.w.z;
+                        float3 n0 = DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, L.uv0, TerrainRotate2D(dx2, L.ang0), TerrainRotate2D(dy2, L.ang0)).xyz);
+                        float3 n1 = DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, L.uv1, TerrainRotate2D(dx2, L.ang1), TerrainRotate2D(dy2, L.ang1)).xyz);
+                        float3 n2 = DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, L.uv2, TerrainRotate2D(dx2, L.ang2), TerrainRotate2D(dy2, L.ang2)).xyz);
+                        n0.xy = TerrainRotate2D(n0.xy, -L.ang0);
+                        n1.xy = TerrainRotate2D(n1.xy, -L.ang1);
+                        n2.xy = TerrainRotate2D(n2.xy, -L.ang2);
+                        float3 sn = normalize(n0 * L.w.x + n1 * L.w.y + n2 * L.w.z);
+                        if (antiTiling < 0.9999) {
+                            a = lerp(_Layer2Albedo.SampleGrad(sampler_Layer2Albedo, uv2, dx2, dy2).rgb, sa, antiTiling);
+                            n = normalize(lerp(DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, uv2, dx2, dy2).xyz), sn, antiTiling));
+                        } else {
+                            a = sa;
+                            n = sn;
+                        }
+                    } else {
+                        a = _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, uv2, dx2, dy2).rgb;
+                        n = DecodeTerrainNormal(_Layer2Normal.SampleGrad(sampler_Layer2Normal, uv2, dx2, dy2).xyz);
+                    }
+                    if (macroStrength > 1e-4) {
+                        float3 ma = _Layer2Albedo.SampleGrad(sampler_Layer2Albedo, uv2 * macroScale + float2(0.37, 0.71), dx2 * macroScale, dy2 * macroScale).rgb;
+                        a = lerp(a, lerp(a, ma, 0.5), macroStrength);
+                    }
+                    albedo += a * w.b;
+                    tsN += n * w.b;
+                }
+
+                if (w.a > 1e-4) {
+                    float3 a = float3(0.0, 0.0, 0.0);
+                    float3 n = float3(0.0, 0.0, 1.0);
+                    if (antiTiling > 1e-4) {
+                        TerrainLattice L = ComputeTerrainLattice(uv3);
+                        float3 sa = _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, L.uv0, TerrainRotate2D(dx3, L.ang0), TerrainRotate2D(dy3, L.ang0)).rgb * L.w.x
+                                  + _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, L.uv1, TerrainRotate2D(dx3, L.ang1), TerrainRotate2D(dy3, L.ang1)).rgb * L.w.y
+                                  + _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, L.uv2, TerrainRotate2D(dx3, L.ang2), TerrainRotate2D(dy3, L.ang2)).rgb * L.w.z;
+                        float3 n0 = DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, L.uv0, TerrainRotate2D(dx3, L.ang0), TerrainRotate2D(dy3, L.ang0)).xyz);
+                        float3 n1 = DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, L.uv1, TerrainRotate2D(dx3, L.ang1), TerrainRotate2D(dy3, L.ang1)).xyz);
+                        float3 n2 = DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, L.uv2, TerrainRotate2D(dx3, L.ang2), TerrainRotate2D(dy3, L.ang2)).xyz);
+                        n0.xy = TerrainRotate2D(n0.xy, -L.ang0);
+                        n1.xy = TerrainRotate2D(n1.xy, -L.ang1);
+                        n2.xy = TerrainRotate2D(n2.xy, -L.ang2);
+                        float3 sn = normalize(n0 * L.w.x + n1 * L.w.y + n2 * L.w.z);
+                        if (antiTiling < 0.9999) {
+                            a = lerp(_Layer3Albedo.SampleGrad(sampler_Layer3Albedo, uv3, dx3, dy3).rgb, sa, antiTiling);
+                            n = normalize(lerp(DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, uv3, dx3, dy3).xyz), sn, antiTiling));
+                        } else {
+                            a = sa;
+                            n = sn;
+                        }
+                    } else {
+                        a = _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, uv3, dx3, dy3).rgb;
+                        n = DecodeTerrainNormal(_Layer3Normal.SampleGrad(sampler_Layer3Normal, uv3, dx3, dy3).xyz);
+                    }
+                    if (macroStrength > 1e-4) {
+                        float3 ma = _Layer3Albedo.SampleGrad(sampler_Layer3Albedo, uv3 * macroScale + float2(0.37, 0.71), dx3 * macroScale, dy3 * macroScale).rgb;
+                        a = lerp(a, lerp(a, ma, 0.5), macroStrength);
+                    }
+                    albedo += a * w.a;
+                    tsN += n * w.a;
+                }
+
+                tsN = length(tsN) > 1e-5 ? normalize(tsN) : float3(0.0, 0.0, 1.0);
+                float3 upRef = abs(N.x) < 0.99 ? float3(1.0, 0.0, 0.0) : float3(0.0, 0.0, 1.0);
+                float3 T = normalize(upRef - N * dot(upRef, N));
                 float3 B = cross(N, T);
                 float3 worldN = normalize(T * tsN.x + B * tsN.y + N * tsN.z);
 

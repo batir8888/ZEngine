@@ -41,12 +41,14 @@ const ALL: &[&str] = &[
     "Volume",
     "LODGroup",
     "MeshRenderer",
+    "FoliageInstancer",
     "SkinnedMeshRenderer",
     "Rigidbody",
     "BoxCollider",
     "SphereCollider",
     "CapsuleCollider",
     "Terrain",
+    "WorldStreamer",
     "SpriteRenderer",
     "SortingGroup",
     "WindZone",
@@ -357,6 +359,68 @@ fn terrain_brush_and_sampling() {
     let mut r = Terrain::default();
     read(&mut r, &json!({"resolution": 1000}));
     assert_eq!(r.resolution, 513);
+
+    // Legacy JSON without anti-tiling / slope / height fields keeps backward-compatible disabled defaults.
+    let mut legacy = Terrain::default();
+    read(&mut legacy, &json!({"resolution": 33, "uvRepeat": 16.0}));
+    assert_eq!(legacy.anti_tiling, 0.0);
+    assert_eq!(legacy.macro_scale, 0.15);
+    assert_eq!(legacy.macro_strength, 0.0);
+    assert_eq!(legacy.slope_blend, 0.0);
+    assert_eq!(legacy.slope_layer, 2);
+    assert_eq!(legacy.height_blend, 0.0);
+    assert_eq!(legacy.height_layer, 3);
+
+    // New anti-tiling, slope, and height blend fields round-trip and clamp out-of-range values on read.
+    let mut adv = Terrain {
+        anti_tiling: 0.75,
+        macro_scale: 0.2,
+        macro_strength: 0.4,
+        slope_blend: 0.9,
+        slope_start: 0.25,
+        slope_end: 0.7,
+        slope_layer: 1,
+        height_blend: 0.85,
+        height_start: 0.5,
+        height_end: 0.9,
+        height_layer: 0,
+        ..Default::default()
+    };
+    let aj = write(&mut adv);
+    let mut adv_back = Terrain::default();
+    read(&mut adv_back, &aj);
+    assert_eq!(adv_back.anti_tiling, 0.75);
+    assert_eq!(adv_back.macro_scale, 0.2);
+    assert_eq!(adv_back.macro_strength, 0.4);
+    assert_eq!(adv_back.slope_blend, 0.9);
+    assert_eq!(adv_back.slope_start, 0.25);
+    assert_eq!(adv_back.slope_end, 0.7);
+    assert_eq!(adv_back.slope_layer, 1);
+    assert_eq!(adv_back.height_blend, 0.85);
+    assert_eq!(adv_back.height_start, 0.5);
+    assert_eq!(adv_back.height_end, 0.9);
+    assert_eq!(adv_back.height_layer, 0);
+
+    let mut clamped = Terrain::default();
+    read(
+        &mut clamped,
+        &json!({
+            "antiTiling": 2.5,
+            "macroScale": 0.0,
+            "macroStrength": -1.0,
+            "slopeBlend": 1.5,
+            "slopeLayer": 9,
+            "heightBlend": -0.5,
+            "heightLayer": -3
+        }),
+    );
+    assert_eq!(clamped.anti_tiling, 1.0);
+    assert!((clamped.macro_scale - 1e-3).abs() < 1e-6);
+    assert_eq!(clamped.macro_strength, 0.0);
+    assert_eq!(clamped.slope_blend, 1.0);
+    assert_eq!(clamped.slope_layer, 3);
+    assert_eq!(clamped.height_blend, 0.0);
+    assert_eq!(clamped.height_layer, 0);
 }
 
 #[test]
@@ -671,4 +735,285 @@ fn post_settings_lens_distortion_serializes_and_blends() {
     assert!((blended.lens_distortion_scale - 1.2).abs() < 1e-5);
     assert!((blended.lens_distortion_center.x - 0.4).abs() < 1e-5);
     assert!((blended.lens_distortion_center.y - 0.6).abs() < 1e-5);
+}
+
+#[test]
+fn foliage_instancer_scatter_edit_and_round_trip() {
+    use zengine_math::{Mat4, Quat};
+    register_builtin_components();
+    let mut f = FoliageInstancer {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        seed: 42,
+        radius: 8.0,
+        count: 25,
+        scale_min: 0.5,
+        scale_max: 1.5,
+        color_min: Color::rgba(0.2, 0.5, 0.1, 1.0),
+        color_max: Color::rgba(0.8, 1.0, 0.4, 1.0),
+        ..Default::default()
+    };
+    f.scatter();
+    assert_eq!(f.instance_count(), 25);
+    for inst in &f.instances {
+        let horiz = (inst.position.x * inst.position.x + inst.position.z * inst.position.z).sqrt();
+        assert!(horiz <= 8.001, "instance outside scatter radius: {horiz}");
+        assert!(inst.scale.x >= 0.499 && inst.scale.x <= 1.501);
+        assert!(inst.tint.r >= 0.199 && inst.tint.r <= 0.801);
+    }
+    let mut f2 = f.clone();
+    f2.scatter();
+    assert_eq!(f.instances, f2.instances, "scatter must be deterministic for a seed");
+
+    // Round-trip via JSON archive.
+    let saved = write(&mut f);
+    let mut loaded = FoliageInstancer::default();
+    read(&mut loaded, &saved);
+    assert_eq!(loaded.seed, 42);
+    assert_eq!(loaded.instance_count(), 25);
+    for (a, b) in f.instances.iter().zip(&loaded.instances) {
+        assert!((a.position - b.position).length() < 1e-5);
+        assert!((a.scale - b.scale).length() < 1e-5);
+        assert!((a.tint.r - b.tint.r).abs() < 1e-5);
+        assert!((a.tint.g - b.tint.g).abs() < 1e-5);
+        assert!((a.tint.b - b.tint.b).abs() < 1e-5);
+    }
+
+    // Add / remove in radius / build_batch / clear.
+    let owner_world = Mat4::from_translation(Vec3::new(10.0, 2.0, -3.0));
+    loaded.clear();
+    assert_eq!(loaded.instance_count(), 0);
+    loaded.add_instance(Vec3::new(1.0, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE, Color::WHITE);
+    let white_batch = loaded.build_batch(&owner_world, 3);
+    assert_eq!(white_batch.layer, 3);
+    assert!(white_batch.tints.is_empty(), "all-white batch omits tints");
+    assert_eq!(white_batch.matrices[0].translation(), Vec3::new(11.0, 2.0, -3.0));
+
+    loaded.add_instance(Vec3::new(1.5, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE, Color::rgba(1.0, 0.0, 0.0, 1.0));
+    let tinted_batch = loaded.build_batch(&owner_world, 0);
+    assert_eq!(tinted_batch.tints.len(), 2);
+    assert_eq!(tinted_batch.tint_at(1), Color::rgba(1.0, 0.0, 0.0, 1.0));
+    assert_eq!(loaded.remove_in_radius(Vec3::new(1.0, 0.0, 0.0), 0.75), 2);
+    assert_eq!(loaded.instance_count(), 0);
+}
+
+#[test]
+fn tiled_terrain_border_stitching_and_geomipmap_no_tjunctions() {
+    use std::collections::HashSet;
+    let mut left = Terrain {
+        resolution: 17,
+        size: Vec3::new(16.0, 10.0, 16.0),
+        tile_x: 0,
+        tile_z: 0,
+        tile_group: "world".into(),
+        lod_distance: 50.0,
+        ..Default::default()
+    };
+    let mut right = Terrain {
+        resolution: 17,
+        size: Vec3::new(16.0, 10.0, 16.0),
+        tile_x: 1,
+        tile_z: 0,
+        tile_group: "world".into(),
+        lod_distance: 50.0,
+        ..Default::default()
+    };
+    left.ensure_data();
+    right.ensure_data();
+    // Create a deliberate mismatch along the shared x = 16 / x = 0 seam.
+    for j in 0..17usize {
+        left.data[j * 17 + 16] = 10_000 + (j as u16) * 500;
+        right.data[j * 17] = 20_000 + (j as u16) * 500;
+        // Sloped interior so seamless normals differ from clamped edge normals.
+        left.data[j * 17 + 15] = 12_000 + (j as u16) * 500;
+        right.data[j * 17 + 1] = 18_000 + (j as u16) * 500;
+    }
+    Terrain::stitch_tile_group(&mut [&mut left, &mut right]);
+    for j in 0..17usize {
+        assert_eq!(left.data[j * 17 + 16], right.data[j * 17], "shared edge row {j} must match after stitching");
+    }
+    let left_n = left.compute_seamless_normals(TerrainNeighbors { pos_x: Some(&right), ..Default::default() });
+    let right_n = right.compute_seamless_normals(TerrainNeighbors { neg_x: Some(&left), ..Default::default() });
+    for j in 0..17usize {
+        let nl = left_n[j * 17 + 16];
+        let nr = right_n[j * 17];
+        assert!((nl - nr).length() < 1e-4, "edge normal mismatch at row {j}: {nl:?} vs {nr:?}");
+    }
+
+    // Distance-based LOD selection.
+    assert_eq!(left.choose_lod(0.0), 0);
+    assert_eq!(left.choose_lod(49.0), 0);
+    assert_eq!(left.choose_lod(51.0), 1);
+    assert_eq!(left.choose_lod(101.0), 2);
+    assert_eq!(left.choose_lod(10_000.0), left.max_lod());
+
+    // Geomipmap LOD geometry with coarser neighbors on all 4 edges: no T-junctions on boundary edges, all normals +Y.
+    let g = left.build_lod_geometry(0, [2, 1, 1, 2]);
+    let grid_n = 17u32;
+    let last = 16u32;
+    let check_edge = |name: &str, step_along: u32, is_boundary: &dyn Fn(u32, u32) -> (bool, u32)| {
+        for tri in g.indices.as_chunks::<3>().0 {
+            for &idx in tri {
+                let gi = idx % grid_n;
+                let gj = idx / grid_n;
+                let (on_edge, coord) = is_boundary(gi, gj);
+                if on_edge {
+                    assert_eq!(
+                        coord % step_along,
+                        0,
+                        "T-junction vertex ({gi}, {gj}) on {name} edge (expected multiple of {step_along})"
+                    );
+                }
+            }
+        }
+    };
+    check_edge("-X", 4, &|gi, gj| (gi == 0, gj));
+    check_edge("+X", 2, &|gi, gj| (gi == last, gj));
+    check_edge("-Z", 2, &|gi, gj| (gj == 0, gi));
+    check_edge("+Z", 4, &|gi, gj| (gj == last, gi));
+
+    // Every emitted triangle must be non-degenerate and face +Y (LH clockwise from above).
+    let mut seen_tris = HashSet::new();
+    for tri in g.indices.as_chunks::<3>().0 {
+        let p0 = g.positions[tri[0] as usize];
+        let p1 = g.positions[tri[1] as usize];
+        let p2 = g.positions[tri[2] as usize];
+        let area_n = (p1 - p0).cross(p2 - p0);
+        assert!(area_n.y > 0.0, "triangle {tri:?} has non-+Y winding: {area_n:?}");
+        let mut key = [tri[0], tri[1], tri[2]];
+        key.sort_unstable();
+        assert!(seen_tris.insert(key), "duplicate triangle {tri:?}");
+    }
+    // Coarser LOD reduces vertex and index count significantly.
+    let g0 = left.build_geometry();
+    let g1 = left.build_lod_geometry(1, [1; 4]);
+    assert!(g1.positions.len() < g0.positions.len() / 3);
+    assert_eq!(g1.indices.len(), g0.indices.len() / 4);
+}
+
+#[test]
+fn world_streamer_hysteresis_budget_and_round_trip() {
+    register_builtin_components();
+    let mut ws = WorldStreamer::default();
+    ws.max_loads_per_tick = 1;
+    ws.max_unloads_per_tick = 1;
+    ws.default_load_distance = 50.0;
+    ws.default_unload_distance = 80.0;
+    ws.add_chunk(StreamingChunk {
+        name: "Near".into(),
+        scene_path: "Assets/Scenes/Near.scene".into(),
+        center: Vec3::new(10.0, 0.0, 0.0),
+        extents: Vec3::new(5.0, 5.0, 5.0),
+        load_distance: 50.0,
+        unload_distance: 80.0,
+    });
+    ws.add_chunk(StreamingChunk {
+        name: "Mid".into(),
+        scene_path: "Assets/Scenes/Mid.scene".into(),
+        center: Vec3::new(40.0, 0.0, 0.0),
+        extents: Vec3::new(5.0, 5.0, 5.0),
+        load_distance: 50.0,
+        unload_distance: 80.0,
+    });
+
+    // Budget = 1: loads closest chunk first ("Near"), then "Mid" on the next tick.
+    assert_eq!(ws.step(Vec3::ZERO), vec![ChunkOp::Load(0)]);
+    assert_eq!(ws.step(Vec3::ZERO), vec![ChunkOp::Load(1)]);
+    assert_eq!(ws.loaded_count(), 2);
+
+    // Hysteresis zone (between load=50 and unload=80): neither unloads.
+    // Chunk 0 bounds reach x=15, so anchor x=75 is 60 units away (50 < 60 <= 80).
+    assert!(ws.step(Vec3::new(75.0, 0.0, 0.0)).is_empty());
+    // Anchor x=105: chunk 0 is 90 units away (> 80 -> unload), chunk 1 is 60 units away (keep).
+    assert_eq!(ws.step(Vec3::new(105.0, 0.0, 0.0)), vec![ChunkOp::Unload(0)]);
+    assert!(!ws.is_loaded(0) && ws.is_loaded(1));
+
+    // Round-trip via JSON archive.
+    let saved = write(&mut ws);
+    let mut loaded = WorldStreamer::default();
+    read(&mut loaded, &saved);
+    assert_eq!(loaded.chunks.len(), 2);
+    assert_eq!(loaded.chunks[0].scene_path, "Assets/Scenes/Near.scene");
+    assert_eq!(loaded.chunks[1].unload_distance, 80.0);
+    assert_eq!(loaded.loaded_count(), 0);
+}
+
+#[test]
+fn instance_batch_lod_descriptors_backward_compatible() {
+    use crate::{InstanceBatch, InstanceImpostorMode, InstanceLod};
+    let plain = InstanceBatch::default();
+    assert!(plain.lods.is_empty());
+    assert_eq!(plain.select_lod(500.0, Some(0.01)), Some(0));
+
+    let lodded = InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        lods: vec![
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                max_distance: 20.0,
+                impostor: InstanceImpostorMode::None,
+                ..Default::default()
+            },
+            InstanceLod {
+                mesh: "builtin:Sphere".into(),
+                max_distance: 60.0,
+                impostor: InstanceImpostorMode::CrossCard,
+                ..Default::default()
+            },
+            InstanceLod {
+                mesh: "builtin:Quad".into(),
+                max_distance: 150.0,
+                impostor: InstanceImpostorMode::Octahedral,
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    assert_eq!(lodded.select_lod(10.0, None), Some(0));
+    assert_eq!(lodded.select_lod(40.0, None), Some(1));
+    assert_eq!(lodded.select_lod(100.0, None), Some(2));
+    assert_eq!(lodded.select_lod(200.0, None), None);
+}
+
+#[test]
+fn instance_batch_and_foliage_shadow_fields_round_trip() {
+    use crate::InstanceBatch;
+    use crate::components::foliage::FoliageInstancer;
+
+    let plain = InstanceBatch::default();
+    assert_eq!(plain.shadow_distance, 0.0);
+    assert_eq!(plain.shadow_lod_bias, 0);
+    assert!(plain.shadow_proxy_mesh.is_empty());
+
+    let mut foliage = FoliageInstancer::default();
+    assert_eq!(foliage.shadow_distance, 0.0);
+    assert_eq!(foliage.shadow_lod_bias, 0);
+    assert!(foliage.shadow_proxy_mesh.is_empty());
+
+    // Old serialized JSON without the new shadow keys keeps defaults.
+    let legacy = write(&mut foliage);
+    let mut loaded_legacy = FoliageInstancer::default();
+    read(&mut loaded_legacy, &legacy);
+    assert_eq!(loaded_legacy.shadow_distance, 0.0);
+    assert_eq!(loaded_legacy.shadow_lod_bias, 0);
+    assert!(loaded_legacy.shadow_proxy_mesh.is_empty());
+
+    foliage.shadow_distance = 120.0;
+    foliage.shadow_lod_bias = 1;
+    foliage.shadow_proxy_mesh = "builtin:Sphere".into();
+    foliage.add_instance(Vec3::new(1.0, 2.0, 3.0), zengine_math::Quat::IDENTITY, Vec3::ONE, Color::WHITE);
+
+    let batch = foliage.build_batch(&zengine_math::Mat4::IDENTITY, 3);
+    assert_eq!(batch.shadow_distance, 120.0);
+    assert_eq!(batch.shadow_lod_bias, 1);
+    assert_eq!(batch.shadow_proxy_mesh, "builtin:Sphere");
+    assert_eq!(batch.layer, 3);
+    assert_eq!(batch.matrices.len(), 1);
+
+    let saved = write(&mut foliage);
+    let mut loaded = FoliageInstancer::default();
+    read(&mut loaded, &saved);
+    assert_eq!(loaded.shadow_distance, 120.0);
+    assert_eq!(loaded.shadow_lod_bias, 1);
+    assert_eq!(loaded.shadow_proxy_mesh, "builtin:Sphere");
 }

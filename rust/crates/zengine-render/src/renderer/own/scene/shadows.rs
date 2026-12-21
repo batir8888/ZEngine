@@ -42,6 +42,8 @@ pub(super) struct Caster {
     pub(super) skin: bool,
     /// Non-skinned deformed MeshRenderer: drawn on its own with its deformed vertex buffer.
     pub(super) deformed: bool,
+    /// Uses a substituted simplified shadow mesh (`shadow_proxy_mesh` or biased LOD mesh).
+    pub(super) proxy: bool,
     pub(super) group: (usize, u32),
 }
 
@@ -91,14 +93,17 @@ impl<B: OwnBackend> Casters<B> {
         let caster = |i: usize, cutout: bool| {
             let d = &draws[i];
             let mat = Arc::as_ptr(d.mat) as usize;
+            let shadow_opaque = d.r.shadow_proxy.as_ref().is_some_and(|p| p.2);
+            let mesh_id = d.r.shadow_proxy.as_ref().map_or(d.r.gpu.id, |p| p.1.id);
             Caster {
                 draw: i as u32,
                 slot: d.slot,
-                mesh: d.r.gpu.id,
-                two_sided: d.mat.double_sided,
+                mesh: mesh_id,
+                two_sided: !shadow_opaque && d.mat.double_sided,
                 chunk: d.r.instances.is_some(),
                 skin: d.r.skin.is_some(),
                 deformed: matches!(d.r.kind, crate::renderer::draw_list::DrawKind::DeformedMesh(_)),
+                proxy: d.r.shadow_proxy.is_some(),
                 group: if cutout { (mat, d.r.tint.a.to_bits()) } else { (0, 0) },
             }
         };
@@ -149,7 +154,7 @@ impl<B: OwnBackend> Casters<B> {
             p.sort_by_key(|c| (c.mesh, c.two_sided, c.chunk, c.skin, c.deformed));
             let mut c: Vec<Caster> = of(CUT).collect();
             c.sort_by_key(|c| (c.group, c.mesh, c.chunk, c.skin, c.deformed));
-            let all = |c: &Caster| (c.draw, c.slot, c.mesh, c.two_sided, c.chunk, c.skin, c.deformed, c.group);
+            let all = |c: &Caster| (c.draw, c.slot, c.mesh, c.two_sided, c.chunk, c.skin, c.deformed, c.proxy, c.group);
             assert!(p.iter().map(all).eq(plain.iter().map(all)), "plain casters");
             assert!(c.iter().map(all).eq(cut.iter().map(all)), "cutout casters");
         }
@@ -266,6 +271,8 @@ pub(super) struct ShadowContext<'a, B: OwnBackend> {
     pub(super) custom_samplers: CustomSamplers<B>,
     pub(super) black: &'a B::View,
     pub(super) time: f32,
+    pub(super) camera_pos: Vec3,
+    pub(super) proj_y: f32,
 }
 
 /// A shadow map's view: what it sees and where it draws.
@@ -297,6 +304,8 @@ struct SeenCasters {
 fn seen_casters(
     lists: &[&[Caster]; 3],
     bounds: &[Aabb],
+    shadow_dists: &[f32],
+    camera_pos: Vec3,
     frustum_bounds: &AabbSoa,
     visible: &mut Vec<bool>,
     view_proj: &Mat4,
@@ -306,6 +315,7 @@ fn seen_casters(
 ) -> SeenCasters {
     Frustum::from_view_proj(view_proj).cull(frustum_bounds, visible);
     let visible = &*visible;
+    let has_shadow_dist = !shadow_dists.is_empty();
     let casts = |c: &Caster| {
         let s = c.slot as usize;
         visible[s]
@@ -314,6 +324,13 @@ fn seen_casters(
                 let dy = frustum_bounds.max_y[s] - frustum_bounds.min_y[s];
                 let dz = frustum_bounds.max_z[s] - frustum_bounds.min_z[s];
                 dx < 0.0 || dx.max(dy).max(dz) >= min_size
+            })
+            && (!has_shadow_dist || {
+                let sd = shadow_dists[c.draw as usize];
+                sd <= 0.0 || {
+                    let b = &bounds[c.draw as usize];
+                    !b.is_valid() || (clamp_point(camera_pos, b) - camera_pos).length() <= sd
+                }
             })
             && reach.is_none_or(|(p, r)| {
                 let b = &bounds[c.draw as usize];
@@ -369,11 +386,16 @@ fn shadow_pass<B: OwnBackend>(
     // plain runs of meshes in the pool go together: a multi-draw per sidedness and page.
     let (mut instances, mut chunk_runs): (Vec<InstanceData>, Vec<(usize, u32, u32)>) = (Vec::new(), Vec::new());
     let mut commands: Vec<rhi::DrawIndexed> = Vec::new();
+    let mut culled_batches: SmallVec<[(u32, instance_cull::Culled<B>); 4]> = SmallVec::new();
+    let caster_gpu = |draw_idx: u32| {
+        let r = draws[draw_idx as usize].r;
+        r.shadow_proxy.as_ref().map_or(&r.gpu, |p| &p.1)
+    };
     let mut draw_runs = |list: &mut B::CommandList, programs: [&Program; 2], run: &[&Caster], multi: bool| {
         let key = |c: &&Caster| (c.mesh, c.two_sided, c.chunk, c.skin, c.deformed);
         let mut pooled: Vec<(bool, u32, &[&Caster])> = Vec::new();
         for same in run.chunk_by(|a, b| key(a) == key(b)) {
-            let (mesh, two_sided) = (&draws[same[0].draw as usize].r.gpu, same[0].two_sided);
+            let (mesh, two_sided) = (caster_gpu(same[0].draw), same[0].two_sided);
             if multi && !same[0].skin && !same[0].deformed && !same[0].chunk && mesh.page != NO_PAGE {
                 pooled.push((two_sided, mesh.page, same));
                 continue;
@@ -419,9 +441,22 @@ fn shadow_pass<B: OwnBackend>(
             } else {
                 SmallVec::new()
             };
-            let mut culled: SmallVec<[_; 4]> = SmallVec::new();
-            for &(_, slot) in &big {
-                culled.push(cull.cull(list, device, &draw_list[slot], mesh.indices, view.view_proj)?);
+            let mut culled: SmallVec<[(usize, instance_cull::Culled<B>); 4]> = SmallVec::new();
+            for &(batch_id, slot) in &big {
+                let r = &draw_list[slot];
+                let c = r.instances.as_ref().expect("chunk");
+                let pair = if let Some(found) = culled_batches.iter().find(|b| b.0 == batch_id) {
+                    found.1.clone()
+                } else {
+                    let res = if c.lod_count > 1 {
+                        cull.cull_multi_lod_shadow(list, device, r, view.view_proj, cx.camera_pos, cx.proj_y)?
+                    } else {
+                        cull.cull_shadow(list, device, r, mesh.indices, view.view_proj, cx.camera_pos)?
+                    };
+                    culled_batches.push((batch_id, res.clone()));
+                    res
+                };
+                culled.push((slot, pair));
             }
             list.set_pipeline(pipelines.get(
                 device,
@@ -430,9 +465,18 @@ fn shadow_pass<B: OwnBackend>(
             )?);
             list.set_vertex_buffer(0, &mesh.vb, mesh.vb_offset());
             list.set_index_buffer(&mesh.ib, mesh.ib_offset(), true);
-            for (visible, args) in &culled {
-                list.set_vertex_buffer(1, visible, 0);
-                list.draw_indexed_indirect(args, 0);
+            for (slot, (visible, args)) in &culled {
+                let c = draw_list[*slot].instances.as_ref().expect("chunk");
+                let (vb_off, args_off) = if c.lod_count > 1 {
+                    (
+                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64,
+                        c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
+                    )
+                } else {
+                    (0, 0)
+                };
+                list.set_vertex_buffer(1, visible, vb_off);
+                list.draw_indexed_indirect(args, args_off);
             }
             if same[0].chunk {
                 let small = |c: &&&Caster| {
@@ -456,7 +500,7 @@ fn shadow_pass<B: OwnBackend>(
         pooled.sort_by_key(|&(two_sided, page, _)| (two_sided, page));
         let program = programs[0];
         for group in pooled.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
-            let (two_sided, page) = (group[0].0, &draws[group[0].2[0].draw as usize].r.gpu);
+            let (two_sided, page) = (group[0].0, caster_gpu(group[0].2[0].draw));
             list.set_pipeline(pipelines.get(
                 device,
                 program,
@@ -467,7 +511,7 @@ fn shadow_pass<B: OwnBackend>(
             instances.clear();
             commands.clear();
             for &(_, _, same) in group {
-                let mesh = &draws[same[0].draw as usize].r.gpu;
+                let mesh = caster_gpu(same[0].draw);
                 commands.push(rhi::DrawIndexed {
                     indices: mesh.indices,
                     instances: same.len() as u32,
@@ -494,7 +538,7 @@ fn shadow_pass<B: OwnBackend>(
         && let (Some(_), Some(_), Some(mat_ids)) = (cx.shadow_cutout_bindless, cx.material_table, cx.material_ids)
     {
         for &c in &cut {
-            let mesh = &draws[c.draw as usize].r.gpu;
+            let mesh = caster_gpu(c.draw);
             if !c.skin
                 && !c.chunk
                 && mesh.page != NO_PAGE
@@ -528,7 +572,7 @@ fn shadow_pass<B: OwnBackend>(
     if let (Some(prog), Some((mat_buf, mat_range))) = (cx.shadow_cutout_bindless, cx.material_table) {
         for (two_sided, sampler, _, tint_a_bits, mut bucket) in cut_buckets {
             bucket.sort_unstable_by_key(|&(mesh_id, _, _)| mesh_id);
-            let page = &draws[bucket[0].1.draw as usize].r.gpu;
+            let page = caster_gpu(bucket[0].1.draw);
             let mut o = ObjectCb::zeroed();
             o.world = cb::mat(&Mat4::IDENTITY);
             o.tint = [1.0, 1.0, 1.0, f32::from_bits(tint_a_bits)];
@@ -543,7 +587,7 @@ fn shadow_pass<B: OwnBackend>(
             instances.clear();
             commands.clear();
             for same in bucket.chunk_by(|a, b| a.0 == b.0) {
-                let mesh = &draws[same[0].1.draw as usize].r.gpu;
+                let mesh = caster_gpu(same[0].1.draw);
                 commands.push(rhi::DrawIndexed {
                     indices: mesh.indices,
                     instances: same.len() as u32,
@@ -659,7 +703,7 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
         };
         context.textures.streaming.hint = StreamHint::Ignore;
         for (i, d) in draws.iter().enumerate().filter(|(_, d)| d.r.cast_shadows) {
-            if !Material::is_custom_shader(&d.mat.shader) {
+            if !Material::is_custom_shader(&d.mat.shader) || d.r.shadow_proxy.as_ref().is_some_and(|p| p.2) {
                 continue;
             }
             let key = Arc::as_ptr(d.mat) as usize;
@@ -719,9 +763,12 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
     if let Some(casters) = casters.as_ref().filter(|_| !views.is_empty()) {
         let (plain, cut, own) = casters.lists();
         let lists = [plain, cut, &own[..]];
-        // The draws' bounds only for maps of local lights (cascades take every caster in their frustum).
+        // The draws' bounds only for maps of local lights or batches with per-batch shadow_distance.
         let reach = views.iter().any(|v| v.2.is_some());
-        let bounds: Vec<Aabb> = draws.iter().filter(|_| reach).map(|d| d.r.bounds).collect();
+        let has_shadow_dist = draws.iter().any(|d| d.r.shadow_distance > 0.0);
+        let bounds: Vec<Aabb> = draws.iter().filter(|_| reach || has_shadow_dist).map(|d| d.r.bounds).collect();
+        let shadow_dists: Vec<f32> = draws.iter().filter(|_| has_shadow_dist).map(|d| d.r.shadow_distance).collect();
+        let camera_pos = shadows_cx.camera_pos;
         let frustum_bounds = draw_list.bounds();
         if capture.capturing {
             // In the frame debugger's order: map by map, every caster recorded as an event.
@@ -737,6 +784,8 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
                 seen_lists.push(seen_casters(
                     &lists,
                     &bounds,
+                    &shadow_dists,
+                    camera_pos,
                     frustum_bounds,
                     visible,
                     m,
@@ -753,8 +802,18 @@ pub(super) fn record_shadow_passes<B: OwnBackend>(
             zengine_platform::JobSystem::get().parallel_for(at.len(), |i| {
                 SHADOW_VISIBLE.with_borrow_mut(|visible| {
                     let (m, reach, min_size) = &at[i];
-                    let seen =
-                        seen_casters(&lists, &bounds, frustum_bounds, visible, m, *reach, *min_size, &mut |_| true);
+                    let seen = seen_casters(
+                        &lists,
+                        &bounds,
+                        &shadow_dists,
+                        camera_pos,
+                        frustum_bounds,
+                        visible,
+                        m,
+                        *reach,
+                        *min_size,
+                        &mut |_| true,
+                    );
                     *out[i].lock().unwrap_or_else(|e| e.into_inner()) = seen;
                 })
             });

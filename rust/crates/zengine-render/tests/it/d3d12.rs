@@ -190,6 +190,7 @@ fn pipeline_cache_builds_keyed_pipelines_on_d3d12() {
         color_mask: 15,
         depth_only_fragment: false,
         stencil: None,
+        alpha_to_coverage: false,
     };
     let (hdr, depth, shadow) = (Some(T::Rgba16Float), Some(T::Depth24Stencil8), Some(T::Depth32Float));
     let cases: Vec<(&str, Option<&str>, PipelineKey)> = vec![
@@ -645,6 +646,7 @@ fn draws_indexed_vertices_with_depth_and_blending() {
         topology: Topology::TriangleList,
         cull: Cull::Back,
         wireframe: false,
+        alpha_to_coverage: false,
     };
     let opaque = device.create_render_pipeline(&desc).unwrap();
     let over = BlendComponent { src: BlendFactor::SrcAlpha, dst: BlendFactor::OneMinusSrcAlpha, op: BlendOp::Add };
@@ -740,6 +742,7 @@ fn masks_draws_with_stencil_and_instances() {
         topology: Topology::TriangleStrip,
         cull: Cull::None,
         wireframe: false,
+        alpha_to_coverage: false,
     };
     let mark = device.create_render_pipeline(&desc).unwrap();
     let colour = [ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 15 }];
@@ -1059,6 +1062,7 @@ fn builtin_programs_make_d3d12_pipelines() {
             topology: Topology::TriangleList,
             cull: Cull::Back,
             wireframe: false,
+            alpha_to_coverage: false,
         };
         if let Err(e) = device.create_render_pipeline(&desc) {
             failures.push(format!("{vs_entry} + {ps_entry:?}: {e}"));
@@ -1253,8 +1257,11 @@ fn culling_kernels_run_on_d3d12() {
     let xs = [-10.0, 0.0, 10.0, 100.0, -14.5, -16.5];
     let mut params = f32s(&[1.0, 0.0, 0.0, 15.0, -1.0, 0.0, 0.0, 15.0]);
     params.extend(f32s(&[0.0, 0.0, 0.0, 1.0].repeat(4)));
-    params.extend(f32s(&[0.0, 0.0, 0.0, 1.0]));
-    params.extend(u32s(&[xs.len() as u32, 0, 0, 0]));
+    params.extend(f32s(&[0.0, 0.0, 0.0, 1.0])); // sphere
+    params.extend(f32s(&[0.0, 0.0, 0.0, 0.0])); // camera
+    params.extend(f32s(&[0.0; 4])); // lodMaxDist
+    params.extend(f32s(&[0.0; 4])); // lodMinScreen
+    params.extend(u32s(&[xs.len() as u32, 1, 0, 0])); // count, lodCount, _pad
     let worlds: Vec<f32> = xs
         .iter()
         .flat_map(|&x| if x == 0.0 { world_at(x, 2.0, 0.5, 4.0) } else { world_at(x, 1.0, 1.0, 1.0) })
@@ -1321,6 +1328,56 @@ fn culling_kernels_run_on_d3d12() {
     // Level 0: the farthest of each 2 x 2 block; texel (0, 1) holds the 1.5 times deeper pixel 13 (x 1, y 3).
     assert_eq!(floats(device.read_back(&level0).unwrap()), [0.5, 0.3, 0.75, 0.3]);
     assert_eq!(floats(device.read_back(&level1).unwrap()), [0.75]);
+    let messages = device.debug_messages();
+    assert!(messages.is_empty(), "debug layer: {messages:#?}");
+}
+
+#[test]
+fn instance_cull_shadow_distance_and_lod_bias_on_d3d12() {
+    if !alone("d3d12::instance_cull_shadow_distance_and_lod_bias_on_d3d12") {
+        return;
+    }
+    let Some(device) = device() else { return };
+    let (source, entry) = culling_kernels().into_iter().find(|k| k.1 == "CSInstanceCull").unwrap();
+    let (dxil, _) = dxc::compile_dxil_stage_listed(&source, entry, Stage::Compute, &[]).unwrap();
+    let pipeline = device.create_compute_pipeline(&dxil).unwrap();
+
+    // 3 instances at x = 5, 25, 60 (camera at origin, radius 1).
+    let xs = [5.0f32, 25.0, 60.0];
+    let mut params = f32s(&[0.0, 0.0, 0.0, 1.0].repeat(6)); // open frustum
+    params.extend(f32s(&[0.0, 0.0, 0.0, 1.0])); // sphere
+    params.extend(f32s(&[0.0, 0.0, 0.0, 0.0])); // camera at origin
+    params.extend(f32s(&[10.0, 40.0, 100.0, 0.0])); // lodMaxDist: 0..10 -> L0, 10..40 -> L1, 40..100 -> L2
+    params.extend(f32s(&[0.0; 4])); // lodMinScreen
+    params.extend(u32s(&[xs.len() as u32, 3, 1u32])); // count=3, lodCount=3, lodBias=1
+    params.extend(f32s(&[30.0])); // maxDist=30 -> culls x=60, keeps x=5 (L0+1->L1) and x=25 (L1+1->L2)
+
+    let worlds: Vec<f32> = xs.iter().flat_map(|&x| world_at(x, 1.0, 1.0, 1.0)).collect();
+    let input = device.create_buffer(worlds.len() as u64 * 4, BufferUsage::READ).unwrap();
+    let visible_bytes = (3 * xs.len()) as u64 * 112;
+    let visible = device.create_buffer(visible_bytes, BufferUsage::STORAGE).unwrap();
+    let args = device.create_buffer(60, BufferUsage::STORAGE | BufferUsage::INDIRECT).unwrap();
+    let args_back = device.create_buffer(60, BufferUsage::MAP_READ).unwrap();
+
+    let mut list = device.command_list().unwrap();
+    list.write_buffer(&input, 0, &f32s(&worlds)).unwrap();
+    list.write_buffer(&args, 0, &u32s(&[36, 0, 0, 0, 0, 18, 0, 0, 0, 0, 6, 0, 0, 0, 0])).unwrap();
+    list.set_pipeline(&pipeline);
+    list.set_constants(0, &params).unwrap();
+    list.set_resources(&[Bind::Buffer(&input, BufferRange { offset: 0, size: input.size, stride: 64 })]).unwrap();
+    list.set_storage(&[
+        Bind::Buffer(&visible, BufferRange { offset: 0, size: visible.size, stride: 112 }),
+        Bind::Buffer(&args, BufferRange { offset: 0, size: 60, stride: 0 }),
+    ])
+    .unwrap();
+    list.dispatch(1, 1, 1);
+    list.copy_buffer(&args, 0, &args_back, 0, 60);
+    device.submit(list).unwrap();
+
+    let words: Vec<u32> =
+        device.read_buffer(&args_back).unwrap().chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+    // Bucket 0: 0 (x=5 biased to 1); Bucket 1: 1 (x=5); Bucket 2: 1 (x=25 biased to 2); x=60 culled by maxDist=30.
+    assert_eq!([words[1], words[6], words[11]], [0, 1, 1], "unexpected LOD bucket counts: {words:?}");
     let messages = device.debug_messages();
     assert!(messages.is_empty(), "debug layer: {messages:#?}");
 }

@@ -296,6 +296,7 @@ fn instance_batches_draw_as_one_instanced_run() {
         layer,
         cast_shadows: true,
         receive_shadows: true,
+        ..Default::default()
     };
     s.set_instances(vec![batch(0)]);
     assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Red);
@@ -338,6 +339,7 @@ fn instance_batches_draw_their_visible_chunks() {
         layer: 0,
         cast_shadows: true,
         receive_shadows: true,
+        ..Default::default()
     };
     let shadowed = ViewParams { shadows: true, ..view(None, -1) };
     // The visible instance is in a later chunk of its batch: drawn from its place in the batch's instances.
@@ -377,6 +379,7 @@ fn moved_instances_draw_where_they_moved() {
         layer: 0,
         cast_shadows: true,
         receive_shadows: true,
+        ..Default::default()
     };
     let shadowed = ViewParams { shadows: true, ..view(None, -1) };
     let (red, green) = (matrices(3000, Some(2000), 1.0), matrices(700, None, 0.0));
@@ -431,6 +434,7 @@ fn instance_frame_times() {
         layer: 0,
         cast_shadows: true,
         receive_shadows: true,
+        ..Default::default()
     };
     let mut frame = |r: &mut Renderer, s: &mut Scene| {
         let t = std::time::Instant::now();
@@ -456,4 +460,641 @@ fn instance_frame_times() {
             .collect(),
     );
     println!("instances: empty {empty:.2} ms, static {still:.2} ms, moving {moving:.2} ms, {draws} draw calls");
+}
+
+fn pixel_at(rgba: &[u8], x: u32, y: u32) -> [u8; 4] {
+    let i = ((y * SIZE + x) * 4) as usize;
+    [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+}
+
+#[test]
+fn instance_data_tint_packing() {
+    use zengine_render::cb::{InstanceData, mat_with_tint, pack_tint_pair, tint_packable};
+    assert_eq!(std::mem::size_of::<InstanceData>(), 112);
+    assert!(tint_packable(Color::WHITE));
+    assert!(tint_packable(Color::rgba(0.25, 0.5, 0.75, 1.0)));
+    assert!(!tint_packable(Color::rgba(2.0, 1.0, 1.0, 1.0)));
+    assert!(!tint_packable(Color::rgba(-0.1, 0.5, 0.5, 1.0)));
+    assert!(!tint_packable(Color::rgba(f32::NAN, 0.0, 0.0, 1.0)));
+
+    let white = InstanceData::new(&Mat4::IDENTITY, Some(&Mat4::IDENTITY));
+    assert_eq!((white.normal[7], white.normal[11]), (65535.0, 65535.0));
+
+    let red = Color::rgba(1.0, 0.0, 0.0, 1.0);
+    let (rg, ba) = pack_tint_pair(red);
+    assert_eq!((rg, ba), (65280.0, 255.0));
+    let inst = InstanceData::with_tint(&Mat4::IDENTITY, Some(&Mat4::IDENTITY), red);
+    assert_eq!((inst.normal[7], inst.normal[11]), (65280.0, 255.0));
+    let wm = mat_with_tint(&Mat4::IDENTITY, red);
+    assert_eq!((wm[3], wm[7], wm[11]), (1.0, 65280.0, 255.0));
+    let wm_white = mat_with_tint(&Mat4::IDENTITY, Color::WHITE);
+    assert_eq!((wm_white[3], wm_white[7], wm_white[11]), (0.0, 0.0, 0.0));
+}
+
+#[test]
+fn instance_batch_per_instance_tints_render_distinct_colors() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let all = view(None, -1);
+    r.render_scene(&mut db, &mut s, &all, &mut rt);
+    let empty = r.stats().draw_calls;
+
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices: vec![
+            Mat4::from_translation(Vec3::new(-1.5, 0.0, 0.0)),
+            Mat4::from_translation(Vec3::new(1.5, 0.0, 0.0)),
+        ],
+        tints: vec![Color::rgba(1.0, 0.0, 0.0, 1.0), Color::rgba(0.0, 0.0, 1.0, 1.0)],
+        layer: 0,
+        cast_shadows: false,
+        receive_shadows: false,
+        ..Default::default()
+    }]);
+    r.render_scene(&mut db, &mut s, &all, &mut rt);
+    let draws = r.stats().draw_calls;
+    let img = r.readback_rgba(&rt).unwrap();
+    let left = pixel_at(&img, SIZE / 4, SIZE / 2);
+    let right = pixel_at(&img, SIZE * 3 / 4, SIZE / 2);
+    assert_eq!(draws, empty + 1, "tinted instances must stay in one draw call");
+    assert!(left[0] > 100 && left[0] > left[2] + 60, "expected red left instance, got {left:?}");
+    assert!(right[2] > 100 && right[2] > right[0] + 60, "expected blue right instance, got {right:?}");
+}
+
+#[test]
+fn instance_batch_big_gpu_culled_preserves_tint() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let all = view(None, -1);
+    const N: usize = 4096;
+    let mut matrices = Vec::with_capacity(N);
+    let mut tints = Vec::with_capacity(N);
+    for i in 0..N {
+        let p = if i == 0 { Vec3::ZERO } else { Vec3::new(200.0 + i as f32 * 2.0, 0.0, 0.0) };
+        matrices.push(Mat4::from_translation(p));
+        tints.push(if i == 0 { Color::rgba(1.0, 0.0, 0.0, 1.0) } else { Color::rgba(0.0, 1.0, 0.0, 1.0) });
+    }
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices,
+        tints,
+        layer: 0,
+        cast_shadows: false,
+        receive_shadows: false,
+        ..Default::default()
+    }]);
+    r.render_scene(&mut db, &mut s, &all, &mut rt);
+    let img = r.readback_rgba(&rt).unwrap();
+    let mid = pixel_at(&img, SIZE / 2, SIZE / 2);
+    assert!(
+        mid[0] > 100 && mid[0] > mid[1] + 60 && mid[0] > mid[2] + 60,
+        "expected red GPU-culled instance, got {mid:?}"
+    );
+}
+
+#[test]
+fn foliage_instancer_renders_in_edit_mode_with_tints() {
+    use zengine_math::Quat;
+    use zengine_scene::components::FoliageInstancer;
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let all = view(None, -1);
+    r.render_scene(&mut db, &mut s, &all, &mut rt);
+    let empty = r.stats().draw_calls;
+
+    // No Scene::set_instances and no child MeshRenderers: pure Edit Mode FoliageInstancer component.
+    let go = s.create("Foliage", None);
+    let cid = s.add_component(go, "FoliageInstancer").unwrap();
+    {
+        let f = s.get_as_mut::<FoliageInstancer>(cid).unwrap();
+        f.mesh = "builtin:Cube".into();
+        f.material = "builtin:Default".into();
+        f.add_instance(Vec3::new(-1.5, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE, Color::rgba(1.0, 0.0, 0.0, 1.0));
+        f.add_instance(Vec3::new(1.5, 0.0, 0.0), Quat::IDENTITY, Vec3::ONE, Color::rgba(0.0, 1.0, 0.0, 1.0));
+    }
+    r.render_scene(&mut db, &mut s, &all, &mut rt);
+    let draws = r.stats().draw_calls;
+    let img = r.readback_rgba(&rt).unwrap();
+    let left = pixel_at(&img, SIZE / 4, SIZE / 2);
+    let right = pixel_at(&img, SIZE * 3 / 4, SIZE / 2);
+    assert_eq!(draws, empty + 1, "foliage batch must render in one instanced draw");
+    assert!(left[0] > 100 && left[0] > left[1] + 60, "expected red left foliage, got {left:?}");
+    assert!(right[1] > 100 && right[1] > right[0] + 60, "expected green right foliage, got {right:?}");
+
+    // Clearing the component immediately removes its instances in Edit Mode.
+    s.get_as_mut::<FoliageInstancer>(cid).unwrap().clear();
+    assert_eq!(center(&mut r, &mut db, &mut s, &all, &mut rt), Seen::Nothing);
+    assert_eq!(pixel_at(&r.readback_rgba(&rt).unwrap(), SIZE / 4, SIZE / 2)[0], 0);
+}
+
+#[test]
+fn static_mesh_renderers_auto_batch_across_distinct_tints() {
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let all = view(None, -1);
+    r.render_scene(&mut db, &mut s, &all, &mut rt);
+    let empty = r.stats().draw_calls;
+
+    let tints = [
+        Color::rgba(1.0, 0.0, 0.0, 1.0),
+        Color::rgba(0.0, 1.0, 0.0, 1.0),
+        Color::rgba(0.0, 0.0, 1.0, 1.0),
+        Color::rgba(1.0, 1.0, 0.0, 1.0),
+        Color::rgba(1.0, 0.0, 1.0, 1.0),
+        Color::rgba(0.0, 1.0, 1.0, 1.0),
+    ];
+    for (i, &tint) in tints.iter().enumerate() {
+        let x = if i == 0 {
+            -1.5
+        } else if i == 1 {
+            1.5
+        } else {
+            -3.0 + i as f32 * 0.4
+        };
+        let y = if i < 2 { 0.0 } else { 1.8 };
+        let (go, cid) = cube(&mut s, x, "builtin:Default");
+        s.transform_mut(go).local_position = Vec3::new(x, y, 0.0);
+        s.get_as_mut::<MeshRenderer>(cid).unwrap().tint = tint;
+    }
+    r.render_scene(&mut db, &mut s, &all, &mut rt);
+    let draws = r.stats().draw_calls;
+    let img = r.readback_rgba(&rt).unwrap();
+    let left = pixel_at(&img, SIZE / 4, SIZE / 2);
+    let right = pixel_at(&img, SIZE * 3 / 4, SIZE / 2);
+    assert_eq!(draws, empty + 1, "6 static MeshRenderers with distinct tints must share 1 draw call");
+    assert!(left[0] > 100 && left[0] > left[1] + 60, "expected red left cube, got {left:?}");
+    assert!(right[1] > 100 && right[1] > right[0] + 60, "expected green right cube, got {right:?}");
+}
+
+#[test]
+fn instance_batch_multi_lod_gpu_culling_routes_and_preserves_tint() {
+    use zengine_scene::{InstanceImpostorMode, InstanceLod};
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let eye = Vec3::new(0.0, 0.0, -5.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 200.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        shadows: false,
+        ..Default::default()
+    };
+
+    const N: usize = 4096;
+    let mut matrices = Vec::with_capacity(N);
+    let mut tints = Vec::with_capacity(N);
+    // Instance 0: near (dist 5 -> LOD0, Default mat * red tint = red) at left quarter.
+    matrices.push(Mat4::from_translation(Vec3::new(-1.45, 0.0, 0.0)));
+    tints.push(Color::rgba(1.0, 0.0, 0.0, 1.0));
+    // Instance 1: mid (dist 15 -> LOD1, Green mat * white tint = green) at center.
+    matrices.push(Mat4::trs(Vec3::new(0.0, 0.0, 10.0), zengine_math::Quat::IDENTITY, Vec3::new(2.0, 2.0, 2.0)));
+    tints.push(Color::WHITE);
+    // Instance 2: far impostor (dist 30 -> LOD2, Blue mat * white tint = blue) at right quarter (x = 30 * tan(30) * 0.5).
+    matrices.push(Mat4::trs(Vec3::new(8.66, 0.0, 25.0), zengine_math::Quat::IDENTITY, Vec3::new(3.0, 3.0, 3.0)));
+    tints.push(Color::WHITE);
+    // Instance 3: beyond max_distance (dist 60 -> culled even though in frustum, top center stays black).
+    matrices.push(Mat4::trs(Vec3::new(0.0, 17.3, 55.0), zengine_math::Quat::IDENTITY, Vec3::new(6.0, 6.0, 6.0)));
+    tints.push(Color::rgba(1.0, 1.0, 0.0, 1.0));
+    // Remaining instances off-screen.
+    for i in 4..N {
+        matrices.push(Mat4::from_translation(Vec3::new(500.0 + i as f32 * 2.0, 0.0, 0.0)));
+        tints.push(Color::WHITE);
+    }
+
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices,
+        tints,
+        lods: vec![
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                material: "builtin:Default".into(),
+                max_distance: 10.0,
+                impostor: InstanceImpostorMode::None,
+                ..Default::default()
+            },
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                material: "builtin:Green".into(),
+                max_distance: 22.0,
+                impostor: InstanceImpostorMode::CrossCard,
+                ..Default::default()
+            },
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                material: "builtin:Blue".into(),
+                max_distance: 45.0,
+                impostor: InstanceImpostorMode::Octahedral,
+                ..Default::default()
+            },
+        ],
+        cast_shadows: false,
+        receive_shadows: false,
+        ..Default::default()
+    }]);
+
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let img = r.readback_rgba(&rt).unwrap();
+    let near_px = pixel_at(&img, SIZE / 4, SIZE / 2);
+    let mid_px = pixel_at(&img, SIZE / 2, SIZE / 2);
+    let far_px = pixel_at(&img, SIZE * 3 / 4, SIZE / 2);
+    let culled_px = pixel_at(&img, SIZE / 2, SIZE / 4);
+    assert!(near_px[0] > 100 && near_px[0] > near_px[1] + 50, "expected LOD0 red tinted, got {near_px:?}");
+    assert!(mid_px[1] > 50 && mid_px[1] > mid_px[0] + 30, "expected LOD1 green, got {mid_px:?}");
+    assert!(far_px[2] > 50 && far_px[2] > far_px[0] + 30, "expected LOD2 impostor blue, got {far_px:?}");
+    assert!(
+        culled_px[0] < 12 && culled_px[1] < 12 && culled_px[2] < 12,
+        "expected distant instance culled, got {culled_px:?}"
+    );
+}
+
+#[test]
+fn instance_batch_multi_lod_cpu_fallback_routes_and_culls() {
+    use zengine_scene::{InstanceImpostorMode, InstanceLod};
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let eye = Vec3::new(0.0, 0.0, -5.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 200.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        shadows: false,
+        ..Default::default()
+    };
+
+    // Small batch (< MIN_INSTANCES) exercises the CPU fallback LOD path.
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices: vec![
+            Mat4::from_translation(Vec3::new(-1.5, 0.0, 0.0)), // dist 5 -> LOD0 (red tint)
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 10.0)), // dist 15 -> LOD1 (green)
+            Mat4::from_translation(Vec3::new(0.0, 0.0, 55.0)), // dist 60 -> culled
+        ],
+        tints: vec![Color::rgba(1.0, 0.0, 0.0, 1.0), Color::WHITE, Color::rgba(1.0, 1.0, 0.0, 1.0)],
+        lods: vec![
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                material: "builtin:Default".into(),
+                max_distance: 10.0,
+                impostor: InstanceImpostorMode::None,
+                ..Default::default()
+            },
+            InstanceLod {
+                mesh: "builtin:Cube".into(),
+                material: "builtin:Green".into(),
+                max_distance: 25.0,
+                impostor: InstanceImpostorMode::CrossCard,
+                ..Default::default()
+            },
+        ],
+        cast_shadows: false,
+        receive_shadows: false,
+        ..Default::default()
+    }]);
+
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let img = r.readback_rgba(&rt).unwrap();
+    let near_px = pixel_at(&img, SIZE / 4, SIZE / 2);
+    let mid_px = pixel_at(&img, SIZE / 2, SIZE / 2);
+    assert!(near_px[0] > 100 && near_px[0] > near_px[1] + 50, "expected CPU LOD0 red tint, got {near_px:?}");
+    assert!(mid_px[1] > 50 && mid_px[1] > mid_px[0] + 30, "expected CPU LOD1 green, got {mid_px:?}");
+}
+
+#[test]
+fn terrain_geomipmap_lod_switches_with_camera_distance() {
+    use zengine_scene::components::Terrain;
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    let mut s = scene();
+    let mut rt = r.create_render_target(SIZE, SIZE);
+    let go = s.create("Tile", None);
+    let tid = s.add_component(go, "Terrain").unwrap();
+    {
+        let t = s.get_as_mut::<Terrain>(tid).unwrap();
+        t.resolution = 17;
+        t.size = Vec3::new(16.0, 4.0, 16.0);
+        t.lod_distance = 10.0;
+        t.material = "builtin:Green".into();
+        t.ensure_data();
+    }
+    let vp_near = ViewParams {
+        camera_pos: Vec3::new(8.0, 4.0, 0.0),
+        view: Mat4::look_at_lh(Vec3::new(8.0, 4.0, 0.0), Vec3::new(8.0, 0.0, 8.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 300.0),
+        use_skybox: false,
+        shadows: false,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut s, &vp_near, &mut rt);
+    let tris_near = r.stats().triangles;
+
+    let vp_far = ViewParams {
+        camera_pos: Vec3::new(8.0, 20.0, -50.0),
+        view: Mat4::look_at_lh(Vec3::new(8.0, 20.0, -50.0), Vec3::new(8.0, 0.0, 8.0), Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 300.0),
+        use_skybox: false,
+        shadows: false,
+        ..Default::default()
+    };
+    r.render_scene(&mut db, &mut s, &vp_far, &mut rt);
+    let tris_far = r.stats().triangles;
+    assert!(
+        tris_near > 0 && tris_far > 0 && tris_far < tris_near,
+        "expected coarser LOD far away: {tris_near} -> {tris_far}"
+    );
+}
+
+#[test]
+fn cutout_shadow_distance_and_opaque_proxy_in_shadow_pass() {
+    use zengine_assets::Material;
+    use zengine_scene::components::Light;
+
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    register_builtin_components();
+    let mut s = Scene::new();
+
+    // Directional sun shining from (+1, +1, 0) down-left onto a white ground plane at y = 0.
+    let sun = s.create("Sun", None);
+    s.transform_mut(sun).local_rotation =
+        zengine_math::Quat::look_rotation(Vec3::new(-1.0, -1.0, 0.0).normalize(), Vec3::UP);
+    s.settings.ambient_intensity = 0.1;
+    let lid = s.add_component(sun, "Light").unwrap();
+    {
+        let l = s.get_as_mut::<Light>(lid).unwrap();
+        l.light_type = 0;
+        l.intensity = 1.5;
+        l.shadows = true;
+        l.shadow_strength = 1.0;
+    }
+
+    let ground = s.create("Ground", None);
+    s.transform_mut(ground).local_position = Vec3::new(0.0, -0.5, 0.0);
+    s.transform_mut(ground).local_scale = Vec3::new(40.0, 1.0, 40.0);
+    let gmr = s.add_component(ground, "MeshRenderer").unwrap();
+    {
+        let m = s.get_as_mut::<MeshRenderer>(gmr).unwrap();
+        m.mesh = "builtin:Cube".into();
+        m.material = "builtin:Default".into();
+        m.cast_shadows = false;
+        m.receive_shadows = true;
+    }
+
+    // Cutout material whose alpha is below cutoff: without an opaque shadow proxy, its cutout shadow is discarded.
+    db.register_transient_material(
+        "test:invisible_cutout",
+        Some(std::sync::Arc::new(Material {
+            name: "InvisibleCutout".into(),
+            color: Color::rgba(0.2, 0.8, 0.2, 0.0),
+            blend_mode: 1,
+            cutoff: 0.5,
+            double_sided: true,
+            ..Default::default()
+        })),
+    );
+
+    let eye = Vec3::new(0.0, 6.0, -10.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 200.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        shadows: true,
+        shadow_cascades: 2,
+        shadow_distance: 80.0,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(64, 64);
+
+    // 1. Baseline: no casters, ground center is brightly lit.
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let base_img = r.readback_rgba(&rt).unwrap();
+    let base_px = pixel_at(&base_img, 32, 32);
+    assert!(base_px[0] > 100, "expected lit ground baseline, got {base_px:?}");
+
+    // 2. Opaque caster at (4, 4, 0) casts its shadow onto (0, 0, 0) without blocking the camera sightline.
+    // Distance from camera (0, 6, -10) is ~11 m, so shadow_distance=5.0 culls it.
+    let caster_mat = Mat4::trs(Vec3::new(4.0, 4.0, 0.0), zengine_math::Quat::IDENTITY, Vec3::new(3.0, 3.0, 3.0));
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices: vec![caster_mat],
+        cast_shadows: true,
+        receive_shadows: false,
+        shadow_distance: 5.0,
+        ..Default::default()
+    }]);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let culled_img = r.readback_rgba(&rt).unwrap();
+    let culled_px = pixel_at(&culled_img, 32, 32);
+    assert!(
+        culled_px[0] as i32 + 20 >= base_px[0] as i32,
+        "expected shadow culled beyond shadow_distance=5 (base={base_px:?}, got={culled_px:?})"
+    );
+
+    // 3. Same caster with shadow_distance covering camera distance: casts shadow onto the ground.
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices: vec![caster_mat],
+        cast_shadows: true,
+        receive_shadows: false,
+        shadow_distance: 40.0,
+        ..Default::default()
+    }]);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let shadowed_img = r.readback_rgba(&rt).unwrap();
+    let mut max_shadow_diff = 0i32;
+    let mut shadow_xy = (32u32, 32u32);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let d = pixel_at(&culled_img, x, y)[0] as i32 - pixel_at(&shadowed_img, x, y)[0] as i32;
+            if d > max_shadow_diff {
+                max_shadow_diff = d;
+                shadow_xy = (x, y);
+            }
+        }
+    }
+    let (sx, sy) = shadow_xy;
+    let base_s = pixel_at(&base_img, sx, sy);
+    let culled_s = pixel_at(&culled_img, sx, sy);
+    let shadowed_s = pixel_at(&shadowed_img, sx, sy);
+    assert!(
+        max_shadow_diff > 100 && culled_s[0] as i32 + 20 >= base_s[0] as i32,
+        "expected shadow within shadow_distance=40 and culled at 5 (at {shadow_xy:?}: base={base_s:?}, culled={culled_s:?}, shadowed={shadowed_s:?})"
+    );
+
+    // 4. Cutout caster whose alpha is discarded casts NO shadow when shadow_proxy_mesh is empty.
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "test:invisible_cutout".into(),
+        matrices: vec![caster_mat],
+        cast_shadows: true,
+        receive_shadows: false,
+        shadow_distance: 40.0,
+        ..Default::default()
+    }]);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let no_proxy_img = r.readback_rgba(&rt).unwrap();
+    let no_proxy_px = pixel_at(&no_proxy_img, sx, sy);
+    assert!(
+        no_proxy_px[0] as i32 + 20 >= base_s[0] as i32,
+        "expected fully-discarded cutout to cast no shadow without proxy (base={base_s:?}, got={no_proxy_px:?})"
+    );
+
+    // 5. Same cutout caster WITH opaque shadow_proxy_mesh = "builtin:Cube" casts a solid shadow via opaque path.
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "test:invisible_cutout".into(),
+        matrices: vec![caster_mat],
+        cast_shadows: true,
+        receive_shadows: false,
+        shadow_distance: 40.0,
+        shadow_proxy_mesh: "builtin:Cube".into(),
+        ..Default::default()
+    }]);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let proxy_img = r.readback_rgba(&rt).unwrap();
+    let proxy_px = pixel_at(&proxy_img, sx, sy);
+    assert!(
+        proxy_px[0] as i32 + 100 < base_s[0] as i32,
+        "expected opaque shadow_proxy_mesh to cast solid shadow (base={base_s:?}, got={proxy_px:?})"
+    );
+}
+
+#[test]
+fn gpu_instance_cull_shadow_distance_and_lod_bias() {
+    use zengine_scene::components::Light;
+    use zengine_scene::{InstanceImpostorMode, InstanceLod};
+
+    let Some(mut r) = renderer() else { return };
+    let mut db = AssetDatabase::new();
+    register_builtin_components();
+    let mut s = Scene::new();
+
+    let sun = s.create("Sun", None);
+    s.transform_mut(sun).local_rotation =
+        zengine_math::Quat::look_rotation(Vec3::new(-1.0, -1.0, 0.0).normalize(), Vec3::UP);
+    s.settings.ambient_intensity = 0.1;
+    let lid = s.add_component(sun, "Light").unwrap();
+    {
+        let l = s.get_as_mut::<Light>(lid).unwrap();
+        l.light_type = 0;
+        l.intensity = 1.5;
+        l.shadows = true;
+        l.shadow_strength = 1.0;
+    }
+
+    let ground = s.create("Ground", None);
+    s.transform_mut(ground).local_position = Vec3::new(0.0, -0.5, 0.0);
+    s.transform_mut(ground).local_scale = Vec3::new(40.0, 1.0, 40.0);
+    let gmr = s.add_component(ground, "MeshRenderer").unwrap();
+    {
+        let m = s.get_as_mut::<MeshRenderer>(gmr).unwrap();
+        m.mesh = "builtin:Cube".into();
+        m.material = "builtin:Default".into();
+        m.cast_shadows = false;
+        m.receive_shadows = true;
+    }
+
+    const N: usize = 4096;
+    let mut matrices = Vec::with_capacity(N);
+    matrices.push(Mat4::trs(Vec3::new(4.0, 4.0, 0.0), zengine_math::Quat::IDENTITY, Vec3::new(3.0, 3.0, 3.0)));
+    for i in 1..N {
+        matrices.push(Mat4::from_translation(Vec3::new(500.0 + i as f32 * 2.0, 4.0, 0.0)));
+    }
+
+    let eye = Vec3::new(0.0, 6.0, -10.0);
+    let vp = ViewParams {
+        camera_pos: eye,
+        view: Mat4::look_at_lh(eye, Vec3::ZERO, Vec3::UP),
+        proj: Mat4::perspective_fov_lh(60.0 * DEG2RAD, 1.0, 0.1, 200.0),
+        use_skybox: false,
+        clear_color: Color::BLACK,
+        shadows: true,
+        shadow_cascades: 2,
+        shadow_distance: 80.0,
+        ..Default::default()
+    };
+    let mut rt = r.create_render_target(64, 64);
+
+    // Multi-LOD GPU batch with shadow_distance=5.0 culls instance 0 (~13.5 m away) from the shadow map.
+    let lods = vec![
+        InstanceLod {
+            mesh: "builtin:Cube".into(),
+            material: "builtin:Default".into(),
+            max_distance: 30.0,
+            impostor: InstanceImpostorMode::None,
+            ..Default::default()
+        },
+        InstanceLod {
+            mesh: "builtin:Cube".into(),
+            material: "builtin:Green".into(),
+            max_distance: 100.0,
+            impostor: InstanceImpostorMode::CrossCard,
+            ..Default::default()
+        },
+    ];
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices: matrices.clone(),
+        lods: lods.clone(),
+        cast_shadows: true,
+        receive_shadows: false,
+        shadow_distance: 5.0,
+        shadow_lod_bias: 1,
+        ..Default::default()
+    }]);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let culled_img = r.readback_rgba(&rt).unwrap();
+
+    // Raising shadow_distance to 40.0 keeps instance 0 in the shadow map (biased to LOD 1).
+    s.set_instances(vec![InstanceBatch {
+        mesh: "builtin:Cube".into(),
+        material: "builtin:Default".into(),
+        matrices,
+        lods,
+        cast_shadows: true,
+        receive_shadows: false,
+        shadow_distance: 40.0,
+        shadow_lod_bias: 1,
+        ..Default::default()
+    }]);
+    r.render_scene(&mut db, &mut s, &vp, &mut rt);
+    let shadowed_img = r.readback_rgba(&rt).unwrap();
+
+    let mut max_shadow_diff = 0i32;
+    let mut shadow_xy = (0u32, 0u32);
+    for y in 0..64u32 {
+        for x in 0..64u32 {
+            let d = pixel_at(&culled_img, x, y)[0] as i32 - pixel_at(&shadowed_img, x, y)[0] as i32;
+            if d > max_shadow_diff {
+                max_shadow_diff = d;
+                shadow_xy = (x, y);
+            }
+        }
+    }
+    assert!(max_shadow_diff > 100, "expected GPU shadow_distance cull (max_diff={max_shadow_diff}@{shadow_xy:?})");
 }

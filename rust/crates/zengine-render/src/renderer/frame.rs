@@ -122,6 +122,46 @@ pub(super) fn view_constants(f: &mut FrameCb, vp: &ViewParams<'_>, st: &SceneSet
     f.sky_ground = cb::color(st.sky_ground);
 }
 
+/// Computes normalized cascade split fractions in `(0, 1]` for `count` cascades spanning `[d0, max_d]`.
+/// When `lambda <= 0.0`, uses backward-compatible preset splits for `max_d <= 250.0` and automatically switches to
+/// open-world PSSM (`lambda = 0.92`) beyond `250.0` so 1+ km worlds keep crisp near shadows.
+pub(super) fn cascade_split_fractions(count: usize, d0: f32, max_d: f32, lambda: f32) -> SmallVec<[f32; 4]> {
+    let count = count.clamp(1, SHADOW_CASCADES);
+    if count == 1 {
+        return smallvec![1.0];
+    }
+    let effective_lambda = if lambda > 0.0 {
+        Some(lambda.clamp(0.0, 1.0))
+    } else if max_d > 250.0 {
+        Some(0.92)
+    } else {
+        None
+    };
+    let Some(l) = effective_lambda else {
+        let presets: &[f32] = match count {
+            2 => &[0.333, 1.0],
+            3 => &[0.15, 0.4, 1.0],
+            _ => &[0.067, 0.2, 0.467, 1.0],
+        };
+        return SmallVec::from_slice(presets);
+    };
+    let span = (max_d - d0).max(1e-4);
+    let near = d0.max(span * 0.004).min(max_d * 0.5).max(1e-3);
+    let ratio = (max_d / near).max(1.0);
+    let mut out = SmallVec::with_capacity(count);
+    for i in 1..=count {
+        let p = i as f32 / count as f32;
+        let log_d = near * ratio.powf(p);
+        let lin_d = d0 + span * p;
+        let d = log_d * l + lin_d * (1.0 - l);
+        out.push(((d - d0) / span).clamp(0.0, 1.0));
+    }
+    if let Some(last) = out.last_mut() {
+        *last = 1.0;
+    }
+    out
+}
+
 /// The directional shadow cascades of `vp` for a light shining along `light_dir` (normalized): the view-projection of
 /// each, with the cascade constants of `f` filled. One map fitted to the whole scene when the view is not split.
 pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb, f: &mut FrameCb) -> Vec<Mat4> {
@@ -165,12 +205,7 @@ pub(super) fn cascades(vp: &ViewParams<'_>, light_dir: Vec3, scene_bounds: &Aabb
         f.light_view_proj = cb::mat(&vpm);
         return vec![vpm];
     }
-    // Split distances: 2 and 4 cascades like the reference engine, an even log/linear mix for 3.
-    let fractions: &[f32] = match count {
-        2 => &[0.333, 1.0],
-        3 => &[0.15, 0.4, 1.0],
-        _ => &[0.067, 0.2, 0.467, 1.0],
-    };
+    let fractions = cascade_split_fractions(count, d0, max_d, vp.shadow_split_lambda);
     let light_rot = Mat4::look_at_lh(Vec3::ZERO, light_dir, up); // light space without translation
     let light_rot_inv = light_rot.inverse();
     let stable_scene_r = (scene_radius / 32.0).ceil() * 32.0;
@@ -666,6 +701,34 @@ pub(super) fn draw_source(db: &mut AssetDatabase, scene: &mut Scene, go: ObjectI
             props.insert("_LayerRoughness".into(), serde_json::json!(terrain.layer_roughness));
             props.insert("_LayerMetallic".into(), serde_json::json!(terrain.layer_metallic));
             props.insert("_UvRepeat".into(), serde_json::json!(terrain.uv_repeat.max(1e-4)));
+            props.insert(
+                "_AntiTilingParams".into(),
+                serde_json::json!([
+                    terrain.anti_tiling.clamp(0.0, 1.0),
+                    terrain.macro_scale.max(1e-3),
+                    terrain.macro_strength.clamp(0.0, 1.0),
+                    0.0
+                ]),
+            );
+            props.insert(
+                "_SlopeParams".into(),
+                serde_json::json!([
+                    terrain.slope_blend.clamp(0.0, 1.0),
+                    terrain.slope_start.clamp(0.0, 1.0),
+                    terrain.slope_end.clamp(0.0, 1.0),
+                    terrain.slope_layer.clamp(0, 3) as f32
+                ]),
+            );
+            props.insert(
+                "_HeightParams".into(),
+                serde_json::json!([
+                    terrain.height_blend.clamp(0.0, 1.0),
+                    terrain.height_start.clamp(0.0, 1.0),
+                    terrain.height_end.clamp(0.0, 1.0),
+                    terrain.height_layer.clamp(0, 3) as f32
+                ]),
+            );
+            props.insert("_TerrainHeight".into(), serde_json::json!(terrain.size.y.max(1e-4)));
             Some(Arc::new(Material {
                 name: "TerrainSplat".into(),
                 shader: crate::shaders::BUILTIN_TERRAIN_SPLAT_REF.into(),
@@ -907,5 +970,45 @@ mod tests {
             assert_eq!(base.cascade_texel, moved.cascade_texel, "texel size changed at step {step}");
             assert_eq!(base.cascade_extent, moved.cascade_extent, "extent changed at step {step}");
         }
+    }
+
+    #[test]
+    fn cascade_splits_1km_open_world_are_monotonic_and_crisp() {
+        // Small scene keeps backward-compatible preset fractions.
+        assert_eq!(cascade_split_fractions(4, 0.1, 150.0, 0.0).as_slice(), &[0.067, 0.2, 0.467, 1.0]);
+        assert_eq!(cascade_split_fractions(3, 0.1, 80.0, 0.0).as_slice(), &[0.15, 0.4, 1.0]);
+        assert_eq!(cascade_split_fractions(2, 0.1, 80.0, 0.0).as_slice(), &[0.333, 1.0]);
+
+        // 1 km open world switches to PSSM automatically for crisp near shadows.
+        let far = cascade_split_fractions(4, 0.1, 1000.0, 0.0);
+        assert_eq!(far.len(), 4);
+        assert!((far[3] - 1.0).abs() < 1e-6);
+        for w in far.windows(2) {
+            assert!(w[0] > 0.0 && w[0] < w[1], "non-monotonic splits: {far:?}");
+        }
+        let c0_meters = 0.1 + (1000.0 - 0.1) * far[0];
+        assert!(c0_meters < 50.0, "expected crisp near cascade (< 50 m), got {c0_meters:.2} m ({far:?})");
+
+        // Explicit lambda works across any distance (lambda = 1.0 tighter than lambda = 0.5).
+        let tight = cascade_split_fractions(4, 0.1, 500.0, 1.0);
+        let even = cascade_split_fractions(4, 0.1, 500.0, 0.5);
+        assert!(tight[0] < even[0], "expected lambda=1.0 ({tight:?}) tighter than lambda=0.5 ({even:?})");
+        assert!((tight[3] - 1.0).abs() < 1e-6);
+        assert!((even[3] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn opaque_draws_before_cutout_in_sort_items() {
+        let opaque_mat = Arc::new(Material { blend_mode: 0, ..Default::default() });
+        let cutout_mat = Arc::new(Material { blend_mode: 1, double_sided: true, ..Default::default() });
+        let mut opaque = vec![
+            Item { rec: 0, mesh: 1, mat: &cutout_mat, dist: 1.0, shader: None, group: NO_GROUP },
+            Item { rec: 1, mesh: 2, mat: &opaque_mat, dist: 50.0, shader: None, group: NO_GROUP },
+            Item { rec: 2, mesh: 3, mat: &cutout_mat, dist: 2.0, shader: None, group: NO_GROUP },
+            Item { rec: 3, mesh: 4, mat: &opaque_mat, dist: 10.0, shader: None, group: NO_GROUP },
+        ];
+        sort_items(&mut opaque, &mut Vec::new());
+        let modes: Vec<i32> = opaque.iter().map(|it| it.mat.blend_mode).collect();
+        assert_eq!(modes, vec![0, 0, 1, 1], "opaque must draw before cutout for Early-Z");
     }
 }

@@ -328,6 +328,7 @@ pub struct Designs {
     pub lod_heights: BTreeMap<String, Vec<f32>>,
     pub patterns: BTreeMap<String, crate::garment::Pattern>,
     pub trims: BTreeMap<String, crate::trim::Trim>,
+    pub impostors: BTreeMap<String, crate::impostor::ImpostorMeta>,
 }
 impl Designs {
     fn is_empty(&self) -> bool {
@@ -341,6 +342,7 @@ impl Designs {
             && self.atlases.is_empty()
             && self.patterns.is_empty()
             && self.trims.is_empty()
+            && self.impostors.is_empty()
     }
 }
 

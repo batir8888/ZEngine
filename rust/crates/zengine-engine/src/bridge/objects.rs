@@ -912,9 +912,14 @@ unsafe extern "C" fn render_instances(refs: *const u8, batches: *const i32, coun
                 mesh,
                 material,
                 matrices,
+                tints: Vec::new(),
+                lods: Vec::new(),
                 layer: b[1],
                 cast_shadows: b[2] & 1 != 0,
                 receive_shadows: b[2] & 2 != 0,
+                shadow_distance: 0.0,
+                shadow_lod_bias: 0,
+                shadow_proxy_mesh: String::new(),
             });
             at += n;
         }

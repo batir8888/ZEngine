@@ -25,6 +25,7 @@ fn key(color: Option<Format>, depth: Option<Format>) -> PipelineKey {
         color_mask: 15,
         depth_only_fragment: false,
         stencil: None,
+        alpha_to_coverage: false,
     }
 }
 
@@ -97,6 +98,17 @@ fn rasterizer_of_each_key() {
     assert_eq!(r(PipelineKey { wireframe: true, ..main_key() }), (Topology::TriangleList, Cull::Back, true));
     let lines = PipelineKey { topology: Topology::LineList, ..main_key() };
     assert_eq!(r(lines).0, Topology::LineList);
+}
+
+#[test]
+fn alpha_to_coverage_state() {
+    let a2c = PipelineKey { alpha_to_coverage: true, ..main_key() };
+    assert!(rhi(&a2c, Some(1)).alpha_to_coverage);
+    assert!(!rhi(&main_key(), Some(1)).alpha_to_coverage);
+    // Disabled without a color target or fragment stage (e.g. shadow depth pass).
+    let shadow = PipelineKey { alpha_to_coverage: true, ..key(None, Some(Format::Depth32Float)) };
+    assert!(!rhi(&shadow, None).alpha_to_coverage);
+    assert!(!rhi(&shadow, Some(1)).alpha_to_coverage);
 }
 
 /// G-buffer targets are written only by opaque, filled, depth-writing draws of programs that output them.

@@ -200,27 +200,37 @@ impl ListOrders {
         }
         let skinned = |r: &Rec<OwnDraws<B>>| matches!(r.kind, DrawKind::Skinned(_));
         let deformed_mesh = |r: &Rec<OwnDraws<B>>| matches!(r.kind, DrawKind::DeformedMesh(_));
-        let two_sided = |r: &Rec<OwnDraws<B>>| r.mat.as_ref().unwrap_or(default).double_sided;
+        let shadow_opaque = |r: &Rec<OwnDraws<B>>| r.shadow_proxy.as_ref().is_some_and(|p| p.2);
+        let shadow_mesh_id = |r: &Rec<OwnDraws<B>>| r.shadow_proxy.as_ref().map_or(r.gpu.id, |p| p.1.id);
+        let two_sided_shadow =
+            |r: &Rec<OwnDraws<B>>| !shadow_opaque(r) && r.mat.as_ref().unwrap_or(default).double_sided;
         self.plain.clone_from(&slots);
         self.plain.sort_by_key(|&s| {
             let r = &list[s as usize];
-            (r.gpu.id, two_sided(r), r.instances.is_some(), skinned(r), deformed_mesh(r))
+            (shadow_mesh_id(r), two_sided_shadow(r), r.instances.is_some(), skinned(r), deformed_mesh(r))
         });
         self.cut = slots;
         self.cut.sort_by_key(|&s| {
             let r = &list[s as usize];
-            ((mat(r) as usize, r.tint.a.to_bits()), r.gpu.id, r.instances.is_some(), skinned(r), deformed_mesh(r))
+            (
+                (mat(r) as usize, r.tint.a.to_bits()),
+                shadow_mesh_id(r),
+                r.instances.is_some(),
+                skinned(r),
+                deformed_mesh(r),
+            )
         });
         let caster = |s: u32, cutout: bool| {
             let r = &list[s as usize];
             Caster {
                 draw: u32::MAX,
                 slot: s,
-                mesh: r.gpu.id,
-                two_sided: two_sided(r),
+                mesh: shadow_mesh_id(r),
+                two_sided: two_sided_shadow(r),
                 chunk: r.instances.is_some(),
                 skin: skinned(r),
                 deformed: deformed_mesh(r),
+                proxy: r.shadow_proxy.is_some(),
                 group: if cutout { (mat(r) as usize, r.tint.a.to_bits()) } else { (0, 0) },
             }
         };
@@ -230,7 +240,7 @@ impl ListOrders {
         self.flags.resize(list.len(), 0);
         for &s in &self.plain {
             let r = &list[s as usize];
-            let cutout = r.mat.as_ref().unwrap_or(default).blend_mode == 1;
+            let cutout = !shadow_opaque(r) && r.mat.as_ref().unwrap_or(default).blend_mode == 1;
             self.flags[s as usize] = if r.cast_shadows { CASTS } else { 0 } | if cutout { CUTOUT_BLEND } else { 0 };
         }
     }
@@ -392,8 +402,8 @@ pub(super) enum PoolKey<S: Copy + Eq> {
     Material(usize, usize),
     /// Non-bindless lightmapped pooling: one material pointer, lightmap atlas pointer, and lightmap-pool page.
     MaterialLm(usize, usize, usize),
-    /// Bindless: double-sidedness, sampler, and mesh-pool page across materials.
-    Bindless(bool, S, usize),
+    /// Bindless: double-sidedness, cutout (for A2C separation), sampler, and mesh-pool page across materials.
+    Bindless(bool, bool, S, usize),
 }
 
 /// Neighbouring instanced runs of the main pass with compatible pipeline, sampler and object state whose meshes lie in
@@ -444,15 +454,19 @@ impl<'a, B: OwnBackend> PooledRuns<'a, B> {
         recs: impl Iterator<Item = (&'r Rec<OwnDraws<B>>, Option<u32>)>,
         bindless: bool,
         indirect: bool,
+        per_instance_tint: bool,
     ) {
         self.runs += 1;
         if indirect {
             return;
         }
         let first_instance = self.instances.len() as u32;
-        self.instances.extend(recs.map(|(r, mat_id)| match mat_id {
-            Some(id) => InstanceData::with_material(&r.world, Some(&r.normal), id),
-            None => InstanceData::new(&r.world, Some(&r.normal)),
+        self.instances.extend(recs.map(|(r, mat_id)| {
+            let tint = if per_instance_tint { r.tint } else { Color::WHITE };
+            match mat_id {
+                Some(id) => InstanceData::with_material_tint(&r.world, Some(&r.normal), id, tint),
+                None => InstanceData::with_tint(&r.world, Some(&r.normal), tint),
+            }
         }));
         let count = self.instances.len() as u32 - first_instance;
         if bindless

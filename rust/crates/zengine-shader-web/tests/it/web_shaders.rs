@@ -78,12 +78,14 @@ fn precompile_web_caches_for_webgpu_and_webgl2() {
     let webgpu = web("WebGpuCache", Outputs::WEBGPU);
     let webgl = web("WebGlCache", Outputs::WEBGL);
 
+    // +4 stages for the always-precompiled `builtin:TerrainSplat` (VS + PS forward + PS gbuffer + PS GI).
     let stages = BUILTIN_STAGES.len()
         + culling_kernels().len()
         + cascade_kernels().count()
-        + zengine_render::renderer::fsr3_kernels().len();
+        + zengine_render::renderer::fsr3_kernels().len()
+        + 4;
     assert_eq!(kinds(&webgpu), (0, 0, stages, stages, 0));
-    let graphics = BUILTIN_STAGES.iter().filter(|s| s.1 != Stage::Compute).count();
+    let graphics = BUILTIN_STAGES.iter().filter(|s| s.1 != Stage::Compute).count() + 4;
     assert_eq!(kinds(&webgl), (0, 0, graphics, 0, graphics));
 
     for f in webgpu.iter().chain(&webgl).filter(|f| f.extension().is_some_and(|e| e == "refl")) {

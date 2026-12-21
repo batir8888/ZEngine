@@ -5,6 +5,7 @@ mod audio;
 mod cloth;
 mod deformer;
 mod effects;
+mod foliage;
 mod light2d;
 mod navigation;
 mod physics;
@@ -13,6 +14,7 @@ mod post;
 mod probes;
 mod rendering;
 mod script;
+mod streaming;
 mod terrain;
 mod tilemap;
 mod timeline;
@@ -33,6 +35,7 @@ pub use cloth::{
 };
 pub use deformer::{MAX_DEFORMER_NODES, VertexDeformer};
 pub use effects::{EmitterTransform, Particle, ParticleEmitParams, ParticleSystem, VisualEffect, WindSource, WindZone};
+pub use foliage::{FoliageInstance, FoliageInstancer};
 pub use light2d::{LIGHT2D_TYPE_NAMES, Light2D, Light2DType, NORMAL_MAP_QUALITY_NAMES, ShadowCaster2D};
 pub use navigation::{
     NAV_AREA_JUMP, NAV_AREA_NOT_WALKABLE, NAV_AREA_WALKABLE, NAV_MAX_AREAS, NavBuildSettings, NavMeshAgent,
@@ -56,7 +59,11 @@ pub use rendering::{
     SubMeshSlot, camera_view, focal_length_to_fov, fov_to_focal_length,
 };
 pub use script::ScriptComponent;
-pub use terrain::{HeightmapImage, Terrain, TerrainGeometry};
+pub use streaming::{ChunkOp, StreamingChunk, WorldStreamer};
+pub use terrain::{
+    HeightmapImage, TERRAIN_EDGE_NEG_X, TERRAIN_EDGE_NEG_Z, TERRAIN_EDGE_POS_X, TERRAIN_EDGE_POS_Z, Terrain,
+    TerrainGeometry, TerrainNeighbors, build_geomipmap_indices,
+};
 pub use tilemap::{
     Grid, GridLayout, TILE_FLIP_X, TILE_FLIP_Y, TILE_ROT_MASK, TileCell, Tilemap, TilemapCollider2D, TilemapRenderer,
     grid_of, tile_key, tile_key_x, tile_key_y,
@@ -100,12 +107,14 @@ pub fn register_builtin_components() {
     ComponentRegistry::register_type::<ProbeVolume>("ProbeVolume", true);
     ComponentRegistry::register_type::<LodGroup>("LODGroup", true);
     ComponentRegistry::register_type::<MeshRenderer>("MeshRenderer", true);
+    ComponentRegistry::register_type::<FoliageInstancer>("FoliageInstancer", true);
     ComponentRegistry::register_type::<SkinnedMeshRenderer>("SkinnedMeshRenderer", false);
     ComponentRegistry::register_type::<Rigidbody>("Rigidbody", true);
     ComponentRegistry::register_type::<BoxCollider>("BoxCollider", true);
     ComponentRegistry::register_type::<SphereCollider>("SphereCollider", true);
     ComponentRegistry::register_type::<CapsuleCollider>("CapsuleCollider", true);
     ComponentRegistry::register_type::<Terrain>("Terrain", true);
+    ComponentRegistry::register_type::<WorldStreamer>("WorldStreamer", true);
     ComponentRegistry::register_type::<SpriteRenderer>("SpriteRenderer", true);
     ComponentRegistry::register_type::<SortingGroup>("SortingGroup", true);
     ComponentRegistry::register_type::<Light2D>("Light2D", true);

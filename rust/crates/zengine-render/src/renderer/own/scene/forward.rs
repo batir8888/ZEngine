@@ -40,6 +40,8 @@ pub(super) struct ForwardTargets<'a, B: OwnBackend> {
     pub(super) post_on: bool,
     pub(super) gi_on: bool,
     pub(super) draw_mode: DrawMode,
+    /// Render target MSAA sample count (1 = non-MSAA; > 1 enables alpha-to-coverage for cutout materials).
+    pub(super) samples: u32,
 }
 
 /// Built-in mesh & sky programs and shared samplers for the main forward pass.
@@ -190,16 +192,20 @@ pub(super) fn record_main_pass<B: OwnBackend>(
         None => usize::MAX,
     };
     // Big entity batches: their instances culled on the GPU for this view (after the shadow maps, which use the same
-    // buffers), a batch once; with occlusion culling, by its kernels.
+    // buffers), a batch once; with occlusion culling, by its kernels (single-LOD batches only).
     let mut culled: SmallVec<[(u32, instance_cull::Culled<B>); 4]> = SmallVec::new();
     for (i, it) in opaque.iter().enumerate().filter(|_| !overdraw) {
         let r = draws[it.rec].r;
         if let Some(c) = r.instances.as_ref().filter(|_| !capturing && instance_cull::on_gpu(r))
             && !culled.iter().any(|x| x.0 == c.batch)
         {
-            let buffers = match occluding.as_mut().filter(|_| i < unculled_item) {
-                Some(v) => v.batch(device, list, cull, r, r.index_count, view_proj)?,
-                None => cull.cull(list, device, r, r.index_count, view_proj)?,
+            let buffers = if c.lod_count > 1 {
+                cull.cull_multi_lod(list, device, r, view_proj, vp.camera_pos, vp.proj.m[1][1])?
+            } else {
+                match occluding.as_mut().filter(|_| i < unculled_item) {
+                    Some(v) => v.batch(device, list, cull, r, r.index_count, view_proj)?,
+                    None => cull.cull(list, device, r, r.index_count, view_proj)?,
+                }
             };
             culled.push((c.batch, buffers));
         }
@@ -218,7 +224,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
     let same = |a: &Item, b: &Item| {
         let (ra, rb) = (draws[a.rec].r, draws[b.rec].r);
         match (&ra.instances, &rb.instances) {
-            (Some(x), Some(y)) => return !capturing && x.batch == y.batch, // chunks of one batch: its runs
+            (Some(x), Some(y)) => return !capturing && x.batch == y.batch && x.lod == y.lod, // chunks of one batch+LOD
             (None, None) => {}
             _ => return false,
         }
@@ -228,10 +234,21 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 && b.shader.is_none()
                 && ra.gpu.page != NO_PAGE
                 && a.mat.double_sided == b.mat.double_sided
+                && (a.mat.blend_mode == 1) == (b.mat.blend_mode == 1)
                 && item_mat_id(a).is_some()
                 && item_mat_id(b).is_some()
                 && materials[&(Arc::as_ptr(a.mat) as usize)].sampler
                     == materials[&(Arc::as_ptr(b.mat) as usize)].sampler);
+        let tint_ok = |a: &Item,
+                       b: &Item,
+                       ra: &crate::renderer::draw_list::Rec<super::resources::OwnDraws<B>>,
+                       rb: &crate::renderer::draw_list::Rec<super::resources::OwnDraws<B>>| {
+            ra.tint == rb.tint
+                || (a.shader.is_none()
+                    && b.shader.is_none()
+                    && cb::tint_packable(ra.tint)
+                    && cb::tint_packable(rb.tint))
+        };
         !capturing
             && custom_material::share_run(a, b, ra, rb)
             && ra.gpu.id == rb.gpu.id
@@ -241,7 +258,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             && rb.deformed_vertices.is_none()
             && mat_same
             && ra.receive_shadows == rb.receive_shadows
-            && ra.tint == rb.tint
+            && tint_ok(a, b, ra, rb)
             && !lod_fade.contains_key(&ra.go)
             && !lod_fade.contains_key(&rb.go)
             && !lightmaps.is_lightmapped(ra.go)
@@ -380,7 +397,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 });
                 let indices = lightmap.as_ref().map_or(r.index_count, |lm| lm.mesh.mesh.indices);
                 let geometry = if pooled[k] { (r.gpu.first_index, r.gpu.first_vertex as i32) } else { (0, 0) };
-                match gather.add_run(recs, indices, geometry, transparent, bindless) {
+                let inst_tint = run.iter().all(|it| it.shader.is_none() && cb::tint_packable(draws[it.rec].r.tint));
+                match gather.add_run(recs, indices, geometry, transparent, bindless, inst_tint) {
                     Some((offset, step, stream)) => Culling::Indirect(offset, step, stream),
                     None => Culling::Plain,
                 }
@@ -784,8 +802,15 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let pool = !overlay
                 && pooled.get(k).copied().unwrap_or(false)
                 && matches!(plan, None | Some(Culling::Plain | Culling::Indirect(_, Step::Both, true)));
+            // Built-in instanced runs carry packable per-instance tint in `InstanceData` so distinct tints merge.
+            let per_instance_tint = (instanced || pool)
+                && custom.is_none()
+                && lightmap.is_none()
+                && !chunked
+                && run.iter().all(|it| it.shader.is_none() && cb::tint_packable(draws[it.rec].r.tint));
+            let pool_tint = if pool && per_instance_tint { Color::WHITE } else { r.tint };
             let pool_object =
-                frame::object_cb(true, &r.world, &r.normal, r.tint, (1.0, false), r.receive_shadows, None);
+                frame::object_cb(true, &r.world, &r.normal, pool_tint, (1.0, false), r.receive_shadows, None);
             let pool_args = match plan {
                 Some(Culling::Indirect(offset, Step::Both, true)) => {
                     Some((view.expect("culling on"), if late { offset + RECORD } else { *offset }))
@@ -795,9 +820,12 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let mat_key = Arc::as_ptr(it.mat) as usize;
             let bindless_id = if pool { mat_id_of(run) } else { None };
             let pool_key = match bindless_id {
-                Some(_) => {
-                    PoolKey::Bindless(it.mat.double_sided, materials[&mat_key].sampler, Arc::as_ptr(&mesh.vb) as usize)
-                }
+                Some(_) => PoolKey::Bindless(
+                    it.mat.double_sided,
+                    it.mat.blend_mode == 1,
+                    materials[&mat_key].sampler,
+                    Arc::as_ptr(&mesh.vb) as usize,
+                ),
                 None => PoolKey::Material(mat_key, Arc::as_ptr(&mesh.vb) as usize),
             };
             // Lightmapped instanced MDI: neighbouring lightmapped opaque built-in draws on the same lightmap pool page
@@ -843,6 +871,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 let lm_key = if is_bindless {
                     PoolKey::Bindless(
                         it.mat.double_sided,
+                        it.mat.blend_mode == 1,
                         materials[&mat_key].sampler,
                         Arc::as_ptr(&lm.mesh.mesh.vb) as usize,
                     )
@@ -925,6 +954,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                     run.iter().map(|it| (draws[it.rec].r, if is_bindless { item_mat_id(it) } else { None })),
                     is_bindless,
                     pool_args.is_some(),
+                    per_instance_tint,
                 );
                 if plan.is_none() {
                     stats.draw_calls += 1;
@@ -1034,6 +1064,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 );
                 (key.gbuffer, key.gbuffer_gi) = (targets.g_format, targets.gi_on);
                 key.cull = if it.mat.double_sided { rhi::Cull::None } else { rhi::Cull::Back };
+                key.alpha_to_coverage = it.mat.blend_mode == 1 && targets.samples > 1;
                 key.wireframe = targets.draw_mode == DrawMode::Wireframe;
                 list.set_pipeline(pipelines.get(device, program, &key)?);
                 let mb = &materials[&mat_key];
@@ -1046,7 +1077,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_constants(1, bytemuck::bytes_of(&pool_object))?;
                 (bound_mat, bound_lm_atlas) = (None, None);
                 let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
-                w.add(mesh, run.iter().map(|it| (draws[it.rec].r, item_mat_id(it))), true, pool_args.is_some());
+                w.add(
+                    mesh,
+                    run.iter().map(|it| (draws[it.rec].r, item_mat_id(it))),
+                    true,
+                    pool_args.is_some(),
+                    per_instance_tint,
+                );
                 waiting = Some(w);
                 bound_mesh = None;
                 if plan.is_none() {
@@ -1098,6 +1135,7 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         key.blend = Blend::Alpha;
                         key.depth_mode = DepthMode::Test; // depth test, no depth write
                     }
+                    key.alpha_to_coverage = !transparent_pass && it.mat.blend_mode == 1 && targets.samples > 1;
                     key.wireframe = targets.draw_mode == DrawMode::Wireframe;
                 }
                 list.set_pipeline(pipelines.get(device, program, &key)?);
@@ -1126,7 +1164,9 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             let (fade, invert) =
                 if instanced { (1.0, false) } else { lod_fade.get(&r.go).copied().unwrap_or((1.0, false)) };
             let st = lightmap.map(|lm| lm.scale_offset);
-            let mut o = frame::object_cb(instanced, &r.world, &r.normal, r.tint, (fade, invert), r.receive_shadows, st);
+            let obj_tint = if per_instance_tint { Color::WHITE } else { r.tint };
+            let mut o =
+                frame::object_cb(instanced, &r.world, &r.normal, obj_tint, (fade, invert), r.receive_shadows, st);
             if use_uv1 {
                 o.lightmap_st = [1.0, 1.0, 0.0, 0.0];
             }
@@ -1134,7 +1174,13 @@ pub(super) fn record_main_pass<B: OwnBackend>(
             if pool {
                 // The first of pooled runs: its state is bound, its draw waits for the next runs.
                 let mut w = PooledRuns::new(pool_key, pool_object, mesh, pool_args);
-                w.add(mesh, run.iter().map(|it| (draws[it.rec].r, None)), false, pool_args.is_some());
+                w.add(
+                    mesh,
+                    run.iter().map(|it| (draws[it.rec].r, None)),
+                    false,
+                    pool_args.is_some(),
+                    per_instance_tint,
+                );
                 waiting = Some(w);
                 bound_mesh = None;
                 if plan.is_none() {
@@ -1169,12 +1215,24 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                 list.set_constants(4, bytemuck::cast_slice(&pose.palette))?;
             }
             if let Some((visible, args)) = batch {
-                // A big batch: all its instances, culled on the GPU (with occlusion culling, a record per part).
-                list.set_vertex_buffer(1, visible, 0);
-                list.draw_indexed_indirect(args, if late { RECORD } else { 0 });
+                // A big batch: all its instances culled on the GPU (single-LOD occlusion or multi-LOD buckets).
+                let c = r.instances.as_ref().expect("chunk");
+                let (vb_off, args_off) = if c.lod_count > 1 {
+                    (
+                        c.lod as u64 * c.total as u64 * std::mem::size_of::<InstanceData>() as u64,
+                        c.lod as u64 * crate::renderer::instance_cull::INDIRECT_STRIDE,
+                    )
+                } else {
+                    (0, if late { RECORD } else { 0 })
+                };
+                list.set_vertex_buffer(1, visible, vb_off);
+                list.draw_indexed_indirect(args, args_off);
                 if plan.is_none() {
-                    let count: i32 =
-                        run.iter().filter_map(|it| draws[it.rec].r.instances.as_ref()).map(|c| c.count as i32).sum();
+                    let count: i32 = if c.lod == 0 {
+                        run.iter().filter_map(|it| draws[it.rec].r.instances.as_ref()).map(|c| c.count as i32).sum()
+                    } else {
+                        0
+                    };
                     stats.draw_calls += 1;
                     stats.objects += count;
                     stats.triangles += tris * count;
@@ -1222,7 +1280,8 @@ pub(super) fn record_main_pass<B: OwnBackend>(
                         instances.clear();
                         instances.extend(run.iter().map(|it| {
                             let r = draws[it.rec].r;
-                            InstanceData::new(&r.world, Some(&r.normal))
+                            let tint = if per_instance_tint { r.tint } else { Color::WHITE };
+                            InstanceData::with_tint(&r.world, Some(&r.normal), tint)
                         }));
                         list.set_vertex_data(1, bytemuck::cast_slice(&instances))?;
                     }

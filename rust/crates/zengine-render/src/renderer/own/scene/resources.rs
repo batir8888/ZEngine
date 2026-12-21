@@ -753,7 +753,10 @@ pub(super) fn prepare_materials<B: OwnBackend>(
     textures.streaming.hint = StreamHint::Ignore;
     let mut cutouts = FastMap::default();
     if need_cutouts {
-        for d in draws.iter().filter(|d| d.r.cast_shadows && d.mat.blend_mode == 1) {
+        for d in draws
+            .iter()
+            .filter(|d| d.r.cast_shadows && d.mat.blend_mode == 1 && !d.r.shadow_proxy.as_ref().is_some_and(|p| p.2))
+        {
             let key = Arc::as_ptr(d.mat) as usize;
             if cutouts.contains_key(&key) {
                 continue;

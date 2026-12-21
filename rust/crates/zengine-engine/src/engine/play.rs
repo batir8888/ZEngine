@@ -357,6 +357,16 @@ impl Engine {
             self.audio.borrow_mut().update(&self.scene.borrow());
         }
         self.frame_count.set(self.frame_count.get() + 1);
+        let anchor = {
+            let scene = self.scene.borrow();
+            scene
+                .first_of_each::<zengine_scene::components::Camera>()
+                .into_iter()
+                .next()
+                .map(|(go, _)| scene.world_at_slot(scene.get(go).map_or(0, |g| g.transform_slot())).translation())
+                .unwrap_or(zengine_math::Vec3::ZERO)
+        };
+        self.update_world_streaming(anchor);
         self.process_pending_scene_load();
     }
 

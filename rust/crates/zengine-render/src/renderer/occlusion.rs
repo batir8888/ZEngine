@@ -178,6 +178,7 @@ impl Gather {
         geometry: (u32, i32),
         transparent: bool,
         has_material: bool,
+        per_instance_tint: bool,
     ) -> Option<(u64, Step, bool)> {
         if recs.clone().any(|(_, r, _)| !r.bounds.is_valid()) {
             return None;
@@ -193,9 +194,10 @@ impl Gather {
             let (center, half) = center_half(&r.bounds);
             let (bit, source) = (rec as u32, self.input.len() as u32);
             self.items.push(CullItem { center, draw, half, bit, source, count: 1, first, flags: 0 });
+            let tint = if per_instance_tint { r.tint } else { Color::WHITE };
             let data = match material {
-                Some(id) => InstanceData::with_material(&r.world, Some(&r.normal), id),
-                None => InstanceData::new(&r.world, Some(&r.normal)),
+                Some(id) => InstanceData::with_material_tint(&r.world, Some(&r.normal), id, tint),
+                None => InstanceData::with_tint(&r.world, Some(&r.normal), tint),
             };
             self.input.push(data);
         }

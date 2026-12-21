@@ -68,6 +68,8 @@ pub const BUILTIN_TEXTURES: [&str; 3] = ["White", "Checker", "Soft"];
 /// files stay, so import settings still read.
 pub const CACHE_ONLY_ASSETS: &str = "Library/CacheOnlyAssets.json";
 
+type TerrainLodKey = (ObjectId, u32, [u32; 4]);
+
 pub struct AssetDatabase {
     root: PathBuf,
     records: Vec<AssetRecord>,
@@ -101,6 +103,8 @@ pub struct AssetDatabase {
     class_cache: HashMap<String, (u64, String)>,
     /// Terrain component id -> (revision, mesh) for picking and bounds.
     terrain_meshes: HashMap<ObjectId, (u32, Arc<Mesh>)>,
+    /// Terrain geomipmap LOD cache: `(component, lod, neighbor_lods) -> (revision, mesh)`.
+    terrain_lod_meshes: HashMap<TerrainLodKey, (u32, Arc<Mesh>)>,
     /// Assets a player build ships without their source files ([`CACHE_ONLY_ASSETS`]): scans add them.
     cache_only: Vec<AssetRecord>,
     /// Root mounted via `files::mount_pak` by this database (unmounted on drop or root change).
@@ -245,6 +249,7 @@ impl AssetDatabase {
             ref_cache: HashMap::new(),
             class_cache: HashMap::new(),
             terrain_meshes: HashMap::new(),
+            terrain_lod_meshes: HashMap::new(),
             cache_only: Vec::new(),
             mounted_pak: None,
         }
@@ -583,6 +588,7 @@ impl AssetDatabase {
         self.material_cache.clear();
         self.prefab_cache.clear();
         self.terrain_meshes.clear();
+        self.terrain_lod_meshes.clear();
         if let Some(p) = self.provider.as_mut() {
             p.invalidate_all();
         }
@@ -767,6 +773,38 @@ impl AssetDatabase {
         mesh.recalculate_bounds();
         let m = Arc::new(mesh);
         self.terrain_meshes.insert(component, (terrain.revision, m.clone()));
+        m
+    }
+
+    /// Geomipmap LOD mesh of a Terrain component, cached by `(component, lod, neighbor_lods)` and rebuilt when its
+    /// revision changes.
+    pub fn terrain_mesh_lod(
+        &mut self,
+        component: ObjectId,
+        terrain: &mut zengine_scene::components::Terrain,
+        lod: u32,
+        neighbor_lods: [u32; 4],
+        neighbors: zengine_scene::components::TerrainNeighbors<'_>,
+    ) -> Arc<Mesh> {
+        let key = (component, lod, neighbor_lods);
+        if let Some((rev, m)) = self.terrain_lod_meshes.get(&key)
+            && *rev == terrain.revision
+        {
+            return m.clone();
+        }
+        terrain.ensure_data();
+        let g = terrain.build_lod_geometry_with_neighbors(lod, neighbor_lods, neighbors);
+        let mut mesh = Mesh { name: format!("Terrain_LOD{lod}"), indices: g.indices, uv1: g.uv1, ..Default::default() };
+        mesh.vertices = (0..g.positions.len())
+            .map(|i| crate::types::Vertex {
+                position: g.positions[i],
+                normal: g.normals.get(i).copied().unwrap_or_default(),
+                uv: g.uvs.get(i).copied().unwrap_or_default(),
+            })
+            .collect();
+        mesh.recalculate_bounds();
+        let m = Arc::new(mesh);
+        self.terrain_lod_meshes.insert(key, (terrain.revision, m.clone()));
         m
     }
 

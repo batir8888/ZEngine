@@ -754,6 +754,11 @@ impl EcsWorld {
                 cast_shadows: desc.cast_shadows,
                 receive_shadows: desc.receive_shadows,
                 matrices: std::mem::take(&mut matrices_per_batch[i]),
+                tints: Vec::new(),
+                lods: Vec::new(),
+                shadow_distance: 0.0,
+                shadow_lod_bias: 0,
+                shadow_proxy_mesh: String::new(),
             });
         }
         if batches.is_empty() && self.render_batch_values.is_empty() {

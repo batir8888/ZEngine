@@ -244,6 +244,46 @@ impl Engine {
         self.pending_scene_ops.borrow_mut().push(SceneOp::Unload(target.to_owned()));
     }
 
+    /// Evaluates every enabled, active [`zengine_scene::components::WorldStreamer`] against `anchor` and queues
+    /// additive load/unload operations for chunks crossing their distance thresholds. Returns how many ops were queued.
+    pub fn update_world_streaming(&self, anchor: zengine_math::Vec3) -> usize {
+        use zengine_scene::components::{ChunkOp, WorldStreamer};
+        let norm = |p: &str| p.replace('\\', "/").to_ascii_lowercase();
+        let loaded_paths: Vec<String> = self.loaded_scenes.borrow().iter().map(|s| norm(&s.path)).collect();
+        let mut to_queue: Vec<SceneOp> = Vec::new();
+        {
+            let mut scene = self.scene.borrow_mut();
+            let cids = scene.view::<WorldStreamer>().to_vec();
+            for cid in cids {
+                let Some(go) = scene.component_owner(cid) else { continue };
+                if !scene.component(cid).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
+                    continue;
+                }
+                let Some(streamer) = scene.get_as_mut::<WorldStreamer>(cid) else { continue };
+                let ops = streamer.step(anchor);
+                for op in ops {
+                    match op {
+                        ChunkOp::Load(idx) => {
+                            let path = streamer.chunks[idx].scene_path.clone();
+                            if !loaded_paths.contains(&norm(&path)) {
+                                to_queue.push(SceneOp::LoadAdditive(path));
+                            }
+                        }
+                        ChunkOp::Unload(idx) => {
+                            let path = streamer.chunks[idx].scene_path.clone();
+                            to_queue.push(SceneOp::Unload(path));
+                        }
+                    }
+                }
+            }
+        }
+        let count = to_queue.len();
+        if count > 0 {
+            self.pending_scene_ops.borrow_mut().extend(to_queue);
+        }
+        count
+    }
+
     pub fn pending_scene_op_count(&self) -> usize {
         self.pending_scene_ops.borrow().len()
     }

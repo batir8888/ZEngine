@@ -195,6 +195,35 @@ static NEXT_INSTANCES_VERSION: AtomicU64 = AtomicU64::new(1);
 /// Instances of a batch per move stamp ([`Scene::instance_stamps`]).
 pub const INSTANCE_CHUNK: usize = 256;
 
+/// Impostor representation used by an [`InstanceLod`] level (matches `zengine-model` impostor metadata).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InstanceImpostorMode {
+    #[default]
+    None,
+    /// Orthogonal crossed cutout cards (front + side + optional horizontal canopy card).
+    CrossCard,
+    /// Upper-hemisphere octahedral atlas mapped onto a billboard quad.
+    Octahedral,
+}
+
+/// One LOD level of an [`InstanceBatch`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InstanceLod {
+    /// Mesh asset reference for this LOD level (empty falls back to the batch's base `mesh`).
+    pub mesh: String,
+    /// Material asset reference for this LOD level (empty falls back to the batch's base `material`).
+    pub material: String,
+    /// Maximum camera distance (world units) for this LOD level (`<= 0`: unbounded fallback).
+    pub max_distance: f32,
+    /// Optional minimum projected screen height (`0..1`; `> 0` takes precedence over `max_distance`).
+    pub min_screen_height: f32,
+    /// Impostor representation for this LOD level.
+    pub impostor: InstanceImpostorMode,
+}
+
+/// Maximum LOD levels evaluated on the GPU culling fast path (`CSInstanceCull`).
+pub const MAX_INSTANCE_LODS: usize = 4;
+
 /// Meshes drawn without game objects (ECS entities with a RenderMesh): one batch per mesh, material and settings, with
 /// the world matrices of its instances. The scripts hand them over whenever they change ([`Scene::set_instances`]).
 #[derive(Clone, Debug, Default)]
@@ -203,9 +232,51 @@ pub struct InstanceBatch {
     pub mesh: String,
     pub material: String,
     pub matrices: Vec<Mat4>,
+    /// Optional per-instance sRGB tint (empty: white for every instance; shorter than `matrices`: white for the rest).
+    pub tints: Vec<Color>,
+    /// Optional hierarchical LOD / impostor chain (empty: single-mesh backward-compatible rendering).
+    pub lods: Vec<InstanceLod>,
     pub layer: i32,
     pub cast_shadows: bool,
     pub receive_shadows: bool,
+    /// Optional per-batch shadow draw distance (`<= 0.0`: use the view's global shadow distance).
+    pub shadow_distance: f32,
+    /// Optional shadow-pass LOD bias (`> 0` shifts shadow casters toward coarser LODs).
+    pub shadow_lod_bias: i32,
+    /// Optional opaque simplified mesh used in shadow passes instead of two-sided `Cutout` alpha-test foliage.
+    pub shadow_proxy_mesh: String,
+}
+
+impl InstanceBatch {
+    /// Per-instance tint color (defaults to white when `tints` is empty or shorter than `matrices`).
+    #[inline]
+    pub fn tint_at(&self, index: usize) -> Color {
+        self.tints.get(index).copied().unwrap_or(Color::WHITE)
+    }
+
+    /// Selects the LOD level for an instance at `distance` (with optional viewport-relative `screen_height`),
+    /// returning `None` when the instance lies beyond all LOD thresholds.
+    pub fn select_lod(&self, distance: f32, screen_height: Option<f32>) -> Option<usize> {
+        if self.lods.is_empty() {
+            return Some(0);
+        }
+        for (i, lod) in self.lods.iter().enumerate() {
+            if lod.min_screen_height > 0.0
+                && let Some(sh) = screen_height
+            {
+                if sh >= lod.min_screen_height {
+                    return Some(i);
+                }
+            } else if lod.max_distance > 0.0 {
+                if distance <= lod.max_distance {
+                    return Some(i);
+                }
+            } else {
+                return Some(i);
+            }
+        }
+        None
+    }
 }
 
 pub struct Scene {

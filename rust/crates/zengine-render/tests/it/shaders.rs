@@ -500,4 +500,116 @@ fn transparent_reads_scene_depth_and_color_and_terrain_splat_blends() {
     let trgba = r.readback_rgba(&rt).unwrap();
     let tc = &trgba[(16 * 32 + 16) * 4..][..4];
     assert!(tc[0] > 80 && tc[1] > 80 && tc[2] > 80, "4-layer splat terrain should render lit: {tc:?}");
+
+    // Enable anti-tiling, macro blend, slope blend (layer 2 -> Red), and height blend (layer 3 -> Blue).
+    // Real PNG textures verify that height_blend switches the plateau to layer 3 (Blue) and slope_blend switches
+    // steep faces to layer 2 (Red), while low flat terrain stays layer 0 (Green).
+    {
+        let save_solid = |rel: &str, rgba: [u8; 4]| {
+            let mut img = image::RgbaImage::new(4, 4);
+            for p in img.pixels_mut() {
+                *p = image::Rgba(rgba);
+            }
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            img.save(path).unwrap();
+        };
+        save_solid("Assets/Tex/SplatR.png", [255, 0, 0, 0]);
+        save_solid("Assets/Tex/LayerGreen.png", [0, 255, 0, 255]);
+        save_solid("Assets/Tex/LayerRed.png", [255, 0, 0, 255]);
+        save_solid("Assets/Tex/LayerBlue.png", [0, 0, 255, 255]);
+        db.refresh();
+        let splat_r = db.ref_from_path("Assets/Tex/SplatR.png");
+        let tex_g = db.ref_from_path("Assets/Tex/LayerGreen.png");
+        let tex_r = db.ref_from_path("Assets/Tex/LayerRed.png");
+        let tex_b = db.ref_from_path("Assets/Tex/LayerBlue.png");
+
+        let make_scene = |heights: Vec<u16>, slope_blend: f32, height_blend: f32| {
+            let mut sc = Scene::new();
+            let go = sc.create("SplatTerrainAdvanced", None);
+            sc.transform_mut(go).local_position = Vec3::new(-5.0, 0.0, -5.0);
+            let mut t = zengine_scene::components::Terrain {
+                resolution: 9,
+                size: Vec3::new(10.0, 10.0, 10.0),
+                splatmap: splat_r.clone(),
+                layer_albedo: [tex_g.clone(), tex_g.clone(), tex_r.clone(), tex_b.clone()],
+                anti_tiling: 1.0,
+                macro_scale: 0.25,
+                macro_strength: 0.5,
+                slope_blend,
+                slope_start: 0.05,
+                slope_end: 0.25,
+                slope_layer: 2,
+                height_blend,
+                height_start: 0.2,
+                height_end: 0.6,
+                height_layer: 3,
+                ..Default::default()
+            };
+            t.ensure_data();
+            t.data = heights;
+            t.revision = t.revision.wrapping_add(1);
+            t.mesh_dirty = true;
+            sc.add(go, t);
+            let l = sc.create("Sun", None);
+            sc.transform_mut(l).local_rotation = zengine_math::Quat::euler(Vec3::new(60.0, 0.0, 0.0));
+            sc.add(l, zengine_scene::components::Light { intensity: 2.0, ..Default::default() });
+            sc
+        };
+
+        // High flat plateau with height_blend = 1 -> layer 3 (Blue).
+        let mut s_high = make_scene(vec![65535; 81], 0.0, 1.0);
+        let vp_high = ViewParams {
+            camera_pos: Vec3::new(0.0, 16.0, -4.0),
+            view: Mat4::look_at_lh(Vec3::new(0.0, 16.0, -4.0), Vec3::new(0.0, 10.0, 0.0), Vec3::UP),
+            proj: Mat4::perspective_fov_lh(45.0 * DEG2RAD, 1.0, 0.1, 60.0),
+            use_skybox: false,
+            clear_color: Color::BLACK,
+            ..Default::default()
+        };
+        r.render_scene(&mut db, &mut s_high, &vp_high, &mut rt);
+        assert_eq!(r.shader_error(zengine_render::shaders::BUILTIN_TERRAIN_SPLAT_REF), "");
+        let rgba_high = r.readback_rgba(&rt).unwrap();
+        let ch = &rgba_high[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            ch[2] > ch[0].saturating_add(20) && ch[2] > ch[1].saturating_add(20),
+            "high terrain with height_blend=1 should blend altitude layer 3 (Blue): {ch:?}"
+        );
+
+        // Low flat terrain with height_blend = 1 -> layer 0 (Green) from splatmap.
+        let mut s_low = make_scene(vec![0; 81], 0.0, 1.0);
+        r.render_scene(&mut db, &mut s_low, &tvp, &mut rt);
+        assert_eq!(r.shader_error(zengine_render::shaders::BUILTIN_TERRAIN_SPLAT_REF), "");
+        let rgba_low = r.readback_rgba(&rt).unwrap();
+        let cl = &rgba_low[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            cl[1] > cl[0].saturating_add(20) && cl[1] > cl[2].saturating_add(20),
+            "low flat terrain should keep splatmap layer 0 (Green): {cl:?}"
+        );
+
+        // Steep ramp with slope_blend = 1 -> layer 2 (Red).
+        let mut ramp = vec![0u16; 81];
+        for j in 0..9 {
+            for i in 0..9 {
+                ramp[j * 9 + i] = ((j as f32 / 8.0) * 65535.0) as u16;
+            }
+        }
+        let mut s_slope = make_scene(ramp, 1.0, 0.0);
+        let vp_slope = ViewParams {
+            camera_pos: Vec3::new(0.0, 11.0, -5.0),
+            view: Mat4::look_at_lh(Vec3::new(0.0, 11.0, -5.0), Vec3::new(0.0, 5.0, 0.0), Vec3::UP),
+            proj: Mat4::perspective_fov_lh(45.0 * DEG2RAD, 1.0, 0.1, 60.0),
+            use_skybox: false,
+            clear_color: Color::BLACK,
+            ..Default::default()
+        };
+        r.render_scene(&mut db, &mut s_slope, &vp_slope, &mut rt);
+        assert_eq!(r.shader_error(zengine_render::shaders::BUILTIN_TERRAIN_SPLAT_REF), "");
+        let rgba_slope = r.readback_rgba(&rt).unwrap();
+        let cs = &rgba_slope[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            cs[0] > cs[1].saturating_add(20) && cs[0] > cs[2].saturating_add(20),
+            "steep ramp with slope_blend=1 should blend slope layer 2 (Red): {cs:?}"
+        );
+    }
 }

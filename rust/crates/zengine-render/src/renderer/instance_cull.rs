@@ -14,11 +14,27 @@ pub(super) const MIN_INSTANCES: u32 = 4096;
 
 pub(super) const WORKGROUP: u32 = 64;
 
+/// Maximum LOD buckets supported per GPU-culled batch (matches `instance_cull.hlsl`).
+pub(super) const MAX_LODS: usize = zengine_scene::MAX_INSTANCE_LODS;
+
+/// Byte size of one `DrawIndexedIndirect` record.
+pub(super) const INDIRECT_STRIDE: u64 = 20;
+
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub(super) struct CullParams {
     pub planes: [[f32; 4]; 6],
     pub sphere: [f32; 4],
+    /// Camera world position (`xyz`) and vertical projection scale `proj[1][1]` (`w`).
+    pub camera: [f32; 4],
+    /// Maximum camera distance per LOD (`<= 0`: unbounded fallback when `lod_min_screen` is 0).
+    pub lod_max_dist: [f32; 4],
+    /// Minimum projected screen-height fraction per LOD (`> 0` takes precedence over `lod_max_dist`).
+    pub lod_min_screen: [f32; 4],
     pub count: u32,
-    pub _pad: [u32; 3],
+    pub lod_count: u32,
+    /// Optional LOD bias (`> 0` shifts shadow casters toward coarser LODs).
+    pub lod_bias: i32,
+    /// Optional maximum world distance from `camera.xyz` (`<= 0`: disabled).
+    pub max_dist: f32,
 }

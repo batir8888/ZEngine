@@ -965,6 +965,7 @@ impl Device {
             topology: Topology::TriangleList,
             cull: Cull::None,
             wireframe: false,
+            alpha_to_coverage: false,
         })
     }
 
@@ -1476,6 +1477,7 @@ impl PipelineCache {
                     topology: states.topology,
                     cull: states.cull,
                     wireframe: states.wireframe,
+                    alpha_to_coverage: states.alpha_to_coverage,
                 })?;
                 self.created += 1;
                 Ok(e.insert(pipeline))

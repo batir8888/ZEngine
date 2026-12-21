@@ -35,7 +35,7 @@ use crate::renderer::{BUILTIN_BINDLESS_STAGES, BUILTIN_STAGES, cascade_kernels, 
 use crate::shader::{BUILTIN_SHADERS, ZENGINE_LIBRARY};
 use crate::shader::{ShaderAsset, resolve_set};
 #[cfg(not(target_os = "emscripten"))]
-use crate::shaders::ShaderLibrary;
+use crate::shaders::{BUILTIN_TERRAIN_SPLAT_REF, ShaderLibrary};
 #[cfg(not(target_os = "emscripten"))]
 use crate::vfx::{VFX_DEFINES, VFX_STAGES, VfxAsset, effect_source};
 
@@ -243,6 +243,7 @@ pub fn precompile_with_translators(
     for r in shaders {
         by_shader.entry(r.as_str()).or_insert_with(|| vec![&unused]);
     }
+    by_shader.entry(BUILTIN_TERRAIN_SPLAT_REF).or_insert_with(|| vec![&unused]);
     let mut manifest = Manifest::new();
     for (shader_ref, mats) in &by_shader {
         let Some(s) = library.load(db, shader_ref) else {

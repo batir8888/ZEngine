@@ -973,7 +973,7 @@ impl Material {
     pub const UV1_DETAIL: u32 = 32;
 
     pub fn is_custom_shader(shader: &str) -> bool {
-        shader.len() == 32
+        shader.len() == 32 || shader.starts_with("builtin:")
     }
 
     /// This material drawn with `shader` instead: its settings become the shader's properties (maps and values under

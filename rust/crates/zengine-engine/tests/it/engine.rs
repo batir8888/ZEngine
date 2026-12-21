@@ -547,3 +547,80 @@ fn multi_scene_additive_unload_and_dont_destroy_on_load() {
     assert_eq!(e.loaded_scenes().len(), 1);
     assert_eq!(e.scene().borrow().path, "Assets/Scenes/Main.scene");
 }
+
+#[test]
+fn world_streamer_loads_and_unloads_chunk_scenes_by_distance() {
+    use zengine_scene::components::{Camera, StreamingChunk, WorldStreamer};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = project(tmp.path(), "EngineStreaming");
+    let e = engine(&root);
+
+    // Save two additive chunk scenes on disk.
+    e.new_scene("ChunkA");
+    e.scene().borrow_mut().create("ChunkAObj", None);
+    assert!(e.save_scene("Assets/Scenes/ChunkA.scene"));
+
+    e.new_scene("ChunkB");
+    e.scene().borrow_mut().create("ChunkBObj", None);
+    assert!(e.save_scene("Assets/Scenes/ChunkB.scene"));
+
+    // Build main scene with a camera and WorldStreamer.
+    e.new_scene("World");
+    let cam_go = {
+        let mut s = e.scene().borrow_mut();
+        let cam = s.create("Main Camera", None);
+        s.add(cam, Camera::default());
+        let st_go = s.create("Streamer", None);
+        let mut ws = WorldStreamer::default();
+        ws.max_loads_per_tick = 1;
+        ws.max_unloads_per_tick = 1;
+        ws.default_load_distance = 30.0;
+        ws.default_unload_distance = 50.0;
+        ws.add_chunk(StreamingChunk {
+            name: "A".into(),
+            scene_path: "Assets/Scenes/ChunkA.scene".into(),
+            center: Vec3::new(0.0, 0.0, 0.0),
+            extents: Vec3::new(5.0, 5.0, 5.0),
+            load_distance: 30.0,
+            unload_distance: 50.0,
+        });
+        ws.add_chunk(StreamingChunk {
+            name: "B".into(),
+            scene_path: "Assets/Scenes/ChunkB.scene".into(),
+            center: Vec3::new(200.0, 0.0, 0.0),
+            extents: Vec3::new(5.0, 5.0, 5.0),
+            load_distance: 30.0,
+            unload_distance: 50.0,
+        });
+        s.add(st_go, ws);
+        cam
+    };
+    assert!(e.save_scene("Assets/Scenes/World.scene"));
+
+    assert!(e.enter_play());
+    // Camera at origin: ChunkA loads, ChunkB stays unloaded.
+    e.tick(1.0 / 60.0);
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("ChunkAObj").is_some(), "ChunkA should load near origin");
+        assert!(s.find_by_name("ChunkBObj").is_none(), "ChunkB should stay unloaded");
+    }
+
+    // Move camera into ChunkA's hysteresis zone (dist = 40, between load=30 and unload=50): stays loaded.
+    e.scene().borrow_mut().set_position(cam_go, Vec3::new(45.0, 0.0, 0.0));
+    e.scene().borrow_mut().update_world_matrices();
+    e.tick(1.0 / 60.0);
+    assert!(e.scene().borrow().find_by_name("ChunkAObj").is_some(), "ChunkA should remain loaded in hysteresis zone");
+
+    // Move camera to ChunkB: ChunkA unloads and ChunkB loads.
+    e.scene().borrow_mut().set_position(cam_go, Vec3::new(200.0, 0.0, 0.0));
+    e.scene().borrow_mut().update_world_matrices();
+    e.tick(1.0 / 60.0);
+    {
+        let s = e.scene().borrow();
+        assert!(s.find_by_name("ChunkAObj").is_none(), "ChunkA should unload when far");
+        assert!(s.find_by_name("ChunkBObj").is_some(), "ChunkB should load when near");
+    }
+
+    e.exit_play();
+}

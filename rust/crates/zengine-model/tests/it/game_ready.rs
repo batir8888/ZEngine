@@ -330,7 +330,14 @@ fn m94_and_m96_impostor_baking_and_environment_check() {
 
     let imp = bake_impostor(
         &mut doc,
-        &ImpostorOpts { grid_cols: 4, grid_rows: 2, tile_size: 32, output_part: "Barrel_Impostor".into(), material: 0 },
+        &ImpostorOpts {
+            grid_cols: 4,
+            grid_rows: 2,
+            tile_size: 32,
+            output_part: "Barrel_Impostor".into(),
+            material: 0,
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(imp.views, 8);

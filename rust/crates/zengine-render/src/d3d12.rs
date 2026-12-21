@@ -1559,6 +1559,7 @@ impl Device {
             topology: Topology::TriangleList,
             cull: Cull::None,
             wireframe: false,
+            alpha_to_coverage: false,
         })
     }
 
@@ -1596,7 +1597,7 @@ impl Device {
         assert!(d.targets.len() <= 8, "{} colour targets", d.targets.len());
         let opaque = ColorTarget { format: Format::Rgba8Unorm, blend: None, write_mask: 15 };
         let mut blend = D3D12_BLEND_DESC {
-            AlphaToCoverageEnable: false.into(),
+            AlphaToCoverageEnable: d.alpha_to_coverage.into(),
             IndependentBlendEnable: (d.targets.len() > 1).into(),
             RenderTarget: [target_blend(&opaque); 8],
         };
@@ -2163,6 +2164,7 @@ impl PipelineCache {
                     topology: states.topology,
                     cull: states.cull,
                     wireframe: states.wireframe,
+                    alpha_to_coverage: states.alpha_to_coverage,
                 })?;
                 self.created += 1;
                 Ok(e.insert(pipeline))

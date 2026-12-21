@@ -108,6 +108,17 @@ pub(crate) fn compact_export(doc: &ModelDocument) -> Result<ModelDocument> {
     }
     out.materials = mats;
     out.textures = textures;
+    let mut impostors = BTreeMap::new();
+    for (key, mut meta) in doc.designs.impostors.clone() {
+        if out.parts.iter().any(|p| p.name == meta.part)
+            && let (Some(&mat), Some(&tex)) = (slots.get(&(meta.material as u16)), ids.get(&meta.texture))
+        {
+            meta.material = mat as usize;
+            meta.texture = tex;
+            impostors.insert(key, meta);
+        }
+    }
+    out.designs.impostors = impostors;
     Ok(out)
 }
 
@@ -275,7 +286,9 @@ impl Atlas {
             }
             // Duplicate edge pixels into each chart's gutter. Using the source
             // chart directly avoids averaging in colours from the next island.
-            let span = |a: f32, d: f32| (a as u32 - pad)..((a + d) as u32 + pad).min(size);
+            let span = |a: f32, d: f32| {
+                (a.floor().max(0.0) as u32).saturating_sub(pad)..((a + d).ceil() as u32 + pad).min(size)
+            };
             let offset = |texel: u32, origin: f32, width: f32| {
                 if width < 1. { width * 0.5 } else { (texel as f32 + 0.5 - origin).clamp(0.5, width - 0.5) }
             };

@@ -1,15 +1,18 @@
 //! Universal game-asset packer (`model pack`, M-111):
-//! merges multi-part props, environment assets, or characters into a target draw-call and
-//! texture-atlas budget with texel density control, automatic UV unwrap fallback,
-//! optional AO baking, and optional LOD generation.
+//! merges multi-part props, environment assets, vegetation, or characters into a target draw-call and
+//! texture-atlas budget while keeping `Opaque`, `Opaque` double-sided, `Cutout` (`AlphaMode::Mask`),
+//! and `Blend` materials on separate slots and atlases (preserving cutout alpha channels), with
+//! texel density control, automatic UV unwrap fallback, optional AO baking, LOD generation, and
+//! optional impostor baking.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::atlas::{Atlas, compact_export};
 use crate::bake::{BakeMapKind, BakeOpts, bake_maps, encode_png};
-use crate::document::TextureSlot;
+use crate::document::{AlphaMode, TextureSlot};
+use crate::impostor::{ImpostorMode, ImpostorOpts, bake_impostor};
 use crate::lod::{DecimateOpts, decimate};
 use crate::uv::{UnwrapMethod, unwrap};
 use crate::{BMesh, EmbeddedTexture, ModelDocument, ModelError, ModelPart, PartRole, Result};
@@ -28,6 +31,9 @@ fn default_mips() -> u32 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_impostor_tile() -> u32 {
+    64
 }
 
 /// Configuration for universal game-asset packing (`pack_asset` / `zengine model pack`).
@@ -66,9 +72,18 @@ pub struct PackOpts {
     /// Automatically unwrap parts lacking valid `[0, 1]` UVs before packing (default `true`).
     #[serde(default = "default_true")]
     pub auto_unwrap: bool,
-    /// Bake an ambient occlusion map onto the packed atlas if none exists yet.
+    /// Bake an ambient occlusion map onto the packed opaque atlas if none exists yet.
     #[serde(default)]
     pub bake_ao: bool,
+    /// Optional automatic impostor LOD baked after mesh LODs (`cross_card`, `octahedral`, or `grid`).
+    #[serde(default)]
+    pub impostor: Option<ImpostorMode>,
+    /// Tile resolution in pixels for the optional automatic impostor atlas (`16..=512`, default `64`).
+    #[serde(default = "default_impostor_tile")]
+    pub impostor_tile_size: u32,
+    /// Optional `[cols, rows]` grid override for the automatic impostor atlas.
+    #[serde(default)]
+    pub impostor_grid: Option<[u32; 2]>,
 }
 
 impl Default for PackOpts {
@@ -86,8 +101,22 @@ impl Default for PackOpts {
             lod_ratios: Vec::new(),
             auto_unwrap: true,
             bake_ao: false,
+            impostor: None,
+            impostor_tile_size: default_impostor_tile(),
+            impostor_grid: None,
         }
     }
+}
+
+/// Summary of an exported material slot on the packed asset.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PackMaterialSlot {
+    pub index: usize,
+    pub name: String,
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub albedo_texture: Option<usize>,
 }
 
 /// Structured budget and quality report produced by `pack_asset`.
@@ -102,6 +131,56 @@ pub struct PackReport {
     pub lods: usize,
     pub texels_per_meter: f32,
     pub within_budget: bool,
+    #[serde(default)]
+    pub opaque_slots: usize,
+    #[serde(default)]
+    pub cutout_slots: usize,
+    #[serde(default)]
+    pub material_slots: Vec<PackMaterialSlot>,
+    #[serde(default)]
+    pub impostor_part: Option<String>,
+    #[serde(default)]
+    pub impostor_texture_index: Option<usize>,
+}
+
+/// Alpha/cull partitioning bucket so cutout foliage and double-sided materials are never merged
+/// into an opaque single-sided atlas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AtlasBucket {
+    Opaque,
+    OpaqueDoubleSided,
+    Cutout,
+    Blend,
+}
+
+impl AtlasBucket {
+    fn classify(alpha_mode: AlphaMode, double_sided: bool) -> Self {
+        match alpha_mode {
+            AlphaMode::Mask => Self::Cutout,
+            AlphaMode::Blend => Self::Blend,
+            AlphaMode::Opaque if double_sided => Self::OpaqueDoubleSided,
+            AlphaMode::Opaque => Self::Opaque,
+        }
+    }
+
+    fn suffix(self) -> &'static str {
+        match self {
+            Self::Opaque => "opaque",
+            Self::OpaqueDoubleSided => "double_sided",
+            Self::Cutout => "cutout",
+            Self::Blend => "blend",
+        }
+    }
+}
+
+fn extract_faces(src: &BMesh, keep: impl Fn(u16) -> bool) -> BMesh {
+    let mut out = src.clone();
+    let drop_ids: Vec<_> = out.face_ids().filter(|&fid| out.face(fid).is_none_or(|f| !keep(f.material))).collect();
+    for fid in drop_ids {
+        out.remove_face(fid);
+    }
+    out.cleanup_loose();
+    out
 }
 
 fn needs_uv_unwrap(mesh: &BMesh) -> bool {
@@ -152,7 +231,15 @@ fn measure_texels_per_meter(mesh: &BMesh, atlas_size: u32) -> f32 {
     ((area_uv / area_3d).sqrt() * atlas_size as f64) as f32
 }
 
+fn default_lod_heights(total_levels: usize) -> Vec<f32> {
+    (0..total_levels).map(|i| (0.5f32).powi(i as i32)).collect()
+}
+
 /// Packs a multi-part `.zmodel` document into a target draw-call and texture-atlas budget.
+///
+/// Materials are partitioned by alpha mode and culling state so `Opaque`, `Opaque` double-sided,
+/// `Cutout` (`AlphaMode::Mask`), and `Blend` geometry receive separate material slots and separate
+/// texture atlases (preserving alpha channels on cutout/blend atlases).
 pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport> {
     if opts.name.trim().is_empty() {
         return Err(ModelError::invalid("pack name must be non-empty"));
@@ -198,32 +285,138 @@ pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport
         }
     }
 
-    // 2. Merge and atlas-pack all selected parts via `Atlas`.
-    let atlas = Atlas {
-        name: opts.name.clone(),
-        parts: part_names.clone(),
-        keep: opts.keep_materials.clone(),
-        size: opts.atlas_size,
-        mip_levels: opts.mip_levels,
-        padding: opts.padding,
-        texels_per_meter: opts.texels_per_meter,
-    };
-    let atlas_rep = atlas.apply(&mut staged)?;
+    // 2. Partition all selected source geometry into alpha/cull buckets (+ optional keep_materials).
+    let keep_set: BTreeSet<u16> = opts.keep_materials.iter().copied().collect();
+    let mut bucket_meshes: BTreeMap<AtlasBucket, BMesh> = BTreeMap::new();
+    let mut kept_mesh = BMesh::new();
+    let mut seen_slots = BTreeSet::new();
 
-    // 3. Optional AO baking on the packed part when requested and no occlusion map exists.
+    for pname in &part_names {
+        let part = staged
+            .part(pname)
+            .ok_or_else(|| ModelError::not_found(format!("pack_asset part '{pname}' not found")))?
+            .clone();
+        if !part.visible || !matches!(part.role, PartRole::Main | PartRole::Lowpoly) {
+            return Err(ModelError::invalid("pack_asset needs visible main or lowpoly parts"));
+        }
+        let world = staged.world_mesh(&part, true);
+        let mut part_buckets = BTreeSet::new();
+        for fid in world.face_ids() {
+            let slot = world.face(fid).unwrap().material;
+            seen_slots.insert(slot);
+            if keep_set.contains(&slot) {
+                continue;
+            }
+            let mat = staged
+                .materials
+                .get(slot as usize)
+                .ok_or_else(|| ModelError::invalid(format!("material {slot} missing")))?;
+            part_buckets.insert(AtlasBucket::classify(mat.alpha_mode, mat.double_sided));
+        }
+
+        if !keep_set.is_empty() {
+            let sub = extract_faces(&world, |slot| keep_set.contains(&slot));
+            if sub.face_count() > 0 {
+                kept_mesh.append(&sub, 0);
+            }
+        }
+
+        for bucket in part_buckets {
+            let sub = extract_faces(&world, |slot| {
+                if keep_set.contains(&slot) {
+                    return false;
+                }
+                staged
+                    .materials
+                    .get(slot as usize)
+                    .is_some_and(|m| AtlasBucket::classify(m.alpha_mode, m.double_sided) == bucket)
+            });
+            if sub.face_count() > 0 {
+                bucket_meshes.entry(bucket).or_default().append(&sub, 0);
+            }
+        }
+    }
+
+    if keep_set.iter().any(|s| !seen_slots.contains(s)) {
+        return Err(ModelError::invalid("missing keep_materials slot on source parts"));
+    }
+    if bucket_meshes.is_empty() && kept_mesh.face_count() == 0 {
+        return Err(ModelError::selection("no faces to pack"));
+    }
+
+    // Hide original source parts before packing temporary bucket parts.
+    for pname in &part_names {
+        if let Some(p) = staged.part_mut(pname) {
+            p.visible = false;
+        }
+    }
+
+    // 3. Pack each alpha/cull bucket into its own separate texture atlas.
+    let single_bucket = bucket_meshes.len() == 1;
+    let mut atlas_count = 0usize;
+    let mut packed_bucket_parts = Vec::new();
+    for (bucket, mesh) in bucket_meshes {
+        let src_name = format!("__pack_src_{}_{}", opts.name, bucket.suffix());
+        let dst_name = if single_bucket && kept_mesh.face_count() == 0 {
+            opts.name.clone()
+        } else {
+            format!("{}_{}", opts.name, bucket.suffix())
+        };
+        staged.parts.push(ModelPart::new(src_name.clone(), mesh));
+        let atlas = Atlas {
+            name: dst_name.clone(),
+            parts: vec![src_name.clone()],
+            keep: Vec::new(),
+            size: opts.atlas_size,
+            mip_levels: opts.mip_levels,
+            padding: opts.padding,
+            texels_per_meter: opts.texels_per_meter,
+        };
+        let _ = atlas.apply(&mut staged)?;
+        staged.parts.retain(|p| p.name != src_name);
+        packed_bucket_parts.push(dst_name);
+        atlas_count += 1;
+    }
+
+    // Combine packed bucket parts (+ any kept independent material faces) into `opts.name`.
+    if !(single_bucket && kept_mesh.face_count() == 0) {
+        let mut combined = BMesh::new();
+        for bname in &packed_bucket_parts {
+            if let Some(bp) = staged.part_mut(bname) {
+                combined.append(&bp.mesh, 0);
+                bp.visible = false;
+            }
+        }
+        if kept_mesh.face_count() > 0 {
+            combined.append(&kept_mesh, 0);
+        }
+        if let Some(existing) = staged.part_mut(&opts.name) {
+            existing.mesh = combined;
+            existing.visible = true;
+            existing.role = PartRole::Main;
+        } else {
+            staged.parts.push(ModelPart::new(opts.name.clone(), combined));
+        }
+        staged.designs.atlases.insert(opts.name.clone());
+    }
+
+    // 4. Optional AO baking on the packed opaque material slot (without overwriting cutout foliage).
     if opts.bake_ao
         && let Some(packed_part) = staged.part(&opts.name).cloned()
     {
-        let mat_idx = packed_part
-            .mesh
-            .face_ids()
-            .next()
-            .map(|f| packed_part.mesh.face(f).unwrap().material as usize)
-            .unwrap_or(0);
-        if mat_idx < staged.materials.len() && staged.materials[mat_idx].occlusion_texture.is_none() {
+        let opaque_mat =
+            packed_part.mesh.face_ids().filter_map(|f| packed_part.mesh.face(f).map(|fc| fc.material as usize)).find(
+                |&mi| {
+                    staged.materials.get(mi).is_some_and(|m| {
+                        m.alpha_mode == AlphaMode::Opaque && !m.double_sided && m.occlusion_texture.is_none()
+                    })
+                },
+            );
+        if let Some(mat_idx) = opaque_mat {
+            let target_mesh = extract_faces(&packed_part.mesh, |m| m as usize == mat_idx);
             let ao_size = opts.atlas_size.min(1024);
             let (baked, _) = bake_maps(
-                &packed_part.mesh,
+                &target_mesh,
                 &packed_part.mesh,
                 &[BakeMapKind::AmbientOcclusion],
                 &BakeOpts {
@@ -247,7 +440,7 @@ pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport
         }
     }
 
-    // 4. Optional LOD generation on the packed part.
+    // 5. Optional LOD generation on the packed part.
     let mut lods = 0usize;
     if !opts.lod_ratios.is_empty() {
         let base_mesh =
@@ -271,7 +464,7 @@ pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport
         }
     }
 
-    // 5. Compact export copy to remove hidden source parts/unused materials and verify budgets.
+    // 6. Compact export copy to remove hidden source parts/unused materials and verify budgets.
     let mut compacted = compact_export(&staged)?;
     let mut used_mats = BTreeSet::new();
     let mut total_tris = 0usize;
@@ -291,13 +484,84 @@ pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport
     }
 
     let draw_calls = used_mats.len();
-    let atlases = atlas_rep.get("materials").copied().unwrap_or(draw_calls).max(1);
+    let atlases = atlas_count.max(1);
     let within_budget = draw_calls <= opts.max_draw_calls && atlases <= opts.max_atlases;
     if !within_budget {
         return Err(ModelError::invalid(format!(
             "pack_asset exceeded budget: draw_calls={draw_calls} (max {}), atlases={atlases} (max {})",
             opts.max_draw_calls, opts.max_atlases
         )));
+    }
+
+    let mut opaque_slots = 0usize;
+    let mut cutout_slots = 0usize;
+    let mut material_slots = Vec::with_capacity(used_mats.len());
+    for &slot in &used_mats {
+        if let Some(m) = compacted.materials.get(slot as usize) {
+            match m.alpha_mode {
+                AlphaMode::Opaque => opaque_slots += 1,
+                AlphaMode::Mask => cutout_slots += 1,
+                AlphaMode::Blend => {}
+            }
+            let albedo_texture = match m.albedo_texture {
+                Some(TextureSlot::Embedded(idx)) => Some(idx),
+                _ => None,
+            };
+            material_slots.push(PackMaterialSlot {
+                index: slot as usize,
+                name: m.name.clone(),
+                alpha_mode: m.alpha_mode,
+                alpha_cutoff: m.alpha_cutoff,
+                double_sided: m.double_sided,
+                albedo_texture,
+            });
+        }
+    }
+
+    // 7. Optional automatic impostor LOD baked on the compacted asset (so material/texture indices are final).
+    let mut impostor_part = None;
+    let mut impostor_texture_index = None;
+    let mut total_lod_levels = lods;
+    if let Some(mode) = opts.impostor {
+        let next_lod = (lods + 1) as u8;
+        let imp_name = format!("{}_LOD{next_lod}", opts.name);
+        let [cols, rows] = opts.impostor_grid.unwrap_or(match mode {
+            ImpostorMode::Octahedral => [4, 4],
+            ImpostorMode::CrossCard => [2, 2],
+            ImpostorMode::Grid => [4, 2],
+        });
+        let prev_vis: Vec<(usize, bool)> = compacted.parts.iter().enumerate().map(|(i, p)| (i, p.visible)).collect();
+        for p in &mut compacted.parts {
+            p.visible = p.name == opts.name;
+        }
+        let imp_res = bake_impostor(
+            &mut compacted,
+            &ImpostorOpts {
+                mode,
+                grid_cols: cols,
+                grid_rows: rows,
+                tile_size: opts.impostor_tile_size.clamp(16, 512),
+                output_part: imp_name.clone(),
+                lod_level: Some(next_lod),
+                ..Default::default()
+            },
+        );
+        for (i, vis) in prev_vis {
+            if let Some(p) = compacted.parts.get_mut(i) {
+                p.visible = vis;
+            }
+        }
+        let imp_rep = imp_res?;
+        if let Some(p) = compacted.part_mut(&imp_name) {
+            p.visible = false;
+        }
+        impostor_part = Some(imp_name);
+        impostor_texture_index = Some(imp_rep.atlas_texture_index);
+        total_lod_levels += 1;
+    }
+
+    if total_lod_levels > 0 {
+        compacted.designs.lod_heights.insert(opts.name.clone(), default_lod_heights(total_lod_levels + 1));
     }
 
     compacted.history = std::mem::take(&mut doc.history);
@@ -312,5 +576,10 @@ pub fn pack_asset(doc: &mut ModelDocument, opts: &PackOpts) -> Result<PackReport
         lods,
         texels_per_meter: tpm,
         within_budget,
+        opaque_slots,
+        cutout_slots,
+        material_slots,
+        impostor_part,
+        impostor_texture_index,
     })
 }

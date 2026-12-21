@@ -64,6 +64,26 @@ pub(super) struct Rec<G: DrawGpu> {
     pub(super) deformed_vertices: Option<G::Vertices>,
     /// A chunk of an instance batch: its instances, drawn with their matrices instead of `world`.
     pub(super) instances: Option<InstanceRange<G::Instances>>,
+    /// Multi-LOD metadata shared by all records of a GPU-culled multi-LOD instance batch.
+    pub(super) batch_lods: Option<Arc<BatchLodMeta>>,
+    /// Optional per-batch shadow draw distance (`<= 0.0`: use the view's global shadow distance).
+    pub(super) shadow_distance: f32,
+    /// Optional shadow-pass LOD bias (`> 0`: shift shadow casters toward coarser LODs).
+    pub(super) shadow_lod_bias: i32,
+    /// Optional simplified mesh substituted in shadow passes: `(mesh, gpu, opaque)`.
+    /// When `opaque` is true, bypasses `Cutout` alpha-test & two-sided culling for full Early-Z speed.
+    pub(super) shadow_proxy: Option<(Arc<Mesh>, G::Mesh, bool)>,
+}
+
+/// GPU-facing multi-LOD descriptor shared across records of one [`InstanceBatch`].
+#[derive(Clone, Debug)]
+pub(super) struct BatchLodMeta {
+    pub(super) count: u8,
+    pub(super) index_counts: [u32; zengine_scene::MAX_INSTANCE_LODS],
+    pub(super) max_dist: [f32; zengine_scene::MAX_INSTANCE_LODS],
+    pub(super) min_screen: [f32; zengine_scene::MAX_INSTANCE_LODS],
+    #[allow(dead_code)]
+    pub(super) impostors: [zengine_scene::InstanceImpostorMode; zengine_scene::MAX_INSTANCE_LODS],
 }
 
 /// The mesh of a record on the GPU (None: it does not draw).
@@ -78,6 +98,7 @@ pub(super) type ChunkUpload<'a, G> = dyn FnMut(
         &mut Vec<InstanceData>,
         usize,
         &[Mat4],
+        &[Color],
         &Aabb,
         &mut Vec<Aabb>,
     ) -> Option<<G as DrawGpu>::Instances>
@@ -123,10 +144,15 @@ pub(super) struct List<G: DrawGpu> {
     /// them before it grows and makes them again when the batches change.
     tail: usize,
     tail_version: u64,
+    has_tail: bool,
+    tail_foliage_stamp: u64,
+    tail_foliage_sig: u64,
     /// The latest move of the batches' instances the tail records follow ([`Scene::instances_moved`]); the batches
     /// drawn a record per instance, by their first slot; the instance data of chunks moved by the last update on
     /// their way to the buffers (batch, first instance, range of `moved_data`).
     tail_moved: u64,
+    tail_has_cpu_lod: bool,
+    tail_cpu_lod_camera: Option<(Vec3, f32)>,
     tail_plain: Vec<(usize, usize)>,
     moved: Vec<(usize, u32, std::ops::Range<usize>)>,
     moved_data: Vec<InstanceData>,
@@ -164,7 +190,12 @@ impl<G: DrawGpu> Default for List<G> {
             last_used: 0,
             tail: 0,
             tail_version: 0,
+            has_tail: false,
+            tail_foliage_stamp: 0,
+            tail_foliage_sig: 0,
             tail_moved: 0,
+            tail_has_cpu_lod: false,
+            tail_cpu_lod_camera: None,
             tail_plain: Vec::new(),
             moved: Vec::new(),
             moved_data: Vec::new(),
@@ -196,6 +227,10 @@ pub(super) struct InstanceRange<B> {
     pub count: u32,
     /// Instances of the whole batch.
     pub total: u32,
+    /// LOD bucket index (`0` for single-LOD batches or LOD 0 of a multi-LOD GPU batch).
+    pub lod: u8,
+    /// Number of LOD buckets in this GPU-culled batch (`1` for single-LOD fast path, `2..=4` for multi-LOD).
+    pub lod_count: u8,
     /// True when the batch buffer stores raw 64-byte world matrices expanded to `InstanceData` on the GPU.
     pub raw_world: bool,
     /// The scene's stamp of the chunk's last move ([`Scene::instance_stamps`]; 0: as the batches were set).
@@ -239,7 +274,7 @@ impl<G: DrawGpu> List<G> {
     }
     /// Slots of the instance batches' records (none without batches).
     pub(super) fn tail_slots(&self) -> std::ops::Range<usize> {
-        if self.tail_version == 0 { 0..0 } else { self.tail..self.recs.len() }
+        if !self.has_tail { 0..0 } else { self.tail..self.recs.len() }
     }
     /// Makes the list again on its next update (after a record could not be made for a passing reason).
     pub(super) fn invalidate(&mut self) {
@@ -298,15 +333,19 @@ impl<G: DrawGpu> List<G> {
         }
     }
     fn drop_tail(&mut self) {
-        if self.tail_version != 0 {
+        if self.has_tail {
             self.recs.truncate(self.tail);
             self.seqs.truncate(self.tail);
             self.bounds.truncate(self.tail);
+            self.has_tail = false;
             self.tail_version = 0;
         }
     }
     fn clear(&mut self) {
+        self.has_tail = false;
         self.tail_version = 0;
+        self.tail_foliage_stamp = 0;
+        self.tail_foliage_sig = 0;
         self.recs.clear();
         self.seqs.clear();
         self.bounds.clear();
@@ -428,8 +467,14 @@ fn chunk_bounds_fast(ws: &[Mat4], mesh: &Aabb) -> Aabb {
 }
 
 /// Raw world matrices of `matrices` into `worlds` (64 B each, normal matrices computed on the GPU) and fast
-/// conservative world bounds of each chunk into `bounds`.
-pub(super) fn chunk_worlds(matrices: &[Mat4], mesh: &Aabb, worlds: &mut Vec<[f32; 16]>, bounds: &mut Vec<Aabb>) {
+/// conservative world bounds of each chunk into `bounds`. Non-white `tints` are packed into `r0.w`/`r1.w`/`r2.w`.
+pub(super) fn chunk_worlds(
+    matrices: &[Mat4],
+    tints: &[Color],
+    mesh: &Aabb,
+    worlds: &mut Vec<[f32; 16]>,
+    bounds: &mut Vec<Aabb>,
+) {
     worlds.clear();
     worlds.reserve(matrices.len());
     bounds.clear();
@@ -465,23 +510,33 @@ pub(super) fn chunk_worlds(matrices: &[Mat4], mesh: &Aabb, worlds: &mut Vec<[f32
             let mut b_out = bound_slices[r].lock().unwrap_or_else(|e| e.into_inner());
             for (ci, ws) in matrices[first..last].chunks(CHUNK_INSTANCES).enumerate() {
                 let dst = &mut w_out[ci * CHUNK_INSTANCES..ci * CHUNK_INSTANCES + ws.len()];
-                for (slot, w) in dst.iter_mut().zip(ws) {
-                    *slot = cb::mat(w);
+                let base = first + ci * CHUNK_INSTANCES;
+                for (j, (slot, w)) in dst.iter_mut().zip(ws).enumerate() {
+                    let tint = tints.get(base + j).copied().unwrap_or(Color::WHITE);
+                    *slot = cb::mat_with_tint(w, tint);
                 }
                 b_out[ci] = chunk_bounds_fast(ws, mesh);
             }
         });
         return;
     }
-    for ws in matrices.chunks(CHUNK_INSTANCES) {
-        for w in ws {
-            worlds.push(cb::mat(w));
+    for (ci, ws) in matrices.chunks(CHUNK_INSTANCES).enumerate() {
+        let base = ci * CHUNK_INSTANCES;
+        for (j, w) in ws.iter().enumerate() {
+            let tint = tints.get(base + j).copied().unwrap_or(Color::WHITE);
+            worlds.push(cb::mat_with_tint(w, tint));
         }
         bounds.push(chunk_bounds_fast(ws, mesh));
     }
 }
 
-pub(super) fn chunk_instances(matrices: &[Mat4], mesh: &Aabb, data: &mut Vec<InstanceData>, bounds: &mut Vec<Aabb>) {
+pub(super) fn chunk_instances(
+    matrices: &[Mat4],
+    tints: &[Color],
+    mesh: &Aabb,
+    data: &mut Vec<InstanceData>,
+    bounds: &mut Vec<Aabb>,
+) {
     data.clear();
     data.reserve(matrices.len());
     bounds.clear();
@@ -518,8 +573,10 @@ pub(super) fn chunk_instances(matrices: &[Mat4], mesh: &Aabb, data: &mut Vec<Ins
             for (ci, ws) in matrices[first..last].chunks(CHUNK_INSTANCES).enumerate() {
                 let mut b = Aabb::default();
                 let dst = &mut d_out[ci * CHUNK_INSTANCES..ci * CHUNK_INSTANCES + ws.len()];
-                for (slot, w) in dst.iter_mut().zip(ws) {
-                    *slot = instance_data(w);
+                let base = first + ci * CHUNK_INSTANCES;
+                for (j, (slot, w)) in dst.iter_mut().zip(ws).enumerate() {
+                    let tint = tints.get(base + j).copied().unwrap_or(Color::WHITE);
+                    *slot = instance_data(w, tint);
                     if mesh.is_valid() {
                         b.encapsulate(&mesh.transformed(w));
                     }
@@ -529,10 +586,12 @@ pub(super) fn chunk_instances(matrices: &[Mat4], mesh: &Aabb, data: &mut Vec<Ins
         });
         return;
     }
-    for ws in matrices.chunks(CHUNK_INSTANCES) {
+    for (ci, ws) in matrices.chunks(CHUNK_INSTANCES).enumerate() {
         let mut b = Aabb::default();
-        for w in ws {
-            data.push(instance_data(w));
+        let base = ci * CHUNK_INSTANCES;
+        for (j, w) in ws.iter().enumerate() {
+            let tint = tints.get(base + j).copied().unwrap_or(Color::WHITE);
+            data.push(instance_data(w, tint));
             if mesh.is_valid() {
                 b.encapsulate(&mesh.transformed(w));
             }
@@ -541,9 +600,9 @@ pub(super) fn chunk_instances(matrices: &[Mat4], mesh: &Aabb, data: &mut Vec<Ins
     }
 }
 
-/// The instance data of world matrix `w` (affine): the normal matrix is its inverse transpose, whose 3x3 rows are
-/// the cross products of the matrix's rows over its determinant (singular matrices: the identity).
-fn instance_data(w: &Mat4) -> InstanceData {
+/// The instance data of world matrix `w` (affine) and `tint`: the normal matrix is its inverse transpose, whose 3x3
+/// rows are the cross products of the matrix's rows over its determinant (singular matrices: the identity).
+fn instance_data(w: &Mat4, tint: Color) -> InstanceData {
     let m = &w.m;
     let (a, b, c) = (
         Vec3::new(m[0][0], m[0][1], m[0][2]),
@@ -561,6 +620,9 @@ fn instance_data(w: &Mat4) -> InstanceData {
             d.normal[r * 4..r * 4 + 3].copy_from_slice(&[v.x * id, v.y * id, v.z * id]);
         }
     }
+    let (rg, ba) = cb::pack_tint_pair(tint);
+    d.normal[7] = rg;
+    d.normal[11] = ba;
     d
 }
 
@@ -597,6 +659,7 @@ impl<G: DrawGpu> List<G> {
         scene.track_changes::<MeshRenderer>();
         scene.track_changes::<SkinnedMeshRenderer>();
         scene.track_changes::<Terrain>();
+        scene.track_changes::<zengine_scene::components::FoliageInstancer>();
         scene.track_changes::<StructureChange>();
         scene.track_changes::<SubtreeChange>();
         scene.track_changes::<GameObject>();
@@ -800,6 +863,10 @@ impl<G: DrawGpu> List<G> {
             skin: None,
             deformed_vertices: None,
             instances: None,
+            batch_lods: None,
+            shadow_distance: 0.0,
+            shadow_lod_bias: 0,
+            shadow_proxy: None,
         };
         let DrawKind::Skinned(sid) = kind else {
             emit(rec);
@@ -826,10 +893,66 @@ impl<G: DrawGpu> List<G> {
                 skin: None,
                 deformed_vertices: None,
                 instances: None,
+                batch_lods: None,
+                shadow_distance: 0.0,
+                shadow_lod_bias: 0,
+                shadow_proxy: None,
                 ..rec
             });
         }
     }
+}
+
+/// Hash of active foliage instancer owners' metadata and transforms; 0 when the scene has none.
+fn foliage_signature(scene: &Scene) -> u64 {
+    use std::hash::{Hash, Hasher};
+    use zengine_scene::components::FoliageInstancer;
+    let ids = scene.view::<FoliageInstancer>();
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut h = rustc_hash::FxHasher::default();
+    ids.len().hash(&mut h);
+    for &cid in ids.iter() {
+        cid.hash(&mut h);
+        let Some(go) = scene.component_owner(cid) else { continue };
+        let enabled = scene.component(cid).is_some_and(|e| e.enabled);
+        let active = scene.active_in_hierarchy(go);
+        let layer = scene.get(go).map_or(0, |g| g.layer);
+        go.hash(&mut h);
+        enabled.hash(&mut h);
+        active.hash(&mut h);
+        layer.hash(&mut h);
+        if enabled && active {
+            let world = scene.get(go).map_or(Mat4::IDENTITY, |g| scene.world_at_slot(g.transform_slot()));
+            h.write(bytemuck::bytes_of(&world.m));
+        }
+    }
+    h.finish() | 1
+}
+
+/// Collects world-space [`InstanceBatch`]es from every enabled, active `FoliageInstancer` in `scene`.
+fn collect_foliage_batches(scene: &Scene) -> Vec<zengine_scene::InstanceBatch> {
+    use zengine_scene::components::FoliageInstancer;
+    let ids = scene.view::<FoliageInstancer>();
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &cid in ids.iter() {
+        let Some(go) = scene.component_owner(cid) else { continue };
+        if !scene.component(cid).is_some_and(|e| e.enabled) || !scene.active_in_hierarchy(go) {
+            continue;
+        }
+        let Some(foliage) = scene.get_as::<FoliageInstancer>(cid) else { continue };
+        if foliage.instances.is_empty() || foliage.mesh.is_empty() {
+            continue;
+        }
+        let Some(obj) = scene.get(go) else { continue };
+        let world = scene.world_at_slot(obj.transform_slot());
+        out.push(foliage.build_batch(&world, obj.layer));
+    }
+    out
 }
 
 /// Makes `current` the list of scene `uid`, keeping a few lists of other scenes (`others`) rendered by the same
@@ -867,12 +990,27 @@ impl<G: DrawGpu> List<G> {
         &mut self,
         db: &mut AssetDatabase,
         scene: &Scene,
+        camera: (Vec3, f32),
         gpu_mesh: &mut GpuMeshOf<G>,
         mut chunks: Option<&mut ChunkUpload<G>>,
     ) {
         self.moved.clear();
         self.moved_world.clear();
-        if self.tail_version == scene.instances_version() {
+        let foliage_sig = foliage_signature(scene);
+        let foliage_changed = if foliage_sig == 0 && self.tail_foliage_sig == 0 {
+            false
+        } else {
+            foliage_sig != self.tail_foliage_sig
+                || scene
+                    .changes_since::<zengine_scene::components::FoliageInstancer>(self.tail_foliage_stamp)
+                    .is_none_or(|c| !c.is_empty())
+        };
+        let cpu_lod_moved = self.tail_has_cpu_lod
+            && self.tail_cpu_lod_camera.is_none_or(|(pos, py)| {
+                let d = pos - camera.0;
+                d.dot(d) > 0.25 || (py - camera.1).abs() > 0.01
+            });
+        if self.tail_version == scene.instances_version() && !foliage_changed && !cpu_lod_moved {
             if self.tail_moved != scene.instances_moved() {
                 self.move_tail(scene);
             }
@@ -884,18 +1022,329 @@ impl<G: DrawGpu> List<G> {
         self.tail_plain.clear();
         let tail = self.recs.len();
         let mut chunked = 0;
-        for (source, b) in scene.instances().iter().enumerate() {
-            let Some(mesh) = db.load_mesh(&b.mesh) else { continue };
-            let Some(gpu) = gpu_mesh(&mesh) else { continue };
-            let mat = db.load_material(&b.material);
+        let mut has_cpu_lod = false;
+        let foliage_batches = collect_foliage_batches(scene);
+        let all_batches = scene.instances().iter().enumerate().chain(foliage_batches.iter().map(|b| (usize::MAX, b)));
+        for (source, b) in all_batches {
+            let Some(base_mesh) = db.load_mesh(&b.mesh) else { continue };
+            let Some(base_gpu) = gpu_mesh(&base_mesh) else { continue };
+            let base_mat = db.load_material(&b.material);
+            let per_instance_base =
+                base_mat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader));
+            let is_gpu = is_gpu_batch(b.matrices.len(), &base_mesh.bounds);
+            let explicit_shadow_proxy = if !b.shadow_proxy_mesh.is_empty() {
+                db.load_mesh(&b.shadow_proxy_mesh).and_then(|pm| gpu_mesh(&pm).map(|pg| (pm, pg, true)))
+            } else {
+                None
+            };
+            let shadow_distance = b.shadow_distance.max(0.0);
+            let shadow_lod_bias = b.shadow_lod_bias.max(0);
+
+            // Multi-LOD GPU path: one raw-world buffer, per-LOD records sharing `batch` and `batch_lods`.
+            if b.lods.len() >= 2 && is_gpu && !per_instance_base && chunks.is_some() {
+                let lod_count = b.lods.len().min(zengine_scene::MAX_INSTANCE_LODS);
+                let mut resolved = Vec::with_capacity(lod_count);
+                let mut meta = BatchLodMeta {
+                    count: lod_count as u8,
+                    index_counts: [0; zengine_scene::MAX_INSTANCE_LODS],
+                    max_dist: [0.0; zengine_scene::MAX_INSTANCE_LODS],
+                    min_screen: [0.0; zengine_scene::MAX_INSTANCE_LODS],
+                    impostors: [zengine_scene::InstanceImpostorMode::None; zengine_scene::MAX_INSTANCE_LODS],
+                };
+                for (l, lod) in b.lods.iter().take(lod_count).enumerate() {
+                    let lm = if lod.mesh.is_empty() {
+                        base_mesh.clone()
+                    } else {
+                        db.load_mesh(&lod.mesh).unwrap_or_else(|| base_mesh.clone())
+                    };
+                    let lg = gpu_mesh(&lm).unwrap_or_else(|| base_gpu.clone());
+                    let lmat = if lod.material.is_empty() {
+                        base_mat.clone()
+                    } else {
+                        db.load_material(&lod.material).or_else(|| base_mat.clone())
+                    };
+                    meta.index_counts[l] = lm.indices.len() as u32;
+                    meta.max_dist[l] = lod.max_distance;
+                    meta.min_screen[l] = lod.min_screen_height;
+                    meta.impostors[l] = lod.impostor;
+                    resolved.push((lm, lg, lmat));
+                }
+                let mut chunk_bounds = std::mem::take(&mut self.chunk_bounds);
+                let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
+                let buffer = chunks.as_mut().and_then(|upload| {
+                    upload(buffers, scratch, chunked, &b.matrices, &b.tints, &base_mesh.bounds, &mut chunk_bounds)
+                });
+                if let Some(buffer) = buffer {
+                    let meta = Arc::new(meta);
+                    let mut union_bounds = Aabb::default();
+                    for cb in &chunk_bounds {
+                        union_bounds.encapsulate(cb);
+                    }
+                    let (lm0, lg0, lmat0) = &resolved[0];
+                    let cast0 = b.cast_shadows && !lmat0.as_ref().is_some_and(|m| m.blend_mode == 2);
+                    for (k, ws) in b.matrices.chunks(CHUNK_INSTANCES).enumerate() {
+                        let bounds = chunk_bounds[k];
+                        self.recs.push(Some(Rec {
+                            go: 0,
+                            first_index: 0,
+                            index_count: lm0.indices.len() as u32,
+                            kind: DrawKind::Mesh,
+                            layer: b.layer,
+                            static_flags: 0,
+                            slot: u32::MAX,
+                            mesh: lm0.clone(),
+                            gpu: lg0.clone(),
+                            mat: lmat0.clone(),
+                            bounds,
+                            tint: Color::WHITE,
+                            cast_shadows: cast0,
+                            receive_shadows: b.receive_shadows,
+                            world: Mat4::from_translation(if bounds.is_valid() { bounds.center() } else { Vec3::ZERO }),
+                            normal: Mat4::IDENTITY,
+                            block: None,
+                            keywords: Vec::new(),
+                            bones: Vec::new(),
+                            skin: None,
+                            deformed_vertices: None,
+                            instances: Some(InstanceRange {
+                                buffer: buffer.clone(),
+                                batch: chunked as u32,
+                                source,
+                                first: (k * CHUNK_INSTANCES) as u32,
+                                count: ws.len() as u32,
+                                total: b.matrices.len() as u32,
+                                lod: 0,
+                                lod_count: lod_count as u8,
+                                raw_world: true,
+                                stamp: if source < scene.instances().len() {
+                                    scene.instance_stamps(source).get(k).copied().unwrap_or(0)
+                                } else {
+                                    0
+                                },
+                            }),
+                            batch_lods: Some(meta.clone()),
+                            shadow_distance,
+                            shadow_lod_bias,
+                            shadow_proxy: explicit_shadow_proxy.clone(),
+                        }));
+                        self.seqs.push(u64::MAX);
+                        self.bounds.push(&bounds);
+                    }
+                    // Emit one summary record per additional LOD bucket (1..lod_count).
+                    for (l, (lm, lg, lmat)) in resolved.iter().enumerate().skip(1) {
+                        let cast = b.cast_shadows && !lmat.as_ref().is_some_and(|m| m.blend_mode == 2);
+                        self.recs.push(Some(Rec {
+                            go: 0,
+                            first_index: 0,
+                            index_count: lm.indices.len() as u32,
+                            kind: DrawKind::Mesh,
+                            layer: b.layer,
+                            static_flags: 0,
+                            slot: u32::MAX,
+                            mesh: lm.clone(),
+                            gpu: lg.clone(),
+                            mat: lmat.clone(),
+                            bounds: union_bounds,
+                            tint: Color::WHITE,
+                            cast_shadows: cast,
+                            receive_shadows: b.receive_shadows,
+                            world: Mat4::from_translation(if union_bounds.is_valid() {
+                                union_bounds.center()
+                            } else {
+                                Vec3::ZERO
+                            }),
+                            normal: Mat4::IDENTITY,
+                            block: None,
+                            keywords: Vec::new(),
+                            bones: Vec::new(),
+                            skin: None,
+                            deformed_vertices: None,
+                            instances: Some(InstanceRange {
+                                buffer: buffer.clone(),
+                                batch: chunked as u32,
+                                source: usize::MAX,
+                                first: 0,
+                                count: b.matrices.len() as u32,
+                                total: b.matrices.len() as u32,
+                                lod: l as u8,
+                                lod_count: lod_count as u8,
+                                raw_world: true,
+                                stamp: 0,
+                            }),
+                            batch_lods: Some(meta.clone()),
+                            shadow_distance,
+                            shadow_lod_bias,
+                            shadow_proxy: explicit_shadow_proxy.clone(),
+                        }));
+                        self.seqs.push(u64::MAX);
+                        self.bounds.push(&union_bounds);
+                    }
+                    self.chunk_bounds = chunk_bounds;
+                    chunked += 1;
+                    continue;
+                }
+                self.chunk_bounds = chunk_bounds;
+            }
+
+            // CPU fallback multi-LOD path (small batches, WebGL2 / no-compute, or custom/transparent shaders).
+            if !b.lods.is_empty() && (!is_gpu || per_instance_base || chunks.is_none()) {
+                has_cpu_lod = true;
+                let sphere_c = base_mesh.bounds.center();
+                let sphere_r = if base_mesh.bounds.is_valid() { base_mesh.bounds.extents().length() } else { 0.0 };
+                let mut buckets_m: Vec<Vec<Mat4>> = vec![Vec::new(); b.lods.len()];
+                let mut buckets_t: Vec<Vec<Color>> = vec![Vec::new(); b.lods.len()];
+                for (idx, w) in b.matrices.iter().enumerate() {
+                    let c = w.transform_point(sphere_c);
+                    let v0 = Vec3::new(w.m[0][0], w.m[0][1], w.m[0][2]);
+                    let v1 = Vec3::new(w.m[1][0], w.m[1][1], w.m[1][2]);
+                    let v2 = Vec3::new(w.m[2][0], w.m[2][1], w.m[2][2]);
+                    let scale = v0.dot(v0).max(v1.dot(v1)).max(v2.dot(v2)).sqrt();
+                    let dist = (c - camera.0).length();
+                    let sh = if camera.1 > 0.0 && dist > 1e-4 { (sphere_r * scale * camera.1) / dist } else { 1.0 };
+                    if let Some(l) = b.select_lod(dist, Some(sh)) {
+                        buckets_m[l].push(*w);
+                        buckets_t[l].push(b.tint_at(idx));
+                    }
+                }
+                for (l, lod) in b.lods.iter().enumerate() {
+                    if buckets_m[l].is_empty() {
+                        continue;
+                    }
+                    let lm = if lod.mesh.is_empty() {
+                        base_mesh.clone()
+                    } else {
+                        db.load_mesh(&lod.mesh).unwrap_or_else(|| base_mesh.clone())
+                    };
+                    let Some(lg) = gpu_mesh(&lm) else { continue };
+                    let lmat = if lod.material.is_empty() {
+                        base_mat.clone()
+                    } else {
+                        db.load_material(&lod.material).or_else(|| base_mat.clone())
+                    };
+                    let cast = b.cast_shadows && !lmat.as_ref().is_some_and(|m| m.blend_mode == 2);
+                    let per_inst =
+                        lmat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader));
+                    let lod_shadow_proxy = explicit_shadow_proxy.clone().or_else(|| {
+                        if shadow_lod_bias > 0 {
+                            let target = (l as i32 + shadow_lod_bias).clamp(0, b.lods.len() as i32 - 1) as usize;
+                            if target != l {
+                                let t_lod = &b.lods[target];
+                                let tm = if t_lod.mesh.is_empty() {
+                                    base_mesh.clone()
+                                } else {
+                                    db.load_mesh(&t_lod.mesh).unwrap_or_else(|| base_mesh.clone())
+                                };
+                                return gpu_mesh(&tm).map(|tg| (tm, tg, false));
+                            }
+                        }
+                        None
+                    });
+                    let mut chunk_bounds = std::mem::take(&mut self.chunk_bounds);
+                    let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
+                    let buffer = chunks.as_mut().filter(|_| !per_inst).and_then(|upload| {
+                        upload(buffers, scratch, chunked, &buckets_m[l], &buckets_t[l], &lm.bounds, &mut chunk_bounds)
+                    });
+                    if let Some(buffer) = buffer {
+                        for (k, ws) in buckets_m[l].chunks(CHUNK_INSTANCES).enumerate() {
+                            let bounds = chunk_bounds[k];
+                            self.recs.push(Some(Rec {
+                                go: 0,
+                                first_index: 0,
+                                index_count: lm.indices.len() as u32,
+                                kind: DrawKind::Mesh,
+                                layer: b.layer,
+                                static_flags: 0,
+                                slot: u32::MAX,
+                                mesh: lm.clone(),
+                                gpu: lg.clone(),
+                                mat: lmat.clone(),
+                                bounds,
+                                tint: Color::WHITE,
+                                cast_shadows: cast,
+                                receive_shadows: b.receive_shadows,
+                                world: Mat4::from_translation(if bounds.is_valid() {
+                                    bounds.center()
+                                } else {
+                                    Vec3::ZERO
+                                }),
+                                normal: Mat4::IDENTITY,
+                                block: None,
+                                keywords: Vec::new(),
+                                bones: Vec::new(),
+                                skin: None,
+                                deformed_vertices: None,
+                                instances: Some(InstanceRange {
+                                    buffer: buffer.clone(),
+                                    batch: chunked as u32,
+                                    source: usize::MAX,
+                                    first: (k * CHUNK_INSTANCES) as u32,
+                                    count: ws.len() as u32,
+                                    total: buckets_m[l].len() as u32,
+                                    lod: 0,
+                                    lod_count: 1,
+                                    raw_world: false,
+                                    stamp: 0,
+                                }),
+                                batch_lods: None,
+                                shadow_distance,
+                                shadow_lod_bias,
+                                shadow_proxy: lod_shadow_proxy.clone(),
+                            }));
+                            self.seqs.push(u64::MAX);
+                            self.bounds.push(&bounds);
+                        }
+                        self.chunk_bounds = chunk_bounds;
+                        chunked += 1;
+                    } else {
+                        self.chunk_bounds = chunk_bounds;
+                        for (idx, w) in buckets_m[l].iter().enumerate() {
+                            let bounds = mesh_bounds(&lm, w);
+                            self.recs.push(Some(Rec {
+                                go: 0,
+                                first_index: 0,
+                                index_count: lm.indices.len() as u32,
+                                kind: DrawKind::Mesh,
+                                layer: b.layer,
+                                static_flags: 0,
+                                slot: u32::MAX,
+                                mesh: lm.clone(),
+                                gpu: lg.clone(),
+                                mat: lmat.clone(),
+                                bounds,
+                                tint: buckets_t[l][idx],
+                                cast_shadows: cast,
+                                receive_shadows: b.receive_shadows,
+                                world: *w,
+                                normal: w.inverse().transposed(),
+                                block: None,
+                                keywords: Vec::new(),
+                                bones: Vec::new(),
+                                skin: None,
+                                deformed_vertices: None,
+                                instances: None,
+                                batch_lods: None,
+                                shadow_distance,
+                                shadow_lod_bias,
+                                shadow_proxy: lod_shadow_proxy.clone(),
+                            }));
+                            self.seqs.push(u64::MAX);
+                            self.bounds.push(&bounds);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let mesh = base_mesh;
+            let gpu = base_gpu;
+            let mat = base_mat;
             let cast = b.cast_shadows && !mat.as_ref().is_some_and(|m| m.blend_mode == 2);
-            let per_instance = mat.as_ref().is_some_and(|m| m.blend_mode == 2 || Material::is_custom_shader(&m.shader));
+            let per_instance = per_instance_base;
             let mut chunk_bounds = std::mem::take(&mut self.chunk_bounds);
             let (buffers, scratch) = (&mut self.instance_buffers, &mut self.instance_scratch);
-            let buffer = chunks
-                .as_mut()
-                .filter(|_| !per_instance && !b.matrices.is_empty())
-                .and_then(|upload| upload(buffers, scratch, chunked, &b.matrices, &mesh.bounds, &mut chunk_bounds));
+            let buffer = chunks.as_mut().filter(|_| !per_instance && !b.matrices.is_empty()).and_then(|upload| {
+                upload(buffers, scratch, chunked, &b.matrices, &b.tints, &mesh.bounds, &mut chunk_bounds)
+            });
             if let Some(buffer) = buffer {
                 let list = &mut *self;
                 for (k, ws) in b.matrices.chunks(CHUNK_INSTANCES).enumerate() {
@@ -930,9 +1379,19 @@ impl<G: DrawGpu> List<G> {
                             first: (k * CHUNK_INSTANCES) as u32,
                             count: ws.len() as u32,
                             total: b.matrices.len() as u32,
-                            raw_world: is_gpu_batch(b.matrices.len(), &mesh.bounds),
-                            stamp: scene.instance_stamps(source).get(k).copied().unwrap_or(0),
+                            lod: 0,
+                            lod_count: 1,
+                            raw_world: is_gpu,
+                            stamp: if source < scene.instances().len() {
+                                scene.instance_stamps(source).get(k).copied().unwrap_or(0)
+                            } else {
+                                0
+                            },
                         }),
+                        batch_lods: None,
+                        shadow_distance,
+                        shadow_lod_bias,
+                        shadow_proxy: explicit_shadow_proxy.clone(),
                     }));
                     list.seqs.push(u64::MAX);
                     list.bounds.push(&bounds);
@@ -942,9 +1401,11 @@ impl<G: DrawGpu> List<G> {
                 continue;
             }
             self.chunk_bounds = chunk_bounds;
-            self.tail_plain.push((source, self.recs.len()));
+            if source < scene.instances().len() {
+                self.tail_plain.push((source, self.recs.len()));
+            }
             let list = &mut *self;
-            for w in &b.matrices {
+            for (idx, w) in b.matrices.iter().enumerate() {
                 let bounds = mesh_bounds(&mesh, w);
                 list.recs.push(Some(Rec {
                     go: 0,
@@ -958,7 +1419,7 @@ impl<G: DrawGpu> List<G> {
                     gpu: gpu.clone(),
                     mat: mat.clone(),
                     bounds,
-                    tint: Color::WHITE,
+                    tint: b.tint_at(idx),
                     cast_shadows: cast,
                     receive_shadows: b.receive_shadows,
                     world: *w,
@@ -969,6 +1430,10 @@ impl<G: DrawGpu> List<G> {
                     skin: None,
                     deformed_vertices: None,
                     instances: None,
+                    batch_lods: None,
+                    shadow_distance,
+                    shadow_lod_bias,
+                    shadow_proxy: explicit_shadow_proxy.clone(),
                 }));
                 list.seqs.push(u64::MAX);
                 list.bounds.push(&bounds);
@@ -976,8 +1441,13 @@ impl<G: DrawGpu> List<G> {
         }
         self.instance_buffers.truncate(chunked);
         self.tail = tail;
+        self.has_tail = self.recs.len() > tail;
         self.tail_version = scene.instances_version();
         self.tail_moved = scene.instances_moved();
+        self.tail_has_cpu_lod = has_cpu_lod;
+        self.tail_cpu_lod_camera = has_cpu_lod.then_some(camera);
+        self.tail_foliage_sig = foliage_sig;
+        self.tail_foliage_stamp = scene.change_stamp();
     }
 
     /// The records of the instance chunks moved since the last update, for the batches' new matrices: the bounds
@@ -993,6 +1463,9 @@ impl<G: DrawGpu> List<G> {
         for (i, slot) in self.recs.iter().enumerate().skip(self.tail) {
             let Some(r) = slot.as_ref() else { continue };
             let Some(c) = r.instances.as_ref() else { continue };
+            if c.source >= batches.len() {
+                continue;
+            }
             let stamp = scene.instance_stamps(c.source).get(c.first as usize / CHUNK_INSTANCES).copied().unwrap_or(0);
             if stamp <= since {
                 continue;
@@ -1040,8 +1513,10 @@ impl<G: DrawGpu> List<G> {
                         let first = first as usize;
                         let count = count as usize;
                         let ws = &batches[source].matrices[first..first + count];
-                        for (slot, w) in w_out[pos..pos + count].iter_mut().zip(ws) {
-                            *slot = cb::mat(w);
+                        let tints = &batches[source].tints;
+                        for (j, (slot, w)) in w_out[pos..pos + count].iter_mut().zip(ws).enumerate() {
+                            let tint = tints.get(first + j).copied().unwrap_or(Color::WHITE);
+                            *slot = cb::mat_with_tint(w, tint);
                         }
                         b_out[ci] = chunk_bounds_fast(ws, &mesh_b);
                         pos += count;
@@ -1062,8 +1537,10 @@ impl<G: DrawGpu> List<G> {
                 for &(i, source, batch, first, count, stamp, mesh_b) in &dirty_world {
                     let (first_u, at) = (first as usize, self.moved_world_data.len());
                     let ws = &batches[source].matrices[first_u..first_u + count as usize];
-                    for w in ws {
-                        self.moved_world_data.push(cb::mat(w));
+                    let tints = &batches[source].tints;
+                    for (j, w) in ws.iter().enumerate() {
+                        let tint = tints.get(first_u + j).copied().unwrap_or(Color::WHITE);
+                        self.moved_world_data.push(cb::mat_with_tint(w, tint));
                     }
                     let bounds = chunk_bounds_fast(ws, &mesh_b);
                     let r = self.recs[i].as_mut().expect("live");
@@ -1107,10 +1584,14 @@ impl<G: DrawGpu> List<G> {
                     let first = first as usize;
                     let count = count as usize;
                     let mut bounds = Aabb::default();
-                    for (slot, w) in
-                        d_out[pos..pos + count].iter_mut().zip(&batches[source].matrices[first..first + count])
+                    let tints = &batches[source].tints;
+                    for (j, (slot, w)) in d_out[pos..pos + count]
+                        .iter_mut()
+                        .zip(&batches[source].matrices[first..first + count])
+                        .enumerate()
                     {
-                        *slot = instance_data(w);
+                        let tint = tints.get(first + j).copied().unwrap_or(Color::WHITE);
+                        *slot = instance_data(w, tint);
                         if mesh_b.is_valid() {
                             bounds.encapsulate(&mesh_b.transformed(w));
                         }
@@ -1134,8 +1615,10 @@ impl<G: DrawGpu> List<G> {
             for &(i, source, batch, first, count, stamp, mesh_b) in &dirty {
                 let (first_u, at) = (first as usize, self.moved_data.len());
                 let mut bounds = Aabb::default();
-                for w in &batches[source].matrices[first_u..first_u + count as usize] {
-                    self.moved_data.push(instance_data(w));
+                let tints = &batches[source].tints;
+                for (j, w) in batches[source].matrices[first_u..first_u + count as usize].iter().enumerate() {
+                    let tint = tints.get(first_u + j).copied().unwrap_or(Color::WHITE);
+                    self.moved_data.push(instance_data(w, tint));
                     if mesh_b.is_valid() {
                         bounds.encapsulate(&mesh_b.transformed(w));
                     }
@@ -1162,6 +1645,38 @@ impl<G: DrawGpu> List<G> {
             }
         }
         self.version += 1;
+        // Refresh union bounds of multi-LOD summary records (`lod > 0`) when any chunk of their batch moved.
+        if !dirty_world.is_empty() {
+            let mut moved_batches: SmallVec<[u32; 4]> = SmallVec::new();
+            for &(_, _, batch, _, _, _, _) in &dirty_world {
+                if !moved_batches.contains(&batch) {
+                    moved_batches.push(batch);
+                }
+            }
+            for batch in moved_batches {
+                let mut union = Aabb::default();
+                for slot in self.recs.iter().skip(self.tail).flatten() {
+                    if let Some(c) = slot.instances.as_ref()
+                        && c.batch == batch
+                        && c.lod == 0
+                    {
+                        union.encapsulate(&slot.bounds);
+                    }
+                }
+                for i in self.tail..self.recs.len() {
+                    let is_summary = self.recs[i]
+                        .as_ref()
+                        .and_then(|r| r.instances.as_ref())
+                        .is_some_and(|c| c.batch == batch && c.lod > 0);
+                    if is_summary {
+                        let r = self.recs[i].as_mut().expect("live");
+                        r.bounds = union;
+                        r.world = Mat4::from_translation(if union.is_valid() { union.center() } else { Vec3::ZERO });
+                        self.bounds.set(i, &union);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1234,18 +1749,28 @@ impl<G: DrawGpu> List<G> {
         self.set_bounds(i, bounds);
     }
 
-    /// Mesh (rebuilt after height edits, uploaded by `gpu_mesh`), world matrix and bounds of terrain record `i`; false
-    /// without its terrain or the mesh on the GPU.
-    pub(super) fn update_terrain(
+    /// Distance-based geomipmap LOD update for terrain record `i` with neighbor transition stitching.
+    pub(super) fn update_terrain_lod(
         &mut self,
         db: &mut AssetDatabase,
         scene: &mut Scene,
         i: usize,
         tid: ObjectId,
+        (lod, neighbor_lods): (u32, [u32; 4]),
         gpu_mesh: &mut GpuMeshOf<G>,
     ) -> bool {
         let Some(terrain) = scene.get_as_mut::<Terrain>(tid) else { return false };
-        let mesh = db.terrain_mesh(tid, terrain);
+        let mesh = if lod == 0 && neighbor_lods == [0; 4] {
+            db.terrain_mesh(tid, terrain)
+        } else {
+            db.terrain_mesh_lod(
+                tid,
+                terrain,
+                lod,
+                neighbor_lods,
+                zengine_scene::components::TerrainNeighbors::default(),
+            )
+        };
         if !Arc::ptr_eq(&mesh, &self[i].mesh) {
             self.version += 1;
             self.restructure();

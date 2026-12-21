@@ -8,6 +8,42 @@ pub fn mat(m: &Mat4) -> [f32; 16] {
     bytemuck::cast(m.m)
 }
 
+/// True when all RGBA components of `c` are finite and lie in `[0, 1]` (losslessly packable to RGBA8).
+#[inline]
+pub fn tint_packable(c: Color) -> bool {
+    c.r.is_finite()
+        && c.g.is_finite()
+        && c.b.is_finite()
+        && c.a.is_finite()
+        && (0.0..=1.0).contains(&c.r)
+        && (0.0..=1.0).contains(&c.g)
+        && (0.0..=1.0).contains(&c.b)
+        && (0.0..=1.0).contains(&c.a)
+}
+
+/// Packs an RGBA8 tint into two exact finite IEEE-754 integers in `[0, 65535]`: `(RG, BA)`.
+#[inline]
+pub fn pack_tint_pair(c: Color) -> (f32, f32) {
+    let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+    let rg = (q(c.r) << 8) | q(c.g);
+    let ba = (q(c.b) << 8) | q(c.a);
+    (rg as f32, ba as f32)
+}
+
+/// Encodes an affine world matrix for GPU culling (`WorldMatrix`), packing a non-white tint into `r0.w` (flag),
+/// `r1.w` (`RG`), and `r2.w` (`BA`) so `CSInstanceCull` / `CSOcclusionBatch*` expand it into `InstanceData`.
+#[inline]
+pub fn mat_with_tint(m: &Mat4, tint: Color) -> [f32; 16] {
+    let mut out = mat(m);
+    if tint != Color::WHITE {
+        let (rg, ba) = pack_tint_pair(tint);
+        out[3] = 1.0;
+        out[7] = rg;
+        out[11] = ba;
+    }
+    out
+}
+
 pub fn color(c: Color) -> [f32; 4] {
     [c.r, c.g, c.b, c.a]
 }
@@ -136,6 +172,8 @@ pub struct PostCb {
 }
 
 /// One instance of an instanced draw (VSMeshInst): world rows, then the first three rows of the inverse transpose.
+/// `normal[3]` stores the bindless material id (bit-cast `u32`), while `normal[7]` and `normal[11]` store the
+/// packed RGBA8 per-instance tint as exact finite integers (`RG` and `BA` in `[0, 65535]`, white = `65535.0`).
 #[derive(Clone, Copy, Pod, Zeroable)]
 #[repr(C)]
 pub struct InstanceData {
@@ -145,17 +183,28 @@ pub struct InstanceData {
 
 impl InstanceData {
     pub fn new(world: &Mat4, normals: Option<&Mat4>) -> Self {
+        Self::with_tint(world, normals, Color::WHITE)
+    }
+
+    pub fn with_tint(world: &Mat4, normals: Option<&Mat4>, tint: Color) -> Self {
         let mut d = InstanceData { world: mat(world), normal: [0.0; 12] };
         if let Some(n) = normals {
             for r in 0..3 {
                 d.normal[r * 4..r * 4 + 4].copy_from_slice(&n.m[r]);
             }
         }
+        let (rg, ba) = pack_tint_pair(tint);
+        d.normal[7] = rg;
+        d.normal[11] = ba;
         d
     }
 
     pub fn with_material(world: &Mat4, normals: Option<&Mat4>, material: u32) -> Self {
-        let mut d = Self::new(world, normals);
+        Self::with_material_tint(world, normals, material, Color::WHITE)
+    }
+
+    pub fn with_material_tint(world: &Mat4, normals: Option<&Mat4>, material: u32, tint: Color) -> Self {
+        let mut d = Self::with_tint(world, normals, tint);
         d.normal[3] = f32::from_bits(material);
         d
     }

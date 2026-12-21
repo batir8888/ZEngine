@@ -60,20 +60,22 @@ Instance ToInstance(WorldMatrix w) {
     float3 c = w.r2.xyz;
     float3 bc = cross(b, c);
     float det = dot(a, bc);
+    float tintRG = w.r0.w != 0.0 ? w.r1.w : 65535.0;
+    float tintBA = w.r0.w != 0.0 ? w.r2.w : 65535.0;
     Instance o;
-    o.r0 = w.r0;
-    o.r1 = w.r1;
-    o.r2 = w.r2;
-    o.r3 = w.r3;
+    o.r0 = float4(a, 0.0);
+    o.r1 = float4(b, 0.0);
+    o.r2 = float4(c, 0.0);
+    o.r3 = float4(w.r3.xyz, 1.0);
     if (abs(det) < 1e-20) {
         o.n0 = float4(1.0, 0.0, 0.0, 0.0);
-        o.n1 = float4(0.0, 1.0, 0.0, 0.0);
-        o.n2 = float4(0.0, 0.0, 1.0, 0.0);
+        o.n1 = float4(0.0, 1.0, 0.0, tintRG);
+        o.n2 = float4(0.0, 0.0, 1.0, tintBA);
     } else {
         float id = 1.0 / det;
         o.n0 = float4(bc * id, 0.0);
-        o.n1 = float4(cross(c, a) * id, 0.0);
-        o.n2 = float4(cross(a, b) * id, 0.0);
+        o.n1 = float4(cross(c, a) * id, tintRG);
+        o.n2 = float4(cross(a, b) * id, tintBA);
     }
     return o;
 }

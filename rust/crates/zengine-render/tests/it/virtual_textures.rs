@@ -162,13 +162,13 @@ fn builds_precompile_virtual_texture_shaders_both_ways() {
     let cache = dir.path().join("Build").join("ShaderCache");
     let report = zengine_render::precompile::precompile(&mut db, &cache, &[mat], &[shader], &[], &[]);
     assert!(report.errors.is_empty(), "{:?}", report.errors);
-    // One variant, its three stages with virtual textures and again as ordinary textures (OpenGL).
-    assert_eq!(report.variants, 1);
+    // One variant of Virtual.shader plus the always-precompiled builtin:TerrainSplat (1 variant: 5 SPIR-V + 4 DXIL).
+    assert_eq!(report.variants, 2);
     let builtin = zengine_render::renderer::BUILTIN_STAGES.len()
         + zengine_render::renderer::BUILTIN_BINDLESS_STAGES.len()
         + zengine_render::renderer::culling_kernels().len()
         + zengine_render::renderer::cascade_kernels().count()
         + zengine_render::renderer::fsr3_kernels().len();
     // Again as DXIL, without the vertex stages with semantics.
-    assert_eq!(report.files.len(), builtin + 2 * 3 + 1 + builtin + 2 * 2);
+    assert_eq!(report.files.len(), builtin + 2 * 3 + 5 + 1 + builtin + 2 * 2 + 4);
 }

@@ -152,6 +152,9 @@ pub struct ViewParams<'a> {
     /// Project settings: directional shadow cascades (1..4) and their distance.
     pub shadow_cascades: i32,
     pub shadow_distance: f32,
+    /// Practical cascade split lambda (`0.0`: automatic — presets for `<= 250 m`, PSSM `0.92` for open worlds
+    /// `> 250 m`; `(0.0, 1.0]`: explicit mix of linear and logarithmic splits).
+    pub shadow_split_lambda: f32,
     /// The out-of-the-box lighting of a 3D camera (the project's Automatic lighting setting).
     pub auto_lighting: bool,
     /// Who this view is, for its own real-time light probes around the camera (a few views get them); 0: it reads those
@@ -202,6 +205,7 @@ impl Default for ViewParams<'_> {
             time: 0.0,
             shadow_cascades: 4,
             shadow_distance: 150.0,
+            shadow_split_lambda: 0.0,
             auto_lighting: false,
             gi_view: 0,
             sorting_layers: Vec::new(),
