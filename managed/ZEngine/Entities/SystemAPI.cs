@@ -95,4 +95,13 @@ namespace ZEngine.Entities
 
         public void Dispose() { }
     }
+
+    public static partial class SystemAPI
+    {
+        // Sends a typed unmanaged event into the current world's event bus (readable by other systems and MonoBehaviours).
+        public static void SendEvent<T>(in T evt) where T : unmanaged => CurrentManager.World.SendEvent(evt);
+
+        // Reads all current-frame events of type `T` from the current world's event bus.
+        public static T[] Events<T>() where T : unmanaged => CurrentManager.World.ReadEvents<T>();
+    }
 }

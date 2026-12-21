@@ -17,6 +17,16 @@ namespace ZEngine
         public void AddComponentData<T>(T data) where T : unmanaged, IComponentData => Manager.AddComponentData(entity, data);
         public void AddComponentData<T>() where T : unmanaged, IComponentData => Manager.AddComponent<T>(entity);
         public T GetComponentData<T>() where T : unmanaged, IComponentData => Manager.GetComponentData<T>(entity);
+        public bool TryGetComponentData<T>(out T data) where T : unmanaged, IComponentData
+        {
+            if (Companions.TryGet(id, out Entity e) && Manager.HasComponent<T>(e))
+            {
+                data = Manager.GetComponentData<T>(e);
+                return true;
+            }
+            data = default;
+            return false;
+        }
         public void SetComponentData<T>(T data) where T : unmanaged, IComponentData => Manager.SetComponentData(entity, data);
         public ref T GetComponentDataRW<T>() where T : unmanaged, IComponentData => ref Manager.GetComponentDataRW<T>(entity);
         public bool HasComponentData<T>() => Companions.TryGet(id, out Entity e) && Manager.HasComponent<T>(e);
@@ -24,8 +34,23 @@ namespace ZEngine
         public DynamicBuffer<T> AddBuffer<T>() where T : unmanaged, IBufferElementData => Manager.AddBuffer<T>(entity);
         public DynamicBuffer<T> GetBuffer<T>() where T : unmanaged, IBufferElementData => Manager.GetBuffer<T>(entity);
 
-        // Turns this GameObject and its children into plain entities (children get a Parent) and, unless asked to
-        // keep it, destroys the GameObject. Plain entities are not drawn by the renderer yet.
+        // Explicitly links this GameObject to an Entity in the default world (idempotent).
+        public Entity LinkEntity() => Companions.Link(this);
+
+        // Sends a typed unmanaged event into the default ECS world's event bus (readable via `SystemAPI.Events<T>()`).
+        public void SendEntityEvent<T>(in T evt) where T : unmanaged
+        {
+            World w = World.DefaultGameObjectInjectionWorld
+                ?? throw new System.InvalidOperationException("Events require an active default ECS world (Play mode).");
+            w.SendEvent(evt);
+        }
+
+        // Reads current-frame events of type `T` from the default ECS world's event bus.
+        public T[] ReadEntityEvents<T>() where T : unmanaged =>
+            World.DefaultGameObjectInjectionWorld is { IsCreated: true } w ? w.ReadEvents<T>() : System.Array.Empty<T>();
+
+        // Turns this GameObject and its children into plain entities (children get a Parent, enabled MeshRenderers become
+        // RenderMesh components drawn via GPU instancing) and, unless asked to keep it, destroys the GameObject.
         public Entity ConvertToEntity(bool destroyGameObject = true) => Companions.ConvertToEntity(this, destroyGameObject);
     }
 

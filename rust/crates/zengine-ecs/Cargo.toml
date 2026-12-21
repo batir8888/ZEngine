@@ -1,0 +1,14 @@
+[package]
+name = "zengine-ecs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zengine-core = { workspace = true }
+zengine-math = { workspace = true }
+zengine-scene = { workspace = true }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

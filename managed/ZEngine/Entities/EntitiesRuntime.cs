@@ -63,6 +63,7 @@ namespace ZEngine.Entities
             }
             w.SetTime(phase == PhaseFixedStep ? new TimeData(ZEngine.Time.fixedTime, dt) : new TimeData(ZEngine.Time.time, dt));
             w.GetExistingSystemManaged(group)?.Update();
+            if (phase == PhasePresentation) w.StepEvents();
         }
 
         // Play mode ended and its objects are gone: so are the worlds (OnDestroy of MonoBehaviours could still use them).

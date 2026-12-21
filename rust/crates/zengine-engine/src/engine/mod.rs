@@ -112,6 +112,7 @@ pub struct Engine {
     settings: RefCell<ProjectSettings>,
     db: RefCell<AssetDatabase>,
     scene: RefCell<Scene>,
+    ecs: RefCell<zengine_ecs::EcsRuntime>,
     scripts: ScriptSystem,
     physics: RefCell<PhysicsWorld>,
     physics_2d: RefCell<Physics2DWorld>,
@@ -228,6 +229,7 @@ impl Engine {
             settings: RefCell::new(ProjectSettings::default()),
             db: RefCell::new(AssetDatabase::new()),
             scene: RefCell::new(Scene::new()),
+            ecs: RefCell::new(zengine_ecs::EcsRuntime::new()),
             scripts: ScriptSystem::new(),
             physics: RefCell::new(PhysicsWorld::new()),
             physics_2d: RefCell::new(Physics2DWorld::new()),
@@ -437,6 +439,9 @@ impl Engine {
     /// The open scene. Scripts take it as `&RefCell<Scene>`; never hold a borrow across a call into managed code.
     pub fn scene(&self) -> &RefCell<Scene> {
         &self.scene
+    }
+    pub fn ecs(&self) -> &RefCell<zengine_ecs::EcsRuntime> {
+        &self.ecs
     }
     pub fn db(&self) -> &RefCell<AssetDatabase> {
         &self.db

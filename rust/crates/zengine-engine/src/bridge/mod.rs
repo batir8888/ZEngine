@@ -16,6 +16,7 @@
 //! value (0, false, an empty result).
 
 mod app;
+mod ecs;
 mod objects;
 mod physics;
 mod services;
@@ -429,6 +430,7 @@ pub fn native_api() -> NativeApi {
     systems::fill(&mut a);
     services::fill(&mut a);
     world::fill(&mut a);
+    ecs::fill(&mut a);
     a
 }
 

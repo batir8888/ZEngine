@@ -206,6 +206,8 @@ namespace ZEngine.Interop
         public delegate* unmanaged[Cdecl]<int, byte*, float*, byte*, float*, int> ShaderOp;
         // Scene manager operations (op, index, path, buf, cap)
         public delegate* unmanaged[Cdecl]<int, int, byte*, byte*, int, int> SceneOp;
+        // Native Rust ECS bridge (op, world_id, a, b, name, in_ptr, in_len, out_ptr, out_cap)
+        public delegate* unmanaged[Cdecl]<int, int, long, long, byte*, byte*, int, byte*, int, long> EcsOp;
     }
 
     // Mirrors zengine::ManagedApi. Filled in by NativeEntry.Initialize.

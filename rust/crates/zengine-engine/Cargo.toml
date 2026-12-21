@@ -11,6 +11,7 @@ zengine-core.workspace = true
 zengine-math.workspace = true
 zengine-platform.workspace = true
 zengine-scene.workspace = true
+zengine-ecs.workspace = true
 zengine-project.workspace = true
 zengine-assets.workspace = true
 zengine-render.workspace = true

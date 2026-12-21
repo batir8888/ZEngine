@@ -107,4 +107,32 @@ public sealed class EntitiesTests
         var q = em.CreateEntityQuery(typeof(Position));
         Assert.Equal(2, q.CalculateEntityCount());
     }
+
+    struct DamageEvent
+    {
+        public int TargetId;
+        public float Amount;
+    }
+
+    [Fact]
+    public void WorldEventBusDoubleBuffersBetweenGameObjectsAndSystems()
+    {
+        using var world = new World("EventBusWorld");
+        world.SendEvent(new DamageEvent { TargetId = 42, Amount = 12.5f });
+        world.SendEvent(new DamageEvent { TargetId = 7, Amount = 3.0f });
+
+        var current = world.ReadEvents<DamageEvent>();
+        Assert.Equal(2, current.Length);
+        Assert.Equal(42, current[0].TargetId);
+        Assert.Equal(12.5f, current[0].Amount);
+
+        world.StepEvents();
+        Assert.Empty(world.ReadEvents<DamageEvent>());
+        var prev = world.ReadPreviousEvents<DamageEvent>();
+        Assert.Equal(2, prev.Length);
+        Assert.Equal(7, prev[1].TargetId);
+
+        world.StepEvents();
+        Assert.Empty(world.ReadPreviousEvents<DamageEvent>());
+    }
 }

@@ -173,6 +173,7 @@ impl Engine {
         self.animation.borrow_mut().end_play();
         self.physics.borrow_mut().shutdown();
         self.cloth.borrow_mut().clear();
+        self.ecs.borrow_mut().clear();
         self.state.set(PlayState::Edit);
         self.step_requested.set(false);
         self.pending_scene_ops.borrow_mut().clear();
@@ -313,9 +314,22 @@ impl Engine {
             self.scripts.frame_update(0, dt); // input actions: events fire before Update
             self.scripts.update(&self.scene);
         }
+        {
+            let mut ecs = self.ecs.borrow_mut();
+            if let Some(w) = ecs.default_world_mut() {
+                w.sync_companions_from_scene(&self.scene.borrow());
+            }
+        }
         if ready {
             let _p = profile!("Entities");
             self.scripts.frame_update(3, dt); // ECS SimulationSystemGroup
+        }
+        {
+            let mut ecs = self.ecs.borrow_mut();
+            if let Some(w) = ecs.default_world_mut() {
+                w.update_transforms(0);
+                w.sync_companions_to_scene(&mut self.scene.borrow_mut());
+            }
         }
         if ready {
             let _p = profile!("Playables");
@@ -327,6 +341,13 @@ impl Engine {
             self.scripts.frame_update(4, dt); // ECS PresentationSystemGroup
             self.scripts.late_update(&self.scene);
             self.scripts.flush_pending(&self.scene);
+        }
+        {
+            let mut ecs = self.ecs.borrow_mut();
+            if let Some(w) = ecs.default_world_mut() {
+                w.sync_render_batches(&mut self.scene.borrow_mut());
+                w.events.step_frame();
+            }
         }
         // After LateUpdate: the cloth follows the pose that animation, IK and scripts settled on.
         self.update_cloth(dt);

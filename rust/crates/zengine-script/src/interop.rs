@@ -415,6 +415,20 @@ pub struct NativeApi {
     /// 8 pathByIndex(`index`) -> length in `buf` or -1, 9 loadedPathAt(`index`), 10 loadedNameAt(`index`),
     /// 11 loadedHandleAt(`index`) -> handle or -1, 12 activePath -> length, 13 activeName -> length.
     pub scene_op: Option<unsafe extern "C" fn(op: i32, index: i32, path: Str, buf: Buf, cap: i32) -> i32>,
+    /// Native Rust ECS (`zengine-ecs`) bridge: worlds, types, entities, components, queries, ECB, events, and companions.
+    pub ecs_op: Option<
+        unsafe extern "C" fn(
+            op: i32,
+            world_id: i32,
+            a: i64,
+            b: i64,
+            name: Str,
+            in_ptr: *const u8,
+            in_len: i32,
+            out_ptr: *mut u8,
+            out_cap: i32,
+        ) -> i64,
+    >,
 }
 
 impl NativeApi {
@@ -546,7 +560,7 @@ impl Default for ManagedApi {
 const P: usize = size_of::<usize>();
 const _: () = assert!(size_of::<Option<unsafe extern "C" fn()>>() == P);
 // The u64 size field aligns the table to 8: an odd count of 4-byte pointers (wasm32) rounds up.
-const _: () = assert!(size_of::<NativeApi>() == (8 + 142 * P).next_multiple_of(8));
+const _: () = assert!(size_of::<NativeApi>() == (8 + 143 * P).next_multiple_of(8));
 const _: () = assert!(size_of::<ManagedApi>() == 8 + 20 * P);
 const _: () = assert!(offset_of!(NativeApi, log) == 8);
 const _: () = assert!(offset_of!(NativeApi, time_time) == 8 + 2 * P);
@@ -588,6 +602,7 @@ const _: () = assert!(offset_of!(NativeApi, ui_op) == 8 + 134 * P);
 const _: () = assert!(offset_of!(NativeApi, prop_key) == 8 + 135 * P);
 const _: () = assert!(offset_of!(NativeApi, prop_get_k) == 8 + 136 * P);
 const _: () = assert!(offset_of!(NativeApi, prop_set_k) == 8 + 137 * P);
+const _: () = assert!(offset_of!(NativeApi, ecs_op) == 8 + 142 * P);
 const _: () = assert!(offset_of!(NativeApi, service_key) == 8 + 138 * P);
 const _: () = assert!(offset_of!(NativeApi, service_k) == 8 + 139 * P);
 const _: () = assert!(offset_of!(NativeApi, shader_op) == 8 + 140 * P);

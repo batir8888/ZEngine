@@ -4186,6 +4186,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "zengine-ecs"
+version = "0.6.0"
+dependencies = [
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "zengine-core",
+ "zengine-math",
+ "zengine-scene",
+]
+
+[[package]]
 name = "zengine-editor"
 version = "0.6.0"
 dependencies = [
@@ -4242,6 +4254,7 @@ dependencies = [
  "zengine-build",
  "zengine-cloth",
  "zengine-core",
+ "zengine-ecs",
  "zengine-editor-ui",
  "zengine-engine",
  "zengine-gi",
@@ -4363,6 +4376,7 @@ dependencies = [
  "zengine-audio",
  "zengine-cloth",
  "zengine-core",
+ "zengine-ecs",
  "zengine-math",
  "zengine-nav",
  "zengine-physics",

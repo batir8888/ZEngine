@@ -11,6 +11,7 @@ use zengine_script::{ManagedApi, NativeApi};
 fn normalize_rust_ty(raw: &str) -> String {
     let s: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     match s.as_str() {
+        "i64" => "i64".into(),
         "u64" => "u64".into(),
         "i32" => "i32".into(),
         "u32" => "u32".into(),
@@ -29,6 +30,7 @@ fn normalize_rust_ty(raw: &str) -> String {
 fn normalize_cs_ty(raw: &str) -> String {
     let s: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     match s.as_str() {
+        "long" => "i64".into(),
         "ulong" => "u64".into(),
         "int" => "i32".into(),
         "uint" => "u32".into(),

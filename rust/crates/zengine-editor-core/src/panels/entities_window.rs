@@ -313,6 +313,39 @@ impl EditorApp {
             self.entities_window.worlds.iter().find(|w| w.index == world).map(|w| w.name.clone()).unwrap_or_default();
         f.header(&text(&j, "name"));
         f.note(&format!("{} in {}, chunk capacity {}", text(&j, "entity"), world_name, num(&j, "chunkCapacity")));
+        // One-click jump from a linked Entity to its companion GameObject in the Hierarchy/Inspector.
+        let linked_go = self
+            .entities_window
+            .selected
+            .and_then(|sel| {
+                self.engine.ecs().borrow().world(sel.world as i32).and_then(|w| {
+                    w.game_object_of_entity(zengine_ecs::Entity::new(sel.index as i32, sel.version as i32))
+                })
+            })
+            .or_else(|| {
+                j.get("components").and_then(Json::as_array).and_then(|arr| {
+                    arr.iter().find(|c| text(c, "type").ends_with("CompanionLink")).and_then(|c| {
+                        c.get("fields").and_then(Json::as_array).and_then(|fs| {
+                            fs.iter()
+                                .find(|fl| text(fl, "name") == "GameObjectId")
+                                .and_then(|fl| text(fl, "value").parse::<u32>().ok())
+                        })
+                    })
+                })
+            });
+        if let Some(go_id) = linked_go
+            && go_id != 0
+            && self.scene().get(go_id).is_some()
+        {
+            f.btn(
+                "Select Companion GameObject",
+                move |a| {
+                    a.entities_window.selected = None;
+                    a.selected = go_id;
+                },
+                "",
+            );
+        }
         for c in j.get("components").and_then(Json::as_array).into_iter().flatten() {
             let mut title = text(c, "type");
             if c.get("enabled").and_then(Json::as_bool) == Some(false) {

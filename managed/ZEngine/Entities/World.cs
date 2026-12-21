@@ -33,6 +33,9 @@ namespace ZEngine.Entities
         internal TimeData _time;
         public TimeData Time => _time;
 
+        internal int _nativeWorldId = -1;
+        readonly ManagedEventBus _managedEvents = new();
+
         readonly List<SystemState> _systems = new();
         readonly Dictionary<int, SystemState> _byId = new();
         readonly Dictionary<Type, SystemState> _byType = new();
@@ -41,8 +44,38 @@ namespace ZEngine.Entities
         public World(string name)
         {
             Name = name;
+            _nativeWorldId = NativeEcsBridge.IsAvailable
+                ? (name == "Default World" ? NativeEcsBridge.EnsureDefaultWorld() : NativeEcsBridge.CreateWorld(name))
+                : -1;
             EntityManager = new EntityManager(this);
             s_all.Add(this);
+        }
+
+        // ---- zero-GC bidirectional event bus (GameObject <-> Entities) ------------------------------------------------
+
+        public void SendEvent<T>(in T evt) where T : unmanaged
+        {
+            int ti = TypeManager.GetTypeIndex<T>();
+            if (_nativeWorldId >= 0) NativeEcsBridge.SendEvent(_nativeWorldId, ti, evt);
+            else _managedEvents.Send(ti, evt);
+        }
+
+        public T[] ReadEvents<T>() where T : unmanaged
+        {
+            int ti = TypeManager.GetTypeIndex<T>();
+            return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEvents<T>(_nativeWorldId, ti, false) : _managedEvents.Read<T>(ti, false);
+        }
+
+        public T[] ReadPreviousEvents<T>() where T : unmanaged
+        {
+            int ti = TypeManager.GetTypeIndex<T>();
+            return _nativeWorldId >= 0 ? NativeEcsBridge.ReadEvents<T>(_nativeWorldId, ti, true) : _managedEvents.Read<T>(ti, true);
+        }
+
+        public void StepEvents()
+        {
+            if (_nativeWorldId >= 0) NativeEcsBridge.StepEvents(_nativeWorldId);
+            else _managedEvents.StepFrame();
         }
 
         public override string ToString() => Name;
@@ -228,6 +261,11 @@ namespace ZEngine.Entities
             _byId.Clear();
             _byType.Clear();
             EntityManager.Dispose();
+            if (_nativeWorldId >= 0)
+            {
+                NativeEcsBridge.DestroyWorld(_nativeWorldId);
+                _nativeWorldId = -1;
+            }
             IsCreated = false;
             s_all.Remove(this);
             if (s_default == this) s_default = null;
