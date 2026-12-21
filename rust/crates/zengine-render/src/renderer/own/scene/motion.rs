@@ -173,16 +173,17 @@ pub(super) fn motion<B: OwnBackend>(
         data.clear();
         let mut deformed_prev: Option<(&B::Buffer, u64)> = None;
         let skin = if let Some(chunk) = &r.instances {
-            let batch = &world.instances[chunk.source];
-            // New batches, or the same with this chunk moved since the last frame.
-            let moved = h.batch_version != world.instances_version
-                || (batch.stamps.get(chunk.first as usize / zengine_scene::INSTANCE_CHUNK))
-                    .is_some_and(|&s| s > h.batch_moved);
-            if moved && let Some(last) = h.batches.get(chunk.source).filter(|b| b.len() == batch.matrices.len()) {
-                let range = chunk.first as usize..(chunk.first + chunk.count) as usize;
-                for (a, b) in batch.matrices[range.clone()].iter().zip(&last[range]) {
-                    if a != b {
-                        data.push(instance(a, b));
+            if let Some(batch) = world.instances.get(chunk.source) {
+                // New batches, or the same with this chunk moved since the last frame.
+                let moved = h.batch_version != world.instances_version
+                    || (batch.stamps.get(chunk.first as usize / zengine_scene::INSTANCE_CHUNK))
+                        .is_some_and(|&s| s > h.batch_moved);
+                if moved && let Some(last) = h.batches.get(chunk.source).filter(|b| b.len() == batch.matrices.len()) {
+                    let range = chunk.first as usize..(chunk.first + chunk.count) as usize;
+                    for (a, b) in batch.matrices[range.clone()].iter().zip(&last[range]) {
+                        if a != b {
+                            data.push(instance(a, b));
+                        }
                     }
                 }
             }
